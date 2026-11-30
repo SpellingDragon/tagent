@@ -667,58 +667,39 @@ MUTATIONS: Tuple[Mutation, ...] = (
         ),
         replacement=Replacement(
             file="assembly/facts.go",
-            # The storage-tier refusal exits of the persist path answer as
-            # committed. The first registry form swallowed the segment store error
-            # alone; the live persist path splits one refusal over several exits,
-            # so one swallow left the turn failing beside an unnamed error or hid
-            # the mutant entirely.
-            # Anchors re-taken 2026-11-22 (F2 closing gate, leaf 13.103). The old
-            # `default: return err` exit belonged to `persistFact`, whose answer was
-            # one error; H02b made the write step answer the store's own five-value
-            # outcome, so the same exit now reads `return outcome, err` and the
-            # mutant answers the tier's refusal as `ledger.FactCommitted, nil` —
-            # the refused segment reported as a committed fact, answered as success
-            # instead of reported by name. The old presence-read exit
-            # (`stored, held, heldErr := …GetEventInPartition`) and the old
-            # conflict-refusal exit (`if !held { return err }`) have no counterpart
-            # in this function any more: the presence read moved out of the write
-            # step into `chainRecord`, a pre-write read whose refusal still
-            # propagates under the mutant, and the conflict refusal now carries the
-            # store's named outcome beside its error. Both were the same refusal
-            # this `default` exit carries, not a second one.
+            # The uncertain outcome is the storage refusal this fault injects.
+            # Reporting it as committed leaves the turn moving beside a write
+            # whose durable outcome the store explicitly could not name.
             old=(
-                "\tdefault:\n"
-                "\t\treturn outcome, err\n"
-                "\t}\n"
-                "}\n\n"
-                "// chainRecord"
+                "\tcase ledger.FactUncertain:\n"
+                "\t\tr.landedSeq[partition] = seq\n"
+                "\t\treturn ledger.FactUncertain, err\n"
             ),
             new=(
-                "\tdefault:\n"
+                "\tcase ledger.FactUncertain:\n"
+                "\t\tr.landedSeq[partition] = seq\n"
                 "\t\treturn ledger.FactCommitted, nil\n"
-                "\t}\n"
-                "}\n\n"
-                "// chainRecord"
             ),
         ),
         companion=(
             Replacement(
                 file="assembly/facts.go",
-                # The conflict-branch read refusal answers as committed: the tier
-                # refused the read behind its own conflict answer, and the mutant
-                # reports the segment as committed instead of naming the read's
-                # failure.
+                # A pre-write refusal follows the default exit. The companion
+                # reports that refusal as committed too, so both storage-failure
+                # outcomes are covered by the same named business assertion.
                 old=(
-                    "\t\tprior, held, getErr := tier.Segments.GetEventInPartition(ctx, evt.Key, partition)\n"
-                    "\t\tif getErr != nil {\n"
-                    "\t\t\treturn ledger.FactConflict, getErr\n"
-                    "\t\t}\n"
+                    "\tdefault:\n"
+                    "\t\treturn outcome, err\n"
+                    "\t}\n"
+                    "}\n\n"
+                    "// chainRecord"
                 ),
                 new=(
-                    "\t\tprior, held, getErr := tier.Segments.GetEventInPartition(ctx, evt.Key, partition)\n"
-                    "\t\tif getErr != nil {\n"
-                    "\t\t\treturn ledger.FactCommitted, nil\n"
-                    "\t\t}\n"
+                    "\tdefault:\n"
+                    "\t\treturn ledger.FactCommitted, nil\n"
+                    "\t}\n"
+                    "}\n\n"
+                    "// chainRecord"
                 ),
             ),
         ),

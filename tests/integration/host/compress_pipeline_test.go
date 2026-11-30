@@ -378,6 +378,13 @@ func TestCompressPipelineJudgesThenExecutes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the runtime: %v", err)
 	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if _, err := run.Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(20 * time.Second)}); err != nil {
+			t.Errorf("close the compress runtime: %v", err)
+		}
+	})
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-compress-pipeline"}
 	const turns = 6
 	for turn := 0; turn < turns; turn++ {
@@ -386,13 +393,6 @@ func TestCompressPipelineJudgesThenExecutes(t *testing.T) {
 	products, answers := compressProductsOf(t, run, addr.SessionID)
 	if len(products) == 0 {
 		t.Fatalf("the executed judgments filed no compress product after %d turn(s), so consumption never ran", turns)
-	}
-	onChain := compressChainProductsOf(t, storage.Root, addr.SessionID)
-	if len(onChain) < 2 {
-		t.Fatalf("the chain carries %d product(s) after %d turn(s), want the segment fold and the history summary both executed", len(onChain), turns)
-	}
-	if !compressCoversBothKinds(onChain) {
-		t.Fatalf("the products %v the chain holds state no segment fold and no history summary: one product kind never reached the chain", keysOfProducts(onChain))
 	}
 	requests := compressRequestIDsOf(run, addr.SessionID)
 	if len(requests) == 0 {
@@ -452,6 +452,18 @@ func TestCompressPipelineJudgesThenExecutes(t *testing.T) {
 		if _, reobserved := answers[product.Request]; reobserved {
 			t.Fatalf("the later commits re-answered the judgment %s with the product %s, want the one product it already had", product.Request, product.Key)
 		}
+	}
+	if report, closeErr := run.Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(20 * time.Second)}); closeErr != nil {
+		t.Fatalf("close the compress runtime before reading its chain: %v", closeErr)
+	} else if report.Outcome != agent.CloseQuiesced {
+		t.Fatalf("close of the compress runtime = (%+v), want the run at rest before the chain read", report)
+	}
+	onChain := compressChainProductsOf(t, storage.Root, addr.SessionID)
+	if len(onChain) < 2 {
+		t.Fatalf("the chain carries %d product(s) after %d turn(s), want the segment fold and the history summary both executed", len(onChain), turns)
+	}
+	if !compressCoversBothKinds(onChain) {
+		t.Fatalf("the products %v the chain holds state no segment fold and no history summary: one product kind never reached the chain", keysOfProducts(onChain))
 	}
 	t.Logf("[compress 2] chain: %d request(s) -> %d product(s) -> %d synthetic entr(ies); later commits filed no second product for any existing judgment",
 		filedRequests, filedProducts, len(synthetic))
