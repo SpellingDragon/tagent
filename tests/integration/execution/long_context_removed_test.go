@@ -51,7 +51,7 @@ func TestLongContextFuseRemoved(t *testing.T) {
 			t.Fatalf("the opening request carries %d prompt tokens, want it past the retired %d threshold the case is about",
 				tokens, retiredLongContextThreshold)
 		}
-		if got := tool.calls(); got != 3 {
+		if got := awaitToolCalls(t, tool, 3); got != 3 {
 			t.Fatalf("dispatched calls of the over-threshold response = %d, want every call admitted: the prompt length is no ruling of its own", got)
 		}
 		if pending := book.Pending(); len(pending) != 0 {
