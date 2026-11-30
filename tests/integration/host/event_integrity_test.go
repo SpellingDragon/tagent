@@ -64,7 +64,7 @@ func bootReproductionHost(t *testing.T, provider *scriptedProvider, sender recor
 	return bootIntegrityHostWithAgents(t, provider, sender,
 		"  user:\n"+
 			"    model: model-entry\n"+
-			"    replay_window: 32000\n"+
+			"    context_window: 32000\n"+
 			"    tools:\n"+
 			"      - { kind: tool, id: send }\n"+
 			"      - { kind: agent, agent: worker }\n"+
@@ -2677,8 +2677,9 @@ func reflectionDeliveryHostDocument(root, endpoint, deliverTo string) string {
 	b.WriteString("providers:\n")
 	b.WriteString("  local: { provider: openai, api_endpoint: \"" + endpoint + "\", api_key_env: TAGENT_TEST_API_KEY }\n")
 	b.WriteString("agents:\n")
-	b.WriteString("  user: { replay_window: 32000 }\n")
+	b.WriteString("  user: { context_window: 32000 }\n")
 	b.WriteString("  meditator:\n")
+	b.WriteString("    context_window: 32000\n")
 	b.WriteString("    model: model-meditator\n")
 	b.WriteString("    tools:\n")
 	b.WriteString("      - { kind: tool, id: send }\n")
@@ -2933,9 +2934,9 @@ func newReplacementRig(t *testing.T, initial model.Model, version string, rebuil
 		t.Fatalf("build the model lease: %v", err)
 	}
 	decl := &config.Declaration{Entry: "user", Agents: []config.AgentSpec{{
-		ID:           "user",
-		Model:        initial.Info().Name,
-		ReplayWindow: 32000,
+		ID:            "user",
+		Model:         initial.Info().Name,
+		ContextWindow: 32000,
 	}}}
 	run, err := assembly.Assemble(context.Background(), decl, map[event.AgentID]assembly.NativeAgent{
 		"user": {Model: initial},
@@ -5143,21 +5144,17 @@ func runBootsBesideNoSender(t *testing.T) {
 // window is small enough that the age fold runs inside the check: the entry
 // agent keeps the send tool beside the declared worker agent, and the 256-token
 // window folds the projection after a handful of turns instead of after a long
-// session. The window is the replay window the chain measures its material
+// session. The window is the session window the chain measures its material
 // against, never a response length. The fold settings are the ones the 03.11
 // long run declares — the 0.3 share of the window and one recent task kept
 // whole — so a new segment start folds the segment before it, the accumulation
-// rhythm the long-run failure was found under. The provider window is declared
-// wider than the replay window, so the request gate admits the follow-up request
-// while the 256-token replay window alone stays the fold and presentation
-// measure under check.
+// rhythm the long-run failure was found under.
 func bootSmallWindowHost(t *testing.T, provider *scriptedProvider, sender recordingSender) *assembly.Host {
 	t.Helper()
 	return bootIntegrityHostWithAgents(t, provider, sender,
 		"  user:\n"+
 			"    model: model-entry\n"+
-			"    replay_window: 256\n"+
-			"    context_window: 2048\n"+
+			"    context_window: 256\n"+
 			"    compress_threshold: 0.3\n"+
 			"    keep_recent_tasks: 1\n"+
 			"    tools:\n"+
@@ -5325,8 +5322,6 @@ func runNoticeVisibleUnderSmallWindow(t *testing.T) {
 // registration that shape reads. The window is the presentation budget and the
 // fold measure, never whether the chain replays — every shape registers, and
 // the assertion pins that shape against a regression that gates registration.
-// A declared window also declares the provider window beside it, so the request
-// gate admits the turn while the replay window stays the measure.
 type projectionlessState struct {
 	name       string
 	window     string
@@ -5361,8 +5356,8 @@ func bootProjectionlessHost(t *testing.T, provider *scriptedProvider, sender rec
 func runNoticeInputWithoutProjection(t *testing.T) {
 	states := []projectionlessState{
 		{name: "no_declared_window", projection: true},
-		{name: "zero_window", window: "    replay_window: 0\n", projection: true},
-		{name: "declared_window", window: "    replay_window: 256\n    context_window: 2048\n", projection: true},
+		{name: "zero_window", window: "    context_window: 0\n", projection: true},
+		{name: "declared_window", window: "    context_window: 256\n", projection: true},
 	}
 	for _, state := range states {
 		t.Run(state.name, func(t *testing.T) {

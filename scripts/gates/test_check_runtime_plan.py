@@ -324,9 +324,9 @@ class EventProfileFixture:
             json.dumps(graph, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def run_checker(*args):
+def run_checker(*args, cwd=None):
     proc = subprocess.run([sys.executable, str(CHECKER)] + list(args),
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, cwd=cwd)
     return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -680,6 +680,63 @@ class PlanCheckerTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("change dir not found", out)
 
+    # --- 对象选择：裸调用诚实 skip，显式对象仍整条规则跑一遍 ---
+
+    def test_bare_invocation_skips_instead_of_failing(self):
+        """没有点名对象时如实 skip：note 说明没点名，exit 0，不假装检查过。"""
+        code, out, err = run_checker()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("note: skip:", out)
+        self.assertIn("RESULT: ok", out)
+        code, out, err = run_checker("--json")
+        self.assertEqual(code, 0, out + err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["change"])
+        self.assertIsNone(payload["productVerified"])
+        self.assertEqual(payload["counts"], {})
+        self.assertEqual(len(payload["notes"]), 1, payload["notes"])
+        self.assertIn("skip", payload["notes"][0])
+
+    def test_bare_invocation_never_picks_one_of_several_active_changes(self):
+        """活动 change 并存也不自动挑一个：挑一个就是把别名冒充成被点名的对象。"""
+        root = Path(self._tmp.name) / "active-only"
+        for name in ("alpha-change", "beta-change"):
+            write(root / "openspec" / "changes" / name / "task-graph.json",
+                  json.dumps({"schema_version": 1, "change": name, "tasks": []}) + "\n")
+        code, out, err = run_checker("--json", cwd=str(root))
+        self.assertEqual(code, 0, out + err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["change"])
+        self.assertIn("skip", " ".join(payload["notes"]))
+
+    def test_plan_graph_names_the_object_through_its_parent_directory(self):
+        """只给 --plan-graph 时，它的父目录就是被检查的 change 目录。"""
+        code, out, err = run_checker(
+            "--plan-graph", str(self.fixture.change / "task-graph.json"), "--json")
+        self.assertEqual(code, 0, out + err)
+        payload = json.loads(out)
+        self.assertEqual(payload["change"], self.fixture.change.name)
+        self.assertFalse([note for note in payload["notes"] if "skip" in note],
+                         payload["notes"])
+        self.assertEqual(payload["counts"]["graph_tasks"], len(graph_tasks()))
+
+    def test_explicit_change_dir_still_runs_the_whole_rule_set(self):
+        """显式活对象不被 skip 吞掉：skip 只覆盖没点名对象的调用。"""
+        code, out, err = self.check()
+        self.assertEqual(code, 0, out + err)
+        payload = json.loads(out)
+        self.assertEqual(payload["change"], self.fixture.change.name)
+        self.assertFalse([note for note in payload["notes"] if "skip" in note],
+                         payload["notes"])
+        graph = self.fixture.load_graph()
+        graph["tasks"] = [t for t in graph["tasks"] if t["id"] != "03.5"]
+        self.fixture.save_graph(graph)
+        code, out, _ = self.check()
+        self.assertNotEqual(code, 0)
+        self.assertIn("task 03.5 missing from task-graph", out)
+
     # --- 两阶段修订新增负控（骨架编号 / 缺失 / 阶段门硬边 / phase） ---
 
     def test_invalid_skeleton_task_id_is_rejected(self):
@@ -871,63 +928,6 @@ with open(os.path.join(HERE, "plan_invocations.log"), "a", encoding="utf-8") as 
 sys.exit(subprocess.call(
     [sys.executable, os.path.join(HERE, "real_check_runtime_plan.py")] + sys.argv[1:]))
 '''
-# The DoD stand-in of the lint fixture. It judges one thing, and only one: that
-# the directory lint.sh hands it holds a product at all. The real gate's rules
-# (registration, verdict provenance, closure binding) are not restated here —
-# test_check_dod_coverage.py owns them against the real checker, including the
-# unset / empty / foreign-tree refusals.
-DOD_STUB = '''#!/usr/bin/env python3
-import os
-import sys
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(HERE, "dod_invocations.log"), "a", encoding="utf-8") as handle:
-    print(" ".join(sys.argv[1:]), file=handle)
-named = sys.argv[sys.argv.index("--mutation-evidence") + 1]
-if not os.path.isfile(os.path.join(named, "evidence.json")):
-    sys.stderr.write("dod stand-in: {} holds no evidence.json\\n".format(named))
-    sys.exit(1)
-sys.exit(0)
-'''
-
-# A placeholder product, not evidence: the keys are the ones the producer
-# (check_event_integrity_mutations.py --out) writes, and nothing here parses it.
-# Its role is to make the fixture an environment where the DoD step has a product
-# to be handed, so "the fixture is green" cannot mean "an empty directory passed".
-STAND_IN_PRODUCT = {
-    "schema_version": 2,
-    "profile": "event-integrity",
-    "mode": "live",
-    "control_tree_green": True,
-    "not_evidence_backed": [],
-    "source_binding": {
-        "digest": "0" * 64,
-        "modules": [{"dir": ".", "module_path": "fixture", "role": "tested"}],
-        "edges": [],
-        "workspace": {"state": "fixture"},
-        "tool": "scripts/scenarios/run_runtime_scenarios.py",
-    },
-    "mutations": [
-        {
-            "id": "MUT-FIXTURE-stand-in",
-            "status": "killed",
-            "verdict": "killed",
-            "reason": "named_assertion",
-            "counted_killed": True,
-            "expect_assertion": "fixture assertion",
-            "assertion_site": "fixture/anchor_test.go:9",
-            "assertion_hit": True,
-            "test": {
-                "module": ".", "package": "fixture",
-                "file": "fixture/anchor_test.go",
-                "name": "TestFixtureAnchor",
-                "selector": "^TestFixtureAnchor$",
-            },
-            "gate": None,
-        },
-    ],
-}
-
 PY_STUB = "import sys\n\nsys.exit(0)\n"
 SH_STUB = "#!/usr/bin/env bash\nexit 0\n"
 GO_STUB = '''#!/usr/bin/env bash
@@ -1225,21 +1225,12 @@ class LintObjectSelectionTest(unittest.TestCase):
                      "check_window_bounds.py", "check_vocabulary_alignment.py",
                      "check_plugin_mounting.py", "check_dead_producers.py"):
             write(gates / name, PY_STUB)
-        write(gates / "check_dod_coverage.py", DOD_STUB)
         for name in ("test_check_schema_allowlist.py", "test_check_assembly_symbols.py",
                      "test_check_durable_truth_registry.py", "test_check_spec_hygiene.py",
                      "test_check_window_bounds.py", "test_check_vocabulary_alignment.py",
-                     "test_check_plugin_mounting.py", "test_check_dod_coverage.py",
+                     "test_check_plugin_mounting.py",
                      "test_check_dead_producers.py"):
             write(gates / name, SELFTEST_STUB)
-
-        # The run one evidence environment, in the shape preflight leaves behind:
-        # `mutations/evidence.json` under a directory the run names. The DoD step
-        # refuses an unset variable and a directory with no `mutations/` product,
-        # so a fixture without one only measures that refusal, not the plan gate.
-        self.evidence = self.root / "evidence" / "stand-in"
-        write(self.evidence / "mutations" / "evidence.json",
-              json.dumps(STAND_IN_PRODUCT, ensure_ascii=False, indent=2))
 
         self.bin = self.root / "bin"
         self.bin.mkdir()
@@ -1255,55 +1246,25 @@ class LintObjectSelectionTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_lint(self, evidence=None):
+    def run_lint(self):
         env = dict(os.environ)
         # 只保留测试 bin：openspec 因此不可见，tail 的 spec-hygiene 门如实跳过。
         env["PATH"] = str(self.bin)
         env.pop("PYTHONPATH", None)
-        env.pop("TAGENT_RUNTIME_EVIDENCE_DIR", None)
-        if evidence is not None:
-            env["TAGENT_RUNTIME_EVIDENCE_DIR"] = str(evidence)
         return subprocess.run(["bash", "scripts/lint.sh", "--only", "contracts"],
                               cwd=str(self.root), env=env, capture_output=True, text=True)
 
     def test_active_graph_is_checked_not_archive(self):
-        proc = self.run_lint(self.evidence)
+        proc = self.run_lint()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("lint: runtime plan contract", proc.stdout)
         self.assertNotIn("no active task-graph.json", proc.stdout)
-        dod = self.root / "scripts" / "gates" / "dod_invocations.log"
-        given = dod.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(given), 1, proc.stdout)
-        self.assertIn("--mutation-evidence " + str(self.evidence / "mutations"), given[0])
         log = self.root / "scripts" / "gates" / "plan_invocations.log"
         lines = log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1, proc.stdout)
         expected = "--change-dir " + "/".join(["openspec", "changes", "runtime-rebuild"])
         self.assertIn(expected, lines[0])
         self.assertNotIn("archive", lines[0])
-
-    def test_missing_evidence_environment_still_fails(self):
-        """没有证据环境时 lint 仍在 DoD 步具名变红——夹具没有把这道门放宽。
-
-        两例：变量未给、给了目录但没有 `mutations/` 产物。两例都断言计划门从未
-        被调用（它排在 DoD 之后），故红在 DoD 而不是被跳过。
-        """
-        dod = self.root / "scripts" / "gates" / "dod_invocations.log"
-        plan = self.root / "scripts" / "gates" / "plan_invocations.log"
-
-        proc = self.run_lint()
-        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("TAGENT_RUNTIME_EVIDENCE_DIR is unset", proc.stderr)
-        self.assertFalse(dod.exists(), proc.stdout)
-        self.assertFalse(plan.exists(), proc.stdout)
-
-        bare = self.root / "evidence" / "no-product"
-        bare.mkdir(parents=True)
-        proc = self.run_lint(bare)
-        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("holds no mutations/ product", proc.stderr)
-        self.assertFalse(dod.exists(), proc.stdout)
-        self.assertFalse(plan.exists(), proc.stdout)
 
     def test_archive_graph_object_mismatch_fails(self):
         # 旧固定对象（归档路径）在新命名下本身就不自洽：图声明 change=runtime-rebuild，

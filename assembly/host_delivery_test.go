@@ -1802,8 +1802,8 @@ const boundaryAnchorBody = "boundary closure anchor: the answer the recipient mu
 // later turn can never stand in for the body the stop left unregistered.
 const boundaryAnchorFollowUpBody = "boundary closure anchor: a later turn beside the restart"
 
-// boundaryAnchorWindow is the history window the budget anchor declares: 32
-// tokens, the same window the request-budget delta names.
+// boundaryAnchorWindow is the session context size the request anchor declares:
+// 32 tokens, far under the fixed prompt the same declaration carries.
 const boundaryAnchorWindow = 32
 
 // TestSymptomAnchorDeliveryRegistrationStopsSend pins that a body whose obligation commit failed never leaves.
@@ -1962,11 +1962,11 @@ func TestSymptomAnchorRetryAutoRedrive(t *testing.T) {
 	}
 }
 
-// TestSymptomAnchorUnifiedRequestBudget pins that the declared window bounds the final request as one total.
+// TestSymptomAnchorUnifiedRequestBudget pins that one declared window leaves the request whole.
 //
-// - 场景：经真实 AgentSpec 与正式装配链驱动一轮，预算窗口 context_window 声明 32 token（乙下门唯一来源），固定提示约 10KB。
-// - 最终请求必须被统一预算约束：要么降级到窗口内，要么显式拒发；不得静默全量进入。
-// - 显式拒发是合法出口，但“没有请求”本身还不够，拒绝必须被观测到。
+// - 场景：经真实 AgentSpec 与正式装配链驱动一轮，会话窗口 context_window 声明 32 token（远小于固定提示），固定提示约 10KB。
+// - 请求整包发出：固定提示与投影整块进入请求，既不因总估算 token 拒发，也不被降级裁掉任何一个输入面。
+// - 窗口只约束投影的装配上限（同文件外的 TestProjectionBudgetStillTruncates 钉住这一面），不裁固定提示，也不是请求闸门。
 //
 // 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestSymptomAnchorUnifiedRequestBudget(t *testing.T) {
@@ -1983,7 +1983,6 @@ func TestSymptomAnchorUnifiedRequestBudget(t *testing.T) {
 	}
 
 	spec := boundaryAnchorSpec()
-	spec.ReplayWindow = boundaryAnchorWindow
 	spec.ContextWindow = boundaryAnchorWindow
 	spec.Files = []config.FileRef{{Path: promptPath, Kind: config.FileKindPrompt}}
 	run, provider := boundaryAnchorAssemble(t, ctx, spec, boundaryAnchorAnswer("the request was served"))
@@ -1993,30 +1992,31 @@ func TestSymptomAnchorUnifiedRequestBudget(t *testing.T) {
 		Address:      addr,
 		Input:        []model.Message{{Role: model.RoleUser, Content: "drive the budget anchor"}},
 	})
+	if invokeErr != nil || turn.Terminal != model.KindCompleted {
+		t.Fatalf("the turn was not served: terminal=%v, invoke err=%v, failure=%q; a declared window must never withhold a request",
+			turn.Terminal, invokeErr, strings.TrimSpace(strings.Join(nonEmptyStrings(errText(invokeErr), turn.Failure), " ")))
+	}
 
 	provider.mu.Lock()
 	requests := append([]model.Request(nil), provider.requests...)
 	provider.mu.Unlock()
-
 	if len(requests) == 0 {
-		cause := strings.TrimSpace(strings.Join(nonEmptyStrings(
-			errText(invokeErr), turn.Failure,
-		), " "))
-		if !boundaryAnchorNamesBudgetRefusal(cause) {
-			t.Fatalf("no model request was issued and no explicit budget refusal was reported: invoke err=%v, turn terminal=%v, failure=%q",
-				invokeErr, turn.Terminal, turn.Failure)
-		}
-		t.Logf("the request was explicitly refused at the budget boundary: %s", cause)
-		return
+		t.Fatalf("no model request was issued: the served turn must reach the provider with its fixed prompt")
 	}
 
 	request := requests[len(requests)-1]
-	chars, summary := boundaryAnchorRequestChars(request)
-	tokens := (chars + replay.BudgetCharsPerToken - 1) / replay.BudgetCharsPerToken
-	if tokens > boundaryAnchorWindow {
-		t.Fatalf("历史窗口声明 %d token、固定提示 %d bytes；最终模型请求估算 %d token（%d chars, messages=%d, tools=%d），want <= %d：固定提示全量进入请求，预算只约束了历史投影——W0 基线红=缺陷在位\n请求消息=%s\n固定提示开头=%q",
+	whole := false
+	for _, message := range request.Messages {
+		if message.Content == promptBody {
+			whole = true
+		}
+	}
+	if !whole {
+		chars, summary := boundaryAnchorRequestChars(request)
+		tokens := (chars + replay.BudgetCharsPerToken - 1) / replay.BudgetCharsPerToken
+		t.Fatalf("会话窗口声明 %d token、固定提示 %d bytes；最终模型请求估算 %d token（%d chars, messages=%d, tools=%d），want 固定提示整包进入：窗口只约束投影装配上限，请求不因总估算 token 被裁\n请求消息=%s\n固定提示开头=%q",
 			boundaryAnchorWindow, len(promptBody), tokens, chars, len(request.Messages), len(request.Tools),
-			boundaryAnchorWindow, summary, boundaryAnchorPreview(promptBody, 120))
+			summary, boundaryAnchorPreview(promptBody, 120))
 	}
 }
 
@@ -2252,19 +2252,6 @@ func boundaryAnchorRequestChars(request model.Request) (int, string) {
 		}
 	}
 	return chars, summary.String()
-}
-
-// boundaryAnchorNamesBudgetRefusal reports whether one failure names the budget
-// boundary explicitly enough to stand for the "refuse rather than silently send
-// the whole request" outcome the request-budget delta allows.
-func boundaryAnchorNamesBudgetRefusal(cause string) bool {
-	lower := strings.ToLower(cause)
-	for _, marker := range []string{"budget", "token", "window", "limit", "exceed", "refus", "reject", "预算", "超限", "拒绝"} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
 }
 
 // boundaryAnchorPreview bounds one body for a failure message.
@@ -2888,8 +2875,8 @@ func TestSessionCutDrainsTheSettlementOfItsChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	run := windowChainRun(t, ctx)
-	kept := event.SessionID("session-fence-kept")
-	other := event.SessionID("session-fence-other")
+	kept := deliveryTestAddress("session-fence-kept")
+	other := deliveryTestAddress("session-fence-other")
 	run.flight.enterSession(kept)
 	beside := make(chan error, 1)
 	go func() { beside <- run.flight.awaitSession(ctx, other) }()

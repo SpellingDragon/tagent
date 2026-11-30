@@ -1,15 +1,14 @@
 // 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 //
 // The tests of the semantic band summary: the gist one session's model answers
-// for the oldest band, the bound it is cut to, the mechanical form a session
-// without a model keeps, and the fact a restart reads the summary back from.
+// for the oldest band, the mechanical form a session without a model keeps, and
+// the fact a restart reads the summary back from.
 package assembly
 
 import (
 	"context"
 	"errors"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,22 +27,26 @@ import (
 var gistAnchorLine = regexp.MustCompile(`^\[\d{2}-\d{2} \d{2}:\d{2}\|gen:(\?|[0-9A-Za-z_.-]+)\] `)
 
 // bandSummaryRequestOpening is the stable opening of every band summary request
-// instruction: the byte bound it states varies with the declared budget, so the
-// scripted providers recognize a summary request by its opening.
+// instruction: the scripted providers recognize a summary request by it.
 const bandSummaryRequestOpening = "Compress the task-turn reads below"
 
+// gistFixtureChain names the chain the unit gist fixtures summarize: the agent
+// beside its session, because the face asks the model of the agent the address
+// names and never the model of another agent sharing the session id.
+var gistFixtureChain = event.Address{AgentID: "agent-a", SessionID: "session-gist"}
+
 // fakeSummaryGist answers the gist of one band from a scripted function and
-// records the material and the budget it was asked about.
+// records the chain whose band it was asked about beside the material.
 type fakeSummaryGist struct {
 	answer   func(material string) (string, error)
+	chains   []event.Address
 	material []string
-	budgets  []int
 }
 
 // SummaryGist answers the scripted gist of one band.
-func (f *fakeSummaryGist) SummaryGist(_ context.Context, _ event.SessionID, material string, budget int) (string, error) {
+func (f *fakeSummaryGist) SummaryGist(_ context.Context, addr event.Address, material string) (string, error) {
+	f.chains = append(f.chains, addr)
 	f.material = append(f.material, material)
-	f.budgets = append(f.budgets, budget)
 	return f.answer(material)
 }
 
@@ -80,7 +83,7 @@ func TestBandSummaryGistReadsTheSessionModel(t *testing.T) {
 	run.mu.Unlock()
 
 	face := bandSummaries{run: run}
-	gist, err := face.SummaryGist(ctx, "session-gist", "[11-06 12:00|gen:?] external_input: ask", replay.DefaultAgeSummaryTextLimit)
+	gist, err := face.SummaryGist(ctx, gistFixtureChain, "[11-06 12:00|gen:?] external_input: ask")
 	if err != nil {
 		t.Fatalf("SummaryGist: %v", err)
 	}
@@ -91,7 +94,7 @@ func TestBandSummaryGistReadsTheSessionModel(t *testing.T) {
 		t.Fatalf("the model saw %d request(s), want the one band summary request", len(provider.requests))
 	}
 	asked := provider.requests[0].Messages[len(provider.requests[0].Messages)-1].Content
-	if !strings.Contains(asked, bandSummaryInstruction(replay.DefaultAgeSummaryTextLimit)) || !strings.Contains(asked, "[11-06 12:00|gen:?] external_input: ask") {
+	if !strings.Contains(asked, bandSummaryInstruction()) || !strings.Contains(asked, "[11-06 12:00|gen:?] external_input: ask") {
 		t.Fatalf("request = %q, want the instruction beside the mechanical reads of the band", asked)
 	}
 }
@@ -101,32 +104,29 @@ func TestBandSummaryGistReadsTheSessionModel(t *testing.T) {
 // - a face beside no run answers the same, so the consumer keeps the mechanical form
 func TestBandSummaryGistReportsAMissingModel(t *testing.T) {
 	ctx := context.Background()
-	if _, err := (bandSummaries{run: &Run{}}).SummaryGist(ctx, "session-bare", "material", replay.DefaultAgeSummaryTextLimit); !errors.Is(err, ErrNoSummaryModel) {
+	bare := event.Address{SessionID: "session-bare"}
+	if _, err := (bandSummaries{run: &Run{}}).SummaryGist(ctx, bare, "material"); !errors.Is(err, ErrNoSummaryModel) {
 		t.Fatalf("err = %v, want ErrNoSummaryModel beside a run that names no model", err)
 	}
-	if _, err := (bandSummaries{}).SummaryGist(ctx, "session-bare", "material", replay.DefaultAgeSummaryTextLimit); !errors.Is(err, ErrNoSummaryModel) {
+	if _, err := (bandSummaries{}).SummaryGist(ctx, bare, "material"); !errors.Is(err, ErrNoSummaryModel) {
 		t.Fatalf("err = %v, want ErrNoSummaryModel beside no run at all", err)
 	}
 }
 
 // TestCompressionSummaryRecordsTheGist pins the summary text a modeled session records.
 // - the gist replaces the mechanical text of the summary the fold minted
-// - a gist past the summary bound is cut to it, so the fact stays bounded
+// - the recorded text is non-empty and stands as the model wrote it
 // - a product that is not the history summary keeps its text, so a segment fold is never reworded
+// - the gist is asked once, by the full address of the chain whose band it summarizes
 func TestCompressionSummaryRecordsTheGist(t *testing.T) {
 	ctx := context.Background()
-	consumer := NewCompressionConsumer(nil, nil).withSummaryGist(&fakeSummaryGist{
-		answer: func(string) (string, error) {
-			return strings.Repeat("[11-06 12:00|gen:?] one settled decision\n", 200), nil
-		},
-	})
+	answer := strings.Repeat("[11-06 12:00|gen:?] one settled decision\n", 200)
+	gist := &fakeSummaryGist{answer: func(string) (string, error) { return answer, nil }}
+	consumer := NewCompressionConsumer(nil, nil).withSummaryGist(gist)
 	product := mechanicalSummary(t)
-	got := consumer.summarizeProduct(ctx, "session-gist", product, replay.DefaultAgeSummaryTextLimit)
-	if len(got.Entry.Content) > replay.DefaultAgeSummaryTextLimit {
-		t.Fatalf("summary carries %d bytes, want at most %d: a gist answers the bound the mechanical form obeys", len(got.Entry.Content), replay.DefaultAgeSummaryTextLimit)
-	}
-	if len(got.Entry.Content) < replay.DefaultAgeSummaryTextLimit-100 {
-		t.Fatalf("summary carries %d bytes, want the gist cut at the bound instead of dropped", len(got.Entry.Content))
+	got := consumer.summarizeProduct(ctx, gistFixtureChain, product)
+	if got.Entry.Content != strings.TrimSpace(answer) {
+		t.Fatalf("summary carries %d bytes, want the model's own answer recorded as it wrote it", len(got.Entry.Content))
 	}
 	if got.Entry.Key != product.Entry.Key || got.Entry.Type != product.Entry.Type {
 		t.Fatalf("summary = %+v, want the identity of the product the fold minted", got.Entry)
@@ -135,8 +135,11 @@ func TestCompressionSummaryRecordsTheGist(t *testing.T) {
 	segment := replay.FoldProduct{Entry: replay.ProjectionEntry{
 		Key: "-seg-mechanical", Type: replay.ProjectionTypeSegmentFold, Content: "[11-06 12:00|gen:?] thinking_plan: plan",
 	}}
-	if kept := consumer.summarizeProduct(ctx, "session-gist", segment, replay.DefaultAgeSummaryTextLimit); kept.Entry.Content != segment.Entry.Content {
+	if kept := consumer.summarizeProduct(ctx, gistFixtureChain, segment); kept.Entry.Content != segment.Entry.Content {
 		t.Fatalf("segment fold = %q, want its own text kept: only the history summary is the model's", kept.Entry.Content)
+	}
+	if len(gist.chains) != 1 || gist.chains[0] != gistFixtureChain {
+		t.Fatalf("the gist was asked for %v, want the summary of the chain %+v asked once and the segment fold asked nothing", gist.chains, gistFixtureChain)
 	}
 }
 
@@ -156,7 +159,7 @@ func TestCompressionSummaryKeepsTheMechanicalForm(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			consumer := NewCompressionConsumer(nil, nil).withSummaryGist(&fakeSummaryGist{answer: answer})
 			product := mechanicalSummary(t)
-			got := consumer.summarizeProduct(ctx, "session-gist", product, replay.DefaultAgeSummaryTextLimit)
+			got := consumer.summarizeProduct(ctx, gistFixtureChain, product)
 			if got.Entry.Content != product.Entry.Content {
 				t.Fatalf("summary = %q, want the mechanical text %q kept", got.Entry.Content, product.Entry.Content)
 			}
@@ -167,7 +170,7 @@ func TestCompressionSummaryKeepsTheMechanicalForm(t *testing.T) {
 			}
 		})
 	}
-	if consumer := NewCompressionConsumer(nil, nil); consumer.summarizeProduct(context.Background(), "session-gist", mechanicalSummary(t), replay.DefaultAgeSummaryTextLimit).Entry.Content != mechanicalSummary(t).Entry.Content {
+	if consumer := NewCompressionConsumer(nil, nil); consumer.summarizeProduct(context.Background(), gistFixtureChain, mechanicalSummary(t)).Entry.Content != mechanicalSummary(t).Entry.Content {
 		t.Fatal("a consumer beside no gist face reworded the summary, want the mechanical form")
 	}
 }
@@ -184,7 +187,7 @@ func TestCompressionSummaryFactReplaysTheSameText(t *testing.T) {
 	if minted.FactKey() == "" {
 		t.Fatal("the product carries no identity")
 	}
-	fact := compressProductEvent("session-gist", "agent-a", minted, time.Now().UTC())
+	fact := compressProductEvent(gistFixtureChain, minted, time.Now().UTC())
 	restored, ok := compressProductOf(fact)
 	if !ok {
 		t.Fatalf("the product fact was refused: %+v", fact)
@@ -288,12 +291,12 @@ func installRunModel(t *testing.T, run *Run, provider model.Model) {
 }
 
 // historySummaryEntryOf answers the oldest-band summary the projection of one
-// session reads.
-func historySummaryEntryOf(t *testing.T, ctx context.Context, run *Run, session event.SessionID) replay.ProjectionEntry {
+// agent session chain reads.
+func historySummaryEntryOf(t *testing.T, ctx context.Context, run *Run, addr event.Address) replay.ProjectionEntry {
 	t.Helper()
-	projection, _, carried := run.compress.sessions.ProjectionOf(ctx, session)
+	projection, _, carried := run.compress.sessions.ProjectionOf(ctx, addr)
 	if !carried {
-		t.Fatalf("session %s registered no projection", session)
+		t.Fatalf("the chain %s/%s registered no projection", addr.AgentID, addr.SessionID)
 	}
 	entries := projection.Entries()
 	for _, entry := range entries {
@@ -338,20 +341,14 @@ func historySummaryFactTextOf(t *testing.T, ctx context.Context, run *Run, key e
 	return text
 }
 
-// assertMechanicalSummary pins the bounded mechanical form a degraded summary
-// records: anchored lines under the summary bound, never the text of one band.
+// assertMechanicalSummary pins the mechanical form a degraded summary records:
+// one anchored line per folded entry, never the text of one band.
 func assertMechanicalSummary(t *testing.T, text string) {
 	t.Helper()
 	if text == "" {
 		t.Fatal("the summary carries no text")
 	}
-	if len(text) > replay.DefaultAgeSummaryTextLimit {
-		t.Fatalf("summary carries %d bytes, want at most %d", len(text), replay.DefaultAgeSummaryTextLimit)
-	}
 	for _, line := range strings.Split(text, "; ") {
-		if strings.HasPrefix(line, "+") && strings.Contains(line, "covered by key") {
-			continue
-		}
 		if !gistAnchorLine.MatchString(line) {
 			t.Fatalf("summary line = %q, want an anchored mechanical line", line)
 		}
@@ -370,7 +367,7 @@ func TestCompressionConsumerFilesTheModelSummary(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-gist-fact"}
 	commitWindowTurns(t, ctx, run, addr, summaryGistTurns)
 
-	summary := historySummaryEntryOf(t, ctx, run, addr.SessionID)
+	summary := historySummaryEntryOf(t, ctx, run, addr)
 	if summary.Content != gistModelAnswer {
 		t.Fatalf("summary = %q, want the gist %q", summary.Content, gistModelAnswer)
 	}
@@ -398,7 +395,7 @@ func TestCompressionConsumerKeepsTheMechanicalSummary(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-gist-mechanical"}
 	commitWindowTurns(t, ctx, run, addr, summaryGistTurns)
 
-	summary := historySummaryEntryOf(t, ctx, run, addr.SessionID)
+	summary := historySummaryEntryOf(t, ctx, run, addr)
 	assertMechanicalSummary(t, summary.Content)
 	if filed := historySummaryFactTextOf(t, ctx, run, summary.Key); filed != summary.Content {
 		t.Fatalf("filed summary = %q, want the mechanical text %q the projection reads", filed, summary.Content)
@@ -420,7 +417,7 @@ func TestCompressionConsumerDegradesAFailedSummary(t *testing.T) {
 			addr := event.Address{AgentID: "agent-a", SessionID: "session-gist-degraded"}
 			commitWindowTurns(t, ctx, run, addr, summaryGistTurns)
 
-			summary := historySummaryEntryOf(t, ctx, run, addr.SessionID)
+			summary := historySummaryEntryOf(t, ctx, run, addr)
 			assertMechanicalSummary(t, summary.Content)
 			if filed := historySummaryFactTextOf(t, ctx, run, summary.Key); filed != summary.Content {
 				t.Fatalf("filed summary = %q, want the mechanical text %q the projection reads", filed, summary.Content)
@@ -441,7 +438,7 @@ func TestCompressionSummaryReplaysTheRecordedGist(t *testing.T) {
 	installRunModel(t, run, gistAnsweringModel())
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-gist-replay"}
 	commitWindowTurns(t, ctx, run, addr, summaryGistTurns)
-	live := historySummaryEntryOf(t, ctx, run, addr.SessionID)
+	live := historySummaryEntryOf(t, ctx, run, addr)
 
 	rebooted := windowChainRun(t, ctx)
 	rebootProvider := gistAnsweringModel()
@@ -478,21 +475,6 @@ func TestCompressionSummaryReplaysTheRecordedGist(t *testing.T) {
 	}
 }
 
-// TestBandSummaryPromptStatesTheDeclaredBudget pins the instruction a band summary is asked under.
-//   - the byte bound the instruction states is the declared budget
-//   - no fixed literal bound stands beside a declaration that names another one
-//
-// 契约: docs/wiki/agent/event-flow.md#unified-compression
-func TestBandSummaryPromptStatesTheDeclaredBudget(t *testing.T) {
-	instruction := bandSummaryInstruction(512)
-	if !strings.Contains(instruction, "within 512 bytes") {
-		t.Fatalf("instruction = %q, want it to state the declared 512-byte bound", instruction)
-	}
-	if strings.Contains(instruction, "2048") {
-		t.Fatalf("instruction = %q, want no fixed literal bound beside the declared one", instruction)
-	}
-}
-
 // TestBandSummaryGistReadsTheLease pins the model face a band summary asks.
 //   - an agent holding a model lease is served by the lease's version in effect
 //   - the model the host contributed beside that lease is asked nothing
@@ -512,12 +494,12 @@ func TestBandSummaryGistReadsTheLease(t *testing.T) {
 	}
 	run := windowChainRun(t, ctx, WithModelLease("agent-a", lease))
 	installRunModel(t, run, contributed)
-	session := event.SessionID("session-gist-lease")
-	if err := run.attachScopedReplay(event.Address{AgentID: "agent-a", SessionID: session}, FoldWindow{MaxTokens: 100}, replay.NewReplayProjection()); err != nil {
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-gist-lease"}
+	if err := run.attachScopedReplay(addr, FoldWindow{ContextWindow: 100}, replay.NewReplayProjection()); err != nil {
 		t.Fatalf("attach the session projection: %v", err)
 	}
 
-	gist, err := (bandSummaries{run: run}).SummaryGist(ctx, session, "[11-06 12:00|gen:?] external_input: ask", replay.DefaultAgeSummaryTextLimit)
+	gist, err := (bandSummaries{run: run}).SummaryGist(ctx, addr, "[11-06 12:00|gen:?] external_input: ask")
 	if err != nil {
 		t.Fatalf("SummaryGist: %v", err)
 	}
@@ -542,11 +524,11 @@ func TestBandSummaryGistCarriesTheDeclaredSampling(t *testing.T) {
 	run, err := Assemble(ctx, &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:           "agent-a",
-			Model:        "model-a",
-			ReplayWindow: 100,
-			Temperature:  &temperature,
-			MaxTokens:    777,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: 100,
+			Temperature:   &temperature,
+			MaxTokens:     777,
 		}},
 	}, map[event.AgentID]NativeAgent{"agent-a": {Model: provider}},
 		WithGovernance(snapshotTestGovernance{}),
@@ -554,11 +536,11 @@ func TestBandSummaryGistCarriesTheDeclaredSampling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the run: %v", err)
 	}
-	session := event.SessionID("session-gist-sampling")
-	if err := run.attachScopedReplay(event.Address{AgentID: "agent-a", SessionID: session}, FoldWindow{MaxTokens: 100}, replay.NewReplayProjection()); err != nil {
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-gist-sampling"}
+	if err := run.attachScopedReplay(addr, FoldWindow{ContextWindow: 100}, replay.NewReplayProjection()); err != nil {
 		t.Fatalf("attach the session projection: %v", err)
 	}
-	if _, err := (bandSummaries{run: run}).SummaryGist(ctx, session, "[11-06 12:00|gen:?] external_input: ask", replay.DefaultAgeSummaryTextLimit); err != nil {
+	if _, err := (bandSummaries{run: run}).SummaryGist(ctx, addr, "[11-06 12:00|gen:?] external_input: ask"); err != nil {
 		t.Fatalf("SummaryGist: %v", err)
 	}
 	provider.mu.Lock()
@@ -572,52 +554,5 @@ func TestBandSummaryGistCarriesTheDeclaredSampling(t *testing.T) {
 	}
 	if asked.MaxTokens == nil || *asked.MaxTokens != 777 {
 		t.Fatalf("summary request max tokens = %v, want the declared 777", asked.MaxTokens)
-	}
-}
-
-// TestTinySummaryBudgetIncludesPresentationOverhead pins the bound a tiny summary budget leaves.
-//   - the presented message is the summary's label beside the text, so the text is cut to the budget less that label
-//   - the request states the declared budget, and the cut applies that budget less the label, so the message stays inside it
-//   - a budget with no room left beside the label records no text and keeps the mechanical form
-//
-// 契约: docs/wiki/agent/event-flow.md#unified-compression
-func TestTinySummaryBudgetIncludesPresentationOverhead(t *testing.T) {
-	ctx := context.Background()
-	const declared = 64
-	gists := &fakeSummaryGist{answer: func(string) (string, error) {
-		return strings.Repeat("a summary line the bound has to cut\n", 20), nil
-	}}
-	consumer := NewCompressionConsumer(nil, nil).withSummaryGist(gists)
-	summary := mechanicalSummary(t)
-	got := consumer.summarizeProduct(ctx, "session-gist", summary, declared)
-
-	if len(got.Entry.Content) == 0 {
-		t.Fatal("the summary records no text, want the gist cut to the room a tiny budget leaves")
-	}
-	presented := presentedProjectionContent(got.Entry)
-	if len(presented) > declared {
-		t.Fatalf("the presented summary carries %d bytes (%q), want at most the declared %d: the bound is the message and the label is part of it",
-			len(presented), presented, declared)
-	}
-	room := summaryTextRoomOf(summary.Entry, declared)
-	if room >= declared || room != len(got.Entry.Content) {
-		t.Fatalf("the room beside the label = %d and the recorded text = %d bytes, want the text to fill the room the %d-byte budget leaves", room, len(got.Entry.Content), declared)
-	}
-	if len(gists.budgets) != 1 || gists.budgets[0] != declared {
-		t.Fatalf("the gist face was asked under %v, want the declared %d-byte budget", gists.budgets, declared)
-	}
-	if instruction := bandSummaryInstruction(gists.budgets[0]); !strings.Contains(instruction, "within "+strconv.Itoa(declared)+" bytes") {
-		t.Fatalf("instruction = %q, want it to state the declared %d-byte budget", instruction, declared)
-	}
-
-	if room := summaryTextRoomOf(summary.Entry, 0); room != 0 {
-		t.Fatalf("a budget of 0 leaves a room of %d, want none: the label alone already exceeds it", room)
-	}
-	kept := NewCompressionConsumer(nil, nil).withSummaryGist(&fakeSummaryGist{answer: func(string) (string, error) {
-		return strings.Repeat("a", 200), nil
-	}}).summarizeProduct(ctx, "session-gist", summary, 0)
-	if kept.Entry.Content != summary.Entry.Content {
-		t.Fatalf("the summary records %q, want the mechanical form %q the fold minted: a budget that cannot carry one byte beside the label degrades instead of exceeding it",
-			kept.Entry.Content, summary.Entry.Content)
 	}
 }

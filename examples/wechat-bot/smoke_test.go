@@ -2335,7 +2335,7 @@ func smokeIntegrityFoldNegative(t *testing.T) {
 		t.Fatalf("the fold product opened %d no-novelty pass(es), want none", got-noNovelty)
 	}
 
-	threshold := assembly.FoldWindow{MaxTokens: 2000, CompressThreshold: 0.3}.VolumeThresholdBytes()
+	threshold := assembly.FoldWindow{ContextWindow: 2000, CompressThreshold: 0.3}.VolumeThresholdBytes()
 	plan := replay.AgeFoldPlan{KeepRecent: 2, VolumeThreshold: threshold}
 	rebuilt := smokeIntegrityRebuildProjection(t, rig, chat)
 	first, err := rebuilt.FoldByAge(context.Background(), plan)
@@ -2528,7 +2528,7 @@ func smokeIntegrityFoldConsumer(t *testing.T) {
 	if !strings.Contains(committed.Message.Content, smokeIntegrityFoldTail) {
 		t.Fatalf("the committed original lost its tail beside the follow-up (fact %s)", original.Key)
 	}
-	threshold := assembly.FoldWindow{MaxTokens: 2000, CompressThreshold: 0.3}.VolumeThresholdBytes()
+	threshold := assembly.FoldWindow{ContextWindow: 2000, CompressThreshold: 0.3}.VolumeThresholdBytes()
 	if volume := smokeIntegrityFoldVolume(entries); volume > threshold {
 		t.Fatalf("the conversation of the projection grew to %d bytes after the follow-up, want <= the %d-byte window (it renders %d bytes beside the delivery accounting)\nprojection:\n%s",
 			volume, threshold, len(replay.RenderProjection(entries)), smokeEntryDigest(entries))
@@ -2732,7 +2732,7 @@ func smokeIntegrityReplacementRepeat(t *testing.T) {
 func smokeIntegrityReplacementRefused(t *testing.T) {
 	host := bootSmokeIntegrityHost(t, "1h", "")
 	defer host.close(t)
-	rig, provider := host.rig, host.provider
+	rig := host.rig
 	chat := smokeChats[1]
 
 	rig.drive(chat, smokeIntegrityReplacementWarmTurn+" plain question")
@@ -2747,60 +2747,6 @@ func smokeIntegrityReplacementRefused(t *testing.T) {
 		t.Fatalf("the refused replacement: %v, want install-failed", result.err)
 	}
 	t.Logf("[integrity-replacement-refused] the refused replacement: %v", result.err)
-	return
-	answer := result.answer
-
-	if !answer.Reloaded || len(answer.ModelChanges) != 1 {
-		t.Fatalf("reload = %+v, want one judged model change", answer)
-	}
-	change := answer.ModelChanges[0]
-	if want := smokeErrorsMissingProvider + "/" + smokeReloadModel; change.To != want {
-		t.Fatalf("model change = %+v, want %s", change, want)
-	}
-	run := rig.host.Run()
-	if publications := run.LeasePublications(); len(publications) != 0 {
-		t.Fatalf("the refused replacement published %d version(s): %+v", len(publications), publications)
-	}
-	if losses := run.LeaseLosses(); len(losses) != 0 {
-		t.Fatalf("the refused replacement lost %d change(s): %v", len(losses), losses)
-	}
-	gapFound := false
-	for _, presentation := range run.Presentations() {
-		if string(presentation.Fact) != change.Fact {
-			continue
-		}
-		for _, gap := range presentation.Gaps {
-			if gap.Plugin != "model-lease" {
-				continue
-			}
-			gapFound = true
-			if !errors.Is(gap.Err, rl.ErrLeaseRebuildFailed) {
-				t.Fatalf("gap error = %v, want ErrLeaseRebuildFailed", gap.Err)
-			}
-			if !strings.Contains(gap.Err.Error(), smokeErrorsMissingProvider) {
-				t.Fatalf("refusal %q does not name the missing provider", gap.Err)
-			}
-		}
-	}
-	if !gapFound {
-		t.Fatalf("no model-lease observation gap on the replacement fact %s", change.Fact)
-	}
-	if host.logs.count("plugin=model-lease") == 0 || host.logs.count("result=refused") == 0 {
-		t.Fatalf("the refused replacement left no model-lease refusal line")
-	}
-
-	rig.postTask(smokeIntegrityReplacementAfterRefused + " plain question")
-	rig.waitText(chat, "answer "+smokeIntegrityReplacementAfterRefused, 120*time.Second)
-	if got := smokeIntegrityRequestsForLastUser(provider, smokeEntryModel, smokeIntegrityReplacementAfterRefused); len(got) != 1 {
-		t.Fatalf("the turn after the refused replacement drove %d request(s) under %s, want one", len(got), smokeEntryModel)
-	}
-	for _, req := range provider.recorded() {
-		if req.Model == smokeReloadModel {
-			t.Fatalf("the refused version %q served a turn", smokeReloadModel)
-		}
-	}
-	t.Logf("[integrity-replacement-negative] the reload judged %s -> %s and refused it; %s kept serving %s",
-		change.From, change.To, smokeIntegrityReplacementAfterRefused, smokeEntryModel)
 }
 
 // smokeIntegrityReplacementConsumer 只走正式 HTTP 链：渠道入站准入会话，
@@ -3359,7 +3305,7 @@ func smokeIntegrityWaitStandingSummary(t *testing.T, rig *smokeRig, chat string)
 
 // smokeIntegrityAssertFold 驱动小窗口折叠并断言三件事：投影长出带早期输入的历史
 // 摘要、触发轮之后的请求真的读到了综述、原文在事实链上逐字节仍在而投影已用
-// 综述取代它。体积断言取文档声明的窗口（replay_window 2000 × 4 × 0.3）。
+// 综述取代它。体积断言取文档声明的窗口（context_window 2000 × 4 × 0.3）。
 //
 // 原文按身份从已提交的事实链上读回，而不是从热窗上找：折叠按契约把被覆盖的原文
 // 移出热窗（热窗只保留投影仍呈现的原文），事实链本身不随之减少。返回的 original
@@ -3391,7 +3337,7 @@ func smokeIntegrityAssertFold(t *testing.T, rig *smokeRig, provider *smokeProvid
 		t.Fatalf("the request after the fold read no history summary product (the fold may rewrite the standing summary into a later generation as new facts land, so this checks a summary product was read, not the exact one standing at turn end)\nsummary:\n%s\nprojection:\n%s\nrequests carrying a history summary:\n%s",
 			summary.Content, smokeEntryDigest(entries), smokeRequestsContaining(provider, "history summary"))
 	}
-	threshold := assembly.FoldWindow{MaxTokens: 2000, CompressThreshold: 0.3}.VolumeThresholdBytes()
+	threshold := assembly.FoldWindow{ContextWindow: 2000, CompressThreshold: 0.3}.VolumeThresholdBytes()
 	if volume := smokeIntegrityFoldVolume(entries); volume > threshold {
 		t.Fatalf("the folded projection is %d bytes, want <= the %d-byte window\nprojection:\n%s",
 			volume, threshold, smokeEntryDigest(entries))
@@ -4545,7 +4491,6 @@ agents:
     model: %s
     tools:
       - { kind: tool, id: exec }
-    replay_window: %d
     context_window: %d
     exec:
       monitor: { interval: 50ms, stable_duration: 150ms, interactive_stable_duration: 150ms, fake_dead_duration: 700ms }
@@ -4566,7 +4511,7 @@ app:
     approvers: [%s]
 `,
 		smokeSessionTag, c.Model, c.PromptDir, c.Endpoint,
-		smokeSessionTag, c.Model, c.replayWindow(), c.replayWindow()*2,
+		smokeSessionTag, c.Model, c.replayWindow(),
 		c.StorageRoot, c.ApprovalDir,
 		c.ConfigDir, filepath.Join(c.ConfigDir, "token.json"), c.ContextDir,
 		c.WorkspaceDir, smokeApproverChat,

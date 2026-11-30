@@ -29,7 +29,7 @@ providers:
 agents:
   user:
     model: %s
-    replay_window: 256
+    context_window: 256
 storage: { type: localfile, root: %s }
 `, model, root, model, filepath.Join(root, "storage"))
 }

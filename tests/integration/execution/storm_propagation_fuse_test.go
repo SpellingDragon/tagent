@@ -257,7 +257,6 @@ func assertStormBatchHead(t *testing.T, req *approval.ApprovalRequest) {
 	for _, want := range []string{
 		fmt.Sprintf(`"calls":%d`, stormFuseCalls),
 		fmt.Sprintf(`"cap":%d`, stormFuseCap),
-		`"prompt_tokens"`,
 		`"items":[{"tool":"send"`,
 	} {
 		if !strings.Contains(req.ArgsPreview, want) {

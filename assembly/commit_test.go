@@ -66,10 +66,10 @@ agents:
   user:
     provider: %s
     model: %s
-    replay_window: %d
+    context_window: %d
   worker:
     model: %s
-    replay_window: %d
+    context_window: %d
 %s`, d.UserModel, d.Root, userProvider, d.UserModel, maxTokens, d.WorkerModel, workerMax, storage)
 }
 
@@ -975,7 +975,7 @@ type chainDiscovery struct {
 func chainDiscoveryDeclaration() *config.Declaration {
 	return &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}, {ID: "agent-b", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}, {ID: "agent-b", Model: "model-a", ContextWindow: 60}},
 	}
 }
 

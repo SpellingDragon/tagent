@@ -212,10 +212,10 @@ type Loop struct {
 	// a loop that carries two sets still drives one instance per address.
 	instances map[event.Address]*Consumer
 	flight    map[event.Address]modelFlight
-	// fuses holds the execution-side storm fuses this loop admits under: the
-	// per-response call cap and the long-context threshold a drive declares for
-	// itself replaces. A member at zero is its fuse off, so a loop beside no
-	// declaration admits exactly what it admitted before the fuses existed.
+	// fuses holds the execution-side storm fuse this loop admits under: the
+	// per-response call cap, which a drive that declares one for itself
+	// replaces. A cap at zero is the fuse off, so a loop beside no declaration
+	// admits exactly what it admitted before the fuse existed.
 	fuses FuseLimits
 	// book is the approval face a fuse parks a batch through. A loop beside no
 	// book refuses a parked batch whole instead of truncating it, so a storm is
@@ -962,7 +962,7 @@ func (l *Loop) beginWriter(name string) func() {
 // through the attached face, or returns an empty view while no face is
 // attached: the request then runs on its transcript alone. The boundary of a
 // closing round is marked as such, so the face reads the round a request is.
-func (l *Loop) requestBoundary(ctx context.Context, inv Invocation, binding state.AgentBinding, final bool, projectionBudget int) (BoundaryView, error) {
+func (l *Loop) requestBoundary(ctx context.Context, inv Invocation, binding state.AgentBinding, final bool) (BoundaryView, error) {
 	l.mu.Lock()
 	face := l.boundary
 	l.mu.Unlock()
@@ -970,112 +970,25 @@ func (l *Loop) requestBoundary(ctx context.Context, inv Invocation, binding stat
 		return BoundaryView{}, nil
 	}
 	return face(ctx, RequestBoundary{
-		Agent:            inv.Address.AgentID,
-		Chain:            RequestChain{SessionID: inv.Address.SessionID},
-		Binding:          binding,
-		FinalRound:       final,
-		ProjectionBudget: projectionBudget,
+		Agent:      inv.Address.AgentID,
+		Chain:      RequestChain{Address: inv.Address},
+		Binding:    binding,
+		FinalRound: final,
 	})
 }
 
-// budgetedRequest assembles the final request of one decision under the request
-// budget the boundary declared. The gate is open exactly when the declaration
-// names a provider window (ContextWindow > 0; see assembly.requestBudgetPolicy) —
-// and a closed gate runs the request whole, the debug fact of a declaration that
-// names no context window.
-//
-// An open gate degrades the request in the one order the declaration can
-// observe: the dynamic environment block yields first, the skill bodies next
-// (the dynamic bodies and the prefix bodies together), and the projection folds
-// further last, under the room the remaining faces leave. Every step is a
-// re-measure of the assembled candidate, never an estimate of what a step would
-// save, so the request leaves only after the meter proves it fits. A request
-// whose system-required material still does not fit is refused: the refusal is
-// a named failure (ErrRequestBudgetExceeded) that the loop's existing failure
-// path carries into the failed terminal and the host's existing failure notice.
-func (l *Loop) budgetedRequest(ctx context.Context, inv Invocation, binding state.AgentBinding, round decisionRound, transcript []model.Message, tools map[string]trpctool.Tool, toolOrder []string) (BoundaryView, model.Request, error) {
-	view, err := l.requestBoundary(ctx, inv, binding, round.final, 0)
+// assembledRequest assembles the one request a decision sends through the
+// attached boundary face: the fixed prompt and skill bodies the face reads
+// fresh at this boundary, the projection of the session chain bounded by the
+// projection's assembly limit, the transcript behind them and the dynamic
+// section the request closes with. The request leaves whole: the assembly
+// bound trims the projection it presents, never the request it belongs to.
+func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding state.AgentBinding, round decisionRound, transcript []model.Message, tools map[string]trpctool.Tool, toolOrder []string) (BoundaryView, model.Request, error) {
+	view, err := l.requestBoundary(ctx, inv, binding, round.final)
 	if err != nil {
 		return BoundaryView{}, model.Request{}, err
 	}
-	policy := view.budget
-	if !policy.gateOpen() {
-		consumerDebug("tagent: request budget gate closed invocation=%s agent=%s provider_window=0",
-			inv.InvocationID, inv.Address.AgentID)
-		return view, model.Request{Messages: finalRequestMessages(view.Messages, transcript, round, view.dynamicParts()), Tools: tools, ToolOrder: toolOrder}, nil
-	}
-	input := policy.inputBudget()
-	dropEnvironment, dropSkills := false, false
-	projectionBudget, attempts := 0, 0
-	var measured map[string]int
-	var unknown []string
-	total := 0
-	for {
-		candidate := view
-		if projectionBudget > 0 {
-			next, err := l.requestBoundary(ctx, inv, binding, round.final, projectionBudget)
-			if err != nil {
-				return BoundaryView{}, model.Request{}, err
-			}
-			candidate = next
-		}
-		prefix, sources := budgetPrefix(candidate, dropSkills)
-		dynamic := budgetDynamic(candidate, dropEnvironment, dropSkills)
-		measured, unknown, total = accountRequestCandidate(prefix, sources, transcript, round, dynamic, tools)
-		if total <= input {
-			consumerDebug("tagent: request budget accepted invocation=%s agent=%s window=%d reserve=%d input=%d estimated=%d dropped_environment=%t dropped_skills=%t projection_budget=%d unknown=%d",
-				inv.InvocationID, inv.Address.AgentID, policy.providerWindow, policy.outputReserve, input, total,
-				dropEnvironment, dropSkills, projectionBudget, len(unknown))
-			candidate.Messages = prefix
-			candidate.Sources = sources
-			candidate.dynamic = dynamic
-			candidate.DynamicSystem = joinBoundaryDynamic(dynamic)
-			return candidate, model.Request{Messages: finalRequestMessages(prefix, transcript, round, dynamic), Tools: tools, ToolOrder: toolOrder}, nil
-		}
-		if !dropEnvironment && hasDynamicFace(candidate.dynamicParts(), BudgetFaceEnvironment) {
-			dropEnvironment = true
-			consumerDebug("tagent: request budget step=environment invocation=%s agent=%s estimated=%d input=%d",
-				inv.InvocationID, inv.Address.AgentID, total, input)
-			continue
-		}
-		if !dropSkills && (hasDynamicFace(candidate.dynamicParts(), BudgetFaceSkillBodies) || hasSourceFace(candidate.Sources, BudgetFaceSkillBodies)) {
-			dropSkills = true
-			consumerDebug("tagent: request budget step=skills invocation=%s agent=%s estimated=%d input=%d",
-				inv.InvocationID, inv.Address.AgentID, total, input)
-			continue
-		}
-		if history := measured[BudgetFaceHistory]; history > 0 && attempts < 6 {
-			over := total - input
-			target := history - over - budgetMessageOverheadTokens
-			if target >= history {
-				target = history - 1
-			}
-			if target < 1 {
-				break
-			}
-			projectionBudget = target
-			attempts++
-			consumerDebug("tagent: request budget step=projection invocation=%s agent=%s history=%d target=%d over=%d",
-				inv.InvocationID, inv.Address.AgentID, history, target, over)
-			continue
-		}
-		break
-	}
-	cause := fmt.Errorf("%w: invocation %s agent %s estimated %d input tokens over the declared input budget %d (provider window %d, output reserve %d) with no degradable material left",
-		ErrRequestBudgetExceeded, inv.InvocationID, inv.Address.AgentID, total, input, policy.providerWindow, policy.outputReserve)
-	consumerDebug("tagent: request budget refused invocation=%s agent=%s window=%d reserve=%d input=%d estimated=%d",
-		inv.InvocationID, inv.Address.AgentID, policy.providerWindow, policy.outputReserve, input, total)
-	return BoundaryView{}, model.Request{}, cause
-}
-
-// hasSourceFace reports whether the source list names one face anywhere.
-func hasSourceFace(sources []string, face string) bool {
-	for _, source := range sources {
-		if source == face {
-			return true
-		}
-	}
-	return false
+	return view, model.Request{Messages: finalRequestMessages(view.Messages, transcript, round, view.DynamicSystem), Tools: tools, ToolOrder: toolOrder}, nil
 }
 
 // RecordingLoss is one training record a production point could not write:
@@ -1682,7 +1595,7 @@ func (l *Loop) publish(presentation view.Presentation) {
 // - The handle is released once the work the decision set in motion has ended, never because a newer generation was published meanwhile.
 // - The model production of one decision is watched beside its invocation identity and confirms its stop when the reduction really ended.
 // - The closing round marks its request on the boundary, carries the closing instruction after the transcript, runs under the short closing timeout and admits none of the calls it issues.
-// - The fuses of one decision are read off the request as it stands before the dispatch: the usage of a response lands after the dispatch the fuses rule.
+// - The fuses of one decision are read off the declaration before the dispatch: the ruling judges the calls a response issues, not the usage that lands after the dispatch.
 // - The environment block the boundary rendered trails the request as its last message, behind the transcript and the closing instruction, so the dynamic material never enters the prefix.
 // decideOn runs one decision of an address whose material names the binding it decides
 // on: the execution site of a delegated turn decides on the binding the caller resolved
@@ -1724,7 +1637,7 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 		}
 	}
 	view := modelViewOf(handle.Binding, inv.Address.SessionID)
-	boundary, req, err := l.budgetedRequest(ctx, inv, handle.Binding, round, transcript, tools, toolOrder)
+	boundary, req, err := l.assembledRequest(ctx, inv, handle.Binding, round, transcript, tools, toolOrder)
 	if err != nil {
 		_ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID)
 		_ = handle.Release(ctx)
@@ -1734,12 +1647,11 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 		view.promptVersion = boundary.PromptVersion
 	}
 	view.visibleSkills = boundary.VisibleSkills
-	messages := req.Messages
 	req = withEffectiveConfig(req, handle.Binding.Model)
 	if bound == nil {
 		l.fixCapture(ctx, decisionID, view, req)
 	}
-	ruling := l.rulingOf(messages)
+	ruling := l.rulingOf()
 
 	production := l.beginWriter("model:" + string(decisionID))
 	// Every resource a decision takes is released by an idempotent guard as
@@ -1766,10 +1678,6 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 	}
 	consumerDebug("tagent: consumer decision invocation=%s decision=%s terminal=%s calls=%d closing=%t",
 		inv.InvocationID, decisionID, outcome.Kind, len(callsOf(outcome)), round.final)
-	if ruling.threshold > 0 && ruling.tokens > ruling.threshold {
-		consumerDebug("tagent: consumer long-context fuse invocation=%s decision=%s approx_tokens=%d threshold=%d calls=%d",
-			inv.InvocationID, decisionID, ruling.tokens, ruling.threshold, len(callsOf(outcome)))
-	}
 
 	decision := Decision{
 		DecisionID:   decisionID,
@@ -1857,8 +1765,8 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 	if fuse := ruling.fuseOver(len(calls)); fuse != "" {
 		batch := parkedBatchOf(decision, calls, ruling, fuse)
 		outcome, by := l.awaitBatch(ctx, batch)
-		consumerDebug("tagent: consumer tool fuse invocation=%s decision=%s fuse=%s calls=%d cap=%d threshold=%d tokens=%d ruling=%s approval=%s",
-			inv.InvocationID, decision.DecisionID, fuse, len(calls), ruling.cap, ruling.threshold, ruling.tokens, outcome, batch.id)
+		consumerDebug("tagent: consumer tool fuse invocation=%s decision=%s fuse=%s calls=%d cap=%d ruling=%s approval=%s",
+			inv.InvocationID, decision.DecisionID, fuse, len(calls), ruling.cap, outcome, batch.id)
 		if outcome != batchApproved {
 			return batchReceipts(calls, batchRefusalText(outcome, batch, len(calls), ruling, by)), nil, nil
 		}
@@ -2094,7 +2002,7 @@ func (l *Loop) terminalNotes(inv Invocation) []model.Message {
 	prefix := NoticeFactPrefix(inv.InvocationID)
 	var views []NoticeView
 	if feed := l.noticeReader(); feed != nil {
-		chain := RequestChain{SessionID: inv.Address.SessionID}
+		chain := RequestChain{Address: inv.Address}
 		if boundary, held := feed.NoticeBoundary(chain); held {
 			notices, _, _ := feed.NoticesFrom(chain, prefix, boundary)
 			for _, view := range notices {

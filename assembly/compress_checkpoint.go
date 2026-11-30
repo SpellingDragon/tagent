@@ -27,16 +27,22 @@ import (
 type compressStateSlice struct{ run *Run }
 
 // compressSliceWire is the payload of the compression slice: the judgments of
-// every session chain that no product answers yet, in session order, so the same
-// account renders the same bytes. A chain that owes nothing is stated nowhere, so
-// the payload is the batch still owed and never the judgments the chain executed.
+// every chain that no product answers yet, in address order, so the same account
+// renders the same bytes. A chain that owes nothing is stated nowhere, so the
+// payload is the batch still owed and never the judgments the chain executed.
 type compressSliceWire struct {
 	Sessions []compressSliceSession `json:"sessions"`
 }
 
-// compressSliceSession is the judgments one session chain still owes, in the order
-// they were filed: the order the consumer executes an owed batch in.
+// compressSliceSession is the judgments one agent session chain still owes, in
+// the order they were filed: the order the consumer executes an owed batch in.
+// The address is stated as the agent beside the session, because two agents may
+// share one session id and owe different batches. The session stays its own field
+// so the outer wire keeps the keys it has always carried; a snapshot this process
+// writes states both, and the agent it leaves empty is the one a cut written
+// before the field existed states (see inheritCompressSliceAgents).
 type compressSliceSession struct {
+	Agent     string                  `json:"agent,omitempty"`
 	Session   string                  `json:"session"`
 	Judgments []compressSliceJudgment `json:"judgments"`
 }
@@ -46,21 +52,28 @@ type compressSliceSession struct {
 // moment it was filed on the millisecond axis. The judgment is stated whole
 // because it is still owed: a boot executes it without reading the request fact
 // back. A judgment a product answers is stated nowhere, because its request and
-// its answer stay on the chain and no boot owes it again.
+// its answer stay on the chain and no boot owes it again. The window the judgment
+// was made under is stated nowhere either: it is the declaration in effect at the
+// judgment, not a fact the chain holds, so a restored judgment is skipped rather
+// than executed under a declaration it never judged by.
 type compressSliceJudgment struct {
 	ID     event.EventID `json:"id"`
 	Reason string        `json:"reason,omitempty"`
 	At     int64         `json:"at,omitempty"`
 }
 
-// owedJudgments states the batch one session chain still owes, in filing order,
-// as the checkpoint states it. The consumer holds no other judgment, so the batch
-// is the account: a judgment a product answers stands on the chain and costs the
+// owedJudgments states the batch one chain still owes, in filing order, as the
+// checkpoint states it. The consumer holds no other judgment, so the batch is the
+// account: a judgment a product answers stands on the chain and costs the
 // checkpoint nothing. The caller holds the consumer lock.
-func owedJudgments(filed []event.CompressRequest) []compressSliceJudgment {
+func owedJudgments(filed []pendingJudgment) []compressSliceJudgment {
 	out := make([]compressSliceJudgment, 0, len(filed))
-	for _, request := range filed {
-		out = append(out, compressSliceJudgment{ID: request.ID, Reason: request.Reason, At: request.At.UnixMilli()})
+	for _, judgment := range filed {
+		out = append(out, compressSliceJudgment{
+			ID:     judgment.request.ID,
+			Reason: judgment.request.Reason,
+			At:     judgment.request.At.UnixMilli(),
+		})
 	}
 	return out
 }
@@ -74,12 +87,12 @@ func (s compressStateSlice) SnapshotState(context.Context) ([]byte, error) {
 	return s.run.compressSlice()
 }
 
-// SnapshotSessionState states the judgments one session chain filed beside the
-// identities a product answers among them. A chain that filed no judgment answers
-// nil: the account of a chain is the batch it owes a fold for, and a chain that
-// owes none states nothing.
-func (s compressStateSlice) SnapshotSessionState(_ context.Context, session event.SessionID) ([]byte, error) {
-	return s.run.compressSliceOf(session)
+// SnapshotSessionState states the judgments one agent session chain filed beside
+// the identities a product answers among them. A chain that filed no judgment
+// answers nil: the account of a chain is the batch it owes a fold for, and a chain
+// that owes none states nothing.
+func (s compressStateSlice) SnapshotSessionState(_ context.Context, addr event.Address) ([]byte, error) {
+	return s.run.compressSliceOf(addr)
 }
 
 // RestoreState puts the stated judgments and answers back into the consumer of
@@ -102,13 +115,22 @@ func (r *Run) compressSlice() ([]byte, error) {
 	consumer.mu.Lock()
 	defer consumer.mu.Unlock()
 	sessions := make([]compressSliceSession, 0, len(consumer.judgments))
-	for session, filed := range consumer.judgments {
-		sessions = append(sessions, compressSliceSession{Session: string(session), Judgments: owedJudgments(filed)})
+	for addr, filed := range consumer.judgments {
+		sessions = append(sessions, compressSliceSession{
+			Agent:     string(addr.AgentID),
+			Session:   string(addr.SessionID),
+			Judgments: owedJudgments(filed),
+		})
 	}
 	if len(sessions) == 0 {
 		return nil, nil
 	}
-	sort.Slice(sessions, func(i, j int) bool { return sessions[i].Session < sessions[j].Session })
+	sort.Slice(sessions, func(i, j int) bool {
+		if sessions[i].Agent != sessions[j].Agent {
+			return sessions[i].Agent < sessions[j].Agent
+		}
+		return sessions[i].Session < sessions[j].Session
+	})
 	return json.Marshal(compressSliceWire{Sessions: sessions})
 }
 
@@ -123,17 +145,22 @@ func (r *Run) compressSlice() ([]byte, error) {
 // restore states the chain it carries and leaves the chains beside it standing.
 //   - A judgment a product answered before the cut is restored by no checkpoint: the chain states its request and its answer, and no boot owes it again, so the restore seats the batch still owed and never the answers the chain already holds.
 //   - A chain the slice states beside no judgment is seated nowhere, so the account holds only the chains that owe a fold and the snapshot of it states them alone.
+//   - A session entry naming no agent is refused here rather than seated under a guessed one: the agent is inherited from the persistent evidence of the cut before this restore runs (see inheritCompressSliceAgents), so an entry still naming none is a payload no cut answered for.
 func (r *Run) restoreCompressSlice(payload []byte) error {
 	var wire compressSliceWire
 	if err := json.Unmarshal(payload, &wire); err != nil {
 		return err
 	}
-	judgments := make(map[event.SessionID][]event.CompressRequest, len(wire.Sessions))
+	judgments := make(map[event.Address][]pendingJudgment, len(wire.Sessions))
 	for _, session := range wire.Sessions {
 		if session.Session == "" {
 			return fmt.Errorf("assembly: the compression slice states the judgments of no session chain")
 		}
-		filed := make([]event.CompressRequest, 0, len(session.Judgments))
+		if session.Agent == "" {
+			return fmt.Errorf("%w: the compression slice of session %s names no agent", ErrCheckpointUnreadable, session.Session)
+		}
+		addr := event.Address{AgentID: event.AgentID(session.Agent), SessionID: event.SessionID(session.Session)}
+		filed := make([]pendingJudgment, 0, len(session.Judgments))
 		for _, judgment := range session.Judgments {
 			if judgment.ID == "" {
 				return fmt.Errorf("assembly: the compression slice states a judgment of session %s with no identity", session.Session)
@@ -142,9 +169,9 @@ func (r *Run) restoreCompressSlice(payload []byte) error {
 			if judgment.At != 0 {
 				request.At = time.UnixMilli(judgment.At)
 			}
-			filed = append(filed, request)
+			filed = append(filed, pendingJudgment{request: request})
 		}
-		judgments[event.SessionID(session.Session)] = filed
+		judgments[addr] = filed
 	}
 	r.mu.Lock()
 	consumer := r.compress
@@ -152,25 +179,25 @@ func (r *Run) restoreCompressSlice(payload []byte) error {
 	consumer.mu.Lock()
 	defer consumer.mu.Unlock()
 	if consumer.judgments == nil {
-		consumer.judgments = map[event.SessionID][]event.CompressRequest{}
+		consumer.judgments = map[event.Address][]pendingJudgment{}
 	}
-	for session, filed := range judgments {
+	for addr, filed := range judgments {
 		if len(filed) == 0 {
 			continue
 		}
-		consumer.judgments[session] = filed
+		consumer.judgments[addr] = filed
 	}
 	return nil
 }
 
-// compressSliceOf states the batch one session chain still owes: the judgments it
-// filed that no product answers yet, in filing order. A judgment a product
-// answers states nothing, because the request it was filed as and the answer it
-// drew stay on the chain. A chain that owes no judgment states nothing, so the
-// session checkpoint of a chain the fold already executed carries no compression
-// account at all.
-func (r *Run) compressSliceOf(session event.SessionID) ([]byte, error) {
-	if session == "" {
+// compressSliceOf states the batch one agent session chain still owes: the
+// judgments it filed that no product answers yet, in filing order. A judgment a
+// product answers states nothing, because the request it was filed as and the
+// answer it drew stay on the chain. A chain that owes no judgment states nothing,
+// so the session checkpoint of a chain the fold already executed carries no
+// compression account at all.
+func (r *Run) compressSliceOf(addr event.Address) ([]byte, error) {
+	if addr.SessionID == "" {
 		return nil, nil
 	}
 	r.mu.Lock()
@@ -178,13 +205,125 @@ func (r *Run) compressSliceOf(session event.SessionID) ([]byte, error) {
 	r.mu.Unlock()
 	consumer.mu.Lock()
 	defer consumer.mu.Unlock()
-	filed, held := consumer.judgments[session]
+	filed, held := consumer.judgments[addr]
 	if !held {
 		return nil, nil
 	}
 	return json.Marshal(compressSliceWire{
-		Sessions: []compressSliceSession{{Session: string(session), Judgments: owedJudgments(filed)}},
+		Sessions: []compressSliceSession{{
+			Agent:     string(addr.AgentID),
+			Session:   string(addr.SessionID),
+			Judgments: owedJudgments(filed),
+		}},
 	})
+}
+
+// inheritCompressSliceAgents fills missing agents before state restore. Session
+// cuts use their owner; framework cuts use the projection slice's unique
+// session→agent mapping, and the evidence must name the entry's session.
+//
+// Zero, multiple or mismatched candidates refuse boot by name rather than seat a
+// judgment under another agent's chain.
+func inheritCompressSliceAgents(slices []event.CheckpointSlice, owner event.Address) ([]event.CheckpointSlice, error) {
+	at, carried := sliceNamed(slices, checkpointSliceCompress)
+	if !carried {
+		return slices, nil
+	}
+	var wire compressSliceWire
+	if err := json.Unmarshal(slices[at].Payload, &wire); err != nil {
+		return nil, fmt.Errorf("%w: the compression slice states no readable account: %w", ErrCheckpointUnreadable, err)
+	}
+	unnamed := false
+	for _, session := range wire.Sessions {
+		if session.Agent == "" {
+			unnamed = true
+			break
+		}
+	}
+	if !unnamed {
+		return slices, nil
+	}
+	agents, err := projectionAgentsOf(slices)
+	if err != nil {
+		return nil, err
+	}
+	for index := range wire.Sessions {
+		if wire.Sessions[index].Agent != "" {
+			continue
+		}
+		agent, err := compressSliceAgentOf(wire.Sessions[index].Session, owner, agents)
+		if err != nil {
+			return nil, err
+		}
+		wire.Sessions[index].Agent = string(agent)
+	}
+	payload, err := json.Marshal(wire)
+	if err != nil {
+		return nil, err
+	}
+	normalized := make([]event.CheckpointSlice, len(slices))
+	copy(normalized, slices)
+	normalized[at] = event.CheckpointSlice{Name: slices[at].Name, Payload: json.RawMessage(payload)}
+	return normalized, nil
+}
+
+// compressSliceAgentOf answers the agent one unnamed compression entry belongs to:
+// the cut's own owner on a session cut, and the unique agent the projection slice
+// of the same cut maps that session to on a framework cut.
+func compressSliceAgentOf(session string, owner event.Address, projection map[string]map[event.AgentID]bool) (event.AgentID, error) {
+	if session == "" {
+		return "", fmt.Errorf("%w: the compression slice states the judgments of no session chain", ErrCheckpointUnreadable)
+	}
+	if owner.SessionID != "" {
+		if string(owner.SessionID) != session || owner.AgentID == "" {
+			return "", fmt.Errorf("%w: the compression slice of session %s disagrees with the cut of session %s", ErrCheckpointUnreadable, session, owner.SessionID)
+		}
+		return owner.AgentID, nil
+	}
+	agents := projection[session]
+	if len(agents) != 1 {
+		return "", fmt.Errorf("%w: the compression slice of session %s names no unique agent in the cut (%d)", ErrCheckpointUnreadable, session, len(agents))
+	}
+	for agent := range agents {
+		return agent, nil
+	}
+	return "", fmt.Errorf("%w: the compression slice of session %s names no agent", ErrCheckpointUnreadable, session)
+}
+
+// projectionAgentsOf reads the session→agent mapping the projection slice of one
+// cut states, so an unnamed compression entry of a framework cut is attributed
+// from the addresses that cut itself presents.
+func projectionAgentsOf(slices []event.CheckpointSlice) (map[string]map[event.AgentID]bool, error) {
+	at, carried := sliceNamed(slices, checkpointSliceProjection)
+	if !carried {
+		return nil, nil
+	}
+	var wire projectionSliceWire
+	if err := json.Unmarshal(slices[at].Payload, &wire); err != nil {
+		return nil, fmt.Errorf("%w: the projection slice states no readable projection: %w", ErrCheckpointUnreadable, err)
+	}
+	agents := make(map[string]map[event.AgentID]bool, len(wire.Sessions))
+	for _, session := range wire.Sessions {
+		if session.Session == "" || session.Agent == "" {
+			continue
+		}
+		if agents[session.Session] == nil {
+			agents[session.Session] = map[event.AgentID]bool{}
+		}
+		agents[session.Session][event.AgentID(session.Agent)] = true
+	}
+	return agents, nil
+}
+
+// sliceNamed reports the position of one named slice in a cut, and whether the cut
+// states it at all.
+func sliceNamed(slices []event.CheckpointSlice, name string) (int, bool) {
+	for at, slice := range slices {
+		if slice.Name == name {
+			return at, true
+		}
+	}
+	return 0, false
 }
 
 // RestoreCoverage reads the compression facts the restored cut does not state, so

@@ -756,6 +756,7 @@ func deliveryHostDocument(root, endpoint string) string {
 	b.WriteString("    model: " + deliveryReviewerModel + "\n")
 	b.WriteString("  " + deliveryMeditatorAgent + ":\n")
 	b.WriteString("    model: " + deliveryMeditatorModel + "\n")
+	b.WriteString("    context_window: 32000\n")
 	b.WriteString("    tools:\n")
 	b.WriteString("      - { kind: tool, id: " + deliveryToolSend + " }\n")
 	b.WriteString("    memory: { type: localfile, path: " + root + ", read_namespaces: [" +

@@ -98,7 +98,10 @@ func mcpServerField(source, field string, e *sourceEntry) (MCPServerSpec, error)
 }
 
 // mapFields indexes the entries of one fixed-shape mapping by key, rejecting
-// keys outside the declared field set and repeated keys by name.
+// keys outside the declared field set and repeated keys by name. A key the
+// schema does not name is refused as the same family the strict document reader
+// reports, so a caller separates a key outside the schema from a value of the
+// wrong shape whichever reader rejected it.
 func mapFields(source, path string, n *sourceNode, allowed ...string) (map[string]*sourceEntry, error) {
 	known := make(map[string]bool, len(allowed))
 	for _, name := range allowed {
@@ -108,7 +111,7 @@ func mapFields(source, path string, n *sourceNode, allowed ...string) (map[strin
 	for i := range n.entries {
 		e := &n.entries[i]
 		if !known[e.key] {
-			return nil, &decodeError{source: source, line: e.line, field: joinField(path, e.key), reason: "unknown field"}
+			return nil, &decodeError{source: source, line: e.line, field: joinField(path, e.key), reason: "unknown field", cause: ErrUnknownConfigKey}
 		}
 		if _, dup := fields[e.key]; dup {
 			return nil, &decodeError{source: source, line: e.line, field: joinField(path, e.key), reason: "duplicate field"}
@@ -157,11 +160,9 @@ func agentsField(source string, e *sourceEntry) ([]AgentSpec, error) {
 // fields of AgentSpec.
 var agentKeys = []string{
 	"id", "parent_id", "model", "tools", "plugins", "task_policy", "files",
-	"final_round", "replay_window", "compress_threshold", "keep_recent_tasks",
-	"summary_budget_bytes",
-	"context_window", "environment_block",
-	"temperature", "thinking_enabled", "reasoning_effort", "max_tokens", "max_tool_iterations",
-	"max_calls_per_response", "long_context_tokens",
+	"final_round", "compress_threshold", "keep_recent_tasks", "context_window",
+	"environment_block", "temperature", "thinking_enabled", "reasoning_effort",
+	"max_tokens", "max_tool_iterations", "max_calls_per_response",
 	"memory", "meditation", "file", "exec",
 }
 
@@ -200,16 +201,10 @@ func decodeAgent(source, path string, n *sourceNode) (*AgentSpec, error) {
 	if a.FinalRound, err = finalRoundField(source, joinField(path, "final_round"), fields["final_round"]); err != nil {
 		return nil, err
 	}
-	if a.ReplayWindow, err = countField(source, joinField(path, "replay_window"), fields["replay_window"]); err != nil {
-		return nil, err
-	}
 	if a.CompressThreshold, err = ratioField(source, joinField(path, "compress_threshold"), fields["compress_threshold"]); err != nil {
 		return nil, err
 	}
 	if a.KeepRecentTasks, err = countField(source, joinField(path, "keep_recent_tasks"), fields["keep_recent_tasks"]); err != nil {
-		return nil, err
-	}
-	if a.SummaryBudgetBytes, err = countField(source, joinField(path, "summary_budget_bytes"), fields["summary_budget_bytes"]); err != nil {
 		return nil, err
 	}
 	if a.ContextWindow, err = countField(source, joinField(path, "context_window"), fields["context_window"]); err != nil {
@@ -234,9 +229,6 @@ func decodeAgent(source, path string, n *sourceNode) (*AgentSpec, error) {
 		return nil, err
 	}
 	if a.MaxCallsPerResponse, err = countField(source, joinField(path, "max_calls_per_response"), fields["max_calls_per_response"]); err != nil {
-		return nil, err
-	}
-	if a.LongContextTokens, err = countField(source, joinField(path, "long_context_tokens"), fields["long_context_tokens"]); err != nil {
 		return nil, err
 	}
 	if a.Memory, err = memoryField(source, joinField(path, "memory"), fields["memory"]); err != nil {
@@ -276,7 +268,7 @@ func sectionFields(source, field string, e *sourceEntry, keys ...string) (map[st
 func memoryField(source, field string, e *sourceEntry) (MemorySpec, error) {
 	spec := MemorySpec{}
 	fields, declared, err := sectionFields(source, field, e, "type", "path", "read_namespaces", "engine",
-		"archive_root", "hot_log_max_bytes", "archive_max_age")
+		"archive_root")
 	if err != nil || !declared {
 		return spec, err
 	}
@@ -293,12 +285,6 @@ func memoryField(source, field string, e *sourceEntry) (MemorySpec, error) {
 		return MemorySpec{}, err
 	}
 	if spec.ArchiveRoot, err = stringField(source, joinField(field, "archive_root"), fields["archive_root"]); err != nil {
-		return MemorySpec{}, err
-	}
-	if spec.HotLogMaxBytes, err = countField(source, joinField(field, "hot_log_max_bytes"), fields["hot_log_max_bytes"]); err != nil {
-		return MemorySpec{}, err
-	}
-	if spec.ArchiveMaxAge, err = durationField(source, joinField(field, "archive_max_age"), fields["archive_max_age"]); err != nil {
 		return MemorySpec{}, err
 	}
 	return spec, nil

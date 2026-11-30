@@ -94,6 +94,7 @@ func writeMeditationHostDocument(t *testing.T, root string, userTools, meditatio
 		b.WriteString("      - { kind: tool, id: " + name + " }\n")
 	}
 	b.WriteString("  meditator:\n")
+	b.WriteString("    context_window: 32000\n")
 	if len(meditationTools) == 0 {
 		b.WriteString("    tools: []\n")
 	} else {

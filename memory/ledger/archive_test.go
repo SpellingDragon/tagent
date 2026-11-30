@@ -112,10 +112,10 @@ func equalStringSets(left, right []string) bool {
 // TestArchiveCutFrameOffsetNamesItsCut pins the manifest cut offset to the checkpoint naming the segment header's cut.
 //   - plain and indexed checkpoint forms select their own frame beside another checkpoint
 //   - a header whose partition and sequence name no checkpoint is refused
+//   - frames are appended by hand because a checkpoint commit seals the interval before the manual seal
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestArchiveCutFrameOffsetNamesItsCut(t *testing.T) {
-	ctx := context.Background()
 	for _, test := range []struct {
 		name      string
 		firstKey  string
@@ -129,22 +129,28 @@ func TestArchiveCutFrameOffsetNamesItsCut(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			hotDir := t.TempDir()
-			kv, err := openJournalViewFace(hotDir, true, 0)
+			kv, err := openJournalViewFace(hotDir, true)
 			if err != nil {
 				t.Fatalf("open the journal view: %v", err)
 			}
 			defer kv.log.close()
-			if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: test.firstKey, Value: []byte("first")}}}); err != nil {
-				t.Fatalf("commit the first checkpoint: %v", err)
+			appendFrame := func(key string, value []byte) {
+				t.Helper()
+				record := journalRecord{Version: journalFormatVersion, CommittedAtNS: time.Now().UnixNano(), Puts: []journalPut{{Key: key, Value: value}}}
+				if err := kv.log.append(record); err != nil {
+					t.Fatalf("append the frame of %q: %v", key, err)
+				}
+				if err := kv.log.sync(); err != nil {
+					t.Fatalf("sync the frame of %q: %v", key, err)
+				}
 			}
+			appendFrame(test.firstKey, []byte("first"))
 			wantOffset := kv.log.size
 			lastKey, lastValue := test.cutKey, []byte("cut")
 			if lastKey == "" {
 				lastKey, lastValue = "retained", []byte("value")
 			}
-			if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: lastKey, Value: lastValue}}}); err != nil {
-				t.Fatalf("commit the last record: %v", err)
-			}
+			appendFrame(lastKey, lastValue)
 			kv.log.mu.Lock()
 			err = kv.log.sealSegment(test.partition, test.seq)
 			kv.log.mu.Unlock()
@@ -174,10 +180,10 @@ func TestArchiveCutFrameOffsetNamesItsCut(t *testing.T) {
 	}
 }
 
-// TestArchiveAgeKeepsUnknownV1Segments pins unknown commit time as retention rather than a read refusal.
-//   - a version one record with no commit-time field states time zero, and a version one segment remains readable
-//   - a positive archive age retains that segment, while age zero leaves its movability unchanged
-func TestArchiveAgeKeepsUnknownV1Segments(t *testing.T) {
+// TestVersionOneSegmentStaysReadable pins the version one segment format.
+//   - a version one record with no commit-time field states time zero, and a version one header keeps that unknown time
+//   - the values the version one segment carries read back beside it, so an old root boots without a rewrite
+func TestVersionOneSegmentStaysReadable(t *testing.T) {
 	legacyPayload := []byte(`{"version":1,"puts":[{"key":"legacy","value":"alpha"}]}`)
 	spans, err := journalSpansAt(legacyPayload, 0)
 	if err != nil {
@@ -187,7 +193,7 @@ func TestArchiveAgeKeepsUnknownV1Segments(t *testing.T) {
 		t.Fatalf("the legacy record states version=%d time=%d, want version one and unknown time", spans.version, spans.committedAtNS)
 	}
 	hotDir := t.TempDir()
-	kv, err := openJournalViewFace(hotDir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(hotDir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -257,16 +263,9 @@ func TestArchiveAgeKeepsUnknownV1Segments(t *testing.T) {
 		t.Fatalf("the legacy segment states version=%d times=%d..%d, want version one and unknown time",
 			segment.version, segment.commitTimeMinNS, segment.commitTimeMaxNS)
 	}
-	now := time.Now()
-	if !segment.archiveMovableAt(now, 0) {
-		t.Fatalf("age zero retains a time window over an unknown-time segment")
-	}
-	if segment.archiveMovableAt(now, time.Hour) {
-		t.Fatalf("a positive age moves a segment whose commit time is unknown")
-	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, "", time.Hour)
+	view, err := openJournalView(hotDir, false)
 	if err != nil {
-		t.Fatalf("open the legacy segment beside a positive archive age: %v", err)
+		t.Fatalf("open the legacy segment: %v", err)
 	}
 	t.Cleanup(func() { view.log.close() })
 	value, held := readOne(t, view, "legacy")
@@ -275,60 +274,59 @@ func TestArchiveAgeKeepsUnknownV1Segments(t *testing.T) {
 	}
 }
 
-// TestArchiveMovableAtUsesNewestCommit pins the conservative archive-age comparison.
-//   - the whole range moves only when its newest commit is strictly earlier than now-age
-//   - a commit at the cutoff or in the future stays, and an unknown version two range stays
-func TestArchiveMovableAtUsesNewestCommit(t *testing.T) {
-	now := time.Unix(2_000_000_000, 0)
-	age := time.Hour
-	cutoff := now.Add(-age).UnixNano()
-	for _, test := range []struct {
-		name    string
-		segment journalSealedSegment
-		age     time.Duration
-		want    bool
-	}{
-		{name: "older", segment: journalSealedSegment{version: journalSegmentVersion, commitTimeMinNS: cutoff - 2, commitTimeMaxNS: cutoff - 1}, age: age, want: true},
-		{name: "at_cutoff", segment: journalSealedSegment{version: journalSegmentVersion, commitTimeMinNS: cutoff - 1, commitTimeMaxNS: cutoff}, age: age},
-		{name: "future", segment: journalSealedSegment{version: journalSegmentVersion, commitTimeMinNS: cutoff + 1, commitTimeMaxNS: cutoff + 2}, age: age},
-		{name: "unknown_v2", segment: journalSealedSegment{version: journalSegmentVersion}, age: age},
-		{name: "no_age", segment: journalSealedSegment{version: journalSegmentVersionV1}, age: 0, want: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if got := test.segment.archiveMovableAt(now, test.age); got != test.want {
-				t.Fatalf("archiveMovableAt(now, %s) = %t, want %t", test.age, got, test.want)
-			}
-		})
-	}
-}
-
-// TestArchiveAgeIgnoresOrderedAppendTime pins the quiet marker beside a real commit.
-//   - an ordered append states no commit time of its own and does not make the segment's committed range unknown
-//   - the segment's commit range comes from the checkpoint commit and moves once that range is older than the age
-func TestArchiveAgeIgnoresOrderedAppendTime(t *testing.T) {
-	hotDir := t.TempDir()
-	kv, err := openJournalViewFace(hotDir, true, segmentTestBudget)
-	if err != nil {
-		t.Fatalf("open the journal view: %v", err)
-	}
-	t.Cleanup(func() { kv.log.close() })
+// TestArchiveMovesAllButNewestSealedInterval pins the intervals one cut leaves hot.
+//   - every cut seals the interval behind it, and the maintenance that cut runs moves every sealed interval older than the newest
+//   - the newest sealed interval and the open interval stay hot, whatever the commit times of the moved intervals are
+//   - a reopen reads the moved and the hot values, and the hot root states the one sealed interval the newest cut closed
+//
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
+func TestArchiveMovesAllButNewestSealedInterval(t *testing.T) {
 	ctx := context.Background()
-	if err := kv.AppendOrdered(ctx, Batch{Puts: []Pair{{Key: "tagent/checkpoint/v1/quiet:1:7", Value: []byte("quiet")}}}); err != nil {
-		t.Fatalf("append the quiet marker of the cut: %v", err)
+	hotDir, archiveRoot := t.TempDir(), t.TempDir()
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
+	if err != nil {
+		t.Fatalf("open the archive-backed journal view: %v", err)
 	}
-	if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:1:7", Value: []byte("cut")}}}); err != nil {
-		t.Fatalf("commit the checkpoint that closes the segment: %v", err)
+	for at := 1; at <= 3; at++ {
+		for _, key := range hotSegmentKeysForTest(at) {
+			if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: key, Value: hotValueForTest(key)}}}); err != nil {
+				t.Fatalf("commit %q: %v", key, err)
+			}
+		}
 	}
-	segments := readSealedSegmentsForTest(t, hotDir)
-	if len(segments) != 1 {
-		t.Fatalf("the cut sealed %d segment(s), want the one carrying the quiet marker and checkpoint", len(segments))
+	manifest, found, err := readArchiveManifest(archiveRoot)
+	if err != nil || !found {
+		t.Fatalf("the cuts state found=%v err=%v, want the generation they moved", found, err)
 	}
-	segment := segments[0]
-	if segment.commitTimeMinNS == 0 || segment.commitTimeMinNS != segment.commitTimeMaxNS {
-		t.Fatalf("the segment states the commit range %d..%d, want the checkpoint's one known commit time", segment.commitTimeMinNS, segment.commitTimeMaxNS)
+	if len(manifest.Segments) != 2 || manifest.Segments[0].SegmentID != journalSegmentLabelOf(1) || manifest.Segments[1].SegmentID != journalSegmentLabelOf(2) {
+		t.Fatalf("the archive states %+v, want the two intervals older than the newest cut", manifest.Segments)
 	}
-	if !segment.archiveMovableAt(time.Now().Add(2*time.Hour), time.Hour) {
-		t.Fatalf("the segment stays beside an ordered append that confirms no commit, want it movable once the checkpoint commit is old")
+	if names := sealedSegmentsOf(t, hotDir); !equalStringSets(names, []string{journalSegmentNameOf(3)}) {
+		t.Fatalf("the hot root keeps %v, want the newest sealed interval alone", names)
+	}
+	for at := 1; at <= 3; at++ {
+		for _, key := range hotSegmentKeysForTest(at) {
+			value, held := readOne(t, kv, key)
+			if !held || !bytes.Equal(value, hotValueForTest(key)) {
+				t.Fatalf("the live read of %q = (%q, %t), want the bytes its commit wrote", key, value, held)
+			}
+		}
+	}
+	if err := kv.Close(); err != nil {
+		t.Fatalf("close the maintained view: %v", err)
+	}
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
+	if err != nil {
+		t.Fatalf("reopen the maintained root: %v", err)
+	}
+	t.Cleanup(func() { view.Close() })
+	for at := 1; at <= 3; at++ {
+		for _, key := range hotSegmentKeysForTest(at) {
+			value, held := readOne(t, view, key)
+			if !held || !bytes.Equal(value, hotValueForTest(key)) {
+				t.Fatalf("the reopened read of %q = (%q, %t), want the bytes its commit wrote", key, value, held)
+			}
+		}
 	}
 }
 
@@ -428,7 +426,7 @@ func assertStatedMoveSettled(t *testing.T, hotDir, archiveRoot string, segment a
 	if got := fileSizeForTest(t, filepath.Join(hotDir, journalFileName)); got != window.HotValuesSize {
 		t.Fatalf("the hot log holds %d byte(s), want the %d the stated window names", got, window.HotValuesSize)
 	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the view over the settled move: %v", err)
 	}
@@ -562,7 +560,7 @@ func TestBootArchiveConvergenceRefusesToShrinkLogBehindCorruptArchive(t *testing
 	if err != nil {
 		t.Fatalf("read the journal before boot: %v", err)
 	}
-	if _, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0); !errors.Is(err, ErrArchiveCorrupt) {
+	if _, err := openJournalViewWithArchive(hotDir, true, archiveRoot); !errors.Is(err, ErrArchiveCorrupt) {
 		t.Fatalf("boot over a corrupt archive beside the only journal copy = %v, want ErrArchiveCorrupt", err)
 	}
 	after, err := os.ReadFile(logPath)
@@ -580,7 +578,7 @@ func TestBootArchiveConvergenceRefusesToShrinkLogBehindCorruptArchive(t *testing
 func TestBootConvergesArchiveWithoutPrescan(t *testing.T) {
 	ctx := context.Background()
 	hotDir, archiveRoot, leaving, retained := archivedViewFixture(t, 2, 1)
-	writer, err := openJournalViewWithArchive(hotDir, true, 0, archiveRoot, 0)
+	writer, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the settled writer: %v", err)
 	}
@@ -593,7 +591,7 @@ func TestBootConvergesArchiveWithoutPrescan(t *testing.T) {
 	hotBytes := fileSizeForTest(t, filepath.Join(hotDir, journalFileName))
 	archivedPath := filepath.Join(archiveRoot, journalSegmentDirName, journalSegmentNameOf(leaving[0].id))
 	flipByteAt(t, archivedPath, fileSizeForTest(t, archivedPath)/2)
-	kv, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("boot over same-size archive corruption without a hot copy: %v", err)
 	}
@@ -651,7 +649,7 @@ func TestBootConvergenceReadsOnlyLatestArchiveGeneration(t *testing.T) {
 	if err := os.WriteFile(olderPath+journalSegmentTempSuffix, []byte("stale"), 0o600); err != nil {
 		t.Fatalf("leave a staged copy of the older generation: %v", err)
 	}
-	kv, err := openJournalViewWithArchive(hotDir, true, 0, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("boot beside an absent older archive generation: %v", err)
 	}
@@ -695,7 +693,7 @@ func TestBootArchiveConvergenceRefusesToDeleteHotCopyBehindCorruptArchive(t *tes
 			}
 			beforeNames := hotSegmentFileNames(t, hotDir)
 			beforeLog := fileSizeForTest(t, filepath.Join(hotDir, journalFileName))
-			if _, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0); !errors.Is(err, ErrArchiveCorrupt) {
+			if _, err := openJournalViewWithArchive(hotDir, true, archiveRoot); !errors.Is(err, ErrArchiveCorrupt) {
 				t.Fatalf("boot over a corrupt archived %s beside its hot copy = %v, want ErrArchiveCorrupt", artifact, err)
 			}
 			after, err := os.ReadFile(hotPath)
@@ -749,7 +747,7 @@ func TestBootArchiveConvergenceNeverReadsTheStatedIndex(t *testing.T) {
 			}
 			test.damage(t, indexPath)
 			before := archiveFileNames(t, archiveRoot)
-			kv, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+			kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 			if err != nil {
 				t.Fatalf("boot over a stated index the structural mode only stats: %v", err)
 			}
@@ -765,7 +763,7 @@ func TestBootArchiveConvergenceNeverReadsTheStatedIndex(t *testing.T) {
 			if got := archiveFileNames(t, archiveRoot); !equalStringSets(got, before) {
 				t.Fatalf("the refusal left %v, want the %v it met", got, before)
 			}
-			view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+			view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 			if err != nil {
 				t.Fatalf("open the view beside the refused index: %v", err)
 			}
@@ -816,7 +814,7 @@ func TestBootArchiveConvergenceChecksSegmentStat(t *testing.T) {
 			tc.damage(t, path, hotPath)
 			beforeNames := hotSegmentFileNames(t, hotDir)
 			beforeLog := fileSizeForTest(t, filepath.Join(hotDir, journalFileName))
-			if _, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0); !errors.Is(err, tc.want) {
+			if _, err := openJournalViewWithArchive(hotDir, true, archiveRoot); !errors.Is(err, tc.want) {
 				t.Fatalf("boot over %s archive bytes = %v, want %v", tc.name, err, tc.want)
 			}
 			if got := hotSegmentFileNames(t, hotDir); !equalStringSets(got, beforeNames) {
@@ -845,7 +843,7 @@ func TestBootArchiveConvergenceCompletesAStatedNameFromTheHotCopy(t *testing.T) 
 	if err := os.Remove(archived); err != nil {
 		t.Fatalf("remove the stated segment file: %v", err)
 	}
-	kv, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("boot over a stated segment whose hot copy stands: %v", err)
 	}
@@ -902,7 +900,7 @@ func TestArchiveWithoutManifestBesideNamedArtifactIsCorrupt(t *testing.T) {
 	if got := archiveFileNames(t, archiveRoot); !equalStringSets(got, named) {
 		t.Fatalf("the refusals left %v, want the named segment and index they met", got)
 	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the view beside the lost statement: %v", err)
 	}
@@ -946,7 +944,7 @@ func TestArchiveManifestRefusesUnstatedNamedArtifact(t *testing.T) {
 			if _, err := recoverArchive(hotDir, archiveRoot); !errors.Is(err, ErrArchiveCorrupt) {
 				t.Fatalf("recovery beside the unstated %s = %v, want ErrArchiveCorrupt", artifact, err)
 			}
-			view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+			view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 			if err != nil {
 				t.Fatalf("open the read view beside the unstated %s: %v", artifact, err)
 			}
@@ -1046,7 +1044,7 @@ func TestArchiveStatedSegmentWithoutACopyIsMissing(t *testing.T) {
 	if got := archiveFileNames(t, archiveRoot); !equalStringSets(got, before) {
 		t.Fatalf("the refusals left %v, want the %v they met", got, before)
 	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the view beside the missing segment: %v", err)
 	}
@@ -1088,7 +1086,7 @@ func TestArchiveStatedIndexWithoutACopyIsMissing(t *testing.T) {
 	if err != nil || !found || len(after.Segments) != 1 || after.Segments[0].OffsetMap.IndexPath != stated.OffsetMap.IndexPath {
 		t.Fatalf("the boot restated found=%v segments=%+v err=%v, want the generation it met", found, after, err)
 	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the view beside the missing index: %v", err)
 	}
@@ -1211,7 +1209,7 @@ func TestBootArchiveConvergenceWithoutManifestChangesNothing(t *testing.T) {
 		}
 		before[path] = digest
 	}
-	kv, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("boot beside no manifest: %v", err)
 	}
@@ -1281,7 +1279,7 @@ func TestCorruptArchiveIsNamedNotAbsent(t *testing.T) {
 }
 
 // TestHottestSegmentNeverArchived pins the newest cut interval outside archive selection and move requests.
-//   - archiveCandidatesAt selects only the older prefix of three hot sealed intervals
+//   - archiveCandidatesAt selects every hot sealed interval older than the newest, and never the newest itself
 //   - a manifest that also states the newest interval leaves every interval hot when shrink refuses it
 //   - adding the newest interval to the selected candidates is refused before any hot file changes
 func TestHottestSegmentNeverArchived(t *testing.T) {
@@ -1290,8 +1288,7 @@ func TestHottestSegmentNeverArchived(t *testing.T) {
 		t.Fatalf("the fixture sealed %d interval(s), want three", len(segments))
 	}
 	newest := segments[len(segments)-1]
-	now := time.Now()
-	candidates, err := archiveCandidatesAt(segments, nil, now, 0)
+	candidates, err := archiveCandidatesAt(segments, nil)
 	if err != nil {
 		t.Fatalf("select archive candidates: %v", err)
 	}
@@ -1313,7 +1310,7 @@ func TestHottestSegmentNeverArchived(t *testing.T) {
 		entries = append(entries, entry)
 	}
 	manifest := &archiveManifest{Version: archiveManifestVersion, Generation: 1, Segments: entries}
-	statedCandidates, err := archiveCandidatesAt(segments, manifest, now, 0)
+	statedCandidates, err := archiveCandidatesAt(segments, manifest)
 	if err != nil || len(statedCandidates) != 0 {
 		t.Fatalf("the candidates beside a manifest stating every interval = (%+v, %v), want none", statedCandidates, err)
 	}

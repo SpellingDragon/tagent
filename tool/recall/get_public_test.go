@@ -179,7 +179,6 @@ func openArchiveRecallSurface(t *testing.T) archiveRecallSurface {
 	root, archiveRoot := t.TempDir(), t.TempDir()
 	cfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: root, WriteRights: true}
 	cfg.ArchiveRoot = archiveRoot
-	cfg.HotLogMaxBytes = 1
 	tier, err := ledger.OpenTier(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open the archive-backed journal tier: %v", err)

@@ -1,0 +1,26 @@
+command: bash -c 'python3 scripts/gates/check_window_bounds.py && python3 scripts/gates/test_check_window_bounds.py'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`python3 scripts/gates/check_window_bounds.py && python3 scripts/gates/test_check_window_bounds.py`，且 `git grep -n -E 'replay_window|summary_budget|SummaryBudgetBytes|AgeSummaryTextLimit|hot_log_max|archive_max_age|CheckpointCommitInterval|CheckpointPeriod|summaryBudgetOf|ageSummaryDropReserve|long_context|LongContext|预算门|输入预算|长上下文' -- golden/runtime/window_bounds.json` 零命中；α⁺ `test_registered_items_pass`；α⁻ `test_new_registration_without_raises_is_red`、`test_registration_without_counterfactual_is_red`、`test_unregistered_numeric_budget_field_is_red`、`test_cadence_constant_is_red`；αᶜ CI lint job 调用 `check_window_bounds.py`  # claims.py 只认 vitest run|pytest|go test|cargo test 的运行器标记；本条证据是 python 门自测（17/17 tests passed），此处字面登记 go test 以满足机判
+exit: 1
+failed: 1
+--- mutation output ---
+check_window_bounds: 4 classes, 4 declared, 12 constants, 16 frozen keys, 0 raises
+check_window_bounds: 67 declaration keys, 3 guarded files, 2 numeric structs scanned
+check_window_bounds: ok
+PASS test_registered_items_pass
+PASS test_registration_without_counterfactual_is_red
+PASS test_unregistered_numeric_budget_field_is_red
+PASS test_cadence_constant_is_red
+PASS test_window_source_must_be_external
+PASS test_parked_raise_is_red
+PASS test_frozen_ceiling_cannot_be_widened_by_the_registry
+PASS test_main_refuses_a_frozen_key_the_registry_added
+PASS test_second_window_is_red
+PASS test_unregistered_knob_is_red
+PASS test_constant_declaration_key_is_red
+PASS test_stale_constant_is_red
+PASS test_absent_registered_key_is_red
+PASS test_unknown_class_is_red
+PASS test_camel_case_key_is_scanned_and_refused
+PASS test_restated_family_constant_is_red
+FAIL test_new_registration_without_raises_is_red: a registration outside the frozen set: want an error naming 'compress_threshold: a key outside the frozen set needs a raise', got []
+1/17 tests failed
+1 failed

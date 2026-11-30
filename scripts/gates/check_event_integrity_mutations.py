@@ -543,15 +543,18 @@ MUTATIONS: Tuple[Mutation, ...] = (
             ),
             Replacement(
                 file="assembly/request.go",
-                # Anchor migrated per the clearance ruling (the projected
-                # segment carries the run handle now).
+                # Anchor re-taken after the boundary reads moved onto the entry
+                # itself: the projected main context still resolves its prefix
+                # from the boundary the mutant stores as a position, so the call
+                # site follows the field it reads and the identity judgment the
+                # defect pins stays whole.
                 old=(
                     "\treturn projectedSegment(ctx, a.run, a.sequence.projection, a.sequence.window, "
-                    "a.sequence.endedPrefix(), a.boundary.ProjectionBudget)\n"
+                    "a.sequence.endedPrefix())\n"
                 ),
                 new=(
                     "\treturn projectedSegment(ctx, a.run, a.sequence.projection, a.sequence.window, "
-                    "a.sequence.ended, a.boundary.ProjectionBudget)\n"
+                    "a.sequence.ended)\n"
                 ),
             ),
             Replacement(
@@ -907,9 +910,10 @@ MUTATIONS: Tuple[Mutation, ...] = (
         basis="DOD-P0-concrete-mount",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P0 (measure mountedBuiltinFeatures); "
-            "scripts/gates/check_dod_coverage.py; anchor "
-            "assembly/plugin_catalog_test.go#TestBuiltinCatalogMountsEveryFeature"
+            "the builtin catalog is the one place a builtin plugin is mounted "
+            "(ADR 0004), enforced by scripts/gates/check_plugin_mounting.py#main; "
+            "anchor assembly/plugin_catalog_test.go#TestBuiltinCatalogMountsEveryFeature "
+            "states the catalog size the boot mounts"
         ),
         description=(
             "Mount a builtin by a construction of the assembly root instead of the "
@@ -942,7 +946,7 @@ MUTATIONS: Tuple[Mutation, ...] = (
         test_file="assembly/plugin_catalog_test.go",
         test_name="TestBuiltinCatalogMountsEveryFeature",
         test_selector="^TestBuiltinCatalogMountsEveryFeature$",
-        expect_assertion="want the 7 builtin plugins",
+        expect_assertion="want the 8 builtin plugins",
         expect_assertion_site="assembly/plugin_catalog_test.go#TestBuiltinCatalogMountsEveryFeature",
     ),
     Mutation(
@@ -950,9 +954,8 @@ MUTATIONS: Tuple[Mutation, ...] = (
         basis="DOD-P1-identity-overwrite",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P1 (measure committedIdentityFacts); "
-            "scripts/gates/check_dod_coverage.py; anchor "
-            "memory/ledger/segment_store_test.go#TestFactCommitAnswersNewExistingConflictUncertain"
+            "anchor memory/ledger/segment_store_test.go"
+            "#TestFactCommitAnswersNewExistingConflictUncertain"
         ),
         description=(
             "Answer other bytes under an identity the chain already holds as the "
@@ -984,9 +987,7 @@ MUTATIONS: Tuple[Mutation, ...] = (
         basis="DOD-P2-reducer-bypass",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P2 (measure bootFoldedFacts); "
-            "scripts/gates/check_dod_coverage.py; anchor "
-            "assembly/checkpoint_test.go#TestSeedFactReusesTheReducer"
+            "anchor assembly/checkpoint_test.go#TestSeedFactReusesTheReducer"
         ),
         description=(
             "Recover through a reader of the boot's own: seedFact lands the replayed "
@@ -1015,8 +1016,6 @@ MUTATIONS: Tuple[Mutation, ...] = (
         basis="DOD-P3-slice-bypass",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P3 (measure "
-            "durablePrefixScansOfASeatedAccount); scripts/gates/check_dod_coverage.py; "
             "anchor runtime/state/durable_test.go#TestDurableLoadReadsTheTaskSlice"
         ),
         description=(
@@ -1050,44 +1049,38 @@ MUTATIONS: Tuple[Mutation, ...] = (
         basis="DOD-P4-window-unbounded",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P4 (measure wallClock); "
-            "scripts/gates/check_dod_coverage.py; anchor "
-            "assembly/symptom_anchor_recovery_test.go"
-            "#TestSymptomAnchorBootCostFlatAcrossGenerations"
+            "the framework cut is the only cut stating the account of the whole run; "
+            "anchor assembly/checkpoint_real_test.go"
+            "#TestFrameworkCheckpointDoesNotUseSessionCut beside "
+            "assembly/checkpoint_real_test.go"
+            "#TestTwoSessionsRecoverAcrossSessionCheckpoint, which pins that the cut of "
+            "one chain bounds no material of another"
         ),
         description=(
-            "Rebuild from the whole index instead of the window past the cut: drop "
-            "the bounded walk the newest checkpoint's cut drives, so every boot walks "
-            "the history the chain holds and the entries it names grow with it."
+            "Answer the newest session cut as the framework cut: drop the guard that "
+            "refuses an entry stating a session, so the run-level restore reads the cut "
+            "of one chain and the index walk of the boot is bounded at it. "
+            "TestTwoSessionsRecoverAcrossSessionCheckpoint carries the same defect on "
+            "the replay face: the material the chain beside the kept one committed past "
+            "that cut is dropped."
         ),
         replacement=Replacement(
-            file="assembly/run.go",
-            old=(
-                "\tcut := r.checkpointCut(checkpointSliceProjection)\n"
-                "\tif len(cut) > 0 {\n"
-                "\t\trefs, landed, past, bounded := r.walkIndexPastCut(ctx, tier, cut)\n"
-                "\t\tif bounded && past == tier.Segments.EventCount()-coveredEntries(cut) {\n"
-                "\t\t\treturn refs, landed, nil\n"
-                "\t\t}\n"
-                "\t}\n"
-                "\treturn r.walkIndexWhole(ctx, tier)\n"
-            ),
-            new="\treturn r.walkIndexWhole(ctx, tier)\n",
+            file="assembly/checkpoint.go",
+            old="\t\tif typ != event.TypeCheckpoint || session != \"\" {\n",
+            new="\t\tif typ != event.TypeCheckpoint {\n",
         ),
         test_package="./assembly",
-        test_file="assembly/symptom_anchor_recovery_test.go",
-        test_name="TestSymptomAnchorBootCostFlatAcrossGenerations",
-        test_selector="^TestSymptomAnchorBootCostFlatAcrossGenerations$",
-        expect_assertion="the walk follows the history the chain holds instead of stopping at the cut its newest checkpoint states",
-        expect_assertion_site="assembly/symptom_anchor_recovery_test.go#TestSymptomAnchorBootCostFlatAcrossGenerations",
+        test_file="assembly/checkpoint_real_test.go",
+        test_name="TestFrameworkCheckpointDoesNotUseSessionCut",
+        test_selector="^TestFrameworkCheckpointDoesNotUseSessionCut$",
+        expect_assertion="the framework lookup answered the cut",
+        expect_assertion_site="assembly/checkpoint_real_test.go#TestFrameworkCheckpointDoesNotUseSessionCut",
     ),
     Mutation(
         id="MUT-DOD-P7-midband-summary-feed",
         basis="DOD-P7-midband-summary-feed",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P7 (measure "
-            "eventKeyTicketsInThePresentedRequest); scripts/gates/check_dod_coverage.py; "
             "anchor tests/integration/history/symptom_anchor_midband_test.go"
             "#TestSymptomAnchorMidbandProcessRecalledByTicket"
         ),
@@ -1116,45 +1109,11 @@ MUTATIONS: Tuple[Mutation, ...] = (
         expect_assertion_site="tests/integration/history/symptom_anchor_midband_test.go#TestSymptomAnchorMidbandProcessRecalledByTicket",
     ),
     Mutation(
-        id="MUT-DOD-P8-fixed-budget",
-        basis="DOD-P8-fixed-budget",
-        evidence_kind="named_assertion",
-        evidence_ref=(
-            "golden/runtime/dod_predicates.json P8 (measure "
-            "summaryTextBytesUnderTheDeclaredBudget); scripts/gates/check_dod_coverage.py; "
-            "anchor memory/replay/age_segments_test.go"
-            "#TestHistorySummaryObeysThePlanBudget"
-        ),
-        description=(
-            "Fold every history summary under the policy default instead of the plan's "
-            "declared bound: the fold reads the hardcoded limit and ignores the budget "
-            "the plan states."
-        ),
-        replacement=Replacement(
-            file="memory/replay/age_plan.go",
-            old=(
-                "\tif plan.SummaryBudgetBytes <= 0 {\n"
-                "\t\treturn DefaultAgeSummaryTextLimit\n"
-                "\t}\n"
-                "\treturn plan.SummaryBudgetBytes\n"
-            ),
-            new="\treturn DefaultAgeSummaryTextLimit\n",
-        ),
-        test_package="./memory/replay",
-        test_file="memory/replay/age_segments_test.go",
-        test_name="TestHistorySummaryObeysThePlanBudget",
-        test_selector="^TestHistorySummaryObeysThePlanBudget$",
-        expect_assertion="the bound comes from the plan",
-        expect_assertion_site="memory/replay/age_segments_test.go#TestHistorySummaryObeysThePlanBudget",
-    ),
-    Mutation(
         id="MUT-DOD-P5-legacy-clause",
         basis="DOD-P5-legacy-clause",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P5 (measure legacyRequirementText); "
-            "scripts/gates/check_dod_coverage.py; anchor "
-            "scripts/gates/check_spec_hygiene.py#main"
+            "anchor scripts/gates/check_spec_hygiene.py#main"
         ),
         description=(
             "State an implementation detail in a main spec's requirement prose: "
@@ -1180,9 +1139,7 @@ MUTATIONS: Tuple[Mutation, ...] = (
         basis="DOD-P6-dead-producer",
         evidence_kind="named_assertion",
         evidence_ref=(
-            "golden/runtime/dod_predicates.json P6 (measure deadProducerCalls); "
-            "scripts/gates/check_dod_coverage.py; anchor "
-            "scripts/gates/check_dead_producers.py#main"
+            "anchor scripts/gates/check_dead_producers.py#main"
         ),
         description=(
             "Add a production function no consumer reaches: declare DeadProducerProbe "
@@ -1213,10 +1170,9 @@ MUTATIONS: Tuple[Mutation, ...] = (
 # `cut.Offset < 0 || cut.Size > size` is absent from memory/ledger/journal.go
 # (grep: no match), so the patch can never be applied or run. Its basis is a
 # named_assertion, not a confirmed defect, so RETIRED_DEFECTS does not carry it; the
-# registry has no disabled state to move it to. golden/runtime/dod_predicates.json P4
-# binds MUT-DOD-P4-window-unbounded in its place: that counterexample drops the bounded
-# index walk of assembly/run.go and is killed by the walk face of
-# TestSymptomAnchorBootCostFlatAcrossGenerations.
+# registry has no disabled state to move it to. MUT-DOD-P4-window-unbounded stands in
+# its place: that counterexample drops the session guard of the framework lookup and
+# is killed by TestFrameworkCheckpointDoesNotUseSessionCut.
 
 # 五类候选形态（04 design D5）：每一类都必须由至少一条已启用变异承载；
 # 未证实形态不得为凑数开启。忙时忽略一类含随动驱动与冥想驱动两个落点。

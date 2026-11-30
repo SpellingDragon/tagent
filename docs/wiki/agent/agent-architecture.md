@@ -151,18 +151,16 @@ sequenceDiagram
 `model.Kind` 五值（`Unknown`/`Completed`/`Failed`/`Cancelled`/`PartialOnly`）：消费者只读 `Kind`，不重分类六个 `Signal`、不从流机制（channel 关闭、序列耗尽、取消）推终结；`KindUnknown` 是零值，读不出即告警，**不得降级成完成**。
 
 <a id="request-budget"></a>
-## 八、完整请求预算：每次现算，不读回上次形态
+## 八、装配上限：`context_window` 只作容量声明，不设请求预算门
 
-装配预算**每一轮现算**：`AssembleBudget`/`AssembleBudgetPrefix` 读这次要发的材料，不读回上一轮装配塑形出的视图——视图只属于产出它的那次装配。呈现形态按可用预算降级：`Full → Ticket → Summary → notice card`；**通知可缩不可丢**，缩到卡片也仍在，因为它是模型唯一的到达信号。
+装配上限只有一个来源：`projectionBudget` 直接取窗口的 `ContextWindow`（`assembly/request.go`），`AssembleBudget`/`AssembleBudgetPrefix` **每一轮现算**、不读回上一轮装配塑形出的视图；折叠后的投影按 `Full → Ticket → Summary → notice card` 呈现，超出上限的历史条目降为带事件键的票据、不进请求。**通知可缩不可丢**，缩到卡片也仍在，因为它是模型唯一的到达信号。窗口**没有声明令牌数就没有上界**——装配按材料自身计量（每条被保留的原文按装配打包的比率），整段投影全量呈现，不降级成声明从未要求的票据。
 
-`projectionBudget` 的两条路（`assembly/request.go`）：窗口给了正的 `MaxTokens` 就按该窗口的预算呈现；窗口**没有声明令牌数就没有上界**——预算从材料自身计量（每条被保留的原文，按装配打包的比率），于是整段投影全量呈现，没有任何条目降级成声明从未要求的票据。计量读的是投影保留的原文，不读某次装配塑形的视图。
-
-比率只有一个单源：`memory/replay.BudgetCharsPerToken = 4`（保守的四字符一令牌），重放与装配共用它，不各算各的。固定开销（system、协议信封、工具声明）由装配面交进去度量，**量不出的部件只申报、不估价**——总额是下界而不是「精确总数」；固定部分已越过上限时具名拒发并原样交回完整时间线，不删 system、不删工具声明、不做第二次压缩腾地方。
+固定提示、协议信封与工具声明**在窗口之外**，由部署保证 provider 总窗口；最终请求把固定提示与通过上限的投影**整包发出**，客户端不按估算 token 拒发，超容由 provider 拒绝并按既有失败终态与 failure-notice 落链。`max_tokens` 只是输出限（`GenerationConfig.MaxTokens`），不从输入容量预留；字符/令牌比率仍只有一个单源 `memory/replay.BudgetCharsPerToken = 4`，重放与装配共用它。
 
 <a id="context-management"></a>
 ## 九、上下文管理：段龄折叠、配对校验、呈现边界
 
-三龄段折叠是唯一压缩管线（`memory/replay` + `assembly/age_fold.go`）：段的归属由**band 晋升**定档（`bandOfSegment`：窗口内＝新、离开窗口且无产物＝中、已持折叠产物＝老，`LevelOfAge`/`BandOfLevel` 只作年龄阶梯的诊断读）；`DefaultAgeKeepRecent=2` 段内全留，越过 `DefaultAgeVolumeThreshold=4096` 才动折叠；产物是内容寻址的负键（`-seg-<hex>`/`-hist-<hex>`），因此折叠是纯函数、可重放、不占正序号。每次判定落一条 `compress.request` 事实（`AgeProducerSegmentAge`），执行者是 `assembly/compress_consumer.go` 的 `CompressionConsumer`（`fact->observation`）；`AgeFoldPlugin` 只判定并提交 `compress.request`——判定与执行分离。老档摘要的正文由模型生成、降级机械有界，详见[事件流篇 §五](event-flow.md#unified-compression)。
+三龄段折叠是唯一压缩管线（`memory/replay` + `assembly/age_fold.go`）：段的归属由**band 晋升**定档（`bandOfSegment`：窗口内＝新、离开窗口且无产物＝中、已持折叠产物＝老，`LevelOfAge`/`BandOfLevel` 只作年龄阶梯的诊断读）；`DefaultAgeKeepRecent=2` 段内全留，体积越过 `context_window × compress_threshold` 派生的 `VolumeThresholdBytes` 才动折叠；产物是内容寻址的负键（`-seg-<hex>`/`-hist-<hex>`），因此折叠是纯函数、可重放、不占正序号。每次判定落一条 `compress.request` 事实（`AgeProducerSegmentAge`），执行者是 `assembly/compress_consumer.go` 的 `CompressionConsumer`（`fact->observation`）；`AgeFoldPlugin` 只判定并提交 `compress.request`——判定与执行分离。老档摘要的正文由模型生成、降级机械有界，详见[事件流篇 §五](event-flow.md#unified-compression)。
 
 呈现边界三条：**system 恒单条恒首位**，任何机制产物不得追加进去；压缩摘要渲染为 user 级〔历史归档〕注记并标注「非用户发言勿模仿」；**assistant 恒等于模型真实产出**——系统永不代 assistant 说话，也永不在 assistant 历史里生成文本化调用语法，防模型模仿出伪调用。`restoreCallPairing` 做双向配对校验：悬空的 `tool_calls` 被剥离或降级为 user 侧注记，绝不留下一个永不回应的调用。
 

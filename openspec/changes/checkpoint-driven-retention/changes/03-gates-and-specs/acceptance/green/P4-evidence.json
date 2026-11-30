@@ -1,0 +1,155 @@
+{
+  "schema_version": 2,
+  "profile": "event-integrity",
+  "phase": "04.4",
+  "mode": "live",
+  "replay": null,
+  "control_tree_green": true,
+  "control": [
+    {
+      "test": {
+        "module": ".",
+        "package": "./assembly",
+        "file": "assembly/checkpoint_real_test.go",
+        "name": "TestFrameworkCheckpointDoesNotUseSessionCut",
+        "selector": "^TestFrameworkCheckpointDoesNotUseSessionCut$"
+      },
+      "gate": null,
+      "verdict": "green",
+      "reason": "green",
+      "exit_code": 0,
+      "timed_out": false,
+      "skipped": [],
+      "command": [
+        "go",
+        "-C",
+        "/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/event-integrity-mutations-pt9rj18l/tree",
+        "test",
+        "./assembly",
+        "-run",
+        "^TestFrameworkCheckpointDoesNotUseSessionCut$",
+        "-count=1",
+        "-race",
+        "-json"
+      ],
+      "log_ref": "/private/tmp/tagent-p4-mutation-20261129-233253/control/TestFrameworkCheckpointDoesNotUseSessionCut.jsonl"
+    }
+  ],
+  "mutations": [
+    {
+      "id": "MUT-DOD-P4-window-unbounded",
+      "basis": "DOD-P4-window-unbounded",
+      "evidence_kind": "named_assertion",
+      "evidence_status": "named_assertion",
+      "evidence_ref": "the framework cut is the only cut stating the account of the whole run; anchor assembly/checkpoint_real_test.go#TestFrameworkCheckpointDoesNotUseSessionCut beside assembly/checkpoint_real_test.go#TestTwoSessionsRecoverAcrossSessionCheckpoint, which pins that the cut of one chain bounds no material of another",
+      "description": "Answer the newest session cut as the framework cut: drop the guard that refuses an entry stating a session, so the run-level restore reads the cut of one chain and the index walk of the boot is bounded at it. TestTwoSessionsRecoverAcrossSessionCheckpoint carries the same defect on the replay face: the material the chain beside the kept one committed past that cut is dropped.",
+      "target": "assembly/checkpoint.go",
+      "targets": [
+        "assembly/checkpoint.go"
+      ],
+      "test": {
+        "module": ".",
+        "package": "./assembly",
+        "file": "assembly/checkpoint_real_test.go",
+        "name": "TestFrameworkCheckpointDoesNotUseSessionCut",
+        "selector": "^TestFrameworkCheckpointDoesNotUseSessionCut$"
+      },
+      "gate": null,
+      "expect_assertion": "the framework lookup answered the cut",
+      "assertion_site": "assembly/checkpoint_real_test.go#TestFrameworkCheckpointDoesNotUseSessionCut",
+      "assertion_locations": [
+        "checkpoint_real_test.go:355"
+      ],
+      "status": "killed",
+      "verdict": "killed",
+      "reason": "named_assertion",
+      "assertion_hit": true,
+      "counted_killed": true,
+      "exit_code": 1,
+      "timed_out": false,
+      "command": [
+        "go",
+        "-C",
+        "/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/event-integrity-mutations-pt9rj18l/tree",
+        "test",
+        "./assembly",
+        "-run",
+        "^TestFrameworkCheckpointDoesNotUseSessionCut$",
+        "-count=1",
+        "-race",
+        "-json"
+      ],
+      "log_ref": "/private/tmp/tagent-p4-mutation-20261129-233253/mutations/MUT-DOD-P4-window-unbounded/run.jsonl",
+      "patch_digest": "sha256:c5814ead23cdb883defedc7ec04543dc3cfa06b58ab4a9a6ecfb24f78bab540b"
+    }
+  ],
+  "pending": [],
+  "not_evidence_backed": [],
+  "gate": {
+    "ok": true,
+    "failures": [],
+    "killed": [
+      "MUT-DOD-P4-window-unbounded"
+    ],
+    "not_evidence_backed": []
+  },
+  "source": {
+    "root": "/Users/pengweiye/Documents/codes/tagent",
+    "git_head": "ab894c510d54723135c2ac72e226e7552649cf55",
+    "working_tree_dirty": true,
+    "source_digest": "sha256:1baf0642bf3e666b18c42743b1e0bae1a1264d75b14caa06a53fdb305c5866fc"
+  },
+  "contract_digest": "sha256:e1dfb96bf04882c3cf496a10299fe46dfc6b53d737caf2b2097f0169383f8b3f",
+  "module_fingerprints": [
+    {
+      "module_path": "github.com/SpellingDragon/tagent",
+      "dir": ".",
+      "revision": "ab894c510d54723135c2ac72e226e7552649cf55",
+      "content_hash": "sha256:807ac868257d41dec3bc245fc589c9ed5c8054434dc6e6490866bf2e049395ca",
+      "roles": [
+        "tested"
+      ]
+    }
+  ],
+  "source_binding": {
+    "repo_root": ".",
+    "modules": [
+      {
+        "module_path": "github.com/SpellingDragon/tagent",
+        "dir": ".",
+        "revision": "ab894c510d54723135c2ac72e226e7552649cf55",
+        "content_hash": "sha256:807ac868257d41dec3bc245fc589c9ed5c8054434dc6e6490866bf2e049395ca",
+        "roles": [
+          "tested"
+        ]
+      }
+    ],
+    "edges": [],
+    "workspace": {
+      "state": "absent"
+    },
+    "tool": {
+      "name": "run_runtime_scenarios",
+      "entrypoint": "scripts/scenarios/run_runtime_scenarios.py",
+      "digest": "sha256:869f6c7ef1e069f54d58b84ac040df5771853e83a9cd55587c75127cc1264cc1",
+      "python": "3.9.6",
+      "go": "go version go1.27.1 darwin/arm64"
+    },
+    "digest": "sha256:13f763301f374cde9c165e20a0861704590de1935cf002f92683afc116cfe911",
+    "before": {
+      "digest": "sha256:13f763301f374cde9c165e20a0861704590de1935cf002f92683afc116cfe911",
+      "modules": 1
+    },
+    "after": {
+      "digest": "sha256:13f763301f374cde9c165e20a0861704590de1935cf002f92683afc116cfe911",
+      "modules": 1
+    }
+  },
+  "gate_tool": {
+    "name": "check_event_integrity_mutations",
+    "entrypoint": "scripts/gates/check_event_integrity_mutations.py",
+    "digest": "sha256:d42a2514e9cf01d7a1ffb3266552e8aa28ca948816b131a1c7d75c2cc59f1dba",
+    "python": "3.9.6",
+    "go": "go version go1.27.1 darwin/arm64"
+  }
+}

@@ -32,29 +32,27 @@ var (
 	}
 
 	_ = AgentSpec{
-		ID:                 "",
-		ParentID:           "",
-		Model:              "",
-		Tools:              []ToolRef{},
-		Plugins:            []string{},
-		TaskPolicy:         "",
-		Files:              []FileRef{},
-		FinalRound:         FinalRoundSpec{},
-		ReplayWindow:       0,
-		CompressThreshold:  0,
-		KeepRecentTasks:    0,
-		SummaryBudgetBytes: 0,
-		ContextWindow:      0,
-		EnvironmentBlock:   false,
-		Temperature:        nil,
-		ThinkingEnabled:    nil,
-		ReasoningEffort:    "",
-		MaxTokens:          0,
-		MaxToolIterations:  0,
-		Memory:             MemorySpec{},
-		Meditation:         MeditationSpec{},
-		File:               FileSpec{},
-		Exec:               ExecSpec{},
+		ID:                "",
+		ParentID:          "",
+		Model:             "",
+		Tools:             []ToolRef{},
+		Plugins:           []string{},
+		TaskPolicy:        "",
+		Files:             []FileRef{},
+		FinalRound:        FinalRoundSpec{},
+		CompressThreshold: 0,
+		KeepRecentTasks:   0,
+		ContextWindow:     0,
+		EnvironmentBlock:  false,
+		Temperature:       nil,
+		ThinkingEnabled:   nil,
+		ReasoningEffort:   "",
+		MaxTokens:         0,
+		MaxToolIterations: 0,
+		Memory:            MemorySpec{},
+		Meditation:        MeditationSpec{},
+		File:              FileSpec{},
+		Exec:              ExecSpec{},
 	}
 
 	_ = MemorySpec{
@@ -62,11 +60,7 @@ var (
 		Path:           "",
 		ReadNamespaces: []string{},
 		Engine:         EngineSpec{},
-		archiveFields: archiveFields{
-			ArchiveRoot:    "",
-			HotLogMaxBytes: 0,
-			ArchiveMaxAge:  0,
-		},
+		ArchiveRoot:    "",
 	}
 
 	_ = EngineSpec{

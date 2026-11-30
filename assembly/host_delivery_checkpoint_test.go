@@ -254,7 +254,9 @@ func TestCheckpointCarriesOpenObligationAcrossFold(t *testing.T) {
 		t.Fatalf("state the open obligation: %v", err)
 	}
 	host.parkHeld(identity, delivery, heldAt)
+	host.deliveryBackoff = time.Hour
 	host.retryConsumer().schedule(identity, delivery, 1)
+	deliveryTestStopRetries(host)
 	commitWindowTurns(t, ctx, first, addr, 12)
 	if count := countFoldProducts(t, ctx, first); count == 0 {
 		t.Fatal("the fixture folded nothing, so the open obligation was never carried across a fold")
@@ -294,7 +296,6 @@ func TestCheckpointCarriesOpenObligationAcrossFold(t *testing.T) {
 	if !attempted {
 		t.Fatalf("the checkpoint states the attempts %+v, want the redrive the account still owes", wire.Attempts)
 	}
-	deliveryTestStopRetries(host)
 	if _, err := first.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(20 * time.Second)}); err != nil {
 		t.Fatalf("close the process that folded beside the obligation: %v", err)
 	}

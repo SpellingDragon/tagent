@@ -314,7 +314,7 @@ func (h *Host) Reload(ctx context.Context) (hostReloadReport, error) {
 	if outcome.Result != state.PublishUnchanged {
 		for _, change := range configChanges {
 			fact := event.ConfigChangeFor(event.AgentID(change.Agent), change.Dimension, outcome.Publication.Generation, change.description)
-			key, commitErr := h.run.commitFactChecked(ctx, fact.Event(time.Now().UTC()))
+			key, commitErr := h.run.loop.CommitFactFor(ctx, event.AgentID(change.Agent), fact.Event(time.Now().UTC()))
 			if commitErr != nil {
 				configFailed = append(configFailed, fmt.Errorf("tagent: file the %s configuration change of agent %q: %w", change.Dimension, change.Agent, commitErr))
 				dimensions[change.Agent+"|"+change.Dimension] = "held"
@@ -717,7 +717,7 @@ func bindingChangeDescription(before, after config.AgentSpec) string {
 	note("plugins", !reflect.DeepEqual(before.Plugins, after.Plugins))
 	note("task_policy", before.TaskPolicy != after.TaskPolicy)
 	note("final_round", before.FinalRound != after.FinalRound)
-	note("replay_window", before.ReplayWindow != after.ReplayWindow ||
+	note("context_window", before.ContextWindow != after.ContextWindow ||
 		before.CompressThreshold != after.CompressThreshold ||
 		before.KeepRecentTasks != after.KeepRecentTasks)
 	note("environment_block", before.EnvironmentBlock != after.EnvironmentBlock)
@@ -726,7 +726,6 @@ func bindingChangeDescription(before, after config.AgentSpec) string {
 		before.ReasoningEffort != after.ReasoningEffort)
 	note("max_tool_iterations", before.MaxToolIterations != after.MaxToolIterations)
 	note("max_calls_per_response", before.MaxCallsPerResponse != after.MaxCallsPerResponse)
-	note("long_context_tokens", before.LongContextTokens != after.LongContextTokens)
 	note("memory", !reflect.DeepEqual(before.Memory, after.Memory))
 	note("meditation", !reflect.DeepEqual(before.Meditation, after.Meditation))
 	note("file", !reflect.DeepEqual(before.File, after.File))

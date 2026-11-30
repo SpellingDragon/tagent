@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
@@ -26,16 +27,16 @@ func TestBatchCheckpointMatchesPostBatchProjection(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-batch-checkpoint"}
 	commitWindowTurns(t, ctx, run, addr, 12)
 	consumer.sessions = sessions
-	if len(consumer.pending(addr.SessionID)) < 2 {
+	if len(consumer.pending(addr)) < 2 {
 		t.Fatal("the fixture did not accumulate a multi-product batch")
 	}
-	if err := consumer.Execute(ctx, addr.SessionID); err != nil {
+	if err := consumer.Execute(ctx, addr); err != nil {
 		t.Fatalf("execute the accumulated batch: %v", err)
 	}
 	if count := countFoldProducts(t, ctx, run); count < 2 {
 		t.Fatalf("the fixture filed %d product(s), want a multi-product batch", count)
 	}
-	projection, _, carried := sessions.ProjectionOf(ctx, addr.SessionID)
+	projection, _, carried := sessions.ProjectionOf(ctx, addr)
 	if !carried {
 		t.Fatal("the batch registered no projection")
 	}
@@ -120,24 +121,27 @@ func countFoldProducts(t *testing.T, ctx context.Context, run *Run) int {
 	return count
 }
 
-// TestCompressionSummaryCutsToTheDeclaredBudget pins the cut the consumer applies to one model answer.
-//   - the recorded text answers the declared budget, not the policy default
+// TestCompressionSummaryRecordsTheWholeAnswer pins the text the consumer records from one model answer.
+//   - the answer is recorded whole, cut to no byte bound of its own
+//   - the recorded text is non-empty and reaches the product's compress_text unchanged
 //
-// 契约: docs/wiki/agent/event-flow.md#unified-compression
-func TestCompressionSummaryCutsToTheDeclaredBudget(t *testing.T) {
+// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
+func TestCompressionSummaryRecordsTheWholeAnswer(t *testing.T) {
 	ctx := context.Background()
-	gists := &fakeSummaryGist{answer: func(string) (string, error) {
-		return strings.Repeat("[11-06 12:00|gen:?] one settled decision\n", 200), nil
-	}}
-	consumer := NewCompressionConsumer(nil, nil).withSummaryGist(gists)
-	got := consumer.summarizeProduct(ctx, "session-gist", mechanicalSummary(t), 512)
-	if len(got.Entry.Content) > 512 {
-		t.Fatalf("summary carries %d bytes, want at most the declared 512", len(got.Entry.Content))
+	answer := strings.Repeat("[11-06 12:00|gen:?] one settled decision\n", 200)
+	consumer := NewCompressionConsumer(nil, nil).withSummaryGist(&fakeSummaryGist{
+		answer: func(string) (string, error) { return answer, nil },
+	})
+	got := consumer.summarizeProduct(ctx, gistFixtureChain, mechanicalSummary(t))
+	if want := strings.TrimSpace(answer); got.Entry.Content != want {
+		t.Fatalf("summary carries %d bytes, want the %d-byte answer whole: the summary holds no byte bound of its own", len(got.Entry.Content), len(want))
 	}
-	if greedy := len(strings.Repeat("[11-06 12:00|gen:?] one settled decision\n", 200)); greedy <= 512 {
-		t.Fatalf("the scripted answer carries %d bytes, want it longer than the bound the cut applies", greedy)
+	minted := event.CompressProductFor(got.Request.ID, compressionProducer, got.Entry.Key, got.Covered, got.Entry.Content)
+	filed, ok := compressProductOf(compressProductEvent(gistFixtureChain, minted, time.Now().UTC()))
+	if !ok {
+		t.Fatal("the product fact was refused, want the compress_text it records")
 	}
-	if len(gists.budgets) != 1 || gists.budgets[0] != 512 {
-		t.Fatalf("the gist face was asked under %v, want the declared 512-byte budget", gists.budgets)
+	if filed.Text != got.Entry.Content {
+		t.Fatalf("compress_text = %q, want the recorded answer %q", filed.Text, got.Entry.Content)
 	}
 }

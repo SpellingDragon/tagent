@@ -58,7 +58,7 @@ func archivedKeysForTest(segments []journalSealedSegment) []string {
 func TestIdentityReadCrossesHotAndArchive(t *testing.T) {
 	ctx := context.Background()
 	hotDir, archiveRoot, leaving, retained := archivedViewFixture(t, 3, 2)
-	kv, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the archive: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestArchiveMissingIsNamed(t *testing.T) {
 	if err := os.Remove(filepath.Join(archiveRoot, journalSegmentDirName, lost)); err != nil {
 		t.Fatalf("remove the archived segment %s: %v", lost, err)
 	}
-	kv, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the archive: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestArchiveCorruptIsNamed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
 			tc.damage(t, archiveRoot, leaving)
-			kv, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+			kv, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 			if err != nil {
 				t.Fatalf("open the journal view beside the archive: %v", err)
 			}
@@ -268,7 +268,7 @@ func TestArchiveIndexKeyDigestMismatchIsCorrupt(t *testing.T) {
 	if err := writeArchiveManifest(archiveRoot, *manifest); err != nil {
 		t.Fatalf("restate the changed index in the manifest: %v", err)
 	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the changed index: %v", err)
 	}
@@ -334,7 +334,7 @@ func TestArchiveManifestContradictsItsSegmentIsCorrupt(t *testing.T) {
 			if err := writeArchiveManifest(archiveRoot, *manifest); err != nil {
 				t.Fatalf("restate the changed segment: %v", err)
 			}
-			view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+			view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 			if err != nil {
 				t.Fatalf("open the view beside the changed %s: %v", tc.name, err)
 			}
@@ -379,7 +379,7 @@ func TestArchiveKeyDomainMismatchIsCorrupt(t *testing.T) {
 			if err := writeArchiveManifest(archiveRoot, *manifest); err != nil {
 				t.Fatalf("restate the changed key domain: %v", err)
 			}
-			view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+			view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 			if err != nil {
 				t.Fatalf("open the view beside the changed key domain: %v", err)
 			}
@@ -404,7 +404,7 @@ func TestArchiveKeyDomainMismatchIsCorrupt(t *testing.T) {
 func TestArchivedReadAnswersTheNewestStatement(t *testing.T) {
 	ctx := context.Background()
 	hotDir := t.TempDir()
-	kv, err := openJournalViewFace(hotDir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(hotDir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -437,7 +437,7 @@ func TestArchivedReadAnswersTheNewestStatement(t *testing.T) {
 	if err := shrinkHotIndexAfterArchive(hotDir, manifest); err != nil {
 		t.Fatalf("shrink the hot files after the move: %v", err)
 	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the archive: %v", err)
 	}
@@ -462,7 +462,7 @@ func TestDeletedKeyDoesNotResurrectFromArchive(t *testing.T) {
 	t.Run("hot tombstone", func(t *testing.T) {
 		hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
 		key := hotSegmentKeysForTest(int(leaving[0].id))[0]
-		view, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+		view, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 		if err != nil {
 			t.Fatalf("open the journal view beside the archive: %v", err)
 		}
@@ -485,7 +485,7 @@ func TestDeletedKeyDoesNotResurrectFromArchive(t *testing.T) {
 	})
 	t.Run("archive tombstone", func(t *testing.T) {
 		hotDir := t.TempDir()
-		kv, err := openJournalViewFace(hotDir, true, segmentTestBudget)
+		kv, err := openJournalViewFace(hotDir, true)
 		if err != nil {
 			t.Fatalf("open the journal view: %v", err)
 		}
@@ -524,7 +524,7 @@ func TestDeletedKeyDoesNotResurrectFromArchive(t *testing.T) {
 		if err := shrinkHotIndexAfterArchive(hotDir, manifest); err != nil {
 			t.Fatalf("shrink the hot files after the move: %v", err)
 		}
-		view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+		view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 		if err != nil {
 			t.Fatalf("open the archive read view: %v", err)
 		}
@@ -542,7 +542,7 @@ func TestDeletedKeyDoesNotResurrectFromArchive(t *testing.T) {
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestPrefixReadCrossesHotAndArchive(t *testing.T) {
 	hotDir, archiveRoot, leaving, retained := archivedViewFixture(t, 3, 2)
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the archive: %v", err)
 	}
@@ -571,11 +571,13 @@ func TestPrefixReadCrossesHotAndArchive(t *testing.T) {
 }
 
 // TestArchivedWalkUsesLastWriteOrderWithinOneFrame pins repeated writes in one commit.
+//   - the second cut's commit moves the first interval into the archive, so the walk below reads one tier of each
+//   - the archived repeat answers the frame's last write, and the order inside that frame stays the commit's own
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestArchivedWalkUsesLastWriteOrderWithinOneFrame(t *testing.T) {
 	hotDir, archiveRoot := t.TempDir(), t.TempDir()
-	kv, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the archive-backed journal view: %v", err)
 	}
@@ -595,11 +597,12 @@ func TestArchivedWalkUsesLastWriteOrderWithinOneFrame(t *testing.T) {
 	commit(Batch{Puts: []Pair{{Key: "checkpoint:1:1", Value: []byte("cut-one")}}})
 	commit(Batch{Puts: []Pair{{Key: "hot", Value: []byte("hot")}}})
 	commit(Batch{Puts: []Pair{{Key: "checkpoint:1:2", Value: []byte("cut-two")}}})
-	kv.mu.Lock()
-	err = kv.maintainAfterCutLocked(time.Now())
-	kv.mu.Unlock()
-	if err != nil {
-		t.Fatalf("move the oldest interval into the archive: %v", err)
+	manifest, found, err := readArchiveManifest(archiveRoot)
+	if err != nil || !found {
+		t.Fatalf("the second cut states found=%v err=%v, want the generation it moved", found, err)
+	}
+	if len(manifest.Segments) != 1 {
+		t.Fatalf("the second cut states %d segment(s), want the one interval it moved", len(manifest.Segments))
 	}
 	var order []string
 	values := map[string]string{}
@@ -620,12 +623,257 @@ func TestArchivedWalkUsesLastWriteOrderWithinOneFrame(t *testing.T) {
 	}
 }
 
+// TestArchiveReadSnapshotServesMissesUntilTheGenerationMoves pins what one read view pays for the manifest.
+//   - a second miss answers from the snapshot the first miss read, so one generation is decoded and sorted once
+//   - a cut that moves another interval into the archive is answered by the miss after it, on the view that read on both sides of the move
+//   - a named segment the generation does not state, and bytes rewritten in place under a stated path, are read again and refused
+//
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
+func TestArchiveReadSnapshotServesMissesUntilTheGenerationMoves(t *testing.T) {
+	hotDir, archiveRoot := t.TempDir(), t.TempDir()
+	view, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
+	if err != nil {
+		t.Fatalf("open the archive-backed journal view: %v", err)
+	}
+	t.Cleanup(func() { view.Close() })
+	commit := func(batch Batch) {
+		t.Helper()
+		if err := view.Commit(context.Background(), batch); err != nil {
+			t.Fatalf("commit the test interval: %v", err)
+		}
+	}
+	snapshotOf := func() *archiveManifestSnapshot {
+		t.Helper()
+		view.mu.Lock()
+		defer view.mu.Unlock()
+		return view.archive.snapshot
+	}
+	commit(Batch{Puts: []Pair{
+		{Key: "archived-a", Value: []byte("a")},
+		{Key: "archived-b", Value: []byte("b")},
+	}})
+	commit(Batch{Puts: []Pair{{Key: "checkpoint:1:1", Value: []byte("cut-one")}}})
+	commit(Batch{Puts: []Pair{{Key: "archived-later", Value: []byte("later")}}})
+	commit(Batch{Puts: []Pair{{Key: "checkpoint:1:2", Value: []byte("cut-two")}}})
+	manifest, found, err := readArchiveManifest(archiveRoot)
+	if err != nil || !found || len(manifest.Segments) != 1 {
+		t.Fatalf("the second cut states found=%v segments=%+v err=%v, want the one interval it moved", found, manifest, err)
+	}
+	if value, held := readOne(t, view, "archived-a"); !held || !bytes.Equal(value, []byte("a")) {
+		t.Fatalf("the archived read of the moved interval = (%q, %t), want its committed bytes", value, held)
+	}
+	first := snapshotOf()
+	if first == nil || first.manifest == nil {
+		t.Fatalf("the miss of an archived key holds the snapshot %+v, want the generation it read", first)
+	}
+	if value, held := readOne(t, view, "archived-b"); !held || !bytes.Equal(value, []byte("b")) {
+		t.Fatalf("the second archived read = (%q, %t), want its committed bytes", value, held)
+	}
+	if second := snapshotOf(); second != first {
+		t.Fatalf("the second miss read the snapshot %+v beside the %+v its predecessor read, want the same generation read once: a repeated miss decodes and sorts no manifest a read before it already decoded", second, first)
+	}
+
+	commit(Batch{Puts: []Pair{{Key: "archived-last", Value: []byte("last")}}})
+	commit(Batch{Puts: []Pair{{Key: "checkpoint:1:3", Value: []byte("cut-three")}}})
+	if value, held := readOne(t, view, "archived-later"); !held || !bytes.Equal(value, []byte("later")) {
+		t.Fatalf("the read of the key the later generation moved = (%q, %t), want its committed bytes: the live view answered the generation behind the move", value, held)
+	}
+	moved := snapshotOf()
+	if moved == first {
+		t.Fatalf("the read after the move served the snapshot read before it, want the generation the maintenance stated")
+	}
+	if moved.manifest == nil || moved.manifest.Generation <= first.manifest.Generation {
+		t.Fatalf("the snapshot after the move states %+v beside the %+v before it, want a later generation", moved.manifest, first.manifest)
+	}
+	if len(moved.segments) <= len(first.segments) {
+		t.Fatalf("the snapshot after the move states %d segment(s) beside the %d before it, want the interval the maintenance archived", len(moved.segments), len(first.segments))
+	}
+
+	stranger := filepath.Join(archiveRoot, journalSegmentDirName, journalSegmentNameOf(9999))
+	if err := os.WriteFile(stranger, []byte("no statement carries this segment"), 0o600); err != nil {
+		t.Fatalf("state a segment file the generation does not: %v", err)
+	}
+	pairs, err := view.Read(context.Background(), Fetch{Key: "archived-a"})
+	if !errors.Is(err, ErrArchiveCorrupt) || len(pairs) != 0 {
+		t.Fatalf("the read beside a named segment the generation does not state = (%+v, %v), want ErrArchiveCorrupt: the snapshot served the generation the directory contradicts", pairs, err)
+	}
+	if err := os.Remove(stranger); err != nil {
+		t.Fatalf("remove the segment file the generation does not state: %v", err)
+	}
+	if value, held := readOne(t, view, "archived-a"); !held || !bytes.Equal(value, []byte("a")) {
+		t.Fatalf("the read beside the generation the directory states again = (%q, %t), want its committed bytes", value, held)
+	}
+
+	for _, name := range []string{archiveManifestAName, archiveManifestBName} {
+		if err := os.WriteFile(filepath.Join(archiveRoot, name), []byte("no manifest generation"), 0o600); err != nil {
+			t.Fatalf("rewrite the manifest slot %s in place: %v", name, err)
+		}
+	}
+	pairs, err = view.Read(context.Background(), Fetch{Key: "archived-a"})
+	if !errors.Is(err, ErrArchiveCorrupt) || len(pairs) != 0 {
+		t.Fatalf("the read after the slots were rewritten in place = (%+v, %v), want ErrArchiveCorrupt: the snapshot served the generation the path no longer states", pairs, err)
+	}
+}
+
+// TestArchiveReadSnapshotServesIndexesUntilTheFileChanges pins what one read view pays for segment indexes.
+//   - a second miss answers from the index the first miss verified, so bytes rewritten with the identity they had serve the entries already checked
+//   - an index rewritten under a stated path answers the read after it by name: ErrArchiveCorrupt, never an unstated key and never a missing segment
+//   - a generation that moves another interval into the archive drops the index of the generation before it and verifies the one it states
+//
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
+func TestArchiveReadSnapshotServesIndexesUntilTheFileChanges(t *testing.T) {
+	ctx := context.Background()
+	indexesOf := func(view *journalKV) map[string]archiveIndexSnapshot {
+		t.Helper()
+		view.mu.Lock()
+		defer view.mu.Unlock()
+		held := make(map[string]archiveIndexSnapshot, len(view.archive.indexes))
+		for segmentID, snapshot := range view.archive.indexes {
+			held[segmentID] = snapshot
+		}
+		return held
+	}
+	t.Run("repeated miss", func(t *testing.T) {
+		hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
+		view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
+		if err != nil {
+			t.Fatalf("open the journal view beside the archive: %v", err)
+		}
+		t.Cleanup(func() { view.Close() })
+		segmentID := journalSegmentLabelOf(leaving[0].id)
+		keys := hotSegmentKeysForTest(int(leaving[0].id))
+		if value, held := readOne(t, view, keys[0]); !held || !bytes.Equal(value, hotValueForTest(keys[0])) {
+			t.Fatalf("the archived read of %q = (%q, %t), want its committed bytes", keys[0], value, held)
+		}
+		verified, stated := indexesOf(view)[segmentID]
+		if !stated || len(verified.entries) != len(keys) {
+			t.Fatalf("the miss verified the index snapshot %+v of %s with %d entr(ies), want the generation to hold the %d entries the interval states",
+				verified, segmentID, len(verified.entries), len(keys))
+		}
+		indexPath := archivedIndexPathForTest(t, archiveRoot, segmentID)
+		stat, err := os.Stat(indexPath)
+		if err != nil {
+			t.Fatalf("stat the archived index: %v", err)
+		}
+		flipByteAt(t, indexPath, journalFrameHeaderBytes+8)
+		if err := os.Chtimes(indexPath, stat.ModTime(), stat.ModTime()); err != nil {
+			t.Fatalf("restate the write time of the archived index: %v", err)
+		}
+		if value, held := readOne(t, view, keys[1]); !held || !bytes.Equal(value, hotValueForTest(keys[1])) {
+			t.Fatalf("the second archived read = (%q, %t), want its committed bytes: the read after the first one verified and decoded the index over bytes it already checked", value, held)
+		}
+	})
+	t.Run("changed bytes", func(t *testing.T) {
+		hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
+		view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
+		if err != nil {
+			t.Fatalf("open the journal view beside the archive: %v", err)
+		}
+		t.Cleanup(func() { view.Close() })
+		segmentID := journalSegmentLabelOf(leaving[0].id)
+		keys := hotSegmentKeysForTest(int(leaving[0].id))
+		if value, held := readOne(t, view, keys[0]); !held || !bytes.Equal(value, hotValueForTest(keys[0])) {
+			t.Fatalf("the archived read of %q = (%q, %t), want its committed bytes", keys[0], value, held)
+		}
+		indexPath := archivedIndexPathForTest(t, archiveRoot, segmentID)
+		if err := os.WriteFile(indexPath, []byte("no index this build places"), 0o600); err != nil {
+			t.Fatalf("rewrite the archived index under its stated path: %v", err)
+		}
+		pairs, err := view.Read(ctx, Fetch{Key: keys[1]})
+		if !errors.Is(err, ErrArchiveCorrupt) || len(pairs) != 0 {
+			t.Fatalf("the read after the index was rewritten = (%+v, %v), want ErrArchiveCorrupt: the snapshot served entries it verified over bytes the path no longer holds", pairs, err)
+		}
+		if errors.Is(err, ErrArchiveMissing) || errors.Is(err, ErrOriginalMissing) {
+			t.Fatalf("the read after the index was rewritten = %v, want the corruption named alone", err)
+		}
+	})
+	t.Run("new generation", func(t *testing.T) {
+		hotDir, archiveRoot := t.TempDir(), t.TempDir()
+		view, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
+		if err != nil {
+			t.Fatalf("open the archive-backed journal view: %v", err)
+		}
+		t.Cleanup(func() { view.Close() })
+		commit := func(batch Batch) {
+			t.Helper()
+			if err := view.Commit(ctx, batch); err != nil {
+				t.Fatalf("commit the test interval: %v", err)
+			}
+		}
+		commit(Batch{Puts: []Pair{
+			{Key: "archived-a", Value: []byte("a")},
+			{Key: "archived-b", Value: []byte("b")},
+		}})
+		commit(Batch{Puts: []Pair{{Key: "checkpoint:1:1", Value: []byte("cut-one")}}})
+		commit(Batch{Puts: []Pair{{Key: "archived-later", Value: []byte("later")}}})
+		commit(Batch{Puts: []Pair{{Key: "checkpoint:1:2", Value: []byte("cut-two")}}})
+		manifest, found, err := readArchiveManifest(archiveRoot)
+		if err != nil || !found || len(manifest.Segments) != 1 {
+			t.Fatalf("the second cut states found=%v segments=%+v err=%v, want the one interval it moved", found, manifest, err)
+		}
+		first := manifest.Segments[0].SegmentID
+		if value, held := readOne(t, view, "archived-a"); !held || !bytes.Equal(value, []byte("a")) {
+			t.Fatalf("the read of the archived key = (%q, %t), want its committed bytes", value, held)
+		}
+		if held := indexesOf(view); len(held) != 1 {
+			t.Fatalf("the miss states the index snapshots %+v, want the one index the generation states", held)
+		}
+		commit(Batch{Puts: []Pair{{Key: "archived-last", Value: []byte("last")}}})
+		commit(Batch{Puts: []Pair{{Key: "checkpoint:1:3", Value: []byte("cut-three")}}})
+		if value, held := readOne(t, view, "archived-later"); !held || !bytes.Equal(value, []byte("later")) {
+			t.Fatalf("the read of the key the later generation moved = (%q, %t), want its committed bytes", value, held)
+		}
+		moved, found, err := readArchiveManifest(archiveRoot)
+		if err != nil || !found || len(moved.Segments) != 2 {
+			t.Fatalf("the third cut states found=%v segments=%+v err=%v, want the two intervals the move left", found, moved, err)
+		}
+		next := ""
+		for _, segment := range moved.Segments {
+			if segment.SegmentID != first {
+				next = segment.SegmentID
+			}
+		}
+		if next == "" {
+			t.Fatalf("the later generation states the segments %+v beside the %q before it, want the interval it moved", moved.Segments, first)
+		}
+		held := indexesOf(view)
+		if _, stated := held[first]; stated {
+			t.Fatalf("the read after the move kept the index snapshot of %s, want the indexes of the generation before it dropped: an index is verified against the manifest that states it", first)
+		}
+		if _, stated := held[next]; !stated {
+			t.Fatalf("the read after the move states the index snapshots %+v, want the index of %s it verified", held, next)
+		}
+	})
+}
+
+// archivedIndexPathForTest answers the file the manifest states as the index of one
+// archived segment.
+func archivedIndexPathForTest(t *testing.T, archiveRoot, segmentID string) string {
+	t.Helper()
+	manifest, stated, err := readArchiveManifest(archiveRoot)
+	if err != nil || !stated {
+		t.Fatalf("read the archive manifest = stated=%t err=%v", stated, err)
+	}
+	for _, segment := range manifest.Segments {
+		if segment.SegmentID != segmentID {
+			continue
+		}
+		path, err := archiveIndexPathOf(archiveRoot, segment)
+		if err != nil {
+			t.Fatalf("locate the index of %s: %v", segmentID, err)
+		}
+		return path
+	}
+	t.Fatalf("the manifest states no segment %q", segmentID)
+	return ""
+}
+
 // TestArchiveVerificationFollowsStatSignature pins digest revalidation after a segment stat change.
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestArchiveVerificationFollowsStatSignature(t *testing.T) {
 	hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the archive: %v", err)
 	}
@@ -672,7 +920,7 @@ func TestArchiveVerificationFollowsStatSignature(t *testing.T) {
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestArchiveVerificationFollowsManifestDigest(t *testing.T) {
 	hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the archive: %v", err)
 	}
@@ -714,6 +962,155 @@ func flipByteAt(t *testing.T, path string, at int64) {
 	}
 }
 
+// TestArchiveReadServesStagedCopiesBeforeTheMoveNamesThem pins the window between the statement a move writes and the names it takes.
+//   - the point read, the key listing and the walk answer from the staged copies, verified against the statement as the named files are
+//   - the reads after the move takes those names answer the same bytes
+//   - a staged copy whose bytes contradict the statement is ErrArchiveCorrupt, never served
+//   - a staged copy withdrawn beside the absent final name is ErrArchiveMissing, never served as the bytes it holds
+//
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
+func TestArchiveReadServesStagedCopiesBeforeTheMoveNamesThem(t *testing.T) {
+	ctx := context.Background()
+	takeStage := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Rename(path, path+journalSegmentTempSuffix); err != nil {
+			t.Fatalf("take the staged name beside %s: %v", path, err)
+		}
+	}
+	takeName := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Rename(path+journalSegmentTempSuffix, path); err != nil {
+			t.Fatalf("take the final name %s: %v", path, err)
+		}
+	}
+	statedFilesOf := func(t *testing.T, archiveRoot string) (segmentPath, indexPath string) {
+		t.Helper()
+		manifest, stated, err := readArchiveManifest(archiveRoot)
+		if err != nil || !stated || len(manifest.Segments) != 1 {
+			t.Fatalf("read the stated generation: stated=%t segments=%+v err=%v", stated, manifest, err)
+		}
+		indexPath, err = archiveIndexPathOf(archiveRoot, manifest.Segments[0])
+		if err != nil {
+			t.Fatalf("locate the index the generation states: %v", err)
+		}
+		return archiveSegmentPathOf(archiveRoot, manifest.Segments[0].SegmentID), indexPath
+	}
+	t.Run("stated before the names are taken", func(t *testing.T) {
+		hotDir, archiveRoot, leaving, retained := archivedViewFixture(t, 2, 1)
+		segmentPath, indexPath := statedFilesOf(t, archiveRoot)
+		takeStage(t, segmentPath)
+		takeStage(t, indexPath)
+		for _, path := range []string{segmentPath, indexPath} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the final name %s stands beside the staged copy: %v", path, err)
+			}
+		}
+		view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
+		if err != nil {
+			t.Fatalf("open the journal view inside the move: %v", err)
+		}
+		t.Cleanup(func() { view.Close() })
+		keys := hotSegmentKeysForTest(int(leaving[0].id))
+		for _, key := range keys {
+			if value, held := readOne(t, view, key); !held || !bytes.Equal(value, hotValueForTest(key)) {
+				t.Fatalf("the read of the staged key %q = (%q, %t), want the bytes its commit wrote", key, value, held)
+			}
+		}
+		listed, err := view.Keys(ctx, "")
+		if err != nil {
+			t.Fatalf("list the keys inside the move: %v", err)
+		}
+		want := append(archivedKeysForTest(leaving), archivedKeysForTest(retained)...)
+		if want = append(want, "open-a", "open-b"); !equalStringSets(listed, want) {
+			t.Fatalf("the key listing inside the move = %v, want the %v both tiers state", listed, want)
+		}
+		walked := map[string]string{}
+		if err := view.EachCommittedNewestFirst(ctx, func(key string, value []byte) (bool, error) {
+			walked[key] = string(value)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("walk the staged interval: %v", err)
+		}
+		for _, key := range keys {
+			if walked[key] != string(hotValueForTest(key)) {
+				t.Fatalf("the walk inside the move answered %q = %q, want the bytes its commit wrote", key, walked[key])
+			}
+		}
+		takeName(t, segmentPath)
+		takeName(t, indexPath)
+		for _, key := range keys {
+			if value, held := readOne(t, view, key); !held || !bytes.Equal(value, hotValueForTest(key)) {
+				t.Fatalf("the read of %q after the move named its files = (%q, %t), want the same bytes", key, value, held)
+			}
+		}
+		if listed, err := view.Keys(ctx, ""); err != nil || len(listed) != len(want) {
+			t.Fatalf("the key listing after the move = (%v, %v), want the %d keys it listed inside it", listed, err, len(want))
+		}
+	})
+	t.Run("staged segment contradicts its statement", func(t *testing.T) {
+		hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
+		segmentPath, _ := statedFilesOf(t, archiveRoot)
+		takeStage(t, segmentPath)
+		staged := segmentPath + journalSegmentTempSuffix
+		flipByteAt(t, staged, fileSizeForTest(t, staged)/2)
+		view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
+		if err != nil {
+			t.Fatalf("open the journal view beside the changed staged copy: %v", err)
+		}
+		t.Cleanup(func() { view.Close() })
+		key := hotSegmentKeysForTest(int(leaving[0].id))[0]
+		pairs, err := view.Read(ctx, Fetch{Key: key})
+		if !errors.Is(err, ErrArchiveCorrupt) || len(pairs) != 0 {
+			t.Fatalf("the read beside a staged copy of other bytes = (%+v, %v), want ErrArchiveCorrupt", pairs, err)
+		}
+		if errors.Is(err, ErrArchiveMissing) || errors.Is(err, ErrOriginalMissing) {
+			t.Fatalf("the read beside a staged copy of other bytes = %v, want the corruption named alone", err)
+		}
+	})
+	t.Run("staged segment withdrawn", func(t *testing.T) {
+		hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
+		segmentPath, _ := statedFilesOf(t, archiveRoot)
+		takeStage(t, segmentPath)
+		if err := os.Remove(segmentPath + journalSegmentTempSuffix); err != nil {
+			t.Fatalf("withdraw the staged segment: %v", err)
+		}
+		view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
+		if err != nil {
+			t.Fatalf("open the journal view beside the withdrawn staged segment: %v", err)
+		}
+		t.Cleanup(func() { view.Close() })
+		key := hotSegmentKeysForTest(int(leaving[0].id))[0]
+		pairs, err := view.Read(ctx, Fetch{Key: key})
+		if !errors.Is(err, ErrArchiveMissing) || len(pairs) != 0 {
+			t.Fatalf("the read beside the withdrawn staged segment = (%+v, %v), want ErrArchiveMissing", pairs, err)
+		}
+		if errors.Is(err, ErrArchiveCorrupt) || errors.Is(err, ErrOriginalMissing) {
+			t.Fatalf("the read beside the withdrawn staged segment = %v, want the missing name alone", err)
+		}
+	})
+	t.Run("staged index withdrawn", func(t *testing.T) {
+		hotDir, archiveRoot, leaving, _ := archivedViewFixture(t, 2, 1)
+		_, indexPath := statedFilesOf(t, archiveRoot)
+		takeStage(t, indexPath)
+		if err := os.Remove(indexPath + journalSegmentTempSuffix); err != nil {
+			t.Fatalf("withdraw the staged index: %v", err)
+		}
+		view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
+		if err != nil {
+			t.Fatalf("open the journal view beside the withdrawn staged index: %v", err)
+		}
+		t.Cleanup(func() { view.Close() })
+		key := hotSegmentKeysForTest(int(leaving[0].id))[0]
+		pairs, err := view.Read(ctx, Fetch{Key: key})
+		if !errors.Is(err, ErrArchiveMissing) || len(pairs) != 0 {
+			t.Fatalf("the read beside the withdrawn staged index = (%+v, %v), want ErrArchiveMissing", pairs, err)
+		}
+		if errors.Is(err, ErrArchiveCorrupt) || errors.Is(err, ErrOriginalMissing) {
+			t.Fatalf("the read beside the withdrawn staged index = %v, want the missing name alone", err)
+		}
+	})
+}
+
 // TestKeyListingReadsArchiveIndexesNotValues pins what a key listing pays for.
 //   - The listing states archived keys while their record bytes fail checksums.
 //   - A point read still names that corruption, proving the listing read no value.
@@ -747,7 +1144,7 @@ func TestKeyListingReadsArchiveIndexesNotValues(t *testing.T) {
 	if err := writeArchiveManifest(archiveRoot, *manifest); err != nil {
 		t.Fatalf("restate the damaged segment in the manifest: %v", err)
 	}
-	view, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	view, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the journal view beside the archive: %v", err)
 	}

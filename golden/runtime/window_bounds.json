@@ -2,31 +2,77 @@
   "schema_version": 1,
   "adr": "docs/adr/0006-three-hooks-is-the-core-iteration-principle.md",
   "user_ruling": "restart-recovery-optimization r31/r34",
-  "reason": "Every window, budget, policy and mechanism constant in the declaration and product surface is registered once. A new declaration key that names a window/budget/policy must add a reviewed entry before it can pass; a mechanism constant can never be a declaration key. The checker has no auto-write mode.",
+  "reason": "Every window, output budget, policy and mechanism constant of the declaration and product surface is registered once, and the registry is a frozen allowlist: frozen.bounds is the key set at freeze time, so an entry outside it is refused unless raises states the same name with an independent need and a counterfactual, and a raise that names no entry is refused. guarded_files names the files that decide when a checkpoint is due, which interval a cut seals and what moves into the archive; their numeric constants are frozen beside the top-level numeric fields of AgentSpec and StorageConfig. The frozen key set is bounded by the ceiling the checker states (scripts/gates/check_window_bounds.py FROZEN_BOUNDS): frozen.bounds may narrow it and may never widen it, so a key frozen in this file alone is red even beside a raise. The baseline lives in this file and in that ceiling, never in the previous commit, and the checker has no auto-write mode.",
   "classes": {
-    "window": "回放窗：唯一外部窗口输入（replay_window）",
-    "budget": "预算面：请求预算门窗口（context_window，唯一来源，未声明则门闭）与输出限（max_tokens，未声明=0=不预留）",
-    "policy": "策略面：可调的压缩、保留与长上下文审批策略",
+    "window": "容量窗：唯一外部容量输入（context_window，部署声明的 provider 输入容量）",
+    "budget": "预算面：输出限（max_tokens，未声明=0=不预留），自有量，不由容量窗派生",
+    "policy": "策略面：可调的压缩与保留策略",
     "constant": "机制常量：换算、页界、算法与内存/缓存上限，不可声明"
   },
-  "bounds": [
+  "frozen": {
+    "bounds": [
+      "BudgetCharsPerToken",
+      "DefaultAgeKeepRecent",
+      "DefaultAgeVolumeThreshold",
+      "DefaultCaptureBudgetBytes",
+      "DefaultCompressThreshold",
+      "DefaultKeepRecentTasks",
+      "DefaultLimit",
+      "MinCaptureBudgetBytes",
+      "RRFRankConstant",
+      "budgetCharsPerToken",
+      "compress_threshold",
+      "context_window",
+      "keep_recent_tasks",
+      "max_tokens",
+      "noWindowResidentFacts",
+      "segmentCacheBudgetBytes"
+    ],
+    "numeric_fields": [
+      {
+        "struct": "AgentSpec",
+        "fields": [
+          "CompressThreshold",
+          "ContextWindow",
+          "KeepRecentTasks",
+          "MaxCallsPerResponse",
+          "MaxTokens",
+          "MaxToolIterations",
+          "Temperature"
+        ]
+      },
+      {
+        "struct": "StorageConfig",
+        "fields": []
+      }
+    ]
+  },
+  "guarded_files": [
     {
-      "id": "replay-window",
-      "class": "window",
-      "name": "replay_window",
-      "kind": "config_key",
-      "file": "api/config/decode.go",
-      "source": "external: the model window",
-      "reason": "唯一的回放窗：折叠节奏与恢复窗口都由它决定。"
+      "file": "assembly/checkpoint.go",
+      "numeric": []
     },
     {
+      "file": "memory/ledger/journal_kv.go",
+      "numeric": []
+    },
+    {
+      "file": "memory/ledger/archive.go",
+      "numeric": [
+        "archiveManifestVersion"
+      ]
+    }
+  ],
+  "raises": [],
+  "bounds": [
+    {
       "id": "provider-window",
-      "class": "budget",
+      "class": "window",
       "name": "context_window",
       "kind": "config_key",
       "file": "api/config/decode.go",
-      "source": "declared; no default — the budget gate opens only when context_window > 0",
-      "reason": "预算面：请求预算门的唯一窗口来源（裁定乙）。未声明则门闭、整包发送，不再从回放窗派生缺省。与回放窗刻意解耦（smoke 入口 = 2×回放窗；合并会先撞预算，见 r32 的 1519/1500）。"
+      "source": "external: the provider window's input capacity, declared by the deployment",
+      "reason": "唯一容量窗：会话容量声明，折叠分母与装配上限都读它；未声明则容量为零、无折叠可判。它是部署声明的 provider 输入容量，不由本树任何旋钮派生。"
     },
     {
       "id": "output-limit",
@@ -35,7 +81,7 @@
       "kind": "config_key",
       "file": "api/config/decode.go",
       "source": "declared, defaults to 0 (no output limit)",
-      "reason": "预算面：输出限，经 decorate 发给 provider 的 GenerationConfig.MaxTokens，并从输入预算扣除（input_budget = context_window − max_tokens）。未声明=0=不预留。"
+      "reason": "预算面：输出限，经 decorate 发给 provider 的 GenerationConfig.MaxTokens；未声明=0=不预留。它是输出侧的自有量，不从容量窗派生。"
     },
     {
       "id": "compress-threshold",
@@ -44,7 +90,7 @@
       "kind": "config_key",
       "file": "api/config/decode.go",
       "source": "declared, defaults to DefaultCompressThreshold",
-      "reason": "策略面：何时开始折叠，决定压缩程度，可调。"
+      "reason": "策略面：折叠开始的位置（占容量窗的比例），决定压缩程度，可调。"
     },
     {
       "id": "keep-recent-tasks",
@@ -54,24 +100,6 @@
       "file": "api/config/decode.go",
       "source": "declared, defaults to DefaultKeepRecentTasks",
       "reason": "策略面：最新段保留多少原样，决定压缩程度，可调。"
-    },
-    {
-      "id": "summary-budget-bytes",
-      "class": "policy",
-      "name": "summary_budget_bytes",
-      "kind": "config_key",
-      "file": "api/config/decode.go",
-      "source": "declared, defaults to DefaultSummaryBudgetBytes",
-      "reason": "策略面：老带摘要正文的字节上界，机械折与模型摘要同受此界，可调。"
-    },
-    {
-      "id": "long-context-tokens",
-      "class": "policy",
-      "name": "long_context_tokens",
-      "kind": "config_key",
-      "file": "api/config/decode.go",
-      "source": "declared, defaults to DefaultLongContextTokens",
-      "reason": "策略面：长上下文审批档。它是模型开始退化的位置，不是窗口派生量。"
     },
     {
       "id": "compress-threshold-default",
@@ -87,22 +115,6 @@
       "name": "DefaultKeepRecentTasks",
       "kind": "const",
       "file": "api/config/defaults.go",
-      "reason": "策略缺省值。"
-    },
-    {
-      "id": "summary-budget-default",
-      "class": "constant",
-      "name": "DefaultSummaryBudgetBytes",
-      "kind": "const",
-      "file": "api/config/defaults.go",
-      "reason": "策略缺省值。"
-    },
-    {
-      "id": "long-context-default",
-      "class": "constant",
-      "name": "DefaultLongContextTokens",
-      "kind": "const",
-      "file": "runtime/agent/fuse.go",
       "reason": "策略缺省值。"
     },
     {
@@ -122,22 +134,6 @@
       "reason": "折叠计划读不到体积阈值时的兜底。"
     },
     {
-      "id": "age-summary-text-limit",
-      "class": "constant",
-      "name": "DefaultAgeSummaryTextLimit",
-      "kind": "const",
-      "file": "memory/replay/age_segments.go",
-      "reason": "策略缺省值：折叠计划读不到声明预算时的兜底界；界本身由 summary_budget_bytes 声明。超界的最老行退化为按 key 引用，摘要体积不随它所压缩的历史增长。"
-    },
-    {
-      "id": "age-summary-drop-reserve",
-      "class": "constant",
-      "name": "ageSummaryDropReserve",
-      "kind": "const",
-      "file": "memory/replay/age_segments.go",
-      "reason": "机制常量：摘要正文里 covered-by-key 标记占用的字节预留，保证正文不超上界。"
-    },
-    {
       "id": "chars-per-token",
       "class": "constant",
       "name": "BudgetCharsPerToken",
@@ -146,12 +142,20 @@
       "reason": "token 与字符的唯一换算常量。"
     },
     {
+      "id": "chars-per-token-alias",
+      "class": "constant",
+      "name": "budgetCharsPerToken",
+      "kind": "const",
+      "file": "memory/replay/replay_budget.go",
+      "reason": "换算常量的非导出源值，BudgetCharsPerToken 的别名。"
+    },
+    {
       "id": "fallback-resident-facts",
       "class": "constant",
       "name": "noWindowResidentFacts",
       "kind": "const",
       "file": "assembly/facts.go",
-      "reason": "无回放窗会话链的兜底常驻条数：不折的链没有带界，只能按这个机制常量保留；带窗链的常驻由投影边界决定。"
+      "reason": "无容量窗会话链的兜底常驻条数：不折的链没有带界，只能按这个机制常量保留；带窗链的常驻由投影边界决定。"
     },
     {
       "id": "segment-cache-budget",
@@ -170,6 +174,14 @@
       "reason": "轨迹捕获常驻预算（64MB），机制常量。"
     },
     {
+      "id": "capture-budget-min",
+      "class": "constant",
+      "name": "MinCaptureBudgetBytes",
+      "kind": "const",
+      "file": "features/rl/capture_wiring.go",
+      "reason": "捕获预算的下界（1MB），机制常量。"
+    },
+    {
       "id": "page-limit",
       "class": "constant",
       "name": "DefaultLimit",
@@ -184,56 +196,6 @@
       "kind": "const",
       "file": "memory/search/fusion.go",
       "reason": "RRF 秩常数，算法常量。"
-    },
-    {
-      "id": "capture-budget-min",
-      "class": "constant",
-      "name": "MinCaptureBudgetBytes",
-      "kind": "const",
-      "file": "features/rl/capture_wiring.go",
-      "reason": "捕获预算的下界（1MB），机制常量。"
-    },
-    {
-      "id": "chars-per-token-alias",
-      "class": "constant",
-      "name": "budgetCharsPerToken",
-      "kind": "const",
-      "file": "memory/replay/replay_budget.go",
-      "reason": "换算常量的非导出源值，BudgetCharsPerToken 的别名。"
-    },
-    {
-      "id": "budget-message-overhead",
-      "class": "constant",
-      "name": "budgetMessageOverheadTokens",
-      "kind": "const",
-      "file": "runtime/agent/request_assembly.go",
-      "reason": "请求预算计量里每条消息的固定开销（token）。长上下文熔断的近似计量不另立字节数：它按 chars-per-token 登记的换算比反向导出字节framing（runtime/agent/fuse.go 的 messageOverheadBytes 是派生常量），两处计量因此只有这一份登记。"
-    },
-    {
-      "id": "budget-tool-call-overhead",
-      "class": "constant",
-      "name": "budgetToolCallOverheadTokens",
-      "kind": "const",
-      "file": "runtime/agent/request_assembly.go",
-      "reason": "请求预算计量里每次工具调用的固定开销（token）。"
-    },
-    {
-      "id": "checkpoint-cadence",
-      "class": "constant",
-      "name": "CheckpointCommitInterval",
-      "kind": "const",
-      "file": "assembly/checkpoint.go",
-      "source": "mechanism: the framework checkpoint cadence",
-      "reason": "checkpoint 节奏常量：每 N 条提交落一条 checkpoint。与回放窗口刻意解耦——窗口决定请求带多少材料，节奏只决定恢复 checkpoint 的新鲜度；数量级取 64 使 boot 回放增量远小于窗口。"
-    },
-    {
-      "id": "checkpoint-period",
-      "class": "constant",
-      "name": "CheckpointPeriod",
-      "kind": "const",
-      "file": "assembly/checkpoint.go",
-      "source": "mechanism: the framework checkpoint period",
-      "reason": "checkpoint 周期常量：安静链仍按墙钟补一条 checkpoint，避免最后一条提交远落后于读它的 boot。"
     }
   ]
 }

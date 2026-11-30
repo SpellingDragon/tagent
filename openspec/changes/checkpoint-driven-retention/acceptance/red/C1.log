@@ -1,0 +1,28 @@
+command: bash -c 'go test ./memory/ledger -run "TestCheckpointBatchSealsWithoutBudget|TestArchiveMovesAllButNewestSealedInterval|TestOrdinaryIndexedKeyDoesNotSealSegment|TestSealFailureKeepsCommittedValuePublished|TestCutCommitMaintainsLiveJournal|TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred|TestCommitDuringPendingMaintenanceIsRejectedByName" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./memory/ledger ./assembly && go test ./memory/ledger -run 'TestCheckpointBatchSealsWithoutBudget|TestArchiveMovesAllButNewestSealedInterval|TestOrdinaryIndexedKeyDoesNotSealSegment|TestSealFailureKeepsCommittedValuePublished|TestCutCommitMaintainsLiveJournal|TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred|TestCommitDuringPendingMaintenanceIsRejectedByName' -count=1 -v && go test ./assembly -run '^TestCommitCutDrivesArchiveAndShrink$|^TestHotLogPlateausAcrossGenerationsAndOldFactsStayReadable$|^TestSegmentRotationSealsAfterACutCommit$|^TestRecoveryEntriesPreserveStateAndObligations$|^TestBootQuantityProbesReadTheRealBoot$|^TestSymptomAnchorBootCostFlatAcrossGenerations$' -count=1 -v`，且 `git grep -n -w -E 'hotLogMaxBytes|cutRequested|hotOverBudget|archiveMovableAt|HotLogMaxBytes|ArchiveMaxAge|HotLogCutRequested|HotLogOverBudget' -- 'memory/ledger/*.go' 'assembly/checkpoint.go'` 非测试零命中；α⁺ `TestCheckpointBatchSealsWithoutBudget`（新增）、`TestArchiveMovesAllButNewestSealedInterval`（新增）、`TestCommitCutDrivesArchiveAndShrink`（既有，改写）；α⁻ `TestSealFailureKeepsCommittedValuePublished`（封段失败值仍已发布并报 `ErrCommitUncertain`）、`TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred`（新增）、`TestCommitDuringPendingMaintenanceIsRejectedByName`（新增；pending 期间普通 Commit 具名拒绝）；αᶜ `TestCutCommitMaintainsLiveJournal`（改写为“checkpoint 批封段并在同一提交内完成搬迁与收缩”）
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestArchiveMovesAllButNewestSealedInterval
+    archive_test.go:299: the cuts state found=false err=<nil>, want the generation they moved
+--- FAIL: TestArchiveMovesAllButNewestSealedInterval (0.06s)
+=== RUN   TestCutCommitMaintainsLiveJournal
+    journal_kv_test.go:110: the second cut states found=false err=<nil>, want the generation it moved
+--- FAIL: TestCutCommitMaintainsLiveJournal (0.05s)
+=== RUN   TestSealFailureKeepsCommittedValuePublished
+    journal_kv_test.go:585: commit beside a failed seal = <nil>, want ErrCommitUncertain
+--- FAIL: TestSealFailureKeepsCommittedValuePublished (0.03s)
+=== RUN   TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred
+    journal_kv_test.go:995: the cuts state found=false err=<nil>, want the generation they moved
+--- FAIL: TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred (0.05s)
+=== RUN   TestCommitDuringPendingMaintenanceIsRejectedByName
+    journal_kv_test.go:1049: the cuts state found=false err=<nil>, want the generation they moved
+--- FAIL: TestCommitDuringPendingMaintenanceIsRejectedByName (0.05s)
+=== RUN   TestOrdinaryIndexedKeyDoesNotSealSegment
+--- PASS: TestOrdinaryIndexedKeyDoesNotSealSegment (0.03s)
+=== RUN   TestCheckpointBatchSealsWithoutBudget
+    journal_segment_test.go:436: the checkpoint batch stated the segments [], want the one interval it closed
+--- FAIL: TestCheckpointBatchSealsWithoutBudget (0.03s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/memory/ledger	0.815s
+FAIL
+1 failed

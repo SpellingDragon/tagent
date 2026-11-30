@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
@@ -32,46 +31,57 @@ const secondWriterSlot = 1
 // secondWriterAdmitted marks a child process whose open of the root succeeded.
 const secondWriterAdmitted = "admitted"
 
-// TestOpenTierRefusesHalfArchiveConfig pins the public tier's archive declaration gate.
+// TestOpenTierRefusesArchiveRootEqualToPath pins the archive declaration gate.
 //
 // 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
-func TestOpenTierRefusesHalfArchiveConfig(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		set  func(*StorageConfig)
-	}{
-		{name: "budget without root", set: func(c *StorageConfig) { c.HotLogMaxBytes = 1 }},
-		{name: "root without budget", set: func(c *StorageConfig) {
-			c.WriteRights = true
-			c.ArchiveRoot = t.TempDir()
-		}},
-		{name: "age without root", set: func(c *StorageConfig) { c.ArchiveMaxAge = time.Hour }},
-		{name: "negative budget", set: func(c *StorageConfig) {
-			c.ArchiveRoot = t.TempDir()
-			c.HotLogMaxBytes = -1
-		}},
-		{name: "negative age", set: func(c *StorageConfig) {
-			c.ArchiveRoot = t.TempDir()
-			c.HotLogMaxBytes = 1
-			c.ArchiveMaxAge = -time.Hour
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cfg := StorageConfig{Type: StorageJournal, Root: t.TempDir()}
-			test.set(&cfg)
-			tier, err := OpenTier(context.Background(), cfg)
-			if tier != nil {
-				tier.Close()
-			}
-			if !errors.Is(err, ErrArchiveConfig) {
-				t.Fatalf("OpenTier with %s = (%v, %v), want ErrArchiveConfig", test.name, tier, err)
-			}
-		})
+func TestOpenTierRefusesArchiveRootEqualToPath(t *testing.T) {
+	root := t.TempDir()
+	for _, archiveRoot := range []string{root, root + string(os.PathSeparator)} {
+		cfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
+		cfg.ArchiveRoot = archiveRoot
+		tier, err := OpenTier(context.Background(), cfg)
+		if tier != nil {
+			tier.Close()
+		}
+		if !errors.Is(err, ErrArchiveConfig) {
+			t.Fatalf("OpenTier with archive root %q = (%v, %v), want ErrArchiveConfig", archiveRoot, tier, err)
+		}
+	}
+}
+
+// TestArchiveRootTrailingSlashEqualsPathIsRefused pins canonical path comparison.
+//
+// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
+func TestArchiveRootTrailingSlashEqualsPathIsRefused(t *testing.T) {
+	root := t.TempDir()
+	cfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
+	cfg.ArchiveRoot = root + string(os.PathSeparator)
+	if _, err := OpenTier(context.Background(), cfg); !errors.Is(err, ErrArchiveConfig) {
+		t.Fatalf("OpenTier with a trailing-slash archive root = %v, want ErrArchiveConfig", err)
+	}
+}
+
+// TestOpenTierDerivesArchiveRootByDefault pins the default archive face.
+//
+// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
+func TestOpenTierDerivesArchiveRootByDefault(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "store")
+	tier, err := OpenTier(context.Background(), StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open the default archive-backed writer: %v", err)
+	}
+	t.Cleanup(func() { _ = tier.Close() })
+	store, ok := tier.Store.(*journalKV)
+	if !ok || store.archive == nil {
+		t.Fatalf("the default writer carries archive = %v, want the derived archive face", store.archive)
+	}
+	if got, want := filepath.Clean(store.archive.root), filepath.Clean(root)+".archive"; got != want {
+		t.Fatalf("the derived archive root = %q, want %q", got, want)
 	}
 }
 
 // TestOpenTierReadOnlyViewDeclaresArchiveRootAlone pins the archive root as a read source.
-//   - a view holding no write rights opens with archive_root alone and no hot log budget
+//   - a view holding no write rights opens with archive_root alone
 //   - a key the hot log does not state reads back through the archive root
 //   - the same view still holds no write rights, so the writer's pairing gate is unchanged
 //
@@ -81,7 +91,6 @@ func TestOpenTierReadOnlyViewDeclaresArchiveRootAlone(t *testing.T) {
 	root, archiveRoot := t.TempDir(), t.TempDir()
 	writerCfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
 	writerCfg.ArchiveRoot = archiveRoot
-	writerCfg.HotLogMaxBytes = 1
 	writer, err := OpenTier(ctx, writerCfg)
 	if err != nil {
 		t.Fatalf("open the archive-backed writer: %v", err)
@@ -118,31 +127,6 @@ func TestOpenTierReadOnlyViewDeclaresArchiveRootAlone(t *testing.T) {
 	}
 	if err := reader.Store.Commit(ctx, Batch{Puts: []Pair{{Key: "read-only:write", Value: []byte("no")}}}); !errors.Is(err, ErrCommitWithoutWriteRights) {
 		t.Fatalf("a commit through the view naming archive_root alone = %v, want ErrCommitWithoutWriteRights", err)
-	}
-}
-
-// TestArchiveMaxAgeReachesJournalView pins the storage configuration's archive window.
-//   - OpenAtomicStore passes the configured duration to the journal view unchanged
-//   - an omitted duration leaves the view's archive age at zero
-func TestArchiveMaxAgeReachesJournalView(t *testing.T) {
-	for _, age := range []time.Duration{0, 2 * time.Hour} {
-		cfg := StorageConfig{Type: StorageJournal, Root: t.TempDir()}
-		cfg.ArchiveMaxAge = age
-		store, err := OpenAtomicStore(context.Background(), cfg)
-		if err != nil {
-			t.Fatalf("open the store with archive age %s: %v", age, err)
-		}
-		kv, ok := store.(*journalKV)
-		if !ok {
-			t.Fatalf("OpenAtomicStore returned %T, want the journal view", store)
-		}
-		if kv.archiveMaxAge != age {
-			kv.log.close()
-			t.Fatalf("the journal view states archive age %s, want %s", kv.archiveMaxAge, age)
-		}
-		if err := kv.log.close(); err != nil {
-			t.Fatalf("close the store with archive age %s: %v", age, err)
-		}
 	}
 }
 

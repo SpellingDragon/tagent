@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
@@ -60,19 +59,14 @@ type canonicalAgentCore struct {
 	TaskPolicy string               `json:"task_policy"`
 	Files      []canonicalFileRef   `json:"files"`
 	FinalRound *canonicalFinalRound `json:"final_round,omitempty"`
-	// ReplayWindow, CompressThreshold and KeepRecentTasks are the replay window
-	// of the agent beside EnvironmentBlock, the request-context switch: an agent
-	// that declares none of them carries no entry of its own, so its canonical
-	// form names no window and its fingerprint stays the one the declaration
-	// surface had before the window existed.
-	ReplayWindow      int     `json:"replay_window,omitempty"`
+	// CompressThreshold and KeepRecentTasks are the fold settings of the agent
+	// beside EnvironmentBlock, the request-context switch: an agent that declares
+	// none of them carries no entry of its own, so its canonical form names no
+	// fold setting and its fingerprint stays the one the declaration surface had
+	// before they existed.
 	CompressThreshold float64 `json:"compress_threshold,omitempty"`
 	KeepRecentTasks   int     `json:"keep_recent_tasks,omitempty"`
-	// SummaryBudgetBytes is the declared summary bound the age fold reads beside
-	// the two fold settings. It encodes only when declared, so a declaration
-	// naming no budget keeps the fingerprint the surface had before it existed.
-	SummaryBudgetBytes int `json:"summary_budget_bytes,omitempty"`
-	// ContextWindow is the request budget gate the agent declares. It encodes
+	// ContextWindow is the session context size the agent declares. It encodes
 	// even at zero, so a declaration's capacity is visible in the one fingerprint
 	// that decides whether a reload republishes.
 	ContextWindow    int  `json:"context_window"`
@@ -107,8 +101,6 @@ type canonicalMemory struct {
 	ReadNamespaces []string         `json:"read_namespaces"`
 	Engine         *canonicalEngine `json:"engine,omitempty"`
 	ArchiveRoot    string           `json:"archive_root,omitempty"`
-	HotLogMaxBytes int              `json:"hot_log_max_bytes,omitempty"`
-	ArchiveMaxAge  time.Duration    `json:"archive_max_age,omitempty"`
 }
 
 // canonicalEngine is one semantic engine in canonical field order.
@@ -213,18 +205,16 @@ func canonicalAgents(in []AgentSpec) []canonicalAgent {
 				TaskPolicy:        a.TaskPolicy,
 				Files:             canonicalFileRefs(a.Files),
 				FinalRound:        canonicalFinalRoundOf(a.FinalRound),
-				ReplayWindow:      a.ReplayWindow,
 				CompressThreshold: a.CompressThreshold,
 				KeepRecentTasks:   a.KeepRecentTasks,
 
-				SummaryBudgetBytes: a.SummaryBudgetBytes,
-				ContextWindow:      a.ContextWindow,
-				EnvironmentBlock:   a.EnvironmentBlock,
-				Temperature:        a.Temperature,
-				ThinkingEnabled:    a.ThinkingEnabled,
-				ReasoningEffort:    strings.TrimSpace(a.ReasoningEffort),
-				MaxTokens:          a.MaxTokens,
-				MaxToolIterations:  a.MaxToolIterations,
+				ContextWindow:     a.ContextWindow,
+				EnvironmentBlock:  a.EnvironmentBlock,
+				Temperature:       a.Temperature,
+				ThinkingEnabled:   a.ThinkingEnabled,
+				ReasoningEffort:   strings.TrimSpace(a.ReasoningEffort),
+				MaxTokens:         a.MaxTokens,
+				MaxToolIterations: a.MaxToolIterations,
 			},
 			Memory:     a.Memory.canonical(),
 			Meditation: a.Meditation.canonical(),
@@ -247,15 +237,13 @@ func (s MemorySpec) canonical() *canonicalMemory {
 		ReadNamespaces: canonicalStrings(s.ReadNamespaces),
 		Engine:         s.Engine.canonical(),
 		ArchiveRoot:    s.ArchiveRoot,
-		HotLogMaxBytes: s.HotLogMaxBytes,
-		ArchiveMaxAge:  s.ArchiveMaxAge,
 	}
 }
 
 // isZero reports whether the memory declaration names no binding at all.
 func (s MemorySpec) isZero() bool {
 	return s.Type == "" && s.Path == "" && len(s.ReadNamespaces) == 0 && s.Engine.isZero() &&
-		s.ArchiveRoot == "" && s.HotLogMaxBytes == 0 && s.ArchiveMaxAge == 0
+		s.ArchiveRoot == ""
 }
 
 // canonical maps one semantic engine onto its canonical form, or names no

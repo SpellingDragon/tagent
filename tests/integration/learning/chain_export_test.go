@@ -206,13 +206,13 @@ func TestExportReadsArchivedFactsByIdentity(t *testing.T) {
 
 // openArchivedExportChain commits one original input/output pair through the
 // real tier, records its pre-archive bytes, and assembles the runtime over the
-// same root with automatic cuts and archival enabled.
+// same root with archival enabled, so the checkpoints the loop below files seal
+// the intervals their cuts close.
 func openArchivedExportChain(t *testing.T, ctx context.Context) (*assembly.Run, event.Address, []event.Event, string) {
 	t.Helper()
 	root, archiveRoot := t.TempDir(), t.TempDir()
 	storage := ledger.StorageConfig{Type: ledger.StorageJournal, Root: root, WriteRights: true}
 	storage.ArchiveRoot = archiveRoot
-	storage.HotLogMaxBytes = 128 << 10
 	tier, err := ledger.OpenTier(ctx, storage)
 	if err != nil {
 		t.Fatalf("open the archive-backed journal tier: %v", err)

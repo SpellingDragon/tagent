@@ -513,7 +513,7 @@ func refuseUnhonoredBootOptions(cfg *assemblyConfig) error {
 //
 // - The one approval book of a boot is the host-attached book when the caller mounted it, and a boot-local book under <root>/approvals only fills a process that declared none, so a caller that mounted the default book keeps ruling the very book it handed over; the risk-rule gate, the loop's batch fuse and the assembly's attention reading read that same book, so the presence a reader sees and the seat a held call is parked through are one book and never two.
 //
-// - A fuse declaration on the entry agent wires the loop: a response above the call cap or past the long-context threshold parks its whole batch on that one book before anything executes, and a declaration that names neither knob leaves the limits the process already declared in place.
+// - A fuse declaration on the entry agent wires the loop: a response above the call cap parks its whole batch on that one book before anything executes, and a declaration that names no cap leaves the limit the process already declared in place.
 //
 // - TAGENT_GCTRACE=1 asks for the runtime's GC trace, which the runtime reads when the process starts: a boot merges GODEBUG=gctrace=1 so the subprocesses this host starts trace, and names in one line that the host process itself traces only when it was launched beside it.
 // - nativeFor is the one construction of an added agent's shared model: Boot builds the first generation through it, and a reload builds an agent its document adds through it over the ports bound in this call. The tools of that agent are not part of it, because they belong to the face its generation rebuilds.
@@ -801,10 +801,9 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 	}
 	trace("assemble returned")
 	memoryFaces.arm()
-	if entrySpec := specOfLocked(decl, event.AgentID(decl.Entry)); entrySpec.MaxCallsPerResponse > 0 || entrySpec.LongContextTokens > 0 {
+	if entrySpec := specOfLocked(decl, event.AgentID(decl.Entry)); entrySpec.MaxCallsPerResponse > 0 {
 		run.loop.SetFuseLimits(agent.FuseLimits{
-			CallCap:           entrySpec.MaxCallsPerResponse,
-			LongContextTokens: entrySpec.LongContextTokens,
+			CallCap: entrySpec.MaxCallsPerResponse,
 		})
 	}
 	if hostApprovals != nil {

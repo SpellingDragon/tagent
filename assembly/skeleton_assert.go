@@ -129,7 +129,7 @@ var (
 
 	_ string = AgeFoldPluginName
 
-	_                      = FoldWindow{MaxTokens: 0, CompressThreshold: 0, KeepRecentTasks: 0}
+	_                      = FoldWindow{ContextWindow: 0, CompressThreshold: 0, KeepRecentTasks: 0}
 	_ func(FoldWindow) int = FoldWindow.VolumeThresholdBytes
 
 	_ func(*Run, event.SessionID) ([]replay.ProjectionEntry, bool) = (*Run).ReplayEntries
@@ -148,11 +148,11 @@ var (
 	_ func(compressSessionSource, compressProductStore) *CompressionConsumer = NewCompressionConsumer
 	_ func(*AgeFoldPlugin, compressExecutor)                                 = (*AgeFoldPlugin).setExecutor
 
-	_ func(*CompressionConsumer, context.Context, event.SessionID) error = (*CompressionConsumer).Execute
-	_ func(*CompressionConsumer, event.SessionID, event.CompressRequest) = (*CompressionConsumer).Record
-	_ func(*CompressionConsumer, event.CompressProduct)                  = (*CompressionConsumer).NoteProduct
-	_ func(*CompressionConsumer) string                                  = (*CompressionConsumer).Name
-	_ func(*CompressionConsumer) plugin.Port                             = (*CompressionConsumer).Port
+	_ func(*CompressionConsumer, context.Context, event.Address) error             = (*CompressionConsumer).Execute
+	_ func(*CompressionConsumer, event.Address, event.CompressRequest, FoldWindow) = (*CompressionConsumer).Record
+	_ func(*CompressionConsumer, event.CompressProduct)                            = (*CompressionConsumer).NoteProduct
+	_ func(*CompressionConsumer) string                                            = (*CompressionConsumer).Name
+	_ func(*CompressionConsumer) plugin.Port                                       = (*CompressionConsumer).Port
 
 	_ string = CompressionConsumerName
 )

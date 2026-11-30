@@ -112,7 +112,7 @@ func runDottedRefs([]string) int {
 		fmt.Fprintln(os.Stderr, "dotted-refs: getwd failed:", err)
 		return 1
 	}
-	if st, err := os.Stat(filepath.Join(root, ".git")); err != nil || !st.IsDir() {
+	if st, err := os.Stat(filepath.Join(root, ".git")); err != nil || (!st.IsDir() && !st.Mode().IsRegular()) {
 		fmt.Fprintln(os.Stderr, "dotted-refs: not run from a repository root")
 		return 1
 	}

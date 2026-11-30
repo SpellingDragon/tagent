@@ -1,0 +1,104 @@
+command: bash -c 'go test ./assembly -run "TestFrameworkCheckpointDoesNotUseSessionCut|TestTwoSessionsRecoverAcrossSessionCheckpoint|TestSharedSessionAgentsRestoreTheirOwnCheckpoints" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./assembly && go test ./assembly -run 'TestCheckpointFilerFilesOnlyOnRequest|TestSessionCheckpointNamesTheChainWithoutEnteringIt|TestFoldProductFilesOnlyTheSessionCut|TestFrameworkCheckpointDoesNotUseSessionCut|TestTwoSessionsRecoverAcrossSessionCheckpoint|TestSharedSessionAgentsRestoreTheirOwnCheckpoints' -count=1 -v && go test ./tests/integration/retention -run '^TestSymptomAnchorNoFoldNoCheckpoint$' -count=1 -v`，且 `git grep -n -w -E 'CheckpointCommitInterval|CheckpointPeriod|noteCheckpointCommit|checkpointEvery|checkpointPeriod|commitFactNoCadence|CheckpointAfterFold|requestCheckpoint|checkpointDuePending|takeCheckpointDue' -- '*.go'` 零命中；α⁺ `TestCheckpointFilerFilesOnlyOnRequest`（新增）；α⁻ `TestSymptomAnchorNoFoldNoCheckpoint`（既有 T3，重跑）、`TestFrameworkCheckpointDoesNotUseSessionCut`（新增；framework lookup 忽略 session cut）、上述残留 grep；αᶜ `TestSessionCheckpointNamesTheChainWithoutEnteringIt`；恢复锚（均新增，基线不存在）`TestFoldProductFilesOnlyTheSessionCut`（折叠产物落链只文件化该完整地址的会话切面）、`TestTwoSessionsRecoverAcrossSessionCheckpoint`（仅 A 有会话 checkpoint、非正常关闭后 B 仍全量恢复）、`TestSharedSessionAgentsRestoreTheirOwnCheckpoints`（同 session 两 agent 两 partition 各恢复自己的最新切面，互不覆盖）
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestFrameworkCheckpointDoesNotUseSessionCut
+=== RUN   TestFrameworkCheckpointDoesNotUseSessionCut/a_session_cut_is_no_framework_cut
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=journal durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestFrameworkCheckpointDoesNotUseSessionCuta_session_cut_is_no_3905880606/001
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=45µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=88µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=29µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=22µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=32µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=19µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=memory durable=false root=
+2026-11-30T16:54:35+08:00	[33mWARN[0m	assembly/run.go:643	tagent: storage tier keeps no record across process exit tier=memory restored=none
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/checkpoint.go:994	tagent: the storage states no commit order, so the boot reads the whole task log
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+    checkpoint_real_test.go:355: the framework lookup answered the cut 16:4 (held true), want no framework cut beside a store holding a session cut alone
+=== RUN   TestFrameworkCheckpointDoesNotUseSessionCut/an_older_framework_cut_is_restored
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=journal durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestFrameworkCheckpointDoesNotUseSessionCutan_older_framework_c3984369750/001
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=31µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=162µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=29µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=25µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=memory durable=false root=
+2026-11-30T16:54:35+08:00	[33mWARN[0m	assembly/run.go:643	tagent: storage tier keeps no record across process exit tier=memory restored=none
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/checkpoint.go:994	tagent: the storage states no commit order, so the boot reads the whole task log
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=1µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=2µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+    checkpoint_real_test.go:413: the restore answers the cut 16:6, want the framework cut 16:4 the fixture filed
+--- FAIL: TestFrameworkCheckpointDoesNotUseSessionCut (0.24s)
+    --- FAIL: TestFrameworkCheckpointDoesNotUseSessionCut/a_session_cut_is_no_framework_cut (0.08s)
+    --- FAIL: TestFrameworkCheckpointDoesNotUseSessionCut/an_older_framework_cut_is_restored (0.16s)
+=== RUN   TestTwoSessionsRecoverAcrossSessionCheckpoint
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestTwoSessionsRecoverAcrossSessionCheckpoint352561321/001
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=34µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=24µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=22µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestTwoSessionsRecoverAcrossSessionCheckpoint352561321/001
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/compress_checkpoint.go:349	tagent: boot restored the compression account from the chain it states facts=0 owed=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=48µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=29µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=25µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=160µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=44µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=2µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+    checkpoint_real_test.go:464: the boot restored the framework cut ("checkpoint:16:9", 16:9,201:8), want none: the fixture filed no run-level cut
+--- FAIL: TestTwoSessionsRecoverAcrossSessionCheckpoint (0.20s)
+=== RUN   TestSharedSessionAgentsRestoreTheirOwnCheckpoints
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSharedSessionAgentsRestoreTheirOwnCheckpoints5330835/001
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=42µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=25µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=25µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=26µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=22µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=2µs
+2026-11-30T16:54:35+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSharedSessionAgentsRestoreTheirOwnCheckpoints5330835/001
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=50µs
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=33µs
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=24µs
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=24µs
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=26µs
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=3µs
+2026-11-30T16:54:36+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+--- PASS: TestSharedSessionAgentsRestoreTheirOwnCheckpoints (0.23s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	1.053s
+FAIL
+1 failed

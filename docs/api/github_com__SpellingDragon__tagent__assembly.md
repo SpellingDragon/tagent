@@ -7,12 +7,12 @@ aggregated state as one checkpoint fact. Recovery is the mirror of it — read t
 newest checkpoint, hand every slice back to its holder, then replay the facts
 that landed past the cut through seedFact's isolated rebuild (memory ledger
 only, no After pass, no side effects) — so no consumer owns a recovery read path
-of its own. The newest checkpoint comes from a backwards walk of the commit
-order that stops at the first entry of the checkpoint type, so the commits since
-that checkpoint bound the walk; anchor discovery is one pass of the resident
-commit order that copies nothing and reads no body; and the bodies read are the
-ones committed past each chain's cut, except a chain the restored slices carry
-beside no fold product, which replays its whole chain.
+of its own. The newest framework checkpoint comes from a backwards walk of the
+commit order that stops at the first entry of the checkpoint type stating no
+session, so the commits since that checkpoint bound the walk; anchor discovery
+is one pass of the resident commit order that copies nothing and reads no body;
+and the bodies read are the ones committed past each chain's cut, except a chain
+the restored slices carry beside no fold product, which replays its whole chain.
 
 The cut is consistent by construction, and the construction is an ordering of
 the single-writer pipeline rather than a lock over it: the coordinator reads the
@@ -181,6 +181,12 @@ golden/runtime/architecture.json. That is why the R5a mount rule does not judge
 the concrete constructions they carry: they are the one legal place a plugin is
 built, and judging them would make the rule unsatisfiable.
 
+The binding-window observer (stable plugin name replay-window): a binding
+configuration change is the one committed fact that states a declaration moved,
+so the fold window of the session chains this run already holds is read again
+from the declaration the publication put in service instead of waiting for the
+next attach of that chain.
+
 The minimal public assembly entry of the runtime: one Run assembles the shared
 faces once, publishes the candidate bindings of one declaration through the
 sole publication entry, and drives the agent's own persistent event loop per
@@ -224,12 +230,13 @@ blacklist:
     closes.
 
 The semantic summary of one oldest band: the model face behind the history
-summary a fold files. The bounded mechanical reads of the band are handed to the
-model of the session's agent, and the answer becomes the summary fact's text,
-so what the model reads for the oldest material is a gist of it rather than one
-line per consumed entry. The answer is bounded by the same limit the mechanical
-form obeys, and a session whose agent holds no model answers no gist at all:
-the consumer keeps the mechanical form instead of inventing one.
+summary a fold files. The mechanical reads of the band are handed to the model
+of the session's agent, and the answer becomes the summary fact's text, so what
+the model reads for the oldest material is a gist of it rather than one line
+per consumed entry. The answer carries no byte bound of its own: the sampling
+the agent declared bounds the model's output, and the projection truncates the
+mapped line it presents. A session whose agent holds no model answers no gist at
+all: the consumer keeps the mechanical form instead of inventing one.
 
 Package assembly is the composition root of the runtime: the single point
 where a pure organization declaration becomes a live runtime, and the only
@@ -283,20 +290,6 @@ const (
 
 const AgeFoldPluginName = "age-fold"
     AgeFoldPluginName is the stable name the age fold plugin instance answers.
-
-const CheckpointCommitInterval = 64
-    CheckpointCommitInterval is the number of commits after which the framework
-    files a checkpoint whatever its period: a busy chain keeps its recovery cost
-    bounded even when the period has not elapsed.
-
-const CheckpointPeriod = 30 * time.Second
-    CheckpointPeriod is the wall-clock bound between two framework checkpoints:
-    a chain that commits little is a chain whose last commit may be far behind
-    the boot that reads it, so the period asks for a checkpoint at the next
-    commit even when the interval has not elapsed. The due is judged at a
-    commit, so a chain that commits nothing files no checkpoint of its own: the
-    close stops the filer and takes no cut, and the boot reads the checkpoint
-    the last commit that reached a due filed.
 
 const CompressionConsumerName = "compress-consumer"
     CompressionConsumerName is the stable name the compression consumer answers.
@@ -449,8 +442,9 @@ var ErrHostUnauthenticated = errors.New("tagent: the task request is not authent
 var ErrMemoryDeclaration = errors.New("tagent: the memory declaration is inconsistent")
     ErrMemoryDeclaration reports a memory declaration that cannot be merged into
     one storage tier and one semantic engine: a declaration that names half a
-    storage tier, two agents that name different tiers or engines, or an engine
-    beside no tier at all.
+    storage tier, an archive root beside no tier, two agents that name different
+    tiers or engines, an engine beside no tier at all, or a declaring agent that
+    names no positive context window.
 
 var ErrMemoryEngine = errors.New("tagent: the memory engine declaration is invalid")
     ErrMemoryEngine reports a semantic engine declaration the core cannot
@@ -559,9 +553,9 @@ func Boot(configPath string, opts ...HostOption) (*Host, error)
     one book and never two.
 
     - A fuse declaration on the entry agent wires the loop: a response above the
-    call cap or past the long-context threshold parks its whole batch on that
-    one book before anything executes, and a declaration that names neither knob
-    leaves the limits the process already declared in place.
+    call cap parks its whole batch on that one book before anything executes,
+    and a declaration that names no cap leaves the limit the process already
+    declared in place.
 
     - TAGENT_GCTRACE=1 asks for the runtime's GC trace, which the runtime
     reads when the process starts: a boot merges GODEBUG=gctrace=1 so the
@@ -620,13 +614,19 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
     level. Every declaring agent must name the same tier and the same engine:
     a shared store read under two different engines would answer one query
     two ways. An engine beside no tier is refused by name: without a durable
-    chain query-time embedding has no candidates. An archive the declaration
-    cannot complete is refused by name at its own field path: half of the pair,
-    an archive beside no tier, or a retention window beside no archive.
-    The top-level storage section states a tier and nothing of the archive face,
-    so a document stating both agrees on the type and root and keeps the archive
-    face the agent memory declaration's own. A document that declares neither
-    reports a nil plan, which wires no storage face and no embedder.
+    chain query-time embedding has no candidates. An archive root beside no
+    tier is refused by name at its own field path, and a declaring agent
+    that names no positive context window is refused too: the window is the
+    size its chain folds under, so a chain beside none grows without bound.
+    A journal or localfile tier that names no archive root archives under the
+    directory the ledger derives for it, so the two tier sources — an agent's
+    memory section and the top-level storage section — resolve the archive root
+    through the one helper the engine opens with. Memory and file tiers carry
+    no archive face and derive none. The top-level storage section states a tier
+    and nothing of the archive face, so a document stating both agrees on the
+    type and root and keeps the archive face the agent memory declaration's own.
+    A document that declares neither reports a nil plan, which wires no storage
+    face and no embedder.
 
 func NewSkillLoadSink(agent event.AgentID) knowledge.LoadSink
     NewSkillLoadSink mounts a fresh loaded-skill ledger on one agent and answers
@@ -682,21 +682,29 @@ func (p *AgeFoldPlugin) Name() string
     Name reports the stable name of this plugin instance.
 
 func (p *AgeFoldPlugin) ObserveCommit(ctx context.Context, id event.EventID) error
-    ObserveCommit judges the projection of the session the committed fact
-    belongs to once that projection's rendered volume passes the window
-    threshold, and files the judgment of every product the fold would mint. The
-    material itself is left as it stands: the consumer that reads the judgment
-    does the folding.
+    ObserveCommit judges the projection of the chain the committed fact belongs
+    to once that projection's rendered volume passes the window threshold,
+    asks for a checkpoint of that chain and files the judgment of every product
+    the fold would mint. The material itself is left as it stands: the consumer
+    that reads the judgment does the folding.
 
     The duty is read-only over the fact and over the projection: a fact whose
-    session registered no projection, a session whose window names no positive
+    chain registered no projection, a chain whose window names no positive
     token window and a projection still inside its threshold each leave the
     commit as it stands. A failed judgment is reported without rolling the
     commit back. - The presented projection is read first as the cheap gate:
-    inside the threshold, the accounting-free view is inside it too, so the
-    common commit pays one read and no rebuilt view. - The fold judges that
-    accounting-free view, because delivery accounting is presented to the model
-    but never counts as the history that trips a fold (foldProjectionOf).
+    inside the threshold, the accounting-free view is inside it too,
+    so the common commit pays one read and no rebuilt view. - The fold judges
+    that accounting-free view, because delivery accounting is presented to the
+    model but never counts as the history that trips a fold (foldProjectionOf).
+    - The checkpoint is asked for only once both judgments stand: the cheap gate
+    names material over the threshold of the presented view, and the fold's
+    own report names the material it will actually drop. A request filed at the
+    cheap gate alone would take a cut of a chain whose fold minted no product.
+    - The window the judgment was made under travels beside the request,
+    so the execution folds the material under the declaration that judged it
+    even when a binding change lands between the judgment and the execution (see
+    CompressionConsumer.pending).
 
 func (p *AgeFoldPlugin) Port() plugin.Port
     Port reports the consumption the plugin serves: one committed fact in,
@@ -722,33 +730,43 @@ func NewCompressionConsumer(sessions compressSessionSource, products compressPro
     files no product, so an assembly mounted beside none executes nothing
     instead of failing on the first commit.
 
-func (c *CompressionConsumer) Execute(ctx context.Context, session event.SessionID) error
-    Execute runs every judgment of one session no product answers yet: it reads
+func (c *CompressionConsumer) Execute(ctx context.Context, addr event.Address) error
+    Execute runs every judgment of one chain no product answers yet: it reads
     the material the judgment named, folds it and files the product beside it.
-    A session whose chain registered no projection, and a window naming no
+    A chain whose projection the run registered none of, and a window naming no
     positive token window, execute nothing — the judgment stays pending as the
     unexecuted judgment it is.
 
-    The pass reads the projection and never judges it: whether material is
-    over its bound is already the request on the chain, and the plan only
-    answers which product that request names. - The plan is executed over
-    the accounting-free view the production judged (foldProjectionOf):
-    the products name the conversation material, and delivery settlement lines
-    stay in the projection the model reads. - A history summary covers every
-    settlement fact inside the band it folds: settlement lines never count as
-    fold material (foldProjectionOf), the summary consumes their accounting
-    beside the turns, and the facts stay on the chain readable by identity.
-    - The checkpoint is a pure whole-batch preflight, so its survivors equal
-    the entries left by applying that same batch. - A judgment the chain already
-    answers is struck before the material is summarized: the product identity is
-    content-addressed over the judgment, the producer and the fold product key,
-    so the answer is read back by identity and the execution costs no model call
-    and no second product. - The oldest-band gist is read before the checkpoint,
-    so the survivors a restart rebuilds state the text the chain records rather
-    than the mechanical form the fold minted. - Every product is filed through
-    the product ledger face, which answers the judgment it names: the batch
-    shrinks as it is filed, so the account the consumer holds is never one the
-    chain disagrees with.
+    The pass reads the projection and never judges the material afresh: whether
+    material is over its bound is already the request on the chain, and the plan
+    only answers which product that request names. - The plan runs under the
+    window each judgment was made with, never under the window in effect now:
+    a binding change that lands between the judgment and its execution changes
+    the next judgment, and the pending one still folds what it judged under the
+    declaration that judged it. The plans are taken once per distinct window,
+    so an execution owing several judgments under one declaration pays for that
+    declaration once. - A judgment a checkpoint restored states no window:
+    the cut recorded the judgment and not the declaration behind it, so it is
+    judged again under the declaration in effect now instead of being executed
+    under a window it never judged by. A re-judged judgment whose plan does not
+    name it stays pending, because the material it named does not stand as that
+    declaration folds it. - The plan is executed over the accounting-free view
+    the production judged (foldProjectionOf): the products name the conversation
+    material, and delivery settlement lines stay in the projection the model
+    reads. - A history summary covers every settlement fact inside the band it
+    folds: settlement lines never count as fold material (foldProjectionOf),
+    the summary consumes their accounting beside the turns, and the facts stay
+    on the chain readable by identity. - The checkpoint is a pure whole-batch
+    preflight, so its survivors equal the entries left by applying that same
+    batch. - A judgment the chain already answers is struck before the material
+    is summarized: the product identity is content-addressed over the judgment,
+    the producer and the fold product key, so the answer is read back by
+    identity and the execution costs no model call and no second product. - The
+    oldest-band gist is read before the checkpoint, so the survivors a restart
+    rebuilds state the text the chain records rather than the mechanical form
+    the fold minted. - Every product is filed through the product ledger face,
+    which answers the judgment it names: the batch shrinks as it is filed,
+    so the account the consumer holds is never one the chain disagrees with.
 
 func (c *CompressionConsumer) Material() plugin.Material
     Material declares what this consumer reads, when it reads it and what a
@@ -767,17 +785,18 @@ func (c *CompressionConsumer) NoteProduct(product event.CompressProduct)
     note removes the judgment and the answer stays where the chain states it.
 
 func (c *CompressionConsumer) ObserveCommit(ctx context.Context, id event.EventID) error
-    ObserveCommit executes the judgments one session filed that no product
-    answers yet: the fact that triggered it names the session, and every
-    judgment of that session stands where the producer left it.
+    ObserveCommit executes the judgments one chain filed that no product answers
+    yet: the fact that triggered it names the chain, and every judgment of that
+    chain stands where the producer left it.
 
 func (c *CompressionConsumer) Port() plugin.Port
     Port reports the consumption the consumer serves: one committed fact in,
     one execution of the judgments already on the chain.
 
-func (c *CompressionConsumer) Record(session event.SessionID, request event.CompressRequest)
-    Record notes one judgment a producer filed for a session, so the consumer
-    executes it. A judgment already noted is noted once: the identity is
+func (c *CompressionConsumer) Record(addr event.Address, request event.CompressRequest, window FoldWindow)
+    Record notes one judgment a producer filed for a chain, beside the window
+    the judgment was made under, so the consumer executes it under that
+    declaration. A judgment already noted is noted once: the identity is
     content-addressed, so a re-filed judgment is the same judgment.
 
 func (c *CompressionConsumer) Reduce(ctx context.Context, evt event.Event) error
@@ -1043,23 +1062,19 @@ type DiagnosticWatermark struct {
     persists it.
 
 type FoldWindow struct {
-	// MaxTokens is the model window the chain is replayed into, in tokens.
-	MaxTokens int
+	// ContextWindow is the session context size the chain presents, in tokens.
+	ContextWindow int
 	// CompressThreshold is the share of that window the replayed projection may
 	// fill before the age fold runs.
 	CompressThreshold float64
 	// KeepRecentTasks is the number of recent task turns the age fold keeps whole.
 	KeepRecentTasks int
-	// SummaryBudgetBytes is the byte bound one history summary obeys: the
-	// declared summary budget of the agent, read by both the mechanical fold and
-	// the model gist the fold asks for, so the two sides bound the same text.
-	SummaryBudgetBytes int
 }
-    FoldWindow is the replay window one session chain registered: the model
+    FoldWindow is the session window one session chain registered: the context
     window the chain is replayed into, in tokens, and the fold settings the
     declaration gave that window. The unset settings read their declaration
-    defaults when the window is normalized, so a declaration naming only
-    replay_window folds under the default share of its own window.
+    defaults when the window is normalized, so a declaration naming only its
+    context window folds under the default share of its own window.
 
 func (w FoldWindow) VolumeThresholdBytes() int
     VolumeThresholdBytes reports the rendered volume a projection of this window
@@ -1682,24 +1697,25 @@ func (r *Run) ActiveSessions(agentID event.AgentID) []event.Address
     same list.
 
 func (r *Run) AttachReplay(chain agent.RequestChain, window FoldWindow, projection *replay.ReplayProjection) error
-    AttachReplay registers the replayed projection of one session chain on this
-    assembly: every request of that session carries the chain's window assembly
-    in front of its transcript, mapped under the frozen event-type→role table.
-    The entries a registration carries were replayed from the chain, so they
-    are ended material and are presented at once; the facts the run commits
-    from here on present themselves once their range ends. A chain that names
-    no session is refused by name: assembling one would join every user of
-    the partition into one transcript. A window of no tokens is accepted as
-    the no-budget window it means: the requests present the whole projection
-    with no budget bound, and the age fold measures against the default window
-    instead of none. The seam carries no agent identity, so the registration
-    is kept for every user of the session it names; the chains this run commits
-    register under the full address of the agent that owns them through
-    attachScopedReplay, so they never cross agents that share a session id.
+    AttachReplay registers the replayed projection of one agent session chain
+    on this assembly: every request of that chain carries the chain's window
+    assembly in front of its transcript, mapped under the frozen event-type→role
+    table. The entries a registration carries were replayed from the chain,
+    so they are ended material and are presented at once; the facts the run
+    commits from here on present themselves once their range ends. A chain that
+    names no session is refused by name: assembling one would join every user of
+    the partition into one transcript. A window of no tokens is accepted as the
+    no-budget window it means: the requests present the whole projection with no
+    budget bound, and the age fold measures against the default window instead
+    of none. The registration is kept under the full address the chain names,
+    so every request of that address reads its own chain's material and
+    never the chain of another agent sharing the session id. A chain naming
+    no agent registers the material every user of the session presents (see
+    attachScopedReplay for the chains this run commits).
 
 func (r *Run) Checkpoint(ctx context.Context) (event.EventID, bool, error)
-    Checkpoint takes one checkpoint of this run now and files the fact it
-    states. The cut names the last fact each partition had committed when
+    Checkpoint takes one checkpoint of the whole run now and files the fact
+    it states. The cut names the last fact each partition had committed when
     the cut began, and the state is read at the quiet point that follows it,
     with no lock of this run held: the coordinator drains the pipeline — no
     commit and no state application in flight — and asks every holder for its
@@ -1707,6 +1723,12 @@ func (r *Run) Checkpoint(ctx context.Context) (event.EventID, bool, error)
     worst caught up twice by the restore — its slice entry and its replay both
     apply — and never one the restore skips, because every replay path applies a
     fact by its identity.
+
+      - The run-level cut is this management face and the close of the
+        run (see fileClosingCheckpoint), and no commit states it: the
+        automatic checkpoint of a session chain is that chain's own cut (see
+        requestSessionCheckpoint), so a chain that keeps committing widens no
+        account of the run.
 
     The redline list (3 rules): MUST read the watermark before the state,
     so the cut never states a position past the state it carries. MUST read
@@ -1716,14 +1738,6 @@ func (r *Run) Checkpoint(ctx context.Context) (event.EventID, bool, error)
     rather than restore that consumer beside an empty state. MUST NOT file a
     checkpoint the run cannot name an owner for: a fact naming no owner never
     reaches the storage tier.
-
-func (r *Run) CheckpointAfterFold()
-    CheckpointAfterFold asks for a checkpoint because a fold produced a product:
-    a fold is the moment the projection drops material, so the state a restart
-    reads is worth refreshing whatever the cadence clock says. The product
-    lands inside the quiet-point fence of the commit that filed it, so this is
-    a request and not a cut — the filer takes the cut and the commit that asked
-    for it never waits on itself.
 
 func (r *Run) CheckpointFiled() (event.EventID, event.CheckpointOffset)
     CheckpointFiled reports the identity of the newest checkpoint this run filed
@@ -2143,26 +2157,29 @@ func (r *Run) Unsettled(ctx context.Context) task.Unsettled
     chain and the consumption ledger are judged once.
 
 type SessionFolds interface {
-	// SessionOf reports the session chain one committed fact belongs to.
-	SessionOf(ctx context.Context, id event.EventID) (event.SessionID, bool)
-	// ProjectionOf reports the projection one session registered for replay
-	// beside the window it was registered under.
-	ProjectionOf(ctx context.Context, session event.SessionID) (*replay.ReplayProjection, FoldWindow, bool)
+	// SessionOf reports the agent session chain one committed fact belongs to.
+	SessionOf(ctx context.Context, id event.EventID) (event.Address, bool)
+	// ProjectionOf reports the projection one chain registered for replay beside
+	// the window it was registered under.
+	ProjectionOf(ctx context.Context, addr event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+	// RequestCheckpoint asks for a checkpoint of one chain. The request is a
+	// signal: the filer takes the cut at a quiet point, and the caller never waits
+	// for the cut it asked for.
+	RequestCheckpoint(ctx context.Context, addr event.Address)
 	// FileCompressRequest files one compression judgment the fold answered on the
-	// chain of the session whose material was judged.
-	FileCompressRequest(ctx context.Context, session event.SessionID, request event.CompressRequest) error
+	// chain of the address whose material was judged, beside the window the
+	// judgment was made under.
+	FileCompressRequest(ctx context.Context, addr event.Address, request event.CompressRequest, window FoldWindow) error
 }
-    SessionFolds is the session face the age fold plugin observes one commit
-    through: the session chain a committed fact belongs to, the projection and
-    the window that chain registered, and the filing of the compression judgment
-    the fold answered. The composition root implements the face over the live
-    ledger and the replay registrations of its run, so the plugin holds no chain
-    and no ledger of its own.
+    SessionFolds is the age fold's address face: it resolves a fact's chain,
+    projection, window, checkpoint request and compression judgment filing.
+    The composition root implements it over the live ledger and replay registry,
+    and the full agent+session address keeps shared session ids isolated.
 
-    The redline list (3 rules): MUST answer a fact no session chain owns as
-    unowned. MUST answer the projection and the window the session registered,
-    never one the plugin invents. MUST NOT fold a session whose registered
-    window names no positive token window.
+    红线清单（3 条）： MUST answer a fact no session chain owns as unowned. MUST answer
+    the projection and the window the session registered, never one the plugin
+    invents. MUST NOT fold a session whose registered window names no positive
+    token window.
 
 type SettleDriver struct {
 	// Has unexported fields.

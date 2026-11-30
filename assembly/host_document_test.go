@@ -2,6 +2,7 @@
 package assembly
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 // specNamed reports the declared agent spec of one declaration.
@@ -30,7 +32,7 @@ func specNamed(t *testing.T, decl *config.Declaration, id string) config.AgentSp
 func TestHostDocumentCarriesTheDeclaredPluginMount(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "tagent.yaml")
-	block := "    replay_window: 128000\n    plugins: [\"-age-fold\", age-fold]\n"
+	block := "    context_window: 128000\n    plugins: [\"-age-fold\", age-fold]\n"
 	if err := os.WriteFile(path, []byte(generationDocument(root, "http://127.0.0.1:1/v1", block)), 0o644); err != nil {
 		t.Fatalf("write the document: %v", err)
 	}
@@ -54,11 +56,6 @@ func TestHostDocumentCarriesTheDeclaredPluginMount(t *testing.T) {
 	}
 }
 
-// declaredHostSummaryBudget is the summary budget the host anchors declare: a
-// quarter of the policy default, so a summary that answers the declaration is
-// shorter than one that answers the default.
-const declaredHostSummaryBudget = 512
-
 // writeHostDocument writes one host document over a fresh temporary root and
 // answers the path it was written to.
 func writeHostDocument(t *testing.T, name, agentBlock string) string {
@@ -72,62 +69,110 @@ func writeHostDocument(t *testing.T, name, agentBlock string) string {
 	return path
 }
 
-// TestHostDocumentCarriesTheSummaryBudget pins the summary budget the host document hands the fold.
-//   - declaration: a declared summary_budget_bytes is the bound the mapped agent spec carries
-//   - fold window: the window the fold reads off that spec is the same declared bound
-//   - undeclared: a document naming no budget maps no budget of its own, and the fold reads the declaration default
-func TestHostDocumentCarriesTheSummaryBudget(t *testing.T) {
-	path := writeHostDocument(t, "tagent.yaml",
-		fmt.Sprintf("    replay_window: 128000\n    summary_budget_bytes: %d\n", declaredHostSummaryBudget))
-	doc, err := loadHostDocument(path)
-	if err != nil {
-		t.Fatalf("load the document: %v", err)
+// TestHostDocumentRefusesARetiredBudgetKey pins the strict decode of a retired budget key.
+//   - the key the configuration surface retired is refused, not read past
+//   - the refusal names the nested field it landed on, so a leftover declaration is read off the error
+func TestHostDocumentRefusesARetiredBudgetKey(t *testing.T) {
+	path := writeHostDocument(t, "tagent.yaml", "    context_window: 128000\n    summary_budget_bytes: 512\n")
+	_, err := loadHostDocument(path)
+	if err == nil {
+		t.Fatalf("the document carrying the retired summary_budget_bytes was read, want the strict decode to refuse it")
 	}
-	decl, err := doc.Declaration()
-	if err != nil {
-		t.Fatalf("declare the document: %v", err)
+	if !errors.Is(err, config.ErrUnknownConfigKey) {
+		t.Fatalf("the refusal of the retired budget key = %v, want it classified as a key outside the schema", err)
 	}
-	spec := specNamed(t, decl, "user")
-	if spec.SummaryBudgetBytes != declaredHostSummaryBudget {
-		t.Fatalf("the mapped declaration carries the budget %d, want the declared %d",
-			spec.SummaryBudgetBytes, declaredHostSummaryBudget)
-	}
-	if got := foldWindowOf(spec).SummaryBudgetBytes; got != declaredHostSummaryBudget {
-		t.Fatalf("the fold window reads the budget %d, want the declared %d", got, declaredHostSummaryBudget)
-	}
-
-	undeclared, err := loadHostDocument(writeHostDocument(t, "tagent-undeclared.yaml", "    replay_window: 128000\n"))
-	if err != nil {
-		t.Fatalf("load the document naming no budget: %v", err)
-	}
-	undeclaredDecl, err := undeclared.Declaration()
-	if err != nil {
-		t.Fatalf("declare the document naming no budget: %v", err)
-	}
-	bare := specNamed(t, undeclaredDecl, "user")
-	if bare.SummaryBudgetBytes != 0 {
-		t.Fatalf("the mapping filled the budget %d the document never declared", bare.SummaryBudgetBytes)
-	}
-	if got := foldWindowOf(bare).SummaryBudgetBytes; got != config.DefaultSummaryBudgetBytes {
-		t.Fatalf("the fold window reads the budget %d beside no declaration, want the declaration default %d",
-			got, config.DefaultSummaryBudgetBytes)
+	if !strings.Contains(err.Error(), "agents.user.summary_budget_bytes") {
+		t.Fatalf("the refusal = %v, want it naming the retired agents.user.summary_budget_bytes", err)
 	}
 }
 
-// TestHostDocumentRefusesAMisspelledSummaryBudget pins the strict decode of the budget key.
-//   - the misspelled key is refused by the field an operator searches for, not read past
-//   - the refusal names the field it landed on, so the misspelling is read off the error
-func TestHostDocumentRefusesAMisspelledSummaryBudget(t *testing.T) {
-	path := writeHostDocument(t, "tagent.yaml",
-		fmt.Sprintf("    replay_window: 128000\n    summary_budget_byte: %d\n", declaredHostSummaryBudget))
-	_, err := loadHostDocument(path)
-	if err == nil {
-		t.Fatalf("the document carrying the misspelled summary_budget_byte was read, want the strict decode to refuse it")
+// TestHostDocumentDecodesDeployedYamlWithoutRemovedKeys pins the deployed document shape one budget knob leaves behind.
+//
+//   - a document naming the memory tier beside context_window alone decodes, declares and plans
+//   - the mapped declaration carries the declared window, and the plan carries the declared tier
+//   - the plan states the archive directory beside the tier's path: a deployment naming no archive key keeps its archive at <path>.archive
+//   - the storage the plan carries is a config the ledger opens, so the tier the plan names is consumed and not only stated
+//   - none of the removed budget keys is required for either step
+//
+// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
+func TestHostDocumentDecodesDeployedYamlWithoutRemovedKeys(t *testing.T) {
+	const declaredWindow = 64000
+	root := t.TempDir()
+	store := filepath.Join(root, "store")
+	path := filepath.Join(root, "tagent.yaml")
+	document := "entry: user\n" +
+		"provider: local\n" +
+		"model: model-a\n" +
+		"prompt_dir: " + root + "\n" +
+		"providers:\n" +
+		"  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+		"agents:\n" +
+		"  user:\n" +
+		"    context_window: " + fmt.Sprint(declaredWindow) + "\n" +
+		"    memory:\n" +
+		"      type: localfile\n" +
+		"      path: " + store + "\n"
+	if err := os.WriteFile(path, []byte(document), 0o644); err != nil {
+		t.Fatalf("write the deployed document: %v", err)
 	}
-	if !errors.Is(err, config.ErrUnknownConfigKey) {
-		t.Fatalf("the refusal of the misspelled budget key = %v, want it classified as a key outside the schema", err)
+
+	doc, err := loadHostDocument(path)
+	if err != nil {
+		t.Fatalf("load the deployed document = %v, want the declaration read with no removed budget key beside it", err)
 	}
-	if !strings.Contains(err.Error(), "agents.user.summary_budget_byte") {
-		t.Fatalf("the refusal = %v, want it naming the misspelled agents.user.summary_budget_byte", err)
+	decl, err := doc.Declaration()
+	if err != nil {
+		t.Fatalf("declare the deployed document = %v, want the memory tier mapped beside the declared window", err)
+	}
+	spec := specNamed(t, decl, "user")
+	if spec.ContextWindow != declaredWindow {
+		t.Fatalf("the mapped declaration carries the window %d, want the declared %d", spec.ContextWindow, declaredWindow)
+	}
+
+	plan, err := MemoryPlanOf(decl, "", "")
+	if err != nil {
+		t.Fatalf("plan the deployed declaration = %v, want the declared tier merged", err)
+	}
+	storage := plan.Storage()
+	if storage == nil {
+		t.Fatalf("the plan carries no storage tier, want the tier agent %q declares", "user")
+	}
+	if string(storage.Type) != "localfile" || storage.Root != store {
+		t.Fatalf("the plan carries the tier %q at %q, want localfile at %q", storage.Type, storage.Root, store)
+	}
+	archiveRoot := filepath.Clean(store) + ".archive"
+	if got := filepath.Clean(storage.ArchiveRoot); got != archiveRoot {
+		t.Errorf("the plan states the archive root %q, want the %q the declared path derives: a deployment naming no archive key archives beside its data path", storage.ArchiveRoot, archiveRoot)
+	}
+
+	tier, err := ledger.OpenTier(context.Background(), *storage)
+	if err != nil {
+		t.Fatalf("open the ledger over the tier the plan carries (type %q at %q) = %v, want the config the declared tier maps to", storage.Type, storage.Root, err)
+	}
+	defer func() { _ = tier.Close() }()
+}
+
+// TestDeployedYamlDecodesAfterKeyRemoval pins the repository deployment document after retired keys are removed.
+func TestDeployedYamlDecodesAfterKeyRemoval(t *testing.T) {
+	const path = "../examples/wechat-bot/tagent.yaml"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the deployed document: %v", err)
+	}
+	for _, key := range []string{"replay_window:", "summary_budget_bytes:", "hot_log_max_bytes:", "archive_max_age:", "long_context_tokens:"} {
+		if strings.Contains(string(raw), key) {
+			t.Fatalf("the deployed document still declares the retired key %q", key)
+		}
+	}
+	doc, err := loadHostDocument(path)
+	if err != nil {
+		t.Fatalf("load the deployed document: %v", err)
+	}
+	decl, err := doc.Declaration()
+	if err != nil {
+		t.Fatalf("declare the deployed document: %v", err)
+	}
+	if _, err := MemoryPlanOf(decl, "", ""); err != nil {
+		t.Fatalf("plan the deployed document: %v", err)
 	}
 }

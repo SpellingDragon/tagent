@@ -152,7 +152,7 @@ func TestRequestBudgetFieldsDecodeAndFingerprint(t *testing.T) {
 		"    max_tokens: 4096\n")
 	agent := declaration.Agents[0]
 	if agent.ContextWindow != 128000 {
-		t.Fatalf("provider context window = %d, want 128000", agent.ContextWindow)
+		t.Fatalf("session context window = %d, want 128000", agent.ContextWindow)
 	}
 	if agent.MaxTokens != 4096 {
 		t.Fatalf("output limit = %d, want 4096", agent.MaxTokens)
@@ -160,7 +160,7 @@ func TestRequestBudgetFieldsDecodeAndFingerprint(t *testing.T) {
 
 	bare := loadSections(t, "bare-budget.yaml", "entry: main\nagents:\n  - id: main\n    model: m1\n")
 	if fingerprintOf(t, *declaration) == fingerprintOf(t, *bare) {
-		t.Fatal("a declaration naming the request budget fingerprints like one that names none, want the budget in the canonical core")
+		t.Fatal("a declaration naming the context capacity fingerprints like one that names none, want the capacity in the canonical core")
 	}
 
 	for _, body := range []string{

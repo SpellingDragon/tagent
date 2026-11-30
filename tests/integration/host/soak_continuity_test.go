@@ -206,21 +206,19 @@ func TestSoakContinuity(t *testing.T) {
 			t.Fatalf("recovery reports = %d, want the one report of the restarted runtime", len(recovered))
 		}
 		durable := ready[0].TaskIDs
-		owed := recovered[0].TaskIDs
-		if len(owed) == 0 || len(owed) >= len(durable) {
-			t.Fatalf("recovered tasks = %d of the %d durable before the crash, want the recovery report to state only what the cut still owed", len(owed), len(durable))
+		recoveredIDs := recovered[0].TaskIDs
+		if len(recoveredIDs) != len(durable) {
+			t.Fatalf("recovered tasks = %d of the %d durable before the crash, want every durable task reported: the kill left no run-level cut, so the restart rebuilds the whole account", len(recoveredIDs), len(durable))
 		}
-		for _, id := range owed {
-			if !soakNamesID(durable, id) {
-				t.Fatalf("recovered task %q is no task the crashed process wrote, want every reported identity drawn from the %d durable before the crash", id, len(durable))
-			}
+		if !sameSoakIDs(recoveredIDs, durable) {
+			t.Fatalf("recovered task identities = %v, want exactly the %d identities the crashed process wrote %v", recoveredIDs, len(durable), durable)
 		}
 		restored := soakEventsNamed(reader.events, "read")
 		if len(restored) != 1 {
 			t.Fatalf("read reports = %d, want the one diagnostic reading of the restarted runtime", len(restored))
 		}
 		if got := restored[0].TaskIDs; !sameSoakIDs(got, durable) {
-			t.Fatalf("tasks read after the restart = %v, want the recovery report to state only what the cut still owed, while the %d tasks durable before the crash stay readable by identity %v", got, len(durable), durable)
+			t.Fatalf("tasks read after the restart = %v, want every one of the %d tasks durable before the crash readable by identity %v", got, len(durable), durable)
 		}
 
 		emptyRoot, emptyOut := t.TempDir(), t.TempDir()
@@ -849,18 +847,6 @@ func sameSoakIDs(got, want []string) bool {
 		}
 	}
 	return true
-}
-
-// soakNamesID reports whether one identity is among the ones a soak child wrote,
-// so a report of what a cut still owed is held against the identities the crashed
-// process really landed.
-func soakNamesID(ids []string, id string) bool {
-	for _, held := range ids {
-		if held == id {
-			return true
-		}
-	}
-	return false
 }
 
 // soakDurableBytes reports the durable files under one storage root, whatever

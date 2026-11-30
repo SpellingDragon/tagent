@@ -1,0 +1,11 @@
+--- a/memory/ledger/config.go
++++ b/memory/ledger/config.go
+@@ -160,7 +160,7 @@
+ 		return "", err
+ 	}
+ 	if strings.TrimSpace(explicit) == "" {
+-		return root + archiveDirSuffix, nil
++		return root, nil
+ 	}
+ 	archive, err := normalizeArchivePath(explicit)
+ 	if err != nil {

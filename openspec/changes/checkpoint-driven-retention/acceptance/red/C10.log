@@ -1,0 +1,18 @@
+command: bash -c 'go test ./assembly -run "TestRequestSendsWholeAfterFold|TestProjectionBudgetStillTruncates|TestSymptomAnchorUnifiedRequestBudget" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./assembly ./runtime/agent && go test ./assembly ./runtime/agent -run 'TestRequestSendsWholeAfterFold|TestProjectionBudgetStillTruncates|TestSymptomAnchorUnifiedRequestBudget' -count=1 -v`，且 `git grep -n -w -E 'ErrRequestBudgetExceeded|requestBudgetPolicy|budgetReserve|budgetWindow|accountRequestCandidate|budgetPrefix|budgetDynamic|hasDynamicFace|hasSourceFace|budgetMessageTokens|budgetToolCallOverheadTokens|AccountRequestBudget|textTokens|knownBudgetFace|BudgetFace[A-Za-z]*|ProjectionBudget' -- 'assembly/*.go' 'runtime/agent/*.go'` 非测试零命中，且 `git grep -n -F '.WithBudget(' -- 'assembly/*.go' 'runtime/agent/*.go'` 非测试零命中（`features/evolution/governance`、`features/rl`、`assembly/host_capture.go` 的 `WithBudget` 与 `NewTrajectoryCaptureWithBudget` 是治理与 RL 捕获的另一机制，不在本叶）；α⁺ `TestRequestSendsWholeAfterFold`（新增，基线不存在；折叠后固定提示与通过装配上限的投影整包入请求）；α⁻ `TestProjectionBudgetStillTruncates`（已预置于 `assembly/request_test.go`，当前红因为预算门拒发；本叶固定其“折叠未完成”前提——以 `plugins: ["-age-fold"]` 禁用 age fold 或取远大于折叠阈值的窗口，避免 01.101 后 age fold 在 `context_window > 0` 即挂载、超限条目先被折叠再断言票据；超装配上限的历史仍降为票据，不能以“整包发送”为名绕过投影上限）；αᶜ `TestSymptomAnchorUnifiedRequestBudget`（改写为整包断言，经真实 `Boot` 与 `Invoke`）
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestSymptomAnchorUnifiedRequestBudget
+    host_delivery_test.go:1996: the turn was not served: terminal=failed, invoke err=tagent: the request carries 2564 tokens over the 1024-token budget, failure="tagent: the request carries 2564 tokens over the 1024-token budget tagent: the request carries 2564 tokens over the 1024-token budget"; a declared window must never withhold a request
+--- FAIL: TestSymptomAnchorUnifiedRequestBudget (0.01s)
+=== RUN   TestProjectionBudgetStillTruncates
+2026-11-30T16:54:14+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:14+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+--- PASS: TestProjectionBudgetStillTruncates (0.00s)
+=== RUN   TestRequestSendsWholeAfterFold
+    request_test.go:1048: the opening turn was not served: terminal=failed, invoke err=tagent: the request carries 2564 tokens over the 1024-token budget, failure="tagent: the request carries 2564 tokens over the 1024-token budget tagent: the request carries 2564 tokens over the 1024-token budget"
+--- FAIL: TestRequestSendsWholeAfterFold (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.383s
+FAIL
+1 failed

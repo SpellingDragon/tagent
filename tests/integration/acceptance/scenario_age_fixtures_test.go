@@ -163,7 +163,7 @@ func scenarioContextRun(t *testing.T, projection *replay.ReplayProjection) (*ass
 		Agents: []config.AgentSpec{{
 			ID:               "agent-a",
 			Model:            "model-a",
-			ReplayWindow:     1 << 16,
+			ContextWindow:    1 << 16,
 			EnvironmentBlock: true,
 			Files:            files,
 		}},
@@ -174,7 +174,7 @@ func scenarioContextRun(t *testing.T, projection *replay.ReplayProjection) (*ass
 	if err != nil {
 		t.Fatalf("assemble the runtime: %v", err)
 	}
-	if err := run.AttachReplay(agent.RequestChain{PartitionID: scenarioChainKey.PartitionID, SessionID: scenarioChainKey.SessionID}, assembly.FoldWindow{MaxTokens: 1 << 16}, projection); err != nil {
+	if err := run.AttachReplay(agent.RequestChain{Address: event.Address{SessionID: scenarioChainKey.SessionID}}, assembly.FoldWindow{ContextWindow: 1 << 16}, projection); err != nil {
 		t.Fatalf("attach the replayed projection: %v", err)
 	}
 	return run, provider, promptBody, skillBody

@@ -767,8 +767,6 @@ func TestCorruptTaskSliceRefusesBoot(t *testing.T) {
 
 	corrupt := snapshotTestRun(t, ctx, storage())
 	corrupt.stopCheckpointFiler()
-	corrupt.checkpointEvery = 1 << 30
-	corrupt.checkpointPeriod = 1000 * time.Hour
 	bad, err := event.CheckpointFor(cut.Offset, []event.CheckpointSlice{{
 		Name:    checkpointSliceTasks,
 		Payload: json.RawMessage(`{"tasks":"not-an-account"}`),

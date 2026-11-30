@@ -17,7 +17,7 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/agent"
 )
 
-// noWindowBootRun assembles one run whose agent declares no model window, so the
+// noWindowBootRun assembles one run whose agent declares no context window, so the
 // resident bound of a rebuilt chain is the no-window bound.
 func noWindowBootRun(t *testing.T, ctx context.Context, opts ...Option) *Run {
 	t.Helper()
@@ -93,7 +93,7 @@ func TestAnchoredSurvivorsFollowTheResidentBound(t *testing.T) {
 	}
 	request := event.CompressRequestFor("assembly.test", "the survivor bound", "the fixture judges more survivors than the bound")
 	product := event.CompressProductFor(request.ID, compressionProducer, event.EventID("-summary-survivor-bound"), nil, "the folded summary").WithCheckpoint(payload)
-	if _, err := run.commitFactChecked(ctx, compressProductEvent(addr.SessionID, addr.AgentID, product, time.Now().UTC())); err != nil {
+	if _, err := run.commitFactChecked(ctx, compressProductEvent(addr, product, time.Now().UTC())); err != nil {
 		t.Fatalf("commit the anchor payload: %v", err)
 	}
 
@@ -126,7 +126,7 @@ func TestAnchoredSurvivorsFollowTheResidentBound(t *testing.T) {
 
 // counterlessProductOf renders one product fact for the parity fixture.
 func counterlessProductOf(product event.CompressProduct) event.Event {
-	return compressProductEvent("", "", product, time.Now().UTC())
+	return compressProductEvent(event.Address{}, product, time.Now().UTC())
 }
 
 // TestAnchoredBootMatchesFullBoot pins the faces a restart answers.
@@ -232,9 +232,9 @@ func TestAnchoredBootMatchesFullBoot(t *testing.T) {
 	if got := answeredCount(t, anchored); got == 0 {
 		t.Fatal("the anchored rebuild notes no answered judgment, want the products it decoded noted")
 	}
-	for _, request := range anchored.compress.pending(addr.SessionID) {
-		if answeredOnChain[request.ID] != 0 {
-			t.Fatalf("the anchored rebuild holds the judgment %s pending beside %d product(s) answering it, want an answered judgment never executed again", request.ID, answeredOnChain[request.ID])
+	for _, judgment := range anchored.compress.pending(addr) {
+		if answeredOnChain[judgment.request.ID] != 0 {
+			t.Fatalf("the anchored rebuild holds the judgment %s pending beside %d product(s) answering it, want an answered judgment never executed again", judgment.request.ID, answeredOnChain[judgment.request.ID])
 		}
 	}
 	if got := answeredCount(t, fallback); got != products {
@@ -291,7 +291,7 @@ func noTrimChainRun(t *testing.T, ctx context.Context, opts ...Option) *Run {
 	}, opts...)
 	run, err := assemble(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}, {ID: "agent-b", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}, {ID: "agent-b", Model: "model-a", ContextWindow: 60}},
 	}, map[event.AgentID]NativeAgent{"agent-a": {Model: provider}, "agent-b": {Model: provider}}, false, options...)
 	if err != nil {
 		t.Fatalf("assemble the run: %v", err)

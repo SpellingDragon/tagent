@@ -63,8 +63,8 @@ func TestBuiltinCatalogMountsEveryFeature(t *testing.T) {
 	if err := checkPluginCatalog(builtinPluginCatalog); err != nil {
 		t.Fatalf("the builtin catalog registers a duplicate: %v", err)
 	}
-	if got := len(builtinPluginCatalog); got != 7 {
-		t.Fatalf("the builtin catalog holds %d entr(ies), want the 7 builtin plugins", got)
+	if got := len(builtinPluginCatalog); got != 8 {
+		t.Fatalf("the builtin catalog holds %d entr(ies), want the 8 builtin plugins", got)
 	}
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -111,14 +111,14 @@ func TestHostPluginsMountThroughTheCatalog(t *testing.T) {
 func TestPluginDeclarationDisablesABuiltinPlugin(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
-	defaults, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60})
+	defaults, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60})
 	if err != nil {
 		t.Fatalf("resolve the absent declaration: %v", err)
 	}
 	if !carriesInstance(defaults, isAgeFold) {
 		t.Fatalf("the default pipeline carries no age fold: %v", defaults)
 	}
-	disabled, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"-age-fold"}})
+	disabled, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"-age-fold"}})
 	if err != nil {
 		t.Fatalf("resolve the disabling declaration: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestPluginDeclarationDisablesABuiltinPlugin(t *testing.T) {
 func TestPluginDeclarationMountsANamedPluginOnce(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
-	instances, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"age-fold", "age-fold"}})
+	instances, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"age-fold", "age-fold"}})
 	if err != nil {
 		t.Fatalf("resolve the naming declaration: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestPluginDeclarationMountsANamedPluginOnce(t *testing.T) {
 func TestPluginDeclarationRefusesAnUnregisteredName(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
-	_, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"no-such-plugin"}})
+	_, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"no-such-plugin"}})
 	if err == nil || !strings.Contains(err.Error(), "no-such-plugin") {
 		t.Fatalf("the unregistered declaration = %v, want a refusal naming it", err)
 	}
@@ -161,7 +161,7 @@ func TestPluginDeclarationRefusesAnUnregisteredName(t *testing.T) {
 func TestPluginDeclarationRefusesARunLevelPluginName(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
-	_, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"-compress-consumer"}})
+	_, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"-compress-consumer"}})
 	if err == nil || !strings.Contains(err.Error(), "compress-consumer") || !strings.Contains(err.Error(), "run-level") {
 		t.Fatalf("the run-level declaration = %v, want a refusal naming the plugin and its scope", err)
 	}
@@ -193,7 +193,7 @@ func TestDisabledBuiltinHandsOverItsObligations(t *testing.T) {
 	run.stopCheckpointFiler()
 	commitSessionTurns(t, ctx, run, event.Address{AgentID: "agent-a", SessionID: "session-disabled"}, "disabled", 1)
 
-	disabled, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"-age-fold"}})
+	disabled, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"-age-fold"}})
 	if err != nil {
 		t.Fatalf("resolve the disabling declaration: %v", err)
 	}
@@ -249,14 +249,14 @@ func TestPluginDeclarationCarriesAContributedInstance(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
 	contributed := []plugin.Instance{namedInstance{name: "transform-a"}}
-	kept, err := run.agentPlugins(contributed, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"transform-a"}})
+	kept, err := run.agentPlugins(contributed, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"transform-a"}})
 	if err != nil {
 		t.Fatalf("declare a contributed instance: %v", err)
 	}
 	if !carriesInstance(kept, func(instance plugin.Instance) bool { return instance.Name() == "transform-a" }) {
 		t.Fatalf("the pipeline dropped the contributed instance the declaration names: %v", kept)
 	}
-	dropped, err := run.agentPlugins(contributed, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"-transform-a"}})
+	dropped, err := run.agentPlugins(contributed, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"-transform-a"}})
 	if err != nil {
 		t.Fatalf("disable a contributed instance: %v", err)
 	}
@@ -293,14 +293,14 @@ func TestDeclaredPluginChoiceSurvivesRestart(t *testing.T) {
 // the unsupported halves of a plugins: declaration.
 func assertDeclaredPluginChoice(t *testing.T, run *Run) {
 	t.Helper()
-	named, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"age-fold"}})
+	named, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"age-fold"}})
 	if err != nil {
 		t.Fatalf("resolve the supported naming declaration: %v", err)
 	}
 	if got := countInstances(named, isAgeFold); got != 1 {
 		t.Fatalf("the supported declaration mounted %d age fold(s), want the one it names", got)
 	}
-	disabled, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"-age-fold"}})
+	disabled, err := run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"-age-fold"}})
 	if err != nil {
 		t.Fatalf("resolve the supported disabling declaration: %v", err)
 	}
@@ -310,7 +310,7 @@ func assertDeclaredPluginChoice(t *testing.T, run *Run) {
 	if !carriesInstance(disabled, isCompressionConsumer) {
 		t.Fatalf("the supported disabling declaration dropped the run-level set too: %v", disabled)
 	}
-	_, err = run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ReplayWindow: 60, Plugins: []string{"-settle-driver"}})
+	_, err = run.agentPlugins(nil, config.AgentSpec{ID: "agent-a", ContextWindow: 60, Plugins: []string{"-settle-driver"}})
 	if err == nil || !strings.Contains(err.Error(), "settle-driver") || !strings.Contains(err.Error(), "host-level") {
 		t.Fatalf("the host-level declaration = %v, want a refusal naming the plugin and its scope", err)
 	}

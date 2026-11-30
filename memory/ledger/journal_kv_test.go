@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
@@ -73,11 +72,12 @@ func TestJournalCommitCarriesItsOwnBarrier(t *testing.T) {
 }
 
 // openCutArchiveViewForTest opens one archive-backed writer after two cuts, so
-// the oldest sealed interval is eligible and the newest one stays hot.
-func openCutArchiveViewForTest(t *testing.T, age time.Duration) (*journalKV, string, string) {
+// the maintenance the second cut runs moved the oldest interval and the newest
+// one stays hot beside the open segment.
+func openCutArchiveViewForTest(t *testing.T) (*journalKV, string, string) {
 	t.Helper()
 	hotDir, archiveRoot := t.TempDir(), t.TempDir()
-	kv, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, age)
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the archive-backed journal view: %v", err)
 	}
@@ -96,53 +96,24 @@ func openCutArchiveViewForTest(t *testing.T, age time.Duration) (*journalKV, str
 	return kv, hotDir, archiveRoot
 }
 
-// TestCutCommitMaintainsLiveJournal pins live maintenance after a cut barrier.
-//   - age alone leaves the log untouched, and an eligible maintenance call moves only the oldest sealed interval
-//   - the same view commits a new hot key and reads the moved key through the archive without a resident second copy
-//   - a reopen reads the moved, latest and new keys with the same bytes
+// TestCutCommitMaintainsLiveJournal pins live maintenance inside the commit that cuts.
+//   - the checkpoint batch that seals the second interval moves the first one and shrinks the hot files in that same commit
+//   - the moved key answers from the archive alone, and the newest interval stays hot
+//   - the same view commits a new hot key, and a reopen reads the moved, latest and new keys with the same bytes
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestCutCommitMaintainsLiveJournal(t *testing.T) {
-	kv, hotDir, archiveRoot := openCutArchiveViewForTest(t, time.Hour)
+	kv, hotDir, archiveRoot := openCutArchiveViewForTest(t)
 	ctx := context.Background()
-	original := kv.log
-	beforeSize := fileSizeForTest(t, filepath.Join(hotDir, journalFileName))
-	sealed := readSealedSegmentsForTest(t, hotDir)
-	wantWindow := hotWindowAfterMoveForTest(t, hotDir, sealed[:1], sealed[1:])
-	kv.mu.Lock()
-	gotWindow, windowErr := archiveWatermarkAfterMove(kv.log, sealed[:1])
-	kv.mu.Unlock()
-	if windowErr != nil || gotWindow != wantWindow {
-		t.Fatalf("the live hot window = %+v err=%v, want %+v", gotWindow, windowErr, wantWindow)
-	}
-	kv.mu.Lock()
-	err := kv.maintainAfterCutLocked(time.Now())
-	kv.mu.Unlock()
-	if err != nil {
-		t.Fatalf("maintain before the age window: %v", err)
-	}
-	if kv.log != original || fileSizeForTest(t, filepath.Join(hotDir, journalFileName)) != beforeSize {
-		t.Fatalf("age alone replaced the log or changed its bytes")
-	}
-	if _, found, err := readArchiveManifest(archiveRoot); err != nil || found {
-		t.Fatalf("the young archive states found=%v err=%v, want no manifest", found, err)
-	}
-
-	kv.mu.Lock()
-	err = kv.maintainAfterCutLocked(time.Now().Add(2 * time.Hour))
-	kv.mu.Unlock()
-	if err != nil {
-		t.Fatalf("maintain the eligible cut: %v", err)
-	}
-	if kv.log == original {
-		t.Fatalf("maintenance kept the closed log handle")
-	}
-	if got := fileSizeForTest(t, filepath.Join(hotDir, journalFileName)); got >= beforeSize {
-		t.Fatalf("maintenance left %d log byte(s) beside the %d before the move", got, beforeSize)
-	}
 	manifest, found, err := readArchiveManifest(archiveRoot)
-	if err != nil || !found || len(manifest.Segments) != 1 || manifest.Segments[0].SegmentID != journalSegmentLabelOf(1) {
-		t.Fatalf("the archive states found=%v segments=%+v err=%v, want only the oldest interval", found, manifest, err)
+	if err != nil || !found {
+		t.Fatalf("the second cut states found=%v err=%v, want the generation it moved", found, err)
+	}
+	if len(manifest.Segments) != 1 || manifest.Segments[0].SegmentID != journalSegmentLabelOf(1) {
+		t.Fatalf("the archive states %+v, want only the oldest interval", manifest.Segments)
+	}
+	if got, want := fileSizeForTest(t, filepath.Join(hotDir, journalFileName)), manifest.Segments[0].Watermark.HotValuesSize; got != want {
+		t.Fatalf("the hot log holds %d byte(s) beside the %d the moved interval left, want the shrink in the cut's own commit", got, want)
 	}
 	segments := readSealedSegmentsForTest(t, hotDir)
 	if len(segments) != 1 || segments[0].id != 2 {
@@ -179,7 +150,7 @@ func TestCutCommitMaintainsLiveJournal(t *testing.T) {
 	if err := kv.Close(); err != nil {
 		t.Fatalf("close the maintained view: %v", err)
 	}
-	reopened, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, time.Hour)
+	reopened, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("reopen the maintained root: %v", err)
 	}
@@ -193,18 +164,32 @@ func TestCutCommitMaintainsLiveJournal(t *testing.T) {
 }
 
 // TestJournalMaintenanceRecoveryKeepsViewUsable pins a recovered move failure.
-//   - the failed maintenance reports ErrCommitUncertain after the cut barrier
+//   - the maintenance the cut commit runs fails on the blocked archive directory and reports ErrCommitUncertain
 //   - structural recovery reopens the unchanged hot log and the same view commits again
+//   - the first checkpoint leaves its only sealed interval hot, so the archive stays empty
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalMaintenanceRecoveryKeepsViewUsable(t *testing.T) {
-	kv, _, archiveRoot := openCutArchiveViewForTest(t, 0)
+	hotDir, archiveRoot := t.TempDir(), t.TempDir()
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
+	if err != nil {
+		t.Fatalf("open the archive-backed journal view: %v", err)
+	}
+	t.Cleanup(func() { kv.Close() })
+	ctx := context.Background()
+	if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "archived-key", Value: []byte("archived-value")}}}); err != nil {
+		t.Fatalf("commit the interval the first cut closes: %v", err)
+	}
+	if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:1:1", Value: []byte("cut-one")}}}); err != nil {
+		t.Fatalf("commit the first cut: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(archiveRoot, journalSegmentDirName), []byte("not a directory"), 0o600); err != nil {
 		t.Fatalf("block the archive segment directory: %v", err)
 	}
-	kv.mu.Lock()
-	err := kv.maintainAfterCutLocked(time.Now())
-	kv.mu.Unlock()
+	if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "next-interval", Value: []byte("value")}}}); err != nil {
+		t.Fatalf("commit the interval the next cut closes: %v", err)
+	}
+	err = kv.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:1:2", Value: []byte("cut-two")}}})
 	if !errors.Is(err, ErrCommitUncertain) || errors.Is(err, ErrJournalMaintenanceFailed) {
 		t.Fatalf("the recovered maintenance error = %v, want ErrCommitUncertain alone", err)
 	}
@@ -226,15 +211,17 @@ func TestJournalMaintenanceRecoveryKeepsViewUsable(t *testing.T) {
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalMaintenanceFailureRefusesFurtherWork(t *testing.T) {
-	kv, hotDir, archiveRoot := openCutArchiveViewForTest(t, 0)
+	kv, hotDir, archiveRoot := openCutArchiveViewForTest(t)
 	for _, name := range []string{archiveManifestAName, archiveManifestBName} {
 		if err := os.WriteFile(filepath.Join(archiveRoot, name), []byte("no generation"), 0o600); err != nil {
 			t.Fatalf("damage the manifest slot %s: %v", name, err)
 		}
 	}
-	kv.mu.Lock()
-	err := kv.maintainAfterCutLocked(time.Now())
-	kv.mu.Unlock()
+	ctx := context.Background()
+	if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "next-interval", Value: []byte("value")}}}); err != nil {
+		t.Fatalf("commit the interval the next cut closes: %v", err)
+	}
+	err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:1:3", Value: []byte("cut-three")}}})
 	if !errors.Is(err, ErrCommitUncertain) || !errors.Is(err, ErrJournalMaintenanceFailed) {
 		t.Fatalf("the unrecovered maintenance error = %v, want both named failures", err)
 	}
@@ -581,7 +568,7 @@ func TestCloseBarrierFailureStaysVisible(t *testing.T) {
 //   - the committed value stays published in the same view, because the fact itself landed before the seal
 func TestSealFailureKeepsCommittedValuePublished(t *testing.T) {
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -604,8 +591,8 @@ func TestSealFailureKeepsCommittedValuePublished(t *testing.T) {
 }
 
 // archivedEnumerationViewForTest opens one archive-backed writer and commits three
-// intervals of records behind their real cuts, then moves the two oldest intervals into
-// the archive through the maintenance pass a committing cut runs. The commits, oldest
+// intervals of records behind their real cuts, so the maintenance each cut runs moves
+// the two oldest intervals into the archive and leaves the third hot. The commits, oldest
 // first, leave the four deletion states an enumeration has to tell apart:
 //   - 1:evt:a1 is rewritten in a later archived interval and again in the open segment
 //   - 1:evt:a2 is put in the oldest interval and deleted in the next, both archived
@@ -614,7 +601,7 @@ func TestSealFailureKeepsCommittedValuePublished(t *testing.T) {
 func archivedEnumerationViewForTest(t *testing.T) (*journalKV, string, string) {
 	t.Helper()
 	hotDir, archiveRoot := t.TempDir(), t.TempDir()
-	kv, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the archive-backed journal view: %v", err)
 	}
@@ -654,15 +641,12 @@ func archivedEnumerationViewForTest(t *testing.T) (*journalKV, string, string) {
 		Puts:    []Pair{{Key: "1:evt:a1", Value: []byte("body-a1-hot")}, {Key: "1:evt:a3", Value: []byte("body-a3-again")}, {Key: "2:evt:h2", Value: []byte("body-h2")}},
 		Deletes: []string{"1:meta:1"},
 	}, "open segment")
-	kv.mu.Lock()
-	err = kv.maintainAfterCutLocked(time.Now())
-	kv.mu.Unlock()
-	if err != nil {
-		t.Fatalf("move the oldest intervals into the archive: %v", err)
-	}
 	manifest, found, err := readArchiveManifest(archiveRoot)
-	if err != nil || !found || len(manifest.Segments) != 2 {
-		t.Fatalf("the archive states found=%v segments=%d err=%v, want the two oldest intervals", found, len(manifest.Segments), err)
+	if err != nil || !found {
+		t.Fatalf("the cuts state found=%v err=%v, want the generation they moved", found, err)
+	}
+	if len(manifest.Segments) != 2 {
+		t.Fatalf("the archive states %d segment(s), want the two oldest intervals", len(manifest.Segments))
 	}
 	return kv, hotDir, archiveRoot
 }
@@ -743,7 +727,7 @@ func TestNamespaceListingCrossesHotAndArchive(t *testing.T) {
 		t.Fatalf("the namespace listing = %v, want %s", namespaces, want)
 	}
 	t.Run("hot tombstone empties a namespace", func(t *testing.T) {
-		view, err := openJournalViewWithArchive(t.TempDir(), true, segmentTestBudget, t.TempDir(), 0)
+		view, err := openJournalViewWithArchive(t.TempDir(), true, t.TempDir())
 		if err != nil {
 			t.Fatalf("open the journal view: %v", err)
 		}
@@ -861,14 +845,10 @@ func TestCommittedOrderFromReachesArchivedStatements(t *testing.T) {
 
 // TestCommittedOrderKeepsItsSnapshotAcrossCallbackWrites pins the cross-tier walk's start state.
 //   - a callback commit above the start does not hide an archived value the walk must still name
-//   - the callback cut answers success and leaves its maintenance to the walk, and the finished walk clears that pending maintenance
-//   - maintenance requested directly during a callback waits for the walk instead of replacing its open log
+//   - the callback cut answers ErrCommitUncertain and leaves its maintenance to the walk, and the finished walk clears that pending maintenance
 func TestCommittedOrderKeepsItsSnapshotAcrossCallbackWrites(t *testing.T) {
 	ctx := context.Background()
-	kv, _, _ := archivedEnumerationViewForTest(t)
-	kv.mu.Lock()
-	kv.hotLogMaxBytes = 1
-	kv.mu.Unlock()
+	kv, _, archiveRoot := archivedEnumerationViewForTest(t)
 	values := map[string]string{}
 	updated := false
 	err := kv.EachCommittedNewestFirst(ctx, func(key string, value []byte) (bool, error) {
@@ -879,8 +859,8 @@ func TestCommittedOrderKeepsItsSnapshotAcrossCallbackWrites(t *testing.T) {
 				{Key: "3:evt:z1", Value: []byte("new-hot")},
 				{Key: "checkpoint:1:4", Value: []byte("cut-four")},
 			}})
-			if err != nil {
-				return false, fmt.Errorf("the cut beside the active walk = %v, want the commit to succeed with its maintenance pending", err)
+			if !errors.Is(err, ErrCommitUncertain) {
+				return false, fmt.Errorf("the cut beside the active walk = %v, want the uncertain answer a maintenance deferred to the walk leaves", err)
 			}
 		}
 		return true, nil
@@ -888,41 +868,28 @@ func TestCommittedOrderKeepsItsSnapshotAcrossCallbackWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk beside a callback commit: %v", err)
 	}
+	if !updated {
+		t.Fatal("the walk named no key of the newest interval, so the cut ran beside no walk")
+	}
 	if got := values["3:evt:z1"]; got != "body-z1" {
 		t.Fatalf("the walk answered %q for the archive-only key, want its start-state value", got)
 	}
 	assertArchiveWalkClearedForTest(t, kv)
-
-	kv, _, _ = archivedEnumerationViewForTest(t)
-	waited := false
-	err = kv.EachCommittedNewestFirst(ctx, func(string, []byte) (bool, error) {
-		if waited {
-			return true, nil
-		}
-		kv.mu.Lock()
-		err := kv.maintainAfterCutLocked(time.Now())
-		waited = kv.maintenancePending
-		kv.mu.Unlock()
-		if !errors.Is(err, errArchiveMaintenanceDeferred) {
-			return false, fmt.Errorf("maintenance during the walk = %v, want the deferred sentinel", err)
-		}
-		return true, nil
-	})
-	if err != nil || !waited {
-		t.Fatalf("maintenance during the walk waited=%t err=%v, want a deferred request", waited, err)
+	manifest, found, err := readArchiveManifest(archiveRoot)
+	if err != nil || !found {
+		t.Fatalf("the finished walk states found=%v err=%v, want the maintenance it ran", found, err)
 	}
-	assertArchiveWalkClearedForTest(t, kv)
+	if len(manifest.Segments) != 3 {
+		t.Fatalf("the walk's end moved %d interval(s) into the archive, want the three the deferred cut left movable", len(manifest.Segments))
+	}
 }
 
 // TestHotWalkPinsArchiveMaintenanceAcrossCallbackCut pins the hot-only walk's log address.
-//   - a checkpoint cut inside the callback answers success and defers its maintenance
+//   - a checkpoint cut inside the callback answers ErrCommitUncertain and defers its maintenance
 //   - the walk finishes on its original address, then maintenance clears its pending state
 func TestHotWalkPinsArchiveMaintenanceAcrossCallbackCut(t *testing.T) {
 	ctx := context.Background()
 	kv, _, _ := archivedEnumerationViewForTest(t)
-	kv.mu.Lock()
-	kv.hotLogMaxBytes = 1
-	kv.mu.Unlock()
 	kv.mu.Lock()
 	start := kv.log.addr.orderSize
 	kv.mu.Unlock()
@@ -933,8 +900,8 @@ func TestHotWalkPinsArchiveMaintenanceAcrossCallbackCut(t *testing.T) {
 		}
 		cut = true
 		err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:1:4", Value: []byte("cut-four")}}})
-		if err != nil {
-			return false, fmt.Errorf("the hot walk's callback cut = %v, want the commit to succeed with its maintenance pending", err)
+		if !errors.Is(err, ErrCommitUncertain) {
+			return false, fmt.Errorf("the hot walk's callback cut = %v, want the uncertain answer a maintenance deferred to the walk leaves", err)
 		}
 		return true, nil
 	})
@@ -947,16 +914,16 @@ func TestHotWalkPinsArchiveMaintenanceAcrossCallbackCut(t *testing.T) {
 	assertArchiveWalkClearedForTest(t, kv)
 }
 
-// TestFactCommitBesideActiveWalkStaysCommitted pins the outcome a deferred maintenance leaves the commit that met it.
-//   - a fact whose batch states a checkpoint cut commits while a walk holds the archive maintenance
-//   - the commit answers FactCommitted, so maintenance that waits for the walk is never a FactUncertain the caller re-reads
-//   - the finished walk runs the maintenance it held back and clears the pending state
+// TestFactCommitBesideActiveWalkReportsUncertainAndKeepsValue pins the outcome a deferred maintenance leaves the commit that met it.
+//   - a fact whose batch states a checkpoint cut lands while a walk holds the archive maintenance
+//   - the commit answers FactUncertain beside ErrCommitUncertain, so the caller re-reads instead of reading a success the hot window does not state
+//   - the value the barrier published reads back, and the finished walk runs the maintenance it held back
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestFactCommitBesideActiveWalkStaysCommitted(t *testing.T) {
+func TestFactCommitBesideActiveWalkReportsUncertainAndKeepsValue(t *testing.T) {
 	ctx := context.Background()
 	hotDir, archiveRoot := t.TempDir(), t.TempDir()
-	journal, err := openJournalViewWithArchive(hotDir, true, segmentTestBudget, archiveRoot, 0)
+	journal, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the archive-backed journal view: %v", err)
 	}
@@ -972,9 +939,6 @@ func TestFactCommitBesideActiveWalkStaysCommitted(t *testing.T) {
 			t.Fatalf("seed the hot window: %v", err)
 		}
 	}
-	journal.mu.Lock()
-	journal.hotLogMaxBytes = 1
-	journal.mu.Unlock()
 	tier, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Engine: journal})
 	if err != nil {
 		t.Fatalf("open the tier over the journal view: %v", err)
@@ -997,8 +961,17 @@ func TestFactCommitBesideActiveWalkStaysCommitted(t *testing.T) {
 		}
 		committed = true
 		outcome, err := CommitFact(ctx, tier, cut)
-		if err != nil || outcome != FactCommitted {
-			return false, fmt.Errorf("the fact commit beside the active walk = (%v, %v), want the committed outcome a deferred maintenance leaves", outcome, err)
+		if !errors.Is(err, ErrCommitUncertain) || outcome != FactUncertain {
+			return false, fmt.Errorf("the fact commit beside the active walk = (%v, %v), want the uncertain outcome a deferred maintenance leaves", outcome, err)
+		}
+		if _, held := readOne(t, journal, fmt.Sprintf("%d:evt:%d:%d", cut.Record.PartitionID, cut.Record.WindowTS, cut.Record.Seq)); !held {
+			return false, fmt.Errorf("the deferred fact published no value, want the bytes its barrier confirmed")
+		}
+		journal.mu.Lock()
+		pending := journal.maintenancePending
+		journal.mu.Unlock()
+		if !pending {
+			return false, fmt.Errorf("the deferred maintenance left the view unaware of its pending work")
 		}
 		return true, nil
 	})
@@ -1009,6 +982,126 @@ func TestFactCommitBesideActiveWalkStaysCommitted(t *testing.T) {
 		t.Fatal("the walk named no key, so the fact commit ran beside no walk")
 	}
 	assertArchiveWalkClearedForTest(t, journal)
+}
+
+// TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred pins the answer a deferred cut leaves the commit that cut.
+//   - the checkpoint batch that seals an interval while a walk pins the log answers ErrCommitUncertain, never a success the hot window does not state
+//   - the value the batch carried stays published, and the maintenance waits for the walk
+//   - the finished walk moves the interval the cut left movable and leaves the newest sealed interval hot
+//
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
+func TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred(t *testing.T) {
+	ctx := context.Background()
+	kv, hotDir, archiveRoot := archivedEnumerationViewForTest(t)
+	cut := false
+	var commitErr error
+	err := kv.EachCommittedNewestFirst(ctx, func(string, []byte) (bool, error) {
+		if cut {
+			return true, nil
+		}
+		cut = true
+		commitErr = kv.Commit(ctx, Batch{Puts: []Pair{
+			{Key: "1:evt:a9", Value: []byte("body-a9")},
+			{Key: "checkpoint:1:4", Value: []byte("cut-four")},
+		}})
+		kv.mu.Lock()
+		pending := kv.maintenancePending
+		kv.mu.Unlock()
+		if !pending {
+			return false, fmt.Errorf("the deferred cut marked no maintenance pending")
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("walk the journal beside the cut: %v", err)
+	}
+	if !cut {
+		t.Fatal("the walk named no key, so the cut ran beside no walk")
+	}
+	if !errors.Is(commitErr, ErrCommitUncertain) {
+		t.Fatalf("the deferred cut commit = %v, want ErrCommitUncertain instead of a success", commitErr)
+	}
+	if value, held := readOne(t, kv, "1:evt:a9"); !held || string(value) != "body-a9" {
+		t.Fatalf("the deferred cut's value = (%q, %t), want the bytes its barrier published", value, held)
+	}
+	assertArchiveWalkClearedForTest(t, kv)
+	manifest, found, err := readArchiveManifest(archiveRoot)
+	if err != nil || !found {
+		t.Fatalf("the finished walk states found=%v err=%v, want the maintenance it ran", found, err)
+	}
+	if len(manifest.Segments) != 3 {
+		t.Fatalf("the walk's end moved %d interval(s) into the archive, want the three the deferred cut left movable", len(manifest.Segments))
+	}
+	if names := sealedSegmentsOf(t, hotDir); !equalStringSets(names, []string{journalSegmentNameOf(4)}) {
+		t.Fatalf("the hot root keeps %v, want the interval the deferred cut sealed alone", names)
+	}
+}
+
+// TestCommitDuringPendingMaintenanceIsRejectedByName pins the answer a pending maintenance leaves the commits behind it.
+//   - an ordinary commit that carries keys while the maintenance is pending answers ErrArchiveMaintenancePending
+//   - the refusal is neither ErrCommitUncertain nor a success, and the batch it refused published nothing
+//   - once the walk finishes the maintenance moves the interval the cut left movable, so the hot root keeps the newest one alone
+//   - the same commit lands behind the finished maintenance and reads back
+//
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
+func TestCommitDuringPendingMaintenanceIsRejectedByName(t *testing.T) {
+	ctx := context.Background()
+	kv, hotDir, archiveRoot := archivedEnumerationViewForTest(t)
+	pendingBatch := Batch{Puts: []Pair{{Key: "1:evt:pending", Value: []byte("body-pending")}}}
+	stepped := false
+	var deferredErr, pendingErr error
+	var stillPending bool
+	err := kv.EachCommittedNewestFirst(ctx, func(string, []byte) (bool, error) {
+		if stepped {
+			return true, nil
+		}
+		stepped = true
+		deferredErr = kv.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:1:4", Value: []byte("cut-four")}}})
+		pendingErr = kv.Commit(ctx, pendingBatch)
+		kv.mu.Lock()
+		stillPending = kv.maintenancePending
+		kv.mu.Unlock()
+		if _, held := readOne(t, kv, "1:evt:pending"); held {
+			return false, fmt.Errorf("the refused commit published a value, want a batch the answer left unapplied")
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("walk the journal beside the two commits: %v", err)
+	}
+	if !stepped {
+		t.Fatal("the walk named no key, so the commits ran beside no walk")
+	}
+	if !errors.Is(deferredErr, ErrCommitUncertain) {
+		t.Fatalf("the cut that deferred its maintenance = %v, want ErrCommitUncertain", deferredErr)
+	}
+	if !errors.Is(pendingErr, ErrArchiveMaintenancePending) {
+		t.Fatalf("the commit during pending maintenance = %v, want ErrArchiveMaintenancePending", pendingErr)
+	}
+	if errors.Is(pendingErr, ErrCommitUncertain) {
+		t.Fatalf("the refusal names the uncertain outcome, want the retryable pending state alone: %v", pendingErr)
+	}
+	if !stillPending {
+		t.Fatal("the refusal cleared the pending maintenance, want it standing until the walk ends")
+	}
+	assertArchiveWalkClearedForTest(t, kv)
+	manifest, found, err := readArchiveManifest(archiveRoot)
+	if err != nil || !found {
+		t.Fatalf("the finished walk states found=%v err=%v, want the maintenance it ran", found, err)
+	}
+	if len(manifest.Segments) != 3 {
+		t.Fatalf("the finished walk states %d archived interval(s), want the three the deferred cut left movable", len(manifest.Segments))
+	}
+	if names := sealedSegmentsOf(t, hotDir); !equalStringSets(names, []string{journalSegmentNameOf(4)}) {
+		t.Fatalf("the hot root keeps %v, want the interval the deferred cut sealed alone", names)
+	}
+	if err := kv.Commit(ctx, pendingBatch); err != nil {
+		t.Fatalf("commit the batch the pending maintenance refused: %v", err)
+	}
+	value, held := readOne(t, kv, "1:evt:pending")
+	if !held || string(value) != "body-pending" {
+		t.Fatalf("the commit behind the finished maintenance reads (%q, %t), want (body-pending, true)", value, held)
+	}
 }
 
 // TestCommittedOrderFromHonorsHistoricalTombstones pins a seek below a key's latest slot.
@@ -1046,7 +1139,7 @@ func TestEnumerationIncludesReadWindowTombstones(t *testing.T) {
 	if err := writer.Commit(ctx, Batch{Deletes: []string{"3:evt:z1"}}); err != nil {
 		t.Fatalf("commit the window-only tombstone: %v", err)
 	}
-	reader, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	reader, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the read window: %v", err)
 	}
@@ -1083,7 +1176,7 @@ func TestEnumerationHandlesAWholeLogReadWindow(t *testing.T) {
 			t.Fatalf("remove %s: %v", name, err)
 		}
 	}
-	reader, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	reader, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the whole-log read window: %v", err)
 	}
@@ -1095,7 +1188,9 @@ func TestEnumerationHandlesAWholeLogReadWindow(t *testing.T) {
 }
 
 // TestCommittedOrderFromExcludesANewerReadWindow pins the seek boundary on a read view.
-//   - A window rewrite above the seek is not returned before the archived value at the seek.
+//   - The window of the read view states the rewrite the seek rises above.
+//   - That window rewrite is not returned before the archived value at the seek.
+//   - Closing the fixture writer states the index through the open segment, so the next view's rewrite is the window's one commit above the seek.
 func TestCommittedOrderFromExcludesANewerReadWindow(t *testing.T) {
 	ctx := context.Background()
 	writer, hotDir, archiveRoot := archivedEnumerationViewForTest(t)
@@ -1103,16 +1198,24 @@ func TestCommittedOrderFromExcludesANewerReadWindow(t *testing.T) {
 	if err != nil || !held {
 		t.Fatalf("locate the pre-window commit = (%d, %t, %v)", from, held, err)
 	}
-	if err := writer.Commit(ctx, Batch{Puts: []Pair{{Key: "3:evt:z1", Value: []byte("window-new")}}}); err != nil {
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close the fixture writer: %v", err)
+	}
+	live, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
+	if err != nil {
+		t.Fatalf("reopen the writer over the stated index: %v", err)
+	}
+	t.Cleanup(func() { live.Close() })
+	if err := live.Commit(ctx, Batch{Puts: []Pair{{Key: "3:evt:z1", Value: []byte("window-new")}}}); err != nil {
 		t.Fatalf("commit the newer window rewrite: %v", err)
 	}
-	reader, err := openJournalViewWithArchive(hotDir, false, 0, archiveRoot, 0)
+	reader, err := openJournalViewWithArchive(hotDir, false, archiveRoot)
 	if err != nil {
 		t.Fatalf("open the read window: %v", err)
 	}
 	t.Cleanup(func() { reader.Close() })
-	if reader.log.addr.window == nil {
-		t.Fatal("the read view states no window for the newer rewrite")
+	if rewritten, named := reader.log.addr.window.values["3:evt:z1"]; !named || rewritten.deleted {
+		t.Fatalf("the read view's window states (%+v, %t) for the rewrite, want the put it holds above the seek", rewritten, named)
 	}
 	keys, values := committedOrderFromForTest(t, reader, from)
 	count := 0
@@ -1194,7 +1297,6 @@ func TestEnumerationsCrossTheArchiveThroughAnOpenedTier(t *testing.T) {
 	root, archiveRoot := t.TempDir(), t.TempDir()
 	cfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
 	cfg.ArchiveRoot = archiveRoot
-	cfg.HotLogMaxBytes = 1
 	tier, err := OpenTier(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open the tier: %v", err)
@@ -1240,8 +1342,11 @@ func TestEnumerationsCrossTheArchiveThroughAnOpenedTier(t *testing.T) {
 		t.Fatalf("commit the second cut: %v", err)
 	}
 	manifest, found, err := readArchiveManifest(archiveRoot)
-	if err != nil || !found || len(manifest.Segments) == 0 {
-		t.Fatalf("the cut past the hot budget states found=%v segments=%d err=%v, want a nonempty archive", found, len(manifest.Segments), err)
+	if err != nil || !found {
+		t.Fatalf("the second cut states found=%v err=%v, want the generation it moved", found, err)
+	}
+	if len(manifest.Segments) == 0 {
+		t.Fatalf("the second cut states an empty archive, want the interval it moved")
 	}
 	archivedKeys, err := tier.Store.Keys(ctx, "1:")
 	if err != nil || len(archivedKeys) == 0 {

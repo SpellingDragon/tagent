@@ -1,0 +1,11 @@
+--- a/assembly/facts.go
++++ b/assembly/facts.go
+@@ -162,7 +162,7 @@
+ 		r.attachDeclaredReplay(evt)
+ 	}
+ 	r.reduceCommitted(ctx, evt)
+-	if evt.Type == event.CompressProductType && session != "" {
++	if session != "" {
+ 		r.requestSessionCheckpoint(event.Address{AgentID: agentOf(evt), SessionID: session})
+ 	}
+ 	r.trimFacts(sessionOf(evt))

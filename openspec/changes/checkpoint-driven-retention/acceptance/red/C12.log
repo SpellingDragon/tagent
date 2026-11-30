@@ -1,0 +1,52 @@
+command: bash -c 'go test ./assembly -run "TestBindingChangeRefreshesHeldSessionWindows|TestContextWindowHotChangeAppliesToLiveSession" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./assembly && go test ./assembly -run 'TestBindingChangeRefreshesHeldSessionWindows|TestNonBindingConfigChangeLeavesWindows|TestContextWindowHotChangeAppliesToLiveSession|TestRestartColdStartRecomputesTheWindow|TestBuiltinCatalogMountsEveryFeature' -count=1 -v && python3 scripts/gates/check_plugin_mounting.py && python3 scripts/gates/test_check_event_integrity_mutations.py`；该登记表自测只证明变异登记自洽（锚与断言在场、启用计数），不证明变异击杀——击杀由 CI 的事件变异 `--all --json --out` 或 03.302 的真实变异证据承担；α⁺ `TestBindingChangeRefreshesHeldSessionWindows`（新增；binding 事实落链后，存量会话的 `held.window` 等于新声明）；α⁻ `TestNonBindingConfigChangeLeavesWindows`（已预置于 `assembly/hotupdate_generation_test.go`，当前红因为 window=0——`context_window` 尚非折叠分母；prompt/model 维度的变更不碰窗口）；αᶜ `TestContextWindowHotChangeAppliesToLiveSession`（已预置于同文件，当前红因为 `context_window` 热更不进 binding 维度；经 host 热更新真实路径：改 `context_window` → `config_change(binding)` 落链 → After pass 触发 → 存量会话下一次折叠判定即时按新窗口）；回归锚 `TestRestartColdStartRecomputesTheWindow`（既有，01.101 迁移字段后仍绿）、`TestReloadPublishesTheHotFieldsAsOneGeneration`（`tests/integration/host/reload_tiers_test.go:27`）随本叶一起跑
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestContextWindowHotChangeAppliesToLiveSession
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestContextWindowHotChangeAppliesToLiveSession2583026298/001/storage
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=38µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=26µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=27µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=26µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=26µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=10µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn start fact=1-6869035c771c45984ada8aff1b994289 agent=user session=session-window-hot invocation=inv-window-hot-0 payload=role=user content=504B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=model-a@local/model-a terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=1
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn end fact=2-a2886d4aaf350b384fbd1414a1ef08d1 agent=user session=session-window-hot invocation=session-window-hot#c1 task= payload=role=assistant content=4B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn start fact=3-326222705b11894375d17be534900dbf agent=user session=session-window-hot invocation=inv-window-hot-1 payload=role=user content=504B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=model-a@local/model-a terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn end fact=4-09fa306492e389076ab4dde030991c02 agent=user session=session-window-hot invocation=session-window-hot#c2 task= payload=role=assistant content=4B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn start fact=5-4b434cbad665e02d05edfeb2f7801a17 agent=user session=session-window-hot invocation=inv-window-hot-2 payload=role=user content=504B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=model-a@local/model-a terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn end fact=6-e1edb510b877b1c1ef774eb41a54e07e agent=user session=session-window-hot invocation=session-window-hot#c3 task= payload=role=assistant content=4B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn start fact=7-f38289a463369e44b4d42c429da36b49 agent=user session=session-window-hot invocation=inv-window-hot-3 payload=role=user content=504B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=model-a@local/model-a terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn end fact=8-74b0513b851f0a6f629fff8709d466da agent=user session=session-window-hot invocation=session-window-hot#c4 task= payload=role=assistant content=4B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn start fact=9-1e59b2e9b1b7d5062aca77e31114ea75 agent=user session=session-window-hot invocation=inv-window-hot-after payload=role=user content=504B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=model-a@local/model-a terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn end fact=10-1be6ee897689c3d896e0cfee3becec6e agent=user session=session-window-hot invocation=session-window-hot#c5 task= payload=role=assistant content=4B calls=0
+    hotupdate_generation_test.go:1018: no fold was judged on the live session after the binding change: the chain registered its window at attach and still measures under the 4000-token declaration, want the 100 the reload published (the config_change cfg-c316a60593ecd323 must reach the held session)
+--- FAIL: TestContextWindowHotChangeAppliesToLiveSession (0.15s)
+=== RUN   TestBindingChangeRefreshesHeldSessionWindows
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestBindingChangeRefreshesHeldSessionWindows2066052505/001/storage
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=30µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=22µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=21µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-11-30T16:54:20+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn start fact=1-0d7ebe9b868c465d31a7f42ba7276af8 agent=user session=session-window-refresh invocation=inv-window-refresh payload=role=user content=504B calls=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=model-a@local/model-a terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:20+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn end fact=2-debaa39d97095a678c957b0af34fd1df agent=user session=session-window-refresh invocation=session-window-refresh#c1 task= payload=role=assistant content=4B calls=0
+    replay_window_test.go:51: the held window of the attached session = {ContextWindow:4000 CompressThreshold:0.8 KeepRecentTasks:2}, want the {ContextWindow:100 CompressThreshold:0.8 KeepRecentTasks:2} the binding change cfg-c316a60593ecd323 published
+--- FAIL: TestBindingChangeRefreshesHeldSessionWindows (0.10s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.635s
+FAIL
+1 failed

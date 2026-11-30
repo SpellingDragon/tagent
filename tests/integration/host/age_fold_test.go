@@ -27,7 +27,7 @@ func ageFoldInput(turn int) string {
 // re-runs are judged under the same threshold.
 func ageFoldWindow(maxTokens int) assembly.FoldWindow {
 	return assembly.FoldWindow{
-		MaxTokens:         maxTokens,
+		ContextWindow:     maxTokens,
 		CompressThreshold: config.DefaultCompressThreshold,
 		KeepRecentTasks:   config.DefaultKeepRecentTasks,
 	}
@@ -79,8 +79,7 @@ func TestAgeFoldFiresFromCommits(t *testing.T) {
 		Agents: []config.AgentSpec{{
 			ID:            "agent-a",
 			Model:         "model-a",
-			ReplayWindow:  100,
-			ContextWindow: 300,
+			ContextWindow: 100,
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
@@ -124,9 +123,9 @@ func TestUnderThresholdUntouched(t *testing.T) {
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:           "agent-a",
-			Model:        "model-a",
-			ReplayWindow: 1 << 16,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: 1 << 16,
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
@@ -173,9 +172,9 @@ func TestRebuildRefoldsIdempotent(t *testing.T) {
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:           "agent-a",
-			Model:        "model-a",
-			ReplayWindow: maxTokens,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: maxTokens,
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{

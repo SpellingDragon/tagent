@@ -56,13 +56,14 @@ func TestJourneyMeditationSummaryVisible(t *testing.T) {
 		`{"target":{"agent":"user","session":`+journeyQuote(session)+`},"content":`+journeyQuote(summary)+`}`)})
 	provider.scriptAnswers(journeyReflectionModel, "reflection recorded")
 	host := bootJourney(t, provider, journeySpec{
-		ReplayWindow: 4096,
+		ContextWindow: 4096,
 		PromptFiles: map[string]string{
 			"meditation.md": "Reflect over the observed session and deliver one summary.\n",
 		},
 		ExtraAgents: map[string][]string{
 			"meditator": {
 				"    model: " + journeyReflectionModel,
+				"    context_window: 32000",
 				"    tools:",
 				"      - { kind: tool, id: send }",
 				"    memory:",

@@ -27,8 +27,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -91,31 +89,10 @@ const (
 	// AgeReasonHistorySummary states why the oldest band is folded away.
 	AgeReasonHistorySummary = "the oldest band is over its volume threshold"
 
-	// DefaultAgeSummaryTextLimit bounds the text one history summary carries, in
-	// bytes, when the fold plan names no budget: the policy default a
-	// declaration replaces (summary_budget_bytes), read here so a plan built
-	// without a declaration still folds under a bound. The summary is a derived
-	// view of material that stays on the chain, so it carries the newest reads
-	// while they fit and states the older ones by count: the text is bounded by
-	// the plan's budget whatever the length of the history it compresses, and
-	// folding one summary a second time answers the same bound instead of
-	// copying the text it stands for.
-	DefaultAgeSummaryTextLimit = 2048
-	// ageSummaryDropReserve is the room the covered-by-key marker takes inside
-	// the summary budget: the count it states is the only part of the dropped
-	// material the summary keeps.
-	ageSummaryDropReserve = 64
 	// ageSummaryLineJoin is the separator two folded lines are joined under, in
 	// bytes.
 	ageSummaryLineJoin = len("; ")
 )
-
-// ageSummaryDropMarker renders the line a history summary states the material it
-// stopped spelling: the entries are covered by key, and the keys the product
-// fact carries are what reads their original text back off the chain.
-func ageSummaryDropMarker(dropped int) string {
-	return fmt.Sprintf("+%d earlier entries covered by key", dropped)
-}
 
 // LevelOfAge reports the compress level the age of one closed segment reads
 // under the deterministic rule the age axis is shared with: the recent window
@@ -420,10 +397,6 @@ type AgeFoldPlan struct {
 	// VolumeThreshold is the rendered volume a projection may carry, in bytes;
 	// zero reads DefaultAgeVolumeThreshold.
 	VolumeThreshold int
-	// SummaryBudgetBytes is the byte bound one history summary obeys; zero reads
-	// DefaultAgeSummaryTextLimit. It is the policy value the declaration names,
-	// carried into the plan so the fold reads one bound rather than a constant.
-	SummaryBudgetBytes int
 }
 
 // AgeFoldReport is the structured result of one age-band fold: the volume the
@@ -484,7 +457,6 @@ func (p *ReplayProjection) FoldByAge(ctx context.Context, plan AgeFoldPlan) (Age
 	if threshold <= 0 {
 		threshold = DefaultAgeVolumeThreshold
 	}
-	budget := summaryBudgetOf(plan)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	report := AgeFoldReport{Volume: p.volume, Threshold: threshold}
@@ -514,7 +486,7 @@ func (p *ReplayProjection) FoldByAge(ctx context.Context, plan AgeFoldPlan) (Age
 	}
 	report.MidFolded = len(oldest)
 	if len(oldest) > 0 {
-		summary := historySummaryOf(oldest, budget)
+		summary := historySummaryOf(oldest)
 		kept = append([]ProjectionEntry{summary}, kept...)
 		if _, stands := held[summary.Key]; !stands {
 			report.Products = append(report.Products, summary)
@@ -603,12 +575,12 @@ func segmentWithProduct(entries []ProjectionEntry, product ProjectionEntry) []Pr
 // presentation that needs a label renders it from there instead of the fold
 // writing it into the material.
 //
-// The text is bounded by the plan's summary budget whatever it folds: the newest
-// reads are kept while they fit and the older material is stated by the count of
-// entries the summary covers. A standing history summary is its own summary, so
+// The text states one line per entry it folds and adds nothing to them, so the
+// summary of a fold carries as many lines as the fold consumed and never the text
+// of the material behind them. A standing history summary is its own summary, so
 // folding one a second time answers the entry it already is — the fold is
 // idempotent and a summary never re-carries the text it stands for.
-func historySummaryOf(entries []ProjectionEntry, budget int) ProjectionEntry {
+func historySummaryOf(entries []ProjectionEntry) ProjectionEntry {
 	if len(entries) == 1 && entries[0].Type == ProjectionTypeHistorySummary {
 		return entries[0]
 	}
@@ -620,7 +592,7 @@ func historySummaryOf(entries []ProjectionEntry, budget int) ProjectionEntry {
 		Key:     ageKey(ageHistoryKeyPrefix, entries),
 		Type:    ProjectionTypeHistorySummary,
 		Summary: "history summary",
-		Content: ageSummaryTextOf(lines, budget),
+		Content: strings.Join(lines, "; "),
 		Time:    entries[0].Time,
 	}
 }
@@ -639,47 +611,6 @@ func historySummaryLine(entry ProjectionEntry) string {
 		return provenancePrefixOf(entry) + entry.Summary + " (" + string(entry.Key) + ")"
 	}
 	return foldLineOf(entry)
-}
-
-// ageSummaryTextOf joins the folded lines under the summary text bound the plan
-// carries: the newest lines keep their one-line read while they fit under it,
-// and the older ones are stated as the count of entries the summary covers by
-// key. The answer is deterministic over the lines it reads and never runs past
-// the bound, so a summary compressed twice answers the same text a third time
-// would.
-func ageSummaryTextOf(lines []string, budget int) string {
-	joined := strings.Join(lines, "; ")
-	if len(joined) <= budget {
-		return joined
-	}
-	room := budget - ageSummaryDropReserve
-	if room < 0 {
-		room = 0
-	}
-	kept := make([]string, 0, len(lines))
-	used := 0
-	for at := len(lines) - 1; at >= 0; at-- {
-		size := len(lines[at])
-		if used > 0 {
-			size += ageSummaryLineJoin
-		}
-		if used+size > room {
-			break
-		}
-		kept = append(kept, lines[at])
-		used += size
-	}
-	if len(kept) == 0 {
-		kept = append(kept, cutBytes(lines[len(lines)-1], room))
-	}
-	dropped := len(lines) - len(kept)
-	slices.Reverse(kept)
-	out := make([]string, 0, len(kept)+1)
-	if dropped > 0 {
-		out = append(out, ageSummaryDropMarker(dropped))
-	}
-	out = append(out, kept...)
-	return cutBytes(strings.Join(out, "; "), budget)
 }
 
 // foldLineOf renders the one-line read one folded entry contributes to a fold

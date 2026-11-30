@@ -720,8 +720,8 @@ func (h *Host) writeDeliverySettlement(ctx context.Context, target event.Address
 	if identity == "" {
 		return errors.New("tagent: the delivery settlement names no identity")
 	}
-	h.run.flight.enterSession(target.SessionID)
-	defer h.run.flight.leaveSession(target.SessionID)
+	h.run.flight.enterSession(target)
+	defer h.run.flight.leaveSession(target)
 	key := deliverySettlementKey(identity, state)
 	if _, held, err := h.settlementFactOf(ctx, key); err != nil {
 		return err
@@ -2013,23 +2013,24 @@ func (h *Host) declareObligation(evt event.Event) {
 }
 
 // applyDeclaredObligation applies one landed fact to the account inside the flight
-// of the chain the obligation targets beside the flight of the chain that declared
-// it. The declaration lands on the chain that committed it, so the commit already
-// holds that chain's quiet point; the application also seats an obligation against
-// the target chain, so it holds that chain's quiet point too. A cut of the target
-// session therefore waits for a declaration that opens an obligation against it,
-// while a cut of any other chain never waits for either.
+// of the address the obligation targets beside the flight of the chain that
+// declared it. The declaration lands on the chain that committed it, so the commit
+// already holds that chain's quiet point; the application also seats an obligation
+// against the target address, so it holds that chain's quiet point too. A cut of the
+// target session therefore waits for a declaration that opens an obligation against
+// it, while a cut of any other chain never waits for either — and a cut of another
+// agent that shares the target session waits for none of it.
 func (h *Host) applyDeclaredObligation(evt event.Event) {
 	if h == nil || h.run == nil {
 		h.declareObligation(evt)
 		return
 	}
 	declaration, declared := declaredObligationOf(evt)
-	target := event.SessionID("")
+	target := event.Address{}
 	if declared {
-		target = declaration.delivery.Target.SessionID
+		target = declaration.delivery.Target
 	}
-	if target == "" {
+	if target.SessionID == "" {
 		h.declareObligation(evt)
 		return
 	}

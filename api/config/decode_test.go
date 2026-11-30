@@ -95,38 +95,6 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 			wantLine: 4,
 		},
 		{
-			name:     "negative hot log budget",
-			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    memory:\n      hot_log_max_bytes: -1\n",
-			field:    "agents[0].memory.hot_log_max_bytes",
-			reason:   "expected a non-negative whole number",
-			wantLine: 4,
-		},
-		{
-			name:     "fractional hot log budget",
-			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    memory:\n      hot_log_max_bytes: 1.5\n",
-			field:    "agents[0].memory.hot_log_max_bytes",
-			reason:   "expected a whole number",
-			wantLine: 4,
-		},
-		{
-			name:     "hot log budget that is not a number",
-			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    memory:\n      hot_log_max_bytes: true\n",
-			field:    "agents[0].memory.hot_log_max_bytes",
-			reason:   "expected a number",
-			wantLine: 4,
-		},
-		{
-			name:     "archive window that is not a duration",
-			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    memory:\n      archive_max_age: soon\n",
-			field:    "agents[0].memory.archive_max_age",
-			reason:   "expected a duration such as 30m",
-			wantLine: 4,
-		},
-		{
 			name:     "unknown tool reference key",
 			file:     "org.yaml",
 			body:     "refs:\n  - name: remote\n    extra: 1\n",
@@ -392,8 +360,6 @@ agents:
       path: /var/lib/tagent/memory
       read_namespaces: [audit, ops]
       archive_root: /var/lib/tagent/archive
-      hot_log_max_bytes: 1048576
-      archive_max_age: 24h
       engine:
         backend: memory
         embedding:
@@ -427,8 +393,8 @@ agents:
 	if agent.Memory.Type != "localfile" || agent.Memory.Path != "/var/lib/tagent/memory" || len(agent.Memory.ReadNamespaces) != 2 {
 		t.Fatalf("memory = %+v, want the declared tier and read face", agent.Memory)
 	}
-	if agent.Memory.ArchiveRoot != "/var/lib/tagent/archive" || agent.Memory.HotLogMaxBytes != 1048576 || agent.Memory.ArchiveMaxAge != 24*time.Hour {
-		t.Fatalf("memory archive face = %+v, want the three declared fields read by their own readers", agent.Memory)
+	if agent.Memory.ArchiveRoot != "/var/lib/tagent/archive" {
+		t.Fatalf("memory archive face = %+v, want the declared archive root read by its own reader", agent.Memory)
 	}
 	engine := agent.Memory.Engine
 	if engine.Backend != "memory" {
@@ -614,17 +580,18 @@ func TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration(t *testing.T) {
 	}
 }
 
-// TestSummaryBudgetReadsTheDeclaration pins that a declared summary_budget_bytes is the bound the fold reads.
+// TestFoldKeysReadTheDeclaration pins that a declared context window and its two fold settings are read as declared.
 //
 // 契约: docs/wiki/agent/agent-architecture.md#request-budget
-func TestSummaryBudgetReadsTheDeclaration(t *testing.T) {
-	body := "entry: main\nagents:\n  - id: main\n    replay_window: 4096\n    summary_budget_bytes: 512\n"
+func TestFoldKeysReadTheDeclaration(t *testing.T) {
+	body := "entry: main\nagents:\n  - id: main\n    context_window: 4096\n    compress_threshold: 0.5\n    keep_recent_tasks: 3\n"
 	decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))
 	if err != nil {
-		t.Fatalf("decodeConfigFile over a declared summary budget = %v, want the budget read", err)
+		t.Fatalf("decodeConfigFile over a declared context window = %v, want the window read", err)
 	}
-	if got := decl.Agents[0].SummaryBudgetBytes; got != 512 {
-		t.Fatalf("summary budget = %d, want the declared 512", got)
+	agent := decl.Agents[0]
+	if agent.ContextWindow != 4096 || agent.CompressThreshold != 0.5 || agent.KeepRecentTasks != 3 {
+		t.Fatalf("fold settings = window %d, threshold %v, recent %d, want the declared 4096, 0.5 and 3", agent.ContextWindow, agent.CompressThreshold, agent.KeepRecentTasks)
 	}
 }
 
@@ -635,4 +602,58 @@ func writeConfigSource(t *testing.T, name, body string) string {
 		t.Fatalf("write source %s: %v", name, err)
 	}
 	return path
+}
+
+// TestRemovedBudgetKeysAreUnknown pins that the retired budget keys are refused by the declaration surface.
+//
+// - every retired key is refused as a key outside the schema, at the field path it was declared at
+// - the refusal is the unknown-key family rather than a value of the wrong shape: the key itself is gone
+//
+// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
+func TestRemovedBudgetKeysAreUnknown(t *testing.T) {
+	cases := []struct {
+		name string
+		key  string
+		body string
+	}{
+		{
+			name: "replay window",
+			key:  "replay_window",
+			body: "entry: main\nagents:\n  - id: main\n    replay_window: 4096\n",
+		},
+		{
+			name: "summary budget",
+			key:  "summary_budget_bytes",
+			body: "entry: main\nagents:\n  - id: main\n    summary_budget_bytes: 512\n",
+		},
+		{
+			name: "hot log bound",
+			key:  "hot_log_max_bytes",
+			body: "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n      path: store\n      archive_root: archive\n      hot_log_max_bytes: 1024\n",
+		},
+		{
+			name: "archive age",
+			key:  "archive_max_age",
+			body: "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n      path: store\n      archive_root: archive\n      archive_max_age: 24h\n",
+		},
+		{
+			name: "long context threshold",
+			key:  "long_context_tokens",
+			body: "entry: main\nagents:\n  - id: main\n    long_context_tokens: 128000\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", tc.body))
+			if err == nil {
+				t.Fatalf("the document declaring %s decoded, want the retired key refused as a key outside the schema", tc.key)
+			}
+			if !errors.Is(err, ErrUnknownConfigKey) {
+				t.Fatalf("the refusal of %s = %v, want it classified as a key outside the schema", tc.key, err)
+			}
+			if !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("the refusal = %v, want it naming %s", err, tc.key)
+			}
+		})
+	}
 }

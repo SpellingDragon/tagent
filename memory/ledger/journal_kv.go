@@ -11,8 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -40,25 +38,6 @@ type journalKV struct {
 	// maintenanceErr names the maintenance failure that left this view unavailable.
 	// The view refuses work until Close releases the root and a new view opens it.
 	maintenanceErr error
-	// hotLogMaxBytes is the byte budget the hot log is held to, as the config that
-	// opened this view declared it. A budget of zero or less states no bound, so a
-	// cut closes no segment and the log stays the one unsealed interval it is.
-	hotLogMaxBytes int
-	// archiveMaxAge is the maximum segment age the view carries for archive
-	// selection. Zero states no window.
-	archiveMaxAge time.Duration
-	// cutRequested states whether the hot bytes stand over the effective limit, so a
-	// caller can ask for a checkpoint cut earlier than its cadence. An observation of
-	// the window a cut left clears it once that window stands under the limit.
-	cutRequested bool
-	// hotOverBudget states the current continuous over-budget interval: one while the
-	// hot window stands over its effective limit or its configured limit stands below
-	// the structural floor, and zero only once an observation of the window states
-	// neither. A seal alone does not clear it, because a seal is not a resolved window.
-	hotOverBudget int64
-	// hotOverBudgetOpen states whether the interval hotOverBudget stands for has been
-	// counted, so one continuous interval counts once however many commits it spans.
-	hotOverBudgetOpen bool
 	// archive locates the values the hot index does not state: the segments one
 	// archive manifest carries, read when a key misses the hot index. It is nil
 	// beside a view opened without an archive root, so every read of such a view is
@@ -84,6 +63,13 @@ var ErrCommitWithoutWriteRights = errors.New("memory: commit through a view that
 // root and the storage tier is opened again.
 var ErrJournalMaintenanceFailed = errors.New("memory: journal maintenance failed; close and reopen the storage tier")
 
+// ErrArchiveMaintenancePending reports a commit refused because the archive
+// maintenance of an earlier checkpoint batch is still pending: the values that
+// batch published stay published, the maintenance runs when the walk holding the log
+// open finishes, and the refused commit landed no key, so a caller retries it rather
+// than reading an outcome the storage cannot name.
+var ErrArchiveMaintenancePending = errors.New("memory: archive maintenance of an earlier checkpoint batch is pending; retry the commit once the walk finishes")
+
 // errArchiveMaintenanceDeferred reports archive maintenance an active walk holds
 // back: the walk's end runs it, so a commit that meets it still landed whole.
 var errArchiveMaintenanceDeferred = errors.New("memory: archive maintenance deferred until the active walk finishes")
@@ -91,7 +77,7 @@ var errArchiveMaintenanceDeferred = errors.New("memory: archive maintenance defe
 // openJournalKV opens the key-value view a writer holds over the journal of dir: the
 // view that declares the root's write rights.
 func openJournalKV(dir string) (*journalKV, error) {
-	return openJournalViewFace(dir, true, 0)
+	return openJournalViewFace(dir, true)
 }
 
 // openJournalView opens the key-value view over the journal of dir for the face the caller
@@ -100,24 +86,21 @@ func openJournalKV(dir string) (*journalKV, error) {
 //   - A view holding the root's write rights opens the log for append and cuts a torn tail a stopped writer left
 //   - A view holding none reads beside the writer, creates no file, cuts nothing, and refuses a commit carrying keys as ErrCommitWithoutWriteRights
 func openJournalView(dir string, writeRights bool) (*journalKV, error) {
-	return openJournalViewFace(dir, writeRights, 0)
+	return openJournalViewFace(dir, writeRights)
 }
 
-// openJournalViewFace opens the key-value view over the journal of dir beside the hot
-// log budget the caller declares, so the view that takes the root's write rights
-// states a segment boundary for the cut that asks for one and a view beside no budget
-// states none. It declares no archive root, so every key its hot index does not state
-// is answered as one the view does not hold.
-func openJournalViewFace(dir string, writeRights bool, hotLogMaxBytes int) (*journalKV, error) {
-	return openJournalViewWithArchive(dir, writeRights, hotLogMaxBytes, "", 0)
+// openJournalViewFace opens the key-value view over the journal of dir for the face the
+// caller declares. It declares no archive root, so every key its hot index does not
+// state is answered as one the view does not hold.
+func openJournalViewFace(dir string, writeRights bool) (*journalKV, error) {
+	return openJournalViewWithArchive(dir, writeRights, "")
 }
 
 // openJournalViewWithArchive opens the key-value view over the journal of dir beside
-// the hot log budget, archive root and maximum segment age the caller declares.
+// the archive root the caller declares.
 //   - A key the hot index does not state is located in the segments the archive manifest carries, and the three failures of that read stay named: ErrOriginalMissing for a key no statement carries, ErrArchiveMissing for a segment or record the archive does not hold, and ErrArchiveCorrupt for bytes that fail their digest.
 //   - An empty archive root states no archive, so the view reads the hot files alone and answers the keys they state.
-//   - A zero maximum age states no time window.
-func openJournalViewWithArchive(dir string, writeRights bool, hotLogMaxBytes int, archiveRoot string, archiveMaxAge time.Duration) (*journalKV, error) {
+func openJournalViewWithArchive(dir string, writeRights bool, archiveRoot string) (*journalKV, error) {
 	if writeRights && archiveRoot != "" {
 		if err := convergeArchiveStructure(dir, archiveRoot); err != nil {
 			return nil, err
@@ -127,7 +110,7 @@ func openJournalViewWithArchive(dir string, writeRights bool, hotLogMaxBytes int
 	if err != nil {
 		return nil, err
 	}
-	kv := &journalKV{log: log, resident: newKVResidentSet(), hotLogMaxBytes: hotLogMaxBytes, archiveMaxAge: archiveMaxAge}
+	kv := &journalKV{log: log, resident: newKVResidentSet()}
 	if archiveRoot != "" {
 		kv.archive = &archiveReadLocator{root: archiveRoot, verified: map[string]archiveFileSignature{}}
 	}
@@ -389,143 +372,6 @@ func (k *journalKV) TornTailBytesOpen() (int64, bool) {
 	return k.log.tornTail, k.log.torn
 }
 
-// HotLogCutRequested reports whether the hot bytes stand over the effective byte
-// limit of this view, so the caller can ask for a checkpoint cut earlier than its
-// cadence. The observation a cut's seal takes clears the request once the window
-// that seal and its maintenance left stands under the limit; the ledger keeps no
-// logger, so the caller owns any warning this read raises.
-func (k *journalKV) HotLogCutRequested() bool {
-	if k == nil {
-		return false
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return k.cutRequested
-}
-
-// HotLogOverBudget reports the current continuous over-budget interval: one while
-// the hot window stands over its effective limit or the configured limit stands
-// below the structural floor, and zero once an observation of the window states
-// neither. A successful cut resolves the interval only when the window it leaves
-// stands under both; a window below its floor keeps the interval standing for the
-// caller to report.
-func (k *journalKV) HotLogOverBudget() int64 {
-	if k == nil {
-		return 0
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return k.hotOverBudget
-}
-
-// hotLogBytesLocked answers the physical bytes the hot root carries: the journal,
-// every sealed segment and index still beside it, and the derived order/slot files.
-func (k *journalKV) hotLogBytesLocked() (int64, error) {
-	paths := []string{
-		filepath.Join(k.log.dir, journalFileName),
-		filepath.Join(k.log.dir, journalOrderFileName),
-		filepath.Join(k.log.dir, journalSlotFileName),
-		filepath.Join(k.log.dir, journalOrderLineFileName),
-	}
-	for _, segment := range k.log.segments {
-		paths = append(paths, segment.path, journalSegmentIndexPathOf(segment))
-	}
-	return hotLogFileBytes(paths)
-}
-
-// hotLogFileBytes answers the bytes the named hot files carry. A file the root does
-// not hold is no byte: a view that committed no fact holds no order file yet, which
-// is a window of zero bytes rather than a failure to measure one.
-func hotLogFileBytes(paths []string) (int64, error) {
-	var total int64
-	for _, path := range paths {
-		stat, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return 0, fmt.Errorf("tagent: stat the hot log file %s: %w", path, err)
-		}
-		total += stat.Size()
-	}
-	return total, nil
-}
-
-// structuralFloorLocked answers the hot bytes no cut can reclaim: the newest sealed
-// interval and its index, the journal file the open segment lives in, and the
-// derived order and slot files. A move cuts the log in front of the newest interval
-// it keeps, so the log keeps the newest interval beside the open segment whatever
-// the deployment asks for; every other hot byte belongs to an older interval, whose
-// segment file and whose log copy a cut can reclaim.
-func (k *journalKV) structuralFloorLocked() (int64, error) {
-	paths := []string{
-		filepath.Join(k.log.dir, journalFileName),
-		filepath.Join(k.log.dir, journalOrderFileName),
-		filepath.Join(k.log.dir, journalSlotFileName),
-		filepath.Join(k.log.dir, journalOrderLineFileName),
-	}
-	if len(k.log.segments) > 0 {
-		newest := k.log.segments[len(k.log.segments)-1]
-		paths = append(paths, newest.path, journalSegmentIndexPathOf(newest))
-	}
-	return hotLogFileBytes(paths)
-}
-
-// configuredHotLimitLocked answers the hot byte limit the deployment asked for: its
-// retention window plus the two cut intervals the newest sealed segment may span,
-// which are the intervals a window keeps hot whatever its retention.
-func (k *journalKV) configuredHotLimitLocked() int64 {
-	return int64(k.hotLogMaxBytes) + 2*k.maxSealedSegmentBytesLocked()
-}
-
-// maxSealedSegmentBytesLocked answers the largest log interval a cut has sealed,
-// which is the observed unit the two-interval overhead is measured in.
-func (k *journalKV) maxSealedSegmentBytesLocked() int64 {
-	var largest int64
-	for _, segment := range k.log.segments {
-		if segment.bytes > largest {
-			largest = segment.bytes
-		}
-	}
-	return largest
-}
-
-// observeHotBudgetLocked states this view's hot-budget decision over the window it holds now.
-//   - The effective limit is the larger of the configured limit and the structural floor, because no cut reclaims a floor byte: a deployment asking to hold a window under its floor is held to the floor instead.
-//   - The early-cut request stands only while the hot bytes are over that effective limit, so a floor the deployment cannot reach asks for no cut of its own and leaves the cut cadence the deployment's.
-//   - The over-budget interval stands while the hot bytes are over the effective limit or the configured limit stands below the floor, and is cleared only when an observation of the window states neither.
-//   - It never rotates a segment: only a real checkpoint cut may do that, and an unreachable quiet point leaves the observation standing.
-func (k *journalKV) observeHotBudgetLocked() error {
-	if k.archive == nil || k.hotLogMaxBytes <= 0 || k.log == nil || k.maintenanceErr != nil {
-		return nil
-	}
-	hotBytes, err := k.hotLogBytesLocked()
-	if err != nil {
-		return err
-	}
-	floor, err := k.structuralFloorLocked()
-	if err != nil {
-		return err
-	}
-	configured := k.configuredHotLimitLocked()
-	limit := configured
-	if floor > limit {
-		limit = floor
-	}
-	over := hotBytes > limit
-	k.cutRequested = over
-	if over || configured < floor {
-		if !k.hotOverBudgetOpen {
-			k.hotOverBudget++
-			k.hotOverBudgetOpen = true
-		}
-		return nil
-	}
-	k.hotOverBudget = 0
-	k.hotOverBudgetOpen = false
-	return nil
-}
-
 // journalRecordOf answers the one frame a commit unit is appended as: the puts copied
 // beside the deletes of the batch and the commit time shared by the whole batch, under
 // the format version this build writes.
@@ -555,9 +401,11 @@ func journalRecordOf(batch Batch, committedAtNS int64) journalRecord {
 // writer of the root; an empty batch still completes the barrier, so a repeated
 // Close stays a no-op.
 //   - A batch carrying keys through a view holding no write rights is refused as ErrCommitWithoutWriteRights before any append
-//   - A batch stating a cut seals the interval behind it, then observes the window the seal left: a window still over its effective limit moves the oldest eligible intervals in the same commit, so the bound the deployment asked for is the bound the commit returns under
+//   - A batch carrying keys while the maintenance of an earlier checkpoint batch is pending is refused as ErrArchiveMaintenancePending before any append, because the earlier batch published its values and its maintenance runs when the walk holding the log open finishes
+//   - A batch stating a cut seals the interval behind it whatever the deployment declares, then maintains the hot log in the same commit: every sealed interval except the newest moves to the archive, so a returning cut leaves the hot window at one sealed interval and the open one
 //   - A seal or maintenance failure after the barrier leaves the published values in place: ErrCommitUncertain names the unfinished maintenance, not an uncommitted fact
-//   - A maintenance an active walk defers leaves the batch committed and the maintenance pending, so the commit answers success and the walk that holds the log open runs it when it finishes
+//   - A maintenance an active walk defers leaves the batch committed and the maintenance pending, and the commit answers ErrCommitUncertain rather than success, because the hot window the maintenance owed is not the one the commit leaves
+//   - A batch carrying no checkpoint fact seals nothing and maintains nothing, so a plain commit pays no cut
 func (k *journalKV) Commit(ctx context.Context, batch Batch) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -570,9 +418,13 @@ func (k *journalKV) Commit(ctx context.Context, batch Batch) error {
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return err
 	}
+	partition, seq, checkpoint := checkpointCutOf(batch)
 	if len(batch.Puts) > 0 || len(batch.Deletes) > 0 {
 		if k.log.addr != nil && k.log.addr.window != nil {
 			return ErrCommitWithoutWriteRights
+		}
+		if k.maintenancePending && !checkpoint {
+			return ErrArchiveMaintenancePending
 		}
 		record := journalRecordOf(batch, time.Now().UnixNano())
 		if err := k.log.append(record); err != nil {
@@ -591,42 +443,29 @@ func (k *journalKV) Commit(ctx context.Context, batch Batch) error {
 	for _, key := range batch.Deletes {
 		k.resident.remove(key)
 	}
-	partition, seq, checkpoint := checkpointCutOf(batch)
-	if k.hotLogMaxBytes > 0 && checkpoint {
-		if err := k.log.sealSegment(partition, seq); err != nil {
-			return fmt.Errorf("%w: tagent: the commit is on disk, but the log segment behind the checkpoint of partition %d at seq %d was not staked: %w", ErrCommitUncertain, partition, seq, err)
-		}
-		if err := k.observeHotBudgetLocked(); err != nil {
-			return fmt.Errorf("%w: tagent: observe the hot log budget: %w", ErrCommitUncertain, err)
-		}
-		if k.cutRequested && k.archive != nil {
-			if err := k.maintainAfterCutLocked(time.Now()); err != nil {
-				if errors.Is(err, errArchiveMaintenanceDeferred) {
-					return nil
-				}
-				return err
-			}
-			if err := k.observeHotBudgetLocked(); err != nil {
-				return fmt.Errorf("%w: tagent: observe the hot log budget: %w", ErrCommitUncertain, err)
-			}
-		}
+	if !checkpoint {
 		return nil
 	}
-	if err := k.observeHotBudgetLocked(); err != nil {
-		return fmt.Errorf("%w: tagent: observe the hot log budget: %w", ErrCommitUncertain, err)
+	if err := k.log.sealSegment(partition, seq); err != nil {
+		return fmt.Errorf("%w: tagent: the commit is on disk, but the log segment behind the checkpoint of partition %d at seq %d was not staked: %w", ErrCommitUncertain, partition, seq, err)
+	}
+	if err := k.maintainAfterCutLocked(); err != nil {
+		if errors.Is(err, errArchiveMaintenanceDeferred) {
+			return fmt.Errorf("%w: tagent: the checkpoint of partition %d at seq %d is on disk, but the archive maintenance of the hot log waits for the walk holding it open", ErrCommitUncertain, partition, seq)
+		}
+		return err
 	}
 	return nil
 }
 
-// maintainAfterCutLocked moves the oldest eligible sealed intervals and rebuilds
-// this view's hot log after a cut barrier. The caller holds k.mu, states the
-// over-budget decision the observation of the sealed window took, and does not call
-// Commit or Read through this view.
-//   - The newest sealed interval and the open interval stay hot.
+// maintainAfterCutLocked moves every sealed interval the manifest does not state
+// except the newest, and rebuilds this view's hot log, after a cut barrier. The
+// caller holds k.mu and does not call Commit or Read through this view.
+//   - The newest sealed interval and the open interval stay hot, so a move always leaves a sealed interval behind the cut.
 //   - A call inside an active walk answers errArchiveMaintenanceDeferred, marks the maintenance pending and leaves the log alone, so the walk's end runs it.
 //   - A recovered failure reports ErrCommitUncertain and leaves the same view usable.
 //   - An unrecovered failure reports ErrJournalMaintenanceFailed and refuses later work until Close and reopen.
-func (k *journalKV) maintainAfterCutLocked(now time.Time) error {
+func (k *journalKV) maintainAfterCutLocked() error {
 	if k.archive == nil {
 		return nil
 	}
@@ -638,7 +477,7 @@ func (k *journalKV) maintainAfterCutLocked(now time.Time) error {
 	if err != nil {
 		return k.recoverAfterMaintenanceLocked(err, false)
 	}
-	candidates, err := archiveCandidatesAt(k.log.segments, manifest, now, k.archiveMaxAge)
+	candidates, err := archiveCandidatesAt(k.log.segments, manifest)
 	if err != nil {
 		return k.recoverAfterMaintenanceLocked(err, false)
 	}
@@ -668,10 +507,10 @@ func (k *journalKV) maintainAfterCutLocked(now time.Time) error {
 	return nil
 }
 
-// archiveCandidatesAt answers the longest contiguous prefix of sealed intervals
-// older than the newest cut and absent from the manifest. An interval that fails
-// the age window ends the prefix.
-func archiveCandidatesAt(segments []journalSealedSegment, manifest *archiveManifest, now time.Time, age time.Duration) ([]journalSealedSegment, error) {
+// archiveCandidatesAt answers every sealed interval except the newest one and the
+// intervals the manifest already states: the newest sealed interval stays hot because
+// a cut always keeps one behind it, and a stated interval already left the hot log.
+func archiveCandidatesAt(segments []journalSealedSegment, manifest *archiveManifest) ([]journalSealedSegment, error) {
 	stated, _, err := statedArchiveSegments(manifest)
 	if err != nil {
 		return nil, err
@@ -679,21 +518,12 @@ func archiveCandidatesAt(segments []journalSealedSegment, manifest *archiveManif
 	if len(segments) < 2 {
 		return nil, nil
 	}
-	newest := segments[len(segments)-1].id
 	candidates := make([]journalSealedSegment, 0, len(segments)-1)
-	var previous int64
-	for _, segment := range segments {
-		if segment.id >= newest || stated[journalSegmentLabelOf(segment.id)] {
+	for _, segment := range segments[:len(segments)-1] {
+		if stated[journalSegmentLabelOf(segment.id)] {
 			continue
 		}
-		if len(candidates) > 0 && segment.id != previous+1 {
-			break
-		}
-		if !segment.archiveMovableAt(now, age) {
-			break
-		}
 		candidates = append(candidates, segment)
-		previous = segment.id
 	}
 	return candidates, nil
 }
@@ -1082,22 +912,28 @@ func (k *journalKV) eachArchivedNewestFirstLocked(ctx context.Context, hot map[s
 // hotStatementsAtOrBelowLocked snapshots every key the hot index states at or below
 // start, including tombstones. The snapshot is taken before a walk releases the lock,
 // so later commits neither hide archived values nor rewrite the order being walked.
+//   - The statements a view's window carries have no order line yet, and they all stand above the bytes its order file states: the snapshot holds them exactly when it reaches the head of that order, so a walk entering below the head names the statements at and below its entry point alone
+//   - A view holding the order file walks the statements through start in one sequential read, which is the commit order itself; a view holding no order file sweeps the slot table instead, because that table is the only statement of the keys it holds
+//   - A start past the statements this view states is clamped to the order byte they end at, so the walk reads exactly the statements it holds
+//   - A statement the order file cannot place costs the snapshot the slot table sweep, because the walk that reads the order repairs the file and the snapshot only names the keys it states
 func (k *journalKV) hotStatementsAtOrBelowLocked(start int64) (map[string]struct{}, error) {
 	stated := map[string]struct{}{}
 	addr := k.log.addr
 	if addr == nil {
 		return stated, nil
 	}
-	if start < addr.orderSize {
+	if addr.window != nil && (addr.order == nil || start >= addr.orderSize) {
+		for _, key := range addr.window.order {
+			stated[key] = struct{}{}
+		}
+	}
+	if addr.order != nil {
 		err := addr.eachStatementAtOrBelow(start, func(key string, _ bool) error {
 			stated[key] = struct{}{}
 			return nil
 		})
-		return stated, err
-	}
-	if addr.window != nil {
-		for _, key := range addr.window.order {
-			stated[key] = struct{}{}
+		if err == nil {
+			return stated, nil
 		}
 	}
 	var err error
@@ -1121,8 +957,5 @@ func (k *journalKV) finishArchiveWalkLocked() error {
 		return nil
 	}
 	k.maintenancePending = false
-	if err := k.maintainAfterCutLocked(time.Now()); err != nil {
-		return err
-	}
-	return k.observeHotBudgetLocked()
+	return k.maintainAfterCutLocked()
 }

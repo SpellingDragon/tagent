@@ -34,7 +34,7 @@ const responseStormCalls = 200
 const batchApprovalToolName = "tagent:tool-call-batch"
 
 // TestResponseCallCapFuse 钉住单响应调用数熔断：一次响应超出上限时，整流按一项审批登记、等待裁决，裁定后整批执行或整批不执行。
-// - approval_admits_the_whole_batch：K=64 时 200 个调用登记为恰 1 项审批（摘要头含 calls/cap/prompt_tokens、清单 200 项、人读侧留 call ID）；测试侧批准后 200 条受理回执 + 1 条批次回执、任务受理 200。
+// - approval_admits_the_whole_batch：K=64 时 200 个调用登记为恰 1 项审批（摘要头含 calls/cap、清单 200 项、人读侧留 call ID）；测试侧批准后 200 条受理回执 + 1 条批次回执、任务受理 200。
 // - refusal_runs_nothing：拒绝时 200 条拒绝回执、零派发、零任务。
 // - expiry_runs_nothing：短有效期（100ms）无裁决 → 200 条未执行回执、零派发。
 // - no_book_refuses_the_batch_whole：未接线审批面时 fail-closed 拒绝全部（措辞含 no approval channel is wired），绝不回退截断。
@@ -396,8 +396,7 @@ func decideBatch(t *testing.T, book *approval.ApprovalManager, id string, status
 
 // assertBatchSubject pins the request one storm is parked as: the group it names,
 // the rule that held it and the summary head an approver reads first, which names
-// the tool the batch calls, its size, the cap that held it and the prompt it was
-// judged on.
+// the tool the batch calls, its size and the cap that held it.
 func assertBatchSubject(t *testing.T, req *approval.ApprovalRequest, cap int, prefix, tool string) {
 	t.Helper()
 	if req.ToolName != batchApprovalToolName {
@@ -409,7 +408,7 @@ func assertBatchSubject(t *testing.T, req *approval.ApprovalRequest, cap int, pr
 	if req.Status != approval.ApprovalPending {
 		t.Fatalf("approval status = %q, want the request parked until it is answered", req.Status)
 	}
-	for _, want := range []string{`"calls":200`, fmt.Sprintf(`"cap":%d`, cap), `"prompt_tokens"`, `"tool":` + intakeQuoted(tool)} {
+	for _, want := range []string{`"calls":200`, fmt.Sprintf(`"cap":%d`, cap), `"tool":` + intakeQuoted(tool)} {
 		if !strings.Contains(req.ArgsPreview, want) {
 			t.Fatalf("approval preview = %q, want the summary head %s an approver reads", req.ArgsPreview, want)
 		}
@@ -680,4 +679,36 @@ func responseStormTasks(t *testing.T, run *assembly.Run, addr event.Address) int
 		t.Fatalf("read the tasks of %+v: %v", addr, err)
 	}
 	return len(snapshot.Details)
+}
+
+// awaitRecorded waits, bounded, for the model to record at least want requests
+// and reports the recorded list: the follow-up decision that reads the receipts
+// runs on the settle path, so its request can land after the turn returns.
+func awaitRecorded(t *testing.T, provider *convModel, want int) []model.Request {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(provider.recorded()) < want && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	return provider.recorded()
+}
+
+// awaitToolCalls waits, bounded, for the fake tool to reach the expected final
+// dispatch count and then holds the count over a short quiet window. The turn
+// can return while the last dispatch is still in flight, so the count is read
+// at its final value instead of racing the turn's return.
+func awaitToolCalls(t *testing.T, tool *convTool, want int) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for tool.calls() < want && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	quiet := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(quiet) {
+		if got := tool.calls(); got > want {
+			return got
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return tool.calls()
 }

@@ -1731,7 +1731,7 @@ func newProjectionRun(t *testing.T, maxTokens int, provider model.Model) (*assem
 	t.Helper()
 	run, err := assembly.Assemble(context.Background(), &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: maxTokens, ContextWindow: maxTokens * 2}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: maxTokens}},
 	}, map[event.AgentID]assembly.NativeAgent{
 		"agent-a": {Model: provider},
 	}, assembly.WithGovernance(passPolicy{}), assembly.WithStorage(ledger.StorageConfig{Type: ledger.StorageMemory}))
@@ -1854,7 +1854,7 @@ func rebuildProjectionFromRun(t *testing.T, ctx context.Context, run *assembly.R
 func projectionWindowPlan(maxTokens int) replay.AgeFoldPlan {
 	return replay.AgeFoldPlan{
 		KeepRecent:      config.DefaultKeepRecentTasks,
-		VolumeThreshold: (assembly.FoldWindow{MaxTokens: maxTokens}).VolumeThresholdBytes(),
+		VolumeThreshold: (assembly.FoldWindow{ContextWindow: maxTokens}).VolumeThresholdBytes(),
 	}
 }
 
@@ -2359,7 +2359,7 @@ func runRestartRestoresFoldForm(t *testing.T) {
 	storage := ledger.StorageConfig{Type: ledger.StorageJournal, Root: t.TempDir()}
 	declaration := &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: projectionWindowTokens, ContextWindow: projectionWindowTokens * 32}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: projectionWindowTokens}},
 	}
 	agents := map[event.AgentID]assembly.NativeAgent{
 		"agent-a": {Model: &replayModel{name: "model-a"}},
@@ -3729,8 +3729,7 @@ func newFoldWindowRun(t *testing.T, ctx context.Context, provider model.Model) (
 		Agents: []config.AgentSpec{{
 			ID:                "agent-a",
 			Model:             "model-a",
-			ReplayWindow:      projectionWindowTokens,
-			ContextWindow:     projectionWindowTokens * 32,
+			ContextWindow:     projectionWindowTokens,
 			CompressThreshold: 0.3,
 			KeepRecentTasks:   1,
 		}},
@@ -4266,7 +4265,7 @@ func persistenceHostDocument(root, chatEndpoint, embeddingEndpoint string) strin
 		"agents:\n"+
 		"  %s:\n"+
 		"    model: %s\n"+
-		"    replay_window: 4096\n"+
+		"    context_window: 4096\n"+
 		"    max_tool_iterations: 12\n"+
 		"    tools:\n"+
 		"      - { kind: tool, id: %s }\n"+

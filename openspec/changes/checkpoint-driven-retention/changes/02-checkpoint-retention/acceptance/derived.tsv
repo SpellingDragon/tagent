@@ -1,0 +1,2 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+热索引（journalAddress）	热日志与 manifest	maintainAfterCutLocked	recoverAfterMaintenanceLocked	memory/ledger/journal_kv.go

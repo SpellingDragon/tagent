@@ -4,13 +4,13 @@
 
 ## Purpose
 
-热日志有界化的判据面：增长构成先实测且正文单份；热字节按跨代平台判定，生效上限取配置上限与恒热结构下限的较大者；超界状态是当前未收敛区间而非历史累计；配置门与回退契约按声明形态区分；四类成本读数分离且开档不预扫归档卷。本文件是 `[C1]`…`[C7]` 的现行事实源。
+热日志有界化的判据面：增长构成先实测且正文单份；封段只随含 checkpoint 事实的提交批，热窗恒为开段加最新封段，归档候选是除最新封段外的全部封段，无字节、年龄或代数旋钮；归档根由 ledger 单一 helper 派生，配置门只拒归档根等于数据根；维护未完成时该批不得报 success。四类成本读数分离且开档不预扫归档卷。本文件是封段与归档判据的现行事实源。
 
 ## Requirements
 
 ### Requirement: 增长构成先实测，正文单份
 
-任何有界机制 SHALL 以实测的增长构成为依据：按 journal 帧内键族记录字节占比（事件、window 元、正文族、引用族、`checkpoint:` 切片、`quiet:` 标记、派生索引、节奏记录），并给出每个量的可复跑测量定义。判据中的每个量 MUST NOT 用单点读数或未归因残差充当界。
+任何有界机制 SHALL 以实测的增长构成为依据：按 journal 帧内键族记录字节占比（事件、window 元、正文族、引用族、`checkpoint:` 切片、`quiet:` 标记、派生索引），并给出每个量的可复跑测量定义。判据中的每个量 MUST NOT 用单点读数或未归因残差充当界。
 
 一条事实的正文 SHALL 只有一份权威副本：事实提交 MUST NOT 在事件体之外再造一份正文副本；新根提交后，journal 内 MUST NOT 出现与事件体重复的正文键。读面在引用旁没有正文副本时 SHALL 经事实身份读取事件体，并按引用的摘要与长度对落盘字节复算，复算不符 SHALL 具名拒绝（`ErrIntegrityMismatch`），MUST NOT 返回空、截短或「不存在」。旧构建写出的根（引用旁带正文副本）SHALL 保持只读兼容，读面逐字节不变，MUST NOT 为其补造第二份副本。归档单位 SHALL 是整帧含事件体，MUST NOT 另带正文副本。
 
@@ -32,65 +32,75 @@
 - **THEN** 读面 SHALL 命中并逐字节全等（`TestOldBlobRootReadsUnchanged`）
 - **AND** 读面 MUST NOT 清理或改写旧副本
 
-### Requirement: 热字节平台判据与超界观测 [C1]
+### Requirement: 封段随 checkpoint 批且热窗保留一代
 
-有界验收 SHALL 以跨代平台判据为准：满窗代至少三代且总量超过保留窗，热字节落在同一平台带内，分母取窗口内提交量。热字节 SHALL 按构成记录：恒热集合（最新 cut 段、开段、索引侧）加配置保留的旧段。单代数字或单点读数 MUST NOT 宣称平台，MUST NOT 以调低 cut 频率凑平台，MUST NOT 以归档卷增长替代热卷有界。
+提交批含 checkpoint 事实时，存储 SHALL 在该批 fsync 之后、返回之前封段，并在封段后立即执行维护 [C8]。实现 MUST NOT 以字节预算、超界观测或结构下限决定是否封段或是否维护。归档候选 SHALL 是除最新封段外、尚未写入 manifest 的全部封段。任一成功返回的 checkpoint 批之后，热卷 SHALL 只保留开段与最新一个封段；存量根的首次 checkpoint SHALL 把既有历史封成一个段，不要求分段迁移工具。
 
-生效上限 SHALL 取配置上限与恒热结构下限的较大者：配置上限＝保留窗 ＋ 两个 cut 间隔的写入量（以当前热段最大日志区间计）；结构下限是不可被一次 cut 回收的热字节（最新 cut 段及其旁置索引、开段所在日志、派生索引侧 `slots`／`order.log`／`order.line`）。`hot_over_budget` SHALL 是当前未收敛区间状态，取值零或一；MUST NOT 被读作历史累计次数、区间总时长或最长超界时长。只要热字节高于生效上限，或配置上限低于结构下限，该状态 SHALL 成立；只有一次针对热窗的观察同时排除这两种形态时，它才 SHALL 归零。一次成功 cut 本身不构成归零依据：cut 之后观察到的窗口仍高于生效上限时，状态 SHALL 保持。配置上限低于结构下限的部署 MUST NOT 宣称 [C1]，其超界只计入观测。
+checkpoint 批在 active walk 使维护 pending 时 MUST NOT 返回 success [C16]；该批 `Commit` SHALL 返回 `ErrCommitUncertain`，保持已落值发布并标记维护 pending。pending 期间的后续普通 `Commit` SHALL 以具名 ledger sentinel `ErrArchiveMaintenancePending` 拒绝，MUST NOT 回答 `ErrCommitUncertain`（后者表示存储无法命名落盘结果；pending 是已知的可重试状态），装配 SHALL 按可重试失败落 failure-notice，MUST NOT 当作不确定结果终止回合。直到 walk 结束完成维护，后续 `Commit` 才可继续。维护失败 SHALL 拒后续工作，关闭重开 SHALL 按 manifest 收敛。实现 MUST NOT 新增维护延迟配置旋钮。
 
-#### Scenario: 平台未达
+#### Scenario: 普通批不封段
 
-- **WHEN** 满窗后某代热字节越过平台带
-- **THEN** 判据 SHALL 失败
-- **AND** 报告 SHALL 指出增长来自窗口外滞留还是窗口参数
+- **WHEN** 提交批不含 checkpoint 事实
+- **THEN** 存储 SHALL NOT 封段
 
-#### Scenario: 配置低于结构下限
+#### Scenario: checkpoint 批封段并搬迁
 
-- **WHEN** `configured = hot_log_max_bytes + 2×当前热段最大日志区间` 小于某代恒热结构下限 `H`
-- **THEN** 最新 cut 段与开段 SHALL 仍不被搬迁，`hot_over_budget` SHALL 为 1
-- **AND** 该部署 MUST NOT 宣称热盘有界，且该配置缺口本身 MUST NOT 产生提前 cut 请求
+- **WHEN** 热卷在一个封段加开段的状态下迎来又一条 checkpoint 批
+- **THEN** 存储 SHALL 封出新段，并把上一个封段搬入归档，热卷只剩最新封段与开段（每个成功返回的 checkpoint 批之后热卷恒为一个封段加开段）
 
-#### Scenario: 超界状态是当前区间而非累计
+#### Scenario: 存量根整体封存
 
-- **WHEN** 多代写入后每代收尾观察热窗
-- **THEN** 每代在窗口低于生效上限且配置不低于结构下限时 `hot_over_budget` SHALL 为零；此前各代的超界 SHALL NOT 被累加进后续代
-- **AND** 该读数 MUST NOT 被写成历史区间计数或最长超界时长（`TestHotLogPlateausAcrossGenerationsAndOldFactsStayReadable`、`TestQuietPointUnreachableToleratesOverBudget`）
+- **WHEN** 一个从未封段的大日志根迎来首次 checkpoint
+- **THEN** 存储 SHALL 把既有历史封成一段；下一次 checkpoint 后该段在归档，热卷只剩一个封段与开段，最早键按身份仍可读
 
-#### Scenario: 无归档配置保持现状
+#### Scenario: 封段失败不冒成功
 
-- **WHEN** 部署未声明 `archive_root`
-- **THEN** 行为 SHALL 与现状一致：一个未封段，MUST NOT 自动迁移或删除任何字节
-- **AND** 同一平台判据 SHALL 以具名理由拒绝该根，MUST NOT 判绿
+- **WHEN** checkpoint 批已 fsync 但封段失败
+- **THEN** `Commit` SHALL 返回 `ErrCommitUncertain`，已发布的值保持可读
 
-### Requirement: 配置门、结构下限与回退契约 [C6]
+#### Scenario: active walk 维护未完成不得报 success
 
-开启归档 SHALL 只由受校验的声明字段控制：`archive_root`、`hot_log_max_bytes`、可选 `archive_max_age`。严格解码 SHALL 拒绝未知键与非法值；半声明 SHALL 按名拒绝。声明面 SHALL 按写权区分两种视图：声明写权的打开（含装配启动的唯一写者）开启归档 SHALL 声明 `archive_root` 与正 `hot_log_max_bytes` 两件；不声明写权的只读视图 SHALL 可只声明 `archive_root` 作为归档读源、不声明热预算，该形态 MUST NOT 封段、搬迁或写入任一字节，MUST NOT 放宽写者门。公共 `OpenTier` 入口 SHALL 以 `ErrArchiveConfig` 拒绝：无 `archive_root` 而声明非零预算、声明写权而 `archive_root` 旁预算不为正、无 `archive_root` 而声明 `archive_max_age`、负预算与负 age。三字段 SHALL 属重启档，改值须重启，热更 SHALL 按名拒绝。在受校验的部署声明面，未声明 `archive_root` 即未声明保留窗（半声明按名拒绝），此时行为 SHALL 与现状一致：只有一个未封段，MUST NOT 轮转、封段、搬迁或删除任何字节，根下 MUST NOT 新增归档制品。
+- **WHEN** checkpoint 批在 active walk 中封段，`maintainAfterCutLocked` 回答维护 deferred
+- **THEN** `Commit` SHALL 返回 `ErrCommitUncertain`，MUST NOT 返回 nil
+- **AND** 已发布值 SHALL 保持可读，后续 Commit SHALL 在维护完成前被拒绝
+- **AND** walk 结束后 SHALL 完成维护，失败则关闭重开并按 manifest 收敛（`TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred`）
 
-回退契约 SHALL 区分两种根形态。从未归档的根：回退构建 SHALL 零新增，行为与基线一致。已归档的根：回退 SHALL 保留归档声明，由继续携带该声明的构建服务归档键；移除声明后归档键按身份读不可得，该形态 MUST NOT 被支持为静默回退，回退 SHALL 走离线折回或前向修复，并如实记作运维前置。`configured`（定义见 [C1]）低于恒热结构下限 `H` 时 SHALL 以结构下限为生效上限，该部署 MUST NOT 宣称 [C1]。
+#### Scenario: pending 期间的普通 Commit 具名拒绝
 
-#### Scenario: 未声明归档
+- **WHEN** 维护处于 pending，同一视图上再来一条不含 checkpoint 的普通提交批
+- **THEN** `Commit` SHALL 返回 `ErrArchiveMaintenancePending`，既不返回 `ErrCommitUncertain` 也不返回 success
+- **AND** 装配 SHALL 按可重试失败落 failure-notice（`TestCommitDuringPendingMaintenanceIsRejectedByName`）
 
-- **WHEN** 部署没有 `archive_root`
-- **THEN** 轮转、封段与搬迁 SHALL NOT 发生
-- **AND** 根下 SHALL 零新增归档制品，字节行为与今日一致（`TestOpenIntegrityScanIsTheWholeLogAndGrowsWithIt`）
+### Requirement: 配置门只拒归档根等于数据根
 
-#### Scenario: 已归档根移除声明
+写权开档时，ledger 单一 helper `ResolveArchiveRoot` SHALL 先对 path 与显式 `archive_root` 做 `filepath.Abs` 和 `filepath.Clean`，显式空值派生 `<clean path>.archive`；helper SHALL 由引擎唯一开点 `OpenAtomicStore` 调用（迁移与离线开 journal 的工具均经此），`OpenTier` 复用，只对持有归档面的 journal/localfile tier 生效；`MemoryPlanOf` 与直写 `OpenTier` SHALL 共用该 helper [C5]。显式值与 path 规范化后同根时，引擎开点与 `OpenTier` 两处 SHALL 均以 `ErrArchiveConfig` 拒绝 [C6]，不得复用 `ErrMemoryDeclaration`。`OpenTier` MUST NOT 要求任何预算键与归档根成对出现。`ErrMemoryDeclaration` SHALL 继续承载既有空声明、半 storage tier、agent 与顶层 tier 冲突、engine 冲突、engine 无 store 等 memory 声明错误，并承载声明 memory tier 的 agent 缺正数 `context_window`，MUST NOT 被收窄为只用于缺 `context_window`。
 
-- **WHEN** 一个已归档的根以不含归档声明的配置或回退构建启动
-- **THEN** 归档键 SHALL 读不到，该形态 SHALL 判为不支持的回退（`TestArchivedRootWithoutDeclarationDoesNotServeArchivedKeys`）
-- **AND** 受支持的回退 SHALL 是「保留归档声明、只回退代码」或「离线折回／前向修复」，MUST NOT 记作零迁移
+#### Scenario: 归档根等于数据根被拒
 
-#### Scenario: 半声明、只读归档根与位置约束
+- **WHEN** storage tier 显式声明 `archive_root` 与 `path` 为同一目录
+- **THEN** 引擎开点与直写 `OpenTier` SHALL 均以 `ErrArchiveConfig` 拒绝，不打开任何存储（`TestArchiveRootEqualToPathIsRefused`；`TestOpenTierRefusesArchiveRootEqualToPath`）
 
-- **WHEN** 三字段只声明一部分，或声明落在 `agents.<id>.memory` 之外，或不声明写权的只读视图只声明 `archive_root`
-- **THEN** 装配 SHALL 按名拒绝前两种，MUST NOT 静默补齐或落到顶层存储（`TestMemoryDeclarationRefusesHalfAnArchiveConfig`、`TestArchiveConfigOnlyUnderAgentMemory`）；公共 `OpenTier` SHALL 开具只读视图，并经归档根读回热日志不陈述的键（`TestOpenTierReadOnlyViewDeclaresArchiveRootAlone`）
-- **AND** 改归档字段 SHALL 按重启档拒绝热更（`TestMovedArchiveFieldIsNotTheSameTier`），写者门 MUST NOT 因只读形态放宽（`TestOpenTierRefusesHalfArchiveConfig`）
+#### Scenario: 尾斜杠同根被拒
+
+- **WHEN** `path` 为 `/data`，显式 `archive_root` 为 `/data/`，或存在等价的相对路径写法
+- **THEN** 规范化后的同根判断 SHALL 成立，两处均返回 `ErrArchiveConfig`（`TestArchiveRootTrailingSlashEqualsPathIsRefused`）
+
+#### Scenario: 无预算键照常开档
+
+- **WHEN** storage tier 只声明 `type` 与 `path`
+- **THEN** 引擎开点与 `OpenTier` SHALL 以同一 helper 派生的归档根开档，写权与归档面同时可用（`TestOpenTierDerivesArchiveRootByDefault`）
+
+#### Scenario: 归档根只由引擎唯一开点派生
+
+- **WHEN** 一次开档经引擎开点（装配启动的 `OpenAtomicStore`）、迁移工具 `migrate.go` 或离线开 journal 的 `scripts/fold-cold-root` 进入
+- **THEN** 三者 SHALL 各自取同一 helper 的派生结果，MUST NOT 各自派生或两处比较
+- **AND** 只写权 journal/localfile tier SHALL 得到归档面；不持有归档面的 tier MUST NOT 因该 helper 改变行为
 
 ### Requirement: 成本读数分离与开档口径 [C4]
 
 验收 SHALL 分列四类读数，MUST NOT 以任一类替代另一类：热卷字节（平台判据）、归档卷字节（随历史增长，显式声明）、跨档定位读延迟、开档恢复成本（完整性校验字节与索引重建量）。MUST NOT 把归档增长说成热卷达标；MUST NOT 以单代或单点读数宣布平台收敛。
 
-声明 `archive_root` 的部署，开档 SHALL NOT 全量预扫归档卷：稳态归档段 SHALL 读时校验；崩溃残留仍有已陈述热副本或待收缩 journal 前缀时，删除最后良好副本前 SHALL 对对应本代段／索引补验摘要。开档完整性校验与索引重建 SHALL 有界于热窗；MUST NOT 以段头自述摘要替代实算，也 MUST NOT 扫描既有归档代。未声明 `archive_root` 的视图仍按 [C6] 校验整条开日志，不适用本有界口径。
+声明 `archive_root` 的部署，开档 SHALL NOT 全量预扫归档卷：稳态归档段 SHALL 读时校验；崩溃残留仍有已陈述热副本或待收缩 journal 前缀时，删除最后良好副本前 SHALL 对对应本代段／索引补验摘要。开档完整性校验与索引重建 SHALL 有界于热窗；MUST NOT 以段头自述摘要替代实算，也 MUST NOT 扫描既有归档代。未声明 `archive_root` 的视图仍按「配置门只拒归档根等于数据根」校验整条开日志，不适用本有界口径。
 
 #### Scenario: 验收口径分离
 

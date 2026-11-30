@@ -124,13 +124,15 @@ func (s deliveryStateSlice) SnapshotState(ctx context.Context) ([]byte, error) {
 	return s.host.deliverySlice()
 }
 
-// SnapshotSessionState states the part of the account one session chain owns: the
-// obligations whose target is that chain, with the redrive, the hold moment and
-// the state they stand under. The account of a chain is what the chain is owed,
-// so the checkpoint of one session states nothing about the obligations another
-// chain is owed.
-func (s deliveryStateSlice) SnapshotSessionState(ctx context.Context, session event.SessionID) ([]byte, error) {
-	return s.host.deliverySliceOf(session)
+// SnapshotSessionState states the part of the account one agent session chain
+// owns: the obligations whose target is that chain, with the redrive, the hold
+// moment and the state they stand under. The account of a chain is what the chain
+// is owed, so the checkpoint of one chain states nothing about the obligations
+// another chain is owed — and an obligation whose target names one agent is stated
+// by that agent's cut alone, never by the cut of another agent that shares the
+// session id.
+func (s deliveryStateSlice) SnapshotSessionState(ctx context.Context, addr event.Address) ([]byte, error) {
+	return s.host.deliverySliceOf(addr)
 }
 
 // RestoreState puts the account back: every settlement state, every owed obligation
@@ -165,18 +167,18 @@ func (h *Host) registerDeliverySlice() error {
 // owed a send, and a checkpoint that omitted it would leave the cut claiming a
 // settlement that never happened.
 func (h *Host) deliverySlice() ([]byte, error) {
-	return h.deliverySliceWhere("")
+	return h.deliverySliceWhere(event.Address{})
 }
 
-// deliverySliceOf states the open account one session chain owns: the obligations
-// whose target is that chain, the redrive still pending for them and the pins kept
-// hot for them. A chain the account owes nothing answers nil, so the checkpoint of a
-// settled chain carries no delivery slice.
-func (h *Host) deliverySliceOf(session event.SessionID) ([]byte, error) {
-	if h == nil || session == "" {
+// deliverySliceOf states the open account one agent session chain owns: the
+// obligations whose target is that chain, the redrive still pending for them and
+// the pins kept hot for them. A chain the account owes nothing answers nil, so the
+// checkpoint of a settled chain carries no delivery slice.
+func (h *Host) deliverySliceOf(addr event.Address) ([]byte, error) {
+	if h == nil || addr.SessionID == "" {
 		return nil, nil
 	}
-	payload, err := h.deliverySliceWhere(session)
+	payload, err := h.deliverySliceWhere(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -190,13 +192,18 @@ func (h *Host) deliverySliceOf(session event.SessionID) ([]byte, error) {
 	return payload, nil
 }
 
-// deliverySliceWhere states the open account of the chains the named session
-// selects, or the whole account beside no session. A session's payload is read
-// from that chain's slice alone, so the checkpoint of one chain costs what that
-// chain owes and never what another chain owes beside it. A pin is named by the
-// obligation it keeps hot, so a chain's checkpoint states the pins of the
-// obligations that chain owes and never keeps another chain's fact hot.
-func (h *Host) deliverySliceWhere(session event.SessionID) ([]byte, error) {
+// deliverySliceWhere states the open account of the chains one address selects, or
+// the whole account beside no address. A chain's payload is read from that chain's
+// slice alone, so the checkpoint of one chain costs what that chain owes and never
+// what another chain owes beside it. A pin is named by the obligation it keeps hot,
+// so a chain's checkpoint states the pins of the obligations that chain owes and
+// never keeps another chain's fact hot.
+//
+// The selection is the complete address, so two agents sharing one session id each
+// state the obligations that target them. An obligation whose target names no agent
+// is scoped to the session rather than to one of its agents, so every agent's cut of
+// that session states it and none of them loses it.
+func (h *Host) deliverySliceWhere(addr event.Address) ([]byte, error) {
 	if h == nil {
 		return []byte("null"), nil
 	}
@@ -209,7 +216,7 @@ func (h *Host) deliverySliceWhere(session event.SessionID) ([]byte, error) {
 		Owed:     make([]deliverySliceOwed, 0),
 	}
 	retries := h.retries
-	if session == "" {
+	if addr.SessionID == "" {
 		names := make([]event.SessionID, 0, len(h.deliveryAccounts))
 		for name := range h.deliveryAccounts {
 			names = append(names, name)
@@ -218,7 +225,7 @@ func (h *Host) deliverySliceWhere(session event.SessionID) ([]byte, error) {
 		for _, name := range names {
 			slices = append(slices, h.deliveryAccounts[name])
 		}
-	} else if account := h.deliveryAccountLocked(session, false); account != nil {
+	} else if account := h.deliveryAccountLocked(addr.SessionID, false); account != nil {
 		slices = append(slices, account)
 	}
 	for _, slice := range slices {
@@ -241,6 +248,9 @@ func (h *Host) deliverySliceWhere(session event.SessionID) ([]byte, error) {
 			if held == nil {
 				continue
 			}
+			if addr.SessionID != "" && !deliveryOwnedBy(held.delivery.Target, addr) {
+				continue
+			}
 			wire.Owed = append(wire.Owed, deliverySliceOwed{
 				Identity: identity,
 				Content:  held.delivery.Content,
@@ -255,7 +265,7 @@ func (h *Host) deliverySliceWhere(session event.SessionID) ([]byte, error) {
 			}
 		}
 	}
-	if session == "" {
+	if addr.SessionID == "" {
 		for identity, pin := range h.deliveryPins {
 			wire.Pins[identity] = pin
 		}
@@ -263,13 +273,26 @@ func (h *Host) deliverySliceWhere(session event.SessionID) ([]byte, error) {
 	h.mu.Unlock()
 	if retries != nil {
 		for _, retry := range retries.pendingRedrives() {
-			if session != "" && retry.Session != string(session) {
+			if addr.SessionID != "" && !deliveryOwnedBy(event.Address{
+				AgentID:   event.AgentID(retry.Agent),
+				SessionID: event.SessionID(retry.Session),
+			}, addr) {
 				continue
 			}
 			wire.Attempts = append(wire.Attempts, retry)
 		}
 	}
 	return json.Marshal(wire)
+}
+
+// deliveryOwnedBy reports whether one delivery belongs to the chain an address
+// names: its target is that complete address, or it names no agent and so belongs
+// to the session rather than to one of the agents that share it.
+func deliveryOwnedBy(target, addr event.Address) bool {
+	if target.SessionID != addr.SessionID {
+		return false
+	}
+	return target.AgentID == "" || target.AgentID == addr.AgentID
 }
 
 // restoreDeliverySlice puts the open account back: every owed obligation under

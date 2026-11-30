@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """check_runtime_plan.py — OpenSpec 规划期检查（格式/结构有效，不是产品验证）。
 
-检查对象：某个 change 目录（默认 openspec/changes/archive/2026-10-18-runtime-rebuild）。
+检查对象：显式点名的 change 目录——`--change-dir` 给出，或由 `--plan-graph` 的父目录推出。
+两个参数都没给时不检查任何对象、如实 skip（exit 0）：多个活动 change 并存时自动挑一个，
+等于把别名冒充成被点名的对象，本门不做这种选择。
 检查内容：
   * task-graph.json 的形状、id 全覆盖、依赖无重复/无未知/无自环/无环；
   * 两阶段修订硬校验：24 个骨架任务 NN.P0.M 的 phase 必须为 skeleton
@@ -161,14 +163,15 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--change-dir",
-        default=os.path.join("openspec", "changes", "runtime-rebuild"),
-        help="待检查的 change 目录（默认 openspec/changes/archive/2026-10-18-runtime-rebuild）；"
+        default=None,
+        help="待检查的 change 目录；缺省时由 --plan-graph 的父目录推出，两者都没给则如实 skip；"
              "规则集由该目录 task-graph.json 的 domain_profile 决定，缺省走旧十域规则",
     )
     parser.add_argument(
         "--plan-graph",
         default=None,
-        help="task-graph.json 路径（默认为 <change-dir>/task-graph.json）",
+        help="task-graph.json 路径（默认为 <change-dir>/task-graph.json）；单独给出时它的父目录"
+             "就是被检查的 change 目录",
     )
     parser.add_argument(
         "--main-specs-root",
@@ -1438,7 +1441,15 @@ def run_legacy_profile(report, graph, change_dir, change_name, args, main_root):
 
 def run(argv):
     args = parse_args(argv)
-    change_dir = os.path.abspath(args.change_dir)
+    if args.change_dir is None and args.plan_graph is None:
+        report = lib.Report("check_runtime_plan")
+        report.note("skip: no --change-dir and no --plan-graph were given, so no plan is named; "
+                    "this gate never auto-selects one of several active changes")
+        return report.emit(args.json)
+    named_dir = args.change_dir
+    if named_dir is None:
+        named_dir = os.path.dirname(os.path.abspath(args.plan_graph))
+    change_dir = os.path.abspath(named_dir)
     change_name = os.path.basename(change_dir.rstrip(os.sep))
     graph_path = args.plan_graph or os.path.join(change_dir, "task-graph.json")
     main_root = args.main_specs_root or os.path.normpath(

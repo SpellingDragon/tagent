@@ -143,30 +143,6 @@
       "count": 1
     },
     {
-      "file": "openspec/specs/architecture-review-standards/spec.md",
-      "requirement": "审查 SHALL 验证内存中心一致性",
-      "rule": "numeric-constant",
-      "text_sha256": "88cc75e5b140c96b41078549a33a442fe0ec21243b36b919035d7c8af5ab6600",
-      "preview": "审查者 SHALL 检查 MemoryStore 是否作为唯一事实来源，Session 是否只保存轻量引用。检查项包括：FullEvent 的完整性（所有必要字段被正确填充）；MemoryPlugin 的 PartitionID 派生（AgentName → FNV-1a hash）；StateDelta 写回（eve",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/architecture-review-standards/spec.md",
-      "requirement": "审查 SHALL 验证生产接线完整性",
-      "rule": "function-call",
-      "text_sha256": "f3b67ed27eed8777e689f84f85fed74d5defc9a81c38a5b9d000c193cdda57eb",
-      "preview": "审查者 SHALL 从生产入口（tagent.go）出发，纵向追踪每个组件是否被正确创建、配置、启动和关闭。检查项包括：MemoryStore 的创建路径是否完整接入所有依赖组件（生命周期清扫 `memory/ledger.Lifecycle`、段存储与墓碑回收）；每个有 Start()/Stop() 方法的组件是否在",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/architecture-review-standards/spec.md",
-      "requirement": "审查 SHALL 验证生产接线完整性",
-      "rule": "go-file",
-      "text_sha256": "f3b67ed27eed8777e689f84f85fed74d5defc9a81c38a5b9d000c193cdda57eb",
-      "preview": "审查者 SHALL 从生产入口（tagent.go）出发，纵向追踪每个组件是否被正确创建、配置、启动和关闭。检查项包括：MemoryStore 的创建路径是否完整接入所有依赖组件（生命周期清扫 `memory/ledger.Lifecycle`、段存储与墓碑回收）；每个有 Start()/Stop() 方法的组件是否在",
-      "count": 1
-    },
-    {
       "file": "openspec/specs/async-task-execution/spec.md",
       "requirement": "resume 边合法源状态收敛",
       "rule": "function-call",
@@ -508,14 +484,6 @@
       "rule": "numeric-constant",
       "text_sha256": "244d53e3532d63c044da72e9ec89c545f2d8bb4fede0ebfab96419fd732aeaf9",
       "preview": "系统 SHALL 提供纯函数 `LevelOfAge(age, keepRecent) int`：给定一个已闭合任务回合段的段龄（0 = 最新段），按线性边界返回压缩级别——`age < keepRecent` 为 L0、`age < 2×keepRecent` 为 L1、`age < 3×keepRecent` 为 ",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/error-handling-consistency/spec.md",
-      "requirement": "Stale comments referencing removed mechanisms are cleaned",
-      "rule": "numeric-constant",
-      "text_sha256": "8242bb80d92c9dd1dbdae3e2c852dec20c3b12aea53af5c668aee35849d90776",
-      "preview": "All comments referencing removed FullEvent.ParentKey field or Phase 1 event view transformation SHALL be updated or removed.",
       "count": 1
     },
     {
@@ -1231,14 +1199,6 @@
       "count": 1
     },
     {
-      "file": "openspec/specs/request-budget-accounting/spec.md",
-      "requirement": "完整预算输入与诚实精度",
-      "rule": "numeric-constant",
-      "text_sha256": "8b72106d580931a6d66076be155882990078cc0f5045bd7c6f5db77f8c813bd3",
-      "preview": "预算 SHALL 包括 system、messages、工具 schema/参数、reasoning、ContentParts、任务板和恢复提示；无法可靠估计的媒体 MUST 标 unknown，不能当零或宣称精确。输入预算与输出 limit 语义保持分离。预算裁决 MUST 位于最终请求拼装处（模型请求离开系统前的最",
-      "count": 1
-    },
-    {
       "file": "openspec/specs/resident-release-evidence/spec.md",
       "requirement": "required 汇总不因取消跳过缺失而放行",
       "rule": "function-call",
@@ -1439,30 +1399,6 @@
       "count": 1
     },
     {
-      "file": "openspec/specs/rustviking-config/spec.md",
-      "requirement": "Production MemoryStore wiring uses real RustVikingClient",
-      "rule": "function-call",
-      "text_sha256": "9e5d4f1ae21f741ef479a79fdad00db2a268880e3971c6fa454c8c8b50237c04",
-      "preview": "**具体包路径、类型名与构造签名不在此冻结**（DESIGN-GATE(G1)：按真实消费者最小签名收敛）。实现布局 MUST NOT 以**复活旧 `memory/kv` 子包结构、旧类名**（如 `MockRustVikingClient`、`simpleInMemRelationStore`）或**镜像 prov",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/rustviking-config/spec.md",
-      "requirement": "Production MemoryStore wiring uses real RustVikingClient",
-      "rule": "numeric-constant",
-      "text_sha256": "32254b37dd07a7149532079e78c0c5cd632d34ca196f51126d3b8e25c24fd334",
-      "preview": "`type: file` 档位的**实际提交屏障** SHALL 由真实 rustviking 客户端与分片原子快照后端兑现，MUST NOT 由 mock/占位实现充当（见 `event-segment-store`「LocalFileKV Sync 为原子快照屏障」）。真实 CLI 的集成用例 SHALL 独立 `",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/rustviking-config/spec.md",
-      "requirement": "Production MemoryStore wiring uses real RustVikingClient",
-      "rule": "numeric-constant",
-      "text_sha256": "9e5d4f1ae21f741ef479a79fdad00db2a268880e3971c6fa454c8c8b50237c04",
-      "preview": "**具体包路径、类型名与构造签名不在此冻结**（DESIGN-GATE(G1)：按真实消费者最小签名收敛）。实现布局 MUST NOT 以**复活旧 `memory/kv` 子包结构、旧类名**（如 `MockRustVikingClient`、`simpleInMemRelationStore`）或**镜像 prov",
-      "count": 1
-    },
-    {
       "file": "openspec/specs/rustviking-range-scan/spec.md",
       "requirement": "Go client uses range command instead of client-side filtering",
       "rule": "function-call",
@@ -1592,26 +1528,10 @@
     },
     {
       "file": "openspec/specs/storm-fuse/spec.md",
-      "requirement": "关闭态零行为差异",
-      "rule": "numeric-constant",
-      "text_sha256": "ef19286554acd20d6efdc5dc6eabf13e4dc20f330c29bf40f1880626af897c7f",
-      "preview": "两键均为 0 时系统行为 SHALL 与熔断引入前逐字节等价。",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/storm-fuse/spec.md",
       "requirement": "单响应工具调用整批挂人审",
       "rule": "numeric-constant",
       "text_sha256": "4d3247608a862f116f59a10ffd87e82ea8c1475b0295c40037affecfa8767349",
       "preview": "单次模型响应的工具调用数 SHALL 受 `max_calls_per_response`（0=关）约束：超限时**整批 N 个调用作为一次审批**挂起（审批插件检查 input、人确认后执行），MUST NOT 截断丢弃。无审批簿接线时 SHALL fail-closed 拒绝整批（不得回退为截断或直接执行）。",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/storm-fuse/spec.md",
-      "requirement": "长上下文防线同挂人审",
-      "rule": "numeric-constant",
-      "text_sha256": "38e392297d98c32700cc5f88fe9a97be13e7d9415e9b7836abb6792293e943d7",
-      "preview": "prompt_tokens 超过 `long_context_tokens`（0=关）时，该响应的全部调用 SHALL 同形态整批挂审批（与调用数上限同一代码点、同一审批通道）。",
       "count": 1
     },
     {
@@ -1815,14 +1735,6 @@
       "count": 1
     },
     {
-      "file": "openspec/specs/task-skeleton-compression/spec.md",
-      "requirement": "压缩窗口由三字段界定",
-      "rule": "numeric-constant",
-      "text_sha256": "d9a92ca684cd232471ee30663d5374c49ed7571a575f8643d45dcc60d47b6396",
-      "preview": "压缩参数 SHALL 由 `FoldWindow` 的 `MaxTokens`、`CompressThreshold`、`KeepRecentTasks` 三字段界定；`VolumeThresholdBytes` SHALL 按 `MaxTokens × BudgetCharsPerToken × CompressTh",
-      "count": 1
-    },
-    {
       "file": "openspec/specs/telemetry-channel/spec.md",
       "requirement": "遥测通知的通道身份与卡片形态",
       "rule": "numeric-constant",
@@ -1844,14 +1756,6 @@
       "rule": "function-call",
       "text_sha256": "2ce2efac7ff2e4f2484ee4074ed185a2e7ad5346a25be3185596e3ae7368621a",
       "preview": "分类 SHALL 仅依据原生 `Role` 与 `len(ToolCalls)`；assistant 同时携带 `Content`（叙述）与 `ToolCalls` 时 SHALL 仍分类为 `thinking_plan`，其 `Content` 与 `ContentParts`（多模态）MUST NOT 因分类被剥离",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/tombstone-partition-isolation/spec.md",
-      "requirement": "TombstoneSet auto-recovers from KV on initialization",
-      "rule": "function-call",
-      "text_sha256": "6357313e8f65e1b082d36b7864401bd15a9713489e422a4e5daed92dfea105fe",
-      "preview": "When a per-partition `TombstoneSet` is lazy-initialized, it SHALL automatically call `RecoverFromKV()` to restore tombstone state from the KV store, without req",
       "count": 1
     },
     {

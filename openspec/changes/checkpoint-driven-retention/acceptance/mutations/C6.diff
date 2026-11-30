@@ -1,0 +1,12 @@
+--- a/memory/ledger/config.go
++++ b/memory/ledger/config.go
+@@ -166,9 +166,6 @@
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	if archive == root {
+-		return "", fmt.Errorf("%w: archive_root resolves to the storage root %s", ErrArchiveConfig, root)
+-	}
+ 	return archive, nil
+ }
+ 

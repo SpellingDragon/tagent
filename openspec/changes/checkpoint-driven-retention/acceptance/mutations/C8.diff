@@ -1,0 +1,11 @@
+--- a/memory/ledger/journal_kv.go
++++ b/memory/ledger/journal_kv.go
+@@ -519,7 +519,7 @@
+ 		return nil, nil
+ 	}
+ 	candidates := make([]journalSealedSegment, 0, len(segments)-1)
+-	for _, segment := range segments[:len(segments)-1] {
++	for _, segment := range segments[:len(segments)-2] {
+ 		if stated[journalSegmentLabelOf(segment.id)] {
+ 			continue
+ 		}

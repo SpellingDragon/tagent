@@ -23,7 +23,7 @@ import (
 func hotShrinkFixture(t *testing.T, seals int) (string, []journalSealedSegment) {
 	t.Helper()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -363,7 +363,7 @@ func TestGCNeverDeletesASegmentTheManifestDoesNotStateDeletesAStatedCopy(t *test
 // mustOpenHotView opens one journal view over a hot directory for a check.
 func mustOpenHotView(t *testing.T, dir string) *journalKV {
 	t.Helper()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view of %s: %v", dir, err)
 	}

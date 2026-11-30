@@ -128,7 +128,6 @@ func archivedReferenceFixture(t *testing.T, ctx context.Context, key, content st
 	t.Helper()
 	sourceRoot, archiveRoot := t.TempDir(), t.TempDir()
 	config := ledger.StorageConfig{Type: ledger.StorageJournal, Root: sourceRoot, WriteRights: true}
-	config.HotLogMaxBytes = archivedSegmentBudget
 	config.ArchiveRoot = archiveRoot
 	source, err := ledger.OpenTier(ctx, config)
 	if err != nil {
@@ -304,9 +303,6 @@ func framedPayloadOf(t *testing.T, raw []byte) []byte {
 	}
 	return raw[8 : 8+length]
 }
-
-// archivedSegmentBudget is the hot log budget the source root seals one interval beside.
-const archivedSegmentBudget = 1 << 20
 
 // archiveSegmentDirectory names the segment directory under an archive root, beside
 // the two manifest slots and the suffixes of one segment and its index.

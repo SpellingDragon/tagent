@@ -56,11 +56,11 @@ func (s inputsStateSlice) SnapshotState(ctx context.Context) ([]byte, error) {
 	return s.run.pendingInputsSlice(ctx)
 }
 
-// SnapshotSessionState states the rounds one session chain holds with no answer.
-// A chain that owes no drive answers nil, so the checkpoint of a settled chain
-// carries no input slice.
-func (s inputsStateSlice) SnapshotSessionState(ctx context.Context, session event.SessionID) ([]byte, error) {
-	return s.run.pendingInputsSliceOf(ctx, session)
+// SnapshotSessionState states the rounds one agent session chain holds with no
+// answer. A chain that owes no drive answers nil, so the checkpoint of a settled
+// chain carries no input slice.
+func (s inputsStateSlice) SnapshotSessionState(ctx context.Context, addr event.Address) ([]byte, error) {
+	return s.run.pendingInputsSliceOf(ctx, addr)
 }
 
 // RestoreState puts the owed rounds back as rounds committed before the cut, so
@@ -75,13 +75,15 @@ func (r *Run) pendingInputsSlice(ctx context.Context) ([]byte, error) {
 	return r.pendingInputsSliceWhere(ctx, nil)
 }
 
-// pendingInputsSliceOf states the rounds one session chain holds with no answer,
-// or nothing beside a chain that owes no drive.
-func (r *Run) pendingInputsSliceOf(ctx context.Context, session event.SessionID) ([]byte, error) {
-	if session == "" {
+// pendingInputsSliceOf states the rounds one agent session chain holds with no
+// answer, or nothing beside a chain that owes no drive. The chain is named by its
+// full address, so the cut of one agent states no round of another agent that
+// shares the session id.
+func (r *Run) pendingInputsSliceOf(ctx context.Context, addr event.Address) ([]byte, error) {
+	if addr.SessionID == "" {
 		return nil, nil
 	}
-	payload, err := r.pendingInputsSliceWhere(ctx, func(addr event.Address) bool { return addr.SessionID == session })
+	payload, err := r.pendingInputsSliceWhere(ctx, func(held event.Address) bool { return held == addr })
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,27 @@
+command: bash -c 'go test ./assembly -run "TestFoldJudgmentRequestsSessionCheckpoint|TestFoldBelowThresholdRequestsNoCheckpoint|TestFoldCriterionJudgesTheConversationNotTheReceipts" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./assembly ./runtime/state ./runtime/agent ./tests/integration/host && go test ./assembly ./runtime/state ./tests/integration/host -run 'TestFoldJudgmentRequestsSessionCheckpoint|TestFoldBelowThresholdRequestsNoCheckpoint|TestFoldCriterionJudgesTheConversationNotTheReceipts|TestFoldWindowSemanticsUnchanged|TestSharedSessionAgentsFoldTheirOwnChains|TestBindingChangeDuringFoldUsesOneWindowGeneration|TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped|TestNoticeBoundaryUsesTheFullAddress|TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner|TestCompressCheckpointRestoresLegacyAgentFromProjection|TestCompressCheckpointRejectsAmbiguousLegacyAgent' -count=1 -v`，且 `git grep -n -w 'agentOfSessionLocked' -- '*.go'` 零命中，且 `git grep -n -F 'replayOfSessionLocked(chain.SessionID)' -- 'assembly/*.go'` 零命中；α⁺ `TestFoldJudgmentRequestsSessionCheckpoint`（新增）；α⁻ `TestFoldBelowThresholdRequestsNoCheckpoint`（已预置于 `assembly/facts_test.go`，当前红因为 window=0——`context_window` 尚非折叠分母；未达阈值不发请求，且从持久索引加 body 证明无 session checkpoint）、上述残留 grep；αᶜ `TestFoldCriterionJudgesTheConversationNotTheReceipts`；所有权、同代、notice 读面与旧 payload 回归 `TestSharedSessionAgentsFoldTheirOwnChains`、`TestBindingChangeDuringFoldUsesOneWindowGeneration`、`TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped`、`TestNoticeBoundaryUsesTheFullAddress`、`TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner`、`TestCompressCheckpointRestoresLegacyAgentFromProjection`、`TestCompressCheckpointRejectsAmbiguousLegacyAgent`（均新增）
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestFoldCriterionJudgesTheConversationNotTheReceipts
+    facts_test.go:746: the over-budget conversation asked for [], want the one session checkpoint of the chain {AgentID:agent-a SessionID:session-fold-judge} it judged
+--- FAIL: TestFoldCriterionJudgesTheConversationNotTheReceipts (0.00s)
+=== RUN   TestFoldJudgmentRequestsSessionCheckpoint
+    facts_test.go:788: the conversation over its 534-byte budget drove [compress], want the checkpoint request and the judgment it files
+--- FAIL: TestFoldJudgmentRequestsSessionCheckpoint (0.00s)
+=== RUN   TestFoldBelowThresholdRequestsNoCheckpoint
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=journal durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestFoldBelowThresholdRequestsNoCheckpoint1514988536/001
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=66µs
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=55µs
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=57µs
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=51µs
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=139µs
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=38µs
+2026-11-30T16:54:11+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:11+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+--- PASS: TestFoldBelowThresholdRequestsNoCheckpoint (0.07s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.449s
+FAIL
+1 failed

@@ -22,12 +22,14 @@ import (
 )
 
 // compressAccount is the state a compression consumer derives from the commits it
-// observes: the judgments of every session chain it still owes, the identities the
-// products of those chains answer, and the batch that is owed.
+// observes: the judgments of every agent session chain it still owes, the
+// identities the products of those chains answer, and the batch that is owed. The
+// owed batch is keyed by the full address, because two agents may share one
+// session id and owe different batches.
 type compressAccount struct {
-	Judgments map[event.SessionID][]event.EventID
+	Judgments map[event.Address][]event.EventID
 	Answered  map[event.EventID]bool
-	Owed      map[event.SessionID][]event.EventID
+	Owed      map[event.Address][]event.EventID
 }
 
 // compressAccountOf reads the account one consumer holds beside the answers its
@@ -39,18 +41,18 @@ func compressAccountOf(t *testing.T, consumer *CompressionConsumer) compressAcco
 	consumer.mu.Lock()
 	defer consumer.mu.Unlock()
 	account := compressAccount{
-		Judgments: make(map[event.SessionID][]event.EventID, len(consumer.judgments)),
+		Judgments: make(map[event.Address][]event.EventID, len(consumer.judgments)),
 		Answered:  settledJudgments(t, consumer),
-		Owed:      map[event.SessionID][]event.EventID{},
+		Owed:      map[event.Address][]event.EventID{},
 	}
-	for session, filed := range consumer.judgments {
+	for addr, filed := range consumer.judgments {
 		keys := make([]event.EventID, 0, len(filed))
-		for _, request := range filed {
-			keys = append(keys, request.ID)
+		for _, judgment := range filed {
+			keys = append(keys, judgment.request.ID)
 		}
-		account.Judgments[session] = keys
+		account.Judgments[addr] = keys
 		if len(keys) > 0 {
-			account.Owed[session] = keys
+			account.Owed[addr] = keys
 		}
 	}
 	return account
@@ -82,30 +84,33 @@ func (a compressAccount) judgedCount() int {
 	return count
 }
 
-// requireSameAccount reports whether two rebuilds owe one batch: the same owed judgments session by session, and no judgment a product answers among them.
+// requireSameAccount reports whether two rebuilds owe one batch: the same owed judgments chain by chain, and no judgment a product answers among them.
 //   - The batch is compared instead of the whole judged set: a judgment a product answers stays on the chain and is owed by no boot, so agreeing over the answered identities would be restating settled work.
 //   - The comparison is the parity a restart owes, never a count alone: a rebuild owing the right number of other judgments is no rebuild.
+//   - The chain is the full address a judgment was filed under, so a rebuild that seats one agent's judgment under another agent's session is no rebuild.
 func requireSameAccount(t *testing.T, name string, got, want compressAccount) {
 	t.Helper()
 	if len(got.Owed) != len(want.Owed) {
 		t.Fatalf("the %s rebuild owes the judgments of %d chain(s), want the %d the live process owes",
 			name, len(got.Owed), len(want.Owed))
 	}
-	for session, filed := range want.Owed {
-		if !slices.Equal(got.Owed[session], filed) {
-			t.Fatalf("the %s rebuild owes %d judgment(s) of session %s, want the %d the live process owes",
-				name, len(got.Owed[session]), session, len(filed))
+	for addr, filed := range want.Owed {
+		if !slices.Equal(got.Owed[addr], filed) {
+			t.Fatalf("the %s rebuild owes %d judgment(s) of the chain %s/%s, want the %d the live process owes",
+				name, len(got.Owed[addr]), addr.AgentID, addr.SessionID, len(filed))
 		}
 		for _, request := range filed {
 			if want.Answered[request] {
-				t.Fatalf("the %s rebuild owes the judgment %s of session %s beside the product that answers it, want an answered judgment owed by no rebuild", name, request, session)
+				t.Fatalf("the %s rebuild owes the judgment %s of the chain %s/%s beside the product that answers it, want an answered judgment owed by no rebuild",
+					name, request, addr.AgentID, addr.SessionID)
 			}
 		}
 	}
 }
 
 // statedCompressAccount reads the compression account one checkpoint states back:
-// the batch every chain it names still owes.
+// the batch every chain it names still owes, keyed by the agent beside the session
+// the entry states.
 func statedCompressAccount(t *testing.T, checkpoint event.Checkpoint) compressAccount {
 	t.Helper()
 	for _, slice := range checkpoint.Slices {
@@ -117,17 +122,20 @@ func statedCompressAccount(t *testing.T, checkpoint event.Checkpoint) compressAc
 			t.Fatalf("the compression slice states no readable payload: %v", err)
 		}
 		account := compressAccount{
-			Judgments: make(map[event.SessionID][]event.EventID, len(wire.Sessions)),
+			Judgments: make(map[event.Address][]event.EventID, len(wire.Sessions)),
 			Answered:  map[event.EventID]bool{},
-			Owed:      map[event.SessionID][]event.EventID{},
+			Owed:      map[event.Address][]event.EventID{},
 		}
 		for _, session := range wire.Sessions {
 			keys := make([]event.EventID, 0, len(session.Judgments))
 			for _, judgment := range session.Judgments {
 				keys = append(keys, judgment.ID)
 			}
-			account.Judgments[event.SessionID(session.Session)] = keys
-			account.Owed[event.SessionID(session.Session)] = keys
+			addr := event.Address{AgentID: event.AgentID(session.Agent), SessionID: event.SessionID(session.Session)}
+			account.Judgments[addr] = keys
+			if len(keys) > 0 {
+				account.Owed[addr] = keys
+			}
 		}
 		return account
 	}
@@ -157,7 +165,7 @@ func TestCompressionJudgmentsSurviveTheBootCut(t *testing.T) {
 		Reason: "material over the window no product answers yet",
 		At:     time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC),
 	}
-	if err := source.fileCompressRequest(ctx, addr.SessionID, owed); err != nil {
+	if err := source.fileCompressRequest(ctx, addr, owed, chainWindowOf(ctx, source, addr)); err != nil {
 		t.Fatalf("file the owed judgment of the chain: %v", err)
 	}
 	live := compressAccountOf(t, source.compress)
@@ -165,11 +173,11 @@ func TestCompressionJudgmentsSurviveTheBootCut(t *testing.T) {
 		t.Fatalf("the chain answers %d judgment(s), want the %d products it holds", len(live.Answered), products)
 	}
 	for request := range live.Answered {
-		if slices.Contains(live.Judgments[addr.SessionID], request) {
+		if slices.Contains(live.Judgments[addr], request) {
 			t.Fatalf("the live consumer still owes the judgment %s its product answers, want a settled judgment held nowhere beside %d on the chain", request, len(live.Answered))
 		}
 	}
-	if held := live.Owed[addr.SessionID]; !slices.Equal(held, []event.EventID{owed.ID}) {
+	if held := live.Owed[addr]; !slices.Equal(held, []event.EventID{owed.ID}) {
 		t.Fatalf("the live consumer owes %v, want the judgment %s it filed beside the %d its products answer", held, owed.ID, products)
 	}
 
@@ -213,7 +221,7 @@ func TestCompressionJudgmentsSurviveTheBootCut(t *testing.T) {
 
 	booted := windowChainRun(t, ctx, storage)
 	requireSameAccount(t, "booted", compressAccountOf(t, booted.compress), live)
-	if bootedOwed := compressAccountOf(t, booted.compress).Owed[addr.SessionID]; len(bootedOwed) != 1 || bootedOwed[0] != owed.ID {
+	if bootedOwed := compressAccountOf(t, booted.compress).Owed[addr]; len(bootedOwed) != 1 || bootedOwed[0] != owed.ID {
 		t.Fatalf("the boot owes %v, want the judgment %s the checkpoint states beside the %d an answered judgment restates", bootedOwed, owed.ID, len(live.Answered))
 	}
 
@@ -294,7 +302,7 @@ func strippedCompressionCut(t *testing.T, ctx context.Context, storage Option) (
 		Reason: "the material over the window no product answers yet",
 		At:     time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC),
 	}
-	if err := source.fileCompressRequest(ctx, addr.SessionID, owed); err != nil {
+	if err := source.fileCompressRequest(ctx, addr, owed, chainWindowOf(ctx, source, addr)); err != nil {
 		t.Fatalf("file the owed judgment of the chain: %v", err)
 	}
 	commitWindowTurns(t, ctx, source, addr, 16)
@@ -303,7 +311,7 @@ func strippedCompressionCut(t *testing.T, ctx context.Context, storage Option) (
 	if len(live.Answered) != products {
 		t.Fatalf("the account answers %d judgment(s), want the %d products the chain holds", len(live.Answered), products)
 	}
-	if held := live.Owed[addr.SessionID]; !slices.Equal(held, []event.EventID{owed.ID}) {
+	if held := live.Owed[addr]; !slices.Equal(held, []event.EventID{owed.ID}) {
 		t.Fatalf("the account owes %v, want the judgment %s beside the %d its products answer", held, owed.ID, products)
 	}
 	checkpointID, filed, err := source.Checkpoint(ctx)
@@ -395,7 +403,7 @@ func TestProjectionCoverageDoesNotStandForOtherConsumers(t *testing.T) {
 		t.Fatal("the boot read a compression slice of the stripped cut, so the account below could be that slice's")
 	}
 	requireSameAccount(t, "booted", compressAccountOf(t, booted.compress), live)
-	if held := pendingIdentities(booted.compress, addr.SessionID); !held[owed.ID] {
+	if held := pendingIdentities(booted.compress, addr); !held[owed.ID] {
 		t.Fatalf("the boot owes %v, want the judgment %s the cut states no account of", held, owed.ID)
 	}
 	t.Logf("the boot restored the cut %s stating no compression slice and owed the judgment %s beside the %d the chain answers",
@@ -420,7 +428,7 @@ func TestMissingCompressionSliceDoesNotReplayExecutedJudgments(t *testing.T) {
 	if restored, _ := booted.CheckpointFiled(); restored != stripped {
 		t.Fatalf("the boot restored the checkpoint %s, want the stripped cut %s", restored, stripped)
 	}
-	pending := pendingIdentities(booted.compress, addr.SessionID)
+	pending := pendingIdentities(booted.compress, addr)
 	for request := range live.Answered {
 		if pending[request] {
 			t.Fatalf("the boot owes the answered judgment %s, want the answer the chain states to strike it: an account owing it executes it a second time", request)
@@ -434,7 +442,7 @@ func TestMissingCompressionSliceDoesNotReplayExecutedJudgments(t *testing.T) {
 	}
 
 	before := productsByRequest(t, ctx, booted)
-	if err := booted.compress.Execute(ctx, addr.SessionID); err != nil {
+	if err := booted.compress.Execute(ctx, addr); err != nil {
 		t.Fatalf("execute the batch the boot owes: %v", err)
 	}
 	after := productsByRequest(t, ctx, booted)
@@ -446,7 +454,7 @@ func TestMissingCompressionSliceDoesNotReplayExecutedJudgments(t *testing.T) {
 			t.Fatalf("the execution filed %d product(s) for the judgment %s beside the %d the chain stated, want one product per judgment", count, request, before[request])
 		}
 	}
-	if held := pendingIdentities(booted.compress, addr.SessionID); !held[owed.ID] {
+	if held := pendingIdentities(booted.compress, addr); !held[owed.ID] {
 		t.Fatalf("the execution owes %v, want the judgment %s whose material no product names to stay owed", held, owed.ID)
 	}
 	t.Logf("the boot struck %d answered judgment(s) while owing the judgment %s alone", answeredCount(t, booted), owed.ID)
@@ -473,7 +481,7 @@ func TestCompressionSliceBodyIsBoundedByTheBatchItOwes(t *testing.T) {
 	accountBytes := func(count, answered int) int {
 		consumer := NewCompressionConsumer(nil, nil)
 		for at := answered; at < count; at++ {
-			consumer.judgments[session] = append(consumer.judgments[session], request(at))
+			consumer.judgments[chainAt(session)] = append(consumer.judgments[chainAt(session)], pendingJudgment{request: request(at)})
 		}
 		run := &Run{compress: consumer}
 		payload, err := compressStateSlice{run: run}.SnapshotState(ctx)
@@ -541,11 +549,11 @@ func TestCompressionCheckpointTracksPendingWork(t *testing.T) {
 	accountOf := func(settled int) *Run {
 		consumer := NewCompressionConsumer(nil, nil)
 		for at := 0; at < settled; at++ {
-			consumer.Record(session, request(at))
+			consumer.Record(chainAt(session), request(at), FoldWindow{})
 			consumer.NoteProduct(event.CompressProductFor(request(at).ID, compressionProducer, event.EventID(fmt.Sprintf("key-%03d", at)), nil, ""))
 		}
 		for at := settled; at < settled+owed; at++ {
-			consumer.Record(session, request(at))
+			consumer.Record(chainAt(session), request(at), FoldWindow{})
 		}
 		return &Run{compress: consumer}
 	}
@@ -574,7 +582,7 @@ func TestCompressionCheckpointTracksPendingWork(t *testing.T) {
 	}
 
 	none := accountOf(0)
-	if held := none.compress.pending(session); len(held) != owed {
+	if held := none.compress.pending(chainAt(session)); len(held) != owed {
 		t.Fatalf("the account of no settled judgment owes %d judgment(s), want the %d it filed", len(held), owed)
 	}
 	shallow, middling, deep := accountOf(64), accountOf(128), accountOf(256)
@@ -582,7 +590,7 @@ func TestCompressionCheckpointTracksPendingWork(t *testing.T) {
 		settled int
 		run     *Run
 	}{{64, shallow}, {128, middling}, {256, deep}} {
-		held := probe.run.compress.pending(session)
+		held := probe.run.compress.pending(chainAt(session))
 		if len(held) != owed {
 			t.Fatalf("the account beside %d settled judgment(s) holds %d entr(ies), want the %d it still owes: the settled history is no resident state", probe.settled, len(held), owed)
 		}
@@ -605,8 +613,8 @@ func TestCompressionCheckpointTracksPendingWork(t *testing.T) {
 	}
 
 	grown := accountOf(256)
-	grown.compress.Record(session, request(256+owed))
-	if held := grown.compress.pending(session); len(held) != owed+1 {
+	grown.compress.Record(chainAt(session), request(256+owed), FoldWindow{})
+	if held := grown.compress.pending(chainAt(session)); len(held) != owed+1 {
 		t.Fatalf("the account holds %d judgment(s) beside the one filed after the settled history, want the %d it owes", len(held), owed+1)
 	}
 	if got, want := bodyBytes(grown), bodyBytes(none); got <= want {
@@ -643,15 +651,15 @@ func TestCompressionCheckpointPreservesOutOfOrderPendingRequest(t *testing.T) {
 	}
 	consumer := NewCompressionConsumer(nil, nil)
 	for _, request := range filed {
-		consumer.Record(session, request)
+		consumer.Record(chainAt(session), request, FoldWindow{})
 	}
 	consumer.NoteProduct(answer(filed[1]))
-	if held := consumer.pending(session); !slices.Equal(identitiesOf(held), []event.EventID{filed[0].ID, filed[2].ID}) {
+	if held := consumer.pending(chainAt(session)); !slices.Equal(identitiesOf(held), []event.EventID{filed[0].ID, filed[2].ID}) {
 		t.Fatalf("the account owes %v beside the answer of the middle judgment %s, want the ones filed before and after it",
 			identitiesOf(held), filed[1].ID)
 	}
 	consumer.NoteProduct(answer(filed[2]))
-	if held := consumer.pending(session); !slices.Equal(identitiesOf(held), []event.EventID{filed[0].ID}) {
+	if held := consumer.pending(chainAt(session)); !slices.Equal(identitiesOf(held), []event.EventID{filed[0].ID}) {
 		t.Fatalf("the account owes %v beside the answers of the two newest judgments, want the oldest judgment %s alone: neither a prefix nor a suffix of the batch is the batch",
 			identitiesOf(held), filed[0].ID)
 	}
@@ -659,7 +667,7 @@ func TestCompressionCheckpointPreservesOutOfOrderPendingRequest(t *testing.T) {
 	if got := consumer.struckNotes(); got != 2 {
 		t.Fatalf("the account struck %d judged judgment(s) beside the repeated answer of %s, want the two it answered", got, filed[2].ID)
 	}
-	if held := consumer.pending(session); !slices.Equal(identitiesOf(held), []event.EventID{filed[0].ID}) {
+	if held := consumer.pending(chainAt(session)); !slices.Equal(identitiesOf(held), []event.EventID{filed[0].ID}) {
 		t.Fatalf("the repeated answer left the account owing %v, want the oldest judgment %s alone", identitiesOf(held), filed[0].ID)
 	}
 
@@ -693,13 +701,13 @@ func TestCompressionCheckpointDoesNotRepeatSettledRequest(t *testing.T) {
 	run.compress.sessions = nil
 	run.ageFold.setExecutor(nil)
 	commitWindowTurns(t, ctx, run, addr, 12)
-	judged := pendingIdentities(run.compress, addr.SessionID)
+	judged := pendingIdentities(run.compress, addr)
 	if len(judged) == 0 {
 		t.Fatal("the fixture filed no compression judgment, so the settled answer proves nothing")
 	}
 
 	face := ageFoldSessions{run: run}
-	projection, window, carried := face.ProjectionOf(ctx, addr.SessionID)
+	projection, window, carried := face.ProjectionOf(ctx, addr)
 	if !carried {
 		t.Fatal("the chain registered no projection, so the fixture names no product")
 	}
@@ -708,9 +716,8 @@ func TestCompressionCheckpointDoesNotRepeatSettledRequest(t *testing.T) {
 		t.Fatal("the projection folds to no accounting-free view, so the fixture names no product")
 	}
 	plan, err := folded.PlanByAge(ctx, replay.AgeFoldPlan{
-		KeepRecent:         window.KeepRecentTasks,
-		VolumeThreshold:    window.VolumeThresholdBytes(),
-		SummaryBudgetBytes: window.SummaryBudgetBytes,
+		KeepRecent:      window.KeepRecentTasks,
+		VolumeThreshold: window.VolumeThresholdBytes(),
 	})
 	if err != nil {
 		t.Fatalf("plan the fold of the chain: %v", err)
@@ -726,20 +733,17 @@ func TestCompressionCheckpointDoesNotRepeatSettledRequest(t *testing.T) {
 		t.Fatal("the plan names no product of a judgment the chain filed, so the settled answer proves nothing")
 	}
 	minted := event.CompressProductFor(settled.Request.ID, compressionProducer, settled.Entry.Key, settled.Covered, settled.Entry.Content)
-	run.mu.Lock()
-	agent := run.agentOfSessionLocked(addr.SessionID)
-	run.mu.Unlock()
-	if _, err := run.commitFactChecked(ctx, compressProductEvent(addr.SessionID, agent, minted, time.Now().UTC())); err != nil {
+	if _, err := run.commitFactChecked(ctx, compressProductEvent(addr, minted, time.Now().UTC())); err != nil {
 		t.Fatalf("file the product the chain answers the judgment %s with: %v", settled.Request.ID, err)
 	}
 
 	counted := &countingCompressSessions{compressProductStore: face}
 	run.compress = NewCompressionConsumer(face, counted)
-	run.compress.Record(addr.SessionID, event.CompressRequest{ID: settled.Request.ID, Reason: settled.Request.Reason})
-	if held := run.compress.pending(addr.SessionID); !slices.Equal(identitiesOf(held), []event.EventID{settled.Request.ID}) {
+	run.compress.Record(addr, event.CompressRequest{ID: settled.Request.ID, Reason: settled.Request.Reason}, window)
+	if held := run.compress.pending(addr); !slices.Equal(identitiesOf(held), []event.EventID{settled.Request.ID}) {
 		t.Fatalf("the account owes %v beside the answer the chain states, want the judgment %s it was handed", identitiesOf(held), settled.Request.ID)
 	}
-	if err := run.compress.Execute(ctx, addr.SessionID); err != nil {
+	if err := run.compress.Execute(ctx, addr); err != nil {
 		t.Fatalf("execute the batch: %v", err)
 	}
 	if counted.held == 0 {
@@ -748,7 +752,7 @@ func TestCompressionCheckpointDoesNotRepeatSettledRequest(t *testing.T) {
 	if counted.filed != 0 {
 		t.Fatalf("the execution filed %d product(s) of a judgment its chain answers, want the answered judgment executed never again", counted.filed)
 	}
-	if held := run.compress.pending(addr.SessionID); len(held) != 0 {
+	if held := run.compress.pending(addr); len(held) != 0 {
 		t.Fatalf("the account still owes %v beside the answer the chain states, want the answered judgment struck", identitiesOf(held))
 	}
 	if got := run.compress.struckNotes(); got == 0 {
@@ -769,25 +773,46 @@ type countingCompressSessions struct {
 }
 
 // HoldsCompressProduct asks the chain whether it answers one judgment.
-func (c *countingCompressSessions) HoldsCompressProduct(ctx context.Context, session event.SessionID, request, key event.EventID) (bool, error) {
+func (c *countingCompressSessions) HoldsCompressProduct(ctx context.Context, addr event.Address, request, key event.EventID) (bool, error) {
 	c.held++
-	return c.compressProductStore.HoldsCompressProduct(ctx, session, request, key)
+	return c.compressProductStore.HoldsCompressProduct(ctx, addr, request, key)
 }
 
 // FileCompressProduct files one execution result on the chain.
-func (c *countingCompressSessions) FileCompressProduct(ctx context.Context, session event.SessionID, product event.CompressProduct) error {
+func (c *countingCompressSessions) FileCompressProduct(ctx context.Context, addr event.Address, product event.CompressProduct) error {
 	c.filed++
-	return c.compressProductStore.FileCompressProduct(ctx, session, product)
+	return c.compressProductStore.FileCompressProduct(ctx, addr, product)
+}
+
+// chainWindowOf reports the fold window one chain registered, so a fixture filing
+// a judgment by hand states the declaration the live path states beside it.
+func chainWindowOf(ctx context.Context, run *Run, addr event.Address) FoldWindow {
+	if run == nil {
+		return FoldWindow{}
+	}
+	_, window, carried := ageFoldSessions{run: run}.ProjectionOf(ctx, addr)
+	if !carried {
+		return FoldWindow{}
+	}
+	return window
 }
 
 // identitiesOf reports the identities one batch of judgments is filed under, in
 // filing order.
-func identitiesOf(filed []event.CompressRequest) []event.EventID {
+func identitiesOf(filed []pendingJudgment) []event.EventID {
 	out := make([]event.EventID, 0, len(filed))
-	for _, request := range filed {
-		out = append(out, request.ID)
+	for _, judgment := range filed {
+		out = append(out, judgment.request.ID)
 	}
 	return out
+}
+
+// chainAt names the chain one bare session id stands for in a fixture that files
+// its judgments by the session alone: the address names no agent, so the wire of
+// its snapshot states none and the entry reads as the one a cut written before the
+// agent field existed states.
+func chainAt(session event.SessionID) event.Address {
+	return event.Address{SessionID: session}
 }
 
 // locatingChainRun assembles one run of the folding fixture beside the model face
@@ -803,7 +828,7 @@ func locatingChainRun(t *testing.T, ctx context.Context, opts ...Option) (*Run, 
 	}, opts...)
 	run, err := Assemble(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}, {ID: "agent-b", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}, {ID: "agent-b", Model: "model-a", ContextWindow: 60}},
 	}, map[event.AgentID]NativeAgent{"agent-a": {Model: provider}, "agent-b": {Model: provider}}, options...)
 	if err != nil {
 		t.Fatalf("assemble the run: %v", err)
@@ -873,7 +898,7 @@ func TestCompressionAnchorLocatesEveryProducerWithoutRerunningModel(t *testing.T
 			t.Fatalf("the product %s is minted as %s from the fields its fact states, want the identity it is keyed under: the text is no part of the address",
 				stored.Key, reminted.ID)
 		}
-		held, err := source.holdsCompressProduct(ctx, addr.SessionID, product.Answers.Request, product.Key)
+		held, err := source.holdsCompressProduct(ctx, addr, product.Answers.Request, product.Key)
 		if err != nil {
 			t.Fatalf("ask the chain whether it answers the judgment %s: %v", product.Answers.Request, err)
 		}
@@ -881,7 +906,7 @@ func TestCompressionAnchorLocatesEveryProducerWithoutRerunningModel(t *testing.T
 			t.Fatalf("the locator answered no product for the judgment %s the chain answers, so the execution would fold its material again", product.Answers.Request)
 		}
 	}
-	if held, err := source.holdsCompressProduct(ctx, addr.SessionID, event.EventID("event-compress-never-filed"), event.EventID("-hist-never-filed")); err != nil || held {
+	if held, err := source.holdsCompressProduct(ctx, addr, event.EventID("event-compress-never-filed"), event.EventID("-hist-never-filed")); err != nil || held {
 		t.Fatalf("the locator answered (%t, %v) for a judgment the chain never filed, want no product and no error", held, err)
 	}
 
@@ -976,7 +1001,7 @@ func TestCompressionAnchorLocatesEveryProducerWithoutRerunningModel(t *testing.T
 // states, for every survivor that carries text, the text the checkpoint recorded.
 func requireRecordedSurvivorText(t *testing.T, ctx context.Context, run *Run, addr event.Address, survivors []anchorEntry, name string) {
 	t.Helper()
-	projection, _, carried := run.compress.sessions.ProjectionOf(ctx, addr.SessionID)
+	projection, _, carried := run.compress.sessions.ProjectionOf(ctx, addr)
 	if !carried {
 		t.Fatalf("%s registered no projection for %s", name, addr.SessionID)
 	}
@@ -1011,7 +1036,7 @@ func requireSurvivorText(t *testing.T, entries []replay.ProjectionEntry, survivo
 // key the survivor names: the entry's text is the chain's, read back by key.
 func requireMappedSurvivorText(t *testing.T, ctx context.Context, run *Run, addr event.Address, survivors []anchorEntry) {
 	t.Helper()
-	projection, _, carried := run.compress.sessions.ProjectionOf(ctx, addr.SessionID)
+	projection, _, carried := run.compress.sessions.ProjectionOf(ctx, addr)
 	if !carried {
 		t.Fatalf("the boot registered no projection for %s", addr.SessionID)
 	}
@@ -1052,7 +1077,7 @@ func requireMappedSurvivorText(t *testing.T, ctx context.Context, run *Run, addr
 // a half-stated fact restores nothing rather than inventing material.
 func requireUnstatedProductRefusals(t *testing.T, product event.CompressProduct) error {
 	t.Helper()
-	fact := compressProductEvent("session-compress-locating", "agent-a", product, time.Now().UTC())
+	fact := compressProductEvent(event.Address{AgentID: "agent-a", SessionID: "session-compress-locating"}, product, time.Now().UTC())
 	if _, stated := compressProductOf(fact); !stated {
 		return fmt.Errorf("the product fact of %s states no product, so the refusals below say nothing", product.ID)
 	}
@@ -1093,7 +1118,7 @@ func requireUnstatedSurvivorRefusal(t *testing.T, ctx context.Context) {
 	}
 	request := event.CompressRequestFor("assembly.test", "the unstated survivor", "the fixture names a survivor no fact states")
 	product := event.CompressProductFor(request.ID, compressionProducer, event.EventID("-hist-unstated"), nil, "the folded summary").WithCheckpoint(payload)
-	if _, err := run.commitFactChecked(ctx, compressProductEvent(addr.SessionID, addr.AgentID, product, time.Now().UTC())); err != nil {
+	if _, err := run.commitFactChecked(ctx, compressProductEvent(addr, product, time.Now().UTC())); err != nil {
 		t.Fatalf("commit the anchor naming an unstated survivor: %v", err)
 	}
 	if _, _, err := run.seedAnchoredReplay(ctx, run.tier); !errors.Is(err, ErrCheckpointSurvivorUnstated) {

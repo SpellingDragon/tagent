@@ -50,9 +50,9 @@ func TestProjectionCarriesTheCommittedSequence(t *testing.T) {
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:           "agent-a",
-			Model:        "model-a",
-			ReplayWindow: 100,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: 100,
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
@@ -239,7 +239,7 @@ func TestEnvironmentBlockClosesTheRequestAssembly(t *testing.T) {
 		Agents: []config.AgentSpec{{
 			ID:               "agent-a",
 			Model:            "model-a",
-			ReplayWindow:     100,
+			ContextWindow:    100,
 			EnvironmentBlock: true,
 		}},
 	}

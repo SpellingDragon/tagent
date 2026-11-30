@@ -13,6 +13,8 @@ package ledger
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,15 +35,165 @@ type archiveFileSignature struct {
 	sha256      string
 }
 
+// archiveFileSlot identifies the file one path held at an instant: the file the path
+// named, the byte count it carried and the moment it was written.
+//   - A file stated by a rename names another file at the path, so the file the slot names is what invalidates what a read before it held of that path.
+//   - A file rewritten in place names the same file, so its byte count and write time are what invalidate that instead.
+type archiveFileSlot struct {
+	// file is the file the path held, nil beside a path the archive does not hold.
+	file os.FileInfo
+	// size is the byte count the file stated.
+	size int64
+	// modTimeNano is the write time the file stated.
+	modTimeNano int64
+}
+
+// holds reports whether the slot still holds the file it was read from: the same file
+// of the same size, written at the same moment. A slot that held no file holds none.
+func (s archiveFileSlot) holds(now archiveFileSlot) bool {
+	if s.file == nil || now.file == nil {
+		return s.file == nil && now.file == nil
+	}
+	return os.SameFile(s.file, now.file) && s.size == now.size && s.modTimeNano == now.modTimeNano
+}
+
+// archiveManifestInputs are the files one read of the manifest statement judged: the two
+// slots the generation is stated in and the segment directory the manifest states its
+// artifacts from.
+type archiveManifestInputs struct {
+	// slots are the two manifest slots, in the order archiveManifestAName then archiveManifestBName.
+	slots [2]archiveFileSlot
+	// dir is the segment directory the named artifact files are listed from.
+	dir archiveFileSlot
+}
+
+// archiveManifestSnapshot is the one generation of the archive statement a read view
+// holds: the statement both slots stated when it was read, and the segments it names
+// newest first.
+type archiveManifestSnapshot struct {
+	// inputs are the files the statement was read from, in the state they held before it
+	// was read.
+	//   - They state what those files held before the statement was read, so a generation renamed after that read is read again by the next read rather than served as the one behind it.
+	inputs archiveManifestInputs
+	// manifest is the statement the slots held, nil beside a root that states none.
+	manifest *archiveManifest
+	// segments are the segments manifest names, newest first, as archiveSegmentsOf states them.
+	segments []archiveSegment
+}
+
+// fresh reports whether every file the statement was read from still holds what it held.
+func (s *archiveManifestSnapshot) fresh(now archiveManifestInputs) bool {
+	for at := range now.slots {
+		if !s.inputs.slots[at].holds(now.slots[at]) {
+			return false
+		}
+	}
+	return s.inputs.dir.holds(now.dir)
+}
+
+// archiveIndexSnapshot is one segment index as this view verified it: the statement the
+// manifest makes about the file, the file the path held when the index was read, and the
+// entries its bytes state.
+//   - The path and digest stated here are what the entries were verified against, so an entry answers only the segment and statement it was verified for.
+//   - The file is the one the path held, so an index replaced at its path or rewritten in place is verified again before it answers.
+type archiveIndexSnapshot struct {
+	// path is the index path the manifest states.
+	path string
+	// sha256 is the index digest the manifest states.
+	sha256 string
+	// file is the file the path held when the index was read.
+	file archiveFileSlot
+	// entries are the entries the verified bytes state; a caller ranges them and changes none.
+	entries map[string]journalSegmentIndexEntry
+}
+
 // archiveReadLocator locates the value of one key among the segments one archive
 // manifest states.
-//   - The manifest is read on every miss: it is the only statement of what the archive holds, and a move states a new generation while this view lives.
+//   - The manifest is read when a file it was read from holds something else, and the snapshot it answers serves every miss until then: a move states a new generation for the read after it lands, and a repeated miss decodes and sorts no manifest a read before it already decoded.
 //   - A segment digest is checked when this view first reads the segment's current stat signature and manifest digest, so changed bytes or a restated authority are hashed again.
+//   - A segment index is verified once per statement and file: a repeated miss reads, hashes, decodes and checks no index a read before it already checked, and an index a later generation states, or one the path does not hold, is checked again.
 type archiveReadLocator struct {
 	// root is the archive root the manifest and the segment directory live under.
 	root string
 	// verified maps each segment to the stat and manifest signature whose digest this view matched.
 	verified map[string]archiveFileSignature
+	// indexes maps each segment to the index this view verified for it, so the misses that follow answer from the entries already checked.
+	indexes map[string]archiveIndexSnapshot
+	// snapshot is the manifest generation this view last read, nil before its first read.
+	snapshot *archiveManifestSnapshot
+}
+
+// archiveManifestInputsAt answers the files one manifest read judges, in the state they
+// hold now.
+//   - A file the archive does not hold states none, so a root without a manifest is a state this view states and not a read it repeats.
+//   - A file this build cannot stat is reported rather than read as absent, so the state of the statement stays named.
+func archiveManifestInputsAt(root string) (archiveManifestInputs, error) {
+	var inputs archiveManifestInputs
+	for at, name := range [2]string{archiveManifestAName, archiveManifestBName} {
+		held, err := archiveFileSlotAt(filepath.Join(root, name))
+		if err != nil {
+			return inputs, fmt.Errorf("%w: read %s: %w", ErrArchiveCorrupt, name, err)
+		}
+		inputs.slots[at] = held
+	}
+	dir, err := archiveFileSlotAt(filepath.Join(root, journalSegmentDirName))
+	if err != nil {
+		return inputs, fmt.Errorf("%w: read the segment directory of %s: %w", ErrArchiveCorrupt, root, err)
+	}
+	inputs.dir = dir
+	return inputs, nil
+}
+
+// archiveFileSlotAt answers the file one path names now, and no file beside a path
+// the archive does not hold.
+func archiveFileSlotAt(path string) (archiveFileSlot, error) {
+	file, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return archiveFileSlot{}, nil
+	}
+	if err != nil {
+		return archiveFileSlot{}, err
+	}
+	return archiveFileSlot{file: file, size: file.Size(), modTimeNano: file.ModTime().UnixNano()}, nil
+}
+
+// segments answers the segments the archive states now, newest first, and whether it
+// states a generation at all.
+//   - The snapshot this view holds answers while every file the statement was read from still holds what it held, so a repeated miss reads no manifest a read before it already read.
+//   - A generation a rename states is answered by the read that follows it: the path then names a file the snapshot did not read, whatever its timestamps state.
+//   - A slot rewritten in place is answered by the read that follows it: the file is the one the snapshot read, and its byte count or write time is not.
+//   - A statement a slot states but this build cannot read is reported by every read rather than kept: only a generation this view read whole is a snapshot.
+//   - A generation this view adopts is the only one its segment indexes were verified against, so the indexes of the generation before it answer no read behind the new statement.
+func (a *archiveReadLocator) segments() ([]archiveSegment, bool, error) {
+	inputs, err := archiveManifestInputsAt(a.root)
+	if err != nil {
+		return nil, false, err
+	}
+	if held := a.snapshot; held != nil && held.fresh(inputs) {
+		return held.segments, held.manifest != nil, nil
+	}
+	manifest, found, err := readArchiveManifest(a.root)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		a.adopt(&archiveManifestSnapshot{inputs: inputs})
+		return nil, false, nil
+	}
+	segments, err := archiveSegmentsOf(manifest)
+	if err != nil {
+		return nil, false, err
+	}
+	a.adopt(&archiveManifestSnapshot{inputs: inputs, manifest: manifest, segments: segments})
+	return segments, true, nil
+}
+
+// adopt states the generation this view reads from now on, and drops the indexes it
+// verified against the generation before it: an index is verified against the manifest
+// that states it, so the read after a new generation verifies every index it reads again.
+func (a *archiveReadLocator) adopt(snapshot *archiveManifestSnapshot) {
+	a.snapshot = snapshot
+	a.indexes = nil
 }
 
 // states reports whether the conservative interval of one key domain covers key. The
@@ -63,16 +215,12 @@ func (d archiveKeyDomain) states(key string) bool {
 //   - A segment whose key domain covers the key and whose index carries no entry for it states a conservative interval, so the next segment is tried instead of answered.
 //   - The newest segment's explicit tombstone answers not held without consulting an older segment.
 func (a *archiveReadLocator) read(key string) ([]byte, bool, error) {
-	manifest, found, err := readArchiveManifest(a.root)
+	segments, found, err := a.segments()
 	if err != nil {
 		return nil, false, err
 	}
 	if !found {
 		return nil, false, ErrOriginalMissing
-	}
-	segments, err := archiveSegmentsOf(manifest)
-	if err != nil {
-		return nil, false, err
 	}
 	for _, segment := range segments {
 		if !segment.KeyDomain.states(key) {
@@ -136,13 +284,9 @@ func archiveSegmentsOf(manifest *archiveManifest) ([]archiveSegment, error) {
 //   - Only indexes are read; values are read only by a value lookup.
 func (a *archiveReadLocator) keyStates(prefix string) (map[string]bool, error) {
 	states := map[string]bool{}
-	manifest, found, err := readArchiveManifest(a.root)
+	segments, found, err := a.segments()
 	if err != nil || !found {
 		return states, err
-	}
-	segments, err := archiveSegmentsOf(manifest)
-	if err != nil {
-		return nil, err
 	}
 	for _, segment := range segments {
 		entries, err := a.segmentIndexEntries(segment)
@@ -228,16 +372,12 @@ func archiveFramesOf(entries map[string]journalSegmentIndexEntry) ([]archiveFram
 //   - Values are read only when readValues stands.
 //   - Segments behind the stop are not read.
 func (a *archiveReadLocator) eachNewestFirst(ctx context.Context, readValues bool, visit func(key string, value []byte) (bool, error)) error {
-	manifest, found, err := readArchiveManifest(a.root)
+	segments, found, err := a.segments()
 	if err != nil {
 		return err
 	}
 	if !found {
 		return nil
-	}
-	segments, err := archiveSegmentsOf(manifest)
-	if err != nil {
-		return err
 	}
 	seen := map[string]struct{}{}
 	for _, segment := range segments {
@@ -398,11 +538,13 @@ func archiveValueOf(payload []byte, at int64, found journalValue, path, key stri
 
 // openVerifiedSegment opens one manifest segment and checks its stat signature,
 // header and whole-file digest before its index or records answer a read.
+//   - The segment a move states is read from the file whose final name stands, or from the staged copy beside that name while the move that states it has not taken the name yet.
+//   - The verified signature states the file the read answered, so the read after the move takes the name serves it again: the name is taken by a rename of that same file.
 func (a *archiveReadLocator) openVerifiedSegment(segment archiveSegment) (file *os.File, header journalSegmentHeader, headerBytes int64, err error) {
 	path := filepath.Join(a.root, journalSegmentDirName, segment.SegmentID+journalSegmentNameSuffix)
-	file, err = os.Open(path)
+	file, read, err := openStatedArchiveFile(path)
 	if err != nil {
-		return nil, journalSegmentHeader{}, 0, archiveFaultOf(err, path)
+		return nil, journalSegmentHeader{}, 0, err
 	}
 	defer func() {
 		if err != nil {
@@ -411,33 +553,74 @@ func (a *archiveReadLocator) openVerifiedSegment(segment archiveSegment) (file *
 	}()
 	stat, err := file.Stat()
 	if err != nil {
-		return nil, journalSegmentHeader{}, 0, archiveFaultOf(err, path)
+		return nil, journalSegmentHeader{}, 0, archiveFaultOf(err, read)
 	}
 	if stat.Size() != segment.Bytes {
 		return nil, journalSegmentHeader{}, 0, archiveCorruptOf("%s holds %d byte(s) beside the %d the manifest states",
-			path, stat.Size(), segment.Bytes)
+			read, stat.Size(), segment.Bytes)
 	}
-	header, headerBytes, err = journalSegmentHeaderOf(file, path)
+	header, headerBytes, err = journalSegmentHeaderOf(file, read)
 	if err != nil {
 		return nil, journalSegmentHeader{}, 0, archiveCorruptOf("%s", err)
 	}
 	if header.SegmentID != segment.SegmentID || header.Bytes != segment.Bytes-headerBytes {
 		return nil, journalSegmentHeader{}, 0, archiveCorruptOf("%s states the segment %q of %d byte(s) beside the manifest's %q of %d",
-			path, header.SegmentID, header.Bytes, segment.SegmentID, segment.Bytes)
+			read, header.SegmentID, header.Bytes, segment.SegmentID, segment.Bytes)
 	}
 	signature := archiveFileSignature{size: stat.Size(), modTimeNano: stat.ModTime().UnixNano(), sha256: segment.SHA256}
 	if a.verified[segment.SegmentID] != signature {
-		digest, size, err := digestOfFile(path)
+		digest, size, err := digestOfOpenArchiveFile(file)
 		if err != nil {
-			return nil, journalSegmentHeader{}, 0, archiveFaultOf(err, path)
+			return nil, journalSegmentHeader{}, 0, archiveFaultOf(err, read)
 		}
 		if size != segment.Bytes || digest != segment.SHA256 {
 			return nil, journalSegmentHeader{}, 0, archiveCorruptOf("%s holds %d byte(s) %s beside the %d %s the manifest states",
-				path, size, digest, segment.Bytes, segment.SHA256)
+				read, size, digest, segment.Bytes, segment.SHA256)
 		}
 		a.verified[segment.SegmentID] = signature
 	}
 	return file, header, headerBytes, nil
+}
+
+// digestOfOpenArchiveFile answers the canonical digest and byte count of the bytes one
+// open archive file holds, hashed through the file itself rather than the name it was
+// opened under: a move that takes a staged name renames the file this handle already
+// names, so the bytes hashed here are the bytes the read opened.
+func digestOfOpenArchiveFile(file *os.File) (string, int64, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", 0, err
+	}
+	sum := sha256.New()
+	written, err := io.Copy(sum, file)
+	if err != nil {
+		return "", 0, err
+	}
+	return "sha256:" + hex.EncodeToString(sum.Sum(nil)), written, nil
+}
+
+// openStatedArchiveFile opens the file one manifest-stated name answers now and reports
+// the name it was read under: the final name, or the staged name beside it while the move
+// that states the file has not taken that name.
+//   - The staged name answers only beside an absent final name, so a copy no statement needs never displaces the file the statement names.
+//   - A staged copy is answered on the terms the final name is: the caller verifies its byte count, header and digest against the statement before any byte of it answers.
+//   - Both names absent is ErrArchiveMissing, the statement naming a file the archive does not hold.
+func openStatedArchiveFile(path string) (*os.File, string, error) {
+	file, err := os.Open(path)
+	if err == nil {
+		return file, path, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, path, archiveFaultOf(err, path)
+	}
+	staged := path + journalSegmentTempSuffix
+	file, stagedErr := os.Open(staged)
+	if stagedErr != nil {
+		if errors.Is(stagedErr, os.ErrNotExist) {
+			return nil, path, fmt.Errorf("%w: %s", ErrArchiveMissing, path)
+		}
+		return nil, path, archiveFaultOf(stagedErr, staged)
+	}
+	return file, staged, nil
 }
 
 // readInSegment answers the value key's newest write carries inside one archived
@@ -514,40 +697,56 @@ func (a *archiveReadLocator) readInSegment(segment archiveSegment, key string) (
 // domain.
 //   - An index path outside the archive segment directory, a frame this build does not place and an index statement the manifest contradicts are ErrArchiveCorrupt.
 //   - The cut the manifest states is located in the index alone: a cut no checkpoint key names, or one named at a frame beside the manifest's offset, is corruption.
+//   - An index this view verified for the same statement over the same file answers from that verification, so a repeated miss reads, hashes, decodes and checks no index a read before it already checked.
+//   - The index and the segment header are read from the file each stated name answers now: the name itself, or the staged copy beside it while the move that states the file has not taken that name yet.
+//   - An index read from a staged copy answers that read alone, because the file a later read questions is the one its stated name holds then.
+//   - The entries a caller receives are the ones this view holds, so a caller ranges them and changes none.
 func (a *archiveReadLocator) segmentIndexEntries(segment archiveSegment) (map[string]journalSegmentIndexEntry, error) {
 	name := segment.OffsetMap.IndexPath
 	if name == "" || filepath.Base(name) != name {
 		return nil, archiveCorruptOf("the manifest states the index %q of %s", name, segment.SegmentID)
 	}
 	path := filepath.Join(a.root, journalSegmentDirName, name)
-	body, err := os.ReadFile(path)
+	held, err := archiveFileSlotAt(path)
 	if err != nil {
 		return nil, archiveFaultOf(err, path)
 	}
+	if entries, stated := a.heldIndexEntries(segment, path, held); stated {
+		return entries, nil
+	}
+	indexFile, indexRead, err := openStatedArchiveFile(path)
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(indexFile)
+	indexFile.Close()
+	if err != nil {
+		return nil, archiveFaultOf(err, indexRead)
+	}
 	if digestOf(body) != segment.OffsetMap.IndexSHA256 {
-		return nil, archiveCorruptOf("%s does not match the digest the manifest states", path)
+		return nil, archiveCorruptOf("%s does not match the digest the manifest states", indexRead)
 	}
 	segmentPath := archiveSegmentPathOf(a.root, segment.SegmentID)
-	file, err := os.Open(segmentPath)
+	segmentFile, segmentRead, err := openStatedArchiveFile(segmentPath)
 	if err != nil {
-		return nil, archiveFaultOf(err, segmentPath)
+		return nil, err
 	}
-	header, headerBytes, err := journalSegmentHeaderOf(file, segmentPath)
-	file.Close()
+	header, headerBytes, err := journalSegmentHeaderOf(segmentFile, segmentRead)
+	segmentFile.Close()
 	if err != nil {
 		return nil, archiveCorruptOf("%s", err)
 	}
 	if header.SegmentID != segment.SegmentID || header.Bytes != segment.Bytes-headerBytes {
 		return nil, archiveCorruptOf("%s states the segment %q of %d byte(s) beside the manifest's %q of %d",
-			segmentPath, header.SegmentID, header.Bytes, segment.SegmentID, segment.Bytes)
+			segmentRead, header.SegmentID, header.Bytes, segment.SegmentID, segment.Bytes)
 	}
 	if header.FirstSeq != segment.OffsetMap.FirstSeq || header.LastSeq != segment.OffsetMap.LastSeq {
 		return nil, archiveCorruptOf("%s states the commits %d to %d beside the manifest's %d to %d",
-			segmentPath, header.FirstSeq, header.LastSeq, segment.OffsetMap.FirstSeq, segment.OffsetMap.LastSeq)
+			segmentRead, header.FirstSeq, header.LastSeq, segment.OffsetMap.FirstSeq, segment.OffsetMap.LastSeq)
 	}
 	if header.CutPartition != segment.Cut.Partition || header.CutSeq != segment.Cut.Seq {
 		return nil, archiveCorruptOf("%s states the cut at the partition %d seq %d beside the manifest's %d seq %d",
-			segmentPath, header.CutPartition, header.CutSeq, segment.Cut.Partition, segment.Cut.Seq)
+			segmentRead, header.CutPartition, header.CutSeq, segment.Cut.Partition, segment.Cut.Seq)
 	}
 	if segment.KeyDomain.Partition != header.CutPartition {
 		return nil, archiveCorruptOf("the manifest states the key domain of %s at the partition %d beside the header's %d",
@@ -581,7 +780,44 @@ func (a *archiveReadLocator) segmentIndexEntries(segment archiveSegment) (map[st
 		return nil, archiveCorruptOf("%s states the cut at the partition %d seq %d in no checkpoint key",
 			path, segment.Cut.Partition, segment.Cut.Seq)
 	}
+	if indexRead == path {
+		a.holdIndexEntries(segment, path, held, entries)
+	}
 	return entries, nil
+}
+
+// heldIndexEntries answers the entries this view verified for one segment's index, when
+// the manifest states the same statement and the path holds the file the index was read
+// from.
+//   - The path and digest the manifest states are what the entries were verified against, so an entry answers only the statement it was verified for.
+//   - The file the path held is what states the bytes did not change: the same file of the same byte count written at the same moment answers the entries it stated, and an index replaced at its path or rewritten in place does not.
+func (a *archiveReadLocator) heldIndexEntries(segment archiveSegment, path string, now archiveFileSlot) (map[string]journalSegmentIndexEntry, bool) {
+	stated, held := a.indexes[segment.SegmentID]
+	if !held || stated.path != path || stated.sha256 != segment.OffsetMap.IndexSHA256 {
+		return nil, false
+	}
+	if !stated.file.holds(now) {
+		return nil, false
+	}
+	return stated.entries, true
+}
+
+// holdIndexEntries states the entries one verified index answered, beside the file the
+// path held when they were read.
+//   - A path this view holds no file for is not stated: the entries answer this read alone, and the read after it reads the file again.
+func (a *archiveReadLocator) holdIndexEntries(segment archiveSegment, path string, held archiveFileSlot, entries map[string]journalSegmentIndexEntry) {
+	if held.file == nil {
+		return
+	}
+	if a.indexes == nil {
+		a.indexes = make(map[string]archiveIndexSnapshot)
+	}
+	a.indexes[segment.SegmentID] = archiveIndexSnapshot{
+		path:    path,
+		sha256:  segment.OffsetMap.IndexSHA256,
+		file:    held,
+		entries: entries,
+	}
 }
 
 // archiveFaultOf answers the error one archive file raised: a file the statement names

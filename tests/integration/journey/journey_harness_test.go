@@ -374,11 +374,7 @@ type journeySpec struct {
 	Model string
 	// WorkerModel is the delegated worker's model name.
 	WorkerModel string
-	// ReplayWindow is the entry agent's declared model window, zero for none.
-	ReplayWindow int
-	// ContextWindow is the entry agent's declared provider context
-	// window, zero for none: the window the request gate measures the final
-	// request against, beside the replay window ReplayWindow names.
+	// ContextWindow is the entry agent's declared session context window, zero for none.
 	ContextWindow int
 	// EntryTools lists the host tool ids the entry agent declares.
 	EntryTools []string
@@ -471,9 +467,6 @@ func journeyDocument(root, endpoint string, spec journeySpec) string {
 	b.WriteString("agents:\n")
 	b.WriteString("  user:\n")
 	writeJourneyTools(&b, spec.EntryTools, spec.Delegate)
-	if spec.ReplayWindow > 0 {
-		b.WriteString(fmt.Sprintf("    replay_window: %d\n", spec.ReplayWindow))
-	}
 	if spec.ContextWindow > 0 {
 		b.WriteString(fmt.Sprintf("    context_window: %d\n", spec.ContextWindow))
 	}

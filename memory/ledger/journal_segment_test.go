@@ -19,10 +19,6 @@ import (
 	"time"
 )
 
-// segmentTestBudget is the hot log budget these checks open a view beside: any
-// positive number states a bound, and the bound itself is no part of the layout.
-const segmentTestBudget = 1 << 20
-
 // sealedSegmentsOf answers the sealed segment files a journal directory holds, by
 // name, so a check states the intervals a view wrote. The index files beside them
 // state no interval, so a name that states no segment id is left out.
@@ -80,7 +76,7 @@ func TestCheckpointCutRequiresCanonicalKey(t *testing.T) {
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestOrdinaryIndexedKeyDoesNotSealSegment(t *testing.T) {
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -100,7 +96,7 @@ func TestOrdinaryIndexedKeyDoesNotSealSegment(t *testing.T) {
 func TestJournalV2CarriesCommitTimes(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -221,7 +217,7 @@ func TestJournalV2CarriesCommitTimes(t *testing.T) {
 func TestJournalSealStatesTheIntervalItClosed(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -297,7 +293,7 @@ func TestJournalSealStatesTheIntervalItClosed(t *testing.T) {
 func TestJournalSegmentCarriesTheValuesItClosed(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -338,7 +334,7 @@ func TestJournalSegmentCarriesTheValuesItClosed(t *testing.T) {
 		t.Fatalf("the segments followed by the open interval are not the log the commits wrote")
 	}
 
-	reopened, err := openJournalViewFace(dir, true, segmentTestBudget)
+	reopened, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("reopen the journal view: %v", err)
 	}
@@ -377,7 +373,7 @@ func TestJournalSegmentCarriesTheValuesItClosed(t *testing.T) {
 func TestJournalSegmentIsTheOnlyCopyAReadAnswers(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -405,7 +401,7 @@ func TestJournalSegmentIsTheOnlyCopyAReadAnswers(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatalf("close the log file: %v", err)
 	}
-	reopened, err := openJournalViewFace(dir, true, segmentTestBudget)
+	reopened, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("reopen the journal view over the damaged prefix: %v", err)
 	}
@@ -416,46 +412,41 @@ func TestJournalSegmentIsTheOnlyCopyAReadAnswers(t *testing.T) {
 	}
 }
 
-// TestJournalSealStatesNothingWithoutABudget pins the root beside no archive config.
-//   - a view opened beside no hot log budget states no segment, so the log stays the one unsealed interval it was
-//   - the directory gains no segment directory, which is the layout a boot of that root reads
+// TestCheckpointBatchSealsWithoutBudget pins the cut that needs no declared budget.
+//   - the batch carrying the checkpoint closes the interval behind it, so the view states one segment though it declared no hot log budget
+//   - the seal answers the commit, and the values of the sealed interval read back through the segment
+//   - the whole root outlives the cut: the directory holds the one segment the cut closed, and nothing moved into the archive
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestJournalSealStatesNothingWithoutABudget(t *testing.T) {
+func TestCheckpointBatchSealsWithoutBudget(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
-	kv, err := openJournalKV(dir)
+	hotDir, archiveRoot := t.TempDir(), t.TempDir()
+	kv, err := openJournalViewWithArchive(hotDir, true, archiveRoot)
 	if err != nil {
-		t.Fatalf("open the journal view: %v", err)
+		t.Fatalf("open the archive-backed journal view: %v", err)
 	}
 	t.Cleanup(func() { kv.log.close() })
 	if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "a", Value: []byte("alpha")}}}); err != nil {
-		t.Fatalf("commit the fact: %v", err)
+		t.Fatalf("commit the fact ahead of the cut: %v", err)
 	}
 	if err := kv.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:1:2", Value: []byte("cut")}}}); err != nil {
-		t.Fatalf("seal the log beside no budget: %v", err)
+		t.Fatalf("commit the checkpoint that closes the interval: %v", err)
 	}
-	if names := sealedSegmentsOf(t, dir); len(names) != 0 {
-		t.Fatalf("the seal stated the segments %v beside no hot log budget", names)
+	if names := sealedSegmentsOf(t, hotDir); len(names) != 1 || names[0] != journalSegmentNameOf(1) {
+		t.Fatalf("the checkpoint batch stated the segments %v, want the one interval it closed", names)
 	}
-	if _, err := os.Stat(filepath.Join(dir, journalSegmentDirName)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the view stated a segment directory beside no hot log budget: %v", err)
+	segments := readSealedSegmentsForTest(t, hotDir)
+	if len(segments) != 1 {
+		t.Fatalf("the directory states %d segment(s), want the one the cut closed", len(segments))
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read the journal directory of %s: %v", dir, err)
+	if _, err := os.Stat(filepath.Join(archiveRoot, journalSegmentDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the first cut moved an interval into the archive: %v", err)
 	}
-	held := make(map[string]bool, len(entries))
-	for _, entry := range entries {
-		held[entry.Name()] = true
-	}
-	for _, name := range []string{journalFileName, journalOrderFileName, journalSlotFileName, journalOrderLineFileName} {
-		if !held[name] {
-			t.Fatalf("the journal directory holds %v, want the files the log states beside it", held)
+	for key, want := range map[string]string{"a": "alpha", "checkpoint:1:2": "cut"} {
+		value, held := readOne(t, kv, key)
+		if !held || string(value) != want {
+			t.Fatalf("the view reads (%q, %t) for %q, want (%q, true)", value, held, key, want)
 		}
-	}
-	if len(held) != 4 {
-		t.Fatalf("the journal directory holds %v, want the log and the three index files alone", held)
 	}
 }
 
@@ -467,7 +458,7 @@ func TestJournalSealStatesNothingWithoutABudget(t *testing.T) {
 func TestJournalRefusesADamagedSegmentHeader(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -495,7 +486,7 @@ func TestJournalRefusesADamagedSegmentHeader(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatalf("close the segment file: %v", err)
 	}
-	if _, err := openJournalViewFace(dir, true, segmentTestBudget); !errors.Is(err, ErrSegmentHeader) {
+	if _, err := openJournalViewFace(dir, true); !errors.Is(err, ErrSegmentHeader) {
 		t.Fatalf("the open over a damaged header answered %v, want %v", err, ErrSegmentHeader)
 	}
 }
@@ -508,7 +499,7 @@ func TestJournalRefusesADamagedSegmentHeader(t *testing.T) {
 func TestJournalRefusesASegmentWithoutItsLog(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -524,7 +515,7 @@ func TestJournalRefusesASegmentWithoutItsLog(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, journalFileName)); err != nil {
 		t.Fatalf("remove the open segment: %v", err)
 	}
-	if _, err := openJournalViewFace(dir, true, segmentTestBudget); !errors.Is(err, ErrJournalCorrupt) {
+	if _, err := openJournalViewFace(dir, true); !errors.Is(err, ErrJournalCorrupt) {
 		t.Fatalf("the open beside no open segment answered %v, want %v", err, ErrJournalCorrupt)
 	}
 	if _, err := os.Stat(filepath.Join(dir, journalFileName)); !errors.Is(err, os.ErrNotExist) {
@@ -574,7 +565,7 @@ func mustReadLog(t *testing.T, log *journalLog, from, to int64) []byte {
 func TestSealedSegmentIndexLocatesEveryKey(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -649,7 +640,7 @@ func TestSealedSegmentIndexLocatesEveryKey(t *testing.T) {
 func TestUnrebuildableSegmentIndexIsRefusedByName(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -729,7 +720,7 @@ func segmentIndexValueForTest(t *testing.T, segment journalSealedSegment, key st
 func TestFailedCutLeavesNoSegmentBoundary(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	kv, err := openJournalViewFace(dir, true, segmentTestBudget)
+	kv, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("open the journal view: %v", err)
 	}
@@ -753,7 +744,7 @@ func TestFailedCutLeavesNoSegmentBoundary(t *testing.T) {
 	if err := kv.log.close(); err != nil {
 		t.Fatalf("close the view before the boot: %v", err)
 	}
-	reopened, err := openJournalViewFace(dir, true, segmentTestBudget)
+	reopened, err := openJournalViewFace(dir, true)
 	if err != nil {
 		t.Fatalf("reopen the journal view: %v", err)
 	}

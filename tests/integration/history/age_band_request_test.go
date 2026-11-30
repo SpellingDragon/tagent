@@ -85,7 +85,7 @@ func ageBandRun(t *testing.T, projection *replay.ReplayProjection) (*assembly.Ru
 	if err != nil {
 		t.Fatalf("assemble the runtime: %v", err)
 	}
-	if err := run.AttachReplay(agent.RequestChain{PartitionID: ageChainKey.PartitionID, SessionID: ageChainKey.SessionID}, assembly.FoldWindow{MaxTokens: 1 << 16}, projection); err != nil {
+	if err := run.AttachReplay(agent.RequestChain{Address: event.Address{SessionID: ageChainKey.SessionID}}, assembly.FoldWindow{ContextWindow: 1 << 16}, projection); err != nil {
 		t.Fatalf("AttachReplay: %v", err)
 	}
 	return run, provider

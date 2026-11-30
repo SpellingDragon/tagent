@@ -1,0 +1,10 @@
+--- a/assembly/age_fold.go
++++ b/assembly/age_fold.go
+@@ -200,7 +200,6 @@
+ 	if !report.Triggered {
+ 		return nil
+ 	}
+-	p.sessions.RequestCheckpoint(ctx, addr)
+ 	for _, product := range report.Products {
+ 		if err := p.sessions.FileCompressRequest(ctx, addr, product.Request, window); err != nil {
+ 			return err

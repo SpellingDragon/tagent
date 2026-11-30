@@ -39,10 +39,10 @@ const (
 func isolationAgentSections() string {
 	return "  user:\n" +
 		"    model: model-alpha\n" +
-		"    replay_window: 32000\n" +
+		"    context_window: 32000\n" +
 		"  other:\n" +
 		"    model: model-beta\n" +
-		"    replay_window: 32000\n"
+		"    context_window: 32000\n"
 }
 
 // isolationRequestText renders every model-visible character one request

@@ -53,10 +53,10 @@ func productsByRequest(t *testing.T, ctx context.Context, run *Run) map[event.Ev
 }
 
 // pendingIdentities lists the judgment identities one consumer holds unanswered.
-func pendingIdentities(consumer *CompressionConsumer, session event.SessionID) map[event.EventID]bool {
+func pendingIdentities(consumer *CompressionConsumer, addr event.Address) map[event.EventID]bool {
 	out := map[event.EventID]bool{}
-	for _, request := range consumer.pending(session) {
-		out[request.ID] = true
+	for _, judgment := range consumer.pending(addr) {
+		out[judgment.request.ID] = true
 	}
 	return out
 }
@@ -109,7 +109,7 @@ func TestCompressionJudgmentDoesNotExecuteTwiceAcrossCheckpoint(t *testing.T) {
 	judged.compress.sessions = nil
 	judged.ageFold.setExecutor(nil)
 	commitWindowTurns(t, ctx, judged, addr, 12)
-	if len(pendingIdentities(judged.compress, addr.SessionID)) == 0 {
+	if len(pendingIdentities(judged.compress, addr)) == 0 {
 		t.Fatal("the fixture filed no compression judgment, so the restart proves nothing")
 	}
 	if _, err := judged.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
@@ -117,7 +117,7 @@ func TestCompressionJudgmentDoesNotExecuteTwiceAcrossCheckpoint(t *testing.T) {
 	}
 
 	restarted := windowChainRun(t, ctx, storage)
-	if len(pendingIdentities(restarted.compress, addr.SessionID)) == 0 {
+	if len(pendingIdentities(restarted.compress, addr)) == 0 {
 		t.Fatal("the restarted run rebuilt no judgment from the chain, so the interleaving proves nothing")
 	}
 	restarted.stopCheckpointFiler()
@@ -172,7 +172,7 @@ func TestRestartExecutesTheChainJudgmentOnce(t *testing.T) {
 	first.compress.sessions = nil
 	first.ageFold.setExecutor(nil)
 	commitWindowTurns(t, ctx, first, addr, 12)
-	filed := pendingIdentities(first.compress, addr.SessionID)
+	filed := pendingIdentities(first.compress, addr)
 	if len(filed) == 0 {
 		t.Fatal("the fixture filed no compression judgment, so the restart proves nothing")
 	}
@@ -184,7 +184,7 @@ func TestRestartExecutesTheChainJudgmentOnce(t *testing.T) {
 	}
 
 	restarted := windowChainRun(t, ctx, storage)
-	rebuilt := pendingIdentities(restarted.compress, addr.SessionID)
+	rebuilt := pendingIdentities(restarted.compress, addr)
 	if len(rebuilt) == 0 {
 		t.Fatal("the restarted run rebuilt no judgment from the chain, want the ones the first process filed")
 	}
@@ -232,14 +232,14 @@ func TestRestartExecutesTheChainJudgmentOnce(t *testing.T) {
 	if count := countFoldProducts(t, ctx, clean); count == 0 {
 		t.Fatal("the answered chain filed no product, so the negative proves nothing")
 	}
-	if left := pendingIdentities(clean.compress, cleanAddr.SessionID); len(left) != 0 {
+	if left := pendingIdentities(clean.compress, cleanAddr); len(left) != 0 {
 		t.Fatalf("the live chain left %d judgment(s) pending beside its executor on, want every judgment answered", len(left))
 	}
 	if _, err := clean.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
 		t.Fatalf("close the answered process: %v", err)
 	}
 	answered := windowChainRun(t, ctx, cleanStorage)
-	if left := pendingIdentities(answered.compress, cleanAddr.SessionID); len(left) != 0 {
+	if left := pendingIdentities(answered.compress, cleanAddr); len(left) != 0 {
 		t.Fatalf("the restart over an answered chain rebuilt %d pending judgment(s), want none", len(left))
 	}
 }

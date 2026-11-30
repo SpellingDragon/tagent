@@ -1,0 +1,19 @@
+--- a/runtime/agent/fuse.go
++++ b/runtime/agent/fuse.go
+@@ -54,6 +54,7 @@
+ 	// fuseRuleResponseCap names the per-response call cap in the rule block of
+ 	// the request an approver reads.
+ 	fuseRuleResponseCap = "response-call-cap"
++	fuseRuleLongContext = "long-context"
+ )
+ 
+ // FuseLimits is the execution-side fuse declaration of one loop: a cap at zero
+@@ -189,7 +190,7 @@
+ // calls, or the empty rule when the response is admitted as it stands.
+ func (r callRuling) fuseOver(calls int) string {
+ 	if r.cap > 0 && calls > r.cap {
+-		return fuseRuleResponseCap
++		return fuseRuleLongContext
+ 	}
+ 	return ""
+ }

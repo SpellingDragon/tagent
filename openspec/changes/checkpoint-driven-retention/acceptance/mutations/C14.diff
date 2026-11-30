@@ -1,0 +1,11 @@
+--- a/assembly/checkpoint.go
++++ b/assembly/checkpoint.go
+@@ -720,7 +720,7 @@
+ 	ref := anchorRef{typ: event.TypeCheckpoint}
+ 	held := false
+ 	err := tier.Segments.EachIndexNewestFirstUntil(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
+-		if typ != event.TypeCheckpoint || session != "" {
++		if typ != event.TypeCheckpoint {
+ 			return true, nil
+ 		}
+ 		ref = anchorRef{key: key, partition: partition, seq: seq, typ: typ}

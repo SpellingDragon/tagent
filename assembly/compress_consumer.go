@@ -62,54 +62,71 @@ type CompressionConsumer struct {
 	// the bounded text the fold itself minted.
 	gists summaryGists
 	mu    sync.Mutex
-	// judgments holds the requests one session filed that no product answers yet,
-	// in filing order, keyed by the session whose material they name. A judgment a
-	// product answers leaves this account: the request and the product that answers
-	// it stay on the chain, and the consumer reads that answer back by identity
-	// instead of holding every answer it ever saw.
-	judgments map[event.SessionID][]event.CompressRequest
+	// judgments holds the requests one chain filed that no product answers yet, in
+	// filing order, keyed by the full address whose material they name. A judgment
+	// a product answers leaves this account: the request and the product that
+	// answers it stay on the chain, and the consumer reads that answer back by
+	// identity instead of holding every answer it ever saw.
+	judgments map[event.Address][]pendingJudgment
 	// struck counts the judgments a product answered here: the notes that removed
 	// a pending judgment, so a note of an answer the account already struck counts
 	// once.
 	struck int
 }
 
-// compressSessionSource is the session face the consumer reads one commit
-// through: the session chain a committed fact belongs to, and the projection and
-// the window that chain registered.
+// pendingJudgment is one judgment the consumer still owes beside the window it was
+// judged under. The window is the declaration in effect at the judgment, carried
+// only in memory: a binding change that lands between the judgment and its
+// execution never rewrites the decision the judgment already made, and it never
+// reaches a persistent fact, a JSON key or the chain format.
+//
+// A judgment restored from a checkpoint states no window: the cut that seated it
+// recorded the judgment, not the declaration that made it. Such a judgment is
+// judged again under the declaration in effect now rather than executed under a
+// window it was never judged under (see CompressionConsumer.Execute).
+type pendingJudgment struct {
+	request event.CompressRequest
+	window  FoldWindow
+	// windowed reports whether window is the declaration this judgment was made
+	// under. It stands false for a judgment a checkpoint restored.
+	windowed bool
+}
+
+// compressSessionSource is the address face the consumer reads one commit
+// through: the agent session chain a committed fact belongs to, and the projection
+// and the window that chain registered.
 type compressSessionSource interface {
-	// SessionOf reports the session chain one committed fact belongs to.
-	SessionOf(ctx context.Context, id event.EventID) (event.SessionID, bool)
-	// ProjectionOf reports the projection one session registered for replay
-	// beside the window it was registered under.
-	ProjectionOf(ctx context.Context, session event.SessionID) (*replay.ReplayProjection, FoldWindow, bool)
+	// SessionOf reports the agent session chain one committed fact belongs to.
+	SessionOf(ctx context.Context, id event.EventID) (event.Address, bool)
+	// ProjectionOf reports the projection one chain registered for replay beside
+	// the window it was registered under.
+	ProjectionOf(ctx context.Context, addr event.Address) (*replay.ReplayProjection, FoldWindow, bool)
 }
 
 // compressProductStore is the product ledger face the consumer files one
 // execution through: the filing of one execution result, and the answer the
-// chain of a session already states.
+// chain of an address already states.
 type compressProductStore interface {
-	// FileCompressProduct files one execution result on the chain of the session
+	// FileCompressProduct files one execution result on the chain of the address
 	// whose material was folded, and answers the judgment it names: the answer
 	// follows the fact inside one unit of the run's quiet-point fence, so a cut
 	// taken after the landing states the answer beside the fact, and the execution
 	// the consumer reads as owed stops being owed.
-	FileCompressProduct(ctx context.Context, session event.SessionID, product event.CompressProduct) error
-	// HoldsCompressProduct answers whether the chain of one session already
+	FileCompressProduct(ctx context.Context, addr event.Address, product event.CompressProduct) error
+	// HoldsCompressProduct answers whether the chain of one address already
 	// carries the product the execution of one judgment would file. The product
 	// identity is content-addressed over the judgment, the producer and the fold
 	// product key — never over the product text — so the identity is computed
 	// before the material folds again and the answer is read at that identity
 	// instead of through the answers the process happens to hold.
-	HoldsCompressProduct(ctx context.Context, session event.SessionID, request, key event.EventID) (bool, error)
+	HoldsCompressProduct(ctx context.Context, addr event.Address, request, key event.EventID) (bool, error)
 }
 
-// compressExecutor is the face a producer hands one session's judgments to, so
-// the material folds in the commit that judged it instead of waiting for the
-// next one.
+// compressExecutor is the face a producer hands one chain's judgments to, so the
+// material folds in the commit that judged it instead of waiting for the next one.
 type compressExecutor interface {
-	// Execute runs every judgment of one session that no product answers yet.
-	Execute(ctx context.Context, session event.SessionID) error
+	// Execute runs every judgment of one address that no product answers yet.
+	Execute(ctx context.Context, addr event.Address) error
 }
 
 // The consumer serves the fact→observation port the age fold plugin serves, and
@@ -128,7 +145,7 @@ func NewCompressionConsumer(sessions compressSessionSource, products compressPro
 	return &CompressionConsumer{
 		sessions:  sessions,
 		products:  products,
-		judgments: map[event.SessionID][]event.CompressRequest{},
+		judgments: map[event.Address][]pendingJudgment{},
 	}
 }
 
@@ -163,9 +180,9 @@ func (c *CompressionConsumer) Material() plugin.Material {
 	}
 }
 
-// ObserveCommit executes the judgments one session filed that no product answers
-// yet: the fact that triggered it names the session, and every judgment of that
-// session stands where the producer left it.
+// ObserveCommit executes the judgments one chain filed that no product answers
+// yet: the fact that triggered it names the chain, and every judgment of that
+// chain stands where the producer left it.
 func (c *CompressionConsumer) ObserveCommit(ctx context.Context, id event.EventID) error {
 	if c == nil || c.sessions == nil || c.products == nil {
 		return nil
@@ -173,28 +190,44 @@ func (c *CompressionConsumer) ObserveCommit(ctx context.Context, id event.EventI
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	session, held := c.sessions.SessionOf(ctx, id)
+	addr, held := c.sessions.SessionOf(ctx, id)
 	if !held {
 		return nil
 	}
-	return c.Execute(ctx, session)
+	return c.Execute(ctx, addr)
 }
 
-// Record notes one judgment a producer filed for a session, so the consumer
-// executes it. A judgment already noted is noted once: the identity is
-// content-addressed, so a re-filed judgment is the same judgment.
-func (c *CompressionConsumer) Record(session event.SessionID, request event.CompressRequest) {
-	if c == nil || session == "" || request.ID == "" {
+// Record notes one judgment a producer filed for a chain, beside the window the
+// judgment was made under, so the consumer executes it under that declaration. A
+// judgment already noted is noted once: the identity is content-addressed, so a
+// re-filed judgment is the same judgment.
+func (c *CompressionConsumer) Record(addr event.Address, request event.CompressRequest, window FoldWindow) {
+	c.note(addr, pendingJudgment{request: request, window: window, windowed: true})
+}
+
+// recordRestored notes one judgment a checkpoint stated, with no window beside it:
+// the cut recorded the judgment and not the declaration that made it.
+func (c *CompressionConsumer) recordRestored(addr event.Address, request event.CompressRequest) {
+	c.note(addr, pendingJudgment{request: request})
+}
+
+// note seats one judgment under the order it was filed in, once per identity.
+func (c *CompressionConsumer) note(addr event.Address, judgment pendingJudgment) {
+	if c == nil || addr.SessionID == "" || judgment.request.ID == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, held := range c.judgments[session] {
-		if held.ID == request.ID {
-			return
+	for at, held := range c.judgments[addr] {
+		if held.request.ID != judgment.request.ID {
+			continue
 		}
+		if !held.windowed && judgment.windowed {
+			c.judgments[addr][at] = judgment
+		}
+		return
 	}
-	c.judgments[session] = append(c.judgments[session], request)
+	c.judgments[addr] = append(c.judgments[addr], judgment)
 }
 
 // NoteProduct notes one product a chain already carries, so the judgment it
@@ -223,22 +256,22 @@ func (c *CompressionConsumer) strike(request event.EventID) bool {
 	return c.strikeLocked(request)
 }
 
-// strikeLocked removes one answered judgment from the session that filed it, so
-// the account of a chain that owes nothing is no key at all. The removal is by
+// strikeLocked removes one answered judgment from the chain that filed it, so the
+// account of a chain that owes nothing is no key at all. The removal is by
 // identity and never by position: a judgment filed out of order is the judgment
 // whose own product answers it, whatever stands around it. The caller holds the
 // consumer lock.
 func (c *CompressionConsumer) strikeLocked(request event.EventID) bool {
-	for session, filed := range c.judgments {
+	for addr, filed := range c.judgments {
 		for at, held := range filed {
-			if held.ID != request {
+			if held.request.ID != request {
 				continue
 			}
 			rest := append(filed[:at], filed[at+1:]...)
 			if len(rest) == 0 {
-				delete(c.judgments, session)
+				delete(c.judgments, addr)
 			} else {
-				c.judgments[session] = rest
+				c.judgments[addr] = rest
 			}
 			c.struck++
 			return true
@@ -258,74 +291,74 @@ func (c *CompressionConsumer) struckNotes() int {
 	return c.struck
 }
 
-// Execute runs every judgment of one session no product answers yet: it reads
-// the material the judgment named, folds it and files the product beside it. A
-// session whose chain registered no projection, and a window naming no positive
+// Execute runs every judgment of one chain no product answers yet: it reads the
+// material the judgment named, folds it and files the product beside it. A chain
+// whose projection the run registered none of, and a window naming no positive
 // token window, execute nothing — the judgment stays pending as the unexecuted
 // judgment it is.
 //
-// The pass reads the projection and never judges it: whether material is over
-// its bound is already the request on the chain, and the plan only answers which
-// product that request names.
+// The pass reads the projection and never judges the material afresh: whether
+// material is over its bound is already the request on the chain, and the plan
+// only answers which product that request names.
+// - The plan runs under the window each judgment was made with, never under the window in effect now: a binding change that lands between the judgment and its execution changes the next judgment, and the pending one still folds what it judged under the declaration that judged it. The plans are taken once per distinct window, so an execution owing several judgments under one declaration pays for that declaration once.
+// - A judgment a checkpoint restored states no window: the cut recorded the judgment and not the declaration behind it, so it is judged again under the declaration in effect now instead of being executed under a window it never judged by. A re-judged judgment whose plan does not name it stays pending, because the material it named does not stand as that declaration folds it.
 // - The plan is executed over the accounting-free view the production judged (foldProjectionOf): the products name the conversation material, and delivery settlement lines stay in the projection the model reads.
 // - A history summary covers every settlement fact inside the band it folds: settlement lines never count as fold material (foldProjectionOf), the summary consumes their accounting beside the turns, and the facts stay on the chain readable by identity.
 // - The checkpoint is a pure whole-batch preflight, so its survivors equal the entries left by applying that same batch.
 // - A judgment the chain already answers is struck before the material is summarized: the product identity is content-addressed over the judgment, the producer and the fold product key, so the answer is read back by identity and the execution costs no model call and no second product.
 // - The oldest-band gist is read before the checkpoint, so the survivors a restart rebuilds state the text the chain records rather than the mechanical form the fold minted.
 // - Every product is filed through the product ledger face, which answers the judgment it names: the batch shrinks as it is filed, so the account the consumer holds is never one the chain disagrees with.
-func (c *CompressionConsumer) Execute(ctx context.Context, session event.SessionID) error {
-	if c == nil || c.sessions == nil || c.products == nil || session == "" {
+func (c *CompressionConsumer) Execute(ctx context.Context, addr event.Address) error {
+	if c == nil || c.sessions == nil || c.products == nil || addr.SessionID == "" {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pending := c.pending(session)
+	pending := c.pending(addr)
 	if len(pending) == 0 {
 		return nil
 	}
-	projection, window, carried := c.sessions.ProjectionOf(ctx, session)
+	projection, current, carried := c.sessions.ProjectionOf(ctx, addr)
 	if !carried || projection == nil {
-		return nil
-	}
-	threshold := window.VolumeThresholdBytes()
-	if threshold <= 0 {
 		return nil
 	}
 	folded := foldProjectionOf(ctx, projection)
 	if folded == nil {
 		return nil
 	}
-	report, err := folded.PlanByAge(ctx, replay.AgeFoldPlan{
-		KeepRecent:         window.KeepRecentTasks,
-		VolumeThreshold:    threshold,
-		SummaryBudgetBytes: window.SummaryBudgetBytes,
-	})
-	if err != nil || len(report.Products) == 0 {
-		return err
+	windowOf := func(judgment pendingJudgment) FoldWindow {
+		if judgment.windowed {
+			return judgment.window
+		}
+		return current
 	}
-	named := make(map[event.EventID]replay.FoldProduct, len(report.Products))
-	for _, product := range report.Products {
-		named[product.Request.ID] = product
+	named := map[FoldWindow]map[event.EventID]replay.FoldProduct{}
+	for _, judgment := range pending {
+		window := windowOf(judgment)
+		if _, planned := named[window]; planned {
+			continue
+		}
+		named[window] = c.planProducts(ctx, folded, window)
 	}
 	batch := make([]replay.FoldProduct, 0, len(pending))
-	for _, request := range pending {
-		product, stands := named[request.ID]
+	for _, judgment := range pending {
+		product, stands := named[windowOf(judgment)][judgment.request.ID]
 		if !stands {
 			continue
 		}
-		executed, err := c.products.HoldsCompressProduct(ctx, session, request.ID, product.Entry.Key)
+		executed, err := c.products.HoldsCompressProduct(ctx, addr, judgment.request.ID, product.Entry.Key)
 		if err != nil {
 			return err
 		}
 		if executed {
-			c.strike(request.ID)
+			c.strike(judgment.request.ID)
 			continue
 		}
 		batch = append(batch, coverSettlementFacts(product, projection))
 	}
 	for at := range batch {
-		batch[at] = c.summarizeProduct(ctx, session, batch[at], window.SummaryBudgetBytes)
+		batch[at] = c.summarizeProduct(ctx, addr, batch[at])
 	}
 	var checkpoint []byte
 	if len(batch) > 0 {
@@ -336,7 +369,7 @@ func (c *CompressionConsumer) Execute(ctx context.Context, session event.Session
 		if at == len(batch)-1 {
 			minted = minted.WithCheckpoint(checkpoint)
 		}
-		if err := c.products.FileCompressProduct(ctx, session, minted); err != nil {
+		if err := c.products.FileCompressProduct(ctx, addr, minted); err != nil {
 			return err
 		}
 		projection.ApplyProducts([]replay.FoldProduct{product})
@@ -344,32 +377,54 @@ func (c *CompressionConsumer) Execute(ctx context.Context, session event.Session
 	return nil
 }
 
+// planProducts answers the products one window names over a folded projection, by
+// the judgment identity each product answers. A window naming no positive token
+// window plans nothing: a fold under it never fires, so no judgment made under it
+// names a product to execute.
+func (c *CompressionConsumer) planProducts(ctx context.Context, folded *replay.ReplayProjection, window FoldWindow) map[event.EventID]replay.FoldProduct {
+	threshold := window.VolumeThresholdBytes()
+	if threshold <= 0 {
+		return nil
+	}
+	report, err := folded.PlanByAge(ctx, replay.AgeFoldPlan{
+		KeepRecent:      window.KeepRecentTasks,
+		VolumeThreshold: threshold,
+	})
+	if err != nil || len(report.Products) == 0 {
+		return nil
+	}
+	named := make(map[event.EventID]replay.FoldProduct, len(report.Products))
+	for _, product := range report.Products {
+		named[product.Request.ID] = product
+	}
+	return named
+}
+
 // summarizeProduct answers the text one history summary records: the semantic
-// gist the session's model answers for the material the fold consumed, cut to the
-// declared byte budget the mechanical form obeys. A consumer beside no gist
-// face, a session whose agent holds no model, a failed request and an empty
-// answer all keep the mechanical text the fold minted, so a summary is never
-// empty, never blocks the fold and never grows past the budget: the degradation
-// is the form the fold already states, and the reason it was taken is reported.
+// gist the addressed agent's model answers for the material the fold consumed. A
+// consumer beside no gist face, an agent holding no model, a failed request and an
+// empty answer all keep the mechanical text the fold minted, so a summary is never
+// empty and never blocks the fold: the degradation is the form the fold already
+// states, and the reason it was taken is reported.
 //
-// The budget bounds the message the model reads, and that message is the
-// summary's label beside its text, so the answer is cut to the budget less the
-// label even though the request states the budget itself.
-func (c *CompressionConsumer) summarizeProduct(ctx context.Context, session event.SessionID, product replay.FoldProduct, budget int) replay.FoldProduct {
+// The answer enters the projection as the model wrote it. The line a request
+// presents is truncated where the projection maps it, so no byte bound is applied
+// twice and the model's own sampling bounds what it may generate.
+func (c *CompressionConsumer) summarizeProduct(ctx context.Context, addr event.Address, product replay.FoldProduct) replay.FoldProduct {
 	if c == nil || c.gists == nil || product.Entry.Type != replay.ProjectionTypeHistorySummary {
 		return product
 	}
-	gist, err := c.gists.SummaryGist(ctx, session, product.Entry.Content, budget)
+	gist, err := c.gists.SummaryGist(ctx, addr, product.Entry.Content)
 	if err != nil {
-		assemblyWarn("tagent: the semantic summary of session %s stayed mechanical err=%v", session, err)
+		assemblyWarn("tagent: the semantic summary of session %s stayed mechanical err=%v", addr.SessionID, err)
 		return product
 	}
-	bounded := boundedSummaryGist(product.Entry, gist, budget)
-	if bounded == "" {
-		assemblyWarn("tagent: the semantic summary of session %s answered no text, kept mechanical", session)
+	text := strings.TrimSpace(gist)
+	if text == "" {
+		assemblyWarn("tagent: the semantic summary of session %s answered no text, kept mechanical", addr.SessionID)
 		return product
 	}
-	product.Entry.Content = bounded
+	product.Entry.Content = text
 	return product
 }
 
@@ -478,41 +533,34 @@ func coverSettlementFacts(product replay.FoldProduct, projection *replay.ReplayP
 	return product
 }
 
-// pending reports the judgments one session filed that no product answers yet, in
-// filing order, as the batch an execution of this chain owes. The batch is a copy:
+// pending reports the judgments one chain filed that no product answers yet, in
+// filing order, as the batch an execution of that chain owes. The batch is a copy:
 // the execution strikes the judgments it answers as it goes.
-func (c *CompressionConsumer) pending(session event.SessionID) []event.CompressRequest {
+func (c *CompressionConsumer) pending(addr event.Address) []pendingJudgment {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	filed := c.judgments[session]
+	filed := c.judgments[addr]
 	if len(filed) == 0 {
 		return nil
 	}
-	return append([]event.CompressRequest(nil), filed...)
+	return append([]pendingJudgment(nil), filed...)
 }
 
-// judgmentOf reads one committed fact back as the judgment it states: the session
-// chain whose material was judged, the identity the judgment is quoted by, the
-// reason it was filed under and the moment it was filed. A fact of another frozen
-// type, a fact naming no session chain and a fact carrying no identity are not
-// judgments of this consumer.
+// judgmentOf reads one committed fact as the judgment it states, under the full
+// address its owner names. Another fact type, a missing session or a missing
+// identity is not a judgment of this consumer.
 //
-// The fact states the identity and the reason the judgment is quoted by; the
-// producer and the subject were folded into the content-addressed identity when
-// the judgment was filed, and the execution matches on that identity alone, so
-// the reconstruction carries what the chain holds and invents none of what it
-// does not. It is the one read of a judgment fact — the live consumer seats the
-// request it filed and the rebuild seats the same request from the fact — so the
-// account a restart states is the account the process before it stated.
-func judgmentOf(evt event.Event) (event.SessionID, event.CompressRequest, bool) {
+// The content-addressed identity carries the producer and subject, so recovery
+// reconstructs only what the chain holds and never invents a window.
+func judgmentOf(evt event.Event) (event.Address, event.CompressRequest, bool) {
 	if evt.Type != event.CompressRequestType || evt.Key == "" {
-		return "", event.CompressRequest{}, false
+		return event.Address{}, event.CompressRequest{}, false
 	}
-	session := sessionOf(evt)
-	if session == "" {
-		return "", event.CompressRequest{}, false
+	addr := replayAddressOf(evt)
+	if addr.SessionID == "" {
+		return event.Address{}, event.CompressRequest{}, false
 	}
-	return session, event.CompressRequest{
+	return addr, event.CompressRequest{
 		ID:     evt.Key,
 		Reason: evt.Meta[event.MetaKeyEventSummary],
 		At:     evt.Timestamp,
@@ -533,8 +581,8 @@ func (c *CompressionConsumer) Reduce(ctx context.Context, evt event.Event) error
 	if c == nil {
 		return nil
 	}
-	if session, request, judgment := judgmentOf(evt); judgment {
-		c.Record(session, request)
+	if addr, request, judgment := judgmentOf(evt); judgment {
+		c.recordRestored(addr, request)
 		return nil
 	}
 	if product, stated := compressProductOf(evt); stated {
@@ -559,15 +607,15 @@ func (s compressStateSlice) Reduce(ctx context.Context, evt event.Event) error {
 // execution to the process that serves the chain.
 func (s compressStateSlice) DrivesObservation() {}
 
-// FileCompressProduct files one execution result on the chain of the session
-// whose material was folded.
-func (s ageFoldSessions) FileCompressProduct(ctx context.Context, session event.SessionID, product event.CompressProduct) error {
-	return s.run.fileCompressProduct(ctx, session, product)
+// FileCompressProduct files one execution result on the chain of the address whose
+// material was folded.
+func (s ageFoldSessions) FileCompressProduct(ctx context.Context, addr event.Address, product event.CompressProduct) error {
+	return s.run.fileCompressProduct(ctx, addr, product)
 }
 
 // HoldsCompressProduct reads one judgment's answer back by identity.
-func (s ageFoldSessions) HoldsCompressProduct(ctx context.Context, session event.SessionID, request, key event.EventID) (bool, error) {
-	return s.run.holdsCompressProduct(ctx, session, request, key)
+func (s ageFoldSessions) HoldsCompressProduct(ctx context.Context, addr event.Address, request, key event.EventID) (bool, error) {
+	return s.run.holdsCompressProduct(ctx, addr, request, key)
 }
 
 // holdsCompressProduct answers whether this run's chain already carries the
@@ -575,19 +623,18 @@ func (s ageFoldSessions) HoldsCompressProduct(ctx context.Context, session event
 // over the judgment, the producer and the product key, so the answer is read at
 // one identity — the live ledger first, then the record the chain keeps — instead
 // of being restated in the account this process holds.
-func (r *Run) holdsCompressProduct(ctx context.Context, session event.SessionID, request, key event.EventID) (bool, error) {
+func (r *Run) holdsCompressProduct(ctx context.Context, addr event.Address, request, key event.EventID) (bool, error) {
 	if request == "" || key == "" {
 		return false, nil
 	}
 	minted := event.CompressProductFor(request, compressionProducer, key, nil, "")
 	r.mu.Lock()
 	_, live := r.facts[minted.ID]
-	agent := r.agentOfSessionLocked(session)
 	r.mu.Unlock()
 	if live {
 		return true, nil
 	}
-	return r.chainHoldsFact(ctx, event.Event{Key: minted.ID, Owner: event.Address{AgentID: agent, SessionID: session}})
+	return r.chainHoldsFact(ctx, event.Event{Key: minted.ID, Owner: addr})
 }
 
 // fileCompressProduct lands one execution result in the live ledger of this run
@@ -595,8 +642,8 @@ func (r *Run) holdsCompressProduct(ctx context.Context, session event.SessionID,
 // left as it stands, so one judgment answers one product however often the
 // execution runs. The consumer answers the judgment here rather than beside the
 // call, so the answer follows the fact inside one unit of the quiet-point fence.
-func (r *Run) fileCompressProduct(ctx context.Context, session event.SessionID, product event.CompressProduct) error {
-	if session == "" {
+func (r *Run) fileCompressProduct(ctx context.Context, addr event.Address, product event.CompressProduct) error {
+	if addr.SessionID == "" {
 		return errors.New("tagent: the compression product names no session chain")
 	}
 	if product.FactKey() == "" {
@@ -606,48 +653,26 @@ func (r *Run) fileCompressProduct(ctx context.Context, session event.SessionID, 
 	defer r.flight.leave()
 	r.mu.Lock()
 	_, filed := r.facts[product.ID]
-	agent := r.agentOfSessionLocked(session)
 	consumer := r.compress
 	r.mu.Unlock()
 	if filed {
 		consumer.strike(product.Answers.Request)
 		return nil
 	}
-	if _, err := r.commitFactChecked(ctx, compressProductEvent(session, agent, product, time.Now())); err != nil {
-		assemblyWarn("tagent: the compression product of session %s was not committed err=%v", session, err)
+	if _, err := r.commitFactChecked(ctx, compressProductEvent(addr, product, time.Now())); err != nil {
+		assemblyWarn("tagent: the compression product of session %s was not committed err=%v", addr.SessionID, err)
 		return err
 	}
 	consumer.strike(product.Answers.Request)
-	r.CheckpointAfterFold()
 	return nil
 }
 
-// agentOfSessionLocked reports the agent one session's mapped sequence was
-// registered under: a registration naming the bare session answers no agent, so
-// a product of that chain is kept in the live ledger alone, exactly as the
-// projection it folds. The read is taken under the run lock the caller holds.
-func (r *Run) agentOfSessionLocked(session event.SessionID) event.AgentID {
-	if _, bare := r.replays[event.Address{SessionID: session}]; bare {
-		return ""
-	}
-	agent := event.AgentID("")
-	for addr := range r.replays {
-		if addr.SessionID != session || addr.AgentID == "" {
-			continue
-		}
-		if agent == "" || addr.AgentID < agent {
-			agent = addr.AgentID
-		}
-	}
-	return agent
-}
-
 // compressProductEvent renders one product fact as the event it commits as: the
-// product identity as the event key, the session chain as the owner and the five
-// fields of the product in the event metadata. The message stays empty, because a
-// product is material the projection rebuilds and never material the transcript
-// carries.
-func compressProductEvent(session event.SessionID, agent event.AgentID, product event.CompressProduct, at time.Time) event.Event {
+// product identity as the event key, the address whose material was folded as the
+// owner and the five fields of the product in the event metadata. The message
+// stays empty, because a product is material the projection rebuilds and never
+// material the transcript carries.
+func compressProductEvent(addr event.Address, product event.CompressProduct, at time.Time) event.Event {
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
@@ -669,7 +694,7 @@ func compressProductEvent(session event.SessionID, agent event.AgentID, product 
 			metaKeyCompressText:       product.Text,
 			metaKeyCompressSurvivors:  string(survivors),
 		},
-		Owner: event.Address{AgentID: agent, SessionID: session},
+		Owner: addr,
 	}
 }
 

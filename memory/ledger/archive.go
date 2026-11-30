@@ -36,9 +36,9 @@ import (
 // statement itself is damaged, so no read is served from a guess.
 var ErrArchiveCorrupt = errors.New("memory: archive manifest is not readable as one generation")
 
-// ErrArchiveMissing reports a segment the manifest states whose bytes are absent:
-// the authority names an interval the archive does not hold, which is never read
-// as the empty archive a root without any manifest states.
+// ErrArchiveMissing reports a segment the manifest states whose final and staged
+// bytes are absent: the authority names an interval the archive does not hold,
+// which is never read as the empty archive a root without any manifest states.
 var ErrArchiveMissing = errors.New("memory: a segment the archive manifest states is absent")
 
 const (

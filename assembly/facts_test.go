@@ -537,12 +537,12 @@ func TestPinnedDeliveryFactsNeverMoveTheFoldThreshold(t *testing.T) {
 			Time:    at.Add(time.Duration(i) * time.Second),
 		})
 	}
-	window := FoldWindow{MaxTokens: 1000}
+	window := FoldWindow{ContextWindow: 1000}
 	budget := window.VolumeThresholdBytes()
 	if want := int(float64(1000*replay.BudgetCharsPerToken) * config.DefaultCompressThreshold); budget != want {
 		t.Fatalf("the threshold = %d bytes, want the window's own %d-byte budget", budget, want)
 	}
-	if accounted := (FoldWindow{MaxTokens: 1000, KeepRecentTasks: 1}).VolumeThresholdBytes(); accounted != budget {
+	if accounted := (FoldWindow{ContextWindow: 1000, KeepRecentTasks: 1}).VolumeThresholdBytes(); accounted != budget {
 		t.Fatalf("the threshold = %d bytes beside one recent task kept whole, want the same %d-byte budget", accounted, budget)
 	}
 
@@ -619,6 +619,17 @@ func TestSettlementRoleMappedBesideTheFoldView(t *testing.T) {
 	}
 }
 
+// foldCallCheckpoint names one session checkpoint request the fold made.
+const foldCallCheckpoint = "checkpoint"
+
+// foldCallCompress names one compression judgment the fold filed.
+const foldCallCompress = "compress"
+
+// foldJudgeChain names the agent session chain the fold-criterion fixtures hold:
+// the agent beside its session, because the plugin asks and files under the full
+// address the commit names.
+var foldJudgeChain = event.Address{AgentID: "agent-a", SessionID: "session-fold-judge"}
+
 // foldJudgeFace is the session face one age fold plugin judges through here: the
 // projection and window it answers, and the judgments it recorded. It reports the
 // window the way the run's own face does, so the criterion under check is the
@@ -627,21 +638,45 @@ type foldJudgeFace struct {
 	projection *replay.ReplayProjection
 	window     FoldWindow
 	filed      []event.CompressRequest
+	// windows holds the declaration each filed judgment was judged under, in
+	// filing order.
+	windows []FoldWindow
+	// requested holds the address of every session checkpoint the plugin asked
+	// for, so the gate that asks for the cut is read beside the judgment it
+	// belongs to.
+	requested []event.Address
+	// calls names the face each request reached, in the order it reached them, so
+	// the cut a judgment asked for is read beside the judgment it filed.
+	calls []string
 }
 
 // SessionOf answers the one chain this face holds.
-func (f *foldJudgeFace) SessionOf(context.Context, event.EventID) (event.SessionID, bool) {
-	return "session-fold-judge", true
+func (f *foldJudgeFace) SessionOf(context.Context, event.EventID) (event.Address, bool) {
+	return foldJudgeChain, true
 }
 
-// ProjectionOf answers the projection beside the window it was registered under.
-func (f *foldJudgeFace) ProjectionOf(context.Context, event.SessionID) (*replay.ReplayProjection, FoldWindow, bool) {
+// ProjectionOf answers the projection beside the window it was registered under,
+// and nothing for a chain this face does not hold.
+func (f *foldJudgeFace) ProjectionOf(_ context.Context, addr event.Address) (*replay.ReplayProjection, FoldWindow, bool) {
+	if addr != foldJudgeChain {
+		return nil, FoldWindow{}, false
+	}
 	return f.projection, f.window, true
 }
 
-// FileCompressRequest records the judgment the plugin filed.
-func (f *foldJudgeFace) FileCompressRequest(_ context.Context, _ event.SessionID, request event.CompressRequest) error {
+// RequestCheckpoint records the cut the plugin asked for under the address it
+// asked it for.
+func (f *foldJudgeFace) RequestCheckpoint(_ context.Context, addr event.Address) {
+	f.calls = append(f.calls, foldCallCheckpoint)
+	f.requested = append(f.requested, addr)
+}
+
+// FileCompressRequest records the judgment the plugin filed beside the window the
+// judgment was made under.
+func (f *foldJudgeFace) FileCompressRequest(_ context.Context, _ event.Address, request event.CompressRequest, window FoldWindow) error {
+	f.calls = append(f.calls, foldCallCompress)
 	f.filed = append(f.filed, request)
+	f.windows = append(f.windows, window)
 	return nil
 }
 
@@ -651,13 +686,14 @@ func (f *foldJudgeFace) FileCompressRequest(_ context.Context, _ event.SessionID
 // window is rounded down to whole tokens, so the declaration rounds the window up.
 func foldWindowOfBytes(bytes int) FoldWindow {
 	budgetPerToken := float64(replay.BudgetCharsPerToken) * config.DefaultCompressThreshold
-	return FoldWindow{MaxTokens: int(float64(bytes)/budgetPerToken) + 1}
+	return FoldWindow{ContextWindow: int(float64(bytes)/budgetPerToken) + 1}
 }
 
 // TestFoldCriterionJudgesTheConversationNotTheReceipts pins what trips a fold.
 //
-// - A conversation inside the window's budget is not judged due however many receipts stand beside it.
+// - A conversation inside the window's budget is not judged due however many receipts stand beside it, and asks for no session checkpoint.
 // - The same conversation under a window it crosses is judged due, so the check never passes vacuously.
+// - The due judgment asks for the checkpoint of the chain it judged, and is filed beside the window it was judged under.
 func TestFoldCriterionJudgesTheConversationNotTheReceipts(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 11, 5, 16, 0, 0, 0, time.UTC)
@@ -690,6 +726,10 @@ func TestFoldCriterionJudgesTheConversationNotTheReceipts(t *testing.T) {
 		t.Fatalf("the %d-byte conversation inside its %d-byte budget was judged due by %d product(s): the receipts beside it tripped the fold",
 			conversation, roomy.VolumeThresholdBytes(), len(quiet.filed))
 	}
+	if len(quiet.requested) != 0 {
+		t.Fatalf("the %d-byte conversation inside its %d-byte budget asked for %d session checkpoint(s): a cut is requested only by a judgment the fold stands",
+			conversation, roomy.VolumeThresholdBytes(), len(quiet.requested))
+	}
 
 	tight := foldWindowOfBytes(conversation / 2)
 	if budget := tight.VolumeThresholdBytes(); budget >= conversation {
@@ -702,6 +742,65 @@ func TestFoldCriterionJudgesTheConversationNotTheReceipts(t *testing.T) {
 	if len(due.filed) == 0 {
 		t.Fatalf("the %d-byte conversation over its %d-byte budget was judged due by nothing", conversation, tight.VolumeThresholdBytes())
 	}
+	if !slices.Equal(due.requested, []event.Address{foldJudgeChain}) {
+		t.Fatalf("the over-budget conversation asked for %v, want the one session checkpoint of the chain %+v it judged", due.requested, foldJudgeChain)
+	}
+	for index, window := range due.windows {
+		if window != tight {
+			t.Fatalf("the judgment %d was filed under the window %+v, want the %+v window the fold judged it under", index, window, tight)
+		}
+	}
+}
+
+// TestFoldJudgmentRequestsSessionCheckpoint pins the order of the two requests a due fold drives.
+//   - Below the window's budget the fold drives neither: no session checkpoint request and no compression judgment.
+//   - Over it the fold asks for the checkpoint of the full address it judged before it submits any compression judgment.
+//
+// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
+func TestFoldJudgmentRequestsSessionCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 11, 5, 16, 0, 0, 0, time.UTC)
+	presented := deliveryFoldProjection(ctx, deliveryFoldDialogue(at))
+	conversation := len(replay.RenderProjection(foldProjectionOf(ctx, presented).Entries()))
+	if conversation == 0 {
+		t.Fatal("the dialogue renders no conversation, so a fold over it proves nothing about the requests a judgment drives")
+	}
+
+	quiet := &foldJudgeFace{projection: presented, window: foldWindowOfBytes(conversation)}
+	if budget := quiet.window.VolumeThresholdBytes(); budget < conversation {
+		t.Fatalf("the quiet window leaves %d bytes for a %d-byte conversation, want it inside the budget the negative arm reads", budget, conversation)
+	}
+	if err := NewAgeFoldPlugin(quiet).ObserveCommit(ctx, event.EventID("fold-order-below-threshold")); err != nil {
+		t.Fatalf("judge the conversation inside its budget: %v", err)
+	}
+	if len(quiet.calls) != 0 {
+		t.Fatalf("the conversation inside its %d-byte budget drove %v, want neither a checkpoint request nor a compression judgment", quiet.window.VolumeThresholdBytes(), quiet.calls)
+	}
+
+	due := &foldJudgeFace{projection: presented, window: foldWindowOfBytes(conversation / 2)}
+	if budget := due.window.VolumeThresholdBytes(); budget >= conversation {
+		t.Fatalf("the due window leaves %d bytes for a %d-byte conversation, want it over the budget so the fold stands", budget, conversation)
+	}
+	if err := NewAgeFoldPlugin(due).ObserveCommit(ctx, event.EventID("fold-order-over-budget")); err != nil {
+		t.Fatalf("judge the conversation over its budget: %v", err)
+	}
+	if len(due.calls) < 2 {
+		t.Fatalf("the conversation over its %d-byte budget drove %v, want the checkpoint request and the judgment it files", due.window.VolumeThresholdBytes(), due.calls)
+	}
+	if due.calls[0] != foldCallCheckpoint {
+		t.Fatalf("the over-budget conversation drove %q first, want the session checkpoint request before any compression judgment", due.calls[0])
+	}
+	if !slices.Equal(due.requested, []event.Address{foldJudgeChain}) {
+		t.Fatalf("the over-budget conversation asked for %v, want the one session checkpoint of the full address %+v it judged", due.requested, foldJudgeChain)
+	}
+	if len(due.calls) != len(due.filed)+1 {
+		t.Fatalf("the due fold drove %v for %d filed judgment(s), want one checkpoint request before every compression judgment", due.calls, len(due.filed))
+	}
+	for index, call := range due.calls[1:] {
+		if call != foldCallCompress {
+			t.Fatalf("call %d of the due fold reached %q, want a compression judgment after the checkpoint request", index+1, call)
+		}
+	}
 }
 
 // TestFoldCriterionBoundsTheConversationAsTheChainGrows pins the bound over a live chain.
@@ -713,7 +812,7 @@ func TestFoldCriterionJudgesTheConversationNotTheReceipts(t *testing.T) {
 // - The receipts the projection carries stay the set the fold has not overtaken, not one per turn.
 func TestFoldCriterionBoundsTheConversationAsTheChainGrows(t *testing.T) {
 	ctx := context.Background()
-	window := FoldWindow{MaxTokens: 4000}
+	window := FoldWindow{ContextWindow: 4000}
 	budget := window.VolumeThresholdBytes()
 	short := commitDeliveryGrowthChain(t, ctx, window, 12)
 	long := commitDeliveryGrowthChain(t, ctx, window, 48)
@@ -760,7 +859,7 @@ func commitDeliveryGrowthChain(t *testing.T, ctx context.Context, window FoldWin
 	t.Helper()
 	run := windowChainRun(t, ctx)
 	addr := event.Address{AgentID: "agent-a", SessionID: event.SessionID(fmt.Sprintf("session-fold-bound-%d", turns))}
-	if err := run.AttachReplay(agent.RequestChain{SessionID: addr.SessionID}, window, replay.NewReplayProjection()); err != nil {
+	if err := run.AttachReplay(agent.RequestChain{Address: addr}, window, replay.NewReplayProjection()); err != nil {
 		t.Fatalf("register the window of the growth chain: %v", err)
 	}
 	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
@@ -770,7 +869,7 @@ func commitDeliveryGrowthChain(t *testing.T, ctx context.Context, window FoldWin
 			commitWindowFact(t, ctx, run, addr, deliveryGrowthTurnFact(addr, base, turn, position, leg.typ, leg.summary))
 		}
 		commitWindowFact(t, ctx, run, addr, deliveryGrowthReceipt(addr, base, turn))
-		projection, _, carried := ageFoldSessions{run}.ProjectionOf(ctx, addr.SessionID)
+		projection, _, carried := ageFoldSessions{run}.ProjectionOf(ctx, addr)
 		if !carried {
 			t.Fatalf("turn %d: the growth chain registered no projection", turn)
 		}
@@ -778,7 +877,7 @@ func commitDeliveryGrowthChain(t *testing.T, ctx context.Context, window FoldWin
 			volume.peak = rendered
 		}
 	}
-	projection, windowed, carried := ageFoldSessions{run}.ProjectionOf(ctx, addr.SessionID)
+	projection, windowed, carried := ageFoldSessions{run}.ProjectionOf(ctx, addr)
 	if !carried {
 		t.Fatalf("the growth chain registered no projection")
 	}
@@ -1042,7 +1141,7 @@ func TestWindowedFactsFollowTheProjection(t *testing.T) {
 				Key: event.EventID(key), Type: event.TypeExternalInput, Content: "presented", Time: time.Now(),
 			})
 		}
-		run.replays[addr] = replayEntry{projection: projection, window: FoldWindow{MaxTokens: 128}}
+		run.replays[addr] = replayEntry{projection: projection, window: FoldWindow{ContextWindow: 128}}
 		run.pinnedFacts[event.EventID("resident-0003")] = struct{}{}
 
 		run.trimFacts(addr.SessionID)
@@ -1206,7 +1305,7 @@ func TestRestartColdStartRecomputesTheWindow(t *testing.T) {
 		}}
 		run, err := assemble(ctx, &config.Declaration{
 			Entry:  "agent-a",
-			Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: maxTokens}},
+			Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: maxTokens}},
 		}, map[event.AgentID]NativeAgent{"agent-a": {Model: provider}}, true,
 			WithGovernance(snapshotTestGovernance{}),
 			WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}))
@@ -1229,11 +1328,11 @@ func TestRestartColdStartRecomputesTheWindow(t *testing.T) {
 	if !carried {
 		t.Fatalf("the restarted run registered no sequence for %v", addr)
 	}
-	want := foldWindowOf(config.AgentSpec{ID: "agent-a", Model: "model-a", ReplayWindow: 4096})
+	want := foldWindowOf(config.AgentSpec{ID: "agent-a", Model: "model-a", ContextWindow: 4096})
 	if entry.window != want {
 		t.Fatalf("the restarted window = %+v, want the %+v this declaration publishes", entry.window, want)
 	}
-	if carried := foldWindowOf(config.AgentSpec{ID: "agent-a", Model: "model-a", ReplayWindow: 60}); entry.window == carried {
+	if carried := foldWindowOf(config.AgentSpec{ID: "agent-a", Model: "model-a", ContextWindow: 60}); entry.window == carried {
 		t.Fatalf("the restarted window = %+v, want the window this declaration publishes rather than the one the chain was written under", entry.window)
 	}
 	if entry.projection.Len() == 0 {
@@ -2093,6 +2192,45 @@ func TestFactLandedBesideAnUncertainBarrierIsStatedByItsRetry(t *testing.T) {
 	}
 }
 
+// TestUncertainFactSpendsTheSequenceSlotItMayHold pins the slot a write the store cannot name leaves behind.
+// - the commit answers the uncertainty the engine named, so the caller reads no landing from it
+// - the watermark advances to the slot that write took, so the slot it may already hold leaves the pool
+// - the next fact of the partition lands a slot past it, beside a watermark that states both
+// - the control is the watermark the uncertain write did not move: the next fact would name a slot the write may hold
+//
+// 契约: docs/wiki/memory/memory-architecture.md#event-shape
+func TestUncertainFactSpendsTheSequenceSlotItMayHold(t *testing.T) {
+	ctx := context.Background()
+	probe := &factCommitEngine{}
+	run := factCommitRun(t, ctx, t.TempDir(), probe)
+	run.stopCheckpointFiler()
+	defer endRun(t, run)
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-uncertain-slot"}
+	partition := memory.PartitionIDFromName(string(addr.AgentID))
+	reported := false
+	probe.report = func(ledger.Batch) error {
+		if reported {
+			return nil
+		}
+		reported = true
+		return fmt.Errorf("tagent: the barrier reported beside the write: %w", ledger.ErrCommitUncertain)
+	}
+	first := factCommitEvent("uncertain-slot", addr, time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC), "the fact the unsettled barrier left durable")
+	if _, err := persistOneFact(t, ctx, run, first); !errors.Is(err, ledger.ErrCommitUncertain) {
+		t.Fatalf("the commit whose barrier named no outcome answered %v, want the uncertain outcome the engine named", err)
+	}
+	if got := run.checkpointWatermark()[partition]; got != 1 {
+		t.Fatalf("the watermark of the partition reads %d after the uncertain write, want 1: the slot that write took is spent, never handed to the next fact", got)
+	}
+	second := factCommitEvent("after-uncertain-slot", addr, time.Date(2026, 11, 16, 12, 0, 1, 0, time.UTC), "the fact that takes the slot after the uncertain write")
+	if _, err := persistOneFact(t, ctx, run, second); err != nil {
+		t.Fatalf("commit the fact that follows the uncertain write: %v", err)
+	}
+	if got := run.checkpointWatermark()[partition]; got != 2 {
+		t.Fatalf("the watermark of the partition reads %d after the next fact, want 2: the uncertain write left its slot behind", got)
+	}
+}
+
 // TestConcurrentCommitPreservesApplicationOrder pins the order two concurrent commits reach the state seam in against the durable order.
 //   - the first fact lands and its fold parks before the seam states it, so the ordered unit the commit holds stands inside that application
 //   - the landing fence is held there, so a second commit cannot state a position beside it: the fence it must take is the one the parked fold holds
@@ -2286,7 +2424,7 @@ func noTierChainRun(t *testing.T, ctx context.Context) *Run {
 	}}
 	run, err := assemble(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}},
 	}, map[event.AgentID]NativeAgent{"agent-a": {Model: provider}}, false, WithGovernance(snapshotTestGovernance{}))
 	if err != nil {
 		t.Fatalf("assemble the run beside no storage tier: %v", err)
@@ -2354,4 +2492,122 @@ func TestNoTierCommitPreservesApplicationOrder(t *testing.T) {
 	if entries, carried := run.ReplayEntries(addr.SessionID); !carried || len(entries) != len(want) {
 		t.Fatalf("the run presents %d entry(ies) (carried %t), want the %d facts it folded in memory", len(entries), carried, len(want))
 	}
+}
+
+// TestFoldBelowThresholdRequestsNoCheckpoint pins what a commit inside the fold threshold leaves alone.
+//
+// - the session registers the projection the turn committed, so the observation the plugin runs on every commit has material to judge
+// - the projection renders inside the threshold of the window the session registered, so no compress request is filed
+// - no session checkpoint is due either: the root the run committed to carries the session's facts and no cut of that session
+//
+// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
+func TestFoldBelowThresholdRequestsNoCheckpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const declaredWindow = 4000
+	root := t.TempDir()
+	provider := &snapshotTestModel{answer: boundaryAnchorAnswer("the below-threshold answer")}
+	spec := config.AgentSpec{ID: string(budgetTestAgent), Model: "model-budget", ContextWindow: declaredWindow}
+	run, err := Assemble(ctx, &config.Declaration{Entry: spec.ID, Agents: []config.AgentSpec{spec}},
+		map[event.AgentID]NativeAgent{event.AgentID(spec.ID): {Model: provider}},
+		WithStorage(ledger.StorageConfig{Type: ledger.StorageJournal, Root: root}),
+		WithGovernance(snapshotTestGovernance{}))
+	if err != nil {
+		t.Fatalf("assemble the fold-threshold runtime: %v", err)
+	}
+	addr := event.Address{AgentID: event.AgentID(spec.ID), SessionID: "session-fold-below"}
+	turn, err := run.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-fold-below",
+		Address:      addr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "the short turn the fold must not judge"}},
+	})
+	if err != nil {
+		t.Fatalf("drive the below-threshold turn: %v", err)
+	}
+	if turn.Terminal != model.KindCompleted {
+		t.Fatalf("the below-threshold turn ended at %v (failure=%q), want it served", turn.Terminal, turn.Failure)
+	}
+
+	entries, carried := run.ReplayEntries(addr.SessionID)
+	if !carried || len(entries) == 0 {
+		t.Fatalf("the session registered %d projection entry(ies) (carried %t), want the material the commit grew so the fold observation runs", len(entries), carried)
+	}
+	window := heldReplayWindow(t, run, addr)
+	threshold := window.VolumeThresholdBytes()
+	if threshold <= 0 {
+		t.Fatalf("the session registered the window %+v, which measures no threshold: the declared %d-token window must reach the fold that judges under it", window, declaredWindow)
+	}
+	if volume := len(replay.RenderProjection(entries)); volume >= threshold {
+		t.Fatalf("the projection renders %d bytes, want it inside the window's %d-byte threshold: the case must open below the fold", volume, threshold)
+	}
+
+	facts := run.SessionFacts(addr)
+	if folds := sessionFactsOfType(facts, event.CompressRequestType); folds != 0 {
+		t.Fatalf("the below-threshold commit filed %d compress request(s) on the chain (%d facts), want none inside the %d-byte threshold", folds, len(facts), threshold)
+	}
+
+	endRun(t, run)
+	committed, cuts := durableSessionCheckpoints(t, ctx, root, addr)
+	if committed == 0 {
+		t.Fatalf("the root %s carries no fact of session %s beside its %d checkpoint(s), so the read of the cut is no evidence: the below-threshold turn committed material the judgement ran on",
+			root, addr.SessionID, len(cuts))
+	}
+	if len(cuts) != 0 {
+		t.Fatalf("the below-threshold commit filed %d session checkpoint(s) %v at the root beside the %d fact(s) of session %s, want no cut inside the %d-byte threshold",
+			len(cuts), checkpointKeysOf(cuts), committed, addr.SessionID, threshold)
+	}
+}
+
+// durableSessionCheckpoints reads the root a run committed to the way a boot reads
+// a checkpoint — the index entry beside the body — and answers how many facts of
+// the session the root carries beside the checkpoints the address owns. The two
+// counts are read together, so a root that carries no fact of the session is told
+// apart from a root that carries the session and no cut of it.
+func durableSessionCheckpoints(t *testing.T, ctx context.Context, root string, addr event.Address) (int, []event.Event) {
+	t.Helper()
+	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageJournal, Root: root})
+	if err != nil {
+		t.Fatalf("open the root %s the run committed to: %v", root, err)
+	}
+	defer func() { _ = tier.Close() }()
+	committed := 0
+	cuts := make([]event.Event, 0, 1)
+	if err := tier.Segments.EachIndexNewestFirst(ctx, func(key event.EventID, partition int, _ int64, typ string, session event.SessionID) error {
+		if typ != event.TypeCheckpoint {
+			if session == addr.SessionID {
+				committed++
+			}
+			return nil
+		}
+		stored, held, err := tier.Segments.GetEventInPartition(ctx, key, partition)
+		if err != nil {
+			return fmt.Errorf("read the checkpoint %s of partition %d: %w", key, partition, err)
+		}
+		if !held {
+			return fmt.Errorf("read the checkpoint %s of partition %d: %w", key, partition, ledger.ErrSegmentBodyMissing)
+		}
+		body, err := memory.DecodeEventBody(stored.Body)
+		if err != nil {
+			return fmt.Errorf("decode the checkpoint %s: %w", key, err)
+		}
+		cut := body.Event()
+		cut.Key = key
+		if cut.Owner == addr {
+			cuts = append(cuts, cut)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk the index of %s: %v", root, err)
+	}
+	return committed, cuts
+}
+
+// checkpointKeysOf reports the identities of the checkpoints a read answered, so a
+// count names the facts it judged.
+func checkpointKeysOf(cuts []event.Event) []event.EventID {
+	keys := make([]event.EventID, 0, len(cuts))
+	for _, cut := range cuts {
+		keys = append(keys, cut.Key)
+	}
+	return keys
 }

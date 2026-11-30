@@ -41,17 +41,13 @@ both kinds of document and no host spells its own.
 CONSTANTS
 
 const (
-	// DefaultCompressThreshold is the share of the model window the replayed
+	// DefaultCompressThreshold is the share of the context window the replayed
 	// projection may fill before the age fold runs, taken when a declaration
 	// names no threshold.
 	DefaultCompressThreshold = 0.8
 	// DefaultKeepRecentTasks is the number of recent task turns the age fold
 	// keeps whole, taken when a declaration names no count.
 	DefaultKeepRecentTasks = 2
-	// DefaultSummaryBudgetBytes is the byte bound a history summary obeys, taken
-	// when a declaration names no budget: the policy default the declared
-	// summary_budget_bytes replaces, never a bound the mechanism fixes on its own.
-	DefaultSummaryBudgetBytes = 2048
 )
 
 VARIABLES
@@ -116,30 +112,25 @@ type AgentSpec struct {
 	// under. Every field of the zero budget is zero, which places no bound on
 	// any invocation.
 	FinalRound FinalRoundSpec
-	// ReplayWindow is the model window this agent's session chain is replayed
-	// into, in tokens. A positive window attaches the mapped sequence of the
-	// chain to every request boundary and bounds its assembly; zero attaches no
-	// replay, so every request runs on its fixed files and transcript alone.
-	ReplayWindow int
-	// CompressThreshold is the share of that window the replayed projection may
-	// fill before the age fold runs, as a ratio of the window. Zero reads the
-	// declaration default of 0.8, so a declaration naming only replay_window still
-	// folds before its replay overflows the window.
+	// CompressThreshold is the share of the context window the replayed
+	// projection may fill before the age fold runs, as a ratio of the window.
+	// Zero reads the declaration default of 0.8, so a declaration naming only
+	// context_window still folds before its projection overflows the window.
 	CompressThreshold float64
 	// KeepRecentTasks is the number of recent task turns the age fold keeps
 	// whole while it folds the older ones. Zero reads the declaration default
 	// of 2.
 	KeepRecentTasks int
-	// SummaryBudgetBytes bounds the text one history summary carries, in bytes:
-	// the declared bound the mechanical fold and the model gist both obey. Zero
-	// reads the declaration default of 2048, so a declaration naming only
-	// replay_window still bounds its summaries.
-	SummaryBudgetBytes int
-	// ContextWindow is the provider context window this agent's final requests
-	// are budgeted against, in tokens: the physical input capacity the declaration
-	// names. It is the sole source of the request budget gate — zero declares no
-	// capacity, so the gate stays closed and every request runs whole. The replay
-	// window ReplayWindow drives folding alone and never stands in for it.
+	// ContextWindow is the session context size this agent presents, in tokens:
+	// the capacity the declaration names for that session context. It is the
+	// fold denominator — the projection may fill ContextWindow × CompressThreshold
+	// before the age fold runs — and the assembly bound the request presents its
+	// projected material under, so history past it degrades to tickets. Fixed
+	// prompt and tool declarations stand outside it, and the request is sent
+	// whole: nothing budgets the request against this capacity, and the output
+	// limit is never reserved from it. Zero declares no capacity, so nothing
+	// degrades and no fold is due; an agent declaring a memory tier names a
+	// positive window, because a chain folding under none grows without bound.
 	ContextWindow int
 	// EnvironmentBlock states whether every request of this agent closes with
 	// the dynamic environment block: the tool, skill and MCP faces the request
@@ -160,11 +151,10 @@ type AgentSpec struct {
 	ReasoningEffort string
 	// MaxTokens is the output limit every request of this agent carries: the
 	// most tokens the model may generate, served as the provider's
-	// GenerationConfig.MaxTokens. The input budget reserves this same limit from
-	// ContextWindow, so one declaration drives both the provider cap and the
-	// budget. Zero declares no limit, so the model default stands and the budget
-	// reserves nothing. This is the API-universal max_tokens, distinct from
-	// ReplayWindow (the fold cadence) and ContextWindow (the physical capacity).
+	// GenerationConfig.MaxTokens. It bounds the answer alone and is never
+	// reserved from ContextWindow, the session input capacity. Zero declares no
+	// limit, so the model default stands. This is the API-universal max_tokens,
+	// distinct from ContextWindow, the session capacity the declaration names.
 	MaxTokens int
 	// MaxToolIterations bounds the tool-calling rounds one invocation of this
 	// agent may take. Zero declares no bound of its own, which leaves the
@@ -176,11 +166,6 @@ type AgentSpec struct {
 	// the batch whole, refused runs nothing), so a degraded response can never
 	// flood the chain. Zero declares no bound of its own.
 	MaxCallsPerResponse int
-	// LongContextTokens names the prompt size past which this agent's requests
-	// take the long-context guard: every tool call of the response parks on the
-	// approval book as one batch, the same way an over-cap response does. Zero
-	// keeps the guard off.
-	LongContextTokens int
 
 	// Memory is the memory section this agent declares: the storage tier its
 	// facts persist through, the namespaces it may read across partitions and
@@ -393,7 +378,11 @@ type MemorySpec struct {
 	// Engine is the semantic engine the recall retrieval runs under; its zero
 	// value names no engine, which is the keyword-only retrieval.
 	Engine EngineSpec `yaml:"engine"`
-	// Has unexported fields.
+	// ArchiveRoot is the directory archived segments live under for journal and
+	// localfile tiers. Empty derives `<Path>.archive` for those tiers. It names a
+	// second directory beside Path, never the same one; memory and file tiers
+	// have no archive face, so they derive no root and judge no same-path rule.
+	ArchiveRoot string `yaml:"archive_root"`
 }
     MemorySpec is the memory declaration of one agent: the storage tier its
     facts persist through, the namespaces it is authorized to read across

@@ -1,0 +1,11 @@
+--- a/memory/ledger/journal_kv.go
++++ b/memory/ledger/journal_kv.go
+@@ -451,7 +451,7 @@
+ 	}
+ 	if err := k.maintainAfterCutLocked(); err != nil {
+ 		if errors.Is(err, errArchiveMaintenanceDeferred) {
+-			return fmt.Errorf("%w: tagent: the checkpoint of partition %d at seq %d is on disk, but the archive maintenance of the hot log waits for the walk holding it open", ErrCommitUncertain, partition, seq)
++			return nil
+ 		}
+ 		return err
+ 	}
