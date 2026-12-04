@@ -669,6 +669,7 @@ func (a *ApprovalManager) AttentionPresence(ctx context.Context) []task.Attentio
 // questions, so the read reports each approval identity once: a repeated
 // registration widens the alias, never the waiting set, and two requests stay two
 // entries because their identities differ.
+// - One millisecond orders its requests by identity, so the read answers one sequence whatever order the evidence was restored in.
 func (a *ApprovalManager) Pending() []*ApprovalRequest {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -693,7 +694,12 @@ func (a *ApprovalManager) Pending() []*ApprovalRequest {
 		snapshot.DecidedBy = ""
 		out = append(out, &snapshot)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedMs < out[j].CreatedMs })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedMs != out[j].CreatedMs {
+			return out[i].CreatedMs < out[j].CreatedMs
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -734,6 +740,9 @@ func (a *ApprovalManager) standingLocked(facts approvalFacts, tool, argsDigest s
 // the gate reads one (tool, arguments) pair under: an unexpired approved request
 // wins, otherwise the newest request of that pair reports its effective status.
 // The returned request is a copy, so a reader never observes a concurrent write.
+// - The newest request of a pair is ordered by the creation millisecond and,
+// under one millisecond, by the request identity, so a tie in the clock answers
+// the same request however the evidence was restored.
 func (a *ApprovalManager) lookupFacts(tool, argsDigest string) *ApprovalRequest {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -753,7 +762,7 @@ func (a *ApprovalManager) lookupFacts(tool, argsDigest string) *ApprovalRequest 
 			snapshot.ApprovalState = state
 			return &snapshot
 		}
-		if newest == nil || held.CreatedMs > newest.CreatedMs {
+		if newest == nil || held.CreatedMs > newest.CreatedMs || (held.CreatedMs == newest.CreatedMs && held.ID < newest.ID) {
 			newest, newestState = held, state
 		}
 	}

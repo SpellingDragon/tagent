@@ -1047,8 +1047,8 @@ MUTATIONS: Tuple[Mutation, ...] = (
         ),
         replacement=Replacement(
             file="assembly/checkpoint.go",
-            old="\t\tif typ != event.TypeCheckpoint || session != \"\" {\n",
-            new="\t\tif typ != event.TypeCheckpoint {\n",
+            old="\t\tif session == \"\" {\n",
+            new="\t\tif typ == event.TypeCheckpoint {\n",
         ),
         test_package="./assembly",
         test_file="assembly/checkpoint_real_test.go",

@@ -689,3 +689,40 @@ func TestApprovalUncertainRulingIsNotReportedAsAbsent(t *testing.T) {
 		})
 	}
 }
+
+// TestPendingAndLookupOrderTiesByIdentity pins the order of one millisecond's holds.
+//   - two holds registered inside one millisecond answer Pending in identity order, whatever order they were registered in
+//   - a cut stating two requests of one pair inside one millisecond answers the pair lookup by the smaller identity, the rule the chain lookup states
+//
+// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
+func TestPendingAndLookupOrderTiesByIdentity(t *testing.T) {
+	ctx := context.Background()
+	frozen := time.UnixMilli(1_700_000_000_000)
+	manager := NewApprovalManager(t.TempDir(), 0, WithApprovalClock(func() time.Time { return frozen }))
+	for _, id := range []string{"tie-b", "tie-a"} {
+		args := []byte(fmt.Sprintf(`{"cmd":%q}`, id))
+		if _, err := manager.Request(ctx, id, "exec", args, plugin.RiskCritical, "no-exec", "critical risk awaits approval"); err != nil {
+			t.Fatalf("park the call %s through the approval channel: %v", id, err)
+		}
+	}
+	pending := manager.Pending()
+	if len(pending) != 2 || pending[0].ID != "tie-a" || pending[1].ID != "tie-b" {
+		t.Fatalf("pending approvals of one millisecond = %v, want tie-a then tie-b: identity orders one millisecond", pending)
+	}
+	restored := NewApprovalManager("", 0, WithApprovalRescanInterval(0))
+	pairArgs := []byte(`{"cmd":"scale"}`)
+	stated := []ApprovalRequest{
+		{ApprovalSubject: ApprovalSubject{ID: "tie-b", ToolName: "exec", ArgsDigest: ArgsDigest(pairArgs)},
+			ApprovalEvidence: ApprovalEvidence{RiskLevel: plugin.RiskCritical, Reason: "critical risk awaits approval"},
+			ApprovalState:    ApprovalState{CreatedMs: frozen.UnixMilli(), Status: ApprovalPending}},
+		{ApprovalSubject: ApprovalSubject{ID: "tie-a", ToolName: "exec", ArgsDigest: ArgsDigest(pairArgs)},
+			ApprovalEvidence: ApprovalEvidence{RiskLevel: plugin.RiskCritical, Reason: "critical risk awaits approval"},
+			ApprovalState:    ApprovalState{CreatedMs: frozen.UnixMilli(), Status: ApprovalPending}},
+	}
+	if err := restored.RestoreEvidence(ctx, stated, []string{"tie-b", "tie-a"}); err != nil {
+		t.Fatalf("restore the cut of one millisecond: %v", err)
+	}
+	if got := restored.Lookup("exec", ArgsDigest(pairArgs)); got == nil || got.ID != "tie-a" {
+		t.Fatalf("the pair lookup of one millisecond = %v, want tie-a: identity orders one millisecond", got)
+	}
+}

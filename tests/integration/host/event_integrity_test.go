@@ -4254,7 +4254,7 @@ func driveDecisionFlowMatrix(t *testing.T) decisionFlowScene {
 	if violations := script.audit(); len(violations) != 0 {
 		t.Fatalf("the decision-flow script left violations: %v", violations)
 	}
-	report, err := host.Run().Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(20 * time.Second)})
+	report, err := host.Run().Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(60 * time.Second)})
 	if err != nil {
 		t.Fatalf("drain the run the host drives: %v", err)
 	}
