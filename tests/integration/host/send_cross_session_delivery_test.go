@@ -683,6 +683,7 @@ func hostDriveDocument(root, endpoint string) string {
 	b.WriteString("    model: " + hostDrivePeerModel + "\n")
 	b.WriteString("  " + hostDriveMeditatorAgent + ":\n")
 	b.WriteString("    model: " + hostDriveMeditatorModel + "\n")
+	b.WriteString("    context_window: 32000\n")
 	b.WriteString("    tools:\n")
 	b.WriteString("      - { kind: tool, id: " + hostDriveToolSend + " }\n")
 	b.WriteString("    memory: { type: localfile, path: " + root + ", read_namespaces: [" + hostDriveEntryAgent + ", " + hostDrivePeerAgent + "] }\n")

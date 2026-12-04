@@ -475,7 +475,7 @@ func (r *Run) SessionPresented(addr event.Address) map[event.EventID]bool {
 		return nil
 	}
 	views, err := held.projection.AssembleBudgetPrefix(context.Background(),
-		projectionBudget(held.projection, held.window, prefix, 0), prefix)
+		projectionBudget(held.projection, held.window, prefix), prefix)
 	if err != nil {
 		return nil
 	}
@@ -488,8 +488,8 @@ func (r *Run) SessionPresented(addr event.Address) map[event.EventID]bool {
 	return presented
 }
 
-// AttachReplay registers the replayed projection of one session chain on this
-// assembly: every request of that session carries the chain's window assembly
+// AttachReplay registers the replayed projection of one agent session chain on
+// this assembly: every request of that chain carries the chain's window assembly
 // in front of its transcript, mapped under the frozen event-type→role table.
 // The entries a registration carries were replayed from the chain, so they are
 // ended material and are presented at once; the facts the run commits from here
@@ -499,15 +499,16 @@ func (r *Run) SessionPresented(addr event.Address) map[event.EventID]bool {
 // accepted as the no-budget window it means: the requests present the whole
 // projection with no budget bound, and the age fold measures against the
 // default window instead of none.
-// The seam carries no agent identity, so the registration is kept for every
-// user of the session it names; the chains this run commits register under the
-// full address of the agent that owns them through attachScopedReplay, so they
-// never cross agents that share a session id.
+// The registration is kept under the full address the chain names, so every
+// request of that address reads its own chain's material and never the chain of
+// another agent sharing the session id. A chain naming no agent registers the
+// material every user of the session presents (see attachScopedReplay for the
+// chains this run commits).
 func (r *Run) AttachReplay(chain agent.RequestChain, window FoldWindow, projection *replay.ReplayProjection) error {
-	if chain.SessionID == "" {
+	if chain.Address.SessionID == "" {
 		return agent.ErrRequestChainSessionRequired
 	}
-	return r.attachReplayAt(event.Address{SessionID: chain.SessionID}, window, projection)
+	return r.attachReplayAt(chain.Address, window, projection)
 }
 
 // attachScopedReplay registers the mapped sequence of one agent's session chain
@@ -588,11 +589,11 @@ func (r *Run) replayOfSessionLocked(session event.SessionID) (replayEntry, bool)
 }
 
 // normalizeFoldWindow fills the fold settings a declaration left unset: a
-// declaration naming only its model window folds under the default share of
-// that window and keeps the default recent turns, so the zero declaration
-// behaves as the default one. A ratio outside (0, 1] names no share the
-// declaration can mean, so it reads as the default share rather than degrading
-// to a bound.
+// positive ContextWindow folds under the default share of that window and keeps
+// the default recent turns. Zero ContextWindow stays zero and disables folding.
+// A ratio outside (0, 1] names no share the declaration can mean, so it reads as
+// the default share rather than degrading to a bound; a non-positive keep count
+// reads as the default recent-turn count.
 func normalizeFoldWindow(window FoldWindow) FoldWindow {
 	if window.CompressThreshold <= 0 || window.CompressThreshold > 1 {
 		window.CompressThreshold = config.DefaultCompressThreshold
@@ -600,21 +601,17 @@ func normalizeFoldWindow(window FoldWindow) FoldWindow {
 	if window.KeepRecentTasks <= 0 {
 		window.KeepRecentTasks = config.DefaultKeepRecentTasks
 	}
-	if window.SummaryBudgetBytes <= 0 {
-		window.SummaryBudgetBytes = config.DefaultSummaryBudgetBytes
-	}
 	return window
 }
 
-// foldWindowOf reports the replay window one agent declaration names: the model
-// window it replays into beside the fold settings the declaration gave it, with
-// the unset settings read as their declaration defaults.
+// foldWindowOf reports the fold window one agent declaration names: the session
+// context capacity it folds under beside the fold settings the declaration gave
+// it, with the unset settings read as their declaration defaults.
 func foldWindowOf(spec config.AgentSpec) FoldWindow {
 	return normalizeFoldWindow(FoldWindow{
-		MaxTokens:          spec.ReplayWindow,
-		CompressThreshold:  spec.CompressThreshold,
-		KeepRecentTasks:    spec.KeepRecentTasks,
-		SummaryBudgetBytes: spec.SummaryBudgetBytes,
+		ContextWindow:     spec.ContextWindow,
+		CompressThreshold: spec.CompressThreshold,
+		KeepRecentTasks:   spec.KeepRecentTasks,
 	})
 }
 
@@ -639,7 +636,7 @@ func foldWindowOf(spec config.AgentSpec) FoldWindow {
 // available tool face or of the open task state never moves the prefix it
 // follows.
 func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundary) (agent.BoundaryView, error) {
-	if boundary.Chain.SessionID == "" {
+	if boundary.Chain.Address.SessionID == "" {
 		return agent.BoundaryView{}, agent.ErrRequestChainSessionRequired
 	}
 	assembly := r.beginRequestAssembly(boundary)
@@ -654,7 +651,7 @@ func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundar
 func (r *Run) beginRequestAssembly(boundary agent.RequestBoundary) requestAssembly {
 	r.mu.Lock()
 	fixer := r.fixers[boundary.Agent]
-	_, sequence, registered := r.replaySlotLocked(event.Address{AgentID: boundary.Agent, SessionID: boundary.Chain.SessionID})
+	_, sequence, registered := r.replaySlotLocked(boundary.Chain.Address)
 	r.mu.Unlock()
 	return requestAssembly{
 		run:               r,
@@ -672,8 +669,8 @@ func (r *Run) beginRequestAssembly(boundary agent.RequestBoundary) requestAssemb
 // declaration in effect when the assembly began, the binding's visible selection
 // and tool order of that moment, and the skill_dirs bodies the loads had
 // published then. Every face of one request reads this value — the fixed-file
-// skill filter, the dynamic skill bodies, the visible skill list, the request
-// budget window and the environment block — so a publication landing while the
+// skill filter, the dynamic skill bodies, the visible skill list and the
+// environment block — so a publication landing while the
 // request assembles never lends one face of the later generation to a request
 // that began before it.
 //
@@ -715,7 +712,7 @@ func generationSnapshotOf(run *Run, boundary agent.RequestBoundary) generationSn
 		snapshot.loaded = skillLoadsOf(boundary.Agent)
 	}
 	if snapshot.spec.EnvironmentBlock {
-		snapshot.tools = toolNamesOf(boundary.Binding, boundary.Chain.SessionID)
+		snapshot.tools = toolNamesOf(boundary.Binding, boundary.Chain.Address.SessionID)
 	}
 	return snapshot
 }
@@ -763,7 +760,7 @@ func (s generationSnapshot) visibleNames(loaded []string) []string {
 
 // requestSegment produces one segment of a request assembly: the messages the
 // segment contributes to the prefix, in the order the assembly lays them out.
-type requestSegment func(ctx context.Context) ([]model.Message, []string, error)
+type requestSegment func(ctx context.Context) ([]model.Message, error)
 
 // projectionAssembler is the one assembler the request boundary builds the
 // prefix of a request through: every segment of the prefix is a product of this
@@ -782,18 +779,16 @@ func (a *projectionAssembler) segment(produce requestSegment) {
 // assemble runs every declared segment in order and answers the prefix they
 // produce together. A refused segment refuses the assembly at that segment, so
 // no request is built over material that failed to render.
-func (a *projectionAssembler) assemble(ctx context.Context) ([]model.Message, []string, error) {
+func (a *projectionAssembler) assemble(ctx context.Context) ([]model.Message, error) {
 	var out []model.Message
-	var sources []string
 	for _, produce := range a.segments {
-		messages, faces, err := produce(ctx)
+		messages, err := produce(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		out = append(out, messages...)
-		sources = append(sources, faces...)
 	}
-	return out, sources, nil
+	return out, nil
 }
 
 // requestAssembly is one request boundary's assembly: the assembler that lays
@@ -829,17 +824,15 @@ func (a *requestAssembly) assemble(ctx context.Context) (agent.BoundaryView, err
 	if a.registered {
 		a.assembler.segment(a.projectedMainContext)
 	}
-	messages, sources, err := a.assembler.assemble(ctx)
+	messages, err := a.assembler.assemble(ctx)
 	if err != nil {
 		return agent.BoundaryView{}, err
 	}
 	view := agent.BoundaryView{
 		Messages:      messages,
-		Sources:       sources,
 		PromptVersion: a.promptVersion,
 		VisibleSkills: a.snapshot.visibleNames(a.loadedSkillNames()),
 	}
-	view = view.WithBudget(a.budgetWindow(), a.budgetReserve())
 	if skills := a.dynamicSkillBodies(); skills != "" {
 		view = view.WithDynamicSkills(skills)
 	}
@@ -847,24 +840,6 @@ func (a *requestAssembly) assemble(ctx context.Context) (agent.BoundaryView, err
 		view = view.WithEnvironmentBlock(environment)
 	}
 	return view, nil
-}
-
-// budgetWindow reports the provider context window the final request budget is
-// measured against: the physical capacity the declaration names as ContextWindow.
-// It is the sole gate source — a declaration naming none opens no gate, and the
-// replay window ReplayWindow drives folding alone, never standing in for it.
-func (a *requestAssembly) budgetWindow() int {
-	return a.snapshot.spec.ContextWindow
-}
-
-// budgetReserve reports the output allowance the input budget leaves: the output
-// limit the declaration names as MaxTokens, the same value decorate serves the
-// provider as GenerationConfig.MaxTokens. One declaration drives both, so the
-// budget never reserves room the provider was not told to leave for output. A
-// declaration naming no output limit reserves nothing, leaving the whole window
-// for input.
-func (a *requestAssembly) budgetReserve() int {
-	return a.snapshot.spec.MaxTokens
 }
 
 // dynamicSkillBodies renders the bodies the skill loads published, in
@@ -897,13 +872,12 @@ func (a *requestAssembly) dynamicEnvironment(context.Context) string {
 
 // fixedSystem reads the declared prompt and skill bodies afresh at this boundary
 // and contributes them as the leading system messages, in the structural order
-// the binding carries, each beside the input face it renders. The skill names it
-// read are kept beside the messages, so the loaded-skill segment never repeats a
-// body the fixed files already carry.
-func (a *requestAssembly) fixedSystem(ctx context.Context) ([]model.Message, []string, error) {
+// the binding carries. The skill names it read are kept beside the messages, so
+// the loaded-skill segment never repeats a body the fixed files already carry.
+func (a *requestAssembly) fixedSystem(ctx context.Context) ([]model.Message, error) {
 	snapshot, err := a.fixer.fixate(ctx, a.boundary.Binding.PromptSource)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var prompts, skillBodies []string
 	for _, fixed := range snapshot.Files {
@@ -922,16 +896,13 @@ func (a *requestAssembly) fixedSystem(ctx context.Context) ([]model.Message, []s
 		a.promptVersion = snapshot.Version
 	}
 	messages := make([]model.Message, 0, 2)
-	sources := make([]string, 0, 2)
 	if len(prompts) > 0 {
 		messages = append(messages, model.Message{Role: model.RoleSystem, Content: strings.Join(prompts, "\n\n")})
-		sources = append(sources, agent.BudgetFaceFixedPrompt)
 	}
 	if len(skillBodies) > 0 {
 		messages = append(messages, model.Message{Role: model.RoleSystem, Content: strings.Join(skillBodies, "\n\n")})
-		sources = append(sources, agent.BudgetFaceSkillBodies)
 	}
-	return messages, sources, nil
+	return messages, nil
 }
 
 // publishSkillBodies records the skill bodies a load already fixed for the
@@ -1123,8 +1094,8 @@ func skillLoadsOf(agent event.AgentID) []knowledge.LoadedSkill {
 // projectedMainContext contributes the replayed projection of the session chain
 // as the main context of the request: the window assembly of the registration
 // the chain fixed, bounded to the entries that already ended.
-func (a *requestAssembly) projectedMainContext(ctx context.Context) ([]model.Message, []string, error) {
-	return projectedSegment(ctx, a.run, a.sequence.projection, a.sequence.window, a.sequence.endedPrefix(), a.boundary.ProjectionBudget)
+func (a *requestAssembly) projectedMainContext(ctx context.Context) ([]model.Message, error) {
+	return projectedSegment(ctx, a.run, a.sequence.projection, a.sequence.window, a.sequence.endedPrefix())
 }
 
 // projectedSegment renders projected material under the window assembly: the
@@ -1143,23 +1114,22 @@ func (a *requestAssembly) projectedMainContext(ctx context.Context) ([]model.Mes
 // segment restores the pairing the wire requires before the request leaves:
 // every tool entry gains the tool_call_id its fact answers under beside the
 // assistant tool_calls message that issued the call (see restoreCallPairing).
-func projectedSegment(ctx context.Context, run *Run, projection *replay.ReplayProjection, window FoldWindow, prefix, override int) ([]model.Message, []string, error) {
+func projectedSegment(ctx context.Context, run *Run, projection *replay.ReplayProjection, window FoldWindow, prefix int) ([]model.Message, error) {
 	if projection == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
-	entries, err := projection.AssembleBudgetPrefix(ctx, projectionBudget(projection, window, prefix, override), prefix)
+	entries, err := projection.AssembleBudgetPrefix(ctx, projectionBudget(projection, window, prefix), prefix)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	messages := make([]model.Message, 0, len(entries))
-	sources := make([]string, 0, len(entries))
 	paired := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		role := model.Role(entry.StatedRole())
 		if role == "" {
 			filled, err := agent.RoleOf(entry.Type)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			role = filled
 		}
@@ -1168,37 +1138,23 @@ func projectedSegment(ctx context.Context, run *Run, projection *replay.ReplayPr
 			run.restoreCallPairing(ctx, &messages, &message, entry, paired)
 		}
 		messages = append(messages, message)
-		sources = append(sources, projectionSourceOf(entry.Type))
 	}
-	return messages, sources, nil
+	return messages, nil
 }
 
-// projectionSourceOf names the input face one presented projection entry
-// renders: the recovery hint has a face of its own, and every other projected
-// entry is history the request carries.
-func projectionSourceOf(entryType string) string {
-	if entryType == replay.ProjectionTypeRecoveryHint {
-		return agent.BudgetFaceRecoveryHint
-	}
-	return agent.BudgetFaceHistory
-}
-
-// projectionBudget reports the token budget one request presents its projected
-// material under. A window naming a positive model window presents under that
-// window's budget, so the budget keeps shaping presentation exactly as the
-// window's fold threshold shapes the fold: the two are separate identities of
-// one window. A window naming no tokens presents no bound at all: the budget is
-// measured from the material itself — every entry's kept original text, at the
-// packing ratio the assembly packs under — so the whole projection presents in
-// full and no entry degrades to a ticket the declaration never asked for. The
-// measure reads the original the projection keeps, never the view an assembly
-// shaped, because the view belongs to that assembly alone.
-func projectionBudget(projection *replay.ReplayProjection, window FoldWindow, prefix, override int) int {
-	if override > 0 {
-		return override
-	}
-	if window.MaxTokens > 0 {
-		return window.MaxTokens
+// projectionBudget reports the token bound one request presents its projected
+// material under. A positive ContextWindow is the declaration's assembly bound,
+// so the bound keeps shaping presentation exactly as the window's fold threshold
+// shapes the fold: the two are separate identities of one window. A zero
+// ContextWindow presents no bound at all: the measure comes from the material
+// itself — every entry's kept original text, at the packing ratio the assembly
+// packs under — so the whole projection presents in full and no entry degrades
+// to a ticket the declaration never asked for. The measure reads the original
+// the projection keeps, never the view an assembly shaped, because the view
+// belongs to that assembly alone.
+func projectionBudget(projection *replay.ReplayProjection, window FoldWindow, prefix int) int {
+	if window.ContextWindow > 0 {
+		return window.ContextWindow
 	}
 	entries := projection.Entries()
 	if prefix >= 0 && prefix < len(entries) {
@@ -1356,8 +1312,7 @@ func (r *Run) factOf(id event.EventID) (event.Event, bool) {
 // opens with a ticket is left as it stands, so a ticket the model imitated and
 // fed back is never doubled. An entry the budget presented as nothing states no
 // ticket either: the address is owed to material the request carries, and a
-// ticket alone would both promise a read of material the model never saw and
-// inflate the measured request past the budget the assembly just fitted it to.
+// ticket alone would promise a read of material the model never saw.
 func presentedProjectionContent(entry replay.ProjectionEntry) string {
 	content := entry.Content
 	if entry.Type == replay.ProjectionTypeHistorySummary && entry.Summary != "" {

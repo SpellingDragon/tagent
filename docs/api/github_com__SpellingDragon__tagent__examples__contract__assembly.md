@@ -14,9 +14,10 @@ func ExampleMessageSender()
 
 func ExampleSessionFolds()
     ExampleSessionFolds demonstrates the face a host fills for the age fold
-    plugin: the session of one commit, the projection and window that session
-    registered, and the filing of the judgment a fold answered — the plugin
-    holds no chain and no ledger of its own.
+    plugin: the chain of one commit, the projection and window that chain
+    registered, the checkpoint request a reached threshold asks for, and the
+    filing of the judgment a fold answered — the plugin holds no chain and no
+    ledger of its own.
 
 func ExampleSettleWake()
     ExampleSettleWake demonstrates the account the settle pump drives its turns

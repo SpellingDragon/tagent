@@ -253,6 +253,7 @@ func writeAutonomyDocument(t *testing.T, cfg autonomyDocument) string {
 	line("  local: { provider: openai, api_endpoint: " + strconvQuote(cfg.endpoint+"/v1") + ", api_key_env: " + autonomyAPIKeyEnv + " }")
 	line("agents:")
 	line("  tagent:")
+	line("    context_window: 32000")
 	line("    tools:")
 	for _, name := range cfg.tools {
 		line("      - { kind: tool, id: " + name + " }")
@@ -270,6 +271,7 @@ func writeAutonomyDocument(t *testing.T, cfg autonomyDocument) string {
 	}
 	if cfg.curator {
 		line("  meditator:")
+		line("    context_window: 32000")
 		line("    tools:")
 		line("      - { kind: tool, id: send }")
 		line("    memory: { type: localfile, path: " + strconvQuote(filepath.Join(cfg.root, "data")) + ", read_namespaces: [tagent] }")

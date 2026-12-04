@@ -223,13 +223,13 @@ func TestRequestCarriesProjectedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the runtime: %v", err)
 	}
-	chain := agent.RequestChain{PartitionID: 7, SessionID: event.SessionID("session-projection")}
-	if err := run.AttachReplay(chain, assembly.FoldWindow{MaxTokens: 100}, proj); err != nil {
+	chain := agent.RequestChain{Address: event.Address{SessionID: event.SessionID("session-projection")}}
+	if err := run.AttachReplay(chain, assembly.FoldWindow{ContextWindow: 100}, proj); err != nil {
 		t.Fatalf("AttachReplay: %v", err)
 	}
 	if _, err := run.Invoke(ctx, assembly.InvokeRequest{
 		InvocationID: "inv-projection-1",
-		Address:      event.Address{AgentID: "agent-a", SessionID: chain.SessionID},
+		Address:      event.Address{AgentID: "agent-a", SessionID: chain.Address.SessionID},
 		Input:        []model.Message{{Role: model.RoleUser, Content: "带投影的请求"}},
 	}); err != nil {
 		t.Fatalf("invoke the projected request: %v", err)
@@ -407,13 +407,13 @@ func TestProjectedContextKeepsItsFixedLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the runtime: %v", err)
 	}
-	chain := agent.RequestChain{PartitionID: 7, SessionID: event.SessionID("session-layout")}
-	if err := run.AttachReplay(chain, assembly.FoldWindow{MaxTokens: 100}, proj); err != nil {
+	chain := agent.RequestChain{Address: event.Address{SessionID: event.SessionID("session-layout")}}
+	if err := run.AttachReplay(chain, assembly.FoldWindow{ContextWindow: 100}, proj); err != nil {
 		t.Fatalf("AttachReplay: %v", err)
 	}
 	if _, err := run.Invoke(ctx, assembly.InvokeRequest{
 		InvocationID: "inv-layout",
-		Address:      event.Address{AgentID: "agent-a", SessionID: chain.SessionID},
+		Address:      event.Address{AgentID: "agent-a", SessionID: chain.Address.SessionID},
 		Input:        []model.Message{{Role: model.RoleUser, Content: "装配序的请求"}},
 	}); err != nil {
 		t.Fatalf("invoke the layout request: %v", err)

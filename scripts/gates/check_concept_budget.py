@@ -154,14 +154,20 @@ BASELINE = (
     # 认领、退回与消费回执；账面是一个账户的五种动作，拆窄口会把“同一账”切碎；
     # 窄口收敛留作后续，ratchet 警示保持可见）
     ("iface-methods", "assembly/settle_turn.go:SettleWake", 5),
+    # SessionFolds 4m（checkpoint-driven-retention 02.202 的用户冻结面，按名登记；四个方法
+    # 各是一次独立领域动作：认领事实所属会话链（SessionOf）、读出该链登记的投影与窗口
+    # （ProjectionOf）、在安静点请求一次 checkpoint（RequestCheckpoint）、把折叠判据归档成
+    # 压缩请求（FileCompressRequest）。四者共用一个完整地址面，拆窄口会让 checkpoint 请求
+    # 与判据归档绕开同一地址另立一条写路；冻结面不动，ratchet 警示保持可见）。
+    ("iface-methods", "assembly/age_fold.go:SessionFolds", 4),
     # S2 struct-fields — 43 项（observed=实测导出字段数）
     ("struct-fields", "tool/subagent/subagent.go:Definition", 10),
     # Declaration 6f（声明面本体）：组织声明=入口/代理/引用/基线/MCP 服务器代际/原始文档，MCP 面随 mcp_servers 声明下沉各成一格，拆开会让声明面出现影子结构。
     ("struct-fields", "api/config/config.go:Declaration", 6),
-    # AgentSpec 25f（声明面本体）：单个 agent 的声明格＝核心（身份/模型/引用/任务策略/回合预算）＋回放窗（replay_window）＋请求预算两字段（context_window 预算门唯一来源、max_tokens 输出限；导出是 YAML 解码前提，MUST NOT 退回未导出访问）＋折叠策略（compress_threshold/keep_recent_tasks）＋摘要预算（summary_budget_bytes，03 compression-configurable 引入：老段摘要的生成上限是声明格而非硬编码常数，与 compress_threshold 同是折叠策略的一格）＋采样三字段（temperature/thinking_enabled/reasoning_effort）＋熔断两镜（max_calls_per_response/long_context_tokens，单响应调用量与长上下文阈值，人审挂起式）＋ max_tool_iterations/environment_block ＋ memory/meditation/file/exec 四个域段平铺在同一格；这些键与 max_tool_iterations 同模式，是声明字段不是影子结构。
-    # runtime-recovery-ideal W3 按名抬升 24->25（03 compression-configurable 新增
-    # SummaryBudgetBytes：摘要预算必须由部署配置，硬编码常数不允许；M4 先例具名抬升）。
-    ("struct-fields", "api/config/config.go:AgentSpec", 25),
+    # AgentSpec 22f（声明面本体）：单个 agent 的声明格＝核心（身份/模型/引用/任务策略/回合预算）＋请求预算两字段（context_window 容量唯一来源、max_tokens 输出限；导出是 YAML 解码前提，MUST NOT 退回未导出访问）＋折叠策略（compress_threshold/keep_recent_tasks）＋采样三字段（temperature/thinking_enabled/reasoning_effort）＋熔断一镜（max_calls_per_response，单响应调用量上限，人审挂起式）＋ max_tool_iterations/environment_block ＋ memory/meditation/file/exec 四个域段平铺在同一格；这些键与 max_tool_iterations 同模式，是声明字段不是影子结构。
+    # checkpoint-driven-retention 01.101 退役回放窗、摘要预算与长上下文三段声明字段
+    # （折叠分母直接是 context_window），棘轮随字段减少 25->22。
+    ("struct-fields", "api/config/config.go:AgentSpec", 22),
     # MeditationSpec 6f：冥想运行声明本体，六个格分别是启用、节奏两格、提示、观察面与回流白名单，字段即声明形状。
     ("struct-fields", "api/config/config.go:MeditationSpec", 6),
     # event.ParsedMeta 9f（00.25 具名登记）：ParseEventMeta 的解析结果本体＝数据面，

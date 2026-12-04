@@ -1,11 +1,10 @@
 // 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 //
-// The execution-side storm fuses of the loop: one model response that issues
+// The execution-side storm fuse of the loop: one model response that issues
 // more tool calls than the loop's declaration admits is parked as one approval
-// batch instead of being dispatched, and both fuses — the per-response call cap
-// and the long-context threshold — park through this one code point, so neither
-// the direct drive nor a consumption segment carries a storm the other path
-// would have stopped.
+// batch instead of being dispatched, and the direct drive and a consumption
+// segment park through this one code point, so neither path carries a storm the
+// other would have stopped.
 //
 // A parked batch is neither truncated nor degraded: it is registered as one
 // attention question of the approval channel a human answers, the wait happens
@@ -18,7 +17,7 @@
 //   - MUST park one over-limit response as exactly one approval request, and answer every call of it with its own receipt.
 //   - MUST admit an approved batch whole and in the order the response issued it, with no call dropped.
 //   - MUST hold no model seat while a batch waits: the decision slot is vacated before the dispatch that parks it.
-//   - MUST NOT change anything when both limits stand at zero, so a loop beside no declaration admits exactly as it did before.
+//   - MUST NOT change anything when the limit stands at zero, so a loop beside no declaration admits exactly as it did before.
 package agent
 
 import (
@@ -31,7 +30,6 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
 
@@ -40,10 +38,6 @@ const (
 	// the documented production default: one percent of the storm the fuse was
 	// built for, and well above the peak of a healthy session.
 	DefaultResponseCallCap = 64
-	// DefaultLongContextTokens is the assembled prompt size past which a
-	// producer holds a response for approval, chosen where the model starts
-	// degrading on a long conversation.
-	DefaultLongContextTokens = 50_000
 	// approvalPollInterval is how often a parked batch reads its request back
 	// while it waits: frequent enough that a ruling lands without a delay a
 	// human notices, sparse enough that a batch parked for its whole validity
@@ -60,26 +54,15 @@ const (
 	// fuseRuleResponseCap names the per-response call cap in the rule block of
 	// the request an approver reads.
 	fuseRuleResponseCap = "response-call-cap"
-	// fuseRuleLongContext names the long-context threshold in that same block.
-	fuseRuleLongContext = "long-context"
-	// messageOverheadBytes is what one message costs beside its content: the
-	// role, the separators and the framing a provider renders around it. The
-	// figure is derived, never spelled twice: it is the request budget's
-	// registered per-message framing at the replay budget's registered packing
-	// ratio, so the two meters that charge it cannot drift apart.
-	messageOverheadBytes = budgetMessageOverheadTokens * replay.BudgetCharsPerToken
 )
 
-// FuseLimits is the execution-side fuse declaration of one loop: a member at
-// zero is its fuse off, so the zero declaration admits exactly what the runtime
-// admitted before the fuses existed.
+// FuseLimits is the execution-side fuse declaration of one loop: a cap at zero
+// is the fuse off, so the zero declaration admits exactly what the runtime
+// admitted before the fuse existed.
 type FuseLimits struct {
 	// CallCap bounds the tool calls one model response may admit without an
 	// approval.
 	CallCap int
-	// LongContextTokens is the assembled prompt size past which a response is
-	// held for approval whatever it issues.
-	LongContextTokens int
 }
 
 // constructedFuses is the declaration a loop is constructed beside: the
@@ -189,50 +172,31 @@ func (l *Loop) bookOf() ApprovalBook {
 }
 
 // callRuling is the ruling one response's tool calls are admitted under: the
-// number a response may issue on its own and the prompt size past which the
-// response is held however many calls it carries.
+// number a response may issue on its own.
 type callRuling struct {
 	// cap is the per-response call cap; zero admits every call.
 	cap int
-	// threshold is the long-context threshold; zero leaves that fuse off.
-	threshold int
-	// tokens is the approximate prompt size the ruling was read at.
-	tokens int
 }
 
 // rulingOf reads the ruling of one assembled request off the declaration of the
-// loop and the size of the request: the long-context fuse judges the request it
-// is about to run, because the usage of a response lands after the dispatch the
-// fuse has to rule.
-func (l *Loop) rulingOf(messages []model.Message) callRuling {
-	limits := l.fusesOf()
-	return callRuling{
-		cap:       limits.CallCap,
-		threshold: limits.LongContextTokens,
-		tokens:    approxPromptTokens(messages),
-	}
+// loop. The ruling is about the calls a response issues, never about the size of
+// the request it issued them in.
+func (l *Loop) rulingOf() callRuling {
+	return callRuling{cap: l.fusesOf().CallCap}
 }
 
 // fuseOver names the fuse that holds a response issuing the given number of
-// calls, or the empty rule when the response is admitted as it stands. The cap
-// is read first: a storm on a long conversation is held by the sharper of the
-// two limits, and the approver reads why it was held.
+// calls, or the empty rule when the response is admitted as it stands.
 func (r callRuling) fuseOver(calls int) string {
 	if r.cap > 0 && calls > r.cap {
 		return fuseRuleResponseCap
-	}
-	if r.threshold > 0 && r.tokens > r.threshold && calls > 1 {
-		return fuseRuleLongContext
 	}
 	return ""
 }
 
 // hold names the limit a parked batch was held by, in the words the receipt one
 // call is answered with carries.
-func (r callRuling) hold(fuse string) string {
-	if fuse == fuseRuleLongContext {
-		return fmt.Sprintf("the long-context threshold of %d", r.threshold)
-	}
+func (r callRuling) hold() string {
 	return fmt.Sprintf("the per-response cap of %d", r.cap)
 }
 
@@ -252,12 +216,10 @@ type batchItem struct {
 // digest is computed over, so a resend of the same calls names the same request
 // and a changed call never rides an old approval.
 type batchDoc struct {
-	Fuse         string      `json:"fuse"`
-	Calls        int         `json:"calls"`
-	Cap          int         `json:"cap,omitempty"`
-	Threshold    int         `json:"threshold,omitempty"`
-	PromptTokens int         `json:"prompt_tokens,omitempty"`
-	Items        []batchItem `json:"items"`
+	Fuse  string      `json:"fuse"`
+	Calls int         `json:"calls"`
+	Cap   int         `json:"cap,omitempty"`
+	Items []batchItem `json:"items"`
 }
 
 // parkedBatch is one response's batch as the dispatch registers it: the
@@ -275,8 +237,8 @@ type parkedBatch struct {
 }
 
 // parkedBatchOf builds the one request a response over its limit is registered
-// as: one item per call in the order the response issued them, the counts the
-// fuse ruled at, and the call identifiers listed beside the digest so the
+// as: one item per call in the order the response issued them, the count and the
+// cap the fuse ruled at, and the call identifiers listed beside the digest so the
 // approver can map the ruling back to the calls it answers.
 func parkedBatchOf(decision Decision, calls []model.ToolCall, ruling callRuling, fuse string) parkedBatch {
 	items := make([]batchItem, 0, len(calls))
@@ -289,12 +251,10 @@ func parkedBatchOf(decision Decision, calls []model.ToolCall, ruling callRuling,
 		ids = append(ids, call.ID)
 	}
 	doc := batchDoc{
-		Fuse:         fuse,
-		Calls:        len(calls),
-		Cap:          ruling.cap,
-		Threshold:    ruling.threshold,
-		PromptTokens: ruling.tokens,
-		Items:        items,
+		Fuse:  fuse,
+		Calls: len(calls),
+		Cap:   ruling.cap,
+		Items: items,
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
@@ -304,7 +264,7 @@ func parkedBatchOf(decision Decision, calls []model.ToolCall, ruling callRuling,
 		id:     batchApprovalIDPrefix + string(decision.DecisionID),
 		rule:   fuse,
 		doc:    raw,
-		reason: fmt.Sprintf("%s holds this response: %d tool calls and %d approximate prompt tokens; none of them runs until an approver answers, and an approved batch runs them all in the order the response issued them; call ids: %s", ruling.hold(fuse), len(calls), ruling.tokens, strings.Join(ids, ", ")),
+		reason: fmt.Sprintf("%s holds this response: %d tool calls; none of them runs until an approver answers, and an approved batch runs them all in the order the response issued them; call ids: %s", ruling.hold(), len(calls), strings.Join(ids, ", ")),
 	}
 }
 
@@ -403,7 +363,7 @@ func batchRefusalText(outcome batchOutcome, batch parkedBatch, calls int, ruling
 	case batchUnregistered:
 		return fmt.Sprintf("tagent: this batch of %d tool calls could not be registered for approval; this call was not dispatched", calls)
 	default:
-		return fmt.Sprintf("tagent: %s holds this response's %d tool calls for approval, but no approval channel is wired; this call was not dispatched", ruling.hold(batch.rule), calls)
+		return fmt.Sprintf("tagent: %s holds this response's %d tool calls for approval, but no approval channel is wired; this call was not dispatched", ruling.hold(), calls)
 	}
 }
 
@@ -426,28 +386,4 @@ func byClause(by string) string {
 		return ""
 	}
 	return " " + by
-}
-
-// approxPromptTokens approximates the prompt size of one assembled request as
-// its message bytes over the packing ratio the replay budget registers for the
-// whole process (replay.BudgetCharsPerToken): the usage of a response lands
-// after the dispatch the long-context fuse has to rule, so the fuse judges the
-// request it is about to send — the content, the reasoning, the tool identities
-// and the arguments the model issued, each beside the fixed overhead a provider
-// frames a message with. It is an approximation by construction and never a
-// token count a record carries.
-func approxPromptTokens(messages []model.Message) int {
-	bytes := 0
-	for _, msg := range messages {
-		bytes += len(msg.Content) + len(msg.ReasoningContent) + len(msg.ToolID) + len(msg.ToolName) + messageOverheadBytes
-		for _, part := range msg.ContentParts {
-			if part.Text != nil {
-				bytes += len(*part.Text)
-			}
-		}
-		for _, call := range msg.ToolCalls {
-			bytes += len(call.ID) + len(call.Function.Name) + len(call.Function.Arguments)
-		}
-	}
-	return bytes / replay.BudgetCharsPerToken
 }

@@ -116,12 +116,10 @@ const DefaultSegmentMaxBytes int64 = 64 << 10
 
 VARIABLES
 
-var ErrArchiveConfig = errors.New("memory: invalid archive declaration: a write-rights open pairs archive_root with a positive hot_log_max_bytes, and archive_max_age never precedes archive_root nor goes negative")
-    ErrArchiveConfig reports a half or invalid archive declaration at the
-    tier boundary: a write-rights open pairs archive_root with a positive
-    hot_log_max_bytes, a view holding no write rights names archive_root alone
-    as the archive it reads, and archive_max_age never precedes archive_root nor
-    goes negative.
+var ErrArchiveConfig = errors.New("memory: invalid archive declaration: archive_root never resolves to the storage root itself")
+    ErrArchiveConfig reports an archive root that resolves to the storage root
+    itself, at the tier boundary and at the engine open alike: an archive inside
+    the hot volume bounds one directory instead of the deployment.
 
 var ErrArchiveCorrupt = errors.New("memory: archive manifest is not readable as one generation")
     ErrArchiveCorrupt reports an archive whose statement this build cannot read:
@@ -130,10 +128,18 @@ var ErrArchiveCorrupt = errors.New("memory: archive manifest is not readable as 
     or digest do not match the statement, or a key domain the segments do not
     answer. The statement itself is damaged, so no read is served from a guess.
 
+var ErrArchiveMaintenancePending = errors.New("memory: archive maintenance of an earlier checkpoint batch is pending; retry the commit once the walk finishes")
+    ErrArchiveMaintenancePending reports a commit refused because the archive
+    maintenance of an earlier checkpoint batch is still pending: the values that
+    batch published stay published, the maintenance runs when the walk holding
+    the log open finishes, and the refused commit landed no key, so a caller
+    retries it rather than reading an outcome the storage cannot name.
+
 var ErrArchiveMissing = errors.New("memory: a segment the archive manifest states is absent")
-    ErrArchiveMissing reports a segment the manifest states whose bytes are
-    absent: the authority names an interval the archive does not hold, which is
-    never read as the empty archive a root without any manifest states.
+    ErrArchiveMissing reports a segment the manifest states whose final and
+    staged bytes are absent: the authority names an interval the archive does
+    not hold, which is never read as the empty archive a root without any
+    manifest states.
 
 var ErrBatchNotAtomic = errors.New("memory: this engine lands one key per call and cannot commit a batch whole")
     ErrBatchNotAtomic reports a commit of a batch carrying several keys
@@ -325,6 +331,22 @@ var ErrUnknownTier = errors.New("memory: unknown storage tier")
     ErrUnknownTier reports a storage config whose tier name matches no known
     tier.
 
+FUNCTIONS
+
+func ResolveArchiveRoot(path, explicit string) (string, error)
+    ResolveArchiveRoot reports the directory the sealed segments of one storage
+    root are archived under: the declared archive root, or the one the storage
+    root derives when the declaration names none.
+      - Both paths are made absolute and cleaned first, so a trailing slash,
+        a relative segment or any other spelling of one directory states the
+        same directory
+      - A declaration naming no root archives under `<path>.archive`, so the hot
+        volume stays bounded without a second key an operator must remember to
+        pair with the first
+      - A declared root that resolves to the storage root itself is refused as
+        ErrArchiveConfig: an archive inside the hot volume bounds one directory
+        instead of the deployment
+
 TYPES
 
 type AtomicStore interface {
@@ -374,6 +396,12 @@ func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error
     over it. A caller that wants to observe or fail commits opens the engine
     here, wraps it, and hands the wrapper back through StorageConfig.Engine:
     the wrapper is the same interface, so every engine takes the same injection.
+      - The journal tier is the one engine that carries an archive face,
+        so it is the one open that resolves the archive root: a config naming
+        none archives under `<root>.archive`, and a config naming the storage
+        root itself is refused as ErrArchiveConfig before any store opens
+      - The memory and file tiers hold no archive face, so they read no archive
+        key and resolve nothing
 
 type Batch struct {
 	// Puts are the entries the commit writes.
@@ -1128,14 +1156,15 @@ func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error)
         each retention policy on the tier's original store, so a read of a
         reference outside its registered window is named expired; a policy the
         config leaves unregistered keeps its references readable indefinitely
-      - The archive face is declared whole or not at all on an open holding
-        write rights: archive_root and a positive hot_log_max_bytes are set
-        together, archive_max_age is never negative and never declares a
-        window beside no root, and a half or invalid declaration is refused as
-        ErrArchiveConfig before any store opens
-      - An open holding no write rights declares archive_root alone as the
-        archive it reads: it needs no budget because it never cuts or moves a
-        segment, and the writer's pairing gate above never relaxes for it
+      - The archive face carries one declaration: an archive root that resolves
+        to the storage root itself is refused as ErrArchiveConfig at the engine
+        open, before any store opens over it. Sealing and maintenance need no
+        second key, because a commit carrying a checkpoint seals the interval
+        behind it and maintains the hot log in the same commit
+      - A config naming no archive root archives under `<root>.archive`,
+        because the engine open derives the root the same way for every caller:
+        the plan a declaration maps to and a caller opening the tier directly
+        archive in one place
 
 func (t *Tier) Close() error
     Close ends this tier's view of its backend: the segment store completes its

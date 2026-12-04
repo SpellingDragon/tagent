@@ -388,6 +388,7 @@ func crossSymptomHostDocument(root, endpoint string) string {
 	b.WriteString("    model: " + crossSymptomPeerModel + "\n")
 	b.WriteString("  " + crossSymptomMeditatorAgent + ":\n")
 	b.WriteString("    model: " + crossSymptomMeditatorModel + "\n")
+	b.WriteString("    context_window: 32000\n")
 	b.WriteString("    tools:\n")
 	b.WriteString("      - { kind: tool, id: " + crossSymptomToolSend + " }\n")
 	b.WriteString("    memory: { type: localfile, path: " + root + ", read_namespaces: [" + crossSymptomEntryAgent + ", " + crossSymptomPeerAgent + "] }\n")

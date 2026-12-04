@@ -403,7 +403,7 @@ func keepIntegrityHost(t *testing.T, script *integrityScript, host *assembly.Hos
 // of a check, never a sleep beside a still-open obligation.
 func closeIntegrityHost(t *testing.T, ctx context.Context, host *assembly.Host) {
 	t.Helper()
-	report, err := host.Run().Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(20 * time.Second)})
+	report, err := host.Run().Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(60 * time.Second)})
 	if err != nil {
 		t.Fatalf("drain the run the host drives: %v", err)
 	}

@@ -342,10 +342,10 @@ type invariantLoopChains struct {
 func (c *invariantLoopChains) face(_ context.Context, boundary RequestBoundary) (BoundaryView, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.chains = append(c.chains, boundary.Chain.SessionID)
+	c.chains = append(c.chains, boundary.Chain.Address.SessionID)
 	return BoundaryView{Messages: []model.Message{{
 		Role:    model.RoleSystem,
-		Content: "prefix-" + string(boundary.Chain.SessionID),
+		Content: "prefix-" + string(boundary.Chain.Address.SessionID),
 	}}}, nil
 }
 
@@ -569,7 +569,6 @@ func watchConsumerLog(tb testing.TB, logger trpclog.Logger) {
 // TestConsumerObservation checks the consumer face of the observation bypass.
 // - one drive renders a start line carrying the address and the ready count, and an end line carrying the decision count and the terminal
 // - every decision the drive consumes renders one line carrying its terminal and the number of calls the decision admitted
-// - a declaration that names no provider window renders one gate-closed fact, so the untrimmed request is observable
 // - the consumer face writes nothing at INFO, so the bounded stream stays with turn boundaries and model requests
 // - a logger that fails does not end the drive
 // 契约: docs/wiki/agent/execution-generations.md#turn-outcome
@@ -600,14 +599,11 @@ func TestConsumerObservation(t *testing.T) {
 		if !logger.mentions("debug", "consumer decision", "invocation=invocation-1", "terminal=completed", "calls=0", "closing=false") {
 			t.Fatalf("debug lines = %v, want the decision line of the one answer", logger.at("debug"))
 		}
-		if !logger.mentions("debug", "request budget gate closed", "invocation=invocation-1", "provider_window=0") {
-			t.Fatalf("debug lines = %v, want the gate-closed fact of a declaration naming no budget", logger.at("debug"))
-		}
 		if !logger.mentions("debug", "consumer drive end", "invocation=invocation-1", "decisions=1", "terminal=completed", "failed=false") {
 			t.Fatalf("debug lines = %v, want the end line of the drive", logger.at("debug"))
 		}
-		if lines := logger.at("debug"); len(lines) != 4 {
-			t.Fatalf("debug lines = %v, want one start, one gate fact, one decision and one end", lines)
+		if lines := logger.at("debug"); len(lines) != 3 {
+			t.Fatalf("debug lines = %v, want one start, one decision and one end", lines)
 		}
 		if lines := logger.at("info"); len(lines) != 1 || !logger.mentions("info", "model response", "terminal=completed") {
 			t.Fatalf("info lines = %v, want the one bounded model-response line and no consumer line above DEBUG", lines)

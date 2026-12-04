@@ -102,7 +102,7 @@ func TestProjectionReplayAndBudget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("assemble the runtime: %v", err)
 		}
-		if err := run.AttachReplay(agent.RequestChain{PartitionID: session.PartitionID, SessionID: session.SessionID}, assembly.FoldWindow{MaxTokens: 100}, proj); err != nil {
+		if err := run.AttachReplay(agent.RequestChain{Address: event.Address{SessionID: session.SessionID}}, assembly.FoldWindow{ContextWindow: 100}, proj); err != nil {
 			t.Fatalf("AttachReplay: %v", err)
 		}
 		if _, err := run.Invoke(ctx, assembly.InvokeRequest{
@@ -141,7 +141,7 @@ func TestProjectionReplayAndBudget(t *testing.T) {
 		if !sawInput || !sawPlan || !sawTool {
 			t.Fatalf("role mapping = input:%v plan:%v tool:%v, want the frozen types mapped onto user/assistant/tool", sawInput, sawPlan, sawTool)
 		}
-		if err := run.AttachReplay(agent.RequestChain{PartitionID: session.PartitionID}, assembly.FoldWindow{MaxTokens: 100}, proj); !errors.Is(err, agent.ErrRequestChainSessionRequired) {
+		if err := run.AttachReplay(agent.RequestChain{Address: event.Address{AgentID: "agent-a"}}, assembly.FoldWindow{ContextWindow: 100}, proj); !errors.Is(err, agent.ErrRequestChainSessionRequired) {
 			t.Fatalf("sessionless registration error = %v, want ErrRequestChainSessionRequired", err)
 		}
 	})

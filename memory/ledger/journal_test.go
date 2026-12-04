@@ -3567,3 +3567,166 @@ func TestCommitBarrierMeasurementNamesItsPhase(t *testing.T) {
 		}
 	})
 }
+
+// TestExistingJournalSealsWholeAndMovesOnNextCheckpoint pins the root whose journal predates every cut.
+//   - the root first writes one open log of ordinary commits, with no sealed interval and no archive statement beside it
+//   - the first checkpoint batch seals that whole interval into one segment stating every commit the root wrote, and moves nothing
+//   - the second checkpoint batch moves the interval into the archive the root derives by default
+//   - the hot root keeps the newest sealed interval and its open log beside that statement
+//   - a store reopened on the same derivation reads the earliest key from the archive with the bytes its commit wrote
+//
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
+func TestExistingJournalSealsWholeAndMovesOnNextCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "store")
+	hotDir := filepath.Join(root, kvDirName)
+	archiveRoot := root + archiveDirSuffix
+	opened, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open the journal store over %s: %v", root, err)
+	}
+	store, ok := opened.(*journalKV)
+	if !ok {
+		t.Fatalf("the journal store opened as %T, want the journal view", opened)
+	}
+	t.Cleanup(func() { store.Close() })
+	if derived := filepath.Clean(store.archive.root); derived != filepath.Clean(archiveRoot) {
+		t.Fatalf("the store archives under %q, want the derived default %q", derived, archiveRoot)
+	}
+
+	writes := []Pair{
+		{Key: "1:evt:fact:earliest", Value: []byte("the earliest value")},
+		{Key: "1:evt:fact:middle", Value: []byte("the middle value")},
+		{Key: "1:evt:fact:latest", Value: []byte("the latest value")},
+	}
+	for _, put := range writes {
+		if err := store.Commit(ctx, Batch{Puts: []Pair{put}}); err != nil {
+			t.Fatalf("commit %q ahead of any cut: %v", put.Key, err)
+		}
+	}
+	if segments := readSealedSegmentsForTest(t, hotDir); len(segments) != 0 {
+		t.Fatalf("the root states %d sealed segment(s) ahead of its first cut, want the open log alone", len(segments))
+	}
+	if _, err := os.Stat(filepath.Join(hotDir, journalFileName)); err != nil {
+		t.Fatalf("the root holds no open log ahead of its first cut: %v", err)
+	}
+	if _, found, err := readArchiveManifest(archiveRoot); err != nil || found {
+		t.Fatalf("the archive states found=%v err=%v ahead of the first cut, want nothing moved", found, err)
+	}
+
+	firstCut := Pair{Key: "checkpoint:1:501", Value: []byte("cut one")}
+	if err := store.Commit(ctx, Batch{Puts: []Pair{firstCut}}); err != nil {
+		t.Fatalf("commit the first checkpoint: %v", err)
+	}
+	writes = append(writes, firstCut)
+	segments := readSealedSegmentsForTest(t, hotDir)
+	if len(segments) != 1 {
+		t.Fatalf("the first cut states %d sealed segment(s), want the one interval it closed", len(segments))
+	}
+	sealed := segments[0]
+	wantPath := filepath.Join(hotDir, journalSegmentDirName, journalSegmentNameOf(1))
+	if sealed.id != 1 || sealed.path != wantPath {
+		t.Fatalf("the first cut sealed id=%d at %q, want %q", sealed.id, sealed.path, wantPath)
+	}
+	if sealed.firstSeq != 1 || sealed.lastSeq != 4 {
+		t.Fatalf("the sealed interval spans the commits %d..%d, want the four the root wrote before the cut", sealed.firstSeq, sealed.lastSeq)
+	}
+	entries, err := sealedSegmentIndexOf(sealed)
+	if err != nil {
+		t.Fatalf("read the index of the sealed interval: %v", err)
+	}
+	for _, put := range writes {
+		if _, located := entries[put.Key]; !located {
+			t.Fatalf("the sealed interval locates no frame for %q, want every key the open log held", put.Key)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(hotDir, journalFileName)); err != nil {
+		t.Fatalf("the first cut left no open log beside its segment: %v", err)
+	}
+	if _, found, err := readArchiveManifest(archiveRoot); err != nil || found {
+		t.Fatalf("the first cut states found=%v err=%v in the archive, want the interval it closed left hot", found, err)
+	}
+	if names := sealedSegmentsOf(t, archiveRoot); len(names) != 0 {
+		t.Fatalf("the archive directory holds %v after the first cut, want nothing moved", names)
+	}
+
+	later := Pair{Key: "1:evt:fact:after", Value: []byte("the later value")}
+	if err := store.Commit(ctx, Batch{Puts: []Pair{later}}); err != nil {
+		t.Fatalf("commit %q after the first cut: %v", later.Key, err)
+	}
+	writes = append(writes, later)
+	secondCut := Pair{Key: "checkpoint:1:502", Value: []byte("cut two")}
+	if err := store.Commit(ctx, Batch{Puts: []Pair{secondCut}}); err != nil {
+		t.Fatalf("commit the second checkpoint: %v", err)
+	}
+	writes = append(writes, secondCut)
+	if names := sealedSegmentsOf(t, hotDir); len(names) != 1 || names[0] != journalSegmentNameOf(2) {
+		t.Fatalf("the hot root keeps %v, want the newest sealed interval alone", names)
+	}
+	hot := readSealedSegmentsForTest(t, hotDir)
+	if hot[0].id != 2 || hot[0].firstSeq != 5 || hot[0].lastSeq != 6 {
+		t.Fatalf("the hot interval is id=%d spanning %d..%d, want the commits the second cut closed",
+			hot[0].id, hot[0].firstSeq, hot[0].lastSeq)
+	}
+	if _, err := os.Stat(filepath.Join(hotDir, journalFileName)); err != nil {
+		t.Fatalf("the second cut left no open log beside its segment: %v", err)
+	}
+	manifest, found, err := readArchiveManifest(archiveRoot)
+	if err != nil || !found {
+		t.Fatalf("the second cut states found=%v err=%v in the archive, want the interval it moved", found, err)
+	}
+	if len(manifest.Segments) != 1 {
+		t.Fatalf("the archive states %d segment(s), want the one interval older than the newest cut", len(manifest.Segments))
+	}
+	moved := manifest.Segments[0]
+	if moved.SegmentID != journalSegmentLabelOf(1) {
+		t.Fatalf("the archive states segment %q, want the interval the first cut sealed", moved.SegmentID)
+	}
+	if moved.Cut.Partition != 1 || moved.Cut.Seq != 501 {
+		t.Fatalf("the archive states the cut partition=%d seq=%d, want the commit that sealed the interval",
+			moved.Cut.Partition, moved.Cut.Seq)
+	}
+	if moved.OffsetMap.FirstSeq != 1 || moved.OffsetMap.LastSeq != 4 {
+		t.Fatalf("the archive states the commits %d..%d, want the whole interval the open log held",
+			moved.OffsetMap.FirstSeq, moved.OffsetMap.LastSeq)
+	}
+	if _, err := os.Stat(archiveSegmentPathOf(archiveRoot, moved.SegmentID)); err != nil {
+		t.Fatalf("the archive states segment %q but holds no such file: %v", moved.SegmentID, err)
+	}
+	if names := sealedSegmentsOf(t, archiveRoot); len(names) != 1 || names[0] != journalSegmentNameOf(1) {
+		t.Fatalf("the archive directory holds %v, want the one segment the manifest states", names)
+	}
+	if value, held := readOne(t, store, writes[0].Key); !held || !bytes.Equal(value, writes[0].Value) {
+		t.Fatalf("the live read of %q = (%q, %t), want the bytes its commit wrote", writes[0].Key, value, held)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close the writer: %v", err)
+	}
+
+	reopened, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("reopen the store on the derived archive root: %v", err)
+	}
+	view, ok := reopened.(*journalKV)
+	if !ok {
+		t.Fatalf("the reopened store is %T, want the journal view", reopened)
+	}
+	t.Cleanup(func() { view.Close() })
+	if derived := filepath.Clean(view.archive.root); derived != filepath.Clean(archiveRoot) {
+		t.Fatalf("the reopened store archives under %q, want the derived default %q", derived, archiveRoot)
+	}
+	view.mu.Lock()
+	_, resident := view.resident.get(writes[0].Key)
+	_, heldHot, hotErr := view.log.read(writes[0].Key)
+	view.mu.Unlock()
+	if resident || heldHot || hotErr != nil {
+		t.Fatalf("the reopened root holds %q resident=%t hot=%t err=%v, want it read from the moved interval",
+			writes[0].Key, resident, heldHot, hotErr)
+	}
+	for _, put := range writes {
+		value, held := readOne(t, reopened, put.Key)
+		if !held || !bytes.Equal(value, put.Value) {
+			t.Fatalf("the reopened read of %q = (%q, %t), want the bytes its commit wrote", put.Key, value, held)
+		}
+	}
+}

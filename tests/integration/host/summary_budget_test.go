@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -15,14 +14,7 @@ import (
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
-// declaredSummaryBudget is the summary budget the consumer anchors declare: half
-// the policy default, so a summary that answers the declaration is shorter than
-// one that answers the default.
-const declaredSummaryBudget = 1024
-
-// longSummaryAnswer is the gist the scripted model answers a band summary with:
-// longer than the declared budget, so a summary that carries it whole answers a
-// bound other than the declared one.
+// longSummaryAnswer is the gist the scripted model answers a band summary with.
 var longSummaryAnswer = strings.Repeat("[10-20 08:00|gen:?] the settled line of the band\n", 60)
 
 // historySummaryProducts reports the history-summary products one session chain
@@ -39,14 +31,12 @@ func historySummaryProducts(t *testing.T, run *assembly.Run, session event.Sessi
 	return out
 }
 
-// TestCompressionSummaryObeysTheDeclaredBudget anchors the declared summary budget over the assembled runtime.
-//   - declaration: a declaration naming summary_budget_bytes hands that bound to the fold
-//   - instruction: the fold's instruction states the declared bound
-//   - product: the product the execution files carries at most that many bytes
-//   - answer kept: the product still carries the model answer rather than the mechanical form
+// TestCompressionSummaryRecordsTheModelAnswer anchors the assembled summary path.
+//   - the model answer is recorded whole rather than cut to a retired byte budget
+//   - the product still carries the model answer rather than the mechanical form
 //
 // 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-func TestCompressionSummaryObeysTheDeclaredBudget(t *testing.T) {
+func TestCompressionSummaryRecordsTheModelAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	provider := &entryModel{name: "model-a", answer: func(*model.Request) *model.Response {
@@ -55,10 +45,9 @@ func TestCompressionSummaryObeysTheDeclaredBudget(t *testing.T) {
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:                 "agent-a",
-			Model:              "model-a",
-			ReplayWindow:       100,
-			SummaryBudgetBytes: declaredSummaryBudget,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: 100,
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
@@ -67,32 +56,26 @@ func TestCompressionSummaryObeysTheDeclaredBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the runtime: %v", err)
 	}
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-summary-budget"}
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-summary"}
 	for turn := 0; turn < 8; turn++ {
 		commitCompressTurn(t, ctx, run, addr, turn)
 	}
 	summaries := historySummaryProducts(t, run, addr.SessionID)
 	if len(summaries) == 0 {
-		t.Fatal("the executed fold filed no history summary, so the declared budget was never read")
+		t.Fatal("the executed fold filed no history summary")
 	}
-	stated := false
+	asked := false
 	for _, request := range provider.recorded() {
-		if _, summary := bandSummaryRequestMaterial(request); !summary {
-			continue
-		}
-		if strings.Contains(request.Messages[0].Content, fmt.Sprintf("within %d bytes", declaredSummaryBudget)) {
-			stated = true
+		if _, summary := bandSummaryRequestMaterial(request); summary {
+			asked = true
 		}
 	}
-	if !stated {
-		t.Fatalf("no band summary request stated the declared %d-byte bound", declaredSummaryBudget)
+	if !asked {
+		t.Fatal("the fold asked no band summary")
 	}
 	for _, summary := range summaries {
-		if len(summary.Text) > declaredSummaryBudget {
-			t.Fatalf("history summary carries %d bytes, want at most the declared %d", len(summary.Text), declaredSummaryBudget)
-		}
-		if !strings.HasPrefix(summary.Text, "[10-20 08:00|gen:?] the settled line of the band") {
-			t.Fatalf("history summary = %q, want the model answer cut to the declared bound rather than the mechanical form", summary.Text)
+		if strings.TrimSpace(summary.Text) != strings.TrimSpace(longSummaryAnswer) {
+			t.Fatalf("history summary = %q, want the model answer recorded whole", summary.Text)
 		}
 	}
 }
@@ -123,7 +106,7 @@ func TestCompressionSummaryAsksTheLeaseModel(t *testing.T) {
 	}
 	decl := &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 100}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 100}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
 		"agent-a": {Model: contributed},

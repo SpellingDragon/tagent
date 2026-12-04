@@ -237,9 +237,9 @@ var (
 // shape is mirrored here: the face crosses built-in, event, model and state
 // types only.
 var (
-	_ = RequestChain{PartitionID: 0, SessionID: ""}
+	_ = RequestChain{Address: event.Address{AgentID: "", SessionID: ""}}
 
-	_ = RequestBoundary{Agent: "", Chain: RequestChain{PartitionID: 0, SessionID: ""}, Binding: state.AgentBinding{}, FinalRound: false}
+	_ = RequestBoundary{Agent: "", Chain: RequestChain{Address: event.Address{AgentID: "", SessionID: ""}}, Binding: state.AgentBinding{}, FinalRound: false}
 
 	_ = BoundaryView{Messages: []model.Message{}, PromptVersion: "", VisibleSkills: []string{}}
 

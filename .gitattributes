@@ -1,2 +1,7 @@
 openspec/changes/archive/2026-11-25-bounded-hot-log/acceptance/mutations/*.diff -whitespace
 openspec/changes/archive/2026-11-25-bounded-hot-log/acceptance/closure.tsv -whitespace
+openspec/changes/checkpoint-driven-retention/acceptance/mutations/*.diff -whitespace
+openspec/changes/checkpoint-driven-retention/acceptance/closure.tsv -whitespace
+openspec/changes/checkpoint-driven-retention/changes/*/acceptance/closure.tsv -whitespace
+openspec/changes/checkpoint-driven-retention/acceptance/verification/f1-spec-budget-diff.txt -whitespace
+openspec/changes/checkpoint-driven-retention/acceptance/baseline/** -whitespace

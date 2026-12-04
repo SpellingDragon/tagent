@@ -1,0 +1,11 @@
+--- a/scripts/gates/check_window_bounds.py
++++ b/scripts/gates/check_window_bounds.py
+@@ -292,7 +292,7 @@
+             continue
+         if not (bound.get("reason") or "").strip():
+             errors.append("%s: entry carries no reason" % name)
+-        if name not in frozen:
++        if name not in frozen and raises:
+             raise_entry = raises.get(name)
+             if raise_entry is None:
+                 errors.append(

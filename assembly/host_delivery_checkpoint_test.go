@@ -14,6 +14,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 )
@@ -179,6 +180,35 @@ func TestDeliverySettlementAndCheckpointConcurrent(t *testing.T) {
 	}
 }
 
+// TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut pins that session cuts bound delivery replay without a framework cut.
+//
+// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
+func TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut(t *testing.T) {
+	addr := deliveryTestAddress("session-cut-delivery")
+	partition := memory.PartitionIDFromName(string(addr.AgentID))
+	run := &Run{
+		sites: map[event.Address]bool{addr: true},
+		sessionCuts: map[anchorSlot]event.CheckpointOffset{
+			{partition: partition, session: addr.SessionID}:      {partition: 3, partition + 1: 8},
+			{partition: partition + 1, session: "session-other"}: {partition: 2, partition + 1: 7},
+		},
+	}
+	cut := run.deliveryReplayCut()
+	if cut == nil {
+		t.Fatal("a boot beside session cuts and no framework cut replayed the whole delivery history")
+	}
+	if got, want := cut[partition], int64(2); got != want {
+		t.Fatalf("delivery replay cut at partition %d = %d, want the conservative minimum %d", partition, got, want)
+	}
+	if got, want := cut[partition+1], int64(7); got != want {
+		t.Fatalf("delivery replay cut at partition %d = %d, want the conservative minimum %d", partition+1, got, want)
+	}
+	run.sites[event.Address{AgentID: "agent-b", SessionID: "session-uncovered"}] = true
+	if cut := run.deliveryReplayCut(); cut != nil {
+		t.Fatalf("a session without its own cut bounded delivery replay to %v, want the whole history", cut)
+	}
+}
+
 // TestDeliverySliceStatesTheAccountUnderTheDeclarationLock pins the lock a cut and a declaration share.
 //   - a chain the account has never seen enters it while the whole account is stated, and under -race an unlocked read of the count is reported
 //
@@ -254,7 +284,9 @@ func TestCheckpointCarriesOpenObligationAcrossFold(t *testing.T) {
 		t.Fatalf("state the open obligation: %v", err)
 	}
 	host.parkHeld(identity, delivery, heldAt)
+	host.deliveryBackoff = time.Hour
 	host.retryConsumer().schedule(identity, delivery, 1)
+	deliveryTestStopRetries(host)
 	commitWindowTurns(t, ctx, first, addr, 12)
 	if count := countFoldProducts(t, ctx, first); count == 0 {
 		t.Fatal("the fixture folded nothing, so the open obligation was never carried across a fold")
@@ -294,7 +326,6 @@ func TestCheckpointCarriesOpenObligationAcrossFold(t *testing.T) {
 	if !attempted {
 		t.Fatalf("the checkpoint states the attempts %+v, want the redrive the account still owes", wire.Attempts)
 	}
-	deliveryTestStopRetries(host)
 	if _, err := first.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(20 * time.Second)}); err != nil {
 		t.Fatalf("close the process that folded beside the obligation: %v", err)
 	}

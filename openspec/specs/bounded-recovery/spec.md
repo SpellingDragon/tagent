@@ -101,7 +101,7 @@
 
 boot 验收锚 SHALL 暴露并断言四真量：`journalBytes`（开档解码读入的 journal 字节）、`indexEntries`（常驻索引规模；MUST NOT 用全史事件计数标量替代）、`durableLoadCount`（一次 load 五个前缀读入键数之和）、`wallClock`（真实 boot 入口一次装配的墙钟）。四量名与语义 SHALL 是共享面冻结契约（一级 design 的裁定），由本能力定义，其余域消费转绿。
 
-boot 验收 SHALL NOT 以正文计数作为有界性判据；正文计数只 SHALL 作观测量记录。`journalBytes` SHALL 是开档读入量而非 journal 磁盘厚度，SHALL NOT 复用 append 偏移。journal 磁盘厚度 SHALL 按部署形态分别记账：满足 `hot-log-bounds` [C1] 全部条件的部署，其热卷厚度 SHALL 有界于保留窗，归档卷厚度随历史增长并显式声明；未声明归档的部署，其厚度增长 SHALL 显式声明。任一形态下 MUST NOT 以厚度变小充当有界判据，MUST NOT 以归档增长替代热卷有界。`indexEntries` SHALL 与链索引分母分立：分母恒随历史增长，`indexEntries` SHALL 有界于存活键集＋尾。
+boot 验收 SHALL NOT 以正文计数作为有界性判据；正文计数只 SHALL 作观测量记录。`journalBytes` SHALL 是开档读入量而非 journal 磁盘厚度，SHALL NOT 复用 append 偏移。journal 磁盘厚度 SHALL 按部署形态分别记账：满足 `hot-log-bounds`「封段随 checkpoint 批且热窗保留一代」条件的部署（每个成功返回的 checkpoint 批之后热卷恒为一个封段加开段，维护 pending 时该批以 `ErrCommitUncertain` 回报、后续普通提交以 `ErrArchiveMaintenancePending` 具名拒绝），其热卷厚度 SHALL 有界于保留窗，归档卷厚度随历史增长并显式声明；未声明归档的部署，其厚度增长 SHALL 显式声明。任一形态下 MUST NOT 以厚度变小充当有界判据，MUST NOT 以归档增长替代热卷有界。`indexEntries` SHALL 与链索引分母分立：分母恒随历史增长，`indexEntries` SHALL 有界于存活键集＋尾。
 
 开档 SHALL NOT 全量预扫归档卷：稳态归档段与归档段索引 SHALL 读时校验，开档只 SHALL 校验结构与字节数；崩溃残留仍有已陈述热副本或待收缩 journal 前缀时，删除最后良好副本前 SHALL 对对应段／索引补验摘要，且 MUST NOT 扫描既有归档代。完整性校验与索引重建 SHALL 有界于热窗；MUST NOT 以段头自述摘要替代实算。归档段在校验失败时 SHALL 于读时或删除前具名拒绝。
 
@@ -130,8 +130,8 @@ boot 验收 SHALL NOT 以正文计数作为有界性判据；正文计数只 SHA
 
 #### Scenario: 归档形态的厚度记账
 
-- **WHEN** 满足 `hot-log-bounds` [C1] 全部条件的部署在多代写入后开档
-- **THEN** 热卷厚度 SHALL 有界于保留窗（[C1] 条件），归档卷厚度 SHALL 随代增长并被显式声明为已接受成本
+- **WHEN** 满足 `hot-log-bounds`「封段随 checkpoint 批且热窗保留一代」条件的部署在多代写入后开档
+- **THEN** 热卷厚度 SHALL 有界于保留窗（每个成功返回的 checkpoint 批之后热卷恒为一个封段加开段），归档卷厚度 SHALL 随代增长并被显式声明为已接受成本
 - **AND** 该增长 MUST NOT 被报成热卷有界，热卷厚度变小也 MUST NOT 被报成开档有界
 
 #### Scenario: 开档不预扫归档卷

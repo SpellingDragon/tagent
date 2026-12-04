@@ -167,7 +167,6 @@ func TestArchiveReadsBypassResidentAndSegmentCaches(t *testing.T) {
 	root, archiveRoot := t.TempDir(), t.TempDir()
 	cfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
 	cfg.ArchiveRoot = archiveRoot
-	cfg.HotLogMaxBytes = 1
 	writer, err := OpenTier(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open the archive-backed writer: %v", err)
@@ -243,7 +242,6 @@ func TestCheckpointSliceReadsArchivedBodyByIdentity(t *testing.T) {
 	root, archiveRoot := t.TempDir(), t.TempDir()
 	cfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
 	cfg.ArchiveRoot = archiveRoot
-	cfg.HotLogMaxBytes = 1
 	writer, err := OpenTier(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open the archive-backed writer: %v", err)
@@ -313,7 +311,7 @@ func TestCheckpointSliceReadsArchivedBodyByIdentity(t *testing.T) {
 		return key
 	}
 	commitCheckpoint(1)
-	commit(event.EventID("checkpoint-filler"), event.TypeExternalInput, 3, 1001, []byte("over budget"))
+	commit(event.EventID("checkpoint-filler"), event.TypeExternalInput, 3, 1001, []byte("between cuts"))
 	latestCheckpoint := commitCheckpoint(3)
 
 	manifest, found, err := readArchiveManifest(archiveRoot)

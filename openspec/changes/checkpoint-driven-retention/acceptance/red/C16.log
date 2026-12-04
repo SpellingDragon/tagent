@@ -1,0 +1,14 @@
+command: bash -c 'go test ./memory/ledger -run "TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred|TestCommitDuringPendingMaintenanceIsRejectedByName" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./memory/ledger ./assembly && go test ./memory/ledger -run 'TestCheckpointBatchSealsWithoutBudget|TestArchiveMovesAllButNewestSealedInterval|TestOrdinaryIndexedKeyDoesNotSealSegment|TestSealFailureKeepsCommittedValuePublished|TestCutCommitMaintainsLiveJournal|TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred|TestCommitDuringPendingMaintenanceIsRejectedByName' -count=1 -v && go test ./assembly -run '^TestCommitCutDrivesArchiveAndShrink$|^TestHotLogPlateausAcrossGenerationsAndOldFactsStayReadable$|^TestSegmentRotationSealsAfterACutCommit$|^TestRecoveryEntriesPreserveStateAndObligations$|^TestBootQuantityProbesReadTheRealBoot$|^TestSymptomAnchorBootCostFlatAcrossGenerations$' -count=1 -v`，且 `git grep -n -w -E 'hotLogMaxBytes|cutRequested|hotOverBudget|archiveMovableAt|HotLogMaxBytes|ArchiveMaxAge|HotLogCutRequested|HotLogOverBudget' -- 'memory/ledger/*.go' 'assembly/checkpoint.go'` 非测试零命中；α⁺ `TestCheckpointBatchSealsWithoutBudget`（新增）、`TestArchiveMovesAllButNewestSealedInterval`（新增）、`TestCommitCutDrivesArchiveAndShrink`（既有，改写）；α⁻ `TestSealFailureKeepsCommittedValuePublished`（封段失败值仍已发布并报 `ErrCommitUncertain`）、`TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred`（新增）、`TestCommitDuringPendingMaintenanceIsRejectedByName`（新增；pending 期间普通 Commit 具名拒绝）；αᶜ `TestCutCommitMaintainsLiveJournal`（改写为“checkpoint 批封段并在同一提交内完成搬迁与收缩”）
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred
+    journal_kv_test.go:1022: the deferred cut commit = <nil>, want ErrCommitUncertain instead of a success
+--- FAIL: TestCheckpointCommitDoesNotReportSuccessWhileMaintenanceDeferred (0.46s)
+=== RUN   TestCommitDuringPendingMaintenanceIsRejectedByName
+    journal_kv_test.go:1076: the cut that deferred its maintenance = <nil>, want ErrCommitUncertain
+--- FAIL: TestCommitDuringPendingMaintenanceIsRejectedByName (0.36s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/memory/ledger	1.052s
+FAIL
+1 failed

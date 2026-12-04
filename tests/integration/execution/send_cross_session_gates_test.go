@@ -506,6 +506,7 @@ func gateHostDocument(root, endpoint string) string {
 	b.WriteString("      - { kind: tool, id: " + gateToolSend + " }\n")
 	b.WriteString("  " + gateMeditatorAgent + ":\n")
 	b.WriteString("    model: " + gateMeditatorModel + "\n")
+	b.WriteString("    context_window: 32000\n")
 	b.WriteString("    tools:\n")
 	b.WriteString("      - { kind: tool, id: " + gateToolSend + " }\n")
 	b.WriteString("    memory: { type: localfile, path: " + root + ", read_namespaces: [" + gateEntryAgent + ", " + gateBlindAgent + "] }\n")

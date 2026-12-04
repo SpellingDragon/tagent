@@ -9,7 +9,7 @@
 ## 一、结论层：接手第一天只需三件事
 
 1. **仓库是三个 module**：根 module、`examples/wechat-bot`、`examples/cli-host`（各自独立 module，无 `go.work`）。根 `./...` 永远到不了这两个示例 module，构建/测试/vet 都必须各跑一遍。
-2. **五个门禁入口**：`bash scripts/lint.sh`（格式+构建+vet+注释棘轮+文档/脚本门）、`go mod verify`、`bash scripts/gates/check-openspec.sh`、`./scripts/gates/race_check.sh`、`bash scripts/gates/gen_godoc.sh --check`。CI 与本地跑的是同一批脚本，所以"本地绿"与"CI 绿"不会是两个意思。归档另有拒绝入口 `bash scripts/gates/archive-preflight.sh`（`--evidence DIR` 或 `--commit REV`）：`lint.sh` 在提交含 `openspec/*/archive/` 路径变化时自动调用，CI 归档作业按 revision 绑定调用——证据不绑定该树即拒绝归档（R13，2026-11-22 补记）。
+2. **五个门禁入口**：`bash scripts/lint.sh`（格式+构建+vet+注释棘轮+文档/脚本门）、`go mod verify`、`bash scripts/gates/check-openspec.sh`、`./scripts/gates/race_check.sh`、`bash scripts/gates/gen_godoc.sh --check`。CI 与本地跑的是同一批脚本，所以"本地绿"与"CI 绿"不会是两个意思。归档没有独立的拒绝入口：归档前的核对由变更自身的 F1–F4 与 `bash scripts/gates/check-openspec.sh` 承担，CI 里没有归档作业。
 3. **三条风险面**：配置严格解码（未知键**拒启动**）、pre-release 无迁移承诺、依赖 pin 与白盒测试欠账（§七·D）。
 
 ---
@@ -69,7 +69,7 @@ go -C . test ./tests/integration/host -run '^TestSoakContinuity$' -count=1 -v -t
 
 ### 5.1 唯一入口 `scripts/lint.sh`
 
-CI 与本地的命令逐字相同（**DoD 段例外**：它读本次运行的证据目录，见下）。分阶段：
+CI 与本地的命令逐字相同，`lint.sh` 只跑现树上的保留门、不读任何运行产物。分阶段：
 
 | 阶段 | 内容 | 失败意味着 |
 |---|---|---|
@@ -91,13 +91,13 @@ CI 与本地的命令逐字相同（**DoD 段例外**：它读本次运行的证
 用法：
 
 ```bash
-bash scripts/lint.sh                 # 全量；DoD 段要证据目录（见下），裸跑在缺证据时具名红
+bash scripts/lint.sh                 # 全量；裸跑即完整判定，不需要任何证据目录
 bash scripts/lint.sh --only fmt      # 只跑 fmt；build/vet/policy 跳过，文档/脚本门照跑
 bash scripts/lint.sh --strict        # 要求零发现（收敛终态）
 bash scripts/lint.sh --update-baseline   # 批量降低注释计数后重写基线
 ```
 
-`--only <阶段>` 指定 fmt/build/vet/policy/contracts 中**只跑哪一个**（contracts 跳过 Go 四段，仍跑自测/运行时契约/尾部门）；它管不到文档/脚本门——那些始终会跑。§五.1 表之外 lint.sh 还跑 checker 自测、runtime plan/architecture/concept/implementation、scenarios contract、product comment policy、openspec strict 与 event-body 前缀检查。**DoD 段的证据环境**：`check_dod_coverage.py` 只认 `TAGENT_RUNTIME_EVIDENCE_DIR` 指向的那一次运行目录（`bash scripts/preflight.sh` 生成并打印该路径），变量未给即 `TAGENT_RUNTIME_EVIDENCE_DIR is unset` 非零退出，目录里没有 `mutations/` 产物即 `holds no mutations/ product` 非零退出，两者都不会回落到「最近一份绿」或登记表里的手填判词。因此该段在 `test` 作业（`.github/workflows/ci.yml` 的 `bash scripts/lint.sh`）今天仍缺证据目录，CI 侧的接线归 13.R3——「本地全量绿」与「CI 绿」在当前不是同一件事。
+`--only <阶段>` 指定 fmt/build/vet/policy/contracts 中**只跑哪一个**（contracts 跳过 Go 四段，仍跑自测/运行时契约/尾部门）；它管不到文档/脚本门——那些始终会跑。§五.1 表之外 lint.sh 还跑 checker 自测、runtime plan/architecture/concept/implementation、scenarios contract、product comment policy、openspec strict 与 event-body 前缀检查。**运行产物的归属**：`lint.sh` 不读任何运行产物，所以「本地全量绿」与「CI 绿」判的是同一棵现树；需要产物的只有事件三档——`bash scripts/preflight.sh` 每次运行生成一个证据目录并打印路径（可用 `TAGENT_RUNTIME_EVIDENCE_DIR` 指定，目录唯一性由调用方负责），`check_event_integrity_mutations.py --out` 与 `check_runtime_evidence.py --bundle` 读的就是它，缺产物即非零退出、不回落「最近一份绿」。
 
 ### 5.2 其余门与常用工具
 
@@ -157,7 +157,7 @@ bash scripts/gates/test_race_check.sh                       # race 门分类器�
 
 ### B. pre-release：不承诺迁移
 
-README 与 CONTRIBUTING 明示"pre-release 姿态，无迁移承诺"（无版本上限；`v0.4.0`/`v0.5.0` 的 tag 同样不附带迁移承诺）。已发生的先例：旧单文件快照 `kv.json` 不迁移——存在即忽略、报一次、冷启动重建。**结论：升级前读 Breaking Changes，不要假设数据/配置/API 兼容。** 存储根的既有数据另有一条硬前置：本构建只读 `<root>/kv/journal.log`（声明了归档时另读 `archive_root` 下的段，见 [F](#storage-fold-prerequisite) 第 5 条），带 `cold/kv/journal.log` 的根会缺一部分历史且**缺得静默**（按身份读答不存在），升级前须由操作方折回新根——命令与四个前置条件见本节 [F](#storage-fold-prerequisite)。已归档根的升级/回滚边界见 [升级/回滚演练口径](upgrade-rollback-drill.md)：受支持的回退是保留归档声明（由仍认这三个键的构建服务归档键）或离线折回/前向修复；移除声明后归档键按身份读不到，属不支持的回退形态，演练须记下哪些键因此读不到。
+README 与 CONTRIBUTING 明示"pre-release 姿态，无迁移承诺"（无版本上限；`v0.4.0`/`v0.5.0` 的 tag 同样不附带迁移承诺）。已发生的先例：旧单文件快照 `kv.json` 不迁移——存在即忽略、报一次、冷启动重建。**结论：升级前读 Breaking Changes，不要假设数据/配置/API 兼容。** 存储根的既有数据另有一条硬前置：本构建只读 `<root>/kv/journal.log`（声明了归档时另读 `archive_root` 下的段，见 [F](#storage-fold-prerequisite) 第 5 条），带 `cold/kv/journal.log` 的根会缺一部分历史且**缺得静默**（按身份读答不存在），升级前须由操作方折回新根——命令与四个前置条件见本节 [F](#storage-fold-prerequisite)。已归档根的升级/回滚边界见 [升级/回滚演练口径](upgrade-rollback-drill.md)：归档根只有一个键 `archive_root`（缺省 `<path>.archive`），受支持的回退是保留该声明（由仍认它的构建继续服务归档键）或离线折回/前向修复；把归档根指到别处、或退回不认该键的构建，归档键按身份读成不存在，属不支持的回退形态，演练须记下哪些键因此读不到。另有一条与归档无关的回退前置：退回的旧构建读到多 agent 共享 session 的旧 framework 切面时，压缩切片的 agent 归属多义，它以 `ErrCheckpointUnreadable` 具名拒 boot——保留数据、隔离那枚切面后全量重放，不猜 agent，处置见同一篇演练口径。
 
 ### C. 资源门清单（哪些测试要真东西）
 
@@ -191,7 +191,7 @@ go list -f '{{.ImportPath}} {{if or .TestGoFiles .XTestGoFiles}}HAS-WHITEBOX{{el
 
 > 实测快照（2026-11-04）：该命令列出 **5 个**生产包仍无白盒测试：根包（无测试文件）、`api/document`、`cli`、`memory/ledger`、`tool/recall`；`runtime/task/approval` 已补 `approval_store_test.go` / `attention_store_test.go`。本文登记的是判定方法与当前欠账，计数随补齐批次变化——**以复跑输出为准**。
 
-**D3 多 module 覆盖缺口。** 根 `./...` 不含 `examples/wechat-bot` 与 `examples/cli-host`（各自独立 module、无 `go.work`），任何"根绿"都不覆盖它们；`ci.yml` 已为两者各单列 build/vet/test 三步。`scripts/lint.sh` 的 build/vet 覆盖三个 module（`scripts/gates/lint.sh:66-76`，含 `(cd examples/cli-host && go build ./...)` 与 `go vet`）；`ci.yml` 另为 cli-host 单列 test。
+**D3 多 module 覆盖缺口。** 根 `./...` 不含 `examples/wechat-bot` 与 `examples/cli-host`（各自独立 module、无 `go.work`），任何"根绿"都不覆盖它们；`ci.yml` 已为两者各单列 build/vet/test 三步。`scripts/lint.sh` 的 build/vet 覆盖三个 module（含 `(cd examples/cli-host && go build ./...)` 与 `go vet`）；`ci.yml` 另为 cli-host 单列 test。
 
 **D4 文档面规模。** 全仓 markdown 实测（2026-11-04，排除 .git/.quiesce/临时工作树等本地物料）2286 篇：`openspec` 1489 篇（变更过程工件）、`examples` 592 篇（示例 module 自带）、`docs` 182 篇、`resources` 10 篇、`.agents` 8 篇，另根 4 篇与 `internal` 1 篇。**`docs` 面只有 182 篇**——评审口径若说"全仓 markdown"，不是 `docs`。分区对象因此只有 `docs` 这 182 篇，见 §八。
 
@@ -248,7 +248,7 @@ defer clean(ctx)
 2. **源根只读且必须离线**：脚本对每个日志只做复制，源根一字节不动；**所有日志在读到任何一字节之前先逐个盖戳（长度＋修改时间），全部读完后陈述一次，报告可切换之前再陈述一次**，任一戳变动即具名拒绝（`ErrMigrateSourceUnchanged`，并点名移动的那个日志文件），故两次源读取不会被包装成一份"在线一致快照"，**不要对正在运行的实例折回**。
 3. **`file` 档根无事实可折**：`file` 档引擎每次调用只落一个键，对一条事实的三键批次答 `ErrBatchNotAtomic`——整批零落地、一个键都不留（`StoreCapabilities.AtomicBatch` 声明同一限度），故它从未产生可折的键集；脚本对这类根按「源根没有 `kv/journal.log`」具名拒绝（`ErrSourceUnstated`）。同理，目标根必须是 `journal` 档（或 `memory` 档以外可供本构建读的形态）。
 4. **目标根须空，且一根一写者**：目标根已有键即拒；`-restore` 声明的写权由内核 flock 独占，同一根上另一个写者存在时以 `ErrRootWriteLocked` 具名拒绝——**运行中的实例持有该根时，`fold-cold-root -restore` 以此名失败**（`recover-kv` 为纯只读校验，不取写权，可挨着在跑的实例读；`-restore` 仅属 `fold-cold-root`），两个写者不会在同一槽位上各提交一次。写完后脚本经**新开引擎**逐身份回读原字节与提交序自校验，不等即非零退出。**半成品不被报告为可切换**：某个批次被日志自身的帧上界拒（`ErrJournalFrameTooLarge`）或回读不等时，stdout 不出现 `read back by identity` 那行，源根不上电、不切换，已落的部分根**既不删除也不覆盖**——再跑一次即以 `ErrMigrateTargetNotEmpty` 具名拒绝，须由操作方先移除该根再折。可复跑：`go test ./scripts/fold-cold-root -run '^(TestOfflineConversionPreservesEveryFact|TestSourceChangeRefusesConversion|TestPartialTargetIsNotReportedReady)$' -count=10 -v`（逐身份/字节/提交序相等、源变化具名拒绝、半成品不报 ready 三条锚）。
-5. **磁盘增长：声明归档才有界，归档侧不回收**：热卷字节的目标上界是 `max(configured, H)`（安静点不可达时超预算区间保持非零、不谎报已收敛，`TestQuietPointUnreachableToleratesOverBudget`）——`configured = hot_log_max_bytes + 2×当前热段最大日志区间`，`H` 是结构下限（`journal.log`＋`order.log`＋`slots`＋`order.line`＋最新封段与其段索引），超出的旧封段搬进 `archive_root`（口径与搬迁协议见 `docs/wiki/memory/memory-architecture.md#local-file-kv`）；**未声明 `archive_root`/`hot_log_max_bytes` 时热卷仍随历史增长**，不要把「有界」说成无条件；归档目录只增不减，没有回收或重写；压实（把仍持有的键重写成新日志再原子换入）仍没有实现。**运维检查**：① `HotLogCutRequested()` 是提前切点的唯一生产消费（`assembly/checkpoint.go` 的 `noteCheckpointCommit` 据此请求切点），`HotLogOverBudget()` 给出当前连续超预算区间的存在性（取值 0/1），`noteCheckpointCommit` 在区间开始时由 `hotBudgetWarning` 去重输出一条 `hot log remains over its effective byte limit` WARN，区间归零后允许下一次区间再告警；② 区间在 `configured < H`（声明窗口低于结构下限）时保持 1 而切点不自驱，属声明值太小而非故障；③ 跨档读遇 `ErrArchiveMissing`（manifest 陈述而段/记录不在）或 `ErrArchiveCorrupt`（字节不过 digest）一律原样上报，禁止吞成「不存在」或重试到成功；manifest 双槽皆无且段目录无最终名制品才读成空归档（键答不存在）；manifest 全丢而段目录有最终名段/段索引，或有效 manifest 未陈述某个最终名制品，则拒 `ErrArchiveCorrupt`（不判空归档、不删该名文件）。稳态开档不预扫归档；崩溃残留仍有热副本或待收缩前缀时，删除最后良好副本前只对对应本代段／索引补验摘要，所以开档前先确认归档卷已挂载、`manifest.a`/`manifest.b` 在场；④ 收缩/搬迁失败报 `ErrCommitUncertain` 或 `ErrJournalMaintenanceFailed` 时关闭并重开档，不要在旧视图上继续提交。
+5. **磁盘增长：checkpoint 提交封段，归档侧不回收**：一次 checkpoint 提交封段并在同一次提交里把除最新封段外全部搬进归档根，所以热窗恒为「一个封段＋开段」（`TestCheckpointBatchSealsWithoutBudget`、`TestArchiveMovesAllButNewestSealedInterval`）；**从未提交过 checkpoint 的根不封段，热卷随历史增长**，不要把「有界」说成无条件，也没有字节或年龄键可声明。归档目录只增不减，没有回收或重写；压实（把仍持有的键重写成新日志再原子换入）仍没有实现。**运维检查**：① 切点由事实触发——折叠判定与折叠产物落链各请求一次会话切面，进程关闭落一枚 run 级收尾；没有按时钟或提交计数的节奏常量，所以「为什么还没封段」的答案总是「这条链没触发过切面」。② 维护被在飞走查挡住时，checkpoint 批返回 `ErrCommitUncertain`（值已发布、该批欠的热窗未兑现），其后普通 Commit 以具名 `ErrArchiveMaintenancePending` 拒绝；两者都不是终局故障，走查结束即自行完成，`ErrJournalMaintenanceFailed` 才是关闭并重开档的信号。③ 跨档读遇 `ErrArchiveMissing`（manifest 陈述而段／索引的最终名与暂存副本均不在，或记录不在）或 `ErrArchiveCorrupt`（字节不过 digest）一律原样上报，禁止吞成「不存在」或重试到成功；manifest 双槽皆无且段目录无最终名制品才读成空归档（键答不存在）；manifest 全丢而段目录有最终名段/段索引，或有效 manifest 未陈述某个最终名制品，则拒 `ErrArchiveCorrupt`（不判空归档、不删该名文件）。稳态开档不预扫归档；崩溃残留仍有热副本或待收缩前缀时，删除最后良好副本前只对对应本代段／索引补验摘要，所以开档前先确认归档卷已挂载、`manifest.a`/`manifest.b` 在场。④ boot 报 `ErrCheckpointUnreadable` 时按[升级/回滚演练口径](upgrade-rollback-drill.md)处置：具名拒 boot、保留数据，隔离那枚 checkpoint 后全量重放。
 
 ---
 

@@ -484,7 +484,7 @@ CI 优化 SHALL 区分快速 PR 反馈与 merge 前完整证明，保留独立�
 
 - **WHEN** F1 执行 `git diff 48d8eb93..HEAD -- api/` 与 `git status --porcelain -- api/`
 - **THEN** 前者输出仅含列明的 api/config 新增可选字段行（含 decode/fingerprint 配套行）、后者输出为空，均 exit 0
-
+> **勘误**：本节历史 body 的旧预算门条件已随 `checkpoint-driven-retention` 删除；`context_window` 只作容量声明与投影装配上限，现行权威见 `request-budget-accounting`，历史正文不改写。
 ### Requirement: 变更级 DoD
 
 一级变更完成 SHALL 同时满足：七条症状锚全绿、全量门禁与 race 门通过、配置活线证据位（声明事实/发布记录/失败回执三链测试＋watcher 三例＋重启对账/跨维窗口）与冥想自主证据位（自主整理、自察四测试、激活因果、自管产出不计入状态积累）各有 PASS 行、对照 run（含任务成功率/送达率/延迟/token 成本/人工介入次数五指标，其中人工介入次数=审批入口调用数+blocked 上报数）落盘可回读、训练样本三要素（请求回读、独立验收、验收结论入 rl annex）齐备率以全部样本（含 incomplete）为分母且 MUST 为百分之百、收尾任务全部勾选且各附凭据；奖励向量派生不在本变更范围，不计入 DoD。
@@ -880,3 +880,56 @@ F1–F4 SHALL 按承接账核销、完整门禁、DoD 逐项、独立审与真�
 - **THEN** 该勾选 SHALL 判为无效凭据位置，须改记提交或新变更
 - **AND** 归档目录内的文件 MUST NOT 被回写
 
+### Requirement: 预算归位 rename 与注册表同原子单
+
+配置面预算字段的归位改名 SHALL 与登记表的重分类在**同一原子单**落地，MUST NOT 拆单或派并发分摊（触碰集自相交）。门类教义 SHALL 强制登记表恰有一个 window 类：漏改注册表或门类即红。原子单的每一步 SHALL 保持可编译，MUST NOT 以「先落一半、稍后修复」越过该门。
+
+#### Scenario: 漏改注册表即红
+
+- **WHEN** rename 落地而 `window_bounds.json` 未同步重分类
+- **THEN** `check_window_bounds.py` SHALL exit 非零（`windows!=1` 或新键未注册），W1 不得勾选
+
+#### Scenario: 同簇并发被拒
+
+- **WHEN** 两单写集同时含同一次 rename 的触碰集文件（如 `api/config/decode.go` 与 `golden/runtime/window_bounds.json`）
+- **THEN** 两单 SHALL NOT 并发；编排者合单或串行，台账记录理由
+
+### Requirement: 契约面恰为设计所列（F1 非零 diff）
+
+本变更 SHALL **有意**修改契约（`request-budget-accounting` spec、`window_bounds.json`、`docs/GLOSSARY.md` §一）。F1 MUST NOT 断言契约零 diff，而 SHALL 断言契约改动**恰为 design §四/§六所列**，无计划外漂移。冻结归档（`openspec/changes/archive/**`）与 §五冻结拼写（reincarnation 族）SHALL 零 diff（历史审计只附勘误不改写）。
+
+#### Scenario: 计划外契约漂移被拒且冻结面零 diff
+
+- **WHEN** F1 核对 `git diff <基线>..HEAD -- openspec/specs golden docs/GLOSSARY.md`，以及 `archive/**` 与 §五冻结拼写
+- **THEN** 每处改动 SHALL 对照 design 列明，出现 design 未列的契约改动 SHALL 判 F1 红；冻结面 SHALL 零 diff，历史编排条款引用的旧门语义（甲）只附勘误注，不改写历史 F1 断言本身
+
+### Requirement: 预算门唯一来源（乙）的编排守护
+
+请求预算门的开启 SHALL 有唯一来源，MUST NOT 由折叠／投影窗口兼任预算窗缺省。本变更 SHALL 删除派生窗耦合，使门的判据只读该唯一来源。远端部署声明 SHALL 显式声明该唯一来源，否则长会话失去预算保护（远端声明必做项升级为本次必做）。
+
+#### Scenario: 只声明折叠窗门闭且远端漏写 context_window 判缺失
+
+- **WHEN** agent 只声明已删的回放窗键而无 `context_window`，或远端 yaml 未显式声明 `context_window`
+- **THEN** 预算门 SHALL 闭、整包发送（S4 锚），MUST NOT 因回放窗声明而派生门开；部署验收 SHALL 判预算保护缺失，D-04 不得勾选
+
+**勘误（请求预算门已删除）**：本条及「契约守护」中「预算门开 ⟺ 显式 provider 窗口声明 ∨ AgentSpec.MaxTokens>0」的旧门开语义，均已随 `checkpoint-driven-retention` 删除；`context_window` 只作容量声明与投影装配上限（折叠分母＋装配上限），最终请求整包发出、不按估算 token 拒发，现行权威见 `openspec/specs/request-budget-accounting/spec.md`。历史正文不改写。
+
+### Requirement: c75 症状直译锚启动门
+
+启动门 SHALL 以用户视角的直译测试红锚为准，红因 MUST 是行为失败而非编译失败；完整回滚必红、修复必绿的双证据 SHALL 入 F3 run notes。具体隔离参数、窗口数值与 reserve 细节 SHALL 留在 ADR/run notes，MUST NOT 写入 Requirement 正文。
+
+#### Scenario: 未出红证即改行为被拒
+
+- **WHEN** 直译锚尚未在基线树产出行为红证
+- **THEN** 行为修改 SHALL NOT 进入实施；交付物缺红证视为启动门未过
+
+#### Scenario: 隔离复现与只声明折叠窗同入启动门
+
+- **WHEN** W0 复跑 S1（c75 隔离复现：回放窗与 `context_window` 同值声明、无输出限、输入接近窗口 → 放行）与 S4（只声明回放窗 → 门闭整包）
+- **THEN** S1 的红因 MUST 命中凭空按窗口比例预留输出余量而拒发，S4 的红因 MUST 命中派生门开拒发，两次均 MUST NOT 是编译失败
+- **AND** S2（输出限真发）先以现状锚钉 `served.MaxTokens==nil`，其红→绿在新增字段同单内完成
+
+#### Scenario: 回滚即红
+
+- **WHEN** F3 完整回滚本变更复跑 S1
+- **THEN** S1 SHALL 红（凭空预留输出余量 → 输入预算不足 → 拒发）；修复后 SHALL 绿（不预留 → 输入预算等于声明窗口 → 放行），两次证据入 run notes

@@ -121,7 +121,7 @@ func TestAttentionClearsNoticeOnWorkEnd(t *testing.T) {
 	writeHostDocumentFile(t, configPath, scriptedHostDocumentWithAgentSections(root, provider.endpoint(), "model-entry",
 		"  user:\n"+
 			"    model: model-entry\n"+
-			"    replay_window: 32000\n"+
+			"    context_window: 32000\n"+
 			"    tools:\n"+
 			"      - { kind: agent, agent: worker }\n"+
 			"  worker:\n"+
@@ -285,7 +285,7 @@ func bootUnconsumedNoticeScene(t *testing.T) (host *assembly.Host, configPath st
 	writeHostDocumentFile(t, configPath, scriptedHostDocumentWithAgentSections(root, provider.endpoint(), "model-entry",
 		"  user:\n"+
 			"    model: model-entry\n"+
-			"    replay_window: 32000\n"+
+			"    context_window: 32000\n"+
 			"    tools:\n"+
 			"      - { kind: agent, agent: worker }\n"+
 			"  worker:\n"+

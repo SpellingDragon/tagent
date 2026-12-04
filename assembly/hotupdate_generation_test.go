@@ -18,9 +18,11 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/features/telemetry"
+	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	tagentfile "github.com/SpellingDragon/tagent/tool/file"
 
@@ -912,5 +914,156 @@ func TestGenerationSwitchKeepsTheSameStateAuthority(t *testing.T) {
 		if want := fmt.Sprintf("%d unfinished obligation(s)", len(owes)); refusal == nil || !strings.Contains(refusal.Error(), want) {
 			t.Fatalf("the unmount after generation %d answered %v, want a refusal naming %s", boot+uint64(step), refusal, want)
 		}
+	}
+}
+
+// heldReplayWindow reports the fold window one session chain registered,
+// so a case reads what the dispatch of the run actually holds.
+func heldReplayWindow(t *testing.T, run *Run, addr event.Address) FoldWindow {
+	t.Helper()
+	run.mu.Lock()
+	held, carried := run.replays[addr]
+	run.mu.Unlock()
+	if !carried {
+		t.Fatalf("the session %s/%s registered no fold window", addr.AgentID, addr.SessionID)
+	}
+	return held.window
+}
+
+// sessionFactsOfType counts the facts of one type on one session chain.
+func sessionFactsOfType(facts []event.Event, typ string) int {
+	count := 0
+	for _, fact := range facts {
+		if fact.Type == typ {
+			count++
+		}
+	}
+	return count
+}
+
+// reloadChangeOfDimension reports the configuration change one reload judged for
+// one agent dimension.
+func reloadChangeOfDimension(changes []hostReloadConfigChange, agent, dimension string) (hostReloadConfigChange, bool) {
+	for _, change := range changes {
+		if change.Agent == agent && change.Dimension == dimension {
+			return change, true
+		}
+	}
+	return hostReloadConfigChange{}, false
+}
+
+// driveHostTurn drives one turn of the booted host at one address and answers
+// the turn it served.
+func driveHostTurn(t *testing.T, ctx context.Context, host *Host, addr event.Address, invocation, input string) agent.Turn {
+	t.Helper()
+	turn, err := host.Run().Invoke(ctx, InvokeRequest{
+		InvocationID: event.InvocationID(invocation),
+		Address:      addr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: input}},
+	})
+	if err != nil {
+		t.Fatalf("drive the turn %s: %v", invocation, err)
+	}
+	return turn
+}
+
+// windowTurnBody is the input every window case drives its turns with: long
+// enough that a shrunk window crosses its fold threshold, short enough that the
+// declared boot window carries the whole chain.
+func windowTurnBody(at int) string {
+	return fmt.Sprintf("turn %d: ", at) + strings.Repeat("the live session turn material ", 16)
+}
+
+// TestContextWindowHotChangeAppliesToLiveSession pins the window a live session folds under after a binding change.
+//
+// - a booted host declaring context_window 4000 carries four turns inside its fold threshold
+// - the reload of context_window 100 files one binding configuration change on the agent's chain
+// - the next turn of the session that was already attached folds under the published window, with no restart and no re-registration
+//
+// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
+func TestContextWindowHotChangeAppliesToLiveSession(t *testing.T) {
+	provider := newGenerationTestProvider(t)
+	root := t.TempDir()
+	configPath := filepath.Join(root, "tagent.yaml")
+	host := bootGenerationHost(t, configPath, generationDocument(root, provider.URL+"/v1", "    context_window: 4000\n"))
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	addr := event.Address{AgentID: "user", SessionID: "session-window-hot"}
+
+	for at := 0; at < 4; at++ {
+		turn := driveHostTurn(t, ctx, host, addr, fmt.Sprintf("inv-window-hot-%d", at), windowTurnBody(at))
+		if turn.Terminal != model.KindCompleted {
+			t.Fatalf("the boot turn %d ended at %v (failure=%q), want it served inside the declared 4000-token window", at, turn.Terminal, turn.Failure)
+		}
+	}
+	if folds := sessionFactsOfType(host.Run().SessionFacts(addr), event.CompressRequestType); folds != 0 {
+		t.Fatalf("the session filed %d fold(s) inside the 4000-token window it booted with, want none: the case must open below the threshold", folds)
+	}
+
+	rewriteGenerationDocument(t, configPath, generationDocument(root, provider.URL+"/v1", "    context_window: 100\n"))
+	report, err := host.Reload(ctx)
+	if err != nil {
+		t.Fatalf("reload the moved context_window: %v", err)
+	}
+	binding, held := reloadChangeOfDimension(report.ConfigChanges, "user", event.ConfigChangeDimensionBinding)
+	if !held || binding.Fact == "" {
+		t.Fatalf("the reload of context_window filed %v, want one binding configuration change on the chain: the session window is a binding dimension", report.ConfigChanges)
+	}
+
+	turn := driveHostTurn(t, ctx, host, addr, "inv-window-hot-after", windowTurnBody(4))
+	if turn.Terminal != model.KindCompleted {
+		t.Fatalf("the turn after the reload ended at %v (failure=%q), want it served under the published window", turn.Terminal, turn.Failure)
+	}
+	if folds := sessionFactsOfType(host.Run().SessionFacts(addr), event.CompressRequestType); folds == 0 {
+		t.Fatalf("no fold was judged on the live session after the binding change: the chain registered its window at attach and still measures under the 4000-token declaration, want the 100 the reload published (the config_change %s must reach the held session)", binding.Fact)
+	}
+}
+
+// TestNonBindingConfigChangeLeavesWindows pins the dispatch a reload of another dimension leaves alone.
+//
+// - a prompt-source reload publishes a new generation and files the prompt dimension
+// - it files no binding change, so the window dimension never moved
+// - the window the live session registered is byte for byte the one it held before the reload
+//
+// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
+func TestNonBindingConfigChangeLeavesWindows(t *testing.T) {
+	provider := newGenerationTestProvider(t)
+	root := t.TempDir()
+	for _, name := range []string{"system-a.md", "system-b.md"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("the declared prompt body of "+name+"\n"), 0o644); err != nil {
+			t.Fatalf("write the prompt file %s: %v", name, err)
+		}
+	}
+	configPath := filepath.Join(root, "tagent.yaml")
+	block := "    context_window: 4000\n    system_prompt:\n      files: [system-a.md]\n"
+	host := bootGenerationHost(t, configPath, generationDocument(root, provider.URL+"/v1", block))
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	addr := event.Address{AgentID: "user", SessionID: "session-window-stable"}
+	if turn := driveHostTurn(t, ctx, host, addr, "inv-window-stable", windowTurnBody(0)); turn.Terminal != model.KindCompleted {
+		t.Fatalf("the boot turn ended at %v (failure=%q), want it served", turn.Terminal, turn.Failure)
+	}
+	before := heldReplayWindow(t, host.Run(), addr)
+
+	rewriteGenerationDocument(t, configPath, generationDocument(root, provider.URL+"/v1",
+		"    context_window: 4000\n    system_prompt:\n      files: [system-b.md]\n"))
+	report, err := host.Reload(ctx)
+	if err != nil {
+		t.Fatalf("reload the moved prompt source: %v", err)
+	}
+	if !report.Publication.Published {
+		t.Fatalf("publication = %+v, want the moved prompt source published as a new generation", report.Publication)
+	}
+	if prompt, held := reloadChangeOfDimension(report.ConfigChanges, "user", event.ConfigChangeDimensionPrompt); !held || prompt.Fact == "" {
+		t.Fatalf("the reload of the prompt source filed %v, want the prompt dimension on the chain", report.ConfigChanges)
+	}
+	if binding, held := reloadChangeOfDimension(report.ConfigChanges, "user", event.ConfigChangeDimensionBinding); held {
+		t.Fatalf("the prompt-only reload filed the binding change %+v, want the window dimension untouched", binding)
+	}
+	if after := heldReplayWindow(t, host.Run(), addr); after != before {
+		t.Fatalf("the held window moved from %+v to %+v across a non-binding reload, want the one the session registered", before, after)
+	}
+	if before.VolumeThresholdBytes() <= 0 {
+		t.Fatalf("the registered window %+v names no tokens: the invariance check above would compare two unbounded windows", before)
 	}
 }

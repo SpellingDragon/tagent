@@ -2,7 +2,7 @@
 
 ## Purpose
 
-本规范定义长响应风暴的熔断：单响应工具调用整批挂人审而不截断、降级消息限长、长上下文同形态挂审，且关闭态零行为差异。
+本规范定义长响应风暴的熔断：单响应工具调用整批挂人审而不截断、降级消息限长，且关闭态与熔断引入前逐字节等价。
 
 ## Requirements
 
@@ -26,18 +26,12 @@ sanitize 降级 user message（调用与结果两类路径）的 payload 段 SHA
 - **WHEN** 无效调用或无效结果携带 >4KB payload 被降级
 - **THEN** 降级消息 ≤4KB 且携带截断标记，代码块闭合
 
-### Requirement: 长上下文防线同挂人审
-
-prompt_tokens 超过 `long_context_tokens`（0=关）时，该响应的全部调用 SHALL 同形态整批挂审批（与调用数上限同一代码点、同一审批通道）。
-
-#### Scenario: 超阈值挂审
-- **WHEN** 会话 prompt 超阈值且模型发出多个并行调用
-- **THEN** 整批挂审批，三态语义与调用数上限一致
-
 ### Requirement: 关闭态零行为差异
 
-两键均为 0 时系统行为 SHALL 与熔断引入前逐字节等价。
+熔断未启用（`max_calls_per_response` 未取正值）时系统行为 SHALL 与熔断引入前逐字节等价。
 
 #### Scenario: 兼容缺省
-- **WHEN** 两配置均为 0
+
+- **WHEN** `max_calls_per_response` 为 0（未启用）
 - **THEN** 全量集成测试与基线一致
+- **AND** 启用判据 SHALL 只看该值是否为正，MUST NOT 另设第二开关

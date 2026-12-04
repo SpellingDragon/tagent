@@ -55,8 +55,8 @@ func TestSingleHistoryPath(t *testing.T) {
 // same roles: the budget changes what a request presents, never which history
 // the chain reads it from.
 func runSingleHistoryPath(t *testing.T) {
-	noBudget := driveSingleHistoryChain(t, "    replay_window: 0\n")
-	budgeted := driveSingleHistoryChain(t, "    replay_window: 32000\n")
+	noBudget := driveSingleHistoryChain(t, "    context_window: 0\n")
+	budgeted := driveSingleHistoryChain(t, "    context_window: 32000\n")
 
 	if len(noBudget.afterRestart) == 0 || len(budgeted.afterRestart) == 0 {
 		t.Fatalf("the probe request of an arm carries no material: no-budget=%d budgeted=%d", len(noBudget.afterRestart), len(budgeted.afterRestart))

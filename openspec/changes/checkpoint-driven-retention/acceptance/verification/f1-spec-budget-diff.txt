@@ -1,0 +1,426 @@
+
+### openspec/specs/code-documentation/spec.md
+--- baseline/openspec/specs/code-documentation/spec.md
++++ current/openspec/specs/code-documentation/spec.md
+@@ -436,30 +436,30 @@
+ 
+ ### Requirement: 预算契约文档同步
+ 
+-预算字段归位后，`docs/GLOSSARY.md` §一「请求预算」行、`request-budget-accounting` 主 spec 与 `golden/runtime/window_bounds.json` 四类分类法 SHALL 同步一致：回放窗 `replay_window`（唯一 window 类，外部模型窗口）／预算面 `context_window`+`max_tokens`（budget 类）／输出余量派生自有效输出限（无 window/4 凭空缺省）／策略面／机制常量。门类教义（`check_window_bounds.py`）SHALL 与注册表一致。
++`golden/runtime/window_bounds.json` SHALL 是容量、输出限、压缩策略与机制常量的唯一冻结登记表，其键集只减不增 [C7]。冻结集外新增登记项 MUST 同时在 `raises` 中登记，并携 `independent_need`（独立于该旋钮存在的需求）与 `counterfactual`（删掉谁会真的坏）两个非空字段；`memory`、storage、agent 声明段新增未登记的数值字段 SHALL 被门拒绝。门类教义（`check_window_bounds.py`）SHALL 与注册表一致，并 SHALL 拒绝决定 checkpoint 时机、封段或搬迁的未登记常量或键。`docs/GLOSSARY.md` 与主 spec SHALL 不再出现已删除的五个预算键与两个 checkpoint 节奏常量。
+ 
+-主 spec 冻结的旧门语义（「预算门开 ⟺ 显式 provider 窗口声明 ∨ AgentSpec.MaxTokens>0」「MaxTokens 既有语义 MUST NOT 改变」）SHALL 由本变更显式 MODIFIED 取代为乙（门开 ⟺ context_window>0）。历史编排条款引用的旧门语义只附勘误注，MUST NOT 改写历史 F1 断言本身。
++主 spec 中由 `config-surface-normalization` 转正的预算门乙条款 SHALL 由本变更显式 REMOVED 或 MODIFIED 取代。`orchestration`「契约守护」的历史 body MUST NOT 改写，只在其 Scenario 后附一段勘误指向 `request-budget-accounting` 现行权威。
+ 
+-#### Scenario: GLOSSARY 与注册表一致
++#### Scenario: 未登记项与缺 counterfactual 均被门拒
+ 
+-- **WHEN** 归位落地后核对 GLOSSARY §一请求预算行与 window_bounds.json
+-- **THEN** 四类分类 SHALL 逐字一致（replay_window=window、context_window+max_tokens=budget、无 output-reserve/divisor 条目）
++- **WHEN** 一个提交向 `window_bounds.json` 新增登记项但没有 `raises` 登记或缺 `counterfactual`，或 `AgentSpec`/storage tier 声明新增 `int`/`int64`/`time.Duration` 字段而注册表无对应条目
++- **THEN** `check_window_bounds.py` SHALL exit 非零并具名指出缺哪一项或指出字段路径
+ 
+-#### Scenario: 旧门语义零残留
++#### Scenario: 已删概念零残留
+ 
+-- **WHEN** grep 主 spec 与 GLOSSARY 的「window/4」「门开⟺MaxTokens>0」旧断言
+-- **THEN** SHALL 零残留（冻结归档除外）；spec 与实现 budgetReserve/budgetWindow 一致
++- **WHEN** grep 主 spec、`docs/GLOSSARY.md`、`docs/wiki` 与 `CHANGELOG.md` 中的五个已删键与两个节奏常量
++- **THEN** SHALL 零命中（冻结归档、`check_window_bounds.py` 的拒绝词表、勘误段与回退说明除外——`CHANGELOG.md`/`docs/OPERATION.md` 记录删除与回退前置所必需的提及不算残留）
+ 
+-### Requirement: godoc 与消费者文档预算键归位
++#### Scenario: 勘误不改写历史
+ 
+-预算字段归位后，生成 godoc（`docs/api/*.md`）SHALL 反映 AgentSpec 新字段名（`ReplayWindow`/`ContextWindow`/输出限字段），MUST NOT 残留 `OutputReserve`/`Params`。消费者文档（`CHANGELOG.md`、`examples/wechat-bot/README.md`、`docs/wiki/platform/org-hot-reload.md`）涉预算键处 SHALL 同步新键与派生语义。文档随代码走，脱节即修；冻结归档 MUST NOT 改写。
++- **WHEN** 核对 `orchestration`「契约守护」的 body
++- **THEN** 其字节 SHALL 与本变更归档前一致，勘误 SHALL 以独立段落追加
+ 
+-#### Scenario: 旧键零残留
++### Requirement: godoc 与消费者文档预算键归位
+ 
+-- **WHEN** 归位落地后 grep `output_reserve`/`provider_context_window` 于 docs/ 与 examples/
+-- **THEN** SHALL 零残留（冻结归档除外）
++预算字段归位后，生成 godoc（`docs/api/*.md`）SHALL 反映 AgentSpec 新字段名（`ContextWindow`/输出限字段），MUST NOT 残留 `OutputReserve`/`Params`。消费者文档（`CHANGELOG.md`、`examples/wechat-bot/README.md`、`docs/wiki/platform/org-hot-reload.md`）涉预算键处 SHALL 同步新键与派生语义。文档随代码走，脱节即修；冻结归档 MUST NOT 改写。
+ 
+-#### Scenario: godoc 反映新字段
++#### Scenario: 文档与 godoc 零残留旧键且反映新字段
+ 
+-- **WHEN** 重生成 docs/api/*.md
+-- **THEN** SHALL 含 ReplayWindow/ContextWindow/输出限字段注释，MUST NOT 含 OutputReserve/Params
++- **WHEN** 归位落地后 grep `output_reserve`/`provider_context_window` 于 docs/ 与 examples/，并重生成 docs/api/*.md
++- **THEN** 旧键 SHALL 零残留（冻结归档除外）；godoc SHALL 含 ContextWindow/输出限字段注释，MUST NOT 含 OutputReserve/Params
+
+### openspec/specs/config-hot-reload/spec.md
+--- baseline/openspec/specs/config-hot-reload/spec.md
++++ current/openspec/specs/config-hot-reload/spec.md
+@@ -2,32 +2,26 @@
+ 
+ ## Purpose
+ 
+-> **复核注记（2026-11-04 逐模块核对，行号 2026-11-06 复核）**：:9 的「五个既有独立热参数」与 :37 的 `task_default_ttl` 场景已按码面就地更正为三个热参（`api/config/decode.go:160-161` 只声明 `max_tokens`/`compress_threshold`/`keep_recent_tasks`）。`task_terminal_ttl`/`task_default_ttl` 两个配置键当前未开放部署（在 `tagent.yaml:141` 以「待接线」注释登记）；底层能力 `assembly.WithTaskTerminalTTL`（`assembly/run.go:1022`）真实存在，未声明时由 `task.DefaultTerminalTTL` 兜底。本页只记录当前装配事实，不为配置面开放预设结论。**勘误（`config-surface-normalization`）**：上文「`decode.go:160-161` 只声明 `max_tokens`/`compress_threshold`/`keep_recent_tasks`」的键名与行号均已过时——原 `max_tokens` 热参（回放窗）更名为 `replay_window`，配置面另增预算门窗口 `context_window`，`max_tokens` 一名改指输出限，`api/config/decode.go` 的行号随之位移；本页正文的 `replay_window` 即该注记所称的热参，注记正文按其历史时点保留不改写。
+ 配置热重载的统一应用模型：全部热参数与结构候选在同一次混合事务中准备就绪才提交，结构发布不跳过数值应用、数值应用不落在无人服务的对象上，杜绝半应用代。
+ ## Requirements
+ ### Requirement: 配置热更统一应用模型
+ 
+-配置热更 MUST 以逐 agent 解析默认值后的完整有效配置为基线。三个既有独立热参数（compress_threshold / replay_window / keep_recent_tasks；`task_terminal_ttl` / `task_default_ttl` 未接线，见 `examples/wechat-bot/tagent.yaml` 的「待接线」注释）与结构指纹字段在同一次混合候选中 MUST 全部准备成功才提交；结构发布不能跳过数值应用，数值应用不能仅修改常驻 entry 或不服务请求的 resident 对象。
++配置热更 MUST 以逐 agent 解析默认值后的完整有效配置为基线。既有独立数值热参数（`compress_threshold` / `keep_recent_tasks` / `max_tokens`；`task_terminal_ttl` / `task_default_ttl` 未接线，见 `examples/wechat-bot/tagent.yaml` 的「待接线」注释）与结构指纹字段在同一次混合候选中 MUST 全部准备成功才提交；结构发布不能跳过数值应用，数值应用不能仅修改常驻 entry 或不服务请求的 resident 对象。`context_window`（agent 可见的 session 上下文大小）MUST 归入 binding 变更清单：改动它经指纹触发结构发布并落一条 `config_change` 事实（dimension 为 binding）；该事实被消费时，该 agent 名下全部存量会话的折叠窗口 SHALL 即时刷新为声明的新值，投影不动，下一次折叠判定即按新窗口，MUST NOT 等待 attach 或重启 [C12]。已删除的五个预算键出现在声明中 SHALL 以未知键拒绝 [C4]。
+ 
+-五个热参数 SHALL 保留原热应用语义，不为修补对象错位而一律纳入结构指纹。每个 owner SHALL 通过稳定读取入口取得同一已提交应用记录中的完整热参，子调用初始化及在途安全预算／压缩边界按需读取；一次压缩内外层使用同一组参数。MUST NOT 靠对全部私有 CM 的后台逐实例 setter 广播维持一致，也不让执行壳自建权威快照。活跃调用登记只服务实际取消／完成责任，不成为热参订阅历史。
++各热参数 SHALL 保留原热应用语义，不为修补对象错位而一律纳入结构指纹。每个 owner SHALL 通过稳定读取入口取得同一已提交应用记录中的完整热参，子调用初始化及在途折叠边界按需读取；一次压缩内外层使用同一组参数。MUST NOT 靠对全部私有 CM 的后台逐实例 setter 广播维持一致，也不让执行壳自建权威快照。活跃调用登记只服务实际取消／完成责任，不成为热参订阅历史。
+ 
+ 实际任务 spawner／TaskManager SHALL 在默认寿命、reaper 回退和终态保留消费点取得有效 TTL。已有任务显式 TTL 和寿命锚点不被重新解释；被移除但排空中的 owner 的最后有效值保留至退出，不因缺定义改默认。字段删除或零值按现有规范化规则回落，不非零合并遗留旧值。工具输出封顶仍按工具构造期派生，numeric-only 不改写已发布工具。
+ 
+-#### Scenario: 热新增后更新跨越私有 CM 构造窗口
++#### Scenario: numeric-only 更新跨越私有 CM 构造窗口并到达存活调用
+ 
+-- **WHEN** 先热新增 B，再 numeric-only 更新 B，更新与真实 B 调用的私有 CM 构造及下一压缩边界交错
+-- **THEN** 发布后开始的 B 调用初始读取有效值，先开始的调用下一压缩边界读取最新完整组，无注册空窗漏更；实际压缩预算及任务默认 TTL 正确，回滚走相同消费源
++- **WHEN** 先热新增 B，再 numeric-only 更新 B，更新与真实 B 调用的私有 CM 构造及下一压缩边界交错，且当前委派使用已发布工具绑定
++- **THEN** 发布后开始的 B 调用初始读取有效值，先开始的调用下一压缩边界读取最新完整组，无注册空窗漏更；不必重建结构 generation，新调用和存活调用下一次安全读取使用新参数；实际压缩阈值及任务默认 TTL 正确，回滚走相同消费源；只读 resident getter 不构成通过证据
+ 
+ #### Scenario: 同次修改结构字段与数值字段
+ 
+-- **WHEN** 一次保存修改 entry 的 system_prompt 和子 agent 的 replay_window
+-- **THEN** 全部候选成功后一起生效，后续真实子调用的预算读取使用新值；失败时结构及热参源均保持旧值
++- **WHEN** 一次保存修改 entry 的 system_prompt 和子 agent 的 context_window
++- **THEN** 全部候选成功后一起经结构发布生效，发布后新建的会话按新阈值折叠；失败时结构及热参源均保持旧值
+ 
+-#### Scenario: 数值修改到达实际子调用
+-
+-- **WHEN** 仅修改热新增或结构发布后子 agent 的 replay_window 或 keep_recent_tasks，而当前委派使用已发布工具绑定
+-- **THEN** 不必重建结构 generation，新调用和存活调用下一次安全读取使用新参数；只读 resident getter 不构成通过证据
+-
+ #### Scenario: 字段删除回落默认
+ 
+ - **WHEN** 删除某 agent 显式设置的 keep_recent_tasks
+@@ -35,16 +29,29 @@
+ 
+ #### Scenario: 默认 TTL 不改写已有显式任务寿命
+ 
+-- **WHEN** 更新 replay_window，同时存在使用旧值的存量请求和随后使用新值创建的请求
++- **WHEN** 更新 `compress_threshold`，同时存在使用旧值的存量请求和随后使用新值创建的请求
+ - **THEN** 新任务使用有效默认值，已有显式 TTL 与寿命锚点保持；回执与真实任务行为一致
+ 
++#### Scenario: 已删预算键被拒
++
++- **WHEN** 热更新保存的文档中某 agent 或 storage tier 仍写任一已删除的预算键
++- **THEN** `DecodeStrict` SHALL 分别以 `ErrUnknownConfigKey` 拒绝本次保存，生效配置与热参源均保持旧值
++
+ ### Requirement: 压缩参数同代快照
+-热更后的压缩参数 MUST 作为同一有效代快照应用：会话折叠窗口（`FoldWindow` 的 MaxTokens/CompressThreshold/KeepRecentTasks 及派生 `VolumeThresholdBytes`）MUST 在一次应用中同步换装，单次压缩的判定与执行 MUST 读取同一快照。MUST NOT 由判定侧与执行侧各自持有可独立写入的旧值。
+ 
+-#### Scenario: 运行中缩小窗口后触发压缩
+-- **WHEN** 运行中把 replay_window 从 512k 调小到 128k 并随后触发压缩
+-- **THEN** 折叠判定与执行 MUST 按新窗口执行（最终请求降到新预算内），而非沿用冷构造旧值导致 no-op
++热更后的压缩参数 MUST 作为同一有效代快照应用：会话折叠窗口（`FoldWindow` 的 ContextWindow/CompressThreshold/KeepRecentTasks 及派生 `VolumeThresholdBytes`）MUST 在一次应用中同步换装 [C13]。live compress request SHALL 携带判定时的 `FoldWindow` 快照进入 consumer pending，`Execute` SHALL 使用该快照，MUST NOT 在执行时重读当前窗口解释旧判定。热更落在判定与执行之间时，执行仍使用判定时快照。一次执行覆盖多条 judgment 时，plan SHALL 按每条 judgment 所携快照逐条计算，MUST NOT 以一个窗口解释全部 judgment。恢复时没有快照的旧 judgment SHALL 按当前声明重新判定或跳过，MUST NOT 拿新窗口执行旧判定。快照只随 live 请求在内存传递，不改变持久事实身份、JSON 键或链格式。
+ 
++#### Scenario: binding 改动刷新存量窗口而非 binding 维度不碰窗口
++
++- **WHEN** 运行中把 `context_window` 从 512k 调小到 128k，`config_change(binding)` 事实落链并被消费，随后存量会话提交新事实；同一部署另有一次只改 system_prompt（dimension 为 prompt）的热更
++- **THEN** 存量会话的下一次折叠判定与执行 MUST 按新窗口执行，而非沿用 attach 时捕获的旧值导致 no-op；只改 system_prompt 时存量会话的折叠窗口 SHALL 保持不变
++
++#### Scenario: 判定与执行之间热更或跨重启恢复都不换窗口解释旧判定
++
++- **WHEN** 一次折叠判定已写入 live compress request，binding 热更在该 request 进入 consumer pending 之后、`Execute` 执行之前落地；或重启后从持久链恢复一条没有 live 快照的旧 compress judgment，当前声明已更换窗口
++- **THEN** pending SHALL 保留判定时 `FoldWindow`，执行 SHALL 用该快照生成产物，MUST NOT 按热更后的新窗口放大、缩小或跳过该旧判定（`TestBindingChangeDuringFoldUsesOneWindowGeneration`）
++- **AND** 恢复的旧 judgment SHALL 按当前声明重新判定，判定不成立时跳过，MUST NOT 直接使用当前窗口执行旧判定（`TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped`）
++
+ ### Requirement: 热更回执报告 effective 状态
+ 
+ 每次配置应用 MUST 报告 desired/effective、结构 generation、实际应用范围和保持／拒绝原因，以及可验证的退役引用与 owner 状态。应用成功意味着消费源已安装且后续行为使用该值，不等同于调用一次 resident setter。lastAppliedAt SHALL 表示完整配置最近成功应用时间（含 numeric-only），lastPublishedAt SHALL 单独表示最近结构发布／回滚时间。失败不推进成功时间。
+@@ -235,40 +242,30 @@
+ 
+ 无行为消费者的声明字段 SHALL 删除：`AgentSpec.Params`（free-form float map）的全部引用皆是声明面自身 machinery（decode/clone/fingerprint）与一个 reload 日志标签，无独立行为需求，MUST 删除及其伴生引用。删除后规范指纹 SHALL NOT 再含该字段；`ToolRef.Params`（string map，工具引用参数）是独立字段，MUST NOT 连带删除。
+ 
+-预算字段 rename（`max_tokens→replay_window`、`provider_context_window→context_window`）SHALL 改变规范指纹编码，触发结构 republish 属预期；热参语义（折叠节奏）MUST NOT 因改名改变。
+-
+-#### Scenario: 死字段声明被拒
+-
+-- **WHEN** 配置声明 `params` 键
+-- **THEN** `DecodeStrict` SHALL 以 ErrUnknownConfigKey 拒绝（字段已删）
++容量字段的改名 SHALL 改变规范指纹编码，触发结构 republish 属预期；热参语义 MUST NOT 因改名改变。
+ 
+ #### Scenario: 指纹负零归一仍成立
+ 
+ - **WHEN** 删除 Params 后以 Temperature 字段测负零归一
+-- **THEN** 规范指纹 SHALL 仍把 -0 与 +0 归一为同一编码（机制不因 fixture 换字段而失效）
++- **THEN** 规范指纹 SHALL 仍把 -0 与 +0 归一为同一编码
+ 
+-#### Scenario: 工具引用参数保留
++#### Scenario: AgentSpec.params 被拒而 ToolRef.params 保留
+ 
+-- **WHEN** 声明 ToolRef 的 `params`（string map，如 knowledge tool 的 source/tool/max_results）
+-- **THEN** SHALL 正常解码与消费，MUST NOT 因 AgentSpec.Params 删除而受影响
++- **WHEN** 配置声明已删除的 `params` 键，或声明 ToolRef 的 `params`（string map，如 knowledge tool 的 source/tool/max_results）
++- **THEN** `DecodeStrict` SHALL 对前者以 `ErrUnknownConfigKey` 拒绝；后者 SHALL 正常解码与消费，MUST NOT 因 AgentSpec.Params 删除而受影响
+ 
+ ### Requirement: 远端声明必显式 context_window
+ 
+-乙门语义下（预算门开 ⟺ `context_window>0`，`replay_window` 不兼任预算窗缺省），远端部署声明 `examples/wechat-bot/tagent.yaml` MUST 显式声明 `context_window`，否则长会话失去预算保护（门闭、整包发送、无拒发）。回放窗 SHALL 以 `replay_window` 键声明（原 `max_tokens` 回放窗语义归位）；输出限按需以 `max_tokens` 键声明。
++`context_window` 是 agent 可见的 session 上下文大小：折叠阈值 = `context_window × compress_threshold`，装配上限 = `context_window`。它不再是请求预算门；固定提示与工具声明在它之外，部署声明 MUST 保证总请求不超过模型窗口。声明 `memory` tier 的 agent MUST 声明 `context_window`，否则启动时以 `ErrMemoryDeclaration` 拒绝——未声明则不折叠，热窗无限增长 [C3]。回放窗 SHALL NOT 以任何键声明；输出限按需以 `max_tokens` 键声明。
+ 
+-远端 yaml SHALL 经 `loadHostDocument` strict 解码（拒未知键）；旧键 `max_tokens` 作回放窗 SHALL 被拒启动。本 Requirement 只约束仓库内声明；远端部署（pull/rebuild/restart）须另行用户授权。
++远端 yaml SHALL 经 `loadHostDocument` strict 解码（拒未知键）。本 Requirement 只约束仓库内声明；远端部署（pull/rebuild/restart）须另行用户授权。
+ 
+-#### Scenario: 显式 context_window 门开
++#### Scenario: 显式 context_window 可折叠
+ 
+-- **WHEN** 远端 yaml 声明 `replay_window:128000` + `context_window:128000`
+-- **THEN** strict 解码 exit 0，预算门开（context_window>0），长会话受预算保护
++- **WHEN** 远端 yaml 声明 `context_window: 128000`
++- **THEN** strict 解码 exit 0，压缩插件挂载，投影体积到 `128000 × compress_threshold` 时折叠
+ 
+-#### Scenario: 漏写 context_window 失保护
++#### Scenario: 声明 memory 而无 context_window 或仍写旧键均拒启动
+ 
+-- **WHEN** 远端 yaml 只声明 `replay_window` 无 `context_window`
+-- **THEN** 预算门闭（乙语义），部署验收 SHALL 判预算保护缺失，D-04 不得勾选
+-
+-#### Scenario: 旧键拒启动
+-
+-- **WHEN** 远端 yaml 仍以 `max_tokens:128000` 作回放窗（未归位）
+-- **THEN** `loadHostDocument` SHALL 以 ErrUnknownConfigKey 拒启动（max_tokens 现为输出限键，回放窗须 replay_window）
++- **WHEN** 某 agent 声明 `memory` tier 但未声明 `context_window`，或远端 yaml 仍以已删除的回放窗键声明
++- **THEN** `MemoryPlanOf` SHALL 以 `ErrMemoryDeclaration` 拒绝启动；`loadHostDocument` SHALL 以 `ErrUnknownConfigKey` 拒启动
+
+### openspec/specs/orchestration/spec.md
+--- baseline/openspec/specs/orchestration/spec.md
++++ current/openspec/specs/orchestration/spec.md
+@@ -484,7 +484,7 @@
+ 
+ - **WHEN** F1 执行 `git diff 48d8eb93..HEAD -- api/` 与 `git status --porcelain -- api/`
+ - **THEN** 前者输出仅含列明的 api/config 新增可选字段行（含 decode/fingerprint 配套行）、后者输出为空，均 exit 0
+-
++> **勘误**：本节历史 body 的旧预算门条件已随 `checkpoint-driven-retention` 删除；`context_window` 只作容量声明与投影装配上限，现行权威见 `request-budget-accounting`，历史正文不改写。
+ ### Requirement: 变更级 DoD
+ 
+ 一级变更完成 SHALL 同时满足：七条症状锚全绿、全量门禁与 race 门通过、配置活线证据位（声明事实/发布记录/失败回执三链测试＋watcher 三例＋重启对账/跨维窗口）与冥想自主证据位（自主整理、自察四测试、激活因果、自管产出不计入状态积累）各有 PASS 行、对照 run（含任务成功率/送达率/延迟/token 成本/人工介入次数五指标，其中人工介入次数=审批入口调用数+blocked 上报数）落盘可回读、训练样本三要素（请求回读、独立验收、验收结论入 rl annex）齐备率以全部样本（含 incomplete）为分母且 MUST 为百分之百、收尾任务全部勾选且各附凭据；奖励向量派生不在本变更范围，不计入 DoD。
+@@ -882,7 +882,7 @@
+ 
+ ### Requirement: 预算归位 rename 与注册表同原子单
+ 
+-配置面预算字段 rename（`max_tokens`→`replay_window`、`provider_context_window`→`context_window`、收回 `max_tokens` 作真实输出限）SHALL 与 `golden/runtime/window_bounds.json` 重分类在**同一原子单**落地。`check_window_bounds.py` 强制「恰一个 window 类」，漏改注册表或门类即红。W1 MUST 主线程串行原子，每子步 `go build ./...` 保持可编译，MUST NOT 派并发 agent 分摊 rename（触碰集自相交）。
++配置面预算字段的归位改名 SHALL 与登记表的重分类在**同一原子单**落地，MUST NOT 拆单或派并发分摊（触碰集自相交）。门类教义 SHALL 强制登记表恰有一个 window 类：漏改注册表或门类即红。原子单的每一步 SHALL 保持可编译，MUST NOT 以「先落一半、稍后修复」越过该门。
+ 
+ #### Scenario: 漏改注册表即红
+ 
+@@ -891,48 +891,45 @@
+ 
+ #### Scenario: 同簇并发被拒
+ 
+-- **WHEN** 两单写集同时含 `api/config/decode.go` 或 `golden/runtime/window_bounds.json`
++- **WHEN** 两单写集同时含同一次 rename 的触碰集文件（如 `api/config/decode.go` 与 `golden/runtime/window_bounds.json`）
+ - **THEN** 两单 SHALL NOT 并发；编排者合单或串行，台账记录理由
+ 
+ ### Requirement: 契约面恰为设计所列（F1 非零 diff）
+ 
+ 本变更 SHALL **有意**修改契约（`request-budget-accounting` spec、`window_bounds.json`、`docs/GLOSSARY.md` §一）。F1 MUST NOT 断言契约零 diff，而 SHALL 断言契约改动**恰为 design §四/§六所列**，无计划外漂移。冻结归档（`openspec/changes/archive/**`）与 §五冻结拼写（reincarnation 族）SHALL 零 diff（历史审计只附勘误不改写）。
+ 
+-#### Scenario: 计划外契约漂移被拒
+-
+-- **WHEN** F1 核对 `git diff <基线>..HEAD -- openspec/specs golden docs/GLOSSARY.md`
+-- **THEN** 每处改动 SHALL 对照 design 列明；出现 design 未列的契约改动 SHALL 判 F1 红
+-
+-#### Scenario: 冻结面零 diff
++#### Scenario: 计划外契约漂移被拒且冻结面零 diff
+ 
+-- **WHEN** F1 核对 `archive/**` 与 §五冻结拼写
+-- **THEN** SHALL 零 diff；历史编排条款引用的旧门语义（甲）只附勘误注，不改写历史 F1 断言本身
++- **WHEN** F1 核对 `git diff <基线>..HEAD -- openspec/specs golden docs/GLOSSARY.md`，以及 `archive/**` 与 §五冻结拼写
++- **THEN** 每处改动 SHALL 对照 design 列明，出现 design 未列的契约改动 SHALL 判 F1 红；冻结面 SHALL 零 diff，历史编排条款引用的旧门语义（甲）只附勘误注，不改写历史 F1 断言本身
+ 
+ ### Requirement: 预算门唯一来源（乙）的编排守护
+ 
+-预算门开 SHALL ⟺ `context_window>0`（唯一来源）；`replay_window` 只驱动折叠/投影，MUST NOT 兼任预算窗缺省。本变更 SHALL 删除 derived-window 耦合（`budgetWindow` 去 `|| MaxTokens`）。远端 `tagent.yaml` MUST 显式声明 `context_window`，否则长会话失去预算保护（D-04 升级为必做）。
++请求预算门的开启 SHALL 有唯一来源，MUST NOT 由折叠／投影窗口兼任预算窗缺省。本变更 SHALL 删除派生窗耦合，使门的判据只读该唯一来源。远端部署声明 SHALL 显式声明该唯一来源，否则长会话失去预算保护（远端声明必做项升级为本次必做）。
+ 
+-#### Scenario: 只声明 replay_window 门闭
++#### Scenario: 只声明折叠窗门闭且远端漏写 context_window 判缺失
+ 
+-- **WHEN** agent 只声明 `replay_window` 无 `context_window`
+-- **THEN** 预算门 SHALL 闭、整包发送（S4 锚）；MUST NOT 因 `replay_window>0` 派生门开
++- **WHEN** agent 只声明已删的回放窗键而无 `context_window`，或远端 yaml 未显式声明 `context_window`
++- **THEN** 预算门 SHALL 闭、整包发送（S4 锚），MUST NOT 因回放窗声明而派生门开；部署验收 SHALL 判预算保护缺失，D-04 不得勾选
+ 
+-#### Scenario: 远端漏写 context_window 被拒
++**勘误（请求预算门已删除）**：本条及「契约守护」中「预算门开 ⟺ 显式 provider 窗口声明 ∨ AgentSpec.MaxTokens>0」的旧门开语义，均已随 `checkpoint-driven-retention` 删除；`context_window` 只作容量声明与投影装配上限（折叠分母＋装配上限），最终请求整包发出、不按估算 token 拒发，现行权威见 `openspec/specs/request-budget-accounting/spec.md`。历史正文不改写。
+ 
+-- **WHEN** 远端 yaml 未显式声明 `context_window`
+-- **THEN** 部署验收 SHALL 判预算保护缺失，D-04 不得勾选
+-
+ ### Requirement: c75 症状直译锚启动门
+ 
+-W0 SHALL 以 S1（c75 隔离复现：`replay_window=128000, context_window=128000`、无输出限、输入 96407 → 放行）与 S4（只 `replay_window` → 门闭整包）的**行为红锚**作为启动门。红因 MUST 命中凭空 `reserve=32000` 拒发（S1）与 derived 门开拒发（S4），MUST NOT 是编译失败。S1 红转绿双证据（完整回滚必红、修复必绿）SHALL 入 F3 run notes。S2（输出限真发）依赖 1.2 新增字段，其红→绿在 1.2 同单内完成，W0 先以现状锚钉 `served.MaxTokens==nil`。
++启动门 SHALL 以用户视角的直译测试红锚为准，红因 MUST 是行为失败而非编译失败；完整回滚必红、修复必绿的双证据 SHALL 入 F3 run notes。具体隔离参数、窗口数值与 reserve 细节 SHALL 留在 ADR/run notes，MUST NOT 写入 Requirement 正文。
+ 
+ #### Scenario: 未出红证即改行为被拒
+ 
+-- **WHEN** S1/S4 尚未在基线树产出行为红证
+-- **THEN** W1 行为修改 SHALL NOT 进入实施；交付物缺红证视为启动门未过
++- **WHEN** 直译锚尚未在基线树产出行为红证
++- **THEN** 行为修改 SHALL NOT 进入实施；交付物缺红证视为启动门未过
+ 
++#### Scenario: 隔离复现与只声明折叠窗同入启动门
++
++- **WHEN** W0 复跑 S1（c75 隔离复现：回放窗与 `context_window` 同值声明、无输出限、输入接近窗口 → 放行）与 S4（只声明回放窗 → 门闭整包）
++- **THEN** S1 的红因 MUST 命中凭空按窗口比例预留输出余量而拒发，S4 的红因 MUST 命中派生门开拒发，两次均 MUST NOT 是编译失败
++- **AND** S2（输出限真发）先以现状锚钉 `served.MaxTokens==nil`，其红→绿在新增字段同单内完成
++
+ #### Scenario: 回滚即红
+ 
+ - **WHEN** F3 完整回滚本变更复跑 S1
+-- **THEN** S1 SHALL 红（reserve=32000 → budget=96000 → 96407 拒发）；修复后 SHALL 绿（reserve=0 → budget=128000 → 放行），两次证据入 run notes
+-
++- **THEN** S1 SHALL 红（凭空预留输出余量 → 输入预算不足 → 拒发）；修复后 SHALL 绿（不预留 → 输入预算等于声明窗口 → 放行），两次证据入 run notes
+
+### openspec/specs/request-budget-accounting/spec.md
+--- baseline/openspec/specs/request-budget-accounting/spec.md
++++ current/openspec/specs/request-budget-accounting/spec.md
+@@ -1,77 +1,44 @@
+ # request-budget-accounting Specification
+ 
+ ## Purpose
+-定义最终请求统一预算：固定提示、技能正文、动态环境、投影历史、工具声明、reasoning、ContentParts 与输出余量同入计量，窗口语义三分；超限按可观察优先级降级或显式拒发，拒发以 failed 落链并按既有 failure-notice 告知。
++定义最终请求的装配：固定提示与折叠后的投影整包发出，客户端不再对输入做预算裁决——不按窗口比例预留输出余量、不以估算 token 数拒发、不裁剪动态面；`context_window` 只作投影装配上限，输出限只发给 provider，超出 provider 容量的请求按既有失败终态与 failure-notice 落链。
+ 
+ ## Requirements
+ ### Requirement: 单次请求声明快照
+-模型请求的工具声明 SHALL 在本次调用内冻结并被预算与采集共同消费；真实执行工具及其生命周期 MUST NOT 被声明快照替换。
++模型请求的工具声明 SHALL 在本次调用内冻结并被装配与采集共同消费；真实执行工具及其生命周期 MUST NOT 被声明快照替换。
+ 
+ #### Scenario: 文件描述变化与同次调用
+ - **WHEN** 工具描述源在两次调用间发生变化
+-- **THEN** 每次调用内部budget/SDK请求/采集声明一致，下一次可见新值。
++- **THEN** 每次调用内部装配/SDK 请求/采集声明一致，下一次可见新值。
+ 
+-### Requirement: 完整预算输入与诚实精度
++### Requirement: 请求按折叠后投影整包发出
+ 
+-预算 SHALL 包括 system、messages、工具 schema/参数、reasoning、ContentParts、任务板和恢复提示；无法可靠估计的媒体 MUST 标 unknown，不能当零或宣称精确。输入预算与输出 limit 语义保持分离。预算裁决 MUST 位于最终请求拼装处（模型请求离开系统前的最后一步），对全部已知输入面统一计量：固定提示、技能正文、动态环境材料、投影历史、工具声明、reasoning、ContentParts、任务板与恢复提示同入总量。
++最终请求 SHALL 由固定提示与折叠后的投影组成，客户端 MUST NOT 对输入做预算裁决：不按窗口比例预留输出余量、不以估算 token 数拒发、不裁剪动态面（skills 与环境块）[C10]。投影的装配上限 SHALL 保留并等于 `context_window`：超出上限的历史条目降为带事件键的票据，MUST NOT 进入请求。`max_tokens` 输出限 SHALL 只经 `decorate` 发给 provider，MUST NOT 从 `ContextWindow` 容量中扣除。超出 provider 容量的请求 SHALL 由 provider 拒绝，并按既有失败终态与 failure-notice 落链。
+ 
+-窗口语义 MUST 三分：
++#### Scenario: 固定提示与折叠后投影全量入请求
+ 
+-- **context_window**（物理容量／预算门窗口，可选声明；原 `provider_context_window` 归位改名）；
+-- **输出余量**＝有效输出限（请求层 `GenerationConfig.MaxTokens`，由声明 `max_tokens` 经 `decorate` 注入 provider；**未声明输出限 = 不预留，reserve=0**）；
+-- **replay_window**（折叠／投影窗口；原 `AgentSpec.MaxTokens` 回放窗语义归位改名，**只驱动折叠**，折叠行为与改名前一致）。
++- **WHEN** agent 声明 `context_window` 且请求装配完成，折叠后投影未超装配上限
++- **THEN** 请求 SHALL 含完整固定提示与折叠后的全部投影条目，不因估算 token 数被裁剪
+ 
+-输入侧预算 = `context_window − 有效输出限`（**派生量，无第三独立旋钮**）。**预算门开 ⟺ `context_window>0`（唯一来源）；`replay_window` MUST NOT 兼任预算窗缺省；`context_window` 未声明 = 预算门不启用（记 debug 事实，不裁剪不拒发）**。有效输出限 SHALL 单一来源算一次，同供 `decorate`（发 provider）与预算扣减，MUST NOT 两处各算。
++#### Scenario: 装配上限仍把超限历史降为票据
+ 
+-超限处置 MUST 按可观察优先级降级（可让位材料先让位），系统必需面不可让位；降级后仍超限 MUST 显式拒发并落可观测事实，MUST NOT 静默全量进入请求。**拒发 MUST 以 failed 终态落链，并按既有 failure-notice 告知（不新增通道、不改 failed 触发条件）。**
++- **WHEN** 投影体积超过 `context_window`（折叠尚未完成或 age fold 被禁用）
++- **THEN** 超出上限的投影条目 SHALL 降为票据，MUST NOT 进入请求
+ 
+-MUST NOT 凭空按窗口比例预留输出余量：`DefaultOutputReserveDivisor`、`OutputReserveOf`、`output_reserve` 独立声明字段 SHALL 删除（无领域来源的 `window/4` 缺省是本Requirement 显式取代的旧机制）。
++#### Scenario: 无预算拒发
+ 
+-#### Scenario: 大 schema 与长参数
++- **WHEN** 估算的输入 token 数超过 `context_window`
++- **THEN** 客户端 SHALL NOT 拒发；请求 SHALL 由固定提示与通过装配上限的投影整包发送，不因总估算 token 拒发
+ 
+-- **WHEN** 正文很短而 schema 或参数很长
+-- **THEN** 触发判定包含这些已知开销，纯固定开销超限时明确拒发
++#### Scenario: 输出限只发 provider
+ 
+-#### Scenario: 未知媒体
++- **WHEN** agent 声明 `max_tokens: 8000`
++- **THEN** `GenerationConfig.MaxTokens` SHALL 为 8000，且输入侧 SHALL NOT 预留任何余量
+ 
+-- **WHEN** 请求包含缺乏可用计量元数据的媒体
+-- **THEN** 保留现有请求能力并报告 unknown，不宣称已保证 provider 总窗口安全
+-
+-#### Scenario: 固定提示超出窗口
+-
+-- **WHEN** `context_window` 被声明为 32 token 而固定提示约 10KB
+-- **THEN** 最终请求被统一预算约束：按声明优先级降级或显式拒发
+-
+-#### Scenario: 不可降级时拒发
+-
+-- **WHEN** 系统必需面自身已超限
+-- **THEN** 请求被显式拒绝，拒绝事实可被后续读取
+-- **AND** 该轮以 failed 终态落链，并按既有 failure-notice 告知（不新增通道）
+-
+-#### Scenario: fold 窗口语义不变
+-
+-- **WHEN** 预算恢复启用后既有 `replay_window`/压缩阈值配置运行
+-- **THEN** replay/压缩行为与归位前一致（`TestFoldWindowSemanticsUnchanged` 回归锚锁定）
+-
+-#### Scenario: 无输出限不预留（c75 症状直译）
+-
+-- **WHEN** agent 声明 `replay_window=128000, context_window=128000`、未声明输出限，输入约 96407 token
+-- **THEN** reserve=0（无声明=无预留）、输入预算=128000，96407<128000 **放行**；MUST NOT 凭空扣 `window/4=32000` 致预算 96000 拒发
+-
+-#### Scenario: 输出限真发 provider
+-
+-- **WHEN** agent 声明 `max_tokens=8000`（输出限）
+-- **THEN** `GenerationConfig.MaxTokens=8000` 经 `decorate` 真发 provider，且 reserve=8000、输入预算=`context_window−8000`
+-
+-#### Scenario: 只声明 replay_window 门闭（乙）
+-
+-- **WHEN** agent 只声明 `replay_window=64`、未声明 `context_window`，输入超 64
+-- **THEN** 预算门闭、整包发送（门开 ⟺ `context_window>0`）；MUST NOT 因 `replay_window>0` 派生门开拒发
+-
+ ### Requirement: 单一压缩及安全消费
+-历史压缩 SHALL 只由现行判定—执行—恢复链承担：`AgeFoldPlugin.ObserveCommit` 判定并提交 `compress.request`，`CompressionConsumer.Execute` 读该 request 执行 `FoldByAge` 并提交 `compress.product`；同轮内外预算取同一热参组。最终模型门禁 MUST 保留凭据与惰性语义，不允许 provider 隐藏裁剪充当本能力。
++历史压缩 SHALL 只由现行判定—执行—恢复链承担：`AgeFoldPlugin.ObserveCommit` 判定并提交 `compress.request`，`CompressionConsumer.Execute` 读该 request 执行 `FoldByAge` 并提交 `compress.product`；同轮内外取同一窗口快照（FoldWindow）。最终模型门禁 MUST 保留凭据与惰性语义，不允许 provider 隐藏裁剪充当本能力。
+ 
+-#### Scenario: 拒发或未消费迭代器
++#### Scenario: 未进入模型或未消费迭代器
+ - **WHEN** 请求未实际进入模型
+ - **THEN** 不吞一次性恢复提示、不产生第二套压缩。
+ 
+@@ -84,27 +51,26 @@
+ 
+ ### Requirement: usage 尾包归约与单终局消费
+ 
+-模型流末尾携带的 usage（token 用量）尾包 SHALL 归约进**同一**终局消费路径，MUST NOT 触发独立第二轮请求或第二循环。一次请求的 token 结算 SHALL 恰好消费一次 usage；重复到达的 usage 与尾包 MUST 去重，MUST NOT 二次计入预算账目。
++模型流末尾携带的 usage（token 用量）尾包 SHALL 归约进**同一**终局消费路径（`Outcome.Usage`），MUST NOT 触发独立第二轮请求或第二循环；每个被观察响应 SHALL 在该终局归约里恰好结算一次，重复值按两次观察计入两次，MUST NOT 第三次计入或各起一份账目。
+ 
+-usage 尾包 SHALL 与被拒发（未实际进入模型）区分：请求未实际进入模型时 MUST NOT 消费 usage、MUST NOT 吞掉一次性恢复提示。归约入口 SHALL 单一；异常尾包 SHALL 明确呈现，MUST NOT 静默丢弃。
++usage 尾包 SHALL 与未实际进入模型的请求区分：请求未实际进入模型（装配失败、取消或 provider 未受理）时 MUST NOT 消费 usage、MUST NOT 吞掉一次性恢复提示。归约入口 SHALL 单一；异常尾包 SHALL 明确呈现，MUST NOT 静默丢弃。
+ 
+ #### Scenario: 尾包单次消费
+ 
+ - **WHEN** 一次流在末尾给出 usage 尾包
+-- **THEN** 账目 SHALL 恰好计入一次，尾包不再另起一轮请求
++- **THEN** 用量结算 SHALL 恰好计入一次，尾包不再另起一轮请求
+ 
+-#### Scenario: 重复 usage 去重
++#### Scenario: 重复 usage 并入同一归约
+ 
+-- **WHEN** 同一请求的 usage 被重复到达
+-- **THEN** 账目 MUST NOT 二次计入
++- **WHEN** 同一响应被重复观察两次
++- **THEN** 用量 SHALL 计入两次，MUST NOT 第三次计入或另起一轮请求
+ 
+ #### Scenario: 未实际进入模型不消费 usage
+ 
+-- **WHEN** 请求因门禁被拒发、未实际进入模型
++- **WHEN** 请求未实际进入模型（装配失败、取消或 provider 未受理）
+ - **THEN** MUST NOT 消费 usage、MUST NOT 吞掉一次性恢复提示
+ 
+ #### Scenario: 异常尾包可观测
+ 
+ - **WHEN** usage 尾包格式异常
+ - **THEN** 异常 SHALL 明确呈现（含日志），MUST NOT 静默丢弃后默认成功
+-
+
+### scripts/gates/doc_budget.json
+--- baseline/scripts/gates/doc_budget.json
++++ current/scripts/gates/doc_budget.json
+@@ -1,9 +1,9 @@
+ {
+   "baseline": {
+     "files": 243,
+-    "lines": 23572
++    "lines": 23554
+   },
+-  "measured_at": "2026-11-28",
++  "measured_at": "2026-11-30",
+   "measured_by": "python3 scripts/gates/check_doc_budget.py --json",
+   "measured_on": "ab894c51+dirty",
+   "note": "Markdown 体量棘轮基线（只降不升）。实测=基线；减少后用 python3 scripts/gates/check_doc_budget.py --tighten 下调，禁止上调（--tighten 会拒绝上升的指标）。基线值是唯一被 checker 读取的真相，不另设散文账。本轮（hot-update-and-purity-closure M4）为一次具名上调 +5 篇 / +294 行，构成逐项列清、不含顺手散文：(1) openspec/specs/orchestration/spec.md +198 行＝本变更的编排契约要求转正，权威规格；(2) openspec/specs/{compression-recovery-ticket,recovery-timing-evidence,restart-recovery-vocabulary}/spec.md +54 行＝restart-recovery-optimization 归档把 delta 转正为主 spec，该口径下归档件在预算外、转正件在预算内，总量必然上升；(3) docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md +8 行＝ADR 0006/0004 决策面要求落档；(4) GLOSSARY.md +33 行＝术语单一来源；(5) 其余为 docs/wiki 三篇的就地修订 +3/-2 行。四条权威文档不得靠删散文对冲，故按派发单『调预算 manifest 注明』路径上调并在此具名。此后仍只降不升。2026-11-09 一次下调：merge 夹带 examples/wechat-bot 的 skill 文档净减 22 行（ima/notes 等就地修订 +107/−129），按门提示跑 --tighten 把减少量锁进基线 21879→21857；仍是只降不升，未上调任何指标。2026-11-11 一次具名上调 +1 篇 / +100 行（hot-update-and-purity-closure 纯化收尾），构成逐项列清、不含顺手散文：(1) openspec/specs/session-checkpoint-material/spec.md +1 篇 / +58 行＝session-checkpoint-material-unification 与 domain 12/13 的归档 delta 转正为新主 spec（+56 转正 +2 Purpose 补全），权威规格；(2) openspec/specs/orchestration/spec.md +42 行＝纯化编排契约三条要求转正（启动门与波次解锁、共享面契约守护、症状锚优先与放行），权威规格；(3) 散文净 0：docs/wiki 四篇就地修订互相对冲（event-architecture +3、memory-architecture +1、platform-subsystems −1、durable-delivery −3），README/README.en/GLOSSARY/EXTENSIONS 及 agent-/mechanism-tour/plugin-/tool-architecture 全部就地修订净 0。两条权威 spec 不得靠删散文对冲，故按 M4 先例『调预算 manifest 注明』路径具名上调。此后仍只降不升。2026-11-12 一次具名上调 +0 篇 / +35 行（code-vocabulary-alignment 归档），构成逐项列清、不含顺手散文：openspec/specs/architecture-guardrails/spec.md 330→365 行＝02-vocabulary-gate 的 architecture-guardrails delta（『代码词汇对齐 GLOSSARY 规范词（机械门）』需求＋6 场景）经 openspec archive 转正为权威主 spec，+37 新增需求 −2 归档器归一化空行＝净 +35，纯权威 spec delta 转正、零顺手散文。新门验收契约属权威规格，按 M4 先例『权威文档不得靠删散文对冲』（删等量有效文档＝restart-recovery r4 已否之 B 案），走『调预算 manifest 注明』路径具名上调；--tighten 机械拒升，故直编 manifest baseline＋note 注明（M4/2026-11-11 两次先例同路径）。本变更编排 delta 四条要求系主 orchestration spec 既有通用原则之变更局部实例化，按 spec 最小化不重复转正，git mv 至变更根 orchestration-spec.md 随档冻结（openspec/changes/ 排除区，不入预算）。此后仍只降不升。2026-11-13 一次具名上调 +0 篇 / +6 行（config-surface-normalization 配置面预算归位），构成逐项列清、不含顺手散文：(1) CHANGELOG.md +4 行＝[Unreleased] 新增『config-surface-normalization：配置面预算归位』四要素条目（内容＋影响范围＋触发条件＋自查方法），版本级变更记录；(2) openspec/specs/orchestration/spec.md +2 行＝契约守护需求追加乙裁定勘误（boundary-closure 旧『预算门开 ⟺ provider 窗口 ∨ MaxTokens 为正』语义被取代，门开唯一来源改 context_window、指向 request-budget-accounting 权威），历史 body 原文保留、权威 spec 勘误。其余 W2 文档（GLOSSARY/config-hot-reload/README/org-hot-reload）皆就地修订净 0，godoc docs/api 在排除区。两条权威文档不得靠删散文对冲，按 M4 先例『调预算 manifest 注明』路径具名上调；--tighten 机械拒升，故直编 manifest baseline＋note。此后仍只降不升。 本轮（runtime-recovery-ideal）具名上调 +155 行（21998→22153，files 231 不变）：6 篇权威主 spec 同步实现（task-skeleton-compression 摘要模型产出可配置 D6.17、event-key-visibility 中段票据 D6.18、session-checkpoint-material 任务三族/治理/水位退位、compression-pipeline 声明预算租约、compaction-scheduler 退役、deterministic-compress-level 归正），属 P5 契约一致的合法权威增长，循 M4 具名上调先例，非散文膨胀。 2026-11-17 一次下调 −4 行（22153→22149，runtime-recovery-ideal 零残留收尾）：删 `examples/contract/features_evolution_governance/` 整目录（GovernanceEventLog 端口收口为 api/durable.FactLog 后其契约范例随之删除）与 `examples/wechat-bot/skills/url-fetcher/TESTING.md` 的旧版/新版对照叙述节（变更叙述属文档卫生清理），按门提示跑 --tighten 把减少量锁进基线；只降不升，未上调任何指标。 2026-11-19 一次下调 −170 行（22149→21979，files 231 不变，runtime-recovery-ideal 10.R5 契约同步）：主 spec 退位条款删除与 memory-curation/event-segment-store 现行权威改写净减 165 行，另有本次 event-segment-store 「未确认恢复材料的有限保留租约」改写为「单属主 pin」净减 5 行；两批均为规格同步的合法净减少，无散文删减对冲，按门提示跑 --tighten 把减少量锁进基线；只降不升，未上调任何指标。 2026-11-21 一次下调 −90 行（21979→21889，files 231 不变，runtime-recovery-ideal 10.R5b，event-lifecycle 主 spec 整体 superseded）：该 spec 原五条围绕已退役生命周期扫描的要求（TTL 过期扫描／容量淘汰／墓碑标记／声明式注入／checkTTL 周期扫描）随机制退役改为 superseded 历史记录＋单一「历史条款已退役」要求，净减 90 行纯退役文本，无散文删减对冲；按门提示跑 --tighten 把减少量锁进基线，只降不升，未上调任何指标。 2026-11-19 一次下调 −2 行（21878→21876，files 231 不变，runtime-recovery-ideal 10.R6 文档与词汇同步）：event-sourced-projection 主 spec 退役条款改写净减 3 行、docs/OPERATION.md 存储面升级前置节净增 1 行（既有节压缩未能完全抵消），合计 −2；按门提示跑 --tighten 锁入基线，只降不升，未上调任何指标。 2026-11-21 一次下调 −203 行（21876→21673，files 231 不变，runtime-recovery-ideal 10.R5e，P5 判据面死 spec 清理）：tombstone-partition-isolation 35→26＝按分区墓碑隔离整体退役（墓碑族六符号与 {pid}:tomb: 前缀全树 0 命中）；architecture-review-standards 208→23＝十条审查要求退役并把各自活承诺指到现行唯一承载，仅留并发安全一条；error-handling-consistency 51→37＝检查面正名为现行存储提交/原文/关系读写，已完成的注释迁移条款退役；rustviking-config 47→52＝载体正名为存储开档配置字段与 file 档开档路径，并把无承载的「配置文件键可设」「列入资源门」两分句换成现行可判场景（该文件净增 5 行）。四篇合计净减 203 行（rustviking-config 因补两条现行可判场景净增 5 行，余三篇净减），均为规格同步的合法变更，无散文删减对冲；按门提示跑 --tighten 把减少量锁进基线，只降不升，未上调任何指标。",

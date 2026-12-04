@@ -1272,13 +1272,12 @@ func foldOnce(t *testing.T, projection *ReplayProjection, plan AgeFoldPlan) []Fo
 // TestSymptomAnchorCompressionStaysBounded pins the bound the compressed projection carries.
 //
 // - 轨迹症状：长程会话里每次折叠都把上一份 history summary 的正文整段抄进下一份，压缩产物随回合数线性膨胀（88MB，超日志帧上限）。
-// - 钉住底线：任意回合数之后，投影渲染体积 ≤ 预算、history summary 正文 ≤ 界，二者都不随历史增长。
-// - 覆盖完整：被摘要吃掉的原条目身份全部出现在产品的 Covered 里，原文按 key 仍可从链上读回。
+// - 钉住底线：任意回合数之后，投影里恰好一条 history summary，其行数不超过该次折叠吃掉的条目数；被摘要吃掉的原条目身份全部出现在产品的 Covered 里，原文按 key 仍可从链上读回。
+// - 收敛形态：站在投影里的摘要再参与一次折叠时只贡献一条按键引用行，摘要不随折叠次数增行。
 // - 取数面：PlanByAge（生产判据）＋ ApplyProducts（生产执行）之后的投影本身。
 //
 // 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestSymptomAnchorCompressionStaysBounded(t *testing.T) {
-	const budget = DefaultAgeSummaryTextLimit + 8*1024
 	plan := AgeFoldPlan{KeepRecent: DefaultAgeKeepRecent, VolumeThreshold: 600}
 	projection := NewReplayProjection()
 	ctx := context.Background()
@@ -1289,19 +1288,39 @@ func TestSymptomAnchorCompressionStaysBounded(t *testing.T) {
 			appended = append(appended, entry.Key)
 			projection.Append(ctx, entry)
 		}
+		standing := standingSummaryOf(projection)
 		for _, product := range foldOnce(t, projection, plan) {
 			for _, key := range product.Covered {
 				covered[key] = true
 			}
-		}
-		rendered := RenderProjection(projection.Entries())
-		if len(rendered) > budget {
-			t.Fatalf("after %d turns the projection renders %d bytes, want at most %d: the compressed view must not grow with the history it compresses", step+1, len(rendered), budget)
-		}
-		for _, entry := range projection.Entries() {
-			if entry.Type == ProjectionTypeHistorySummary && len(entry.Content) > DefaultAgeSummaryTextLimit {
-				t.Fatalf("after %d turns the history summary carries %d bytes, want at most %d", step+1, len(entry.Content), DefaultAgeSummaryTextLimit)
+			if product.Entry.Type != ProjectionTypeHistorySummary {
+				continue
 			}
+			if lines, consumed := summaryLinesOf(product.Entry), len(product.Covered); lines > consumed {
+				t.Fatalf("after %d turns the history summary states %d line(s) over the %d entries it consumed, want at most one line per consumed entry: the summary must not copy the text it stands for", step+1, lines, consumed)
+			}
+			if standing.Key != "" && coversKey(product, standing.Key) {
+				if refs := strings.Count(product.Entry.Content, string(standing.Key)); refs != 1 {
+					t.Fatalf("after %d turns the summary that folded the standing one states %d reference(s) to %q, want the one line that stands for it", step+1, refs, standing.Key)
+				}
+				if standing.Content != "" && strings.Contains(product.Entry.Content, standing.Content) {
+					t.Fatalf("after %d turns the summary re-carries the text of the standing summary %q, want the one line that references it by key", step+1, standing.Key)
+				}
+			}
+		}
+		summaries, lines := 0, 0
+		for _, entry := range projection.Entries() {
+			if entry.Type != ProjectionTypeHistorySummary {
+				continue
+			}
+			summaries++
+			lines += summaryLinesOf(entry)
+		}
+		if summaries > 1 {
+			t.Fatalf("after %d turns the projection carries %d history summaries, want at most the one the oldest band folds into", step+1, summaries)
+		}
+		if lines > len(covered)+2*DefaultAgeKeepRecent*3 {
+			t.Fatalf("after %d turns the history summary states %d line(s) over the %d entries folded so far, want the summary bounded by what it covers", step+1, lines, len(covered))
 		}
 	}
 	if bound := 1 + DefaultAgeKeepRecent*6 + 3; len(projection.Entries()) > bound {
@@ -1316,6 +1335,65 @@ func TestSymptomAnchorCompressionStaysBounded(t *testing.T) {
 			t.Fatalf("entry %q is neither in the projection nor covered by any product, want every original reachable by key", key)
 		}
 	}
+}
+
+// summaryLinesOf counts the folded lines one history summary states: the fold
+// joins one line per entry it consumed under the fold's own separator, so the
+// count states what the summary covers instead of how long its text is.
+func summaryLinesOf(summary ProjectionEntry) int {
+	if strings.TrimSpace(summary.Content) == "" {
+		return 0
+	}
+	return len(strings.Split(summary.Content, "; "))
+}
+
+// standingSummaryOf answers the history summary one projection already holds, or
+// the zero entry beside a projection that holds none: it is the product a later
+// fold either references by key or wrongly re-carries.
+func standingSummaryOf(projection *ReplayProjection) ProjectionEntry {
+	for _, entry := range projection.Entries() {
+		if entry.Type == ProjectionTypeHistorySummary {
+			return entry
+		}
+	}
+	return ProjectionEntry{}
+}
+
+// coversKey reports whether one fold product consumed the entry under a key.
+func coversKey(product FoldProduct, key event.EventID) bool {
+	for _, covered := range product.Covered {
+		if covered == key {
+			return true
+		}
+	}
+	return false
+}
+
+// summaryGrown reports how one fold let the compressed view grow past the
+// material it stands for: a projection carrying more than one history summary, or
+// a summary stating more lines than the entries of the fold that minted it. A
+// summary states one line per covered entry and nothing of the text behind them,
+// so those two counts are what keeps the view bounded however often it is folded
+// again. An empty answer states the fold kept the compression the axis promises.
+func summaryGrown(projection *ReplayProjection, products []FoldProduct) string {
+	summaries := 0
+	for _, entry := range projection.Entries() {
+		if entry.Type == ProjectionTypeHistorySummary {
+			summaries++
+		}
+	}
+	if summaries > 1 {
+		return fmt.Sprintf("the projection carries %d history summaries, want the one its oldest band folds into", summaries)
+	}
+	for _, product := range products {
+		if product.Entry.Type != ProjectionTypeHistorySummary {
+			continue
+		}
+		if lines, covered := summaryLinesOf(product.Entry), len(product.Covered); lines > covered {
+			return fmt.Sprintf("the history summary states %d line(s) over the %d entries it covers, want at most one line per covered entry", lines, covered)
+		}
+	}
+	return ""
 }
 
 // TestGlobalSummaryStandsApartFromTheRecentTurn pins the segment a standing history summary draws for itself.
@@ -1419,15 +1497,14 @@ func TestGlobalSummaryStandsApartFromTheRecentTurn(t *testing.T) {
 // TestSymptomAnchorCompressionConverges pins the fold as a convergent compression.
 //
 // - 轨迹症状：折叠上一层 history summary 时把它的正文整段抄进下一份，摘要每折一次就重抄一遍，产物随折叠次数膨胀。
-// - 钉住底线：站在投影里的摘要被下一份摘要引用时只贡献有界引用，产出的摘要正文 ≤ 界、不含它上一层的正文。
+// - 钉住底线：站在投影里的摘要被下一份摘要引用时只贡献一条按键引用行，产出的摘要行数不超过它吃掉的条目数、不含它上一层的正文。
 // - 晋升节奏：摘要自成一后才折它后面离开窗口的 turn（中段骨架），最老带把该摘要连同那些骨架折进下一份摘要的那一轮才诞生新摘要。
-// - 收敛（r49 裁定）：世代递推下第一次折叠把材料晋一级、第二次再晋一级，故 fold² 不必等于 fold¹；不变量是迭代终有稳定不动点——某轮起产出零产品、投影逐字不变，且体积全程不超界。
+// - 收敛（r49 裁定）：世代递推下第一次折叠把材料晋一级、第二次再晋一级，故 fold² 不必等于 fold¹；不变量是迭代终有稳定不动点——某轮起产出零产品、投影逐字不变，且摘要行数全程不超它覆盖的条目数。
 // - 取数面：PlanByAge ＋ ApplyProducts 之后的投影本身。
 //
 // 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestSymptomAnchorCompressionConverges(t *testing.T) {
 	const standingText = "旧回合的一行摘要。"
-	const budget = DefaultAgeSummaryTextLimit + 8*1024
 	plan := AgeFoldPlan{KeepRecent: 1, VolumeThreshold: 600}
 	standing := ProjectionEntry{
 		Key:     "-hist-standing",
@@ -1442,29 +1519,30 @@ func TestSymptomAnchorCompressionConverges(t *testing.T) {
 	}
 	projection := ageProjection(t, entries)
 
-	var summary *ProjectionEntry
+	var summary *FoldProduct
 	for round := 0; round < 6 && summary == nil; round++ {
-		for _, product := range foldOnce(t, projection, plan) {
+		products := foldOnce(t, projection, plan)
+		for _, product := range products {
 			if product.Entry.Type == ProjectionTypeHistorySummary {
-				entry := product.Entry
-				summary = &entry
+				minted := product
+				summary = &minted
 			}
 		}
-		if rendered := RenderProjection(projection.Entries()); len(rendered) > budget {
-			t.Fatalf("round %d renders %d bytes, want at most %d: the compressed view must not grow with the folds it absorbs", round+1, len(rendered), budget)
+		if grown := summaryGrown(projection, products); grown != "" {
+			t.Fatalf("round %d %s", round+1, grown)
 		}
 	}
 	if summary == nil {
 		t.Fatalf("projection = %+v, want the material a fold consumed read as one history summary", projection.Entries())
 	}
-	if len(summary.Content) > DefaultAgeSummaryTextLimit {
-		t.Fatalf("history summary carries %d bytes, want at most %d: a summary must not copy the text it stands for", len(summary.Content), DefaultAgeSummaryTextLimit)
+	if lines, covered := summaryLinesOf(summary.Entry), len(summary.Covered); lines > covered {
+		t.Fatalf("history summary states %d line(s) over the %d entries it covers, want at most one line per covered entry: a summary must not copy the text it stands for", lines, covered)
 	}
-	if strings.Contains(summary.Content, standingText) {
-		t.Fatalf("history summary = %q, want the standing summary referenced by key instead of re-carried", summary.Content)
+	if strings.Contains(summary.Entry.Content, standingText) {
+		t.Fatalf("history summary = %q, want the standing summary referenced by key instead of re-carried", summary.Entry.Content)
 	}
-	if !strings.Contains(summary.Content, string(standing.Key)) {
-		t.Fatalf("history summary = %q, want the bounded reference to the standing summary %q", summary.Content, standing.Key)
+	if !strings.Contains(summary.Entry.Content, string(standing.Key)) {
+		t.Fatalf("history summary = %q, want the bounded reference to the standing summary %q", summary.Entry.Content, standing.Key)
 	}
 
 	fixed := false
@@ -1478,13 +1556,8 @@ func TestSymptomAnchorCompressionConverges(t *testing.T) {
 			fixed = true
 			break
 		}
-		if rendered := RenderProjection(projection.Entries()); len(rendered) > budget {
-			t.Fatalf("round %d renders %d bytes, want at most %d: the compressed view must not grow with the folds it absorbs", round+2, len(rendered), budget)
-		}
-		for _, entry := range projection.Entries() {
-			if entry.Type == ProjectionTypeHistorySummary && len(entry.Content) > DefaultAgeSummaryTextLimit {
-				t.Fatalf("round %d summary carries %d bytes, want at most %d", round+2, len(entry.Content), DefaultAgeSummaryTextLimit)
-			}
+		if grown := summaryGrown(projection, products); grown != "" {
+			t.Fatalf("round %d %s", round+2, grown)
 		}
 	}
 	if !fixed {
@@ -1492,90 +1565,6 @@ func TestSymptomAnchorCompressionConverges(t *testing.T) {
 	}
 	if products := foldOnce(t, projection, plan); len(products) != 0 {
 		t.Fatalf("the fixed point minted %d further products: %+v", len(products), products)
-	}
-}
-
-// oldBandTurns lays out turns that have already been through one fold: each
-// closed segment carries the product its process detail folded into, so every
-// segment outside the recent window is the oldest band and the next fold states
-// all of them in one history summary.
-func oldBandTurns(turns int) []ProjectionEntry {
-	out := make([]ProjectionEntry, 0, turns*3)
-	for step := 0; step < turns; step++ {
-		turn := ageTurn(fmt.Sprintf("o%d", step), step, 2)
-		out = append(out, turn[0])
-		out = append(out, ProjectionEntry{
-			Key:     event.EventID(fmt.Sprintf("-seg-old-%02d", step)),
-			Type:    ProjectionTypeSegmentFold,
-			Summary: "segment fold",
-			Content: provenancePrefixOf(turn[1]) + turn[1].Type + ": " + turn[1].Summary,
-			Time:    turn[1].Time,
-		})
-		out = append(out, turn[len(turn)-1])
-	}
-	return out
-}
-
-// historySummaryUnder folds one fixed old-band sequence under one plan and
-// answers the history summary the fold minted beside the projection it left.
-func historySummaryUnder(t *testing.T, plan AgeFoldPlan) (ProjectionEntry, *ReplayProjection) {
-	t.Helper()
-	projection := NewReplayProjection()
-	ctx := context.Background()
-	for _, entry := range oldBandTurns(20) {
-		projection.Append(ctx, entry)
-	}
-	foldOnce(t, projection, plan)
-	for _, entry := range projection.Entries() {
-		if entry.Type == ProjectionTypeHistorySummary {
-			return entry, projection
-		}
-	}
-	t.Fatal("the fold minted no history summary over the old-band sequence")
-	return ProjectionEntry{}, nil
-}
-
-// TestHistorySummaryObeysThePlanBudget pins the summary text bound the fold reads off its plan.
-//   - the plan's SummaryBudgetBytes bounds the mechanical summary the oldest band folds into
-//   - the zero plan reads the policy default instead of the declared bound
-//   - folding the standing summary again answers the same text instead of growing past the bound
-//
-// 契约: docs/wiki/agent/event-flow.md#unified-compression
-func TestHistorySummaryObeysThePlanBudget(t *testing.T) {
-	const declared = 512
-	tight, projection := historySummaryUnder(t, AgeFoldPlan{
-		KeepRecent:         DefaultAgeKeepRecent,
-		VolumeThreshold:    600,
-		SummaryBudgetBytes: declared,
-	})
-	if len(tight.Content) > declared {
-		t.Fatalf("summary carries %d bytes, want at most the declared %d: the bound comes from the plan", len(tight.Content), declared)
-	}
-	if tight.Content == "" {
-		t.Fatal("summary carries no text, want the folded reads of the oldest band")
-	}
-
-	loose, _ := historySummaryUnder(t, AgeFoldPlan{KeepRecent: DefaultAgeKeepRecent, VolumeThreshold: 600})
-	if len(loose.Content) <= declared {
-		t.Fatalf("default summary carries %d bytes, want more than the declared %d: the two plans must not fold under one bound", len(loose.Content), declared)
-	}
-	if len(loose.Content) > DefaultAgeSummaryTextLimit {
-		t.Fatalf("default summary carries %d bytes, want at most the policy default %d", len(loose.Content), DefaultAgeSummaryTextLimit)
-	}
-
-	foldOnce(t, projection, AgeFoldPlan{
-		KeepRecent:         DefaultAgeKeepRecent,
-		VolumeThreshold:    1,
-		SummaryBudgetBytes: declared,
-	})
-	again := ProjectionEntry{}
-	for _, entry := range projection.Entries() {
-		if entry.Type == ProjectionTypeHistorySummary {
-			again = entry
-		}
-	}
-	if again.Key != tight.Key || again.Content != tight.Content {
-		t.Fatalf("a second fold answered %q where the first answered %q, want the same bounded text: the fold stays idempotent under the declared budget", again.Content, tight.Content)
 	}
 }
 

@@ -38,6 +38,7 @@ const (
 	leaseObserverPluginName     = "lease-observer"
 	ageFoldPluginName           = "age-fold"
 	telemetryObserverPluginName = "telemetry-observer"
+	replayWindowPluginName      = "replay-window"
 )
 
 // pluginScope names where one catalogued plugin is carried.
@@ -191,7 +192,7 @@ var builtinPluginCatalog = []builtinPlugin{
 			return nil
 		},
 		agent: func(r *Run, spec config.AgentSpec) ([]plugin.Instance, error) {
-			if spec.ReplayWindow <= 0 || r.ageFold == nil {
+			if spec.ContextWindow <= 0 || r.ageFold == nil {
 				return nil, nil
 			}
 			return []plugin.Instance{r.ageFold}, nil
@@ -205,6 +206,13 @@ var builtinPluginCatalog = []builtinPlugin{
 				return nil, nil
 			}
 			return []plugin.Instance{observePlugin{observer: telemetry.NewCommitObserver(runFacts{run: r}, generationObserver{run: r})}}, nil
+		},
+	},
+	{
+		name:  replayWindowPluginName,
+		scope: runPluginScope,
+		run: func(r *Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{replayWindowPlugin{run: r}}, nil
 		},
 	},
 }

@@ -1,0 +1,11 @@
+--- a/assembly/age_fold.go
++++ b/assembly/age_fold.go
+@@ -241,7 +241,7 @@
+ // shares the session id.
+ func (s ageFoldSessions) ProjectionOf(_ context.Context, addr event.Address) (*replay.ReplayProjection, FoldWindow, bool) {
+ 	s.run.mu.Lock()
+-	_, held, carried := s.run.replaySlotLocked(addr)
++	held, carried := s.run.replayOfSessionLocked(addr.SessionID)
+ 	s.run.mu.Unlock()
+ 	if !carried {
+ 		return nil, FoldWindow{}, false

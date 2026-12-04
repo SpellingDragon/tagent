@@ -1,0 +1,12 @@
+--- a/assembly/compress_consumer.go
++++ b/assembly/compress_consumer.go
+@@ -328,9 +328,6 @@
+ 		return nil
+ 	}
+ 	windowOf := func(judgment pendingJudgment) FoldWindow {
+-		if judgment.windowed {
+-			return judgment.window
+-		}
+ 		return current
+ 	}
+ 	named := map[FoldWindow]map[event.EventID]replay.FoldProduct{}

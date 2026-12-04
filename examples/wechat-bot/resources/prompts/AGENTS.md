@@ -23,13 +23,13 @@
 
 ### 上下文压缩
 
-当上下文接近 token 上限时，框架自动压缩旧对话段。压缩后的摘要以 system 消息形式呈现，被压缩的事件 key 列表在摘要中列出。你应基于摘要中的 key 和 type 判断哪些事件需要检索完整内容。**已接线（2026-11-04 实证修正）**：`assembly/run.go:417` 无条件装配 AgeFoldPlugin 压缩（阈值 MaxTokens×4×0.8，本 agent max_tokens=128000），产物 compress.product 落 ledger；原事件 key 的原文留在 ledger，可用 recall_get 按 key 取回（压缩产物本身可定位不可读原文）。
+当会话投影的体积接近折叠阈值时，框架自动压缩旧对话段：阈值＝`context_window × compress_threshold` 派生的 `VolumeThresholdBytes`（按 `BudgetCharsPerToken=4` 把令牌换算成字节），达阈才折叠。压缩后的摘要以 **user 级〔历史归档〕注记**呈现，被压缩的事件 key 列表在摘要中列出；不用 system——转述内容不得升权为指令。你应基于摘要中的 key 和 type 判断哪些事件需要检索完整内容。**已接线（2026-11-04 实证修正）**：内置插件无条件装配 AgeFoldPlugin 压缩（`assembly/plugin_catalog.go`）；本 agent 声明 `context_window=110000`，`compress_threshold`/`keep_recent_tasks` 走缺省，产物 compress.product 落 ledger；原事件 key 的原文留在原文仓，可用 recall_get 按 key 取回（压缩产物本身可定位不可读原文）。
 
 **压缩后的上下文结构**：
 ```
-[system] FrameworkPrompt
+[system] 声明 prompt（含技能正文）
 [user]   用户输入
-[system] [context_compress] 压缩摘要（内联在用户输入之后）
+[user]   〔历史归档〕压缩摘要（内联在用户输入之后）
 [assistant] 执行结果或摘要
 ```
 

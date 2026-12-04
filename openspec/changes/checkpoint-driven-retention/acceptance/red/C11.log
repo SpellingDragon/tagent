@@ -1,0 +1,19 @@
+command: bash -c 'go test ./tests/integration/execution -run "TestLongContextFuseRemoved" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./runtime/agent ./assembly && go test ./runtime/agent ./api/config ./tests/integration/execution -run 'TestLongContextFuseRemoved|TestResponseCallCapFuse|TestStormPropagationFuse|TestRemovedBudgetKeysAreUnknown' -count=1 -v`，且 `git grep -n -w -E 'LongContextTokens|long_context_tokens|DefaultLongContextTokens|fuseRuleLongContext|approxPromptTokens|messageOverheadBytes|budgetMessageOverheadTokens' -- '*.go' ':(exclude)*_test.go'` 零命中；α⁺ `TestStormPropagationFuse`（调用上限与降级传播仍成立）；α⁻ `TestLongContextFuseRemoved`（已预置，基线绿——删除的红证据由既有的 `TestLongContextFuse` 随机制删除承担，本叶保证其仍绿且不空转；超长 prompt 的多调用响应不再因长度挂审，只受调用上限约束）、上述残留 grep；αᶜ `TestResponseCallCapFuse`（保留的调用上限熔断仍经真实路径整批挂审）；`TestRemovedBudgetKeysAreUnknown` 仅作回归，五例已由 01.101 负责，不扩例、不改配置写面
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestLongContextFuseRemoved
+=== RUN   TestLongContextFuseRemoved/a_long_prompt_admits_every_call
+2026-11-30T16:54:17+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:17+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-11-30T16:54:17+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+=== RUN   TestLongContextFuseRemoved/a_declared_call_cap_still_holds_the_same_response
+2026-11-30T16:54:17+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    long_context_removed_test.go:78: approval rule = "long-context", want the declared call cap: the prompt length must not stand beside it
+--- FAIL: TestLongContextFuseRemoved (0.02s)
+    --- PASS: TestLongContextFuseRemoved/a_long_prompt_admits_every_call (0.01s)
+    --- FAIL: TestLongContextFuseRemoved/a_declared_call_cap_still_holds_the_same_response (0.01s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/tests/integration/execution	0.391s
+FAIL
+1 failed

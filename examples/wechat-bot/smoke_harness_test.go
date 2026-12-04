@@ -106,9 +106,9 @@ type smokeConfig struct {
 	MeditationInterval string
 	// MeditationMinGap 覆盖上次反思被消费后的最小间隔；空值保持默认的 10s。
 	MeditationMinGap string
-	// ReplayWindow 覆盖入口 agent 的回放窗口；0 保持既有 2000，校准与长程用它
+	// ContextWindow 覆盖入口 agent 的回放窗口；0 保持既有 2000，校准与长程用它
 	// 参数化 256/32768 两档（语义是回放窗口，不是响应长度）。
-	ReplayWindow int
+	ContextWindow int
 	// DeliveryRuler 把投递审核注入宿主；nil 保持默认不拦截（D5）。症状 G-B
 	// 与收尾轮迁移用它在投递侧挂起/放行。
 	DeliveryRuler plugin.DeliveryRuler
@@ -132,8 +132,8 @@ func (c *smokeConfig) meditationMinGap() string {
 
 // replayWindow 报告文档渲染的回放窗口；0 保持既有 smoke 的 2000。
 func (c *smokeConfig) replayWindow() int {
-	if c.ReplayWindow > 0 {
-		return c.ReplayWindow
+	if c.ContextWindow > 0 {
+		return c.ContextWindow
 	}
 	return 2000
 }
@@ -187,11 +187,8 @@ func (c *smokeConfig) write(t *testing.T) {
 // 冥想 agent 的工具面恰一个通信工具 send（D6）：跨会话投递是它的唯一写面，
 // 目标由反思输入的 delivery targets 段给出。
 //
-// 入口显式声明 context_window = 2×回放窗口：replay_window 是回放窗口
-// （折叠节奏），context_window 是请求预算门的唯一窗口来源（裁定乙），二者刻意
-// 解耦——合并会先撞预算（r32 的 1519/1500）。未声明 context_window 则门闭、
-// 整包发送（缺省不按 replay_window 派生）；输出限 max_tokens 未声明=0=不预留，
-// 输入预算即整个 context_window，不凭空缺省 window/4。
+// 入口只声明一个 context_window：它既是折叠节奏，也是投影装配上限，声明一次即
+// 决定两处；声明 memory 的 agent 都必须给出正数窗口，故 smoke-reflect 一并声明。
 func (c *smokeConfig) document() string {
 	if c.Doc != nil {
 		return c.Doc(c)
@@ -208,7 +205,6 @@ agents:
     model: %s
     tools:
       - { kind: agent, agent: smoke-worker }
-    replay_window: %d
     context_window: %d
     compress_threshold: 0.3
     keep_recent_tasks: 1
@@ -217,6 +213,7 @@ agents:
     model: smoke-worker
   smoke-reflect:
     model: smoke-reflect
+    context_window: 32000
     tools:
       - { kind: tool, id: send }
     memory:
@@ -243,7 +240,7 @@ app:
     approvers: [%s]
 `,
 		smokeSessionTag, c.Model, c.PromptDir, c.Endpoint,
-		smokeSessionTag, c.Model, c.replayWindow(), c.replayWindow()*4,
+		smokeSessionTag, c.Model, c.replayWindow(),
 		smokeSessionTag, c.meditationInterval(), c.meditationMinGap(),
 		smokeSessionTag, smokeSessionTag,
 		c.StorageRoot, c.ApprovalDir,
@@ -430,7 +427,7 @@ func (p *smokeProvider) finalAnswer(marker, body string) string {
 //   - 老带的语义摘要由 smokeBandSummaryMaterial 认出来并原样回它收到的有锚读法：摘要请求不是一轮决策，不消耗决策面也不认领轮次标记。
 func (p *smokeProvider) answerFor(modelName string, messages []smokeModelMessage, tools []string, index int) string {
 	if material, summary := smokeBandSummaryMaterial(messages, tools); summary {
-		return smokeAnswerBody(material)
+		return smokeBandSummaryAnswer(material)
 	}
 	last := smokeLastUserText(messages)
 	switch modelName {
@@ -511,6 +508,15 @@ func smokeBandSummaryMaterial(messages []smokeModelMessage, tools []string) (str
 		return "", false
 	}
 	return strings.TrimSpace(material), true
+}
+
+// smokeBandSummaryAnswer renders the scripted semantic gist of one band: the
+// bounded reference and the source anchors the material carried. The fixture
+// keeps the summary small so the long matrix measures the fold path instead of
+// repeatedly serializing the whole band as the answer.
+func smokeBandSummaryAnswer(material string) string {
+	anchors := smokeBandReadAnchor.FindAllString(material, -1)
+	return smokeAnswerBody(fmt.Sprintf("history summary (%d reads) %s", len(anchors), strings.Join(anchors, " ")))
 }
 
 // count 报告端点已经回答的请求数。
@@ -684,7 +690,7 @@ func smokeCalibrationBaselineScenario(t *testing.T) {
 	cfg := newSmokeConfig(t, "http://127.0.0.1:1/v1")
 	provider := newSmokeProvider(t, filepath.Join(cfg.WorkspaceDir, smokeFileMarker))
 	cfg.Endpoint = provider.endpoint()
-	cfg.ReplayWindow = *smokeCalibrationWindowFlag
+	cfg.ContextWindow = *smokeCalibrationWindowFlag
 	cfg.write(t)
 	plan := smokeCalibrationBuildPlan(cfg, runDir, *smokeCalibrationWindowFlag, *smokeCalibrationSeedFlag)
 	planPath := filepath.Join(runDir, "plan.json")
@@ -1044,7 +1050,7 @@ func smokeCalibrationPrimary(t *testing.T) (*smokeCalibrationReport, string) {
 	cfg := newSmokeConfig(t, "http://127.0.0.1:1/v1")
 	provider := newSmokeProvider(t, filepath.Join(cfg.WorkspaceDir, smokeFileMarker))
 	cfg.Endpoint = provider.endpoint()
-	cfg.ReplayWindow = window
+	cfg.ContextWindow = window
 	cfg.write(t)
 
 	plan := smokeCalibrationBuildPlan(cfg, runDir, window, seed)
@@ -3335,7 +3341,7 @@ func smokeCalibrationHostChild(t *testing.T) {
 		Root: plan.Root, WorkspaceDir: plan.WorkspaceDir, ConfigDir: plan.ConfigDir,
 		ContextDir: plan.ContextDir, ApprovalDir: plan.ApprovalDir, PromptDir: plan.PromptDir,
 		StorageRoot: plan.StorageRoot, ConfigPath: plan.ConfigPath, Endpoint: plan.Endpoint,
-		Model: smokeEntryModel, ReplayWindow: plan.Window,
+		Model: smokeEntryModel, ContextWindow: plan.Window,
 	}
 
 	started := time.Now()
@@ -4118,7 +4124,7 @@ func smokeLongHostChild(t *testing.T) {
 		Root: plan.Root, WorkspaceDir: plan.WorkspaceDir, ConfigDir: plan.ConfigDir,
 		ContextDir: plan.ContextDir, ApprovalDir: plan.ApprovalDir, PromptDir: plan.PromptDir,
 		StorageRoot: plan.StorageRoot, ConfigPath: plan.ConfigPath, Endpoint: plan.Endpoint,
-		Model: smokeEntryModel, ReplayWindow: plan.Window,
+		Model: smokeEntryModel, ContextWindow: plan.Window,
 	}
 
 	recorder := installSmokeLog(t)
@@ -4561,7 +4567,7 @@ func smokeLongPrimary(t *testing.T) (*smokeLongReport, string) {
 	cfg := newSmokeConfig(t, "http://127.0.0.1:1/v1")
 	provider := newSmokeProvider(t, filepath.Join(cfg.WorkspaceDir, smokeFileMarker))
 	cfg.Endpoint = provider.endpoint()
-	cfg.ReplayWindow = window
+	cfg.ContextWindow = window
 	cfg.write(t)
 
 	plan := smokeLongBuildPlan(cfg, runDir, window, seed)

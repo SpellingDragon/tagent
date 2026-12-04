@@ -97,20 +97,15 @@ type emitter interface {
 	DrivesObservation()
 }
 
-// sessionSnapshotter is the session face of a holder whose state is spelled per
-// session chain. A cut taken for one session reads that face instead of the whole
-// account, so a checkpoint states the material of the session that asked for it and
-// pays nothing for the chains beside it. A holder that keeps no state of a
-// session — the task registry's account is one registry-wide fold, the mailbox's
-// owed notices are routed by site — implements no such face: the session cut
-// states nothing about it and the framework's own cut keeps stating it.
+// sessionSnapshotter is the address face of a holder whose state is spelled per
+// agent session chain. A cut for one address reads only that chain's state.
+// Holders without chain-local state implement no such face and are stated by the
+// framework cut alone.
 //
-// The read is the same pure read SnapshotState is: the state the holder already
-// derived, with no flush, commit or blocking wait. A holder that states nothing
-// about the session answers nil, so a cut of a session holding no state files no
-// slice of that holder.
+// The full agent+session address keeps shared session ids isolated, and the read
+// is the same pure SnapshotState read with no flush, commit or blocking wait.
 type sessionSnapshotter interface {
-	SnapshotSessionState(ctx context.Context, session event.SessionID) ([]byte, error)
+	SnapshotSessionState(ctx context.Context, addr event.Address) ([]byte, error)
 }
 
 // unfinishedWork is the declaration face of a holder that keeps work its snapshot
@@ -396,23 +391,24 @@ func (r *StateRegistry) SnapshotState(ctx context.Context) ([]event.CheckpointSl
 }
 
 // SnapshotSessionState aggregates the state the mounted holders state about one
-// session chain, in registration order. A holder that keeps no state of a session
-// is asked nothing and states no slice, so the checkpoint of one session is the size
-// of that session's state and never of the account the run holds beside it. The
-// same read rules hold as for the whole account: no framework lock is held across
-// the holders' reads, and a holder that refuses to state itself refuses the whole
-// cut by name rather than filing a checkpoint missing its slice. A fact some
-// holder has not applied refuses this cut as it refuses the whole account's: the
-// framework keeps no session measure of its own to scope a refusal by — the
-// holder that refused the fact reads it by the session it is delivered to, the
-// chain by the session that owns it — so the refusal holds every cut until the
-// same identity lands again.
-func (r *StateRegistry) SnapshotSessionState(ctx context.Context, session event.SessionID) ([]event.CheckpointSlice, error) {
-	if r == nil || session == "" {
+// agent session chain, in registration order. A holder that keeps no state of a
+// session is asked nothing and states no slice, so the checkpoint of one chain is
+// the size of that chain's state and never of the account the run holds beside it.
+// The address is the full one, so two agents sharing a session id state the chain
+// of the agent the cut names and never the other agent's. The same read rules hold
+// as for the whole account: no framework lock is held across the holders' reads,
+// and a holder that refuses to state itself refuses the whole cut by name rather
+// than filing a checkpoint missing its slice. A fact some holder has not applied
+// refuses this cut as it refuses the whole account's: the framework keeps no
+// session measure of its own to scope a refusal by — the holder that refused the
+// fact reads it by the session it is delivered to, the chain by the session that
+// owns it — so the refusal holds every cut until the same identity lands again.
+func (r *StateRegistry) SnapshotSessionState(ctx context.Context, addr event.Address) ([]event.CheckpointSlice, error) {
+	if r == nil || addr.SessionID == "" {
 		return nil, nil
 	}
 	if err := r.unappliedCutRefusal(); err != nil {
-		return nil, fmt.Errorf("state: refuse the checkpoint of session %s: %w", session, err)
+		return nil, fmt.Errorf("state: refuse the checkpoint of session %s: %w", addr.SessionID, err)
 	}
 	var slices []event.CheckpointSlice
 	for _, holder := range r.mounted() {
@@ -420,15 +416,15 @@ func (r *StateRegistry) SnapshotSessionState(ctx context.Context, session event.
 		if !statesSession {
 			continue
 		}
-		payload, err := scoped.SnapshotSessionState(ctx, session)
+		payload, err := scoped.SnapshotSessionState(ctx, addr)
 		if err != nil {
-			return nil, fmt.Errorf("state: snapshot the %q state slice of session %s: %w", holder.StateName(), session, err)
+			return nil, fmt.Errorf("state: snapshot the %q state slice of session %s: %w", holder.StateName(), addr.SessionID, err)
 		}
 		if payload == nil {
 			continue
 		}
 		if !json.Valid(payload) {
-			return nil, fmt.Errorf("state: the %q state slice of session %s states no JSON", holder.StateName(), session)
+			return nil, fmt.Errorf("state: the %q state slice of session %s states no JSON", holder.StateName(), addr.SessionID)
 		}
 		slices = append(slices, event.CheckpointSlice{Name: holder.StateName(), Payload: json.RawMessage(payload)})
 	}

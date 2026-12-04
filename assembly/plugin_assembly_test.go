@@ -206,7 +206,7 @@ func TestReloadKeepsContributedPluginsObservingCommits(t *testing.T) {
 	if before == 0 {
 		t.Fatal("the contributed instance observed no fact before the reload, so the check cannot tell a kept instance from one the reload replaced")
 	}
-	rewriteGenerationDocument(t, configPath, generationDocument(root, provider.URL+"/v1", "    replay_window: 40\n"))
+	rewriteGenerationDocument(t, configPath, generationDocument(root, provider.URL+"/v1", "    context_window: 40\n"))
 	report, err := host.Reload(ctx)
 	if err != nil {
 		t.Fatalf("reload the moved binding field: %v", err)
@@ -315,7 +315,7 @@ func contributedRuledRun(t *testing.T, ctx context.Context, ruler *contributedRu
 	}
 	run, err := Assemble(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}},
 	}, natives,
 		WithGovernance(snapshotTestGovernance{}),
 		WithStorage(ledger.StorageConfig{Type: ledger.StorageMemory}),
@@ -369,10 +369,10 @@ func TestDisabledContributionKeepsItsObligations(t *testing.T) {
 
 	replaced, err := run.Publish(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 40}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 40}},
 	}, natives)
 	if err != nil {
-		t.Fatalf("publish the generation that moves the replay window: %v", err)
+		t.Fatalf("publish the generation that moves the context window: %v", err)
 	}
 	if replaced.Result != state.PublishApplied {
 		t.Fatalf("publication = %+v, want the moved binding field published as a new generation", replaced)
@@ -387,7 +387,7 @@ func TestDisabledContributionKeepsItsObligations(t *testing.T) {
 
 	outcome, err := run.Publish(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60, Plugins: []string{"-" + ruler.name}}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60, Plugins: []string{"-" + ruler.name}}},
 	}, natives)
 	if err != nil {
 		t.Fatalf("publish the declaration that disables the contributed instance: %v", err)
@@ -450,7 +450,7 @@ func TestRunLevelContributionDisableIsRefusedByName(t *testing.T) {
 	}}}}
 	run, err := Assemble(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}},
 	}, natives,
 		WithGovernance(snapshotTestGovernance{}),
 		WithStorage(ledger.StorageConfig{Type: ledger.StorageMemory}),
@@ -478,7 +478,7 @@ func TestRunLevelContributionDisableIsRefusedByName(t *testing.T) {
 
 	if _, err := run.Publish(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60, Plugins: []string{"-" + instanceName}}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60, Plugins: []string{"-" + instanceName}}},
 	}, natives); err == nil || !strings.Contains(err.Error(), instanceName) || !strings.Contains(err.Error(), "run-level") {
 		t.Fatalf("the declaration disabling the run-level contribution = %v, want a refusal naming %s and its run-level scope", err, instanceName)
 	}

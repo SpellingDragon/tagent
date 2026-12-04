@@ -337,25 +337,9 @@ type Run struct {
 	// mountObligationAccount): the delivery account of the host mounted on this
 	// run. A run beside no mounted account lands its facts without one.
 	obligations func(event.Event)
-	// checkpointEvery and checkpointPeriod are the two cadence dials of the
-	// framework checkpoint: a busy chain files one after this many commits and a
-	// quiet chain still files one after this long.
-	checkpointEvery  int
-	checkpointPeriod time.Duration
-	// checkpointCommits counts the commits since the last checkpoint, and
-	// checkpointAt is the moment it was filed: it opens at the assembly, so the
-	// period measures a chain that has been committing rather than the wall clock
-	// since the epoch.
-	checkpointCommits int
-	checkpointAt      time.Time
-	// hotBudgetWarning deduplicates the warning for one continuous over-budget interval.
-	hotBudgetWarning bool
-	// checkpointDue wakes the goroutine that files the checkpoint the cadence owes:
-	// a commit that reaches the due signals it and takes no cut itself.
+	// checkpointDue wakes the goroutine that files the session checkpoints the
+	// chains asked for: a chain signals it and takes no cut itself.
 	checkpointDue chan struct{}
-	// checkpointDuePending records the due a wake stands for, so a wake a cut
-	// already answered files nothing.
-	checkpointDuePending bool
 	// checkpointSessionPending names the session chains a session cut is owed
 	// for: a chain asks for its own checkpoint when its context reached a moment
 	// worth stating, and the filer takes those cuts on its own goroutine.
@@ -368,12 +352,18 @@ type Run struct {
 	checkpointStopOnce sync.Once
 	checkpointDone     chan struct{}
 	checkpointDoneOnce sync.Once
-	// checkpointFiled is the fact key of the newest checkpoint this run filed or
-	// restored, so a cadence that reaches the same cut files nothing twice.
+	// checkpointFiled is the fact key of the newest framework checkpoint this run
+	// filed or restored, so a reader names the cut its state corresponds to.
 	checkpointFiled event.EventID
-	// checkpointOffset is the cut the newest checkpoint of this run states: the
-	// partition-sequence watermark the restored state corresponds to.
+	// checkpointOffset is the cut the newest framework checkpoint of this run states:
+	// the partition-sequence watermark the restored state corresponds to. A session
+	// cut states one chain and never this cut, so an empty offset is a boot that
+	// reads every chain in full.
 	checkpointOffset event.CheckpointOffset
+	// sessionCuts holds the newest session checkpoint cuts restored this boot,
+	// keyed by the partition+session slot they state. They bound a delivery replay
+	// after a crash when the framework's own cut is absent.
+	sessionCuts map[anchorSlot]event.CheckpointOffset
 	// restoredProjection is the session survivors the newest checkpoint stated:
 	// the boot rebuilds each chain from them instead of folding the covered
 	// history, and it is emptied as the boot takes them.
@@ -567,10 +557,8 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		fixers:           map[event.AgentID]*fileFixer{},
 		replays:          map[event.Address]replayEntry{},
 		landedSeq:        map[int]int64{},
+		sessionCuts:      map[anchorSlot]event.CheckpointOffset{},
 		states:           state.NewStateRegistry(),
-		checkpointEvery:  CheckpointCommitInterval,
-		checkpointPeriod: CheckpointPeriod,
-		checkpointAt:     time.Now(),
 		checkpointDue:    make(chan struct{}, 1),
 		checkpointStop:   make(chan struct{}),
 		checkpointDone:   make(chan struct{}),
@@ -1111,13 +1099,19 @@ func (r *Run) restoreInMemoryState(ctx context.Context, durable *state.DurableCo
 //   - The checkpoint is read once per boot: a holder mounted after this call states its slice from the pending set, and the chain rebuild that follows takes the state this call restored instead of restoring it again.
 //   - Every owner that declares a restore prerequisite is seated before any holder is handed a slice, because the mailbox reads the notifications the durable task account owes: an account seated after that holder restores delivers nothing a stopped process left open, and the empty cut seats it from the whole log before the holders start from that state.
 //   - The framework's checkpoint states the whole account and each session checkpoint states one chain, so both are restored: the framework one first, which covers the holders that keep no state of a chain, then the newest checkpoint of every chain the storage holds, which states the chains past the framework cut. The restores merge, so a chain named by both stands once at the newer state.
+//   - The cuts of the session chains and the framework cut are stated by one index walk, and the session cuts are known before the framework cut is restored, because a session cut filed past it states one chain beside no task account: the framework's tasks slice then states an account the run has moved past, and the owners that declared a restore prerequisite seat from the whole log. A close files the framework cut last, so a restart of a process that stopped cleanly keeps the seat bounded by the slices that cut states.
 //   - Every owner that declared the facts a restored cut leaves unstated for it reads them once every slice is back, so a consumer the cut carries no slice of starts from the account the chain states rather than from an empty one; the read follows the restores because a slice restore replaces the batch it states, and a tier holding no checkpoint reads every chain whole, so no declaration is asked there.
 func (r *Run) restoreCheckpointState(ctx context.Context, tier *ledger.Tier) error {
 	if tier == nil {
 		return nil
 	}
+	chains, framework, stated, err := newestCuts(ctx, tier)
+	if err != nil {
+		return err
+	}
+	seatFromCut := len(chains) == 0
 	restored := false
-	if _, held, err := r.restoreNewestCheckpoint(ctx, tier); err != nil {
+	if _, held, err := r.restoreNewestCheckpoint(ctx, tier, framework, stated, seatFromCut); err != nil {
 		return err
 	} else {
 		restored = held
@@ -1130,7 +1124,7 @@ func (r *Run) restoreCheckpointState(ctx context.Context, tier *ledger.Tier) err
 			return err
 		}
 	}
-	if err := r.restoreSessionCheckpoints(ctx, tier); err != nil {
+	if err := r.restoreSessionCheckpoints(ctx, tier, chains); err != nil {
 		return err
 	}
 	if !restored {
@@ -2801,11 +2795,12 @@ type anchorSlot struct {
 
 // bootIndexWalk answers the index entries one boot rebuilds from, in commit order, newest first.
 //   - The newest framework checkpoint states the cut of every partition it covered and the projection of every chain it covers, so the entries at or behind that cut are material the restored state already presents and the boot owes them no read.
+//   - Beside a crash with no framework cut, the minimum cut of the restored session checkpoints bounds the same walk conservatively: material below it is already stated by every chain's projection and only the tail above it is owed.
 //   - The walk therefore stops once every partition the cut names has answered an entry at or behind its own cut: nothing older than that entry can stand past a cut the walk already crossed.
 //   - The bound rests on the checkpoint stating the chains it covers: the partition a cut does not name, and the count that disagrees with the entries the walk named past the cut, answer the whole chain instead, so a bound is never taken over a chain the boot still owes a read.
 //   - The bound states the projection's own coverage and no other consumer's: an owner whose account the cut states no slice of declares the read it owes (see coverageRestore), so the cut never stands for a slice it does not carry.
 func (r *Run) bootIndexWalk(ctx context.Context, tier *ledger.Tier) ([]anchorRef, map[int]int64, error) {
-	cut := r.checkpointCut(checkpointSliceProjection)
+	cut := r.sessionReplayCut(checkpointSliceProjection)
 	if len(cut) > 0 {
 		refs, landed, past, bounded := r.walkIndexPastCut(ctx, tier, cut)
 		if bounded && past == tier.Segments.EventCount()-coveredEntries(cut) {
@@ -3086,7 +3081,7 @@ func (r *Run) seedConfigurationFacts(ctx context.Context, tier *ledger.Tier, ref
 	return nil
 }
 
-// foldWindowOfAgent answers the replay window one chain's agent declared.
+// foldWindowOfAgent answers the fold window one chain's agent declared.
 func (r *Run) foldWindowOfAgent(agent event.AgentID) FoldWindow {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -3352,7 +3347,7 @@ func (r *Run) replayRef(ctx context.Context, tier *ledger.Tier, key event.EventI
 		}
 		return product, stated, agentOf(evt), nil
 	}
-	if seed.window.MaxTokens == 0 {
+	if seed.window.ContextWindow == 0 {
 		if agent := agentOf(evt); agent != "" {
 			seed.window = r.foldWindowOfAgent(agent)
 		}
@@ -3445,8 +3440,9 @@ const (
 
 // ErrMemoryDeclaration reports a memory declaration that cannot be merged into
 // one storage tier and one semantic engine: a declaration that names half a
-// storage tier, two agents that name different tiers or engines, or an engine
-// beside no tier at all.
+// storage tier, an archive root beside no tier, two agents that name different
+// tiers or engines, an engine beside no tier at all, or a declaring agent that
+// names no positive context window.
 var ErrMemoryDeclaration = errors.New("tagent: the memory declaration is inconsistent")
 
 // ErrMemoryEngine reports a semantic engine declaration the core cannot
@@ -3477,13 +3473,18 @@ type MemoryPlan struct {
 // level. Every declaring agent must name the same tier and the same engine: a
 // shared store read under two different engines would answer one query two
 // ways. An engine beside no tier is refused by name: without a durable chain
-// query-time embedding has no candidates. An archive the declaration cannot
-// complete is refused by name at its own field path: half of the pair, an
-// archive beside no tier, or a retention window beside no archive. The
-// top-level storage section states a tier and nothing of the archive face, so a
-// document stating both agrees on the type and root and keeps the archive face
-// the agent memory declaration's own. A document that declares neither reports
-// a nil plan, which wires no storage face and no embedder.
+// query-time embedding has no candidates. An archive root beside no tier is
+// refused by name at its own field path, and a declaring agent that names no
+// positive context window is refused too: the window is the size its chain
+// folds under, so a chain beside none grows without bound. A journal or localfile
+// tier that names no archive root archives under the directory the ledger
+// derives for it, so the two tier sources — an agent's memory section and the
+// top-level storage section — resolve the archive root through the one helper
+// the engine opens with. Memory and file tiers carry no archive face and derive
+// none. The top-level storage section states a tier and nothing of the archive
+// face, so a document stating both agrees on the type and root and keeps the
+// archive face the agent memory declaration's own. A document that declares
+// neither reports a nil plan, which wires no storage face and no embedder.
 func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*MemoryPlan, error) {
 	if decl == nil {
 		return nil, fmt.Errorf("%w: the assembly carries no declaration", ErrMemoryDeclaration)
@@ -3501,21 +3502,17 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
 			return nil, fmt.Errorf("%w: agent %q names half a storage tier (type and path are both required)", ErrMemoryDeclaration, id)
 		}
 		archiveRoot := strings.TrimSpace(entry.ArchiveRoot)
-		switch {
-		case archiveRoot != "" && !storageDeclared:
+		if archiveRoot != "" && !storageDeclared {
 			return nil, fmt.Errorf("%w: %s: archive_root requires the storage tier's own type and path", ErrMemoryDeclaration, memoryFieldPath(id))
-		case archiveRoot == "" && entry.HotLogMaxBytes > 0:
-			return nil, fmt.Errorf("%w: %s: hot_log_max_bytes requires archive_root", ErrMemoryDeclaration, memoryFieldPath(id))
-		case archiveRoot != "" && entry.HotLogMaxBytes <= 0:
-			return nil, fmt.Errorf("%w: %s: archive_root requires hot_log_max_bytes above zero", ErrMemoryDeclaration, memoryFieldPath(id))
-		case archiveRoot == "" && entry.ArchiveMaxAge != 0:
-			return nil, fmt.Errorf("%w: %s: archive_max_age requires archive_root", ErrMemoryDeclaration, memoryFieldPath(id))
 		}
 		if storageDeclared {
-			candidate := ledger.StorageConfig{Type: ledger.StorageType(storageType), Root: storagePath}
-			candidate.ArchiveRoot = archiveRoot
-			candidate.HotLogMaxBytes = entry.HotLogMaxBytes
-			candidate.ArchiveMaxAge = entry.ArchiveMaxAge
+			if spec.ContextWindow <= 0 {
+				return nil, fmt.Errorf("%w: %s: an agent declaring a memory tier declares a positive context_window (the session context the chain folds under)", ErrMemoryDeclaration, memoryFieldPath(id))
+			}
+			candidate, err := storageTierOf(storageType, storagePath, archiveRoot)
+			if err != nil {
+				return nil, fmt.Errorf("%w (%s)", err, memoryFieldPath(id))
+			}
 			if !plan.hasStore {
 				plan.storage = candidate
 				plan.hasStore = true
@@ -3541,7 +3538,11 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
 			return nil, fmt.Errorf("%w: the top-level storage disagrees with the memory tier agent %q declares", ErrMemoryDeclaration, declaredBy)
 		}
 		if !plan.hasStore {
-			plan.storage = ledger.StorageConfig{Type: ledger.StorageType(topType), Root: topRoot}
+			top, err := storageTierOf(topType, topRoot, "")
+			if err != nil {
+				return nil, err
+			}
+			plan.storage = top
 			plan.hasStore = true
 		}
 	}
@@ -3557,6 +3558,28 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
 		}
 	}
 	return plan, nil
+}
+
+// storageTierOf states the storage tier one declaration names: the tier type and
+// root it reads, beside the archive root the ledger resolves for the tiers that
+// carry an archive face. Both tier sources of a declaration go through this one
+// step, so the archive default a plan carries and the archive default the engine
+// opens with are the same answer. The memory and file tiers carry no archive
+// face, so they keep the root the declaration states and derive none: an archive
+// root is judged exactly where the engine reads one.
+func storageTierOf(tierType, tierPath, archiveRoot string) (ledger.StorageConfig, error) {
+	tier := ledger.StorageConfig{Type: ledger.StorageType(tierType), Root: tierPath}
+	switch tier.Type {
+	case ledger.StorageJournal, ledger.StorageLocalFile:
+		resolved, err := ledger.ResolveArchiveRoot(tierPath, archiveRoot)
+		if err != nil {
+			return ledger.StorageConfig{}, err
+		}
+		tier.ArchiveRoot = resolved
+	default:
+		tier.ArchiveRoot = archiveRoot
+	}
+	return tier, nil
 }
 
 // Storage reports the storage tier the plan opens, or nil beside no tier.

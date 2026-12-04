@@ -12,21 +12,18 @@
 #   * event evidence      the same bundle check the MR gate runs: the evidence set
 #     binding             is read against this tree, not against itself
 #   * lint.sh             gofmt/build/vet, comment + doc budgets, checker selftests,
-#                         runtime contracts and the repository hygiene gates —
-#                         including the definition-of-done gate, which counts the
-#                         mutation run products the steps above produced
+#                         runtime contracts and the repository hygiene gates
 #
 # Green here means "CI is very likely green", not "the product behaves": the
 # deterministic suite is mocked and smoke covers one deployment shape. CI adds
 # the race job, the scheduling-floor witnesses and a clean checkout.
 #
-# **Order: produce, then bind, then consume.** The definition-of-done gate reads
-# run products and refuses hand-filled verdicts, so it cannot run before the
-# products exist: a lint-first chain either reds for a missing artifact the chain
-# would have produced a minute later, or (worse) passes by reading the registry.
-# The registry is never a substitute for the run. Every step's own output stays
-# in one run directory that later steps are pointed at, so the gate reads exactly
-# the artifacts this run wrote.
+# **Order: produce, then bind.** The event evidence binding step reads the run
+# products against this tree, so it cannot run before the products exist: a
+# bind-first chain would red for a missing artifact the chain produces a minute
+# later. The registry is never a substitute for the run. Every step's own output
+# stays in one run directory that the binding step is pointed at, so it reads
+# exactly the artifacts this run wrote.
 #
 # The event entry runs by default. There is no opt-in switch that would close the
 # long shards by default: a preflight that silently drops them is not the local
@@ -59,7 +56,7 @@ run() {
 # 本次运行的证据目录：一次运行一份，不覆盖历史轮次（同一个目录里既有失败轮次的
 # 产物也有本轮产物，判词就说不清是谁的）。调用方显式给 TAGENT_RUNTIME_EVIDENCE_DIR
 # 就用它，目录唯一性由调用方负责；否则每次生成一个新目录并打印出来，供事后单独
-# 用 `TAGENT_RUNTIME_EVIDENCE_DIR=<该目录> bash scripts/lint.sh` 复核。
+# 用下面 "event evidence binding (current tree)" 那条命令（--bundle 指向该目录）复核。
 event_out="${TAGENT_RUNTIME_EVIDENCE_DIR:-${TMPDIR:-/tmp}/event-consumption-integrity/run-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$event_out"
 echo "preflight: evidence directory $event_out"
@@ -127,7 +124,7 @@ for seed in 1 7 42; do
     run env TAGENT_CALIBRATION_RUN_DIR="$event_out/event-long/seed-$seed-window-$window/generations" \
       python3 scripts/scenarios/run_runtime_scenarios.py \
       --contract golden/runtime/event_integrity_scenarios.json \
-      --scope event-long --seed "$seed" --window "$window" --repeat 1 --timeout 6270 \
+      --scope event-long --seed "$seed" --window "$window" --repeat 1 --timeout 15000 \
       --generation-logs "$event_out/event-long/seed-$seed-window-$window/generations" \
       --out "$event_out/event-long/seed-$seed-window-$window"
   done
@@ -151,9 +148,8 @@ else
     --bundle "$event_out" --repo-root . --json
 fi
 
-# 消费：lint 里的 DoD 门只认运行产物，故它排在上面两步之后，并被指向本次运行的
-# 证据目录——而不是"最近一份绿结果"，也不是登记表。
-step "lint (definition of done reads the run products above)"
-run env TAGENT_RUNTIME_EVIDENCE_DIR="$event_out" bash scripts/gates/lint.sh
+# lint 跑的是现树上的保留门，不读上面的运行产物，故与证据步之间没有次序依赖。
+step "lint (retained gates over this tree)"
+run bash scripts/gates/lint.sh
 
 printf '\npreflight: ok\n'

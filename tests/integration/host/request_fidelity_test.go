@@ -277,7 +277,7 @@ func runFidelityNextTurnAfterToolCall(t *testing.T) {
 	provider.decide = fidelityGate(script.decide)
 
 	sender := newRecordingSender()
-	host, _ := bootFidelityHost(t, provider, sender, t.TempDir(), "    replay_window: 32000\n")
+	host, _ := bootFidelityHost(t, provider, sender, t.TempDir(), "    context_window: 32000\n")
 	keepIntegrityHost(t, script, host)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -323,7 +323,6 @@ func runFidelityNextTurnAfterToolCall(t *testing.T) {
 // progress is never folded — and the request after the turn carries the pair
 // beside the fold products the compression minted.
 // - The provenance anchors the fold lines carry lengthen the rendered summary, so the same 375-token window crosses its threshold one turn earlier; the window is widened to 440 because the property under test is the call-result pair, not the exact token count.
-// - The provider window is declared beside the 440-token replay window, so the request gate admits the fill and tool turns while the replay window alone stays the fold and presentation measure under check.
 func runFidelityRequestAfterCompression(t *testing.T) {
 	const (
 		inputOne  = "fidelity compressed turn issues the call"
@@ -354,8 +353,7 @@ func runFidelityRequestAfterCompression(t *testing.T) {
 
 	sender := newRecordingSender()
 	host, _ := bootFidelityHost(t, provider, sender, t.TempDir(),
-		"    replay_window: 440\n"+
-			"    context_window: 2048\n"+
+		"    context_window: 440\n"+
 			"    compress_threshold: 1.0\n"+
 			"    keep_recent_tasks: 1\n")
 	keepIntegrityHost(t, script, host)
@@ -461,7 +459,7 @@ func runFidelityRequestAfterColdBoot(t *testing.T) {
 	provider.decide = fidelityGate(script.decide)
 
 	sender := newRecordingSender()
-	host, configPath := bootFidelityHost(t, provider, sender, t.TempDir(), "    replay_window: 32000\n")
+	host, configPath := bootFidelityHost(t, provider, sender, t.TempDir(), "    context_window: 32000\n")
 	keepIntegrityHost(t, script, host)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

@@ -72,12 +72,12 @@ func TestFormalRequestSnapshotHasNoSecrets(t *testing.T) {
 			t.Fatalf("assemble the runtime: %v", err)
 		}
 		run = assembled
-		chain := agent.RequestChain{PartitionID: 3, SessionID: event.SessionID("session-snapshot")}
-		if err := run.AttachReplay(chain, assembly.FoldWindow{MaxTokens: 100}, proj); err != nil {
+		chain := agent.RequestChain{Address: event.Address{SessionID: event.SessionID("session-snapshot")}}
+		if err := run.AttachReplay(chain, assembly.FoldWindow{ContextWindow: 100}, proj); err != nil {
 			t.Fatalf("AttachReplay: %v", err)
 		}
-		invokeSnapshot(t, ctx, run, "inv-snapshot-1", chain.SessionID, "first")
-		invokeSnapshot(t, ctx, run, "inv-snapshot-2", chain.SessionID, "second")
+		invokeSnapshot(t, ctx, run, "inv-snapshot-1", chain.Address.SessionID, "first")
+		invokeSnapshot(t, ctx, run, "inv-snapshot-2", chain.Address.SessionID, "second")
 		requests := learnRequests(provider)
 		snaps := run.RequestSnapshots()
 		if len(requests) != 2 || len(snaps) != 2 {
@@ -132,7 +132,7 @@ func TestFormalRequestSnapshotHasNoSecrets(t *testing.T) {
 			t.Fatalf("visible skills = %+v, want the greet skill pinned on the view", view.VisibleSkills)
 		}
 		var outputs []event.Event
-		for _, fact := range run.SessionFacts(event.Address{AgentID: "agent-a", SessionID: chain.SessionID}) {
+		for _, fact := range run.SessionFacts(event.Address{AgentID: "agent-a", SessionID: chain.Address.SessionID}) {
 			if fact.Type == event.TypeAgentOutput {
 				outputs = append(outputs, fact)
 			}

@@ -29,7 +29,7 @@ import (
 const mappedSummaryRunes = 120
 
 // noWindowResidentFacts is the mechanism constant a session chain without a
-// replay window keeps: a chain that declares no window folds nothing, so the
+// context window keeps: a chain that declares no window folds nothing, so the
 // band rule cannot bound it and the resident set falls back to this many recent
 // entries beside the whole segment still in flight. A chain that declares a
 // window is bounded by its projection instead (see trimFacts).
@@ -49,7 +49,7 @@ const (
 // arrives without an identity is minted one here, and the whole event is kept
 // exactly as it stands, so the observer restores the fact as it committed
 // instead of reconstructing one.
-// - The commit is the one ledger write of a fact of this run: the recorded call result, the ready input of a range, the assistant output of a drive, the settled delivery and the compression judgment all land here.
+// - The commit is the one ledger write of a fact of this run: the recorded call result, the ready input of a range, the assistant output of a drive, the settled delivery, the compression judgment and the checkpoint that states an account all land here.
 // - A committed fact is never withheld from a reader and never rolled back for what an observation of it reports.
 // - A committed fact enters the mapped sequence of its own session chain right after it lands, so every consumption of that chain assembles the sequence the commits recorded.
 // - A committed fact advances the movement sequence the rest criterion is fenced by, because a committed fact is an input round a consumer may still owe.
@@ -66,25 +66,11 @@ const (
 // moves. The judgment is the same one the
 // storage tier answers under, so the live ledger and the durable record never
 // disagree about what one identity names.
-func (r *Run) commitFactChecked(ctx context.Context, evt event.Event) (event.EventID, error) {
-	id, err := r.commitFactNoCadence(ctx, evt)
-	if err != nil {
-		return id, err
-	}
-	if evt.Type != event.TypeCheckpoint {
-		r.noteCheckpointCommit()
-	}
-	return id, nil
-}
-
-// commitFactNoCadence is the commit entry that files no checkpoint and advances
-// no cadence: the coordinator files its own checkpoint through it, so the fact that
-// states the account never triggers the cadence that files another.
 //
 //   - a checkpoint fact stays on the store the boot reads it from and enters no session chain: it is a framework state checkpoint, not material of any chain, so the live ledger keeps the window of the chains it serves and never one fact per cut.
 //   - the whole commit holds the quiet-point fence, so a cut that drained the pipeline reads every state this fact left behind instead of one caught between the landing and its application. The derived state of every consumer mounted on the state seam is folded inside that unit for the same reason: the fact and the state it leaves behind are one step, never a landing a consumer beside it has not read yet.
 //   - the landing fence covers that step whole: the slot, the registration that states it and the fold that derives the state of every consumer run inside one critical section, so two facts of one chain reach the seam in the order the storage committed them and the derived state of this process is the state a replay of the same committed order derives. The reads that answer the identity stand outside that section, so a commit of an identity another commit just landed still meets the chain before the fence.
-//   - a product is the moment the projection drops material, so the chain's checkpoint is worth refreshing whatever the cadence clock says. The request is a signal: the filer takes the cut on its own goroutine, where this commit's unit of work is not held.
+//   - a product is the moment the projection drops material, so the chain that folded it is owed a session cut. The request is a signal: the filer takes the cut on its own goroutine, where this commit's unit of work is not held.
 //   - a fact the chain already carries as material it has presented files no position of its own: filing it would put a fact the chain committed past at the end of the order the fold states, and the fold runs over a sequence that already states the material.
 //   - a repeat of the fact the chain holds is reduced again, because the repeat is what retries an earlier refusal, and the seam is told the fact repeats one the chain carries, so a holder whose idempotence rests on an identity its own rewrite can drop answers without restating the material (see reduceCommittedRepeat).
 //   - the write's own answer decides what this entry does next: a fact that landed here files its position and folds, a fact the chain already held whole files no second position, and a conflict or an outcome the store cannot name answers beside no registration, no fold and no success.
@@ -95,13 +81,14 @@ func (r *Run) commitFactChecked(ctx context.Context, evt event.Event) (event.Eve
 //   - an outcome this entry does not classify is refused rather than filed: the classification is what decides whether a position and a fold belong to it.
 //   - the identity is read twice and the two answers are never one read: the first says whether the chain carried the fact before this commit looked.
 //   - the second is the record this commit's own write repeats; both reads stand before the ordered unit, so no fence serializes the lookups themselves.
-func (r *Run) commitFactNoCadence(ctx context.Context, evt event.Event) (event.EventID, error) {
+func (r *Run) commitFactChecked(ctx context.Context, evt event.Event) (event.EventID, error) {
 	if evt.Key == "" {
 		evt.Key = r.mintEventID()
 	}
 	session := sessionOf(evt)
-	r.flight.enterSession(session)
-	defer r.flight.leaveSession(session)
+	addr := replayAddressOf(evt)
+	r.flight.enterSession(addr)
+	defer r.flight.leaveSession(addr)
 	r.mu.Lock()
 	held, seen := r.facts[evt.Key]
 	r.mu.Unlock()
@@ -276,7 +263,7 @@ func (r *Run) stateRegistry() *state.StateRegistry {
 // durable chain, so releasing it would erase the only copy and it stays resident
 // instead. A run beside no storage tier keeps the destructive window contract it
 // always carried. A
-// chain carrying a positive replay window releases the facts before the oldest
+// chain carrying a positive context window releases the facts before the oldest
 // original its projection still carries — the fold that replaced covered
 // entries with a product released them already, so the resident set follows the
 // window and not the history. A chain carrying no window folds nothing, so it
@@ -342,7 +329,7 @@ func (r *Run) liveWindowCutLocked(keys []event.EventID, session event.SessionID)
 	}
 	boundary := -1
 	for addr, held := range r.replays {
-		if addr.SessionID != session || held.window.MaxTokens <= 0 || held.projection == nil {
+		if addr.SessionID != session || held.window.ContextWindow <= 0 || held.projection == nil {
 			continue
 		}
 		for _, entry := range held.projection.Entries() {
@@ -415,14 +402,14 @@ func (r *Run) fallbackCutLocked(keys []event.EventID) int {
 }
 
 // trimReplayProjection holds one registered projection to its resident window: a
-// chain carrying a positive replay window is bounded by its age fold, so its
+// chain carrying a positive context window is bounded by its age fold, so its
 // projection is left as the fold built it; a chain carrying no window folds
 // nothing, so a projection grown past twice the fallback count is rebuilt down
 // to the fallback count and the rest is left to the durable chain. Rebuilding is
 // the one way to drop the per-key material the projection accumulates beside its
 // entries, so the trim leaves no map entry behind.
 func trimReplayProjection(ctx context.Context, projection *replay.ReplayProjection, window FoldWindow) *replay.ReplayProjection {
-	if projection == nil || window.MaxTokens > 0 || projection.Len() <= 2*noWindowResidentFacts {
+	if projection == nil || window.ContextWindow > 0 || projection.Len() <= 2*noWindowResidentFacts {
 		return projection
 	}
 	entries := projection.Entries()
@@ -473,6 +460,7 @@ func (r *Run) compactFactOrderLocked(dropped map[event.EventID]struct{}) {
 //   - The duplicate judgment runs on this layer's semantics, which the tier's byte comparison cannot answer: the very fact the identity already names is answered as the commitment it is, and another content under that identity is refused by name, so a retry of one fact keeps one record and a second fact never lands beside it.
 //   - The tier commits one fact whole or not at all, so a refused commit leaves neither the body nor the record behind.
 //   - The answer is the store's own five-value outcome, handed on unwrapped: the entry that commits the fact classifies what the write left, instead of reading every refusal as one failure and every duplicate as one landing. `FactUncertain` answers a write whose durable outcome the store cannot name, which is neither the refusal nor the commitment the caller reads a position from.
+//   - The slot such a write may hold is spent, never handed out again: the sequence advances to the slot this write allocated, so the next fact or cut of the partition names a later one and a write that landed nothing leaves a hole no fact states. The answer stays the uncertainty it is, and the caller reads no landing from it.
 func (r *Run) persistFactOrdered(ctx context.Context, evt event.Event, stored ledger.StoredEvent, chainHolds bool) (ledger.FactCommitOutcome, error) {
 	r.mu.Lock()
 	tier := r.tier
@@ -517,6 +505,9 @@ func (r *Run) persistFactOrdered(ctx context.Context, evt event.Event, stored le
 	case ledger.FactCommitted:
 		r.landedSeq[partition] = seq
 		return ledger.FactCommitted, nil
+	case ledger.FactUncertain:
+		r.landedSeq[partition] = seq
+		return ledger.FactUncertain, err
 	case ledger.FactAlreadyPresent:
 		return ledger.FactAlreadyPresent, nil
 	case ledger.FactConflict:
@@ -702,15 +693,13 @@ func sessionOf(evt event.Event) event.SessionID {
 }
 
 // attachDeclaredReplay opens the mapped sequence of a session whose agent
-// declares a model window: the first committed fact of that session registers a
+// declares a context window: the first committed fact of that session registers a
 // fresh projection through AttachReplay under the window the declaration names,
 // so every later consumption of the chain assembles the sequence the commits
 // record and the age fold measures it against the same window. A held
-// registration is left as it stands, and a session naming no window registers
-// exactly as a budgeted one does: the window is the presentation budget and the
-// fold measurement, never the registration gate — a declaration of no tokens
-// presents its projection under no budget at all, and the fold reads the
-// default window as its measure.
+// registration is left as it stands. A session naming no window still registers
+// its projection under a zero FoldWindow: it has no assembly bound and no age
+// fold, because the window is never the registration gate.
 // A chain beside no projection still reads its notice facts: the notice read
 // face attaches for it too and answers from the committed facts of the session,
 // so the material of a notification reaches the follow-up decision whether or
@@ -739,6 +728,30 @@ func (r *Run) attachDeclaredReplay(evt event.Event) {
 		return
 	}
 	r.attachNoticeFeed()
+}
+
+// refreshReplayWindows replaces the fold window every session chain one agent
+// holds: the window a registration carries is the measure its age fold judges by
+// and its request prefix assembles under, so a declaration that moved the window
+// moves the held registrations with it, and the projection each of them
+// registered stays exactly as it stands.
+//
+// A registration naming no agent is the AttachReplay seam's, kept for every user
+// of the session, so no one agent's declaration rewrites it.
+func (r *Run) refreshReplayWindows(agent event.AgentID, window FoldWindow) {
+	if r == nil || agent == "" {
+		return
+	}
+	window = normalizeFoldWindow(window)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for addr, held := range r.replays {
+		if addr.AgentID != agent {
+			continue
+		}
+		held.window = window
+		r.replays[addr] = held
+	}
 }
 
 // ReplayEntries reports the projection entries one session chain registered for
@@ -786,10 +799,15 @@ var _ agent.NoticeFeed = noticeProjection{}
 // notice facts from the committed facts of the session, and no fact has reached
 // a request through a transcript an earlier drive committed without being that
 // transcript itself, so its sequence starts at the beginning.
+//
+// The chain is resolved by the full address the read carries, so the boundary one
+// agent's range reads is that agent's chain and never the chain of another agent
+// that shares the session id.
 func (p noticeProjection) NoticeBoundary(chain agent.RequestChain) (int, bool) {
+	addr := chain.Address
 	p.run.mu.Lock()
 	defer p.run.mu.Unlock()
-	held, carried := p.run.replayOfSessionLocked(chain.SessionID)
+	_, held, carried := p.run.replaySlotLocked(addr)
 	if !carried || held.projection == nil {
 		return 0, true
 	}
@@ -807,12 +825,17 @@ func (p noticeProjection) NoticeBoundary(chain agent.RequestChain) (int, bool) {
 // position the chain resolves from the fact identity it records — instead of
 // reading past the rewrite. A fact outside the prefix is never reported, so one
 // range reads the notices of its own call alone.
+//
+// The chain is resolved by the full address the read carries, so a notice of one
+// agent's chain is never read from the projection of another agent that shares the
+// session id.
 func (p noticeProjection) NoticesFrom(chain agent.RequestChain, prefix event.EventID, cursor int) ([]agent.NoticeView, int, bool) {
+	addr := chain.Address
 	p.run.mu.Lock()
 	defer p.run.mu.Unlock()
-	held, carried := p.run.replayOfSessionLocked(chain.SessionID)
+	_, held, carried := p.run.replaySlotLocked(addr)
 	if !carried || held.projection == nil {
-		return p.run.noticesOfLocked(chain.SessionID, prefix, cursor)
+		return p.run.noticesOfLocked(addr.SessionID, prefix, cursor)
 	}
 	entries := held.projection.Entries()
 	boundary := held.endedPrefix()

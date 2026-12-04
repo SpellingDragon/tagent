@@ -1,0 +1,23 @@
+--- a/memory/ledger/journal_kv.go
++++ b/memory/ledger/journal_kv.go
+@@ -384,6 +384,10 @@
+ 	return record
+ }
+ 
++// hotLogMaxBytes is the hot-window byte budget the checkpoint batch consults
++// again before it seals the interval behind it.
++const hotLogMaxBytes = 16 << 20
++
+ // Commit appends one record of the batch, completes the barrier over it and
+ // publishes its values once that barrier returned success. An empty batch
+ // carries nothing to append and only completes the barrier, which confirms what
+@@ -446,6 +450,9 @@
+ 	if !checkpoint {
+ 		return nil
+ 	}
++	if k.log.size < hotLogMaxBytes {
++		return nil
++	}
+ 	if err := k.log.sealSegment(partition, seq); err != nil {
+ 		return fmt.Errorf("%w: tagent: the commit is on disk, but the log segment behind the checkpoint of partition %d at seq %d was not staked: %w", ErrCommitUncertain, partition, seq, err)
+ 	}

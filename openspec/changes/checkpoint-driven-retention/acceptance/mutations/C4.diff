@@ -1,0 +1,11 @@
+--- a/api/config/decode.go
++++ b/api/config/decode.go
+@@ -111,7 +111,7 @@
+ 	for i := range n.entries {
+ 		e := &n.entries[i]
+ 		if !known[e.key] {
+-			return nil, &decodeError{source: source, line: e.line, field: joinField(path, e.key), reason: "unknown field", cause: ErrUnknownConfigKey}
++			continue
+ 		}
+ 		if _, dup := fields[e.key]; dup {
+ 			return nil, &decodeError{source: source, line: e.line, field: joinField(path, e.key), reason: "duplicate field"}

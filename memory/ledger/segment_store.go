@@ -1276,11 +1276,13 @@ func (s *FileSegmentStore) indexEntrySeek(ctx context.Context, seek commitOrderS
 }
 
 // indexKeyOrder is one engine whose walk names the held keys newest commit first and
-// reads no value, so the store reads the value of the keys it names and never the
-// value of the event, window-meta, seat and original families committed beside them.
+// reads no hot value, so the store reads the value of the hot keys it names and never
+// the value of the event, window-meta, seat and original families committed beside them
+// in the hot order.
 //   - A walk that names keys alone is what holds the walk to the index family, because the engine cannot tell which key its caller wants a body of
+//   - A statement the archive states arrives beside the value its frame carries, and the store reads no second copy of a frame the walk already read
 type indexKeyOrder interface {
-	eachCommittedNewestFirst(ctx context.Context, visit func(key string) (bool, error)) error
+	eachCommittedNewestFirst(ctx context.Context, visit func(key string, value []byte, carried bool) (bool, error)) error
 }
 
 // eachIndexEntryNewestFirst walks the published index in commit order, newest
@@ -1296,7 +1298,7 @@ type indexKeyOrder interface {
 func (s *FileSegmentStore) eachIndexEntryNewestFirst(ctx context.Context, visit func(key event.EventID, position indexPosition) (bool, error)) error {
 	if keys, holds := s.kv.(indexKeyOrder); holds {
 		walked := map[event.EventID]struct{}{}
-		return keys.eachCommittedNewestFirst(ctx, func(rawKey string) (bool, error) {
+		return keys.eachCommittedNewestFirst(ctx, func(rawKey string, value []byte, carried bool) (bool, error) {
 			partition, key, named := segmentIndexEntry(rawKey)
 			if !named {
 				return true, nil
@@ -1304,14 +1306,16 @@ func (s *FileSegmentStore) eachIndexEntryNewestFirst(ctx context.Context, visit 
 			if _, placed := walked[key]; placed {
 				return true, nil
 			}
-			pairs, err := s.kv.Read(ctx, Fetch{Key: rawKey})
-			if err != nil {
-				return false, err
+			if !carried {
+				pairs, err := s.kv.Read(ctx, Fetch{Key: rawKey})
+				if err != nil {
+					return false, err
+				}
+				if len(pairs) == 0 {
+					return false, fmt.Errorf("%w: the commit order named %s and the store holds no value for it", ErrJournalCorrupt, rawKey)
+				}
+				value = pairs[0].Value
 			}
-			if len(pairs) == 0 {
-				return false, fmt.Errorf("%w: the commit order named %s and the store holds no value for it", ErrJournalCorrupt, rawKey)
-			}
-			value := pairs[0].Value
 			s.indexWalkValueBytes.Add(int64(len(value)))
 			s.indexWalkValueReads.Add(1)
 			position, named := indexPositionOf(partition, value)

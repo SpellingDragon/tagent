@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -317,17 +316,16 @@ func TestCloseStopsTheResidentsTheRunMounted(t *testing.T) {
 }
 
 // longHostSummaryAnswer is the gist the scripted endpoint answers a band summary
-// with: longer than the declared budget, so a summary that carries it whole
-// answers a bound other than the declared one.
+// with: a paragraph of many lines, so a history summary that carries the answer
+// rather than the mechanical form the fold minted is read off the filed text
+// alone.
 var longHostSummaryAnswer = strings.Repeat("[10-20 08:00|gen:?] the settled line of the band\n", 60)
 
 // hostSummaryEndpoint is the model face one booted host asks its band summaries
-// over: it answers the long gist and records every request body it served, so a
-// check reads what the fold asked rather than only what it filed.
+// over: it answers the long gist, so a check reads what the fold filed rather
+// than only what it asked.
 type hostSummaryEndpoint struct {
 	*httptest.Server
-	mu     sync.Mutex
-	bodies []string
 }
 
 // newHostSummaryEndpoint starts the scripted endpoint over the declared answer.
@@ -343,26 +341,11 @@ func newHostSummaryEndpoint(t *testing.T) *hostSummaryEndpoint {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		endpoint.mu.Lock()
-		endpoint.bodies = append(endpoint.bodies, string(body))
-		endpoint.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"id":"host-summary","object":"chat.completion","created":1699200000,"choices":[{"index":0,"message":{"role":"assistant","content":%s},"finish_reason":"stop"}]}`, answer)
 	}))
 	t.Cleanup(endpoint.Close)
 	return endpoint
-}
-
-// servedBodies reports the request bodies the endpoint served, in arrival order.
-func (e *hostSummaryEndpoint) servedBodies() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]string(nil), e.bodies...)
 }
 
 // commitHostSummaryTurns commits closed task turns under one booted run, letting
@@ -417,51 +400,35 @@ func hostHistorySummaries(run *Run, addr event.Address) []string {
 	return out
 }
 
-// TestHostBootCompressionObeysTheDeclaredSummaryBudget anchors the declared budget over the host entry a deployment writes.
-//   - declaration: the boot document names summary_budget_bytes, and the check patches no field of its own
-//   - instruction: the band summary the host asks over that document states the declared bound
-//   - product: the history summary the fold files on the chain carries at most that many bytes
-//   - answer kept: the product carries the model answer rather than the mechanical form
+// TestHostBootCompressionRecordsTheModelAnswer anchors the model answer over the host entry a deployment writes.
+//   - declaration: the boot document declares its context window alone, so the fold applies no summary budget it does not state
+//   - product: the history summary the fold files on the chain carries the model answer, not the mechanical form the fold minted
+//   - whole: the filed text is the answer as the model wrote it, line breaks and length alike, so a bound the host would cut it to is read off the fact
 //
 // 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-func TestHostBootCompressionObeysTheDeclaredSummaryBudget(t *testing.T) {
+func TestHostBootCompressionRecordsTheModelAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	if len(longHostSummaryAnswer) <= declaredHostSummaryBudget {
-		t.Fatalf("the scripted answer carries %d bytes, want it longer than the bound the fold applies",
-			len(longHostSummaryAnswer))
-	}
 	endpoint := newHostSummaryEndpoint(t)
 	root := t.TempDir()
 	configPath := filepath.Join(root, "tagent.yaml")
-	block := fmt.Sprintf("    replay_window: 60\n    summary_budget_bytes: %d\n", declaredHostSummaryBudget)
-	host := bootGenerationHost(t, configPath, generationDocument(root, endpoint.URL+"/v1", block))
+	host := bootGenerationHost(t, configPath, generationDocument(root, endpoint.URL+"/v1", "    context_window: 60\n"))
 	run := host.Run()
 	if run == nil {
 		t.Fatal("the boot answered no run")
 	}
-	addr := event.Address{AgentID: "user", SessionID: "session-host-summary-budget"}
+	addr := event.Address{AgentID: "user", SessionID: "session-host-summary-answer"}
 	commitHostSummaryTurns(t, ctx, run, addr, 8)
 	summaries := hostHistorySummaries(run, addr)
 	if len(summaries) == 0 {
-		t.Fatal("the booted host filed no history summary, so the declared budget was never read")
+		t.Fatal("the booted host filed no history summary, so no model answer reached the chain")
 	}
-	stated := false
-	for _, body := range endpoint.servedBodies() {
-		if strings.Contains(body, fmt.Sprintf("within %d bytes", declaredHostSummaryBudget)) {
-			stated = true
-		}
-	}
+	want := strings.TrimSpace(longHostSummaryAnswer)
 	for _, summary := range summaries {
-		if len(summary) > declaredHostSummaryBudget {
-			t.Fatalf("the history summary carries %d bytes, want at most the declared %d", len(summary), declaredHostSummaryBudget)
+		if summary != want {
+			t.Fatalf("the history summary carries %d bytes in %d lines, want the %d-byte model answer as it was written: %q",
+				len(summary), strings.Count(summary, "\n")+1, len(want), summary)
 		}
-		if !strings.Contains(summary, "the settled line of the band") {
-			t.Fatalf("the history summary = %q, want the model answer cut to the declared bound rather than the mechanical form", summary)
-		}
-	}
-	if !stated {
-		t.Fatalf("no band summary request stated the declared %d-byte bound", declaredHostSummaryBudget)
 	}
 }
 
@@ -628,7 +595,7 @@ func deliveryFactObligationBoot(t *testing.T, ctx context.Context, root string, 
 func deliveryFactObligationDeclaration() *config.Declaration {
 	return &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}},
 	}
 }
 
@@ -826,7 +793,7 @@ func assembleTheRoot(ctx context.Context, root string) (*Run, error) {
 	}}
 	return assemble(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}, {ID: "agent-b", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}, {ID: "agent-b", Model: "model-a", ContextWindow: 60}},
 	}, map[event.AgentID]NativeAgent{"agent-a": {Model: provider}, "agent-b": {Model: provider}}, false,
 		WithGovernance(snapshotTestGovernance{}), redeliveredNoticeStorage(root))
 }
@@ -1354,7 +1321,7 @@ func TestContributedSliceNamedLikeAFrameworkFaceIsRefused(t *testing.T) {
 func contributedSliceRun(ctx context.Context, name string) (*Run, error) {
 	return Assemble(ctx, &config.Declaration{
 		Entry:  "agent-a",
-		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ReplayWindow: 60}},
+		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a", ContextWindow: 60}},
 	}, map[event.AgentID]NativeAgent{}, WithGovernance(snapshotTestGovernance{}),
 		WithStorage(ledger.StorageConfig{Type: ledger.StorageMemory}),
 		WithStateSlice(&foldRecorder{name: name}))

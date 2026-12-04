@@ -23,7 +23,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // ErrSegmentHeader reports a sealed segment whose header this build cannot read: a
@@ -201,26 +200,12 @@ type journalSealedSegment struct {
 	// headerBytes is the byte the log bytes start at in the file: the header frame
 	// the segment states itself as.
 	headerBytes int64
-	// version and the commit-time bounds are the header's format and the range an
-	// archive age window reads without walking the segment.
+	// version and the commit-time bounds are the header's own statement of the
+	// interval: the format that stated it and the range of the commit times its
+	// records carry, so a reader states the interval without walking it.
 	version         int
 	commitTimeMinNS int64
 	commitTimeMaxNS int64
-}
-
-// archiveMovableAt reports whether the segment's whole commit-time range precedes
-// now-age. A non-positive age imposes no window; an unknown range is retained when
-// age is positive.
-func (s journalSealedSegment) archiveMovableAt(now time.Time, age time.Duration) bool {
-	if age <= 0 {
-		return true
-	}
-	if s.version != journalSegmentVersion ||
-		s.commitTimeMinNS == 0 || s.commitTimeMaxNS == 0 ||
-		s.commitTimeMinNS > s.commitTimeMaxNS {
-		return false
-	}
-	return time.Unix(0, s.commitTimeMaxNS).Before(now.Add(-age))
 }
 
 // journalSegmentIndex is the one frame of a segment index file: the segment it

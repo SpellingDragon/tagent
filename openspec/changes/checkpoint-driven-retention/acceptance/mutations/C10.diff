@@ -1,0 +1,32 @@
+--- a/assembly/request.go
++++ b/assembly/request.go
+@@ -828,6 +828,9 @@
+ 	if err != nil {
+ 		return agent.BoundaryView{}, err
+ 	}
++	if tokens := requestTokenEstimate(messages); tokens > requestTokenBudget {
++		return agent.BoundaryView{}, fmt.Errorf("tagent: the request carries %d tokens over the %d-token budget", tokens, requestTokenBudget)
++	}
+ 	view := agent.BoundaryView{
+ 		Messages:      messages,
+ 		PromptVersion: a.promptVersion,
+@@ -840,6 +843,19 @@
+ 		view = view.WithEnvironmentBlock(environment)
+ 	}
+ 	return view, nil
++}
++
++// requestTokenBudget is the total request estimate the retired request budget
++// gate refused a request over.
++const requestTokenBudget = 1024
++
++// requestTokenEstimate reads the prompt and message overhead of one request.
++func requestTokenEstimate(messages []model.Message) int {
++	estimated := 0
++	for _, message := range messages {
++		estimated += 4 + (len(message.Content)+replay.BudgetCharsPerToken-1)/replay.BudgetCharsPerToken
++	}
++	return estimated
+ }
+ 
+ // dynamicSkillBodies renders the bodies the skill loads published, in

@@ -106,7 +106,7 @@ type sessionHolder struct {
 }
 
 // SnapshotSessionState states one slice once the holder applied any fact, so a cut of a chain reads this face.
-func (h *sessionHolder) SnapshotSessionState(context.Context, event.SessionID) ([]byte, error) {
+func (h *sessionHolder) SnapshotSessionState(context.Context, event.Address) ([]byte, error) {
 	if len(h.folds()) == 0 {
 		return nil, nil
 	}
@@ -241,7 +241,7 @@ func TestSessionCutRefusesOnAnUnappliedFactWhateverChainItNames(t *testing.T) {
 		t.Fatalf("fold the fact of the chain beside it: %v", err)
 	}
 	for _, session := range []event.SessionID{"session-target", "session-source", "session-unrelated"} {
-		if _, err := registry.SnapshotSessionState(ctx, session); err == nil || !strings.Contains(err.Error(), "fact-a") {
+		if _, err := registry.SnapshotSessionState(ctx, event.Address{AgentID: "agent-a", SessionID: session}); err == nil || !strings.Contains(err.Error(), "fact-a") {
 			t.Fatalf("the cut of %s states %v, want it refused over fact-a: the framework guesses no chain a refusal belongs to", session, err)
 		}
 	}
@@ -252,7 +252,7 @@ func TestSessionCutRefusesOnAnUnappliedFactWhateverChainItNames(t *testing.T) {
 	if err := registry.Reduce(ctx, refused); err != nil {
 		t.Fatalf("fold the settled fact: %v", err)
 	}
-	if slices, err := registry.SnapshotSessionState(ctx, "session-target"); err != nil {
+	if slices, err := registry.SnapshotSessionState(ctx, event.Address{AgentID: "agent-a", SessionID: "session-target"}); err != nil {
 		t.Fatalf("the cut of session-target after the fact landed states %v, want it filed", err)
 	} else if len(slices) != 1 || slices[0].Name != "session-consumer" {
 		t.Fatalf("the filed session cut states %v, want the session-consumer slice", slices)

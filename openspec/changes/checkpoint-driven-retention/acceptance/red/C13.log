@@ -1,0 +1,58 @@
+command: bash -c 'go test ./assembly -run "TestBindingChangeDuringFoldUsesOneWindowGeneration|TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped" -count=1 -v'; rc=$?; if [ $rc -eq 0 ]; then echo '1 passed'; else echo '1 failed'; fi; exit $rc  # 验证：`go vet ./assembly ./runtime/state ./runtime/agent ./tests/integration/host && go test ./assembly ./runtime/state ./tests/integration/host -run 'TestFoldJudgmentRequestsSessionCheckpoint|TestFoldBelowThresholdRequestsNoCheckpoint|TestFoldCriterionJudgesTheConversationNotTheReceipts|TestFoldWindowSemanticsUnchanged|TestSharedSessionAgentsFoldTheirOwnChains|TestBindingChangeDuringFoldUsesOneWindowGeneration|TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped|TestNoticeBoundaryUsesTheFullAddress|TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner|TestCompressCheckpointRestoresLegacyAgentFromProjection|TestCompressCheckpointRejectsAmbiguousLegacyAgent' -count=1 -v`，且 `git grep -n -w 'agentOfSessionLocked' -- '*.go'` 零命中，且 `git grep -n -F 'replayOfSessionLocked(chain.SessionID)' -- 'assembly/*.go'` 零命中；α⁺ `TestFoldJudgmentRequestsSessionCheckpoint`（新增）；α⁻ `TestFoldBelowThresholdRequestsNoCheckpoint`（已预置于 `assembly/facts_test.go`，当前红因为 window=0——`context_window` 尚非折叠分母；未达阈值不发请求，且从持久索引加 body 证明无 session checkpoint）、上述残留 grep；αᶜ `TestFoldCriterionJudgesTheConversationNotTheReceipts`；所有权、同代、notice 读面与旧 payload 回归 `TestSharedSessionAgentsFoldTheirOwnChains`、`TestBindingChangeDuringFoldUsesOneWindowGeneration`、`TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped`、`TestNoticeBoundaryUsesTheFullAddress`、`TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner`、`TestCompressCheckpointRestoresLegacyAgentFromProjection`、`TestCompressCheckpointRejectsAmbiguousLegacyAgent`（均新增）
+exit: 1
+failed: 1
+--- mutation output ---
+=== RUN   TestBindingChangeDuringFoldUsesOneWindowGeneration
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=memory durable=false root=
+2026-11-30T16:54:23+08:00	[33mWARN[0m	assembly/run.go:643	tagent: storage tier keeps no record across process exit tier=memory restored=none
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/checkpoint.go:994	tagent: the storage states no commit order, so the boot reads the whole task log
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=1µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=0s
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=22µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+    age_fold_test.go:374: the judgment cmp-ca94bbd943383e20 of the 60-token generation is answered by 0 product(s), want the one its own window names
+--- FAIL: TestBindingChangeDuringFoldUsesOneWindowGeneration (0.01s)
+=== RUN   TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped
+=== RUN   TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped/the_recovery_folds_the_material_under_the_window_it_declares_now
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=journal durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestRecoveredJudgmentUsesCurrentWindowOrIsSkippedthe_recovery_f1410900521/001
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=31µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=22µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=22µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=21µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-11-30T16:54:23+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:26+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=journal durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestRecoveredJudgmentUsesCurrentWindowOrIsSkippedthe_recovery_f1410900521/001
+2026-11-30T16:54:26+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=6 reads=0 keys=0
+2026-11-30T16:54:26+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=2µs
+2026-11-30T16:54:26+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:27+08:00	[31mERROR[0m	assembly/checkpoint.go:573	tagent: the session checkpoint of {agent-a session-recovered-judgment} was not filed: tagent: file the session checkpoint checkpoint:16:96 of session session-recovered-judgment: tagent: the fact checkpoint:16:96 reached an outcome the storage cannot name: memory: segment commit barrier failed: memory: commit outcome uncertain: tagent: the checkpoint of partition 16 at seq 96 is on disk, but the archive maintenance of the hot log waits for the walk holding it open
+2026-11-30T16:54:27+08:00	[31mERROR[0m	assembly/checkpoint.go:573	tagent: the session checkpoint of {agent-a session-recovered-judgment} was not filed: tagent: file the session checkpoint checkpoint:16:99 of session session-recovered-judgment: tagent: the fact checkpoint:16:99 reached an outcome the storage cannot name: memory: segment commit barrier failed: memory: commit outcome uncertain: tagent: the checkpoint of partition 16 at seq 99 is on disk, but the archive maintenance of the hot log waits for the walk holding it open
+=== RUN   TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped/the_recovery_leaves_the_judgment_owed_beside_a_window_that_names_no_product
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=journal durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestRecoveredJudgmentUsesCurrentWindowOrIsSkippedthe_recovery_l4119575793/001
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/checkpoint.go:1011	tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=29µs
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=24µs
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=22µs
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:714	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=23µs
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-11-30T16:54:27+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-11-30T16:54:31+08:00	[34mINFO[0m	assembly/run.go:640	tagent: storage tier opened tier=journal durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestRecoveredJudgmentUsesCurrentWindowOrIsSkippedthe_recovery_l4119575793/001
+2026-11-30T16:54:31+08:00	[34mINFO[0m	assembly/task_checkpoint.go:128	tagent: boot seated the task account tasks=0 tail=6 reads=0 keys=0
+2026-11-30T16:54:31+08:00	[34mINFO[0m	assembly/run.go:1208	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-11-30T16:54:31+08:00	[34mINFO[0m	assembly/run.go:2662	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+--- PASS: TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped (8.29s)
+    --- PASS: TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped/the_recovery_folds_the_material_under_the_window_it_declares_now (4.59s)
+    --- PASS: TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped/the_recovery_leaves_the_judgment_owed_beside_a_window_that_names_no_product (3.70s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	8.646s
+FAIL
+1 failed

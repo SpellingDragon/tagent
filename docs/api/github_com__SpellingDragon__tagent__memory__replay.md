@@ -75,17 +75,6 @@ const (
 	AgeReasonSegmentFold = "the process detail of the middle band is over its volume threshold"
 	// AgeReasonHistorySummary states why the oldest band is folded away.
 	AgeReasonHistorySummary = "the oldest band is over its volume threshold"
-
-	// DefaultAgeSummaryTextLimit bounds the text one history summary carries, in
-	// bytes, when the fold plan names no budget: the policy default a
-	// declaration replaces (summary_budget_bytes), read here so a plan built
-	// without a declaration still folds under a bound. The summary is a derived
-	// view of material that stays on the chain, so it carries the newest reads
-	// while they fit and states the older ones by count: the text is bounded by
-	// the plan's budget whatever the length of the history it compresses, and
-	// folding one summary a second time answers the same bound instead of
-	// copying the text it stands for.
-	DefaultAgeSummaryTextLimit = 2048
 )
 const (
 	// ProjectionTypeRecoveryHint is the entry type of the recovery hint an
@@ -155,10 +144,6 @@ type AgeFoldPlan struct {
 	// VolumeThreshold is the rendered volume a projection may carry, in bytes;
 	// zero reads DefaultAgeVolumeThreshold.
 	VolumeThreshold int
-	// SummaryBudgetBytes is the byte bound one history summary obeys; zero reads
-	// DefaultAgeSummaryTextLimit. It is the policy value the declaration names,
-	// carried into the plan so the fold reads one bound rather than a constant.
-	SummaryBudgetBytes int
 }
     AgeFoldPlan shapes one age-band fold: the window the age rule keeps whole
     and the rendered volume a projection may carry before a fold is due.

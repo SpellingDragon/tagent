@@ -49,8 +49,7 @@ func TestProjectionAssemblyServesTheThreeUses(t *testing.T) {
 			Agents: []config.AgentSpec{{
 				ID:               "agent-a",
 				Model:            "model-a",
-				ReplayWindow:     assemblyBudget,
-				ContextWindow:    assemblyBudget * 2,
+				ContextWindow:    assemblyBudget,
 				EnvironmentBlock: true,
 			}},
 		}
@@ -180,8 +179,7 @@ func TestUndeclaredEnvironmentBlockKeepsTheAssemblyUnchanged(t *testing.T) {
 		Agents: []config.AgentSpec{{
 			ID:            "agent-a",
 			Model:         "model-a",
-			ReplayWindow:  assemblyBudget,
-			ContextWindow: assemblyBudget * 2,
+			ContextWindow: assemblyBudget,
 		}},
 	}
 	run, err := assembly.Assemble(context.Background(), decl, map[event.AgentID]assembly.NativeAgent{
@@ -224,8 +222,7 @@ func assembleWithBudget(t *testing.T, session string, budget int) []model.Messag
 		Agents: []config.AgentSpec{{
 			ID:               "agent-a",
 			Model:            "model-a",
-			ReplayWindow:     budget,
-			ContextWindow:    4096,
+			ContextWindow:    budget,
 			EnvironmentBlock: true,
 		}},
 	}

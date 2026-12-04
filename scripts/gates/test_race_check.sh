@@ -553,7 +553,8 @@ for args in '--shard' '--shard 0' '--shard 4' '--shard 1 ./api/event' \
 done
 
 # 29. An out-of-range or noncanonical index is a definition error, not a test skip.
-for replacement in '33' '01' 'x'; do
+canonical_count=$(sed -n '/^RACE_PACKAGES=(/,/^)/p' "$SCRIPT" | grep -c '^[[:space:]]*\.')
+for replacement in "$canonical_count" '01' 'x'; do
 	sed "s/'0 2 3 4 5 6 7 8 9 14 16 17 20 21 22 23'/'0 2 3 4 5 6 7 8 9 14 16 17 $replacement 21 22 23'/" "$SCRIPT" >"$TMP/race_check_invalid.sh"
 	out=$(bash "$TMP/race_check_invalid.sh" --shard-union-check 2>&1)
 	rc=$?

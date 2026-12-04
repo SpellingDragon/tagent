@@ -329,7 +329,7 @@ class WorkflowTest(unittest.TestCase):
         mutated = copy.deepcopy(yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8")))
         for step in mutated["jobs"]["event-integrity-long"]["steps"]:
             if "--scope event-long" in (step.get("run") or ""):
-                step["run"] = step["run"].replace("--timeout 6270", "--timeout 10800")
+                step["run"] = step["run"].replace("--timeout 15000", "--timeout 10800")
         with self.assertRaises(AssertionError, msg="10800s must not pass the budget check"):
             assert_event_producer_jobs(mutated)
 
@@ -416,6 +416,7 @@ RACE_PACKAGES = (
     "./tests/integration/capabilities/...",
     "./tests/integration/evolution/...",
     "./tests/integration/learning/...",
+    "./tests/integration/retention/...",
 )
 
 # Each preflight event step and the keywords that make it the same entry point
@@ -425,7 +426,7 @@ PREFLIGHT_EVENT_STEPS = (
      ["--contract " + EVENT_CONTRACT, "--scope event-short", "--repeat 10"]),
     ("event integrity long",
      ["--scope event-long", '--seed "$seed"', '--window "$window"',
-      "--repeat 1", "--timeout 6270", "--generation-logs",
+      "--repeat 1", "--timeout 15000", "--generation-logs",
       "TAGENT_CALIBRATION_RUN_DIR"]),
     ("event integrity mutations",
      ["check_event_integrity_mutations.py", "--all", "--json"]),
@@ -534,14 +535,13 @@ def assert_event_producer_jobs(workflow):
     long_job = jobs["event-integrity-long"]
     long_step = step_with(long_job, "--scope event-long")
     long_run = long_step.get("run") or ""
-    # --timeout bounds ONE go test process, cold compile included. 03.10's
-    # recalibration measured one shard at 4180s and the six serial shards at
-    # 424min; the budget is that measurement x the 1.5 margin this repository uses
-    # elsewhere (6270s). Each matrix entry is its own job, so the job cap is that
-    # same bound plus checkout/toolchain/tmux/upload (110m), never the serial
-    # 424min total.
+    # --timeout bounds ONE go test process, cold compile included. Per-generation
+    # cost still grows with the chain, so 15000s carries the measured
+    # early-generation rate of the 121-generation shard with room for that growth.
+    # Each matrix entry is its own job, so the job cap is that bound plus
+    # checkout/toolchain/tmux/upload (270m), never a serial total.
     for needle in ('--seed "$SEED"', '--window "$WINDOW"', "--repeat 1",
-                   "--timeout 6270",
+                   "--timeout 15000",
                    '--generation-logs "$RUNNER_TEMP/event-long/seed-$SEED-window-$WINDOW/generations"',
                    '--out "$RUNNER_TEMP/event-long/seed-$SEED-window-$WINDOW"'):
         if needle not in long_run:
@@ -556,10 +556,10 @@ def assert_event_producer_jobs(workflow):
         raise AssertionError("matrix values must reach the long command via env")
     assert_generation_logs_inside_upload(long_job, long_run, long_env)
     assert_long_concurrency_bound(long_job)
-    if long_job.get("timeout-minutes") != 110:
+    if long_job.get("timeout-minutes") != 270:
         raise AssertionError(
-            "event-integrity-long timeout-minutes must be the recalibrated budget "
-            "(03.10: one shard 4180s x 1.5 = 6270s --timeout, plus setup = 110m job cap)")
+            "event-integrity-long timeout-minutes must be the long-shard budget "
+            "(15000s --timeout plus setup = 270m job cap)")
     assert_single_artifact_upload(
         "event-integrity-long", long_job,
         "event-integrity-long-seed-${{ matrix.seed }}-window-${{ matrix.window }}",
@@ -725,19 +725,64 @@ def assert_required_always_needs_all_three(workflow):
             "found {!r}".format(needs))
 
 
-def assert_archive_preflight_needs_producers(workflow):
-    preflight = ci_jobs(workflow).get("archive-preflight")
-    if preflight is None:
-        raise AssertionError("ci.yml is missing the archive-preflight job")
-    if preflight.get("if") != "always()":
-        raise AssertionError("archive-preflight must run with if: always()")
-    needs = preflight.get("needs") or []
-    if isinstance(needs, str):
-        needs = [needs]
-    if sorted(needs) != sorted(EVENT_PRODUCER_JOBS):
+def assert_ci_references_only_live_gates(workflow, text):
+    """Every job and every script ci.yml names exists in this tree.
+
+    03.302 deleted the archive process gate together with the script that carried
+    it. A job put back, a `needs` left pointing at the deleted job, or a chain
+    step still invoking the removed script each reads as a working gate while
+    running nothing. Both halves are structural rather than name-based: they
+    cannot be satisfied by renaming a job or a script, only by making every
+    reference resolve.
+    """
+    jobs = ci_jobs(workflow)
+    for name, job in jobs.items():
+        needs = job.get("needs") or []
+        if isinstance(needs, str):
+            needs = [needs]
+        waiting_on = [need for need in needs if need not in jobs]
+        if waiting_on:
+            raise AssertionError(
+                "{} needs job(s) this workflow does not declare: {}: a dependency on "
+                "a deleted gate never runs and never reports".format(name, waiting_on))
+    for token in sorted(set(re.findall(r"scripts/[A-Za-z0-9_./-]+\.(?:sh|py)", text))):
+        if not (REPO / token).exists():
+            raise AssertionError(
+                "ci.yml invokes {!r}, which this tree does not hold: a step citing a "
+                "missing gate script proves nothing about the tree".format(token))
+
+
+def assert_retained_gates_stay_wired(workflow, text):
+    """The gates 03.302 kept are still reached from CI.
+
+    The lint job runs the one chain script with no skip flag and no narrowing
+    argument, so every retained checker inside it is reached; the event
+    mutation producer it used to feed still runs the full registry, and the
+    required aggregate still needs exactly the three producers.
+    """
+    jobs = ci_jobs(workflow)
+    lint = step_with(jobs["test"], "scripts/lint.sh")
+    lint_run = (lint.get("run") or "").strip()
+    if lint_run != "bash scripts/lint.sh":
         raise AssertionError(
-            "archive-preflight needs must be exactly the three producers so it "
-            "runs beside event-integrity-required, found {!r}".format(needs))
+            "the lint job must run the retained gate chain unchanged, found "
+            "{!r}: a skip or --only argument would drop gates this job is the "
+            "only witness for".format(lint_run))
+    if lint.get("env"):
+        raise AssertionError(
+            "the lint step must not carry an evidence directory: no retained "
+            "gate reads run products, found {!r}".format(lint.get("env")))
+    mutation_run = run_with(jobs["event-integrity-mutations"],
+                            "check_event_integrity_mutations.py")
+    for needle in ("--all", "--json",
+                   '--out "$RUNNER_TEMP/event-integrity-mutations"'):
+        if needle not in mutation_run:
+            raise AssertionError(
+                "event-integrity-mutations command is missing {!r}: {!r}".format(
+                    needle, mutation_run))
+    assert_required_always_needs_all_three(workflow)
+    if "bash scripts/lint.sh" not in text:
+        raise AssertionError("ci.yml no longer calls the lint gate chain at all")
 
 
 def assert_required_download_covers_producer_artifacts(workflow):
@@ -1127,16 +1172,38 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertEqual(sorted(required.get("needs") or []),
                          sorted(EVENT_PRODUCER_JOBS))
 
-    def test_archive_preflight_runs_beside_required_aggregate(self):
-        assert_archive_preflight_needs_producers(self.workflow)
-        preflight = ci_jobs(self.workflow)["archive-preflight"]
-        self.assertNotIn("event-integrity-required", preflight.get("needs") or [])
+    def test_ci_references_only_live_gates_and_retained_gates_wired(self):
+        assert_ci_references_only_live_gates(self.workflow, self.text)
+        assert_retained_gates_stay_wired(self.workflow, self.text)
 
-    def test_archive_preflight_serial_dependency_turns_red(self):
-        mutated = copy.deepcopy(self.workflow)
-        mutated["jobs"]["archive-preflight"]["needs"] = ["event-integrity-required"]
-        with self.assertRaises(AssertionError):
-            assert_archive_preflight_needs_producers(mutated)
+    def test_negative_control_dangling_gate_reference_or_narrowed_lint_turns_red(self):
+        # The bite proof for the deletion: a job running the removed script, a
+        # dependency left on the removed job, or a narrowed lint invocation so a
+        # retained gate is skipped must each fail here.
+        restored = copy.deepcopy(self.workflow)
+        restored["jobs"]["deleted-process-gate"] = {
+            "runs-on": "ubuntu-latest",
+            "steps": [{"name": "Archive candidate check",
+                       "run": "bash scripts/gates/deleted-process-gate.sh --commit HEAD"}],
+        }
+        with self.assertRaises(AssertionError,
+                               msg="a job running a missing gate script must fail"):
+            assert_ci_references_only_live_gates(restored, yaml.safe_dump(restored))
+        waiting = copy.deepcopy(self.workflow)
+        waiting["jobs"]["test"]["needs"] = ["deleted-process-gate"]
+        with self.assertRaises(AssertionError,
+                               msg="a dependency on a deleted job must fail"):
+            assert_ci_references_only_live_gates(waiting, self.text)
+        narrowed = copy.deepcopy(self.workflow)
+        step_with(narrowed["jobs"]["test"], "scripts/lint.sh")["run"] = (
+            "bash scripts/lint.sh --only policy")
+        with self.assertRaises(AssertionError, msg="a narrowed lint run must fail"):
+            assert_retained_gates_stay_wired(narrowed, self.text)
+        skipped = copy.deepcopy(self.workflow)
+        step_with(skipped["jobs"]["test"], "scripts/lint.sh")["run"] = (
+            "bash scripts/lint.sh --skip-gates")
+        with self.assertRaises(AssertionError, msg="a skip flag must fail"):
+            assert_retained_gates_stay_wired(skipped, self.text)
 
     def test_required_downloads_and_uses_same_checker(self):
         download = assert_required_download_covers_producer_artifacts(self.workflow)

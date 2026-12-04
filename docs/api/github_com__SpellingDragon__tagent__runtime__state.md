@@ -1622,20 +1622,21 @@ func (r *StateRegistry) RestoreState(ctx context.Context, slices []event.Checkpo
     name instead of dropped: a checkpoint whose state cannot be restored is not
     a checkpoint this runtime can start from.
 
-func (r *StateRegistry) SnapshotSessionState(ctx context.Context, session event.SessionID) ([]event.CheckpointSlice, error)
+func (r *StateRegistry) SnapshotSessionState(ctx context.Context, addr event.Address) ([]event.CheckpointSlice, error)
     SnapshotSessionState aggregates the state the mounted holders state about
-    one session chain, in registration order. A holder that keeps no state of
-    a session is asked nothing and states no slice, so the checkpoint of one
-    session is the size of that session's state and never of the account the
-    run holds beside it. The same read rules hold as for the whole account:
-    no framework lock is held across the holders' reads, and a holder that
-    refuses to state itself refuses the whole cut by name rather than filing
-    a checkpoint missing its slice. A fact some holder has not applied refuses
-    this cut as it refuses the whole account's: the framework keeps no session
-    measure of its own to scope a refusal by — the holder that refused the
-    fact reads it by the session it is delivered to, the chain by the session
-    that owns it — so the refusal holds every cut until the same identity lands
-    again.
+    one agent session chain, in registration order. A holder that keeps no
+    state of a session is asked nothing and states no slice, so the checkpoint
+    of one chain is the size of that chain's state and never of the account the
+    run holds beside it. The address is the full one, so two agents sharing a
+    session id state the chain of the agent the cut names and never the other
+    agent's. The same read rules hold as for the whole account: no framework
+    lock is held across the holders' reads, and a holder that refuses to state
+    itself refuses the whole cut by name rather than filing a checkpoint missing
+    its slice. A fact some holder has not applied refuses this cut as it refuses
+    the whole account's: the framework keeps no session measure of its own
+    to scope a refusal by — the holder that refused the fact reads it by the
+    session it is delivered to, the chain by the session that owns it — so the
+    refusal holds every cut until the same identity lands again.
 
 func (r *StateRegistry) SnapshotState(ctx context.Context) ([]event.CheckpointSlice, error)
     SnapshotState aggregates the state of every mounted holder in registration

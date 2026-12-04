@@ -47,8 +47,7 @@ func TestJourneyFoldKeepsContextReadable(t *testing.T) {
 		"the fourth answer of the long session",
 	)
 	host := bootJourney(t, provider, journeySpec{
-		ReplayWindow:  64,
-		ContextWindow: 256,
+		ContextWindow: 64,
 		EntryExtra: []string{
 			"    compress_threshold: 0.2",
 		},

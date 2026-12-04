@@ -24,12 +24,11 @@ which range, why and the inputs the judgment read; what the consumer runs from
 it — the closing round — is the reading half, and this planner never decides
 anything else.
 
-The execution-side storm fuses of the loop: one model response that issues more
+The execution-side storm fuse of the loop: one model response that issues more
 tool calls than the loop's declaration admits is parked as one approval batch
-instead of being dispatched, and both fuses — the per-response call cap and
-the long-context threshold — park through this one code point, so neither the
-direct drive nor a consumption segment carries a storm the other path would have
-stopped.
+instead of being dispatched, and the direct drive and a consumption segment park
+through this one code point, so neither path carries a storm the other would
+have stopped.
 
 A parked batch is neither truncated nor degraded: it is registered as one
 attention question of the approval channel a human answers, the wait happens
@@ -45,7 +44,7 @@ to a limit nobody approved. The redline list (4 rules):
     with no call dropped.
   - MUST hold no model seat while a batch waits: the decision slot is vacated
     before the dispatch that parks it.
-  - MUST NOT change anything when both limits stand at zero, so a loop beside no
+  - MUST NOT change anything when the limit stands at zero, so a loop beside no
     declaration admits exactly as it did before.
 
 The idle-address reclamation checks: a resident consumption instance whose
@@ -62,42 +61,7 @@ const (
 	// the documented production default: one percent of the storm the fuse was
 	// built for, and well above the peak of a healthy session.
 	DefaultResponseCallCap = 64
-	// DefaultLongContextTokens is the assembled prompt size past which a
-	// producer holds a response for approval, chosen where the model starts
-	// degrading on a long conversation.
-	DefaultLongContextTokens = 50_000
 )
-const (
-	// BudgetFaceFixedPrompt is the declared prompt the binding's prompt files
-	// fix into the prefix.
-	BudgetFaceFixedPrompt = "fixed_prompt"
-	// BudgetFaceSkillBodies is the skill bodies the boundary fixes into the
-	// prefix beside the bodies a load publishes into the dynamic section.
-	BudgetFaceSkillBodies = "skill_bodies"
-	// BudgetFaceEnvironment is the environment block a declaration closes every
-	// request with.
-	BudgetFaceEnvironment = "environment"
-	// BudgetFaceHistory is the replayed projection and the transcript.
-	BudgetFaceHistory = "history"
-	// BudgetFaceToolDeclarations is the tools the request admits, their names,
-	// descriptions and schemas, beside the tool calls it replays.
-	BudgetFaceToolDeclarations = "tool_declarations"
-	// BudgetFaceReasoning is the reasoning text and signature one message
-	// carries.
-	BudgetFaceReasoning = "reasoning"
-	// BudgetFaceContentParts is the text content parts of a message.
-	BudgetFaceContentParts = "content_parts"
-	// BudgetFaceTaskBoard is the task board material the request carries.
-	BudgetFaceTaskBoard = "task_board"
-	// BudgetFaceRecoveryHint is the recovery hint the replay projection presents
-	// when a fold cut its material.
-	BudgetFaceRecoveryHint = "recovery_hint"
-)
-    BudgetFaceFixedPrompt and the other BudgetFace constants are the nine input
-    faces the final request accounts for. Every face is a bucket of the one
-    meter; the total is their sum, so a material the meter cannot measure still
-    reports its face instead of folding into another.
-
 const FinalRoundPlannerName = "final-round-planner"
     FinalRoundPlannerName is the stable name the final round planner answers.
 
@@ -206,14 +170,6 @@ var ErrProjectionTypeUnmapped = errors.New("agent: the projection type maps to n
     types may share one role — so a type outside that table is refused by name
     instead of rendering under a role no declaration gave it.
 
-var ErrRequestBudgetExceeded = errors.New("agent: the request exceeds the declared input budget")
-    ErrRequestBudgetExceeded is the refusal the final assembly returns when
-    the declared input budget cannot carry the request in any admissible form:
-    the environment block, the skill bodies and the projection have all yielded
-    and the system-required material still does not fit. The refusal travels
-    the loop's existing failure path (a failed terminal and the host's existing
-    failure notice), never a new output channel.
-
 var ErrRequestChainSessionRequired = errors.New("agent: projected request assembly needs a named session chain")
     ErrRequestChainSessionRequired reports a request assembly under a chain that
     names no session: assembling one would join every user of the partition into
@@ -227,17 +183,6 @@ var ErrSegmentCancelled = errors.New("agent: the consumption loop ended before i
     already returned.
 
 FUNCTIONS
-
-func AccountRequestBudget(messages []model.Message, sources []string, tools map[string]trpctool.Tool, taskBoard string) (map[string]int, []string, int)
-    AccountRequestBudget measures one final request's input material and
-    answers the tokens each of the nine input faces takes, the media it
-    could not measure and the total. The total is the sum of the nine faces;
-    a media the meter cannot measure (an image, audio, video or file part) is
-    named in unknown and counted nowhere, so the total is a floor the caller
-    must never read as a proven fit. The source slice runs parallel to messages:
-    a message with no source, or a source that names no face, renders under the
-    history face. tools are accounted once each in deterministic name order,
-    and taskBoard accounts the task-board material the request carries.
 
 func NoticeFactKey(invocationID event.InvocationID, notice task.Notice) event.EventID
     NoticeFactKey reports the canonical identity one notification commits under:
@@ -362,18 +307,13 @@ func SetDefaultApprovalBook(book ApprovalBook) ApprovalBook
 type BoundaryView struct {
 	// Messages are the prefix messages of the request, in fixed layout order.
 	Messages []model.Message
-	// Sources names the input face each Messages entry renders, one entry per
-	// message in the same order: fixed_prompt, skill_bodies or history. A view
-	// that names fewer sources than messages reports the unnamed tail as
-	// history. The loop's request budget reads the sources to let one face yield
-	// without touching another, and a request boundary that reports no sources
-	// keeps every prefix message on the history face.
-	Sources []string
 	// DynamicSystem is the dynamic system section the request closes with: the
 	// bodies the skill loads published beside the environment block an agent
 	// declares, rendered as one system message the loop appends as the last
-	// message of the request. The stable prefix ahead of it keeps the provider
-	// cache; an empty section appends nothing.
+	// message of the request. Each body carries its own trailing blank line and
+	// the appended section loses exactly the one final newline, so every body
+	// keeps its framing byte for byte. The stable prefix ahead of it keeps the
+	// provider cache; an empty section appends nothing.
 	DynamicSystem string
 	// PromptVersion is the content version the request boundary fixed.
 	PromptVersion string
@@ -382,8 +322,6 @@ type BoundaryView struct {
 	// the prefix beside the bodies the binding already loaded. A boundary that
 	// names no skill reports none, and the names carry no version of their own.
 	VisibleSkills []string
-
-	// Has unexported fields.
 }
     BoundaryView is what the request boundary settled on: the prefix messages
     the request carries in front of the transcript, in the fixed layout the
@@ -393,19 +331,12 @@ type BoundaryView struct {
     already carries: a binding that names no files fixes no content version of
     its own.
 
-func (v BoundaryView) WithBudget(providerWindow, outputReserve int) BoundaryView
-    WithBudget declares the request budget policy of this boundary: the provider
-    context window and the output reserve the input budget must leave. A value
-    zero or below names no window, so the gate stays closed.
-
 func (v BoundaryView) WithDynamicSkills(body string) BoundaryView
     WithDynamicSkills appends the skill bodies a load published to the dynamic
-    section, recorded as the skill_bodies face the request budget may let yield.
+    section.
 
 func (v BoundaryView) WithEnvironmentBlock(body string) BoundaryView
-    WithEnvironmentBlock appends the environment block to the dynamic section,
-    recorded as the environment face the request budget yields before any other
-    dynamic face.
+    WithEnvironmentBlock appends the environment block to the dynamic section.
 
 type Capture interface {
 	// Snapshot fixes the view one decision's request runs on before the request
@@ -1179,13 +1110,10 @@ type FuseLimits struct {
 	// CallCap bounds the tool calls one model response may admit without an
 	// approval.
 	CallCap int
-	// LongContextTokens is the assembled prompt size past which a response is
-	// held for approval whatever it issues.
-	LongContextTokens int
 }
-    FuseLimits is the execution-side fuse declaration of one loop: a member
-    at zero is its fuse off, so the zero declaration admits exactly what the
-    runtime admitted before the fuses existed.
+    FuseLimits is the execution-side fuse declaration of one loop: a cap at zero
+    is the fuse off, so the zero declaration admits exactly what the runtime
+    admitted before the fuse existed.
 
 func DefaultFuseLimits() FuseLimits
     DefaultFuseLimits reports the declaration a loop is constructed beside.
@@ -1672,14 +1600,6 @@ type RequestBoundary struct {
 	// model delivers in after its budget is spent, whose tool calls are admitted
 	// nowhere. It stands false for every ordinary request.
 	FinalRound bool
-	// ProjectionBudget overrides the token budget the projection presents under
-	// when the loop's final request budget must fold the history further than
-	// the replay window would. Zero presents the projection under the window's
-	// own budget (see projectionBudget), so an ordinary request keeps the fold
-	// semantics its window declares; a positive value is the room the final
-	// request budget computed for the projected material after every other face
-	// already yielded.
-	ProjectionBudget int
 }
     RequestBoundary is the material one request boundary assembles its prefix
     from: the agent whose request it is, the causal chain the replay is read
@@ -1687,15 +1607,18 @@ type RequestBoundary struct {
     the request is the closing round of its drive.
 
 type RequestChain struct {
-	// PartitionID is the partition the chain's facts are filed under.
-	PartitionID int
-	// SessionID is the session the chain belongs to; empty is refused by name.
-	SessionID event.SessionID
+	// Address is the agent session chain the request replays.
+	Address event.Address
 }
     RequestChain is the causal chain identity one assembled request belongs to:
-    the partition and the session the projected facts were replayed under.
-    It is part of the assembly boundary, so one user's session chain is never
-    joined into another's by a shared partition.
+    the agent session chain the projected facts were replayed under, stated
+    as the one address it is. One user's session chain is never joined into
+    another's, and one agent's chain is never joined into the chain of another
+    agent that shares the session id, because the address names both.
+
+    The address is the whole identity: the partition a chain is filed under
+    is derived from its agent, so no second field restates what the address
+    answers.
 
 type RequestFace func(ctx context.Context, boundary RequestBoundary) (BoundaryView, error)
     RequestFace assembles the request-boundary material of one decision: the

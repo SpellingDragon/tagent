@@ -955,7 +955,6 @@ func TestParentHistoryFallbackUsesGreatestOlderSequence(t *testing.T) {
 	root, archiveRoot := t.TempDir(), t.TempDir()
 	cfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: root, WriteRights: true}
 	cfg.ArchiveRoot = archiveRoot
-	cfg.HotLogMaxBytes = 1
 	writer, err := ledger.OpenTier(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open the archive-backed writer: %v", err)

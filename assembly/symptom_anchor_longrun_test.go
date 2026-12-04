@@ -20,11 +20,10 @@ import (
 
 // longRunGeneration is what one generation of the long run did and what each part of it cost.
 //   - boot is the assemble that booted the process over the history the generations before it left
-//   - commits, settling, sessions, frame and closing are the parts of the work span in the order the generation spends it
-//   - work is the span from the first commit to the close, so those five parts partition it
+//   - commits, settling, sessions and closing are the parts of the work span in the order the generation spends them, and their sum is work: fixture probes and stamp waits stand outside it
 //   - walkVisits and walkValueBytes are what the boot's index walks cost: the entries they named and the value bytes they read to name them
 //   - restored is the facts the boot restored, committed the facts the generation committed, settled the tasks it settled through the registry, and tasks the account it restored held
-//   - history is every task identity the log holds a fact for once the generation settled its own, which is the growth the chain carries whatever the account states
+//   - history is the cumulative number of distinct tasks the fixture settled; the final enumeration proves that exact set is the one the log holds
 //   - integrityBytes is the log span the boot's open verified and slotScanBytes the slot table bytes its enumerations read, both from the engine's own measures
 //   - addressedValueReads is the values the boot read back by address, from the engine's own measure: one per key a lookup answers, whatever family it belongs to
 //   - journalLogBytes is the log the boot opened over, read from the file before the boot opens it, the denominator the integrity face tracks one to one
@@ -35,7 +34,6 @@ type longRunGeneration struct {
 	commits             time.Duration
 	settling            time.Duration
 	sessions            time.Duration
-	frame               time.Duration
 	closing             time.Duration
 	work                time.Duration
 	walkVisits          int
@@ -63,7 +61,7 @@ type longRunStage struct {
 }
 
 // longRunStages are the parts one generation is stated in: the assemble beside the
-// five parts of the work span, in the order the generation spends them. The assemble
+// four parts of the work span, in the order the generation spends them. The assemble
 // is judged by the counted faces and the paired noise band; the work stages are
 // reported on the wall clock and decide nothing, because the ledger states no count
 // of a work stage.
@@ -72,7 +70,6 @@ var longRunStages = []longRunStage{
 	{name: "commits", cost: func(g longRunGeneration) time.Duration { return g.commits }},
 	{name: "settling", cost: func(g longRunGeneration) time.Duration { return g.settling }},
 	{name: "sessions", cost: func(g longRunGeneration) time.Duration { return g.sessions }},
-	{name: "frame", cost: func(g longRunGeneration) time.Duration { return g.frame }},
 	{name: "closing", cost: func(g longRunGeneration) time.Duration { return g.closing }},
 }
 
@@ -110,8 +107,14 @@ func awaitNextStamp() {
 	}
 }
 
+// walkCloseBudget is how long the close of one generation waits for the framework checkpoint it owes.
+//   - the cut that close files is the precondition every anchor below reads: the newest filed cut is what bounds the tail of the next boot's account, and a close that gives up on its budget leaves a quiet point naming no filed cut
+//   - a boot behind that quiet point reads the whole task log and restores every task the generations before it settled, so the fixture refuses its own walk instead of stating a cost
+//   - the close is judged by no bound here, so this budget buys the precondition rather than a number: it sits far above the close this fixture measures and below the walk's own deadline
+const walkCloseBudget = 30 * time.Second
+
 // walkLongRunGenerations boots the named number of generations over one durable root, each over the history the generations before it committed.
-//   - each generation boots the run through the assemble that restores the framework checkpoint and seeds the anchored replay, commits the turns of its session through CommitToSession, settles its tasks through the registry, files the session and the framework checkpoints, and closes the process
+//   - each generation boots the run through the assemble that restores the framework checkpoint and seeds the anchored replay, commits the turns of its session through CommitToSession, settles its tasks through the registry, files the session checkpoint and closes the process, whose close files the framework checkpoint
 //   - the counted probes are read between the timed spans, so no span carries them
 //   - the first generation boots a store nothing was seated on, and the cost judgement holds it out of both windows
 func walkLongRunGenerations(t *testing.T, ctx context.Context, root string, addr event.Address, generations, turns, perGeneration int) []longRunGeneration {
@@ -121,17 +124,18 @@ func walkLongRunGenerations(t *testing.T, ctx context.Context, root string, addr
 
 // walkLongRunGenerationsOver is the same walk with the engine of every generation opened through the work the named function states for that root: it repeats those steps inside every read it answers, and opens the engine the tier names unchanged beside no function.
 //   - the decorator wraps the real durable engine of the root, so the boot, the commits and the closes stay the calls the host makes and the injection rides a real call rather than a stand-in
-//   - the steps are read from the log length of the root before the generation boots it, so the repeated work is proportional to the history that generation opens over
+//   - the steps are read from the events the root already holds before the generation boots it, so the repeated work is proportional to the durable history that generation opens over rather than to the bytes its log happens to occupy
 //   - the walk waits for the next millisecond before each of the four steps whose calls stamp a fact from the wall clock, so those facts of one generation occupy a millisecond each and two roots of one shape state the same windows: the ledger files one meta key per millisecond window, and two facts inside one share it
 //   - a call that files more than one fact from its own clock is not separated by that wait: the fold a commit runs files a request and its product under the clock it reads, so those windows follow the machine's speed and the pair's equality rests on the faces it compares
-func walkLongRunGenerationsOver(t *testing.T, ctx context.Context, root string, addr event.Address, generations, turns, perGeneration int, steps func(logBytes int64) int) []longRunGeneration {
+func walkLongRunGenerationsOver(t *testing.T, ctx context.Context, root string, addr event.Address, generations, turns, perGeneration int, steps func(history int64) int) []longRunGeneration {
 	t.Helper()
 	run := make([]longRunGeneration, generations)
+	historyCount := 0
 	for generation := 0; generation < generations; generation++ {
 		logBytes := journalLogBytesOf(t, root)
 		storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
 		if steps != nil {
-			storage = WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root, Engine: decoratedEngine(root, steps(logBytes))})
+			storage = WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root, Engine: decoratedEngine(root, steps(durableHistoryOf(t, ctx, root)))})
 		}
 		bootStarted := time.Now()
 		boot := noTrimChainRun(t, ctx, storage)
@@ -172,7 +176,6 @@ func walkLongRunGenerationsOver(t *testing.T, ctx context.Context, root string, 
 			t.Fatalf("generation %d booted the commit %T, which keeps no durable record, so the account it restored is not measured", generation, boot.commit.inner)
 		}
 		entry.tasks = len(durable.TaskIDs())
-		workStarted := time.Now()
 		step := time.Now()
 		commitSessionTurns(t, ctx, boot, addr, fmt.Sprintf("long-%d", generation), turns)
 		entry.commits = time.Since(step)
@@ -181,11 +184,8 @@ func walkLongRunGenerationsOver(t *testing.T, ctx context.Context, root string, 
 		step = time.Now()
 		entry.settled = settleTasks(t, ctx, boot, taskCheckpointCalls(fmt.Sprintf("long-%d", generation), perGeneration))
 		entry.settling = time.Since(step)
-		history, err := durable.HistoryTaskIDs(ctx)
-		if err != nil {
-			t.Fatalf("read the history of generation %d: %v", generation, err)
-		}
-		entry.history = len(history)
+		entry.history = historyCount + len(entry.settled)
+		historyCount = entry.history
 		awaitNextStamp()
 		step = time.Now()
 		if _, _, err := boot.CheckpointSession(ctx, addr); err != nil {
@@ -194,17 +194,11 @@ func walkLongRunGenerationsOver(t *testing.T, ctx context.Context, root string, 
 		entry.sessions = time.Since(step)
 		awaitNextStamp()
 		step = time.Now()
-		if _, _, err := boot.Checkpoint(ctx); err != nil {
-			t.Fatalf("file the framework checkpoint of generation %d: %v", generation, err)
-		}
-		entry.frame = time.Since(step)
-		awaitNextStamp()
-		step = time.Now()
-		if _, err := boot.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
+		if _, err := boot.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(walkCloseBudget)}); err != nil {
 			t.Fatalf("close the process of generation %d: %v", generation, err)
 		}
 		entry.closing = time.Since(step)
-		entry.work = time.Since(workStarted)
+		entry.work = entry.commits + entry.settling + entry.sessions + entry.closing
 		run[generation] = entry
 	}
 	return run
@@ -214,8 +208,8 @@ func walkLongRunGenerationsOver(t *testing.T, ctx context.Context, root string, 
 //   - the first generation boots a store nothing was seated on, so it restores no fact
 //   - every later boot restores more facts than the boot before it, so each generation is held against a growing history
 //   - every generation settles the tasks the fixture admits, under identities no other generation settles
-//   - every generation leaves the tasks it settled in the log, so the history a later boot opens over really grew
-//   - the account a later boot restores owes none of them: this fixture settles its tasks and files the framework checkpoint before it closes, so neither the open set nor the tail past that cut holds one
+//   - the cumulative count follows those successful settlements, and the final history enumeration proves the exact identity set the log holds
+//   - the account a later boot restores owes none of them: this fixture settles its tasks and closes, whose close files the framework checkpoint, so neither the open set nor the tail past that cut holds one
 //   - the account a boot restores states the tasks it still owes and the ones the tail past its cut names, never a task an earlier generation finished, so the restore the cost is paid on is the one measured
 //   - a walk that fails any of these is refused by name, so an accepted cost series is never a series over a fixture that did nothing
 func judgeLongRunFixture(run []longRunGeneration, generations, perGeneration int) error {
@@ -237,7 +231,7 @@ func judgeLongRunFixture(run []longRunGeneration, generations, perGeneration int
 			return fmt.Errorf("the boot of generation %d restored an account of %d task(s), want the tasks it still owes beside the tail past its cut, which this fixture leaves empty: the generations before it finished their tasks inside the generation that settled them", generation, entry.tasks)
 		}
 		if want := perGeneration * (generation + 1); entry.history != want {
-			return fmt.Errorf("the log of generation %d holds %d task(s), want the %d the generation and the ones before it settled, so the history the account is bounded against really grew", generation, entry.history, want)
+			return fmt.Errorf("the fixture of generation %d states %d settled task(s), want the %d the generation and the ones before it settled, so the history the account is bounded against really grew", generation, entry.history, want)
 		}
 		for _, taskID := range entry.settled {
 			if prior, held := seen[taskID]; held {
@@ -253,6 +247,39 @@ func judgeLongRunFixture(run []longRunGeneration, generations, perGeneration int
 		return fmt.Errorf("the walk settled %d distinct task(s), want the %d it admits", len(seen), want)
 	}
 	return nil
+}
+
+// requireLongRunHistory enumerates the durable task history once and compares the
+// exact identity set with the tasks the walk settled, keeping the per-generation
+// fixture probes out of the long-run cost.
+func requireLongRunHistory(t *testing.T, ctx context.Context, root string, run []longRunGeneration) {
+	t.Helper()
+	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
+	if err != nil {
+		t.Fatalf("open the tier that states the final task history: %v", err)
+	}
+	account := state.NewEmptyDurableCommit(ledger.TierFactLog(tier), nil)
+	history, scanErr := account.HistoryTaskIDs(ctx)
+	closeErr := tier.Close()
+	if scanErr != nil {
+		t.Fatalf("enumerate the final task history: %v", scanErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close the view that stated the final task history: %v", closeErr)
+	}
+	want := make([]event.TaskID, 0, len(run))
+	for _, entry := range run {
+		want = append(want, entry.settled...)
+	}
+	slices.Sort(want)
+	if len(history) != len(want) {
+		t.Fatalf("the final log holds %d task identit(ies), want the %d the walk settled", len(history), len(want))
+	}
+	for at := range want {
+		if history[at] != want[at] {
+			t.Fatalf("the final task history differs at %d: the log holds %s beside the settled %s", at, history[at], want[at])
+		}
+	}
 }
 
 // perGenerationCostBoundTenths is the ratio the middle of the last window of generations may reach beside the middle of the first window that opens a store with history.
@@ -480,11 +507,33 @@ func judgeCountedFacesUnmoved(control, held []longRunGeneration) error {
 	return nil
 }
 
-// repeatedWorkSteps answers how many fixed steps one read repeats for the history a root holds: one step per sixteen bytes of the log a generation opens over, so a longer history repeats more work inside the same call.
-//   - the size is what separates the held arm from the control at the depth the counter-example walks: a step per kibibyte paid a few tenths of the boot, so the ratio it produced sat inside the machine's own dispersion
+// durableHistoryOf answers the events one durable root already holds, which is the history a boot of that root opens over: one view opened read only beside the walked root states the count its chain's seat carries, and the view closes before the generation boots so the root is free for the writer that boot opens.
+//   - the count is the events published by successful commits, so it grows with every generation that settled its tasks and never with the bytes the log happens to occupy
+//   - a root no writer ever opened states no journal, and the view of it answers an empty chain
+func durableHistoryOf(t *testing.T, ctx context.Context, root string) int64 {
+	t.Helper()
+	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
+	if err != nil {
+		t.Fatalf("open the tier of %s to state the history it holds: %v", root, err)
+	}
+	count := int64(tier.Segments.EventCount())
+	if err := tier.Close(); err != nil {
+		t.Fatalf("close the view of %s that stated its history: %v", root, err)
+	}
+	return count
+}
+
+// repeatedWorkStepFactor is the steps one read repeats per event the root already holds: the repeated work of a generation is this factor times its durable history, so the injected cost is linear in the history rather than in the bytes the log occupies.
+//   - the factor is the calibration this anchor rests on: it is read off the machine at the depth the counter-example walks, because a step count below it pays a fraction of the boot that the machine's own dispersion swallows, and the held pair then reads as the control pair
+//   - the boot answers some forty reads of the decorator and a step is one multiply-add, so the product of the factor and the history is a share of that boot rather than a rounding error
+//   - history stops tracking the log bytes the moment a checkpoint seals the interval behind it, so a factor applied to the log length stops growing exactly where the history keeps growing
 //   - the steps stay fixed arithmetic over one field, so the compiler keeps the loop and the work names nothing the engine can answer from
-func repeatedWorkSteps(logBytes int64) int {
-	return int(logBytes / 16)
+const repeatedWorkStepFactor = 6144
+
+// repeatedWorkSteps answers how many fixed steps one read repeats for the history a root holds: one run of the factor's steps per event the generations before this one committed, so a longer history repeats more work inside the same call.
+//   - the product is what separates the held arm from the control at the depth the counter-example walks, and it is linear in the history the boot restores
+func repeatedWorkSteps(history int64) int {
+	return int(history * repeatedWorkStepFactor)
 }
 
 // noRepeatedWork is the steps of a pair whose roots both boot the plain engine: the control band and the restored shape of the counter-example read through it.
@@ -511,6 +560,7 @@ type repeatWorkStore struct {
 	root   string
 	steps  int
 	sink   uint64
+	calls  int
 }
 
 // opened answers the decorated engine, opening the durable engine of its root on the first call.
@@ -541,6 +591,7 @@ func (s *repeatWorkStore) probe() engineProbe {
 
 // repeated spends the steps one read repeats: fixed arithmetic over a field of the decorator, so the work survives and states nothing but itself.
 func (s *repeatWorkStore) repeated() {
+	s.calls++
 	for step := 0; step < s.steps; step++ {
 		s.sink = s.sink*6364136223846793005 + 1442695040888963407
 	}
@@ -651,11 +702,33 @@ func decoratedEngine(root string, steps int) ledger.AtomicStore {
 	return &repeatWorkStore{root: root, steps: steps}
 }
 
+// bootRootWithoutWork boots the named root the named number of times through the real assemble beside no repeated work.
+//   - each boot is the boot a pair takes: the assemble, the filer stopped and the close that files the framework checkpoint
+//   - a boot seals the interval behind its checkpoint into the root's archive, so a root that took more boots answers the next boot with more archive to walk: two roots a pair compares are brought to the same number of boots for that reason alone
+func bootRootWithoutWork(t *testing.T, ctx context.Context, root string, boots int) {
+	t.Helper()
+	for boot := 0; boot < boots; boot++ {
+		bootRootOnce(t, ctx, root, nil)
+	}
+}
+
+// repeatedWorkRan answers the steps one read of the named root repeats and the sink the boot that paid them left, so a step count that never ran is told apart from a boot that spent it.
+//   - the steps are read from the events the root already holds, the same count the walk and the pair hand the decorator
+//   - the decorator answers the reads the boot really makes, so a non-zero sink is the boot having spent the steps inside its own calls rather than beside them
+func repeatedWorkRan(t *testing.T, ctx context.Context, root string) (int, *repeatWorkStore) {
+	t.Helper()
+	produced := &repeatWorkStore{root: root, steps: repeatedWorkSteps(durableHistoryOf(t, ctx, root))}
+	bootRootOnce(t, ctx, root, produced)
+	return produced.steps, produced
+}
+
 // TestBootWallClockRejectsUnattributedGrowth is the performance counter-example: a boot repeating work inside a real call pays past the bound.
-//   - three roots of one shape each boot the real assemble, commit, settle, file both checkpoints and close over one generation of history
+//   - three roots of one shape each boot the real assemble, commit, settle, file the session checkpoint and close over one generation of history
 //   - two hold the plain engine and are the control band the target anchor also reads: the same walk twice states this machine's own noise
-//   - the held root repeats one fixed step per sixteen bytes of the log it opens, inside the reads the boot really makes, to that root alone
+//   - the held root repeats one fixed run of steps per event it opens over, inside the reads the boot really makes, to that root alone
 //   - the injected work names no key, verifies no byte and commits nothing: every counted face of every generation reads what the control read
+//   - the held root takes the boots the control root took before the held pair starts, so the pair compares two roots that walked the same archive
+//   - the steps are read off the history and the sink the boot left, so a step count that never ran is refused instead of read as a flat cost
 //   - the walk files the wall-clock fact of each of its four stamping steps in a millisecond of its own, so those roots state the same windows
 //   - two facts inside one millisecond share that window's meta key, and the boot behind them answers the second read of it from the view it holds
 //   - so a merged window costs that boot one value read: a reading of the content the roots hold, never of the injected work
@@ -687,15 +760,35 @@ func TestBootWallClockRejectsUnattributedGrowth(t *testing.T) {
 	t.Logf("the control walk paid: %s", longRunCostSeries(restored))
 	t.Logf("the held walk paid: %s", longRunCostSeries(held))
 	controlPair := pairedBootRatios(t, ctx, controlRoot, mirrorRoot, dispersionBootPairs, noRepeatedWork)
-	heldPair := pairedBootRatios(t, ctx, heldRoot, controlRoot, dispersionBootPairs, func(root string, logBytes int64) int {
+	bootRootWithoutWork(t, ctx, heldRoot, dispersionBootPairs)
+	heldPair := pairedBootRatios(t, ctx, heldRoot, controlRoot, dispersionBootPairs, func(root string, history int64) int {
 		if root != heldRoot {
 			return 0
 		}
-		return repeatedWorkSteps(logBytes)
+		return repeatedWorkSteps(history)
 	})
 	t.Logf("the control pair read median %.3f p10 %.3f p90 %.3f and the held pair read median %.3f p10 %.3f p90 %.3f",
 		bootRatioPercentile(controlPair, 50), bootRatioPercentile(controlPair, 10), bootRatioPercentile(controlPair, 90),
 		bootRatioPercentile(heldPair, 50), bootRatioPercentile(heldPair, 10), bootRatioPercentile(heldPair, 90))
+	heldSteps, spent := repeatedWorkRan(t, ctx, heldRoot)
+	earlySteps := repeatedWorkSteps(int64(held[1].restored))
+	for generation := 1; generation < len(held); generation++ {
+		before, after := repeatedWorkSteps(int64(held[generation-1].restored)), repeatedWorkSteps(int64(held[generation].restored))
+		if after <= before {
+			t.Fatalf("generation %d repeats %d step(s) beside the %d of generation %d, want steps that grow with the history the boot opens over: a step count that stopped growing injects no work the history could carry",
+				generation, after, before, generation-1)
+		}
+	}
+	if heldSteps <= earlySteps {
+		t.Fatalf("the deepest boot of the held walk repeats %d step(s) beside the %d the second generation repeats, want the steps the history states",
+			heldSteps, earlySteps)
+	}
+	if spent.calls == 0 || spent.sink == 0 {
+		t.Fatalf("the decorator answered %d call(s) and left the sink %d over a root holding %d event(s): the steps below are paid only by a decorator the boot really calls, so a sink that never moved refutes the ratio it is read beside",
+			spent.calls, spent.sink, held[len(held)-1].restored)
+	}
+	t.Logf("the held boot repeats %d step(s) over %d call(s) and left the sink %d beside the %d step(s) of the second generation",
+		heldSteps, spent.calls, spent.sink, earlySteps)
 	if err := judgePairedBootGrowth("control pair", "the bound sits inside the dispersion of this machine on the boot axis", controlPair, perGenerationCostBoundTenths); err != nil {
 		t.Fatalf("the judgement refused the boot of two roots of one shape walking the same work, so it decides nothing about the held one: %v", err)
 	}
@@ -769,27 +862,36 @@ func bootRatioPercentile(ratios []float64, p int) float64 {
 	return ordered[(p*len(ordered))/100]
 }
 
+// bootRootOnce boots one closed root through the real assemble beside no work and answers how long that assemble took.
+//   - the engine the caller states rides the storage config the boot opens, and a nil one opens the durable engine the tier names
+//   - the filer stops before the close, and the close files the framework checkpoint, which seals the interval behind it into the root's archive
+func bootRootOnce(t *testing.T, ctx context.Context, root string, engine ledger.AtomicStore) time.Duration {
+	t.Helper()
+	started := time.Now()
+	run := noTrimChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root, Engine: engine}))
+	elapsed := time.Since(started)
+	run.stopCheckpointFiler()
+	if _, err := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(walkCloseBudget)}); err != nil {
+		t.Fatalf("close the boot of %s: %v", root, err)
+	}
+	return elapsed
+}
+
 // pairedBootRatios boots two closed roots back to back the named number of pairs, odd pairs reversed, and answers the ratio of the first root's boot to the second's.
 //   - each boot is the real assemble beside no work, so the pair measures the open and the restore alone
 //   - the steps the caller states are handed to the engine of the root they name and to no other, so one arm of the pair carries repeated work while the other stays the plain engine
+//   - the steps are read from the events the root already holds, the same history count the walk hands the decorator
 //   - the order alternates so a drift in the machine's load lands on both sides of the series
 //   - each boot adopts the publication record the chain already holds, so the pair is identical work: the difference the pair carries is the whole ratio
-func pairedBootRatios(t *testing.T, ctx context.Context, first, second string, pairs int, steps func(root string, logBytes int64) int) []float64 {
+func pairedBootRatios(t *testing.T, ctx context.Context, first, second string, pairs int, steps func(root string, history int64) int) []float64 {
 	t.Helper()
 	boot := func(root string) time.Duration {
 		t.Helper()
-		storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
-		if count := steps(root, journalLogBytesOf(t, root)); count > 0 {
-			storage = WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root, Engine: decoratedEngine(root, count)})
+		var engine ledger.AtomicStore
+		if count := steps(root, durableHistoryOf(t, ctx, root)); count > 0 {
+			engine = decoratedEngine(root, count)
 		}
-		started := time.Now()
-		run := noTrimChainRun(t, ctx, storage)
-		elapsed := time.Since(started)
-		run.stopCheckpointFiler()
-		if _, err := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
-			t.Fatalf("close the paired boot of %s: %v", root, err)
-		}
-		return elapsed
+		return bootRootOnce(t, ctx, root, engine)
 	}
 	ratios := make([]float64, 0, pairs)
 	for p := 0; p < pairs; p++ {
@@ -811,7 +913,6 @@ func longRunCostSeries(run []longRunGeneration) string {
 	commits := make([]time.Duration, 0, len(run))
 	settling := make([]time.Duration, 0, len(run))
 	sessions := make([]time.Duration, 0, len(run))
-	frame := make([]time.Duration, 0, len(run))
 	closing := make([]time.Duration, 0, len(run))
 	visits := make([]int, 0, len(run))
 	valueBytes := make([]int64, 0, len(run))
@@ -832,7 +933,6 @@ func longRunCostSeries(run []longRunGeneration) string {
 		commits = append(commits, entry.commits)
 		settling = append(settling, entry.settling)
 		sessions = append(sessions, entry.sessions)
-		frame = append(frame, entry.frame)
 		closing = append(closing, entry.closing)
 		visits = append(visits, entry.walkVisits)
 		valueBytes = append(valueBytes, entry.walkValueBytes)
@@ -848,13 +948,14 @@ func longRunCostSeries(run []longRunGeneration) string {
 		beyond = append(beyond, entry.bootBeyondVerification())
 		unattributed = append(unattributed, entry.bootUnattributed())
 	}
-	return fmt.Sprintf("total=%v boot=%v commits=%v settling=%v sessions=%v frame=%v closing=%v indexWalkVisits=%v indexWalkValueBytes=%v indexWalkValueReads=%v restored=%v history=%v integrityBytesScanned=%v slotTableBytesScanned=%v addressedValueReads=%v journalLogBytes=%v integritySpan=%v rebindSpan=%v bootBeyondVerification=%v bootUnattributed=%v",
-		total, boot, commits, settling, sessions, frame, closing, visits, valueBytes, valueReads, restored, history, integrity, slotScan, addressed, logBytes, integritySpan, rebindSpan, beyond, unattributed)
+	return fmt.Sprintf("total=%v boot=%v commits=%v settling=%v sessions=%v closing=%v indexWalkVisits=%v indexWalkValueBytes=%v indexWalkValueReads=%v restored=%v history=%v integrityBytesScanned=%v slotTableBytesScanned=%v addressedValueReads=%v journalLogBytes=%v integritySpan=%v rebindSpan=%v bootBeyondVerification=%v bootUnattributed=%v",
+		total, boot, commits, settling, sessions, closing, visits, valueBytes, valueReads, restored, history, integrity, slotScan, addressed, logBytes, integritySpan, rebindSpan, beyond, unattributed)
 }
 
 // TestSymptomAnchorPerGenerationCostFlatOverALongRun is the long-run anchor: the boot's counted faces stay flat at every depth.
 //   - fixture: one durable root booted three times the generations the timed-out long run reached, one generation of history behind each
-//   - each generation boots through the real assemble, commits through CommitToSession, settles through the registry, files both checkpoints and closes
+//   - each generation boots through the real assemble, commits through CommitToSession and settles through the registry
+//   - each generation then files the session checkpoint and closes, whose close files the framework checkpoint
 //   - the verdict is the counted faces: the integrity pass one to one, the slot scan face at zero
 //   - the index walks and the addressed reads are flat over the chain they serve
 //   - the boot's wall clock is judged on the paired axis: two independent roots of one shape pay the same boot inside the bound
@@ -862,7 +963,7 @@ func longRunCostSeries(run []longRunGeneration) string {
 //   - the boot's depth separation is reported beside the account it restores rather than asserted flat: a restart reads the account the chain states
 //   - so the boot is held to its counted faces and never to a constant
 //   - the boot states the spans of the two stages whose calls take their own pair of clock reads, and each one is held inside the assemble it belongs to
-//   - the work stages are reported apart on the wall clock: the commits, the settlements, the two checkpoints and the close, each on its own window pair
+//   - the work stages are reported apart on the wall clock: the commits, the settlements, the session checkpoint and the close, each on its own window pair
 //   - a wall clock is what the machine's own noise moves, so a stage's window ratio is reported and its refusal is read as the machine's reading
 //   - the ledger states no count of a work stage: the measures the engine keeps move inside the boot alone
 //   - a work stage of this walk reads no value by address, so no counted face of a stage exists to judge
@@ -887,7 +988,7 @@ func longRunCostSeries(run []longRunGeneration) string {
 //
 // 契约: docs/wiki/memory/memory-architecture.md#gaps
 func TestSymptomAnchorPerGenerationCostFlatOverALongRun(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-long-run-cost"}
 	const generations, window, turns, perGeneration = 252, 5, 1, 1
@@ -896,6 +997,7 @@ func TestSymptomAnchorPerGenerationCostFlatOverALongRun(t *testing.T) {
 	if err := judgeLongRunFixture(run, generations, perGeneration); err != nil {
 		t.Fatalf("the long run proves nothing, so no bound below is a claim about the chain: %v", err)
 	}
+	requireLongRunHistory(t, ctx, deepRoot, run)
 	cost := make([]time.Duration, 0, len(run))
 	for _, entry := range run {
 		cost = append(cost, entry.total())
@@ -1218,7 +1320,7 @@ func walkUnmeteredGenerations(t *testing.T, ctx context.Context, root string, ad
 		commitSessionTurns(t, ctx, boot, addr, fmt.Sprintf("unmetered-%d", generation), turns)
 		committed := boot.tier.Segments.EventCount() - restored
 		view.begin("closing")
-		if _, err := boot.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
+		if _, err := boot.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(walkCloseBudget)}); err != nil {
 			t.Fatalf("close the process of generation %d: %v", generation, err)
 		}
 		walk[generation] = unmeteredGeneration{

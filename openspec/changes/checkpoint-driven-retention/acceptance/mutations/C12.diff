@@ -1,0 +1,11 @@
+--- a/assembly/facts.go
++++ b/assembly/facts.go
+@@ -747,7 +747,7 @@
+ 		if addr.AgentID != agent {
+ 			continue
+ 		}
+-		held.window = window
++		held.window = held.window
+ 		r.replays[addr] = held
+ 	}
+ }
