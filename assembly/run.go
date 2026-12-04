@@ -360,6 +360,10 @@ type Run struct {
 	// cut states one chain and never this cut, so an empty offset is a boot that
 	// reads every chain in full.
 	checkpointOffset event.CheckpointOffset
+	// sessionCuts holds the newest session checkpoint cuts restored this boot,
+	// keyed by the partition+session slot they state. They bound a delivery replay
+	// after a crash when the framework's own cut is absent.
+	sessionCuts map[anchorSlot]event.CheckpointOffset
 	// restoredProjection is the session survivors the newest checkpoint stated:
 	// the boot rebuilds each chain from them instead of folding the covered
 	// history, and it is emptied as the boot takes them.
@@ -553,6 +557,7 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		fixers:           map[event.AgentID]*fileFixer{},
 		replays:          map[event.Address]replayEntry{},
 		landedSeq:        map[int]int64{},
+		sessionCuts:      map[anchorSlot]event.CheckpointOffset{},
 		states:           state.NewStateRegistry(),
 		checkpointDue:    make(chan struct{}, 1),
 		checkpointStop:   make(chan struct{}),
@@ -1094,19 +1099,19 @@ func (r *Run) restoreInMemoryState(ctx context.Context, durable *state.DurableCo
 //   - The checkpoint is read once per boot: a holder mounted after this call states its slice from the pending set, and the chain rebuild that follows takes the state this call restored instead of restoring it again.
 //   - Every owner that declares a restore prerequisite is seated before any holder is handed a slice, because the mailbox reads the notifications the durable task account owes: an account seated after that holder restores delivers nothing a stopped process left open, and the empty cut seats it from the whole log before the holders start from that state.
 //   - The framework's checkpoint states the whole account and each session checkpoint states one chain, so both are restored: the framework one first, which covers the holders that keep no state of a chain, then the newest checkpoint of every chain the storage holds, which states the chains past the framework cut. The restores merge, so a chain named by both stands once at the newer state.
-//   - The cuts of the session chains are discovered before the framework cut is restored, because a session cut filed past it states one chain beside no task account: the framework's tasks slice then states an account the run has moved past, and the owners that declared a restore prerequisite seat from the whole log. A close files the framework cut last, so a restart of a process that stopped cleanly keeps the seat bounded by the slices that cut states.
+//   - The cuts of the session chains and the framework cut are stated by one index walk, and the session cuts are known before the framework cut is restored, because a session cut filed past it states one chain beside no task account: the framework's tasks slice then states an account the run has moved past, and the owners that declared a restore prerequisite seat from the whole log. A close files the framework cut last, so a restart of a process that stopped cleanly keeps the seat bounded by the slices that cut states.
 //   - Every owner that declared the facts a restored cut leaves unstated for it reads them once every slice is back, so a consumer the cut carries no slice of starts from the account the chain states rather than from an empty one; the read follows the restores because a slice restore replaces the batch it states, and a tier holding no checkpoint reads every chain whole, so no declaration is asked there.
 func (r *Run) restoreCheckpointState(ctx context.Context, tier *ledger.Tier) error {
 	if tier == nil {
 		return nil
 	}
-	chains, err := newestSessionCheckpoints(ctx, tier)
+	chains, framework, stated, err := newestCuts(ctx, tier)
 	if err != nil {
 		return err
 	}
 	seatFromCut := len(chains) == 0
 	restored := false
-	if _, held, err := r.restoreNewestCheckpoint(ctx, tier, seatFromCut); err != nil {
+	if _, held, err := r.restoreNewestCheckpoint(ctx, tier, framework, stated, seatFromCut); err != nil {
 		return err
 	} else {
 		restored = held
@@ -2790,11 +2795,12 @@ type anchorSlot struct {
 
 // bootIndexWalk answers the index entries one boot rebuilds from, in commit order, newest first.
 //   - The newest framework checkpoint states the cut of every partition it covered and the projection of every chain it covers, so the entries at or behind that cut are material the restored state already presents and the boot owes them no read.
+//   - Beside a crash with no framework cut, the minimum cut of the restored session checkpoints bounds the same walk conservatively: material below it is already stated by every chain's projection and only the tail above it is owed.
 //   - The walk therefore stops once every partition the cut names has answered an entry at or behind its own cut: nothing older than that entry can stand past a cut the walk already crossed.
 //   - The bound rests on the checkpoint stating the chains it covers: the partition a cut does not name, and the count that disagrees with the entries the walk named past the cut, answer the whole chain instead, so a bound is never taken over a chain the boot still owes a read.
 //   - The bound states the projection's own coverage and no other consumer's: an owner whose account the cut states no slice of declares the read it owes (see coverageRestore), so the cut never stands for a slice it does not carry.
 func (r *Run) bootIndexWalk(ctx context.Context, tier *ledger.Tier) ([]anchorRef, map[int]int64, error) {
-	cut := r.checkpointCut(checkpointSliceProjection)
+	cut := r.sessionReplayCut(checkpointSliceProjection)
 	if len(cut) > 0 {
 		refs, landed, past, bounded := r.walkIndexPastCut(ctx, tier, cut)
 		if bounded && past == tier.Segments.EventCount()-coveredEntries(cut) {

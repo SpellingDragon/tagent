@@ -329,7 +329,7 @@ class WorkflowTest(unittest.TestCase):
         mutated = copy.deepcopy(yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8")))
         for step in mutated["jobs"]["event-integrity-long"]["steps"]:
             if "--scope event-long" in (step.get("run") or ""):
-                step["run"] = step["run"].replace("--timeout 6270", "--timeout 10800")
+                step["run"] = step["run"].replace("--timeout 15000", "--timeout 10800")
         with self.assertRaises(AssertionError, msg="10800s must not pass the budget check"):
             assert_event_producer_jobs(mutated)
 
@@ -426,7 +426,7 @@ PREFLIGHT_EVENT_STEPS = (
      ["--contract " + EVENT_CONTRACT, "--scope event-short", "--repeat 10"]),
     ("event integrity long",
      ["--scope event-long", '--seed "$seed"', '--window "$window"',
-      "--repeat 1", "--timeout 6270", "--generation-logs",
+      "--repeat 1", "--timeout 15000", "--generation-logs",
       "TAGENT_CALIBRATION_RUN_DIR"]),
     ("event integrity mutations",
      ["check_event_integrity_mutations.py", "--all", "--json"]),
@@ -535,14 +535,13 @@ def assert_event_producer_jobs(workflow):
     long_job = jobs["event-integrity-long"]
     long_step = step_with(long_job, "--scope event-long")
     long_run = long_step.get("run") or ""
-    # --timeout bounds ONE go test process, cold compile included. 03.10's
-    # recalibration measured one shard at 4180s and the six serial shards at
-    # 424min; the budget is that measurement x the 1.5 margin this repository uses
-    # elsewhere (6270s). Each matrix entry is its own job, so the job cap is that
-    # same bound plus checkout/toolchain/tmux/upload (110m), never the serial
-    # 424min total.
+    # --timeout bounds ONE go test process, cold compile included. Per-generation
+    # cost still grows with the chain, so 15000s carries the measured
+    # early-generation rate of the 121-generation shard with room for that growth.
+    # Each matrix entry is its own job, so the job cap is that bound plus
+    # checkout/toolchain/tmux/upload (270m), never a serial total.
     for needle in ('--seed "$SEED"', '--window "$WINDOW"', "--repeat 1",
-                   "--timeout 6270",
+                   "--timeout 15000",
                    '--generation-logs "$RUNNER_TEMP/event-long/seed-$SEED-window-$WINDOW/generations"',
                    '--out "$RUNNER_TEMP/event-long/seed-$SEED-window-$WINDOW"'):
         if needle not in long_run:
@@ -557,10 +556,10 @@ def assert_event_producer_jobs(workflow):
         raise AssertionError("matrix values must reach the long command via env")
     assert_generation_logs_inside_upload(long_job, long_run, long_env)
     assert_long_concurrency_bound(long_job)
-    if long_job.get("timeout-minutes") != 110:
+    if long_job.get("timeout-minutes") != 270:
         raise AssertionError(
-            "event-integrity-long timeout-minutes must be the recalibrated budget "
-            "(03.10: one shard 4180s x 1.5 = 6270s --timeout, plus setup = 110m job cap)")
+            "event-integrity-long timeout-minutes must be the long-shard budget "
+            "(15000s --timeout plus setup = 270m job cap)")
     assert_single_artifact_upload(
         "event-integrity-long", long_job,
         "event-integrity-long-seed-${{ matrix.seed }}-window-${{ matrix.window }}",

@@ -347,7 +347,11 @@ func TestFrameworkCheckpointDoesNotUseSessionCut(t *testing.T) {
 
 		boot := recoveryChainRun(t, ctx)
 		boot.stopCheckpointFiler()
-		offset, held, err := boot.restoreNewestCheckpoint(ctx, tier, false)
+		_, framework, stated, err := newestCuts(ctx, tier)
+		if err != nil {
+			t.Fatalf("read the newest cuts of the root: %v", err)
+		}
+		offset, held, err := boot.restoreNewestCheckpoint(ctx, tier, framework, stated, false)
 		if err != nil {
 			t.Fatalf("restore the framework cut of the root: %v", err)
 		}
@@ -405,7 +409,11 @@ func TestFrameworkCheckpointDoesNotUseSessionCut(t *testing.T) {
 
 		boot := recoveryChainRun(t, ctx)
 		boot.stopCheckpointFiler()
-		offset, held, err := boot.restoreNewestCheckpoint(ctx, tier, false)
+		_, framework, stated, err := newestCuts(ctx, tier)
+		if err != nil {
+			t.Fatalf("read the newest cuts of the root: %v", err)
+		}
+		offset, held, err := boot.restoreNewestCheckpoint(ctx, tier, framework, stated, false)
 		if err != nil || !held {
 			t.Fatalf("restore the framework cut of the root = (held %t, %v), want the older framework cut read beside the newer session cut", held, err)
 		}

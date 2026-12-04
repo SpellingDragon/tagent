@@ -74,6 +74,7 @@
 - 归档根由 ledger 单一 helper 派生，落在引擎唯一开点 `OpenAtomicStore`，`MemoryPlanOf` 与直写 `OpenTier` 共用；路径先 `Abs`/`Clean`，同根两处均 `ErrArchiveConfig`，不得复用 `ErrMemoryDeclaration`。`ErrMemoryDeclaration` 继续承载既有空声明、半 storage tier、agent 与顶层 tier 冲突、engine 冲突、engine 无 store 等 memory 声明错误，并承载 memory agent 缺正数 `context_window`。
 - 门禁保留三挂点、死生产者、race、严格解码；删 DoD 覆盖门、CI 归档前流程门及全部消费者；窗口登记表改冻结门。事件变异 P0（7→8）、P8 删除与 `MUT-EVID-04` 锚重写由 01.104 落定，P1–P7 的 evidence_ref 由 03.302 改指；登记表自测不证明击杀，击杀由 CI 的 `--all --json --out` 或 03.302 的真实变异证据承担。
 - T1 判据为切面覆盖：每个 fold 记录其 product 事实的 partition/seq，要求存在 owner 正确的会话切面且 cut offset ≥ 每个 fold 的 product 位置；同一 filer 唤醒内多个 fold 可共享一条 cut；关闭前仍无 run 级切面。
+- 崩溃启动与归档读不随历史增厚：会话 cut 与 framework cut 由一次索引遍历同时陈述（`newestCuts`），恢复直接使用该遍历的引用；投递与投影的重放界取活动会话最新 cut 的逐分区最小值，任一活动会话无切面即读全史；任务切片的尾只在切片自带 payload 时计算（`Seat` 在无 payload 时读整日志，尾不被使用）。归档点读先查已校验段索引、未命中不开段文件，单键读经「键→最新语句」定位表只咨询陈述段（段陈述任一字段重述即重新陈述），前缀读按定位结果读段，只枚举键的 commit order 遍历在归档段直接带出值（整帧本就已读入）。
 
 ### round-13 审核包络（R41）
 
@@ -94,7 +95,7 @@
 | W2 | 已绿 | 01.102、01.104、01.103、02.202、02.201 已绿；02.201 的 6 个触发/恢复锚、T3、vet、gofmt、comment_policy 与残留 grep 均通过；下一叶 02.203 |
 | W3 | 已绿 | 02.203、02.204 已绿；T1/T3/T5 与归档负锚通过，绿证据在 `changes/02-checkpoint-retention/acceptance/green/T1-T3-T5.log`；长成本锚在 F2 冻结树执行 |
 | W4 | 已绿 | 03.301、03.302、03.303 已绿；候选树完整 lint 通过，doc_budget 压回并锁步至 243/23554（未上调），主 spec/hygiene/godoc/词汇/链接门均通过；S6 完成，进入 F1–F3 |
-| F | F1–F3 已绿 | round-14 的 F14-1..F14-5 与 history/soak 红项已收口，C1–C16 红日志来自逐条变异捕获；F2 首轮修复不确定提交占槽、会话切面任务账户回退、测试重试/读视图竞态、归档 manifest→promote 读窗口、boot 墙钟非确定性与长跑历史探针；252 代锚 556.49s 通过，control median 0.995、held p10 5.793 对 control p90 1.141，计数面为 verdict、commits 墙钟增长列 observation；claims 与 round-15 verify 均 exit 0，F4 仍需明示 |
+| F | F1–F3 已绿 | round-14 的 F14-1..F14-5 与 history/soak 红项已收口，C1–C16 红日志来自逐条变异捕获；F2 首轮修复不确定提交占槽、会话切面任务账户回退、测试重试/读视图竞态、归档 manifest→promote 读窗口、boot 墙钟非确定性与长跑历史探针；252 代锚 556.49s 通过，control median 0.995、held p10 5.793 对 control p90 1.141，计数面为 verdict、commits 墙钟增长列 observation；claims 与 round-15 verify 均 exit 0；CI 收口：event-long 256/32768 分片与 race(2) 暴露的崩溃启动、归档读随历史增厚已修复（本地 race 同口径启动 66.1s→8.6s@gen9、70.1s→8.1s@gen10；252 代锚 170.89s 通过且计数面判据不变），CI 等价 `go test ./... -short -p 4`、ledger/assembly race、host 集成、examples、smoke、lint、race 名册自测复跑均通过；F4 仍需明示 |
 
 ### 预置锚
 

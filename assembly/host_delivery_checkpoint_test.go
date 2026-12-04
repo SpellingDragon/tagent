@@ -14,6 +14,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 )
@@ -176,6 +177,35 @@ func TestDeliverySettlementAndCheckpointConcurrent(t *testing.T) {
 	}
 	if got := parkedCount(recovered); got != holdCount {
 		t.Fatalf("the restart holds %d obligation(s), want the %d the source still owed", got, holdCount)
+	}
+}
+
+// TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut pins that session cuts bound delivery replay without a framework cut.
+//
+// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
+func TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut(t *testing.T) {
+	addr := deliveryTestAddress("session-cut-delivery")
+	partition := memory.PartitionIDFromName(string(addr.AgentID))
+	run := &Run{
+		sites: map[event.Address]bool{addr: true},
+		sessionCuts: map[anchorSlot]event.CheckpointOffset{
+			{partition: partition, session: addr.SessionID}:      {partition: 3, partition + 1: 8},
+			{partition: partition + 1, session: "session-other"}: {partition: 2, partition + 1: 7},
+		},
+	}
+	cut := run.deliveryReplayCut()
+	if cut == nil {
+		t.Fatal("a boot beside session cuts and no framework cut replayed the whole delivery history")
+	}
+	if got, want := cut[partition], int64(2); got != want {
+		t.Fatalf("delivery replay cut at partition %d = %d, want the conservative minimum %d", partition, got, want)
+	}
+	if got, want := cut[partition+1], int64(7); got != want {
+		t.Fatalf("delivery replay cut at partition %d = %d, want the conservative minimum %d", partition+1, got, want)
+	}
+	run.sites[event.Address{AgentID: "agent-b", SessionID: "session-uncovered"}] = true
+	if cut := run.deliveryReplayCut(); cut != nil {
+		t.Fatalf("a session without its own cut bounded delivery replay to %v, want the whole history", cut)
 	}
 }
 

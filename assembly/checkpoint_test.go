@@ -292,7 +292,11 @@ func TestRestoreReadsTheCutPastASeatThatOmitsItsPartition(t *testing.T) {
 	}
 	defer tier.Close()
 	boot := windowChainRun(t, ctx)
-	restoredOffset, held, err := boot.restoreNewestCheckpoint(ctx, tier, true)
+	_, framework, stated, err := newestCuts(ctx, tier)
+	if err != nil || !stated || framework.key != cutID {
+		t.Fatalf("the index states the newest framework cut %s (stated %t, %v), want the cut %s", framework.key, stated, err, cutID)
+	}
+	restoredOffset, held, err := boot.restoreNewestCheckpoint(ctx, tier, framework, stated, true)
 	if err != nil || !held {
 		t.Fatalf("the restore of the root = (held %t, %v), want the newest cut %s read back by the partition its entry landed in", held, err, cutID)
 	}
@@ -1603,7 +1607,7 @@ func TestSessionCheckpointNamesTheChainWithoutEnteringIt(t *testing.T) {
 			t.Fatalf("the chain stream left out the committed fact %s beside the checkpoint the cut filed", key)
 		}
 	}
-	chains, err := newestSessionCheckpoints(ctx, run.tier)
+	chains, _, _, err := newestCuts(ctx, run.tier)
 	if err != nil {
 		t.Fatalf("read the newest checkpoint of every chain the storage holds: %v", err)
 	}

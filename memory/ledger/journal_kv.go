@@ -167,15 +167,15 @@ func (k *journalKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
 	if err != nil {
 		return nil, err
 	}
-	archived, err := k.archive.keys(fetch.Prefix)
+	archived, err := k.archive.statements(fetch.Prefix)
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range archived {
-		if _, hot := held[key]; hot {
+	for key, statement := range archived {
+		if _, hot := held[key]; hot || statement.entry.Deleted {
 			continue
 		}
-		value, present, err := k.valueLocked(key)
+		value, present, err := k.valueLocatedLocked(key, statement)
 		if err != nil {
 			return nil, err
 		}
@@ -651,6 +651,14 @@ func (k *journalKV) valueOfSpanLocked(key string, span journalAddressSpan) ([]by
 // states is located in the archive when this view declares one. A stated segment or
 // record the archive cannot serve reports its own failure. The caller holds the lock.
 func (k *journalKV) valueLocked(key string) ([]byte, bool, error) {
+	return k.valueLocatedLocked(key, archivedStatement{})
+}
+
+// valueLocatedLocked answers one key's newest value the way valueLocked does. Beside
+// the located archived statement of that key, the archive is read from that statement's
+// segment alone.
+//   - The located statement is consulted only where valueLocked reads the archive: a resident value, a held hot value and a key the log never stated answer before it.
+func (k *journalKV) valueLocatedLocked(key string, located archivedStatement) ([]byte, bool, error) {
 	if value, held := k.resident.get(key); held {
 		return append([]byte{}, value...), true, nil
 	}
@@ -669,7 +677,15 @@ func (k *journalKV) valueLocked(key string) ([]byte, bool, error) {
 			k.resident.put(key, value)
 		}
 	} else if k.archive != nil {
-		value, held, err = k.archive.read(key)
+		if located.segment.SegmentID != "" {
+			var deleted bool
+			value, held, deleted, err = k.archive.readInSegment(located.segment, key)
+			if err == nil && deleted {
+				return nil, false, nil
+			}
+		} else {
+			value, held, err = k.archive.read(key)
+		}
 		if errors.Is(err, ErrOriginalMissing) {
 			return nil, false, nil
 		}
@@ -706,7 +722,12 @@ func (k *journalKV) readsFromArchive(key string) bool {
 // archive root walks the archived intervals behind the hot order on the same terms. The
 // walk hands the view back before each visit, the way EachCommittedNewestFirst does, so
 // a caller reads the value of a key it names beside the walk instead of under its lock.
-func (k *journalKV) eachCommittedNewestFirst(ctx context.Context, visit func(key string) (bool, error)) (err error) {
+//
+// A statement the hot order states is named with carried false and no value: the caller
+// reads that value beside the walk. A statement the archive states is named with carried
+// true beside the value its frame carries, because the walk reads that frame to name the
+// key: a point read of the same key would locate the segment again for every key named.
+func (k *journalKV) eachCommittedNewestFirst(ctx context.Context, visit func(key string, value []byte, carried bool) (bool, error)) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -722,7 +743,7 @@ func (k *journalKV) eachCommittedNewestFirst(ctx context.Context, visit func(key
 	step := func(key string) (bool, error) {
 		k.mu.Unlock()
 		defer k.mu.Lock()
-		more, err := visit(key)
+		more, err := visit(key, nil, false)
 		if err != nil || !more {
 			stopped = true
 			return more, err
@@ -746,8 +767,8 @@ func (k *journalKV) eachCommittedNewestFirst(ctx context.Context, visit func(key
 	if err := k.log.eachKeyNewestFirst(step); err != nil || stopped {
 		return err
 	}
-	return k.eachArchivedNewestFirstLocked(ctx, hot, false, func(key string, _ []byte) (bool, error) {
-		return visit(key)
+	return k.eachArchivedNewestFirstLocked(ctx, hot, true, func(key string, value []byte) (bool, error) {
+		return visit(key, value, true)
 	})
 }
 

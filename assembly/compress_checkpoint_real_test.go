@@ -178,14 +178,12 @@ func TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner(t *testing.T) 
 	if restored, cut := booted.CheckpointFiled(); restored != "" || len(cut) != 0 {
 		t.Fatalf("the boot restored the framework checkpoint %s at %v, want none: the fixture files a session cut and no framework cut", restored, cut)
 	}
-	if ref, held, err := newestCheckpointRef(ctx, booted.tier); err != nil {
-		t.Fatalf("read the newest framework checkpoint of the boot's storage: %v", err)
-	} else if held {
-		t.Fatalf("the boot's index answers the framework cut %s, want no framework cut beside the legacy session cut %s", ref.key, legacy)
-	}
-	chains, err := newestSessionCheckpoints(ctx, booted.tier)
+	chains, framework, frameworkStated, err := newestCuts(ctx, booted.tier)
 	if err != nil {
-		t.Fatalf("read the newest checkpoint of every chain the boot's storage holds: %v", err)
+		t.Fatalf("read the newest cuts the boot's storage holds: %v", err)
+	}
+	if frameworkStated {
+		t.Fatalf("the boot's index answers the framework cut %s, want no framework cut beside the legacy session cut %s", framework.key, legacy)
 	}
 	slot := anchorSlot{partition: memory.PartitionIDFromName(string(addr.AgentID)), session: addr.SessionID}
 	answered := event.EventID("")

@@ -1818,7 +1818,7 @@ func (h *Host) replayDeliveryFacts(ctx context.Context) (map[string]int, error) 
 	for _, partition := range r.registeredPartitions() {
 		allowed[partition] = true
 	}
-	err := r.eachFactPastCut(ctx, tier, r.checkpointCut(checkpointSliceDelivery), func(stored ledger.StoredEvent) error {
+	err := r.eachFactPastCut(ctx, tier, r.deliveryReplayCut(), func(stored ledger.StoredEvent) error {
 		if !allowed[stored.PartitionID] {
 			return nil
 		}

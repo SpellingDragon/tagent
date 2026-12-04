@@ -573,6 +573,11 @@ race_verify_coverage() {
 # are exactly the listed ones. Shards publish the roster so the aggregate can
 # re-derive it.
 ASSEMBLY_LIST_PACKAGE='./assembly'
+# The long-run cost anchor is measured without -race by the dedicated long-cost
+# gate. It carries no concurrency assertion and exceeds a race shard's package
+# timeout by design, so it is excluded from this race roster rather than timing
+# the shard out.
+ASSEMBLY_RACE_SKIP='^TestSymptomAnchorPerGenerationCostFlatOverALongRun$'
 ASSEMBLY_ALL=()
 ASSEMBLY_ODD=()
 ASSEMBLY_EVEN=()
@@ -591,7 +596,7 @@ race_assembly_plan() {
 		echo "race_check: FAIL — go test -list $ASSEMBLY_LIST_PACKAGE: $listing" >&2
 		return 1
 	fi
-	if ! names=$(printf '%s\n' "$listing" | grep -E '^Test' | LC_ALL=C sort); then
+	if ! names=$(printf '%s\n' "$listing" | grep -E '^Test' | grep -Ev "$ASSEMBLY_RACE_SKIP" | LC_ALL=C sort); then
 		echo "race_check: FAIL — go test -list $ASSEMBLY_LIST_PACKAGE reported no tests" >&2
 		return 1
 	fi

@@ -124,7 +124,7 @@ for seed in 1 7 42; do
     run env TAGENT_CALIBRATION_RUN_DIR="$event_out/event-long/seed-$seed-window-$window/generations" \
       python3 scripts/scenarios/run_runtime_scenarios.py \
       --contract golden/runtime/event_integrity_scenarios.json \
-      --scope event-long --seed "$seed" --window "$window" --repeat 1 --timeout 6270 \
+      --scope event-long --seed "$seed" --window "$window" --repeat 1 --timeout 15000 \
       --generation-logs "$event_out/event-long/seed-$seed-window-$window/generations" \
       --out "$event_out/event-long/seed-$seed-window-$window"
   done

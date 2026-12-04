@@ -121,6 +121,10 @@ type archiveReadLocator struct {
 	indexes map[string]archiveIndexSnapshot
 	// snapshot is the manifest generation this view last read, nil before its first read.
 	snapshot *archiveManifestSnapshot
+	// located is the statement map this view holds of the generation locatedFor states.
+	located *archiveLocations
+	// locatedFor is the manifest generation the statement map was last located against.
+	locatedFor *archiveManifestSnapshot
 }
 
 // archiveManifestInputsAt answers the files one manifest read judges, in the state they
@@ -191,6 +195,7 @@ func (a *archiveReadLocator) segments() ([]archiveSegment, bool, error) {
 // adopt states the generation this view reads from now on, and drops the indexes it
 // verified against the generation before it: an index is verified against the manifest
 // that states it, so the read after a new generation verifies every index it reads again.
+// The statement map is kept and completed against the new generation (see locations).
 func (a *archiveReadLocator) adopt(snapshot *archiveManifestSnapshot) {
 	a.snapshot = snapshot
 	a.indexes = nil
@@ -208,36 +213,50 @@ func (d archiveKeyDomain) states(key string) bool {
 
 // read answers the value one key's archived commit carries, and true beside a key the
 // archive states.
-//   - The segments are consulted from the newest to the oldest, so a key several intervals state answers the value its newest archived statement carries.
-//   - A key no segment's key domain states is ErrOriginalMissing, the key neither the hot index nor the manifest carries.
-//   - A segment, index or record the manifest states and the archive does not hold is ErrArchiveMissing.
+//   - The statement map this view holds of the archive generation (see locations) names the newest segment that states the key, so the read consults that segment alone and answers the value its newest archived statement carries.
+//   - A key no segment states is ErrOriginalMissing, the key neither the hot index nor the manifest carries.
+//   - A segment, index or record the manifest states and the archive does not hold is ErrArchiveMissing. A key the key domain of a segment whose index could not be verified covers is answered by that failure, because a newer unverifiable segment may state the key or delete it.
 //   - Bytes that do not match the manifest's segment digest, the index digest, the sorted key-set digest or the record checksum are ErrArchiveCorrupt.
-//   - A segment whose key domain covers the key and whose index carries no entry for it states a conservative interval, so the next segment is tried instead of answered.
-//   - The newest segment's explicit tombstone answers not held without consulting an older segment.
+//   - The newest statement's explicit tombstone answers not held without consulting an older segment.
 func (a *archiveReadLocator) read(key string) ([]byte, bool, error) {
-	segments, found, err := a.segments()
+	located, err := a.locations()
 	if err != nil {
 		return nil, false, err
 	}
-	if !found {
+	if !located.found {
 		return nil, false, ErrOriginalMissing
 	}
-	for _, segment := range segments {
-		if !segment.KeyDomain.states(key) {
+	statement, stated := located.statements[key]
+	for _, broken := range located.broken {
+		if !broken.segment.KeyDomain.states(key) {
 			continue
 		}
-		value, held, deleted, err := a.readInSegment(segment, key)
-		if err != nil {
-			return nil, false, err
-		}
-		if deleted {
-			return nil, false, nil
-		}
-		if held {
-			return value, true, nil
+		if !stated || segmentNewer(broken.segment, statement.segment) {
+			return nil, false, broken.err
 		}
 	}
-	return nil, false, ErrOriginalMissing
+	if !stated {
+		return nil, false, ErrOriginalMissing
+	}
+	value, held, deleted, err := a.readInSegment(statement.segment, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if deleted {
+		return nil, false, nil
+	}
+	if !held {
+		return nil, false, ErrOriginalMissing
+	}
+	return value, true, nil
+}
+
+// segmentNewer reports whether one manifest segment was filed after another, by the
+// identity the archive numbers segments by.
+func segmentNewer(left, right archiveSegment) bool {
+	leftID, leftNamed := journalSegmentIDOf(left.SegmentID + journalSegmentNameSuffix)
+	rightID, rightNamed := journalSegmentIDOf(right.SegmentID + journalSegmentNameSuffix)
+	return leftNamed && rightNamed && leftID > rightID
 }
 
 // archiveSegmentsOf answers valid manifest segments newest first.
@@ -279,50 +298,123 @@ func archiveSegmentsOf(manifest *archiveManifest) ([]archiveSegment, error) {
 	return segments, nil
 }
 
-// keyStates answers the newest archived state of each key under prefix.
-//   - Segments are read newest first; the first statement wins.
-//   - Only indexes are read; values are read only by a value lookup.
-func (a *archiveReadLocator) keyStates(prefix string) (map[string]bool, error) {
-	states := map[string]bool{}
-	segments, found, err := a.segments()
-	if err != nil || !found {
-		return states, err
-	}
-	for _, segment := range segments {
-		entries, err := a.segmentIndexEntries(segment)
-		if err != nil {
-			return nil, err
-		}
-		for key, entry := range entries {
-			if !strings.HasPrefix(key, prefix) {
-				continue
-			}
-			if _, stated := states[key]; stated {
-				continue
-			}
-			states[key] = !entry.Deleted
-		}
-	}
-	return states, nil
+// archivedStatement is one key's newest archived statement: the segment that states it
+// and the index entry that segment filed for it.
+type archivedStatement struct {
+	segment archiveSegment
+	entry   journalSegmentIndexEntry
 }
 
-// keys answers every key the archive holds under prefix, in key order, on the terms
-// keyStates states: a key whose newest archived statement is a tombstone is held by no
-// interval and is answered by no listing. The caller resolves each key's newest
-// statement across hot and archive storage.
-func (a *archiveReadLocator) keys(prefix string) ([]string, error) {
-	states, err := a.keyStates(prefix)
+// brokenStatement is one segment whose index a location pass could not verify, beside
+// the failure that named it.
+type brokenStatement struct {
+	segment archiveSegment
+	err     error
+}
+
+// archiveLocations is the statement map one view holds of the archive generation it
+// reads: for every key the segments it covered state, the newest statement they hold.
+type archiveLocations struct {
+	// found reports whether the generation states a manifest at all.
+	found bool
+	// statements maps each key to its newest archived statement.
+	statements map[string]archivedStatement
+	// covered names, by segment identity, the segments the map already states, each beside the whole statement a generation gave it.
+	covered map[string]archiveSegment
+	// broken names, newest first, the segments whose index the last pass could not verify.
+	broken []brokenStatement
+}
+
+// stillStated reports whether the generation still states every segment the map covers.
+func (l *archiveLocations) stillStated(segments []archiveSegment) bool {
+	if len(l.covered) == 0 {
+		return true
+	}
+	stated := make(map[string]struct{}, len(segments))
+	for _, segment := range segments {
+		stated[segment.SegmentID] = struct{}{}
+	}
+	for identity := range l.covered {
+		if _, held := stated[identity]; !held {
+			return false
+		}
+	}
+	return true
+}
+
+// locations answers the statement map this view holds of the archive generation it
+// reads, stating every segment the generation names.
+//   - The map is built from the verified index of each segment and from no record inside it.
+//   - The map of the generation a read last located against answers while that generation stands and names no broken segment, so a read adds nothing to it.
+//   - A generation that states a segment exactly as the map already covers it adds nothing for it, so a move costs the segments it added. A segment a generation restates in any field is stated again, so a read verifies against the statement the manifest gives now and never against one it gave before.
+//   - A generation that stops stating a segment the map covers rebuilds the map whole.
+//   - A segment whose index a pass could not verify is named broken and is tried again by the next pass.
+//   - Segments are stated oldest first and a later statement replaces an earlier one, so a key several segments rewrote answers its newest statement.
+func (a *archiveReadLocator) locations() (*archiveLocations, error) {
+	segments, found, err := a.segments()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(states))
-	for key, held := range states {
-		if held {
-			out = append(out, key)
+	if located := a.located; located != nil && a.locatedFor == a.snapshot && len(located.broken) == 0 {
+		return located, nil
+	}
+	located := a.located
+	if located == nil || located.found != found || !located.stillStated(segments) {
+		located = &archiveLocations{found: found, statements: map[string]archivedStatement{}, covered: map[string]archiveSegment{}}
+	}
+	located.broken = nil
+	for at := len(segments) - 1; at >= 0; at-- {
+		segment := segments[at]
+		if covered, held := located.covered[segment.SegmentID]; held && covered == segment {
+			continue
+		}
+		entries, err := a.segmentIndexEntries(segment)
+		if err != nil {
+			located.broken = append([]brokenStatement{{segment: segment, err: err}}, located.broken...)
+			continue
+		}
+		for key, entry := range entries {
+			located.statements[key] = archivedStatement{segment: segment, entry: entry}
+		}
+		located.covered[segment.SegmentID] = segment
+	}
+	a.located, a.locatedFor = located, a.snapshot
+	return located, nil
+}
+
+// statements answers, for every key under prefix that the archive states, the newest
+// statement it holds.
+//   - The answer is the statement map's view of the prefix (see locations); no index is read for it.
+//   - A segment whose index could not be verified refuses the listing by name, whatever the prefix.
+func (a *archiveReadLocator) statements(prefix string) (map[string]archivedStatement, error) {
+	located, err := a.locations()
+	if err != nil {
+		return nil, err
+	}
+	if len(located.broken) > 0 {
+		return nil, located.broken[0].err
+	}
+	statements := make(map[string]archivedStatement, len(located.statements))
+	for key, statement := range located.statements {
+		if strings.HasPrefix(key, prefix) {
+			statements[key] = statement
 		}
 	}
-	sort.Strings(out)
-	return out, nil
+	return statements, nil
+}
+
+// keyStates answers the newest archived state of each key under prefix: true beside a
+// held key and false beside a tombstone.
+func (a *archiveReadLocator) keyStates(prefix string) (map[string]bool, error) {
+	statements, err := a.statements(prefix)
+	if err != nil {
+		return nil, err
+	}
+	states := make(map[string]bool, len(statements))
+	for key, statement := range statements {
+		states[key] = !statement.entry.Deleted
+	}
+	return states, nil
 }
 
 // archiveFrame is one frame an archived segment's index attributes keys to: the byte of
@@ -627,14 +719,9 @@ func openStatedArchiveFile(path string) (*os.File, string, error) {
 // segment, whether the segment states no entry for the key, and whether its newest
 // entry is a tombstone.
 //   - The file, its header, its byte count and its digest are checked against the manifest before a record inside it answers.
+//   - A key the segment's verified index does not state answers without opening the segment, so a read that tries older segments one by one pays a file open only for the segment that holds the key.
 //   - The record is verified by its frame checksum and by the checksum its index entry states, and a tombstone answers only from a frame that deletes its key.
 func (a *archiveReadLocator) readInSegment(segment archiveSegment, key string) ([]byte, bool, bool, error) {
-	file, _, headerBytes, err := a.openVerifiedSegment(segment)
-	if err != nil {
-		return nil, false, false, err
-	}
-	defer file.Close()
-	path := filepath.Join(a.root, journalSegmentDirName, segment.SegmentID+journalSegmentNameSuffix)
 	entries, err := a.segmentIndexEntries(segment)
 	if err != nil {
 		return nil, false, false, err
@@ -643,6 +730,12 @@ func (a *archiveReadLocator) readInSegment(segment archiveSegment, key string) (
 	if !stated {
 		return nil, false, false, nil
 	}
+	file, _, headerBytes, err := a.openVerifiedSegment(segment)
+	if err != nil {
+		return nil, false, false, err
+	}
+	defer file.Close()
+	path := filepath.Join(a.root, journalSegmentDirName, segment.SegmentID+journalSegmentNameSuffix)
 	frame := make([]byte, journalFrameHeaderBytes+entry.Length)
 	if _, err := file.ReadAt(frame, headerBytes+entry.Offset); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {

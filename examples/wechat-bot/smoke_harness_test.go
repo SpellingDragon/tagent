@@ -427,7 +427,7 @@ func (p *smokeProvider) finalAnswer(marker, body string) string {
 //   - 老带的语义摘要由 smokeBandSummaryMaterial 认出来并原样回它收到的有锚读法：摘要请求不是一轮决策，不消耗决策面也不认领轮次标记。
 func (p *smokeProvider) answerFor(modelName string, messages []smokeModelMessage, tools []string, index int) string {
 	if material, summary := smokeBandSummaryMaterial(messages, tools); summary {
-		return smokeAnswerBody(material)
+		return smokeBandSummaryAnswer(material)
 	}
 	last := smokeLastUserText(messages)
 	switch modelName {
@@ -508,6 +508,15 @@ func smokeBandSummaryMaterial(messages []smokeModelMessage, tools []string) (str
 		return "", false
 	}
 	return strings.TrimSpace(material), true
+}
+
+// smokeBandSummaryAnswer renders the scripted semantic gist of one band: the
+// bounded reference and the source anchors the material carried. The fixture
+// keeps the summary small so the long matrix measures the fold path instead of
+// repeatedly serializing the whole band as the answer.
+func smokeBandSummaryAnswer(material string) string {
+	anchors := smokeBandReadAnchor.FindAllString(material, -1)
+	return smokeAnswerBody(fmt.Sprintf("history summary (%d reads) %s", len(anchors), strings.Join(anchors, " ")))
 }
 
 // count 报告端点已经回答的请求数。
