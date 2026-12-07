@@ -24,8 +24,12 @@ const TypeCheckpoint = "checkpoint"
 
 // CheckpointVersion is the payload layout version of a checkpoint fact: a
 // payload of another version is refused by name, because restoring state under a
-// layout the reader does not know would invent the slices it cannot read.
-const CheckpointVersion = 1
+// layout the reader does not know would invent the slices it cannot read. The
+// second layout states each slice's read dependencies beside its payload
+// (CheckpointSlice.RequiredFacts); a first-layout payload states no such field
+// and is refused rather than read as a cut whose consumers declare no
+// dependency.
+const CheckpointVersion = 2
 
 // CheckpointOffset is the partition-sequence watermark one checkpoint covers:
 // for every partition, the sequence slot the partition had committed when the
@@ -40,21 +44,35 @@ type CheckpointOffset map[int]int64
 // payload. The payload is the consumer's business — the fact family carries the
 // name and the bytes, never a structure a reader of the fact could interpret as
 // state of its own.
+//
+// RequiredFacts is the second half of one consumer's material: the committed
+// facts its restore still reads back, by identity. The framework carries the
+// list without interpreting it — the holder derives it from the state it saved,
+// and no reader of the fact parses the payload to answer what the consumer owes
+// — so the retention of a session reads which of its events a consumer still
+// needs instead of keeping every event a consumer ever folded.
 type CheckpointSlice struct {
 	// Name is the consumer name the slice is keyed by.
 	Name string `json:"name"`
 	// Payload is the consumer's own recoverable state, as JSON.
 	Payload json.RawMessage `json:"payload"`
+	// RequiredFacts names the committed facts restoring this payload reads back,
+	// one identity each, in identity order, so a cut renders the same bytes for
+	// the same state. A fact the chain states no entry for is a restore the
+	// consumer refuses by name rather than one it completes beside missing state.
+	RequiredFacts []EventID `json:"required_facts,omitempty"`
 }
 
 // Checkpoint is one framework checkpoint fact: the content-addressed identity,
 // the cut it states and the state slices restored from it. The writing moment is
 // the commit stamp of the fact, so it is not stated twice.
 type Checkpoint struct {
-	// Key is the fact key the checkpoint commits under: the partition it was
-	// filed in beside the sequence slot it was taken at. The slot advances with
-	// every landing of that partition, so no two cuts of one partition name one
-	// key.
+	// Key is the fact key the checkpoint commits under: a framework cut names the
+	// partition it was filed in beside the sequence slot it was taken at, and a
+	// session cut names the content identity of that cut (see CheckpointSessionKey).
+	// A framework cut's slot advances with every landing of its partition, and a
+	// session cut is addressed over the chain and state it states, so no two cuts of
+	// the runtime name one key.
 	Key string
 	// ID is the content-addressed identity of the checkpoint: two cuts stating
 	// the same state answer the same identity.
@@ -79,6 +97,50 @@ func CheckpointKey(partition int, seq int64) string {
 // checkpointKeyPrefix marks a checkpoint fact key: the family is read back by
 // the frozen event type and never by a key's spelling.
 const checkpointKeyPrefix = "checkpoint:"
+
+// checkpointSessionKeyPrefix marks the fact key of a session cut: one checkpoint
+// states one chain, and the key is the content identity of that cut rather than a
+// position in any sequence (see CheckpointSessionKey).
+const checkpointSessionKeyPrefix = checkpointKeyPrefix + "session:"
+
+// checkpointSessionKeyContent is the content one session cut's key is addressed
+// over: the payload layout version, the chain the cut states, the watermark that
+// chain stands at and the slices. The address is part of the content because a
+// checkpoint payload states no owner — the owner travels on the fact — so the state
+// alone does not say which chain it was stated for: two sessions of one agent
+// stating the same slices at one watermark are two cuts of two chains.
+type checkpointSessionKeyContent struct {
+	Version int               `json:"version"`
+	Agent   AgentID           `json:"agent"`
+	Session SessionID         `json:"session"`
+	Offset  CheckpointOffset  `json:"offset"`
+	Slices  []CheckpointSlice `json:"slices"`
+}
+
+// CheckpointSessionKey answers the fact key one session cut is filed under: the
+// content identity of the cut — its owner beside the watermark and the slices —
+// never the partition slot the cut was taken at. A sequence slot is a position
+// inside one chain's log, so it names no fact across chains: two sessions of one
+// agent that stand at one slot file two facts of their own instead of overwriting
+// one another, and a cut re-stating the state a filed cut of its chain already
+// states keeps that cut's key.
+//
+// The checkpoint payload carries its own identity (see CheckpointFor), which names
+// the state; this key names the fact, which is that state of one chain.
+func CheckpointSessionKey(owner Address, offset CheckpointOffset, slices []CheckpointSlice) (EventID, error) {
+	body, err := json.Marshal(checkpointSessionKeyContent{
+		Version: CheckpointVersion,
+		Agent:   owner.AgentID,
+		Session: owner.SessionID,
+		Offset:  offset,
+		Slices:  slices,
+	})
+	if err != nil {
+		return "", fmt.Errorf("event: render the session checkpoint key: %w", err)
+	}
+	sum := sha256.Sum256(body)
+	return EventID(checkpointSessionKeyPrefix + hex.EncodeToString(sum[:8])), nil
+}
 
 // CheckpointPayload is the payload layout of one checkpoint fact: the layout
 // version, the identity the payload content-addresses to, the cut and the state

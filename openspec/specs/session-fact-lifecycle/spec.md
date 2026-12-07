@@ -54,30 +54,18 @@
 - **THEN** 工具 SHALL 返回该事实原文与来源引用
 - **AND** 调用链 SHALL 为 `host.go` 的 `recall.New` → 声明式 recall 工具 → `Run.RecallReads()`，MUST NOT 为测试旁路
 
-### Requirement: 冷启动恢复原文、归属与后续使用
+### Requirement: 冷启动恢复原文、归属与后续使用 [C11]
 
-进程正常关闭或进程中断后，以同一 durable 根重启 SHALL 恢复：事实原文、invocation/task 因果归属、工具调用与结果配对。恢复后下一个实际请求 SHALL 使用恢复材料（进入请求装配、召回或历史呈现），MUST NOT 仅恢复账本而下一请求不携带恢复材料。恢复 MUST NOT 依赖测试内存 store 冒充 durable 根，MUST NOT 建立第二套恢复状态仓。
+会话重启 SHALL 从其自己的 WAL 和可恢复消费者切片恢复原文、归属、工具调用与结果配对；不得要求读取其他会话的完整历史作为本会话恢复前提。恢复后的实际请求 SHALL 使用恢复材料，历史原文仍经授权、按身份原样召回，不能以快照或定位表替代事实正文。
 
-#### Scenario: 正常关闭后恢复原文、归属与工具配对
+#### Scenario: 恢复材料进入后续执行
 
-- **WHEN** 进程正常关闭后以同一 durable 根重启
-- **THEN** 系统 SHALL 恢复事实原文、invocation/task 因果归属与工具 call/result 配对
-- **AND** 恢复材料 SHALL 来自该 durable 根
+- **WHEN** 一个会话在其 WAL 收缩后重启并收到下一个真实输入
+- **THEN** 该会话的未完成状态 SHALL 恢复，后续执行使用其恢复材料
+- **AND** 其他会话的文件和历史不参与这次恢复（`TestSessionRecoveryDoesNotNeedFrameworkCheckpoint`）
 
-#### Scenario: 进程中断后恢复原文、归属与工具配对
+#### Scenario: 原文按身份读取
 
-- **WHEN** 进程被中断后以同一 durable 根重启
-- **THEN** 系统 SHALL 恢复事实原文、invocation/task 因果归属与工具 call/result 配对
-- **AND** MUST NOT 以测试内存 store 冒充 durable 根
-
-#### Scenario: 下一请求使用恢复材料
-
-- **WHEN** 重启完成且宿主收到下一个实际请求
-- **THEN** 该请求 SHALL 携带恢复材料（进入请求装配、召回或历史呈现）
-- **AND** 证据 SHALL 显示材料来自恢复而非仅账本可读
-
-#### Scenario: 仅恢复账本不算完成
-
-- **WHEN** 重启后账本可读但下一请求未携带恢复材料
-- **THEN** 恢复 MUST NOT 计为完成
-- **AND** 该状态 SHALL 以使下一请求缺材料的具名失败呈现
+- **WHEN** 已退出活动 WAL 的历史事实经召回或身份读取被请求
+- **THEN** 返回其原文字节与真实归属，错误保持缺失、损坏与不存在的区别
+- **AND** 正常恢复不得为了这个按需读取预载全部历史（`TestSessionHistoryReadPreservesFacts`）

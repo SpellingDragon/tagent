@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -109,22 +110,45 @@ func (s *kvOriginalStore) ensureLoaded() error {
 	return nil
 }
 
+// mergedKeyReader is the capability of answering every range that states one key. A
+// storage root files a commit in the range its scope names, so the reference record of
+// one identity — the family every scope that registered it writes into — is stated by
+// the range of each of those scopes: a reader that answers the first one alone reads
+// part of the family and reports the scopes behind it as never registered. An engine
+// that files every key in one range answers no such capability, and its one statement
+// is read through Read.
+type mergedKeyReader interface {
+	readKeyAcrossRanges(ctx context.Context, key string) ([]Pair, error)
+}
+
 // entryLocked answers the entry one identity holds, reading the body and the
-// reference that names it from the store on a miss: two point reads of that
-// identity, never a walk of the original family behind it. The caller holds the
-// lock.
+// reference that names it from the store on a miss: the reference statement of every
+// range that states it beside the one body record, never a walk of the original family
+// behind them. The caller holds the lock.
 //   - A reference the store files beside no body fails by name, so a read never answers a reference it cannot serve
 //   - The entry a commit of this process published is answered from the store, so a key committed before this read costs no read at all
 func (s *kvOriginalStore) entryLocked(ctx context.Context, key event.EventID) (*originalEntry, bool, error) {
 	if entry, held := s.byKey[key]; held {
 		return entry, true, nil
 	}
-	refPairs, err := s.kv.Read(ctx, Fetch{Key: refKVKey(key)})
+	refPairs, err := s.refStatementsLocked(ctx, key)
 	if err != nil {
 		return nil, false, err
 	}
 	s.identityKeys.Add(1)
 	return s.entryWithRefsLocked(ctx, key, refPairs)
+}
+
+// refStatementsLocked answers every statement of one identity's reference record: the
+// one the range that answers first states beside the ones the ranges behind it state,
+// so the references of an identity two scopes registered are read whole. The caller
+// holds the lock.
+func (s *kvOriginalStore) refStatementsLocked(ctx context.Context, key event.EventID) ([]Pair, error) {
+	name := refKVKey(key)
+	if merged, held := s.kv.(mergedKeyReader); held {
+		return merged.readKeyAcrossRanges(ctx, name)
+	}
+	return s.kv.Read(ctx, Fetch{Key: name})
 }
 
 // entryWithRefsLocked answers the entry one identity holds from the references already
@@ -150,11 +174,12 @@ func (s *kvOriginalStore) entryWithRefsLocked(ctx context.Context, key event.Eve
 }
 
 // referencesLocked answers the references one identity holds, read by the reference key
-// alone: one point read that states the scope and the expiry of the identity and never
-// its body. The entry it answers is not published, because a read that publishes one
-// reads the body beside the reference (see entryLocked). The caller holds the lock.
+// alone: one statement per range that states it, holding the scope and the expiry of the
+// identity and never its body. The entry it answers is not published, because a read that
+// publishes one reads the body beside the reference (see entryLocked). The caller holds
+// the lock.
 func (s *kvOriginalStore) referencesLocked(ctx context.Context, key event.EventID) (map[event.EventID]*originalEntry, []Pair, error) {
-	refPairs, err := s.kv.Read(ctx, Fetch{Key: refKVKey(key)})
+	refPairs, err := s.refStatementsLocked(ctx, key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -320,6 +345,8 @@ func (s *kvOriginalStore) load() error {
 // referencesOf answers the entries one family of reference records states: one entry
 // per event key, holding the references of that key and no body. A body the store
 // keeps beside them is filed by originalsOf.
+//   - The records of one key are every statement of it the read answered, one per range that states the family, so the references of the scopes those ranges registered are answered together instead of the first statement alone
+//   - A scope two statements carry answers one reference: the statements state the same bytes of one immutable fact, so differing bytes under one scope are corrupt records, refused by name rather than answered from whichever statement the walk reached first
 func referencesOf(refPairs []Pair) (map[event.EventID]*originalEntry, error) {
 	refs := make(map[event.EventID][]storedRef, len(refPairs))
 	for _, pair := range refPairs {
@@ -331,7 +358,7 @@ func referencesOf(refPairs []Pair) (map[event.EventID]*originalEntry, error) {
 		if err := json.Unmarshal(pair.Value, &stored); err != nil {
 			return nil, fmt.Errorf("%w: reference record %q: %w", ErrSnapshotCorrupt, name, err)
 		}
-		refs[event.EventID(name)] = stored
+		refs[event.EventID(name)] = append(refs[event.EventID(name)], stored...)
 	}
 	byKey := map[event.EventID]*originalEntry{}
 	for key, stored := range refs {
@@ -344,7 +371,16 @@ func referencesOf(refPairs []Pair) (map[event.EventID]*originalEntry, error) {
 				RetentionPolicy: record.RetentionPolicy,
 				Integrity:       Integrity{Digest: record.Digest, Length: record.Length},
 			}
-			entry.refs[ref.scope()] = referenceRecord{ref: ref, storedAt: record.StoredAt}
+			scope := ref.scope()
+			if held, repeated := entry.refs[scope]; repeated {
+				if held.ref.Integrity != ref.Integrity {
+					return nil, fmt.Errorf("%w: original %q states the reference of %v as bytes %q of length %d beside bytes %q of length %d",
+						ErrSnapshotCorrupt, key, ref.Owner,
+						held.ref.Integrity.Digest, held.ref.Integrity.Length, ref.Integrity.Digest, ref.Integrity.Length)
+				}
+				continue
+			}
+			entry.refs[scope] = referenceRecord{ref: ref, storedAt: record.StoredAt}
 		}
 		if len(entry.refs) > 0 {
 			byKey[key] = entry
@@ -399,12 +435,17 @@ func originalsOf(blobPairs, refPairs []Pair) (map[event.EventID]*originalEntry, 
 //   - Different event keys always own independent bodies; a second scope on the same key joins its references, and other bytes under a held key are refused
 //   - A bare commit names no event, so the bytes it carries are the only copy the store holds of that original and they travel in one batch with the reference that names them
 //   - An original the store holds stays committed: a repeat answers as the duplicate, other bytes under that identity are refused, and a new reference re-files the body
+//   - The commit carries the session range of the reference owner, refused by name before any key lands when that owner names no agent or no session
 func (s *kvOriginalStore) Put(ctx context.Context, ref OriginalRef, body []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if ref.Key == "" {
 		return ErrKeyRequired
+	}
+	owner := durable.Session(ref.Owner)
+	if err := owner.Validate(); err != nil {
+		return err
 	}
 	digest, length, err := checkOriginalRef(ref, body)
 	if err != nil {
@@ -422,7 +463,7 @@ func (s *kvOriginalStore) Put(ctx context.Context, ref OriginalRef, body []byte)
 	if plan.bodyHeld {
 		plan.puts = append([]Pair{{Key: blobKVKey(ref.Key), Value: body}}, plan.puts...)
 	}
-	if err := s.kv.Commit(ctx, Batch{Puts: plan.puts}); err != nil {
+	if err := s.kv.Commit(ctx, Batch{Owner: owner, Puts: plan.puts}); err != nil {
 		return fmt.Errorf("%w: %w", ErrCommitBarrier, err)
 	}
 	s.publishFactLocked(plan)

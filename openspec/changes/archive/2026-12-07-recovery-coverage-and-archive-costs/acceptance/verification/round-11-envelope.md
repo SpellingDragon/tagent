@@ -1,0 +1,25 @@
+- changed: 规划/GLOSSARY/8 测试，生产零改
+- invariants:
+  - a 类型化范围先于落盘
+  - b 单会话原子提交
+  - c 状态切片与恢复时序
+  - d 有效事件与安全 WAL 替换
+  - e 恢复无外部副作用
+  - f EventID 定位与计数不分叉
+  - g 跨会话义务与按 TaskID 的来源定位
+  - h 查询授权不变
+  - i 完整生命周期成本
+  - j 旧根拒绝
+- exclusions: 真实运行数据、旧根迁移、共享 manifest 优化、整体 Host 性能、提交/推送/归档
+- probe-budget: 每不变量至多三个代表，同根因合并
+- stop: 范围无法接线、锚与机制脱节、红证非行为失败、pending 锚无判别变异
+- a：01.101 四例拒绝锚与 01.102 三会话隔离锚 PASS
+- b：TestSessionCommitFailureIsAtomic PASS
+- c：02.202 材料三锚与 02.203 完成点锚 PASS
+- d：03.301/03.302 为未开叶，锚保持红并已登记承接
+- e：02.203 恢复门控与治理重建两锚 PASS
+- f：TestSessionIdentityRead PASS
+- g：02.201 四锚 PASS（含索引与半失败）
+- h：TestSessionQueryPreservesAuthorization PASS
+- i：04.402 承接登记，读数待在会话范围重钉
+- j：TestSessionWALRejectsLegacyRoot PASS

@@ -1,29 +1,10 @@
 package ledger // import "github.com/SpellingDragon/tagent/memory/ledger"
 
-The archive of a journal root holds the sealed segments a cut has closed
-behind it, stated by one manifest generation: the segments it carries,
-the key domain each one answers, its own byte count and digest, the cut its
-boundary closed at and the offset map that locates a key inside it. The manifest
-is the only statement of which segments live in the archive; the segments
-themselves stay self-describing, and a segment or index a statement misses is
-copied again rather than guessed at. A move follows one order — stage the copies
-and their barriers, state the generation that names them with their digests,
-give the staged copies those names, delete the hot copies — so a named segment
-or index file stands only behind the generation that states it, and every stop
-in the move is recovered by reading the manifest back: the names it states are
-finished, and the staged files no statement names are removed. A root holding a
-named file beside no manifest is therefore corrupt rather than empty.
-
-A journal view that declares an archive root answers a key its hot index does
-not state from the segments the archive manifest carries: the manifest's key
-domain picks the segments the key may live in, the segment index names the frame
-that carries it, and that frame is read and verified where the segment holds it.
-The answers stay apart — a key no statement carries, a stated key whose bytes
-are absent, and bytes that fail their digest — because an archive that cannot
-be read is a storage fault and never a fact that does not exist. An enumeration
-reads the same statements in the order they were committed: a listing reads the
-indexes, and a walk reads the frames of the segments it reaches and none behind
-its stop.
+The file facts the read paths beside the active WALs share: the file one path
+held at an instant, and the two failures a file read names. A session's history
+log is read through them, so a statement this build cannot read is answered as
+damage and a file the range states and does not hold is answered as absent,
+and neither is answered as a key no statement carries.
 
 The one atomic storage seam a tier opens: engines implement it, the segment and
 original stores read and commit through it, and a caller injects failures by
@@ -40,14 +21,6 @@ side. Its files sit under the ledger unit by the mechanism-subpackage rule of
 CONTRIBUTING.md: the fact vocabulary (OriginalRef, Integrity), the read face
 (the stores, RecallResult) and the per-tier strategies (localfile, rustviking).
 
-The hot directory of one journal holds the intervals its cuts closed behind the
-open segment. A move copies the oldest of them into the archive and states them
-in one manifest generation; the hot files then shrink to the intervals that
-generation leaves behind, so the log loses the copied bytes and the index states
-the keys of the bytes that remain. The manifest is the only statement of which
-intervals left, so a hot directory it does not account for is refused by name
-instead of rewritten.
-
 The journal is the localfile tier's persistent unit: one append-only file of
 frames, each carrying the length of its payload and a CRC32C of that payload.
 A frame that is fully present and matches its checksum is a committed record.
@@ -62,16 +35,6 @@ only then publishes its values to the resident set, so a successful return means
 the record is durable and a commit whose write or barrier failed leaves the view
 answering exactly the records the file holds.
 
-A journal directory holds its open segment in journal.log and every interval a
-cut has closed behind it in segments/seg-<id>.log. A sealed segment is the bytes
-of one interval, copied verbatim behind a header that states the interval it
-carries: the segment id, the commit ranks it spans, the cut it was closed at and
-its own byte count. Offsets of the log are logical and never move when a segment
-closes: the sealed segments and the open segment are one address space read as
-one file, so an index that locates a value keeps locating it across a boundary
-and a boot replays the sealed segments in id order followed by the open segment
-exactly as it replayed one file.
-
 The original store every durable engine keeps: the reference and independent
 body model of the in-memory tier, committed through the atomic store seam so it
 runs over any engine. Nothing here names a file layout.
@@ -80,11 +43,6 @@ The resident entry set every durable engine keeps beside its persisted record:
 an LRU over key-value pairs with a byte budget, so what the process holds is
 bounded whatever the store persists.
 
-The one place that reads the retired sharded-snapshot layout: an operator
-migrating a deployment root reads that layout as the read-only source and writes
-the journal the build opens now. Every other caller reaches storage through the
-atomic store seam and names no layout at all.
-
 The original-text model: the named refusals of commit and recall, and the blob
 and reference records one event key holds.
 
@@ -92,6 +50,28 @@ Original references and the read scope that authorizes them: one reference names
 one stored original together with the metadata that scopes it, and the scoped
 read face serves only the references registered inside the scope the read runs
 under. See doc.go for the package's place in the memory axis.
+
+One storage root holds one WAL per range: one for every complete (agent,
+session) address that committed a fact, and one for the framework range the
+global consumers fold. The view a storage root opens is that set: a commit
+lands in the range its batch states, a read answers every range the root holds,
+and the WAL the view holds itself is the root's own log, which is the one a
+batch of no key lands in.
+
+A range's event family — the event body, its identity index entry and the window
+meta the segment store files — travels in one frame with the seat that range
+states, so a range that states no seat holds no family any reader answers,
+and a commit whose frame landed without it is refused by the read rather than
+answered as half a fact.
+
+The navigation of one session's history log. A key the active WAL states no
+entry for is located in the frames the history log carries: the walk enters at
+the newest frame and stops at the first frame that states the key, so one read
+costs the frames in front of the statement it answers and never a table of every
+key the log holds. The frames of one generation are decoded once and serve every
+read of that generation, and the generation is the history file itself: a write,
+a rewrite in place or a rename states the next one, so the read after it reads
+the file again.
 
 Skeleton compile-time assertions for the ledger shapes: every declared field
 name and type, every declared method signature, and every constant that must
@@ -102,10 +82,11 @@ TierFacts is the durable fact surface of one opened tier: put, prefix scan, the
 point read of one key and the sync barrier a commit reports its success behind.
 It commits through the same atomic store engine the tier's segment store uses,
 so the replay and the durable task commit share one database with the events
-already stored there. Its fact-log signatures carry built-in types only,
-so it matches the shared durable fact-log port structurally and no package edge
-is required in either direction — the port is declared once for every ledger
-that fills it (see api/durable) and this tier names the one surface it offers.
+already stored there. Its fact-log signatures carry the shared durable scope
+beside built-in types, so it matches the durable fact-log port of api/durable
+structurally: a caller names the range of one fact — the session it belongs
+to or the framework range — and this tier carries it to the engine unchanged
+instead of deriving one from the key.
 
 CONSTANTS
 
@@ -116,30 +97,17 @@ const DefaultSegmentMaxBytes int64 = 64 << 10
 
 VARIABLES
 
-var ErrArchiveConfig = errors.New("memory: invalid archive declaration: archive_root never resolves to the storage root itself")
-    ErrArchiveConfig reports an archive root that resolves to the storage root
-    itself, at the tier boundary and at the engine open alike: an archive inside
-    the hot volume bounds one directory instead of the deployment.
+var ErrArchiveCorrupt = errors.New("memory: the stated record is not readable as one statement")
+    ErrArchiveCorrupt reports bytes this build cannot read as the statement a
+    store recorded for them: a frame of a session's history log that holds no
+    whole checksummed record this build reads, and a record whose stored value
+    does not decode. The statement itself is damaged, so no read is served from
+    a guess.
 
-var ErrArchiveCorrupt = errors.New("memory: archive manifest is not readable as one generation")
-    ErrArchiveCorrupt reports an archive whose statement this build cannot read:
-    a manifest file present without one generation it can decode, two slots
-    stating one generation in different words, a stated segment whose bytes
-    or digest do not match the statement, or a key domain the segments do not
-    answer. The statement itself is damaged, so no read is served from a guess.
-
-var ErrArchiveMaintenancePending = errors.New("memory: archive maintenance of an earlier checkpoint batch is pending; retry the commit once the walk finishes")
-    ErrArchiveMaintenancePending reports a commit refused because the archive
-    maintenance of an earlier checkpoint batch is still pending: the values that
-    batch published stay published, the maintenance runs when the walk holding
-    the log open finishes, and the refused commit landed no key, so a caller
-    retries it rather than reading an outcome the storage cannot name.
-
-var ErrArchiveMissing = errors.New("memory: a segment the archive manifest states is absent")
-    ErrArchiveMissing reports a segment the manifest states whose final and
-    staged bytes are absent: the authority names an interval the archive does
-    not hold, which is never read as the empty archive a root without any
-    manifest states.
+var ErrArchiveMissing = errors.New("memory: a file the range states is absent")
+    ErrArchiveMissing reports a file a store records and does not hold:
+    the history log of a session range that moved records out of its WAL whose
+    file is gone. It is never answered as a key no statement carries.
 
 var ErrBatchNotAtomic = errors.New("memory: this engine lands one key per call and cannot commit a batch whole")
     ErrBatchNotAtomic reports a commit of a batch carrying several keys
@@ -147,6 +115,18 @@ var ErrBatchNotAtomic = errors.New("memory: this engine lands one key per call a
     the batch before any call runs, so a reader never meets the first keys
     landed beside a key that failed. A caller reads the same limit off
     StoreCapabilities.AtomicBatch instead of inferring it from this error.
+
+var ErrBatchScopeMismatch = errors.New("memory: the batch carries a record of another scope")
+    ErrBatchScopeMismatch reports a batch whose declared scope is not the scope
+    of every record it carries: one commit would land a fact of another session,
+    or a session's fact inside the framework range, under the scope of one range
+    alone.
+
+var ErrBoundScopeMismatch = errors.New("memory: the write names another scope than the range this fact face is bound to")
+    ErrBoundScopeMismatch reports a write whose scope is not the range one bound
+    fact face answers: the face states one range, so a fact of another range is
+    refused by name before any key is staged instead of landing where no reader
+    of this face asks for it.
 
 var ErrCommitAfterClose = errors.New("memory: commit through a closed view")
     ErrCommitAfterClose reports a commit through a view whose Close ended it,
@@ -205,35 +185,20 @@ var ErrJournalFrameTooLarge = errors.New("memory: journal record is over the fra
     written, so no part of it is staged and a caller states the refusal instead
     of an uncertain outcome.
 
-var ErrJournalLegacyLayout = errors.New("memory: data directory holds the retired shard layout, open a new directory")
-    ErrJournalLegacyLayout reports a data directory that holds the retired
-    sharded-snapshot layout instead of a journal, so the caller is told to open
-    a new directory rather than being handed a half-read store.
+var ErrJournalLegacyLayout = errors.New("memory: data directory holds a layout this build replaced, open a new directory")
+    ErrJournalLegacyLayout reports a data directory that holds a layout this
+    build replaced — the shared journal, the sealed segments or the sharded
+    snapshots — so the caller is told to open a new directory rather than being
+    handed a half-read store.
 
 var ErrJournalMaintenanceFailed = errors.New("memory: journal maintenance failed; close and reopen the storage tier")
-    ErrJournalMaintenanceFailed reports a journal view whose hot-log maintenance
-    could not be recovered. The view refuses further work until Close releases
+    ErrJournalMaintenanceFailed reports a journal view whose WAL could not be
+    reopened after a switch. The view refuses further work until Close releases
     the root and the storage tier is opened again.
 
 var ErrKeyRequired = errors.New("memory: original reference carries no key")
     ErrKeyRequired reports a commit that carries no key, so no read could ever
     name the original again.
-
-var ErrMigrateMismatch = errors.New("memory: migrated root does not read back the source")
-    ErrMigrateMismatch reports a copied root that does not read back exactly
-    what the source held. The copy does not report success for a root it could
-    not verify.
-
-var ErrMigrateSourceUnchanged = errors.New("memory: migration source changed under the copy")
-    ErrMigrateSourceUnchanged reports a source that does not read the same way
-    twice: the verifying pass over the retired layout names a different key set
-    than the copy landed, so the result is refused instead of reporting a copy
-    of a root that moved under it.
-
-var ErrMigrateTargetNotEmpty = errors.New("memory: migration target already holds data")
-    ErrMigrateTargetNotEmpty reports a migration target that already holds keys:
-    the copy rewrites nothing, so an operator points it at the new, still empty
-    directory instead of a live one.
 
 var ErrOriginalExpired = errors.New("memory: every reference is outside its retention window")
     ErrOriginalExpired reports a segmented read of a key whose references are
@@ -281,22 +246,6 @@ var ErrSegmentBodyMissing = errors.New("memory: committed event body is missing"
     body cannot be read: the read names the failure instead of publishing the
     event as an absent one.
 
-var ErrSegmentHeader = errors.New("memory: journal segment header is not readable")
-    ErrSegmentHeader reports a sealed segment whose header this build cannot
-    read: a file shorter than a header frame, a frame whose checksum does not
-    cover the header it holds, a segment id this build does not state, or a byte
-    count the file beside the header does not carry. The header is the segment's
-    own statement of the interval it holds, so a segment whose statement is
-    unreadable is refused by name instead of served as the bytes of an interval
-    nobody stated.
-
-var ErrSegmentIndexUnrebuildable = errors.New("memory: sealed segment index cannot be rebuilt")
-    ErrSegmentIndexUnrebuildable reports a segment whose keys this build cannot
-    index: the segment states no header this build reads, holds bytes its header
-    does not cover, or carries a frame no checksum verifies, so the index stated
-    from it would name bytes nobody stated. The refusal is by name because an
-    empty index would answer every key the segment carries as absent.
-
 var ErrSegmentLimit = errors.New("memory: segment request carries a negative byte limit")
     ErrSegmentLimit reports a segment request carrying a negative byte limit,
     so no bounded segment could answer it.
@@ -317,11 +266,12 @@ var ErrSegmentRange = errors.New("memory: segment must start at line 1 or later 
     ErrSegmentRange reports a segment request that starts before the first line
     or asks for no lines at all.
 
-var ErrSegmentSealAfterClose = errors.New("memory: seal a segment of a closed view")
-    ErrSegmentSealAfterClose reports a seal asked of a view whose Close ended
-    it: the segment it would state belongs to no writer of the root, so the call
-    is refused by name instead of writing beside the process that took the root
-    over.
+var ErrSessionCutUnreadable = errors.New("memory: the checkpoint states no readable session cut")
+    ErrSessionCutUnreadable reports a commit that files a session checkpoint
+    whose cut this build cannot read. The retention of the session is the fact
+    the cut states, so the batch is refused by name before any record lands:
+    nothing here says the log is damaged, only that the checkpoint refuses to
+    state its cut.
 
 var ErrSnapshotCorrupt = errors.New("memory: stored record is corrupt")
     ErrSnapshotCorrupt reports stored content that cannot be read back as the
@@ -330,22 +280,6 @@ var ErrSnapshotCorrupt = errors.New("memory: stored record is corrupt")
 var ErrUnknownTier = errors.New("memory: unknown storage tier")
     ErrUnknownTier reports a storage config whose tier name matches no known
     tier.
-
-FUNCTIONS
-
-func ResolveArchiveRoot(path, explicit string) (string, error)
-    ResolveArchiveRoot reports the directory the sealed segments of one storage
-    root are archived under: the declared archive root, or the one the storage
-    root derives when the declaration names none.
-      - Both paths are made absolute and cleaned first, so a trailing slash,
-        a relative segment or any other spelling of one directory states the
-        same directory
-      - A declaration naming no root archives under `<path>.archive`, so the hot
-        volume stays bounded without a second key an operator must remember to
-        pair with the first
-      - A declared root that resolves to the storage root itself is refused as
-        ErrArchiveConfig: an archive inside the hot volume bounds one directory
-        instead of the deployment
 
 TYPES
 
@@ -396,14 +330,12 @@ func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error
     over it. A caller that wants to observe or fail commits opens the engine
     here, wraps it, and hands the wrapper back through StorageConfig.Engine:
     the wrapper is the same interface, so every engine takes the same injection.
-      - The journal tier is the one engine that carries an archive face,
-        so it is the one open that resolves the archive root: a config naming
-        none archives under `<root>.archive`, and a config naming the storage
-        root itself is refused as ErrArchiveConfig before any store opens
-      - The memory and file tiers hold no archive face, so they read no archive
-        key and resolve nothing
 
 type Batch struct {
+	// Owner is the scope every pair of the batch belongs to: the session range
+	// of one complete address, or the framework range. A batch that carries data
+	// and names no scope is refused before it lands a key.
+	Owner durable.Scope
 	// Puts are the entries the commit writes.
 	Puts []Pair
 	// Deletes are the keys the commit removes.
@@ -412,6 +344,12 @@ type Batch struct {
     Batch is one write set committed as a unit: the keys it puts and the keys it
     deletes. A key stands on one side or the other, so the order the two sides
     are applied in names no different state.
+
+    Every pair a batch carries belongs to the one scope the batch states,
+    because a commit is atomic only inside one range: a session's facts and the
+    framework's facts never travel in one commit, so no reader of one range is
+    made to wait for the other's bytes. A batch carrying no key is the barrier
+    alone and states no scope.
 
 type CommitOrder interface {
 	EachCommittedNewestFirst(ctx context.Context, visit func(key string, value []byte) (bool, error)) error
@@ -445,6 +383,11 @@ type FactCommit struct {
 	Ref OriginalRef
 	// Body is the original bytes the reference names.
 	Body []byte
+	// Scope names the range the fact lands in. The zero Scope derives it from
+	// Ref.Owner: a complete session address names that session, and an
+	// incomplete one is refused. A fact that belongs to no session states
+	// Framework() and its Ref.Owner names no session.
+	Scope durable.Scope
 }
     FactCommit is one fact's whole key set: the record that places it and the
     original bytes the recall face reads back. The two name one fact, so the
@@ -470,6 +413,10 @@ func CommitFact(ctx context.Context, tier *Tier, fact FactCommit) (FactCommitOut
     and the event family travel in one batch, so a reader meets the fact whole
     or not at all and neither family ever stands committed beside the other
     missing.
+      - The scope of the fact is the session of its reference owner, stated
+        before any judgment runs: an owner that names no agent or no session is
+        refused by name and lands no key, and a record carrying another session
+        than that owner is refused the same way
       - The duplicate judgment of both families and the commit under it run in
         one critical section, and the storage root's exclusive write rights keep
         every other writer out of that section, so no two writers interleave the
@@ -550,6 +497,36 @@ func (s *FileSegmentStore) EachEventOfPartitions(ctx context.Context, partitions
     failure: a partition no commit filed an event under holds no event to
     present.
 
+func (s *FileSegmentStore) EachHotIndexNewestFirst(ctx context.Context, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) error) error
+    EachHotIndexNewestFirst streams the hot index in commit order, newest commit
+    first, and names every entry the walk states: the visitor holds no stop of
+    its own, on the terms EachIndexNewestFirst states.
+
+func (s *FileSegmentStore) EachHotIndexNewestFirstUntil(ctx context.Context, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error
+    EachHotIndexNewestFirstUntil streams the index of the records the active
+    WALs state, in commit order, newest commit first, and stops where the visit
+    answers false: a boot names the live statements of every range instead of
+    the history a switch replaced.
+
+    The order is the order EachIndexNewestFirstUntil states, over the entries
+    this walk names. A record leaves a WAL only behind a newer commit that
+    replaced it, so the newest statement of every key a range states stands in
+    that range's WAL while the history behind it carries the statements that
+    statement replaced.
+
+      - The walk answers the material a boot reading the newest cut of each
+        chain and the facts past it asks for: the retention of a switch keeps
+        the cut's own record and every record that landed after it, so the
+        newest cut of a chain and the work past it are hot whatever history the
+        chain holds.
+      - false is the stop and an error ends the walk as the failure it is,
+        on the terms EachIndexNewestFirstUntil states.
+      - An engine that states no hot order answers the whole index, which is the
+        walk eachIndexEntryNewestFirst states: the absence of the order widens
+        what a walk reads instead of narrowing what it answers, so a caller
+        holding such an engine reads the live statements beside the history
+        behind them.
+
 func (s *FileSegmentStore) EachIndexNewestFirst(ctx context.Context, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) error) error
     EachIndexNewestFirst streams the index of the whole history in commit order,
     newest commit first, handing each entry its key, position, frozen event type
@@ -570,10 +547,9 @@ func (s *FileSegmentStore) EachIndexNewestFirstFrom(ctx context.Context, from ev
       - An unplaceable seek falls back to the full newest-first walk.
 
 func (s *FileSegmentStore) EachIndexNewestFirstFromHot(ctx context.Context, from event.EventID, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error
-    EachIndexNewestFirstFromHot streams only the hot index from one key's
-    commit.
-      - Point lookups keep their bounded hot walk before falling back to
-        identity reads.
+    EachIndexNewestFirstFromHot streams the index from one key's commit.
+      - Point lookups keep their bounded walk before falling back to identity
+        reads.
 
 func (s *FileSegmentStore) EachIndexNewestFirstUntil(ctx context.Context, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error
     EachIndexNewestFirstUntil streams the index in commit order, newest commit
@@ -698,6 +674,11 @@ func (s *FileSegmentStore) StoreEvent(ctx context.Context, rec SegmentRecord) er
         leaves nothing published.
       - A fact the store holds is a committed fact: committing it again answers
         as the duplicate it is, never as a second landing of one identity.
+      - The batch states the framework range: one record names a partition,
+        a window and a slot, and no owning agent, so the session range of a
+        chain is not among the ranges this entry can state. A fact a session
+        chain owns commits through CommitFact, which carries the scope of its
+        reference owner.
 
 type Integrity struct {
 	// Digest is the digest over the stored bytes, in the canonical text form of
@@ -712,34 +693,6 @@ type Integrity struct {
     A read returns the digest and the length together with the bytes, so a
     truncated or substituted original is reported as a failed read instead of
     being served as if it were complete.
-
-type MigrateReport struct {
-	// Keys is the number of keys the target now holds.
-	Keys int
-	// Bytes is the payload the copy committed, summed over its keys.
-	Bytes int64
-	// Batches is the number of commits the copy took to land them.
-	Batches int
-}
-    MigrateReport counts what one migration copied.
-
-func MigrateShardedRoot(ctx context.Context, sourceRoot, targetRoot string) (report MigrateReport, err error)
-    MigrateShardedRoot copies every key of a retired sharded-snapshot root into
-    a journal root under targetRoot, in bounded batches, and reads the copy back
-    through a freshly opened view before it reports success.
-
-    The source is read-only: this function only enumerates and reads it,
-    so the build that wrote that layout still reads it after the copy,
-    and a migration interrupted anywhere leaves the source exactly as it was.
-    The target is refused when it already holds keys, so no copy overwrites
-    a root in use. A root whose copy does not read back byte for byte returns
-    ErrMigrateMismatch naming the key that differs, and a copied root whose
-    reference names no independent body returns ErrSnapshotCorrupt naming the
-    orphaned key, the same refusal the original store's load reports at boot.
-    The copy writes the target, so it takes that root's write rights and gives
-    them up when it returns, and the verifying pass it takes in between opens
-    the copy as a component view that reads beside the writer instead of being
-    refused by it.
 
 type OriginalRef struct {
 	// Key is the EventID that owns this original. Different keys never share
@@ -1054,8 +1007,8 @@ type StorageConfig struct {
 	// Has unexported fields.
 }
     StorageConfig locates one storage tier: the tier name, the root directory
-    the persistent tiers persist under, the archive face the segments move
-    under, and the rustviking executable and config the file tier drives.
+    the persistent tiers persist under, and the rustviking executable and config
+    the file tier drives.
 
 type StorageType string
     StorageType names one storage tier of the original and segment stores.
@@ -1066,10 +1019,10 @@ const (
 	StorageMemory StorageType = "memory"
 	// StorageLocalFile is the retired name of the durable local tier. The build
 	// opens it as the journal, the one durable local engine, and refuses a root
-	// that still holds the retired sharded-snapshot layout by name: a deployment
-	// moves such a root with MigrateShardedRoot and a caller that names no layout
-	// selects StorageJournal. The name is kept because deployments and checks
-	// still carry it; renaming it is a separate cleanup, not a second engine.
+	// that still holds the retired sharded-snapshot layout by name: a caller that
+	// names no layout selects StorageJournal. The name is kept because deployments
+	// and checks still carry it; renaming it is a separate cleanup, not a second
+	// engine.
 	StorageLocalFile StorageType = "localfile"
 	// StorageJournal is the durable local tier: key values are the records of one
 	// append-only journal under a root directory. A commit is one frame, and the
@@ -1156,15 +1109,6 @@ func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error)
         each retention policy on the tier's original store, so a read of a
         reference outside its registered window is named expired; a policy the
         config leaves unregistered keeps its references readable indefinitely
-      - The archive face carries one declaration: an archive root that resolves
-        to the storage root itself is refused as ErrArchiveConfig at the engine
-        open, before any store opens over it. Sealing and maintenance need no
-        second key, because a commit carrying a checkpoint seals the interval
-        behind it and maintains the hot log in the same commit
-      - A config naming no archive root archives under `<root>.archive`,
-        because the engine open derives the root the same way for every caller:
-        the plan a declaration maps to and a caller opening the tier directly
-        archive in one place
 
 func (t *Tier) Close() error
     Close ends this tier's view of its backend: the segment store completes its
@@ -1196,11 +1140,31 @@ func (l TierFacts) Get(ctx context.Context, key string) ([]byte, bool, error)
     point read a caller that names its own keys pays instead of a prefix scan,
     so the read costs the one value and the probe that locates it.
 
-func (l TierFacts) Put(ctx context.Context, key string, value []byte) error
-    Put stages one key and its value.
+func (l TierFacts) In(scope durable.Scope) durable.FactLog
+    In returns the fact surface of this tier bound to one range: every write
+    it admits and every read it answers states that range alone, so a global
+    consumer — the configuration chain, governance, the attention chain and the
+    approval records — pays its own range's WAL instead of every session's.
+      - The bound face answers the prefix subset its own range holds, and a key
+        held by another range is answered as absent, because that key's range is
+        the one this face does not read
+      - A write whose scope is another range is refused by name before any key
+        is staged, so a face never carries a fact its readers do not ask it for
+      - An engine that is not a storage root — the in-memory tier, the file
+        tier, or an engine a caller wrapped at the seam — states one range of
+        its own, so the face answers that engine's own read
+
+func (l TierFacts) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error
+    Put stages one key and its value under the scope the fact belongs to,
+    refusing by name a scope that names no range or an incomplete session before
+    the key is staged: a fact whose range cannot be stated is never answered
+    with one the caller did not name.
 
 func (l TierFacts) Scan(ctx context.Context, prefix string) (map[string][]byte, error)
-    Scan returns every stored pair under the key prefix as key and value.
+    Scan returns every stored pair under the key prefix as key and value. This
+    surface carries no scope of its own, so the scan is the explicit cross-range
+    read: it answers every range that holds the prefix, and a consumer that
+    reads one range alone reads through the face In binds to it.
 
 func (l TierFacts) Sync(ctx context.Context) error
     Sync completes the write barrier over everything staged so far.

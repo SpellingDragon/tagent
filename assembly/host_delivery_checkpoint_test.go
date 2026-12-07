@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
+	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
 // checkpointDeliveryOf reads the delivery slice one checkpoint fact states, and
@@ -74,6 +76,511 @@ func declaredIdentities(declared []deliverySettlement) map[string]int {
 		out[declaration.identity]++
 	}
 	return out
+}
+
+// blockingStore lets one read of the boot's replay stand open, so a check
+// observes what the recovery drives while that step is still restoring.
+type blockingStore struct {
+	ledger.AtomicStore
+	armed   atomic.Bool
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingStore) Read(ctx context.Context, fetch ledger.Fetch) ([]ledger.Pair, error) {
+	if s.armed.CompareAndSwap(true, false) {
+		s.once.Do(func() { close(s.entered) })
+		<-s.release
+	}
+	return s.AtomicStore.Read(ctx, fetch)
+}
+
+// TestRecoveryCompletesBeforeDeliveryRetries requires a restored redrive to wait for the boot's completion point.
+//   - the delivery slices of two sessions land when the host mounts, as they do in the boot
+//   - nothing reaches the channel before the boot's unconsumed-events step returns
+//   - the completed boot resumes each redrive, and each obligation lands exactly once
+//   - a later boot over the same root sends the landed obligations no second time
+//   - the gate wraps the engine as the plain store interface, so the boot's tier close reaches no closer
+//   - the open this check took keeps the root's write rights, and the third process opens the same root, so the check gives them up here
+func TestRecoveryCompletesBeforeDeliveryRetries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option {
+		return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
+	}
+	first := event.Address{AgentID: "agent-a", SessionID: "session-gated-a"}
+	second := event.Address{AgentID: "agent-a", SessionID: "session-gated-b"}
+	firstProcess := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, firstProcess) })
+	firstProcess.stopCheckpointFiler()
+	refusing := newDeliveryTestSender(func(int, event.Address, string) error { return deliveryTestDefiniteError{} })
+	firstHost := deliveryTestHost(ctx, firstProcess, refusing)
+	firstHost.deliveryBackoff = time.Hour
+	if err := firstHost.registerDeliverySlice(); err != nil {
+		t.Fatalf("mount the delivery account on the state seam: %v", err)
+	}
+	for _, addr := range []event.Address{first, second} {
+		deliveryTestInvoke(t, ctx, firstHost, addr, "drive the retry the recovery waits for")
+	}
+	if !deliveryTestWaitFor(5*time.Second, func() bool {
+		retrying := 0
+		for _, state := range deliveryTestStates(firstHost) {
+			if state == heldStateOf(deliveryReasonRetrying) {
+				retrying++
+			}
+		}
+		return retrying == 2
+	}) {
+		t.Fatalf("the scene never formed: the first process left the states %v, want one held(%s) per session", deliveryTestStates(firstHost), deliveryReasonRetrying)
+	}
+	deliveryTestStopRetries(firstHost)
+	for _, addr := range []event.Address{first, second} {
+		if _, filed, err := firstProcess.CheckpointSession(ctx, addr); err != nil || !filed {
+			t.Fatalf("file the session cut beside the interrupted retry of %s = (%t, %v)", addr.SessionID, filed, err)
+		}
+	}
+	endRun(t, firstProcess)
+
+	engine, err := ledger.OpenAtomicStore(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closer, closes := engine.(interface{ Close() error })
+	if !closes {
+		t.Fatal("the durable engine states no close, so the root's write rights would outlive this check")
+	}
+	t.Cleanup(func() { _ = closer.Close() })
+	gate := &blockingStore{AtomicStore: engine, entered: make(chan struct{}), release: make(chan struct{})}
+	booted := recoveryChainRun(t, ctx, func() Option {
+		return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root, Engine: gate})
+	}())
+	t.Cleanup(func() { endRun(t, booted) })
+	booted.stopCheckpointFiler()
+	sender := newDeliveryTestSender(nil)
+	host := deliveryTestHost(ctx, booted, sender)
+	host.deliveryBackoff = 20 * time.Millisecond
+	if err := host.registerDeliverySlice(); err != nil {
+		t.Fatalf("mount the delivery account on the restarted state seam: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := sender.attemptCount(factWindowAnswer); got != 0 {
+		t.Fatalf("the recovery asked the channel %d time(s) before the boot completed its restore, want none", got)
+	}
+	gate.armed.Store(true)
+	bootedRestore := make(chan error, 1)
+	go func() { bootedRestore <- host.restoreUnconsumedEvents(ctx, nil) }()
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the boot's replay never read the store, so the completion point was not exercised")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := sender.attemptCount(factWindowAnswer); got != 0 {
+		t.Fatalf("the recovery asked the channel %d time(s) while the boot's replay was still restoring, want none", got)
+	}
+	close(gate.release)
+	if err := <-bootedRestore; err != nil {
+		t.Fatalf("run the boot step the completion point follows: %v", err)
+	}
+	if !deliveryTestWaitFor(5*time.Second, func() bool { return sender.deliveredCount(factWindowAnswer) == 2 }) {
+		t.Fatalf("the completed boot never resumed the interrupted retries: attempts=%d states=%v",
+			sender.attemptCount(factWindowAnswer), deliveryTestStates(host))
+	}
+	if !deliveryTestWaitFor(5*time.Second, func() bool { return len(host.HeldDeliveries()) == 0 }) {
+		t.Fatalf("the resumed retries left %d obligation(s) parked after they landed: %+v", len(host.HeldDeliveries()), host.HeldDeliveries())
+	}
+	deliveryTestStopRetries(host)
+	for identity, state := range deliveryTestStates(host) {
+		if state != deliveryStateSent {
+			t.Fatalf("the settled boot states %s = %q, want the receipt of its one send", identity, state)
+		}
+	}
+	if got := sender.deliveredCount(factWindowAnswer); got != 2 {
+		t.Fatalf("the resumed retries delivered %d time(s) once the account settled, want exactly one per session", got)
+	}
+	endRun(t, booted)
+	if err := closer.Close(); err != nil {
+		t.Fatalf("close the engine the restore gate wrapped: %v", err)
+	}
+
+	third := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, third) })
+	third.stopCheckpointFiler()
+	again := newDeliveryTestSender(nil)
+	settled := deliveryTestHost(ctx, third, again)
+	if err := settled.registerDeliverySlice(); err != nil {
+		t.Fatalf("mount the delivery account of the third process: %v", err)
+	}
+	if err := settled.restoreUnconsumedEvents(ctx, nil); err != nil {
+		t.Fatalf("run the boot step of the third process: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := again.attemptCount(factWindowAnswer); got != 0 {
+		t.Fatalf("the third process delivered the landed obligations %d time(s), want none", got)
+	}
+	deliveryTestStopRetries(settled)
+}
+
+// TestUnscopedDeliveryUsesOneOwner requires a delivery that names no agent to resolve where it is accepted.
+//   - two agents hold the session: the acceptance refuses the delivery by name and neither agent's checkpoint owes it
+//   - one agent holds the session: the delivery belongs to that complete address alone, and a restart delivers it once
+//   - no agent holds the session: the acceptance refuses it by name
+func TestUnscopedDeliveryUsesOneOwner(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	shared := event.SessionID("session-unscoped")
+	first := event.Address{AgentID: "agent-a", SessionID: shared}
+	second := event.Address{AgentID: "agent-b", SessionID: shared}
+	source := event.Address{AgentID: "agent-a", SessionID: "session-unscoped-source"}
+	const body = "the body that names no agent"
+	accept := func(t *testing.T, root string, held ...event.Address) (*Run, *Host, string) {
+		t.Helper()
+		run := recoveryChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}))
+		t.Cleanup(func() { endRun(t, run) })
+		run.stopCheckpointFiler()
+		sender := newDeliveryTestSender(nil)
+		host := deliveryTestHost(ctx, run, sender)
+		host.deliveryBackoff = time.Hour
+		if err := host.registerDeliverySlice(); err != nil {
+			t.Fatalf("mount the delivery account on the state seam: %v", err)
+		}
+		for _, addr := range held {
+			commitSessionTurns(t, ctx, run, addr, "unscoped-held-"+string(addr.AgentID), 1)
+		}
+		identity := declareObligationTargeting(t, ctx, run, source, event.Address{SessionID: shared}, "unscoped-declaration", body)
+		return run, host, identity
+	}
+	refusal := func(t *testing.T, host *Host, identity string) {
+		t.Helper()
+		if state, known := host.deliveryStateOf(shared, identity); !known || state != deliveryStateRefused {
+			t.Fatalf("the unscoped delivery %s states (%q, %t), want the named refusal", identity, state, known)
+		}
+	}
+	owedAgents := func(t *testing.T, run *Run, addr event.Address, identity string) (int, []string, event.EventID) {
+		t.Helper()
+		key, filed, err := run.CheckpointSession(ctx, addr)
+		if err != nil || !filed {
+			t.Fatalf("file the checkpoint of %v = (%t, %v)", addr, filed, err)
+		}
+		var agents []string
+		if wire, carried := checkpointDeliveryOf(t, ctx, run, key); carried {
+			for _, owed := range wire.Owed {
+				if owed.Identity == identity {
+					agents = append(agents, owed.Agent)
+				}
+			}
+		}
+		return len(agents), agents, key
+	}
+
+	func(t *testing.T) {
+		run, host, identity := accept(t, t.TempDir(), first, second)
+		refusal(t, host, identity)
+		for _, addr := range []event.Address{first, second} {
+			if count, _, _ := owedAgents(t, run, addr, identity); count != 0 {
+				t.Fatalf("the checkpoint of %v owes the refused delivery %d time(s), want none", addr, count)
+			}
+		}
+		deliveryTestStopRetries(host)
+	}(t)
+	func(t *testing.T) {
+		root := t.TempDir()
+		run, host, identity := accept(t, root, first)
+		if state, known := host.deliveryStateOf(shared, identity); known && state == deliveryStateRefused {
+			t.Fatalf("the one candidate %v refused the delivery under the state %q", first, state)
+		}
+		count, agents, cut := owedAgents(t, run, first, identity)
+		if count != 1 || len(agents) != 1 || agents[0] != string(first.AgentID) {
+			t.Fatalf("the checkpoint of the one candidate owes the delivery %d time(s) under %v, want once under %s", count, agents, first.AgentID)
+		}
+		payload := deliverySlicePayloadOf(t, ctx, run, cut)
+		deliveryTestStopRetries(host)
+		endRun(t, run)
+
+		restarted := recoveryChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}))
+		t.Cleanup(func() { endRun(t, restarted) })
+		restarted.stopCheckpointFiler()
+		sender := newDeliveryTestSender(nil)
+		recovered := deliveryTestHost(ctx, restarted, sender)
+		if err := recovered.registerDeliverySlice(); err != nil {
+			t.Fatalf("mount the delivery account on the restarted state seam: %v", err)
+		}
+		if err := restarted.states.RestoreState(ctx, []event.CheckpointSlice{{Name: checkpointSliceDelivery, Payload: payload}}); err != nil {
+			t.Fatalf("restore the delivery of the one candidate: %v", err)
+		}
+		if err := recovered.restoreEventifiedDeliveries(ctx); err != nil {
+			t.Fatalf("restore the account the checkpoint states: %v", err)
+		}
+		if got := sender.attemptCount(body); got != 1 {
+			t.Fatalf("the restart asked the channel to take the unscoped body %d time(s), want the one send of one owner", got)
+		}
+		if state, known := recovered.deliveryStateOf(shared, identity); !known || state != deliveryStateSent {
+			t.Fatalf("the restart states %s = (%q, %t), want the receipt of its one send", identity, state, known)
+		}
+		deliveryTestStopRetries(recovered)
+		endRun(t, restarted)
+
+		third := recoveryChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}))
+		t.Cleanup(func() { endRun(t, third) })
+		third.stopCheckpointFiler()
+		again := newDeliveryTestSender(nil)
+		settled := deliveryTestHost(ctx, third, again)
+		if err := settled.registerDeliverySlice(); err != nil {
+			t.Fatalf("mount the delivery account of the third process: %v", err)
+		}
+		if err := settled.restorePendingDeliveries(ctx); err != nil {
+			t.Fatalf("restore the settled account: %v", err)
+		}
+		time.Sleep(150 * time.Millisecond)
+		if got := again.attemptCount(body); got != 0 {
+			t.Fatalf("the third process asked the channel to take the delivered body %d time(s), want none", got)
+		}
+		deliveryTestStopRetries(settled)
+	}(t)
+	func(t *testing.T) {
+		run, host, identity := accept(t, t.TempDir())
+		refusal(t, host, identity)
+		if count, _, _ := owedAgents(t, run, source, identity); count != 0 {
+			t.Fatalf("the checkpoint of the declaring chain owes the refused delivery %d time(s), want none", count)
+		}
+		deliveryTestStopRetries(host)
+	}(t)
+}
+
+// TestRecoveryKeepsUnansweredInput restores an actual owed driving fact by identity.
+func TestRecoveryKeepsUnansweredInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option { return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}) }
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-unanswered"}
+	source := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, source) })
+	source.stopCheckpointFiler()
+	const owed event.EventID = "unanswered-input"
+	commitWindowFact(t, ctx, source, addr, windowEvent(addr, string(owed), "inv-unanswered", "the question still needs an answer", event.TypeExternalInput))
+	if _, filed, err := source.CheckpointSession(ctx, addr); err != nil || !filed {
+		t.Fatalf("file the session cut = (%t, %v)", filed, err)
+	}
+	endRun(t, source)
+	booted := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, booted) })
+	booted.stopCheckpointFiler()
+	inputs := booted.restoredInputFacts(ctx, addr)
+	if len(inputs) != 1 || inputs[0].Key != owed || inputs[0].Type != event.TypeExternalInput {
+		t.Fatalf("the boot recovered inputs %+v, want the actual unanswered input %s", inputs, owed)
+	}
+}
+
+// TestSessionCheckpointWithoutRequiredStateIsRefused rejects a required event the chain states no entry for.
+func TestSessionCheckpointWithoutRequiredStateIsRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	run := recoveryChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()}))
+	t.Cleanup(func() { endRun(t, run) })
+	run.stopCheckpointFiler()
+	payload, err := json.Marshal(inputsSliceWire{Sessions: []inputsSliceSession{{Agent: "agent-a", Session: "session-missing-input", Inputs: []event.EventID{"missing-input"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.restoreInputsSlice(ctx, payload); err == nil {
+		t.Fatal("a required unanswered input was silently lost instead of refusing the checkpoint")
+	}
+}
+
+// TestSessionMaterialNamesRequiredFacts exposes the original input identity needed by the next recovery.
+func TestSessionMaterialNamesRequiredFacts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	run := recoveryChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()}))
+	t.Cleanup(func() { endRun(t, run) })
+	run.stopCheckpointFiler()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-material"}
+	const owed event.EventID = "material-input"
+	commitWindowFact(t, ctx, run, addr, windowEvent(addr, string(owed), "inv-material", "the input still owed", event.TypeExternalInput))
+	slices, err := run.states.SnapshotSessionState(ctx, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, slice := range slices {
+		if slice.Name != checkpointSliceInputs {
+			continue
+		}
+		var wire inputsSliceWire
+		if err := json.Unmarshal(slice.Payload, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if len(wire.Sessions) != 1 || len(wire.Sessions[0].Inputs) != 1 || wire.Sessions[0].Inputs[0] != owed {
+			t.Fatalf("the session material states %+v, want the original input identity %s", wire, owed)
+		}
+		return
+	}
+	t.Fatal("the session material has no owed-input slice")
+}
+
+// TestDeliveryMaterialNamesTheSettlementDependency keeps an owed body readable without a pin table.
+//   - the delivery material of a chain that still owes a body names the settlement fact that obligation stands at as its required fact
+//   - the retention of the chain keeps that fact, so the account reads back the state it owes instead of the chain keeping a registry beside it
+//   - negative: an obligation settled before the cut names no required fact, because the cut states its settlement
+//
+// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
+func TestDeliveryMaterialNamesTheSettlementDependency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option { return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}) }
+	run := windowChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, run) })
+	run.stopCheckpointFiler()
+	addr := deliveryTestAddress("session-settlement-material")
+	host := deliveryTestHost(ctx, run, newDeliveryTestSender(nil))
+	if err := host.registerDeliverySlice(); err != nil {
+		t.Fatalf("mount the delivery account on the state seam: %v", err)
+	}
+	owedIdentity := "delivery-settlement-owed"
+	owed := plugin.Delivery{Content: "the body the account still owes", Lineage: "user", Target: addr}
+	heldAt := time.Now().Add(-time.Minute).Round(time.Millisecond)
+	if err := host.writeDeliveryState(ctx, owedIdentity, owed, heldStateOf(deliveryReasonApproval), heldAt); err != nil {
+		t.Fatalf("state the owed obligation: %v", err)
+	}
+	host.parkHeld(owedIdentity, owed, heldAt)
+	settledIdentity := "delivery-settlement-settled"
+	if err := host.writeDeliveryState(ctx, settledIdentity, plugin.Delivery{Content: "the body already sent", Lineage: "user", Target: addr}, deliveryStateSent, time.Time{}); err != nil {
+		t.Fatalf("state the settled obligation: %v", err)
+	}
+	deliveryTestStopRetries(host)
+
+	slices, err := run.states.SnapshotSessionState(ctx, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settlement := deliverySettlementKey(owedIdentity, heldStateOf(deliveryReasonApproval))
+	found := false
+	for _, slice := range slices {
+		if slice.Name != checkpointSliceDelivery {
+			continue
+		}
+		found = true
+		if len(slice.RequiredFacts) != 1 || slice.RequiredFacts[0] != settlement {
+			t.Fatalf("the delivery material names the required facts %v, want the settlement fact %s of the obligation still owed", slice.RequiredFacts, settlement)
+		}
+	}
+	if !found {
+		t.Fatal("the session material has no delivery slice beside the owed obligation")
+	}
+
+	cut, filed, err := run.CheckpointSession(ctx, addr)
+	if err != nil || !filed || cut == "" {
+		t.Fatalf("file the session checkpoint = (%q, %t, %v), want a filed cut", cut, filed, err)
+	}
+	retention, err := run.SessionRetention(ctx, addr)
+	if err != nil {
+		t.Fatalf("read the retention of the chain: %v", err)
+	}
+	if !retention.Retains(settlement) {
+		t.Fatalf("the retention dropped the settlement fact %s the delivery account reads back", settlement)
+	}
+}
+
+// TestSessionRetentionKeepsRequiredFacts keeps the actual unread input, not an identity-only placeholder.
+//   - the chain folds, so its first original leg leaves the presentation while a later input stays unanswered
+//   - the session material names the owed round
+//   - the retention of the chain keeps it beside the checkpoint that states it and the fact committed past that checkpoint
+//   - negative: the leg the chain folded out of its presentation stands outside the retention
+//   - the effective event set is what the consumers read back and not the whole causal history
+//
+// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
+func TestSessionRetentionKeepsRequiredFacts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option { return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}) }
+	run := windowChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, run) })
+	run.stopCheckpointFiler()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-retained-input"}
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	const owed event.EventID = "retained-input"
+	const late event.EventID = "retained-past-cut"
+	folded := event.EventID(timeStampKey(base, addr, 0, 0))
+	commitWindowTurns(t, ctx, run, addr, 12)
+	if count := countFoldProducts(t, ctx, run); count == 0 {
+		t.Fatal("the fixture folded nothing, so no original leg left the presentation")
+	}
+	commitWindowFact(t, ctx, run, addr, windowEvent(addr, string(owed), "inv-retained", "the input that must stay readable", event.TypeExternalInput))
+	for _, key := range replayEntryKeysOfAddress(t, run, addr) {
+		if key == folded {
+			t.Fatalf("the folded leg %s is still a presented entry, so the fixture states no event a consumer stopped reading", folded)
+		}
+	}
+	cut, filed, err := run.CheckpointSession(ctx, addr)
+	if err != nil || !filed || cut == "" {
+		t.Fatalf("file the session checkpoint = (%q, %t, %v), want a filed cut", cut, filed, err)
+	}
+	commitWindowFact(t, ctx, run, addr, windowEvent(addr, string(late), "inv-retained-late", "the material committed past the cut", event.TypeThinkingPlan))
+
+	slices, err := run.states.SnapshotSessionState(ctx, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var required []event.EventID
+	for _, slice := range slices {
+		if slice.Name != checkpointSliceInputs {
+			continue
+		}
+		var wire inputsSliceWire
+		if err := json.Unmarshal(slice.Payload, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if len(wire.Sessions) != 1 || len(wire.Sessions[0].Inputs) != 1 || wire.Sessions[0].Inputs[0] != owed {
+			t.Fatalf("the retained session material states %+v, want the required input %s", wire, owed)
+		}
+		required = slice.RequiredFacts
+	}
+	if len(required) != 1 || required[0] != owed {
+		t.Fatalf("the session material names the required facts %v, want the owed round %s alone", required, owed)
+	}
+
+	retention, err := run.SessionRetention(ctx, addr)
+	if err != nil {
+		t.Fatalf("read the retention of the chain: %v", err)
+	}
+	if !retention.Retains(cut) {
+		t.Fatalf("the retention dropped the checkpoint %s that states the material", cut)
+	}
+	if !retention.Retains(owed) {
+		t.Fatalf("the retention dropped the owed input %s the next recovery reads back", owed)
+	}
+	if !retention.Retains(late) {
+		t.Fatalf("the retention dropped %s, the fact the chain committed past the cut", late)
+	}
+	if retention.Retains(folded) {
+		t.Fatalf("the retention kept the leg %s the chain folded out of its presentation, want the history alone", folded)
+	}
+	stored, err := run.CommittedEvent(ctx, owed)
+	if err != nil || stored.Type != event.TypeExternalInput {
+		t.Fatalf("the required input cannot be read: %v", err)
+	}
+}
+
+// TestTaskCheckpointDoesNotPinWholeHistory checks that task snapshots carry state rather than the causal event history.
+func TestTaskCheckpointDoesNotPinWholeHistory(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-task"}
+	payload, err := json.Marshal(task.RegistryCheckpoint{Tasks: []task.StatedTask{{
+		TaskID: "old-task", Spec: task.Spec{Source: addr}, Status: task.StatusRunning, Revision: 3,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(payload, []byte("input_events")) {
+		t.Fatalf("the task snapshot pins the causal input history: %s", payload)
+	}
+	var stated task.RegistryCheckpoint
+	if err := json.Unmarshal(payload, &stated); err != nil || len(stated.Tasks) != 1 || stated.Tasks[0].Spec.Source != addr {
+		t.Fatalf("the task snapshot lost its source or state: %+v, %v", stated, err)
+	}
 }
 
 // TestDeliverySettlementAndCheckpointConcurrent pins the consistent cut.
@@ -181,6 +688,9 @@ func TestDeliverySettlementAndCheckpointConcurrent(t *testing.T) {
 }
 
 // TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut pins that session cuts bound delivery replay without a framework cut.
+//   - The boundary is resolved per (partition, session) chain, so one chain's cut bounds no other chain and two sessions of one partition follow their own cuts
+//   - A chain beside a cut replays through that cut, and a sibling chain of the same partition stating no cut replays whole
+//   - The boundary of a boot is therefore a set of per-chain cuts, never one across-chain watermark
 //
 // 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut(t *testing.T) {
@@ -193,19 +703,17 @@ func TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut(t *testing.T) {
 			{partition: partition + 1, session: "session-other"}: {partition: 2, partition + 1: 7},
 		},
 	}
-	cut := run.deliveryReplayCut()
-	if cut == nil {
-		t.Fatal("a boot beside session cuts and no framework cut replayed the whole delivery history")
+	if run.pastReplayCut(anchorRef{partition: partition, seq: 3, session: addr.SessionID}, nil) {
+		t.Fatal("the delivery replay re-reads a fact the chain's own cut states")
 	}
-	if got, want := cut[partition], int64(2); got != want {
-		t.Fatalf("delivery replay cut at partition %d = %d, want the conservative minimum %d", partition, got, want)
+	if !run.pastReplayCut(anchorRef{partition: partition, seq: 4, session: addr.SessionID}, nil) {
+		t.Fatal("the delivery replay skips a fact past the chain's own cut: the boot owes the tail")
 	}
-	if got, want := cut[partition+1], int64(7); got != want {
-		t.Fatalf("delivery replay cut at partition %d = %d, want the conservative minimum %d", partition+1, got, want)
+	if !run.pastReplayCut(anchorRef{partition: partition, seq: 3, session: "session-uncovered"}, nil) {
+		t.Fatal("a session without its own cut is bounded delivery replay by another session's cut, want the whole history")
 	}
-	run.sites[event.Address{AgentID: "agent-b", SessionID: "session-uncovered"}] = true
-	if cut := run.deliveryReplayCut(); cut != nil {
-		t.Fatalf("a session without its own cut bounded delivery replay to %v, want the whole history", cut)
+	if !run.pastReplayCut(anchorRef{partition: partition + 32, seq: 1, session: addr.SessionID}, nil) {
+		t.Fatal("the delivery replay skips a fact of a partition no cut names, want every such fact read")
 	}
 }
 
@@ -263,6 +771,7 @@ func TestDeliverySliceStatesTheAccountUnderTheDeclarationLock(t *testing.T) {
 // TestCheckpointCarriesOpenObligationAcrossFold pins the embedded obligation.
 //   - the obligation still open when the chain folds is stated in the checkpoint with its body, target, lineage, hold and attempt
 //   - a restart discovers it and processes it exactly once, and a second restart finds it settled instead of owing it again
+//   - the cut of a still chain is held still, so the product the fold files is read from the active WAL and not from the history log
 //
 // 契约: docs/wiki/agent/event-flow.md#event-pipeline-atomic
 func TestCheckpointCarriesOpenObligationAcrossFold(t *testing.T) {
@@ -287,6 +796,7 @@ func TestCheckpointCarriesOpenObligationAcrossFold(t *testing.T) {
 	host.deliveryBackoff = time.Hour
 	host.retryConsumer().schedule(identity, delivery, 1)
 	deliveryTestStopRetries(host)
+	first.stopCheckpointFiler()
 	commitWindowTurns(t, ctx, first, addr, 12)
 	if count := countFoldProducts(t, ctx, first); count == 0 {
 		t.Fatal("the fixture folded nothing, so the open obligation was never carried across a fold")

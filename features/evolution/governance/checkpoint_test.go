@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -41,7 +42,7 @@ func newSliceLog() *sliceLog {
 }
 
 // Put stores one governance event under its key.
-func (l *sliceLog) Put(_ context.Context, key string, value []byte) error {
+func (l *sliceLog) Put(_ context.Context, _ durable.Scope, key string, value []byte) error {
 	l.mu.Lock()
 	parked := l.parked
 	l.mu.Unlock()
@@ -1628,7 +1629,7 @@ func newGoalWriteSeam() *goalWriteSeam {
 }
 
 // Put stages one governance event, or refuses the write of the armed leg.
-func (s *goalWriteSeam) Put(_ context.Context, key string, value []byte) error {
+func (s *goalWriteSeam) Put(_ context.Context, _ durable.Scope, key string, value []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.puts++

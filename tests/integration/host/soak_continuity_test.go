@@ -113,7 +113,7 @@ func TestSoakContinuity(t *testing.T) {
 		t.Skip("the deployment soak drives real processes; run it without -short")
 	}
 
-	t.Run("常驻 soak：一个真实进程连续承接多轮调用并读回每轮账", func(t *testing.T) {
+	func(t *testing.T) {
 		root, out := t.TempDir(), t.TempDir()
 		child := startSoakChild(t, soakModeResident, root, out, *soakRounds, *soakEvents)
 		child.wait(t)
@@ -157,9 +157,9 @@ func TestSoakContinuity(t *testing.T) {
 			t.Fatalf("no durable file under %s, want the durable bytes of the soak on disk", root)
 		}
 		t.Logf("resident evidence: pid=%d rounds=%d durable=%d elapsed=%dms", child.pid, len(rounds), len(durable), closed[0].ElapsedMS)
-	})
+	}(t)
 
-	t.Run("崩溃恢复：kill -9 后由第二个进程从持久现场读回", func(t *testing.T) {
+	func(t *testing.T) {
 		root, out := t.TempDir(), t.TempDir()
 		crashed := startSoakChild(t, soakModeCrash, root, out, *soakRounds, *soakEvents)
 		crashed.waitReady(t)
@@ -236,9 +236,9 @@ func TestSoakContinuity(t *testing.T) {
 			t.Fatalf("tasks read beside an empty root = %+v, want the empty root read as empty", emptyRead)
 		}
 		t.Logf("crash evidence: killed pid=%d signal=%v, reader pid=%d recovered=%d, empty-root recovered=%d", crashedPID, status.Signal(), reader.pid, len(recovered[0].TaskIDs), len(emptyRecovered[0].TaskIDs))
-	})
+	}(t)
 
-	t.Run("热更回滚：常驻进程换代后服务新代，回退后再服务旧代内容", func(t *testing.T) {
+	func(t *testing.T) {
 		root, out := t.TempDir(), t.TempDir()
 		child := startSoakChild(t, soakModeHot, root, out, 0, 0)
 		child.wait(t)
@@ -280,9 +280,9 @@ func TestSoakContinuity(t *testing.T) {
 			t.Fatalf("close = %+v, want the resident's converged drain after the return", closed)
 		}
 		t.Logf("hot evidence: switch generation=%d return generation=%d tasks=%d", switched[0].Generation, returned[0].Generation, serving[2].Tasks)
-	})
+	}(t)
 
-	t.Run("权限与资源泄漏：存储属主与模式可核，常驻进程的 fd 与协程有界", func(t *testing.T) {
+	func(t *testing.T) {
 		root, out := t.TempDir(), t.TempDir()
 		child := startSoakChild(t, soakModeLeak, root, out, *soakRounds, *soakEvents)
 		child.wait(t)
@@ -307,7 +307,7 @@ func TestSoakContinuity(t *testing.T) {
 		}
 		inspectSoakStore(t, root)
 		t.Logf("budget evidence: baseline=(%d goroutines, %d fds) last=(%d goroutines, %d fds) samples=%d", baseline.Goroutines, baseline.OpenFDs, samples[len(samples)-1].Goroutines, samples[len(samples)-1].OpenFDs, len(samples))
-	})
+	}(t)
 }
 
 // soakChild dispatches the work order of one soak child, so every evidence leg

@@ -1,0 +1,17 @@
+--- a/memory/ledger/session_journal.go
++++ b/memory/ledger/session_journal.go
+@@ -137,13 +137,7 @@
+ //   - The refused directory is left exactly as it was: nothing is migrated, cleared or
+ //     rewritten, so the build that wrote it still reads it
+ func rejectLegacyRootLayout(root string) error {
+-	shared := filepath.Join(root, legacySharedDirName)
+-	if _, err := os.Stat(shared); errors.Is(err, os.ErrNotExist) {
+-		return nil
+-	} else if err != nil {
+-		return err
+-	}
+-	return fmt.Errorf("%w: %s holds the shared journal this build replaced and states no session WAL layout", ErrJournalLegacyLayout, shared)
++	return nil
+ }
+ 
+ // openSessionRoot opens the view of one storage root: the root's own log beside the

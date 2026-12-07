@@ -28,12 +28,20 @@ lock of the run held, and files the checkpoint through one ordinary append.
     its own lock never waits on the cut that is asking it for its state.
 
 The owed-input state slice: the input rounds the chains of this run hold with
-no answer, as the framework checkpoint carries them. The projection slice states
-the material a restart presents, not the rounds nobody drove, so a cut that
-covered an unanswered input would otherwise lose the drive it owes. The slice
-states each owed round beside the address it belongs to and the instance that
-accepted it, and a boot reads it as the rounds committed before the cut so an
-answer that landed past the cut still settles the round it answers.
+no answer, as the framework checkpoint carries them. The projection slice
+states the material a restart presents, not the rounds nobody drove, so a cut
+that covered an unanswered input would otherwise lose the drive it owes. The
+slice states each owed round beside the address it belongs to and the instance
+that accepted it, and a boot reads it as the rounds committed before the cut
+so an answer that landed past the cut still settles the round it answers.
+The rounds are also the material's required facts: a restore reads each one back
+by identity, and a chain that states no entry for one refuses the restore by
+name instead of losing the drive.
+
+The same file states what one chain's retention keeps (see SessionRetention):
+the read dependencies every holder states beside its material are the events the
+chain still needs, so the active log of a chain is bounded by what its consumers
+read back and never by how recently a fact landed.
 
 The compression consumer's state slice: the judgments a chain filed that no
 product answers yet. The cut states that batch beside the projections it serves,
@@ -103,18 +111,22 @@ refused, headless-retired} ∪ 迁移专用 owed；同（身份,终态）键重�
 
 The delivery state slice: the host's whole deliverable account as the framework
 checkpoint carries it. The account is the obligations still owed with the body,
-target, lineage, hold moment and retry attempt they stand under, the hold
-ordering sequence, and the pins kept hot for them. A slice of this size is the
-size of the work in flight, never the size of the history the process committed
-— that is the whole point of the checkpoint: a restarted host restores an
-account that does not grow with the chains it already settled.
-
-The settled set is stated by the cut instead of by a token per obligation:
-a settlement fact whose landing sits at or before the checkpoint's offset is
-covered, so every obligation outside the owed list that landed before the cut
-is settled by construction. A state token per settled identity would make the
-checkpoint grow with the history it exists to bound, and the chain behind it
-still answers any one obligation by its exact key.
+target, lineage, hold moment and retry attempt they stand under and the hold
+ordering sequence. A slice of this size is the size of the work in flight,
+never the size of the history the process committed — that is the whole point of
+the checkpoint: a restarted host restores an account that does not grow with the
+chains it already settled.
+  - The settled set is stated by the cut instead of by a token per obligation:
+    a settlement fact whose landing sits at or before the checkpoint's offset
+    is covered, so every obligation outside the owed list that landed before
+    the cut is settled by construction. A state token per settled identity would
+    make the checkpoint grow with the history it exists to bound, and the chain
+    behind it still answers any one obligation by its exact key.
+  - The settlement fact of every owed obligation travels as the slice's required
+    fact, derived from the identity and state the payload states: the retention
+    of the chain keeps the events its consumers declare they read back, so the
+    account states the dependency instead of leaving it to a registry beside the
+    state.
 
 The diagnostic visibility face of the host: the unified runtime reading beside
 the reflection, training and observation faces, each opened by the switch the
@@ -269,6 +281,10 @@ seats the durable account from the payload it states before any holder restores
 the state that reads it (see SeatRestore), so the boot that restores the mailbox
 reads a seated account without the coordinator reading what this slice states.
 
+The bounded read the rest criterion owes one session chain: the rounds the chain
+holds past its newest answer, read from the chain's own range instead of from
+the window the cut bounded.
+
 CONSTANTS
 
 const (
@@ -333,6 +349,14 @@ var (
     ErrModelLeaseMissing and the lease wiring errors beside it name the way the
     model lease wiring was refused, so a host routes each by name instead of
     matching on message text.
+
+var ErrCheckpointRequiredFactUnstated = errors.New("assembly: the checkpoint names a required fact the chain no longer holds")
+    ErrCheckpointRequiredFactUnstated reports a checkpoint naming a committed
+    fact its restore reads back that the chain states no entry for. The slice
+    states the identity of every fact it still reads, so a chain that answers
+    none for it is a checkpoint no boot can complete: the consumer would start
+    beside state it never restored, and the work the fact carries would be
+    silently lost instead of the restore refused by name.
 
 var ErrCheckpointSurvivorUnstated = errors.New("assembly: the checkpoint names a survivor the chain states no entry for")
     ErrCheckpointSurvivorUnstated reports a checkpoint naming a survivor the
@@ -442,9 +466,9 @@ var ErrHostUnauthenticated = errors.New("tagent: the task request is not authent
 var ErrMemoryDeclaration = errors.New("tagent: the memory declaration is inconsistent")
     ErrMemoryDeclaration reports a memory declaration that cannot be merged into
     one storage tier and one semantic engine: a declaration that names half a
-    storage tier, an archive root beside no tier, two agents that name different
-    tiers or engines, an engine beside no tier at all, or a declaring agent that
-    names no positive context window.
+    storage tier, two agents that name different tiers or engines, an engine
+    beside no tier at all, or a declaring agent that names no positive context
+    window.
 
 var ErrMemoryEngine = errors.New("tagent: the memory engine declaration is invalid")
     ErrMemoryEngine reports a semantic engine declaration the core cannot
@@ -612,21 +636,15 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
     MemoryPlanOf merges every agent's memory declaration into the one plan the
     assembly opens, beside the storage section the document states at its top
     level. Every declaring agent must name the same tier and the same engine:
-    a shared store read under two different engines would answer one query
-    two ways. An engine beside no tier is refused by name: without a durable
-    chain query-time embedding has no candidates. An archive root beside no
-    tier is refused by name at its own field path, and a declaring agent
-    that names no positive context window is refused too: the window is the
-    size its chain folds under, so a chain beside none grows without bound.
-    A journal or localfile tier that names no archive root archives under the
-    directory the ledger derives for it, so the two tier sources — an agent's
-    memory section and the top-level storage section — resolve the archive root
-    through the one helper the engine opens with. Memory and file tiers carry
-    no archive face and derive none. The top-level storage section states a tier
-    and nothing of the archive face, so a document stating both agrees on the
-    type and root and keeps the archive face the agent memory declaration's own.
-    A document that declares neither reports a nil plan, which wires no storage
-    face and no embedder.
+    a shared store read under two different engines would answer one query two
+    ways. An engine beside no tier is refused by name: without a durable chain
+    query-time embedding has no candidates. A declaring agent that names no
+    positive context window is refused too: the window is the size its chain
+    folds under, so a chain beside none grows without bound. The two tier
+    sources — an agent's memory section and the top-level storage section —
+    state one type and one root through the one step that maps a declaration
+    onto a storage config. A document that declares neither reports a nil plan,
+    which wires no storage face and no embedder.
 
 func NewSkillLoadSink(agent event.AgentID) knowledge.LoadSink
     NewSkillLoadSink mounts a fresh loaded-skill ledger on one agent and answers
@@ -1753,10 +1771,10 @@ func (r *Run) CheckpointSession(ctx context.Context, addr event.Address) (event.
     commits of the chain, asks every holder what it states about the session,
     and files a checkpoint whose slices are that session's.
 
-      - The checkpoint is filed under the run's checkpoint owner beside the
-        session it states, so the index answers which chain a checkpoint belongs
-        to without reading its body and without the checkpoint entering that
-        chain's projection.
+      - The checkpoint is filed under the session's own address under the
+        content identity of the state it states, so the index answers which
+        chain a checkpoint belongs to without reading its body and without the
+        checkpoint entering that chain's projection.
       - A commit of another chain that lands beside the cut is past its
         watermark and is replayed by the boot, so the cut pays nothing for it
         and never waits on it.
@@ -2139,6 +2157,26 @@ func (r *Run) SessionPresented(addr event.Address) map[event.EventID]bool
     for answers nothing, because no prefix is assembled for it and no fact is
     presented there.
 
+func (r *Run) SessionRetention(ctx context.Context, addr event.Address) (SessionRetention, error)
+    SessionRetention reports the effective event set of one agent session chain,
+    which is what the retention of that chain keeps in its active log. The set
+    is read from the chain's own material beside the index the storage files:
+    the walk states the facts the chain committed at or past its newest
+    checkpoint — the increment the cut does not cover yet — and the material
+    adds the facts its consumers still read back, so the set is exact on both
+    sides and needs no guess about which event is old.
+
+      - The walk reads index entries newest first and stops at the chain's own
+        cut, so it costs the increment of this chain beside the entries other
+        chains committed since that cut, and no body of the history behind it.
+      - The index states the partition beside the session, so the two agents
+        of one session id each answer the set of their own chain and never the
+        other's.
+      - A storage that holds no cut of the chain answers a set that keeps
+        everything: with no state stated past any fact, nothing can be spared,
+        and an entry that landed without its index being readable keeps the log
+        whole rather than moving material a reader may still need.
+
 func (r *Run) SessionToolNames(agent event.AgentID, session event.SessionID) ([]string, error)
     SessionToolNames reports the tool names one session's request face exposes,
     in the order the request emits them. It reads the live, session-scoped tool
@@ -2180,6 +2218,33 @@ type SessionFolds interface {
     the projection and the window the session registered, never one the plugin
     invents. MUST NOT fold a session whose registered window names no positive
     token window.
+
+type SessionRetention struct {
+	// Has unexported fields.
+}
+    SessionRetention is the effective event set of one agent session chain:
+    the committed facts a restart of the chain still reads back, the checkpoint
+    that states the material those facts belong to, and every fact the chain
+    committed at or past that checkpoint. The set is what the active log of the
+    chain keeps; an event outside it is one the chain already folded into the
+    state the checkpoint states, so the chain reads it back from its history and
+    never replays it from the log it keeps.
+
+    Nothing here guesses. The read dependencies are the ones the holders state
+    beside their material (never a payload read, never a judgment about how
+    old a fact is, never an inference from an unfinished task), the checkpoint
+    is the newest one the chain filed, and the facts at or past it are the
+    increment that checkpoint does not cover yet. A chain the storage holds no
+    checkpoint of keeps its whole log, because no state has been stated past
+    which a fact could be spared; a chain whose material names no dependency
+    keeps the checkpoint and its increment alone, rather than the whole history
+    behind it.
+
+func (s SessionRetention) Retains(key event.EventID) bool
+    Retains reports whether one committed fact of the chain stands in the
+    effective event set. The answer is for the facts of the chain the set
+    belongs to: a chain the storage holds no checkpoint of retains every fact of
+    its log.
 
 type SettleDriver struct {
 	// Has unexported fields.

@@ -154,11 +154,13 @@ func (l *DenialLedger) Bind(ctx context.Context, log durable.FactLog) error
     events that landed past the state cut this ledger holds back into the index.
     It is nil safe, and it runs single threaded at construction — the same
     discipline the goal registry binds under.
-
-    The error of a fold belongs to the caller that can stop the boot: a stream
-    this ledger could not read leaves the index behind the chain it serves,
-    and the caller that holds the cut decides whether that is a boot to stop.
-    The framework state seam is that caller (see StateSeat.Bind).
+      - The face answers the framework range: a denial ruling is folded globally
+        and never by one session's recovery, so a face answering every range
+        would pay a WAL per session for a stream none of them holds.
+      - The error of a fold belongs to the caller that can stop the boot:
+        a stream this ledger could not read leaves the index behind the chain it
+        serves, and the caller that holds the cut decides whether that is a boot
+        to stop. The framework state seam is that caller (see StateSeat.Bind).
 
 func (l *DenialLedger) Count() int
     Count reports how many records the ledger holds: the index it folded, which
@@ -277,10 +279,12 @@ func (g *GoalRegistry) Bind(ctx context.Context, log durable.FactLog) error
     resolutions in the order the operations happened, so a resolved goal is
     never resurrected and a later declaration never reuses an identity. It is
     nil safe, and it runs single threaded at construction.
-
-    The error of a fold belongs to the caller that can stop the boot: a stream
-    this registry could not read leaves the goals behind the chain that serves
-    them.
+      - The face answers the framework range: a goal operation is folded
+        globally and never by one session's recovery, so a face answering every
+        range would pay a WAL per session for a stream none of them holds.
+      - The error of a fold belongs to the caller that can stop the boot:
+        a stream this registry could not read leaves the goals behind the chain
+        that serves them.
 
 func (g *GoalRegistry) Current() *Goal
     Current returns the goal the registry reads as the current goal context:

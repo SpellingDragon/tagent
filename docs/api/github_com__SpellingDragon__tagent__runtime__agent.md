@@ -962,6 +962,20 @@ type FactCommit func(evt event.Event) (event.EventID, error)
     MUST report a refused commit beside no identity, so the caller decides what
     a fact that never landed means.
 
+type FactCommitScoped func(evt event.Event, scope durable.Scope) (event.EventID, error)
+    FactCommitScoped is the commit face of the facts a producer outside
+    a dispatch files for an agent they speak about rather than inside:
+    the range such a fact belongs to is not the chain of the agent it names,
+    so the producer states it and this face carries it to the ledger unchanged.
+    A fact that belongs to no session chain — a configuration change of the
+    model, the binding or another dimension is folded by the global consumers of
+    the run — states the framework range here.
+
+    The redline list (2 rules): MUST land the fact under the range the caller
+    states, deriving none from the address it carries. MUST report a refused
+    commit beside no identity, so the caller decides what a fact that never
+    landed means.
+
 type FactPipelines func(agentID event.AgentID) (plugin.Pipeline, error)
     FactPipelines assembles the ordered plugin pipeline of one agent,
     so the After pass of a fact the loop commits outside a dispatch — the ready
@@ -1320,14 +1334,17 @@ func (w Loop) Begin(name string) func()
     that reports nothing, so a loop or a run without a ledger keeps running
     unregistered.
 
-func (l *Loop) CommitFactFor(ctx context.Context, agentID event.AgentID, evt event.Event) (event.EventID, error)
-    CommitFactFor commits one fact on behalf of the named agent and runs the
-    After pass of that fact, and reports the identity the fact committed under.
-    It is the same commit the loop's own production points use, exposed so a
-    producer outside a dispatch — the configuration source judging a model
-    replacement — lands its fact in the one ledger and is observed through the
-    faces of that agent's published generation exactly as the loop's own facts
-    are. An empty identity beside no error reports a loop beside no commit face,
+func (l *Loop) CommitFactFor(ctx context.Context, agentID event.AgentID, evt event.Event, scope durable.Scope) (event.EventID, error)
+    CommitFactFor commits one fact on behalf of the named agent under the range
+    the caller states and runs the After pass of that fact, and reports the
+    identity the fact committed under. It is exposed so a producer outside a
+    dispatch — the configuration source judging a model replacement — lands its
+    fact in the one ledger and is observed through the faces of that agent's
+    published generation exactly as the loop's own facts are. The range is
+    the caller's to state because the fact speaks about an agent and names no
+    session of its own: a configuration change is folded by the global consumers
+    of the run, so it states the framework range. An empty identity beside no
+    error reports a loop beside no commit face for the range the caller states,
     and a refused commit reports the failure beside no identity.
 
 func (l *Loop) InFlightModel(addr event.Address) (event.InvocationID, event.DecisionID, bool)
@@ -1390,6 +1407,14 @@ func (l *Loop) SetFactCommit(commit FactCommit)
     of the run and is observed back as it committed. A nil face keeps the loop
     committing nothing of its own. The setter is separate from the constructor
     so the declared construction shape of the loop stays as it is.
+
+func (l *Loop) SetFactCommitScoped(commit FactCommitScoped)
+    SetFactCommitScoped attaches the commit face the loop files the facts of a
+    caller-stated range through, so a producer outside a dispatch that commits
+    through CommitFactFor lands its fact in the one ledger and is observed back
+    as it committed. A nil face keeps that entry committing nothing. The setter
+    is separate from the constructor so the declared construction shape of the
+    loop stays as it is.
 
 func (l *Loop) SetFactPipelines(pipelines FactPipelines)
     SetFactPipelines attaches the pipeline face the After pass of a fact

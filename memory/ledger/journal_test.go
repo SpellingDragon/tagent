@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/SpellingDragon/tagent/api/durable"
 )
 
 const (
@@ -323,10 +325,10 @@ func TestJournalKVCommit(t *testing.T) {
 			t.Fatalf("open the journal tier: %v", err)
 		}
 		facts := TierFactLog(first)
-		if err := facts.Put(ctx, "tagent/task/v1/fact:task-tier", []byte("the committed task fact")); err != nil {
+		if err := facts.Put(ctx, durable.Framework(), "tagent/task/v1/fact:task-tier", []byte("the committed task fact")); err != nil {
 			t.Fatalf("commit one task fact through the tier: %v", err)
 		}
-		if err := facts.Put(ctx, "blob:empty-body", nil); err != nil {
+		if err := facts.Put(ctx, durable.Framework(), "blob:empty-body", nil); err != nil {
 			t.Fatalf("commit an empty body through the tier: %v", err)
 		}
 		if err := facts.Sync(ctx); err != nil {
@@ -397,7 +399,7 @@ func TestJournalKVCommit(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if !entry.IsDir() && entry.Name() == legacyShardFileName {
+			if !entry.IsDir() && entry.Name() == "snapshot.json" {
 				snapshots = append(snapshots, path)
 			}
 			return nil
@@ -429,7 +431,7 @@ func TestJournalRejectsLegacyLayout(t *testing.T) {
 
 	t.Run("legacy_dir_untouched_after_refusal", func(t *testing.T) {
 		dir := t.TempDir()
-		snapshot := filepath.Join(dir, "0", legacyShardFileName)
+		snapshot := filepath.Join(dir, "0", "snapshot.json")
 		if err := os.MkdirAll(filepath.Dir(snapshot), 0o755); err != nil {
 			t.Fatalf("seed the shard directory: %v", err)
 		}
@@ -458,7 +460,7 @@ func TestJournalRejectsLegacyLayout(t *testing.T) {
 	t.Run("tier_refuses_legacy_directory", func(t *testing.T) {
 		root := t.TempDir()
 		kvDir := filepath.Join(root, kvDirName)
-		snapshot := filepath.Join(kvDir, "0", legacyShardFileName)
+		snapshot := filepath.Join(kvDir, "0", "snapshot.json")
 		if err := os.MkdirAll(filepath.Dir(snapshot), 0o755); err != nil {
 			t.Fatalf("seed the retired shard directory: %v", err)
 		}
@@ -1082,12 +1084,13 @@ func TestAddressableIndexStatesADamagedStatementAgainFromTheLog(t *testing.T) {
 	ctx := context.Background()
 	seed := journalTestSeedStatedRoot(t, ctx)
 	files := addressableTestSnapshot(t, seed)
-	original, err := os.ReadFile(filepath.Join(seed, kvDirName, journalOrderFileName))
+	orderPath := filepath.Join(frameworkRangeDirName, journalOrderFileName)
+	original, err := os.ReadFile(filepath.Join(seed, orderPath))
 	if err != nil {
 		t.Fatalf("read the order file of the seeded root: %v", err)
 	}
 	damaged := journalTestSwappedOffsets(t, original)
-	state := addressableTestState(files, map[string][]byte{filepath.Join(kvDirName, journalOrderFileName): damaged})
+	state := addressableTestState(files, map[string][]byte{orderPath: damaged})
 	want := []string{"0:evt:00003=third", "0:idx:alpha=00001", "0:evt:00001=first"}
 
 	writing := t.TempDir()
@@ -1104,7 +1107,7 @@ func TestAddressableIndexStatesADamagedStatementAgainFromTheLog(t *testing.T) {
 	if err := written.Close(); err != nil {
 		t.Fatalf("close the writing view: %v", err)
 	}
-	stated, err := os.ReadFile(filepath.Join(writing, kvDirName, journalOrderFileName))
+	stated, err := os.ReadFile(filepath.Join(writing, orderPath))
 	if err != nil {
 		t.Fatalf("read the order file the writing view left: %v", err)
 	}
@@ -1124,12 +1127,12 @@ func TestAddressableIndexStatesADamagedStatementAgainFromTheLog(t *testing.T) {
 		t.Fatalf("the journal engine opened as %T, want the key-value view", reader)
 	}
 	journalTestRequireWalkAndPointReads(t, ctx, read, want)
-	assertWholeLogNotice(t, read, journalOrderFileName)
+	assertWholeLogNotice(t, journalTestFrameworkRange(t, ctx, read), journalOrderFileName)
 	if err := read.Close(); err != nil {
 		t.Fatalf("close the reading view: %v", err)
 	}
 	journalTestRequireSameFiles(t, before, journalTestRootState(t, reading))
-	kept, err := os.ReadFile(filepath.Join(reading, kvDirName, journalOrderFileName))
+	kept, err := os.ReadFile(filepath.Join(reading, orderPath))
 	if err != nil {
 		t.Fatalf("read the order file the reading view left: %v", err)
 	}
@@ -1996,7 +1999,7 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open the writing view: %v", err)
 		}
-		if err := writer.Commit(ctx, Batch{Puts: []Pair{
+		if err := writer.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{
 			{Key: "0:evt:00001", Value: []byte("first")},
 			{Key: "0:idx:alpha", Value: []byte("00001")},
 		}}); err != nil {
@@ -2018,7 +2021,8 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 		if !ok {
 			t.Fatalf("the journal engine opened as %T, want the key-value view", reader)
 		}
-		value, held, err := read.log.addr.read("0:evt:00001")
+		framework := journalTestFrameworkRange(t, ctx, read)
+		value, held, err := framework.log.addr.read("0:evt:00001")
 		if err != nil || !held || string(value) != "first" {
 			t.Fatalf("the reading view read %q (held=%v err=%v), want the committed bytes", value, held, err)
 		}
@@ -2026,7 +2030,7 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 			t.Fatalf("close the reading view: %v", err)
 		}
 		journalTestRequireSameFiles(t, before, journalTestRootState(t, root))
-		if got := read.log.addr.window.end - read.log.addr.valuesSize; got != 0 {
+		if got := framework.log.addr.window.end - framework.log.addr.valuesSize; got != 0 {
 			t.Fatalf("the settled root left a window of %d byte(s), want none: its writer stated every commit before it closed", got)
 		}
 	})
@@ -2041,7 +2045,7 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 		if !ok {
 			t.Fatalf("the journal engine opened as %T, want the key-value view", writer)
 		}
-		if err := writer.Commit(ctx, Batch{Puts: []Pair{
+		if err := writer.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{
 			{Key: "0:evt:00001", Value: []byte("first")},
 			{Key: "0:evt:00002", Value: []byte("second")},
 			{Key: "0:idx:alpha", Value: []byte("00001")},
@@ -2049,6 +2053,7 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 			t.Fatalf("commit three keys: %v", err)
 		}
 		if err := writer.Commit(ctx, Batch{
+			Owner:   durable.Framework(),
 			Puts:    []Pair{{Key: "0:evt:00003", Value: []byte("third")}},
 			Deletes: []string{"0:evt:00002"},
 		}); err != nil {
@@ -2063,23 +2068,25 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 		if !ok {
 			t.Fatalf("the journal engine opened as %T, want the key-value view", reader)
 		}
-		stated, windowEnd := read.log.addr.valuesSize, read.log.addr.window.end
+		framework := journalTestFrameworkRange(t, ctx, read)
+		writtenRange := journalTestFrameworkRange(t, ctx, written)
+		stated, windowEnd := framework.log.addr.valuesSize, framework.log.addr.window.end
 		if windowEnd <= stated {
 			t.Fatalf("the reading view found no window: the log reads to %d and the stated watermark is %d", windowEnd, stated)
 		}
-		if windowEnd != read.log.addr.log.size {
-			t.Fatalf("the window ends at %d, want the log's readable end %d", windowEnd, read.log.addr.log.size)
+		if windowEnd != framework.log.addr.log.size {
+			t.Fatalf("the window ends at %d, want the log's readable end %d", windowEnd, framework.log.addr.log.size)
 		}
-		if staged := written.log.addr.staged; staged >= journalIndexSyncBytes {
+		if staged := writtenRange.log.addr.staged; staged >= journalIndexSyncBytes {
 			t.Fatalf("the writer staged %d index byte(s) at the open, over the %d a statement budget covers", staged, journalIndexSyncBytes)
 		}
 		t.Logf("window: watermark %d, log end %d, %d journal byte(s) past the watermark, %d index byte(s) staged, committed %d key(s)",
-			stated, windowEnd, windowEnd-stated, written.log.addr.staged, len(read.log.addr.window.order))
+			stated, windowEnd, windowEnd-stated, writtenRange.log.addr.staged, len(framework.log.addr.window.order))
 		for _, key := range []string{"0:evt:00001", "0:evt:00003", "0:idx:alpha"} {
-			folded, named := read.log.addr.window.values[key]
+			folded, named := framework.log.addr.window.values[key]
 			span := spanOf(folded)
-			committed, committedHeld, commitErr := written.log.read(key)
-			reached, reachedHeld, readErr := read.log.addr.read(key)
+			committed, committedHeld, commitErr := writtenRange.log.read(key)
+			reached, reachedHeld, readErr := framework.log.addr.read(key)
 			if commitErr != nil || readErr != nil {
 				t.Fatalf("read %q: writer %v, reading view %v", key, commitErr, readErr)
 			}
@@ -2090,11 +2097,11 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 			if !named || span.Offset < stated {
 				t.Fatalf("%q sits at %d in the window, want a key the stated watermark %d leaves unstated", key, span.Offset, stated)
 			}
-			if !read.log.addr.stated(span) {
+			if !framework.log.addr.stated(span) {
 				t.Fatalf("%q states a span past the watermark %d that the reading view rejects, want the window's own end %d", key, stated, windowEnd)
 			}
 		}
-		if _, held, err := read.log.addr.read("0:evt:00002"); err != nil || held {
+		if _, held, err := framework.log.addr.read("0:evt:00002"); err != nil || held {
 			t.Fatalf("the deleted key reads held=%v (err=%v) through the reading view, want the tombstone its window states", held, err)
 		}
 		if err := read.Close(); err != nil {
@@ -2122,7 +2129,7 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 			for slot := 0; slot < 4; slot++ {
 				puts = append(puts, Pair{Key: fmt.Sprintf("0:idx:hist:%03d:%d", at, slot), Value: []byte("history")})
 			}
-			if err := writer.Commit(ctx, Batch{Puts: puts}); err != nil {
+			if err := writer.Commit(ctx, Batch{Owner: durable.Framework(), Puts: puts}); err != nil {
 				t.Fatalf("commit the %dth history record: %v", at, err)
 			}
 		}
@@ -2133,7 +2140,7 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 			for slot := 0; slot < 5; slot++ {
 				puts = append(puts, Pair{Key: fmt.Sprintf("0:evt:recent:%03d:%d", at, slot), Value: small})
 			}
-			if err := writer.Commit(ctx, Batch{Puts: puts}); err != nil {
+			if err := writer.Commit(ctx, Batch{Owner: durable.Framework(), Puts: puts}); err != nil {
 				t.Fatalf("commit the %dth recent record: %v", at, err)
 			}
 			if at%10 != 9 {
@@ -2147,16 +2154,18 @@ func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 			if !ok {
 				t.Fatalf("the journal engine opened as %T, want the key-value view", sampled)
 			}
-			if staged := written.log.addr.staged; staged >= journalIndexSyncBytes {
+			framework := journalTestFrameworkRange(t, ctx, view)
+			writtenRange := journalTestFrameworkRange(t, ctx, written)
+			if staged := writtenRange.log.addr.staged; staged >= journalIndexSyncBytes {
 				t.Fatalf("the writer staged %d index byte(s), over the %d one statement budget covers", staged, journalIndexSyncBytes)
 			}
-			window := view.log.addr.window.end - view.log.addr.valuesSize
+			window := framework.log.addr.window.end - framework.log.addr.valuesSize
 			if window > widest {
 				widest = window
 			}
 			measured++
 			t.Logf("window after %d recent commit(s) beside a %d byte history: watermark %d, log end %d, %d journal byte(s) past the watermark, %d index byte(s) staged, open read %d byte(s)",
-				at+1, written.log.size, view.log.addr.valuesSize, view.log.addr.window.end, window, written.log.addr.staged, view.log.addr.openBytes)
+				at+1, writtenRange.log.size, framework.log.addr.valuesSize, framework.log.addr.window.end, window, writtenRange.log.addr.staged, framework.log.addr.openBytes)
 			if err := view.Close(); err != nil {
 				t.Fatalf("close the reading view: %v", err)
 			}
@@ -2231,13 +2240,13 @@ func TestJournalReadViewAnswersTheLogBesideNoStatedIndex(t *testing.T) {
 
 	t.Run("table_of_another_version", func(t *testing.T) {
 		root := journalTestSeedStatedRoot(t, ctx)
-		journalTestStateAnotherVersion(t, filepath.Join(root, kvDirName))
+		journalTestStateAnotherVersion(t, filepath.Join(root, frameworkRangeDirName))
 		assertReadViewAnswersTheLog(t, ctx, root, held, journalSlotFileName)
 	})
 
 	t.Run("order_file_shorter_than_the_header_states", func(t *testing.T) {
 		root := journalTestSeedStatedRoot(t, ctx)
-		if err := os.Truncate(filepath.Join(root, kvDirName, journalOrderFileName), 0); err != nil {
+		if err := os.Truncate(filepath.Join(root, frameworkRangeDirName, journalOrderFileName), 0); err != nil {
 			t.Fatalf("discard the order file of %s: %v", root, err)
 		}
 		assertReadViewAnswersTheLog(t, ctx, root, held, journalOrderFileName)
@@ -2245,18 +2254,17 @@ func TestJournalReadViewAnswersTheLogBesideNoStatedIndex(t *testing.T) {
 
 	t.Run("damaged_frame_beside_an_unstated_index", func(t *testing.T) {
 		root := journalTestSeedStatedRoot(t, ctx)
-		kvDir := filepath.Join(root, kvDirName)
-		journalTestStateAnotherVersion(t, kvDir)
-		journalTestFlipLastByte(t, filepath.Join(kvDir, journalFileName))
-		if _, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root}); !errors.Is(err, ErrJournalCorrupt) {
+		rangeDir := filepath.Join(root, frameworkRangeDirName)
+		journalTestStateAnotherVersion(t, rangeDir)
+		journalTestFlipLastByte(t, filepath.Join(rangeDir, frameworkJournalFileName))
+		if err := journalTestOpenFrameworkRange(t, ctx, root); !errors.Is(err, ErrJournalCorrupt) {
 			t.Fatalf("the whole-log replay of a damaged log = %v, want the named corruption: the fallback checks every frame it reads", err)
 		}
 	})
 
 	t.Run("header_stating_bytes_the_log_lost", func(t *testing.T) {
 		root := journalTestSeedStatedRoot(t, ctx)
-		kvDir := filepath.Join(root, kvDirName)
-		logPath := filepath.Join(kvDir, journalFileName)
+		logPath := filepath.Join(root, frameworkRangeDirName, frameworkJournalFileName)
 		stat, err := os.Stat(logPath)
 		if err != nil {
 			t.Fatalf("state the log of %s: %v", root, err)
@@ -2264,12 +2272,44 @@ func TestJournalReadViewAnswersTheLogBesideNoStatedIndex(t *testing.T) {
 		if err := os.Truncate(logPath, stat.Size()-int64(len("third"))); err != nil {
 			t.Fatalf("cut the bytes the header covers: %v", err)
 		}
-		if _, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root}); !errors.Is(err, ErrJournalCorrupt) {
+		if err := journalTestOpenFrameworkRange(t, ctx, root); !errors.Is(err, ErrJournalCorrupt) {
 			t.Fatalf("the reading view of a log that lost the bytes its header states = %v, want the named corruption", err)
 		} else if !strings.Contains(err.Error(), "beside a header stating") {
 			t.Fatalf("the refusal = %v, want the header and the bytes it states named", err)
 		}
 	})
+}
+
+// journalTestOpenFrameworkRange opens the framework range of one root through the reading
+// view, which is the open that reads that range's log and index files, and answers the
+// refusal the open stated.
+func journalTestOpenFrameworkRange(t *testing.T, ctx context.Context, root string) error {
+	t.Helper()
+	reader, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root})
+	if err != nil {
+		t.Fatalf("open the reading view of %s: %v", root, err)
+	}
+	read, ok := reader.(*journalKV)
+	if !ok {
+		t.Fatalf("the journal engine opened as %T, want the key-value view", reader)
+	}
+	_, rangeErr := read.rangeView(ctx, frameworkRangeKey)
+	if err := read.Close(); err != nil {
+		t.Fatalf("close the reading view of %s: %v", root, err)
+	}
+	return rangeErr
+}
+
+// journalTestFrameworkRange answers the view of the framework range of one root view: the
+// range every fact the global consumers commit lands in, and the one whose log and index
+// files state those commits.
+func journalTestFrameworkRange(t *testing.T, ctx context.Context, view *journalKV) *journalKV {
+	t.Helper()
+	ranged, err := view.rangeView(ctx, frameworkRangeKey)
+	if err != nil {
+		t.Fatalf("open the framework range of %s: %v", view.root, err)
+	}
+	return ranged
 }
 
 // journalTestSeedStatedRoot commits the keys one degraded root holds through a writing view
@@ -2285,7 +2325,7 @@ func journalTestSeedStatedRoot(t *testing.T, ctx context.Context) string {
 	if !ok {
 		t.Fatalf("the journal engine opened as %T, want the key-value view", writer)
 	}
-	if err := written.Commit(ctx, Batch{Puts: []Pair{
+	if err := written.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{
 		{Key: "0:evt:00001", Value: []byte("first")},
 		{Key: "0:evt:00002", Value: []byte("second")},
 		{Key: "0:idx:alpha", Value: []byte("00001")},
@@ -2293,6 +2333,7 @@ func journalTestSeedStatedRoot(t *testing.T, ctx context.Context) string {
 		t.Fatalf("commit three keys: %v", err)
 	}
 	if err := written.Commit(ctx, Batch{
+		Owner:   durable.Framework(),
 		Puts:    []Pair{{Key: "0:evt:00003", Value: []byte("third")}},
 		Deletes: []string{"0:evt:00002"},
 	}); err != nil {
@@ -2375,13 +2416,14 @@ func assertReadViewAnswersTheLog(t *testing.T, ctx context.Context, root string,
 	if !ok {
 		t.Fatalf("the journal engine opened as %T, want the key-value view", reader)
 	}
+	framework := journalTestFrameworkRange(t, ctx, read)
 	for key, want := range held {
-		value, named, readErr := read.log.read(key)
+		value, named, readErr := framework.log.read(key)
 		if readErr != nil || !named || string(value) != want {
 			t.Fatalf("%q reads %q (held=%v err=%v) through the reading view, want the %q the log carries", key, value, named, readErr, want)
 		}
 	}
-	if _, named, err := read.log.read("0:evt:00002"); err != nil || named {
+	if _, named, err := framework.log.read("0:evt:00002"); err != nil || named {
 		t.Fatalf("the deleted key reads held=%v (err=%v) through the reading view, want the tombstone its log carries", named, err)
 	}
 	keys, err := read.Keys(ctx, "0:evt:")
@@ -2398,102 +2440,14 @@ func assertReadViewAnswersTheLog(t *testing.T, ctx context.Context, root string,
 	if len(namespaces) != 1 || namespaces[0] != "0" {
 		t.Fatalf("the reading view lists the namespaces %v, want the one its held keys carry", namespaces)
 	}
-	if end := read.log.addr.window.end; end != read.log.size {
-		t.Fatalf("the window of the reading view ends at %d, want the log's readable end %d", end, read.log.size)
+	if end := framework.log.addr.window.end; end != framework.log.size {
+		t.Fatalf("the window of the reading view ends at %d, want the log's readable end %d", end, framework.log.size)
 	}
-	assertWholeLogNotice(t, read, cause)
+	assertWholeLogNotice(t, framework, cause)
 	if err := read.Close(); err != nil {
 		t.Fatalf("close the reading view: %v", err)
 	}
 	journalTestRequireSameFiles(t, before, journalTestRootState(t, root))
-}
-
-// TestJournalWindowStaysWithinTheLogBudget pins that the log bytes an open replays stay within the log budget whatever a commit states.
-//   - a small key commit, a large value commit and a checkpoint shaped commit all state a watermark before the window passes the budget
-//   - every sample of a reading view holds a window within the budget, and the samples of the two accumulating loads hold one at all
-//   - the bytes the index files leave unstated are the bytes the log counter holds after every commit, so no append path drops them
-//   - the budget is the 65536 byte one the assembly's window bound restates, so a budget that moves leaves this anchor red
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestJournalWindowStaysWithinTheLogBudget(t *testing.T) {
-	ctx := context.Background()
-	if journalLogSyncBytes != 65536 {
-		t.Fatalf("the log budget stands at %d byte(s) beside the 65536 the assembly's window bound restates: a budget that moves must move the bound with it", journalLogSyncBytes)
-	}
-	cases := []struct {
-		// name is the commit shape this case drives.
-		name string
-		// commits is how many commits the shape states.
-		commits int
-		// keys is how many keys one commit of the shape states.
-		keys int
-		// value is how many value bytes each of those keys carries.
-		value int
-		// sample is the interval in commits at which a reading view states the window.
-		sample int
-		// accumulating reports whether the shape is one whose commits stage index bytes
-		// below the budget, so a sample must find a window rather than none.
-		accumulating bool
-	}{
-		{name: "five_key_commits", commits: 200, keys: 5, value: 40, sample: 20, accumulating: true},
-		{name: "a_large_value_commit", commits: 12, keys: 1, value: 300 << 10, sample: 1, accumulating: false},
-		{name: "checkpoint_shaped_commits", commits: 120, keys: 36, value: 56, sample: 10, accumulating: true},
-	}
-	for _, shape := range cases {
-		t.Run(shape.name, func(t *testing.T) {
-			root := t.TempDir()
-			writer, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
-			if err != nil {
-				t.Fatalf("open the writing view: %v", err)
-			}
-			written, ok := writer.(*journalKV)
-			if !ok {
-				t.Fatalf("the journal engine opened as %T, want the key-value view", writer)
-			}
-			payload := bytes.Repeat([]byte("v"), shape.value)
-			widest := int64(0)
-			for at := 0; at < shape.commits; at++ {
-				puts := make([]Pair, 0, shape.keys)
-				for slot := 0; slot < shape.keys; slot++ {
-					puts = append(puts, Pair{Key: fmt.Sprintf("0:evt:%05d:%02d", at, slot), Value: payload})
-				}
-				if err := writer.Commit(ctx, Batch{Puts: puts}); err != nil {
-					t.Fatalf("commit %d: %v", at, err)
-				}
-				unstated := written.log.size - written.log.addr.statedValuesSize
-				if staged := written.log.addr.stagedLog; staged != unstated {
-					t.Fatalf("the index files leave %d byte(s) unstated after commit %d and the log counter holds %d, want the same", unstated, at, staged)
-				}
-				if (at+1)%shape.sample != 0 {
-					continue
-				}
-				view, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root})
-				if err != nil {
-					t.Fatalf("open a reading view after commit %d: %v", at, err)
-				}
-				read, ok := view.(*journalKV)
-				if !ok {
-					t.Fatalf("the journal engine opened as %T, want the key-value view", view)
-				}
-				window := read.log.addr.window.end - read.log.addr.valuesSize
-				if window > journalLogSyncBytes {
-					t.Fatalf("the window holds %d byte(s) after %d commit(s), over the %d the log budget covers", window, at+1, journalLogSyncBytes)
-				}
-				if window > widest {
-					widest = window
-				}
-				if err := read.Close(); err != nil {
-					t.Fatalf("close the reading view: %v", err)
-				}
-			}
-			if shape.accumulating && widest == 0 {
-				t.Fatalf("no sample of %d commit(s) held a window, want a load whose commits stage index bytes below the budget sampled inside one", shape.commits)
-			}
-			if err := written.Close(); err != nil {
-				t.Fatalf("close the writing view: %v", err)
-			}
-		})
-	}
 }
 
 // TestJournalReadViewLeavesTheTornTailOfTheWriter pins that a view holding no write rights never cuts the tail a writer left half written.
@@ -3023,6 +2977,8 @@ func TestJournalReadPathsAnswerFromTheAddress(t *testing.T) {
 //   - a key listing reads the slot table alone, at the capacity times the stride
 //   - a root whose few keys are rewritten many times keeps the starting capacity
 //   - a point read pays a probe chain beside its value, a read view the header and the window
+//   - the commits name the framework scope, so the bytes the read view opens are the framework range's WAL
+//   - a root that committed no unscoped key files no log of its own, and a read of that range is the open this case measures
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressReadCostByKeyCount(t *testing.T) {
@@ -3133,7 +3089,7 @@ func TestAddressReadCostByKeyCount(t *testing.T) {
 			for slot := 0; slot < 16; slot++ {
 				puts = append(puts, Pair{Key: fmt.Sprintf("0:evt:%06d", round*16+slot), Value: body})
 			}
-			if err := written.Commit(context.Background(), Batch{Puts: puts}); err != nil {
+			if err := written.Commit(context.Background(), Batch{Owner: durable.Framework(), Puts: puts}); err != nil {
 				t.Fatalf("commit round %d: %v", round, err)
 			}
 		}
@@ -3149,16 +3105,17 @@ func TestAddressReadCostByKeyCount(t *testing.T) {
 			t.Fatalf("the journal engine opened as %T, want the key-value view", reader)
 		}
 		defer read.Close()
-		stat, err := os.Stat(filepath.Join(root, kvDirName, journalFileName))
+		ranged := journalTestFrameworkRange(t, context.Background(), read)
+		stat, err := os.Stat(ranged.log.path)
 		if err != nil {
-			t.Fatalf("stat the log of the root: %v", err)
+			t.Fatalf("stat the log of the framework range: %v", err)
 		}
 		t.Logf("read view of a %d byte log: open read %d byte(s), window %d byte(s)",
-			stat.Size(), read.log.addr.openBytes, read.log.addr.window.end-read.log.addr.valuesSize)
-		if window := read.log.addr.window.end - read.log.addr.valuesSize; window != 0 {
+			stat.Size(), ranged.log.addr.openBytes, ranged.log.addr.window.end-ranged.log.addr.valuesSize)
+		if window := ranged.log.addr.window.end - ranged.log.addr.valuesSize; window != 0 {
 			t.Fatalf("the settled root left a window of %d byte(s), want none", window)
 		}
-		if got := read.JournalBytesOpen(); got != 0 {
+		if got := ranged.JournalBytesOpen(); got != 0 {
 			t.Fatalf("the read view reports %d journal byte(s) open beside a %d byte log, want none beside a watermark at the log's end", got, stat.Size())
 		}
 	})
@@ -3566,167 +3523,4 @@ func TestCommitBarrierMeasurementNamesItsPhase(t *testing.T) {
 			t.Fatalf("the failed index barrier left the watermark at %d, want the %d it stated", after.statedSeq, before.statedSeq)
 		}
 	})
-}
-
-// TestExistingJournalSealsWholeAndMovesOnNextCheckpoint pins the root whose journal predates every cut.
-//   - the root first writes one open log of ordinary commits, with no sealed interval and no archive statement beside it
-//   - the first checkpoint batch seals that whole interval into one segment stating every commit the root wrote, and moves nothing
-//   - the second checkpoint batch moves the interval into the archive the root derives by default
-//   - the hot root keeps the newest sealed interval and its open log beside that statement
-//   - a store reopened on the same derivation reads the earliest key from the archive with the bytes its commit wrote
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestExistingJournalSealsWholeAndMovesOnNextCheckpoint(t *testing.T) {
-	ctx := context.Background()
-	root := filepath.Join(t.TempDir(), "store")
-	hotDir := filepath.Join(root, kvDirName)
-	archiveRoot := root + archiveDirSuffix
-	opened, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
-	if err != nil {
-		t.Fatalf("open the journal store over %s: %v", root, err)
-	}
-	store, ok := opened.(*journalKV)
-	if !ok {
-		t.Fatalf("the journal store opened as %T, want the journal view", opened)
-	}
-	t.Cleanup(func() { store.Close() })
-	if derived := filepath.Clean(store.archive.root); derived != filepath.Clean(archiveRoot) {
-		t.Fatalf("the store archives under %q, want the derived default %q", derived, archiveRoot)
-	}
-
-	writes := []Pair{
-		{Key: "1:evt:fact:earliest", Value: []byte("the earliest value")},
-		{Key: "1:evt:fact:middle", Value: []byte("the middle value")},
-		{Key: "1:evt:fact:latest", Value: []byte("the latest value")},
-	}
-	for _, put := range writes {
-		if err := store.Commit(ctx, Batch{Puts: []Pair{put}}); err != nil {
-			t.Fatalf("commit %q ahead of any cut: %v", put.Key, err)
-		}
-	}
-	if segments := readSealedSegmentsForTest(t, hotDir); len(segments) != 0 {
-		t.Fatalf("the root states %d sealed segment(s) ahead of its first cut, want the open log alone", len(segments))
-	}
-	if _, err := os.Stat(filepath.Join(hotDir, journalFileName)); err != nil {
-		t.Fatalf("the root holds no open log ahead of its first cut: %v", err)
-	}
-	if _, found, err := readArchiveManifest(archiveRoot); err != nil || found {
-		t.Fatalf("the archive states found=%v err=%v ahead of the first cut, want nothing moved", found, err)
-	}
-
-	firstCut := Pair{Key: "checkpoint:1:501", Value: []byte("cut one")}
-	if err := store.Commit(ctx, Batch{Puts: []Pair{firstCut}}); err != nil {
-		t.Fatalf("commit the first checkpoint: %v", err)
-	}
-	writes = append(writes, firstCut)
-	segments := readSealedSegmentsForTest(t, hotDir)
-	if len(segments) != 1 {
-		t.Fatalf("the first cut states %d sealed segment(s), want the one interval it closed", len(segments))
-	}
-	sealed := segments[0]
-	wantPath := filepath.Join(hotDir, journalSegmentDirName, journalSegmentNameOf(1))
-	if sealed.id != 1 || sealed.path != wantPath {
-		t.Fatalf("the first cut sealed id=%d at %q, want %q", sealed.id, sealed.path, wantPath)
-	}
-	if sealed.firstSeq != 1 || sealed.lastSeq != 4 {
-		t.Fatalf("the sealed interval spans the commits %d..%d, want the four the root wrote before the cut", sealed.firstSeq, sealed.lastSeq)
-	}
-	entries, err := sealedSegmentIndexOf(sealed)
-	if err != nil {
-		t.Fatalf("read the index of the sealed interval: %v", err)
-	}
-	for _, put := range writes {
-		if _, located := entries[put.Key]; !located {
-			t.Fatalf("the sealed interval locates no frame for %q, want every key the open log held", put.Key)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(hotDir, journalFileName)); err != nil {
-		t.Fatalf("the first cut left no open log beside its segment: %v", err)
-	}
-	if _, found, err := readArchiveManifest(archiveRoot); err != nil || found {
-		t.Fatalf("the first cut states found=%v err=%v in the archive, want the interval it closed left hot", found, err)
-	}
-	if names := sealedSegmentsOf(t, archiveRoot); len(names) != 0 {
-		t.Fatalf("the archive directory holds %v after the first cut, want nothing moved", names)
-	}
-
-	later := Pair{Key: "1:evt:fact:after", Value: []byte("the later value")}
-	if err := store.Commit(ctx, Batch{Puts: []Pair{later}}); err != nil {
-		t.Fatalf("commit %q after the first cut: %v", later.Key, err)
-	}
-	writes = append(writes, later)
-	secondCut := Pair{Key: "checkpoint:1:502", Value: []byte("cut two")}
-	if err := store.Commit(ctx, Batch{Puts: []Pair{secondCut}}); err != nil {
-		t.Fatalf("commit the second checkpoint: %v", err)
-	}
-	writes = append(writes, secondCut)
-	if names := sealedSegmentsOf(t, hotDir); len(names) != 1 || names[0] != journalSegmentNameOf(2) {
-		t.Fatalf("the hot root keeps %v, want the newest sealed interval alone", names)
-	}
-	hot := readSealedSegmentsForTest(t, hotDir)
-	if hot[0].id != 2 || hot[0].firstSeq != 5 || hot[0].lastSeq != 6 {
-		t.Fatalf("the hot interval is id=%d spanning %d..%d, want the commits the second cut closed",
-			hot[0].id, hot[0].firstSeq, hot[0].lastSeq)
-	}
-	if _, err := os.Stat(filepath.Join(hotDir, journalFileName)); err != nil {
-		t.Fatalf("the second cut left no open log beside its segment: %v", err)
-	}
-	manifest, found, err := readArchiveManifest(archiveRoot)
-	if err != nil || !found {
-		t.Fatalf("the second cut states found=%v err=%v in the archive, want the interval it moved", found, err)
-	}
-	if len(manifest.Segments) != 1 {
-		t.Fatalf("the archive states %d segment(s), want the one interval older than the newest cut", len(manifest.Segments))
-	}
-	moved := manifest.Segments[0]
-	if moved.SegmentID != journalSegmentLabelOf(1) {
-		t.Fatalf("the archive states segment %q, want the interval the first cut sealed", moved.SegmentID)
-	}
-	if moved.Cut.Partition != 1 || moved.Cut.Seq != 501 {
-		t.Fatalf("the archive states the cut partition=%d seq=%d, want the commit that sealed the interval",
-			moved.Cut.Partition, moved.Cut.Seq)
-	}
-	if moved.OffsetMap.FirstSeq != 1 || moved.OffsetMap.LastSeq != 4 {
-		t.Fatalf("the archive states the commits %d..%d, want the whole interval the open log held",
-			moved.OffsetMap.FirstSeq, moved.OffsetMap.LastSeq)
-	}
-	if _, err := os.Stat(archiveSegmentPathOf(archiveRoot, moved.SegmentID)); err != nil {
-		t.Fatalf("the archive states segment %q but holds no such file: %v", moved.SegmentID, err)
-	}
-	if names := sealedSegmentsOf(t, archiveRoot); len(names) != 1 || names[0] != journalSegmentNameOf(1) {
-		t.Fatalf("the archive directory holds %v, want the one segment the manifest states", names)
-	}
-	if value, held := readOne(t, store, writes[0].Key); !held || !bytes.Equal(value, writes[0].Value) {
-		t.Fatalf("the live read of %q = (%q, %t), want the bytes its commit wrote", writes[0].Key, value, held)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatalf("close the writer: %v", err)
-	}
-
-	reopened, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
-	if err != nil {
-		t.Fatalf("reopen the store on the derived archive root: %v", err)
-	}
-	view, ok := reopened.(*journalKV)
-	if !ok {
-		t.Fatalf("the reopened store is %T, want the journal view", reopened)
-	}
-	t.Cleanup(func() { view.Close() })
-	if derived := filepath.Clean(view.archive.root); derived != filepath.Clean(archiveRoot) {
-		t.Fatalf("the reopened store archives under %q, want the derived default %q", derived, archiveRoot)
-	}
-	view.mu.Lock()
-	_, resident := view.resident.get(writes[0].Key)
-	_, heldHot, hotErr := view.log.read(writes[0].Key)
-	view.mu.Unlock()
-	if resident || heldHot || hotErr != nil {
-		t.Fatalf("the reopened root holds %q resident=%t hot=%t err=%v, want it read from the moved interval",
-			writes[0].Key, resident, heldHot, hotErr)
-	}
-	for _, put := range writes {
-		value, held := readOne(t, reopened, put.Key)
-		if !held || !bytes.Equal(value, put.Value) {
-			t.Fatalf("the reopened read of %q = (%q, %t), want the bytes its commit wrote", put.Key, value, held)
-		}
-	}
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -320,6 +321,9 @@ func (s *FileSegmentStore) Load(ctx context.Context) error {
 		return err
 	}
 	if !seated {
+		if ranged, holds := s.kv.(rangedSeatSource); holds {
+			return s.loadRanges(ctx, ranged)
+		}
 		return s.rederive(ctx, seat, false)
 	}
 	s.mu.Lock()
@@ -328,6 +332,37 @@ func (s *FileSegmentStore) Load(ctx context.Context) error {
 	s.commitSeq = seat.CommitSeq
 	s.partitions = append([]int(nil), seat.Partitions...)
 	s.entriesRead = 0
+	return nil
+}
+
+// rangedSeatSource is the engine that holds one WAL per range: a root of ranges states the
+// count it publishes by the seat of each range, and states none beside no seat at all.
+type rangedSeatSource interface {
+	// aggregateSeat answers the seat every range of the root states, and whether any states one.
+	aggregateSeat(ctx context.Context) (storeSeat, bool, error)
+}
+
+// loadRanges states the count, the commit sequence and the partitions one root of ranges
+// publishes: the seat every range sums to.
+//   - A root whose ranges state no seat published no event family, so it answers no count, no commit sequence and no partition: the seat an event family travels in is the statement that commits it, and a frame that landed without one is half a fact the index behind it never published
+//   - The answer is stated from the seats alone, so an open reads one value per range and never an entry of the index behind them
+func (s *FileSegmentStore) loadRanges(ctx context.Context, ranged rangedSeatSource) error {
+	seat, stated, err := ranged.aggregateSeat(ctx)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entriesRead = 0
+	if !stated {
+		s.count = 0
+		s.commitSeq = 0
+		s.partitions = nil
+		return nil
+	}
+	s.count = seat.Count
+	s.commitSeq = seat.CommitSeq
+	s.partitions = append([]int(nil), seat.Partitions...)
 	return nil
 }
 
@@ -525,9 +560,33 @@ func (s *FileSegmentStore) publishedPositionLocked(ctx context.Context, key even
 
 // partitionPositionLocked answers the position of the published index entry one
 // partition files under key, and false beside an entry that partition does not
-// hold or one whose window meta does not publish. The caller holds the lock.
+// hold or one whose window meta does not publish.
+//   - The navigation a read answers is the index entry and the window meta the commit filed beside it; where those do not answer, the position is rebuilt from the committed statements of the range, so a damaged or withdrawn navigation entry is not answered as a fact the store never held
+//
+// The caller holds the lock.
 func (s *FileSegmentStore) partitionPositionLocked(ctx context.Context, partition int, key event.EventID) (indexPosition, bool, error) {
-	pairs, err := s.kv.Read(ctx, Fetch{Key: fmt.Sprintf("%d:%s%s", partition, segmentIndexPrefix, key)})
+	position, named, err := s.indexedPositionLocked(ctx, partition, key)
+	if err != nil {
+		return indexPosition{}, false, err
+	}
+	if named {
+		if published, held, err := s.publishedPosition(ctx, position); err != nil || held {
+			return published, held, err
+		}
+	}
+	return s.repairedPositionLocked(ctx, partition, key)
+}
+
+// segmentIndexKey names the identity index entry one partition files an event under.
+func segmentIndexKey(partition int, key event.EventID) string {
+	return fmt.Sprintf("%d:%s%s", partition, segmentIndexPrefix, key)
+}
+
+// indexedPositionLocked answers the position the index entry of one partition states for
+// key, without consulting the window meta, and false beside a key that partition states no
+// entry this build places. The caller holds the lock.
+func (s *FileSegmentStore) indexedPositionLocked(ctx context.Context, partition int, key event.EventID) (indexPosition, bool, error) {
+	pairs, err := s.kv.Read(ctx, Fetch{Key: segmentIndexKey(partition, key)})
 	if err != nil {
 		return indexPosition{}, false, err
 	}
@@ -535,10 +594,63 @@ func (s *FileSegmentStore) partitionPositionLocked(ctx context.Context, partitio
 		return indexPosition{}, false, nil
 	}
 	position, named := indexPositionOf(partition, pairs[0].Value)
-	if !named {
+	return position, named, nil
+}
+
+// repairedPositionLocked answers the position an identity's navigation states no entry for,
+// read from the committed statements of the range that owns it: the newest index entry
+// statement this build places, besides the statement the window meta carries.
+//   - The newest statement of an entry is read first and a later one only where it names no position this build places or withdraws the key, so a damaged navigation costs the statements behind it and never a table of every key the log holds
+//   - An identity no commit ever stated answers absence from one probe of the index, which is the answer the store owed it all along
+//   - A window whose meta the range states published the entry, and so does one whose meta a commit withdrew: the withdrawal states the navigation and never the fact. A window no commit ever stated publishes nothing, so an entry whose meta never arrived stays absent
+//
+// The caller holds the lock.
+func (s *FileSegmentStore) repairedPositionLocked(ctx context.Context, partition int, key event.EventID) (indexPosition, bool, error) {
+	order, holds := s.kv.(factStatementOrder)
+	if !holds {
 		return indexPosition{}, false, nil
 	}
-	return s.publishedPosition(ctx, position)
+	var found indexPosition
+	placed := false
+	if err := order.EachStatementNewestFirst(ctx, segmentIndexKey(partition, key), func(value []byte, deleted bool) (bool, error) {
+		if deleted {
+			return true, nil
+		}
+		position, named := indexPositionOf(partition, value)
+		if !named {
+			return true, nil
+		}
+		found, placed = position, true
+		return false, nil
+	}); err != nil {
+		return indexPosition{}, false, err
+	}
+	if !placed {
+		return indexPosition{}, false, nil
+	}
+	if published, held, err := s.publishedPosition(ctx, found); err != nil || held {
+		return published, held, err
+	}
+	withdrawn, err := s.windowMetaWithdrawn(ctx, order, found)
+	if err != nil || !withdrawn {
+		return indexPosition{}, false, err
+	}
+	return found, true, nil
+}
+
+// windowMetaWithdrawn reports whether a commit withdrew the window meta one position names,
+// which is the statement a published window leaves once a later commit of the navigation
+// deleted it. A window no commit ever stated answers false, so an entry whose meta never
+// arrived stays unpublished. The caller holds the lock.
+func (s *FileSegmentStore) windowMetaWithdrawn(ctx context.Context, order factStatementOrder, position indexPosition) (bool, error) {
+	withdrawn := false
+	if err := order.EachStatementNewestFirst(ctx, windowMetaKey(position.partition, position.window), func(_ []byte, deleted bool) (bool, error) {
+		withdrawn = deleted
+		return false, nil
+	}); err != nil {
+		return false, err
+	}
+	return withdrawn, nil
 }
 
 // publishedPosition answers position beside the window meta that publishes it: an
@@ -581,6 +693,7 @@ func segmentIndexEntry(key string) (int, event.EventID, bool) {
 //
 //   - A repeat of the committed record returns success without a second fact, other bytes under the same event key are refused, and a failed commit leaves nothing published.
 //   - A fact the store holds is a committed fact: committing it again answers as the duplicate it is, never as a second landing of one identity.
+//   - The batch states the framework range: one record names a partition, a window and a slot, and no owning agent, so the session range of a chain is not among the ranges this entry can state. A fact a session chain owns commits through CommitFact, which carries the scope of its reference owner.
 func (s *FileSegmentStore) StoreEvent(ctx context.Context, rec SegmentRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -600,7 +713,7 @@ func (s *FileSegmentStore) StoreEvent(ctx context.Context, rec SegmentRecord) er
 	if plan.duplicate {
 		return nil
 	}
-	if err := s.kv.Commit(ctx, Batch{Puts: plan.puts}); err != nil {
+	if err := s.kv.Commit(ctx, Batch{Owner: durable.Framework(), Puts: plan.puts}); err != nil {
 		return fmt.Errorf("%w: %w", ErrSegmentBarrier, err)
 	}
 	s.publishEventLocked(plan)
@@ -761,6 +874,11 @@ type FactCommit struct {
 	Ref OriginalRef
 	// Body is the original bytes the reference names.
 	Body []byte
+	// Scope names the range the fact lands in. The zero Scope derives it from
+	// Ref.Owner: a complete session address names that session, and an
+	// incomplete one is refused. A fact that belongs to no session states
+	// Framework() and its Ref.Owner names no session.
+	Scope durable.Scope
 }
 
 // FactCommitOutcome names what one whole-fact commit left in the store.
@@ -779,9 +897,33 @@ const (
 	FactRefused
 )
 
+// planBatch answers the one batch a commit lands: the pairs every plan states,
+// under the scope the caller names.
+//   - The scope is refused by name when it names no range or an incomplete session, so a fact whose range cannot be stated lands no key
+//   - A plan whose record names another session than the scope is refused as ErrBatchScopeMismatch, because one commit carries one range and a session's fact reaching the range of another is the ownership error the scope exists to name
+func planBatch(owner durable.Scope, plans ...*segmentEventPlan) (Batch, error) {
+	if err := owner.Validate(); err != nil {
+		return Batch{}, err
+	}
+	addr, sessionScoped := owner.Address()
+	batch := Batch{Owner: owner}
+	for _, plan := range plans {
+		if plan == nil {
+			continue
+		}
+		if held := plan.record.session; held != "" && (!sessionScoped || held != addr.SessionID) {
+			return Batch{}, fmt.Errorf("%w: the batch is %s and the record %s belongs to session %q",
+				ErrBatchScopeMismatch, owner, plan.record.EventKey, held)
+		}
+		batch.Puts = append(batch.Puts, plan.puts...)
+	}
+	return batch, nil
+}
+
 // CommitFact commits one fact of one tier as one unit: the original family and the
 // event family travel in one batch, so a reader meets the fact whole or not at all
 // and neither family ever stands committed beside the other missing.
+//   - The scope of the fact is the session of its reference owner, stated before any judgment runs: an owner that names no agent or no session is refused by name and lands no key, and a record carrying another session than that owner is refused the same way
 //   - The duplicate judgment of both families and the commit under it run in one critical section, and the storage root's exclusive write rights keep every other writer out of that section, so no two writers interleave the judgment and the landing of one fact
 //   - A fact the store already holds stays the fact it is: no key moves, no sequence slot is taken and the window meta is not refreshed
 //   - A refusal the engine decides before writing is reported as the refusal it is, never as an uncertain outcome the caller would re-read: the seam states that a commit returning an error published no part of its batch, so only ErrCommitUncertain leaves the caller a read to make, and every other failure names a fact that landed no key
@@ -804,6 +946,16 @@ func CommitFact(ctx context.Context, tier *Tier, fact FactCommit) (FactCommitOut
 	}
 	if fact.Ref.Key == "" {
 		return FactRefused, ErrKeyRequired
+	}
+	scope := fact.Scope
+	if scope.IsZero() {
+		scope = durable.Session(fact.Ref.Owner)
+	}
+	if err := scope.Validate(); err != nil {
+		return FactRefused, err
+	}
+	if err := scope.Matches(fact.Ref.Owner); err != nil {
+		return FactRefused, err
 	}
 	originals, ok := tier.Originals.(*kvOriginalStore)
 	if !ok {
@@ -829,11 +981,14 @@ func CommitFact(ctx context.Context, tier *Tier, fact FactCommit) (FactCommitOut
 	if err != nil {
 		return factCommitOutcomeOf(err), err
 	}
-	puts := append([]Pair{}, eventPlan.puts...)
-	if originalPlan != nil {
-		puts = append(puts, originalPlan.puts...)
+	batch, err := planBatch(scope, eventPlan)
+	if err != nil {
+		return factCommitOutcomeOf(err), err
 	}
-	if err := segments.kv.Commit(ctx, Batch{Puts: puts}); err != nil {
+	if originalPlan != nil {
+		batch.Puts = append(batch.Puts, originalPlan.puts...)
+	}
+	if err := segments.kv.Commit(ctx, batch); err != nil {
 		return factCommitOutcomeOfCommit(err), fmt.Errorf("%w: %w", ErrSegmentBarrier, err)
 	}
 	segments.publishEventLocked(eventPlan)
@@ -911,7 +1066,7 @@ func (s *FileSegmentStore) GetEventInPartition(ctx context.Context, key event.Ev
 // duplicate commit check: the hot cache first, then the persisted entry. The
 // caller holds the lock.
 func (s *FileSegmentStore) duplicateBodyLocked(ctx context.Context, key event.EventID, position indexPosition) ([]byte, bool, error) {
-	if !s.readsFromArchive(position) {
+	if !s.readsOutsideHot(position) {
 		if cached, held := s.cache.get(key); held {
 			return append([]byte(nil), cached.Body...), true, nil
 		}
@@ -919,27 +1074,28 @@ func (s *FileSegmentStore) duplicateBodyLocked(ctx context.Context, key event.Ev
 	return s.readBodyLocked(ctx, position)
 }
 
-// archiveReadSource reports whether one persisted key's hot slot is empty beside
-// an archive declaration, so archived bodies never enter the segment read cache.
-type archiveReadSource interface {
-	readsFromArchive(key string) bool
+// coldReadSource reports whether one persisted key is served from outside the hot
+// WALs a view states, so those bodies never enter the segment read cache.
+type coldReadSource interface {
+	readsOutsideHot(key string) bool
 }
 
-// readsFromArchive reports whether the persisted body at position comes from the
-// archive rather than a hot journal slot.
-func (s *FileSegmentStore) readsFromArchive(position indexPosition) bool {
-	source, ok := s.kv.(archiveReadSource)
-	return ok && source.readsFromArchive(segmentBodyKey(position))
+// readsOutsideHot reports whether the persisted body at position comes from outside the
+// hot WAL rather than a hot journal slot.
+func (s *FileSegmentStore) readsOutsideHot(position indexPosition) bool {
+	source, ok := s.kv.(coldReadSource)
+	return ok && source.readsOutsideHot(segmentBodyKey(position))
 }
 
 // storedAtLocked answers one event at a position the caller already resolved: the
 // body from the read cache, or the persisted entry the position names. An index
 // entry whose body cannot be read reports ErrSegmentBodyMissing, so a record the
-// index names is never published as an absent one. Archive-sourced bodies bypass
-// the cache on both hit and fill. The caller holds the lock.
+// index names is never published as an absent one. A body served from outside the hot
+// WAL — the session's history log — bypasses the cache on both hit and
+// fill. The caller holds the lock.
 func (s *FileSegmentStore) storedAtLocked(ctx context.Context, key event.EventID, position indexPosition) (StoredEvent, bool, error) {
-	fromArchive := s.readsFromArchive(position)
-	if !fromArchive {
+	fromOutsideHot := s.readsOutsideHot(position)
+	if !fromOutsideHot {
 		if cached, held := s.cache.get(key); held {
 			cached.Body = append([]byte(nil), cached.Body...)
 			return cached, true, nil
@@ -959,7 +1115,7 @@ func (s *FileSegmentStore) storedAtLocked(ctx context.Context, key event.EventID
 		Seq:         position.seq,
 		Body:        body,
 	}
-	if !fromArchive {
+	if !fromOutsideHot {
 		s.cache.put(stored)
 	}
 	return stored, true, nil
@@ -1199,43 +1355,64 @@ func (s *FileSegmentStore) EachIndexNewestFirst(ctx context.Context, visit func(
 	})
 }
 
+// EachHotIndexNewestFirstUntil streams the index of the records the active WALs state, in
+// commit order, newest commit first, and stops where the visit answers false: a boot names
+// the live statements of every range instead of the history a switch replaced.
+//
+// The order is the order EachIndexNewestFirstUntil states, over the entries this walk
+// names. A record leaves a WAL only behind a newer commit that replaced it, so the newest
+// statement of every key a range states stands in that range's WAL while the history behind
+// it carries the statements that statement replaced.
+//
+//   - The walk answers the material a boot reading the newest cut of each chain and the facts past it asks for: the retention of a switch keeps the cut's own record and every record that landed after it, so the newest cut of a chain and the work past it are hot whatever history the chain holds.
+//   - false is the stop and an error ends the walk as the failure it is, on the terms EachIndexNewestFirstUntil states.
+//   - An engine that states no hot order answers the whole index, which is the walk eachIndexEntryNewestFirst states: the absence of the order widens what a walk reads instead of narrowing what it answers, so a caller holding such an engine reads the live statements beside the history behind them.
+func (s *FileSegmentStore) EachHotIndexNewestFirstUntil(ctx context.Context, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error {
+	if keys, holds := s.kv.(indexHotKeyOrder); holds {
+		return s.walkNamedIndexValues(ctx, keys.eachHotCommittedNewestFirst, func(key event.EventID, position indexPosition) (bool, error) {
+			return visit(key, position.partition, position.seq, position.typ, position.session)
+		})
+	}
+	return s.eachIndexEntryNewestFirst(ctx, func(key event.EventID, position indexPosition) (bool, error) {
+		return visit(key, position.partition, position.seq, position.typ, position.session)
+	})
+}
+
+// EachHotIndexNewestFirst streams the hot index in commit order, newest commit first, and
+// names every entry the walk states: the visitor holds no stop of its own, on the terms
+// EachIndexNewestFirst states.
+func (s *FileSegmentStore) EachHotIndexNewestFirst(ctx context.Context, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) error) error {
+	return s.EachHotIndexNewestFirstUntil(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
+		if err := visit(key, partition, seq, typ, session); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
 // EachIndexNewestFirstFrom streams the full index from one key's commit.
 //   - The seek costs the key's commit and older records, not commits filed after it.
 //   - An unplaceable seek falls back to the full newest-first walk.
 func (s *FileSegmentStore) EachIndexNewestFirstFrom(ctx context.Context, from event.EventID, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error {
-	return s.eachIndexNewestFirstFrom(ctx, from, visit, false)
+	return s.eachIndexNewestFirstFrom(ctx, from, visit)
 }
 
-// EachIndexNewestFirstFromHot streams only the hot index from one key's commit.
-//   - Point lookups keep their bounded hot walk before falling back to identity reads.
+// EachIndexNewestFirstFromHot streams the index from one key's commit.
+//   - Point lookups keep their bounded walk before falling back to identity reads.
 func (s *FileSegmentStore) EachIndexNewestFirstFromHot(ctx context.Context, from event.EventID, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error {
-	return s.eachIndexNewestFirstFrom(ctx, from, visit, true)
+	return s.eachIndexNewestFirstFrom(ctx, from, visit)
 }
 
-func (s *FileSegmentStore) eachIndexNewestFirstFrom(ctx context.Context, from event.EventID, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error), hotOnly bool) error {
+func (s *FileSegmentStore) eachIndexNewestFirstFrom(ctx context.Context, from event.EventID, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error {
 	entryVisit := func(key event.EventID, position indexPosition) (bool, error) {
 		return visit(key, position.partition, position.seq, position.typ, position.session)
 	}
-	var seek commitOrderSeek
-	var walk func(context.Context, int64, func(string, []byte) (bool, error)) error
-	if hotOnly {
-		hot, holds := s.kv.(interface {
-			commitOrderSeek
-			EachHotCommittedNewestFirstFrom(context.Context, int64, func(string, []byte) (bool, error)) error
-		})
-		if !holds {
-			return s.eachIndexEntryNewestFirst(ctx, entryVisit)
-		}
-		seek = hot
-		walk = hot.EachHotCommittedNewestFirstFrom
-	} else {
-		ordered, holds := s.kv.(commitOrderSeek)
-		if !holds {
-			return s.eachIndexEntryNewestFirst(ctx, entryVisit)
-		}
-		seek = ordered
-		walk = ordered.EachCommittedNewestFirstFrom
+	ordered, holds := s.kv.(commitOrderSeek)
+	if !holds {
+		return s.eachIndexEntryNewestFirst(ctx, entryVisit)
 	}
+	seek := ordered
+	walk := ordered.EachCommittedNewestFirstFrom
 	lineEnd, named, err := s.indexEntrySeek(ctx, seek, from)
 	if err != nil {
 		return err
@@ -1276,14 +1453,23 @@ func (s *FileSegmentStore) indexEntrySeek(ctx context.Context, seek commitOrderS
 }
 
 // indexKeyOrder is one engine whose walk names the held keys newest commit first and
-// reads no hot value, so the store reads the value of the hot keys it names and never
-// the value of the event, window-meta, seat and original families committed beside them
-// in the hot order.
+// reads no value, so the store reads the value of the keys it names and never the value
+// of the event, window-meta, seat and original families committed beside them in the hot
+// order.
 //   - A walk that names keys alone is what holds the walk to the index family, because the engine cannot tell which key its caller wants a body of
-//   - A statement the archive states arrives beside the value its frame carries, and the store reads no second copy of a frame the walk already read
 type indexKeyOrder interface {
-	eachCommittedNewestFirst(ctx context.Context, visit func(key string, value []byte, carried bool) (bool, error)) error
+	eachCommittedNewestFirst(ctx context.Context, visit func(key string) (bool, error)) error
 }
+
+// indexHotKeyOrder is one engine whose walk names the held keys of its active WAL newest
+// commit first and reads no value, so a walk over the entries a range states now asks for
+// the hot order alone and pays no history log behind it.
+//   - A record leaves a WAL only behind a newer commit that replaced it, so the hot order names the newest statement of every key the range states: for a caller that reads the statements a range holds now it is a bound on what a walk reads and never a key that caller reads
+type indexHotKeyOrder interface {
+	eachHotCommittedNewestFirst(ctx context.Context, visit func(key string) (bool, error)) error
+}
+
+var _ indexHotKeyOrder = (*journalKV)(nil)
 
 // eachIndexEntryNewestFirst walks the published index in commit order, newest
 // first, and stops where visit answers false. The order is the one the engine's
@@ -1297,35 +1483,7 @@ type indexKeyOrder interface {
 //   - indexWalkVisits, indexWalkValueBytes and indexWalkValueReads count what the walk cost: the entries it named, and the values and bytes it read to name them.
 func (s *FileSegmentStore) eachIndexEntryNewestFirst(ctx context.Context, visit func(key event.EventID, position indexPosition) (bool, error)) error {
 	if keys, holds := s.kv.(indexKeyOrder); holds {
-		walked := map[event.EventID]struct{}{}
-		return keys.eachCommittedNewestFirst(ctx, func(rawKey string, value []byte, carried bool) (bool, error) {
-			partition, key, named := segmentIndexEntry(rawKey)
-			if !named {
-				return true, nil
-			}
-			if _, placed := walked[key]; placed {
-				return true, nil
-			}
-			if !carried {
-				pairs, err := s.kv.Read(ctx, Fetch{Key: rawKey})
-				if err != nil {
-					return false, err
-				}
-				if len(pairs) == 0 {
-					return false, fmt.Errorf("%w: the commit order named %s and the store holds no value for it", ErrJournalCorrupt, rawKey)
-				}
-				value = pairs[0].Value
-			}
-			s.indexWalkValueBytes.Add(int64(len(value)))
-			s.indexWalkValueReads.Add(1)
-			position, named := indexPositionOf(partition, value)
-			if !named {
-				return true, nil
-			}
-			walked[key] = struct{}{}
-			s.indexWalkVisits.Add(1)
-			return visit(key, position)
-		})
+		return s.walkNamedIndexValues(ctx, keys.eachCommittedNewestFirst, visit)
 	}
 	if ordered, holds := s.kv.(CommitOrder); holds {
 		return s.walkIndexValues(visit, func(step func(rawKey string, value []byte) (bool, error)) error {
@@ -1353,6 +1511,46 @@ func (s *FileSegmentStore) eachIndexEntryNewestFirst(ctx context.Context, visit 
 		}
 	}
 	return nil
+}
+
+// walkNamedIndexValues names the index entries one engine's key walk states, newest first,
+// and hands each one the position it filed: the body of every walk over the index family
+// that names keys alone, so the store reads the value of the index keys the walk names and
+// counts that cost instead of asking the engine to hand a value back.
+//   - A key the walk names twice is answered once, at the newest commit that named it
+//   - The walk reads the value of an index key and no value of another family, on the terms
+//     eachIndexEntryNewestFirst states
+func (s *FileSegmentStore) walkNamedIndexValues(ctx context.Context, order func(ctx context.Context, visit func(key string) (bool, error)) error, visit func(key event.EventID, position indexPosition) (bool, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	walked := map[event.EventID]struct{}{}
+	return order(ctx, func(rawKey string) (bool, error) {
+		partition, key, named := segmentIndexEntry(rawKey)
+		if !named {
+			return true, nil
+		}
+		if _, placed := walked[key]; placed {
+			return true, nil
+		}
+		pairs, err := s.kv.Read(ctx, Fetch{Key: rawKey})
+		if err != nil {
+			return false, err
+		}
+		if len(pairs) == 0 {
+			return false, fmt.Errorf("%w: the commit order named %s and the store holds no value for it", ErrJournalCorrupt, rawKey)
+		}
+		value := pairs[0].Value
+		s.indexWalkValueBytes.Add(int64(len(value)))
+		s.indexWalkValueReads.Add(1)
+		position, named := indexPositionOf(partition, value)
+		if !named {
+			return true, nil
+		}
+		walked[key] = struct{}{}
+		s.indexWalkVisits.Add(1)
+		return visit(key, position)
+	})
 }
 
 // walkIndexValues names the index entries one engine's commit-order walk states, newest

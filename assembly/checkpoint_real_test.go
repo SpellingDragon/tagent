@@ -2,8 +2,12 @@
 package assembly
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,6 +19,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
@@ -304,7 +309,9 @@ func TestFoldProductFilesOnlyTheSessionCut(t *testing.T) {
 //   - a store whose only checkpoint is a session cut answers no framework cut, so the lookup refuses the cut of one chain as the account of the run
 //   - that boot states no global offset, so the index walk of the run is never bounded by a cut of one chain
 //   - a store holding an older framework cut beside a newer session cut answers the framework cut, whose offset is the one the boot restores
-//   - negative: a lookup taking the newest checkpoint of the frozen type answers the session cut (the fixture states one newer than the framework's)
+//   - the chain's own WAL answers the session cut as its newest checkpoint
+//   - the run-level walk answers both cuts: the framework cut of the run beside the chain's own cut past it
+//   - negative: a lookup taking a chain's newest cut as the run's account answers the session cut (the fixture states one newer than the framework's)
 //   - consumer: the boot's own restoreNewestCheckpoint and the cut it hands the index walk
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
@@ -394,24 +401,31 @@ func TestFrameworkCheckpointDoesNotUseSessionCut(t *testing.T) {
 		}
 		defer tier.Close()
 		newest := ""
-		if err := tier.Segments.EachIndexNewestFirstUntil(ctx, func(key event.EventID, _ int, _ int64, typ string, _ event.SessionID) (bool, error) {
-			if typ == event.TypeCheckpoint {
+		if err := tier.Segments.EachIndexNewestFirstUntil(ctx, func(key event.EventID, _ int, _ int64, typ string, session event.SessionID) (bool, error) {
+			if typ == event.TypeCheckpoint && session == addr.SessionID {
 				newest = string(key)
 				return false, nil
 			}
 			return true, nil
 		}); err != nil {
-			t.Fatalf("read the newest checkpoint of the root: %v", err)
+			t.Fatalf("read the newest checkpoint of the chain %s: %v", addr.SessionID, err)
 		}
 		if newest != string(sessionCut) {
-			t.Fatalf("the newest checkpoint of the root is %q, want the session cut %q that supersedes the framework's", newest, sessionCut)
+			t.Fatalf("the newest checkpoint of the chain %s is %q, want the session cut %q that supersedes the framework's", addr.SessionID, newest, sessionCut)
 		}
 
 		boot := recoveryChainRun(t, ctx)
 		boot.stopCheckpointFiler()
-		_, framework, stated, err := newestCuts(ctx, tier)
+		chains, framework, stated, err := newestCuts(ctx, tier)
 		if err != nil {
 			t.Fatalf("read the newest cuts of the root: %v", err)
+		}
+		if framework.key != frameworkCut {
+			t.Fatalf("the run-level walk answers the cut %q, want the framework cut %q the fixture filed: a session cut states one chain", framework.key, frameworkCut)
+		}
+		own := slices.IndexFunc(chains, func(chain sessionCheckpointRef) bool { return chain.ref.key == sessionCut })
+		if own < 0 {
+			t.Fatalf("the chain-level walk answers %v, want the chain's own cut %q the fixture filed past the framework's", chains, sessionCut)
 		}
 		offset, held, err := boot.restoreNewestCheckpoint(ctx, tier, framework, stated, false)
 		if err != nil || !held {
@@ -485,6 +499,308 @@ func TestTwoSessionsRecoverAcrossSessionCheckpoint(t *testing.T) {
 		t.Fatalf("the boot presents %v for the chain beside, want the whole chain %v: the cut of the other chain bounds no material of this one", got, wantBeside)
 	}
 	endRun(t, booted)
+}
+
+// TestSessionRecoveryKeepsUncheckpointedSibling covers a session entirely older than another session's cut.
+//   - a chain that filed no cut states its unanswered input in its own WAL, and no checkpoint slice states it
+//   - the read is the derivation the consumer uses (restoredInputFacts + SessionFacts → PendingInputs, see runUnsettled.Unanswered)
+//   - the assertion is therefore that the owed drive is recoverable, not that an internal table happened to record it
+func TestSessionRecoveryKeepsUncheckpointedSibling(t *testing.T) {
+	for _, agentID := range []event.AgentID{"agent-a", "agent-b"} {
+		func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+			root := t.TempDir()
+			storage := func() Option {
+				return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
+			}
+			kept := event.Address{AgentID: "agent-a", SessionID: "session-newer-cut"}
+			beside := event.Address{AgentID: agentID, SessionID: "session-older-without-cut"}
+			const owed = event.EventID("older-session-owed")
+			source := recoveryChainRun(t, ctx, storage())
+			t.Cleanup(func() { endRun(t, source) })
+			source.stopCheckpointFiler()
+			commitSessionTurns(t, ctx, source, beside, "older-session", 2)
+			commitWindowFact(t, ctx, source, beside, windowEvent(beside, string(owed), "inv-older-owed", "the older session still needs an answer", event.TypeExternalInput))
+			commitSessionTurns(t, ctx, source, kept, "newer-session", 2)
+			cut, filed, err := source.CheckpointSession(ctx, kept)
+			if err != nil || !filed {
+				t.Fatalf("file the newer session cut = (%t, %v)", filed, err)
+			}
+			if cuts := filedCheckpoints(t, ctx, source); len(cuts) != 1 || cuts[0].Key != cut || cuts[0].Owner != kept {
+				t.Fatalf("the fixture holds cuts %v, want only the newer session cut %s", cuts, cut)
+			}
+			wantKept := replayEntryKeysOfAddress(t, source, kept)
+			wantBeside := replayEntryKeysOfAddress(t, source, beside)
+			endRun(t, source)
+
+			booted := recoveryChainRun(t, ctx, storage())
+			t.Cleanup(func() { endRun(t, booted) })
+			booted.stopCheckpointFiler()
+			if key, offset := booted.CheckpointFiled(); key != "" || len(offset) != 0 {
+				t.Fatalf("the boot states a framework cut %s at %v, want none", key, offset)
+			}
+			if _, err := booted.CommittedEvent(ctx, owed); err != nil {
+				t.Fatalf("read the older session's durable input: %v", err)
+			}
+			if !slices.Contains(booted.ActiveSessions(""), beside) {
+				t.Errorf("the boot lost the uncheckpointed session %v behind another session's cut", beside)
+			}
+			if got := replayEntryKeysOfAddress(t, booted, beside); !slices.Equal(got, wantBeside) {
+				t.Fatalf("the uncheckpointed session recovered %v, want its complete projection %v", got, wantBeside)
+			}
+			if got := replayEntryKeysOfAddress(t, booted, kept); !slices.Equal(got, wantKept) {
+				t.Fatalf("the checkpointed session recovered %v, want %v", got, wantKept)
+			}
+			recovered := booted.restoredInputFacts(ctx, beside)
+			recovered = append(recovered, booted.SessionFacts(beside)...)
+			if inputs := agent.PendingInputs(recovered); len(inputs) != 1 || inputs[0].Key != owed {
+				t.Fatalf("the older session recovered the owed rounds %v, want %s", inputs, owed)
+			}
+			commitSessionTurns(t, ctx, booted, beside, "older-session-after-restart", 1)
+			continued := replayEntryKeysOfAddress(t, booted, beside)
+			endRun(t, booted)
+
+			reopened := recoveryChainRun(t, ctx, storage())
+			t.Cleanup(func() { endRun(t, reopened) })
+			reopened.stopCheckpointFiler()
+			if got := replayEntryKeysOfAddress(t, reopened, beside); !slices.Equal(got, continued) {
+				t.Fatalf("the next boot recovered %v, want the continued session %v", got, continued)
+			}
+		}(t)
+	}
+}
+
+// TestSessionRecoveryDoesNotNeedFrameworkCheckpoint restores one chain without treating another chain's cut as global.
+//   - a session cut constrains the (agent, session) chain it belongs to and no other
+//   - a neighbour chain of the same partition that filed no cut is therefore not bounded by this one
+//   - the cut is resolved per chain, so this is stronger than one global watermark standing at nil
+func TestSessionRecoveryDoesNotNeedFrameworkCheckpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option { return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}) }
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-own-cut"}
+	source := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, source) })
+	source.stopCheckpointFiler()
+	commitSessionTurns(t, ctx, source, addr, "own-cut", 2)
+	if _, filed, err := source.CheckpointSession(ctx, addr); err != nil || !filed {
+		t.Fatalf("file the session cut = (%t, %v)", filed, err)
+	}
+	endRun(t, source)
+
+	booted := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, booted) })
+	booted.stopCheckpointFiler()
+	if key, offset := booted.CheckpointFiled(); key != "" || len(offset) != 0 {
+		t.Fatalf("the boot adopted the framework cut %s at %v, want none", key, offset)
+	}
+	chains, _, _, err := newestCuts(ctx, booted.tier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := booted.restoreSessionCheckpoints(ctx, booted.tier, chains); err != nil {
+		t.Fatal(err)
+	}
+	if cut := booted.checkpointCut(checkpointSliceProjection); cut != nil {
+		t.Fatalf("the boot bounds the index walk at %v, want no framework bound: a session cut states one chain", cut)
+	}
+	framework := booted.checkpointCut(checkpointSliceProjection)
+	partition := memory.PartitionIDFromName(string(addr.AgentID))
+	booted.mu.Lock()
+	own := booted.sessionCuts[anchorSlot{partition: partition, session: addr.SessionID}]
+	booted.mu.Unlock()
+	if len(own) == 0 || own[partition] == 0 {
+		t.Fatalf("the boot restored the chain's own cut %v, want the offset its checkpoint states for partition %d", own, partition)
+	}
+	if booted.pastReplayCut(anchorRef{partition: partition, seq: own[partition], session: addr.SessionID}, framework) {
+		t.Fatalf("the chain's own cut %v leaves its entry at that position owed, want the chain to replay only its tail", own)
+	}
+	if !booted.pastReplayCut(anchorRef{partition: partition, seq: own[partition], session: "session-beside-own-cut"}, framework) {
+		t.Fatalf("a chain beside the cut %v answers no whole WAL, want the cut of one chain to bound no other", own)
+	}
+}
+
+// sessionWALBodies reads the active WAL files under one root, so a check states
+// what the sessions still hold beside what left for the history.
+func sessionWALBodies(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	bodies := map[string][]byte{}
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || entry.Name() != "journal.log" {
+			return nil
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		bodies[path] = body
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return bodies
+}
+
+// sessionWALsHolding counts the active WAL files under one root that state one event key.
+func sessionWALsHolding(t *testing.T, root string, key event.EventID) int {
+	t.Helper()
+	held := 0
+	for _, body := range sessionWALBodies(t, root) {
+		if bytes.Contains(body, []byte(key)) {
+			held++
+		}
+	}
+	return held
+}
+
+// TestSessionWALConsumersRemainConnected drives the real commit, fold, checkpoint and reopen path.
+//   - the chain folds, so its first original leg leaves the presentation while a later input stays unanswered
+//   - across two checkpoints of the session, the owed input stays in the active WAL and the folded leg leaves every active WAL for the history
+//   - a later process reads the folded leg back by identity and recovers the projection and the owed input of the session
+func TestSessionWALConsumersRemainConnected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option { return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}) }
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-folded-required"}
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	const owed event.EventID = "unfinished-input"
+	folded := event.EventID(timeStampKey(base, addr, 0, 0))
+	source := windowChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, source) })
+	source.stopCheckpointFiler()
+	commitWindowTurns(t, ctx, source, addr, 12)
+	if count := countFoldProducts(t, ctx, source); count == 0 {
+		t.Fatal("the fixture folded nothing, so no original leg left the presentation")
+	}
+	commitWindowFact(t, ctx, source, addr, windowEvent(addr, string(owed), "inv-unfinished", "the work still owed", event.TypeExternalInput))
+	if keys := replayEntryKeysOfAddress(t, source, addr); slices.Contains(keys, folded) {
+		t.Fatalf("the folded leg %s is still a presented entry, so the fixture states no event a consumer stopped reading: %v", folded, keys)
+	}
+	want := replayEntryKeysOfAddress(t, source, addr)
+	for round := 0; round < 2; round++ {
+		if _, filed, err := source.CheckpointSession(ctx, addr); err != nil || !filed {
+			t.Fatalf("file the session checkpoint %d = (%t, %v)", round, filed, err)
+		}
+	}
+	endRun(t, source)
+
+	booted := windowChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, booted) })
+	booted.stopCheckpointFiler()
+	if got := sessionWALsHolding(t, root, owed); got != 1 {
+		t.Fatalf("the owed input %s stands in %d active WAL file(s), want the one of its session: a fact a consumer still reads left the active WAL", owed, got)
+	}
+	if got := sessionWALsHolding(t, root, folded); got != 0 {
+		t.Fatalf("the folded leg %s still stands in %d active WAL file(s), want the history alone", folded, got)
+	}
+	if _, err := booted.CommittedEvent(ctx, folded); err != nil {
+		t.Fatalf("the folded leg %s no longer reads back from the history: %v", folded, err)
+	}
+	if got := replayEntryKeysOfAddress(t, booted, addr); !slices.Equal(got, want) {
+		t.Fatalf("the real consumer recovered %v, want the presentation %v", got, want)
+	}
+	inputs := booted.restoredInputFacts(ctx, addr)
+	if len(inputs) != 1 || inputs[0].Key != owed {
+		t.Fatalf("the real consumer lost the unfinished input: %v", inputs)
+	}
+}
+
+// TestSiblingSessionsOfOneAgentFileDistinctCheckpoints requires two sessions of one agent to file a checkpoint each while the partition watermark stands still.
+//   - each checkpoint is its own fact under its own content identity
+//   - a later process reads both back, each stating the session it was filed under
+func TestSiblingSessionsOfOneAgentFileDistinctCheckpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option { return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}) }
+	a := event.Address{AgentID: "agent-a", SessionID: "session-sibling-a"}
+	b := event.Address{AgentID: "agent-a", SessionID: "session-sibling-b"}
+	if memory.PartitionIDFromName(string(a.AgentID)) != memory.PartitionIDFromName(string(b.AgentID)) {
+		t.Fatal("the two sessions of one agent fold into different partitions, so one watermark never stands between their checkpoints")
+	}
+	source := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, source) })
+	source.stopCheckpointFiler()
+	commitSessionTurns(t, ctx, source, a, "sibling-a", 2)
+	commitSessionTurns(t, ctx, source, b, "sibling-b", 2)
+	filed := map[event.Address]event.EventID{}
+	for _, addr := range []event.Address{a, b} {
+		key, cut, err := source.CheckpointSession(ctx, addr)
+		if err != nil || !cut {
+			t.Fatalf("file the checkpoint of %s beside its sibling = (%q, %t, %v), want its own filed fact", addr.SessionID, key, cut, err)
+		}
+		filed[addr] = key
+	}
+	if filed[a] == filed[b] {
+		t.Fatalf("the two sessions filed one checkpoint identity %s, want one fact each", filed[a])
+	}
+	endRun(t, source)
+
+	reopened := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, reopened) })
+	for addr, key := range filed {
+		stored, err := reopened.CommittedEvent(ctx, key)
+		if err != nil {
+			t.Fatalf("read the checkpoint %s of %s back: %v", key, addr.SessionID, err)
+		}
+		if stored.Owner != addr {
+			t.Fatalf("the checkpoint %s states the owner %v, want the session it was filed under %v", key, stored.Owner, addr)
+		}
+	}
+}
+
+// TestFrameworkWritesStayOutOfSessionWALs requires a framework fact to land in the framework range alone.
+//   - the configuration chain commits through the fact log of the run's tier
+//   - no session WAL holds a framework fact, and the framework write leaves every session WAL as it was
+//   - a later process loads the chain from its own range
+func TestFrameworkWritesStayOutOfSessionWALs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	storage := func() Option { return WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root}) }
+	run := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, run) })
+	run.stopCheckpointFiler()
+	commitSessionTurns(t, ctx, run, event.Address{AgentID: "agent-a", SessionID: "session-beside-config"}, "beside-config", 1)
+	chain := &configChain{}
+	chain.attach(ledger.TierFactLog(run.tier))
+	before := sessionWALBodies(t, root)
+	if len(before) == 0 {
+		t.Fatal("the root holds no session WAL beside the framework write")
+	}
+	if fact, err := chain.append(ctx, configFact{Kind: configDeclarationKind}); err != nil || fact.Seq == 0 {
+		t.Fatalf("commit the framework fact = (%+v, %v), want a numbered fact of the chain", fact, err)
+	}
+	after := sessionWALBodies(t, root)
+	for path, body := range after {
+		if bytes.Contains(body, []byte(configChainPrefix)) {
+			t.Fatalf("%s holds a framework fact beside session events, want the framework range alone", path)
+		}
+	}
+	for path, body := range before {
+		other, held := after[path]
+		if !held || sha256.Sum256(body) != sha256.Sum256(other) {
+			t.Fatalf("the framework write changed the session WAL %s (held=%t)", path, held)
+		}
+	}
+	endRun(t, run)
+
+	reopened := recoveryChainRun(t, ctx, storage())
+	t.Cleanup(func() { endRun(t, reopened) })
+	reader := &configChain{}
+	reader.attach(ledger.TierFactLog(reopened.tier))
+	if err := reader.load(ctx); err != nil {
+		t.Fatalf("load the configuration chain of the later process: %v", err)
+	}
+	if len(reader.facts) < 2 || reader.facts[len(reader.facts)-1].Kind != configDeclarationKind {
+		t.Fatalf("the later process loads %d fact(s), want the framework fact of the chain beside the one the boot files", len(reader.facts))
+	}
 }
 
 // TestSharedSessionAgentsRestoreTheirOwnCheckpoints pins the slot a session cut is restored by.

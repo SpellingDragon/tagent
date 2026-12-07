@@ -1,0 +1,21 @@
+--- a/assembly/read.go
++++ b/assembly/read.go
+@@ -136,17 +136,7 @@
+ 
+ // queryPartitionsOf resolves the authorized partition set before any body read.
+ func queryPartitionsOf(opts memory.QueryOptions) map[int]bool {
+-	partitions := map[int]bool{}
+-	if len(opts.PartitionIDs) > 0 {
+-		for _, partition := range opts.PartitionIDs {
+-			partitions[partition] = true
+-		}
+-		return partitions
+-	}
+-	if opts.PartitionID != 0 {
+-		partitions[opts.PartitionID] = true
+-	}
+-	return partitions
++	return map[int]bool{}
+ }
+ 
+ // ChainFailure names why the chain answers no readable event for one key: the

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -82,6 +83,19 @@ const (
 //   - the identity is read twice and the two answers are never one read: the first says whether the chain carried the fact before this commit looked.
 //   - the second is the record this commit's own write repeats; both reads stand before the ordered unit, so no fence serializes the lookups themselves.
 func (r *Run) commitFactChecked(ctx context.Context, evt event.Event) (event.EventID, error) {
+	return r.commitFactCheckedScoped(ctx, evt, durable.Scope{})
+}
+
+// commitFrameworkFactChecked commits one fact that belongs to the framework range:
+// the framework checkpoint names no session, so its scope is stated here instead of
+// being read out of an address that has none.
+func (r *Run) commitFrameworkFactChecked(ctx context.Context, evt event.Event) (event.EventID, error) {
+	return r.commitFactCheckedScoped(ctx, evt, durable.Framework())
+}
+
+// commitFactCheckedScoped commits one fact under the range the caller states; the
+// zero scope lets the ledger derive it from the original owner.
+func (r *Run) commitFactCheckedScoped(ctx context.Context, evt event.Event, scope durable.Scope) (event.EventID, error) {
 	if evt.Key == "" {
 		evt.Key = r.mintEventID()
 	}
@@ -113,7 +127,7 @@ func (r *Run) commitFactChecked(ctx context.Context, evt event.Event) (event.Eve
 	}
 	r.landing.Lock()
 	defer r.landing.Unlock()
-	outcome, err := r.persistFactOrdered(ctx, evt, stored, chainHolds)
+	outcome, err := r.persistFactOrdered(ctx, evt, stored, chainHolds, scope)
 	switch outcome {
 	case ledger.FactCommitted:
 	case ledger.FactAlreadyPresent:
@@ -291,7 +305,7 @@ func (r *Run) trimFactsLocked(session event.SessionID) {
 	if len(keys) == 0 {
 		return
 	}
-	cut := r.keepPinnedLocked(keys[:r.liveWindowCutLocked(keys, session)])
+	cut := keys[:r.liveWindowCutLocked(keys, session)]
 	if len(cut) == 0 {
 		return
 	}
@@ -370,7 +384,7 @@ func (r *Run) trimSeededFacts() {
 	}
 	dropped := make(map[event.EventID]struct{}, len(r.factOrder))
 	for session, keys := range chains {
-		cut := r.keepPinnedLocked(keys[:r.liveWindowCutLocked(keys, session)])
+		cut := keys[:r.liveWindowCutLocked(keys, session)]
 		for _, key := range cut {
 			dropped[key] = struct{}{}
 			delete(r.facts, key)
@@ -461,7 +475,7 @@ func (r *Run) compactFactOrderLocked(dropped map[event.EventID]struct{}) {
 //   - The tier commits one fact whole or not at all, so a refused commit leaves neither the body nor the record behind.
 //   - The answer is the store's own five-value outcome, handed on unwrapped: the entry that commits the fact classifies what the write left, instead of reading every refusal as one failure and every duplicate as one landing. `FactUncertain` answers a write whose durable outcome the store cannot name, which is neither the refusal nor the commitment the caller reads a position from.
 //   - The slot such a write may hold is spent, never handed out again: the sequence advances to the slot this write allocated, so the next fact or cut of the partition names a later one and a write that landed nothing leaves a hole no fact states. The answer stays the uncertainty it is, and the caller reads no landing from it.
-func (r *Run) persistFactOrdered(ctx context.Context, evt event.Event, stored ledger.StoredEvent, chainHolds bool) (ledger.FactCommitOutcome, error) {
+func (r *Run) persistFactOrdered(ctx context.Context, evt event.Event, stored ledger.StoredEvent, chainHolds bool, scope durable.Scope) (ledger.FactCommitOutcome, error) {
 	r.mu.Lock()
 	tier := r.tier
 	r.mu.Unlock()
@@ -500,6 +514,7 @@ func (r *Run) persistFactOrdered(ctx context.Context, evt event.Event, stored le
 		Record: record,
 		Ref:    body.Ref(),
 		Body:   []byte(body.Message.Content),
+		Scope:  scope,
 	})
 	switch outcome {
 	case ledger.FactCommitted:
@@ -967,8 +982,8 @@ func mappedEntryOf(evt event.Event) (replay.ProjectionEntry, bool) {
 // facts. Delivery accounting is not dialogue. A settlement fact is presented to
 // the model (the spec requires it), but it must not move the fold threshold, the
 // band ages or the segment boundaries a request reads — the tokens of an owed
-// receipt are not the tokens of a turn, and a held obligation pinned in the hot
-// window must not make the history fold sooner. The fold therefore judges and
+// receipt are not the tokens of a turn, and a held obligation's settlement fact
+// resident in the hot window must not make the history fold sooner. The fold therefore judges and
 // mints products on this accounting-free view, while the consumer applies the
 // products to the full projection, so the settlement lines stay visible where
 // they belong and nowhere count as conversation.

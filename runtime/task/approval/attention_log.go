@@ -10,6 +10,7 @@
 // - one fact is one key, so a repeated filing rewrites nothing and no sequence the stream skipped can sit beside it
 // - a write the store refused is named to the caller and at ERROR, and the fact it refused is not reported as durable
 // - a fold orders the stored facts by the landing stamp they carry, ties read by the identity, so a read never depends on the map the store answers in
+// - the face answers the framework range: the chain and the request records are folded globally and resolve no session address, so a face answering every range would pay a WAL per session for facts none of them holds
 //
 // The redline list (2 rules):
 // MUST refuse a stored pair whose body states another fact than its key names.
@@ -60,13 +61,17 @@ type approvalRequestRecord struct {
 // identity a registration answered with outlives the process instead of living in
 // the cut alone. A write the store refused is reported to the caller that
 // registered the request, and never as landed.
+//
+// The record belongs to the framework range: the approval account folds every
+// request globally and resolves an approver identity that carries no session
+// address, so no session's maintenance owns or rewrites it.
 func (a *ApprovalManager) storeRequestRecord(ctx context.Context, log durable.FactLog, asked string, req ApprovalRequest) error {
 	raw, err := json.Marshal(approvalRequestRecord{Asked: asked, Request: req})
 	if err != nil {
 		return fmt.Errorf("approval: render the request record %s: %w", asked, err)
 	}
 	key := approvalRequestKey(asked)
-	if err := log.Put(ctx, key, raw); err != nil {
+	if err := log.Put(ctx, durable.Framework(), key, raw); err != nil {
 		return fmt.Errorf("approval: write the request record %s: %w", key, err)
 	}
 	if err := log.Sync(ctx); err != nil {
@@ -290,15 +295,18 @@ func (l *attentionLedger) storeAttention(ctx context.Context, log durable.FactLo
 	return err
 }
 
-// putAttentionFact stages one fact and completes the barrier over it, naming the
-// leg that failed.
+// putAttentionFact stages one fact in the framework range and completes the
+// barrier over it, naming the leg that failed. The attention chain is folded
+// globally — a question, an answer and a clearance are read by every process that
+// asks what stands — so the fact lands where that fold reads and no session's
+// maintenance rewrites it.
 func (l *attentionLedger) putAttentionFact(ctx context.Context, log durable.FactLog, fact event.Event) error {
 	raw, err := json.Marshal(fact)
 	if err != nil {
 		return fmt.Errorf("approval: render the attention fact %s: %w", fact.Key, err)
 	}
 	key := factKey(fact.Key)
-	if err := log.Put(ctx, key, raw); err != nil {
+	if err := log.Put(ctx, durable.Framework(), key, raw); err != nil {
 		return fmt.Errorf("approval: write the attention fact %s: %w", key, err)
 	}
 	if err := log.Sync(ctx); err != nil {

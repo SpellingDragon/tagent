@@ -111,11 +111,8 @@ func NewDenialLedger() *DenialLedger {
 // that landed past the state cut this ledger holds back into the index. It is
 // nil safe, and it runs single threaded at construction — the same discipline
 // the goal registry binds under.
-//
-// The error of a fold belongs to the caller that can stop the boot: a stream this
-// ledger could not read leaves the index behind the chain it serves, and the
-// caller that holds the cut decides whether that is a boot to stop. The
-// framework state seam is that caller (see StateSeat.Bind).
+//   - The face answers the framework range: a denial ruling is folded globally and never by one session's recovery, so a face answering every range would pay a WAL per session for a stream none of them holds.
+//   - The error of a fold belongs to the caller that can stop the boot: a stream this ledger could not read leaves the index behind the chain it serves, and the caller that holds the cut decides whether that is a boot to stop. The framework state seam is that caller (see StateSeat.Bind).
 func (l *DenialLedger) Bind(ctx context.Context, log durable.FactLog) error {
 	if l == nil || log == nil {
 		return nil
@@ -586,11 +583,16 @@ func putGovernanceEvent(ctx context.Context, log durable.FactLog, key string, ev
 	return putGovernanceRaw(ctx, log, key, raw)
 }
 
-// putGovernanceRaw stages one rendered event and completes the barrier over it,
-// naming the leg that failed. The caller holds the bytes it compared against the
-// store, so the write commits exactly the body the identity judgment read.
+// putGovernanceRaw stages one rendered event in the framework range and completes
+// the barrier over it, naming the leg that failed. The caller holds the bytes it
+// compared against the store, so the write commits exactly the body the identity
+// judgment read.
+//
+// Governance is a global fold: a denial ruling or a goal operation is recovered by
+// the chain that folds every such event, never by one session's recovery, so no
+// session's maintenance may rewrite it. The framework range says exactly that.
 func putGovernanceRaw(ctx context.Context, log durable.FactLog, key string, raw []byte) (bool, error) {
-	if err := log.Put(ctx, key, raw); err != nil {
+	if err := log.Put(ctx, durable.Framework(), key, raw); err != nil {
 		return false, fmt.Errorf("governance: write the event at %s: %w", key, err)
 	}
 	if err := log.Sync(ctx); err != nil {

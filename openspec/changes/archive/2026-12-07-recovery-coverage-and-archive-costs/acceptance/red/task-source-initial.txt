@@ -1,0 +1,11 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./runtime/state ./memory/ledger -run "^TestTasksRestoreFromTheirSourceSession$|^TestTierFactsUsesTaskSourceSession$" -count=1 -json -timeout=400s 2>&1
+{"Time": "2026-12-05T17:22:50.28992+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestTierFactsUsesTaskSourceSession", "Output": "    tier_facts_test.go:47: two task sources produced 1 WAL file(s), want one per source session\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:22:50.315977+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestTierFactsUsesTaskSourceSession", "Elapsed": 0.06}
+{"Time": "2026-12-05T17:22:50.316528+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Elapsed": 0.237}
+{"Time": "2026-12-05T17:22:50.48774+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/runtime/state", "Test": "TestTasksRestoreFromTheirSourceSession", "Output": "    durable_test.go:55: the account holds 1 source-session task(s), want both independent tasks\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:22:50.487784+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/runtime/state", "Test": "TestTasksRestoreFromTheirSourceSession", "Elapsed": 0}
+{"Time": "2026-12-05T17:22:50.488629+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/runtime/state", "Elapsed": 0.409}
+
+0 passed, 2 failed
+EXIT=1

@@ -1,44 +1,26 @@
 # session-checkpoint-material Specification
 
 ## Purpose
-统一框架恢复的事实源与插件材料声明：checkpoint 在运行期以会话为触发与切面粒度、进程关闭另落 run 级收尾切面，framework 与会话切面各按自己的所有权恢复，经状态接缝的同一条 g(x) 派生路径恢复（运行期增量与回放重建一致），派生态以开放项加水位有界表达而不删除已提交事实；插件面以统一 `Material` 契约把时机与失败语义声明为策略，六端口仍是插件声明与分派的活契约，只声明端口的面经兼容读法取得其材料。
+统一框架恢复的事实源与插件材料声明：checkpoint 在运行期以完整 `(agent, session)` 为触发与切面粒度、进程关闭另落 run 级收尾切面，framework 与会话切面各按自己的所有权恢复，经状态接缝的同一条 g(x) 派生路径恢复（运行期增量与回放重建一致），派生态以开放项、必要读取依赖与覆盖范围表达而不删除已提交事实；插件面以统一 `Material` 契约把时机与失败语义声明为策略，六端口仍是插件声明与分派的活契约，只声明端口的面经兼容读法取得其材料。
 ## Requirements
+
 ### Requirement: checkpoint 协调者按会话触发并写该会话的派生态
 
-框架 SHALL 以会话为 checkpoint 的触发与切面粒度：运行期间只按折叠相关事件请求会话级切面——折叠判定成立、折叠产物落链——进程关闭时另落一条 run 级收尾切面，陈述任务、邮箱等只按 run 快照的切片 [C2]。折叠产物落链 MUST NOT 请求 run 级切面；实现 MUST NOT 持有按提交计数或按时间周期触发 checkpoint 的常量、配置键或字段，MUST NOT 把每条已提交事实当作一次触发。会话级切面 SHALL 只写该会话各消费者此刻的派生读态，SHALL NOT 为另一会话的状态付出读取或落链成本，SHALL NOT 推进任务账户的 quiet 标记（该标记只随 run 级切面落，任务账户的尾段以它为界，会话级切面之后的任务键仍由尾段回放覆盖）。已落链的 checkpoint 事实 SHALL 保持既有一身份一不可变事实与内容寻址校验；新建 checkpoint SHALL 以分区加该分区槽位的双段键命名（`checkpoint:<partition>:<partitionSeq>`），两分区可站在同一槽位而键不撞，键 SHALL 随该分区槽位单调。恢复 SHALL 按 framework 与会话切面的所有权分离规则读取切面并只重跑对应尾部，MUST NOT 因恢复而重放 observation 副作用。显式 `Run.CheckpointSession` 与 `Run.Checkpoint` 均为管理 API，不属于生产自动触发路径，MUST NOT 用于证明自动接线。
+框架 SHALL 以完整 `(agent, session)` 为 checkpoint 的触发、切面、保留与恢复单位：折叠判定、折叠产物、显式会话管理和关闭只驱动所属会话的 WAL 与切片。任务/委派按 `Spec.Source` 归源，邮箱/交付按 `Target` 归义务，其他会话的状态、quiet 标记与序号不得混入。真实全局治理和配置可另有独立收尾，不得复制到各会话。
 
-#### Scenario: 会话级切面只写本会话状态且恢复只重跑本会话尾部
+会话 checkpoint 的 `Key` SHALL 取其内容身份 `ID`，不得复用 agent 分区与槽位序号充当跨会话提交序。每会话的序号与水位只在该 WAL 内有效，恢复 SHALL 从自己的切片和增量重建，不触发 observation 副作用。`Run.Checkpoint` 只用于真实全局状态的管理，不得要求所有会话用一次全局快照才能恢复。
 
-- **WHEN** 会话 A 到达其 checkpoint 触发条件而会话 B 无新事实；进程重启后读取到会话 A 的最近会话 checkpoint 且存在独立 framework cut
-- **THEN** 落链的 checkpoint SHALL 只携带会话 A 的派生切片，读取与恢复成本 SHALL 不随会话 B 的历史增长
-- **AND** 会话 A SHALL 从自己的会话切面之后重跑 g(x)，其他会话按各自切面或无切面规则恢复
-- **AND** 该重建 SHALL 不触发送达、结算或冥想等 observation 副作用
+#### Scenario: 会话切面只写本会话状态 [C2] [C4] [C5]
 
-#### Scenario: 折叠产物只落会话级切面
+- **WHEN** A 到达折叠或关闭切点而 B 尚有未完成工作
+- **THEN** A 的 WAL 和切片只包含 A 的消费者状态，B 的文件与序号不变
+- **AND** B 重启后按自己的切片与增量恢复，不触发送达、结算或冥想副作用（`TestSessionRecoveryKeepsUncheckpointedSibling`）
 
-- **WHEN** 一次折叠产物落链
-- **THEN** 该会话链上 SHALL 只多一条会话级 checkpoint，SHALL NOT 多出 run 级 checkpoint
+#### Scenario: 会话内序号不冒充全局提交序 [C13]
 
-#### Scenario: 不折叠不切
-
-- **WHEN** 一个会话在 35 秒内持续提交事实，投影体积未达阈值，且进程未关闭
-- **THEN** 该会话链上 SHALL NOT 出现新的 checkpoint 事实
-
-#### Scenario: 显式管理切面不作自动证据
-
-- **WHEN** 测试或运维显式调用 `Run.CheckpointSession` 或 `Run.Checkpoint`
-- **THEN** 两次调用 SHALL 均只视为显式管理 API/filer 机制验证
-- **AND** 任一调用 SHALL NOT 用于证明折叠或关闭已自动接线
-
-#### Scenario: 节奏常量回潮被拒
-
-- **WHEN** 产品代码出现以提交条数或时间间隔决定 checkpoint 时机的常量或字段
-- **THEN** 对 Go 源码的节奏符号残留 grep SHALL 非零命中并使其验证命令失败
-
-#### Scenario: 关闭仍落最后一条
-
-- **WHEN** 进程在无任何折叠的情况下关闭
-- **THEN** 关闭路径 SHALL 落一条 run 级 checkpoint，陈述关闭定点处的状态
+- **WHEN** 同一 agent 的两个会话各自产生序号相同的 checkpoint
+- **THEN** 每个 checkpoint 以内容身份区分事实，不把分区槽位当作全局提交顺序
+- **AND** 两份 checkpoint 互不冲突、互不覆盖，键为内容身份而非分区槽位，重开后各自陈述其所属会话（`TestSessionCheckpointKeysCarryContentIdentity`、`TestSiblingSessionsOfOneAgentFileDistinctCheckpoints`）
 
 ### Requirement: 折叠判定成立即请求会话 checkpoint
 
@@ -57,92 +39,80 @@
 
 ### Requirement: framework 与会话切面恢复所有权分离
 
-framework checkpoint lookup SHALL 显式要求 `Owner.SessionID` 为空，MUST NOT 只按 `TypeCheckpoint` 取类型最新值 [C14]。只有 framework cut SHALL 设置全局 `checkpointOffset/checkpointSlices` 并约束全局索引回放上界。会话 checkpoint SHALL 只恢复该 partition+session 的切片，MUST NOT 设置全局 `checkpointOffset`；`restoreSessionCheckpoints` SHALL 按 partition+session 去重与确定排序，同一 session 跨 partition 的切面 MUST NOT 互相覆盖。没有 framework cut 时，`bootIndexWalk` SHALL 全量索引回放，MUST NOT 拿任一会话 cut 当全局上界。
+会话 checkpoint SHALL 只承载完整 `(agent, session)` 地址所属的消费者状态，MUST NOT 设置全局恢复上界、截断其他会话或要求其他会话的 checkpoint 作为恢复前提。正常恢复 SHALL 从该会话自己的 WAL 装载切片与增量；无本会话 checkpoint 时按该会话的完整 WAL 重建，缺必需切片或原事件 SHALL 具名拒绝或受控重建，MUST NOT 按空态启动。真实全局的治理与配置恢复保持独立，不复制为会话切片。
 
-#### Scenario: framework lookup 忽略会话切面且不提升为全局上界
+#### Scenario: 没有全局 framework 切点也不截断旧会话 [C2] [C4]
 
-- **WHEN** 日志中最新 checkpoint 是会话 A 的会话级切面，而没有任何空 session 的 framework cut，且运行中先经历若干次折叠后崩溃
-- **THEN** framework lookup SHALL 忽略这些会话级切面并回答无 framework cut；无 framework cut 时索引 SHALL 全量回放，启动 MUST NOT 把会话 A 的 offset 写成全局 offset（`TestFrameworkCheckpointDoesNotUseSessionCut`）
-- **AND** 折叠后提交的任务键 SHALL 全部在场，任务切片不在会话切面中时任务账户 SHALL 整日志加载，MUST NOT 以空切片起算
-- **AND** 恢复任意 partition+session 的会话 checkpoint SHALL 只 seat 本会话切片，全局 `checkpointOffset` SHALL 保持不变，除非同一恢复读取的是空 session 的 framework cut
+- **WHEN** B 无切点且全部事实早于 A 的会话切点，进程异常退出
+- **THEN** B 的投影、活动身份、未完输入与后续写 SHALL 完整恢复，A 的切点不约束 B 的范围
+- **AND** 同一持久历史在遍历顺序变化时得到同一状态（`TestSessionRecoveryKeepsUncheckpointedSibling`）
 
-#### Scenario: 两会话与同 session 两 agent 各恢复自己的切面
+#### Scenario: 必要状态缺失不按空态启动 [C5]
 
-- **WHEN** 会话 A 有会话 checkpoint，会话 B 在切面前后均有事实，进程非正常关闭且无 framework cut；agent X 与 agent Y 共享同一 session 而分属不同 partition，各自持有自己的最新会话切面，进程非正常关闭后重开
-- **THEN** 会话 A SHALL 从自己的会话切面恢复，会话 B SHALL 从全量索引回放，B 在 A 切面之前提交的事实 SHALL 仍在场，MUST NOT 被全局上界截掉（`TestTwoSessionsRecoverAcrossSessionCheckpoint`）
-- **AND** agent X 与 agent Y 的 projection、inputs、compress 切片 SHALL 各自从自己的最新切面恢复，任一方 SHALL NOT 覆盖或顶替另一方的切面，恢复顺序 SHALL 按 partition 后 session 确定（`TestSharedSessionAgentsRestoreTheirOwnCheckpoints`）
+- **WHEN** 一个已收缩会话缺必要切片或其声明依赖的原事件
+- **THEN** 启动 SHALL 具名拒绝或执行具名历史重建，不把残余事件当作完整历史（`TestSessionCheckpointWithoutRequiredStateIsRefused`）
 
 ### Requirement: 折叠链按完整地址确权
 
-fact→fold/checkpoint 链路 SHALL 携带完整 `event.Address` [C15]。`SessionFolds.SessionOf` 与 `compressSessionSource.SessionOf` SHALL 返回完整地址，`ProjectionOf`、`FileCompressRequest`、`RequestCheckpoint`、`CompressionConsumer.Execute`、`compressProductStore.FileCompressProduct`/`HoldsCompressProduct`、`Run.fileCompressProduct`/`holdsCompressProduct`、`summaryGists.SummaryGist`、`StateRegistry.SnapshotSessionState` 与 `sessionSnapshotter` SHALL 收完整地址。notice 读面 SHALL 同按完整地址：`NoticeFeed` 的 `RequestChain` SHALL 携带完整 `Address`，loop 以 `inv.Address` 构造，`noticeProjection.NoticeBoundary`/`NoticesFrom` SHALL 按该地址解析 scoped 投影，MUST NOT 按裸 session 取 agent 序最小者的投影（notice 边界与 notice 事实是模型可见读面）。`CheckpointSession` 的 owner 与 partition SHALL 使用 `addr.AgentID`。`commitFence` 与 `CheckpointSession` 的安静点等待 SHALL 按完整地址，MUST NOT 因同 session 的另一 agent 在途提交而扩大。`projectionStateSlice`/`projectionSliceOf`、`inputsStateSlice`/`pendingInputsSliceOf`、`deliveryStateSlice`/`deliverySliceOf`、`compressStateSlice`/`compressSliceOf` SHALL 按完整地址过滤；compress consumer judgments/pending 与 compress checkpoint wire SHALL 按地址保存，`compressSliceSession` SHALL 增 `agent` 并保留 `session`，新 snapshot SHALL 写 agent。全部生产消费者迁移后 MUST NOT 保留 `agentOfSessionLocked`。
-
-恢复旧 compress slice 缺 `agent` 时，SHALL 只从持久证据归属：会话 checkpoint 使用其 `Owner.AgentID`，framework checkpoint 使用同一 checkpoint 的 projection slice 中该 session 的 agent 映射。两种映射都 MUST 唯一且 session 一致；零个、多个或冲突时 SHALL 返回具名 `ErrCheckpointUnreadable` 并拒 boot，MUST NOT 猜最小 agent。归一化 SHALL 在 assembly 的 checkpoint 恢复路径、`StateRegistry.RestoreState` 之前完成，state 包 MUST NOT 解析 assembly 私有 wire。生产存储链 SHALL 继续以 partition+session 隔离；完整地址只用于进程内 projection、窗口、模型、请求、pending、snapshot 与 checkpoint 所有权，不得改变 checkpoint 外层 JSON 键、事实身份或链格式。
+fact→fold/checkpoint 链路 SHALL 携带完整 `event.Address`。投影、压缩 source/product、gist、consumer pending、session snapshot、checkpoint owner/slice 与 notice 读面 SHALL 按完整地址确权。`CheckpointSession` 的 owner 和存储归属使用该地址，commit fence 与同 session 不同 agent 的提交互不误等。新会话 checkpoint 格式直接携带归属与读取依赖，不提供旧共享布局或旧 payload 的兼容归一化。
 
 #### Scenario: 同 session 多 agent 各走自己的折叠链
 
-- **WHEN** agent A 与 agent B 共享同一 session，各自持有不同 scoped projection/window/model，B 的 binding 热更已即时刷新 B 的窗口
-- **THEN** B 的事实 SHALL 读取 B 的 projection/window，compress product 的 `Owner.AgentID` SHALL 为 B，gist SHALL 使用 B 的模型，session checkpoint 的 owner 与 projection/inputs/delivery/compress 切片 SHALL 只含 B
-- **AND** B 的 notice 边界与 notice 事实 SHALL 读 B 的投影，MUST NOT 读 A 的投影（`TestNoticeBoundaryUsesTheFullAddress`）
-- **AND** A 的窗口、product、gist、pending 与 checkpoint SHALL 不受影响（`TestSharedSessionAgentsFoldTheirOwnChains`）
-
-#### Scenario: 完整地址不改变存储隔离与新 snapshot 写 agent
-
-- **WHEN** 两个 agent 共享 session 并分别提交折叠请求与产物，其中为 agent B 的 session 写 compress checkpoint slice
-- **THEN** 生产存储 SHALL 仍按 partition+session 寻址与读取，每个 `compressSliceSession` SHALL 同时写 `agent: B` 与既有 `session` 字段
-- **AND** 进程内 pending、session snapshot 与 checkpoint 请求 SHALL 按完整地址区分
-- **AND** checkpoint 外层 JSON 键、事实身份与链格式 SHALL 保持不变
-
-#### Scenario: 旧 compress slice 从持久证据唯一归属时恢复
-
-- **WHEN** 旧 compress slice 缺 `agent`，会话 checkpoint 的 `Owner.AgentID` 与 session 一致，或 framework checkpoint 的同块 projection slice 对该 session 给出唯一 agent
-- **THEN** 恢复 SHALL 把该 slice 归属到这一完整地址（`TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner`、`TestCompressCheckpointRestoresLegacyAgentFromProjection`）
-
-#### Scenario: 旧 compress slice 归属不明时拒 boot（含旧 framework 切面遇多 agent session）
-
-- **WHEN** 旧 compress slice 缺 `agent` 且 checkpoint owner 不适用、projection 映射缺失/冲突/多义或 session 不一致；或旧 framework 切面在关闭时仍留有未执行的 compress judgment 而其引用的 session 由两个以上 agent 共享（旧写入方把共享 session 的折叠链归最小 agent，该归属只可从 projection slice 推出而非持久证据）
-- **THEN** boot SHALL 以 `ErrCheckpointUnreadable` 具名拒绝，MUST NOT 按最小 agent 猜测；重开不收敛属预期（`TestCompressCheckpointRejectsAmbiguousLegacyAgent`，其用例矩阵含 framework 切面情形）
-- **AND** 数据 SHALL 保留；处置 SHALL 为隔离该 checkpoint 后全量重放，MUST NOT 以最小 agent 规则自动归属
+- **WHEN** agent A 与 agent B 共享 session，各自持有不同的 scoped projection/window/model
+- **THEN** B 的事实、notice、product、gist、pending 与 checkpoint SHALL 只使用 B 的地址和状态
+- **AND** A 的维护不得改变 B 的 WAL（`TestSessionEventsLandInSeparateWALFiles`）
 
 ### Requirement: `Stateful` 收编消费者读态且不新增挂点
 
-状态接缝 SHALL 同时承载消费者的派生读态：reducer 为该消费者的纯派生面，emitter 为该消费者的 observation 驱动者；同一事实的恢复重建 SHALL 走与运行期同一派生路径，SHALL NOT 为恢复另立一套派生实现。接入一个新的可恢复消费者 SHALL 只注册一个切片，SHALL NOT 要求新增挂点、端口或第二份真相。
+状态接缝 SHALL 同时承载消费者的派生读态：reducer 为该消费者的纯派生面，emitter 为该消费者的 observation 驱动者；同一事实的恢复重建 SHALL 走与运行期同一派生路径。既有 `sessionSnapshotter` 的返回 SHALL 包含切片 payload 与精确的 `RequiredFacts`，由持有者从自己已保存的状态给出；框架不得解析私有业务载荷，存储层不得另建通用 pin 或工作状态机。恢复完成前不得触发外部动作。
 
-#### Scenario: 新消费者只注册切片即获得恢复且派生一致
+#### Scenario: 新消费者只注册切片即获得恢复 [C6]
 
-- **WHEN** 一个新的派生消费者按接缝注册其 g(x) 与 snapshot/restore，同一会话分别经「运行期增量」与「checkpoint 加尾部重跑」得到派生状态
-- **THEN** 它 SHALL 经既有协调者获得切面与恢复，框架代码 SHALL NOT 为该消费者新增专用挂点或端口
-- **AND** 两条路径的可观察结果 SHALL 相等，差异 SHALL 视为缺陷而非可接受偏差
+- **WHEN** 一个新的派生消费者按接缝注册其 g(x) 与 snapshot/restore
+- **THEN** 它 SHALL 经既有协调者获得切面与恢复，不新增挂点或端口
+- **AND** 其声明的实际回读键进入会话材料，而不是另建保留登记
+
+#### Scenario: 发送发生在恢复完成之后 [C5]
+
+- **WHEN** 两个会话的切片各含待重试交付，交付切片已随宿主构建落地，而启动序列的未消费事件重放尚未返回
+- **THEN** 完成点之前通道被请求的次数 SHALL 为零，完成点之后每个会话的同一交付身份恰好启动一个发送义务
+- **AND** 义务落账后的终值仍是一，后续启动不再发送（`TestRecoveryCompletesBeforeDeliveryRetries`、`TestRecoveryResumesInterruptedRetry`）
 
 ### Requirement: 任务终态由 checkpoint 切片承载并有界恢复
 
-任务终态 SHALL 作为框架 checkpoint 的注册切片承载，boot SHALL 经该切片恢复任务账户，而非全史重读任务事实族。切片 SHALL 逐任务陈述已消费收据、结算轮尝试与具名拒绝三族，并 SHALL 显式陈述空集，MUST NOT 以省略键表达「无收据」：扩携前落链的切片未携该键，与切片陈述无收据，二者 SHALL 可区分。未携该键的任务 SHALL 按未覆盖处理并读其链兜底，MUST NOT 把缺失键当无收据参与求值。
+任务/委派状态 SHALL 由任务管理方按 `Spec.Source` 归到来源会话切片，包含声明、revision、状态、幂等变更、已消费收据、结算轮尝试、具名拒绝和未结义务。三族 SHALL 显式陈述空集；未覆盖的任务按自身链兜底，不把缺键当无收据。恢复与在线提交使用同一派生规则，任务快照足以恢复时不重放工具动作，不以完整历史因果链代替切片。历史任务按身份读取；来源不完整或收据跨任务 SHALL 具名拒绝。
 
-覆盖段与尾段 SHALL 经与运行期提交同一记录应用路径入表（单一派生路径），MUST NOT 为恢复另立派生实现；欠账 SHALL 恒等于外送报文减已消费减具名拒绝。账户入表 SHALL 在读取最新 checkpoint 之后、消费该账户切片的邮箱恢复之前完成，且 SHALL 含覆盖段与尾段二者。无 checkpoint 或未被切面点名的年轻链 SHALL 经尾段增量或全链读兜底。任务事件链 SHALL 仍是语义真相与回放源，切片只是加速恢复的派生快照。
+#### Scenario: 任务恢复不重放工具动作 [C4]
 
-#### Scenario: 任务恢复读切片非全扫且 load 计数平坦
+- **WHEN** 委派任务的工具动作已结束但义务未结，会话切片完整
+- **THEN** 任务管理方恢复状态与义务，不重新执行工具动作
+- **AND** 后续通知仍按其 `Target` 处理（`TestTasksRestoreFromTheirSourceSession`）
 
-- **WHEN** 存储已落最新 checkpoint，其任务切片点名多个任务且各任务携三族收据；在多代累积、历史已终态任务数递增而存活账不变的存储上重启
-- **THEN** 账户恢复 SHALL 只读该切片，覆盖段 SHALL 零任务事实族前缀读，修订、事实、变更、规格、欠账、已消费、尝试与拒绝 SHALL 与全扫基线逐项相等
-- **AND** durable load 的键计数与字节计数（真量，非正文计数代理量）SHALL 保持平坦，SHALL NOT 随历史任务总数线性增长
-- **AND** 其分母（索引规模／历史任务数）SHALL 已增长，使平坦成为恢复的声称而非链未增长的声称
+#### Scenario: 坏切片与缺来源具名失败
 
-#### Scenario: 重启后 settle 幂等
+- **WHEN** 切片收据身份与其任务不符、来源不完整或尾段读被拒绝
+- **THEN** 启动 SHALL 具名拒绝，SHALL NOT 静默丢收据或按空账启动
 
-- **WHEN** 一通知的已消费收据、结算轮尝试或具名拒绝在切面之前落库，进程重启
-- **THEN** 该通知 SHALL NOT 再次欠账，SHALL NOT 再驱动第二次结算轮
-- **AND** 三族 SHALL 由切片恢复，SHALL NOT 经全史重读取得
+### Requirement: 空 Agent 投递只归一个确定会话 [C12]
 
-#### Scenario: 未覆盖的链经兜底读保持一致
+空 Agent 的投递目标 SHALL 在声明进入交付账户的受理处按运行中已建立的完整会话地址归一化：候选恰为一个完整 `(agent, session)` 地址时才归一并写入该会话；多候选或无候选 SHALL 以既有的拒绝交付状态具名记录。MUST NOT 按 agent 字典序选择接收者，MUST NOT 将同一交付义务复制进多个 agent 的切片或 WAL。恢复完成后，同一交付身份至多启动一个发送义务。
 
-- **WHEN** boot 读到扩携前落链的任务切片（无三族键），或某任务链未被最新 checkpoint 点名、存储无 checkpoint
-- **THEN** 该任务 SHALL 按未覆盖处理并读其链兜底，SHALL 记一行可检索日志
-- **AND** 该链 SHALL 经尾段增量或全链读兜底恢复，链可算回的字段 SHALL 与切片路径逐项一致
-- **AND** SHALL NOT 把缺失键当「无收据」而把已消费通知重新欠账；SHALL NOT 因有界化丢链，SHALL NOT 把已终态清扫丢弃的任务重新折叠回账
+#### Scenario: 共享 session 的两个 agent 不重复持有义务
 
-#### Scenario: 坏切片与拒读具名失败
+- **WHEN** 一个空 Agent 的交付义务面对同 session 的两个已建立地址
+- **THEN** 受理 SHALL 具名拒绝，两个会话的 checkpoint 都不陈述该义务
+- **AND** 切片与恢复不得将该身份复制成两个发送义务（`TestUnscopedDeliveryUsesOneOwner`）
 
-- **WHEN** 切片陈述的收据身份与其任务不符，或尾段读被拒绝
-- **THEN** boot SHALL 具名拒绝，SHALL NOT 静默丢收据、SHALL NOT 按空账启动
+#### Scenario: 唯一候选归一到一个完整地址
+
+- **WHEN** 一个空 Agent 的交付义务面对的 session 只有一个已建立地址
+- **THEN** 该地址的 checkpoint SHALL 只陈述该义务一次，并写明完整的 agent
+- **AND** 重启后恰好发送一次，后续启动不再发送（`TestUnscopedDeliveryUsesOneOwner`）
+
+#### Scenario: 无候选不静默丢弃
+
+- **WHEN** 一个空 Agent 的交付义务面对的 session 没有任何已建立地址
+- **THEN** 受理 SHALL 具名拒绝，声明方的 checkpoint 不陈述该义务（`TestUnscopedDeliveryUsesOneOwner`）
 
 ### Requirement: governance 恢复读切片而非全流扫
 
@@ -202,33 +172,16 @@ governance 可恢复态 SHALL 作为框架 checkpoint 的注册切片承载（�
 - **WHEN** 两个面消费同一种材料并分别声明「保留义务」与「记缺口继续」
 - **THEN** 分派 SHALL 按各自策略执行，SHALL NOT 由一个端口名推断失败语义
 
-### Requirement: 派生态有界且不删除已提交事实
+### Requirement: 派生态按开放项计量且历史事实不销毁 [C6] [C8]
 
-checkpoint 承载的派生态 SHALL 以开放项加水位表达，已结部分 SHALL 留在链上而不嵌入 checkpoint，checkpoint 大小 SHALL 有界于开放项数量。任何有界化手段 SHALL NOT 删除、覆盖或改写已提交事实：在本构建写出的根上，按身份读一条已提交事实 SHALL 恒可定位读取（在线直读，或经归档契约的定位读），SHALL 返回其原字节与原索引位置，SHALL NOT 答 missing；恢复期读全史的消费者 SHALL 仍能按身份读到其正文。根下的 `cold/kv/journal.log` 由旧构建写出，其冷档事实不在本构建读面内：该形态 SHALL 先经 `scripts/fold-cold-root` 折回新根再供本构建服务，折回前按身份读冷档事实答不存在，该退化是已声明的运维前置，不构成本要求的违反。
-
-热层字节 SHALL 按部署形态分别记账：满足 `hot-log-bounds`「封段随 checkpoint 批且热窗保留一代」条件的部署，每个成功返回的 checkpoint 批之后热卷 SHALL 恒为一个封段加开段，维护 pending 时该批 MUST NOT 报成功（以 `ErrCommitUncertain` 回报）、pending 期间的后续普通提交 SHALL 以 `ErrArchiveMaintenancePending` 具名拒绝，热卷字节 SHALL 有界于保留窗，归档卷增长 SHALL 显式声明且归档事实按身份可定位读取；未声明归档的部署，热层字节的增长 SHALL 仍被显式声明。任一形态下 MUST NOT 把增长声明成有界，MUST NOT 把归档增长读成热卷达标。
-
-已归档的根 SHALL 由保留归档声明的构建继续服务；移除声明后归档事实按身份读不可得，该形态 MUST NOT 被接受为回退，回退 SHALL 走离线折回或前向修复，与 `cold/kv/journal.log` 折回同属已声明的运维前置。
+checkpoint 承载的派生态 SHALL 以开放项、必要读取依赖和覆盖范围表达，已结历史留在链上，不以完整历史复制进 checkpoint。活动 WAL 的收缩不得物理销毁历史原文；按身份读取仍应返回原字节与真实索引位置。缺片按消费者覆盖处理，缺历史文件与损坏不得折叠为不存在。
 
 #### Scenario: 已结集合不进入 checkpoint
 
 - **WHEN** 一个会话积累了大量已结交付或已答压缩判决
-- **THEN** checkpoint SHALL 以水位加开放项表达这些集合，checkpoint 大小 SHALL 不随已结数量线性增长
+- **THEN** checkpoint SHALL 表达开放项与必要读取依赖，不随已结数量线性复制历史
 
-#### Scenario: 已提交事实按身份恒可定位读取且不被有界化打断
+#### Scenario: 历史仍可定位读取
 
-- **WHEN** 在本构建写出的根上按身份读一条已提交的事实，无论它落在哪一代、是否被某次切面覆盖、是否已迁入归档；或有界化实现试图删除、覆盖或改写已被切面覆盖的事实
-- **THEN** 在线直读或经归档契约的定位读 SHALL 返回该事实的原字节与原索引位置，SHALL NOT 答 missing；该实现 SHALL 被拒绝，按身份读全史的消费者 SHALL 仍能取回正文
-- **AND** 索引点名而正文读不出或校验失败 SHALL 具名拒绝，MUST NOT 降级为「不存在」
-
-#### Scenario: 旧冷档根未折回时按身份读答不存在
-
-- **WHEN** 根下存在旧构建写出的 `cold/kv/journal.log` 而该根尚未折回
-- **THEN** 本构建按身份读冷档里的事实 SHALL 答不存在，该形态 SHALL 被读作已声明的运维前置，MUST NOT 被读作本要求的违反
-- **AND** 该形态 SHALL 先以 `go run ./scripts/fold-cold-root -source <旧根> -root <新根>` 折回新根（默认干跑只报待折键数，加 `-restore` 才写入），折回后按身份读 SHALL 返回原字节与源提交序
-
-#### Scenario: 已归档根移除声明不属受支持回退
-
-- **WHEN** 一个已归档的根以不含归档声明的配置或回退构建启动
-- **THEN** 归档事实按身份读 SHALL 不可得，该形态 SHALL 判为不支持的回退
-- **AND** 受支持的回退 SHALL 是「保留归档声明、只回退代码」或「离线折回／前向修复」，MUST NOT 记作零迁移
+- **WHEN** 有效事件离开活动 WAL 后按身份读取
+- **THEN** 返回其原文字节与位置，缺失、损坏与确实不存在分别报告（`TestSessionHistoryReadPreservesFacts`）

@@ -1,0 +1,4 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+01.101	api/durable/fact_log.go	FactLog	TestTierFactsUsesTaskSourceSession	TestBatchRejectsCrossSessionOwner	跨范围批、nil 范围与不完整归属写前拒绝，旧文件不变	只发布已确认归属的状态，不隐式推断	修正显式范围后重试，不分配其他会话的序号	TestSessionWALRejectsOtherSessionFact	
+01.102	memory/ledger/config.go	OpenTier	TestSessionEventsLandInSeparateWALFiles	TestSessionWALRejectsLegacyRoot	每会话一份 WAL，框架范围一份独立 WAL；旧布局拒绝且不修改原文件	未确认帧不发布，目录只服务活跃会话与框架范围	重开按帧恢复，重试同身份不新增	TestSessionWALRejectsOtherSessionFact	
+01.103	assembly/read.go	QueryEvents	TestSessionQueryPreservesAuthorization	TestSessionWALRejectsOtherSessionFact	事件及任务键组只写所属会话，框架写入不进会话 WAL	全局授权集合不扩大，不保留全量内存表	单会话失败只重试该会话，后续读取一致	TestSessionIdentityRead	

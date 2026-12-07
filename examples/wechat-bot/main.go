@@ -35,7 +35,7 @@ func main() {
 
 	host, err := assembly.Boot(path, app.options()...)
 	if errors.Is(err, ledger.ErrJournalLegacyLayout) {
-		fmt.Fprintln(os.Stderr, "hint: migrate the retired root with `go run github.com/SpellingDragon/tagent/scripts/migrate-kv --source <old root> --target <new root>`, then point every agent's memory.path at the new root")
+		fmt.Fprintln(os.Stderr, "hint: this root holds the retired shared-journal layout this build refuses; point every agent's memory.path at a fresh root (the retired root is not migrated)")
 	}
 	dieIf(err, "Boot the host")
 	defer app.close(host)

@@ -85,9 +85,9 @@ func (s tasksStateSlice) RestoreState(ctx context.Context, payload []byte) error
 //   - The payload is this slice's own, read by the name the slice states, so the coordinator that seats the account names no slice of any consumer.
 //   - A cut that states no tasks slice, a walk that finds no framework checkpoint and a storage that states no commit order seat the account from the whole log instead.
 //   - The walk that names the keys past the cut is taken only beside a payload this slice states: the tail bounds that payload's account, and a seat handed no payload reads the whole log whatever the tail names (see state.DurableCommit.Seat).
-//   - The account is seated once per boot, so a second cut restored beside the first leaves the account the first seat read as it stands.
+//   - A cut that states this slice merges its tasks into the account an earlier cut of the same boot stated, because each task is stated by the session its admission names: the account a boot seats is the tasks of every slice it restores, and the whole-log read runs only beside a cut that states none.
 func (s tasksStateSlice) SeatRestore(ctx context.Context, slices []event.CheckpointSlice) error {
-	if s.account == nil || s.account.Seated() {
+	if s.account == nil {
 		return nil
 	}
 	var stated json.RawMessage

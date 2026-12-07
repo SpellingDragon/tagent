@@ -1,0 +1,9 @@
+--- a/assembly/host_delivery_checkpoint.go
++++ b/assembly/host_delivery_checkpoint.go
+@@ -405,5 +405,6 @@
+ 	}
+ 	h.restoredDelivery = true
+ 	h.mu.Unlock()
++	h.driveRestoredRedrives()
+ 	return nil
+ }

@@ -189,7 +189,6 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 		mutate func(*AgentSpec)
 	}{
 		{name: "memory tier", mutate: func(s *AgentSpec) { s.Memory.Type = "localfile" }},
-		{name: "archive root", mutate: func(s *AgentSpec) { s.Memory.ArchiveRoot = "/tmp/archive" }},
 		{name: "embedding connection", mutate: func(s *AgentSpec) { s.Memory.Engine.Embedding.Model = "embedding-3" }},
 		{name: "meditation switch", mutate: func(s *AgentSpec) { s.Meditation.Enabled = true }},
 		{name: "meditation cadence", mutate: func(s *AgentSpec) { s.Meditation.Interval = time.Minute }},
@@ -240,48 +239,6 @@ agents:
 	}
 	if got := agent.File.ReadRoots[0]; got != "/tmp/a" {
 		t.Fatalf("mutating a clone reached the source read roots: %q", got)
-	}
-}
-
-// TestFingerprintNamesTheArchiveFace pins that the archive root reaches the fingerprint beside an otherwise equal declaration.
-// - changing archive_root moves the fingerprint
-// - a tier naming no archive root fingerprints as one naming the derived default, because the derivation happens at the ledger open rather than in the declaration
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
-func TestFingerprintNamesTheArchiveFace(t *testing.T) {
-	const tier = "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n      path: /srv/hot\n"
-	base := loadConfigDeclaration(t, tier)
-	bare := fingerprintOf(t, *base)
-	bound := *base.Clone()
-	bound.Agents[0].Memory.ArchiveRoot = "/srv/archive"
-	if got := fingerprintOf(t, bound); got == bare {
-		t.Fatalf("fingerprint did not move when the declaration named an archive root: %q", got)
-	}
-	spelled := loadConfigDeclaration(t, tier+"      archive_root: \"\"\n")
-	if got, want := fingerprintOf(t, *spelled), bare; got != want {
-		t.Fatalf("fingerprint of an empty archive root = %q, want the %q of an omitted one", got, want)
-	}
-}
-
-// TestCloneCarriesTheArchiveRoot pins that a copied declaration keeps the archive face of its memory section.
-// - the archive root reaches the copy unchanged
-// - the copy fingerprints as the source does, so a copy is indistinguishable from what it copies
-// 契约: docs/wiki/platform/org-hot-reload.md#config-clone
-func TestCloneCarriesTheArchiveRoot(t *testing.T) {
-	decl := loadConfigDeclaration(t, `entry: main
-agents:
-  - id: main
-    memory:
-      type: localfile
-      path: /srv/hot
-      archive_root: /srv/archive
-`)
-	clone := decl.Clone()
-	got := clone.Agents[0].Memory
-	if got.ArchiveRoot != "/srv/archive" {
-		t.Fatalf("cloned memory archive face = %+v, want the declared archive root carried", got)
-	}
-	if want, other := fingerprintOf(t, *decl), fingerprintOf(t, *clone); want != other {
-		t.Fatalf("fingerprint of the clone = %q, want the %q of its source", other, want)
 	}
 }
 

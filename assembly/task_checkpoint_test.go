@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
@@ -779,7 +780,7 @@ func TestCorruptTaskSliceRefusesBoot(t *testing.T) {
 	if _, stated := event.CheckpointOf(evt); !stated {
 		t.Fatal("the fixture states a cut no reader can read, want the corrupt account carried inside a readable one")
 	}
-	if _, err := corrupt.commitFactChecked(ctx, evt); err != nil {
+	if _, err := corrupt.commitFactCheckedScoped(ctx, evt, durable.Framework()); err != nil {
 		t.Fatalf("file the cut whose tasks slice states no account: %v", err)
 	}
 	endRun(t, corrupt)

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/memory/ledger"
@@ -760,7 +761,7 @@ func TestConfigChainFindsItsNewestFactByKeyAlone(t *testing.T) {
 		}
 	}
 	for at := 1; at <= 6; at++ {
-		if err := ledger.TierFactLog(tier).Put(ctx, fmt.Sprintf("1:evt:%d:1", at), []byte("body")); err != nil {
+		if err := ledger.TierFactLog(tier).Put(ctx, durable.Framework(), fmt.Sprintf("1:evt:%d:1", at), []byte("body")); err != nil {
 			t.Fatalf("commit event fact %d: %v", at, err)
 		}
 	}
@@ -816,7 +817,7 @@ func TestConfigChainRefusesAHoleInItsSequence(t *testing.T) {
 		}
 	}
 	first := fmt.Sprintf("%s%020d", configChainPrefix, 1)
-	if err := tier.Store.Commit(ctx, ledger.Batch{Deletes: []string{first}}); err != nil {
+	if err := tier.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Deletes: []string{first}}); err != nil {
 		t.Fatalf("delete the first fact of the chain: %v", err)
 	}
 	reader := &configChain{}
@@ -1019,7 +1020,7 @@ func measureChainDiscovery(t *testing.T, ctx context.Context, facts, unrelated i
 	}
 	log := ledger.TierFactLog(tier)
 	for at := 1; at <= unrelated; at++ {
-		if err := log.Put(ctx, fmt.Sprintf("1:evt:%d:1", at), []byte("body")); err != nil {
+		if err := log.Put(ctx, durable.Framework(), fmt.Sprintf("1:evt:%d:1", at), []byte("body")); err != nil {
 			t.Fatalf("commit the unrelated fact %d of the discovery fixture: %v", at, err)
 		}
 	}

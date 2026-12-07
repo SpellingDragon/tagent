@@ -52,7 +52,7 @@ agents:
       - { kind: tool, id: send }         # 反思会话的唯一跨会话写面(教训推送)
     memory:
       type: journal
-      path: .wechat-config/data-v2       # 日志根:scripts/migrate-kv 从旧分片快照根迁移而来
+      path: .wechat-config/data-v2       # 存储根:每会话一份活动 WAL 与历史日志;带旧共享布局(kv/)的根会被具名拒开,须指向新目录
       read_namespaces: [tagent]          # 跨分区读授权(recall.New);自身命名空间恒在内
       engine:
         backend: memory

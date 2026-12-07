@@ -1,0 +1,8 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./memory/ledger -run "^TestSessionWALSwitchKeepsOneActiveFile$" -count=1 -json -timeout=300s 2>&1
+{"Time": "2026-12-05T19:05:25.684067+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionWALSwitchKeepsOneActiveFile", "Output": "    session_journal_test.go:203: a checkpoint that supersedes the previous one added [/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionWALSwitchKeepsOneActiveFile3129969977/001.archive/segments/seg-000002.idx /var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionWALSwitchKeepsOneActiveFile3129969977/001.archive/segments/seg-000002.log /var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionWALSwitchKeepsOneActiveFile3129969977/001/kv/segments/seg-000003.idx /var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionWALSwitchKeepsOneActiveFile3129969977/001/kv/segments/seg-000003.log], want the file set of one active WAL per session\n", "OutputType": "error"}
+{"Time": "2026-12-05T19:05:25.692954+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionWALSwitchKeepsOneActiveFile", "Elapsed": 0.27}
+{"Time": "2026-12-05T19:05:25.693548+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Elapsed": 0.458}
+
+0 passed, 1 failed
+EXIT=1

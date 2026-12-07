@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
@@ -24,7 +25,7 @@ type refusingLog struct {
 }
 
 // Put refuses the named keys and stores the rest.
-func (l *refusingLog) Put(ctx context.Context, key string, value []byte) error {
+func (l *refusingLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
 	l.mu.Lock()
 	refuse := l.refusePut[key]
 	if refuse {
@@ -34,7 +35,7 @@ func (l *refusingLog) Put(ctx context.Context, key string, value []byte) error {
 	if refuse {
 		return l.putErr
 	}
-	return l.sliceLog.Put(ctx, key, value)
+	return l.sliceLog.Put(ctx, scope, key, value)
 }
 
 // Get answers the read refusal or the stored pair.
@@ -340,13 +341,13 @@ type uncertainPutLog struct {
 
 // Put lands the named key once and reports the unconfirmed write, counting every
 // put so a check reads how many writes reached the store.
-func (l *uncertainPutLog) Put(ctx context.Context, key string, value []byte) error {
+func (l *uncertainPutLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
 	l.mu.Lock()
 	unc := l.uncertain[key]
 	delete(l.uncertain, key)
 	l.puts++
 	l.mu.Unlock()
-	if err := l.sliceLog.Put(ctx, key, value); err != nil {
+	if err := l.sliceLog.Put(ctx, scope, key, value); err != nil {
 		return err
 	}
 	if unc {

@@ -148,6 +148,7 @@ func statedCompressAccount(t *testing.T, checkpoint event.Checkpoint) compressAc
 //   - the boot owes that batch, so the account survives the cut
 //   - the booted, the anchored and the full walk owe one batch
 //   - negative: a boot beside a checkpoint stating no compression account restores no slice, so the batch is the checkpoint's
+//   - the cut of a still chain is held still, so the products this fixture counts and the judgment it files are read from the active WAL
 //
 // 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionJudgmentsSurviveTheBootCut(t *testing.T) {
@@ -155,6 +156,7 @@ func TestCompressionJudgmentsSurviveTheBootCut(t *testing.T) {
 	storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()})
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-compress-cut"}
 	source := windowChainRun(t, ctx, storage)
+	source.stopCheckpointFiler()
 	commitWindowTurns(t, ctx, source, addr, 12)
 	products := countFoldProducts(t, ctx, source)
 	if products == 0 {
@@ -269,7 +271,7 @@ func commitCheckpointWithoutTheCompressionSlice(t *testing.T, ctx context.Contex
 	run.landing.Lock()
 	key := event.EventID(event.CheckpointKey(partition, run.landedSeq[partition]+1))
 	run.landing.Unlock()
-	if _, err := run.commitFactChecked(ctx, event.Event{
+	if _, err := run.commitFrameworkFactChecked(ctx, event.Event{
 		Key:       key,
 		Type:      event.TypeCheckpoint,
 		Timestamp: time.Now().UTC(),
@@ -846,6 +848,7 @@ func locatingChainRun(t *testing.T, ctx context.Context, opts ...Option) (*Run, 
 //   - restorer: a boot over the root states the recorded text of every fold entry, from both checkpoints, and asks no model
 //   - negative: a fact missing the key or the request, and a fact stating an identity another fact is keyed under, restore no product instead of inventing one
 //   - negative: a checkpoint naming a survivor the chain holds no entry for and carrying no text refuses the restore by name
+//   - the cut of a still chain is held still, so the products this anchor locates are read from the active WAL
 //
 // 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionAnchorLocatesEveryProducerWithoutRerunningModel(t *testing.T) {
@@ -855,6 +858,7 @@ func TestCompressionAnchorLocatesEveryProducerWithoutRerunningModel(t *testing.T
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-compress-locating"}
 
 	source, asked := locatingChainRun(t, ctx, storage)
+	source.stopCheckpointFiler()
 	commitWindowTurns(t, ctx, source, addr, 12)
 	products := chainProducts(t, ctx, source)
 	if len(products) == 0 {
@@ -967,6 +971,7 @@ func TestCompressionAnchorLocatesEveryProducerWithoutRerunningModel(t *testing.T
 	endRun(t, booted)
 
 	anchoredSource, _ := locatingChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()}))
+	anchoredSource.stopCheckpointFiler()
 	commitWindowTurns(t, ctx, anchoredSource, addr, 12)
 	anchoredSurvivors := latestFoldCheckpointSurvivors(t, ctx, anchoredSource)
 	if len(anchoredSurvivors) == 0 {

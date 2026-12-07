@@ -36,6 +36,10 @@ type publicationRecords struct {
 // attach points the recorder at the fact surface of one opened storage tier. A
 // nil tier keeps the in-process chain, so a run assembled beside no storage
 // still answers its own ledger for its lifetime.
+//
+// The chain is a global fold: its facts are read by every process that loads the
+// configuration and never by one session's recovery, so the face it reads and
+// writes is bound to the framework range and its load pays that range's WAL alone.
 func (m *publicationRecords) attach(tier *ledger.Tier) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -43,7 +47,7 @@ func (m *publicationRecords) attach(tier *ledger.Tier) {
 		m.chain.attach(newMemoryFactLog())
 		return
 	}
-	m.chain.attach(ledger.TierFactLog(tier))
+	m.chain.attach(ledger.TierFactLog(tier).In(durable.Framework()))
 }
 
 // CommitPublication commits one publication record as one fact of the
@@ -357,7 +361,7 @@ func (c *configChain) append(ctx context.Context, fact configFact) (configFact, 
 		return configFact{}, fmt.Errorf("tagent: encode the configuration fact: %w", err)
 	}
 	key := fmt.Sprintf("%s%020d", configChainPrefix, fact.Seq)
-	if err := c.log.Put(ctx, key, encoded); err != nil {
+	if err := c.log.Put(ctx, durable.Framework(), key, encoded); err != nil {
 		return configFact{}, fmt.Errorf("tagent: commit the configuration fact: %w", err)
 	}
 	if err := c.log.Sync(ctx); err != nil {
@@ -406,8 +410,14 @@ func newMemoryFactLog() *memoryFactLog {
 	return &memoryFactLog{pairs: map[string][]byte{}}
 }
 
-// Put stores one key and its value.
-func (l *memoryFactLog) Put(_ context.Context, key string, value []byte) error {
+// Put stores one key and its value under the scope the caller names: the
+// in-process log carries the same two ranges the durable one does, so a run
+// assembled beside no tier refuses a fact whose range cannot be stated instead of
+// seating it beside the configuration chain.
+func (l *memoryFactLog) Put(_ context.Context, scope durable.Scope, key string, value []byte) error {
+	if err := scope.Validate(); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.pairs == nil {

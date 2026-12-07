@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	durableapi "github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -278,13 +279,6 @@ type Run struct {
 	// sessionFactCount counts the live facts each session chain holds, so the
 	// per-commit window trim stays O(1) until a chain can actually hold a cut.
 	sessionFactCount map[event.SessionID]int
-	// pinnedFacts names the facts the delivery account still owes a target: a
-	// settlement fact of an unsettled obligation (owed or held) is exempt from
-	// the hot window trim, so the read face of the obligation never falls out
-	// of the window while the obligation stands. The set is pinned by the
-	// delivery layer (host_delivery.go) and never by a commit, so a fact no
-	// obligation names ages out on the ordinary trim.
-	pinnedFacts map[event.EventID]struct{}
 	// plugins holds the run-level instances every agent generation carries.
 	plugins []plugin.Instance
 	factSeq uint64
@@ -685,9 +679,11 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	r.loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
 		return r.commitFactChecked(context.Background(), evt)
 	})
+	r.loop.SetFactCommitScoped(func(evt event.Event, scope durableapi.Scope) (event.EventID, error) {
+		return r.commitFactCheckedScoped(context.Background(), evt, scope)
+	})
 	r.loop.SetFactPipelines(r.factPipeline)
 	r.loop.SetRequestFace(r.requestBoundary)
-	r.loop.SetDeliveryPending(r.deliveryPendingFor)
 	inventory := query.NewInventory(hostReading{runReading: runReading{run: r}, approvals: cfg.approvals})
 	r.projection = query.NewProjection(inventory, projectionWindow)
 	r.mcpServers = mcpgw.NewServerRegistry()
@@ -1785,7 +1781,7 @@ func (r *Run) recordGenerationRetirement(ctx context.Context, gen state.Generati
 		},
 		Owner: r.generationOwner(),
 	}
-	if _, err := r.commitFactChecked(ctx, evt); err != nil {
+	if _, err := r.commitFrameworkFactChecked(ctx, evt); err != nil {
 		return fmt.Errorf("tagent: record the retirement of generation %d: %w", gen, err)
 	}
 	return nil
@@ -2055,6 +2051,9 @@ func (r *Run) commitOnly(ctx context.Context, addr event.Address, evt event.Even
 	if err := r.establish(ctx, addr); err != nil {
 		return "", err
 	}
+	if !evt.Owner.IsComplete() {
+		evt.Owner = addr
+	}
 	if evt.Type == "" {
 		return "", errors.New("tagent: the cross-session event carries no frozen type")
 	}
@@ -2074,7 +2073,7 @@ func (r *Run) commitOnly(ctx context.Context, addr event.Address, evt event.Even
 	if evt.InvocationID == "" {
 		evt.InvocationID = event.InvocationID(fmt.Sprintf("%s#delivery-%s", addr.SessionID, r.mintEventID()))
 	}
-	key, err := r.commitFactChecked(ctx, evt)
+	key, err := r.commitFactCheckedScoped(ctx, evt, durableapi.Session(addr))
 	if err != nil {
 		return "", fmt.Errorf("tagent: commit the cross-session event: %w", err)
 	}
@@ -2402,77 +2401,6 @@ func (r *Run) registeredPartitions() []int {
 	return partitions
 }
 
-// pinFact marks one committed fact as one the hot window keeps however far the
-// chain grows: the delivery account pins the settlement fact of every obligation
-// that still owes something, so the fact is inside the window for as long as the
-// obligation is. The read is taken under the run lock by the trim, and the pin
-// set is written under the same lock here.
-func (r *Run) pinFact(key event.EventID) {
-	if key == "" {
-		return
-	}
-	r.mu.Lock()
-	if r.pinnedFacts == nil {
-		r.pinnedFacts = map[event.EventID]struct{}{}
-	}
-	r.pinnedFacts[key] = struct{}{}
-	r.mu.Unlock()
-}
-
-// unpinFact releases one pin: the obligation the fact named is settled, so the
-// fact ages out on the ordinary window trim from here on.
-func (r *Run) unpinFact(key event.EventID) {
-	if key == "" {
-		return
-	}
-	r.mu.Lock()
-	delete(r.pinnedFacts, key)
-	r.mu.Unlock()
-}
-
-// deliveryPendingFor reports whether the delivery account of this run still
-// owes the named address a body: the settlement fact of an owed or held
-// obligation is pinned on the hot window (host_delivery.go), and the held-with-
-// retrying state is unsettled too, so the retry gap never reads as settled. The
-// fact's target is the address the delivery reached, which is the address the
-// reaper asks about. The scan is bounded by the fact window, never by the chain.
-func (r *Run) deliveryPendingFor(addr event.Address) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for key := range r.pinnedFacts {
-		evt, held := r.facts[key]
-		if held && evt.Target == addr {
-			return true
-		}
-	}
-	return false
-}
-
-// pinnedFact reports whether one identity is exempt from the window trim.
-func (r *Run) pinnedFact(key event.EventID) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_, held := r.pinnedFacts[key]
-	return held
-}
-
-// keepPinnedLocked drops the pinned entries from one window cut, so the trim
-// keeps the facts an unsettled obligation still reads. The caller holds the run
-// lock.
-func (r *Run) keepPinnedLocked(cut []event.EventID) []event.EventID {
-	if len(cut) == 0 || len(r.pinnedFacts) == 0 {
-		return cut
-	}
-	kept := cut[:0]
-	for _, key := range cut {
-		if _, pinned := r.pinnedFacts[key]; pinned {
-			continue
-		}
-		kept = append(kept, key)
-	}
-	return kept
-}
-
 // CommittedEvent reports the fact an identity names: the live fact of this
 // process when it holds one, and otherwise the event the storage tier already
 // committed. A committed body carries every field the event committed with, so
@@ -2794,87 +2722,25 @@ type anchorSlot struct {
 }
 
 // bootIndexWalk answers the index entries one boot rebuilds from, in commit order, newest first.
-//   - The newest framework checkpoint states the cut of every partition it covered and the projection of every chain it covers, so the entries at or behind that cut are material the restored state already presents and the boot owes them no read.
-//   - Beside a crash with no framework cut, the minimum cut of the restored session checkpoints bounds the same walk conservatively: material below it is already stated by every chain's projection and only the tail above it is owed.
-//   - The walk therefore stops once every partition the cut names has answered an entry at or behind its own cut: nothing older than that entry can stand past a cut the walk already crossed.
-//   - The bound rests on the checkpoint stating the chains it covers: the partition a cut does not name, and the count that disagrees with the entries the walk named past the cut, answer the whole chain instead, so a bound is never taken over a chain the boot still owes a read.
+//   - Every chain is judged by its own boundary: an entry of a session chain that restored a checkpoint answers the tail past that chain's cut alone, and a chain that restored none answers the whole chain beside no framework cut. No chain's cut truncates the material of a chain beside it, so a session older than another chain's cut stays whole and a second session of one agent is never cut by the checkpoint of the first (see pastReplayCut).
+//   - A chain beside no cut of its own answers the framework cut of a checkpoint that states the projection, which is the account of the chains the run presented when it was taken.
+//   - The walk names every hot index entry, because a chain that restored no cut may stand anywhere in the live index: the material the boot owes is decided per entry, and the bodies read past the boundary are the work the restored accounts left undone. An entry past a chain's boundary landed after the record its cut commits, and the retention of the switch keeps that record beside every record after it, so the history behind a range names no entry this boot owes.
 //   - The bound states the projection's own coverage and no other consumer's: an owner whose account the cut states no slice of declares the read it owes (see coverageRestore), so the cut never stands for a slice it does not carry.
 func (r *Run) bootIndexWalk(ctx context.Context, tier *ledger.Tier) ([]anchorRef, map[int]int64, error) {
-	cut := r.sessionReplayCut(checkpointSliceProjection)
-	if len(cut) > 0 {
-		refs, landed, past, bounded := r.walkIndexPastCut(ctx, tier, cut)
-		if bounded && past == tier.Segments.EventCount()-coveredEntries(cut) {
-			return refs, landed, nil
-		}
-	}
-	return r.walkIndexWhole(ctx, tier)
-}
-
-// coveredEntries answers the index entries one cut covers: the sequence slot each of its partitions stands at.
-func coveredEntries(cut event.CheckpointOffset) int {
-	entries := 0
-	for _, seq := range cut {
-		entries += int(seq)
-	}
-	return entries
-}
-
-// walkIndexPastCut walks the index newest commit first and stops where every partition the
-// cut names has answered an entry at or behind its own cut. It answers the entries it named,
-// the sequence each partition landed at, how many of those entries stood past the cut, and
-// whether the walk stayed inside the cut: a partition the cut does not name ends the walk as
-// unbounded, because that chain's facts are covered by no state the checkpoint states.
-func (r *Run) walkIndexPastCut(ctx context.Context, tier *ledger.Tier, cut event.CheckpointOffset) ([]anchorRef, map[int]int64, int, bool) {
+	framework := r.checkpointCut(checkpointSliceProjection)
 	var refs []anchorRef
-	landed := make(map[int]int64, len(cut))
-	for partition, seq := range cut {
-		landed[partition] = seq
-	}
-	behind := make(map[int]struct{}, len(cut))
-	past := 0
-	bounded := true
-	err := tier.Segments.EachIndexNewestFirstUntil(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
-		covered, named := cut[partition]
-		if !named {
-			bounded = false
-			return false, nil
+	landed := map[int]int64{}
+	if err := tier.Segments.EachHotIndexNewestFirst(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) error {
+		ref := anchorRef{key: key, partition: partition, seq: seq, typ: typ, session: session}
+		if seq > landed[partition] {
+			landed[partition] = seq
 		}
-		refs = append(refs, anchorRef{key: key, partition: partition, seq: seq, typ: typ, session: session})
-		if seq > covered {
-			if landed[partition] < seq {
-				landed[partition] = seq
-			}
-			past++
-			return true, nil
+		if r.pastReplayCut(ref, framework) {
+			refs = append(refs, ref)
 		}
-		behind[partition] = struct{}{}
-		if len(behind) == len(cut) {
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, nil, 0, false
-	}
-	return refs, landed, past, bounded
-}
-
-// walkIndexWhole walks every index entry of the chain, newest commit first, with no bound:
-// it is the answer beside a checkpoint that states no projection and the answer a bounded
-// walk falls back to when the chain states a partition its cut does not cover.
-func (r *Run) walkIndexWhole(ctx context.Context, tier *ledger.Tier) ([]anchorRef, map[int]int64, error) {
-	var refs []anchorRef
-	if err := tier.Segments.EachIndexNewestFirst(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) error {
-		refs = append(refs, anchorRef{key: key, partition: partition, seq: seq, typ: typ, session: session})
 		return nil
 	}); err != nil {
 		return nil, nil, err
-	}
-	landed := map[int]int64{}
-	for _, entry := range refs {
-		if entry.seq > landed[entry.partition] {
-			landed[entry.partition] = entry.seq
-		}
 	}
 	return refs, landed, nil
 }
@@ -2949,6 +2815,9 @@ func (r *Run) seedAnchoredReplay(ctx context.Context, tier *ledger.Tier) (map[ev
 			seed.window = r.foldWindowOfAgent(addr.AgentID)
 			boundary, err := r.restoreSurvivors(ctx, tier, seed, base.survivors, slot.partition, &report)
 			if err != nil {
+				return nil, report, err
+			}
+			if err := r.seatChainFactsThePayloadOmits(ctx, tier, refs, slot, base.survivors, boundary, &report); err != nil {
 				return nil, report, err
 			}
 			seed.projection = trimReplayProjection(ctx, seed.projection, seed.window)
@@ -3125,6 +2994,42 @@ func (r *Run) restoreSurvivors(ctx context.Context, tier *ledger.Tier, seed *ses
 		return 0, err
 	}
 	return boundary, nil
+}
+
+// seatChainFactsThePayloadOmits folds the chain facts a restored checkpoint states
+// no survivor for into the live ledger and the state seam: every fact of the chain
+// past its cut that the payload names no entry of and that stands at or below the
+// newest survivor. The payload states the projection the chain presented, and the
+// projection carries no entry of a fact whose text is empty — an answer of a turn
+// that ended failed, the notice of that failure — so the replay past the newest
+// survivor never reaches those facts and the ledger would answer them as ones the
+// chain never committed.
+//   - The fact reaches the ledger and the seam and no projection entry: the projection is the sequence the payload states, so a fact the payload presents in no entry of the cut is one the projection did not carry at it.
+//   - The seating is in commit order, so a consumer that derives its state from the order its facts arrive reads the order the live run ran.
+func (r *Run) seatChainFactsThePayloadOmits(ctx context.Context, tier *ledger.Tier, refs []anchorRef, slot anchorSlot, survivors []anchorEntry, boundary int64, report *seedReport) error {
+	stated := make(map[event.EventID]struct{}, len(survivors))
+	for _, survivor := range survivors {
+		stated[survivor.Key] = struct{}{}
+	}
+	for i := len(refs) - 1; i >= 0; i-- {
+		ref := refs[i]
+		if ref.session != slot.session || ref.partition != slot.partition {
+			continue
+		}
+		if ref.typ == event.TypeCheckpoint {
+			continue
+		}
+		if _, held := stated[ref.key]; held {
+			continue
+		}
+		if ref.seq > boundary {
+			continue
+		}
+		if _, err := r.seedFactAt(ctx, tier, ref.key, ref.partition, report); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // hydrateSurvivors appends one payload's entries to a rebuilding projection in the
@@ -3440,9 +3345,9 @@ const (
 
 // ErrMemoryDeclaration reports a memory declaration that cannot be merged into
 // one storage tier and one semantic engine: a declaration that names half a
-// storage tier, an archive root beside no tier, two agents that name different
-// tiers or engines, an engine beside no tier at all, or a declaring agent that
-// names no positive context window.
+// storage tier, two agents that name different tiers or engines, an engine
+// beside no tier at all, or a declaring agent that names no positive context
+// window.
 var ErrMemoryDeclaration = errors.New("tagent: the memory declaration is inconsistent")
 
 // ErrMemoryEngine reports a semantic engine declaration the core cannot
@@ -3473,18 +3378,13 @@ type MemoryPlan struct {
 // level. Every declaring agent must name the same tier and the same engine: a
 // shared store read under two different engines would answer one query two
 // ways. An engine beside no tier is refused by name: without a durable chain
-// query-time embedding has no candidates. An archive root beside no tier is
-// refused by name at its own field path, and a declaring agent that names no
+// query-time embedding has no candidates. A declaring agent that names no
 // positive context window is refused too: the window is the size its chain
-// folds under, so a chain beside none grows without bound. A journal or localfile
-// tier that names no archive root archives under the directory the ledger
-// derives for it, so the two tier sources — an agent's memory section and the
-// top-level storage section — resolve the archive root through the one helper
-// the engine opens with. Memory and file tiers carry no archive face and derive
-// none. The top-level storage section states a tier and nothing of the archive
-// face, so a document stating both agrees on the type and root and keeps the
-// archive face the agent memory declaration's own. A document that declares
-// neither reports a nil plan, which wires no storage face and no embedder.
+// folds under, so a chain beside none grows without bound. The two tier sources —
+// an agent's memory section and the top-level storage section — state one type and
+// one root through the one step that maps a declaration onto a storage config. A
+// document that declares neither reports a nil plan, which wires no storage face and
+// no embedder.
 func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*MemoryPlan, error) {
 	if decl == nil {
 		return nil, fmt.Errorf("%w: the assembly carries no declaration", ErrMemoryDeclaration)
@@ -3501,18 +3401,11 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
 		if storageDeclared && (storageType == "" || storagePath == "") {
 			return nil, fmt.Errorf("%w: agent %q names half a storage tier (type and path are both required)", ErrMemoryDeclaration, id)
 		}
-		archiveRoot := strings.TrimSpace(entry.ArchiveRoot)
-		if archiveRoot != "" && !storageDeclared {
-			return nil, fmt.Errorf("%w: %s: archive_root requires the storage tier's own type and path", ErrMemoryDeclaration, memoryFieldPath(id))
-		}
 		if storageDeclared {
 			if spec.ContextWindow <= 0 {
 				return nil, fmt.Errorf("%w: %s: an agent declaring a memory tier declares a positive context_window (the session context the chain folds under)", ErrMemoryDeclaration, memoryFieldPath(id))
 			}
-			candidate, err := storageTierOf(storageType, storagePath, archiveRoot)
-			if err != nil {
-				return nil, fmt.Errorf("%w (%s)", err, memoryFieldPath(id))
-			}
+			candidate := storageTierOf(storageType, storagePath)
 			if !plan.hasStore {
 				plan.storage = candidate
 				plan.hasStore = true
@@ -3538,10 +3431,7 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
 			return nil, fmt.Errorf("%w: the top-level storage disagrees with the memory tier agent %q declares", ErrMemoryDeclaration, declaredBy)
 		}
 		if !plan.hasStore {
-			top, err := storageTierOf(topType, topRoot, "")
-			if err != nil {
-				return nil, err
-			}
+			top := storageTierOf(topType, topRoot)
 			plan.storage = top
 			plan.hasStore = true
 		}
@@ -3560,26 +3450,11 @@ func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*M
 	return plan, nil
 }
 
-// storageTierOf states the storage tier one declaration names: the tier type and
-// root it reads, beside the archive root the ledger resolves for the tiers that
-// carry an archive face. Both tier sources of a declaration go through this one
-// step, so the archive default a plan carries and the archive default the engine
-// opens with are the same answer. The memory and file tiers carry no archive
-// face, so they keep the root the declaration states and derive none: an archive
-// root is judged exactly where the engine reads one.
-func storageTierOf(tierType, tierPath, archiveRoot string) (ledger.StorageConfig, error) {
-	tier := ledger.StorageConfig{Type: ledger.StorageType(tierType), Root: tierPath}
-	switch tier.Type {
-	case ledger.StorageJournal, ledger.StorageLocalFile:
-		resolved, err := ledger.ResolveArchiveRoot(tierPath, archiveRoot)
-		if err != nil {
-			return ledger.StorageConfig{}, err
-		}
-		tier.ArchiveRoot = resolved
-	default:
-		tier.ArchiveRoot = archiveRoot
-	}
-	return tier, nil
+// storageTierOf states the storage tier one declaration names: the tier type and the
+// root it reads. Both tier sources of a declaration go through this one step, so a plan
+// and the engine open over the tier the declaration names.
+func storageTierOf(tierType, tierPath string) ledger.StorageConfig {
+	return ledger.StorageConfig{Type: ledger.StorageType(tierType), Root: tierPath}
 }
 
 // Storage reports the storage tier the plan opens, or nil beside no tier.
@@ -3957,7 +3832,7 @@ func (r *Run) noteModelConfigurationChange(ctx context.Context, agentID event.Ag
 	if r.loop == nil {
 		return "", fmt.Errorf("%w: agent %q", ErrModelChangeUncommitted, agentID)
 	}
-	key, commitErr := r.loop.CommitFactFor(ctx, agentID, fact.Event(time.Now().UTC()))
+	key, commitErr := r.loop.CommitFactFor(ctx, agentID, fact.Event(time.Now().UTC()), durableapi.Framework())
 	if commitErr != nil {
 		return "", fmt.Errorf("tagent: commit the model configuration change of agent %q: %w", agentID, commitErr)
 	}

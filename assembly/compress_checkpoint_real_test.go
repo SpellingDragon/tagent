@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/memory"
@@ -84,14 +85,18 @@ func commitLegacyCompressCheckpoint(t *testing.T, ctx context.Context, run *Run,
 	run.landing.Lock()
 	key := event.EventID(event.CheckpointKey(partition, run.landedSeq[partition]+1))
 	run.landing.Unlock()
-	if _, err := run.commitFactChecked(ctx, event.Event{
+	scope := durable.Framework()
+	if owner.IsComplete() {
+		scope = durable.Session(owner)
+	}
+	if _, err := run.commitFactCheckedScoped(ctx, event.Event{
 		Key:       key,
 		Type:      event.TypeCheckpoint,
 		Timestamp: time.Now().UTC(),
 		Owner:     owner,
 		Meta:      meta,
 		Message:   model.Message{Content: string(payload)},
-	}); err != nil {
+	}, scope); err != nil {
 		t.Fatalf("file the legacy checkpoint %s: %v", key, err)
 	}
 	return key

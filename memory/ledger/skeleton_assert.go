@@ -9,6 +9,7 @@ package ledger
 import (
 	"context"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -96,11 +97,12 @@ const (
 	_ = DefaultSegmentMaxBytes
 )
 
-// The durable fact surface one opened tier keeps its documented shapes: put,
-// prefix scan and the sync barrier a commit reports its success behind.
+// The durable fact surface one opened tier keeps its documented shapes: put
+// under the shared scope, prefix scan and the sync barrier a commit reports its
+// success behind.
 var (
-	_ func(*Tier) *TierFacts                                              = TierFactLog
-	_ func(TierFacts, context.Context, string, []byte) error              = TierFacts.Put
-	_ func(TierFacts, context.Context, string) (map[string][]byte, error) = TierFacts.Scan
-	_ func(TierFacts, context.Context) error                              = TierFacts.Sync
+	_ func(*Tier) *TierFacts                                                = TierFactLog
+	_ func(TierFacts, context.Context, durable.Scope, string, []byte) error = TierFacts.Put
+	_ func(TierFacts, context.Context, string) (map[string][]byte, error)   = TierFacts.Scan
+	_ func(TierFacts, context.Context) error                                = TierFacts.Sync
 )

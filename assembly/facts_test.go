@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/memory/replay"
@@ -443,12 +445,12 @@ func deliveryFoldProjection(ctx context.Context, entries []replay.ProjectionEntr
 	return projection
 }
 
-// TestPinnedDeliveryFactsSpendTheWindowNotTheFoldProducts pins what a presented receipt spends.
+// TestHeldDeliveryFactsSpendTheWindowNotTheFoldProducts states what a presented receipt spends.
 //
-// - A pinned (held or owed) settlement fact is presented by the session but never enters the segments or the products.
+// - A held or owed settlement fact is presented by the session but never enters the segments or the products.
 // - The same dialogue mints the same products with and without an unsettled obligation.
 // - The obligation stands after the second turn, where a live held fact lands: in the tail of the material, never as the input that opens a turn.
-func TestPinnedDeliveryFactsSpendTheWindowNotTheFoldProducts(t *testing.T) {
+func TestHeldDeliveryFactsSpendTheWindowNotTheFoldProducts(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 11, 5, 16, 0, 0, 0, time.UTC)
 	dialogue := deliveryFoldDialogue(at)
@@ -481,15 +483,15 @@ func TestPinnedDeliveryFactsSpendTheWindowNotTheFoldProducts(t *testing.T) {
 		t.Fatalf("the four-turn dialogue over the 300-byte threshold did not fold: plain=%+v guarded=%+v", plain, guarded)
 	}
 	if guarded.Volume != plain.Volume {
-		t.Fatalf("the pinned settlement fact entered the fold view: plain=%d guarded=%d", plain.Volume, guarded.Volume)
+		t.Fatalf("the held settlement fact entered the fold view: plain=%d guarded=%d", plain.Volume, guarded.Volume)
 	}
 	if len(guarded.Products) != len(plain.Products) {
-		t.Fatalf("the pinned settlement fact moved the fold products: plain=%d guarded=%d", len(plain.Products), len(guarded.Products))
+		t.Fatalf("the held settlement fact moved the fold products: plain=%d guarded=%d", len(plain.Products), len(guarded.Products))
 	}
 	for i := range plain.Products {
 		if plain.Products[i].Entry.Key != guarded.Products[i].Entry.Key ||
 			len(plain.Products[i].Covered) != len(guarded.Products[i].Covered) {
-			t.Fatalf("product %d differs beside the pinned fact: plain=%+v guarded=%+v", i, plain.Products[i], guarded.Products[i])
+			t.Fatalf("product %d differs beside the held fact: plain=%+v guarded=%+v", i, plain.Products[i], guarded.Products[i])
 		}
 	}
 	if got := len(foldProjectionOf(ctx, presented).Entries()); got != len(accounted.Entries()) {
@@ -518,12 +520,12 @@ func receiptRenderedBytes(entries []replay.ProjectionEntry) int {
 	return volume
 }
 
-// TestPinnedDeliveryFactsNeverMoveTheFoldThreshold pins what a receipt leaves alone.
+// TestHeldDeliveryFactsNeverMoveTheFoldThreshold states what a receipt leaves alone.
 //
 // - The threshold the fold judges under is the window's own budget, with or without receipts beside the conversation.
 // - The fold view is the dialogue alone, byte for byte, however many receipts the session presents.
 // - The presented projection renders the dialogue plus its receipts, so the receipts are material the request carries.
-func TestPinnedDeliveryFactsNeverMoveTheFoldThreshold(t *testing.T) {
+func TestHeldDeliveryFactsNeverMoveTheFoldThreshold(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 11, 5, 16, 0, 0, 0, time.UTC)
 	dialogue := deliveryFoldDialogue(at)
@@ -1076,40 +1078,40 @@ func TestAssemblyColdWindowReadback(t *testing.T) {
 }
 
 // TestDeliveryPendingPredicate pins the predicate the consumer registry reads before reclamation.
-// - a pinned settlement fact of an unsettled obligation names the address its delivery still owes
-// - releasing the pin clears the answer
+// - a held settlement fact of an unsettled obligation names the address its delivery still owes
+// - the obligation of one address answers nothing for another address
+// - the receipt of the obligation clears the answer
 //
 // 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliveryPendingPredicate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	run := residencyTestRun(t, ctx)
+	host := deliveryTestHost(ctx, run, newDeliveryTestSender(nil))
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-residency-pending"}
 	other := event.Address{AgentID: "agent-b", SessionID: "session-residency-pending"}
-	heldKey := event.EventID(deliveryFactPrefix + "obligation-1.held.retrying")
-	held := windowEvent(addr, string(heldKey), "inv-delivery", "the delivery is waiting on a retry", deliverySettlementType)
-	if _, err := run.CommitToSession(ctx, addr, held); err != nil {
-		t.Fatalf("commit the held settlement fact: %v", err)
+	const identity = "obligation-1"
+	delivery := plugin.Delivery{Content: "the delivery is waiting on an approval", Lineage: "user", Target: addr}
+	if _, err := host.holdObligation(ctx, identity, delivery, heldStateOf(deliveryReasonApproval)); err != nil {
+		t.Fatalf("hold the obligation: %v", err)
 	}
-	if run.deliveryPendingFor(addr) {
-		t.Fatal("an unpinned settlement fact reads as an unsettled delivery")
+	if !host.deliveryPending(addr) {
+		t.Fatal("the held obligation reads as settled, want the account still owing the address")
 	}
-	run.pinFact(heldKey)
-	if !run.deliveryPendingFor(addr) {
-		t.Fatal("the pinned held(retrying) obligation reads as settled, want pending")
-	}
-	if run.deliveryPendingFor(other) {
+	if host.deliveryPending(other) {
 		t.Fatal("the obligation of one address reads as pending for another")
 	}
-	run.unpinFact(heldKey)
-	if run.deliveryPendingFor(addr) {
-		t.Fatal("the released obligation still reads as pending")
+	if err := host.writeDeliverySettlement(ctx, addr, identity, deliveryStateSent, delivery, time.Time{}, nil); err != nil {
+		t.Fatalf("write the receipt of the obligation: %v", err)
+	}
+	if host.deliveryPending(addr) {
+		t.Fatal("the settled obligation still reads as pending")
 	}
 }
 
 // TestWindowedFactsFollowTheProjection pins the derived residency of one session chain.
 // - every fact before the oldest original the projection still presents is released
-// - the facts from that entry onward stay resident beside the pinned ones
+// - the facts from that entry onward stay resident
 // - a chain carrying no window keeps the fallback count beside its segment in flight
 //
 // 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
@@ -1121,7 +1123,6 @@ func TestWindowedFactsFollowTheProjection(t *testing.T) {
 		run := &Run{
 			facts:            map[event.EventID]event.Event{},
 			sessionFactCount: map[event.SessionID]int{},
-			pinnedFacts:      map[event.EventID]struct{}{},
 			replays:          map[event.Address]replayEntry{},
 		}
 		for at := 1; at <= facts; at++ {
@@ -1142,16 +1143,15 @@ func TestWindowedFactsFollowTheProjection(t *testing.T) {
 			})
 		}
 		run.replays[addr] = replayEntry{projection: projection, window: FoldWindow{ContextWindow: 128}}
-		run.pinnedFacts[event.EventID("resident-0003")] = struct{}{}
 
 		run.trimFacts(addr.SessionID)
 
-		for _, key := range []string{"resident-0001", "resident-0002", "resident-0004"} {
+		for _, key := range []string{"resident-0001", "resident-0002", "resident-0003", "resident-0004"} {
 			if _, held := run.facts[event.EventID(key)]; held {
 				t.Fatalf("the fact %s before the presented boundary is still resident", key)
 			}
 		}
-		for _, key := range []string{"resident-0003", "resident-0005", "resident-0006", "resident-0007", "resident-0008"} {
+		for _, key := range []string{"resident-0005", "resident-0006", "resident-0007", "resident-0008"} {
 			if _, held := run.facts[event.EventID(key)]; !held {
 				t.Fatalf("the fact %s at or after the presented boundary is released", key)
 			}
@@ -1515,7 +1515,7 @@ func persistOneFact(t *testing.T, ctx context.Context, run *Run, evt event.Event
 	}
 	run.landing.Lock()
 	defer run.landing.Unlock()
-	return run.persistFactOrdered(ctx, evt, stored, chainHolds)
+	return run.persistFactOrdered(ctx, evt, stored, chainHolds, durable.Scope{})
 }
 
 // TestFactCommitLandsOriginalAndRecordInOneCommit pins the commit unit of one fact through the entry that commits a run's facts.
@@ -1730,6 +1730,9 @@ func TestFactCommitJudgesTheDomainBeforeTheEngineBytes(t *testing.T) {
 //   - the two shapes are the other bytes and the very bytes the first commit filed
 //   - no second record lands: the count, the committed bytes and the original stay those of the first commit, in the reopened root too
 //   - negative: a pre-check reading across the partitions answers the same bytes as a repeat and the other ones as the layer's key conflict
+//   - the frozen type is the checkpoint the live ledger keeps no window of, so the second commit meets the durable record
+//   - the payload states an empty cut, because a checkpoint-typed fact states the retention of its session
+//   - a body this build cannot read is refused before the conflict below is reached
 //
 // 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactCommitRefusesOneIdentityInTwoPartitions(t *testing.T) {
@@ -1743,7 +1746,21 @@ func TestFactCommitRefusesOneIdentityInTwoPartitions(t *testing.T) {
 	}
 	at := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
 	window := at.UnixMilli()
-	filed := event.Event{Key: event.EventID("two-partition-identity"), Type: event.TypeCheckpoint, Timestamp: at, Owner: mine}
+	cut, err := event.CheckpointFor(nil, nil)
+	if err != nil {
+		t.Fatalf("state the empty cut of the fixture: %v", err)
+	}
+	payload, err := event.CheckpointPayloadOf(cut)
+	if err != nil {
+		t.Fatalf("render the empty cut of the fixture: %v", err)
+	}
+	filed := event.Event{
+		Key:       event.EventID("two-partition-identity"),
+		Type:      event.TypeCheckpoint,
+		Timestamp: at,
+		Owner:     mine,
+		Message:   model.Message{Role: model.RoleAssistant, Content: string(payload)},
+	}
 	body, err := memory.BodyFromEvent(filed, factCommitFormat, factCommitRetention)
 	if err != nil {
 		t.Fatalf("derive the body of the first commit: %v", err)

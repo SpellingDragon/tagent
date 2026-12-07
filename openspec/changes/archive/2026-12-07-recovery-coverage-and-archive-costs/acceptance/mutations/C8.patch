@@ -1,0 +1,11 @@
+--- a/memory/ledger/segment_store.go
++++ b/memory/ledger/segment_store.go
+@@ -581,7 +581,7 @@
+ 			return published, held, err
+ 		}
+ 	}
+-	return s.repairedPositionLocked(ctx, partition, key)
++	return indexPosition{}, false, nil
+ }
+ 
+ // segmentIndexKey names the identity index entry one partition files an event under.

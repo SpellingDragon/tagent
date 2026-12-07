@@ -159,92 +159,83 @@ func TestSegmentGetEventColdMiss(t *testing.T) {
 	}
 }
 
-// TestArchiveReadsBypassResidentAndSegmentCaches pins archive bodies staying cold while hot bodies stay warm.
+// TestArchiveReadsBypassResidentAndSegmentCaches pins history bodies staying cold while hot bodies stay warm.
+//   - the body of an event whose records a cut moved into the session's history log reads back its committed bytes
+//   - that read enters neither the resident set nor the segment cache
+//   - the body of an event the active WAL still states reads back its committed bytes and stands in both
 //
 // 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestArchiveReadsBypassResidentAndSegmentCaches(t *testing.T) {
 	ctx := context.Background()
-	root, archiveRoot := t.TempDir(), t.TempDir()
-	cfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
-	cfg.ArchiveRoot = archiveRoot
-	writer, err := OpenTier(ctx, cfg)
+	root := t.TempDir()
+	owner := event.Address{AgentID: "cold-agent", SessionID: "cold-session"}
+	writer, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
 	if err != nil {
-		t.Fatalf("open the archive-backed writer: %v", err)
+		t.Fatalf("open the journal writer: %v", err)
 	}
-	t.Cleanup(func() { writer.Close() })
-	archived := segmentRecord(7, 1000, 1, "archived-event", 256)
+	moved := segmentRecord(7, 1000, 1, "moved-event", 256)
 	hot := segmentRecord(7, 1001, 2, "hot-event", 256)
-	if err := writer.Segments.StoreEvent(ctx, archived); err != nil {
-		t.Fatalf("store the archived event: %v", err)
+	store := func(rec SegmentRecord) {
+		t.Helper()
+		outcome, err := CommitFact(ctx, writer, FactCommit{
+			Record: rec.WithChain(event.TypeExternalInput, owner.SessionID),
+			Ref:    OriginalRef{Key: rec.EventKey, Owner: owner, Format: "text/plain", RetentionPolicy: "keep"},
+			Body:   rec.Body,
+		})
+		if err != nil || outcome != FactCommitted {
+			t.Fatalf("commit %s = (%v, %v), want FactCommitted", rec.EventKey, outcome, err)
+		}
 	}
-	if err := writer.Store.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:7:1", Value: []byte("cut")}}}); err != nil {
-		t.Fatalf("commit the first checkpoint: %v", err)
-	}
-	if err := writer.Segments.StoreEvent(ctx, hot); err != nil {
-		t.Fatalf("store the hot event: %v", err)
-	}
-	if err := writer.Store.Commit(ctx, Batch{Puts: []Pair{{Key: "checkpoint:7:2", Value: []byte("cut")}}}); err != nil {
-		t.Fatalf("commit the second checkpoint: %v", err)
-	}
-	segments, err := filepath.Glob(filepath.Join(archiveRoot, journalSegmentDirName, "seg-*.log"))
-	if err != nil || len(segments) != 1 {
-		t.Fatalf("the archive segments = %v err=%v, want one moved interval", segments, err)
-	}
+	store(moved)
+	sessionHistoryCut(t, ctx, writer, owner, 1)
+	store(hot)
 	if err := writer.Close(); err != nil {
-		t.Fatalf("close the archive writer: %v", err)
+		t.Fatalf("close the journal writer: %v", err)
 	}
-	cfg.WriteRights = false
-	reader, err := OpenTier(ctx, cfg)
+	reader, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root})
 	if err != nil {
-		t.Fatalf("reopen the archive reader: %v", err)
+		t.Fatalf("reopen the journal reader: %v", err)
 	}
 	t.Cleanup(func() { reader.Close() })
-	kv, ok := reader.Store.(*journalKV)
-	if !ok {
-		t.Fatalf("the journal tier holds %T, want its journal view", reader.Store)
+	view := sessionHistoryView(t, reader, owner)
+	warmthOf := func(rec SegmentRecord) (resident, cached bool) {
+		t.Helper()
+		bodyKey := segmentBodyKey(indexPosition{partition: rec.PartitionID, window: rec.WindowTS, seq: rec.Seq})
+		view.mu.Lock()
+		_, resident = view.resident.get(bodyKey)
+		view.mu.Unlock()
+		reader.Segments.mu.Lock()
+		_, cached = reader.Segments.cache.get(rec.EventKey)
+		reader.Segments.mu.Unlock()
+		return resident, cached
 	}
-	stored, held, err := reader.Segments.GetEvent(ctx, archived.EventKey)
-	if err != nil || !held || !bytes.Equal(stored.Body, archived.Body) {
-		t.Fatalf("the archived event read = (%t, %v), want its committed bytes", held, err)
+	stored, held, err := reader.Segments.GetEvent(ctx, moved.EventKey)
+	if err != nil || !held || !bytes.Equal(stored.Body, moved.Body) {
+		t.Fatalf("the moved event read = (held=%t, err=%v), want its committed bytes", held, err)
 	}
-	archivedBodyKey := segmentBodyKey(indexPosition{partition: archived.PartitionID, window: archived.WindowTS, seq: archived.Seq})
-	kv.mu.Lock()
-	_, resident := kv.resident.get(archivedBodyKey)
-	kv.mu.Unlock()
-	reader.Segments.mu.Lock()
-	_, cached := reader.Segments.cache.get(archived.EventKey)
-	reader.Segments.mu.Unlock()
-	if resident || cached {
-		t.Fatalf("the archived body stayed warm: resident=%t segment-cache=%t", resident, cached)
+	if resident, cached := warmthOf(moved); resident || cached {
+		t.Fatalf("the moved body stayed warm: resident=%t segment-cache=%t", resident, cached)
 	}
 	stored, held, err = reader.Segments.GetEvent(ctx, hot.EventKey)
 	if err != nil || !held || !bytes.Equal(stored.Body, hot.Body) {
-		t.Fatalf("the hot event read = (%t, %v), want its committed bytes", held, err)
+		t.Fatalf("the hot event read = (held=%t, err=%v), want its committed bytes", held, err)
 	}
-	hotBodyKey := segmentBodyKey(indexPosition{partition: hot.PartitionID, window: hot.WindowTS, seq: hot.Seq})
-	kv.mu.Lock()
-	_, resident = kv.resident.get(hotBodyKey)
-	kv.mu.Unlock()
-	reader.Segments.mu.Lock()
-	_, cached = reader.Segments.cache.get(hot.EventKey)
-	reader.Segments.mu.Unlock()
-	if !resident || !cached {
+	if resident, cached := warmthOf(hot); !resident || !cached {
 		t.Fatalf("the hot body did not stay warm: resident=%t segment-cache=%t", resident, cached)
 	}
 }
 
-// TestCheckpointSliceReadsArchivedBodyByIdentity restores a checkpoint reference after its original body leaves the hot log.
-//   - a real checkpoint slice names an original whose event and reference are sealed into the archive
+// TestCheckpointSliceReadsArchivedBodyByIdentity restores a checkpoint reference after its original body leaves the active WAL.
+//   - a real checkpoint slice names an original whose event body and reference a cut moved into the session's history log
 //   - OpenTier decodes the checkpoint and resolves the slice through the scoped original identity read
-//   - no blob key or hot segment copy holds the original, and the returned bytes equal the committed body
+//   - no blob key, no active WAL record and no sealed interval holds the original, and the returned bytes equal the committed body
 func TestCheckpointSliceReadsArchivedBodyByIdentity(t *testing.T) {
 	ctx := context.Background()
-	root, archiveRoot := t.TempDir(), t.TempDir()
+	root := t.TempDir()
 	cfg := StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
-	cfg.ArchiveRoot = archiveRoot
 	writer, err := OpenTier(ctx, cfg)
 	if err != nil {
-		t.Fatalf("open the archive-backed writer: %v", err)
+		t.Fatalf("open the journal writer: %v", err)
 	}
 	const partition = 7
 	owner := event.Address{AgentID: "checkpoint-agent", SessionID: "checkpoint-session"}
@@ -279,7 +270,7 @@ func TestCheckpointSliceReadsArchivedBodyByIdentity(t *testing.T) {
 				EventKey:    key,
 				EventTime:   window,
 				Body:        bodyOf(key, typ, content),
-			}.WithChain(typ, ""),
+			}.WithChain(typ, owner.SessionID),
 			Ref:  OriginalRef{Key: key, Owner: owner, Format: "text/plain", RetentionPolicy: "keep"},
 			Body: content,
 		})
@@ -314,31 +305,35 @@ func TestCheckpointSliceReadsArchivedBodyByIdentity(t *testing.T) {
 	commit(event.EventID("checkpoint-filler"), event.TypeExternalInput, 3, 1001, []byte("between cuts"))
 	latestCheckpoint := commitCheckpoint(3)
 
-	manifest, found, err := readArchiveManifest(archiveRoot)
-	if err != nil || !found || len(manifest.Segments) != 1 || manifest.Segments[0].SegmentID != journalSegmentLabelOf(1) {
-		t.Fatalf("the archive manifest = found=%t segments=%+v err=%v, want only the original's first interval", found, manifest, err)
+	sessionDir := filepath.Join(root, filepath.FromSlash(sessionRangeKey(owner)))
+	historyPath := filepath.Join(sessionDir, sessionHistoryFileName)
+	history, err := os.ReadFile(historyPath)
+	if err != nil {
+		t.Fatalf("read the session's history log: %v", err)
 	}
-	hotDir := filepath.Join(root, kvDirName)
-	hotSegments := readSealedSegmentsForTest(t, hotDir)
-	if len(hotSegments) != 1 || hotSegments[0].id != 2 {
-		t.Fatalf("the hot sealed intervals = %+v, want only the newest checkpoint interval", hotSegments)
+	originalBodyKey := segmentBodyKey(indexPosition{partition: partition, window: 1000, seq: 1})
+	for _, key := range []string{fmt.Sprintf("%d:idx:%s", partition, originalKey), originalBodyKey} {
+		if !bytes.Contains(history, []byte(`"key":"`+key+`"`)) {
+			t.Fatalf("the session's history log states no record of %q, want the original's index entry beside its event body", key)
+		}
 	}
-	archivePath := filepath.Join(archiveRoot, journalSegmentDirName, journalSegmentNameOf(1))
-	if _, err := os.Stat(archivePath); err != nil {
-		t.Fatalf("stat the archived original interval: %v", err)
+	active, err := os.ReadFile(filepath.Join(sessionDir, journalFileName))
+	if err != nil {
+		t.Fatalf("read the session's active WAL: %v", err)
 	}
-	hotPath := filepath.Join(hotDir, journalSegmentDirName, journalSegmentNameOf(1))
-	if _, err := os.Stat(hotPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the original's archived interval still has a hot copy: %v", err)
+	for _, key := range []string{fmt.Sprintf("%d:idx:%s", partition, originalKey), originalBodyKey} {
+		if bytes.Contains(active, []byte(`"key":"`+key+`"`)) {
+			t.Fatalf("the active WAL still states %q, want the record in the history log alone", key)
+		}
 	}
 	if err := writer.Close(); err != nil {
-		t.Fatalf("close the archive writer: %v", err)
+		t.Fatalf("close the journal writer: %v", err)
 	}
 
 	cfg.WriteRights = false
 	reader, err := OpenTier(ctx, cfg)
 	if err != nil {
-		t.Fatalf("reopen the archive reader: %v", err)
+		t.Fatalf("reopen the journal reader: %v", err)
 	}
 	t.Cleanup(func() { reader.Close() })
 	checkpointKey, checkpointPartition, held, err := reader.Segments.NewestOfType(ctx, event.TypeCheckpoint)
@@ -378,7 +373,7 @@ func TestCheckpointSliceReadsArchivedBodyByIdentity(t *testing.T) {
 	}
 	recalled := originals.GetScoped(ctx, sliceRef.Key, sliceRef.ReadScope())
 	if recalled.Outcome != RecallFound || recalled.Err != nil || !bytes.Equal(recalled.Body, originalBody) {
-		t.Fatalf("the checkpoint's archived original = (%v, %v, %d bytes), want (%v, nil, %d bytes)", recalled.Outcome, recalled.Err, len(recalled.Body), RecallFound, len(originalBody))
+		t.Fatalf("the checkpoint's historical original = (%v, %v, %d bytes), want (%v, nil, %d bytes)", recalled.Outcome, recalled.Err, len(recalled.Body), RecallFound, len(originalBody))
 	}
 	loads, _, identityKeys := originals.OriginalsReads()
 	if loads != 0 || identityKeys != 2 {
@@ -1650,6 +1645,17 @@ func (p *factProbeEngine) Close() error {
 	return nil
 }
 
+// EachStatementNewestFirst hands the engine's statements of one key through the probe, so
+// a fixture that wraps the engine reads the navigation repair the engine states. A probe
+// that answered none of it would read a damaged navigation as a key the store never held.
+func (p *factProbeEngine) EachStatementNewestFirst(ctx context.Context, key string, visit func(value []byte, deleted bool) (bool, error)) error {
+	order, held := p.AtomicStore.(factStatementOrder)
+	if !held {
+		return nil
+	}
+	return order.EachStatementNewestFirst(ctx, key, visit)
+}
+
 // written answers the recorded batches that carry key.
 func (p *factProbeEngine) written(key string) [][]string {
 	p.mu.Lock()
@@ -1696,6 +1702,11 @@ func factProbeEventBody(content []byte) []byte {
 	return append(append([]byte(`{"message":{"content":`), quoted...), "}}"...)
 }
 
+// factProbeOwner names the address every probe fact belongs to: the session range the
+// fact's navigation is stated in, which is why a fixture that damages that navigation
+// writes under the same range.
+var factProbeOwner = event.Address{AgentID: "probe", SessionID: "probe"}
+
 // factProbeFact names one fact of partition 1 at the first slot of the probe
 // window, carrying the given original bytes.
 func factProbeFact(content []byte) FactCommit {
@@ -1711,7 +1722,7 @@ func factProbeFact(content []byte) FactCommit {
 		}.WithChain("fact", "probe"),
 		Ref: OriginalRef{
 			Key:             key,
-			Owner:           event.Address{AgentID: "probe", SessionID: "probe"},
+			Owner:           factProbeOwner,
 			Format:          "text/plain",
 			RetentionPolicy: "keep",
 		},

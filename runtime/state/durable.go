@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,15 @@ const (
 	consumePrefix = "tagent/task/v1/consume:"
 	attemptPrefix = "tagent/task/v1/attempt:"
 	rejectPrefix  = "tagent/task/v1/reject:"
+	// sourcePrefix locates the derived index that files one task under the session
+	// its declaration names. It is a cache of the declaration in that session and
+	// never the authority: a missing entry answers no source, and the read that needs
+	// one repairs the entry from the declaration it finds.
+	sourcePrefix = "tagent/task/v1/source:"
+	// unknownSourceLimit bounds the tasks one process remembers as declarations it
+	// repaired the index for and found none of: a read of such a task pays no second
+	// scan, and the memory stops growing once the limit is reached, oldest first.
+	unknownSourceLimit = 128
 )
 
 // mutationKey is the idempotency identity of one mutation: the task it changes
@@ -135,6 +145,12 @@ var ErrNoticeNotOwed = errors.New("state: the notification carries no delivery o
 // material of a task with other content than the material already stored.
 var ErrSpecConflict = errors.New("state: the task's admission material is already declared with other content")
 
+// ErrSpecSourceMissing reports a declaration whose Spec.Source names no complete
+// (agent, session) address: the task manager slices a task by the session its
+// admission names, so a declaration stating none owns no slice and is refused by
+// name instead of guessed into the framework range or the session of the caller.
+var ErrSpecSourceMissing = errors.New("state: the task's admission material names no complete source session")
+
 // ErrSeatRefused reports a checkpoint whose task entry cannot state the account
 // of a commit: an entry of no identity, a receipt filed under another task than
 // the one it answers, or a record of another task than the entry names. The boot
@@ -175,9 +191,21 @@ type DurableCommit struct {
 	// tasks the account holds beside it. It is written by the one function every
 	// receipt write goes through, and read by ReceiptsOf alone.
 	receiptsByTask map[event.TaskID]map[noticeKey]struct{}
-	loadStats      LoadStats
-	// seated reports that Seat read the account of this commit, so a second seat
-	// states nothing twice.
+	// sources files each task the account learned the session of, so a read by task
+	// identity opens that one session and never the sessions beside it. The entries
+	// come from a declaration this process committed, from the slice a checkpoint
+	// stated and from the framework index a repair wrote back; the declaration in the
+	// source session stays the authority.
+	sources map[event.TaskID]event.Address
+	// unknown holds the tasks a repair scan found no declaration of, so naming one
+	// again pays no second scan. It is bounded by unknownSourceLimit, oldest first,
+	// and a declaration of the same task forgets the entry.
+	unknown      map[event.TaskID]struct{}
+	unknownOrder []event.TaskID
+	loadStats    LoadStats
+	// seated reports that Seat read the account of this commit, so the whole-log
+	// fallback reads once and a boot that seats a cut beside no payload reads no
+	// second time.
 	seated bool
 }
 
@@ -239,7 +267,100 @@ func newDurableCommit(log durable.FactLog) *DurableCommit {
 		attempts:       map[noticeKey]SettleAttempt{},
 		rejected:       map[noticeKey]Rejection{},
 		receiptsByTask: map[event.TaskID]map[noticeKey]struct{}{},
+		sources:        map[event.TaskID]event.Address{},
+		unknown:        map[event.TaskID]struct{}{},
 	}
+}
+
+// taskScope answers the range one task's facts land in.
+//   - A declared task lands in the session its admission named, because the task manager restores a task by slicing that source session: the fact states where the admission came from, never the address of the process writing beside it
+//   - A declaration whose source names only an agent or only a session states no session at all, so the write is refused by name instead of guessed into the framework range
+//   - A task whose declaration this process has not read lands in the source the account learned for it the same way — from the slice a checkpoint stated or the framework index a repair wrote back
+//   - A task this account holds neither a declaration nor a learned source for states no source. Its facts land in the framework range, where the account's own records of the task already live: a chain that carries no admission material is read back by the task manager's global pass, and no session is asked to own a fact whose source it never named
+//
+// The caller holds the lock.
+func (d *DurableCommit) taskScope(taskID event.TaskID) durable.Scope {
+	if spec, declared := d.specs[taskID]; declared {
+		return durable.Session(spec.Source)
+	}
+	if source, learned := d.sources[taskID]; learned {
+		return durable.Session(source)
+	}
+	return durable.Framework()
+}
+
+// scopedFactLog is the fact log that binds a read to one range: the framework
+// range of the derived index, or the one session a task's declaration named. A
+// log that states no such face answers every read across the ranges it holds, and
+// the commit then reads what it can reach instead of refusing a backend that has
+// no ranges to bind.
+type scopedFactLog interface {
+	// In returns this log's surface bound to one range: a read through it answers
+	// that range's WAL alone.
+	In(scope durable.Scope) durable.FactLog
+}
+
+// frameworkFace answers the read face of the framework range, where the derived
+// task source index lives. A log that states no range binding answers itself.
+func (d *DurableCommit) frameworkFace() durable.FactLog {
+	if scoped, binds := d.log.(scopedFactLog); binds {
+		return scoped.In(durable.Framework())
+	}
+	return d.log
+}
+
+// sessionFace answers the read face of one source session. A log that states no
+// range binding answers itself, which is the single range such a log holds.
+func (d *DurableCommit) sessionFace(addr event.Address) durable.FactLog {
+	if scoped, binds := d.log.(scopedFactLog); binds {
+		return scoped.In(durable.Session(addr))
+	}
+	return d.log
+}
+
+// learnSourceLocked files the session one task's declaration names, so a later
+// read of the task opens that one session. An incomplete address states no
+// session a read could address, so it files nothing. The caller holds the lock.
+func (d *DurableCommit) learnSourceLocked(taskID event.TaskID, source event.Address) {
+	if !source.IsComplete() {
+		return
+	}
+	d.sources[taskID] = source
+}
+
+// rememberUnknownLocked files one task whose declaration a repair scan found none
+// of, so a reader that names it again pays no second scan. The memory is bounded:
+// past unknownSourceLimit the oldest entry leaves, so a process naming unbounded
+// unknown identities keeps a fixed-size record instead of a growing one. The
+// caller holds the lock.
+func (d *DurableCommit) rememberUnknownLocked(taskID event.TaskID) {
+	if _, held := d.unknown[taskID]; held {
+		return
+	}
+	if len(d.unknownOrder) >= unknownSourceLimit {
+		oldest := d.unknownOrder[0]
+		d.unknownOrder = d.unknownOrder[1:]
+		delete(d.unknown, oldest)
+	}
+	d.unknown[taskID] = struct{}{}
+	d.unknownOrder = append(d.unknownOrder, taskID)
+}
+
+// forgetUnknownLocked drops the negative answer of one task, which a declaration
+// of that task makes stale: the task the scan found no declaration of holds one
+// now. The caller holds the lock.
+func (d *DurableCommit) forgetUnknownLocked(taskID event.TaskID) {
+	if _, held := d.unknown[taskID]; !held {
+		return
+	}
+	delete(d.unknown, taskID)
+	kept := d.unknownOrder[:0]
+	for _, remembered := range d.unknownOrder {
+		if remembered != taskID {
+			kept = append(kept, remembered)
+		}
+	}
+	d.unknownOrder = kept
 }
 
 // load folds every record the log already holds back into DurableCommit's
@@ -259,7 +380,9 @@ func (d *DurableCommit) load(ctx context.Context) error {
 		if err := json.Unmarshal(body, &spec); err != nil {
 			return err
 		}
-		d.specs[event.TaskID(key[len(specPrefix):])] = spec
+		taskID := event.TaskID(key[len(specPrefix):])
+		d.specs[taskID] = spec
+		d.learnSourceLocked(taskID, spec.Source)
 	}
 	receipts, err := d.scan(ctx, consumePrefix)
 	if err != nil {
@@ -410,34 +533,49 @@ func (d *DurableCommit) settled(notice task.Notice) (bool, error) {
 	if !d.unseatedTaskLocked(notice) {
 		return false, nil
 	}
-	if _, held, err := d.readReceiptLocked(notice, consumeKey(notice)); err != nil {
+	face := d.receiptFaceLocked(notice)
+	if _, held, err := d.readReceiptLocked(notice, consumeKey(notice), face); err != nil {
 		return false, err
 	} else if held {
 		return true, nil
 	}
-	_, held, err := d.readReceiptLocked(notice, rejectKey(notice))
+	_, held, err := d.readReceiptLocked(notice, rejectKey(notice), face)
 	return held, err
+}
+
+// receiptFaceLocked answers the range one notification's receipt was written in:
+// the source session the account learned for its task, and the whole log for a
+// task whose source the account never learned — a task that finished before the
+// cut states no entry, so the account holds no source of it and the point read of
+// the one receipt key answers from the range that holds it. The read never scans:
+// a receipt of a task the account names is one point read, whatever range states
+// it. The caller holds the lock.
+func (d *DurableCommit) receiptFaceLocked(notice task.Notice) durable.FactLog {
+	if source, learned := d.sources[notice.TaskID]; learned {
+		return d.sessionFace(source)
+	}
+	return d.log
 }
 
 // Seat reads the account this commit holds from the tasks one checkpoint states
 // beside the records the storage committed past that cut, and states it without
-// scanning the durable prefixes of a history those tasks already settled. The read
-// is stated once: a repeated Seat answers nothing, so the framework checkpoint and
-// the session checkpoints of one boot seat one account.
+// scanning the durable prefixes of a history those tasks already settled.
 //
 //   - The covered part is seated from the entries themselves: the admission material, the mutation identities a repeat resolves against, the revision the next record expects and the consumption receipts, attempts and refusals the task holds, so a task a checkpoint states costs no durable key of any family and the load does not grow with the tasks the storage already settled. A task that finished before the cut states no entry, so the account holds no identity of it until a reader names it.
-//   - The tail is what `tail` names: the keys the storage committed past the cut, whose tasks are read by their own identity — the admission key, the fact prefix of that task and its three receipt prefixes — so a chain younger than the cut costs its own length and never the history behind it; `tail` beside no cut is nil, and nil is not the empty set, because nil is a storage that states no cut at all.
-//   - The fallback reads the whole log: a caller that holds no checkpoint payload beside a storage that states no cut is a boot with no cut to read from, and an entry that states no receipt family is read back from its chain the same way, because a checkpoint written before those families existed cannot state the account of one — reading its missing keys as "no receipt" would owe every consumption it completed a second time.
+//   - The increment is what the storage committed past the cut for the tasks the entries name: beside a tail that names keys, each stated task is read by its own identity from the session its declaration names, so a link that landed past the cut folds without reading the chain the entry covers. `tail` is what the storage committed past the cut — the keys the framework index and the facts of younger tasks landed under — and each task it names is read by its own identity in the session the index files it under. A tail that names no key states that nothing landed past the cut, so the entries cost no read at all.
+//   - The read is per session and never per store: an entry states the session its admission named, and the framework index answers the session of a task only the tail named, so one task costs the session it belongs to and the sessions beside it are opened by no read here. A tail task whose index the storage holds none of is resolved by the named repair scan, which is the read that pays the sessions it opens.
+//   - `tail` beside no cut is nil, and nil is not the empty set, because nil is a storage that states no cut at all: the account then reads the whole log, which is the boot with no cut to read from. An entry that states no receipt family is read back from its chain the same way, because a checkpoint written before those families existed cannot state the account of one — reading its missing keys as "no receipt" would owe every consumption it completed a second time.
+//   - A repeated Seat merges into the account the earlier one seated instead of replacing it: two session checkpoints each state the tasks of their own chain, so the second seat adds its tasks beside the first. A repeated seat of one cut states every task once, because a task identity is stated by the entry and by the record that repeats it.
 func (d *DurableCommit) Seat(ctx context.Context, stated []byte, tail map[string]struct{}) error {
 	if d == nil {
 		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.seated {
-		return nil
-	}
 	if len(stated) == 0 || tail == nil {
+		if d.seated {
+			return nil
+		}
 		if err := d.load(ctx); err != nil {
 			durableError("tagent: durable commit load failed err=%v", err)
 			return err
@@ -456,10 +594,15 @@ func (d *DurableCommit) Seat(ctx context.Context, stated []byte, tail map[string
 		}
 		if entry.Consumed == nil || entry.Attempts == nil || entry.Rejected == nil {
 			durableWarn("tagent: durable seat found a task slice that states no settle account task=%s reading its chain instead", entry.TaskID)
+			d.learnSourceLocked(entry.TaskID, entry.Spec.Source)
 			young[entry.TaskID] = struct{}{}
 			continue
 		}
 		if err := d.seatTaskLocked(entry); err != nil {
+			return err
+		}
+		d.learnSourceLocked(entry.TaskID, entry.Spec.Source)
+		if err := d.readIncrementLocked(ctx, entry, len(tail) > 0); err != nil {
 			return err
 		}
 	}
@@ -470,6 +613,33 @@ func (d *DurableCommit) Seat(ctx context.Context, stated []byte, tail map[string
 	}
 	d.seated = true
 	return nil
+}
+
+// readIncrementLocked folds the links one stated task committed past the cut: the
+// entry covers the chain up to the revision it states, and the facts the storage
+// committed after that revision are read by the task's own identity from the
+// session its declaration names. A tail that names no key states that nothing
+// landed past the cut, so the entry costs no read; a tail that names keys costs
+// the one chain of the task the entry states. The read is the task's own families,
+// never the session's history beside them. The caller holds the lock.
+func (d *DurableCommit) readIncrementLocked(ctx context.Context, entry task.StatedTask, landed bool) error {
+	if !landed {
+		return nil
+	}
+	taskID := entry.TaskID
+	source, held, err := d.sourceOfLocked(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if !held {
+		if !entry.Spec.Source.IsComplete() {
+			return fmt.Errorf("%w: the entry states the task %s and the tail names work past its cut, but the entry names no complete source session",
+				ErrSpecSourceMissing, taskID)
+		}
+		source = entry.Spec.Source
+	}
+	_, err = d.readSessionTaskLocked(ctx, source, taskID)
+	return err
 }
 
 // Seated reports whether this commit read the account it holds.
@@ -499,6 +669,10 @@ func (d *DurableCommit) seatTaskLocked(entry task.StatedTask) error {
 		return fmt.Errorf("%w: the task %s is stated at revision %d", ErrSeatRefused, taskID, entry.Revision)
 	}
 	d.specs[taskID] = entry.Spec
+	d.learnSourceLocked(taskID, entry.Spec.Source)
+	if entry.Revision > d.revisions[taskID] {
+		d.revisions[taskID] = entry.Revision
+	}
 	for _, consumed := range entry.Consumed {
 		if consumed.Notice.TaskID != taskID {
 			return fmt.Errorf("%w: the task %s states a consumption receipt of the task %s",
@@ -553,74 +727,238 @@ func (d *DurableCommit) seatTaskLocked(entry task.StatedTask) error {
 	return nil
 }
 
-// readTaskLocked reads one task by its own identity: the admission key, the fact
-// prefix of that task and the three receipt prefixes of its notifications. It is
-// the read a chain younger than the cut costs, and it is recorded in the load
-// stats beside every other read this commit pays. The caller holds the lock.
+// readTaskLocked reads one task by its own identity: the source session the
+// framework index files it under, and inside that session the admission key, the
+// fact prefix of that task and the three receipt prefixes of its notifications. It
+// is the read a chain younger than the cut costs, and it is recorded in the load
+// stats beside every other read this commit pays.
+//
+//   - The session is the one the index names, never every session the store holds: a task whose entry the index holds is read from that one session alone, which is what keeps the read of one task independent of the sessions beside it.
+//   - An index the store holds none of, and one that names a session stating nothing of the task, is repaired by one named scan of the declaration family: the scan is triggered by the miss, reported by name, and writes the entry back only beside the declaration it found, which stays the authority.
+//   - A task no session declares states no source: its chain, if any, lives in the framework range, which is where the facts of a task whose admission material this account never held land. That read is the task's own families in the one framework range.
+//   - A task the repair confirmed the store declares nowhere answers no chain and is remembered as unknown, so a reader naming it again pays no second scan.
+//
+// The caller holds the lock.
 func (d *DurableCommit) readTaskLocked(ctx context.Context, taskID event.TaskID) error {
-	specs, err := d.scan(ctx, specPrefix+string(taskID))
+	source, held, err := d.sourceOfLocked(ctx, taskID)
 	if err != nil {
 		return err
 	}
-	if body, held := specs[specPrefix+string(taskID)]; held {
+	if !held {
+		return d.readFrameworkTaskLocked(ctx, taskID)
+	}
+	found, err := d.readSessionTaskLocked(ctx, source, taskID)
+	if err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	repaired, held, err := d.repairSourceLocked(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if !held || repaired == source {
+		return nil
+	}
+	_, err = d.readSessionTaskLocked(ctx, repaired, taskID)
+	return err
+}
+
+// sourceOfLocked answers the session one task's declaration names: the one this
+// process learned first, then the one the framework index files the task under,
+// and otherwise the one a repair scan finds the declaration in. A task the repair
+// confirmed declares nowhere answers no source, which the caller reads as a chain
+// the framework range may hold. The caller holds the lock.
+func (d *DurableCommit) sourceOfLocked(ctx context.Context, taskID event.TaskID) (event.Address, bool, error) {
+	if source, held := d.sources[taskID]; held {
+		return source, true, nil
+	}
+	if source, held, err := d.indexedSourceLocked(ctx, taskID); err != nil {
+		return event.Address{}, false, err
+	} else if held {
+		d.learnSourceLocked(taskID, source)
+		return source, true, nil
+	}
+	if _, unknown := d.unknown[taskID]; unknown {
+		return event.Address{}, false, nil
+	}
+	return d.repairSourceLocked(ctx, taskID)
+}
+
+// indexedSourceLocked reads the framework index entry of one task, and reports
+// whether the index holds one at all: one point read of one key in the framework
+// range, never a scan of the family. An entry the storage holds and no reader
+// decodes is reported by name, because the source it would name is the one the
+// read needs and a decode failure folded into "no entry" would turn a damaged
+// cache into a repair scan on every read. The caller holds the lock.
+func (d *DurableCommit) indexedSourceLocked(ctx context.Context, taskID event.TaskID) (event.Address, bool, error) {
+	reader, statesPointRead := d.frameworkFace().(pointReadLog)
+	if !statesPointRead {
+		return event.Address{}, false, fmt.Errorf("tagent: the durable log states no point read of the task source index")
+	}
+	value, held, err := reader.Get(ctx, sourcePrefix+string(taskID))
+	if err != nil {
+		durableError("tagent: durable task source read failed task=%s err=%v", taskID, err)
+		return event.Address{}, false, err
+	}
+	if !held {
+		return event.Address{}, false, nil
+	}
+	var source event.Address
+	if err := json.Unmarshal(value, &source); err != nil {
+		return event.Address{}, false, fmt.Errorf("tagent: decode the source index entry of task %s: %w", taskID, err)
+	}
+	if !source.IsComplete() {
+		return event.Address{}, false, fmt.Errorf("tagent: the source index entry of task %s names no complete session", taskID)
+	}
+	return source, true, nil
+}
+
+// repairSourceLocked answers the session the declaration of one task is found in,
+// and writes the index entry back beside it: the declaration in the session is the
+// authority and the index is the cache, so the scan runs only where the index left
+// a miss, names the task it repairs, pays the declaration families of the store,
+// and files an entry only for a declaration the session it names really holds. A
+// task the scan finds no declaration of is remembered as unknown instead of filed
+// under a guessed session, and a declaration the session it names does not hold is
+// refused by name rather than cached: an entry filed from a declaration of another
+// range would answer every later read with a session that states nothing of the
+// task. The caller holds the lock.
+//   - The declaration is the authority and the entry is the cache: a failed write-back costs the next read one repair scan and loses no task
+func (d *DurableCommit) repairSourceLocked(ctx context.Context, taskID event.TaskID) (event.Address, bool, error) {
+	declarations, err := d.scan(ctx, specPrefix+string(taskID))
+	if err != nil {
+		return event.Address{}, false, err
+	}
+	body, held := declarations[specPrefix+string(taskID)]
+	if !held {
+		durableWarn("tagent: the task source index holds no entry for task=%s and no session declares it, answering the task as unknown", taskID)
+		d.rememberUnknownLocked(taskID)
+		return event.Address{}, false, nil
+	}
+	var spec task.Spec
+	if err := json.Unmarshal(body, &spec); err != nil {
+		return event.Address{}, false, fmt.Errorf("tagent: decode the declaration of task %s found by the repair scan: %w", taskID, err)
+	}
+	if !spec.Source.IsComplete() {
+		durableWarn("tagent: the declaration of task=%s the repair scan found names no complete source session", taskID)
+		d.rememberUnknownLocked(taskID)
+		return event.Address{}, false, nil
+	}
+	inSource, err := d.scanFace(ctx, d.sessionFace(spec.Source), specPrefix+string(taskID))
+	if err != nil {
+		return event.Address{}, false, err
+	}
+	if stated, held := inSource[specPrefix+string(taskID)]; !held || !bytes.Equal(stated, body) {
+		durableError("tagent: the declaration of task=%s found by the repair scan is not the one its named session %s holds", taskID, spec.Source)
+		return event.Address{}, false, fmt.Errorf("tagent: the declaration of task %s the repair scan found is not the one its source session %s holds",
+			taskID, spec.Source)
+	}
+	d.learnSourceLocked(taskID, spec.Source)
+	if err := d.writeIndexLocked(ctx, taskID, spec.Source); err != nil {
+		durableWarn("tagent: the repaired task source index entry did not land task=%s err=%v", taskID, err)
+	}
+	return spec.Source, true, nil
+}
+
+// writeIndexLocked files one task under the session its declaration names, in a
+// batch of its own in the framework range: the declaration this entry caches has
+// already landed and synced in its session, so a failure here leaves the index
+// missing and never a task mapped to a session no declaration names. The caller
+// holds the lock.
+func (d *DurableCommit) writeIndexLocked(ctx context.Context, taskID event.TaskID, source event.Address) error {
+	body, err := json.Marshal(source)
+	if err != nil {
+		return err
+	}
+	if err := d.log.Put(ctx, durable.Framework(), sourcePrefix+string(taskID), body); err != nil {
+		return err
+	}
+	return d.log.Sync(ctx)
+}
+
+// readSessionTaskLocked reads one task's own families inside one session, and
+// reports whether that session states the task at all. A source that names no
+// complete session states no such session, so the read answers nothing. The caller
+// holds the lock.
+func (d *DurableCommit) readSessionTaskLocked(ctx context.Context, source event.Address, taskID event.TaskID) (bool, error) {
+	if !source.IsComplete() {
+		return false, nil
+	}
+	return d.readTaskFamiliesLocked(ctx, d.sessionFace(source), taskID)
+}
+
+// readTaskFamiliesLocked reads one task's own families through one face: the
+// admission key, the fact prefix of the task and the three receipt prefixes of its
+// notifications. The read is the task's chain and never the history of the range
+// beside it. The caller holds the lock.
+func (d *DurableCommit) readTaskFamiliesLocked(ctx context.Context, face durable.FactLog, taskID event.TaskID) (bool, error) {
+	specs, err := d.scanFace(ctx, face, specPrefix+string(taskID))
+	if err != nil {
+		return false, err
+	}
+	body, stated := specs[specPrefix+string(taskID)]
+	if stated {
 		var spec task.Spec
 		if err := json.Unmarshal(body, &spec); err != nil {
-			return err
+			return false, err
 		}
 		if _, seated := d.specs[taskID]; !seated {
 			d.specs[taskID] = spec
 		}
+		d.learnSourceLocked(taskID, spec.Source)
 	}
-	receipts, err := d.scan(ctx, consumePrefix+string(taskID)+"\x00")
+	receipts, err := d.scanFace(ctx, face, consumePrefix+string(taskID)+"\x00")
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, body := range receipts {
 		var receipt consumeRecord
 		if err := json.Unmarshal(body, &receipt); err != nil {
-			return err
+			return false, err
 		}
 		notice := noticeKey{task: receipt.TaskID, round: receipt.Round,
 			kind: receipt.Kind, seq: receipt.Seq}
 		d.consumed[notice] = receipt.Event
 		d.holdReceiptLocked(notice)
 	}
-	attempts, err := d.scan(ctx, attemptPrefix+string(taskID)+"\x00")
+	attempts, err := d.scanFace(ctx, face, attemptPrefix+string(taskID)+"\x00")
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, body := range attempts {
 		var record attemptRecord
 		if err := json.Unmarshal(body, &record); err != nil {
-			return err
+			return false, err
 		}
 		notice := noticeKey{task: record.TaskID, round: record.Round,
 			kind: record.Kind, seq: record.Seq}
 		d.attempts[notice] = record.Attempt
 		d.holdReceiptLocked(notice)
 	}
-	rejections, err := d.scan(ctx, rejectPrefix+string(taskID)+"\x00")
+	rejections, err := d.scanFace(ctx, face, rejectPrefix+string(taskID)+"\x00")
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, body := range rejections {
 		var rejection Rejection
 		if err := json.Unmarshal(body, &rejection); err != nil {
-			return err
+			return false, err
 		}
 		notice := noticeKeyOf(rejection.Notice)
 		d.rejected[notice] = rejection
 		d.holdReceiptLocked(notice)
 	}
-	facts, err := d.scan(ctx, factPrefix+string(taskID)+"\x00")
+	facts, err := d.scanFace(ctx, face, factPrefix+string(taskID)+"\x00")
 	if err != nil {
-		return err
+		return false, err
 	}
 	records := make([]task.CommitRecord, 0, len(facts))
 	for _, body := range facts {
 		record, err := task.DecodeTaskRecord(body)
 		if err != nil {
-			return err
+			return false, err
 		}
 		records = append(records, record.Fact)
 	}
@@ -630,17 +968,42 @@ func (d *DurableCommit) readTaskLocked(ctx context.Context, taskID event.TaskID)
 	for _, record := range records {
 		d.applyRecordLocked(record)
 	}
+	return stated || len(records) > 0 || len(receipts) > 0 || len(attempts) > 0 || len(rejections) > 0, nil
+}
+
+// readFrameworkTaskLocked reads one task's own families in the framework range,
+// where a chain that carries no admission material landed: the account holds no
+// declaration naming a session for it, so the task's own facts are the work this
+// range states. A task that range states nothing of answers no chain and is
+// remembered as unknown, so a reader naming it again pays no second read. The
+// caller holds the lock.
+func (d *DurableCommit) readFrameworkTaskLocked(ctx context.Context, taskID event.TaskID) error {
+	found, err := d.readTaskFamiliesLocked(ctx, d.frameworkFace(), taskID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		d.rememberUnknownLocked(taskID)
+	}
 	return nil
 }
 
 // tailTaskIDs answers the tasks the tail keys belong to: the identities a
-// storage names past its cut, one per key of the five durable families. A key of
-// no task family names no task, because a tail is read for the work it carries and
-// never as a source of task identities.
+// storage names past its cut, one per key of the five durable families and of the
+// derived source index. The index key names its task for the same reason the fact
+// keys do — a declaration that landed past the cut files one — so a task
+// registered after the cut is named by the index entry the registration wrote, and
+// the seat resolves its session from that entry instead of walking the sessions.
+// A key of no task family names no task, because a tail is read for the work it
+// carries and never as a source of task identities.
 func tailTaskIDs(tail map[string]struct{}) map[event.TaskID]struct{} {
 	ids := make(map[event.TaskID]struct{}, len(tail))
 	for key := range tail {
 		if rest, held := strings.CutPrefix(key, specPrefix); held {
+			ids[event.TaskID(rest)] = struct{}{}
+			continue
+		}
+		if rest, held := strings.CutPrefix(key, sourcePrefix); held {
 			ids[event.TaskID(rest)] = struct{}{}
 			continue
 		}
@@ -669,12 +1032,26 @@ func sortedTaskIDs(ids map[event.TaskID]struct{}) []event.TaskID {
 	return out
 }
 
-// scan reads one prefix and records its cost into the load stats. The
-// measurement covers only the read; a failed scan records nothing, so the
-// stats always describe a load that reached the end of that prefix.
+// scan reads one prefix of the whole log and records its cost into the load
+// stats. It is the explicit cross-range read of a caller that enumerates the
+// history, and it never stands in for a read of one range.
 func (d *DurableCommit) scan(ctx context.Context, prefix string) (map[string][]byte, error) {
+	return d.scanThrough(ctx, d.log, prefix)
+}
+
+// scanFace reads one prefix through one bound face, so a read of the framework
+// index or of a source session is recorded in the same load stats as every other
+// read this commit pays.
+func (d *DurableCommit) scanFace(ctx context.Context, face durable.FactLog, prefix string) (map[string][]byte, error) {
+	return d.scanThrough(ctx, face, prefix)
+}
+
+// scanThrough reads one prefix through one face and records its cost. The
+// measurement covers only the read; a failed scan records nothing, so the stats
+// always describe a load that reached the end of that prefix.
+func (d *DurableCommit) scanThrough(ctx context.Context, face durable.FactLog, prefix string) (map[string][]byte, error) {
 	started := time.Now()
-	pairs, err := d.log.Scan(ctx, prefix)
+	pairs, err := face.Scan(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -724,7 +1101,7 @@ func (d *DurableCommit) recordAttempt(ctx context.Context, notice task.Notice, a
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
-	if err := d.log.Put(ctx, attemptKey(notice), body); err != nil {
+	if err := d.log.Put(ctx, d.taskScope(notice.TaskID), attemptKey(notice), body); err != nil {
 		durableError("tagent: durable attempt write failed task=%s notice=%s err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
@@ -766,7 +1143,7 @@ func (d *DurableCommit) attemptOf(notice task.Notice) (SettleAttempt, bool, erro
 	if !d.unseatedTaskLocked(notice) {
 		return SettleAttempt{}, false, nil
 	}
-	body, held, err := d.readReceiptLocked(notice, attemptKey(notice))
+	body, held, err := d.readReceiptLocked(notice, attemptKey(notice), d.receiptFaceLocked(notice))
 	if err != nil || !held {
 		return SettleAttempt{}, false, err
 	}
@@ -807,14 +1184,17 @@ type pointReadLog interface {
 
 // readReceiptLocked reads one durable record back by its own key, and reports
 // whether the log holds it: the point read a boot pays for a notification whose
-// task its checkpoint never stated, never a scan of the family. A failed read
-// reports the failure by name and answers no record, so the caller tells a record
-// it could not reach from one the log does not hold: a read error folded into
-// "nothing here" makes a settled notification owed again and drives work the
-// account already closed. The read is outside the prefix measurement of the load,
-// which states what a whole-family read costs. The caller holds the lock.
-func (d *DurableCommit) readReceiptLocked(notice task.Notice, key string) ([]byte, bool, error) {
-	reader, statesPointRead := d.log.(pointReadLog)
+// task its checkpoint never stated, never a scan of the family. It reads through
+// the range the receipt was written in — the source session of its task, or the
+// framework range for a task no session declares — so the read opens that one
+// range and never the ranges beside it. A failed read reports the failure by name
+// and answers no record, so the caller tells a record it could not reach from one
+// the log does not hold: a read error folded into "nothing here" makes a settled
+// notification owed again and drives work the account already closed. The read is
+// outside the prefix measurement of the load, which states what a whole-family
+// read costs. The caller holds the lock.
+func (d *DurableCommit) readReceiptLocked(notice task.Notice, key string, face durable.FactLog) ([]byte, bool, error) {
+	reader, statesPointRead := face.(pointReadLog)
 	if !statesPointRead {
 		return nil, false, fmt.Errorf("tagent: the durable log states no point read of the receipt %s", key)
 	}
@@ -854,7 +1234,7 @@ func (d *DurableCommit) recordConsumption(ctx context.Context, notice task.Notic
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
-	if err := d.log.Put(ctx, consumeKey(notice), body); err != nil {
+	if err := d.log.Put(ctx, d.taskScope(notice.TaskID), consumeKey(notice), body); err != nil {
 		durableError("tagent: durable consumption write failed task=%s notice=%s result=unconsumed err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
@@ -897,7 +1277,7 @@ func (d *DurableCommit) recordRejection(ctx context.Context, rejection Rejection
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
-	if err := d.log.Put(ctx, rejectKey(notice), body); err != nil {
+	if err := d.log.Put(ctx, d.taskScope(notice.TaskID), rejectKey(notice), body); err != nil {
 		durableError("tagent: durable refusal write failed task=%s notice=%s result=owed err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
@@ -994,7 +1374,7 @@ func (d *DurableCommit) Commit(ctx context.Context, record task.CommitRecord) (t
 		durableError("tagent: durable commit encode failed task=%s mutation=%s err=%v", record.TaskID, record.MutationID, err)
 		return task.CommitNotCommitted, err
 	}
-	if err := d.log.Put(ctx, factKey(record.TaskID, record.MutationID), body); err != nil {
+	if err := d.log.Put(ctx, d.taskScope(record.TaskID), factKey(record.TaskID, record.MutationID), body); err != nil {
 		durableError("tagent: durable commit write failed task=%s mutation=%s result=uncommitted err=%v",
 			record.TaskID, record.MutationID, err)
 		return task.CommitNotCommitted, err
@@ -1016,19 +1396,36 @@ func (d *DurableCommit) Commit(ctx context.Context, record task.CommitRecord) (t
 // material the chain already carries. The trigger-source stamp of the admission
 // travels inside that material: a restore reads the stamp the admission
 // recorded instead of deriving one again. The declaration is idempotent for the
-// same content and refuses to replace stored material with other content.
+// same content and refuses to replace stored material with other content. It
+// lands in the session the admission names (`Spec.Source`), and an address that
+// names only an agent or only a session is refused by name before any key lands.
+//
+// The declaration is committed in two batches, because two consumers read it from
+// two ranges. The first batch stages the declaration in the session it names and
+// completes its barrier, so the task the account admits is the fact its source
+// session holds. The second stages the derived `taskID → Source` index in the
+// framework range and completes a barrier of its own; a failure there leaves the
+// declaration in place and only the index missing, because the index is a cache of
+// the declaration and the read that needs it repairs it. A failure of the first
+// batch reports the undeclared outcome and confirms nothing, so no caller is
+// answered a declaration the session does not hold.
+//   - The declaration is durable and the index is its cache: the task is admitted, and the read that needs the source repairs the entry
 func (d *DurableCommit) Declare(ctx context.Context, taskID event.TaskID, spec task.Spec) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if prior, ok := d.specs[taskID]; ok && prior != spec {
 		return ErrSpecConflict
 	}
+	if !spec.Source.IsComplete() {
+		return fmt.Errorf("%w: task %s names agent %q session %q",
+			ErrSpecSourceMissing, taskID, spec.Source.AgentID, spec.Source.SessionID)
+	}
 	body, err := json.Marshal(spec)
 	if err != nil {
 		durableError("tagent: durable declare encode failed task=%s err=%v", taskID, err)
 		return err
 	}
-	if err := d.log.Put(ctx, specPrefix+string(taskID), body); err != nil {
+	if err := d.log.Put(ctx, durable.Session(spec.Source), specPrefix+string(taskID), body); err != nil {
 		durableError("tagent: durable declare write failed task=%s result=undeclared err=%v", taskID, err)
 		return err
 	}
@@ -1037,6 +1434,11 @@ func (d *DurableCommit) Declare(ctx context.Context, taskID event.TaskID, spec t
 		return err
 	}
 	d.specs[taskID] = spec
+	d.learnSourceLocked(taskID, spec.Source)
+	d.forgetUnknownLocked(taskID)
+	if err := d.writeIndexLocked(ctx, taskID, spec.Source); err != nil {
+		durableWarn("tagent: the task source index entry did not land task=%s, the next read repairs it err=%v", taskID, err)
+	}
 	return nil
 }
 

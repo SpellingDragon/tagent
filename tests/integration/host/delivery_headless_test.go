@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
@@ -221,7 +222,7 @@ func writeDeliveryRecord(t *testing.T, root string, record owedDeliveryRecord) {
 		t.Fatalf("open the storage tier of %s: %v", root, err)
 	}
 	facts := ledger.TierFactLog(tier)
-	if err := facts.Put(context.Background(), owedDeliveryPrefix+record.ID, payload); err != nil {
+	if err := facts.Put(context.Background(), durable.Framework(), owedDeliveryPrefix+record.ID, payload); err != nil {
 		t.Fatalf("stage the delivery record %s: %v", record.ID, err)
 	}
 	if err := facts.Sync(context.Background()); err != nil {

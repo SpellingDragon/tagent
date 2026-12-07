@@ -924,14 +924,15 @@ func TestMultiSessionRecoveryBounded(t *testing.T) {
 	deliveryTestStopRetries(restartedHost)
 }
 
-// TestSettlementFactsStayHotWhileUnsettled pins the pin.
+// TestUnsettledSettlementFactsReadPastTheWindow pins what the account reads of an obligation whose fact left the hot window.
 //
-// - A settlement fact of an obligation that still owes something is never trimmed out of the hot window, however far the chain grows past it.
-// - An ordinary fact before it is trimmed away; 已结算的事实不上钉，它按普通窗口老化。
-func TestSettlementFactsStayHotWhileUnsettled(t *testing.T) {
+// - The window trim releases the settlement fact of an obligation that still owes something, so residency never decides what the account owes.
+// - The released fact is read back by its identity from the durable chain, so a fact the window dropped is not a fact lost.
+// - A receipt settles the obligation: the account states the sent token and the reclamation predicate answers nothing for the address.
+func TestUnsettledSettlementFactsReadPastTheWindow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	run := snapshotTestRun(t, ctx)
+	run := residencyTestRun(t, ctx)
 	addr := deliveryTestAddress("session-hot-window")
 	host := deliveryTestHost(ctx, run, newDeliveryTestSender(nil))
 
@@ -948,8 +949,8 @@ func TestSettlementFactsStayHotWhileUnsettled(t *testing.T) {
 	}
 	const identity = "delivery-fresh-2-hot-window"
 	delivery := plugin.Delivery{Content: "the body of the held obligation", Lineage: "user", Target: addr}
-	if err := host.writeDeliverySettlement(ctx, addr, identity, heldStateOf(deliveryReasonApproval), delivery, time.Now(), nil); err != nil {
-		t.Fatalf("write the held settlement fact: %v", err)
+	if _, err := host.holdObligation(ctx, identity, delivery, heldStateOf(deliveryReasonApproval)); err != nil {
+		t.Fatalf("hold the obligation: %v", err)
 	}
 	key := deliverySettlementKey(identity, heldStateOf(deliveryReasonApproval))
 	if _, err := run.commitFactChecked(ctx, event.Event{
@@ -975,20 +976,26 @@ func TestSettlementFactsStayHotWhileUnsettled(t *testing.T) {
 		}
 	}
 	if _, held := run.factOf(early); held {
-		t.Fatalf("the early fact inside the window is still live, so the trim never ran and the pin proves nothing")
+		t.Fatalf("the early fact inside the window is still live, so the trim never ran and the release proves nothing")
 	}
-	if _, held := run.factOf(key); !held {
-		t.Fatalf("the held settlement fact was trimmed out of the hot window: the unsettled obligation is no longer readable")
+	if !host.deliveryPending(addr) {
+		t.Fatal("the account owes the address no delivery, want the held obligation it parked")
 	}
-	if err := host.writeDeliverySettlement(ctx, addr, "delivery-fresh-2-settled-window", deliveryStateSent,
-		plugin.Delivery{Content: "a settled body", Lineage: "user", Target: addr}, time.Time{}, nil); err != nil {
-		t.Fatalf("write the settled settlement fact: %v", err)
+	restored, err := run.CommittedEvent(ctx, key)
+	if err != nil {
+		t.Fatalf("read the settlement fact %s back by its identity: %v", key, err)
 	}
-	host.mu.Lock()
-	_, pinned := host.deliveryPins["delivery-fresh-2-settled-window"]
-	host.mu.Unlock()
-	if pinned {
-		t.Fatalf("the settled delivery was pinned in the hot window, want the pin released with its obligation")
+	if restored.Key != key || restored.Type != deliverySettlementType {
+		t.Fatalf("the by-identity read answered %+v, want the settlement fact %s", restored, key)
+	}
+	if err := host.writeDeliverySettlement(ctx, addr, identity, deliveryStateSent, delivery, time.Time{}, nil); err != nil {
+		t.Fatalf("write the receipt of the obligation: %v", err)
+	}
+	if state, known := host.deliveryStateOf(addr.SessionID, identity); !known || state != deliveryStateSent {
+		t.Fatalf("the account states %q (known=%v) for %s after the receipt, want the sent state", state, known, identity)
+	}
+	if host.deliveryPending(addr) {
+		t.Fatal("the settled delivery still reads as pending for its address")
 	}
 }
 
@@ -1146,8 +1153,8 @@ type deliveryTestCountingLog struct {
 }
 
 // Put stages one key on the wrapped log.
-func (l *deliveryTestCountingLog) Put(ctx context.Context, key string, value []byte) error {
-	return l.inner.Put(ctx, key, value)
+func (l *deliveryTestCountingLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
+	return l.inner.Put(ctx, scope, key, value)
 }
 
 // Get reads one key from the wrapped log and counts the read.
@@ -1240,7 +1247,7 @@ func deliveryTestWriteLegacyRecords(t *testing.T, ctx context.Context, host *Hos
 		if err != nil {
 			t.Fatalf("marshal the retired record %s: %v", record.ID, err)
 		}
-		if err := log.Put(ctx, hostDeliveryPrefix+record.ID, payload); err != nil {
+		if err := log.Put(ctx, durable.Framework(), hostDeliveryPrefix+record.ID, payload); err != nil {
 			t.Fatalf("write the retired record %s: %v", record.ID, err)
 		}
 	}
@@ -1360,7 +1367,7 @@ func TestKVRecordUnparseableRefusesBoot(t *testing.T) {
 	if log == nil {
 		t.Fatalf("the assembled run opened no storage tier")
 	}
-	if err := log.Put(ctx, hostDeliveryPrefix+"delivery-000009", []byte("this is not a delivery record")); err != nil {
+	if err := log.Put(ctx, durable.Framework(), hostDeliveryPrefix+"delivery-000009", []byte("this is not a delivery record")); err != nil {
 		t.Fatalf("write the unreadable record: %v", err)
 	}
 	if err := log.Sync(ctx); err != nil {
@@ -1401,7 +1408,6 @@ func TestRecoveryNoLongerScansKVPrefix(t *testing.T) {
 	for _, account := range host.deliveryAccounts {
 		account.states = nil
 	}
-	host.deliveryPins = nil
 	host.mu.Unlock()
 	if err := host.restoreEventifiedDeliveries(ctx); err != nil {
 		t.Fatalf("restore the account from the chain: %v", err)
@@ -2463,19 +2469,22 @@ func (t *staticProbeTool) Call(context.Context, []byte) (any, error) {
 	return "probed", nil
 }
 
-// TestRestartRecoveryPinsBeforeTrim pins the Host boot ordering around pins.
+// TestRestartRecoveryAnswersPastTheBootTrim pins what a restart owes beside a trimmed window.
+//   - the boot rebuilds the delivery account from the committed chain, so the obligation survives the trim that releases its settlement fact
+//   - the released fact is read back by its identity, so the account's answer rests on the chain and not on the window
+//   - the early-trim control drops the same fact, so the trim the boot runs is the one the check exercises
 //
 // 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-func TestRestartRecoveryPinsBeforeTrim(t *testing.T) {
+func TestRestartRecoveryAnswersPastTheBootTrim(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	root := t.TempDir()
 	storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageJournal, Root: root})
 	first := snapshotTestRun(t, ctx, storage)
 	first.stopCheckpointFiler()
-	addr := deliveryTestAddress("session-restart-pin-order")
+	addr := deliveryTestAddress("session-restart-boot-trim")
 	host := deliveryTestHost(ctx, first, newDeliveryTestSender(nil))
-	identity := "delivery-restart-pin-order"
+	identity := "delivery-restart-boot-trim"
 	delivery := plugin.Delivery{Content: "held across restart", Lineage: "user", Target: addr}
 	if err := host.writeDeliverySettlement(ctx, addr, identity, heldStateOf(deliveryReasonApproval), delivery, time.Now(), nil); err != nil {
 		t.Fatalf("write the unsettled settlement fact: %v", err)
@@ -2493,7 +2502,7 @@ func TestRestartRecoveryPinsBeforeTrim(t *testing.T) {
 	negative := snapshotTestRunWithTrim(t, ctx, false, storage)
 	negative.trimSeededFacts()
 	if _, held := negative.factOf(key); held {
-		t.Fatal("the early-trim control kept the fact, so it did not exercise the defect")
+		t.Fatal("the early-trim control kept the fact, so it did not exercise the release the boot runs")
 	}
 	endRun(t, negative)
 	restarted := snapshotTestRunWithTrim(t, ctx, false, storage)
@@ -2502,8 +2511,18 @@ func TestRestartRecoveryPinsBeforeTrim(t *testing.T) {
 		t.Fatalf("restore the unsettled delivery: %v", err)
 	}
 	restarted.trimSeededFacts()
-	if _, held := restarted.factOf(key); !held {
-		t.Fatal("the unsettled settlement fact was trimmed before its recovery pin could protect it")
+	if _, held := restarted.factOf(key); held {
+		t.Fatal("the settlement fact is still in the hot window, so the read below proves nothing about the chain")
+	}
+	if !recoveredHost.deliveryPending(addr) {
+		t.Fatal("the restarted account owes the address no delivery, want the held obligation the chain states")
+	}
+	restored, err := restarted.CommittedEvent(ctx, key)
+	if err != nil {
+		t.Fatalf("read the settlement fact %s back from the chain: %v", key, err)
+	}
+	if restored.Key != key || restored.Type != deliverySettlementType {
+		t.Fatalf("the chain answered %+v, want the settlement fact %s", restored, key)
 	}
 }
 

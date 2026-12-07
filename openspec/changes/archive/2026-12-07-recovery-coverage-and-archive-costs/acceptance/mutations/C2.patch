@@ -1,0 +1,11 @@
+--- a/assembly/checkpoint.go
++++ b/assembly/checkpoint.go
+@@ -1234,7 +1234,7 @@
+ 			return pastCut(own, ref)
+ 		}
+ 	}
+-	return framework == nil || pastCut(framework, ref)
++	return framework != nil && pastCut(framework, ref)
+ }
+ 
+ // copyCheckpointOffset copies one checkpoint offset so a reader cannot change the

@@ -1,0 +1,11 @@
+--- a/memory/ledger/tier_facts.go
++++ b/memory/ledger/tier_facts.go
+@@ -150,7 +150,7 @@
+ 	if !rangeHoldsLog(filepath.Join(root.root, filepath.FromSlash(key)), name) {
+ 		return nil, nil
+ 	}
+-	return root.rangeView(ctx, key)
++	return b.kv, nil
+ }
+ 
+ // rangeKeyOfScope answers the directory one scope's WAL is filed in, the same

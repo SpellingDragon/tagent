@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -716,7 +717,7 @@ func corruptTheLandedAttempt(t *testing.T, ctx context.Context, root string) int
 		t.Fatalf("the root states no attempt record, want the landed attempt this check makes unreadable")
 	}
 	for key := range stored {
-		if err := log.Put(ctx, key, []byte("{the attempt record this reader cannot decode")); err != nil {
+		if err := log.Put(ctx, durable.Framework(), key, []byte("{the attempt record this reader cannot decode")); err != nil {
 			t.Fatalf("write the unreadable attempt at %s: %v", key, err)
 		}
 	}

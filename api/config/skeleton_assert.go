@@ -60,7 +60,6 @@ var (
 		Path:           "",
 		ReadNamespaces: []string{},
 		Engine:         EngineSpec{},
-		ArchiveRoot:    "",
 	}
 
 	_ = EngineSpec{

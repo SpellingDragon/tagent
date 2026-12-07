@@ -3,18 +3,13 @@
 // The delivery state slice: the host's whole deliverable account as the
 // framework checkpoint carries it. The account is the obligations still owed
 // with the body, target, lineage, hold moment and retry attempt they stand
-// under, the hold ordering sequence, and the pins kept hot for them. A slice of
-// this size is the size of the work in flight, never the size of the history the
+// under and the hold ordering sequence. A slice of this size is the size of the
+// work in flight, never the size of the history the
 // process committed — that is the whole point of the checkpoint: a restarted
 // host restores an account that does not grow with the chains it already
 // settled.
-//
-// The settled set is stated by the cut instead of by a token per obligation: a
-// settlement fact whose landing sits at or before the checkpoint's offset is
-// covered, so every obligation outside the owed list that landed before the cut
-// is settled by construction. A state token per settled identity would make the
-// checkpoint grow with the history it exists to bound, and the chain behind it
-// still answers any one obligation by its exact key.
+//   - The settled set is stated by the cut instead of by a token per obligation: a settlement fact whose landing sits at or before the checkpoint's offset is covered, so every obligation outside the owed list that landed before the cut is settled by construction. A state token per settled identity would make the checkpoint grow with the history it exists to bound, and the chain behind it still answers any one obligation by its exact key.
+//   - The settlement fact of every owed obligation travels as the slice's required fact, derived from the identity and state the payload states: the retention of the chain keeps the events its consumers declare they read back, so the account states the dependency instead of leaving it to a registry beside the state.
 package assembly
 
 import (
@@ -25,13 +20,19 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
 // deliverySliceWire is the payload of the delivery state slice: the obligations
 // still owed with the state they stand in, the redrive each of them is waiting
-// on, the pins kept hot for them and the sequence their holds are ordered by.
-// The settled history is not stated here: it is the cut (see the package
-// comment), so the payload is the size of the open account.
+// on, and the sequence their holds are ordered by. The settled history is not
+// stated here: it is the cut (see the package comment), so the payload is the
+// size of the open account.
+//
+// The settlement fact each owed obligation stands at is also stated as the
+// slice's required fact (see requiredFacts): the dependency the account reads
+// back is derived from the (identity, state) pair the payload already carries, so
+// the chain declares what it keeps without a second table of its own.
 type deliverySliceWire struct {
 	// HeldSeq is the sequence the parked holds are ordered by.
 	HeldSeq uint64 `json:"held_seq"`
@@ -39,8 +40,6 @@ type deliverySliceWire struct {
 	// retried, so a restarted host resumes the bounded backoff where the process
 	// before it stopped instead of starting it over or forgetting the redrive.
 	Attempts []deliverySliceRetry `json:"attempts,omitempty"`
-	// Pins names the settlement fact kept hot for every obligation still owed.
-	Pins map[string]event.EventID `json:"pins,omitempty"`
 	// Owed is every obligation the account still owes a target, in the order
 	// the holds were parked.
 	Owed []deliverySliceOwed `json:"owed,omitempty"`
@@ -78,6 +77,24 @@ type deliverySliceRetry struct {
 	Session string `json:"session,omitempty"`
 	// Attempt is the attempt number the redrive resumes at.
 	Attempt int `json:"attempt,omitempty"`
+}
+
+// requiredFacts states the committed facts a restore of this payload reads back:
+// the settlement fact every owed obligation still stands at, in identity order.
+// The fact's key is derived from the identity and the state token the payload
+// already states (see deliverySettlementKey), so the account names its read
+// dependency out of the state it saved instead of keeping a registry of its own.
+// A settled entry names no dependency: its settlement is covered by the cut, and
+// a restore reads it back from the chain by its own key.
+func (w deliverySliceWire) requiredFacts() []event.EventID {
+	facts := make([]event.EventID, 0, len(w.Owed))
+	for _, owed := range w.Owed {
+		if owed.Identity == "" || !deliveryStateUnsettled(owed.State) {
+			continue
+		}
+		facts = append(facts, deliverySettlementKey(owed.Identity, owed.State))
+	}
+	return facts
 }
 
 // pendingRedrives reports the redrives the consumer still owes, in identity
@@ -131,12 +148,28 @@ func (s deliveryStateSlice) SnapshotState(ctx context.Context) ([]byte, error) {
 // another chain is owed — and an obligation whose target names one agent is stated
 // by that agent's cut alone, never by the cut of another agent that shares the
 // session id.
-func (s deliveryStateSlice) SnapshotSessionState(ctx context.Context, addr event.Address) ([]byte, error) {
-	return s.host.deliverySliceOf(addr)
+//
+// The slice declares the settlement fact of every owed obligation as its required
+// fact, derived from the identity and state the payload states: the account reads
+// those facts back to judge an obligation after a restart, so the chain keeps them
+// in its active log instead of holding them in a registry beside the state they
+// belong to.
+func (s deliveryStateSlice) SnapshotSessionState(ctx context.Context, addr event.Address) (state.SessionMaterial, error) {
+	payload, err := s.host.deliverySliceOf(addr)
+	if err != nil || payload == nil {
+		return state.SessionMaterial{}, err
+	}
+	var wire deliverySliceWire
+	if err := json.Unmarshal(payload, &wire); err != nil {
+		return state.SessionMaterial{}, err
+	}
+	return state.SessionMaterial{Payload: payload, RequiredFacts: wire.requiredFacts()}, nil
 }
 
 // RestoreState puts the account back: every settlement state, every owed obligation
-// with the delivery it carries, the retry attempts and the hold sequence.
+// with the delivery it carries, the retry attempts and the hold sequence. The
+// attempts are recorded, not started — the completion point of the boot drives
+// them (see restoreDeliverySlice).
 func (s deliveryStateSlice) RestoreState(ctx context.Context, payload []byte) error {
 	return s.host.restoreDeliverySlice(payload)
 }
@@ -157,9 +190,9 @@ func (h *Host) registerDeliverySlice() error {
 
 // deliverySlice states the whole open account of the host: the obligations still
 // owed with the delivery they carry and the state they stand in, the retry
-// attempt they stand at, the pins kept hot for them and the sequence the holds
-// are ordered by. The settled history is stated by the cut the checkpoint
-// carries, so the payload is the open account alone.
+// attempt they stand at and the sequence the holds are ordered by. The settled
+// history is stated by the cut the checkpoint carries, so the payload is the
+// open account alone.
 //
 // An obligation is open whether the account holds it in the review table or in
 // the declarations no settlement has answered, so both sets are stated: a body
@@ -171,9 +204,9 @@ func (h *Host) deliverySlice() ([]byte, error) {
 }
 
 // deliverySliceOf states the open account one agent session chain owns: the
-// obligations whose target is that chain, the redrive still pending for them and
-// the pins kept hot for them. A chain the account owes nothing answers nil, so the
-// checkpoint of a settled chain carries no delivery slice.
+// obligations whose target is that chain and the redrive still pending for them.
+// A chain the account owes nothing answers nil, so the checkpoint of a settled
+// chain carries no delivery slice.
 func (h *Host) deliverySliceOf(addr event.Address) ([]byte, error) {
 	if h == nil || addr.SessionID == "" {
 		return nil, nil
@@ -195,9 +228,7 @@ func (h *Host) deliverySliceOf(addr event.Address) ([]byte, error) {
 // deliverySliceWhere states the open account of the chains one address selects, or
 // the whole account beside no address. A chain's payload is read from that chain's
 // slice alone, so the checkpoint of one chain costs what that chain owes and never
-// what another chain owes beside it. A pin is named by the obligation it keeps hot,
-// so a chain's checkpoint states the pins of the obligations that chain owes and
-// never keeps another chain's fact hot.
+// what another chain owes beside it.
 //
 // The selection is the complete address, so two agents sharing one session id each
 // state the obligations that target them. An obligation whose target names no agent
@@ -212,7 +243,6 @@ func (h *Host) deliverySliceWhere(addr event.Address) ([]byte, error) {
 	wire := deliverySliceWire{
 		HeldSeq:  h.heldSeq,
 		Attempts: []deliverySliceRetry{},
-		Pins:     make(map[string]event.EventID, len(h.deliveryPins)),
 		Owed:     make([]deliverySliceOwed, 0),
 	}
 	retries := h.retries
@@ -260,14 +290,6 @@ func (h *Host) deliverySliceWhere(addr event.Address) ([]byte, error) {
 				HeldAt:   held.heldAt,
 				State:    slice.states[identity],
 			})
-			if pin, pinned := h.deliveryPins[identity]; pinned {
-				wire.Pins[identity] = pin
-			}
-		}
-	}
-	if addr.SessionID == "" {
-		for identity, pin := range h.deliveryPins {
-			wire.Pins[identity] = pin
 		}
 	}
 	h.mu.Unlock()
@@ -304,7 +326,7 @@ func deliveryOwnedBy(target, addr event.Address) bool {
 // settlement facts the chain keeps.
 //
 //   - the state an owed entry carries decides what the account owes: a cut taken between a settlement and the release of its hold states both, and the settled token is the one that stands, so the restart never parks an obligation its own account already discharged.
-//   - a pin the checkpoint states is an obligation the hot window must keep, so the run's own pin registry is seeded from it: the boot trim releases facts by the pins the run holds, and a pin that reached the host table alone would let the trim drop the very fact the account still owes.
+//   - the redrive a checkpoint states is recorded, never started: the slice lands while the host is not open for service, so the obligation waits for the boot's completion point instead of reaching the channel beside a restore that has not finished.
 func (h *Host) restoreDeliverySlice(payload []byte) error {
 	if h == nil {
 		return nil
@@ -316,12 +338,6 @@ func (h *Host) restoreDeliverySlice(payload []byte) error {
 	h.mu.Lock()
 	if wire.HeldSeq > h.heldSeq {
 		h.heldSeq = wire.HeldSeq
-	}
-	if h.deliveryPins == nil {
-		h.deliveryPins = map[string]event.EventID{}
-	}
-	for identity, pin := range wire.Pins {
-		h.deliveryPins[identity] = pin
 	}
 	for _, owed := range wire.Owed {
 		if owed.Identity == "" {
@@ -366,27 +382,18 @@ func (h *Host) restoreDeliverySlice(payload []byte) error {
 		}
 		account.held[owed.Identity] = restored
 	}
+	if len(wire.Attempts) > 0 {
+		if h.restoredRedrives == nil {
+			h.restoredRedrives = make(map[string]deliverySliceRetry, len(wire.Attempts))
+		}
+		for _, retry := range wire.Attempts {
+			if retry.Identity == "" {
+				continue
+			}
+			h.restoredRedrives[retry.Identity] = retry
+		}
+	}
 	h.restoredDelivery = true
 	h.mu.Unlock()
-	if h.run != nil {
-		for _, pin := range wire.Pins {
-			if pin != "" {
-				h.run.pinFact(pin)
-			}
-		}
-	}
-	for _, retry := range wire.Attempts {
-		if retry.Identity == "" {
-			continue
-		}
-		h.retryConsumer().schedule(retry.Identity, plugin.Delivery{
-			Content: retry.Content,
-			Lineage: retry.Lineage,
-			Target: event.Address{
-				AgentID:   event.AgentID(retry.Agent),
-				SessionID: event.SessionID(retry.Session),
-			},
-		}, retry.Attempt)
-	}
 	return nil
 }

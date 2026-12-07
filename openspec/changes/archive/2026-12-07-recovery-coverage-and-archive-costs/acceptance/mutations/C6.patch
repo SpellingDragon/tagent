@@ -1,0 +1,12 @@
+--- a/memory/ledger/session_journal.go
++++ b/memory/ledger/session_journal.go
+@@ -1124,9 +1124,6 @@
+ 		return nil, false
+ 	}
+ 	required := make(map[event.EventID]struct{}, len(cut.required))
+-	for _, fact := range cut.required {
+-		required[fact] = struct{}{}
+-	}
+ 	retained := make([]bool, len(frames))
+ 	for idx := at; idx < len(frames); idx++ {
+ 		retained[idx] = true

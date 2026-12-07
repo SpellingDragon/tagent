@@ -1,0 +1,45 @@
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:645	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionRecoveryKeepsUncheckpointedSiblingagent-a3333329624/001
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/task_checkpoint.go:133	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=40µs
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=27µs
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=30µs
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=115µs
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=31µs
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:1213	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=14µs
+2026-12-05T00:29:56+08:00	[34mINFO[0m	assembly/run.go:2667	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:645	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionRecoveryKeepsUncheckpointedSiblingagent-a3333329624/001
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/task_checkpoint.go:133	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=55µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=30µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=26µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=26µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=49µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:1213	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=2µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:2667	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:645	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionRecoveryKeepsUncheckpointedSiblingagent-b2377061893/001
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/task_checkpoint.go:133	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=59µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=27µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=27µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=26µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=26µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:1213	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:2667	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:645	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionRecoveryKeepsUncheckpointedSiblingagent-b2377061893/001
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/task_checkpoint.go:133	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=34µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=36µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=24µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=25µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:719	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=23µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:1213	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=1µs
+2026-12-05T00:29:57+08:00	[34mINFO[0m	assembly/run.go:2667	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+--- FAIL: TestSessionRecoveryKeepsUncheckpointedSibling (0.32s)
+    --- FAIL: TestSessionRecoveryKeepsUncheckpointedSibling/agent-a (0.16s)
+        checkpoint_real_test.go:530: the boot lost the uncheckpointed session {agent-a session-older-without-cut} behind another session's cut
+        checkpoint_real_test.go:532: the run presents no mapped sequence for {agent-a session-older-without-cut}
+    --- FAIL: TestSessionRecoveryKeepsUncheckpointedSibling/agent-b (0.15s)
+        checkpoint_real_test.go:533: the uncheckpointed session recovered [older-session-owed], want its complete projection [older-session-0-0 older-session-0-1 older-session-0-2 older-session-0-3 older-session-1-0 older-session-1-1 older-session-1-2 older-session-1-3 older-session-owed]
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.690s
+FAIL

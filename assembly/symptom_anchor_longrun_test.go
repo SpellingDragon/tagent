@@ -50,6 +50,7 @@ type longRunGeneration struct {
 	journalLogBytes     int64
 	integritySpan       time.Duration
 	rebindSpan          time.Duration
+	scope               indexScope
 }
 
 // longRunStage is one part of a generation judged on its own: the stage of a growing
@@ -97,6 +98,37 @@ func (g longRunGeneration) bootUnattributed() time.Duration {
 	return g.boot - g.integritySpan - g.rebindSpan
 }
 
+// sessionWalkVisits answers the index entries one boot's walks named beyond the framework
+// baseline. The framework range keeps one append-only WAL, so every generation that closed
+// a process left one framework checkpoint in it and the next boot names that one more
+// entry per walk: the count is recorded in scope before the boot and taken out of the
+// reading, so what is judged is the session scope the switch bounds.
+func (g longRunGeneration) sessionWalkVisits() int64 {
+	return int64(g.walkVisits - bootIndexWalks*g.scope.frameworkEntries)
+}
+
+// sessionWalkValueReads answers the values one boot's walks read beyond the framework
+// baseline: one value per entry a walk names, so the framework entries are taken out the
+// same way the entry count is.
+func (g longRunGeneration) sessionWalkValueReads() int64 {
+	return int64(g.walkValueReads - bootIndexWalks*g.scope.frameworkEntries)
+}
+
+// sessionWalkValueBytes answers the value bytes one boot's walks read beyond the framework
+// baseline: the sum of the position records the framework entries state, as scope stated it
+// before the boot, so the byte face is held to the same scope the count faces are.
+func (g longRunGeneration) sessionWalkValueBytes() int64 {
+	return g.walkValueBytes - int64(bootIndexWalks)*g.scope.frameworkValueBytes
+}
+
+// sessionAddressedValueReads answers the values one boot read back by address beyond the
+// framework baseline: the boot reads the value of every framework index entry it names, so
+// the one entry each generation that closed a process left behind costs one read, and what
+// remains is the chain the switch bounds.
+func (g longRunGeneration) sessionAddressedValueReads() int64 {
+	return g.addressedValueReads - int64(g.scope.frameworkEntries)
+}
+
 // awaitNextStamp waits until the wall clock stands past the millisecond this call read, so the next step the walk takes stamps its wall-clock facts in a window no fact the generation already filed carries.
 //   - a fact's window is the millisecond its timestamp names, and the ledger files one meta key per window: two facts of one generation inside one millisecond share that key, and the boot behind them answers the second read of it from the view it already read, so it reads one value fewer
 //   - the wait is taken between the timed spans, so no stage pays it, and it moves the stamps of the facts it precedes alone: the keys, the count and the bodies a generation commits are the fixture's own
@@ -133,13 +165,14 @@ func walkLongRunGenerationsOver(t *testing.T, ctx context.Context, root string, 
 	historyCount := 0
 	for generation := 0; generation < generations; generation++ {
 		logBytes := journalLogBytesOf(t, root)
+		scope := indexScopesOf(t, ctx, root)
 		storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
 		if steps != nil {
 			storage = WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root, Engine: decoratedEngine(root, steps(durableHistoryOf(t, ctx, root)))})
 		}
 		bootStarted := time.Now()
 		boot := noTrimChainRun(t, ctx, storage)
-		entry := longRunGeneration{boot: time.Since(bootStarted), journalLogBytes: logBytes}
+		entry := longRunGeneration{boot: time.Since(bootStarted), journalLogBytes: logBytes, scope: scope}
 		boot.stopCheckpointFiler()
 		verifiedBegin, verifiedEnd, err := integrityPassSpanOf(boot.tier)
 		if err != nil {
@@ -386,15 +419,18 @@ type countedFace struct {
 
 // longRunCountedFaces are the counted parts of one boot judged beside the wall clock: the entries its index walks named, the value bytes they read to name them, the slot table bytes its enumerations read, the log span its integrity pass verified and the values it read back by address.
 //   - the boot stops its walk at the cut the newest framework checkpoint states, so the walk faces follow the work committed past that cut and never the chain
+//   - those three walk faces are read past the framework baseline: the framework range keeps one append-only WAL, so a boot names one further framework entry per gap between the newest cuts, and that count is taken out before the face is judged
+//   - the session scope those faces then state is the chain's own work, which the switch bounds, so a walk that followed the history is refused by the count it named once the baseline is out
 //   - the boot addresses the keys it names, so the slot scan face reads none of the table whatever the history behind it
 //   - the addressed value face is what one restart's chain load pays: a restart that adopts the generation its chain records reads the facts of that chain and appends none, so the face states one count at every depth
+//   - that face is read past the framework baseline as well: the boot reads the value of every framework index entry it names, so the one entry each generation that closed a process left behind costs one addressed read and is taken out of the reading
 //   - the integrity pass verifies the whole log whatever the watermark states, so its face tracks the log's own length one to one, the declared intrinsic of the open
 var longRunCountedFaces = []countedFace{
-	{name: "index walk visits", series: func(g longRunGeneration) int64 { return int64(g.walkVisits) }},
-	{name: "index walk value bytes", series: func(g longRunGeneration) int64 { return g.walkValueBytes }},
-	{name: "index walk value reads", series: func(g longRunGeneration) int64 { return int64(g.walkValueReads) }},
+	{name: "index walk visits", series: func(g longRunGeneration) int64 { return g.sessionWalkVisits() }},
+	{name: "index walk value bytes", series: func(g longRunGeneration) int64 { return g.sessionWalkValueBytes() }},
+	{name: "index walk value reads", series: func(g longRunGeneration) int64 { return g.sessionWalkValueReads() }},
 	{name: "slot table bytes scanned", series: func(g longRunGeneration) int64 { return g.slotScanBytes }, zero: true},
-	{name: "addressed value reads", series: func(g longRunGeneration) int64 { return g.addressedValueReads }},
+	{name: "addressed value reads", series: func(g longRunGeneration) int64 { return g.sessionAddressedValueReads() }},
 	{name: "integrity bytes scanned", series: func(g longRunGeneration) int64 { return g.integrityBytes }, denominator: func(g longRunGeneration) int64 { return g.journalLogBytes }},
 }
 
@@ -437,9 +473,10 @@ func judgeCountedFaces(run []longRunGeneration, window, boundTenths int) error {
 		}
 	}
 	for generation, entry := range run {
-		if entry.walkValueReads > 2*entry.walkVisits {
-			return fmt.Errorf("generation %d read %d value(s) to name the %d entr(ies) of its walks, over twice the entries it named: the walk reads the value of a key it never names, which is the event, window-meta, seat and original families committed beside the index",
-				generation, entry.walkValueReads, entry.walkVisits)
+		visits, valueReads := entry.sessionWalkVisits(), entry.sessionWalkValueReads()
+		if valueReads > 2*visits {
+			return fmt.Errorf("generation %d read %d value(s) to name the %d session entr(ies) of its walks, over twice the entries it named: the walk reads the value of a key it never names, which is the event, window-meta, seat and original families committed beside the index",
+				generation, valueReads, visits)
 		}
 	}
 	return nil
@@ -927,6 +964,8 @@ func longRunCostSeries(run []longRunGeneration) string {
 	rebindSpan := make([]time.Duration, 0, len(run))
 	beyond := make([]time.Duration, 0, len(run))
 	unattributed := make([]time.Duration, 0, len(run))
+	frameworkEntries := make([]int, 0, len(run))
+	sessionEntries := make([]int, 0, len(run))
 	for _, entry := range run {
 		total = append(total, entry.total())
 		boot = append(boot, entry.boot)
@@ -947,9 +986,11 @@ func longRunCostSeries(run []longRunGeneration) string {
 		rebindSpan = append(rebindSpan, entry.rebindSpan)
 		beyond = append(beyond, entry.bootBeyondVerification())
 		unattributed = append(unattributed, entry.bootUnattributed())
+		frameworkEntries = append(frameworkEntries, entry.scope.frameworkEntries)
+		sessionEntries = append(sessionEntries, entry.scope.sessionEntries)
 	}
-	return fmt.Sprintf("total=%v boot=%v commits=%v settling=%v sessions=%v closing=%v indexWalkVisits=%v indexWalkValueBytes=%v indexWalkValueReads=%v restored=%v history=%v integrityBytesScanned=%v slotTableBytesScanned=%v addressedValueReads=%v journalLogBytes=%v integritySpan=%v rebindSpan=%v bootBeyondVerification=%v bootUnattributed=%v",
-		total, boot, commits, settling, sessions, closing, visits, valueBytes, valueReads, restored, history, integrity, slotScan, addressed, logBytes, integritySpan, rebindSpan, beyond, unattributed)
+	return fmt.Sprintf("total=%v boot=%v commits=%v settling=%v sessions=%v closing=%v indexWalkVisits=%v indexWalkValueBytes=%v indexWalkValueReads=%v restored=%v history=%v integrityBytesScanned=%v slotTableBytesScanned=%v addressedValueReads=%v journalLogBytes=%v integritySpan=%v rebindSpan=%v bootBeyondVerification=%v bootUnattributed=%v frameworkEntries=%v sessionEntries=%v",
+		total, boot, commits, settling, sessions, closing, visits, valueBytes, valueReads, restored, history, integrity, slotScan, addressed, logBytes, integritySpan, rebindSpan, beyond, unattributed, frameworkEntries, sessionEntries)
 }
 
 // TestSymptomAnchorPerGenerationCostFlatOverALongRun is the long-run anchor: the boot's counted faces stay flat at every depth.

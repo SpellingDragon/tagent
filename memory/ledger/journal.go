@@ -46,13 +46,22 @@ var ErrJournalBarrier = errors.New("memory: journal barrier failed")
 var ErrJournalFrameTooLarge = errors.New("memory: journal record is over the frame bound")
 
 const (
-	// journalFileName is the file one journal directory holds: the whole log of
-	// that directory, appended to and never rewritten.
+	// journalFileName is the file one session's journal directory holds: the whole
+	// log of that directory, appended to and never rewritten. It is the one name a
+	// session's active WAL carries, so a proof that reads the session WALs of a root
+	// names them by it; the framework range states a name of its own instead (see
+	// frameworkJournalFileName).
 	journalFileName = "journal.log"
-	// journalFormatVersion is the record format this build writes. Version one
-	// remains readable and states an unknown commit time when its field is absent.
-	journalFormatVersion   = 2
-	journalFormatVersionV1 = 1
+	// frameworkJournalFileName is the file the framework range's journal directory
+	// holds. The framework range is one WAL beside every session's WAL, so its file
+	// carries a name of its own: a reader that counts the session WALs of a root by
+	// journalFileName never mistakes the facts the global consumers fold for a
+	// session's facts.
+	frameworkJournalFileName = "framework.log"
+	// journalFormatVersion is the record format this build writes and the only one
+	// it reads: a record of another version is refused as ErrJournalFormat, so no
+	// tolerance stands for a version the layout cannot produce.
+	journalFormatVersion = 2
 	// journalFrameHeaderBytes is the fixed cost of one frame in front of its
 	// payload: the payload length and the payload checksum.
 	journalFrameHeaderBytes = 8
@@ -220,6 +229,9 @@ type journalLog struct {
 	mu sync.Mutex
 	// dir is the directory the log lives in.
 	dir string
+	// name is the file name of the log inside dir: journalFileName for a session's
+	// log and frameworkJournalFileName for the framework range's log.
+	name string
 	// path is the log file itself.
 	path string
 	// file is the one writer's handle, opened for append.
@@ -266,30 +278,29 @@ type journalLog struct {
 	// it before any caller reads the log: the view that holds the root's write rights
 	// states it, and a view holding none keeps the read face of it.
 	addr *journalAddress
-	// segments are the sealed segments of this log, oldest first: each one carries the
-	// bytes of the interval [begin, begin+bytes) of the log, copied verbatim behind the
-	// header that states it. They are the intervals a cut closed, and the bytes they
-	// carry are read from the segment files, never from the open file behind them.
-	segments []journalSealedSegment
-	// openBase is the log byte the open segment starts at: the sum of the bytes the
-	// sealed segments carry. It is zero beside a log no seal has closed, so every read
-	// of such a log reads the one file it always read.
-	openBase int64
-	// baseSeq is the commit rank in front of the first frame of the hot log: one less
-	// than the first rank the oldest sealed segment states. A rebuild of the index
-	// numbers the hot commits by the ranks the segment headers state, so a seal behind
-	// it continues from the interval the log kept. It is zero beside a log whose oldest
-	// sealed interval starts at the first commit.
-	baseSeq int64
+	// writeRights reports the face this log was opened under, so a handle the resident
+	// budget gave up is taken again the same way: a view holding the root's write rights
+	// opens its log for append and states the index files, and one holding none reads
+	// beside that writer and states nothing.
+	writeRights bool
+	// released reports that this log gave its descriptors back: file and every index
+	// handle of addr are nil beside it, and every statement it holds — size, watermark,
+	// staged index bytes and measures — stays, so the operation that takes them again
+	// reads the log this view read.
+	released bool
+	// identity is the file this view opened, so a handle taken back after a release
+	// states the file this view read: a switch among the commits names another file over
+	// the log, and the positions this view addresses are positions of the file it opened
+	// rather than the one that took the name.
+	identity os.FileInfo
 }
 
 // journalSpans is the index material one record states: the format version it was
 // written under, its commit time, the value span of every write and the keys it deletes.
 type journalSpans struct {
 	version int
-	// committedAtNS is the time a barrier confirmed. Version two states zero for
-	// an ordered append that confirmed no commit; version one states zero because
-	// the format carried no time.
+	// committedAtNS is the time a barrier confirmed, and zero beside an ordered
+	// append that confirmed no commit.
 	committedAtNS int64
 	puts          []journalPutSpan
 	deletes       []string
@@ -302,9 +313,11 @@ type journalPutSpan struct {
 	value journalValue
 }
 
-// journalRecordVersionReadable reports whether a record version is one this build replays.
+// journalRecordVersionReadable reports whether a record version is the one this build
+// replays: the version it writes. Every other version is a record another build
+// stated, which the caller refuses as ErrJournalFormat.
 func journalRecordVersionReadable(version int) bool {
-	return version == journalFormatVersionV1 || version == journalFormatVersion
+	return version == journalFormatVersion
 }
 
 // journalSpansAt reads the index material of one record payload, whose first
@@ -597,24 +610,22 @@ func journalPayloadOf(frame []byte) ([]byte, error) {
 	return payload, nil
 }
 
-// journalByteSource is the bytes of one log as a pass reads them: one address space
-// over the sealed segments and the open segment, named as the file the log is so an
-// error states the log it read.
+// journalByteSource is the bytes of one log as a pass reads them, named as the file the
+// log is so an error states the log it read.
 type journalByteSource interface {
 	io.ReaderAt
 	Name() string
 }
 
 // journalLogBytes is the bytes of one journal log as its own passes read them: every
-// offset is a logical log byte, and a byte of a sealed interval is read from the
-// segment file that states it.
+// offset is a byte of the log file.
 type journalLogBytes struct {
 	log *journalLog
 }
 
-// ReadAt answers the log bytes at one logical offset.
+// ReadAt answers the log bytes at one offset.
 func (b journalLogBytes) ReadAt(p []byte, off int64) (int, error) {
-	return b.log.readAt(p, off)
+	return b.log.file.ReadAt(p, off)
 }
 
 // Name answers the log's file, which is the record every position of the log is
@@ -723,9 +734,20 @@ func openJournalLog(dir string) (*journalLog, error) {
 //
 //   - A torn tail is recorded by both faces: the writing view cuts it off the log and the reading view serves the frames before it, so either open states the bytes its writer never finished
 //   - The open verifies the checksum of every complete frame of the log, the history behind the watermark included: the index files are derived from the log, so a watermark they state accelerates the index replay but never vouches for the integrity of the bytes it skips
-//   - The integrity verification reads the whole log as one address space: every sealed segment in id order and then the open segment, so the bytes a segment carries are verified at the open that reads them and no seal is trusted on the header's own word
+//   - The integrity verification reads the whole log, so the bytes the log holds are verified at the open that reads them
 //   - The index replay reads the window past the watermark alone, which is the span openBytes states; the integrity verification reads the whole log and is not that span
 func openJournalLogFace(dir string, writeRights bool) (*journalLog, error) {
+	return openJournalLogNamed(dir, journalFileName, writeRights)
+}
+
+// openJournalLogNamed opens the journal of one directory whose log file carries the
+// caller's name, for the face the caller declares: the framework range keeps its WAL
+// under a name of its own, so a reader that names the session WALs never reads a
+// framework fact as one.
+func openJournalLogNamed(dir, name string, writeRights bool) (*journalLog, error) {
+	if name == "" {
+		name = journalFileName
+	}
 	if writeRights {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
@@ -734,17 +756,7 @@ func openJournalLogFace(dir string, writeRights bool) (*journalLog, error) {
 	if err := rejectLegacyShardLayout(dir); err != nil {
 		return nil, err
 	}
-	segments, err := openSealedSegments(dir)
-	if err != nil {
-		return nil, err
-	}
-	path := filepath.Join(dir, journalFileName)
-	if len(segments) > 0 {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %s is not held beside the %d sealed segment(s) of %s",
-				ErrJournalCorrupt, path, len(segments), dir)
-		}
-	}
+	path := filepath.Join(dir, name)
 	flags := os.O_RDWR | os.O_CREATE | os.O_APPEND
 	if !writeRights {
 		flags = os.O_RDONLY
@@ -754,14 +766,7 @@ func openJournalLogFace(dir string, writeRights bool) (*journalLog, error) {
 		if writeRights || !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		return openUncreatedJournalReadView(dir, path)
-	}
-	log := &journalLog{dir: dir, path: path, file: file, segments: segments}
-	for _, segment := range segments {
-		log.openBase += segment.bytes
-	}
-	if len(segments) > 0 {
-		log.baseSeq = segments[0].firstSeq - 1
+		return openUncreatedJournalReadViewNamed(dir, name, path)
 	}
 	stat, err := file.Stat()
 	if err != nil {
@@ -769,6 +774,7 @@ func openJournalLogFace(dir string, writeRights bool) (*journalLog, error) {
 		return nil, err
 	}
 	size := stat.Size()
+	log := &journalLog{dir: dir, name: name, path: path, file: file, writeRights: writeRights, identity: stat}
 	from := int64(0)
 	if watermark, stated := journalStatedWatermark(dir); stated && watermark <= size {
 		from = watermark
@@ -800,22 +806,20 @@ func openJournalLogFace(dir string, writeRights bool) (*journalLog, error) {
 	return log, nil
 }
 
-// openUncreatedJournalReadView answers the read face of a log no writer has created:
-// nothing was ever committed, so the view states an empty log and creates no file.
-// Index files beside the missing log state commits it once held, so that directory is
-// refused by name — a log that disappeared is corruption, not a young root.
-func openUncreatedJournalReadView(dir, path string) (*journalLog, error) {
-	for _, name := range []string{journalOrderFileName, journalSlotFileName} {
-		_, err := os.Stat(filepath.Join(dir, name))
+// openUncreatedJournalReadViewNamed answers the read face of a log named name that no
+// writer has created: the same empty log, under the file name the range states.
+func openUncreatedJournalReadViewNamed(dir, name, path string) (*journalLog, error) {
+	for _, other := range []string{journalOrderFileName, journalSlotFileName} {
+		_, err := os.Stat(filepath.Join(dir, other))
 		if err == nil {
 			return nil, fmt.Errorf("%w: %s is not held beside %s, which states its commits",
-				ErrJournalCorrupt, path, name)
+				ErrJournalCorrupt, path, other)
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}
-	log := &journalLog{dir: dir, path: path}
+	log := &journalLog{dir: dir, name: name, path: path}
 	if err := log.openAddressIndex(false); err != nil {
 		return nil, err
 	}
@@ -912,11 +916,8 @@ type journalSlotHeader struct {
 	// Seq is the commit rank the derived index files reach: the rank of the newest
 	// commit they state, counted in the one order of the log.
 	Seq int64
-	// ValuesSize is the byte of the log those commits end at. The byte is a logical
-	// log offset and a segment boundary does not move it: the sealed segments and the
-	// open segment are one address space, so a watermark stated before a seal still
-	// names the same bytes after it, and an open replays from it across the segment
-	// that carries them.
+	// ValuesSize is the byte of the log those commits end at, which is the byte an
+	// open replays from.
 	ValuesSize int64
 	// OrderSize is the byte of order.log those commits end at.
 	OrderSize int64
@@ -1056,9 +1057,6 @@ type journalAddress struct {
 	// seq is the commit rank the index files reach, which is the rank of the newest
 	// commit they state and the rank in front of the next one they file.
 	seq int64
-	// baseSeq is the commit rank in front of the log's first hot frame, which a rebuild
-	// of the index numbers the hot commits from.
-	baseSeq int64
 	// valuesSize is the byte of the log those commits end at.
 	valuesSize int64
 	// orderSize is the byte of the order file those commits end at.
@@ -1155,7 +1153,6 @@ func openJournalAddress(log *journalLog) (*journalAddress, error) {
 		linePath:  filepath.Join(log.dir, journalOrderLineFileName),
 		capacity:  journalSlotCapacity,
 		stride:    journalSlotStride,
-		baseSeq:   log.baseSeq,
 	}
 	if err := a.openOrder(); err != nil {
 		return nil, err
@@ -1226,7 +1223,6 @@ func openJournalReadAddress(log *journalLog) (*journalAddress, error) {
 		slotsPath: filepath.Join(log.dir, journalSlotFileName),
 		linePath:  filepath.Join(log.dir, journalOrderLineFileName),
 		window:    &journalAddressWindow{values: map[string]journalValue{}},
-		baseSeq:   log.baseSeq,
 	}
 	if missing, err := a.openReadHandles(); err != nil {
 		return nil, err
@@ -1463,6 +1459,55 @@ func (a *journalAddress) closeIndex() {
 	}
 }
 
+// releaseHandles gives the three index handles back and states nothing about the files
+// behind them: the index files are derived from the log, so the commits they have not
+// reached are stated again by an open that replays them, and a release completes no
+// barrier over bytes a later open reads as a window.
+func (a *journalAddress) releaseHandles() error {
+	if a == nil {
+		return nil
+	}
+	order, slots, lines := a.order, a.slots, a.lines
+	a.order, a.slots, a.lines = nil, nil, nil
+	closed := make([]error, 0, 3)
+	for _, file := range []*os.File{order, slots, lines} {
+		if file != nil {
+			closed = append(closed, file.Close())
+		}
+	}
+	return errors.Join(closed...)
+}
+
+// acquire opens the three handles of this index again, for the face the view declared,
+// and answers whether every handle it states stands.
+//   - A write view opens its order file, its slot table and its order-line index for writing, on the files its own open built: it rewrites, truncates and rebuilds nothing here, so the watermark it holds stays the watermark it left
+//   - A read view opens the files the root holds for reading alone and creates none, so a root stating no index file takes no handle and answers through its own window
+func (a *journalAddress) acquire(writeRights bool) bool {
+	if a == nil {
+		return false
+	}
+	if !writeRights {
+		missing, err := a.openReadHandles()
+		if err != nil || missing != "" {
+			a.releaseHandles()
+			return false
+		}
+		return true
+	}
+	if err := a.openOrder(); err != nil {
+		return false
+	}
+	if err := a.openSlots(); err != nil {
+		a.releaseHandles()
+		return false
+	}
+	if err := a.openLines(); err != nil {
+		a.releaseHandles()
+		return false
+	}
+	return true
+}
+
 // orderBytes answers the size of the order file this index states.
 func (a *journalAddress) orderBytes() (int64, error) {
 	stat, err := a.order.Stat()
@@ -1481,7 +1526,7 @@ func (a *journalAddress) rebuild(parent string) error {
 	if err := a.order.Truncate(0); err != nil {
 		return fmt.Errorf("tagent: discard the order file of %s: %w", a.log.dir, err)
 	}
-	a.seq, a.valuesSize, a.orderSize, a.statedSeq = a.baseSeq, 0, 0, 0
+	a.seq, a.valuesSize, a.orderSize, a.statedSeq = 0, 0, 0, 0
 	if err := a.resetTable(journalSlotCapacity, journalSlotStride); err != nil {
 		return err
 	}
@@ -1859,6 +1904,9 @@ func (a *journalAddress) lookupOnce(key string) (journalAddressSpan, uint8, erro
 // cannot place is not a table that holds no key, and a caller that reads it as absence
 // would answer a legal miss as a fact the store lost.
 func (a *journalAddress) findRecord(key string) (int64, uint8, journalAddressSpan, error) {
+	if a.capacity <= 0 {
+		return -1, journalSlotEmpty, journalAddressSpan{}, nil
+	}
 	base := slotAddressOf(key, a.capacity)
 	for step := int64(0); step <= a.used; step++ {
 		index := (base + step) % a.capacity
@@ -2196,16 +2244,15 @@ func (a *journalAddress) read(key string) ([]byte, bool, error) {
 }
 
 // value answers the bytes one stated span names in the log, which is the read a
-// point lookup and a walk alike pay for the value they answer. The span is a logical
-// log position, so a value a segment carries is read from that segment and one the
-// open segment carries from the writer's file.
+// point lookup and a walk alike pay for the value they answer. The span is a byte of
+// the log file, so the value is read from the file the writer holds.
 func (a *journalAddress) value(span journalAddressSpan) ([]byte, bool, error) {
 	if span.Null {
 		return nil, true, nil
 	}
 	a.valueReads++
 	token := make([]byte, span.Length)
-	if _, err := a.log.readAt(token, span.Offset); err != nil {
+	if _, err := a.log.file.ReadAt(token, span.Offset); err != nil {
 		return nil, false, fmt.Errorf("%w: %s: %w", ErrJournalCorrupt, a.log.path, err)
 	}
 	var body []byte
@@ -2351,42 +2398,89 @@ func (a *journalAddress) eachNewestFirstAt(from int64, visit func(key string, sp
 	return a.eachNewestFirstOnce(visit, seen, a.orderSize)
 }
 
-// eachStatementAtOrBelow walks every hot order statement through start in commit order,
-// including deletes and repeated writes. It is the history a cross-tier snapshot needs
-// when it enters below the newest slot state.
-func (a *journalAddress) eachStatementAtOrBelow(start int64, visit func(key string, deleted bool) error) error {
-	if start <= 0 {
-		return nil
+// eachStatementNewestFirstOf answers every committed statement of one key this view
+// states, newest first: the statement the window of a read view folded for the key, then
+// the statements the order file carries. It answers a withdrawal as the tombstone it is,
+// so a caller tells a key no commit ever stated from a key a later commit withdrew, and it
+// answers the statement behind the newest one, which is what a caller reads when it refuses
+// the newest statement as damaged.
+//   - A key no commit ever stated answers no statement at all, which costs one probe of the slot table and no walk of the order file: the table states every key a commit filed
+//   - A statement the order file cannot place takes the repair the newest-first walk takes, so a damaged index file answers no statement it never held
+func (a *journalAddress) eachStatementNewestFirstOf(key string, from int64, visit func(value []byte, deleted bool) (bool, error)) error {
+	if _, state, err := a.lookup(key); err != nil || state == journalSlotEmpty {
+		return err
 	}
-	if start > a.orderSize {
-		start = a.orderSize
+	if a.window != nil && (from < 0 || from >= a.orderSize) {
+		if value, named := a.window.values[key]; named {
+			if value.deleted {
+				more, err := visit(nil, true)
+				if err != nil || !more {
+					return err
+				}
+			} else if body, held, err := a.value(spanOf(value)); err != nil {
+				return err
+			} else if held {
+				more, err := visit(body, false)
+				if err != nil || !more {
+					return err
+				}
+			}
+		}
 	}
-	reader := bufio.NewReader(io.NewSectionReader(a.order, 0, start))
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			statement, err := journalOrderStatementOfLine(bytes.TrimSpace(line))
+	return a.eachOrderStatementOfKeyNewestFirstFrom(key, from, visit)
+}
+
+// eachOrderStatementOfKeyNewestFirstFrom answers the order statements of one key from the
+// given byte to the front of the file, newest first, on the terms eachStatementNewestFirstOf
+// states: the statements a walk resumes at after the index files were stated again are the
+// ones it had not answered yet, because only a caller that accepted a statement ends a walk.
+func (a *journalAddress) eachOrderStatementOfKeyNewestFirstFrom(key string, from int64, visit func(value []byte, deleted bool) (bool, error)) error {
+	if from > a.orderSize || from < 0 {
+		from = a.orderSize
+	}
+	visitStatement := func(statement journalOrderStatement) (bool, error) {
+		for _, deleted := range statement.Deletes {
+			if deleted != key {
+				continue
+			}
+			more, err := visit(nil, true)
+			if err != nil || !more {
+				return more, err
+			}
+		}
+		for _, put := range statement.Puts {
+			if put.Key != key {
+				continue
+			}
+			body, held, err := a.value(put.journalAddressSpan)
 			if err != nil {
-				return fmt.Errorf("%w: %s: %w", ErrJournalCorrupt, a.orderPath, err)
+				return false, err
 			}
-			for _, key := range statement.Deletes {
-				if err := visit(key, true); err != nil {
-					return err
-				}
+			if !held {
+				return false, fmt.Errorf("%w: %s states no value for %s", ErrJournalCorrupt, a.log.path, key)
 			}
-			for _, put := range statement.Puts {
-				if err := visit(put.Key, false); err != nil {
-					return err
-				}
+			more, err := visit(body, false)
+			if err != nil || !more {
+				return more, err
 			}
 		}
-		if errors.Is(readErr, io.EOF) {
-			return nil
-		}
-		if readErr != nil {
-			return fmt.Errorf("tagent: read the order file of %s: %w", a.log.dir, readErr)
-		}
+		return true, nil
 	}
+	err := a.eachOrderStatementNewestFirstFrom(from, visitStatement)
+	if !errors.Is(err, errOrderUnplaceable) {
+		return err
+	}
+	if a.window == nil {
+		if rebuildErr := a.rebuildFrom("read"); rebuildErr != nil {
+			return rebuildErr
+		}
+		return a.eachOrderStatementNewestFirstFrom(a.orderSize, visitStatement)
+	}
+	if _, fallbackErr := a.wholeLog(fmt.Sprintf("%s states no commit its checksum holds", a.orderPath)); fallbackErr != nil {
+		return fallbackErr
+	}
+	a.orderSize = 0
+	return a.eachOrderStatementNewestFirstFrom(a.orderSize, visitStatement)
 }
 
 // eachNewestFirstOnce walks the commits this view states and names the ones seen does
@@ -2413,6 +2507,33 @@ func (a *journalAddress) eachNewestFirstOnce(visit func(key string, span journal
 			}
 		}
 	}
+	return a.eachOrderStatementNewestFirstFrom(from, func(statement journalOrderStatement) (bool, error) {
+		for _, key := range statement.Deletes {
+			seen[key] = struct{}{}
+		}
+		for slot := len(statement.Puts) - 1; slot >= 0; slot-- {
+			put := statement.Puts[slot]
+			if _, walked := seen[put.Key]; walked {
+				continue
+			}
+			seen[put.Key] = struct{}{}
+			more, err := visit(put.Key, put.journalAddressSpan)
+			if err != nil {
+				return false, err
+			}
+			if !more {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+}
+
+// eachOrderStatementNewestFirstFrom walks the statements the order file carries from
+// the given byte to its front, newest first, and stops where visit answers false. It
+// answers a statement once, at the commit that filed it, so a visitor reads the record
+// behind the newest one instead of the newest state of a key.
+func (a *journalAddress) eachOrderStatementNewestFirstFrom(from int64, visit func(statement journalOrderStatement) (bool, error)) error {
 	var carried []byte
 	var chunkBuffer []byte
 	if pooled, held := a.orderChunks.Get().([]byte); held {
@@ -2451,22 +2572,12 @@ func (a *journalAddress) eachNewestFirstOnce(visit func(key string, span journal
 			if err != nil {
 				return fmt.Errorf("%w: %s: %w", ErrJournalCorrupt, a.orderPath, err)
 			}
-			for _, key := range statement.Deletes {
-				seen[key] = struct{}{}
+			more, err := visit(statement)
+			if err != nil {
+				return err
 			}
-			for slot := len(statement.Puts) - 1; slot >= 0; slot-- {
-				put := statement.Puts[slot]
-				if _, walked := seen[put.Key]; walked {
-					continue
-				}
-				seen[put.Key] = struct{}{}
-				more, err := visit(put.Key, put.journalAddressSpan)
-				if err != nil {
-					return err
-				}
-				if !more {
-					return nil
-				}
+			if !more {
+				return nil
 			}
 		}
 		pos = start
@@ -2504,10 +2615,13 @@ func (a *journalAddress) eachNewestFirstAtValue(from int64, visit func(key strin
 // clean stop leaves a table the next open reads alone instead of replaying the
 // commits inside the barrier budget.
 func (a *journalAddress) close() error {
-	if a == nil || a.slots == nil {
+	if a == nil {
 		return nil
 	}
-	flushErr := a.flush(true)
+	var flushErr error
+	if a.slots != nil {
+		flushErr = a.flush(true)
+	}
 	order, slots, lines := a.order, a.slots, a.lines
 	a.order, a.slots, a.lines = nil, nil, nil
 	closed := []error{flushErr}
@@ -2523,16 +2637,13 @@ func (a *journalAddress) close() error {
 	return errors.Join(closed...)
 }
 
-// readHeader reads the watermark and the shape one slot table states, and answers
-// false beside a table that is missing, torn or states no watermark: the three are
-// the table this build cannot trust, and the caller rebuilds the index files from
-// the log instead of reading through a watermark that describes no bytes.
-func (a *journalAddress) readHeader() (journalSlotHeader, bool) {
+// statedHeader answers the header one slot table states now, and false beside a table
+// that is missing, torn or states no watermark this build reads.
+func (a *journalAddress) statedHeader() (journalSlotHeader, bool) {
 	body := make([]byte, journalSlotHeaderBytes)
 	if _, err := a.slots.ReadAt(body, 0); err != nil {
 		return journalSlotHeader{}, false
 	}
-	a.openBytes += int64(len(body))
 	header, stated := decodeSlotHeader(body)
 	if !stated {
 		return journalSlotHeader{}, false
@@ -2541,6 +2652,19 @@ func (a *journalAddress) readHeader() (journalSlotHeader, bool) {
 	if err != nil || !journalHeaderStates(header, stat.Size()) {
 		return journalSlotHeader{}, false
 	}
+	return header, true
+}
+
+// readHeader reads the watermark and the shape one slot table states into this index,
+// and answers false beside a table that is missing, torn or states no watermark: the
+// three are the table this build cannot trust, and the caller rebuilds the index files
+// from the log instead of reading through a watermark that describes no bytes.
+func (a *journalAddress) readHeader() (journalSlotHeader, bool) {
+	header, stated := a.statedHeader()
+	if !stated {
+		return journalSlotHeader{}, false
+	}
+	a.openBytes += journalSlotHeaderBytes
 	a.capacity, a.stride, a.used = header.Capacity, header.Stride, header.Used
 	a.statedSeq, a.statedValuesSize, a.statedOrderSize = header.Seq, header.ValuesSize, header.OrderSize
 	return header, true
@@ -2850,6 +2974,72 @@ func (l *journalLog) close() error {
 	return err
 }
 
+// release gives this log's descriptors back and keeps every statement it holds: the
+// file handle and the three index handles close, and the size, the watermark, the
+// staged index bytes and the measures stay, so the operation that takes them again
+// reads the bytes this view left.
+//   - A release completes no barrier and states no index byte, because the log's own
+//     barrier already confirmed every commit this view reported and the index files are
+//     derived from the log: an open that finds them behind replays the commits from it
+func (l *journalLog) release() error {
+	if l == nil || l.released {
+		return nil
+	}
+	l.released = true
+	file := l.file
+	l.file = nil
+	var err error
+	if file != nil {
+		err = file.Close()
+	}
+	if l.addr != nil {
+		err = errors.Join(err, l.addr.releaseHandles())
+	}
+	return err
+}
+
+// acquire takes the descriptors a release gave back and answers whether this view holds
+// the log it states again.
+//   - The file opens for the face this view declared: a view holding the root's write rights opens it for append, and one holding none opens it for reading alone, so a range never creates the log of a root that holds none
+//   - The handle states the file this view opened and never the file another writer named over it, and it states the bytes this view read: a switch among the commits renames another WAL over the log, a view holding the write rights is the only writer of its log so the size its open states is the size the file holds, and a reading view takes a file a writer appended to beside it because those bytes land behind the ones it read
+//   - A file that fails either statement takes no handle, and the caller states the range again instead of answering its keys as ones no record carries
+func (l *journalLog) acquire() bool {
+	if l == nil {
+		return false
+	}
+	if !l.released {
+		return true
+	}
+	flags := os.O_RDWR | os.O_APPEND
+	if !l.writeRights {
+		flags = os.O_RDONLY
+	}
+	file, err := os.OpenFile(l.path, flags, 0o600)
+	if err != nil {
+		return false
+	}
+	stat, err := file.Stat()
+	if err != nil || l.identity == nil || !os.SameFile(l.identity, stat) {
+		file.Close()
+		return false
+	}
+	if l.writeRights && stat.Size() != l.size {
+		file.Close()
+		return false
+	}
+	if !l.writeRights && stat.Size() < l.size {
+		file.Close()
+		return false
+	}
+	if l.addr == nil || !l.addr.acquire(l.writeRights) {
+		file.Close()
+		return false
+	}
+	l.file = file
+	l.released = false
+	return true
+}
+
 // IntegrityBytesScanned reports the log bytes this view's open verified: the span
 // from the first frame through the last complete one, whose checksums the open's
 // integrity pass read and matched. It is read-only and takes no lock, because the
@@ -2862,7 +3052,11 @@ func (k *journalKV) IntegrityBytesScanned() int64 {
 	if k == nil || k.log == nil {
 		return 0
 	}
-	return k.log.integrityBytes
+	total := k.log.integrityBytes
+	for _, view := range k.heldRanges() {
+		total += view.log.integrityBytes
+	}
+	return total
 }
 
 // SlotTableBytesScanned reports the slot table bytes this view's enumerations read
@@ -2875,12 +3069,20 @@ func (k *journalKV) SlotTableBytesScanned() int64 {
 	if k == nil || k.log == nil {
 		return 0
 	}
+	total := int64(0)
 	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.log.addr == nil {
-		return 0
+	if k.log.addr != nil {
+		total = k.log.addr.slotScanBytes
 	}
-	return k.log.addr.slotScanBytes
+	k.mu.Unlock()
+	for _, view := range k.heldRanges() {
+		view.mu.Lock()
+		if view.log.addr != nil {
+			total += view.log.addr.slotScanBytes
+		}
+		view.mu.Unlock()
+	}
+	return total
 }
 
 // ValueReads reports the value spans this view read back since its open: a point
@@ -2892,25 +3094,45 @@ func (k *journalKV) ValueReads() int64 {
 	if k == nil || k.log == nil {
 		return 0
 	}
+	total := int64(0)
 	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.log.addr == nil {
-		return 0
+	if k.log.addr != nil {
+		total = k.log.addr.valueReads
 	}
-	return k.log.addr.valueReads
+	k.mu.Unlock()
+	for _, view := range k.heldRanges() {
+		view.mu.Lock()
+		if view.log.addr != nil {
+			total += view.log.addr.valueReads
+		}
+		view.mu.Unlock()
+	}
+	return total
 }
 
-// IntegrityPassSpan reports the two clock reads this view's open took around the
-// verification of the log: the read before the pass started and the read the moment
-// it answered. Both stay zero beside a view that ran no pass, which is a pass that
-// did not happen, so a caller that names the verification stage of a boot reads its
-// endpoints here instead of deriving them from another stage. It is read-only and
-// takes no lock, because the open sets it before any caller holds the view.
+// IntegrityPassSpan reports the two clock reads the longest verification pass this
+// view's boot ran took around its log: the read before the pass started and the read
+// the moment it answered. A root keeps one WAL per range and one open verifies one
+// range's log, so a boot runs one pass per range it opens; this answers the pass that
+// took the longest, which is a single call's own pair rather than a window across the
+// opens between it. Both stay zero beside a view that ran no pass, which is a pass
+// that did not happen, so a caller that names the verification stage of a boot reads
+// its endpoints here instead of deriving them from another stage. It is read-only and
+// takes no lock, because the open sets the pairs before any caller holds the view.
 func (k *journalKV) IntegrityPassSpan() (time.Time, time.Time) {
 	if k == nil || k.log == nil {
 		return time.Time{}, time.Time{}
 	}
-	return k.log.integrityBegin, k.log.integrityEnd
+	begin, end := k.log.integrityBegin, k.log.integrityEnd
+	for _, view := range k.heldRanges() {
+		if view.log == nil {
+			continue
+		}
+		if view.log.integrityEnd.Sub(view.log.integrityBegin) > end.Sub(begin) {
+			begin, end = view.log.integrityBegin, view.log.integrityEnd
+		}
+	}
+	return begin, end
 }
 
 // DirectoryMaintenancePasses reports how many passes of the address table this view
@@ -2923,27 +3145,50 @@ func (k *journalKV) DirectoryMaintenancePasses() int {
 	if k == nil || k.log == nil {
 		return 0
 	}
+	total := 0
 	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.log.addr == nil {
-		return 0
+	if k.log.addr != nil {
+		total = k.log.addr.passes
 	}
-	return k.log.addr.passes
+	k.mu.Unlock()
+	for _, view := range k.heldRanges() {
+		view.mu.Lock()
+		if view.log.addr != nil {
+			total += view.log.addr.passes
+		}
+		view.mu.Unlock()
+	}
+	return total
 }
 
 // DirectoryMaintenancePass reports one pass of the address table this view ran: the
 // pass, the account the call that ran it stated for itself, and the two clock reads
 // that call took around it. A pass of one of these is one entry, oldest first, in the
-// order the view ran them. The caller reads it under the same lock a commit takes.
+// order the view ran them: the root's own passes first, then the passes of every range
+// it holds in name order, so the entry at one position is the entry
+// DirectoryMaintenancePasses counted at that position. The caller reads it under the
+// same lock a commit takes.
 func (k *journalKV) DirectoryMaintenancePass(at int) (pass, parent string, begin, end time.Time, held bool) {
-	if k == nil || k.log == nil {
+	if k == nil || k.log == nil || at < 0 {
 		return "", "", time.Time{}, time.Time{}, false
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.log.addr == nil || at < 0 || at >= len(k.log.addr.passRecords) {
-		return "", "", time.Time{}, time.Time{}, false
+	views := append([]*journalKV{k}, k.heldRanges()...)
+	for _, view := range views {
+		view.mu.Lock()
+		var record journalAddressPass
+		found := false
+		counted := 0
+		if view.log.addr != nil {
+			counted = len(view.log.addr.passRecords)
+			if at < counted {
+				record, found = view.log.addr.passRecords[at], true
+			}
+		}
+		view.mu.Unlock()
+		if found {
+			return record.pass, record.parent, record.begin, record.end, true
+		}
+		at -= counted
 	}
-	record := k.log.addr.passRecords[at]
-	return record.pass, record.parent, record.begin, record.end, true
+	return "", "", time.Time{}, time.Time{}, false
 }

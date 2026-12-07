@@ -103,14 +103,16 @@ func (h *foldHolder) folds() []event.EventID {
 // sessionHolder is a foldHolder that also states a slice per session chain.
 type sessionHolder struct {
 	*foldHolder
+	// required names the facts the material states beside its payload.
+	required []event.EventID
 }
 
 // SnapshotSessionState states one slice once the holder applied any fact, so a cut of a chain reads this face.
-func (h *sessionHolder) SnapshotSessionState(context.Context, event.Address) ([]byte, error) {
+func (h *sessionHolder) SnapshotSessionState(context.Context, event.Address) (SessionMaterial, error) {
 	if len(h.folds()) == 0 {
-		return nil, nil
+		return SessionMaterial{}, nil
 	}
-	return []byte(`{"stated":true}`), nil
+	return SessionMaterial{Payload: []byte(`{"stated":true}`), RequiredFacts: h.required}, nil
 }
 
 // stateFact builds the committed fact one identity names, routed at one address.
@@ -256,6 +258,42 @@ func TestSessionCutRefusesOnAnUnappliedFactWhateverChainItNames(t *testing.T) {
 		t.Fatalf("the cut of session-target after the fact landed states %v, want it filed", err)
 	} else if len(slices) != 1 || slices[0].Name != "session-consumer" {
 		t.Fatalf("the filed session cut states %v, want the session-consumer slice", slices)
+	}
+}
+
+// TestSessionCutStatesTheMaterialRequiredFacts pins the read dependencies one consumer states beside its payload.
+//   - the cut states the facts the holder's material names, in identity order, and one identity stated twice is one fact
+//   - the payload stays the holder's own bytes: the seam carries the list and reads neither it nor the payload
+//
+// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
+func TestSessionCutStatesTheMaterialRequiredFacts(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-material"}
+	registry := NewStateRegistry()
+	holder := &sessionHolder{
+		foldHolder: &foldHolder{name: "session-material"},
+		required:   []event.EventID{"fact-b", "fact-a", "fact-b"},
+	}
+	dispose, err := registry.Register(holder)
+	if err != nil {
+		t.Fatalf("register the holder: %v", err)
+	}
+	defer dispose()
+	if err := registry.Reduce(ctx, stateFact("fact-a", addr)); err != nil {
+		t.Fatalf("fold the fact of the chain: %v", err)
+	}
+	cut, err := registry.SnapshotSessionState(ctx, addr)
+	if err != nil {
+		t.Fatalf("the cut of the chain states %v, want it filed", err)
+	}
+	if len(cut) != 1 {
+		t.Fatalf("the cut states %d slice(s), want the one material the holder answered", len(cut))
+	}
+	if want := []event.EventID{"fact-a", "fact-b"}; len(cut[0].RequiredFacts) != len(want) || cut[0].RequiredFacts[0] != want[0] || cut[0].RequiredFacts[1] != want[1] {
+		t.Fatalf("the cut states the required facts %v, want %v", cut[0].RequiredFacts, want)
+	}
+	if got := string(cut[0].Payload); got != `{"stated":true}` {
+		t.Fatalf("the cut states the payload %q, want the bytes the holder answered", got)
 	}
 }
 

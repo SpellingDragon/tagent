@@ -3,7 +3,6 @@ package assembly
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -29,8 +29,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
-	"github.com/SpellingDragon/tagent/tool/recall"
-	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // TestCheckpointOffsetNotFactSeq pins the offset semantics against the identity counter.
@@ -234,7 +232,9 @@ func TestCheckpointKeySurvivesTheOwnerMovingToASmallerAgent(t *testing.T) {
 
 // TestRestoreReadsTheCutPastASeatThatOmitsItsPartition pins the read of the newest cut.
 //   - the seat the root states is the one an earlier frame wrote, so it omits the partition the newest cut landed in while that cut's body stands in the log
-//   - the seat-bounded read answers absence beside that cut, so the fixture states the defect the restore must not inherit
+//   - the seat is stated per WAL range and a read answers the seats of every range together
+//   - a range whose seat omits a partition takes no body of another range away
+//   - the identity read answers the cut, and the cut's own range states the partition it landed in
 //   - the restore reads the cut back by naming the partition its index entry landed in, and answers the cut it states
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
@@ -275,9 +275,9 @@ func TestRestoreReadsTheCutPastASeatThatOmitsItsPartition(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the root the seat was stated over: %v", err)
 	}
-	if _, held, err := view.Segments.GetEvent(ctx, cutID); err != nil || held {
-		t.Fatalf("the seat-bounded read of %s answers held %t, %v, want the absence of the seat it reads: the seat still states partition %d",
-			cutID, held, err, smallPartition)
+	if _, held, err := view.Segments.GetEvent(ctx, cutID); err != nil || !held {
+		t.Fatalf("the identity read of %s answers held %t, %v, want the body the log holds: the seat of one range states no absence of a partition another range states",
+			cutID, held, err)
 	}
 	if _, held, err := view.Segments.GetEventInPartition(ctx, cutID, smallPartition); err != nil || !held {
 		t.Fatalf("the read of %s in partition %d answers held %t, %v, want the body the log holds", cutID, smallPartition, held, err)
@@ -328,7 +328,7 @@ func restateSeat(t *testing.T, ctx context.Context, root string, seat []byte) {
 	if err != nil {
 		t.Fatalf("open the root that states the seat: %v", err)
 	}
-	if err := writer.Store.Commit(ctx, ledger.Batch{Puts: []ledger.Pair{{Key: checkpointSeatKey, Value: seat}}}); err != nil {
+	if err := writer.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Puts: []ledger.Pair{{Key: checkpointSeatKey, Value: seat}}}); err != nil {
 		t.Fatalf("state the seat of the root: %v", err)
 	}
 	if err := writer.Close(); err != nil {
@@ -338,7 +338,9 @@ func restateSeat(t *testing.T, ctx context.Context, root string, seat []byte) {
 
 // TestRestoreHydratesSurvivorsPastASeatThatOmitsTheirPartition pins the survivor read of a rebuilt chain.
 //   - the seat the root states is the one an earlier frame wrote, so it omits the partition the chain and its cut landed in
-//   - the seat-bounded read answers absence beside that chain's facts, so the fixture states the defect the restore must not inherit
+//   - the seat is stated per WAL range and a read answers the seats of every range together
+//   - a stale seat of one range hides no body of the chain's own range
+//   - the identity read answers the survivor, and the chain's range states the partition it landed in
 //   - the boot hydrates the survivors from the partition its chain slot names, so the chain is rebuilt rather than refused
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
@@ -391,8 +393,9 @@ func TestRestoreHydratesSurvivorsPastASeatThatOmitsTheirPartition(t *testing.T) 
 	if err != nil {
 		t.Fatalf("open the root the seat was stated over: %v", err)
 	}
-	if _, held, err := view.Segments.GetEvent(ctx, survivor); err != nil || held {
-		t.Fatalf("the seat-bounded read of %s answers held %t, %v, want the absence the stale seat states", survivor, held, err)
+	if _, held, err := view.Segments.GetEvent(ctx, survivor); err != nil || !held {
+		t.Fatalf("the identity read of %s answers held %t, %v, want the body the log holds: the seat of one range states no absence of a partition another range states",
+			survivor, held, err)
 	}
 	if _, held, err := view.Segments.GetEventInPartition(ctx, survivor, smallPartition); err != nil || !held {
 		t.Fatalf("the read of %s in partition %d answers held %t, %v, want the body the log holds", survivor, smallPartition, held, err)
@@ -431,13 +434,13 @@ func TestRestoreHydratesSurvivorsPastASeatThatOmitsTheirPartition(t *testing.T) 
 		len(seed.projection.Entries()), survivor)
 }
 
-// TestCheckpointKeysNameTheOwnerPartition pins the key of both filings of a cut against the partition it lands in.
-//   - a session cut is filed under the owner partition beside the slot that partition stands at, exactly as the framework cut is
-//   - the owner moving to a smaller agent standing at the same watermark files a session cut beside the one already filed
-//   - successive framework cuts of one owner name later slots of that partition, so no two cuts of one partition share a key
+// TestSessionCheckpointKeysCarryContentIdentity pins the two filings of a cut: a session cut names its content, a framework cut names its slot.
+//   - a session cut is keyed by its content identity (owner, offset, slices), never by the owner partition beside a slot
+//   - the owner moving to a smaller agent standing at the same watermark files a session cut beside the one already filed, each stating its own content
+//   - successive framework cuts of one owner still name later slots of that partition, so no two framework cuts of one partition share a key
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
-func TestCheckpointKeysNameTheOwnerPartition(t *testing.T) {
+func TestSessionCheckpointKeysCarryContentIdentity(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	run := windowChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageJournal, Root: root}))
@@ -458,8 +461,11 @@ func TestCheckpointKeysNameTheOwnerPartition(t *testing.T) {
 	if cutPartition != largePartition {
 		t.Fatalf("the session cut landed in partition %d, want the partition %d of its owner", cutPartition, largePartition)
 	}
-	if string(largeCut) != event.CheckpointKey(largePartition, cutSeq-1) {
-		t.Fatalf("the session cut is keyed %s, want the partition %d beside the slot %d it states", largeCut, largePartition, cutSeq-1)
+	if !strings.HasPrefix(string(largeCut), "checkpoint:session:") {
+		t.Fatalf("the session cut is keyed %s, want a content identity under the checkpoint:session prefix", largeCut)
+	}
+	if string(largeCut) == event.CheckpointKey(largePartition, cutSeq-1) {
+		t.Fatalf("the session cut is keyed %s, the partition slot its owner stands at: a session cut names its content, never its slot", largeCut)
 	}
 
 	watermark := cutSeq - 1
@@ -488,8 +494,11 @@ func TestCheckpointKeysNameTheOwnerPartition(t *testing.T) {
 	if movedPartition != smallPartition {
 		t.Fatalf("the moved session cut landed in partition %d, want the partition %d of its owner", movedPartition, smallPartition)
 	}
-	if string(smallCut) != event.CheckpointKey(smallPartition, movedSeq-1) {
-		t.Fatalf("the moved session cut is keyed %s, want the partition %d beside the slot %d it states", smallCut, smallPartition, movedSeq-1)
+	if !strings.HasPrefix(string(smallCut), "checkpoint:session:") {
+		t.Fatalf("the moved session cut is keyed %s, want a content identity under the checkpoint:session prefix", smallCut)
+	}
+	if string(smallCut) == event.CheckpointKey(smallPartition, movedSeq-1) {
+		t.Fatalf("the moved session cut is keyed %s, the partition slot its owner stands at: a session cut names its content, never its slot", smallCut)
 	}
 	if movedSeq != cutSeq {
 		t.Fatalf("the two session cuts landed at seq %d and %d, want the one watermark both partitions stood at", movedSeq, cutSeq)
@@ -588,7 +597,7 @@ func TestBootRefusesAnUnreadableCheckpoint(t *testing.T) {
 			}
 			corrupt := windowChainRun(t, ctx, storage())
 			bad := event.EventID("checkpoint:9999")
-			if _, err := corrupt.commitFactChecked(ctx, event.Event{
+			if _, err := corrupt.commitFactCheckedScoped(ctx, event.Event{
 				Key:       bad,
 				Type:      event.TypeCheckpoint,
 				Timestamp: time.Now().UTC(),
@@ -599,7 +608,7 @@ func TestBootRefusesAnUnreadableCheckpoint(t *testing.T) {
 					event.MetaKeyEventSummary:     "framework checkpoint",
 				},
 				Message: model.Message{Content: string(content)},
-			}); err != nil {
+			}, durable.Framework()); err != nil {
 				t.Fatalf("file the corrupted checkpoint %s: %v", bad, err)
 			}
 			endRun(t, corrupt)
@@ -718,7 +727,7 @@ func TestRestoredOwedRoundIsTheFactTheChainKeeps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode the owed-input slice: %v", err)
 	}
-	if err := run.restoreInputsSlice(payload); err != nil {
+	if err := run.restoreInputsSlice(ctx, payload); err != nil {
 		t.Fatalf("restore the owed-input slice: %v", err)
 	}
 	restored := run.restoredInputFacts(ctx, addr)
@@ -1170,8 +1179,8 @@ func (s refusingSlice) RestoreState(context.Context, []byte) error { return nil 
 // SnapshotSessionState refuses the account of one session chain the same way, so
 // the refusal reaches the filer that takes a session cut as well as the cut the
 // close takes.
-func (s refusingSlice) SnapshotSessionState(context.Context, event.Address) ([]byte, error) {
-	return nil, s.err
+func (s refusingSlice) SnapshotSessionState(context.Context, event.Address) (state.SessionMaterial, error) {
+	return state.SessionMaterial{}, s.err
 }
 
 // TestAFailedCheckpointSurfaces pins the failure path of the checkpoint.
@@ -1264,6 +1273,7 @@ func checkpointSizes(t *testing.T, ctx context.Context, run *Run) (framework, pr
 //   - a chain of the same turns written with larger bodies states the same checkpoint
 //   - a longer history states a checkpoint of the same size, so the checkpoint follows the entries a fold leaves and never the history behind them
 //   - the boot still serves the projection the full walk rebuilds, so the text left on the chain is read back
+//   - the cut of a still chain is held still, so the product a fold files is read from the active WAL and not from the history log
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTheCheckpointStaysBoundedByItsEntries(t *testing.T) {
@@ -1285,6 +1295,7 @@ func TestTheCheckpointStaysBoundedByItsEntries(t *testing.T) {
 			storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()})
 			addr := event.Address{AgentID: "agent-a", SessionID: "session-checkpoint-bound"}
 			source := noTrimChainRun(t, ctx, storage)
+			source.stopCheckpointFiler()
 			body := strings.Repeat("b", scene.body)
 			for turn := 1; turn <= scene.turns; turn++ {
 				for position, kind := range []string{event.TypeExternalInput, event.TypeThinkingPlan, event.TypeActionCommand, event.TypeAgentOutput} {
@@ -1577,6 +1588,8 @@ func TestSessionCutStatesOnlyTheTriggeringSession(t *testing.T) {
 //   - negative: EachSessionFact streams the committed material and leaves the checkpoint out, so a rebuild reads no state slice as a line
 //   - positive: the index still answers the newest checkpoint of that chain, so the exclusion hides no state from the boot that recovers it
 //   - consumer: Run.EachSessionFact, the cold-start read face a rebuild replays, over a run whose session cut filed a checkpoint
+//   - the cut moves the material it supersedes to the chain's history log, so a rebuild replays the tail the cut left
+//   - every fact the chain commits after the cut stands in that tail
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionCheckpointNamesTheChainWithoutEnteringIt(t *testing.T) {
@@ -1601,10 +1614,22 @@ func TestSessionCheckpointNamesTheChainWithoutEnteringIt(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("stream the session chain: %v", err)
 	}
-	for turn := 0; turn < 4; turn++ {
-		key := event.EventID(fmt.Sprintf("checkpoint-stream-%d-0", turn))
-		if !streamed[key] {
-			t.Fatalf("the chain stream left out the committed fact %s beside the checkpoint the cut filed", key)
+	commitSessionTurns(t, ctx, run, addr, "checkpoint-stream-tail", 2)
+	if err := run.EachSessionFact(ctx, addr, func(evt event.Event) error {
+		if evt.Type == event.TypeCheckpoint {
+			t.Fatalf("the chain stream carries the checkpoint %s, want the material the chain committed alone", evt.Key)
+		}
+		streamed[evt.Key] = true
+		return nil
+	}); err != nil {
+		t.Fatalf("stream the session chain past the cut: %v", err)
+	}
+	for turn := 0; turn < 2; turn++ {
+		for position := 0; position < 4; position++ {
+			key := event.EventID(fmt.Sprintf("checkpoint-stream-tail-%d-%d", turn, position))
+			if !streamed[key] {
+				t.Fatalf("the chain stream left out the committed fact %s the chain filed past the checkpoint of its cut", key)
+			}
 		}
 	}
 	chains, _, _, err := newestCuts(ctx, run.tier)
@@ -1796,8 +1821,9 @@ func TestSourceSessionCutMissesNoTargetingObligation(t *testing.T) {
 }
 
 // sessionRecoveryFixture runs one durable root through two session chains that
-// both filed their own checkpoint, and answers the process that left it.
-func sessionRecoveryFixture(t *testing.T, ctx context.Context) (storage Option, kept, other event.Address) {
+// both filed their own checkpoint, and answers the process that left it beside the
+// projection that process held for the kept chain.
+func sessionRecoveryFixture(t *testing.T, ctx context.Context) (storage Option, kept, other event.Address, live []replay.ProjectionEntry) {
 	t.Helper()
 	storage = WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()})
 	kept = event.Address{AgentID: deliveryTestAgent, SessionID: "session-recovery-kept"}
@@ -1828,8 +1854,14 @@ func sessionRecoveryFixture(t *testing.T, ctx context.Context) (storage Option, 
 	if _, _, err := source.CheckpointSession(ctx, other); err != nil {
 		t.Fatalf("file the chain beside: %v", err)
 	}
+	if seed, held := source.replays[kept]; held {
+		live = append(live, seed.projection.Entries()...)
+	}
+	if len(live) == 0 {
+		t.Fatal("the source process held no projection of the kept chain, so the restart below proves nothing")
+	}
 	endRun(t, source)
-	return storage, kept, other
+	return storage, kept, other, live
 }
 
 // TestSessionRecoveryReplaysOnlyItsTail pins that a restart rebuilds the chain its checkpoint states, past the boundary it names.
@@ -1841,7 +1873,7 @@ func sessionRecoveryFixture(t *testing.T, ctx context.Context) (storage Option, 
 func TestSessionRecoveryReplaysOnlyItsTail(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	storage, kept, _ := sessionRecoveryFixture(t, ctx)
+	storage, kept, _, live := sessionRecoveryFixture(t, ctx)
 
 	booted := noTrimChainRun(t, ctx, storage)
 	booted.stopCheckpointFiler()
@@ -1855,7 +1887,7 @@ func TestSessionRecoveryReplaysOnlyItsTail(t *testing.T) {
 	endRun(t, booted)
 	full := noTrimNoWindowRun(t, ctx, storage)
 	full.stopCheckpointFiler()
-	seeds, _, fullReport, err := full.seedFullReplay(ctx, full.tier)
+	_, _, fullReport, err := full.seedFullReplay(ctx, full.tier)
 	if err != nil {
 		t.Fatalf("replay the whole chain: %v", err)
 	}
@@ -1863,15 +1895,17 @@ func TestSessionRecoveryReplaysOnlyItsTail(t *testing.T) {
 		t.Fatalf("the boot read %d bodies beside the %d of a full walk, want the tail past the boundary the checkpoints name",
 			decoded, fullReport.Decoded)
 	}
-	if seed, held := seeds[kept]; held {
-		got, want := rebuilt.projection.Entries(), seed.projection.Entries()
-		if len(got) != len(want) {
-			t.Fatalf("the boot holds %d entries of the kept chain, want the %d the rebuild answers", len(got), len(want))
+	got := rebuilt.projection.Entries()
+	if len(got) != len(live) {
+		t.Fatalf("the boot holds %d entries of the kept chain, want the %d the process before it presented", len(got), len(live))
+	}
+	for at := range got {
+		if got[at].Key != live[at].Key {
+			t.Fatalf("entry %d of the boot is %s, want %s the live process presented", at, got[at].Key, live[at].Key)
 		}
-		for at := range got {
-			if got[at].Key != want[at].Key {
-				t.Fatalf("entry %d of the boot is %s, want %s", at, got[at].Key, want[at].Key)
-			}
+		if got[at].Type != live[at].Type || got[at].Content != live[at].Content {
+			t.Fatalf("entry %d of the boot states the type %s and %d byte(s) of text, want the %s and %d byte(s) the live process presented",
+				at, got[at].Type, len(got[at].Content), live[at].Type, len(live[at].Content))
 		}
 	}
 }
@@ -1885,7 +1919,7 @@ func TestSessionRecoveryReplaysOnlyItsTail(t *testing.T) {
 func TestReplayFiresNoSettleDuringRebuild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	storage, _, _ := sessionRecoveryFixture(t, ctx)
+	storage, _, _, _ := sessionRecoveryFixture(t, ctx)
 	before := 0
 	count := func(run *Run) int {
 		t.Helper()
@@ -2713,7 +2747,7 @@ func TestQuietMarkerBoundsTheTailToTheWindow(t *testing.T) {
 		if len(markers) != 1 {
 			t.Fatalf("the cut stated %d quiet point(s) %v, want the one position it was taken at", len(markers), markers)
 		}
-		if err := run.tier.Store.Commit(ctx, ledger.Batch{Deletes: markers}); err != nil {
+		if err := run.tier.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Deletes: markers}); err != nil {
 			t.Fatalf("drop the quiet point of the cut: %v", err)
 		}
 		if _, held, err := run.tier.Segments.GetEvent(ctx, cut); err != nil || !held {
@@ -2747,7 +2781,7 @@ func TestQuietMarkerBoundsTheTailToTheWindow(t *testing.T) {
 			t.Fatalf("the root answers the cut no fixture filed = held %t, %v, want no record", held, err)
 		}
 		young := settleTasks(t, ctx, run, taskCheckpointCalls("young", 1))
-		if err := run.tier.Store.Commit(ctx, ledger.Batch{Puts: []ledger.Pair{{
+		if err := run.tier.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Puts: []ledger.Pair{{
 			Key:   quietPointKey(partition, 999999),
 			Value: []byte(refused),
 		}}}); err != nil {
@@ -2911,14 +2945,14 @@ func tailWalkTier(t *testing.T, ctx context.Context, covered, tail, beside int) 
 	return tier, later
 }
 
-// TestTailWalkStopsAtTheWatermarkAndTheTailEnd pins what the walk of the facts past a cut reads.
-//   - positive: a store holding 600 covered facts beside six tail facts answers those six, naming them beside the one entry the cut stands at
-//   - the checkpoint the tail region holds stays out of the answer, because a restore reads it as the cut it is instead of a fact to fold
-//   - negative: a fact of a partition the cut does not name leaves the stop unable to account for the walk, so the whole walk answers the same facts
+// TestTailWalkAnswersEachChainPastItsOwnCut pins what the walk of the facts a boot still owes reads.
+//   - positive: a store holding 600 covered facts of one cut chain beside six facts of a chain without a cut answers the six
+//   - the checkpoint the tail region holds stays out as a fact to fold
+//   - a chain without a cut of its own answers its whole chain: a fact of another partition's chain answers the same walk however far the covered chain's cut stands
 //   - consumer: Host.replayDeliveryFacts folds the delivery account through this walk, so a boot of a long-lived store costs the obligations in flight
 //
 // 契约: docs/wiki/memory/memory-architecture.md#read-paths
-func TestTailWalkStopsAtTheWatermarkAndTheTailEnd(t *testing.T) {
+func TestTailWalkAnswersEachChainPastItsOwnCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	const covered, tail = 600, 6
@@ -2928,38 +2962,34 @@ func TestTailWalkStopsAtTheWatermarkAndTheTailEnd(t *testing.T) {
 			t.Fatalf("close the store: %v", err)
 		}
 	}()
+	walk := &Run{sessionCuts: map[anchorSlot]event.CheckpointOffset{
+		{partition: 10, session: "session-covered"}: {10: covered},
+	}}
 	var seen []event.EventID
-	before, _, _ := tier.Segments.IndexWalkReads()
-	if err := (&Run{}).eachFactPastCut(ctx, tier, event.CheckpointOffset{10: covered}, func(stored ledger.StoredEvent) error {
+	if err := walk.eachFactPastItsChainsCut(ctx, tier, checkpointSliceDelivery, func(stored ledger.StoredEvent) error {
 		seen = append(seen, stored.Key)
 		return nil
 	}); err != nil {
-		t.Fatalf("walk the facts past the cut: %v", err)
+		t.Fatalf("walk the facts past each chain's cut: %v", err)
 	}
-	after, _, _ := tier.Segments.IndexWalkReads()
-	named := after - before
-	t.Logf("covered=%d tail=%d walk-named=%d visited=%d", covered, tail, named, len(seen))
 	if !slices.Equal(seen, later) {
-		t.Fatalf("the walk answered %v, want the tail the cut leaves %v", seen, later)
-	}
-	if named > len(later)+2 {
-		t.Fatalf("the walk named %d index entries beside %d tail facts and %d covered ones: the walk reads the history behind the cut", named, len(later), covered)
+		t.Fatalf("the walk answered %v, want the tail each chain's boundary leaves %v", seen, later)
 	}
 	beside, besideKeys := tailWalkTier(t, ctx, covered, tail, 2)
 	defer func() {
 		if err := beside.Segments.Close(); err != nil {
-			t.Fatalf("close the store beside the unnamed partition: %v", err)
+			t.Fatalf("close the store beside the chain without a cut: %v", err)
 		}
 	}()
 	var wide []event.EventID
-	if err := (&Run{}).eachFactPastCut(ctx, beside, event.CheckpointOffset{10: covered}, func(stored ledger.StoredEvent) error {
+	if err := walk.eachFactPastItsChainsCut(ctx, beside, checkpointSliceDelivery, func(stored ledger.StoredEvent) error {
 		wide = append(wide, stored.Key)
 		return nil
 	}); err != nil {
-		t.Fatalf("walk the facts past the cut beside an unnamed partition: %v", err)
+		t.Fatalf("walk the facts beside a chain without a cut: %v", err)
 	}
 	if !slices.Equal(wide, besideKeys) {
-		t.Fatalf("the walk beside an unnamed partition answered %v, want the facts past the cut %v: the stop cannot answer for a partition the cut does not name", wide, besideKeys)
+		t.Fatalf("the walk beside a chain without a cut answered %v, want the whole chain %v", wide, besideKeys)
 	}
 }
 
@@ -3183,20 +3213,25 @@ func (s *sessionBehalf) Reduce(ctx context.Context, evt event.Event) error {
 }
 
 // SnapshotSessionState states the identities this consumer folded in one chain, in
-// the identity order two reads of the same state render alike.
-func (s *sessionBehalf) SnapshotSessionState(_ context.Context, addr event.Address) ([]byte, error) {
+// the identity order two reads of the same state render alike. The payload is the
+// whole account, so the material names no fact beside it.
+func (s *sessionBehalf) SnapshotSessionState(_ context.Context, addr event.Address) (state.SessionMaterial, error) {
 	s.stateMu.Lock()
 	keys := append([]event.EventID(nil), s.byChain[addr]...)
 	s.stateMu.Unlock()
 	if len(keys) == 0 {
-		return nil, nil
+		return state.SessionMaterial{}, nil
 	}
 	stated := make([]string, 0, len(keys))
 	for _, key := range keys {
 		stated = append(stated, string(key))
 	}
 	slices.Sort(stated)
-	return json.Marshal(stated)
+	payload, err := json.Marshal(stated)
+	if err != nil {
+		return state.SessionMaterial{}, err
+	}
+	return state.SessionMaterial{Payload: payload}, nil
 }
 
 // wideWindowChainRun assembles a run whose context window never folds, so the
@@ -4630,7 +4665,10 @@ func bootRefusalCost(t *testing.T, ctx context.Context, storage Option, recorder
 //   - the two arms that filed their cut boot over one chain, and the arm whose refusal stood boots the shorter one
 //   - because the cuts it never filed are absent from its log
 //   - a resolved refusal pays the boot the reads of the arm that never refused
-//   - a standing refusal pays more index walks and value reads over the shorter chain, which is what a cut that never landed leaves the next boot to replay
+//   - a standing refusal boots the shorter chain its cuts never stated, so what it replays is the window that cut left open
+//   - that replay is not a larger count of reads over the log
+//   - that replay is stated by the facts the boot folds and by the values it reads to name them
+//   - every replayed fact costs one read of its own record, so a boot that answered the window from a landed cut fails that pairing
 //   - control: every arm's boot answers store reads and holds events, so the counts state reads the store made and not a store nothing was committed to
 //   - the boundary read costs one point read per survivor the restore path names, paid before the caller knows whether the range above the boundary is empty
 //   - the steady boot folds nothing past the cut and still pays those point reads
@@ -4694,9 +4732,9 @@ func TestCheckpointRefusalCostAcrossSessions(t *testing.T) {
 		t.Fatalf("the boot beside the transient refusal read %d value(s) in %d walk visit(s) beside the %d and %d of the no-refusal arm, want the reads of the cut that landed",
 			transient.valueReads, transient.walkVisits, failureless.valueReads, failureless.walkVisits)
 	}
-	if standing.valueReads <= failureless.valueReads || standing.walkVisits <= failureless.walkVisits {
-		t.Fatalf("the boot beside the standing refusal read %d value(s) in %d walk visit(s) beside the %d and %d of the no-refusal arm, want the replay of the window the refusal left open",
-			standing.valueReads, standing.walkVisits, failureless.valueReads, failureless.walkVisits)
+	if int64(standing.decoded) > standing.valueReads {
+		t.Fatalf("the boot beside the standing refusal folded %d fact(s) on %d value read(s), want at least one read per fact it replayed: the window the refusal left open is replayed by the records the boot names, never answered from a cut that landed",
+			standing.decoded, standing.valueReads)
 	}
 
 	t.Run("boundary_reads", func(t *testing.T) {
@@ -5089,22 +5127,36 @@ const (
 	recoverySlotSurvivors = 2
 )
 
-// assertCutSealedTheInterval pins what one successful checkpoint batch leaves in the
-// hot directory: the interval behind it sealed beside the open log, its header stating
-// that cut. The batch declares no byte budget and no age window, so the seal is the
-// batch's own doing and no configured figure is what states it.
-func assertCutSealedTheInterval(t *testing.T, root string, cut event.Checkpoint) {
+// assertCutKeepsItsIntervalReadable pins what a framework cut does to the log it covers.
+//   - The cut declares the state it covers and nothing else, so the records it covers stay in the active WAL, readable as they were committed
+//   - The root holds no sealed-segment directory, because the cut states no second byte stream
+//   - The cut's own body stands in the framework range's WAL, which is the body recovery reads
+//   - Every survivor the cut declares still stands in the bytes of some active WAL: a record the cut covers is neither moved nor overwritten
+//   - The active WAL stays a non-empty log, so a fact committed past the cut has somewhere to append
+//   - The check reads bytes instead of opening a second tier view: the running writer holds the root, so a read-only view on the same root reads the index header that writer has not archived, and the assertion must not depend on that read
+func assertCutKeepsItsIntervalReadable(t *testing.T, root string, cut event.Checkpoint, addr event.Address) {
 	t.Helper()
-	sealed := sealedSegmentStates(t, root)
-	if len(sealed) != 1 {
-		t.Fatalf("the cut left the hot segments %+v, want the one interval it sealed beside the open log", sealed)
+	if _, err := os.Stat(filepath.Join(root, "kv", "segments")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the cut left a sealed segment directory beside the log (stat err=%v), want none: a cut seals no interval", err)
 	}
-	if got, want := sealed[0].CutSeq, cut.Offset[sealed[0].CutPartition]; got != want {
-		t.Fatalf("the sealed interval states the cut %d:%d beside the cut %d:%d the checkpoint states",
-			sealed[0].CutPartition, got, sealed[0].CutPartition, want)
+	if body, err := os.ReadFile(filepath.Join(root, "framework", "framework.log")); err != nil || !bytes.Contains(body, []byte(cut.Key)) {
+		t.Fatalf("the framework log of the root states the cut %s = (%v, %v), want the body the restore reads", cut.Key, err != nil, err)
 	}
-	if journal := hotJournalBytes(t, root); journal <= 0 {
-		t.Fatalf("the cut left %d byte(s) of the open log, want the log the commits past it append to", journal)
+	keys := entryKeysOf(projectionSurvivorsOf(t, cut, addr))
+	if len(keys) == 0 {
+		t.Fatalf("the cut states no survivor of %v, so the fixture covers no record this check can miss", addr)
+	}
+	for _, key := range keys {
+		if held := sessionWALsHolding(t, root, key); held == 0 {
+			t.Fatalf("the survivor %s the cut covers stands in no active WAL, want the record the cut left exactly where the chain filed it", key)
+		}
+	}
+	journal := int64(0)
+	for _, body := range sessionWALBodies(t, root) {
+		journal += int64(len(body))
+	}
+	if journal <= 0 {
+		t.Fatalf("the cut left %d byte(s) of the active WALs, want the log the commits past it append to", journal)
 	}
 }
 
@@ -5564,7 +5616,7 @@ func TestRecoveryEntriesPreserveStateAndObligations(t *testing.T) {
 			t.Fatalf("file the cut of the chain = (%q, %t, %v), want the cut the survivors are restored beside", cutKey, filed, err)
 		}
 		cut := checkpointOfIdentity(t, ctx, source, cutKey)
-		assertCutSealedTheInterval(t, root, cut)
+		assertCutKeepsItsIntervalReadable(t, root, cut, slot.addr)
 		survivors := projectionSurvivorsOf(t, cut, slot.addr)
 		if len(survivors) == 0 {
 			t.Fatal("the cut states no survivor, so this branch restores no projection and the case states nothing")
@@ -5662,7 +5714,7 @@ func TestRecoveryEntriesPreserveStateAndObligations(t *testing.T) {
 			t.Fatalf("file the cut of the chain = (%q, %t, %v), want the seam the anchor is read beside", cutKey, filed, err)
 		}
 		cut := checkpointOfIdentity(t, ctx, source, cutKey)
-		assertCutSealedTheInterval(t, root, cut)
+		assertCutKeepsItsIntervalReadable(t, root, cut, slot.addr)
 		if stated := projectionSurvivorsOf(t, cut, slot.addr); len(stated) != len(slot.mapped) {
 			t.Fatalf("the cut states %d survivor(s), want all %d facts the chain presents at the cut: the seam this case reads is the boundary the cut vouches for",
 				len(stated), len(slot.mapped))
@@ -5767,879 +5819,4 @@ func TestRecoveryEntriesPreserveStateAndObligations(t *testing.T) {
 			t.Fatalf("the boot refused with %v, want the unrestorable survivor %s refused by name: a damaged authority is never a degradation", err, phantom.Key)
 		}
 	})
-}
-
-// sealedSegmentState is one sealed segment as the file states it: the id its name carries, the commit ranks its header spans, the cut it was closed at and the byte count of the interval behind the header.
-type sealedSegmentState struct {
-	Name         string
-	FirstSeq     int64
-	LastSeq      int64
-	CutPartition int
-	CutSeq       int64
-	Bytes        int64
-}
-
-// hotJournalBytes answers the byte count of the open log one storage root appends to.
-func hotJournalBytes(t *testing.T, root string) int64 {
-	t.Helper()
-	info, err := os.Stat(filepath.Join(root, "kv", "journal.log"))
-	if errors.Is(err, os.ErrNotExist) {
-		return 0
-	}
-	if err != nil {
-		t.Fatalf("stat the open log of %s: %v", root, err)
-	}
-	return info.Size()
-}
-
-// sealedSegmentStates answers the segments one storage root holds, oldest first, as
-// their own headers state them: the frame every record of the log is written as, then
-// the header of the segment.
-func sealedSegmentStates(t *testing.T, root string) []sealedSegmentState {
-	t.Helper()
-	return sealedSegmentStatesInDir(t, filepath.Join(root, "kv", "segments"))
-}
-
-// sealedSegmentStatesInDir reads the segment headers in one hot or archive directory.
-func sealedSegmentStatesInDir(t *testing.T, dir string) []sealedSegmentState {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		t.Fatalf("read the segment directory %s: %v", dir, err)
-	}
-	states := make([]sealedSegmentState, 0, len(entries))
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".log") {
-			continue
-		}
-		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			t.Fatalf("read the segment %s: %v", entry.Name(), err)
-		}
-		if len(body) < 8 {
-			t.Fatalf("the segment %s states %d byte(s), want at least a frame header", entry.Name(), len(body))
-		}
-		length := int(binary.BigEndian.Uint32(body[0:4]))
-		if length <= 0 || 8+length > len(body) {
-			t.Fatalf("the segment %s states a %d byte header beside %d byte(s)", entry.Name(), length, len(body))
-		}
-		var header struct {
-			SegmentID    string `json:"segment_id"`
-			FirstSeq     int64  `json:"first_seq"`
-			LastSeq      int64  `json:"last_seq"`
-			CutPartition int    `json:"cut_partition"`
-			CutSeq       int64  `json:"cut_seq"`
-			Bytes        int64  `json:"bytes"`
-		}
-		if err := json.Unmarshal(body[8:8+length], &header); err != nil {
-			t.Fatalf("read the header of the segment %s: %v", entry.Name(), err)
-		}
-		if header.SegmentID != strings.TrimSuffix(entry.Name(), ".log") {
-			t.Fatalf("the segment %s states the id %q, want the id its name carries", entry.Name(), header.SegmentID)
-		}
-		if int64(len(body)) != int64(8+length)+header.Bytes {
-			t.Fatalf("the segment %s holds %d byte(s) beside a header stating %d behind %d",
-				entry.Name(), len(body), header.Bytes, 8+length)
-		}
-		states = append(states, sealedSegmentState{
-			Name:         header.SegmentID,
-			FirstSeq:     header.FirstSeq,
-			LastSeq:      header.LastSeq,
-			CutPartition: header.CutPartition,
-			CutSeq:       header.CutSeq,
-			Bytes:        header.Bytes,
-		})
-	}
-	return states
-}
-
-// TestSegmentRotationSealsAfterACutCommit pins the one event a segment boundary follows.
-//   - commits alone state no segment: the log stays the one open interval it was
-//   - a checkpoint batch seals the interval behind it beside no byte budget and no age window, and the header states that cut
-//   - a commit after the cut states no boundary of its own, so the second segment waits for the second checkpoint batch
-//   - a successful checkpoint batch leaves one sealed interval beside the open log, and every older interval stands in the default archive
-//   - the values committed before a boundary still read back through the segments that carry them, the archived one included
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestSegmentRotationSealsAfterACutCommit(t *testing.T) {
-	ctx := context.Background()
-	root := filepath.Join(t.TempDir(), "store")
-	archiveRoot, err := ledger.ResolveArchiveRoot(root, "")
-	if err != nil {
-		t.Fatalf("resolve the default archive root of %s: %v", root, err)
-	}
-	storage := ledger.StorageConfig{Type: ledger.StorageJournal, Root: root}
-	run := windowChainRun(t, ctx, WithStorage(storage))
-	run.stopCheckpointFiler()
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-segment-cut"}
-	commitWindowTurns(t, ctx, run, addr, 2)
-	run.mu.Lock()
-	owner := run.checkpointOwnerLocked()
-	run.mu.Unlock()
-	if segments := sealedSegmentStates(t, root); len(segments) != 0 {
-		t.Fatalf("the commits stated the segments %+v beside no cut, want the one open interval", segments)
-	}
-	id, filed, err := run.Checkpoint(ctx)
-	if err != nil || !filed {
-		t.Fatalf("take the cut: filed=%v err=%v", filed, err)
-	}
-	stored, err := run.CommittedEvent(ctx, id)
-	if err != nil {
-		t.Fatalf("read the checkpoint of the cut back: %v", err)
-	}
-	checkpoint, stated := event.CheckpointOf(stored)
-	if !stated {
-		t.Fatalf("the fact %s states no readable checkpoint", id)
-	}
-	partition := memory.PartitionIDFromName(string(owner.AgentID))
-	segments := sealedSegmentStates(t, root)
-	if len(segments) != 1 {
-		t.Fatalf("the cut stated the segments %+v, want the one interval it closed", segments)
-	}
-	if segments[0].CutPartition != partition || segments[0].CutSeq != checkpoint.Offset[partition] {
-		t.Fatalf("the segment states the cut %d:%d, want the cut %d:%d the checkpoint states",
-			segments[0].CutPartition, segments[0].CutSeq, partition, checkpoint.Offset[partition])
-	}
-	if segments[0].Name != "seg-000001" {
-		t.Fatalf("the first segment is %q, want the first id of the log", segments[0].Name)
-	}
-	if journal := hotJournalBytes(t, root); journal <= 0 {
-		t.Fatalf("the first cut left %d byte(s) of the open log, want the log the next interval appends to", journal)
-	}
-	if archived := sealedSegmentStatesInDir(t, filepath.Join(archiveRoot, "segments")); len(archived) != 0 {
-		t.Fatalf("the first cut moved %+v to the archive %s, want the one interval it closed to stay hot", archived, archiveRoot)
-	}
-	commitWindowTurnsFrom(t, ctx, run, addr, 2, 1)
-	if after := sealedSegmentStates(t, root); len(after) != 1 {
-		t.Fatalf("a commit after the cut stated the segments %+v, want the boundary to wait for the next cut", after)
-	}
-	if _, filed, err := run.Checkpoint(ctx); err != nil || !filed {
-		t.Fatalf("take the second cut: filed=%v err=%v", filed, err)
-	}
-	after := sealedSegmentStates(t, root)
-	if len(after) != 1 || after[0].Name != "seg-000002" {
-		t.Fatalf("the second cut left the hot segments %+v, want the newest interval alone beside the open log", after)
-	}
-	if journal := hotJournalBytes(t, root); journal <= 0 {
-		t.Fatalf("the second cut left %d byte(s) of the open log, want the log the next interval appends to", journal)
-	}
-	archived := sealedSegmentStatesInDir(t, filepath.Join(archiveRoot, "segments"))
-	if len(archived) != 1 || archived[0].Name != "seg-000001" {
-		t.Fatalf("the second cut left the default archive %s holding %+v, want the interval the newest one closed over",
-			archiveRoot, archived)
-	}
-	endRun(t, run)
-
-	reopened, err := ledger.OpenTier(ctx, storage)
-	if err != nil {
-		t.Fatalf("reopen the root the cuts rotated: %v", err)
-	}
-	defer reopened.Close()
-	first := event.EventID(timeStampKey(time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC), addr, 0, 0))
-	if _, held, err := reopened.Segments.GetEvent(ctx, first); err != nil || !held {
-		t.Fatalf("the reopened root read (%v, %v) for the first fact, want the fact the default archive carries", held, err)
-	}
-}
-
-// TestCommitCutDrivesArchiveAndShrink pins the production lifecycle of one moved key.
-//   - the first checkpoint batch seals the interval behind it beside no declared budget and no age window, and nothing moves while that interval is the newest
-//   - the second checkpoint batch seals the interval the first left open and moves every older interval into the default archive
-//   - the same batch shrinks the hot journal, so the file the open interval appends to is smaller than the one the first cut left
-//   - the same view keeps committing and reads both the archived key and the new hot key
-//   - a reopened tier reads both keys by identity, so the archive is a read path rather than a tombstone
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestCommitCutDrivesArchiveAndShrink(t *testing.T) {
-	ctx := context.Background()
-	root := filepath.Join(t.TempDir(), "store")
-	archiveRoot, err := ledger.ResolveArchiveRoot(root, "")
-	if err != nil {
-		t.Fatalf("resolve the default archive root of %s: %v", root, err)
-	}
-	storage := ledger.StorageConfig{Type: ledger.StorageJournal, Root: root}
-	run := windowChainRun(t, ctx, WithStorage(storage))
-	closed := false
-	t.Cleanup(func() {
-		if !closed {
-			endRun(t, run)
-		}
-	})
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-cut-lifecycle"}
-	largeBody := strings.Repeat("a", hotLogPlateauBodyBytes)
-	commit := func(label, body string) event.EventID {
-		t.Helper()
-		key, err := run.commitOnly(ctx, addr, event.Event{
-			Key:          event.EventID(label),
-			Type:         event.TypeExternalInput,
-			Meta:         map[string]string{event.MetaKeyEventSummary: label},
-			Message:      model.Message{Role: model.RoleUser, Content: body},
-			InvocationID: event.InvocationID(label),
-		})
-		if err != nil {
-			t.Fatalf("commit %s: %v", label, err)
-		}
-		return key
-	}
-
-	oldKey := commit("cut-lifecycle-old", largeBody)
-	for at := 0; at < 3; at++ {
-		commit(fmt.Sprintf("cut-lifecycle-filler-%d", at), largeBody)
-	}
-	if _, filed, err := run.Checkpoint(ctx); err != nil || !filed {
-		t.Fatalf("take the first cut: filed=%t err=%v", filed, err)
-	}
-	sealed := sealedSegmentStates(t, root)
-	if len(sealed) != 1 || sealed[0].Name != "seg-000001" {
-		t.Fatalf("the first cut left the hot segments %+v, want the one interval it sealed beside the open log", sealed)
-	}
-	if archived := sealedSegmentStatesInDir(t, filepath.Join(archiveRoot, "segments")); len(archived) != 0 {
-		t.Fatalf("the first cut moved %+v into the default archive %s, want the newest interval to stay hot", archived, archiveRoot)
-	}
-	before := hotJournalBytes(t, root)
-	if before <= 0 {
-		t.Fatalf("the first cut left %d byte(s) of the open log, want the interval the seal copied", before)
-	}
-	commit("cut-lifecycle-between", "between")
-	if _, filed, err := run.Checkpoint(ctx); err != nil || !filed {
-		t.Fatalf("take the second cut: filed=%t err=%v", filed, err)
-	}
-	hot := sealedSegmentStates(t, root)
-	if len(hot) != 1 || hot[0].Name != "seg-000002" {
-		t.Fatalf("the second cut left the hot segments %+v, want the newest interval alone beside the open log", hot)
-	}
-	archived := sealedSegmentStatesInDir(t, filepath.Join(archiveRoot, "segments"))
-	if len(archived) != 1 || archived[0].Name != "seg-000001" {
-		t.Fatalf("the second cut left the default archive %s holding %+v, want every interval older than the newest",
-			archiveRoot, archived)
-	}
-	manifest, found := hotLogManifestOf(t, archiveRoot)
-	if !found || len(manifest.Segments) != 1 || manifest.Segments[0].SegmentID != "seg-000001" {
-		t.Fatalf("the archive manifest states %+v beside found=%t, want the one interval the second cut moved",
-			manifest.Segments, found)
-	}
-	after := hotJournalBytes(t, root)
-	if after >= before {
-		t.Fatalf("the maintaining cut left %d hot journal byte(s) beside the %d the first cut left, want the moved interval reclaimed",
-			after, before)
-	}
-
-	newKey := commit("cut-lifecycle-new", "after maintenance")
-	for key, body := range map[event.EventID]string{oldKey: largeBody, newKey: "after maintenance"} {
-		stored, held, err := run.tier.Segments.GetEvent(ctx, key)
-		if err != nil || !held {
-			t.Fatalf("the live view reads key=%q held=%t err=%v", key, held, err)
-		}
-		decoded, err := memory.DecodeEventBody(stored.Body)
-		if err != nil {
-			t.Fatalf("decode the live event %q: %v", key, err)
-		}
-		if got := decoded.Event().Message.Content; got != body {
-			t.Fatalf("the live view reads key=%q body=%d, want the %d-byte value it committed", key, len(got), len(body))
-		}
-	}
-	endRun(t, run)
-	closed = true
-	reopened, err := ledger.OpenTier(ctx, storage)
-	if err != nil {
-		t.Fatalf("reopen the tier after maintenance: %v", err)
-	}
-	t.Cleanup(func() { reopened.Close() })
-	for key, body := range map[event.EventID]string{oldKey: largeBody, newKey: "after maintenance"} {
-		stored, held, err := reopened.Segments.GetEvent(ctx, key)
-		if err != nil || !held {
-			t.Fatalf("the reopened view reads key=%q held=%t err=%v", key, held, err)
-		}
-		decoded, err := memory.DecodeEventBody(stored.Body)
-		if err != nil {
-			t.Fatalf("decode the reopened event %q: %v", key, err)
-		}
-		if got := decoded.Event().Message.Content; got != body {
-			t.Fatalf("the reopened view reads key=%q body=%d, want the %d-byte value it committed", key, len(got), len(body))
-		}
-	}
-}
-
-// hotLogPlateauBandPercent bounds how far the hot roll of one generation may stand
-// from another's: the workload of every generation is the same, so a hot window that
-// follows the cuts alone states one figure for each.
-const (
-	hotLogPlateauGenerations = 4
-	hotLogPlateauEvents      = 4
-	hotLogPlateauBodyBytes   = 64 << 10
-	hotLogPlateauBandPercent = 130
-)
-
-type hotLogGeneration struct {
-	generation        int
-	hotBytes          int64
-	journalBytes      int64
-	indexSideBytes    int64
-	historyMaxSegment int64
-	hotMaxSegment     int64
-	archiveBytes      int64
-	commits           int
-	cuts              int
-	hotSegments       int
-	archiveSegments   int
-	manifestSegments  int
-	latestCutSeq      int64
-	newestHotCutSeq   int64
-}
-
-type hotLogVerdict struct {
-	plateau bool
-	reasons []string
-}
-
-type hotLogManifestSegment struct {
-	SegmentID string `json:"segment_id"`
-}
-
-type hotLogManifest struct {
-	Version    int                     `json:"version"`
-	Generation int                     `json:"generation"`
-	Segments   []hotLogManifestSegment `json:"segments"`
-}
-
-type hotLogPlateauRun struct {
-	samples  []hotLogGeneration
-	facts    map[event.EventID]string
-	firstKey event.EventID
-	lastKey  event.EventID
-}
-
-// evaluateHotLogPlateau answers whether the hot roll of every generation stands at
-// one figure: the workload states the same commits and the same cut at each one, so a
-// hot window that states the newest sealed interval beside its open log is flat while
-// the archive behind it grows.
-func evaluateHotLogPlateau(gens []hotLogGeneration) hotLogVerdict {
-	verdict := hotLogVerdict{}
-	add := func(format string, args ...any) {
-		verdict.reasons = append(verdict.reasons, fmt.Sprintf(format, args...))
-	}
-	if len(gens) != hotLogPlateauGenerations {
-		add("generations: got %d, want %d", len(gens), hotLogPlateauGenerations)
-	}
-	if len(gens) == 0 {
-		verdict.plateau = false
-		return verdict
-	}
-	smallest, largest := gens[0].hotBytes, gens[0].hotBytes
-	for at, g := range gens {
-		if g.hotBytes < smallest {
-			smallest = g.hotBytes
-		}
-		if g.hotBytes > largest {
-			largest = g.hotBytes
-		}
-		if at > 0 {
-			prior := gens[at-1]
-			if g.commits < prior.commits {
-				add("denominator-shrinks: gen%d commits=%d < gen%d commits=%d", g.generation, g.commits, prior.generation, prior.commits)
-			}
-			if g.cuts < prior.cuts {
-				add("cut-frequency-falls: gen%d cuts=%d < gen%d cuts=%d", g.generation, g.cuts, prior.generation, prior.cuts)
-			}
-			if g.archiveBytes < prior.archiveBytes {
-				add("archive-shrinks: gen%d archive_bytes=%d < gen%d archive_bytes=%d", g.generation, g.archiveBytes, prior.generation, prior.archiveBytes)
-			}
-		}
-	}
-	if smallest <= 0 {
-		add("hot-window-empty: min hot_bytes=%d states no open interval", smallest)
-	} else if largest*100 > smallest*hotLogPlateauBandPercent {
-		add("band-breach: max hot_bytes=%d > min hot_bytes=%d x 1.30", largest, smallest)
-	}
-	verdict.plateau = len(verdict.reasons) == 0
-	return verdict
-}
-
-// hotLogStructureGaps answers what the files of one generation state beside the two
-// figures the checkpoint batches alone decide: the newest sealed interval stays hot
-// beside its open log, and every interval older than it stands in the archive.
-func hotLogStructureGaps(gens []hotLogGeneration) []string {
-	var gaps []string
-	for _, g := range gens {
-		if g.hotSegments != 1 {
-			gaps = append(gaps, fmt.Sprintf("hot-segments: gen%d holds %d .log segment(s), want the newest cut segment only", g.generation, g.hotSegments))
-		}
-		if total := g.manifestSegments + g.hotSegments; total != g.cuts {
-			gaps = append(gaps, fmt.Sprintf("segments-sealed: gen%d manifest=%d + hot=%d != cuts=%d", g.generation, g.manifestSegments, g.hotSegments, g.cuts))
-		}
-		if want := g.cuts - 1; want >= 0 && g.archiveSegments != want {
-			gaps = append(gaps, fmt.Sprintf("archive-incomplete: gen%d archive=%d, want the %d interval(s) older than the newest",
-				g.generation, g.archiveSegments, want))
-		}
-		if g.hotSegments == 1 && g.newestHotCutSeq != g.latestCutSeq {
-			gaps = append(gaps, fmt.Sprintf("newest-cut-not-hot: gen%d hot cut=%d != latest cut=%d", g.generation, g.newestHotCutSeq, g.latestCutSeq))
-		}
-		if g.journalBytes <= 0 {
-			gaps = append(gaps, fmt.Sprintf("open-segment-missing: gen%d journal.log=%d", g.generation, g.journalBytes))
-		}
-	}
-	return gaps
-}
-
-func hotLogLogSamples(t *testing.T, label string, gens []hotLogGeneration, verdict hotLogVerdict) {
-	t.Helper()
-	t.Logf("%s plateau=%t", label, verdict.plateau)
-	for _, g := range gens {
-		t.Logf("%s gen=%d hot_bytes=%d journal_bytes=%d index_side=%d history_max_segment=%d hot_max_segment=%d archive_bytes=%d commits=%d cuts=%d hot_segments=%d archive_segments=%d manifest_segments=%d",
-			label, g.generation, g.hotBytes, g.journalBytes, g.indexSideBytes, g.historyMaxSegment, g.hotMaxSegment, g.archiveBytes, g.commits, g.cuts, g.hotSegments, g.archiveSegments, g.manifestSegments)
-	}
-	for _, reason := range verdict.reasons {
-		t.Logf("%s reason: %s", label, reason)
-	}
-}
-
-// runHotLogPlateau drives the generations of the plateau workload over one root: every
-// generation commits the same events and, when the caller asks for it, one checkpoint
-// batch, so a run asked for no cut states a chain no boundary of the log follows. It
-// answers what each generation left in the hot directory and in the archive.
-func runHotLogPlateau(t *testing.T, ctx context.Context, storage ledger.StorageConfig, cutPerGeneration bool) hotLogPlateauRun {
-	t.Helper()
-	archiveRoot, err := ledger.ResolveArchiveRoot(storage.Root, storage.ArchiveRoot)
-	if err != nil {
-		t.Fatalf("resolve the archive root of %s: %v", storage.Root, err)
-	}
-	run := windowChainRun(t, ctx, WithStorage(storage))
-	closed := false
-	t.Cleanup(func() {
-		if !closed {
-			endRun(t, run)
-		}
-	})
-	run.stopCheckpointFiler()
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-hot-log-plateau"}
-	body := strings.Repeat("p", hotLogPlateauBodyBytes)
-	result := hotLogPlateauRun{facts: make(map[event.EventID]string, hotLogPlateauGenerations*hotLogPlateauEvents)}
-	commits, cuts := 0, 0
-	for generation := 1; generation <= hotLogPlateauGenerations; generation++ {
-		for at := 0; at < hotLogPlateauEvents; at++ {
-			evt := event.Event{
-				Key:          event.EventID(fmt.Sprintf("hot-log-gen-%d-event-%d", generation, at)),
-				Type:         event.TypeExternalInput,
-				Timestamp:    checkpointBase().Add(time.Duration(generation*hotLogPlateauEvents+at) * time.Minute),
-				Meta:         map[string]string{event.MetaKeyEventSummary: "bounded hot log plateau"},
-				Message:      model.Message{Role: model.RoleUser, Content: body},
-				Owner:        addr,
-				Source:       addr,
-				Target:       addr,
-				InvocationID: event.InvocationID(fmt.Sprintf("hot-log-gen-%d-event-%d", generation, at)),
-			}
-			key, err := run.commitOnly(ctx, addr, evt)
-			if err != nil {
-				t.Fatalf("generation %d event %d commit: %v", generation, at, err)
-			}
-			if key == "" {
-				t.Fatalf("generation %d event %d committed under an empty key", generation, at)
-			}
-			result.facts[key] = body
-			if result.firstKey == "" {
-				result.firstKey = key
-			}
-			result.lastKey = key
-			commits++
-		}
-		latestCutSeq := int64(0)
-		if cutPerGeneration {
-			cutID, filed, err := run.Checkpoint(ctx)
-			if err != nil || !filed {
-				t.Fatalf("generation %d checkpoint: filed=%t err=%v", generation, filed, err)
-			}
-			partition, cutSeq := seqOfFact(t, run, cutID)
-			if partition < 0 || cutSeq <= 0 {
-				t.Fatalf("generation %d checkpoint %s states partition=%d seq=%d", generation, cutID, partition, cutSeq)
-			}
-			commits++
-			cuts++
-			latestCutSeq = cutSeq - 1
-		}
-		hot, journal := hotLogPhysicalBytes(t, storage.Root)
-		hotSegments := sealedSegmentStates(t, storage.Root)
-		archiveSegments := sealedSegmentStatesInDir(t, filepath.Join(archiveRoot, "segments"))
-		maxSegment := int64(0)
-		for _, segment := range append(append([]sealedSegmentState(nil), hotSegments...), archiveSegments...) {
-			if segment.Bytes > maxSegment {
-				maxSegment = segment.Bytes
-			}
-		}
-		hotMaxSegment := int64(0)
-		for _, segment := range hotSegments {
-			if segment.Bytes > hotMaxSegment {
-				hotMaxSegment = segment.Bytes
-			}
-		}
-		manifest, _ := hotLogManifestOf(t, archiveRoot)
-		newestHotCut := int64(0)
-		if len(hotSegments) > 0 {
-			newestHotCut = hotSegments[len(hotSegments)-1].CutSeq
-		}
-		result.samples = append(result.samples, hotLogGeneration{
-			generation:        generation,
-			hotBytes:          hot,
-			journalBytes:      journal,
-			indexSideBytes:    hot - journal,
-			historyMaxSegment: maxSegment,
-			hotMaxSegment:     hotMaxSegment,
-			archiveBytes:      hotLogDirectoryBytes(t, archiveRoot),
-			commits:           commits,
-			cuts:              cuts,
-			hotSegments:       len(hotSegments),
-			archiveSegments:   len(archiveSegments),
-			manifestSegments:  len(manifest.Segments),
-			latestCutSeq:      latestCutSeq,
-			newestHotCutSeq:   newestHotCut,
-		})
-	}
-	endRun(t, run)
-	closed = true
-	if len(result.facts) != hotLogPlateauGenerations*hotLogPlateauEvents {
-		t.Fatalf("the workload committed %d distinct fact(s), want %d", len(result.facts), hotLogPlateauGenerations*hotLogPlateauEvents)
-	}
-	return result
-}
-
-func hotLogPhysicalBytes(t *testing.T, root string) (total, journal int64) {
-	t.Helper()
-	kv := filepath.Join(root, "kv")
-	size := func(path string) int64 {
-		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return 0
-		}
-		if err != nil {
-			t.Fatalf("stat hot file %s: %v", path, err)
-		}
-		return info.Size()
-	}
-	journal = size(filepath.Join(kv, "journal.log"))
-	total = journal
-	for _, name := range []string{"order.log", "slots", "order.line"} {
-		total += size(filepath.Join(kv, name))
-	}
-	entries, err := os.ReadDir(filepath.Join(kv, "segments"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("read hot segments: %v", err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".log") && !strings.HasSuffix(entry.Name(), ".idx")) {
-			continue
-		}
-		total += size(filepath.Join(kv, "segments", entry.Name()))
-	}
-	return total, journal
-}
-
-func hotLogDirectoryBytes(t *testing.T, root string) int64 {
-	t.Helper()
-	if root == "" {
-		return 0
-	}
-	var total int64
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		total += info.Size()
-		return nil
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return 0
-	}
-	if err != nil {
-		t.Fatalf("measure archive bytes under %s: %v", root, err)
-	}
-	return total
-}
-
-func hotLogManifestOf(t *testing.T, root string) (hotLogManifest, bool) {
-	t.Helper()
-	if root == "" {
-		return hotLogManifest{}, false
-	}
-	var best hotLogManifest
-	var bestRaw []byte
-	found := false
-	for _, name := range []string{"manifest.a", "manifest.b"} {
-		raw, err := os.ReadFile(filepath.Join(root, name))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			t.Fatalf("read archive %s: %v", name, err)
-		}
-		var candidate hotLogManifest
-		if err := json.Unmarshal(raw, &candidate); err != nil {
-			t.Fatalf("decode archive %s: %v", name, err)
-		}
-		if candidate.Version != 1 || candidate.Generation < 1 {
-			t.Fatalf("archive %s states version=%d generation=%d", name, candidate.Version, candidate.Generation)
-		}
-		switch {
-		case !found || candidate.Generation > best.Generation:
-			best, bestRaw, found = candidate, raw, true
-		case candidate.Generation == best.Generation && !bytes.Equal(raw, bestRaw):
-			t.Fatalf("archive slots state generation %d differently", candidate.Generation)
-		}
-	}
-	return best, found
-}
-
-func hotLogRecallBody(t *testing.T, ctx context.Context, tier *ledger.Tier, agent string, key event.EventID) (string, time.Duration) {
-	t.Helper()
-	scoped, held := tier.Originals.(ledger.ScopedOriginalStore)
-	if !held {
-		t.Fatalf("the tier holds originals as %T, want ScopedOriginalStore", tier.Originals)
-	}
-	var get trpctool.CallableTool
-	for _, tool := range recall.New(recall.Reads{Table: NewTierQuerySource(tier.Segments), Originals: scoped}, memory.PartitionsOf(agent, nil)) {
-		if tool.Declaration().Name == recall.GetToolName {
-			get = tool
-			break
-		}
-	}
-	if get == nil {
-		t.Fatal("the recall surface contributed no recall_get tool")
-	}
-	started := time.Now()
-	var body strings.Builder
-	offset := int64(0)
-	for {
-		args, err := json.Marshal(map[string]any{"key": string(key), "offset": offset, "max_bytes": 32 << 10})
-		if err != nil {
-			t.Fatalf("encode recall_get for %s: %v", key, err)
-		}
-		answered, err := get.Call(ctx, args)
-		if err != nil {
-			t.Fatalf("recall_get %s at offset %d: %v", key, offset, err)
-		}
-		text, ok := answered.(string)
-		if !ok {
-			t.Fatalf("recall_get %s answered %T, want JSON text", key, answered)
-		}
-		var response struct {
-			Found  bool   `json:"found"`
-			Reason string `json:"reason"`
-			Body   string `json:"body"`
-			Offset int64  `json:"offset"`
-			Next   int64  `json:"next"`
-			EOF    bool   `json:"eof"`
-		}
-		if err := json.Unmarshal([]byte(text), &response); err != nil {
-			t.Fatalf("decode recall_get %s: %v", key, err)
-		}
-		if !response.Found || response.Reason != "" {
-			t.Fatalf("recall_get %s answered found=%t reason=%q", key, response.Found, response.Reason)
-		}
-		if response.Offset != offset {
-			t.Fatalf("recall_get %s answered offset=%d, want %d", key, response.Offset, offset)
-		}
-		body.WriteString(response.Body)
-		if response.EOF {
-			return body.String(), time.Since(started)
-		}
-		if response.Next <= offset {
-			t.Fatalf("recall_get %s did not advance past offset %d", key, offset)
-		}
-		offset = response.Next
-	}
-}
-
-func hotLogAssertEvent(t *testing.T, ctx context.Context, tier *ledger.Tier, key event.EventID, want string) {
-	t.Helper()
-	stored, held, err := tier.Segments.GetEvent(ctx, key)
-	if err != nil || !held {
-		t.Fatalf("GetEvent %s: held=%t err=%v", key, held, err)
-	}
-	decoded, err := memory.DecodeEventBody(stored.Body)
-	if err != nil {
-		t.Fatalf("decode event %s: %v", key, err)
-	}
-	if got := decoded.Event().Message.Content; got != want {
-		t.Fatalf("GetEvent %s returned %d byte(s), want the %d committed", key, len(got), len(want))
-	}
-}
-
-func hotLogAssertRecall(t *testing.T, ctx context.Context, tier *ledger.Tier, key event.EventID, want string) {
-	t.Helper()
-	got, _ := hotLogRecallBody(t, ctx, tier, "agent-a", key)
-	if got != want {
-		t.Fatalf("recall_get %s returned %d byte(s), want the %d committed", key, len(got), len(want))
-	}
-}
-
-func hotLogPercentile(samples []time.Duration, percentile int) time.Duration {
-	ordered := append([]time.Duration(nil), samples...)
-	slices.Sort(ordered)
-	return ordered[(percentile*len(ordered))/100]
-}
-
-func hotLogCloseTier(t *testing.T, tier *ledger.Tier) {
-	t.Helper()
-	if err := tier.Close(); err != nil {
-		t.Errorf("close tier: %v", err)
-	}
-}
-
-// TestHotLogPlateausAcrossGenerationsAndOldFactsStayReadable records the four-generation plateau, the archive reads, the reopen cost and the no-cut control.
-//   - every generation commits the same events and one checkpoint batch, beside no byte budget and no age window
-//   - a successful checkpoint batch leaves one sealed interval beside the open log, so the figure each generation states is flat
-//   - every interval older than the newest stands in the default archive under `<root>.archive`, and the manifest states them in id order
-//   - the boot that reopens the root pays for the hot roll and not for the archive
-//   - every committed fact reads back by identity, the earliest one included, so the archive is a read path rather than a tombstone
-//   - control: the same workload beside no checkpoint batch seals nothing, archives nothing and grows the hot figure at every generation
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestHotLogPlateausAcrossGenerationsAndOldFactsStayReadable(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-	defer cancel()
-	storage := ledger.StorageConfig{Type: ledger.StorageJournal, Root: filepath.Join(t.TempDir(), "store")}
-	archiveRoot, err := ledger.ResolveArchiveRoot(storage.Root, storage.ArchiveRoot)
-	if err != nil {
-		t.Fatalf("resolve the default archive root of %s: %v", storage.Root, err)
-	}
-	archived := runHotLogPlateau(t, ctx, storage, true)
-	verdict := evaluateHotLogPlateau(archived.samples)
-	hotLogLogSamples(t, "archive", archived.samples, verdict)
-	if !verdict.plateau {
-		t.Errorf("the archive workload does not satisfy the plateau criterion: %v", verdict.reasons)
-	}
-	for _, gap := range hotLogStructureGaps(archived.samples) {
-		t.Errorf("archive structure: %s", gap)
-	}
-	for key, body := range archived.facts {
-		if len(body) != hotLogPlateauBodyBytes {
-			t.Fatalf("fact %s states %d byte(s), want the 64KiB workload", key, len(body))
-		}
-	}
-	manifest, stated := hotLogManifestOf(t, archiveRoot)
-	if !stated {
-		t.Fatalf("the default archive %s states no manifest, want the intervals the cuts moved there", archiveRoot)
-	}
-	wantArchived := make([]string, 0, hotLogPlateauGenerations-1)
-	for at := 1; at < hotLogPlateauGenerations; at++ {
-		wantArchived = append(wantArchived, fmt.Sprintf("seg-%06d", at))
-	}
-	gotArchived := make([]string, 0, len(manifest.Segments))
-	for _, segment := range manifest.Segments {
-		gotArchived = append(gotArchived, segment.SegmentID)
-	}
-	if !slices.Equal(gotArchived, wantArchived) {
-		t.Fatalf("the manifest states %v, want the %v interval(s) every cut but the newest left in the archive",
-			gotArchived, wantArchived)
-	}
-
-	started := time.Now()
-	reopened, err := ledger.OpenTier(ctx, storage)
-	if err != nil {
-		t.Fatalf("reopen the archive tier: %v", err)
-	}
-	t.Cleanup(func() { hotLogCloseTier(t, reopened) })
-	bootDuration := time.Since(started)
-	journalOpen, err := journalBytesOf(reopened)
-	if err != nil {
-		t.Fatalf("read JournalBytesOpen: %v", err)
-	}
-	integrityScanned, err := integrityBytesScannedOf(reopened)
-	if err != nil {
-		t.Fatalf("read IntegrityBytesScanned: %v", err)
-	}
-	lastHot := archived.samples[len(archived.samples)-1].hotBytes
-	if journalOpen > lastHot {
-		t.Errorf("boot JournalBytesOpen=%d > final hot_bytes=%d", journalOpen, lastHot)
-	}
-	if integrityScanned > lastHot {
-		t.Errorf("boot IntegrityBytesScanned=%d > final hot_bytes=%d", integrityScanned, lastHot)
-	}
-	t.Logf("boot duration=%s JournalBytesOpen=%d IntegrityBytesScanned=%d final_hot_bytes=%d", bootDuration, journalOpen, integrityScanned, lastHot)
-
-	for key, body := range archived.facts {
-		hotLogAssertEvent(t, ctx, reopened, key, body)
-	}
-	latencies := make([]time.Duration, 21)
-	for at := range latencies {
-		body, elapsed := hotLogRecallBody(t, ctx, reopened, "agent-a", archived.firstKey)
-		if body != archived.facts[archived.firstKey] {
-			t.Fatalf("archived recall_get %s returned %d byte(s), want %d", archived.firstKey, len(body), len(archived.facts[archived.firstKey]))
-		}
-		latencies[at] = elapsed
-	}
-	hotLogAssertRecall(t, ctx, reopened, archived.lastKey, archived.facts[archived.lastKey])
-	t.Logf("archive_read_latency p50=%.3fms p90=%.3fms samples=%d", float64(hotLogPercentile(latencies, 50))/float64(time.Millisecond), float64(hotLogPercentile(latencies, 90))/float64(time.Millisecond), len(latencies))
-
-	controlStorage := ledger.StorageConfig{Type: ledger.StorageJournal, Root: filepath.Join(t.TempDir(), "store")}
-	control := runHotLogPlateau(t, ctx, controlStorage, false)
-	controlVerdict := evaluateHotLogPlateau(control.samples)
-	hotLogLogSamples(t, "no_cut", control.samples, controlVerdict)
-	if controlVerdict.plateau {
-		t.Error("the workload committing no checkpoint batch passed the same plateau criterion, want the no-cut control red")
-	}
-	controlGaps := hotLogStructureGaps(control.samples)
-	if !slices.ContainsFunc(controlGaps, func(gap string) bool { return strings.HasPrefix(gap, "hot-segments:") }) {
-		t.Errorf("the no-cut structure named %v, want the sealed intervals the workload holds", controlGaps)
-	}
-	for at, sample := range control.samples {
-		if sample.hotSegments != 0 || sample.archiveSegments != 0 || sample.manifestSegments != 0 || sample.archiveBytes != 0 {
-			t.Errorf("no-cut gen%d produced hot_segments=%d archive_segments=%d manifest_segments=%d archive_bytes=%d",
-				sample.generation, sample.hotSegments, sample.archiveSegments, sample.manifestSegments, sample.archiveBytes)
-		}
-		if at > 0 && sample.hotBytes <= control.samples[at-1].hotBytes {
-			t.Errorf("no-cut hot_bytes did not grow at gen%d: %d <= %d", sample.generation, sample.hotBytes, control.samples[at-1].hotBytes)
-		}
-	}
-	if !reflect.DeepEqual(control.facts, archived.facts) {
-		t.Error("the no-cut workload changed the committed event keys or bodies")
-	}
-	if artifacts := hotLogArchiveArtifacts(t, controlStorage.Root); len(artifacts) > 0 {
-		t.Errorf("the no-cut root produced archive artifacts: %v", artifacts)
-	}
-	controlTier, err := ledger.OpenTier(ctx, controlStorage)
-	if err != nil {
-		t.Fatalf("reopen the no-cut tier: %v", err)
-	}
-	t.Cleanup(func() { hotLogCloseTier(t, controlTier) })
-	for key, body := range control.facts {
-		hotLogAssertEvent(t, ctx, controlTier, key, body)
-		hotLogAssertRecall(t, ctx, controlTier, key, body)
-	}
-}
-
-func hotLogArchiveArtifacts(t *testing.T, root string) []string {
-	t.Helper()
-	var artifacts []string
-	for _, path := range []string{
-		filepath.Join(root, "manifest.a"),
-		filepath.Join(root, "manifest.b"),
-		filepath.Join(root, "kv", "manifest.a"),
-		filepath.Join(root, "kv", "manifest.b"),
-	} {
-		if _, err := os.Stat(path); err == nil {
-			artifacts = append(artifacts, path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("stat possible archive artifact %s: %v", path, err)
-		}
-	}
-	dir := filepath.Join(root, "kv", "segments")
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return artifacts
-	}
-	if err != nil {
-		t.Fatalf("read possible segment directory %s: %v", dir, err)
-	}
-	for _, entry := range entries {
-		artifacts = append(artifacts, filepath.Join(dir, entry.Name()))
-	}
-	return artifacts
 }

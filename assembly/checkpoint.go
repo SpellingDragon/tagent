@@ -36,6 +36,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
@@ -111,6 +112,14 @@ var ErrCheckpointUnreadable = errors.New("assembly: the checkpoint fact states n
 // not state is a checkpoint no boot can rebuild: restoring the entry beside no text
 // would present the model material the process never wrote.
 var ErrCheckpointSurvivorUnstated = errors.New("assembly: the checkpoint names a survivor the chain states no entry for")
+
+// ErrCheckpointRequiredFactUnstated reports a checkpoint naming a committed fact
+// its restore reads back that the chain states no entry for. The slice states the
+// identity of every fact it still reads, so a chain that answers none for it is a
+// checkpoint no boot can complete: the consumer would start beside state it never
+// restored, and the work the fact carries would be silently lost instead of the
+// restore refused by name.
+var ErrCheckpointRequiredFactUnstated = errors.New("assembly: the checkpoint names a required fact the chain no longer holds")
 
 // commitFence is the quiet point of the fact pipeline: one unit of work holds it
 // from the landing of a fact to the state that fact leaves its holder in, and the
@@ -377,7 +386,7 @@ func (r *Run) checkpointLocked(ctx context.Context) (event.EventID, bool, error)
 	}
 	checkpoint.Key = string(key)
 	evt := checkpointEventOf(checkpoint, owner)
-	if _, err := r.commitFactChecked(ctx, evt); err != nil {
+	if _, err := r.commitFrameworkFactChecked(ctx, evt); err != nil {
 		return "", false, fmt.Errorf("tagent: file the framework checkpoint %s: %w", key, err)
 	}
 	r.mu.Lock()
@@ -420,7 +429,7 @@ func (r *Run) stateQuietPoint(ctx context.Context, tier *ledger.Tier, partition 
 	}
 	r.landing.Lock()
 	defer r.landing.Unlock()
-	batch := ledger.Batch{Puts: []ledger.Pair{{
+	batch := ledger.Batch{Owner: durable.Framework(), Puts: []ledger.Pair{{
 		Key:   quietPointKey(partition, seq),
 		Value: []byte(cut),
 	}}}
@@ -438,7 +447,7 @@ func (r *Run) stateQuietPoint(ctx context.Context, tier *ledger.Tier, partition 
 // every holder what it states about the session, and files a checkpoint whose slices
 // are that session's.
 //
-//   - The checkpoint is filed under the run's checkpoint owner beside the session it states, so the index answers which chain a checkpoint belongs to without reading its body and without the checkpoint entering that chain's projection.
+//   - The checkpoint is filed under the session's own address under the content identity of the state it states, so the index answers which chain a checkpoint belongs to without reading its body and without the checkpoint entering that chain's projection.
 //   - A commit of another chain that lands beside the cut is past its watermark and is replayed by the boot, so the cut pays nothing for it and never waits on it.
 //
 // The redline list (3 rules):
@@ -457,10 +466,11 @@ func (r *Run) CheckpointSession(ctx context.Context, addr event.Address) (event.
 // checkpointSessionLocked is CheckpointSession under the cut lock the caller
 // holds: one cut states one account, and the lock is taken by no commit.
 //
-//   - The cut names the chain it states by the full address: its owner is the agent
-//     that address names and its partition is that agent's, so a cut of one agent's
-//     chain is filed under that agent and two agents sharing a session id file two
-//     cuts of their own instead of overwriting one another.
+//   - The cut is filed under the content identity of the state it states: the
+//     session's own address beside the watermark and the slices. A sequence slot is
+//     a position inside one chain's log, so it stands for no commit order across
+//     chains, and two sessions of one agent that stand at one slot file two facts of
+//     their own instead of overwriting one another.
 //   - A chain that states no slice files no checkpoint: a checkpoint of no slice would name a cut no holder answers, so no checkpoint is owed.
 func (r *Run) checkpointSessionLocked(ctx context.Context, addr event.Address) (event.EventID, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -473,8 +483,6 @@ func (r *Run) checkpointSessionLocked(ctx context.Context, addr event.Address) (
 		return "", false, nil
 	}
 	offset := r.checkpointWatermark()
-	partition := memory.PartitionIDFromName(string(addr.AgentID))
-	key := event.EventID(event.CheckpointKey(partition, offset[partition]))
 	if err := r.flight.awaitSession(ctx, addr); err != nil {
 		return "", false, err
 	}
@@ -489,6 +497,10 @@ func (r *Run) checkpointSessionLocked(ctx context.Context, addr event.Address) (
 	if err != nil {
 		return "", false, err
 	}
+	key, err := event.CheckpointSessionKey(addr, offset, slices)
+	if err != nil {
+		return "", false, err
+	}
 	checkpoint.Key = string(key)
 	evt := checkpointEventOf(checkpoint, addr)
 	if _, err := r.commitFactChecked(ctx, evt); err != nil {
@@ -497,13 +509,13 @@ func (r *Run) checkpointSessionLocked(ctx context.Context, addr event.Address) (
 	return key, true, nil
 }
 
-// checkpointEventOf renders one checkpoint as the fact it commits as: the
-// partition and sequence key, the payload as the message body and the two cut
-// entries in the metadata. The checkpoint is filed under the run's checkpoint owner
-// beside the session it states, so the index answers which chain a checkpoint
-// belongs to without reading its body. A session checkpoint names a chain in its
-// owner and still enters no projection: the mapping refuses a checkpoint by its
-// frozen type, so the checkpoint never reaches a model request.
+// checkpointEventOf renders one checkpoint as the fact it commits as: the key the
+// cut is filed under, the payload as the message body and the two cut entries in
+// the metadata. The checkpoint is filed under the owner the cut names, so the index
+// answers which chain a checkpoint belongs to without reading its body. A session
+// checkpoint names a chain in its owner and still enters no projection: the mapping
+// refuses a checkpoint by its frozen type, so the checkpoint never reaches a model
+// request.
 func checkpointEventOf(checkpoint event.Checkpoint, owner event.Address) event.Event {
 	payload, err := event.CheckpointPayloadOf(checkpoint)
 	if err != nil {
@@ -706,6 +718,26 @@ func (r *Run) CheckpointFiled() (event.EventID, event.CheckpointOffset) {
 	return r.checkpointFiled, r.checkpointOffset
 }
 
+// attachRestoreStore attaches the store a boot restores from to the run before a
+// slice reaches its holder: the holder answers the facts its own state still reads
+// through the run's committed-fact view, and that view reads the store this boot
+// opened instead of refusing a round the chain holds because the boot has not
+// attached it yet.
+//
+// The store is the one the boot opened and the run keeps it for its life, so a
+// second attach of the same store states nothing new; a run holding a store
+// already keeps the one it holds.
+func (r *Run) attachRestoreStore(tier *ledger.Tier) {
+	if r == nil || tier == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.tier == nil {
+		r.tier = tier
+	}
+	r.mu.Unlock()
+}
+
 // restoreCheckpoint reads one framework checkpoint fact back and hands every slice
 // to the holder that states it, then reports the cut the restored state corresponds
 // to. A fact that states no readable checkpoint refuses the restore by name: the
@@ -714,9 +746,11 @@ func (r *Run) CheckpointFiled() (event.EventID, event.CheckpointOffset) {
 //   - The reference names the framework's cut, which is the only cut stating the account of the whole run: a session cut states one chain, so it is read back by restoreSessionCheckpoint instead.
 //   - The read names the partition the reference carries, so it addresses that one index entry instead of probing the partitions the seat states: a checkpoint whose partition the seat under-states is still read back.
 //   - Compression entries without an agent are normalized here against this cut's persistent evidence before any slice reaches the state seam; the state package parses no private wire of this package.
+//   - The store is attached to the run before a slice reaches its holder (see attachRestoreStore), so a holder that answers the facts its own state still reads asks the store this boot restores from instead of a view the run has not taken yet.
 //   - Every owner that declared a restore prerequisite is seated before a slice is handed out, so a holder that reads the account another consumer states restores from a seated one; the slices the seat reads are the owner's, and this call names no slice of any consumer.
 //   - seatFromCut is false beside a session cut newer than this one, which states one chain beside no account of the run: the tasks slice of this cut then states an account the run has moved past, and the seat reads the whole log instead. Every slice this cut states is restored either way.
 func (r *Run) restoreCheckpoint(ctx context.Context, tier *ledger.Tier, ref anchorRef, seatFromCut bool) (event.CheckpointOffset, error) {
+	r.attachRestoreStore(tier)
 	stored, held, err := tier.Segments.GetEventInPartition(ctx, ref.key, ref.partition)
 	if err != nil {
 		return nil, err
@@ -1002,18 +1036,20 @@ type sessionCheckpointRef struct {
 	ref  anchorRef
 }
 
-// newestCuts walks the index of the storage once, newest commit first, reading no
-// body, and answers the newest cut of every partition+session slot in
-// partition/session order beside the newest framework cut, which is where the walk
-// stops.
+// newestCuts walks the index of the storage once, newest commit first, and
+// answers the newest cut of every partition+session slot in partition/session
+// order beside the newest framework cut.
 //
+//   - The walk reads every range the root holds: a session's cut is filed in that session's WAL and the run-level cut in the framework range, so one range bounds no walk of another and the walk stops at no entry.
+//   - The walk names the hot index alone, because a switch retains the record of the cut it commits beside every record that landed after it: the newest cut of a slot stands in that slot's WAL, while the history behind the range carries the cuts a newer one replaced. The newest cut of every slot and the work past every cut are what this boot restores, so the history behind the ranges is read by no boot.
+//   - A range states the commit order of its own WAL, and no range numbers another's commits, so the newest cut of a slot is the newest checkpoint the WAL of that chain states and the newest framework cut is the newest checkpoint the framework range states.
 //   - The slot includes the partition because agents may share a session id: two agents of one session are two chains, and each answers the cut its own partition filed.
-//   - The walk stops at the newest framework cut, which states every chain at a position no older: a session cut at or below that position states a chain the framework's account already covers, while a session cut above it is the newer state of its chain and is read.
-//   - A tier holding no framework cut walks the whole index, so every session cut the storage holds is read: no session cut bounds the replay of another chain, and the walk then states no framework cut.
-//   - The framework cut and the cuts of the session chains are one frozen type in one index, and a session cut states one chain beside no account of the run: only an entry of the type that states no session is the framework's, so a session cut newer than the framework's never hands the run-level restore a session's cut.
-//   - The order is the commit order across partitions, never the highest partition: a run whose owner moved between processes filed its newest checkpoint in the partition of its newest process, and reading the highest partition instead would restore the state of a process that stopped earlier.
+//   - A session cut the framework cut covers is dropped: the framework cut states the watermark the run had landed when it was taken, so a session cut whose entry lands at or below that watermark states a chain the framework's account already covers, while one above it is the newer state of its chain and is read. The watermark of the cut's payload is the authority the two levels are compared by, because the ranges state no order against one another (see pastCut).
+//   - A tier holding no framework cut answers every session cut the storage holds: no session cut bounds the replay of another chain, and the walk then states no framework cut.
+//   - The framework cut states no session, so a session cut newer than it never hands the run-level restore a session's cut.
+//   - The order within a slot is the commit order of the WAL that slot files, never the highest partition: a run whose owner moved between processes filed its newest checkpoint in the partition of its newest process, and reading the highest partition instead would restore the state of a process that stopped earlier.
 //   - The framework reference carries the partition its entry landed in, so the restore reads that body by naming it and never by probing the partitions the seat states: a seat that under-states a partition answers absence beside a body the log holds.
-//   - One walk states every cut a boot reads, so the index is walked once per boot however many cuts it restores.
+//   - One walk states every cut a boot reads, so the index is walked once per boot however many cuts it restores; the framework cut's body is read once here to compare the two levels, and the restore reads that same body from the store's read cache.
 func newestCuts(ctx context.Context, tier *ledger.Tier) ([]sessionCheckpointRef, anchorRef, bool, error) {
 	if tier == nil {
 		return nil, anchorRef{typ: event.TypeCheckpoint}, false, nil
@@ -1021,14 +1057,16 @@ func newestCuts(ctx context.Context, tier *ledger.Tier) ([]sessionCheckpointRef,
 	held := map[anchorSlot]anchorRef{}
 	framework := anchorRef{typ: event.TypeCheckpoint}
 	stated := false
-	err := tier.Segments.EachIndexNewestFirstUntil(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
+	err := tier.Segments.EachHotIndexNewestFirstUntil(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
 		if typ != event.TypeCheckpoint {
 			return true, nil
 		}
 		if session == "" {
-			framework = anchorRef{key: key, partition: partition, seq: seq, typ: typ}
-			stated = true
-			return false, nil
+			if !stated {
+				framework = anchorRef{key: key, partition: partition, seq: seq, typ: typ}
+				stated = true
+			}
+			return true, nil
 		}
 		slot := anchorSlot{partition: partition, session: session}
 		if _, seen := held[slot]; seen {
@@ -1039,6 +1077,17 @@ func newestCuts(ctx context.Context, tier *ledger.Tier) ([]sessionCheckpointRef,
 	})
 	if err != nil {
 		return nil, anchorRef{}, false, err
+	}
+	if stated && len(held) > 0 {
+		offset, err := frameworkCutOffset(ctx, tier, framework)
+		if err != nil {
+			return nil, anchorRef{}, false, err
+		}
+		for slot, ref := range held {
+			if !pastCut(offset, ref) {
+				delete(held, slot)
+			}
+		}
 	}
 	if len(held) == 0 {
 		return nil, framework, stated, nil
@@ -1054,6 +1103,33 @@ func newestCuts(ctx context.Context, tier *ledger.Tier) ([]sessionCheckpointRef,
 		return ordered[i].slot.session < ordered[j].slot.session
 	})
 	return ordered, framework, stated, nil
+}
+
+// frameworkCutOffset answers the watermark one framework cut states: the last
+// landing sequence each partition stood at when the cut was taken. The cut's own
+// payload is the position the two restore levels are compared by, because the
+// ranges of one root number their commits apart.
+//
+//   - A reference whose body the storage holds no entry for, and one whose body
+//     states no readable checkpoint, are answered as the failures they are: a
+//     position no reader can place bounds no session cut.
+func frameworkCutOffset(ctx context.Context, tier *ledger.Tier, ref anchorRef) (event.CheckpointOffset, error) {
+	stored, held, err := tier.Segments.GetEventInPartition(ctx, ref.key, ref.partition)
+	if err != nil {
+		return nil, err
+	}
+	if !held {
+		return nil, fmt.Errorf("%w: %s", ledger.ErrSegmentBodyMissing, ref.key)
+	}
+	body, err := memory.DecodeEventBody(stored.Body)
+	if err != nil {
+		return nil, err
+	}
+	checkpoint, stated := event.CheckpointOf(body.Event())
+	if !stated {
+		return nil, fmt.Errorf("%w: %s", ErrCheckpointUnreadable, ref.key)
+	}
+	return checkpoint.Offset, nil
 }
 
 // restoreSessionCheckpoints reads the newest checkpoint of every agent session
@@ -1086,8 +1162,10 @@ func (r *Run) restoreSessionCheckpoints(ctx context.Context, tier *ledger.Tier, 
 // erasing the other.
 //
 //   - Compression entries without an agent are normalized here against this cut's persistent evidence before any slice reaches the state seam; the state package parses no private wire of this package.
-//   - The cut is a session cut, so no global offset and no stated slice set of the run moves: only the framework's own cut states the position every chain is replayed from (see restoreCheckpoint).
+//   - The store is attached to the run before a slice reaches its holder (see attachRestoreStore), so a holder that answers the facts its own state still reads asks the store this boot restores from instead of a view the run has not taken yet.
+//   - The cut is a session cut, so no global offset and no stated slice set of the run moves: the cut bounds the replay of the chain that filed it and of no other (see pastReplayCut).
 func (r *Run) restoreSessionCheckpoint(ctx context.Context, tier *ledger.Tier, ref anchorRef) error {
+	r.attachRestoreStore(tier)
 	stored, held, err := tier.Segments.GetEventInPartition(ctx, ref.key, ref.partition)
 	if err != nil {
 		return err
@@ -1126,8 +1204,10 @@ type restoredChain struct {
 }
 
 // noteSessionCheckpointCut records the offset one restored session checkpoint
-// states, so the delivery and projection replays can bound the tails they read
-// after a crash when the framework's own cut is absent.
+// states, so the replays of that chain bound the tail they read after a crash
+// beside no framework cut. The offset is filed under the slot of the chain that
+// stated it, so a replay resolves it by the chain an entry belongs to and never by
+// the partition the entry was filed into.
 func (r *Run) noteSessionCheckpointCut(ref anchorRef, offset event.CheckpointOffset) {
 	if r == nil || len(offset) == 0 {
 		return
@@ -1140,37 +1220,22 @@ func (r *Run) noteSessionCheckpointCut(ref anchorRef, offset event.CheckpointOff
 	r.sessionCuts[anchorSlot{partition: ref.partition, session: ref.session}] = copyCheckpointOffset(offset)
 }
 
-// sessionReplayCut reports the conservative replay cut for one slice after a
-// crash: the framework cut when it states the slice, and otherwise the minimum
-// offset of the session cuts this boot restored. The minimum is at or below every
-// chain's own cut, so material below it is already stated by each session account
-// and the tail above it is what the boot still owes.
-func (r *Run) sessionReplayCut(slice string) event.CheckpointOffset {
-	if cut := r.checkpointCut(slice); cut != nil {
-		return cut
-	}
-	addresses := r.ActiveSessions("")
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.sessionCuts) == 0 {
-		return nil
-	}
-	for _, addr := range addresses {
-		slot := anchorSlot{partition: memory.PartitionIDFromName(string(addr.AgentID)), session: addr.SessionID}
-		if _, held := r.sessionCuts[slot]; !held {
-			return nil
+// pastReplayCut reports whether one index entry lands past the boundary its own
+// scope states, so a replay hands back only the material the restored state does
+// not already present.
+//   - An entry of a session chain answers the cut of that chain when the boot restored one: a cut names the watermark the run had landed when it was taken, and only the chain that filed it is covered by it, so no cut truncates a chain beside it — neither another session of the same partition nor one of another agent.
+//   - A chain beside no cut of its own answers the framework cut when that cut states the named slice, because that checkpoint states the account of the chains the run presented when it was taken; a chain created after it holds no fact at or behind it, so the cut covers no material it does not state.
+//   - A scope that states no cut reads every entry whole, which is the safe side: a boundary is taken only over material a restored account states.
+func (r *Run) pastReplayCut(ref anchorRef, framework event.CheckpointOffset) bool {
+	if ref.session != "" {
+		r.mu.Lock()
+		own, held := r.sessionCuts[anchorSlot{partition: ref.partition, session: ref.session}]
+		r.mu.Unlock()
+		if held {
+			return pastCut(own, ref)
 		}
 	}
-	var cut event.CheckpointOffset
-	for _, offset := range r.sessionCuts {
-		cut = minCheckpointOffset(cut, offset)
-	}
-	return cut
-}
-
-// deliveryReplayCut reports the cut the delivery account may replay past.
-func (r *Run) deliveryReplayCut() event.CheckpointOffset {
-	return r.sessionReplayCut(checkpointSliceDelivery)
+	return framework == nil || pastCut(framework, ref)
 }
 
 // copyCheckpointOffset copies one checkpoint offset so a reader cannot change the
@@ -1182,27 +1247,6 @@ func copyCheckpointOffset(offset event.CheckpointOffset) event.CheckpointOffset 
 	out := make(event.CheckpointOffset, len(offset))
 	for partition, seq := range offset {
 		out[partition] = seq
-	}
-	return out
-}
-
-// minCheckpointOffset answers the conservative component-wise minimum of two
-// cuts. A missing partition reads as zero, so a cut that does not name it never
-// extends the replay beyond the account that does.
-func minCheckpointOffset(left, right event.CheckpointOffset) event.CheckpointOffset {
-	if len(left) == 0 {
-		return copyCheckpointOffset(right)
-	}
-	out := copyCheckpointOffset(left)
-	for partition, seq := range right {
-		if held, ok := out[partition]; !ok || seq < held {
-			out[partition] = seq
-		}
-	}
-	for partition := range out {
-		if _, ok := right[partition]; !ok {
-			out[partition] = 0
-		}
 	}
 	return out
 }
@@ -1247,27 +1291,21 @@ func (r *Run) restoreNewestCheckpoint(ctx context.Context, tier *ledger.Tier, fr
 	return offset, true, nil
 }
 
-// eachFactPastCut visits the committed facts that landed past the newest
-// checkpoint cut in commit order, reading no body of the history the checkpoint
-// covers: the index walk names the positions without bodies, so the recovery of
-// one consumer costs the material committed since the cut instead of the whole
-// chain.
+// eachFactPastItsChainsCut visits the committed facts each session chain still
+// owes a read after the cut its own checkpoint states, in commit order, reading no
+// body of the material a restored account presents. A chain this boot restored no
+// cut for answers its whole chain, because no other chain's state states it; an
+// entry of the framework's own scope answers the framework cut of a checkpoint
+// that states the named slice.
 //
-//   - The walk stops once every partition the cut names has answered an entry at or behind its own cut: nothing older than that entry can stand past a cut the walk already crossed, so the walk costs the tail and not the history the cut covers.
-//   - The stop rests on the count the walk named: a chain that states more entries past the cut than the seat's count less the cut's slots is one the stop cannot answer for, and the walk reads the whole index instead of answering a tail it cannot bound.
-func (r *Run) eachFactPastCut(ctx context.Context, tier *ledger.Tier, cut event.CheckpointOffset, visit func(ledger.StoredEvent) error) error {
+//   - The walk names every hot index entry: a chain that restored no cut may stand anywhere in the live index, so the material owed is decided entry by entry instead of by a stop only the chains that filed a cut can answer. An entry past a chain's cut landed after the record that cut commits and that record is retained beside every one after it, so no fact this walk owes stands in a history log.
+//   - The bodies read are the ones each boundary leaves: a chain past its cut and a chain beside no cut, never the history a restored account already presents.
+func (r *Run) eachFactPastItsChainsCut(ctx context.Context, tier *ledger.Tier, slice string, visit func(ledger.StoredEvent) error) error {
+	framework := r.checkpointCut(slice)
 	var refs []anchorRef
-	walked, _, past, bounded := r.walkIndexPastCut(ctx, tier, cut)
-	if bounded && past == tier.Segments.EventCount()-coveredEntries(cut) {
-		for _, ref := range walked {
-			if ref.typ == event.TypeCheckpoint || !pastCut(cut, ref) {
-				continue
-			}
-			refs = append(refs, ref)
-		}
-	} else if err := tier.Segments.EachIndexNewestFirstUntil(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
+	if err := tier.Segments.EachHotIndexNewestFirstUntil(ctx, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
 		ref := anchorRef{key: key, partition: partition, seq: seq, typ: typ, session: session}
-		if typ == event.TypeCheckpoint || !pastCut(cut, ref) {
+		if typ == event.TypeCheckpoint || !r.pastReplayCut(ref, framework) {
 			return true, nil
 		}
 		refs = append(refs, ref)
@@ -1275,6 +1313,13 @@ func (r *Run) eachFactPastCut(ctx context.Context, tier *ledger.Tier, cut event.
 	}); err != nil {
 		return err
 	}
+	return visitStoredInCommitOrder(ctx, tier, refs, visit)
+}
+
+// visitStoredInCommitOrder reads the bodies of the references an index walk named
+// and hands them to the visitor in commit order, oldest first, which is the order
+// the reducers fold a chain in.
+func visitStoredInCommitOrder(ctx context.Context, tier *ledger.Tier, refs []anchorRef, visit func(ledger.StoredEvent) error) error {
 	for i := len(refs) - 1; i >= 0; i-- {
 		stored, held, err := tier.Segments.GetEventInPartition(ctx, refs[i].key, refs[i].partition)
 		if err != nil {
@@ -1325,6 +1370,24 @@ type projectionSliceSession struct {
 	Entries   []anchorEntry `json:"entries"`
 }
 
+// requiredFacts states the committed facts restoring this payload reads back: one
+// identity per survivor whose text the chain holds, in display order. A fold
+// product carries the text it minted in the payload, so it is no read of the
+// chain — the restore falls back to the carried text when the chain states no
+// entry for the product fact.
+func (w projectionSliceWire) requiredFacts() []event.EventID {
+	var facts []event.EventID
+	for _, session := range w.Sessions {
+		for _, entry := range session.Entries {
+			if entry.Key == "" || entry.Content != "" {
+				continue
+			}
+			facts = append(facts, entry.Key)
+		}
+	}
+	return facts
+}
+
 // StateName reports the name the projection slice is keyed by.
 func (s projectionStateSlice) StateName() string { return checkpointSliceProjection }
 
@@ -1333,11 +1396,20 @@ func (s projectionStateSlice) SnapshotState(ctx context.Context) ([]byte, error)
 	return s.run.projectionSlice()
 }
 
-// SnapshotSessionState states the survivors of one agent session chain. A chain
-// the run presents no projection of answers nil, so the checkpoint of a chain that
-// landed no material carries no projection slice.
-func (s projectionStateSlice) SnapshotSessionState(_ context.Context, addr event.Address) ([]byte, error) {
-	return s.run.projectionSliceOf(addr)
+// SnapshotSessionState states the survivors of one agent session chain beside the
+// facts its restore reads from the chain. A chain the run presents no projection
+// of answers nil, so the checkpoint of a chain that landed no material carries no
+// projection slice.
+func (s projectionStateSlice) SnapshotSessionState(_ context.Context, addr event.Address) (state.SessionMaterial, error) {
+	payload, err := s.run.projectionSliceOf(addr)
+	if err != nil || payload == nil {
+		return state.SessionMaterial{}, err
+	}
+	var wire projectionSliceWire
+	if err := json.Unmarshal(payload, &wire); err != nil {
+		return state.SessionMaterial{}, err
+	}
+	return state.SessionMaterial{Payload: payload, RequiredFacts: wire.requiredFacts()}, nil
 }
 
 // RestoreState puts the survivors of every session chain back, so the boot replays

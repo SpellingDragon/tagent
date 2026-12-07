@@ -6,6 +6,7 @@
 
 本规范定义 event-segment-store 能力。The system SHALL persist events in the RustViking KV store organized by time-windowed segments.
 ## Requirements
+
 ### Requirement: Store event as JSON Lines segment by time window
 
 The system SHALL persist events in the RustViking KV store organized by time-windowed segments. Event content SHALL be stored under key `{pid}:evt:{window_ts}:{seq}` → JSON FullEvent. Events SHALL be appended with a monotonically increasing sequence number within each time window. The sequence counter SHALL be recovered from existing KV data on startup to prevent overwriting existing events.
@@ -262,18 +263,54 @@ LocalFileKV 的 `Sync()` SHALL 将全部键值整序列化并以临时文件写�
 - **WHEN** 审查后端档位实现
 - **THEN** SHALL 保持 memory/journal/file 三档及各自屏障证明（`localfile` 是耐久本地的退役名，构建按 journal 打开），MUST NOT 引入新的数据库/WAL 以逃避「不假设批量原子」的合同
 
+### Requirement: 会话归属、物理隔离与原子提交 [C1] [C3] [C9]
+
+完整 `(agent, session)` 会话的事实 SHALL 写入其独立活动 WAL；一个 WAL 中的事实 SHALL 与该会话的类型化归属一致。A 的提交、折叠、checkpoint 或维护 MUST NOT 修改 B 的事件文件。`Batch` 与读取范围 SHALL 显式传递只有会话与框架范围两个取值的类型化范围；nil 范围、不完整归属、跨会话批或文件归属冲突 SHALL 具名拒绝，MUST NOT 依据 opaque `EventID`、键前缀或当前入口会话猜测归属。单会话批 SHALL 保持一次屏障下的全批可见性；框架范围 SHALL 独立于会话文件，范围跟随恢复该事实的消费者。`CommitFact` SHALL 以 `OriginalRef.Owner` 提供归属，既有 `api/durable.FactLog.Put` SHALL 显式传递类型化范围，其全部实现和全部写入方同批迁移。会话的 `count/commitSeq` SHALL 仅在本会话 WAL 维护，不得继续以每批共享的 `store:seat` 充当全局计数或序号。只有 EventID 的定位 SHALL 由事实归属与位置增量派生，支持重复/冲突检查和按需身份读取，不得把 session→文件的映射误当作全局身份索引。
+
+新引擎 SHALL 只接受声明的会话布局，识别到旧共享布局 SHALL 具名拒绝，MUST NOT 自动清空、迁移、双写或当作空根。
+
+#### Scenario: A 的维护不改 B 的文件
+
+- **WHEN** 同一 agent 的两个会话与另一 agent 复用同一 session 名的会话各提交事实，随后只有第一个会话折叠并写 checkpoint
+- **THEN** 三个完整地址的事实 SHALL 位于不同文件，每个文件只陈述一个会话的事件，其他会话的文件内容不变
+- **AND** 任一文件混入另一会话的事实 SHALL 具名拒绝（`TestSessionEventsLandInSeparateWALFiles`、`TestSessionWALRejectsOtherSessionFact`）
+
+#### Scenario: 框架写入不进会话 WAL
+
+- **WHEN** 会话提交事实后，配置链经同一 tier 的事实日志提交一条框架事实
+- **THEN** 没有任何会话 WAL 含该框架事实，会话 WAL 的字节不因该写入改变
+- **AND** 后续进程从框架范围读回该事实（`TestFrameworkWritesStayOutOfSessionWALs`）
+
+#### Scenario: 全局消费者只读框架范围 [C14]
+
+- **WHEN** 配置链、治理、关注度与审批账在启动时折叠各自的事实
+- **THEN** 它们 SHALL 经绑定框架范围的读面读取，只读框架范围一份 WAL
+- **AND** 读面退回遍历全部会话文件时 SHALL 被拒（`TestFrameworkReadsStayInTheirRange`）
+
+#### Scenario: 跨会话批与旧布局被拒绝
+
+- **WHEN** 一个提交批含不同会话事实，任务缺少完整 `Spec.Source`，或引擎遇到旧共享 journal
+- **THEN** 操作 SHALL 具名拒绝且不发布部分状态
+- **AND** 不得猜测归属、自动迁移或修改旧文件（`TestBatchRejectsCrossSessionOwner`、`TestSessionWALRejectsLegacyRoot`）
+
+#### Scenario: 身份定位与会话序号各自成立 [C11]
+
+- **WHEN** 两个会话写入事实并重启，随后仅按 EventID 读取其中一条
+- **THEN** 定位 SHALL 找到其真实会话和原文，重复/冲突检查不扫描或误报另一会话
+- **AND** 全局计数来自各会话计数汇总，不得读取每批共享 `store:seat` 的分叉值（`TestSessionIdentityRead`）
+
 ### Requirement: 后端不可变与隔离一致性
 
-存储 SHALL 保持已提交事实不可变、分区查询隔离及返回对象隔离。事实提交入口 SHALL 以领域等价规则判断同一身份是否已存在，底层位置与字节完整性校验 SHALL 保全原有记录；不得把调用方重新编码的字节相等作为领域重复提交的额外条件。
+存储 SHALL 保持已提交事实不可变、分区查询隔离及返回对象隔离。事实提交入口 SHALL 以领域等价规则判断同一身份是否已存在，底层位置与字节完整性校验 SHALL 保全原有记录；不得把调用方重新编码的字节相等作为领域重复提交的额外条件。会话归属与文件位置改变 SHALL NOT 改变身份、原文字节、提交序、最新写/墓碑和授权范围；空授权仍返回空结果，不得默认全库。
 
-一条事实的原文、引用、事件与必要位置索引 SHALL 在同一原子提交单元内保存。确定拒绝的提交 SHALL 不发布任何部分；新增成功 SHALL 只占一次事件编号与计数。提交结果不确定时 SHALL 保持不确定并通过可验证读取解决，SHALL NOT 假定零写入或回报确定成功。
+一条事实的原文、引用、事件与必要位置索引 SHALL 在其所属会话的同一原子提交单元内保存。确定拒绝的提交 SHALL 不发布任何部分；新增成功 SHALL 只占一次事件编号与计数。提交结果不确定时 SHALL 保持不确定并通过可验证读取解决，SHALL NOT 假定零写入或回报确定成功。
 
-事实提交结果 SHALL 按五种结局如实答复：新增、已存在、冲突、不确定，以及**写前确定的拒绝**（`FactRefused`）。领域等价的重复提交返回原事实与原位置，不写入或刷新既有内容；领域不等价的同身份提交具名拒绝（冲突）；引擎在写盘前即判定不承载该提交时 SHALL 答确定的拒绝，MUST NOT 答不确定——该结局在其余四类中无槽位（什么都没落，故不是新增；无领域等价对象，故不是已存在；无身份或内容冲突，故不是冲突；确知零写入，故不是不确定），并进任何一类都会让调用方对一个必然失败的提交反复重读。只有引擎无法命名其耐久结局时 SHALL 答不确定。该判定与实际写入间的隔离 SHALL 由设计门证明覆盖真实写者。
+事实提交结果 SHALL 按五种结局如实答复：新增、已存在、冲突、不确定，以及写前确定的拒绝（`FactRefused`）。领域等价的重复提交返回原事实与原位置，不写入或刷新既有内容；领域不等价的同身份提交具名拒绝（冲突）；引擎在写盘前即判定不承载该提交时 SHALL 答确定的拒绝，MUST NOT 答不确定。只有引擎无法命名其耐久结局时 SHALL 答不确定。该判定与实际写入间的隔离 SHALL 由真实写者验证。
 
 #### Scenario: 一条事实一次提交
 
 - **WHEN** 正式入口提交一条带独立原文的事实
-- **THEN** 原文、引用及事件索引 SHALL 同笔可见，重开后身份与原字节不变，计数只增加一次
+- **THEN** 原文、引用及事件索引 SHALL 在所属会话同笔可见，重开后身份与原字节不变，计数只增加一次
 
 #### Scenario: 确定拒绝不发布部分
 
@@ -297,14 +334,14 @@ LocalFileKV 的 `Sync()` SHALL 将全部键值整序列化并以临时文件写�
 
 #### Scenario: 写前确定的拒绝不答不确定
 
-- **WHEN** 引擎在追加写盘之前就判定该批不承载（例如超出单帧界或写入权已关）
+- **WHEN** 引擎在追加写盘之前就判定该批不承载
 - **THEN** 提交 SHALL 答复确定的拒绝，MUST NOT 答复不确定
-- **AND** 该批的任何键 SHALL 零落地（含原文族），且答复 SHALL 与其他四类结局可区分
+- **AND** 该批的任何键 SHALL 零落地，且答复与其他四类结局可区分
 
-#### Scenario: 可变返回对象与分区隔离
+#### Scenario: 可变返回对象与分区隔离 [C11]
 
 - **WHEN** 调用方修改返回对象或发起缺少规定分区过滤的查询
-- **THEN** 原事实 SHALL 不被修改，查询 SHALL 遵守既有分区隔离约束
+- **THEN** 原事实 SHALL 不被修改，查询 SHALL 遵守既有分区隔离约束，分文件不扩大可见范围（`TestSessionQueryPreservesAuthorization`）
 
 ### Requirement: 存储失败不可冒充正常缺失
 
@@ -320,56 +357,26 @@ KV/事件接口 SHALL 区分 typed not-found、duplicate 与存储 I/O 错误；
 
 > 退役（10.R5d）：原「ReplayEvent 窗口重入与 StoreEvent 同做 sealed 降级」要求已删除——其三项依赖（ReplayEvent、seqCounter、sealed 窗口元数据）在 Go 树零定义，窗口不封口、不搬迁、不按元数据包络剪枝，故「两处共用同一实现」无对象可言；重放与普通提交现走同一条提交路径（`CommitFact`／`StoreEvent`），事件可见性按事件自身 `Timestamp` 判定。
 
-### Requirement: 未确认恢复材料的单属主 pin
-
-未结投递义务的结算事实 SHALL 由恢复 owner 按义务身份 pin 在热窗上：登记表以义务身份为键，一条未结义务对应一条 pin，pin 集合挂在运行的热窗上。持有者是投递账户本身，不是任一 agent。登记与解除随义务状态：义务未结即登记、结清即解除，同一身份换用新结算事实时旧 pin 同批解除，已结义务 MUST NOT 重新持有 pin。pin 集合 MUST 在启动时由既有 checkpoint 重建，MUST NOT 引入第二张持久保留表或全历史去重集合。pin 是单属主登记：一个身份在表里恒有一条登记，解除不等待归零、不跨 agent 合并，MUST 幂等。**持久恢复档启用时**，若 store 缺少保护/回收协调能力，系统 SHALL **具名报告能力不完整并拒绝启动或禁止破坏性清理**（fail-closed），MUST NOT 以「无保护即成功」继续；**非耐久档**（不承诺进程恢复）缺少恢复能力 SHALL 以**显式 capability 缺失**声明，不得伪造保护已生效。
-
-pin 存续期间，热窗裁剪 MUST NOT 物理销毁被 pin 的事实：裁剪把 pin 命中项移出待删集合，其余事实按普通窗口老化。保护只覆盖热窗裁剪这一条销毁路径：该裁剪的待删前缀由热窗边界给出——热窗投影仍在呈现的最旧原文之前的事实，pin 不改变这条判据，只把命中项从待删集合里摘出。义务结清后该事实按其原有时间戳恢复参与老化，MUST NOT 重新盖时间。恢复材料清除后的任意手工历史重放不属于自动恢复保证，MUST NOT 为此新增永久去重库。
-
-提交屏障与 pin SHALL 各自独立：屏障成功是提交对外可见的前提，pin 是「未结义务的结算事实仍在窗内」的登记，两者不得互相短路（屏障不因 pin 存在而放宽，pin 不因屏障成功而解除）。
-
-#### Scenario: 未结义务的结算事实不被热窗裁剪
-
-- **WHEN** 一条链增长到热窗之外，而它对应的投递义务仍未结清
-- **THEN** 该结算事实仍在窗内可达，MUST NOT 被裁剪销毁；同一窗口内与未结义务无关的事实照常老化
-
-#### Scenario: 重启时 pin 先于首轮裁剪重建
-
-- **WHEN** 进程从 checkpoint 恢复仍欠投递的义务
-- **THEN** pin 集合 SHALL 由该 checkpoint 的 pin 表重建，其后的裁剪 MUST NOT 把这些结算事实当作待删项
-
-#### Scenario: 义务结清解除 pin
-
-- **WHEN** 一条义务结清，或该身份的结算事实被新的替换
-- **THEN** 该身份的登记解除、旧 pin 同批解除，MUST NOT 留下无人认领的 pin；其后该事实按其原有时间戳恢复参与老化
-
-#### Scenario: 持久恢复档缺能力 fail-closed
-
-- **WHEN** 启用持久恢复档而 store 未提供保护/回收协调能力
-- **THEN** 系统 SHALL 具名报告能力不完整并拒绝启动或禁止破坏性清理（fail-closed），MUST NOT 当作无保护成功
-
-#### Scenario: 非耐久档显式 capability
-
-- **WHEN** 使用不承诺进程恢复的档位
-- **THEN** 其恢复能力缺失 SHALL 以显式 capability 声明，MUST NOT 伪造保护已生效
-
 ### Requirement: 恢复能力经过包装层真实透传
 
-内置后端及 engine／error-tracking 包装链 SHALL **递归**核验并透传**恢复/保留/登记屏障**所需能力；能力 SHALL 按**真实消费者**所需端口表达（具体端口名称/签名**不在此冻结**，DESIGN-GATE(G1) 依真实 consumer 收敛——不复述旧 5 方法清单）。包装层 MUST NOT 以外层满足接口代替内层能力，也不得以普通读写的存在作为重放能力的弱回退。
+内置后端及 engine／error-tracking 包装链 SHALL 递归核验并透传会话归属、原子提交、会话材料、定位导航及保留/替换所需能力。包装层 MUST NOT 以外层满足接口代替内层能力，也不得以普通读写存在作为恢复能力的弱回退。`api/durable.FactLog.Put` 的类型化范围、事件引用的 `Owner` 和会话材料的 `RequiredFacts` SHALL 原样透传，不新增另一套工作状态管理器。
 
-**持久恢复档启用时**，若内层缺少保护/回收协调能力，MUST fail-closed：**具名报告能力不完整**、拒绝启动或禁止破坏性清理，MUST NOT 静默降级为「无保护即成功」，也 MUST NOT 以「屏障类空操作」伪装协调已生效。**非耐久档**缺少恢复能力 SHALL 显式声明为 capability 缺失。
+持久恢复档启用时，缺少归属、保留或替换协调能力 MUST fail-closed：具名报告能力不完整并拒绝启动或禁止破坏性清理。非耐久档缺少恢复能力 SHALL 显式声明为 capability 缺失。重放成功 SHALL 把内层返回的 canonical fact 交给下游消费；重放错误 MUST 到达恢复 owner，不得由 mem_spill 另造重复条目。
 
-重放成功时 SHALL 把**内层返回的 canonical fact** 交给下游消费，MUST NOT 以传入副本代替。重放错误 MUST 到达恢复 owner：可靠收件箱已自持这些事件的 at-least-once 重试，因此重放失败**不得**再落一份 mem_spill 兜底（那会在兜底文件里造出重复条目）；普通写入原有的 spill 行为不变。spill 重建出的 pin 若失败，MUST 以错误上抛由调用方 fail-closed、旧实例继续服务，MUST NOT 以「无 pin 即成功」继续。
-
-绝对事件计数只在真实提交路径递增；判为「已存在」的重复提交 MUST NOT 递增，否则一次幂等重提会被当作新增而抬高计数。
+每会话事件计数只在真实提交路径递增，判为已存在的重复提交不得递增；全局计数来自各会话计数汇总，MUST NOT 继续从每批共享 `store:seat` 读取可能分叉的值。派生 EventID 定位可重建，导航缺失或损坏不得被当成事实不存在。
 
 #### Scenario: 持久恢复档缺协调能力 fail-closed
 
-- **WHEN** 启用持久恢复档而内层包装链缺少保护/回收协调能力
-- **THEN** 系统 SHALL 具名报告能力不完整并拒绝启动或禁止破坏性清理，MUST NOT 以空操作或「无保护即成功」降级
+- **WHEN** 启用持久恢复档而内层包装链缺少归属、保留或替换协调能力
+- **THEN** 系统 SHALL 具名报告能力不完整并拒绝启动或禁止破坏性清理，MUST NOT 以空操作降级
 
 #### Scenario: 重放失败不被 mem_spill 兜底掩盖
 
 - **WHEN** 重放调用失败
 - **THEN** 错误 SHALL 到达恢复 owner（at-least-once 重试），MUST NOT 再落一份 mem_spill 兜底条目
 
+#### Scenario: 计数、定位与重复冲突不随分文件分叉 [C11]
+
+- **WHEN** 两会话分别提交并重开，随后仅按 EventID 读取、重复提交或提交同 ID 异文
+- **THEN** 读取 SHALL 命中真实会话，重复不增计数，同 ID 异文具名冲突
+- **AND** 全局计数来自会话计数汇总，不读取共享 `store:seat`（`TestSessionIdentityRead`）

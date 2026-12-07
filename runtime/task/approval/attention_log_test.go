@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
@@ -32,7 +33,7 @@ func newFactStore() *factStore {
 }
 
 // Put stores one fact, or refuses the write while its counter still holds one.
-func (s *factStore) Put(_ context.Context, key string, value []byte) error {
+func (s *factStore) Put(_ context.Context, _ durable.Scope, key string, value []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.refuse > 0 {

@@ -1,0 +1,11 @@
+--- a/memory/ledger/session_journal.go
++++ b/memory/ledger/session_journal.go
+@@ -63,7 +63,7 @@
+ // sessionRangeKey answers the name one session's range is opened under: the directory
+ // its WAL is filed in, relative to the storage root.
+ func sessionRangeKey(addr event.Address) string {
+-	return sessionRangeDirName + "/" + rangePartOf(string(addr.AgentID)) + "/" + rangePartOf(string(addr.SessionID))
++	return sessionRangeDirName + "/" + rangePartOf(string(addr.SessionID))
+ }
+ 
+ // rangePartOf escapes one address part into one directory name: every byte a file name

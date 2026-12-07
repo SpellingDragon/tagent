@@ -140,10 +140,6 @@ func TestHostDocumentDecodesDeployedYamlWithoutRemovedKeys(t *testing.T) {
 	if string(storage.Type) != "localfile" || storage.Root != store {
 		t.Fatalf("the plan carries the tier %q at %q, want localfile at %q", storage.Type, storage.Root, store)
 	}
-	archiveRoot := filepath.Clean(store) + ".archive"
-	if got := filepath.Clean(storage.ArchiveRoot); got != archiveRoot {
-		t.Errorf("the plan states the archive root %q, want the %q the declared path derives: a deployment naming no archive key archives beside its data path", storage.ArchiveRoot, archiveRoot)
-	}
 
 	tier, err := ledger.OpenTier(context.Background(), *storage)
 	if err != nil {

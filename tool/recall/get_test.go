@@ -92,7 +92,7 @@ func TestRecallReasonFoundConsistent(t *testing.T) {
 	events := map[event.EventID]memory.EventReference{}
 	refs := map[event.EventID]ledger.OriginalRef{}
 	for _, key := range []event.EventID{"served", "parented", "orphaned"} {
-		ref := ledger.OriginalRef{Key: key, Format: "text"}
+		ref := ledger.OriginalRef{Key: key, Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
 		if err := originals.Put(ctx, ref, []byte("the served text of "+string(key)+"\n")); err != nil {
 			t.Fatalf("commit the original of %s: %v", key, err)
 		}

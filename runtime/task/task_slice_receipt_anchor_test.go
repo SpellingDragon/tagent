@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
@@ -17,7 +18,7 @@ type taskSliceFactLog struct {
 }
 
 // Put stores one value under its key.
-func (l *taskSliceFactLog) Put(_ context.Context, key string, value []byte) error {
+func (l *taskSliceFactLog) Put(_ context.Context, _ durable.Scope, key string, value []byte) error {
 	l.held[key] = append([]byte(nil), value...)
 	return nil
 }
