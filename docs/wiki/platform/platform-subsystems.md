@@ -33,7 +33,7 @@ host 簇按域分文件：
 
 `api/document.Document` 是运行时视图那一层：`Entry` + `Agents` + `Servers`，`Order()` 给稳定顺序（entry 优先），`Declaration()` 派生共享声明。宿主方言（`assembly/host_document.go`）是它在宿主侧的读法：核心共享段逐字节按 `api/document` 读，`app` 段保持不透明、原样携带。
 
-声明面在三处被读，**读的时刻决定热更档位**：Boot（构造消费点，改了须重启）、发布（换代重建绑定）、请求边界（提示词与 skill 正文、会话窗口——下一回合就生效；`context_window` 属 binding 维度，`config_change(binding)` 落链后即时刷新存量会话的窗口）。容量只有一个声明 `context_window`：它同时是**折叠分母**（投影填到 `context_window × compress_threshold` 即折）与**投影装配上限**（超出的条目降为票据），固定提示与工具声明在它之外，由部署者保证总请求落在模型窗口内；没有请求预算门，不因总估算 token 拒发。`memory` 段只有一个归档键 `archive_root`，只对持有归档面的 journal/localfile tier 生效：它要求该 agent 自己声明存储 tier 的 `type`+`path`，且必须是**与 `path` 不同的另一个目录**（规范化后同根以 `ErrArchiveConfig` 拒），缺省派生 `<path>.archive`；memory/file tier 不持归档面，不派生归档根，也不做同根判断。声明 memory tier 的 agent 必须声明正数 `context_window`，缺它与其余 memory 声明错误（空声明、半 storage tier、agent 与顶层 tier 冲突、engine 冲突、engine 无 store）同以 `ErrMemoryDeclaration` 具名拒。
+声明面在三处被读，**读的时刻决定热更档位**：Boot（构造消费点，改了须重启）、发布（换代重建绑定）、请求边界（提示词与 skill 正文、会话窗口——下一回合就生效；`context_window` 属 binding 维度，`config_change(binding)` 落链后即时刷新存量会话的窗口）。容量只有一个声明 `context_window`：它同时是**折叠分母**（投影填到 `context_window × compress_threshold` 即折）与**投影装配上限**（超出的条目降为票据），固定提示与工具声明在它之外，由部署者保证总请求落在模型窗口内；没有请求预算门，不因总估算 token 拒发。`memory` 段只有 `type`／`path`／`read_namespaces`／`engine` 四键：存储布局（每会话一份活动 WAL、一份只追加的历史日志、框架范围一份独立 WAL）由引擎按 `path` 内部决定，没有归档根或保留旋钮可声明。声明 memory tier 的 agent 必须声明正数 `context_window`，缺它与其余 memory 声明错误（空声明、半 storage tier、agent 与顶层 tier 冲突、engine 冲突、engine 无 store）同以 `ErrMemoryDeclaration` 具名拒。
 
 <a id="governance-gate"></a>
 ## 三、治理闸（`features/evolution/governance`）
@@ -106,7 +106,7 @@ host 簇按域分文件：
 
 - **观测**（`features/telemetry`）：commit observer / log observer / OTEL 三面，全部在事实提交之后读，是只读旁路。
 - **反思与演进**（`features/evolution`）：激活判据、评估门（gate / judge / posterior）、冥想调度、治理策略面；只在开关打开时装配，默认关＝零行为变化。
-- **记忆**（`memory`）：分区、账本、重放、查询与检索、嵌入器；查询面是只读投影，事实链是唯一来源（链管身份与因果、原文仓管字节、账本管责任）。一次 checkpoint 提交封段并在同一次提交里搬走除最新封段外全部，热窗恒为「一个封段＋开段」，旧封段经 manifest 定位读（三态错误分开，口径见 [memory 篇](../memory/memory-architecture.md#local-file-kv)）；从未提交过 checkpoint 的根不封段，日志仍是一条开段；归档根缺省 `<path>.archive`，归档段是链的延伸而非第二真源，manifest 是归档的唯一陈述。
+- **记忆**（`memory`）：分区、账本、重放、查询与检索、嵌入器；查询面是只读投影，事实链是唯一来源（链管身份与因果、原文仓管字节、账本管责任）。存储按完整 `(agent, session)` 分文件：每个会话一份活动 WAL 与一份只追加的历史日志，框架范围一份独立 WAL；提交不封段、不搬迁，会话到达切点时把不再有效的记录移进历史日志再原子替换活动 WAL（口径见 [memory 篇](../memory/memory-architecture.md#local-file-kv)）。历史日志是同一批事实的旧记录而非第二真源，按身份定位读（三态错误分开），其增长显式声明、MUST NOT 报成有界。
 - **MCP**（`tool/mcp`）：`mcp_servers` 声明 → 每代发布重绑（停答即停、新增即答、没变保持连接）→ `mcp_call` 网关；声明变化进指纹，因此必换代、必重绑。
 
 ## 已知缺口与演进方向

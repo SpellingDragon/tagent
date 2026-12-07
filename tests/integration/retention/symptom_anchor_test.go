@@ -10,7 +10,6 @@ package retention
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,19 +35,6 @@ const (
 	anchorAgent   = event.AgentID("user")
 	anchorModel   = "model-chat"
 	anchorSession = event.SessionID("session-symptom-anchor")
-
-	// journalDirName, journalFileName, segmentDirName, segmentNamePrefix,
-	// segmentNameSuffix and archiveDirSuffix spell the on-disk names of one
-	// journal root as the storage contract states them: the open log under
-	// <path>/kv/journal.log, a sealed interval under <path>/kv/segments/seg-<id>.log,
-	// and the archive of the root under the sibling directory <path>.archive
-	// holding the same segments directory.
-	journalDirName    = "kv"
-	journalFileName   = "journal.log"
-	segmentDirName    = "segments"
-	segmentNamePrefix = "seg-"
-	segmentNameSuffix = ".log"
-	archiveDirSuffix  = ".archive"
 
 	// anchorProductKeyMeta is the metadata key a compress product fact states its
 	// product key under, as the durable chain spells it, and a history summary
@@ -90,99 +76,6 @@ var anchorFoldWindowBlock = fmt.Sprintf("    context_window: %d\n    compress_th
 // bandReadAnchor matches one rendered provenance anchor, the form every read a
 // fold product carries opens with: [MM-DD HH:MM|gen:<generation>].
 var bandReadAnchor = regexp.MustCompile(`\[\d\d-\d\d \d\d:\d\d\|gen:[^\]]*\]`)
-
-// TestSymptomAnchorDefaultDeploymentKeepsOneSealedInterval anchors the hot log of a default deployment after two folds:
-// - the document declares a journal memory tier under the temp root and names no archive key
-// - real turns fold the session twice, and every fold files the session checkpoint of its own accord
-// - the session checkpoints name the anchored session, and one covers every fold product position
-// - folds served by one filer wake may share that cut
-// - no fold files a run-scoped checkpoint: the run-scoped cut is the one a close takes
-// - the anchor waits for a persisted session cut that covers the products before close stops the filer
-// - the sibling archive directory <path>.archive exists and holds at least one archived segment
-// - the hot data directory holds exactly one sealed segment beside the open log
-// - a tier reopened over the root through the memory plan the document states reads the earliest fact of the session back by identity
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-func TestSymptomAnchorDefaultDeploymentKeepsOneSealedInterval(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	provider := newAnchorProvider(t)
-	root := t.TempDir()
-	dataPath := filepath.Join(root, "data")
-	archivePath := dataPath + archiveDirSuffix
-	if derived := anchorTierConfig(t, dataPath).ArchiveRoot; filepath.Clean(derived) != filepath.Clean(archivePath) {
-		t.Fatalf("the memory plan of the anchor document derives the archive root %s beside the root %s, want the default %s the anchor reads", derived, dataPath, archivePath)
-	}
-	host := bootAnchor(t, anchorDocument(dataPath, provider.endpoint(), anchorFoldWindowBlock))
-	addr := event.Address{AgentID: anchorAgent, SessionID: anchorSession}
-	run := host.Run()
-
-	var earliest event.Event
-	folds := 0
-	for turn := 0; turn < anchorMaxTurns && folds < anchorFolds; turn++ {
-		input := anchorTurnInput(turn)
-		invokeAnchorTurn(t, ctx, host, addr, input)
-		if turn == 0 {
-			earliest = anchorEarliestInput(t, ctx, run, addr, input)
-		}
-		folds = anchorFoldCount(t, ctx, run, addr)
-	}
-	for deadline := time.Now().Add(anchorFoldWait); folds < anchorFolds && time.Now().Before(deadline); {
-		time.Sleep(10 * time.Millisecond)
-		folds = anchorFoldCount(t, ctx, run, addr)
-	}
-	if folds < anchorFolds {
-		t.Fatalf("the session folded %d time(s), want %d: the hot log was never read beside two fold moments", folds, anchorFolds)
-	}
-	filed := anchorAwaitFoldCoverage(t, ctx, dataPath, addr)
-	if runScoped := anchorRunScopedCuts(filed.cuts); len(runScoped) > 0 {
-		t.Fatalf("automatic session checkpoint wiring: the %d fold(s) filed %d run-scoped checkpoint fact(s) %v beside the %d session cut(s), want every fold to file the session cut of its own chain and the run-scoped cut to wait for the close", folds, len(runScoped), anchorCutKeys(runScoped), len(anchorOwnedCuts(filed.cuts, addr)))
-	}
-	closeAnchor(t, ctx, host)
-
-	hotDir := filepath.Join(dataPath, journalDirName)
-	hotSegmentsDir := filepath.Join(hotDir, segmentDirName)
-	archiveHeld, err := isDirectory(archivePath)
-	if err != nil {
-		t.Fatalf("stat the archive directory %s: %v", archivePath, err)
-	}
-	archived, err := sealedSegments(filepath.Join(archivePath, segmentDirName))
-	if err != nil {
-		t.Fatalf("read the archived segments of %s: %v", archivePath, err)
-	}
-	hot, err := sealedSegments(hotSegmentsDir)
-	if err != nil {
-		t.Fatalf("read the hot segments of %s: %v", hotSegmentsDir, err)
-	}
-	_, openErr := os.Stat(filepath.Join(hotDir, journalFileName))
-
-	reopened, err := ledger.OpenTier(ctx, anchorTierConfig(t, dataPath))
-	if err != nil {
-		t.Fatalf("reopen the tier over %s through the memory plan the document states: %v", dataPath, err)
-	}
-	t.Cleanup(func() { _ = reopened.Close() })
-	committed := anchorStoreOf(t, ctx, reopened)
-	if len(committed.products) < folds {
-		t.Fatalf("the store holds %d fold product(s) %v for the %d fold(s) the chain states, want one product for every fold", len(committed.products), anchorPositions(committed.products), folds)
-	}
-	if !anchorCovered(committed.cuts, addr, committed.products) {
-		t.Fatalf("automatic session checkpoint %s", anchorCoverageFault(committed, addr))
-	}
-
-	sessionCuts := len(anchorOwnedCuts(committed.cuts, addr))
-	if !archiveHeld {
-		t.Errorf("the archive directory %s does not exist after %d fold(s) and %d session cut(s): a deployment that names no archive key keeps every interval in the hot log", archivePath, folds, sessionCuts)
-	} else if len(archived) == 0 {
-		t.Errorf("the archive directory %s holds no archived segment, want at least one earlier interval beside %d session cut(s)", archivePath, sessionCuts)
-	}
-	if len(hot) != 1 {
-		t.Errorf("the hot data directory %s holds %d sealed segment(s) %v, want exactly one beside the open log", hotSegmentsDir, len(hot), hot)
-	}
-	if openErr != nil {
-		t.Errorf("the open log %s is missing: %v", filepath.Join(hotDir, journalFileName), openErr)
-	}
-	assertAnchorFactReadable(t, ctx, reopened, addr, earliest)
-}
 
 // TestSymptomAnchorNoFoldNoCheckpoint anchors a session that keeps committing without folding or closing:
 // - the document declares a journal memory tier and a window the session never folds under
@@ -728,40 +621,4 @@ func assertAnchorFactReadable(t *testing.T, ctx context.Context, tier *ledger.Ti
 	if content := body.Event().Message.Content; content != fact.Message.Content {
 		t.Errorf("the earliest fact %s reads back as %q, want the text it committed %q", fact.Key, content, fact.Message.Content)
 	}
-}
-
-// sealedSegments reports the sealed segment files one segment directory holds,
-// in name order. A directory the root does not hold answers no segment and no
-// error.
-func sealedSegments(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if strings.HasPrefix(entry.Name(), segmentNamePrefix) && strings.HasSuffix(entry.Name(), segmentNameSuffix) {
-			names = append(names, entry.Name())
-		}
-	}
-	return names, nil
-}
-
-// isDirectory reports whether path is a directory, and the fault of a path the
-// stat cannot read.
-func isDirectory(path string) (bool, error) {
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return info.IsDir(), nil
 }

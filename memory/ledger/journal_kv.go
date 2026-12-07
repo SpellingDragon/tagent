@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SpellingDragon/tagent/api/event"
 )
 
 // journalKV is the localfile tier's key-value view over one journal: positions
@@ -38,16 +40,57 @@ type journalKV struct {
 	// maintenanceErr names the maintenance failure that left this view unavailable.
 	// The view refuses work until Close releases the root and a new view opens it.
 	maintenanceErr error
-	// archive locates the values the hot index does not state: the segments one
-	// archive manifest carries, read when a key misses the hot index. It is nil
-	// beside a view opened without an archive root, so every read of such a view is
-	// the hot read it always was.
-	archive *archiveReadLocator
-	// activeWalks pins the current log while a cross-tier enumeration hands the view
-	// to its callback; maintenance waits rather than closing the iterator's files.
-	activeWalks int
-	// maintenancePending records a cut whose maintenance waited for the last walk.
-	maintenancePending bool
+	// history is the history log of this session range: the file a switch moves the
+	// records the newest checkpoint supersedes into. It is nil beside the root's own
+	// log and the framework range, which state no history.
+	history *sessionHistory
+	// switchSeam is the file operations this range's session WAL switch performs. A
+	// range holds the seam of the root that opened it, and a view opened straight on
+	// one journal directory holds none: it commits no session cut.
+	switchSeam *sessionWALSwitchSeam
+	// walks counts the enumerations this view handed to a callback. A session WAL
+	// switch waits for them, because replacing the log closes the files a walk reads.
+	walks int
+	// pendingCut is the checkpoint whose switch waited for the last walk. The walk's
+	// end runs it, and a later checkpoint of the same session replaces it with the
+	// newer cut.
+	pendingCut *sessionCheckpointCut
+	// root is the storage root this view opened: the directory every range derives its
+	// own WAL directory under. It is empty beside a view opened straight on one journal
+	// directory, which holds the one range it is.
+	root string
+	// writeRights is the face this open declared, so a range opened later holds the same
+	// face: a view declaring none creates no directory and lands no key.
+	writeRights bool
+	// ranges holds the view of every range this root has opened, keyed by the directory
+	// its WAL is filed in. It is nil beside a view that holds no range but its own, which
+	// is the view every range view is.
+	ranges map[string]*journalKV
+	// rangesRead records that the root's range directories were enumerated once, so a read
+	// of the ranges costs one listing and not one per read.
+	rangesRead bool
+	// rangeDir and rangeName name the log this session range files, so the operation that
+	// takes the range's descriptors back after they were given up opens the same files.
+	// They are empty beside the root's own log, which holds its descriptors for its life.
+	rangeDir  string
+	rangeName string
+	// opening reports that the open of this view is still stating what it answers: the
+	// open reads the seat of the range before any caller holds the view, so the boundary
+	// that gives the range's descriptors back does not run inside it.
+	opening bool
+	// gatesEventFamily reports that this view's event family is published only by the seat
+	// its own commit states: a session's WAL and the root's own log answer an event, its
+	// index entry and its window meta only beside that seat.
+	gatesEventFamily bool
+	// seatStated reports whether this view's WAL states a seat, which publishes the event
+	// family it holds.
+	seatStated bool
+	// rangeSeat reports that this view's WAL states the seat of its own range: the root's own
+	// log and a session's WAL each restate the seat one commit carries as its own count.
+	rangeSeat bool
+	// rangeSession reports that this view is one session's range: the framework range holds
+	// no event family of its own, so no seat publishes what it answers.
+	rangeSession bool
 }
 
 var _ AtomicStore = (*journalKV)(nil)
@@ -58,21 +101,16 @@ var _ AtomicStore = (*journalKV)(nil)
 // is appended, never admitted as a second writer of the root.
 var ErrCommitWithoutWriteRights = errors.New("memory: commit through a view that holds no write rights")
 
-// ErrJournalMaintenanceFailed reports a journal view whose hot-log maintenance
-// could not be recovered. The view refuses further work until Close releases the
-// root and the storage tier is opened again.
+// ErrJournalMaintenanceFailed reports a journal view whose WAL could not be reopened
+// after a switch. The view refuses further work until Close releases the root and
+// the storage tier is opened again.
 var ErrJournalMaintenanceFailed = errors.New("memory: journal maintenance failed; close and reopen the storage tier")
 
-// ErrArchiveMaintenancePending reports a commit refused because the archive
-// maintenance of an earlier checkpoint batch is still pending: the values that
-// batch published stay published, the maintenance runs when the walk holding the log
-// open finishes, and the refused commit landed no key, so a caller retries it rather
-// than reading an outcome the storage cannot name.
-var ErrArchiveMaintenancePending = errors.New("memory: archive maintenance of an earlier checkpoint batch is pending; retry the commit once the walk finishes")
-
-// errArchiveMaintenanceDeferred reports archive maintenance an active walk holds
-// back: the walk's end runs it, so a commit that meets it still landed whole.
-var errArchiveMaintenanceDeferred = errors.New("memory: archive maintenance deferred until the active walk finishes")
+// ErrSessionCutUnreadable reports a commit that files a session checkpoint whose
+// cut this build cannot read. The retention of the session is the fact the cut
+// states, so the batch is refused by name before any record lands: nothing here
+// says the log is damaged, only that the checkpoint refuses to state its cut.
+var ErrSessionCutUnreadable = errors.New("memory: the checkpoint states no readable session cut")
 
 // openJournalKV opens the key-value view a writer holds over the journal of dir: the
 // view that declares the root's write rights.
@@ -90,38 +128,31 @@ func openJournalView(dir string, writeRights bool) (*journalKV, error) {
 }
 
 // openJournalViewFace opens the key-value view over the journal of dir for the face the
-// caller declares. It declares no archive root, so every key its hot index does not
-// state is answered as one the view does not hold.
+// caller declares.
 func openJournalViewFace(dir string, writeRights bool) (*journalKV, error) {
-	return openJournalViewWithArchive(dir, writeRights, "")
+	return openJournalViewNamed(dir, journalFileName, writeRights)
 }
 
-// openJournalViewWithArchive opens the key-value view over the journal of dir beside
-// the archive root the caller declares.
-//   - A key the hot index does not state is located in the segments the archive manifest carries, and the three failures of that read stay named: ErrOriginalMissing for a key no statement carries, ErrArchiveMissing for a segment or record the archive does not hold, and ErrArchiveCorrupt for bytes that fail their digest.
-//   - An empty archive root states no archive, so the view reads the hot files alone and answers the keys they state.
-func openJournalViewWithArchive(dir string, writeRights bool, archiveRoot string) (*journalKV, error) {
-	if writeRights && archiveRoot != "" {
-		if err := convergeArchiveStructure(dir, archiveRoot); err != nil {
-			return nil, err
-		}
-	}
-	log, err := openJournalLogFace(dir, writeRights)
+// openJournalViewNamed opens the key-value view over the journal of dir whose log file
+// carries name: a session's WAL carries journalFileName and the framework range's WAL
+// carries a name of its own, so a reader that names the session WALs never reads a
+// framework fact as one.
+func openJournalViewNamed(dir, name string, writeRights bool) (*journalKV, error) {
+	log, err := openJournalLogNamed(dir, name, writeRights)
 	if err != nil {
 		return nil, err
 	}
-	kv := &journalKV{log: log, resident: newKVResidentSet()}
-	if archiveRoot != "" {
-		kv.archive = &archiveReadLocator{root: archiveRoot, verified: map[string]archiveFileSignature{}}
-	}
-	return kv, nil
+	return &journalKV{log: log, resident: newKVResidentSet()}, nil
 }
 
-// Read returns the pairs the fetch names: the one value held under the key it
+// readOwnRange returns the pairs the fetch names: the one value held under the key it
 // names, or every held pair whose key carries the named prefix, ordered by key.
 // A value the resident set evicted is read back from the record that carries it.
 //   - A read through a view Close ended is refused as ErrReadAfterClose, never answered as a key the log holds no body for
-func (k *journalKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
+//   - A value the resident set holds is answered without taking the descriptors of a
+//     session range, because the value the set holds is the one the record behind it
+//     states: an operation of a resident that reads its own writes pays no open
+func (k *journalKV) readOwnRange(ctx context.Context, fetch Fetch) ([]Pair, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -134,74 +165,54 @@ func (k *journalKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
 		return nil, err
 	}
 	if fetch.Key != "" {
+		if value, held := k.resident.get(fetch.Key); held {
+			return []Pair{{Key: fetch.Key, Value: append([]byte{}, value...)}}, nil
+		}
+	}
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
+		return nil, err
+	}
+	defer k.dropRangeHandlesLocked()
+	if fetch.Key != "" {
 		value, held, err := k.valueLocked(fetch.Key)
 		if err != nil || !held {
 			return nil, err
 		}
 		return []Pair{{Key: fetch.Key, Value: value}}, nil
 	}
-	if k.archive == nil {
-		out := make([]Pair, 0, 16)
-		err := k.log.eachHeld(fetch.Prefix, func(key string, span journalAddressSpan) error {
-			value, err := k.valueOfSpanLocked(key, span)
-			if err != nil {
-				return err
-			}
-			out = append(out, Pair{Key: key, Value: value})
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-		return out, nil
-	}
-	held := make(map[string][]byte, 16)
+	out := make([]Pair, 0, 16)
 	err := k.log.eachHeld(fetch.Prefix, func(key string, span journalAddressSpan) error {
 		value, err := k.valueOfSpanLocked(key, span)
 		if err != nil {
 			return err
 		}
-		held[key] = value
+		out = append(out, Pair{Key: key, Value: value})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	archived, err := k.archive.statements(fetch.Prefix)
+	if k.history == nil || !k.history.stated {
+		return out, nil
+	}
+	err = k.eachHistoricalNewestFirstLocked(k.hotStatesLocked(), func(key string, value []byte) (bool, error) {
+		if fetch.Prefix != "" && !strings.HasPrefix(key, fetch.Prefix) {
+			return true, nil
+		}
+		out = append(out, Pair{Key: key, Value: append([]byte{}, value...)})
+		return true, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	for key, statement := range archived {
-		if _, hot := held[key]; hot || statement.entry.Deleted {
-			continue
-		}
-		value, present, err := k.valueLocatedLocked(key, statement)
-		if err != nil {
-			return nil, err
-		}
-		if present {
-			held[key] = value
-		}
-	}
-	keys := make([]string, 0, len(held))
-	for key := range held {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	out := make([]Pair, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, Pair{Key: key, Value: held[key]})
 	}
 	return out, nil
 }
 
-// Keys returns the keys the prefix names, in key order, from the indexes alone: no
-// value is read, so the enumeration a loader pays for stays small. A view that
-// declares an archive root answers the keys the hot index states held beside the keys
-// the archive holds, and a key either index's newest statement deletes is held by
-// neither and is answered by no listing.
+// keysOwnRange returns the keys the prefix names, in key order, from the indexes alone: no
+// value is read, so the enumeration a loader pays for stays small.
 //   - An enumeration through a closed view is refused as ErrReadAfterClose, never answered as a store holding no key
-func (k *journalKV) Keys(ctx context.Context, prefix string) ([]string, error) {
+//   - A session range names the keys its history log states beside the ones its active WAL states, so a key a cut moved out of the WAL is not answered as one the range never held
+func (k *journalKV) keysOwnRange(ctx context.Context, prefix string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -213,18 +224,33 @@ func (k *journalKV) Keys(ctx context.Context, prefix string) ([]string, error) {
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return nil, err
 	}
-	if k.archive == nil {
-		return k.log.keys(prefix)
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
+		return nil, err
 	}
-	return k.heldKeysLocked(prefix)
+	defer k.dropRangeHandlesLocked()
+	keys, err := k.log.keys(prefix)
+	if err != nil {
+		return nil, err
+	}
+	if k.history == nil || !k.history.stated {
+		return keys, nil
+	}
+	err = k.eachHistoricalNewestFirstLocked(k.hotStatesLocked(), func(key string, _ []byte) (bool, error) {
+		if prefix != "" && !strings.HasPrefix(key, prefix) {
+			return true, nil
+		}
+		keys = append(keys, key)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 
-// Namespaces returns the key namespaces the held keys carry, without reading values.
-// A view that declares an archive root counts the namespaces of the keys it holds
-// across the hot index and the archive alike, so a namespace whose only keys left the
-// hot window is still stated.
+// namespacesOwnRange returns the key namespaces the held keys carry, without reading values.
 //   - An enumeration through a closed view is refused as ErrReadAfterClose, never answered as a store holding no namespace
-func (k *journalKV) Namespaces(ctx context.Context) ([]string, error) {
+func (k *journalKV) namespacesOwnRange(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -236,98 +262,11 @@ func (k *journalKV) Namespaces(ctx context.Context) ([]string, error) {
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return nil, err
 	}
-	if k.archive == nil {
-		return k.log.namespaces()
-	}
-	keys, err := k.heldKeysLocked("")
-	if err != nil {
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{}, len(keys))
-	for _, key := range keys {
-		seen[keyNamespaceOf(key)] = struct{}{}
-	}
-	out := make([]string, 0, len(seen))
-	for label := range seen {
-		out = append(out, label)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-// heldKeysLocked answers every key this view holds under prefix, in key order, from the
-// hot index and the archive indexes alike. A key the hot index states deleted is held
-// by no interval even beside an archived value, and a key only the archive states is
-// held unless the newest archived statement deletes it. No value is read. The caller
-// holds the lock.
-func (k *journalKV) heldKeysLocked(prefix string) ([]string, error) {
-	stated := make(map[string]bool, 16)
-	if err := k.hotKeyStatesLocked(prefix, func(key string, held bool) error {
-		stated[key] = held
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	archived, err := k.archive.keyStates(prefix)
-	if err != nil {
-		return nil, err
-	}
-	for key, held := range archived {
-		if _, stated := stated[key]; stated {
-			continue
-		}
-		stated[key] = held
-	}
-	out := make([]string, 0, len(stated))
-	for key, held := range stated {
-		if held {
-			out = append(out, key)
-		}
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-// hotKeyStatesLocked answers the state the hot index states for every key under prefix:
-// true beside a key it holds and false beside one a commit deleted. A held record whose
-// span is past the bytes this view states is no statement of the log, and the window of
-// a read view states the newest commit of a key it names, so it answers in place of the
-// table's record. The caller holds the lock.
-func (k *journalKV) hotKeyStatesLocked(prefix string, visit func(key string, held bool) error) error {
-	addr := k.log.addr
-	if addr == nil {
-		return nil
-	}
-	states := make(map[string]bool, addr.used)
-	if addr.slots != nil {
-		err := addr.eachRecord(func(state uint8, key string, span journalAddressSpan) error {
-			if state == journalSlotEmpty || !strings.HasPrefix(key, prefix) {
-				return nil
-			}
-			if state == journalSlotHeld && !addr.stated(span) {
-				return nil
-			}
-			states[key] = state == journalSlotHeld
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	if addr.window != nil {
-		for key, value := range addr.window.values {
-			if !strings.HasPrefix(key, prefix) {
-				continue
-			}
-			states[key] = !value.deleted
-		}
-	}
-	for key, held := range states {
-		if err := visit(key, held); err != nil {
-			return err
-		}
-	}
-	return nil
+	defer k.dropRangeHandlesLocked()
+	return k.log.namespaces()
 }
 
 // JournalBytesOpen reports the journal bytes this view's open replayed: the read
@@ -345,7 +284,7 @@ func (k *journalKV) JournalBytesOpen() int64 {
 	if k == nil || k.log == nil {
 		return 0
 	}
-	return k.log.openReadBytes()
+	return k.log.openReadBytes() + k.rangeJournalBytesOpen()
 }
 
 // IndexUnstatedNotice states why this view read the whole log instead of the commits
@@ -384,7 +323,7 @@ func journalRecordOf(batch Batch, committedAtNS int64) journalRecord {
 	return record
 }
 
-// Commit appends one record of the batch, completes the barrier over it and
+// commitOwnRange appends one record of the batch, completes the barrier over it and
 // publishes its values once that barrier returned success. An empty batch
 // carries nothing to append and only completes the barrier, which confirms what
 // earlier commits appended. The caller holds no staged state across a failed
@@ -401,12 +340,11 @@ func journalRecordOf(batch Batch, committedAtNS int64) journalRecord {
 // writer of the root; an empty batch still completes the barrier, so a repeated
 // Close stays a no-op.
 //   - A batch carrying keys through a view holding no write rights is refused as ErrCommitWithoutWriteRights before any append
-//   - A batch carrying keys while the maintenance of an earlier checkpoint batch is pending is refused as ErrArchiveMaintenancePending before any append, because the earlier batch published its values and its maintenance runs when the walk holding the log open finishes
-//   - A batch stating a cut seals the interval behind it whatever the deployment declares, then maintains the hot log in the same commit: every sealed interval except the newest moves to the archive, so a returning cut leaves the hot window at one sealed interval and the open one
-//   - A seal or maintenance failure after the barrier leaves the published values in place: ErrCommitUncertain names the unfinished maintenance, not an uncommitted fact
-//   - A maintenance an active walk defers leaves the batch committed and the maintenance pending, and the commit answers ErrCommitUncertain rather than success, because the hot window the maintenance owed is not the one the commit leaves
-//   - A batch carrying no checkpoint fact seals nothing and maintains nothing, so a plain commit pays no cut
-func (k *journalKV) Commit(ctx context.Context, batch Batch) error {
+//   - A batch that files a session checkpoint switches that session's WAL once the barrier returned: the records the cut supersedes move to the session's history log, and the retained records are renamed over journal.log
+//   - A switch that fails after the barrier leaves the published values in place and answers ErrCommitUncertain: the fact is durable, the last good WAL serves the readers, and the switch is retried by a later checkpoint of the same session
+//   - A batch carrying no checkpoint fact of its session switches nothing, so a plain commit pays no switch
+//   - A batch carrying a seat through one range's WAL restates it as that range's seat, so the count a reader sums is the count of every event the store holds
+func (k *journalKV) commitOwnRange(ctx context.Context, batch Batch) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -418,20 +356,42 @@ func (k *journalKV) Commit(ctx context.Context, batch Batch) error {
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return err
 	}
-	partition, seq, checkpoint := checkpointCutOf(batch)
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
+		return err
+	}
+	defer k.dropRangeHandlesLocked()
+	var cut sessionCheckpointCut
+	filesCut := false
+	if k.rangeSession {
+		session := event.SessionID("")
+		if addr, held := batch.Owner.Address(); held {
+			session = addr.SessionID
+		}
+		recognized, carries, err := sessionCheckpointCutOf(batch, session)
+		if err != nil {
+			return err
+		}
+		cut, filesCut = recognized, carries
+	}
+	seatStated := false
 	if len(batch.Puts) > 0 || len(batch.Deletes) > 0 {
 		if k.log.addr != nil && k.log.addr.window != nil {
 			return ErrCommitWithoutWriteRights
 		}
-		if k.maintenancePending && !checkpoint {
-			return ErrArchiveMaintenancePending
+		localized, err := k.localizeSeatLocked(batch)
+		if err != nil {
+			return err
 		}
+		batch = localized
 		record := journalRecordOf(batch, time.Now().UnixNano())
 		if err := k.log.append(record); err != nil {
 			if errors.Is(err, ErrJournalFrameTooLarge) {
 				return err
 			}
 			return fmt.Errorf("%w: %w", ErrCommitUncertain, err)
+		}
+		for _, put := range batch.Puts {
+			seatStated = seatStated || put.Key == storeSeatKey
 		}
 	}
 	if err := k.log.sync(); err != nil {
@@ -443,124 +403,20 @@ func (k *journalKV) Commit(ctx context.Context, batch Batch) error {
 	for _, key := range batch.Deletes {
 		k.resident.remove(key)
 	}
-	if !checkpoint {
+	if seatStated {
+		k.seatStated = true
+	}
+	if !filesCut {
 		return nil
 	}
-	if err := k.log.sealSegment(partition, seq); err != nil {
-		return fmt.Errorf("%w: tagent: the commit is on disk, but the log segment behind the checkpoint of partition %d at seq %d was not staked: %w", ErrCommitUncertain, partition, seq, err)
-	}
-	if err := k.maintainAfterCutLocked(); err != nil {
-		if errors.Is(err, errArchiveMaintenanceDeferred) {
-			return fmt.Errorf("%w: tagent: the checkpoint of partition %d at seq %d is on disk, but the archive maintenance of the hot log waits for the walk holding it open", ErrCommitUncertain, partition, seq)
-		}
-		return err
-	}
-	return nil
+	return k.switchSessionWALLocked(cut)
 }
 
-// maintainAfterCutLocked moves every sealed interval the manifest does not state
-// except the newest, and rebuilds this view's hot log, after a cut barrier. The
-// caller holds k.mu and does not call Commit or Read through this view.
-//   - The newest sealed interval and the open interval stay hot, so a move always leaves a sealed interval behind the cut.
-//   - A call inside an active walk answers errArchiveMaintenanceDeferred, marks the maintenance pending and leaves the log alone, so the walk's end runs it.
-//   - A recovered failure reports ErrCommitUncertain and leaves the same view usable.
-//   - An unrecovered failure reports ErrJournalMaintenanceFailed and refuses later work until Close and reopen.
-func (k *journalKV) maintainAfterCutLocked() error {
-	if k.archive == nil {
-		return nil
-	}
-	if k.activeWalks > 0 {
-		k.maintenancePending = true
-		return errArchiveMaintenanceDeferred
-	}
-	manifest, _, err := readArchiveManifest(k.archive.root)
-	if err != nil {
-		return k.recoverAfterMaintenanceLocked(err, false)
-	}
-	candidates, err := archiveCandidatesAt(k.log.segments, manifest)
-	if err != nil {
-		return k.recoverAfterMaintenanceLocked(err, false)
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-	window, err := archiveWatermarkAfterMove(k.log, candidates)
-	if err != nil {
-		return k.recoverAfterMaintenanceLocked(err, false)
-	}
-	dir := k.log.dir
-	if err := k.log.close(); err != nil {
-		return k.recoverAfterMaintenanceLocked(err, true)
-	}
-	stored, err := moveSealedSegmentsToArchive(dir, k.archive.root, candidates, window)
-	if err != nil {
-		return k.recoverAfterMaintenanceLocked(err, true)
-	}
-	if err := shrinkHotIndexAfterArchive(dir, stored); err != nil {
-		return k.recoverAfterMaintenanceLocked(err, true)
-	}
-	reopened, err := openJournalLogFace(dir, true)
-	if err != nil {
-		return k.recoverAfterMaintenanceLocked(err, true)
-	}
-	k.installLogLocked(reopened)
-	return nil
-}
-
-// archiveCandidatesAt answers every sealed interval except the newest one and the
-// intervals the manifest already states: the newest sealed interval stays hot because
-// a cut always keeps one behind it, and a stated interval already left the hot log.
-func archiveCandidatesAt(segments []journalSealedSegment, manifest *archiveManifest) ([]journalSealedSegment, error) {
-	stated, _, err := statedArchiveSegments(manifest)
-	if err != nil {
-		return nil, err
-	}
-	if len(segments) < 2 {
-		return nil, nil
-	}
-	candidates := make([]journalSealedSegment, 0, len(segments)-1)
-	for _, segment := range segments[:len(segments)-1] {
-		if stated[journalSegmentLabelOf(segment.id)] {
-			continue
-		}
-		candidates = append(candidates, segment)
-	}
-	return candidates, nil
-}
-
-// recoverAfterMaintenanceLocked closes the old handles when necessary, converges
-// the archive structure and opens a fresh hot log. A fresh log is installed even
-// when structural recovery fails, so Close still owns a handle it can release.
-func (k *journalKV) recoverAfterMaintenanceLocked(cause error, logClosed bool) error {
-	dir := k.log.dir
-	if !logClosed {
-		if err := k.log.close(); err != nil {
-			cause = errors.Join(cause, err)
-		}
-	}
-	k.log = nil
-	k.resident = newKVResidentSet()
-	recoverErr := convergeArchiveStructure(dir, k.archive.root)
-	reopened, openErr := openJournalLogFace(dir, true)
-	if openErr == nil {
-		k.installLogLocked(reopened)
-	}
-	if recoverErr != nil || openErr != nil {
-		k.maintenanceErr = errors.Join(cause, recoverErr, openErr)
-		return fmt.Errorf("%w: %w: %w", ErrCommitUncertain, ErrJournalMaintenanceFailed, k.maintenanceErr)
-	}
-	k.maintenanceErr = nil
-	return fmt.Errorf("%w: maintain the hot journal after cut: %w", ErrCommitUncertain, cause)
-}
-
-// installLogLocked replaces the whole log handle and drops resident entries and
-// digest verification state belonging to the previous hot window.
+// installLogLocked replaces the whole log handle and drops the resident entries
+// belonging to the previous hot window.
 func (k *journalKV) installLogLocked(log *journalLog) {
 	k.log = log
 	k.resident = newKVResidentSet()
-	if k.archive != nil {
-		k.archive.verified = map[string]archiveFileSignature{}
-	}
 }
 
 // maintenanceFailureLocked answers the named unavailable-view error after an
@@ -572,7 +428,62 @@ func (k *journalKV) maintenanceFailureLocked() error {
 	return fmt.Errorf("%w: %w", ErrJournalMaintenanceFailed, k.maintenanceErr)
 }
 
-// AppendOrdered enters one record of the batch in this view's append order without
+// takeRangeHandlesLocked takes the descriptors of this session range for the operation
+// that names it, and states the range again beside a file that states no log to hold
+// the log the view read. The caller holds the lock.
+//   - The root's own log and the framework range hold their descriptors for their life, so an operation names them nothing to take
+//   - A range whose file another writer changed is read from the file it states now, so a key of that file is never answered as one no record carries
+func (k *journalKV) takeRangeHandlesLocked(ctx context.Context) error {
+	if !k.rangeSession || k.closed || k.maintenanceErr != nil || k.log == nil || !k.log.released {
+		return nil
+	}
+	if k.log.acquire() {
+		return nil
+	}
+	return k.restateRangeLocked(ctx)
+}
+
+// dropRangeHandlesLocked gives the descriptors of this session range back once the
+// operation that named it ends, so the descriptors a resident process holds never grow
+// with the sessions it served. The caller holds the lock.
+//   - A walk in flight pins the log it reads and a checkpoint whose switch waited for that walk pins it too, so neither gives the file up under the records it reads
+//   - A view Close ended, a view whose open still states what it answers, the root's own log and the framework range give nothing back
+func (k *journalKV) dropRangeHandlesLocked() {
+	if !k.rangeSession || k.closed || k.opening || k.walks != 0 || k.pendingCut != nil {
+		return
+	}
+	if k.log == nil || k.log.released {
+		return
+	}
+	if err := k.log.release(); err != nil {
+		k.maintenanceErr = fmt.Errorf("tagent: release the descriptors of %s: %w", k.log.dir, err)
+	}
+}
+
+// restateRangeLocked opens this session range again from the files it states now and
+// keeps the view object: the descriptors were given up beside a file another writer
+// changed, so the log, the history log and the resident entries of this range are read
+// again from that file. The caller holds the lock.
+//   - The view keeps its walks, the checkpoint whose switch waits for them and its place in the set of ranges the root holds, so no caller of this range reads a view outside the set the root answers for
+//   - A range this open cannot state is a maintenance failure by name: the view answers no key of a range it did not read, and Close releases what it holds
+func (k *journalKV) restateRangeLocked(ctx context.Context) error {
+	if k.rangeDir == "" {
+		return fmt.Errorf("%w: %s states no range directory to state again", ErrJournalMaintenanceFailed, k.log.dir)
+	}
+	reopened, err := openRangeState(ctx, k.rangeDir, k.rangeName, k.rangeSession, k.writeRights, k.switchSeam)
+	if err != nil {
+		k.maintenanceErr = err
+		return fmt.Errorf("%w: %w", ErrJournalMaintenanceFailed, err)
+	}
+	previous := k.log
+	k.installLogLocked(reopened.log)
+	reopened.log = nil
+	k.history = reopened.history
+	k.seatStated = reopened.seatStated
+	return previous.close()
+}
+
+// appendOrderedOwnRange enters one record of the batch in this view's append order without
 // completing the barrier a commit does, so a caller that states a position in the
 // order pays one frame and never a flush of the log.
 //   - The order is all this face states: every record appended before it stays before it and every record appended after it lands behind it, so the barrier a later commit completes flushes this frame ahead of the frames that commit carries
@@ -582,7 +493,7 @@ func (k *journalKV) maintenanceFailureLocked() error {
 //   - An ordered append states an unknown commit time, because this face confirms no commit of its own
 //   - A batch carrying keys through a view Close ended is refused as ErrCommitAfterClose and one through a view holding no write rights as ErrCommitWithoutWriteRights, both before any byte is appended
 //   - A record the frame bound refuses is answered by name before the write, and any other failed append answers ErrCommitUncertain, because the bytes it left are ones the process cannot name
-func (k *journalKV) AppendOrdered(ctx context.Context, batch Batch) error {
+func (k *journalKV) appendOrderedOwnRange(ctx context.Context, batch Batch) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -597,6 +508,10 @@ func (k *journalKV) AppendOrdered(ctx context.Context, batch Batch) error {
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return err
 	}
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
+		return err
+	}
+	defer k.dropRangeHandlesLocked()
 	if k.log.addr != nil && k.log.addr.window != nil {
 		return ErrCommitWithoutWriteRights
 	}
@@ -613,18 +528,41 @@ func (k *journalKV) AppendOrdered(ctx context.Context, batch Batch) error {
 // up to the next writer, and repeats as a no-op.
 //   - The release is the point the root admits its next writer, so a commit after Close is refused by name rather than appended beside that writer
 //   - A read view holds no write rights and releases those of the open it took, so closing one gives up nothing another process was waiting for
+//   - A session range whose descriptors an operation gave back takes them again for the close, so a clean stop states its index files and the next open reads them instead of replaying the commits they left: a file another writer changed is left as it is, which reads back the way a killed process does
 func (k *journalKV) Close() error {
+	if k == nil {
+		return nil
+	}
 	k.mu.Lock()
-	defer k.mu.Unlock()
 	if k.closed {
+		k.mu.Unlock()
 		return nil
 	}
 	k.closed = true
 	var logErr error
 	if k.log != nil {
+		if k.rangeSession && k.log.released {
+			_ = k.log.acquire()
+		}
 		logErr = k.log.close()
 	}
-	return errors.Join(logErr, k.lock.release())
+	lock := k.lock
+	keys := make([]string, 0, len(k.ranges))
+	for key := range k.ranges {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	views := make([]*journalKV, 0, len(keys))
+	for _, key := range keys {
+		views = append(views, k.ranges[key])
+	}
+	k.mu.Unlock()
+	for _, view := range views {
+		if err := view.Close(); err != nil {
+			logErr = errors.Join(logErr, err)
+		}
+	}
+	return errors.Join(logErr, lock.release())
 }
 
 // valueOfSpanLocked answers the value one enumerated key states, from the resident
@@ -647,18 +585,10 @@ func (k *journalKV) valueOfSpanLocked(key string, span journalAddressSpan) ([]by
 // from its record on a miss, and answers whether the view holds the key at all.
 // A held value of zero bytes is a held key: its emptiness is the value the
 // caller committed, not the absence of one. A key the hot index states absent is
-// not held and does not fall through to an older archive; a key the hot index never
-// states is located in the archive when this view declares one. A stated segment or
-// record the archive cannot serve reports its own failure. The caller holds the lock.
+// not held and does not fall through to an older statement; a key the hot index never
+// states is located in this session's history log. A stated history record the store
+// cannot serve reports its own failure. The caller holds the lock.
 func (k *journalKV) valueLocked(key string) ([]byte, bool, error) {
-	return k.valueLocatedLocked(key, archivedStatement{})
-}
-
-// valueLocatedLocked answers one key's newest value the way valueLocked does. Beside
-// the located archived statement of that key, the archive is read from that statement's
-// segment alone.
-//   - The located statement is consulted only where valueLocked reads the archive: a resident value, a held hot value and a key the log never stated answer before it.
-func (k *journalKV) valueLocatedLocked(key string, located archivedStatement) ([]byte, bool, error) {
 	if value, held := k.resident.get(key); held {
 		return append([]byte{}, value...), true, nil
 	}
@@ -676,16 +606,8 @@ func (k *journalKV) valueLocatedLocked(key string, located archivedStatement) ([
 		if err == nil && held {
 			k.resident.put(key, value)
 		}
-	} else if k.archive != nil {
-		if located.segment.SegmentID != "" {
-			var deleted bool
-			value, held, deleted, err = k.archive.readInSegment(located.segment, key)
-			if err == nil && deleted {
-				return nil, false, nil
-			}
-		} else {
-			value, held, err = k.archive.read(key)
-		}
+	} else if k.history != nil {
+		value, held, err = k.history.read(key)
 		if errors.Is(err, ErrOriginalMissing) {
 			return nil, false, nil
 		}
@@ -699,35 +621,102 @@ func (k *journalKV) valueLocatedLocked(key string, located archivedStatement) ([
 	return append([]byte{}, value...), true, nil
 }
 
-// readsFromArchive reports whether key's hot slot is empty beside an archive
-// declaration, so a caller can keep archive bytes out of its read cache.
-func (k *journalKV) readsFromArchive(key string) bool {
+// readsOutsideHot reports whether the value stored under key is served from outside the
+// hot WALs this view states: no range states the key in its own log, so the range that
+// answers it reads its history log. A caller keeps those bytes out of the caches that
+// stand for the hot window.
+//   - A hot statement wins: a range that states the key in its own log, held or withdrawn, answers the value that log carries
+//   - A view holding no range and no cold source states no such value, so every value it answers is hot
+func (k *journalKV) readsOutsideHot(key string) bool {
 	if k == nil {
 		return false
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.closed || k.maintenanceErr != nil || k.archive == nil || k.log == nil {
+	if !k.holdsRanges() {
+		return k.statesCold(key)
+	}
+	views, err := k.rangeViews(context.Background())
+	if err != nil {
 		return false
 	}
-	_, state, err := k.log.lookup(key)
-	return err == nil && state == journalSlotEmpty
+	cold := false
+	for _, view := range views {
+		if view.statesHot(key) {
+			return false
+		}
+		cold = cold || view.holdsColdSource()
+	}
+	return cold
 }
 
-// eachCommittedNewestFirst names the held keys from the newest commit to the oldest
+// statesCold reports whether this range answers key from outside its own log: the log
+// states nothing of the key while the range holds a source that does.
+func (k *journalKV) statesCold(key string) bool {
+	if !k.holdsColdSource() {
+		return false
+	}
+	return !k.statesHot(key)
+}
+
+// holdsColdSource reports whether this view reads values from outside its own log: a
+// session range reads its history log.
+func (k *journalKV) holdsColdSource() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed || k.maintenanceErr != nil || k.log == nil {
+		return false
+	}
+	return k.history != nil
+}
+
+// statesHot reports whether this view's own log states the key, held or withdrawn, so
+// the value the key answers is the value that log carries.
+//   - The probe reads the index of the range, so it takes the range's descriptors and
+//     gives them back when it returns: an answer read through no handle would state a
+//     range as one holding no key instead of the range it read, and a caller keeps the
+//     bytes of a key this probe answered as cold out of its hot caches
+func (k *journalKV) statesHot(key string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.log == nil {
+		return false
+	}
+	if err := k.takeRangeHandlesLocked(context.Background()); err != nil {
+		return false
+	}
+	defer k.dropRangeHandlesLocked()
+	_, state, err := k.log.lookup(key)
+	return err == nil && state != journalSlotEmpty
+}
+
+// eachCommittedNewestFirstOwnRange names the held keys from the newest commit to the oldest
 // and stops when visit answers false. It walks the commit order the engine's address
 // states, so the answer costs the records walked and never a sort of the index; a key
 // the newest commit that touched it deleted is not held and is skipped, and a key
-// several commits rewrote is named once, at its newest commit. A view that declares an
-// archive root walks the archived intervals behind the hot order on the same terms. The
-// walk hands the view back before each visit, the way EachCommittedNewestFirst does, so
-// a caller reads the value of a key it names beside the walk instead of under its lock.
-//
-// A statement the hot order states is named with carried false and no value: the caller
-// reads that value beside the walk. A statement the archive states is named with carried
-// true beside the value its frame carries, because the walk reads that frame to name the
-// key: a point read of the same key would locate the segment again for every key named.
-func (k *journalKV) eachCommittedNewestFirst(ctx context.Context, visit func(key string, value []byte, carried bool) (bool, error)) (err error) {
+// several commits rewrote is named once, at its newest commit. The walk hands the view
+// back before each visit, the way EachCommittedNewestFirst does, so a caller reads the
+// value of a key it names beside the walk instead of under its lock.
+//   - A session range extends the hot order with the keys its history log states, on
+//     the terms the value walk states them, so the enumeration names the records a cut
+//     moved out of the WAL instead of the active statements alone
+func (k *journalKV) eachCommittedNewestFirstOwnRange(ctx context.Context, visit func(key string) (bool, error)) error {
+	return k.eachOwnRangeNewestFirst(ctx, visit, k.eachHistoricalNewestFirstLocked)
+}
+
+// eachHotNewestFirstOwnRange names the held keys of this range's active WAL from the
+// newest commit to the oldest and stops when visit answers false. It names no key the
+// history log behind the WAL states, so a caller that reads the live statements of a
+// range pays the records the WAL holds and never the records a switch replaced.
+//   - The newest statement of a key is the one the WAL carries, so the walk names every key the range states now: a record leaves the WAL only behind a newer commit that replaced it
+func (k *journalKV) eachHotNewestFirstOwnRange(ctx context.Context, visit func(key string) (bool, error)) error {
+	return k.eachOwnRangeNewestFirst(ctx, visit, nil)
+}
+
+// eachOwnRangeNewestFirst walks this range's active WAL from its newest commit to its
+// oldest and stops when visit answers false, handing the view back before each visit
+// the way EachCommittedNewestFirst does.
+//   - behind names the keys the WAL states no entry for once the hot walk ran to its end, and nil is the walk of a caller that asks the active statements alone
+//   - the two phases stand in one hold of the view's lock, so a switch that waits for the walk cannot replace the log between them
+func (k *journalKV) eachOwnRangeNewestFirst(ctx context.Context, visit func(key string) (bool, error), behind func(stated func(key string) bool, visit func(key string, value []byte) (bool, error)) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -739,37 +728,51 @@ func (k *journalKV) eachCommittedNewestFirst(ctx context.Context, visit func(key
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return err
 	}
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
+		return err
+	}
+	defer k.dropRangeHandlesLocked()
 	stopped := false
 	step := func(key string) (bool, error) {
 		k.mu.Unlock()
 		defer k.mu.Lock()
-		more, err := visit(key, nil, false)
+		more, err := visit(key)
 		if err != nil || !more {
 			stopped = true
-			return more, err
 		}
-		return more, nil
+		return more, err
 	}
-	if k.archive == nil {
-		return k.log.eachKeyNewestFirst(step)
-	}
-	start := k.log.addr.orderSize
-	hot, err := k.hotStatementsAtOrBelowLocked(start)
-	if err != nil {
-		return err
-	}
-	k.activeWalks++
+	k.walks++
 	defer func() {
-		if finishErr := k.finishArchiveWalkLocked(); finishErr != nil {
+		if finishErr := k.finishWalkLocked(); finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
 	}()
 	if err := k.log.eachKeyNewestFirst(step); err != nil || stopped {
 		return err
 	}
-	return k.eachArchivedNewestFirstLocked(ctx, hot, true, func(key string, value []byte) (bool, error) {
-		return visit(key, value, true)
+	if behind == nil || k.history == nil || !k.history.stated {
+		return nil
+	}
+	return behind(k.hotStatesLocked(), func(key string, _ []byte) (bool, error) {
+		return visit(key)
 	})
+}
+
+// hotStatesLocked answers the probe the history walk reads: whether this view's hot
+// log still states one key, tombstones included. A statement the hot log carries wins
+// over the history behind it, and a tombstone there suppresses the older value, so
+// the walk reads one probe per historical key instead of a copy of every hot key —
+// the copy is what a walk that names a bounded prefix must not pay. The caller holds
+// the lock and the descriptors of this view's log, because the probe reads its index.
+func (k *journalKV) hotStatesLocked() func(string) bool {
+	return func(key string) bool {
+		if k.log == nil {
+			return false
+		}
+		_, state, err := k.log.lookup(key)
+		return err == nil && state != journalSlotEmpty
+	}
 }
 
 // commitOrderSeek is the capability of an engine whose commit order can be entered at the commit that last stated one key, instead of only from the newest commit.
@@ -785,11 +788,27 @@ type commitOrderSeek interface {
 
 var _ commitOrderSeek = (*journalKV)(nil)
 
-// OrderLineEnd answers the byte the order line of the commit that last stated one key ends
+// factStatementOrder is the capability of an engine that answers the committed statements
+// of one key, newest first, together with the withdrawals a commit filed between them.
+// A caller that refuses the newest statement of a key — the value does not decode as the
+// statement the caller filed, or a commit withdrew the key — reads the statement behind it
+// instead of answering the key as one no commit holds.
+//   - it is a capability and not a method every engine carries: an engine that keeps no commit order answers none of it, and the caller then reads what the newest state says
+//   - the walk is keyed, so the caller pays the statements of that one key and never a table of the keys the log holds
+//   - visit answers false to end the walk where it stands, so a caller stops at the newest statement it accepts
+type factStatementOrder interface {
+	// EachStatementNewestFirst answers every committed statement of key, newest first:
+	// the value a commit left under the key, or the withdrawal a commit filed for it.
+	EachStatementNewestFirst(ctx context.Context, key string, visit func(value []byte, deleted bool) (bool, error)) error
+}
+
+var _ factStatementOrder = (*journalKV)(nil)
+
+// orderLineEndOwnRange answers the byte the order line of the commit that last stated one key ends
 // at, and whether this view states one. A view that holds no order-line index, a key the
 // index holds none of and a record outside the bytes this view states all answer false, so
 // a caller walks the order file as it did before this index existed.
-func (k *journalKV) OrderLineEnd(ctx context.Context, key string) (int64, bool, error) {
+func (k *journalKV) orderLineEndOwnRange(ctx context.Context, key string) (int64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
@@ -801,22 +820,14 @@ func (k *journalKV) OrderLineEnd(ctx context.Context, key string) (int64, bool, 
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return 0, false, err
 	}
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
+		return 0, false, err
+	}
+	defer k.dropRangeHandlesLocked()
 	return k.log.addr.orderLineOf(key)
 }
 
-// EachCommittedNewestFirstFrom names held keys from a hot commit through the archive.
-//   - The full-history walk keeps the same snapshot and early-stop terms as EachCommittedNewestFirst.
-func (k *journalKV) EachCommittedNewestFirstFrom(ctx context.Context, from int64, visit func(key string, value []byte) (bool, error)) error {
-	return k.eachCommittedNewestFirstFrom(ctx, from, true, visit)
-}
-
-// EachHotCommittedNewestFirstFrom names held keys only in the hot order.
-//   - Point lookups use this bound walk and fall back to identity reads when it finds no predecessor.
-func (k *journalKV) EachHotCommittedNewestFirstFrom(ctx context.Context, from int64, visit func(key string, value []byte) (bool, error)) error {
-	return k.eachCommittedNewestFirstFrom(ctx, from, false, visit)
-}
-
-func (k *journalKV) eachCommittedNewestFirstFrom(ctx context.Context, from int64, includeArchive bool, visit func(key string, value []byte) (bool, error)) (err error) {
+func (k *journalKV) eachCommittedNewestFirstFromOwnRange(ctx context.Context, from int64, visit func(key string, value []byte) (bool, error)) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -828,155 +839,20 @@ func (k *journalKV) eachCommittedNewestFirstFrom(ctx context.Context, from int64
 	if err := k.maintenanceFailureLocked(); err != nil {
 		return err
 	}
-	start := k.log.addr.orderSize
-	if from >= 0 && from < start {
-		start = from
-	}
-	stopped := false
-	step := func(key string, value []byte) (bool, error) {
-		k.mu.Unlock()
-		defer k.mu.Lock()
-		more, err := visit(key, value)
-		if err != nil || !more {
-			stopped = true
-			return more, err
-		}
-		return more, nil
-	}
-	if k.archive != nil {
-		k.activeWalks++
-		defer func() {
-			if finishErr := k.finishArchiveWalkLocked(); finishErr != nil {
-				err = errors.Join(err, finishErr)
-			}
-		}()
-	}
-	if k.archive == nil || !includeArchive {
-		return k.log.addr.eachNewestFirstAtValue(from, step)
-	}
-	hot, err := k.hotStatementsAtOrBelowLocked(start)
-	if err != nil {
+	if err := k.takeRangeHandlesLocked(ctx); err != nil {
 		return err
 	}
-	if err := k.log.addr.eachNewestFirstAtValue(from, step); err != nil || stopped {
-		return err
-	}
-	return k.eachArchivedNewestFirstLocked(ctx, hot, true, visit)
-}
-
-// EachCommittedNewestFirst names each held key once, newest commit first, with its newest value.
-//   - A false visit result stops the walk before older records are read.
-//   - An archive root extends the same snapshot walk behind the hot order.
-//   - The view is unlocked during visits; maintenance waits for the walk to finish.
-func (k *journalKV) EachCommittedNewestFirst(ctx context.Context, visit func(key string, value []byte) (bool, error)) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.closed {
-		return ErrReadAfterClose
-	}
-	if err := k.maintenanceFailureLocked(); err != nil {
-		return err
-	}
-	stopped := false
-	step := func(key string, value []byte) (bool, error) {
-		k.mu.Unlock()
-		defer k.mu.Lock()
-		more, err := visit(key, value)
-		if err != nil || !more {
-			stopped = true
-			return more, err
-		}
-		return more, nil
-	}
-	if k.archive == nil {
-		return k.log.eachKeyNewestFirstValue(step)
-	}
-	start := k.log.addr.orderSize
-	hot, err := k.hotStatementsAtOrBelowLocked(start)
-	if err != nil {
-		return err
-	}
-	k.activeWalks++
+	defer k.dropRangeHandlesLocked()
+	k.walks++
 	defer func() {
-		if finishErr := k.finishArchiveWalkLocked(); finishErr != nil {
+		if finishErr := k.finishWalkLocked(); finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
 	}()
-	if err := k.log.eachKeyNewestFirstValue(step); err != nil || stopped {
-		return err
-	}
-	return k.eachArchivedNewestFirstLocked(ctx, hot, true, visit)
-}
-
-// eachArchivedNewestFirstLocked walks the archived statements behind the hot snapshot
-// and hands each key to visit beside its newest archived value. The caller holds the
-// lock, and the walk hands the view back before each visit.
-//   - A key the hot snapshot states, whether held or deleted, is skipped so one key is named once.
-//   - A hot statement committed after the snapshot does not hide the archived value this walk states.
-func (k *journalKV) eachArchivedNewestFirstLocked(ctx context.Context, hot map[string]struct{}, readValues bool, visit func(key string, value []byte) (bool, error)) error {
-	if k.archive == nil {
-		return nil
-	}
-	return k.archive.eachNewestFirst(ctx, readValues, func(key string, value []byte) (bool, error) {
-		if _, stated := hot[key]; stated {
-			return true, nil
-		}
+	step := func(key string, value []byte) (bool, error) {
 		k.mu.Unlock()
 		defer k.mu.Lock()
 		return visit(key, value)
-	})
-}
-
-// hotStatementsAtOrBelowLocked snapshots every key the hot index states at or below
-// start, including tombstones. The snapshot is taken before a walk releases the lock,
-// so later commits neither hide archived values nor rewrite the order being walked.
-//   - The statements a view's window carries have no order line yet, and they all stand above the bytes its order file states: the snapshot holds them exactly when it reaches the head of that order, so a walk entering below the head names the statements at and below its entry point alone
-//   - A view holding the order file walks the statements through start in one sequential read, which is the commit order itself; a view holding no order file sweeps the slot table instead, because that table is the only statement of the keys it holds
-//   - A start past the statements this view states is clamped to the order byte they end at, so the walk reads exactly the statements it holds
-//   - A statement the order file cannot place costs the snapshot the slot table sweep, because the walk that reads the order repairs the file and the snapshot only names the keys it states
-func (k *journalKV) hotStatementsAtOrBelowLocked(start int64) (map[string]struct{}, error) {
-	stated := map[string]struct{}{}
-	addr := k.log.addr
-	if addr == nil {
-		return stated, nil
 	}
-	if addr.window != nil && (addr.order == nil || start >= addr.orderSize) {
-		for _, key := range addr.window.order {
-			stated[key] = struct{}{}
-		}
-	}
-	if addr.order != nil {
-		err := addr.eachStatementAtOrBelow(start, func(key string, _ bool) error {
-			stated[key] = struct{}{}
-			return nil
-		})
-		if err == nil {
-			return stated, nil
-		}
-	}
-	var err error
-	if addr.slots != nil {
-		err = addr.eachRecord(func(state uint8, key string, _ journalAddressSpan) error {
-			if state != journalSlotEmpty {
-				stated[key] = struct{}{}
-			}
-			return nil
-		})
-	}
-	return stated, err
-}
-
-// finishArchiveWalkLocked releases one walk pin and runs maintenance that waited for
-// the last walk. The caller holds the lock; a maintenance failure is returned to the
-// walk that releases the pin.
-func (k *journalKV) finishArchiveWalkLocked() error {
-	k.activeWalks--
-	if k.activeWalks != 0 || !k.maintenancePending {
-		return nil
-	}
-	k.maintenancePending = false
-	return k.maintainAfterCutLocked()
+	return k.log.addr.eachNewestFirstAtValue(from, step)
 }

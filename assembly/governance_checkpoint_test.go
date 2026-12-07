@@ -475,7 +475,7 @@ func TestGovernanceBootWorkTracksOpenItemsAndTail(t *testing.T) {
 		t.Fatalf("rule the hold %s while the host is down: %v", opens[openRows-1].ID, err)
 	}
 	corrupt := func(key string) {
-		if err := log.Put(ctx, key, []byte("{ the body this stream kept")); err != nil {
+		if err := log.Put(ctx, durable.Framework(), key, []byte("{ the body this stream kept")); err != nil {
 			t.Fatalf("withdraw the readable body at %s: %v", key, err)
 		}
 	}

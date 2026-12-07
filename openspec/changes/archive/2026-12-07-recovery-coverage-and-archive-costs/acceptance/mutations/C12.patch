@@ -1,0 +1,24 @@
+--- a/assembly/host_delivery.go
++++ b/assembly/host_delivery.go
+@@ -2145,18 +2145,11 @@
+ 		return target, ""
+ 	}
+ 	candidates := h.sessionBindings(target.SessionID)
+-	switch len(candidates) {
+-	case 1:
+-		target.AgentID = candidates[0].AgentID
+-		return target, ""
+-	case 0:
++	if len(candidates) == 0 {
+ 		return target, "no established session address answers it"
+ 	}
+-	names := make([]string, 0, len(candidates))
+-	for _, candidate := range candidates {
+-		names = append(names, string(candidate.AgentID))
+-	}
+-	return target, fmt.Sprintf("%d established session addresses (%s) answer it and one owner is required", len(candidates), strings.Join(names, ", "))
++	target.AgentID = candidates[0].AgentID
++	return target, ""
+ }
+ 
+ // sessionBindings reports the complete addresses this run established for one

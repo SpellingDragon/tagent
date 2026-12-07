@@ -551,8 +551,8 @@ func runQuiesceRejectionVisibleAfterRestart(t *testing.T) {
 //
 // 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestQuiesceUnsettledSingleSource(t *testing.T) {
-	t.Run("report_reads_the_one_criterion", runQuiesceReportReadsOneCriterion)
-	t.Run("restart_reads_the_same_criterion", runQuiesceRestartReadsSameCriterion)
+	runQuiesceReportReadsOneCriterion(t)
+	runQuiesceRestartReadsSameCriterion(t)
 }
 
 // unconsumedScene is the one scene the close anchors read: a delegated worker

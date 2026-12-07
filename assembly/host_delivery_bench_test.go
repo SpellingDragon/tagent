@@ -33,10 +33,9 @@ func benchOwedRun(b *testing.B, ctx context.Context, root string) *Run {
 
 // seedOwedColdChain writes one held obligation per identity beside filler that
 // pushes every settlement fact out of the hot window, so the recovery read
-// discovers them from the durable chain. The facts stay pinned (resident) when
-// pin is set and are unpinned to trim cold otherwise: the two shapes are the
-// same-tree control the cold-read baseline compares.
-func seedOwedColdChain(b *testing.B, ctx context.Context, root string, obligations int, pin bool) {
+// discovers them from the durable chain. The window is the ordinary one: no
+// residency is kept for an owed fact, the chain answers it by its identity.
+func seedOwedColdChain(b *testing.B, ctx context.Context, root string, obligations int) {
 	b.Helper()
 	run := benchOwedRun(b, ctx, root)
 	addr := deliveryTestAddress("session-owed-cold-bench")
@@ -46,9 +45,6 @@ func seedOwedColdChain(b *testing.B, ctx context.Context, root string, obligatio
 		delivery := plugin.Delivery{Content: fmt.Sprintf("owed body %d", index), Lineage: "user", Target: addr}
 		if err := host.writeDeliveryState(ctx, identity, delivery, heldStateOf(deliveryReasonApproval), time.Now()); err != nil {
 			b.Fatalf("seed owed obligation %d: %v", index, err)
-		}
-		if !pin {
-			run.unpinFact(deliverySettlementKey(identity, heldStateOf(deliveryReasonApproval)))
 		}
 	}
 	for index := 0; index < noWindowResidentFacts+64; index++ {
@@ -66,46 +62,38 @@ func seedOwedColdChain(b *testing.B, ctx context.Context, root string, obligatio
 }
 
 // BenchmarkDeliveryOwedColdRead measures the cold recovery read of owed
-// obligations outside the hot window, after a warm-up pass, in two same-tree
-// shapes: pinned (the residency the closure keeps) and unpinned (the control).
-// The pinned read must not degrade against the control: the residency keeps the
-// owed facts readable without an independent ledger.
+// obligations outside the hot window, after a warm-up pass. The read costs the
+// chain: the account is rebuilt from the settlement facts the window released,
+// and no residency is kept for them.
 func BenchmarkDeliveryOwedColdRead(b *testing.B) {
-	for _, shape := range []struct {
-		name string
-		pin  bool
-	}{{"pinned", true}, {"unpinned", false}} {
-		b.Run(shape.name, func(b *testing.B) {
-			ctx := context.Background()
-			warmRoot := b.TempDir()
-			seedOwedColdChain(b, ctx, warmRoot, 16, shape.pin)
-			warmRun := benchOwedRun(b, ctx, warmRoot)
-			warmHost := deliveryTestHost(ctx, warmRun, newDeliveryTestSender(nil))
-			if _, err := warmHost.replayDeliveryFacts(ctx); err != nil {
-				b.Fatalf("warm-up read: %v", err)
-			}
-			deliveryTestStopRetries(warmHost)
-			if _, err := warmRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(20 * time.Second)}); err != nil {
-				b.Fatalf("close warm-up run: %v", err)
-			}
-			b.ResetTimer()
-			for iteration := 0; iteration < b.N; iteration++ {
-				b.StopTimer()
-				root := b.TempDir()
-				seedOwedColdChain(b, ctx, root, 16, shape.pin)
-				run := benchOwedRun(b, ctx, root)
-				host := deliveryTestHost(ctx, run, newDeliveryTestSender(nil))
-				b.StartTimer()
-				if _, err := host.replayDeliveryFacts(ctx); err != nil {
-					b.Fatalf("cold recovery read: %v", err)
-				}
-				b.StopTimer()
-				deliveryTestStopRetries(host)
-				if _, err := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(20 * time.Second)}); err != nil {
-					b.Fatalf("close measured run: %v", err)
-				}
-				b.StartTimer()
-			}
-		})
+	ctx := context.Background()
+	warmRoot := b.TempDir()
+	seedOwedColdChain(b, ctx, warmRoot, 16)
+	warmRun := benchOwedRun(b, ctx, warmRoot)
+	warmHost := deliveryTestHost(ctx, warmRun, newDeliveryTestSender(nil))
+	if _, err := warmHost.replayDeliveryFacts(ctx); err != nil {
+		b.Fatalf("warm-up read: %v", err)
+	}
+	deliveryTestStopRetries(warmHost)
+	if _, err := warmRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(20 * time.Second)}); err != nil {
+		b.Fatalf("close warm-up run: %v", err)
+	}
+	b.ResetTimer()
+	for iteration := 0; iteration < b.N; iteration++ {
+		b.StopTimer()
+		root := b.TempDir()
+		seedOwedColdChain(b, ctx, root, 16)
+		run := benchOwedRun(b, ctx, root)
+		host := deliveryTestHost(ctx, run, newDeliveryTestSender(nil))
+		b.StartTimer()
+		if _, err := host.replayDeliveryFacts(ctx); err != nil {
+			b.Fatalf("cold recovery read: %v", err)
+		}
+		b.StopTimer()
+		deliveryTestStopRetries(host)
+		if _, err := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(20 * time.Second)}); err != nil {
+			b.Fatalf("close measured run: %v", err)
+		}
+		b.StartTimer()
 	}
 }

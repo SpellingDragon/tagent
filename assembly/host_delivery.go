@@ -662,16 +662,15 @@ func (h *Host) restoredAccount() bool {
 }
 
 // noteDeliveryState records the latest settlement state this host wrote or
-// restored for one obligation, beside the fact key that states it, and moves
-// the hot-window pin of the obligation onto the newest unsettled fact: the
-// state an obligation stands in is exactly the fact the window must keep. It
-// also answers the declaration the account left open, because a hold or a
-// refusal parks the obligation in the review table and a receipt closes it.
+// restored for one obligation and answers the declaration the account left open,
+// because a hold or a refusal parks the obligation in the review table and a
+// receipt closes it. The fact that states the state is named by the identity and
+// the state token themselves (see deliverySettlementKey), so the account keeps
+// no second table beside the pair.
 func (h *Host) noteDeliveryState(session event.SessionID, identity, state string) {
 	if h == nil || identity == "" {
 		return
 	}
-	key := deliverySettlementKey(identity, state)
 	h.mu.Lock()
 	account := h.deliveryAccountLocked(session, true)
 	if account.states == nil {
@@ -679,24 +678,34 @@ func (h *Host) noteDeliveryState(session event.SessionID, identity, state string
 	}
 	account.states[identity] = state
 	delete(account.declared, identity)
-	previous := h.deliveryPins[identity]
-	if deliveryStateUnsettled(state) {
-		if h.deliveryPins == nil {
-			h.deliveryPins = map[string]event.EventID{}
-		}
-		h.deliveryPins[identity] = key
-	} else {
-		delete(h.deliveryPins, identity)
-	}
 	h.mu.Unlock()
-	if h.run != nil {
-		if previous != "" && previous != key {
-			h.run.unpinFact(previous)
+}
+
+// deliveryPending reports whether the delivery account of this host still owes
+// the named address a body. It is the predicate the idle reclamation reads
+// before it reclaims an instance (runtime/agent/recycle.go): an address the
+// account still owes a delivery keeps its instance however long it rests.
+//
+// The scan is the account's open obligations (see deliveryObligations), and an
+// obligation is an unsettled one the account still knows where to send. An
+// obligation stated in the state table alone carries no target — the delivery is
+// recorded when a hold or a declaration parks it — so it answers no address. The
+// window a stop leaves behind is covered without a pin: the settlement fact
+// lands before the hold is parked (holdObligation), so a boot rebuilds the hold
+// from the fact the process already committed.
+func (h *Host) deliveryPending(addr event.Address) bool {
+	if h == nil {
+		return false
+	}
+	for _, obligation := range h.deliveryObligations() {
+		if obligation.delivery.Target.SessionID == "" {
+			continue
 		}
-		if deliveryStateUnsettled(state) {
-			h.run.pinFact(key)
+		if deliveryOwnedBy(obligation.delivery.Target, addr) {
+			return true
 		}
 	}
+	return false
 }
 
 // writeDeliverySettlement appends one settlement fact of one obligation to the
@@ -1581,7 +1590,7 @@ func (h *Host) recordedRetryAttempt(ctx context.Context, identity string) (int, 
 // (identity, attempt) key, idempotently: a fact the chain already holds answers
 // without a second commit. The fact records the count only — the body stays with
 // the held(retrying) settlement fact the recovery resends from — and it never
-// touches the state table or the hot-window pin, which the settlement states own.
+// touches the state table, which the settlement states own.
 func (h *Host) writeDeliveryRetryAttempt(ctx context.Context, target event.Address, identity string, attempt int, delivery plugin.Delivery) error {
 	if h == nil || h.run == nil {
 		return nil
@@ -1687,11 +1696,56 @@ func (h *Host) recordRetryFailure(ctx context.Context, identity string, entry *d
 // in-memory state from the snapshot or the replay — finishes inside the
 // assembly; the completion point (the ticket) is filed only after this step
 // returns, so the two steps and their completion stay in one boot sequence.
+//
+// The return of this step is the restore's completion point: the slices are
+// landed and the account is folded, so the redrives a restored slice stated are
+// driven from here and from nowhere the slice landing could reach. An obligation
+// the fold settled sends nothing, so a boot over already settled work asks the
+// channel for nothing.
 func (h *Host) restoreUnconsumedEvents(ctx context.Context, settleDriver interface{ Wake() }) error {
 	if err := h.restorePendingDeliveries(ctx); err != nil {
 		return err
 	}
+	h.driveRestoredRedrives()
 	return nil
+}
+
+// driveRestoredRedrives hands the redrives a restored slice stated to the
+// consumer at the boot's completion point: an obligation the folded account
+// already settled is left as it stands, and one still owed resumes its bounded
+// backoff at the attempt the slice recorded. The table is taken under the lock,
+// so one boot drives each restored redrive once however many slices stated it.
+//
+// The identities are driven in their own order: the redrives are a map keyed by
+// identity, and an order no fact states would make the same restore start
+// different obligations in a different order on every boot.
+func (h *Host) driveRestoredRedrives() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	redrives := h.restoredRedrives
+	h.restoredRedrives = nil
+	h.mu.Unlock()
+	identities := make([]string, 0, len(redrives))
+	for identity := range redrives {
+		identities = append(identities, identity)
+	}
+	sort.Strings(identities)
+	for _, identity := range identities {
+		retry := redrives[identity]
+		if state, known := h.deliveryStateOf(event.SessionID(retry.Session), identity); known && deliveryStateSettled(state) {
+			continue
+		}
+		h.retryConsumer().schedule(identity, plugin.Delivery{
+			Content: retry.Content,
+			Lineage: retry.Lineage,
+			Target: event.Address{
+				AgentID:   event.AgentID(retry.Agent),
+				SessionID: event.SessionID(retry.Session),
+			},
+		}, retry.Attempt)
+	}
 }
 
 // restorePendingDeliveries rebuilds the delivery account of this host from the
@@ -1790,18 +1844,37 @@ func (h *Host) noteHeldSeq(identity string) {
 	h.mu.Unlock()
 }
 
+// restoredRedriveAttempts reports the attempt a restored slice stated for each
+// redrive the boot still owes. The slice landing records them instead of
+// scheduling, so the drive that resumes the bounded backoff reads the count from
+// the same table the completion point drives from.
+func (h *Host) restoredRedriveAttempts() map[string]int {
+	attempts := map[string]int{}
+	if h == nil {
+		return attempts
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for identity, retry := range h.restoredRedrives {
+		if identity != "" && retry.Attempt > attempts[identity] {
+			attempts[identity] = retry.Attempt
+		}
+	}
+	return attempts
+}
+
 // replayDeliveryFacts rebuilds the delivery account of this host from the fact
-// chain alone: every settlement and declaration fact committed past the cut the
-// newest delivery slice states is folded through the same reducer the live commit
-// drives, and the redrive each obligation stands at is read beside it.
-// - The account the newest checkpoint restored is the state the facts below its cut produced, so only the facts past the cut are folded: the obligations of a long-lived store cost what is still in flight, never the whole chain the account already settled.
-// - A store holding no checkpoint cut folds the facts the chain holds, which is the whole chain in commit order and the same bound the account has always paid beside no checkpoint.
+// chain alone: every settlement and declaration fact committed past the cut its
+// own chain states is folded through the same reducer the live commit drives, and
+// the redrive each obligation stands at is read beside it.
+// - The account a chain's checkpoint restored is the state the facts below that chain's cut produced, so only the facts past it are folded: the obligations of a long-lived store cost what is still in flight, never the whole chain the account already settled.
+// - A chain the boot restored no cut for folds its whole chain, which is the same bound the account has always paid beside no checkpoint and the boundary the account owes that chain: no other chain's cut states it.
 // - The retry attempt facts are not account state: they are the clock of the duty that sends the obligation, so they are collected here for the drive instead of seated in the account.
 //
 // A settlement fact that cannot be decoded refuses the boot by name: the host
 // never starts beside an obligation it cannot honor.
 func (h *Host) replayDeliveryFacts(ctx context.Context) (map[string]int, error) {
-	attempts := map[string]int{}
+	attempts := h.restoredRedriveAttempts()
 	for _, retry := range h.retryConsumer().pendingRedrives() {
 		if retry.Identity != "" && retry.Attempt > attempts[retry.Identity] {
 			attempts[retry.Identity] = retry.Attempt
@@ -1818,7 +1891,7 @@ func (h *Host) replayDeliveryFacts(ctx context.Context) (map[string]int, error) 
 	for _, partition := range r.registeredPartitions() {
 		allowed[partition] = true
 	}
-	err := r.eachFactPastCut(ctx, tier, r.deliveryReplayCut(), func(stored ledger.StoredEvent) error {
+	err := r.eachFactPastItsChainsCut(ctx, tier, checkpointSliceDelivery, func(stored ledger.StoredEvent) error {
 		if !allowed[stored.PartitionID] {
 			return nil
 		}
@@ -1979,11 +2052,9 @@ func declaredObligationOf(evt event.Event) (deliverySettlement, bool) {
 // of an account that has not read it yet.
 //
 //   - the entry stands in declaredOpen, not the review table: no review ruled on it and nobody approves it, while an obligation the account states is what a restart owes a send.
-//
-// declareObligation seats one landed declaration in the account: the delivery a
-// fact declared waits in declaredOpen under the identity an approval or refusal
-// names, so a cut taken after the landing states the obligation the chain already
-// carries. A declaration the chain already seated is one obligation.
+//   - A declaration the chain already seated is one obligation.
+//   - The acceptance is the one place a delivery that names no agent is resolved (see acceptedDeliveryTarget): the live landing and the replay of the chain past a cut fold a declaration through this entry, so the owner is decided once and every cut of the session states the obligation the same way.
+//   - A delivery no complete address answers stands refused under the state token a refusal is recorded with, and enters no chain's account: neither agent of a shared session states an obligation that would be sent once per agent.
 func (h *Host) declareObligation(evt event.Event) {
 	if h == nil {
 		return
@@ -1996,9 +2067,20 @@ func (h *Host) declareObligation(evt event.Event) {
 	if heldAt.IsZero() {
 		heldAt = time.Now()
 	}
+	session := declaration.delivery.Target.SessionID
+	if h.deliveryStated(session, declaration.identity) {
+		return
+	}
+	target, refusal := h.acceptedDeliveryTarget(declaration.delivery.Target)
+	if refusal != "" {
+		h.noteDeliveryState(session, declaration.identity, deliveryStateRefused)
+		assemblyWarn("tagent: the delivery of %s against %s was refused at its acceptance: %s", declaration.identity, session, refusal)
+		return
+	}
+	declaration.delivery.Target = target
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	account := h.deliveryAccountLocked(declaration.delivery.Target.SessionID, true)
+	account := h.deliveryAccountLocked(session, true)
 	if account.declared == nil {
 		account.declared = map[string]*heldDelivery{}
 	}
@@ -2010,6 +2092,77 @@ func (h *Host) declareObligation(evt event.Event) {
 		delivery: declaration.delivery,
 		heldAt:   heldAt,
 	}
+}
+
+// deliveryStated reports whether the account of one chain already states one
+// obligation: a declaration no settlement answered, a body the review table parks,
+// or the settlement state token it stands at. A landed declaration that repeats an
+// identity the account states is the one obligation the account already holds — the
+// target its acceptance resolved stands, instead of being resolved again against a
+// different set of live bindings.
+func (h *Host) deliveryStated(session event.SessionID, identity string) bool {
+	if h == nil || identity == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	account := h.deliveryAccountLocked(session, false)
+	if account == nil {
+		return false
+	}
+	if _, stated := account.declared[identity]; stated {
+		return true
+	}
+	if _, parked := account.held[identity]; parked {
+		return true
+	}
+	_, settled := account.states[identity]
+	return settled
+}
+
+// acceptedDeliveryTarget resolves the target one declaration enters the account
+// under, and names the refusal beside a delivery no complete address answers.
+//
+// A target naming an agent is one complete address and stands as it is. A target
+// naming no agent is resolved against the complete addresses this run established
+// for that session: exactly one answers with its agent, so the obligation stands
+// under the one complete address every cut of that session states it at. Two or
+// more answers leave no owner — choosing one by order would decide a route no fact
+// states — and none leaves no target at all; both are refused by name rather than
+// copied to every agent of the session, which would send the body once per agent.
+func (h *Host) acceptedDeliveryTarget(target event.Address) (event.Address, string) {
+	if target.AgentID != "" || target.SessionID == "" {
+		return target, ""
+	}
+	candidates := h.sessionBindings(target.SessionID)
+	switch len(candidates) {
+	case 1:
+		target.AgentID = candidates[0].AgentID
+		return target, ""
+	case 0:
+		return target, "no established session address answers it"
+	}
+	names := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		names = append(names, string(candidate.AgentID))
+	}
+	return target, fmt.Sprintf("%d established session addresses (%s) answer it and one owner is required", len(candidates), strings.Join(names, ", "))
+}
+
+// sessionBindings reports the complete addresses this run established for one
+// session, in the order ActiveSessions answers them.
+func (h *Host) sessionBindings(session event.SessionID) []event.Address {
+	if h == nil || h.run == nil || session == "" {
+		return nil
+	}
+	bound := h.run.ActiveSessions("")
+	bindings := make([]event.Address, 0, len(bound))
+	for _, addr := range bound {
+		if addr.SessionID == session {
+			bindings = append(bindings, addr)
+		}
+	}
+	return bindings
 }
 
 // applyDeclaredObligation applies one landed fact to the account inside the flight

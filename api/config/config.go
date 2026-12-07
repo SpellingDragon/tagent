@@ -170,11 +170,6 @@ type MemorySpec struct {
 	// Engine is the semantic engine the recall retrieval runs under; its zero
 	// value names no engine, which is the keyword-only retrieval.
 	Engine EngineSpec `yaml:"engine"`
-	// ArchiveRoot is the directory archived segments live under for journal and
-	// localfile tiers. Empty derives `<Path>.archive` for those tiers. It names a
-	// second directory beside Path, never the same one; memory and file tiers
-	// have no archive face, so they derive no root and judge no same-path rule.
-	ArchiveRoot string `yaml:"archive_root"`
 }
 
 // EngineSpec is the semantic engine behind one memory declaration: the

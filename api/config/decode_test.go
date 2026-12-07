@@ -87,14 +87,6 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 			wantLine: 3,
 		},
 		{
-			name:     "archive root that is not a string",
-			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    memory:\n      archive_root: 1\n",
-			field:    "agents[0].memory.archive_root",
-			reason:   "expected a string",
-			wantLine: 4,
-		},
-		{
 			name:     "unknown tool reference key",
 			file:     "org.yaml",
 			body:     "refs:\n  - name: remote\n    extra: 1\n",
@@ -359,7 +351,6 @@ agents:
       type: localfile
       path: /var/lib/tagent/memory
       read_namespaces: [audit, ops]
-      archive_root: /var/lib/tagent/archive
       engine:
         backend: memory
         embedding:
@@ -392,9 +383,6 @@ agents:
 	agent := decl.Agents[0]
 	if agent.Memory.Type != "localfile" || agent.Memory.Path != "/var/lib/tagent/memory" || len(agent.Memory.ReadNamespaces) != 2 {
 		t.Fatalf("memory = %+v, want the declared tier and read face", agent.Memory)
-	}
-	if agent.Memory.ArchiveRoot != "/var/lib/tagent/archive" {
-		t.Fatalf("memory archive face = %+v, want the declared archive root read by its own reader", agent.Memory)
 	}
 	engine := agent.Memory.Engine
 	if engine.Backend != "memory" {
@@ -629,12 +617,12 @@ func TestRemovedBudgetKeysAreUnknown(t *testing.T) {
 		{
 			name: "hot log bound",
 			key:  "hot_log_max_bytes",
-			body: "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n      path: store\n      archive_root: archive\n      hot_log_max_bytes: 1024\n",
+			body: "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n      path: store\n      hot_log_max_bytes: 1024\n",
 		},
 		{
 			name: "archive age",
 			key:  "archive_max_age",
-			body: "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n      path: store\n      archive_root: archive\n      archive_max_age: 24h\n",
+			body: "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n      path: store\n      archive_max_age: 24h\n",
 		},
 		{
 			name: "long context threshold",

@@ -1,0 +1,27 @@
+# C14 mutation applied: the bound fact face answers the root's ranges instead of the one range it is bound to
+# patch: openspec/changes/recovery-coverage-and-archive-costs/acceptance/mutations/C14.patch
+# command: go test ./memory/ledger ./assembly -run '^(TestFrameworkReadsStayInTheirRange|TestSessionQueryPreservesAuthorization|TestSessionIdentityRead|TestBatchRejectsCrossSessionOwner)$' -count=1 -v
+=== RUN   TestBatchRejectsCrossSessionOwner
+--- PASS: TestBatchRejectsCrossSessionOwner (0.02s)
+=== RUN   TestFrameworkReadsStayInTheirRange
+    framework_range_test.go:55: the framework face answered 2 pair(s) map[tagent/config/v1/fact:00000000000000000001:[102 114 97 109 101 119 111 114 107 45 98 111 100 121] tagent/task/v1/spec:session-task:[115 101 115 115 105 111 110 45 98 111 100 121]], want the framework key alone
+--- FAIL: TestFrameworkReadsStayInTheirRange (0.09s)
+=== RUN   TestSessionIdentityRead
+--- PASS: TestSessionIdentityRead (0.07s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/memory/ledger	0.425s
+=== RUN   TestSessionQueryPreservesAuthorization
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:639	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestSessionQueryPreservesAuthorization521152192/001
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/task_checkpoint.go:133	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:715	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=25µs
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:715	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=81µs
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:715	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=16µs
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:715	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=19µs
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:715	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=19µs
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:1209	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=19µs
+2026-12-07T02:55:11+08:00	[34mINFO[0m	assembly/run.go:2595	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+--- PASS: TestSessionQueryPreservesAuthorization (0.16s)
+PASS
+ok  	github.com/SpellingDragon/tagent/assembly	0.506s
+FAIL
+

@@ -34,6 +34,416 @@ func loadedDurableCommit(ctx context.Context, log durable.FactLog, uncertain tas
 	return d, nil
 }
 
+// TestTasksRestoreFromTheirSourceSession merges independent task accounts instead of keeping only the first session's seat.
+func TestTasksRestoreFromTheirSourceSession(t *testing.T) {
+	ctx := context.Background()
+	commit := NewEmptyDurableCommit(newInvariantFactLog(), nil)
+	for _, addr := range []event.Address{{AgentID: "agent-a", SessionID: "session-a"}, {AgentID: "agent-a", SessionID: "session-b"}} {
+		payload, err := json.Marshal(task.RegistryCheckpoint{Tasks: []task.StatedTask{{
+			TaskID: event.TaskID("task-" + string(addr.SessionID)),
+			Spec:   task.Spec{Source: addr}, Status: task.StatusRunning, Revision: 0,
+			Consumed: []task.StatedConsumption{}, Attempts: []task.StatedAttempt{}, Rejected: []task.StatedRefusal{},
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := commit.Seat(ctx, payload, map[string]struct{}{}); err != nil {
+			t.Fatalf("restore the tasks of %v: %v", addr, err)
+		}
+	}
+	if got := len(commit.TaskIDs()); got != 2 {
+		t.Fatalf("the account holds %d source-session task(s), want both independent tasks", got)
+	}
+}
+
+// TestDeclareRefusesADeclarationWithoutASource pins the refusal of a declaration the task manager could not slice.
+//   - an agent-only, a session-only and an absent source are each refused by name
+//   - no key is staged for a refused declaration, so the log holds no material a boot could slice into a guessed session
+//   - consumer: DurableCommit.Declare, the write the registry admission runs before it commits an admission
+//
+// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
+func TestDeclareRefusesADeclarationWithoutASource(t *testing.T) {
+	ctx := context.Background()
+	log := newInvariantFactLog()
+	commit := NewEmptyDurableCommit(log, nil)
+	for _, spec := range []task.Spec{
+		{CallID: "agent-only", Source: event.Address{AgentID: "agent-a"}},
+		{CallID: "session-only", Source: event.Address{SessionID: "session-a"}},
+		{CallID: "no-source"},
+	} {
+		taskID := event.TaskID("task-" + event.TaskID(spec.CallID))
+		if err := commit.Declare(ctx, taskID, spec); !errors.Is(err, ErrSpecSourceMissing) {
+			t.Fatalf("declare %s with the source %+v = %v, want the refusal %v", taskID, spec.Source, err, ErrSpecSourceMissing)
+		}
+	}
+	if staged := len(log.staged) + len(log.barrier); staged != 0 {
+		t.Fatalf("the refused declarations staged %d key(s), want none: a declaration with no complete source lands in no range", staged)
+	}
+}
+
+// taskReadValueBound is the values one steady read of a task by identity may read:
+// the framework index entry of the task, the admission key of the session it names
+// and the one fact of its chain. The read never pays a value of a session beside
+// that one, so the bound is the read and not a survey of the store.
+const taskReadValueBound = 3
+
+// seedSessionTasks writes one declared, committed task into each of count sessions
+// of a fresh journal root, and answers the root's config beside the task of every
+// session in the order the sessions were written.
+func seedSessionTasks(t *testing.T, ctx context.Context, count int) (ledger.StorageConfig, []event.TaskID) {
+	t.Helper()
+	cfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: t.TempDir(), WriteRights: true}
+	tier, err := ledger.OpenTier(ctx, cfg)
+	if err != nil {
+		t.Fatalf("open the journal root of %d session(s): %v", count, err)
+	}
+	commit := NewEmptyDurableCommit(ledger.TierFactLog(tier), nil)
+	ids := make([]event.TaskID, 0, count)
+	for at := 0; at < count; at++ {
+		taskID := event.TaskID(fmt.Sprintf("task-session-%02d", at))
+		spec := seededSpec(fmt.Sprintf("session-%02d", at))
+		if !spec.Source.IsComplete() {
+			t.Fatalf("the fixture session %d states no complete source: %+v", at, spec.Source)
+		}
+		if err := commit.Declare(ctx, taskID, spec); err != nil {
+			t.Fatalf("declare the task %s of session %d: %v", taskID, at, err)
+		}
+		if result, err := commit.Commit(ctx, invariantRecord(taskID, 0, task.StatusRunning)); err != nil || result != task.CommitCommitted {
+			t.Fatalf("commit the task %s of session %d = (%v, %v), want a committed record", taskID, at, result, err)
+		}
+		ids = append(ids, taskID)
+	}
+	if err := tier.Close(); err != nil {
+		t.Fatalf("close the seeded journal root: %v", err)
+	}
+	return cfg, ids
+}
+
+// steadyTaskReadCost is what one steady read of one task by identity paid: the
+// values the engine read back and the ranges the read bound to.
+type steadyTaskReadCost struct {
+	values int64
+	ranges map[string]int
+}
+
+// steadyTaskRead answers the cost one reopened boot pays to read one task by
+// identity: the engine's own value-read face states the values, and the recorded
+// log states the ranges the read bound to. The read is the one this account makes,
+// so the measure never counts the seed.
+func steadyTaskRead(t *testing.T, ctx context.Context, cfg ledger.StorageConfig, taskID event.TaskID) steadyTaskReadCost {
+	t.Helper()
+	cfg.WriteRights = true
+	tier, err := ledger.OpenTier(ctx, cfg)
+	if err != nil {
+		t.Fatalf("reopen the journal root for the read of %s: %v", taskID, err)
+	}
+	defer func() {
+		if err := tier.Close(); err != nil {
+			t.Fatalf("close the journal root after the read of %s: %v", taskID, err)
+		}
+	}()
+	probe, held := tier.Store.(interface{ ValueReads() int64 })
+	if !held {
+		t.Fatalf("the journal root holds the engine %T, which states no value read measure", tier.Store)
+	}
+	before := probe.ValueReads()
+	log := newScopedReadLog(ledger.TierFactLog(tier))
+	chain, err := NewEmptyDurableCommit(log, nil).Records(ctx, taskID)
+	if err != nil || len(chain) != 1 {
+		t.Fatalf("read the chain of %s = (%d links, %v), want the one fact it committed", taskID, len(chain), err)
+	}
+	scans, gets, _, bound := log.scopedCalls()
+	if len(scans) != 0 || len(gets) != 0 {
+		t.Fatalf("the read of %s made %d cross-range scan(s) and %d cross-range read(s), want the framework index and the source session alone: a cross-range read opens every session the root holds",
+			taskID, len(scans), len(gets))
+	}
+	return steadyTaskReadCost{values: probe.ValueReads() - before, ranges: bound}
+}
+
+// TestTaskLookupDoesNotScanEverySession pins the steady read of one task by identity.
+//   - fixture: two journal roots, one holding 20 sessions and one holding 4, each session a declared task with one fact
+//   - positive: the read binds to the framework index range and to the one session it names, whatever the root holds and whichever session the task is filed in
+//   - positive: the values it pays are the index entry, the admission key and the fact of that one task, the same count in both roots
+//   - mutation: guessing the source by walking every session WAL binds the read to every session and pays a value of each
+//   - the 20-session root then costs five times the 4-session one
+//   - consumer: DurableCommit.Records, the read the registry lookup and the boot fold name a task by
+//
+// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
+func TestTaskLookupDoesNotScanEverySession(t *testing.T) {
+	ctx := context.Background()
+	const wide, narrow = 20, 4
+	wideCfg, wideIDs := seedSessionTasks(t, ctx, wide)
+	narrowCfg, narrowIDs := seedSessionTasks(t, ctx, narrow)
+	readings := []struct {
+		root   string
+		taskID event.TaskID
+		source event.Address
+		cost   steadyTaskReadCost
+	}{
+		{root: fmt.Sprintf("the %d-session root, oldest session", wide), taskID: wideIDs[0], source: seededSpec("session-00").Source,
+			cost: steadyTaskRead(t, ctx, wideCfg, wideIDs[0])},
+		{root: fmt.Sprintf("the %d-session root, newest session", wide), taskID: wideIDs[wide-1], source: seededSpec(fmt.Sprintf("session-%02d", wide-1)).Source,
+			cost: steadyTaskRead(t, ctx, wideCfg, wideIDs[wide-1])},
+		{root: fmt.Sprintf("the %d-session root", narrow), taskID: narrowIDs[narrow-1], source: seededSpec(fmt.Sprintf("session-%02d", narrow-1)).Source,
+			cost: steadyTaskRead(t, ctx, narrowCfg, narrowIDs[narrow-1])},
+	}
+	for _, reading := range readings {
+		if reading.cost.values > taskReadValueBound {
+			t.Fatalf("the read of %s in %s paid %d value(s), want at most the %d of the index entry, the admission key and the one fact: a read that pays a session per session is the walk this bound forbids",
+				reading.taskID, reading.root, reading.cost.values, taskReadValueBound)
+		}
+		want := map[string]bool{durable.Framework().String(): true, durable.Session(reading.source).String(): true}
+		if len(reading.cost.ranges) != len(want) {
+			t.Fatalf("the read of %s in %s bound to the ranges %v, want the framework index and the one source session %s",
+				reading.taskID, reading.root, reading.cost.ranges, reading.source)
+		}
+		for scope := range want {
+			if reading.cost.ranges[scope] == 0 {
+				t.Fatalf("the read of %s in %s bound to %v, want the range %s read beside the other",
+					reading.taskID, reading.root, reading.cost.ranges, scope)
+			}
+		}
+	}
+	if readings[0].cost.values != readings[1].cost.values {
+		t.Fatalf("the read paid %d value(s) in the oldest session and %d in the newest of one root, want the same read: a count that follows the session it matches is a walk that stopped at it",
+			readings[0].cost.values, readings[1].cost.values)
+	}
+	if readings[1].cost.values != readings[2].cost.values {
+		t.Fatalf("the read paid %d value(s) over %d sessions and %d over %d, want the same read: the count grows with the sessions the root holds",
+			readings[1].cost.values, wide, readings[2].cost.values, narrow)
+	}
+}
+
+// scopedReadLog records the reads and writes one account stages through it and
+// forwards the range binding the log behind it states, so a check reads the calls
+// made outside any range apart from the ranges a bound face answered.
+type scopedReadLog struct {
+	inner  durable.FactLog
+	scoped scopedFactLog
+	mu     sync.Mutex
+	scans  []string
+	gets   []string
+	puts   []string
+	bound  map[string]int
+}
+
+// newScopedReadLog wraps one fact log with the record of its calls.
+func newScopedReadLog(inner durable.FactLog) *scopedReadLog {
+	scoped, _ := inner.(scopedFactLog)
+	return &scopedReadLog{inner: inner, scoped: scoped, bound: map[string]int{}}
+}
+
+// Put records the key and stages it through the log.
+func (l *scopedReadLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
+	l.mu.Lock()
+	l.puts = append(l.puts, key)
+	l.mu.Unlock()
+	return l.inner.Put(ctx, scope, key, value)
+}
+
+// Sync completes the barrier of the log.
+func (l *scopedReadLog) Sync(ctx context.Context) error { return l.inner.Sync(ctx) }
+
+// Scan records the prefix of the cross-range scan and forwards it.
+func (l *scopedReadLog) Scan(ctx context.Context, prefix string) (map[string][]byte, error) {
+	l.mu.Lock()
+	l.scans = append(l.scans, prefix)
+	l.mu.Unlock()
+	return l.inner.Scan(ctx, prefix)
+}
+
+// Get records the cross-range point read and forwards it.
+func (l *scopedReadLog) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	l.mu.Lock()
+	l.gets = append(l.gets, key)
+	l.mu.Unlock()
+	reader, states := l.inner.(pointReadLog)
+	if !states {
+		return nil, false, fmt.Errorf("the fixture log states no point read of %s", key)
+	}
+	return reader.Get(ctx, key)
+}
+
+// In answers the log's face bound to one range, recorded once a read of that range
+// runs so a check tells a read of one range from a read across every range.
+func (l *scopedReadLog) In(scope durable.Scope) durable.FactLog {
+	if l.scoped == nil {
+		return l
+	}
+	return &boundReadLog{log: l, inner: l.scoped.In(scope), scope: scope}
+}
+
+// noteBound files one read of one range.
+func (l *scopedReadLog) noteBound(scope durable.Scope) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.bound[scope.String()]++
+}
+
+// scopedCalls answers the calls one phase made, in order, beside the ranges a read
+// bound to and how often.
+func (l *scopedReadLog) scopedCalls() (scans, gets, puts []string, bound map[string]int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ranges := make(map[string]int, len(l.bound))
+	for scope, count := range l.bound {
+		ranges[scope] = count
+	}
+	return append([]string(nil), l.scans...), append([]string(nil), l.gets...),
+		append([]string(nil), l.puts...), ranges
+}
+
+// boundReadLog is one range's face of a recorded log: every read it answers is
+// filed under that range, and none of them reaches another range.
+type boundReadLog struct {
+	log   *scopedReadLog
+	inner durable.FactLog
+	scope durable.Scope
+}
+
+// Put stages one key through the bound face.
+func (b *boundReadLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
+	return b.inner.Put(ctx, scope, key, value)
+}
+
+// Sync completes the barrier of the bound face.
+func (b *boundReadLog) Sync(ctx context.Context) error { return b.inner.Sync(ctx) }
+
+// Scan answers the prefix of this one range and files the read.
+func (b *boundReadLog) Scan(ctx context.Context, prefix string) (map[string][]byte, error) {
+	b.log.noteBound(b.scope)
+	return b.inner.Scan(ctx, prefix)
+}
+
+// Get answers one key of this one range and files the read.
+func (b *boundReadLog) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	reader, states := b.inner.(pointReadLog)
+	if !states {
+		return nil, false, fmt.Errorf("the fixture bound face states no point read of %s", key)
+	}
+	b.log.noteBound(b.scope)
+	return reader.Get(ctx, key)
+}
+
+// TestTaskSourceIndexSurvivesHalfFailure pins the two phases of a registration and the repair a read pays between them.
+//   - fixture: a declaration whose session batch landed while the framework index batch was refused, so the root holds the declaration and no source entry
+//   - positive: the first read of the task in a fresh account pays the named repair scan, answers the chain the declaration names and writes the index entry back
+//   - positive: the second read in a fresh account opens the source session alone — no cross-range scan — so the repair is not the default read path
+//   - positive: an index entry naming a session that states nothing of the task is stale, and the read repairs it from the declaration the scan finds
+//   - mutation: a repair that writes no entry, or a second read that scans anyway, makes the second read pay the scan the index exists to spare
+//   - consumer: DurableCommit.Records, the read the registry lookup and the boot fold name a task by
+//
+// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
+func TestTaskSourceIndexSurvivesHalfFailure(t *testing.T) {
+	ctx := context.Background()
+	taskID := event.TaskID("task-half-failure")
+	spec := seededSpec("half-failure")
+	cfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: t.TempDir(), WriteRights: true}
+	tier, err := ledger.OpenTier(ctx, cfg)
+	if err != nil {
+		t.Fatalf("open the journal root of the half failure: %v", err)
+	}
+	refusing := &refusingIndexLog{FactLog: ledger.TierFactLog(tier)}
+	writing := NewEmptyDurableCommit(refusing, nil)
+	if err := writing.Declare(ctx, taskID, spec); err != nil {
+		t.Fatalf("declare the task beside a refused index batch: %v", err)
+	}
+	if !refusing.refusedIndex() {
+		t.Fatal("the declaration staged no index batch, so the fixture proves no half failure")
+	}
+	if result, err := writing.Commit(ctx, invariantRecord(taskID, 0, task.StatusRunning)); err != nil || result != task.CommitCommitted {
+		t.Fatalf("commit the one fact of the task = (%v, %v), want a committed record", result, err)
+	}
+	if err := tier.Close(); err != nil {
+		t.Fatalf("close the half-failed root: %v", err)
+	}
+
+	reopened, err := ledger.OpenTier(ctx, cfg)
+	if err != nil {
+		t.Fatalf("reopen the half-failed root: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Fatalf("close the reopened half-failed root: %v", err)
+		}
+	})
+
+	repairing := newScopedReadLog(ledger.TierFactLog(reopened))
+	if _, err := NewEmptyDurableCommit(repairing, nil).Records(ctx, taskID); err != nil {
+		t.Fatalf("read the task through the named repair: %v", err)
+	}
+	scans, _, puts, _ := repairing.scopedCalls()
+	if len(scans) != 1 || scans[0] != specPrefix+string(taskID) {
+		t.Fatalf("the first read scanned %v, want the one named repair scan of the declaration family %q", scans, specPrefix+string(taskID))
+	}
+	indexKey := sourcePrefix + string(taskID)
+	if len(puts) != 1 || puts[0] != indexKey {
+		t.Fatalf("the repair wrote %v, want the one source index entry %q it read the declaration for", puts, indexKey)
+	}
+
+	steady := newScopedReadLog(ledger.TierFactLog(reopened))
+	chain, err := NewEmptyDurableCommit(steady, nil).Records(ctx, taskID)
+	if err != nil {
+		t.Fatalf("read the task past the repaired index: %v", err)
+	}
+	if len(chain) != 1 {
+		t.Fatalf("the task past the repaired index carries %d link(s), want the one fact it committed", len(chain))
+	}
+	if scans, _, _, _ := steady.scopedCalls(); len(scans) != 0 {
+		t.Fatalf("the second read scanned %v, want no cross-range scan: the index the repair wrote answers the source, and a scan here is the cost the index exists to spare", scans)
+	}
+
+	staleAddr := event.Address{AgentID: "agent-a", SessionID: "session-half-failure-stale"}
+	staleBody, err := json.Marshal(staleAddr)
+	if err != nil {
+		t.Fatalf("state the stale source entry: %v", err)
+	}
+	if err := ledger.TierFactLog(reopened).Put(ctx, durable.Framework(), indexKey, staleBody); err != nil {
+		t.Fatalf("file the stale source entry: %v", err)
+	}
+	if err := ledger.TierFactLog(reopened).Sync(ctx); err != nil {
+		t.Fatalf("complete the stale source entry: %v", err)
+	}
+	repaired := newScopedReadLog(ledger.TierFactLog(reopened))
+	if _, err := NewEmptyDurableCommit(repaired, nil).Records(ctx, taskID); err != nil {
+		t.Fatalf("read the task past a stale index entry: %v", err)
+	}
+	scans, _, puts, _ = repaired.scopedCalls()
+	if len(scans) != 1 {
+		t.Fatalf("the read past a stale entry scanned %v, want the one repair scan of the declaration family", scans)
+	}
+	if len(puts) != 1 || puts[0] != indexKey {
+		t.Fatalf("the read past a stale entry wrote %v, want the one source index entry it repaired", puts)
+	}
+}
+
+// refusingIndexLog refuses the framework batch a registration stages its derived
+// source index in, and forwards every other call, so a fixture states the half
+// failure between the two batches of one declaration.
+type refusingIndexLog struct {
+	durable.FactLog
+	mu      sync.Mutex
+	refused bool
+}
+
+// Put refuses one source index key and stages every other key.
+func (l *refusingIndexLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
+	if strings.HasPrefix(key, sourcePrefix) {
+		l.mu.Lock()
+		l.refused = true
+		l.mu.Unlock()
+		return errors.New("state: the fixture refused the source index batch")
+	}
+	return l.FactLog.Put(ctx, scope, key, value)
+}
+
+// refusedIndex reports whether one source index batch was refused.
+func (l *refusingIndexLog) refusedIndex() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.refused
+}
+
 // TestDurableFactChainInvariants pins the fact chain's idempotency and the single advance of a delivery.
 // - a repeated mutation identity stores one fact and leaves every delivery where it was
 // - one mutation identity beside other content, and a record expecting another revision, are refused by name
@@ -707,7 +1117,7 @@ func newInvariantFactLog() *invariantFactLog {
 }
 
 // Put stages one pair without claiming it durable.
-func (l *invariantFactLog) Put(_ context.Context, key string, value []byte) error {
+func (l *invariantFactLog) Put(_ context.Context, scope durable.Scope, key string, value []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.failPut != nil {
@@ -998,11 +1408,11 @@ type countingFactLog struct {
 }
 
 // Put stages one pair and counts it.
-func (l *countingFactLog) Put(ctx context.Context, key string, value []byte) error {
+func (l *countingFactLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
 	l.mu.Lock()
 	l.puts++
 	l.mu.Unlock()
-	return l.FactLog.Put(ctx, key, value)
+	return l.FactLog.Put(ctx, scope, key, value)
 }
 
 // writes reports how many pairs were staged.
@@ -1148,7 +1558,7 @@ func TestUnreadableAttemptRefusesTheDriveByIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open the commit: %v", err)
 		}
-		if err := log.Put(ctx, attemptKey(notice), body); err != nil {
+		if err := log.Put(ctx, durable.Session(invariantAddress), attemptKey(notice), body); err != nil {
 			t.Fatalf("stage the attempt record: %v", err)
 		}
 		if err := log.Sync(ctx); err != nil {
@@ -1167,7 +1577,7 @@ func TestUnreadableAttemptRefusesTheDriveByIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open the commit: %v", err)
 		}
-		if err := log.Put(ctx, attemptKey(notice), []byte("this is not an attempt record")); err != nil {
+		if err := log.Put(ctx, durable.Session(invariantAddress), attemptKey(notice), []byte("this is not an attempt record")); err != nil {
 			t.Fatalf("stage the unreadable record: %v", err)
 		}
 		if err := log.Sync(ctx); err != nil {
@@ -1189,7 +1599,7 @@ func TestUnreadableAttemptRefusesTheDriveByIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open the commit: %v", err)
 		}
-		if err := log.Put(ctx, attemptKey(notice), body); err != nil {
+		if err := log.Put(ctx, durable.Session(invariantAddress), attemptKey(notice), body); err != nil {
 			t.Fatalf("stage the attempt record: %v", err)
 		}
 		if err := log.Sync(ctx); err != nil {
@@ -1505,7 +1915,7 @@ func TestLoadScanCounts(t *testing.T) {
 		t.Fatalf("open the first commit: %v", err)
 	}
 	taskID := event.TaskID("task-load-scan")
-	if err := first.Declare(ctx, taskID, task.Spec{}); err != nil {
+	if err := first.Declare(ctx, taskID, invariantSpec()); err != nil {
 		t.Fatalf("declare the admission material: %v", err)
 	}
 	record := invariantRecord(taskID, 0, task.StatusRunning, invariantNotice(taskID, 1))
@@ -1568,8 +1978,8 @@ type selectiveScanLog struct {
 }
 
 // Put stages one pair on the inner log.
-func (l *selectiveScanLog) Put(ctx context.Context, key string, value []byte) error {
-	return l.inner.Put(ctx, key, value)
+func (l *selectiveScanLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
+	return l.inner.Put(ctx, scope, key, value)
 }
 
 // Get forwards one key's point read to the inner log.
@@ -1859,7 +2269,7 @@ func TestDurableLoadRefusesAMismatchedReceiptIdentity(t *testing.T) {
 	log := newInvariantFactLog()
 	taskID := event.TaskID("task-seat-mismatched")
 	other := event.TaskID("task-seat-other")
-	if err := NewEmptyDurableCommit(log, nil).Declare(ctx, taskID, task.Spec{CallID: "call-seat"}); err != nil {
+	if err := NewEmptyDurableCommit(log, nil).Declare(ctx, taskID, task.Spec{CallID: "call-seat", Source: invariantAddress}); err != nil {
 		t.Fatalf("declare the admission material: %v", err)
 	}
 	notice := invariantNotice(taskID, 1)

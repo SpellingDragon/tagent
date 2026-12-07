@@ -1,0 +1,18 @@
+--- a/assembly/checkpoint.go
++++ b/assembly/checkpoint.go
+@@ -494,13 +494,11 @@
+ 		return "", false, nil
+ 	}
+ 	checkpoint, err := event.CheckpointFor(offset, slices)
+-	if err != nil {
+-		return "", false, err
+-	}
+-	key, err := event.CheckpointSessionKey(addr, offset, slices)
+ 	if err != nil {
+ 		return "", false, err
+ 	}
++	partition := memory.PartitionIDFromName(string(addr.AgentID))
++	key := event.EventID(event.CheckpointKey(partition, offset[partition]))
+ 	checkpoint.Key = string(key)
+ 	evt := checkpointEventOf(checkpoint, addr)
+ 	if _, err := r.commitFactChecked(ctx, evt); err != nil {

@@ -205,13 +205,6 @@ type Host struct {
 	// framework checkpoint, so the boot reads only the facts that landed past
 	// that checkpoint's cut instead of the whole chain of settlements.
 	restoredDelivery bool
-	// deliveryPins names the settlement fact kept hot for every obligation that
-	// still owes something, so settling it releases the pin of the fact it
-	// replaces. The facts themselves carry the pins on the run's window. It is
-	// one table and not a slice of each chain: a pin is named by the obligation
-	// it belongs to, and the account of a chain reaches the pins of its own
-	// obligations through them, so no cut scans the pins of another chain.
-	deliveryPins map[string]event.EventID
 	// deliveryClaims names the obligations one live path of this process already
 	// claimed to deliver, so the closed segment, the hand-off and the retry
 	// consumer never send one obligation twice at the same time. It is the
@@ -223,6 +216,14 @@ type Host struct {
 	// and stopped by the host close; it never listens to commits, because its
 	// timing is the state machine's own clock.
 	retries *deliveryConsumer
+	// restoredRedrives names the redrives a restored delivery slice states and no
+	// attempt has been made for yet: the identity beside the delivery to send again
+	// and the attempt the process before this one stopped at. The slice landing
+	// records them because the host is not open for service while the boot restores
+	// its slices, and the boot's completion point drives them — a redrive started
+	// from the landing would reach the channel before the recovery it travels with
+	// had finished.
+	restoredRedrives map[string]deliverySliceRetry
 	// deliveryBackoff is the wait before the k-th retry of one obligation; zero
 	// reads the family constant. It is the one dial a check shortens to run the
 	// exhaustion path without waiting the production sequence out.
@@ -841,6 +842,7 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 		userTurns:     map[event.Address]int{},
 	}
 	trace("host built")
+	run.loop.SetDeliveryPending(host.deliveryPending)
 	if err := host.registerDeliverySlice(); err != nil {
 		cancel()
 		return nil, host.abortBoot(err)

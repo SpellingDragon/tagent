@@ -159,6 +159,7 @@ func TestCompressionJudgmentDoesNotExecuteTwiceAcrossCheckpoint(t *testing.T) {
 // - the next commit of that chain executes it and files its product
 // - each judgment answers at most one product however many commits follow
 // - a restart over a chain whose judgments are answered offers none (negative)
+// - the cut of a still chain is held still, so the products this test files are read from the active WAL and not from the history log
 //
 // 契约: docs/wiki/agent/execution-generations.md#reentry-resolution
 func TestRestartExecutesTheChainJudgmentOnce(t *testing.T) {
@@ -196,6 +197,7 @@ func TestRestartExecutesTheChainJudgmentOnce(t *testing.T) {
 	if count := countFoldProducts(t, ctx, restarted); count != 0 {
 		t.Fatalf("the restarted run filed %d product(s) before any commit, want the judgments pending", count)
 	}
+	restarted.stopCheckpointFiler()
 
 	commitWindowFact(t, ctx, restarted, addr, windowEvent(addr, "j1-in", "inv-judgment", "the commit that executes the pending judgment", event.TypeExternalInput))
 	products := productsByRequest(t, ctx, restarted)
@@ -228,6 +230,7 @@ func TestRestartExecutesTheChainJudgmentOnce(t *testing.T) {
 	cleanStorage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: cleanRoot})
 	cleanAddr := event.Address{AgentID: "agent-a", SessionID: "session-answered-judgments"}
 	clean := windowChainRun(t, ctx, cleanStorage)
+	clean.stopCheckpointFiler()
 	commitWindowTurns(t, ctx, clean, cleanAddr, 12)
 	if count := countFoldProducts(t, ctx, clean); count == 0 {
 		t.Fatal("the answered chain filed no product, so the negative proves nothing")

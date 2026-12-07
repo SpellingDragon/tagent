@@ -157,7 +157,7 @@ bash scripts/gates/test_race_check.sh                       # race 门分类器�
 
 ### B. pre-release：不承诺迁移
 
-README 与 CONTRIBUTING 明示"pre-release 姿态，无迁移承诺"（无版本上限；`v0.4.0`/`v0.5.0` 的 tag 同样不附带迁移承诺）。已发生的先例：旧单文件快照 `kv.json` 不迁移——存在即忽略、报一次、冷启动重建。**结论：升级前读 Breaking Changes，不要假设数据/配置/API 兼容。** 存储根的既有数据另有一条硬前置：本构建只读 `<root>/kv/journal.log`（声明了归档时另读 `archive_root` 下的段，见 [F](#storage-fold-prerequisite) 第 5 条），带 `cold/kv/journal.log` 的根会缺一部分历史且**缺得静默**（按身份读答不存在），升级前须由操作方折回新根——命令与四个前置条件见本节 [F](#storage-fold-prerequisite)。已归档根的升级/回滚边界见 [升级/回滚演练口径](upgrade-rollback-drill.md)：归档根只有一个键 `archive_root`（缺省 `<path>.archive`），受支持的回退是保留该声明（由仍认它的构建继续服务归档键）或离线折回/前向修复；把归档根指到别处、或退回不认该键的构建，归档键按身份读成不存在，属不支持的回退形态，演练须记下哪些键因此读不到。另有一条与归档无关的回退前置：退回的旧构建读到多 agent 共享 session 的旧 framework 切面时，压缩切片的 agent 归属多义，它以 `ErrCheckpointUnreadable` 具名拒 boot——保留数据、隔离那枚切面后全量重放，不猜 agent，处置见同一篇演练口径。
+README 与 CONTRIBUTING 明示"pre-release 姿态，无迁移承诺"（无版本上限；`v0.4.0`/`v0.5.0` 的 tag 同样不附带迁移承诺）。已发生的先例：旧单文件快照 `kv.json` 不迁移——存在即忽略、报一次、冷启动重建。**结论：升级前读 Breaking Changes，不要假设数据/配置/API 兼容。** 存储根另有一条硬前置：本构建只服务新会话布局（每会话一份活动 WAL 与历史日志，框架范围一份独立 WAL），根下带旧共享日志 `kv/`、封段目录 `journal/segments/` 或分片快照时以 `ErrJournalLegacyLayout` **具名拒开**——不迁移、不清空、不双写，升级须把 `path` 指到新目录并清空旧数据，自查命令与四个前置条件见本节 [F](#storage-root-prerequisite)。退回旧构建的边界见 [升级/回滚演练口径](upgrade-rollback-drill.md)：旧构建读到本变更写下的会话切点时，压缩切片的 agent 归属多义，它以 `ErrCheckpointUnreadable` 具名拒 boot——保留数据、隔离那枚切面后重建，不猜 agent。
 
 ### C. 资源门清单（哪些测试要真东西）
 
@@ -242,19 +242,25 @@ defer clean(ctx)
 - **可复跑**：`go test ./runtime/agent ./features/evolution/governance ./runtime/state -run 'Observation' -count=1` 验三个机制（委派、审批、持久化）与事件消费面各一条输出断言与一条失败不阻断断言；消费者锚 `go test ./tests/integration/history ./tests/integration/execution -run 'Observation' -count=1` 走真实路径（委派受理与落定、重启折叠）读观测行；环境块计数锚 `go test ./tests/integration/host -run 'EnvironmentBlockGenerationIsObserved' -count=1`。压缩请求没有专用观察行，断言面只到 `telemetry.LogObserver` 的通用事实行。
 - **运行时内存观测面**（`oom-bounded-capture-and-storm-fuse`）：host face 提供 `/debug/pprof/{heap,goroutine,allocs}`（同 face 凭据门，仅回环）；`TAGENT_GCTRACE=1` 合并进 GODEBUG（子进程继承；对已启动进程库内不生效，Boot 打边界提示）。锚：`go test ./tests/integration/execution -run '^TestDebugPprofServesHeap$|^TestGCTraceSwitchStatesItsBoundary$' -count=1`。
 
-### F. 存储面升级前置：带 `cold/` 目录的根必须先折回新根 <a id="storage-fold-prerequisite"></a>
+### F. 存储根升级前置：旧共享根必须清空，本构建只服务新会话布局 <a id="storage-root-prerequisite"></a>
 
-1. **折回命令**：`go run ./scripts/fold-cold-root -source <旧根> -root <新根>`，**默认干跑**（只报待折键数与留下的键，零写入）；加 `-restore` 才把事实写进 `-root` 指定的新根。`-source` 与 `-root` 拒绝指向同一目录（否则写权开档会先重建源根）。拒绝语义与写后自校验的细节见 `docs/wiki/memory/memory-architecture.md#local-file-kv`。
-2. **源根只读且必须离线**：脚本对每个日志只做复制，源根一字节不动；**所有日志在读到任何一字节之前先逐个盖戳（长度＋修改时间），全部读完后陈述一次，报告可切换之前再陈述一次**，任一戳变动即具名拒绝（`ErrMigrateSourceUnchanged`，并点名移动的那个日志文件），故两次源读取不会被包装成一份"在线一致快照"，**不要对正在运行的实例折回**。
-3. **`file` 档根无事实可折**：`file` 档引擎每次调用只落一个键，对一条事实的三键批次答 `ErrBatchNotAtomic`——整批零落地、一个键都不留（`StoreCapabilities.AtomicBatch` 声明同一限度），故它从未产生可折的键集；脚本对这类根按「源根没有 `kv/journal.log`」具名拒绝（`ErrSourceUnstated`）。同理，目标根必须是 `journal` 档（或 `memory` 档以外可供本构建读的形态）。
-4. **目标根须空，且一根一写者**：目标根已有键即拒；`-restore` 声明的写权由内核 flock 独占，同一根上另一个写者存在时以 `ErrRootWriteLocked` 具名拒绝——**运行中的实例持有该根时，`fold-cold-root -restore` 以此名失败**（`recover-kv` 为纯只读校验，不取写权，可挨着在跑的实例读；`-restore` 仅属 `fold-cold-root`），两个写者不会在同一槽位上各提交一次。写完后脚本经**新开引擎**逐身份回读原字节与提交序自校验，不等即非零退出。**半成品不被报告为可切换**：某个批次被日志自身的帧上界拒（`ErrJournalFrameTooLarge`）或回读不等时，stdout 不出现 `read back by identity` 那行，源根不上电、不切换，已落的部分根**既不删除也不覆盖**——再跑一次即以 `ErrMigrateTargetNotEmpty` 具名拒绝，须由操作方先移除该根再折。可复跑：`go test ./scripts/fold-cold-root -run '^(TestOfflineConversionPreservesEveryFact|TestSourceChangeRefusesConversion|TestPartialTargetIsNotReportedReady)$' -count=10 -v`（逐身份/字节/提交序相等、源变化具名拒绝、半成品不报 ready 三条锚）。
-5. **磁盘增长：checkpoint 提交封段，归档侧不回收**：一次 checkpoint 提交封段并在同一次提交里把除最新封段外全部搬进归档根，所以热窗恒为「一个封段＋开段」（`TestCheckpointBatchSealsWithoutBudget`、`TestArchiveMovesAllButNewestSealedInterval`）；**从未提交过 checkpoint 的根不封段，热卷随历史增长**，不要把「有界」说成无条件，也没有字节或年龄键可声明。归档目录只增不减，没有回收或重写；压实（把仍持有的键重写成新日志再原子换入）仍没有实现。**运维检查**：① 切点由事实触发——折叠判定与折叠产物落链各请求一次会话切面，进程关闭落一枚 run 级收尾；没有按时钟或提交计数的节奏常量，所以「为什么还没封段」的答案总是「这条链没触发过切面」。② 维护被在飞走查挡住时，checkpoint 批返回 `ErrCommitUncertain`（值已发布、该批欠的热窗未兑现），其后普通 Commit 以具名 `ErrArchiveMaintenancePending` 拒绝；两者都不是终局故障，走查结束即自行完成，`ErrJournalMaintenanceFailed` 才是关闭并重开档的信号。③ 跨档读遇 `ErrArchiveMissing`（manifest 陈述而段／索引的最终名与暂存副本均不在，或记录不在）或 `ErrArchiveCorrupt`（字节不过 digest）一律原样上报，禁止吞成「不存在」或重试到成功；manifest 双槽皆无且段目录无最终名制品才读成空归档（键答不存在）；manifest 全丢而段目录有最终名段/段索引，或有效 manifest 未陈述某个最终名制品，则拒 `ErrArchiveCorrupt`（不判空归档、不删该名文件）。稳态开档不预扫归档；崩溃残留仍有热副本或待收缩前缀时，删除最后良好副本前只对对应本代段／索引补验摘要，所以开档前先确认归档卷已挂载、`manifest.a`/`manifest.b` 在场。④ boot 报 `ErrCheckpointUnreadable` 时按[升级/回滚演练口径](upgrade-rollback-drill.md)处置：具名拒 boot、保留数据，隔离那枚 checkpoint 后全量重放。
+1. **布局**：`journal` 档的一个根持有三样东西——根自己的日志 `<root>/journal/journal.log`、每个提交过事实的完整 `(agent, session)` 一份 `<root>/sessions/<agent>/<session>/journal.log` 与其同目录的 `history.log`、以及框架范围 `<root>/framework/framework.log`。
+2. **旧共享根被具名拒开**：根下存在 `<root>/kv/`（一份日志装下所有会话的旧布局）、`journal/segments/`（封段布局）或 `journal/shard_*.json` 时，开档以 `ErrJournalLegacyLayout` 拒绝。**本构建不迁移、不清空、不双写，也不把它当空根**：拒绝的就是原目录本身，写它的旧构建仍能读它。
+3. **升级动作**：把配置里的 `path` 指到一个**新目录**，旧目录留在原地由操作方自行清空。`archive_root` 配置键已删除——声明它会被严格解码以 `ErrUnknownConfigKey` 拒启动，须先从部署配置里删掉；同理不再有 `hot_log_max_bytes`／`archive_max_age` 这类保留旋钮。
+4. **已删除的工具与假设**：原在 `scripts/` 下的三个命令 `fold-cold-root`、`migrate-kv`、`recover-kv` 连同 `cold/` 折回、分片搬迁与归档校验面一并删除。运维脚本里对 `kv/journal.log`、`segments/seg-*.log`、`manifest.a`／`manifest.b`、`<path>.archive` 的假设均已失效。
+5. **自查命令**（有输出即需处置）：
 
----
-
-## 八、文档分区方案（只做方案，不动本体）
-
-本节只登记方案与边界，**不迁移任何文件**。触发原因：`docs` 面 182 篇里混着生成面、历史快照、长期事实、工作笔记四类，读者无法从路径判断"这篇何时过期、能不能改"。
+```sh
+# 部署配置里还有没有已删除的键（有输出即拒启动）
+grep -rn "archive_root\|hot_log_max_bytes\|archive_max_age" <配置目录>   # 命中即已删除键的残留声明
+# 目标根是不是旧布局（有输出即会被 ErrJournalLegacyLayout 拒开）
+ls -d <root>/kv <root>/journal/segments 2>/dev/null; ls <root>/journal/shard_*.json 2>/dev/null
+# 目标根是否已是新布局
+ls -d <root>/journal <root>/sessions <root>/framework 2>/dev/null
+# 仓内与运维脚本是否还在引用已删除的工具
+grep -rn "fold-cold-root\|migrate-kv\|recover-kv" <脚本目录>
+```
+6. **磁盘增长**：会话 WAL 的保留量按该会话的有效事件、消费者状态与增量计量（口径见 `docs/wiki/memory/memory-architecture.md#local-file-kv`）；活动 WAL 只收不再有效的记录，历史日志只追加、没有回收或重写，所以**总字节随历史增长**——MUST NOT 把「固定答案下的读数不随无关历史增长」读成「总增长有界」。没有字节、年龄或代数旋钮，也没有维护延迟旋钮。**运维检查**：① 切点由事实触发——折叠判定与折叠产物落链各请求一次会话切面，进程关闭落一枚 run 级收尾，没有按时钟或提交计数的节奏常量，所以「为什么还没轮转」的答案总是「这条链没触发过切面」；② WAL 替换失败报具名 `ErrCommitUncertain`（未命名耐久结局）或 `ErrJournalMaintenanceFailed`（关闭并重开档的信号），已落值保持可读；③ 跨代读遇 `ErrArchiveMissing`（该会话陈述了而文件或记录不在）或 `ErrArchiveCorrupt`（字节、摘要、归属、索引或条目不符）一律原样上报，禁止吞成「不存在」或重试到成功；④ boot 报 `ErrCheckpointUnreadable` 时按[升级/回滚演练口径](upgrade-rollback-drill.md)处置：具名拒 boot、保留数据，隔离那枚 checkpoint 后重建。
 
 ### 8.1 现状统计（命令 + 实测值，2026-11-04）
 

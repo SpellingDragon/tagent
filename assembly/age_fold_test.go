@@ -480,6 +480,7 @@ func addressFoldNotice(addr event.Address, inv event.InvocationID, notice task.N
 // - the recovered judgments state no window: the cut records the judgment, not the declaration behind it
 // - a recovery whose declaration still folds the material answers each judgment with the one product it names
 // - negative: a recovery whose declaration names no product over that material leaves every judgment owed
+// - the cut of a still chain is held still, so the products this fixture files are read from the active WAL and not from the history log
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped(t *testing.T) {
@@ -507,6 +508,7 @@ func TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped(t *testing.T) {
 				recovered.stopCheckpointFiler()
 				_ = recovered.tier.Close()
 			}()
+			recovered.stopCheckpointFiler()
 
 			pending := recovered.compress.pending(addr)
 			if len(pending) != len(judged) {

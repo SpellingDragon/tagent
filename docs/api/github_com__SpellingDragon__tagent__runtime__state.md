@@ -249,6 +249,13 @@ var ErrSpecConflict = errors.New("state: the task's admission material is alread
     ErrSpecConflict reports a declaration that would replace the admission
     material of a task with other content than the material already stored.
 
+var ErrSpecSourceMissing = errors.New("state: the task's admission material names no complete source session")
+    ErrSpecSourceMissing reports a declaration whose Spec.Source names no
+    complete (agent, session) address: the task manager slices a task by the
+    session its admission names, so a declaration stating none owns no slice
+    and is refused by name instead of guessed into the framework range or the
+    session of the caller.
+
 FUNCTIONS
 
 func GenLeaseKey(gen Generation, consumer string) string
@@ -648,7 +655,21 @@ func (d *DurableCommit) Declare(ctx context.Context, taskID event.TaskID, spec t
     of the admission travels inside that material: a restore reads the stamp
     the admission recorded instead of deriving one again. The declaration is
     idempotent for the same content and refuses to replace stored material with
-    other content.
+    other content. It lands in the session the admission names (`Spec.Source`),
+    and an address that names only an agent or only a session is refused by name
+    before any key lands.
+
+    The declaration is committed in two batches, because two consumers read it
+    from two ranges. The first batch stages the declaration in the session it
+    names and completes its barrier, so the task the account admits is the fact
+    its source session holds. The second stages the derived `taskID → Source`
+    index in the framework range and completes a barrier of its own; a failure
+    there leaves the declaration in place and only the index missing, because
+    the index is a cache of the declaration and the read that needs it repairs
+    it. A failure of the first batch reports the undeclared outcome and confirms
+    nothing, so no caller is answered a declaration the session does not hold.
+      - The declaration is durable and the index is its cache: the task is
+        admitted, and the read that needs the source repairs the entry
 
 func (d *DurableCommit) Facts(taskID event.TaskID) []task.CommitRecord
     Facts returns the records the commit stored for one task, in commit order.
@@ -714,9 +735,7 @@ func (d *DurableCommit) Seat(ctx context.Context, stated []byte, tail map[string
     Seat reads the account this commit holds from the tasks one checkpoint
     states beside the records the storage committed past that cut, and states
     it without scanning the durable prefixes of a history those tasks already
-    settled. The read is stated once: a repeated Seat answers nothing,
-    so the framework checkpoint and the session checkpoints of one boot seat one
-    account.
+    settled.
 
       - The covered part is seated from the entries themselves: the admission
         material, the mutation identities a repeat resolves against, the
@@ -725,19 +744,33 @@ func (d *DurableCommit) Seat(ctx context.Context, stated []byte, tail map[string
         durable key of any family and the load does not grow with the tasks the
         storage already settled. A task that finished before the cut states no
         entry, so the account holds no identity of it until a reader names it.
-      - The tail is what `tail` names: the keys the storage committed past the
-        cut, whose tasks are read by their own identity — the admission key,
-        the fact prefix of that task and its three receipt prefixes — so a
-        chain younger than the cut costs its own length and never the history
-        behind it; `tail` beside no cut is nil, and nil is not the empty set,
-        because nil is a storage that states no cut at all.
-      - The fallback reads the whole log: a caller that holds no checkpoint
-        payload beside a storage that states no cut is a boot with no cut to
-        read from, and an entry that states no receipt family is read back
-        from its chain the same way, because a checkpoint written before those
-        families existed cannot state the account of one — reading its missing
-        keys as "no receipt" would owe every consumption it completed a second
-        time.
+      - The increment is what the storage committed past the cut for the tasks
+        the entries name: beside a tail that names keys, each stated task is
+        read by its own identity from the session its declaration names, so a
+        link that landed past the cut folds without reading the chain the entry
+        covers. `tail` is what the storage committed past the cut — the keys the
+        framework index and the facts of younger tasks landed under — and each
+        task it names is read by its own identity in the session the index files
+        it under. A tail that names no key states that nothing landed past the
+        cut, so the entries cost no read at all.
+      - The read is per session and never per store: an entry states the session
+        its admission named, and the framework index answers the session of a
+        task only the tail named, so one task costs the session it belongs to
+        and the sessions beside it are opened by no read here. A tail task whose
+        index the storage holds none of is resolved by the named repair scan,
+        which is the read that pays the sessions it opens.
+      - `tail` beside no cut is nil, and nil is not the empty set, because nil
+        is a storage that states no cut at all: the account then reads the
+        whole log, which is the boot with no cut to read from. An entry that
+        states no receipt family is read back from its chain the same way,
+        because a checkpoint written before those families existed cannot state
+        the account of one — reading its missing keys as "no receipt" would owe
+        every consumption it completed a second time.
+      - A repeated Seat merges into the account the earlier one seated instead
+        of replacing it: two session checkpoints each state the tasks of
+        their own chain, so the second seat adds its tasks beside the first.
+        A repeated seat of one cut states every task once, because a task
+        identity is stated by the entry and by the record that repeats it.
 
 func (d *DurableCommit) Seated() bool
     Seated reports whether this commit read the account it holds.
@@ -1498,6 +1531,21 @@ type Session struct {
     Session is the state owner's site for one explicit (agent, session) address:
     the mailbox bookkeeping of the site.
 
+type SessionMaterial struct {
+	// Payload is the holder's recoverable state about the chain, as JSON.
+	Payload []byte
+	// RequiredFacts names the committed facts a restore of Payload reads back. The
+	// registry states them in identity order beside the payload; the holder states
+	// each identity once.
+	RequiredFacts []event.EventID
+}
+    SessionMaterial is the state one holder states about one agent session
+    chain: the slice payload it delegates to the framework beside the committed
+    facts a restore of that payload still reads back. RequiredFacts is the
+    holder's own reading of the state it saved — the identities a restart
+    presents or restores from the chain — never a list the framework derives
+    from the payload, which stays the holder's business.
+
 type SettleAttempt struct {
 	// Terminal is the terminal the driven turn ended on, empty while the turn
 	// is in flight.
@@ -1622,21 +1670,40 @@ func (r *StateRegistry) RestoreState(ctx context.Context, slices []event.Checkpo
     name instead of dropped: a checkpoint whose state cannot be restored is not
     a checkpoint this runtime can start from.
 
+func (r *StateRegistry) SessionRequiredFacts(ctx context.Context, addr event.Address) ([]event.EventID, error)
+    SessionRequiredFacts reports the committed facts a restart of one agent
+    session chain still reads back: the read dependencies every mounted holder
+    states beside the material it states about that chain, gathered in identity
+    order. The list is the chain's retention on the fact side — the chain keeps
+    the events its consumers declare they read back and never the ones they
+    already folded into the state they stated — and the framework answers it
+    from the declarations alone: no payload is parsed, so a holder's private
+    wire stays its own business and no reader of the chain learns state the
+    holder did not state.
+
+    A chain whose holders state no material reads nothing back and answers no
+    fact. That is not the same as a chain whose material names no dependency: a
+    holder may state its state without reading one committed fact to restore it.
+
 func (r *StateRegistry) SnapshotSessionState(ctx context.Context, addr event.Address) ([]event.CheckpointSlice, error)
     SnapshotSessionState aggregates the state the mounted holders state about
     one agent session chain, in registration order. A holder that keeps no
     state of a session is asked nothing and states no slice, so the checkpoint
     of one chain is the size of that chain's state and never of the account the
-    run holds beside it. The address is the full one, so two agents sharing a
-    session id state the chain of the agent the cut names and never the other
-    agent's. The same read rules hold as for the whole account: no framework
-    lock is held across the holders' reads, and a holder that refuses to state
-    itself refuses the whole cut by name rather than filing a checkpoint missing
-    its slice. A fact some holder has not applied refuses this cut as it refuses
-    the whole account's: the framework keeps no session measure of its own
-    to scope a refusal by — the holder that refused the fact reads it by the
-    session it is delivered to, the chain by the session that owns it — so the
-    refusal holds every cut until the same identity lands again.
+    run holds beside it. Each holder answers its material — the payload beside
+    the committed facts its restore reads back — and the slice states both,
+    so the retention of the chain reads which events still serve this cut
+    instead of guessing from the payload. The address is the full one, so two
+    agents sharing a session id state the chain of the agent the cut names and
+    never the other agent's. The same read rules hold as for the whole account:
+    no framework lock is held across the holders' reads, and a holder that
+    refuses to state itself refuses the whole cut by name rather than filing
+    a checkpoint missing its slice. A fact some holder has not applied refuses
+    this cut as it refuses the whole account's: the framework keeps no session
+    measure of its own to scope a refusal by — the holder that refused the
+    fact reads it by the session it is delivered to, the chain by the session
+    that owns it — so the refusal holds every cut until the same identity lands
+    again.
 
 func (r *StateRegistry) SnapshotState(ctx context.Context) ([]event.CheckpointSlice, error)
     SnapshotState aggregates the state of every mounted holder in registration

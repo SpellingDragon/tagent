@@ -1,0 +1,10 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./memory/ledger -run "^TestSessionCommitFailureIsAtomic$|^TestSessionWALRejectsLegacyRoot$" -count=1 -json -timeout=300s 2>&1
+{"Time": "2026-12-05T19:16:54.739426+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionCommitFailureIsAtomic", "Output": "    atomic_store_test.go:444: a fresh view exposed the partial event family {Key:atomic-event PartitionID:1 WindowTS:1 Seq:1 Body:[101 118 101 110 116]} without its original and store seat\n", "OutputType": "error"}
+{"Time": "2026-12-05T19:16:54.751716+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionCommitFailureIsAtomic", "Elapsed": 0.07}
+{"Time": "2026-12-05T19:16:54.781416+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionWALRejectsLegacyRoot", "Output": "    session_journal_test.go:393: the legacy root opened with <nil>, want a named session WAL layout refusal\n", "OutputType": "error"}
+{"Time": "2026-12-05T19:16:54.789457+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionWALRejectsLegacyRoot", "Elapsed": 0.04}
+{"Time": "2026-12-05T19:16:54.790466+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Elapsed": 0.369}
+
+0 passed, 2 failed
+EXIT=1

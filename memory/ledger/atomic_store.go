@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+
+	"github.com/SpellingDragon/tagent/api/durable"
 )
 
 // Pair is one key-value entry a read returns or a commit writes.
@@ -33,11 +35,27 @@ type Fetch struct {
 // Batch is one write set committed as a unit: the keys it puts and the keys it
 // deletes. A key stands on one side or the other, so the order the two sides are
 // applied in names no different state.
+//
+// Every pair a batch carries belongs to the one scope the batch states, because
+// a commit is atomic only inside one range: a session's facts and the framework's
+// facts never travel in one commit, so no reader of one range is made to wait for
+// the other's bytes. A batch carrying no key is the barrier alone and states no
+// scope.
 type Batch struct {
+	// Owner is the scope every pair of the batch belongs to: the session range
+	// of one complete address, or the framework range. A batch that carries data
+	// and names no scope is refused before it lands a key.
+	Owner durable.Scope
 	// Puts are the entries the commit writes.
 	Puts []Pair
 	// Deletes are the keys the commit removes.
 	Deletes []string
+}
+
+// carriesData reports whether the batch writes or deletes any key, so the
+// barrier a batch of no key completes names no scope.
+func (b Batch) carriesData() bool {
+	return len(b.Puts) > 0 || len(b.Deletes) > 0
 }
 
 // AtomicStore is the storage engine every tier opens: one atomic commit unit and one read face that answers only bytes a completed commit landed.
@@ -96,6 +114,11 @@ var ErrCommitUncertain = errors.New("memory: commit outcome uncertain")
 // failed. A caller reads the same limit off StoreCapabilities.AtomicBatch instead
 // of inferring it from this error.
 var ErrBatchNotAtomic = errors.New("memory: this engine lands one key per call and cannot commit a batch whole")
+
+// ErrBatchScopeMismatch reports a batch whose declared scope is not the scope of
+// every record it carries: one commit would land a fact of another session, or a
+// session's fact inside the framework range, under the scope of one range alone.
+var ErrBatchScopeMismatch = errors.New("memory: the batch carries a record of another scope")
 
 // keyNamespaceOf returns the key namespace of a key: the text before its first
 // colon, which one segment partition or one fact family shares, and "global" for

@@ -1,0 +1,12 @@
+--- a/runtime/state/durable.go
++++ b/runtime/state/durable.go
+@@ -572,6 +572,9 @@
+ 	}
+ 	d.mu.Lock()
+ 	defer d.mu.Unlock()
++	if d.seated {
++		return nil
++	}
+ 	if len(stated) == 0 || tail == nil {
+ 		if d.seated {
+ 			return nil

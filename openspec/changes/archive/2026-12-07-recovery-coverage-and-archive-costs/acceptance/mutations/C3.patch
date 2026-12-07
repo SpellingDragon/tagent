@@ -1,0 +1,25 @@
+--- a/memory/ledger/segment_store.go
++++ b/memory/ledger/segment_store.go
+@@ -361,7 +361,7 @@
+ 	if !stated {
+ 		s.count = 0
+ 		s.commitSeq = 0
+-		s.partitions = nil
++		s.partitions, _ = s.indexPartitions(ctx)
+ 		return nil
+ 	}
+ 	s.count = seat.Count
+--- a/memory/ledger/session_journal.go
++++ b/memory/ledger/session_journal.go
+@@ -428,10 +428,7 @@
+ // stating no seat answers none of its event family, because the frame that family travels
+ // in states the seat that publishes it.
+ func (k *journalKV) answersKey(key string) bool {
+-	if !k.rangeSession || !eventFamilyKey(key) {
+-		return true
+-	}
+-	return k.publishesEvents()
++	return true
+ }
+ 
+ // rangeViews answers the root's own view beside every range it holds, in the order a read

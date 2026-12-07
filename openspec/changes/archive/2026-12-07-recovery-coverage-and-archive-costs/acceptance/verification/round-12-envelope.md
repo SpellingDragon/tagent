@@ -1,0 +1,15 @@
+- changed: 16 叶全部实施（会话 WAL/历史日志/typed cut/三态导航/逐链恢复/RequiredFacts/pin 与封段机器删除/成本锚重钉/主 specs 与文档同步）；golden 三登记面与 lint 全门收敛
+- invariants:
+  - a 类型化范围先于落盘
+  - b 单会话原子提交
+  - c 状态切片与恢复时序
+  - d 有效事件与安全 WAL 替换
+  - e 恢复无外部副作用
+  - f EventID 定位与计数不分叉
+  - g 跨会话义务与按 TaskID 的来源定位
+  - h 查询授权不变
+  - i 完整生命周期成本
+  - j 旧根拒绝
+- exclusions: 真实运行数据、旧根迁移（零兼容：拒开）、整体 Host 性能、提交/推送/归档（F4 另行授权后执行）
+- stop: 范围无法接线、锚与机制脱节、红证非行为失败、pending 锚无判别变异
+- probe-budget: 每不变量至多三个代表（15 叶命令级锚＋claims 14 变异击杀＋F2 lint/go test -p 1 全量），同根因合并

@@ -1,0 +1,8 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./assembly -run "^TestSessionWALConsumersRemainConnected$" -count=1 -json -timeout=500s 2>&1
+{"Time": "2026-12-05T17:57:46.73615+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestSessionWALConsumersRemainConnected", "Output": "    checkpoint_real_test.go:665: the owed input unfinished-input stands in 0 active WAL file(s), want the one of its session: a fact a consumer still reads left the active WAL\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:57:46.968894+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestSessionWALConsumersRemainConnected", "Elapsed": 1.18}
+{"Time": "2026-12-05T17:57:46.969873+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Elapsed": 1.705}
+
+0 passed, 1 failed
+EXIT=1

@@ -1,172 +1,71 @@
 # log-archival Specification
 
-> 02 域现行验收契约：段、manifest、搬迁、热索引收缩、定位读与损坏拒绝。承诺 id、条件句与量名以本文件为准；[contracts/archive.md](../../changes/archive/2026-11-25-bounded-hot-log/changes/01-bounds-contract/contracts/archive.md) 是冻结的历史验收证据，不反向定义现行行为。判据与配置语义在 01 域 `hot-log-bounds`，本文件只消费其定义。
+> 02 域现行验收契约：会话 WAL 的有效事件、历史日志、WAL 替换、定位读与损坏拒绝。承诺 id、条件句与量名以本文件为准；[contracts/archive.md](../../changes/archive/2026-11-25-bounded-hot-log/changes/01-bounds-contract/contracts/archive.md) 是冻结的历史验收证据，不反向定义现行行为——其中段界、manifest 搬迁与热索引收缩的判据已由 `recovery-coverage-and-archive-costs` 的 REMOVED 条目下线。判据与成本口径在 01 域 `hot-log-bounds`，本文件只消费其定义。
 
 ## Purpose
 
-热日志的轮转与归档面：段界只由安静点提交推进且索引可从段文件重建；搬迁序以 manifest 为唯一权威；恒热集合与热索引收缩同水位；活体维护在 cut 后自行收敛；归档候选是除最新封段外、尚未写入 manifest 的全部封段，不按段时间、字节预算或年龄筛选；搬迁与收缩须有生产消费者；定位读三态互不折叠；删除墓碑与损坏拒绝各有具名判据。
+会话 WAL 的历史面：有效事件由消费者实际读取决定；离开活动 WAL 的原文先可靠进入该会话的历史日志，再同步、原子改名并完成目录持久化，最后才收旧副本，任一失败保留最后良好副本；定位读三态不折叠，导航条目缺失或损坏按会话 WAL 的帧重建而不答缺席；删除陈述与损坏拒绝各有具名判据。稳态每会话一份活动 WAL 与一份追加式历史日志。
 
 ## Requirements
 
-### Requirement: 段界只由 cut 推进且索引可重建 [C3]
+### Requirement: 有效事件由消费者读取决定 [C6]
 
-轮转与封段 SHALL 以 `cut`（安静点提交批）为唯一起点与唯一时机，段界 SHALL 由 cut 序号与提交序确定，同输入 MUST NOT 依赖时间或调度顺序。段界 SHALL 只在 cut 提交批的屏障返回成功之后推进；cut 失败时残帧 SHALL 留在开段，MUST NOT 产生段文件或段界。封段 SHALL 只由 cut 提交批触发，MUST NOT 由字节阈值、超界观测或时间在非安静点触发。
+会话 WAL SHALL 保留该会话的有效事件、消费者 checkpoint 及后续增量。有效事件是当前呈现、恢复或后续执行实际仍需读取的已提交事件，MUST NOT 按新旧、切点位置或“任务未完成”猜测。既有会话材料 SHALL 返回精确的 `RequiredFacts`；存储层 MUST NOT 解析私有切片或维护通用 pin 状态。快照已充分承接的任务历史不因任务仍开放而全部保留，未答输入及投影幸存者等真实回读依赖不得被静默移出。
 
-热封段索引 SHALL 覆盖段内每一提交键（键到偏移与长度），SHALL 可从段文件重建；重建为读路径的派生重算、不落盘，本构建不接重建事件的通知/计数面（登记为后续观测项），无法重建 SHALL 具名拒绝（`ErrSegmentIndexUnrebuildable`）。归档卷上的段索引 SHALL 由 manifest 陈述其名、条目数与摘要；最终名与暂存副本均缺失 SHALL 报 `ErrArchiveMissing`，损坏或摘要不符 SHALL 报 `ErrArchiveCorrupt`，MUST NOT 在读取路径静默重建，离线重建不在本构建承诺内。索引是派生物，MUST NOT 充当第二真相。
+#### Scenario: 未答输入保留而任务快照不钉住全史
 
-#### Scenario: 索引损坏可重建
+- **WHEN** 一个会话同时有投影幸存者、未答输入和已有完整任务切片的旧任务
+- **THEN** 前两者实际读取的事件 SHALL 保留，旧任务不以整条因果链冒充其快照
+- **AND** 依赖缺失时不得完成无提示的 WAL 收缩（`TestSessionRetentionKeepsRequiredFacts`、`TestTaskCheckpointDoesNotPinWholeHistory`）
 
-- **WHEN** 段索引损坏或缺失而段文件完好
-- **THEN** 读取 SHALL 重建索引（不落盘），所有键按身份读逐字节相等（`TestSealedSegmentIndexLocatesEveryKey`）
-- **AND** 无法重建 SHALL 具名拒绝（`TestUnrebuildableSegmentIndexIsRefusedByName`）
+### Requirement: 历史确认后原子替换单会话 WAL [C7]
 
-#### Scenario: 失败 cut 不留段界
+离开活动 WAL 的历史原文 SHALL 先可靠进入历史读面，再同步新 WAL，原子改名并完成目录持久化，最后才收旧活动副本。任一失败 SHALL 保留最后良好副本并允许重试，不得把已提交事实重复发布。历史日志追加的帧 SHALL 带校验；重开遇到截断或校验不符的尾帧 SHALL 截断到最后完整帧并具名报告，同一记录重复追加 SHALL 按事实身份幂等。稳态每会话 SHALL 只有一份活动 WAL 与一份历史日志；会话活动 WAL 的文件名 SHALL 为 `journal.log`，历史日志与框架范围 WAL 不使用该名；替换临时件不得按 checkpoint 次数累积为永久段文件。A 的替换不得读取或改写 B 的文件。
 
-- **WHEN** cut 在屏障返回前失败
-- **THEN** 热卷 SHALL 不出现新段文件或段界，残帧留在开段并可读回（`TestFailedCutLeavesNoSegmentBoundary`）
-- **AND** 后续成功 cut SHALL 从原开段封起，段头记录的 cut 序号正确
+#### Scenario: 替换中途失败
 
-#### Scenario: 同输入同段界
+- **WHEN** 提交结果无法命名，或历史确认、WAL 写入、同步、rename、目录同步中的任一步失败
+- **THEN** 未能参与该提交的视图 SHALL 仍读到最后一良好副本中的事实，后续以同一身份重试不得增加事实或发送次数
+- **AND** 旧活动副本不得在历史确认前删除（`TestSessionWALSwitchFailureKeepsOldFile`）
 
-- **WHEN** 同一输入序列在相同 cut 序列下重放
-- **THEN** 段界 SHALL 逐段相同，段头所述 cut 与 checkpoint 陈述的 offset 一致（`TestSegmentRotationSealsAfterACutCommit`）
+#### Scenario: 多次折叠仍是一份活动 WAL
 
-### Requirement: 搬迁序、manifest 权威与目标协议 [C5]
-
-段搬迁 SHALL 固定为：先把段与索引复制到归档卷的临时名并完成屏障，再让 manifest 陈述目标名与该段摘要，再把临时名改名为目标名，最后删除热段并收缩热索引。manifest 陈述 SHALL 先于目标名落地，热段删除 MUST NOT 先于 manifest 陈述。
-
-manifest SHALL 是「哪些段在归档、其键域与摘要」的唯一权威，双文件按代交替写：读者取可解码的较大代，同代两份内容不一致 SHALL 判损坏；两份皆无且归档卷无最终名制品 SHALL 是空归档态而非错误。归档卷中带最终名而 manifest 未陈述的文件 SHALL 判为损坏（`ErrArchiveCorrupt`，MUST NOT 删除该文件，也 MUST NOT 读作零段），未陈述的段/索引 `.tmp` 临时件 SHALL 可由恢复丢弃，manifest 槽的 `.tmp` 不构成陈述、不参与空归档判定。重复搬迁 SHALL 幂等，任一切点中断后重开 SHALL 收敛到同一归档态。
-
-#### Scenario: 四切点崩溃恢复
-
-- **WHEN** 复制后、屏障后、manifest 陈述后、删热中各注入一次停止
-- **THEN** 重开 SHALL 收敛到同一归档态，每条已提交事实恰好可读一次（`TestArchiveCrashRecoveryIsIdempotent`）
-- **AND** 重复搬迁 SHALL 幂等
-
-#### Scenario: 目标名先于字节名
-
-- **WHEN** 搬迁在 manifest 陈述之后、临时名改名前停止
-- **THEN** 重开 SHALL 依陈述把临时件改名为目标名并完成删热，MUST NOT 判为损坏
-- **AND** 归档卷内出现带最终名却无陈述的文件时 SHALL 判损坏，MUST NOT 当作空归档
-
-#### Scenario: manifest 损坏不当空归档
-
-- **WHEN** manifest 存在但不可解码或两份同代异文
-- **THEN** 读取 SHALL 具名拒绝（`TestCorruptManifestRefusesArchiveRead`）
-- **AND** MUST NOT 退化为零段空归档
-
-### Requirement: 恒热集合与热索引收缩 [C3]
-
-可搬集合 SHALL 只包含段界不晚于倒数第二个 cut 的段；最新 cut 所在段与滚动开段 MUST NOT 被搬迁，判定 SHALL 只用元数据，MUST NOT 扫描段内容找锚。热段删除 SHALL 只发生在 manifest 已陈述该段之后。
-
-归档后热卷派生索引 SHALL 收缩到热段键数加段级定位条目，指向归档键的逐键条目 MUST NOT 保留；槽表与 order 的物理重放水位 SHALL 按收缩后的热文件重述。收缩 SHALL 与 manifest 同水位：崩溃后 SHALL 以 manifest 为准重算，MUST NOT 用热索引反向修正 manifest。
-
-#### Scenario: 收缩水位以 manifest 为准
-
-- **WHEN** 崩溃发生在删热段与收缩索引之间
-- **THEN** 重开 SHALL 以 manifest 为准完成删除与收缩（`TestSlotWatermarkRestatesOnShrunkHotFiles`）
-- **AND** MUST NOT 用热索引反向修正 manifest
-
-#### Scenario: 热条目有界且不删未陈述段
-
-- **WHEN** 大量历史键已归档
-- **THEN** 热索引条目数 SHALL 有界于热段键数加段级定位条目（`TestHotIndexShrinksAfterArchive`）
-- **AND** 未被 manifest 陈述的热段 MUST NOT 被删除（`TestGCNeverDeletesASegmentTheManifestDoesNotState`）
-
-### Requirement: 活体维护在 cut 后自行收敛（02.206）
-
-真实 cut 封段之后，同一次提交 SHALL 在持锁状态下迁出可搬段、收缩热索引、关闭旧热文件并重开，使后续追加落到新热文件；MUST NOT 在 cut 提交路径之外另立搬迁入口，MUST NOT 在提交内取装配锁或重入提交。可搬段 SHALL 是除最新封段外、尚未写入 manifest 的全部封段，MUST NOT 以字节预算或段时间筛选。
-
-开档 SHALL 依 manifest 的最新 watermark 代增量收敛未完成的结构工作。稳态开档只校验该代段字节数与存在性，MUST NOT 扫描归档正文、读取归档段索引内容或复算摘要；崩溃残留仍有已陈述热副本或待收缩 journal 前缀时，删除最后良好副本前 SHALL 对对应本代段／索引复算摘要，同尺寸损坏 SHALL 报 `ErrArchiveCorrupt` 并保留热字节，且 MUST NOT 扫描既有归档代。全量摘要校验 SHALL 只属搬迁恢复路径与读取该段/索引的时机。
-
-维护失败 SHALL 分类上报：屏障已过、事实已落而维护未完成者 SHALL 报提交不确定（`ErrCommitUncertain`），已落值 SHALL 保持发布，同一视图 SHALL 可继续读取；active walk 导致的维护 pending SHALL 拒绝后续 Commit，直到 walk 结束完成维护。不可恢复者 SHALL 具名拒后续提交与读取（`ErrJournalMaintenanceFailed`），直到关闭并重开。
-
-#### Scenario: cut 提交维护活体热卷
-
-- **WHEN** 一次由 checkpoint 批触发的真实 cut 提交后存在可搬段
-- **THEN** 同一提交 SHALL 完成搬迁与收缩并重开热文件，后续追加 SHALL 落在新文件（`TestCutCommitMaintainsLiveJournal`）
-- **AND** 同一视图继续提交与按身份读 SHALL 正常
-
-#### Scenario: 开档增量收敛不预扫
-
-- **WHEN** manifest 已陈述段而热副本或待收缩前缀仍在
-- **THEN** 开档 SHALL 先对对应归档段／索引复算摘要，再删除热副本或收缩；同尺寸损坏 SHALL 保留唯一良好热副本（`TestBootArchiveConvergenceRefusesToDeleteHotCopyBehindCorruptArchive`、`TestBootArchiveConvergenceRefusesToShrinkLogBehindCorruptArchive`）
-- **AND** 稳态无热副本时 SHALL 只按结构与字节数收敛，MUST NOT 在开档期复算归档段摘要（`TestBootConvergesArchiveWithoutPrescan`）
-
-#### Scenario: 维护失败后可续或拒后续
-
-- **WHEN** 屏障后维护失败
-- **THEN** 可恢复失败 SHALL 报 `ErrCommitUncertain`，已落值不撤回，同一视图可继续读取（`TestJournalMaintenanceRecoveryKeepsViewUsable`、`TestSealFailureKeepsCommittedValuePublished`）
-- **AND** active walk 的 deferred 维护 SHALL 报 `ErrCommitUncertain`，pending 期间的后续 Commit SHALL 以具名 `ErrArchiveMaintenancePending` 拒绝，walk 结束完成维护后才可继续提交
-- **AND** 不可恢复失败 SHALL 具名拒后续工作，关闭并重开 SHALL 一致（`TestJournalMaintenanceFailureRefusesFurtherWork`）
-
-### Requirement: 搬迁与收缩有生产消费者（02.208）
-
-搬迁与收缩 SHALL 由真实提交路径驱动，MUST NOT 只由测试直调内部函数；写权开档的根无论是否显式声明 `archive_root`，其第二个 checkpoint 批的 cut SHALL 在同一提交内写出非空 manifest 并收缩热卷（第一个批只封段，无可搬段）。只读视图不封段、不搬迁。
-
-重开 SHALL 让归档键与新热键都按身份读回原文与原提交序；该闭环 SHALL 有真实入口锚，MUST NOT 以内部 helper 的调用结果代替。
-
-#### Scenario: 真实提交路径驱动搬迁
-
-- **WHEN** 写权开档（缺省派生的归档根），经真实提交入口连续两个 checkpoint 批
-- **THEN** 第二个批的 cut SHALL 自动写 manifest 并收缩 journal，MUST NOT 由测试直调搬迁（`TestCommitCutDrivesArchiveAndShrink`）
-- **AND** 同视图继续提交新事件后，旧归档键与新热键 SHALL 均按身份读回
-
-#### Scenario: 重开仍可读
-
-- **WHEN** 结束运行后以同一配置重开该根
-- **THEN** 归档键与新热键 SHALL 仍逐字节可读
-- **AND** 只读视图 SHALL 零段、零 manifest
-
-### Requirement: 归档候选为除最新封段外全部
-
-维护 SHALL 把除最新封段外、尚未写入 manifest 的全部封段搬入归档 [C8]，MUST NOT 以段时间、字节预算或年龄窗口筛选候选。搬迁的固定序（stage、manifest、rename、删热副本、收缩热索引）与崩溃收敛 SHALL 保持不变。
-
-#### Scenario: 连续两次折叠后的热卷
-
-- **WHEN** 默认部署（未声明归档）连续两次折叠并各自落 checkpoint
-- **THEN** 最老的封段 SHALL 位于 `<path>.archive`，热卷只剩最新封段与开段
-
-#### Scenario: 搬迁中断后重开
-
-- **WHEN** 搬迁在 manifest 落盘后、删热副本前中断，随后重开
-- **THEN** `convergeArchiveStructure` SHALL 按 manifest 完成剩余步骤，段与索引各一份，按身份读取三态不变
+- **WHEN** A 多次折叠、checkpoint 与替换，包括被新检查点取代的旧检查点需要移出的那次
+- **THEN** A 的稳态文件集合 SHALL 为一份活动 WAL 与一份追加式历史日志，首次移出只创建该历史日志一次，此后任何 checkpoint 都不新增文件，移出的记录只追加进既有历史日志
+- **AND** 临时件不成为每次 checkpoint 的永久段，重开后被取代的检查点仍可按身份读取（`TestSessionWALSwitchKeepsOneActiveFile`）
 
 ### Requirement: 定位读三态不折叠 [C2] [C7]
 
-按身份读 SHALL 走同一条定位读序：热索引、manifest 段域、段索引、段。失败语义 SHALL 分三态：热与归档都未陈述该键 SHALL 返回 `ErrOriginalMissing`；manifest 陈述而段或段索引的最终名与暂存副本均缺失 SHALL 返回 `ErrArchiveMissing`；字节数、摘要、段头、索引或条目不符 SHALL 返回 `ErrArchiveCorrupt`。三态 MUST NOT 互相折叠，任一态 MUST NOT 被答成「不存在」。归档段索引缺失或损坏 SHALL 具名拒绝，MUST NOT 在读取路径静默重建；离线重建不在本构建承诺内。热命中与未配置归档的读 SHALL 保持零差异，`pointReadLog` 窄口语义不变。
+按身份读 SHALL 沿类型化会话/历史定位路径读取实际事实。失败语义 SHALL 分三态：所有相关存储都未陈述该键 SHALL 返回 `ErrOriginalMissing`；已陈述但文件或记录缺失 SHALL 返回 `ErrArchiveMissing`；字节、摘要、归属、索引或条目不符 SHALL 返回 `ErrArchiveCorrupt`。三态 MUST NOT 互相折叠，任一态 MUST NOT 被答成不存在。定位导航条目缺失或不可解析时 SHALL 按会话 WAL 的帧重建后回答，不得直接证明事实不存在；按需读取仍校验目标，正常恢复不预载全部历史。
 
 #### Scenario: 三态各按其名
 
-- **WHEN** 分别读一个从未写过的键、一个已陈述但段缺失的键、一个字节或索引不符的键
-- **THEN** 三态 SHALL 分别返回未陈述、缺失与损坏（`TestIdentityReadCrossesHotAndArchive`、`TestArchiveMissingIsNamed`、`TestArchiveCorruptIsNamed`）
-- **AND** MUST NOT 把缺失或损坏折成不存在
+- **WHEN** 分别读一个从未写过的键、一个已陈述但文件缺失的键、一个字节或索引不符的键
+- **THEN** 三态 SHALL 分别返回未陈述、缺失与损坏（`TestSessionHistoryReadPreservesFacts`、`TestSessionHistoryMissingAndCorruptAreDistinct`）
+- **AND** 不得返回空正文或错误的不存在结论
 
-#### Scenario: 工具链引用校验跨档
+#### Scenario: 导航损坏或缺失不答成不存在 [C8]
 
-- **WHEN** 恢复工具校验一条引用，其正文已在归档
-- **THEN** 校验 SHALL 经同一定位读完成，MUST NOT 误报正文丢失（`TestRecoverKVVerifiesArchivedReferencesByIdentity`）
+- **WHEN** 一条已提交事实的导航条目被改写为不可解析的字节、被撤下，或其窗口陈述被撤下
+- **THEN** 按身份读取 SHALL 按会话 WAL 的帧重建后回答该事实
+- **AND** MUST NOT 答成不持有且无错误（`TestSessionNavigationDamageIsNotAbsence`）
+
+#### Scenario: 工具链引用校验跨活动与历史
+
+- **WHEN** 一个消费者（召回读面或恢复校验）读取一条引用，其正文已不在活动 WAL
+- **THEN** 读取 SHALL 经同一定位读完成，MUST NOT 误报正文丢失（`TestSessionHistoryReadPreservesFacts`、`TestRecallReadsTheEventBodyWhenNoBlobIsStaged`）
 
 ### Requirement: 删除墓碑与损坏拒绝（02.209）
 
-段索引 SHALL 携带删除陈述，使按身份读区分「从未写」与「已删除」；热读遇删除陈述 SHALL 直接答不持有，MUST NOT 回落归档旧值；归档读按新到旧查找，遇最新删除陈述 SHALL 立即答不持有，MUST NOT 继续读更旧段。后续写入 SHALL 覆盖删除陈述。
-
-损坏判据 SHALL 收紧：帧长超过上限 SHALL 归日志损坏并拒开，MUST NOT 当作可忽略的撕裂尾截断；归档索引解码后的键集摘要 SHALL 以排序键的规范 JSON 字节实算并与 manifest 比对，MUST NOT 以分隔符拼接拼出键集，不符 SHALL 归归档损坏；段头陈述 SHALL 与 manifest 交叉一致——提交序范围（`offset_map.first_seq`/`last_seq`）、cut 身份（`cut.partition`/`cut.seq`）与键域 partition 任一不符 SHALL 归损坏；`cut.frame_offset` SHALL 精确指向本段 cut 提交帧，同 cut 多帧偏移不一致或缺失 SHALL 归损坏。交叉校验 SHALL 只读段头与索引，MUST NOT 读取段正文。
+段/文件索引 SHALL 携带删除陈述，使按身份读区分「从未写」与「已删除」；热读遇删除陈述 SHALL 直接答不持有，MUST NOT 回落历史旧值；历史读按新到旧查找，遇最新删除陈述 SHALL 立即答不持有，MUST NOT 继续读更旧文件。后续写入 SHALL 覆盖删除陈述。帧长超过上限、归属冲突、索引与真实键集不符 SHALL 归具名损坏，MUST NOT 截断、跳过坏字节或以导航替代正文校验。
 
 #### Scenario: 删除不复活
 
-- **WHEN** 一个键先删除、其旧值所在段随后归档
-- **THEN** 按身份读该键 SHALL 答不持有（`TestDeletedKeyDoesNotResurrectFromArchive`）
-- **AND** 后续重新写入 SHALL 覆盖删除陈述并可读
+- **WHEN** 一个键先删除、其旧值随后离开活动 WAL
+- **THEN** 按身份读该键 SHALL 答不持有，后续重新写入 SHALL 覆盖删除陈述并可读
 
-#### Scenario: 超限帧与键集摘要
+#### Scenario: 超限帧与归属冲突 [C8]
 
-- **WHEN** 帧长超过上限，或归档索引键集与 manifest 摘要不符
-- **THEN** 前者 SHALL 拒开并报日志损坏（`TestOversizedFrameRefusesJournalOpen`），后者 SHALL 报归档损坏（`TestArchiveIndexKeyDigestMismatchIsCorrupt`）；拼接会拼成同一文本的键集 SHALL 各具摘要（`TestArchiveKeyDomainDigestSeparatesKeys`）
-- **AND** MUST NOT 截断或跳过坏字节后继续服务
-
-#### Scenario: cut 偏移与段头陈述精确
-
-- **WHEN** 段内存在多个 checkpoint 帧而只有一个属本段 cut，或 manifest 的提交序范围、cut 身份、键域 partition 与段头不符
-- **THEN** manifest 的 cut 偏移 SHALL 指向本 cut 的帧（`TestArchiveCutFrameOffsetNamesItsCut`）
-- **AND** 多帧偏移冲突或缺失、交叉陈述不符或索引无该帧 SHALL 判损坏（`TestArchiveManifestContradictsItsSegmentIsCorrupt`），MUST NOT 读段正文
+- **WHEN** 帧长超过上限，或文件索引与真实键集、会话归属不符
+- **THEN** 打开或读取 SHALL 具名拒绝（`TestSessionWALRejectsOtherSessionFact`、`TestSessionHistoryMissingAndCorruptAreDistinct`）
+- **AND** MUST NOT 以另一会话的内容替代或继续服务损坏历史

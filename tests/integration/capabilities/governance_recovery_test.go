@@ -486,7 +486,7 @@ func recDeployRule() governance.RiskRule {
 type recFailingLog struct{}
 
 // Put fails, as the store is down.
-func (recFailingLog) Put(ctx context.Context, key string, value []byte) error {
+func (recFailingLog) Put(ctx context.Context, _ durable.Scope, key string, value []byte) error {
 	return errors.New("rec failing log: the store is down")
 }
 

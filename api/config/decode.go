@@ -267,8 +267,7 @@ func sectionFields(source, field string, e *sourceEntry, keys ...string) (map[st
 // memoryField maps one memory section mapping onto its declaration.
 func memoryField(source, field string, e *sourceEntry) (MemorySpec, error) {
 	spec := MemorySpec{}
-	fields, declared, err := sectionFields(source, field, e, "type", "path", "read_namespaces", "engine",
-		"archive_root")
+	fields, declared, err := sectionFields(source, field, e, "type", "path", "read_namespaces", "engine")
 	if err != nil || !declared {
 		return spec, err
 	}
@@ -282,9 +281,6 @@ func memoryField(source, field string, e *sourceEntry) (MemorySpec, error) {
 		return MemorySpec{}, err
 	}
 	if spec.Engine, err = engineField(source, joinField(field, "engine"), fields["engine"]); err != nil {
-		return MemorySpec{}, err
-	}
-	if spec.ArchiveRoot, err = stringField(source, joinField(field, "archive_root"), fields["archive_root"]); err != nil {
 		return MemorySpec{}, err
 	}
 	return spec, nil

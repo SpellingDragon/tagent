@@ -42,7 +42,7 @@ flowchart TD
 <a id="fingerprint"></a>
 ## 二、指纹：只有声明面参与
 
-`config.Fingerprint(d)` 是规范化 JSON 的 SHA-256。canonical 形只含五项：`entry`、`agents`、`refs`、`baseline`、`mcp_servers`。其中每个 agent 的 `canonicalAgentCore` 收进 `id`、`parent_id`、`model`、`tools`、`plugins`、`task_policy`、`files`、`final_round`、折叠设置两值（`compress_threshold`/`keep_recent_tasks`）、容量声明 `context_window`、`environment_block`、采样三值、输出限 `max_tokens` 与 `max_tool_iterations`，改它们同样换代；四个域段 `memory`/`meditation`/`file`/`exec` 只在声明时编码，其中 `canonicalMemory` 收进 `type`/`path`/`read_namespaces`/`engine` 与 `archive_root`——归档根属 memory 段，不是顶层键。`context_window` 是容量声明而非预算门：它不带 `omitempty`，零也编码，所以声明的容量一定进指纹。
+`config.Fingerprint(d)` 是规范化 JSON 的 SHA-256。canonical 形只含五项：`entry`、`agents`、`refs`、`baseline`、`mcp_servers`。其中每个 agent 的 `canonicalAgentCore` 收进 `id`、`parent_id`、`model`、`tools`、`plugins`、`task_policy`、`files`、`final_round`、折叠设置两值（`compress_threshold`/`keep_recent_tasks`）、容量声明 `context_window`、`environment_block`、采样三值、输出限 `max_tokens` 与 `max_tool_iterations`，改它们同样换代；四个域段 `memory`/`meditation`/`file`/`exec` 只在声明时编码，其中 `canonicalMemory` 收进 `type`/`path`/`read_namespaces`/`engine`——存储布局由引擎内部决定，没有归档根之类的派生目录键。`context_window` 是容量声明而非预算门：它不带 `omitempty`，零也编码，所以声明的容量一定进指纹。
 
 规范化三件事：先 `Clone` 再 `applyDefaults`（省略的集合编成空集合、`nil` 指针省略键、负零归零）；字段顺序由 canonical 结构固定；map 按名排序。**活对象与 `Raw` 源文档永不进指纹**，所以同一份声明在任何 YAML 迭代顺序下算出同一串。
 

@@ -23,10 +23,10 @@ const (
 	StorageMemory StorageType = "memory"
 	// StorageLocalFile is the retired name of the durable local tier. The build
 	// opens it as the journal, the one durable local engine, and refuses a root
-	// that still holds the retired sharded-snapshot layout by name: a deployment
-	// moves such a root with MigrateShardedRoot and a caller that names no layout
-	// selects StorageJournal. The name is kept because deployments and checks
-	// still carry it; renaming it is a separate cleanup, not a second engine.
+	// that still holds the retired sharded-snapshot layout by name: a caller that
+	// names no layout selects StorageJournal. The name is kept because deployments
+	// and checks still carry it; renaming it is a separate cleanup, not a second
+	// engine.
 	StorageLocalFile StorageType = "localfile"
 	// StorageJournal is the durable local tier: key values are the records of one
 	// append-only journal under a root directory. A commit is one frame, and the
@@ -37,20 +37,27 @@ const (
 	StorageFile StorageType = "file"
 )
 
-// kvDirName is the directory under a root that holds the key-value store: the
-// journal of the tier this build opens, and the shard directories of the retired
-// layout it refuses.
-const kvDirName = "kv"
+// legacySealedDirName names the directory the replaced sealed-segment layout filed its
+// closed intervals in. Nothing of this build writes it, so a directory holding it states
+// a layout whose bytes no log of this build carries.
+const legacySealedDirName = "segments"
+
+// kvDirName names the directory under a root that holds the engine's own log: the WAL a
+// barrier of no key lands in. A session's facts land in that session's range and the
+// global consumers' facts land in the framework range, so this log states no fact a
+// consumer committed; the checks that name the engine's own directory file it under this
+// name, and the shared journal this build replaced filed every range under the directory
+// legacySharedDirName names.
+const kvDirName = "journal"
 
 // StorageConfig locates one storage tier: the tier name, the root directory the
-// persistent tiers persist under, the archive face the segments move under, and
-// the rustviking executable and config the file tier drives.
+// persistent tiers persist under, and the rustviking executable and config the file
+// tier drives.
 type StorageConfig struct {
 	// Type names the tier to open.
 	Type StorageType
 	// Root is the directory the localfile and file tiers persist under.
 	Root string
-	archiveOptions
 	rustVikingOptions
 	// Engine, when set, is the engine the tier opens over instead of the one Type
 	// names. It is the seam a caller wraps to observe, delay or fail commits: the
@@ -70,17 +77,6 @@ type StorageConfig struct {
 	// registered window keeps its references readable indefinitely, and a window
 	// of zero or less reports every read of that policy as expired.
 	RetentionWindows map[string]time.Duration
-}
-
-// archiveOptions is the archive face of one storage tier: the directory the
-// archived segments live under.
-type archiveOptions struct {
-	// ArchiveRoot is the directory the archived segments live under, or is empty
-	// for the directory the root derives through ResolveArchiveRoot. It names a
-	// second directory beside Root and never the same one: the hot log stays
-	// bounded by Root's own volume, so merging the two would bound a directory
-	// instead of the deployment.
-	ArchiveRoot string
 }
 
 // rustVikingOptions names the rustviking CLI one file tier drives: the
@@ -137,60 +133,18 @@ var ErrUnknownTier = errors.New("memory: unknown storage tier")
 // persists under.
 var ErrRootRequired = errors.New("memory: persistent tiers require a root directory")
 
-// ErrArchiveConfig reports an archive root that resolves to the storage root
-// itself, at the tier boundary and at the engine open alike: an archive inside the
-// hot volume bounds one directory instead of the deployment.
-var ErrArchiveConfig = errors.New("memory: invalid archive declaration: archive_root never resolves to the storage root itself")
+// ErrJournalLegacyLayout reports a data directory that holds a layout this build
+// replaced — the shared journal, the sealed segments or the sharded snapshots —
+// so the caller is told to open a new directory rather than being handed a
+// half-read store.
+var ErrJournalLegacyLayout = errors.New("memory: data directory holds a layout this build replaced, open a new directory")
 
-// archiveDirSuffix is the directory name a storage root archives under when the
-// deployment names no archive root of its own.
-const archiveDirSuffix = ".archive"
-
-// ResolveArchiveRoot reports the directory the sealed segments of one storage
-// root are archived under: the declared archive root, or the one the storage
-// root derives when the declaration names none.
-//   - Both paths are made absolute and cleaned first, so a trailing slash, a relative segment or any other spelling of one directory states the same directory
-//   - A declaration naming no root archives under `<path>.archive`, so the hot volume stays bounded without a second key an operator must remember to pair with the first
-//   - A declared root that resolves to the storage root itself is refused as ErrArchiveConfig: an archive inside the hot volume bounds one directory instead of the deployment
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
-func ResolveArchiveRoot(path, explicit string) (string, error) {
-	root, err := normalizeArchivePath(path)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(explicit) == "" {
-		return root + archiveDirSuffix, nil
-	}
-	archive, err := normalizeArchivePath(explicit)
-	if err != nil {
-		return "", err
-	}
-	if archive == root {
-		return "", fmt.Errorf("%w: archive_root resolves to the storage root %s", ErrArchiveConfig, root)
-	}
-	return archive, nil
-}
-
-// normalizeArchivePath answers one directory path made absolute and cleaned, so
-// two spellings of one directory compare equal.
-func normalizeArchivePath(path string) (string, error) {
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("%w: %s: %w", ErrArchiveConfig, path, err)
-	}
-	return filepath.Clean(absolute), nil
-}
-
-// ErrJournalLegacyLayout reports a data directory that holds the retired
-// sharded-snapshot layout instead of a journal, so the caller is told to open a
-// new directory rather than being handed a half-read store.
-var ErrJournalLegacyLayout = errors.New("memory: data directory holds the retired shard layout, open a new directory")
-
-// rejectLegacyShardLayout refuses a journal directory that still holds the
-// retired sharded-snapshot layout: a shard directory, or a shard_*.json file.
-// The refused directory is left exactly as it was — nothing is migrated, cleaned
-// or overwritten, so the build that wrote that layout still reads it.
+// rejectLegacyShardLayout refuses a journal directory that still holds a layout
+// this build replaced: the retired sharded-snapshot layout — a shard directory, or a
+// shard_*.json file — and the sealed-segment layout whose intervals lived in the
+// segments directory beside a log this build never sealed. The refused directory is
+// left exactly as it was — nothing is migrated, cleaned or overwritten, so the build
+// that wrote that layout still reads it.
 //
 // 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func rejectLegacyShardLayout(dir string) error {
@@ -203,8 +157,9 @@ func rejectLegacyShardLayout(dir string) error {
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
-			if entry.Name() == journalSegmentDirName {
-				continue
+			if entry.Name() == legacySealedDirName {
+				return fmt.Errorf("%w: %s holds the sealed intervals of the replaced layout, whose bytes this build states in no log",
+					ErrJournalLegacyLayout, filepath.Join(dir, entry.Name()))
 			}
 			return fmt.Errorf("%w: %s", ErrJournalLegacyLayout, filepath.Join(dir, entry.Name()))
 		}
@@ -287,8 +242,6 @@ func (l *rootWriteLock) release() error {
 // it. A caller that wants to observe or fail commits opens the engine here,
 // wraps it, and hands the wrapper back through StorageConfig.Engine: the wrapper
 // is the same interface, so every engine takes the same injection.
-//   - The journal tier is the one engine that carries an archive face, so it is the one open that resolves the archive root: a config naming none archives under `<root>.archive`, and a config naming the storage root itself is refused as ErrArchiveConfig before any store opens
-//   - The memory and file tiers hold no archive face, so they read no archive key and resolve nothing
 func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -300,10 +253,6 @@ func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error
 		if cfg.Root == "" {
 			return nil, ErrRootRequired
 		}
-		archiveRoot, err := ResolveArchiveRoot(cfg.Root, cfg.ArchiveRoot)
-		if err != nil {
-			return nil, err
-		}
 		var lock *rootWriteLock
 		if cfg.WriteRights {
 			held, err := acquireRootWriteLock(cfg.Root)
@@ -312,7 +261,7 @@ func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error
 			}
 			lock = held
 		}
-		store, err := openJournalViewWithArchive(filepath.Join(cfg.Root, kvDirName), cfg.WriteRights, archiveRoot)
+		store, err := openSessionRoot(cfg)
 		if err != nil {
 			lock.release()
 			return nil, err
@@ -349,8 +298,6 @@ func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error
 //   - This open hands the declaration through unchanged, so a caller that commits to the root declares the rights and every other caller holds none: a component view opens beside the live writer, a commit carrying keys through it is refused as ErrCommitWithoutWriteRights, and Close gives the root up to the next writer
 //   - The kernel holds the lock, so it drops when the holding process exits; no recovery pass clears a stale lock, and durability never depended on the lock, because the barrier is the log's own sync
 //   - The config's RetentionWindows register the original-recall window of each retention policy on the tier's original store, so a read of a reference outside its registered window is named expired; a policy the config leaves unregistered keeps its references readable indefinitely
-//   - The archive face carries one declaration: an archive root that resolves to the storage root itself is refused as ErrArchiveConfig at the engine open, before any store opens over it. Sealing and maintenance need no second key, because a commit carrying a checkpoint seals the interval behind it and maintains the hot log in the same commit
-//   - A config naming no archive root archives under `<root>.archive`, because the engine open derives the root the same way for every caller: the plan a declaration maps to and a caller opening the tier directly archive in one place
 //
 // 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {

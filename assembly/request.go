@@ -332,7 +332,7 @@ func (f *fileFixer) fileFact(ctx context.Context, ref config.FileRef, content st
 	}
 	committed := change.Event(time.Now().UTC())
 	committed.Meta[event.MetaKeyEventSummary] = header
-	if _, err := f.run.commitFactChecked(ctx, committed); err != nil {
+	if _, err := f.run.commitFrameworkFactChecked(ctx, committed); err != nil {
 		return "", fmt.Errorf("commit the file change fact %s: %w", change.ID, err)
 	}
 	fact, err = f.run.CommittedEvent(ctx, change.ID)

@@ -42,7 +42,7 @@
 |---|---|---|
 | 生成后、发送前 | `recordDeliveryOwed`：owed 声明随输出事实同笔落链，返回**整套仍欠的正文**（本次登记的 + 早先登记未销的） | 崩溃点落在"已登记未发送"时，重启读得回这条义务 |
 | 通知终态落地时 | `handoffSettledBodies` **在消费邮箱条目之前**跑：登记本批义务，并补投整套仍欠的正文 | 消费回执一旦落地，该通知永不再被唤醒；补投必须发生在销账之前 |
-| 启动 | 框架 checkpoint 的 `delivery` 切片先恢复整本账（结算态＋开账清单＋重试 attempt），`restorePendingDeliveries` 再叠加偏移后事实：仍欠的入口义务按实时同一裁决发送，held 回填待裁表，retrying 从已有 attempt 续跑退避；不可解析或缺身份 → **具名拒启** | 不容许"带着看不懂的义务启动"；已确认 sent 的义务不重发 |
+| 启动 | 会话 checkpoint 的 `delivery` 切片先恢复本会话的账（结算态＋开账清单＋重试 attempt），`restorePendingDeliveries` 再叠加偏移后事实：仍欠的入口义务按实时同一裁决发送，held 回填待裁表，retrying 从已有 attempt 续跑退避；不可解析或缺身份 → **具名拒启** | 不容许"带着看不懂的义务启动"；已确认 sent 的义务不重发 |
 | 每次状态迁移 | 结算事实经 `commitFactChecked` 落链成功后才发布内存态 | 失败即具名返回，内存态不动（**状态提交 checked**） |
 
 ### 1.4 语义：at-least-once，窗口显式声明
@@ -54,7 +54,7 @@
 <a id="canonical-fact-resolution"></a>
 ## 二、重放取哪份事实：账本键就是身份
 
-账本不重建状态，它**记住身份**；状态是重放的纯读数。四类记录同在一份事实面上（`api/durable.FactLog`：`Put`/`Get`/`Scan`/`Sync`，红线要求"暂存不声称持久、屏障之后才报成功、不得把暂存当已存、屏障未完成的字节不答点读、点读按自身键答值且不读邻键、点读未命中答未持有而读失败答失败、前缀扫描不得给子集"）。已知完整键走 `Get`：它只付该键，不付前缀扫描的全表枚举。账本自身的可恢复状态（邮箱欠账、任务账户、送达账、未应答输入、投影幸存者）由框架 checkpoint 事实族承载（见[平台篇 §六](../platform/platform-subsystems.md#framework-checkpoint)）：boot 读最新 checkpoint 载入切片、只回放偏移后事实，不再对这些前缀做全史扫描；无 checkpoint 的年轻链才全量回放，坏 checkpoint 具名拒 boot。
+账本不重建状态，它**记住身份**；状态是重放的纯读数。四类记录同在一份事实面上（`api/durable.FactLog`：`Put(ctx, scope, key, value)`／`Get`／`Scan`／`Sync`，红线要求"暂存不声称持久、屏障之后才报成功、不得把暂存当已存、屏障未完成的字节不答点读、点读按自身键答值且不读邻键、点读未命中答未持有而读失败答失败、前缀扫描不得给子集"）。写入范围是显式参数：`durable.Session(addr)` 或 `durable.Framework()`，零值 `Scope` 以 `ErrScopeMissing` 具名拒绝，代码不看 `EventID`、键前缀或当前入口会话来猜归属；范围决定这条记录落在哪个会话的活动 WAL（框架范围另有独立 WAL）。已知完整键走 `Get`：它只付该键，不付前缀扫描的全表枚举。账本自身的可恢复状态（邮箱欠账、任务账户、送达账、未应答输入、投影幸存者）由框架 checkpoint 事实族承载（见[平台篇 §六](../platform/platform-subsystems.md#framework-checkpoint)）：boot 读该会话的最新 checkpoint 载入切片、只回放偏移后事实，不再对这些前缀做全史扫描；无本会话 checkpoint 的年轻链才按该会话完整 WAL 回放，坏 checkpoint 具名拒 boot。
 
 | 记录 | 键 | 值 | 身份从哪来 |
 |---|---|---|---|

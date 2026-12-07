@@ -1,0 +1,11 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./memory/ledger ./assembly -run "^TestSessionEventsLandInSeparateWALFiles$|^TestFrameworkWritesStayOutOfSessionWALs$" -count=1 -json -timeout=400s 2>&1
+{"Time": "2026-12-05T17:22:48.438177+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionEventsLandInSeparateWALFiles", "Output": "    session_journal_test.go:151: the root holds 1 WAL file(s), want one per session of the 3 complete addresses\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:22:48.45435+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionEventsLandInSeparateWALFiles", "Elapsed": 0.04}
+{"Time": "2026-12-05T17:22:48.455004+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Elapsed": 0.228}
+{"Time": "2026-12-05T17:22:49.671814+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestFrameworkWritesStayOutOfSessionWALs", "Output": "    checkpoint_real_test.go:747: /var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestFrameworkWritesStayOutOfSessionWALs2355505854/001/kv/journal.log holds a framework fact beside session events, want the framework range alone\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:22:49.702006+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestFrameworkWritesStayOutOfSessionWALs", "Elapsed": 0.11}
+{"Time": "2026-12-05T17:22:49.707936+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Elapsed": 0.507}
+
+0 passed, 2 failed
+EXIT=1

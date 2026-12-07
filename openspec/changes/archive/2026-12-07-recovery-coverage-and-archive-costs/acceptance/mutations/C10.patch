@@ -1,0 +1,11 @@
+--- a/memory/ledger/session_journal.go
++++ b/memory/ledger/session_journal.go
+@@ -264,7 +264,7 @@
+ 	view.gatesEventFamily = session
+ 	view.switchSeam = seam
+ 	if session {
+-		history, err := openSessionHistory(dir, writeRights)
++		history, err := openSessionHistory(filepath.Join(dir, "..", ".."), writeRights)
+ 		if err != nil {
+ 			_ = view.Close()
+ 			return nil, err

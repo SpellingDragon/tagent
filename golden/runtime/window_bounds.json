@@ -55,12 +55,6 @@
     {
       "file": "memory/ledger/journal_kv.go",
       "numeric": []
-    },
-    {
-      "file": "memory/ledger/archive.go",
-      "numeric": [
-        "archiveManifestVersion"
-      ]
     }
   ],
   "raises": [],

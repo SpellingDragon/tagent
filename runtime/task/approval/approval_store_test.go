@@ -422,7 +422,7 @@ func newApprovalWriteSeam() *approvalWriteSeam {
 }
 
 // Put stages one fact, or refuses the write of the armed leg.
-func (s *approvalWriteSeam) Put(_ context.Context, key string, value []byte) error {
+func (s *approvalWriteSeam) Put(_ context.Context, _ durable.Scope, key string, value []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.puts++

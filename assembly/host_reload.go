@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -314,7 +315,7 @@ func (h *Host) Reload(ctx context.Context) (hostReloadReport, error) {
 	if outcome.Result != state.PublishUnchanged {
 		for _, change := range configChanges {
 			fact := event.ConfigChangeFor(event.AgentID(change.Agent), change.Dimension, outcome.Publication.Generation, change.description)
-			key, commitErr := h.run.loop.CommitFactFor(ctx, event.AgentID(change.Agent), fact.Event(time.Now().UTC()))
+			key, commitErr := h.run.loop.CommitFactFor(ctx, event.AgentID(change.Agent), fact.Event(time.Now().UTC()), durable.Framework())
 			if commitErr != nil {
 				configFailed = append(configFailed, fmt.Errorf("tagent: file the %s configuration change of agent %q: %w", change.Dimension, change.Agent, commitErr))
 				dimensions[change.Agent+"|"+change.Dimension] = "held"

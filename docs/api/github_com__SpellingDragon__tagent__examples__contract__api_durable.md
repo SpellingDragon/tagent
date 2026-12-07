@@ -7,6 +7,9 @@ implementation beside the Example function that drives it.
 FUNCTIONS
 
 func ExampleFactLog()
-    ExampleFactLog stages two keys, reads one back by its own key, scans them
-    all in full and completes the barrier before anything is reported durable.
+    ExampleFactLog stages two keys of one session, reads one back by its own
+    key, scans them all in full and completes the barrier before anything is
+    reported durable. The range each write belongs to is the caller's statement,
+    so a fact of the framework's global fold is staged under durable.Framework()
+    instead.
 

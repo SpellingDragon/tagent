@@ -72,7 +72,7 @@ func TestKVOriginalStoreDefersLoadUntilFirstRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the seed original store: %v", err)
 	}
-	ref := OriginalRef{Key: "lazy-original", Format: "text"}
+	ref := OriginalRef{Key: "lazy-original", Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
 	body := []byte("the original text")
 	if err := first.Put(ctx, ref, body); err != nil {
 		t.Fatalf("commit the original: %v", err)
@@ -100,7 +100,7 @@ func TestKVOriginalStoreLazyLoadRetriesAfterRepair(t *testing.T) {
 	ctx := context.Background()
 	backing := newMemKV()
 	first, _ := newKVOriginalStore(backing, nil)
-	ref := OriginalRef{Key: "retry-original", Format: "text"}
+	ref := OriginalRef{Key: "retry-original", Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
 	if err := first.Put(ctx, ref, []byte("repaired")); err != nil {
 		t.Fatalf("commit the original: %v", err)
 	}
@@ -162,12 +162,12 @@ func TestKVOriginalStoreLoadReadsItsOwnEntries(t *testing.T) {
 	ctx := context.Background()
 	backing := newMemKV()
 	first, _ := newKVOriginalStore(backing, nil)
-	ref := OriginalRef{Key: "scoped-original", Format: "text"}
+	ref := OriginalRef{Key: "scoped-original", Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
 	body := []byte("the original text")
 	if err := first.Put(ctx, ref, body); err != nil {
 		t.Fatalf("commit the original: %v", err)
 	}
-	beside := OriginalRef{Key: "beside-original", Format: "text"}
+	beside := OriginalRef{Key: "beside-original", Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
 	if err := first.Put(ctx, beside, []byte("the original beside it")); err != nil {
 		t.Fatalf("commit the original beside it: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestOriginalStoreCommitsBodyAndReferenceInOneBatch(t *testing.T) {
 				if err != nil {
 					t.Fatalf("open the original store: %v", err)
 				}
-				ref := OriginalRef{Key: "single-batch-failed", Format: "text"}
+				ref := OriginalRef{Key: "single-batch-failed", Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
 				body := []byte("the body whose reference never landed")
 				faults.setCommitFault(func(batch Batch) error {
 					for _, put := range batch.Puts {
@@ -365,7 +365,7 @@ func TestCommitFactReadsTheOriginalItNames(t *testing.T) {
 	}
 	beside := FactCommit{
 		Record: SegmentRecord{PartitionID: 1, WindowTS: 1700000000000, Seq: 1, EventKey: "beside-event", EventTime: 1700000000000, Body: []byte("beside body")}.WithChain("answer", "session-originals"),
-		Ref:    OriginalRef{Key: "beside-original", Format: "text"},
+		Ref:    OriginalRef{Key: "beside-original", Owner: event.Address{AgentID: "agent-a", SessionID: "session-originals"}, Format: "text"},
 		Body:   []byte("the original the chain already holds"),
 	}
 	if outcome, err := CommitFact(ctx, tier, beside); err != nil || outcome != FactCommitted {
@@ -374,7 +374,7 @@ func TestCommitFactReadsTheOriginalItNames(t *testing.T) {
 	before, _, _ := originals.OriginalsReads()
 	fact := FactCommit{
 		Record: SegmentRecord{PartitionID: 1, WindowTS: 1700000000000, Seq: 2, EventKey: "named-event", EventTime: 1700000000000, Body: []byte("named body")}.WithChain("answer", "session-originals"),
-		Ref:    OriginalRef{Key: "named-original", Format: "text"},
+		Ref:    OriginalRef{Key: "named-original", Owner: event.Address{AgentID: "agent-a", SessionID: "session-originals"}, Format: "text"},
 		Body:   []byte("the original the commit names"),
 	}
 	if outcome, err := CommitFact(ctx, tier, fact); err != nil || outcome != FactCommitted {
@@ -423,7 +423,7 @@ func TestCommitReadsTheOriginalOfItsOwnIdentityAtEveryDepth(t *testing.T) {
 				EventKey: event.EventID(fmt.Sprintf("depth-event-%02d", generation)), EventTime: 1700000000000,
 				Body: []byte("the body of the fact committed at this depth of the chain"),
 			}.WithChain("answer", "session-original-depth"),
-			Ref:  OriginalRef{Key: event.EventID(fmt.Sprintf("depth-original-%02d", generation)), Format: "text"},
+			Ref:  OriginalRef{Key: event.EventID(fmt.Sprintf("depth-original-%02d", generation)), Owner: event.Address{AgentID: "agent-a", SessionID: "session-original-depth"}, Format: "text"},
 			Body: []byte("the original the commit of this depth names"),
 		}
 		if outcome, err := CommitFact(ctx, tier, fact); err != nil || outcome != FactCommitted {

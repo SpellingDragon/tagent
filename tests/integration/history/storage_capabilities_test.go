@@ -377,9 +377,13 @@ func assertSameBytes(t *testing.T, what string, got, want []byte) {
 // corruptLastRecord flips one byte inside the payload of the last frame the
 // durable tier holds, so the frame is fully present and fails its checksum
 // instead of looking like the torn tail a stopped writer leaves.
+//
+// The frame is the event family's: StoreEvent commits through the framework
+// range, so the root files that family in framework/framework.log rather than in
+// a root-level kv directory.
 func corruptLastRecord(t *testing.T, root string) {
 	t.Helper()
-	path := filepath.Join(root, "kv", "journal.log")
+	path := filepath.Join(root, "framework", "framework.log")
 	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read the record file %s: %v", path, err)

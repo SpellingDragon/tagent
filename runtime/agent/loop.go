@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -46,6 +47,21 @@ type FactResolver func(id event.EventID) (model.Message, bool)
 // MUST report the identity that fact committed under, so the observation reads that very fact back.
 // MUST report a refused commit beside no identity, so the caller decides what a fact that never landed means.
 type FactCommit func(evt event.Event) (event.EventID, error)
+
+// FactCommitScoped is the commit face of the facts a producer outside a dispatch
+// files for an agent they speak about rather than inside: the range such a fact
+// belongs to is not the chain of the agent it names, so the producer states it
+// and this face carries it to the ledger unchanged. A fact that belongs to no
+// session chain — a configuration change of the model, the binding or another
+// dimension is folded by the global consumers of the run — states the framework
+// range here.
+//
+// The redline list (2 rules):
+// MUST land the fact under the range the caller states, deriving none from the address it carries.
+// MUST report a refused commit beside no identity, so the caller decides what a fact that never landed means.
+//
+// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
+type FactCommitScoped func(evt event.Event, scope durable.Scope) (event.EventID, error)
 
 // FactPipelines assembles the ordered plugin pipeline of one agent, so the
 // After pass of a fact the loop commits outside a dispatch — the ready input of
@@ -192,6 +208,7 @@ type Loop struct {
 	history   HistoryFace
 	capture   Capture
 	commit    FactCommit
+	scoped    FactCommitScoped
 	pipelines FactPipelines
 	notices   NoticeFeed
 	present   PresentationSink
@@ -736,13 +753,37 @@ func (l *Loop) commitFact(ctx context.Context, agentID event.AgentID, evt event.
 // beside the named failure and runs no After pass, because no committed fact
 // stands there to observe.
 func (l *Loop) commitFactKey(ctx context.Context, agentID event.AgentID, evt event.Event) (event.EventID, error) {
+	return l.commitFactInRange(ctx, agentID, evt, durable.Scope{})
+}
+
+// commitFactInRange commits one fact of the run through the face its range belongs
+// to and runs the After pass of that fact, and reports the identity the fact
+// committed under. A zero scope leaves the range to the fact's own owner, which is
+// the face the loop's own productions commit through; a stated scope names the
+// range of a fact a producer outside a dispatch files. An empty identity beside no
+// error reports a loop that committed nothing: a loop beside no face for that range
+// commits nothing and observes nothing, while a commit face beside no pipeline face
+// still commits the fact but leaves its observation unnetted, so the missing face
+// is a named gap beside a fact that stays committed as it stands. A refused commit
+// reports no identity beside the named failure and runs no After pass, because no
+// committed fact stands there to observe.
+func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt event.Event, scope durable.Scope) (event.EventID, error) {
 	l.mu.Lock()
-	commit, pipelines := l.commit, l.pipelines
+	commit, scoped, pipelines := l.commit, l.scoped, l.pipelines
 	l.mu.Unlock()
-	if commit == nil {
-		return "", nil
+	var key event.EventID
+	var err error
+	if scope.IsZero() {
+		if commit == nil {
+			return "", nil
+		}
+		key, err = commit(evt)
+	} else {
+		if scoped == nil {
+			return "", nil
+		}
+		key, err = scoped(evt, scope)
 	}
-	key, err := commit(evt)
 	if err != nil {
 		return "", err
 	}
@@ -761,16 +802,19 @@ func (l *Loop) commitFactKey(ctx context.Context, agentID event.AgentID, evt eve
 	return key, nil
 }
 
-// CommitFactFor commits one fact on behalf of the named agent and runs the
-// After pass of that fact, and reports the identity the fact committed under.
-// It is the same commit the loop's own production points use, exposed so a
-// producer outside a dispatch — the configuration source judging a model
-// replacement — lands its fact in the one ledger and is observed through the
-// faces of that agent's published generation exactly as the loop's own facts
-// are. An empty identity beside no error reports a loop beside no commit face,
-// and a refused commit reports the failure beside no identity.
-func (l *Loop) CommitFactFor(ctx context.Context, agentID event.AgentID, evt event.Event) (event.EventID, error) {
-	return l.commitFactKey(ctx, agentID, evt)
+// CommitFactFor commits one fact on behalf of the named agent under the range the
+// caller states and runs the After pass of that fact, and reports the identity the
+// fact committed under. It is exposed so a producer outside a dispatch — the
+// configuration source judging a model replacement — lands its fact in the one
+// ledger and is observed through the faces of that agent's published generation
+// exactly as the loop's own facts are. The range is the caller's to state because
+// the fact speaks about an agent and names no session of its own: a configuration
+// change is folded by the global consumers of the run, so it states the framework
+// range. An empty identity beside no error reports a loop beside no commit face for
+// the range the caller states, and a refused commit reports the failure beside no
+// identity.
+func (l *Loop) CommitFactFor(ctx context.Context, agentID event.AgentID, evt event.Event, scope durable.Scope) (event.EventID, error) {
+	return l.commitFactInRange(ctx, agentID, evt, scope)
 }
 
 // afterPass runs the After pass of one committed fact through the pipeline of
@@ -819,6 +863,18 @@ func (l *Loop) SetFactCommit(commit FactCommit) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.commit = commit
+}
+
+// SetFactCommitScoped attaches the commit face the loop files the facts of a
+// caller-stated range through, so a producer outside a dispatch that commits
+// through CommitFactFor lands its fact in the one ledger and is observed back as
+// it committed. A nil face keeps that entry committing nothing. The setter is
+// separate from the constructor so the declared construction shape of the loop
+// stays as it is.
+func (l *Loop) SetFactCommitScoped(commit FactCommitScoped) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.scoped = commit
 }
 
 // SetFactPipelines attaches the pipeline face the After pass of a fact

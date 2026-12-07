@@ -34,9 +34,12 @@ folding obligations over that surface.
 
 - one fact is one key, so a repeated filing rewrites nothing and no sequence
 the stream skipped can sit beside it - a write the store refused is named to
-the caller and at ERROR, and the fact it refused is not reported as durable - a
-fold orders the stored facts by the landing stamp they carry, ties read by the
-identity, so a read never depends on the map the store answers in
+the caller and at ERROR, and the fact it refused is not reported as durable -
+a fold orders the stored facts by the landing stamp they carry, ties read by
+the identity, so a read never depends on the map the store answers in - the
+face answers the framework range: the chain and the request records are folded
+globally and resolve no session address, so a face answering every range would
+pay a WAL per session for facts none of them holds
 
 The redline list (2 rules): MUST refuse a stored pair whose body states another
 fact than its key names. MUST fold the stored facts into the chain beside

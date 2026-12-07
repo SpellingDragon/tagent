@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +14,7 @@ import (
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"testing"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
@@ -646,23 +645,22 @@ func TestFullReplayUsesCommitOrder(t *testing.T) {
 	}
 }
 
-// TestEachSessionFactUsesIndexCommitOrderForLegacyArchivedEvents pins the durable session read against old index values that carry no commit rank.
+// TestEachSessionFactUsesIndexCommitOrder pins the durable session read against the index the commit states.
 //   - interleaved partitions commit in an order partition/window/sequence cannot express
-//   - the archived bodies remain readable through the identity locator
-//   - reversing EachIndexNewestFirst gives the exact stream order
+//   - the bodies remain readable through the identity locator
+//   - reversing EachIndexNewestFirst gives the exact stream order, and the session read answers the same
 //
 // 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-func TestEachSessionFactUsesIndexCommitOrderForLegacyArchivedEvents(t *testing.T) {
+func TestEachSessionFactUsesIndexCommitOrder(t *testing.T) {
 	ctx := context.Background()
-	root, archiveRoot := t.TempDir(), t.TempDir()
+	root := t.TempDir()
 	cfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: root, WriteRights: true}
-	cfg.ArchiveRoot = archiveRoot
 	writer, err := ledger.OpenTier(ctx, cfg)
 	if err != nil {
-		t.Fatalf("open the archive-backed writer: %v", err)
+		t.Fatalf("open the journal writer: %v", err)
 	}
 	t.Cleanup(func() { writer.Close() })
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-legacy-archive-order"}
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-index-order"}
 	at := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	type position struct {
 		key       event.EventID
@@ -671,10 +669,10 @@ func TestEachSessionFactUsesIndexCommitOrderForLegacyArchivedEvents(t *testing.T
 		content   string
 	}
 	positions := []position{
-		{key: "legacy-high-first", partition: 20, seq: 1, content: "first"},
-		{key: "legacy-low-first", partition: 10, seq: 1, content: "second"},
-		{key: "legacy-high-second", partition: 20, seq: 2, content: "third"},
-		{key: "legacy-low-second", partition: 10, seq: 2, content: "fourth"},
+		{key: "order-high-first", partition: 20, seq: 1, content: "first"},
+		{key: "order-low-first", partition: 10, seq: 1, content: "second"},
+		{key: "order-high-second", partition: 20, seq: 2, content: "third"},
+		{key: "order-low-second", partition: 10, seq: 2, content: "fourth"},
 	}
 	contents := make(map[event.EventID]string, len(positions))
 	for _, item := range positions {
@@ -705,33 +703,13 @@ func TestEachSessionFactUsesIndexCommitOrderForLegacyArchivedEvents(t *testing.T
 		}
 		contents[item.key] = item.content
 	}
-	for _, cut := range []position{{partition: 20, seq: 2}, {partition: 10, seq: 2}} {
-		if err := writer.Store.Commit(ctx, ledger.Batch{Puts: []ledger.Pair{{
-			Key:   fmt.Sprintf("checkpoint:%d:%d", cut.partition, cut.seq),
-			Value: []byte("cut"),
-		}}}); err != nil {
-			t.Fatalf("commit the archive cut: %v", err)
-		}
-	}
-	archived, err := os.ReadDir(filepath.Join(archiveRoot, "segments"))
-	if err != nil || len(archived) == 0 {
-		t.Fatalf("read the archived segments: count=%d err=%v", len(archived), err)
-	}
-	for _, item := range positions {
-		if err := writer.Store.Commit(ctx, ledger.Batch{Puts: []ledger.Pair{{
-			Key:   fmt.Sprintf("%d:idx:%s", item.partition, item.key),
-			Value: []byte(fmt.Sprintf("%d:%d", at.UnixMilli(), item.seq)),
-		}}}); err != nil {
-			t.Fatalf("write the legacy index for %s: %v", item.key, err)
-		}
-	}
 	if err := writer.Close(); err != nil {
-		t.Fatalf("close the archive writer: %v", err)
+		t.Fatalf("close the writer: %v", err)
 	}
 	cfg.WriteRights = false
 	reader, err := ledger.OpenTier(ctx, cfg)
 	if err != nil {
-		t.Fatalf("reopen the archive reader: %v", err)
+		t.Fatalf("reopen the reader: %v", err)
 	}
 	t.Cleanup(func() { reader.Close() })
 
@@ -764,7 +742,7 @@ func TestEachSessionFactUsesIndexCommitOrderForLegacyArchivedEvents(t *testing.T
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("read the legacy archived chain: %v", err)
+		t.Fatalf("read the session chain: %v", err)
 	}
 	if len(got) != len(want) {
 		t.Fatalf("the session read returned %v, want %v", got, want)
@@ -833,7 +811,7 @@ func TestEachSessionFactReadsAPartitionTheSeatUnderstates(t *testing.T) {
 		}
 		contents[item.key] = item.content
 	}
-	if err := writer.Store.Commit(ctx, ledger.Batch{Puts: []ledger.Pair{{
+	if err := writer.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Puts: []ledger.Pair{{
 		Key:   "store:seat",
 		Value: []byte(fmt.Sprintf(`{"count":%d,"commitSeq":%d,"partitions":[10]}`, len(positions), len(positions))),
 	}}}); err != nil {
@@ -1050,7 +1028,7 @@ func (s *faultyEngine) Commit(ctx context.Context, batch ledger.Batch) error {
 	if s.dropPut == nil {
 		return s.inner.Commit(ctx, batch)
 	}
-	kept := ledger.Batch{Deletes: batch.Deletes}
+	kept := ledger.Batch{Owner: batch.Owner, Deletes: batch.Deletes}
 	for _, put := range batch.Puts {
 		if s.dropPut(put.Key) {
 			continue
@@ -1558,176 +1536,6 @@ func namesOfInstances(instances []plugin.Instance) []string {
 	return names
 }
 
-// TestMemoryDeclarationRefusesHalfAnArchiveConfig pins the archive declaration the load refuses by name.
-// - an archive_root beside no storage tier of its own is refused
-// - the refusal is the memory declaration one and names agents.user.memory
-// - a declared archive_root beside a storage tier is accepted, and the tier carries it resolved
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-func TestMemoryDeclarationRefusesHalfAnArchiveConfig(t *testing.T) {
-	tier := func(mutate func(*config.MemorySpec)) *config.Declaration {
-		spec := config.MemorySpec{Type: "localfile", Path: "/srv/hot"}
-		mutate(&spec)
-		return &config.Declaration{Agents: []config.AgentSpec{{ID: "user", ContextWindow: 128000, Memory: spec}}}
-	}
-	archiveOnly := config.MemorySpec{}
-	archiveOnly.ArchiveRoot = "/srv/archive"
-	cases := []struct {
-		name    string
-		decl    *config.Declaration
-		refusal string
-	}{
-		{
-			name:    "archive root beside no storage tier",
-			decl:    &config.Declaration{Agents: []config.AgentSpec{{ID: "user", Memory: archiveOnly}}},
-			refusal: "archive_root requires the storage tier's own type and path",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			plan, err := MemoryPlanOf(tc.decl, "", "")
-			if !errors.Is(err, ErrMemoryDeclaration) {
-				t.Fatalf("MemoryPlanOf over %s = %v, want the memory declaration refusal", tc.name, err)
-			}
-			if plan != nil {
-				t.Fatalf("MemoryPlanOf over %s returned a plan beside the refusal: %+v", tc.name, plan)
-			}
-			if !strings.Contains(err.Error(), "agents.user.memory") {
-				t.Fatalf("refusal %q does not name the field path agents.user.memory", err)
-			}
-			if !strings.Contains(err.Error(), tc.refusal) {
-				t.Fatalf("refusal %q does not name %q", err, tc.refusal)
-			}
-		})
-	}
-
-	complete := tier(func(s *config.MemorySpec) {
-		s.ArchiveRoot = "/srv/archive"
-	})
-	plan, err := MemoryPlanOf(complete, "", "")
-	if err != nil {
-		t.Fatalf("MemoryPlanOf over a complete archive declaration = %v, want the tier built", err)
-	}
-	built := plan.Storage()
-	if built == nil {
-		t.Fatalf("the plan carries no storage tier over a declared archive face")
-	}
-	if built.Type != "localfile" || built.Root != "/srv/hot" {
-		t.Fatalf("tier = %+v, want the declared type and root", *built)
-	}
-	if built.ArchiveRoot != "/srv/archive" {
-		t.Fatalf("tier archive face = %+v, want the declared archive root carried through the bridge", *built)
-	}
-}
-
-// TestArchiveConfigOnlyUnderAgentMemory pins where the archive root may be declared.
-// - the key is refused as an unknown field under the top-level storage section
-// - a key outside the archive root is refused under the memory section too, so inlining keeps that section a whitelist
-// - the agent memory section reads the archive root, and one plan carries it beside a top-level tier naming the same type and root
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
-func TestArchiveConfigOnlyUnderAgentMemory(t *testing.T) {
-	root := t.TempDir()
-	for _, tc := range []struct {
-		name string
-		line string
-	}{
-		{name: "archive root", line: "  archive_root: /srv/archive\n"},
-		{name: "hot log budget", line: "  hot_log_max_bytes: 1048576\n"},
-		{name: "retention window", line: "  archive_max_age: 24h\n"},
-	} {
-		t.Run("top level "+tc.name, func(t *testing.T) {
-			path := filepath.Join(root, strings.ReplaceAll(tc.name, " ", "-")+".yaml")
-			document := "entry: user\nagents:\n  user: {}\nstorage:\n  type: localfile\n  root: /srv/hot\n" + tc.line
-			if err := os.WriteFile(path, []byte(document), 0o644); err != nil {
-				t.Fatalf("write the host document: %v", err)
-			}
-			_, err := loadHostDocument(path)
-			if !errors.Is(err, config.ErrUnknownConfigKey) {
-				t.Fatalf("loadHostDocument over %s at the top level = %v, want the unknown key refusal", tc.name, err)
-			}
-			if !strings.Contains(err.Error(), "storage.") {
-				t.Fatalf("refusal %q does not name the storage section the key landed in", err)
-			}
-		})
-	}
-
-	typo := filepath.Join(root, "agent-memory-typo.yaml")
-	const misspelled = `entry: user
-agents:
-  user:
-    memory:
-      type: localfile
-      path: /srv/hot
-      archive_roots: /srv/archive
-`
-	if err := os.WriteFile(typo, []byte(misspelled), 0o644); err != nil {
-		t.Fatalf("write the host document: %v", err)
-	}
-	if _, err := loadHostDocument(typo); !errors.Is(err, config.ErrUnknownConfigKey) ||
-		!strings.Contains(err.Error(), "agents.user.memory.archive_roots") {
-		t.Fatalf("loadHostDocument over a key outside the inlined archive face = %v, want the unknown key refusal at agents.user.memory.archive_roots", err)
-	}
-
-	path := filepath.Join(root, "agent-memory.yaml")
-	const declared = `entry: user
-agents:
-  user:
-    context_window: 128000
-    memory:
-      type: localfile
-      path: /srv/hot
-      archive_root: /srv/archive
-storage:
-  type: localfile
-  root: /srv/hot
-`
-	if err := os.WriteFile(path, []byte(declared), 0o644); err != nil {
-		t.Fatalf("write the host document: %v", err)
-	}
-	doc, err := loadHostDocument(path)
-	if err != nil {
-		t.Fatalf("loadHostDocument over the archive face under agents.user.memory = %v, want it read", err)
-	}
-	decl, err := doc.Declaration()
-	if err != nil {
-		t.Fatalf("Declaration over the loaded document = %v", err)
-	}
-	entry := decl.Agents[0].Memory
-	if entry.ArchiveRoot != "/srv/archive" {
-		t.Fatalf("memory = %+v, want the archive root read from agents.user.memory", entry)
-	}
-	plan, err := MemoryPlanOf(decl, doc.Storage.Type, doc.Storage.Root)
-	if err != nil {
-		t.Fatalf("MemoryPlanOf beside a top-level tier naming the same type and root = %v, want the plan built", err)
-	}
-	built := plan.Storage()
-	if built == nil {
-		t.Fatalf("the plan carries no storage tier over the declared agent archive face")
-	}
-	if built.ArchiveRoot != "/srv/archive" {
-		t.Fatalf("tier archive face = %+v, want the agent declaration kept beside the top-level tier", *built)
-	}
-}
-
-// TestMemoryPlanDerivesArchiveRootAndRequiresContextWindow pins the memory plan defaults.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-func TestMemoryPlanDerivesArchiveRootAndRequiresContextWindow(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "store")
-	decl := &config.Declaration{Agents: []config.AgentSpec{{ID: "user", Memory: config.MemorySpec{Type: "localfile", Path: root}}}}
-	if _, err := MemoryPlanOf(decl, "", ""); !errors.Is(err, ErrMemoryDeclaration) {
-		t.Fatalf("MemoryPlanOf without context_window = %v, want ErrMemoryDeclaration", err)
-	}
-	decl.Agents[0].ContextWindow = 128000
-	plan, err := MemoryPlanOf(decl, "", "")
-	if err != nil {
-		t.Fatalf("MemoryPlanOf with context_window = %v, want the tier built", err)
-	}
-	storage := plan.Storage()
-	if storage == nil || filepath.Clean(storage.ArchiveRoot) != filepath.Clean(root)+".archive" {
-		t.Fatalf("the plan archive root = %+v, want %q", storage, filepath.Clean(root)+".archive")
-	}
-}
-
 // TestMemoryTierWithoutContextWindowIsRefused pins the positive window declaration.
 //
 // 契约: docs/wiki/platform/platform-subsystems.md#config-surface
@@ -1735,100 +1543,5 @@ func TestMemoryTierWithoutContextWindowIsRefused(t *testing.T) {
 	decl := &config.Declaration{Agents: []config.AgentSpec{{ID: "user", Memory: config.MemorySpec{Type: "localfile", Path: t.TempDir()}}}}
 	if _, err := MemoryPlanOf(decl, "", ""); !errors.Is(err, ErrMemoryDeclaration) {
 		t.Fatalf("MemoryPlanOf over a memory tier without context_window = %v, want ErrMemoryDeclaration", err)
-	}
-}
-
-// TestArchiveRootEqualToPathIsRefused pins the canonical archive root refusal.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-func TestArchiveRootEqualToPathIsRefused(t *testing.T) {
-	root := t.TempDir()
-	decl := &config.Declaration{Agents: []config.AgentSpec{{ID: "user", ContextWindow: 128000, Memory: config.MemorySpec{Type: "localfile", Path: root, ArchiveRoot: root}}}}
-	if _, err := MemoryPlanOf(decl, "", ""); !errors.Is(err, ledger.ErrArchiveConfig) {
-		t.Fatalf("MemoryPlanOf with archive_root equal to path = %v, want ErrArchiveConfig", err)
-	}
-}
-
-// TestArchiveFaceIsResolvedOnlyUnderTheArchiveTiers pins which tiers resolve an archive root.
-// - the journal and localfile tiers derive `<path>.archive` and refuse an archive root that resolves to the path
-// - the memory and file tiers keep the declared root, derive none and refuse no spelling, from either tier source
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-func TestArchiveFaceIsResolvedOnlyUnderTheArchiveTiers(t *testing.T) {
-	root := t.TempDir()
-	trailingSlash := filepath.Clean(root) + string(filepath.Separator)
-	for _, tc := range []struct {
-		name        string
-		tier        string
-		archiveRoot string
-		want        string
-		wantRefused bool
-	}{
-		{name: "journal derives the default", tier: "journal", want: filepath.Clean(root) + ".archive"},
-		{name: "localfile derives the default", tier: "localfile", want: filepath.Clean(root) + ".archive"},
-		{name: "journal refuses the path itself", tier: "journal", archiveRoot: root, wantRefused: true},
-		{name: "localfile refuses the path spelling", tier: "localfile", archiveRoot: trailingSlash, wantRefused: true},
-		{name: "journal keeps a second directory", tier: "journal", archiveRoot: "/srv/archive", want: "/srv/archive"},
-		{name: "memory accepts the path itself", tier: "memory", archiveRoot: root, want: root},
-		{name: "file accepts the path itself", tier: "file", archiveRoot: root, want: root},
-		{name: "memory derives none", tier: "memory", want: ""},
-		{name: "file derives none", tier: "file", want: ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			decl := &config.Declaration{Agents: []config.AgentSpec{{ID: "user", ContextWindow: 128000, Memory: config.MemorySpec{Type: tc.tier, Path: root, ArchiveRoot: tc.archiveRoot}}}}
-			plan, err := MemoryPlanOf(decl, "", "")
-			if tc.wantRefused {
-				if !errors.Is(err, ledger.ErrArchiveConfig) {
-					t.Fatalf("MemoryPlanOf over tier %q with archive_root %q = (%v, %v), want ErrArchiveConfig", tc.tier, tc.archiveRoot, plan, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("MemoryPlanOf over tier %q with archive_root %q = %v, want the tier built", tc.tier, tc.archiveRoot, err)
-			}
-			built := plan.Storage()
-			if built == nil {
-				t.Fatalf("the plan carries no storage tier over tier %q", tc.tier)
-			}
-			if built.ArchiveRoot != tc.want {
-				t.Fatalf("tier %q archive root = %q, want %q", tc.tier, built.ArchiveRoot, tc.want)
-			}
-		})
-	}
-
-	topLevel := &config.Declaration{Agents: []config.AgentSpec{{ID: "user"}}}
-	plan, err := MemoryPlanOf(topLevel, "memory", root)
-	if err != nil {
-		t.Fatalf("MemoryPlanOf over a top-level memory tier = %v, want the tier built", err)
-	}
-	if built := plan.Storage(); built == nil || built.ArchiveRoot != "" {
-		t.Fatalf("top-level memory tier = %+v, want no derived archive root", built)
-	}
-}
-
-// TestMovedArchiveFieldIsNotTheSameTier pins that the archive face is part of the restart judgement.
-// - a generation naming the same type and root but another archive field is not the tier this process opened
-// - an unchanged archive face is the same tier
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
-func TestMovedArchiveFieldIsNotTheSameTier(t *testing.T) {
-	storage := ledger.StorageConfig{Type: "localfile", Root: "/srv/hot"}
-	storage.ArchiveRoot = "/srv/archive"
-	opened := &MemoryPlan{hasStore: true, storage: storage}
-	if !sameMemoryTier(opened, opened, false) {
-		t.Fatalf("sameMemoryTier over one unchanged plan = false, want the tier this process opened")
-	}
-	for _, tc := range []struct {
-		name   string
-		mutate func(*ledger.StorageConfig)
-	}{
-		{name: "archive root", mutate: func(c *ledger.StorageConfig) { c.ArchiveRoot = "/srv/other" }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			moved := &MemoryPlan{hasStore: true, storage: opened.storage}
-			tc.mutate(&moved.storage)
-			if sameMemoryTier(opened, moved, false) {
-				t.Fatalf("sameMemoryTier over a moved %s = true, want the restart-required verdict", tc.name)
-			}
-		})
 	}
 }

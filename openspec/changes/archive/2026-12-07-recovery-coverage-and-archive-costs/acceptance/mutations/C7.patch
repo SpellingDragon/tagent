@@ -1,0 +1,11 @@
+--- a/memory/ledger/session_journal.go
++++ b/memory/ledger/session_journal.go
+@@ -1128,7 +1128,7 @@
+ 		required[fact] = struct{}{}
+ 	}
+ 	retained := make([]bool, len(frames))
+-	for idx := at; idx < len(frames); idx++ {
++	for idx := 0; idx < len(frames); idx++ {
+ 		retained[idx] = true
+ 	}
+ 	for idx := 0; idx < at; idx++ {

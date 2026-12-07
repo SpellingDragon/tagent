@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/runtime/agent"
@@ -140,7 +141,7 @@ func newLineageFactLog() *lineageFactLog {
 }
 
 // Put stages one key and its value.
-func (l *lineageFactLog) Put(ctx context.Context, key string, value []byte) error {
+func (l *lineageFactLog) Put(ctx context.Context, _ durable.Scope, key string, value []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

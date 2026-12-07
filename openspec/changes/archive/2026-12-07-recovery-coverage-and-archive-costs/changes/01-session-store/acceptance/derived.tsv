@@ -1,0 +1,2 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+sessionNavigation	会话 WAL 与历史文件的帧是唯一事实来源，导航只是位置的派生	maintainAfterCutLocked	recoverAfterMaintenanceLocked	memory/ledger/journal_kv.go

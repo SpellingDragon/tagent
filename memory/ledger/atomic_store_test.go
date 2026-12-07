@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -154,7 +155,7 @@ func TestAtomicStoreContract(t *testing.T) {
 			t.Run("commit_reads_back", func(t *testing.T) {
 				root := t.TempDir()
 				store := engine.openAt(t, root)
-				batch := Batch{Puts: []Pair{
+				batch := Batch{Owner: durable.Framework(), Puts: []Pair{
 					{Key: "0:evt:1:1", Value: []byte("first")},
 					{Key: "0:idx:alpha", Value: []byte("1:1")},
 					{Key: "ref:alpha", Value: []byte("reference")},
@@ -192,13 +193,13 @@ func TestAtomicStoreContract(t *testing.T) {
 			t.Run("delete_and_reopen", func(t *testing.T) {
 				root := t.TempDir()
 				store := engine.openAt(t, root)
-				if err := store.Commit(ctx, Batch{Puts: []Pair{
+				if err := store.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{
 					{Key: "0:evt:1:1", Value: []byte("first")},
 					{Key: "0:evt:1:2", Value: []byte("second")},
 				}}); err != nil {
 					t.Fatalf("commit the batch: %v", err)
 				}
-				if err := store.Commit(ctx, Batch{Deletes: []string{"0:evt:1:2"}}); err != nil {
+				if err := store.Commit(ctx, Batch{Owner: durable.Framework(), Deletes: []string{"0:evt:1:2"}}); err != nil {
 					t.Fatalf("commit the delete: %v", err)
 				}
 				if _, held := readOne(t, store, "0:evt:1:2"); held {
@@ -217,13 +218,13 @@ func TestAtomicStoreContract(t *testing.T) {
 			t.Run("refused_commit_publishes_nothing", func(t *testing.T) {
 				root := t.TempDir()
 				faults := &faultStore{inner: engine.openAt(t, root)}
-				if err := faults.Commit(ctx, Batch{Puts: []Pair{{Key: "0:evt:1:1", Value: []byte("landed")}}}); err != nil {
+				if err := faults.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{{Key: "0:evt:1:1", Value: []byte("landed")}}}); err != nil {
 					t.Fatalf("commit the landed value: %v", err)
 				}
 				faults.setCommitFault(func(batch Batch) error {
 					return fmt.Errorf("%w: injected before the %s engine saw the batch", ErrCommitUncertain, engine.name)
 				})
-				refused := faults.Commit(ctx, Batch{Puts: []Pair{
+				refused := faults.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{
 					{Key: "0:evt:1:1", Value: []byte("unlanded")},
 					{Key: "0:evt:1:2", Value: []byte("unlanded-second")},
 				}})
@@ -238,7 +239,7 @@ func TestAtomicStoreContract(t *testing.T) {
 					t.Fatal("the refused commit published a key of its batch")
 				}
 				faults.setCommitFault(nil)
-				if err := faults.Commit(ctx, Batch{Puts: []Pair{{Key: "0:evt:1:3", Value: []byte("later")}}}); err != nil {
+				if err := faults.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{{Key: "0:evt:1:3", Value: []byte("later")}}}); err != nil {
 					t.Fatalf("commit after the refusal: %v", err)
 				}
 				reopened := engine.openReaderAt(t, root)
@@ -253,7 +254,7 @@ func TestAtomicStoreContract(t *testing.T) {
 			t.Run("empty_value_put_survives_reopen", func(t *testing.T) {
 				root := t.TempDir()
 				store := engine.openAt(t, root)
-				if err := store.Commit(ctx, Batch{Puts: []Pair{
+				if err := store.Commit(ctx, Batch{Owner: durable.Framework(), Puts: []Pair{
 					{Key: "0:evt:1:1", Value: nil},
 					{Key: "0:evt:1:2", Value: []byte{}},
 					{Key: "0:evt:1:3", Value: []byte("held")},
@@ -270,7 +271,7 @@ func TestAtomicStoreContract(t *testing.T) {
 						t.Fatalf("the reopened view read %q for the empty-value put %q, want no bytes", value, key)
 					}
 				}
-				if err := store.Commit(ctx, Batch{Deletes: []string{"0:evt:1:1"}}); err != nil {
+				if err := store.Commit(ctx, Batch{Owner: durable.Framework(), Deletes: []string{"0:evt:1:1"}}); err != nil {
 					t.Fatalf("commit the delete of the empty-value key: %v", err)
 				}
 				if _, held := readOne(t, engine.openReaderAt(t, root), "0:evt:1:1"); held {
@@ -342,7 +343,7 @@ func TestEveryEngineCommitsABatchWholeOrNamesTheCapabilityItLacks(t *testing.T) 
 			if err != nil {
 				t.Fatalf("open the %s tier: %v", engine.name, err)
 			}
-			committed := tier.Store.Commit(ctx, Batch{Puts: pairs})
+			committed := tier.Store.Commit(ctx, Batch{Owner: durable.Framework(), Puts: pairs})
 			if tier.Capabilities.AtomicBatch != (committed == nil) {
 				t.Fatalf("the %s tier declares AtomicBatch=%v and answered %v for a three-key batch, want the declaration to name what the engine did", engine.name, tier.Capabilities.AtomicBatch, committed)
 			}
@@ -396,6 +397,52 @@ func TestASecondKeyFailureLeavesNoFirstKeyPublished(t *testing.T) {
 	}
 	if !errors.Is(refused, ErrBatchNotAtomic) {
 		t.Fatalf("the two-key commit answered %v, want the capability the engine lacks named", refused)
+	}
+}
+
+// TestSessionCommitFailureIsAtomic refuses to expose a partial event family after an uncertain barrier.
+func TestSessionCommitFailureIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	tier, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := tier.Segments.kv
+	t.Cleanup(func() { _ = engine.(interface{ Close() error }).Close() })
+	tier.Segments.kv = &faultStore{inner: engine, commitFault: func(batch Batch) error {
+		if len(batch.Puts) == 0 {
+			return engine.Commit(ctx, batch)
+		}
+		if err := engine.Commit(ctx, Batch{Owner: batch.Owner, Puts: batch.Puts[:3]}); err != nil {
+			return err
+		}
+		return ErrCommitUncertain
+	}}
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	body := []byte("original")
+	outcome, err := CommitFact(ctx, tier, FactCommit{
+		Record: SegmentRecord{PartitionID: 1, WindowTS: 1, Seq: 1, EventKey: "atomic-event", EventTime: 1, Body: []byte("event")}.WithChain(event.TypeExternalInput, addr.SessionID),
+		Ref:    OriginalRef{Key: "atomic-event", Owner: addr, Format: "text/plain", RetentionPolicy: "keep", Integrity: Integrity{Digest: digestOf(body), Length: int64(len(body))}},
+		Body:   body,
+	})
+	if outcome != FactUncertain || !errors.Is(err, ErrCommitUncertain) {
+		t.Fatalf("the partial barrier answered = (%v, %v), want the named uncertain outcome", outcome, err)
+	}
+	if err := engine.(interface{ Close() error }).Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	stored, held, err := reopened.Segments.GetEvent(ctx, "atomic-event")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held {
+		t.Fatalf("a fresh view exposed the partial event family %+v without its original and store seat", stored)
 	}
 }
 

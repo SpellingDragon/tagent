@@ -635,12 +635,12 @@ type consumptionBarrierLog struct {
 }
 
 // Put stages the record beside the step it took.
-func (l *consumptionBarrierLog) Put(ctx context.Context, key string, value []byte) error {
+func (l *consumptionBarrierLog) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
 	l.mu.Lock()
 	l.step++
 	l.lastPut = l.step
 	l.mu.Unlock()
-	return l.FactLog.Put(ctx, key, value)
+	return l.FactLog.Put(ctx, scope, key, value)
 }
 
 // Sync completes the barrier beside the step it took.
@@ -2930,7 +2930,7 @@ func (g *restartGate) matches(key string, value []byte) bool {
 // key at the write itself, so the record must never reach the underlying log.
 // The gate signals that the writer stands at the withheld write and never
 // returns, so the process is killed before anything of that record lands.
-func (g *restartGate) Put(ctx context.Context, key string, value []byte) error {
+func (g *restartGate) Put(ctx context.Context, scope durable.Scope, key string, value []byte) error {
 	if g.matches(key, value) {
 		g.mu.Lock()
 		g.staged = true
@@ -2939,7 +2939,7 @@ func (g *restartGate) Put(ctx context.Context, key string, value []byte) error {
 		<-g.hold
 		return nil
 	}
-	return g.FactLog.Put(ctx, key, value)
+	return g.FactLog.Put(ctx, scope, key, value)
 }
 
 // Sync delegates: the watched record never reaches the barrier because its

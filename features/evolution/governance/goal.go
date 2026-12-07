@@ -133,9 +133,8 @@ func NewGoalRegistry() *GoalRegistry {
 // order the operations happened, so a resolved goal is never resurrected and a
 // later declaration never reuses an identity. It is nil safe, and it runs single
 // threaded at construction.
-//
-// The error of a fold belongs to the caller that can stop the boot: a stream this
-// registry could not read leaves the goals behind the chain that serves them.
+//   - The face answers the framework range: a goal operation is folded globally and never by one session's recovery, so a face answering every range would pay a WAL per session for a stream none of them holds.
+//   - The error of a fold belongs to the caller that can stop the boot: a stream this registry could not read leaves the goals behind the chain that serves them.
 func (g *GoalRegistry) Bind(ctx context.Context, log durable.FactLog) error {
 	if g == nil || log == nil {
 		return nil

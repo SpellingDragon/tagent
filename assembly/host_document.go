@@ -1633,8 +1633,7 @@ func memoryFieldPathOf(decl *config.Declaration) string {
 	ids := make([]string, 0, len(decl.Agents))
 	for _, spec := range decl.Agents {
 		entry := spec.Memory
-		if strings.TrimSpace(entry.Type) != "" || strings.TrimSpace(entry.Path) != "" || declaresEngine(entry.Engine) ||
-			strings.TrimSpace(entry.ArchiveRoot) != "" {
+		if strings.TrimSpace(entry.Type) != "" || strings.TrimSpace(entry.Path) != "" || declaresEngine(entry.Engine) {
 			ids = append(ids, spec.ID)
 		}
 	}

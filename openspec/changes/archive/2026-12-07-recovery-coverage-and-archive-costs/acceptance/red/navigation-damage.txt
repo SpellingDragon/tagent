@@ -1,0 +1,13 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./memory/ledger -run "^TestSessionNavigationDamageIsNotAbsence$" -count=1 -json -timeout=400s 2>&1
+{"Time": "2026-12-05T17:22:55.405651+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationDamageIsNotAbsence/undecodable_index_entry", "Output": "    archive_read_test.go:97: the read beside a undecodable index entry answered held=false err=<nil>, want the committed fact: a damaged navigation names no absent fact\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:22:55.405672+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationDamageIsNotAbsence/undecodable_index_entry", "Elapsed": 0}
+{"Time": "2026-12-05T17:22:55.41064+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationDamageIsNotAbsence/withdrawn_index_entry", "Output": "    archive_read_test.go:97: the read beside a withdrawn index entry answered held=false err=<nil>, want the committed fact: a damaged navigation names no absent fact\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:22:55.410661+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationDamageIsNotAbsence/withdrawn_index_entry", "Elapsed": 0}
+{"Time": "2026-12-05T17:22:55.414518+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationDamageIsNotAbsence/withdrawn_window_statement", "Output": "    archive_read_test.go:97: the read beside a withdrawn window statement answered held=false err=<nil>, want the committed fact: a damaged navigation names no absent fact\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:22:55.41455+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationDamageIsNotAbsence/withdrawn_window_statement", "Elapsed": 0}
+{"Time": "2026-12-05T17:22:55.440121+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationDamageIsNotAbsence", "Elapsed": 0.06}
+{"Time": "2026-12-05T17:22:55.440505+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Elapsed": 0.237}
+
+0 passed, 4 failed
+EXIT=1

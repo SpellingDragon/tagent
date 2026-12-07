@@ -1,0 +1,15 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./assembly -run "^TestRecoveryCompletesBeforeDeliveryRetries$|^TestUnscopedDeliveryUsesOneOwner$" -count=1 -json -timeout=500s 2>&1
+{"Time": "2026-12-05T18:30:45.05665+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestRecoveryCompletesBeforeDeliveryRetries", "Output": "    host_delivery_checkpoint_test.go:162: the recovery asked the channel 2 time(s) before the boot completed its restore, want none\n", "OutputType": "error"}
+{"Time": "2026-12-05T18:30:45.15149+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestRecoveryCompletesBeforeDeliveryRetries", "Elapsed": 7.12}
+{"Time": "2026-12-05T18:30:45.241058+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestUnscopedDeliveryUsesOneOwner/two_candidates", "Output": "    host_delivery_checkpoint_test.go:270: the unscoped delivery delivery-fresh-unscoped-declaration states (\"\", false), want the named refusal\n", "OutputType": "error"}
+{"Time": "2026-12-05T18:30:45.304638+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestUnscopedDeliveryUsesOneOwner/two_candidates", "Elapsed": 0.15}
+{"Time": "2026-12-05T18:30:45.445026+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestUnscopedDeliveryUsesOneOwner/one_candidate", "Output": "    host_delivery_checkpoint_test.go:286: the checkpoint of the one candidate owes the delivery 1 time(s) under [], want once under agent-a\n", "OutputType": "error"}
+{"Time": "2026-12-05T18:30:45.526306+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestUnscopedDeliveryUsesOneOwner/one_candidate", "Elapsed": 0.22}
+{"Time": "2026-12-05T18:30:45.57551+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestUnscopedDeliveryUsesOneOwner/no_candidate", "Output": "    host_delivery_checkpoint_test.go:334: the unscoped delivery delivery-fresh-unscoped-declaration states (\"\", false), want the named refusal\n", "OutputType": "error"}
+{"Time": "2026-12-05T18:30:45.671084+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestUnscopedDeliveryUsesOneOwner/no_candidate", "Elapsed": 0.14}
+{"Time": "2026-12-05T18:30:45.671109+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Test": "TestUnscopedDeliveryUsesOneOwner", "Elapsed": 0.52}
+{"Time": "2026-12-05T18:30:45.679966+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/assembly", "Elapsed": 8.447}
+
+0 passed, 5 failed
+EXIT=1

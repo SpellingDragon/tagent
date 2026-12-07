@@ -36,7 +36,7 @@ func keyReadFixture(t *testing.T, keys ...event.EventID) *getTool {
 	refs := map[event.EventID]ledger.OriginalRef{}
 	partition := memory.PartitionIDFromName("agent-a")
 	for _, key := range keys {
-		ref := ledger.OriginalRef{Key: key, Format: "text"}
+		ref := ledger.OriginalRef{Key: key, Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
 		if err := originals.Put(ctx, ref, []byte("the stored text of "+string(key)+"\n")); err != nil {
 			t.Fatalf("commit the original of %s: %v", key, err)
 		}

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -176,7 +177,7 @@ func TestConfigFactLegacyReadable(t *testing.T) {
 		t.Fatalf("render the legacy record fact: %v", err)
 	}
 	log := newMemoryFactLog()
-	if err := log.Put(context.Background(), fmt.Sprintf("%s%020d", configChainPrefix, 1), body); err != nil {
+	if err := log.Put(context.Background(), durable.Framework(), fmt.Sprintf("%s%020d", configChainPrefix, 1), body); err != nil {
 		t.Fatalf("commit the legacy record fact: %v", err)
 	}
 	run := &Run{}
@@ -250,15 +251,14 @@ func sealHostCaptureErr(capture *rl.TrajectoryCapture) error {
 	return nil
 }
 
-// TestPinnedFactsReseeded pins the boot order of the hot-window pins.
-//   - the delivery account restored from the chain pins the settlement fact of every obligation that still owes something
-//   - the pins land before the seeded chains are trimmed, so a restart keeps what the previous process kept
-//   - the filler is material the projection presents, so a seed trimmed before any pin is restored drops the settlement fact
-//   - the restarted run holds the pin the live process held
-//   - the pinned settlement fact survives the boot trim
+// TestUnsettledDeliverySurvivesRestart pins what a restart reads of an unsettled obligation.
+//   - the delivery account restored from the chain still answers that the address is owed a delivery
+//   - the settlement fact is read back by its identity, so a fact the window released is not a fact lost
+//   - the account states the held token the chain recorded
+//   - the filler is material the projection presents, so the same chain releases the settlement fact in a run that restores no account
 //
 // 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-func TestPinnedFactsReseeded(t *testing.T) {
+func TestUnsettledDeliverySurvivesRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	doc := newLivenessDoc(t)
@@ -270,8 +270,8 @@ func TestPinnedFactsReseeded(t *testing.T) {
 		t.Fatalf("boot the host: %v", err)
 	}
 	run := host.Run()
-	addr := event.Address{AgentID: "user", SessionID: "session-pin-reseed"}
-	identity := "delivery-pin-reseed"
+	addr := event.Address{AgentID: "user", SessionID: "session-restart-delivery"}
+	identity := "delivery-restart-held"
 	delivery := plugin.Delivery{Content: "held across the restart", Lineage: "user", Target: addr}
 	if err := host.writeDeliverySettlement(ctx, addr, identity, heldStateOf(deliveryReasonApproval), delivery, time.Now(), nil); err != nil {
 		t.Fatalf("write the unsettled settlement fact: %v", err)
@@ -300,9 +300,6 @@ func TestPinnedFactsReseeded(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("close the seeded segment: %v", err)
 	}
-	if !run.pinnedFact(key) {
-		t.Fatal("the live process lost the pin of the unsettled settlement fact")
-	}
 	closeLiveness(t, host)
 
 	early := snapshotTestRunWithTrim(t, ctx, true, WithStorage(ledger.StorageConfig{
@@ -310,7 +307,7 @@ func TestPinnedFactsReseeded(t *testing.T) {
 		Root: filepath.Join(doc.Root, "storage"),
 	}))
 	if _, held := early.factOf(key); held {
-		t.Fatal("the early-trim control kept the settlement fact, so it does not exercise the pin the boot restores")
+		t.Fatal("the early-trim control kept the settlement fact, so it does not exercise the cold read the restart makes")
 	}
 	endRun(t, early)
 
@@ -319,10 +316,17 @@ func TestPinnedFactsReseeded(t *testing.T) {
 		t.Fatalf("boot beside the committed chain: %v", err)
 	}
 	defer closeLiveness(t, restarted)
-	if !restarted.Run().pinnedFact(key) {
-		t.Fatal("the restarted run holds no pin on the unsettled settlement fact, want the pin re-seeded from the chain before the boot trim")
+	if !restarted.deliveryPending(addr) {
+		t.Fatal("the restarted account owes the address no delivery, want the held obligation the chain states")
 	}
-	if _, held := restarted.Run().factOf(key); !held {
-		t.Fatal("the unsettled settlement fact was trimmed during the boot, want it resident under its re-seeded pin")
+	restored, err := restarted.Run().CommittedEvent(ctx, key)
+	if err != nil {
+		t.Fatalf("read the settlement fact %s back from the chain: %v", key, err)
+	}
+	if restored.Key != key || restored.Type != deliverySettlementType {
+		t.Fatalf("the cold read answered %+v, want the settlement fact %s", restored, key)
+	}
+	if state, known := restarted.deliveryStateOf(addr.SessionID, identity); !known || state != heldStateOf(deliveryReasonApproval) {
+		t.Fatalf("the restarted account states %q (known=%v) for %s, want the held state the chain recorded", state, known, identity)
 	}
 }

@@ -1,0 +1,11 @@
+BASE=a92f245bcd54bfd3bde178f83da9964857217747
+COMMAND=go test ./memory/ledger -run "^TestSessionWALCostFollowsActiveWork$|^TestSessionNavigationResidentIsBounded$" -count=1 -json -timeout=500s 2>&1
+{"Time": "2026-12-05T17:57:53.242415+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionWALCostFollowsActiveWork", "Output": "    archive_read_test.go:227: A's checkpoint wrote 121959 byte(s) beside 2 live events of B and 760734 beside 200 with the same history, want the work of A's own session alone\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:57:53.242457+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionWALCostFollowsActiveWork", "Output": "    archive_read_test.go:230: A's first point read after a reopen retained 3 index(es), 2021 index byte(s) and 21 statement(s) beside 2 history generations of B, and 13, 8830, 81 beside 12 with the same live events, want the history of A's own session alone\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:57:53.294113+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionWALCostFollowsActiveWork", "Elapsed": 5.75}
+{"Time": "2026-12-05T17:57:54.407143+08:00", "Action": "output", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationResidentIsBounded", "Output": "    archive_read_test.go:272: one point read retains 5 historical index(es), want a bounded working set\n", "OutputType": "error"}
+{"Time": "2026-12-05T17:57:54.418386+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Test": "TestSessionNavigationResidentIsBounded", "Elapsed": 1.12}
+{"Time": "2026-12-05T17:57:54.421482+08:00", "Action": "fail", "Package": "github.com/SpellingDragon/tagent/memory/ledger", "Elapsed": 7.052}
+
+0 passed, 2 failed
+EXIT=1

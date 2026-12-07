@@ -3,6 +3,7 @@ package assembly
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/memory/ledger"
@@ -50,6 +52,7 @@ type bootQuantities struct {
 // wall clock of the generation each boot opened, so a failed bound names the whole
 // series beside the quantity that broke it.
 //   - the account is rendered as the count each generation seats, and the history beside it as the one count of the whole chain, so a bounded account is read beside the history it leaves behind
+//   - the framework scope of the root is rendered apart from the session scope: the framework range's WAL and the entries it states are the baseline every generation that closed a process grows, and the session scope is the chain's own work
 func bootQuantitySeries(observed []generationBoot, history []event.TaskID) string {
 	journal := make([]int64, 0, len(observed))
 	index := make([]int, 0, len(observed))
@@ -64,6 +67,10 @@ func bootQuantitySeries(observed []generationBoot, history []event.TaskID) strin
 	integrity := make([]int64, 0, len(observed))
 	slotScan := make([]int64, 0, len(observed))
 	addressed := make([]int64, 0, len(observed))
+	frameworkBytes := make([]int64, 0, len(observed))
+	historyBytes := make([]int64, 0, len(observed))
+	frameworkEntries := make([]int, 0, len(observed))
+	sessionEntries := make([]int, 0, len(observed))
 	for _, entry := range observed {
 		journal = append(journal, entry.quantities.journalBytes)
 		index = append(index, entry.quantities.indexEntries)
@@ -78,9 +85,13 @@ func bootQuantitySeries(observed []generationBoot, history []event.TaskID) strin
 		integrity = append(integrity, entry.quantities.integrityBytesScanned)
 		slotScan = append(slotScan, entry.quantities.slotTableBytesScanned)
 		addressed = append(addressed, entry.quantities.addressedValueReads)
+		frameworkBytes = append(frameworkBytes, entry.frameworkBytes)
+		historyBytes = append(historyBytes, entry.historyBytes)
+		frameworkEntries = append(frameworkEntries, entry.scope.frameworkEntries)
+		sessionEntries = append(sessionEntries, entry.scope.sessionEntries)
 	}
-	return fmt.Sprintf("journalBytes=%v indexEntries=%v durableLoadCount=%v wallClock=%v generationWallClock=%v durableAccount=%v historyTasks=%d journalLogBytes=%v indexWalkVisits=%v indexWalkValueBytes=%v indexWalkValueReads=%v integrityBytesScanned=%v slotTableBytesScanned=%v addressedValueReads=%v",
-		journal, index, durable, wall, generation, account, len(history), log, visits, valueBytes, valueReads, integrity, slotScan, addressed)
+	return fmt.Sprintf("journalBytes=%v indexEntries=%v durableLoadCount=%v wallClock=%v generationWallClock=%v durableAccount=%v historyTasks=%d journalLogBytes=%v indexWalkVisits=%v indexWalkValueBytes=%v indexWalkValueReads=%v integrityBytesScanned=%v slotTableBytesScanned=%v addressedValueReads=%v frameworkWALBytes=%v sessionHistoryBytes=%v frameworkEntries=%v sessionEntries=%v",
+		journal, index, durable, wall, generation, account, len(history), log, visits, valueBytes, valueReads, integrity, slotScan, addressed, frameworkBytes, historyBytes, frameworkEntries, sessionEntries)
 }
 
 // generationBoot is what one generation of the boot fixture measured before it
@@ -89,8 +100,10 @@ func bootQuantitySeries(observed []generationBoot, history []event.TaskID) strin
 // through the registry and the tasks the account it seated holds.
 //   - generationWallClock is the time the whole generation took: its boot beside the turns it committed, the tasks it settled, the checkpoints it filed and the process it closed
 //   - the reads a growing history charges are paid on that span as well as at the boot, because a commit reads the journal to answer a duplicate
-//   - journalLogBytes is the log the boot opened over, read from the file itself before the boot opens it, so the boot's own append is never the history it faced
-//   - that length is what states the history a boot faces: a settled root states a watermark at the log's end, so a correct boot reads none of those bytes
+//   - journalLogBytes is the whole log the boot opened over and verified, read from the active WAL of every range before the boot opens it: the root's own log, the framework range's WAL and every session's WAL
+//   - frameworkBytes is the framework range's one WAL, the baseline every generation that closes a process grows by one checkpoint
+//   - historyBytes is the session scope of the history behind the boot: every session's active WAL beside the history log its switch files
+//   - frameworkEntries and sessionEntries are the index entries the root states in each scope, read through a view that holds no write rights: the framework range's append-only WAL accumulates one checkpoint per generation, while a session's active WAL is bounded by the switch that moves its superseded records to the history log
 //   - accounted is the tasks the account seats at that generation: the open work the checkpoint states beside the tasks its cut left past
 //   - the tasks the generations before it settled stand on their chains and no account holds them
 //   - so this set never grows with the history, and HistoryTaskIDs is the read that names those tasks
@@ -98,6 +111,9 @@ type generationBoot struct {
 	quantities          bootQuantities
 	generationWallClock time.Duration
 	journalLogBytes     int64
+	frameworkBytes      int64
+	historyBytes        int64
+	scope               indexScope
 	indexed             int
 	settled             []event.TaskID
 	accounted           []event.TaskID
@@ -197,35 +213,166 @@ func durableLoadCountOf(commit task.Commit) (int, error) {
 	return count, nil
 }
 
-// journalLogBytesOf answers the journal bytes one durable root holds, which is the
-// history a boot opens over: a root that grew states a longer log whether or not the
-// open read any of it. A root no writer has created holds no log and answers zero.
-func journalLogBytesOf(t *testing.T, root string) int64 {
+// durableRootFiles answers the byte count of every file one durable root states under a
+// name the per-range layout gives it, keyed by the path relative to the root: the active
+// WAL of the root's own log and of every range, the history log a session's switch
+// appends to, and the derived index files beside them. A name the root does not carry is
+// absent from the answer, so a reading never states a file no writer created.
+func durableRootFiles(t *testing.T, root string) map[string]int64 {
 	t.Helper()
-	stat, err := os.Stat(filepath.Join(root, "kv", "journal.log"))
-	if os.IsNotExist(err) {
-		return 0
+	files := map[string]int64{}
+	if _, statErr := os.Stat(root); errors.Is(statErr, os.ErrNotExist) {
+		return files
 	}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		switch entry.Name() {
+		case "journal.log", "framework.log", "history.log", "order.log", "order.line", "slots":
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			files[filepath.ToSlash(rel)] = info.Size()
+		}
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("state the journal of %s: %v", root, err)
+		t.Fatalf("state the files of %s: %v", root, err)
 	}
-	return stat.Size()
+	return files
 }
 
-// orderLineBytesOf answers the bytes of the derived order-line index one durable
-// root states: one word per slot the slot table addresses, so the size is the
-// capacity that table holds and never the commits the log carries. A root no writer
-// has opened states no such file and answers zero.
+// activeWALBytesOf answers the active WAL bytes one durable root states across every
+// range it holds: the root's own log, the framework range's WAL and every session's WAL.
+// It is the whole log a boot opens over and verifies, and never a session's history log,
+// which the switch files beside the WAL and no open replays or verifies. The sum is the
+// denominator the engine's integrity measure tracks one to one.
+func activeWALBytesOf(t *testing.T, root string) int64 {
+	t.Helper()
+	total := int64(0)
+	for rel, size := range durableRootFiles(t, root) {
+		name := filepath.Base(rel)
+		if name == "journal.log" || name == "framework.log" {
+			total += size
+		}
+	}
+	return total
+}
+
+// frameworkWALBytesOf answers the bytes of the framework range's one WAL, which is the
+// baseline a boot over a root that closed a process per generation pays: the framework
+// range keeps one append-only WAL with no history log beside it, so every generation's
+// framework checkpoint stays in it.
+func frameworkWALBytesOf(t *testing.T, root string) int64 {
+	t.Helper()
+	return durableRootFiles(t, root)["framework/framework.log"]
+}
+
+// sessionHistoryBytesOf answers the bytes every session range of one durable root states
+// beside its WAL: each session's active WAL and the history log its switch appends the
+// superseded records to. It is the session scope of the history a boot opens over, the
+// scope the per-generation readings are held against; the framework range's WAL is the
+// baseline recorded beside it.
+func sessionHistoryBytesOf(t *testing.T, root string) int64 {
+	t.Helper()
+	total := int64(0)
+	for rel, size := range durableRootFiles(t, root) {
+		if !strings.HasPrefix(rel, "sessions/") {
+			continue
+		}
+		name := filepath.Base(rel)
+		if name == "journal.log" || name == "history.log" {
+			total += size
+		}
+	}
+	return total
+}
+
+// indexScope is what one durable root states on the two scopes a boot's index walks
+// name: the framework range's entries beside the session scope, and the value bytes the
+// framework entries carry.
+//   - The framework scope is the baseline a boot pays for the framework range's append-only WAL: one framework checkpoint per generation that closed a process.
+//   - The session scope is the chain's own work: the facts its active WAL retained past its newest cut, which the switch bounds.
+//   - frameworkValueBytes is the sum of the position records the framework entries state, which is what a walk reads back to name them: the byte counterpart of the entry count, so a byte reading is held to the baseline the same way the count is.
+type indexScope struct {
+	frameworkEntries    int
+	sessionEntries      int
+	frameworkValueBytes int64
+}
+
+// indexScopesOf answers the index scopes one durable root states, read through a view
+// that holds no write rights beside the boot it is compared with, so the reading states
+// the root the boot opened and changes nothing of it.
+func indexScopesOf(t *testing.T, ctx context.Context, root string) indexScope {
+	t.Helper()
+	if _, statErr := os.Stat(root); errors.Is(statErr, os.ErrNotExist) {
+		return indexScope{}
+	}
+	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
+	if err != nil {
+		t.Fatalf("open the view that states the index scopes of %s: %v", root, err)
+	}
+	defer func() {
+		if err := tier.Close(); err != nil {
+			t.Fatalf("close the view that stated the index scopes of %s: %v", root, err)
+		}
+	}()
+	type frameworkIndex struct {
+		partition int
+		key       event.EventID
+	}
+	scope := indexScope{}
+	frameworkKeys := make([]frameworkIndex, 0, 8)
+	err = tier.Segments.EachHotIndexNewestFirst(ctx, func(key event.EventID, partition int, _ int64, _ string, held event.SessionID) error {
+		if held == "" {
+			scope.frameworkEntries++
+			frameworkKeys = append(frameworkKeys, frameworkIndex{partition: partition, key: key})
+			return nil
+		}
+		scope.sessionEntries++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk the index of %s: %v", root, err)
+	}
+	for _, entry := range frameworkKeys {
+		pairs, err := tier.Store.Read(ctx, ledger.Fetch{Key: frameworkIndexKeySpelling(entry.partition, entry.key)})
+		if err != nil {
+			t.Fatalf("read the framework index entry of %s: %v", entry.key, err)
+		}
+		for _, pair := range pairs {
+			scope.frameworkValueBytes += int64(len(pair.Value))
+		}
+	}
+	return scope
+}
+
+// journalLogBytesOf answers the active WAL bytes one durable root states, which is the
+// whole log one boot opens over and verifies: every range's own WAL and never a session's
+// history log, which no open reads. A root no writer has created holds no log and answers
+// zero.
+func journalLogBytesOf(t *testing.T, root string) int64 {
+	t.Helper()
+	return activeWALBytesOf(t, root)
+}
+
+// orderLineBytesOf answers the bytes of the derived order-line index the framework range
+// of one durable root states: one word per slot the slot table addresses, so the size is
+// the capacity that table holds and never the commits the log carries. The shape fixture
+// commits its keys under the framework range, which is the range this index files beside.
+// A root no writer has opened states no such file and answers zero.
 func orderLineBytesOf(t *testing.T, root string) int64 {
 	t.Helper()
-	stat, err := os.Stat(filepath.Join(root, "kv", "order.line"))
-	if os.IsNotExist(err) {
-		return 0
-	}
-	if err != nil {
-		t.Fatalf("state the order-line index of %s: %v", root, err)
-	}
-	return stat.Size()
+	return durableRootFiles(t, root)["framework/order.line"]
 }
 
 // judgeSeatedHistory answers why the history a boot could name its tasks from is
@@ -330,10 +477,23 @@ func judgeBootFixture(observed []generationBoot, history []event.TaskID, generat
 		return fmt.Errorf("the chain holds %d task(s) beside the %d the last boot seats, want a history that grew past the account so a bounded account is a claim about recovery", len(history), seated)
 	}
 	if observed[generations-1].journalLogBytes == 0 {
-		return fmt.Errorf("the log of the last generation holds no byte, so the window its open leaves unstated is measured over no history and the boot quantities claim nothing about recovery")
+		return fmt.Errorf("the active WAL of the last generation holds no byte, so the window its open leaves unstated is measured over no history and the boot quantities claim nothing about recovery")
 	}
-	if last, second := observed[generations-1].journalLogBytes, observed[1].journalLogBytes; last <= second {
-		return fmt.Errorf("the log grew from %d to %d byte(s) between the second generation and the last, want a log that grew so the window a boot leaves unstated is held beside a history that grew behind it", second, last)
+	if last, second := observed[generations-1].historyBytes, observed[1].historyBytes; last <= second {
+		return fmt.Errorf("the session scope of the history grew from %d to %d byte(s) between the second generation and the last, want the session scope to grow so the window a boot leaves unstated is held beside a history that grew behind it", second, last)
+	}
+	if last, second := observed[generations-1].frameworkBytes, observed[1].frameworkBytes; last <= second {
+		return fmt.Errorf("the framework range's WAL grew from %d to %d byte(s) between the second generation and the last, want the baseline a boot pays to grow with the framework checkpoints the generations filed", second, last)
+	}
+	for generation, entry := range observed {
+		if entry.scope.frameworkEntries != generation {
+			return fmt.Errorf("generation %d boots over %d framework index entr(ies), want the %d its predecessors closed, so the baseline the framework range's append-only WAL states is the one this fixture records",
+				generation, entry.scope.frameworkEntries, generation)
+		}
+	}
+	if last, second := observed[generations-1].scope.sessionEntries, observed[1].scope.sessionEntries; last != second {
+		return fmt.Errorf("the session scope of the index states %d entr(ies) at the last generation and %d at the second, want the session's active WAL bounded by the switch that moved its superseded records to the history log: a session scope that grows is not the bounded scope this fixture holds its reads against",
+			last, second)
 	}
 	if last, second := observed[generations-1].indexed, observed[1].indexed; last <= second {
 		return fmt.Errorf("the chain indexed %d facts at the last generation and %d at the second, want a chain that grew so the boot quantities are held against a growing history", last, second)
@@ -405,6 +565,9 @@ func walkBootGenerations(t *testing.T, ctx context.Context, root string, addr ev
 		storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: durableRoot})
 		for generation := 0; generation < generations; generation++ {
 			logBytes := journalLogBytesOf(t, durableRoot)
+			frameworkBytes := frameworkWALBytesOf(t, durableRoot)
+			historyBytes := sessionHistoryBytesOf(t, durableRoot)
+			scope := indexScopesOf(t, ctx, durableRoot)
 			started := time.Now()
 			boot := noTrimChainRun(t, ctx, storage)
 			wallClock := time.Since(started)
@@ -413,7 +576,14 @@ func walkBootGenerations(t *testing.T, ctx context.Context, root string, addr ev
 			if err != nil {
 				t.Fatalf("measure the quantities of the boot of generation %d of trial %d: %v", generation, trial, err)
 			}
-			entry := generationBoot{quantities: quantities, journalLogBytes: logBytes, indexed: chainIndexSize(t, ctx, boot)}
+			entry := generationBoot{
+				quantities:      quantities,
+				journalLogBytes: logBytes,
+				frameworkBytes:  frameworkBytes,
+				historyBytes:    historyBytes,
+				scope:           scope,
+				indexed:         chainIndexSize(t, ctx, boot),
+			}
 			commitSessionTurns(t, ctx, boot, addr, fmt.Sprintf("gen-%d", generation), turns)
 			entry.settled = settleTasks(t, ctx, boot, taskCheckpointCalls(fmt.Sprintf("gen-%d", generation), perGeneration))
 			if durable, held := boot.commit.inner.(*state.DurableCommit); held {
@@ -527,7 +697,7 @@ func commitsOfShape(t *testing.T, ctx context.Context, root string, keys, commit
 		for at := 0; at < keys; at++ {
 			puts = append(puts, ledger.Pair{Key: fmt.Sprintf("0:bound:%06d", at), Value: []byte(fmt.Sprintf("v%d", commit))})
 		}
-		if err := store.Commit(ctx, ledger.Batch{Puts: puts}); err != nil {
+		if err := store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Puts: puts}); err != nil {
 			t.Fatalf("commit %d of %s: %v", commit, root, err)
 		}
 	}
@@ -609,6 +779,11 @@ func TestBootIndexEntriesBoundedAcrossGenerations(t *testing.T) {
 //   - the two readings keep the probe lit: one that answered the log length fails the closed root, and one that answered nothing fails the root no index states
 //   - a probe reading the append offset instead would answer the same number only by coincidence
 //   - the index probe answers the resident index the load published, so it states the commits a boot keeps in memory rather than the history it committed
+//   - the control the zero rests on walks the range index of the same root: the framework range and the session range each state entries
+//   - the load reads the seat of each range instead of enumerating one of them
+//   - a range stating no seat publishes no event family, so there is no index a load could derive the count from
+//   - the zero is bounded by the entries the load left unread rather than by an empty store
+//   - the load answers the count the seat of every range states and enumerates no entry of the index behind them
 //   - the durable probe answers the load stats the commit already keeps, and the boot scanned the prefixes of the tasks it held
 //   - the wall clock is the assemble the fixture timed
 //   - the integrity probe answers the whole log the open verified beside the zero context window, so a probe answering one measure for the other fails
@@ -645,10 +820,9 @@ func TestBootQuantityProbesReadTheRealBoot(t *testing.T) {
 	if _, err := source.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
 		t.Fatalf("close the probes fixture: %v", err)
 	}
-	journal := filepath.Join(root, "kv", "journal.log")
-	info, err := os.Stat(journal)
-	if err != nil {
-		t.Fatalf("stat the journal of the probes fixture: %v", err)
+	logBytes := journalLogBytesOf(t, root)
+	if logBytes == 0 {
+		t.Fatalf("the probes fixture states no active WAL byte under %s, so the boot it measures opened over no log", root)
 	}
 
 	started := time.Now()
@@ -663,7 +837,7 @@ func TestBootQuantityProbesReadTheRealBoot(t *testing.T) {
 		quantities.journalBytes, quantities.indexEntries, quantities.durableLoadCount, quantities.wallClock)
 	if quantities.journalBytes != 0 {
 		t.Fatalf("the probe read %d journal byte(s) of a boot over a %d byte log its writing view closed, want none: the read states the window past the watermark the index files state, and that watermark stands at the log's end",
-			quantities.journalBytes, info.Size())
+			quantities.journalBytes, logBytes)
 	}
 	degraded := t.TempDir()
 	degradedSource := noTrimChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: degraded}))
@@ -673,9 +847,7 @@ func TestBootQuantityProbesReadTheRealBoot(t *testing.T) {
 		t.Fatalf("close the degraded root of the probes fixture: %v", err)
 	}
 	degradedLog := journalLogBytesOf(t, degraded)
-	if err := os.Remove(filepath.Join(degraded, "kv", "slots")); err != nil {
-		t.Fatalf("discard the slot table of the degraded root: %v", err)
-	}
+	dropDerivedSlotTable(t, degraded)
 	degradedBoot := noTrimChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: degraded}))
 	degradedBoot.stopCheckpointFiler()
 	degradedRead, err := journalBytesOf(degradedBoot.tier)
@@ -693,31 +865,12 @@ func TestBootQuantityProbesReadTheRealBoot(t *testing.T) {
 		t.Fatalf("the probe enumerated %d index entr(ies) of a chain stating its seat, want none: the seat states the count, the commit sequence and the partitions in one key, so the load reads no index entry whatever the history behind it",
 			quantities.indexEntries)
 	}
-	seatless := t.TempDir()
-	seatlessSource := noTrimChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: seatless}))
-	seatlessSource.stopCheckpointFiler()
-	commitSessionTurns(t, ctx, seatlessSource, addr, "probe-seatless", 3)
-	if _, err := seatlessSource.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
-		t.Fatalf("close the seatless root of the probes fixture: %v", err)
-	}
-	seatlessWriter := journalRootWriter(t, ctx, seatless)
-	if err := seatlessWriter.Store.Commit(ctx, ledger.Batch{Deletes: []string{storeSeatKeySpelling}}); err != nil {
-		t.Fatalf("discard the seat of the seatless root: %v", err)
-	}
-	if err := seatlessWriter.Close(); err != nil {
-		t.Fatalf("close the writing tier of the seatless root: %v", err)
-	}
-	seatlessBoot := noTrimChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: seatless}))
-	seatlessBoot.stopCheckpointFiler()
-	seatlessEntries, err := indexEntriesOf(seatlessBoot.tier)
-	if err != nil {
-		t.Fatalf("measure the index entries of the boot over the seatless root: %v", err)
-	}
-	if seatlessEntries == 0 {
-		t.Fatalf("the probe enumerated no index entry of a chain stating no seat, want the index it derives the count from: the zero above is only a bound if the index face can read what it does not state")
-	}
-	if _, err := seatlessBoot.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(2 * time.Second)}); err != nil {
-		t.Fatalf("close the boot over the seatless root: %v", err)
+	indexed := indexScopesOf(t, ctx, root)
+	t.Logf("the range index of the probe root states frameworkEntries=%d sessionEntries=%d beside the %d entries the load enumerated",
+		indexed.frameworkEntries, indexed.sessionEntries, quantities.indexEntries)
+	if indexed.frameworkEntries == 0 || indexed.sessionEntries == 0 {
+		t.Fatalf("the root the probe booted states %d framework and %d session index entr(ies) of its ranges, want both: the zero above is a bound over the index the load left unread, never a reading of a store holding no entry",
+			indexed.frameworkEntries, indexed.sessionEntries)
 	}
 	if quantities.wallClock <= 0 {
 		t.Fatalf("the fixture timed %s around the assemble, want a measured wall clock", quantities.wallClock)
@@ -728,9 +881,9 @@ func TestBootQuantityProbesReadTheRealBoot(t *testing.T) {
 	if quantities.indexWalkValueBytes == 0 {
 		t.Fatalf("the boot's index walks read no value byte beside the %d entries they named, so the byte face of the walk is not measured", quantities.indexWalkVisits)
 	}
-	if quantities.integrityBytesScanned != info.Size() {
+	if quantities.integrityBytesScanned != logBytes {
 		t.Fatalf("the probe boot verified %d integrity byte(s) of a %d byte log its writer closed, want the whole log: the integrity pass reads the history behind the watermark, and the zero journal face above is the context window alone",
-			quantities.integrityBytesScanned, info.Size())
+			quantities.integrityBytesScanned, logBytes)
 	}
 	if quantities.slotTableBytesScanned != 0 {
 		t.Fatalf("the probe boot enumerated %d slot table byte(s), want none: the boot addresses the keys it names and reads no table whatever the history behind it", quantities.slotTableBytesScanned)
@@ -856,10 +1009,12 @@ func TestBootQuantityProbesReadTheRealBoot(t *testing.T) {
 	}
 }
 
-// storeSeatKeySpelling is the chain key the segment store states its seat under: the
-// store states the key to its own package alone, and this fixture discards it to
-// measure what a chain stating no seat costs.
-const storeSeatKeySpelling = "store:seat"
+// frameworkIndexKeySpelling states the key the segment store files one event's identity
+// index entry under, so a reading names the record the walk named instead of opening a
+// key the store holds no body for.
+func frameworkIndexKeySpelling(partition int, key event.EventID) string {
+	return fmt.Sprintf("%d:idx:%s", partition, key)
+}
 
 // journalWindowBoundBytes is the journal bytes one boot replays: the window one
 // barrier covers of the log bytes the index files leave unstated.
@@ -870,6 +1025,21 @@ const storeSeatKeySpelling = "store:seat"
 //   - the engine states the budget to its own package alone, so the value is restated here with the constant it restates named
 //   - TestJournalWindowStaysWithinTheLogBudget holds the engine to that symbol itself, so a budget that moves leaves a red anchor behind
 const journalWindowBoundBytes = 64 << 10
+
+// bootIndexWalks is how many index walks one boot runs: the newest cuts it restores
+// (newestCuts) and the facts each chain still owes past them (eachFactPastItsChainsCut).
+// Each walk names every index entry the root states, so one entry the framework range's
+// append-only WAL retains is named once per walk and costs one value read per walk. The
+// count is a property of the boot entry this fixture drives and of no machine, so the
+// readings below state it and take its product out of the aggregate the engine reports.
+const bootIndexWalks = 2
+
+// sessionValueWidthDrift is how many bytes one walked session index value may grow by
+// past the width the reference generation read, stated per value the walk read.
+//   - The value a walk reads back to name an entry is `<window>:<seq>:<json>`, and the commit sequence the json carries is a decimal integer: the same entry costs one byte more once that sequence reaches a further digit, so a chain that commits more facts widens the values it already held without reading one value more
+//   - That is encoding width and not history-following: a walk that read the history behind the chain would name further entries and read further values, which the counts held strictly equal below refuse by name
+//   - The allowance is per value read, so it grows with the work the walk really did and never with the depth of the chain: a four digit commit sequence and a two digit window slot are the widest this fixture reaches, and the reading of generation 3 grew by two bytes where the allowance is four
+const sessionValueWidthDrift = 4
 
 // journalRootWriter opens one root as the view that holds its write rights.
 func journalRootWriter(t *testing.T, ctx context.Context, root string) *ledger.Tier {
@@ -884,7 +1054,7 @@ func journalRootWriter(t *testing.T, ctx context.Context, root string) *ledger.T
 // journalRootCommits writes one batch through the writing tier of one root.
 func journalRootCommits(t *testing.T, ctx context.Context, tier *ledger.Tier, puts ...ledger.Pair) {
 	t.Helper()
-	if err := tier.Store.Commit(ctx, ledger.Batch{Puts: puts}); err != nil {
+	if err := tier.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Puts: puts}); err != nil {
 		t.Fatalf("commit %d pair(s) of the window fixture: %v", len(puts), err)
 	}
 }
@@ -1020,9 +1190,17 @@ func TestJournalOpenReadStatesTheWindowPastTheWatermark(t *testing.T) {
 //   - the durable face is the load stats the commit already keeps, and the walk face the entries and value bytes the commit-order walks read
 //   - the walk face is held flat beside the second generation: the boot stops its walk at the cut its newest checkpoint states, so it names the work past it
 //   - the values the walk reads are held to the entries it named, which is where a value per held key is told apart from the index family alone
+//   - the framework range's append-only WAL gains one checkpoint per closed generation, so that baseline is taken out of the reading
+//   - what is judged is the session scope the switch bounds: the same entries at every depth, and the same values read to name them
+//   - the byte reading of those values is held to the width of the encoding instead of to equality
+//   - the commit sequence a session index value carries is a decimal integer, so the same entries cost a further byte per digit and the chain reads no value more
+//   - the counts stay equal and only the bytes carry that allowance, so a walk that named further entries or read further values is still refused by name
 //   - the integrity face tracks the log one to one and grows with it: the declared intrinsic O(history) of the open, pinned linear, never pretended bounded
 //   - the slot scan face is held at zero from the first seated generation: a boot that enumerates the table pays the capacity and fails by name
 //   - the addressed value face is held flat beside the second generation, and a boot that walks a chain reads one value per fact it walks
+//   - the framework baseline is one value read per framework checkpoint the append-only WAL retains, taken out of the reading
+//   - the reference generation must have read a session value at all, because a flat face of zero accepts any reading
+//   - the history above grew, so a flat face here is a claim about the boot and not about a chain that stopped growing
 //   - the empty-root generation states no seat and rederives its index, the fallback the probe test pins, so the zero face is judged past it
 func TestSymptomAnchorBootCostFlatAcrossGenerations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -1048,33 +1226,38 @@ func TestSymptomAnchorBootCostFlatAcrossGenerations(t *testing.T) {
 			second, last, series)
 	}
 
-	// The fourth face is what the boot's index walks cost, held flat beside the
-	// generation that opened a store with history: the newest framework checkpoint
-	// states the cut the walk stops at, so the entries a boot names are the work
-	// committed past that cut rather than the entries the chain holds.
-	//   - the count is judged before the wall clock below: a walk that followed the history is refused by the count it named, whatever the machine added
-	//   - the visit count and the bytes its values cost are both held to the same 2x of the second generation, and the chain they stand beside grew
-	//   - the value count is where a walk that reads a value per held key is told apart from one that reads the index family alone: both name the same entries, and only the values read differ
-	//   - a reference generation that named no entry fails by name, because 2x of zero accepts any reading
-	const walkVisitBound = 2
-	const walkValueReadBound = 2
-	if observed[1].quantities.indexWalkVisits == 0 || observed[1].quantities.indexWalkValueBytes == 0 {
-		t.Fatalf("the boot of generation 1 named %d index entr(ies) and read %d value byte(s), want both measured: the flat bound below is taken beside that reading (%s)",
-			observed[1].quantities.indexWalkVisits, observed[1].quantities.indexWalkValueBytes, series)
+	held := observed[1]
+	sessionVisits := held.quantities.indexWalkVisits - bootIndexWalks*held.scope.frameworkEntries
+	sessionValueBytes := held.quantities.indexWalkValueBytes - int64(bootIndexWalks)*held.scope.frameworkValueBytes
+	sessionValueReads := held.quantities.indexWalkValueReads - bootIndexWalks*held.scope.frameworkEntries
+	sessionAddressed := held.quantities.addressedValueReads - int64(held.scope.frameworkEntries)
+	if sessionVisits == 0 || sessionValueBytes == 0 || sessionAddressed == 0 || held.scope.sessionEntries == 0 {
+		t.Fatalf("the boot of generation 1 named %d session entr(ies), read %d session value byte(s) and %d value(s) by address beside %d session index entr(ies), want every session face measured: the equality below is taken beside a session scope a boot really read (%s)",
+			sessionVisits, sessionValueBytes, sessionAddressed, held.scope.sessionEntries, series)
 	}
 	for generation := 2; generation < generations; generation++ {
-		held := observed[generation].quantities
-		if bound := observed[1].quantities.indexWalkVisits * walkVisitBound; held.indexWalkVisits > bound {
-			t.Fatalf("the boot of generation %d named %d index entr(ies) in its walks beside the %d generation 1 named, over the bound %d: the walk follows the history the chain holds instead of stopping at the cut its newest checkpoint states, and the chain indexed %d facts behind it (%s)",
-				generation, held.indexWalkVisits, observed[1].quantities.indexWalkVisits, bound, observed[generation].indexed, series)
+		held := observed[generation]
+		at := held.quantities.indexWalkVisits - bootIndexWalks*held.scope.frameworkEntries
+		if at != sessionVisits {
+			t.Fatalf("the boot of generation %d named %d session index entr(ies) in its walks beside the %d generation 1 named, want the same count: the walk follows the history the chain holds instead of naming the entries its session scope retains past the newest cut, and the chain indexed %d facts behind it (%s)",
+				generation, at, sessionVisits, observed[generation].indexed, series)
 		}
-		if bound := observed[1].quantities.indexWalkValueBytes * walkVisitBound; held.indexWalkValueBytes > bound {
-			t.Fatalf("the boot of generation %d read %d value byte(s) in its walks beside the %d generation 1 read, over the bound %d: the walk reads the values of the history instead of the values of the entries it names (%s)",
-				generation, held.indexWalkValueBytes, observed[1].quantities.indexWalkValueBytes, bound, series)
+		mirrored := int64(bootIndexWalks*held.scope.sessionEntries) * sessionValueWidthDrift
+		if at := held.quantities.indexWalkValueBytes - int64(bootIndexWalks)*held.scope.frameworkValueBytes; at < sessionValueBytes || at > sessionValueBytes+mirrored {
+			t.Fatalf("the boot of generation %d read %d session value byte(s) in its walks beside the %d generation 1 read, over the %d byte(s) the %d value(s) it names may grow by as the chain commits further facts: the walk reads the values of the history instead of the values of the entries its session scope states (%s)",
+				generation, at, sessionValueBytes, mirrored, bootIndexWalks*held.scope.sessionEntries, series)
 		}
-		if bound := held.indexWalkVisits * walkValueReadBound; held.indexWalkValueReads > bound {
-			t.Fatalf("the boot of generation %d read %d value(s) to name the %d index entr(ies) of its walks, over the bound %d: the walk reads the value of a key it never names, which is the event, window-meta, seat and original families committed beside the index (%s)",
-				generation, held.indexWalkValueReads, held.indexWalkVisits, bound, series)
+		if at := held.quantities.indexWalkValueReads - bootIndexWalks*held.scope.frameworkEntries; at != sessionValueReads {
+			t.Fatalf("the boot of generation %d read %d session value(s) to name its session index entr(ies) beside the %d generation 1 read, want the same count: the walk reads the value of a key it never names, which is the event, window-meta, seat and original families committed beside the index (%s)",
+				generation, at, sessionValueReads, series)
+		}
+		if at := held.quantities.addressedValueReads - int64(held.scope.frameworkEntries); at != sessionAddressed {
+			t.Fatalf("the boot of generation %d read %d value(s) by address beside the %d generation 1 read, want the same count: the boot reads the facts of the history behind it instead of the facts of the chain it serves, and the log holds %d byte(s) at that generation (%s)",
+				generation, at, sessionAddressed, held.journalLogBytes, series)
+		}
+		if bound := held.quantities.indexWalkVisits; held.quantities.indexWalkValueReads > bound+bootIndexWalks*held.scope.frameworkEntries {
+			t.Fatalf("the boot of generation %d read %d value(s) to name at most %d entry naming(s), want no more values than the entries its walks named (%s)",
+				generation, held.quantities.indexWalkValueReads, held.quantities.indexWalkVisits, series)
 		}
 	}
 
@@ -1142,23 +1325,6 @@ func TestSymptomAnchorBootCostFlatAcrossGenerations(t *testing.T) {
 			last, second, series)
 	}
 
-	// The fifth face is the values the boot read back by address, held to the count
-	// the second generation paid: a boot that adopts the generation its chain records
-	// reads the facts of that chain and appends none, so the face states one count at
-	// every depth, while a boot that publishes a fact per restart grows by it.
-	//   - the reference generation must have read a value at all, because a flat face of zero accepts any reading
-	//   - the log length above states the history the boot faces grew, so a flat face here is a claim about the boot and not about a chain that stopped growing
-	const addressedValueReference = 1
-	if observed[addressedValueReference].quantities.addressedValueReads == 0 {
-		t.Fatalf("the boot of generation %d read no value by address, want a measured read: the flat face below is taken beside that reading (%s)", addressedValueReference, series)
-	}
-	for generation := 2; generation < generations; generation++ {
-		held := observed[generation].quantities
-		if held.addressedValueReads != observed[addressedValueReference].quantities.addressedValueReads {
-			t.Fatalf("the boot of generation %d read %d value(s) by address beside the %d generation %d read, want the same count: the boot reads the facts of the history behind it instead of the facts of the chain it serves, and the log holds %d byte(s) at that generation (%s)",
-				generation, held.addressedValueReads, observed[addressedValueReference].quantities.addressedValueReads, addressedValueReference, observed[generation].journalLogBytes, series)
-		}
-	}
 }
 
 // bootStageSample is one stage of one boot as the call that owns it states it: the
@@ -1214,21 +1380,42 @@ type bootStageSet struct {
 }
 
 // stageSampleParent answers the stage one recorded parent label names, which is the
-// stage a sample nests inside: an open is the boot that opened the view, a commit and a
-// read are the commit and the point read of the generation, and a rebuild is a pass of
-// the table that a reset of it runs inside.
+// stage a sample nests inside: a rebuild is a pass of the table that a reset of it runs
+// inside, and every other label states a stage of the generation already.
+//   - The storage engine names the operation the address table was doing and never the
+//     call of the generation that asked for it, because every range opens its table on
+//     the first call that names the range: the fixture states the call from its own
+//     clock reads in stageCallHolding, and the engine's rebuild label is the one nesting
+//     it states itself
 func stageSampleParent(label string) string {
-	switch label {
-	case "open":
-		return stageBoot
-	case "commit":
-		return stageCommit
-	case "read":
-		return stagePointRead
-	case "rebuild":
+	if label == "rebuild" {
 		return stageDirectory
 	}
 	return label
+}
+
+// stageCallHolding answers the stage of one generation that ran a maintenance pass: the
+// innermost call the fixture timed whose span holds the pass, and the generation itself
+// beside a pass no timed call holds.
+//   - The boot, the point read and the commit are the calls this fixture times; the settlement and the two checkpoints of a generation carry passes as well, and they are the remainder the generation states rather than a stage of the set
+//   - The span is the engine's own pair, read through the pass it recorded, so the stage a pass is charged to is decided by when the table really ran and never by a label the caller passed down
+func stageCallHolding(set bootStageSet, begin, end time.Time) string {
+	held := stageGeneration
+	heldSpan := time.Duration(0)
+	for _, sample := range set.samples {
+		switch sample.stage {
+		case stageBoot, stagePointRead, stageCommit:
+		default:
+			continue
+		}
+		if begin.Before(sample.begin) || end.After(sample.end) {
+			continue
+		}
+		if width := sample.span(); held == stageGeneration || width < heldSpan {
+			held, heldSpan = sample.stage, width
+		}
+	}
+	return held
 }
 
 // judgeBootStageWalk answers why the stage samples of one walk state no stage of a
@@ -1473,14 +1660,25 @@ const stageWalkRebuildGeneration = 2
 // host reaches, filed the way every other fact is filed.
 var stageWalkLongKey = strings.Repeat("k", 120)
 
-// dropDerivedSlotTable drops the address table of one durable root, which is derived
-// from the log and rebuilt by the next open: the log and the order statements beside it
-// are left in place, so nothing but the table's own statement is gone.
+// dropDerivedSlotTable drops the address table of every range one durable root holds,
+// which each range derives from its own log and the next open states again: the logs
+// and the order statements beside them are left in place, so nothing but the tables'
+// own statements is gone. A root that states no table was never opened by a writer and
+// is refused by name.
 func dropDerivedSlotTable(t *testing.T, root string) {
 	t.Helper()
-	path := filepath.Join(root, "kv", "slots")
-	if err := os.Remove(path); err != nil {
-		t.Fatalf("drop the derived address table of %s: %v", root, err)
+	dropped := 0
+	for rel := range durableRootFiles(t, root) {
+		if filepath.Base(rel) != "slots" {
+			continue
+		}
+		if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("drop the derived address table %s of %s: %v", rel, root, err)
+		}
+		dropped++
+	}
+	if dropped == 0 {
+		t.Fatalf("the root %s states no address table to drop, so the generation that opens over it pays no rebuild", root)
 	}
 }
 
@@ -1573,11 +1771,14 @@ func sampleBootStageGenerations(t *testing.T, ctx context.Context, root string, 
 		}
 		set.calls[stageDirectory] = passes
 		for at := 0; at < passes; at++ {
-			pass, parent, begin, end, err := directoryPassOf(boot.tier, at)
+			pass, account, begin, end, err := directoryPassOf(boot.tier, at)
 			if err != nil {
 				t.Fatalf("read the maintenance pass %d of the boot of generation %d: %v", at, generation, err)
 			}
-			set.samples = append(set.samples, bootStageSample{stage: stageDirectory, pass: pass, parent: parent, call: at, begin: begin, end: end})
+			if account != "rebuild" {
+				account = stageCallHolding(set, begin, end)
+			}
+			set.samples = append(set.samples, bootStageSample{stage: stageDirectory, pass: pass, parent: account, call: at, begin: begin, end: end})
 		}
 		settleTasks(t, ctx, boot, taskCheckpointCalls(fmt.Sprintf("gen-%d", generation), 1))
 		if _, _, err := boot.CheckpointSession(ctx, addr); err != nil {
@@ -1833,27 +2034,27 @@ func TestBootStageSamplesRejectDoubleChargeAndMissingSpan(t *testing.T) {
 		{
 			name: "a maintenance pass running past the call that needed it",
 			broken: func(sets []bootStageSet) error {
-				pass, err := stagePassAt(sets[0], "commit")
+				pass, err := stagePassAt(sets[0], stageBoot)
 				if err != nil {
 					return err
 				}
-				commit, err := stageSampleAt(sets[0], stageCommit, 0)
+				boot, err := stageSampleAt(sets[0], stageBoot, 0)
 				if err != nil {
 					return err
 				}
-				sets[0].samples[pass].end = sets[0].samples[commit].end.Add(10 * time.Millisecond)
+				sets[0].samples[pass].end = sets[0].samples[boot].end.Add(10 * time.Millisecond)
 				return nil
 			},
-			want: "outside every commit stage the set charges",
+			want: "outside every boot stage the set charges",
 		},
 		{
 			name: "a maintenance pass accounted to a call the walk did not make",
 			broken: func(sets []bootStageSet) error {
-				pass, err := stagePassAt(sets[0], "commit")
+				pass, err := stagePassAt(sets[0], stageBoot)
 				if err != nil {
 					return err
 				}
-				sets[0].samples[pass].parent = "read"
+				sets[0].samples[pass].parent = stagePointRead
 				return nil
 			},
 			want: "this generation drove no pointRead stage",

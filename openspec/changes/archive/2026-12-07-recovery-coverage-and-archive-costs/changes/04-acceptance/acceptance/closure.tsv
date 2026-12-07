@@ -1,0 +1,2 @@
+leaf_id	entry_file	entry_symbol	e2e_anchor	failure_anchor	post_disk	post_memory	post_retry	recovery_anchor	derived
+04.402	memory/ledger/segment_store.go	GetEvent	TestSessionWALCostFollowsActiveWork	TestSessionWALSwitchFailureKeepsOldFile	健康重开按已知待办，故障重建另计；A 的维护写入不随 B 的在飞事件增长	常驻不随历史全键表增长，测试工作量非零	真实重开与后续写一致，成本不量测试专用步骤	TestSessionNavigationResidentIsBounded	sessionNavigation

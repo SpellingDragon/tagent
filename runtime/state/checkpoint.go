@@ -97,6 +97,21 @@ type emitter interface {
 	DrivesObservation()
 }
 
+// SessionMaterial is the state one holder states about one agent session chain:
+// the slice payload it delegates to the framework beside the committed facts a
+// restore of that payload still reads back. RequiredFacts is the holder's own
+// reading of the state it saved — the identities a restart presents or restores
+// from the chain — never a list the framework derives from the payload, which
+// stays the holder's business.
+type SessionMaterial struct {
+	// Payload is the holder's recoverable state about the chain, as JSON.
+	Payload []byte
+	// RequiredFacts names the committed facts a restore of Payload reads back. The
+	// registry states them in identity order beside the payload; the holder states
+	// each identity once.
+	RequiredFacts []event.EventID
+}
+
 // sessionSnapshotter is the address face of a holder whose state is spelled per
 // agent session chain. A cut for one address reads only that chain's state.
 // Holders without chain-local state implement no such face and are stated by the
@@ -105,7 +120,7 @@ type emitter interface {
 // The full agent+session address keeps shared session ids isolated, and the read
 // is the same pure SnapshotState read with no flush, commit or blocking wait.
 type sessionSnapshotter interface {
-	SnapshotSessionState(ctx context.Context, addr event.Address) ([]byte, error)
+	SnapshotSessionState(ctx context.Context, addr event.Address) (SessionMaterial, error)
 }
 
 // unfinishedWork is the declaration face of a holder that keeps work its snapshot
@@ -394,6 +409,9 @@ func (r *StateRegistry) SnapshotState(ctx context.Context) ([]event.CheckpointSl
 // agent session chain, in registration order. A holder that keeps no state of a
 // session is asked nothing and states no slice, so the checkpoint of one chain is
 // the size of that chain's state and never of the account the run holds beside it.
+// Each holder answers its material — the payload beside the committed facts its
+// restore reads back — and the slice states both, so the retention of the chain
+// reads which events still serve this cut instead of guessing from the payload.
 // The address is the full one, so two agents sharing a session id state the chain
 // of the agent the cut names and never the other agent's. The same read rules hold
 // as for the whole account: no framework lock is held across the holders' reads,
@@ -416,19 +434,68 @@ func (r *StateRegistry) SnapshotSessionState(ctx context.Context, addr event.Add
 		if !statesSession {
 			continue
 		}
-		payload, err := scoped.SnapshotSessionState(ctx, addr)
+		material, err := scoped.SnapshotSessionState(ctx, addr)
 		if err != nil {
 			return nil, fmt.Errorf("state: snapshot the %q state slice of session %s: %w", holder.StateName(), addr.SessionID, err)
 		}
-		if payload == nil {
+		if material.Payload == nil {
 			continue
 		}
-		if !json.Valid(payload) {
+		if !json.Valid(material.Payload) {
 			return nil, fmt.Errorf("state: the %q state slice of session %s states no JSON", holder.StateName(), addr.SessionID)
 		}
-		slices = append(slices, event.CheckpointSlice{Name: holder.StateName(), Payload: json.RawMessage(payload)})
+		slices = append(slices, event.CheckpointSlice{
+			Name:          holder.StateName(),
+			Payload:       json.RawMessage(material.Payload),
+			RequiredFacts: requiredFactsOf(material.RequiredFacts),
+		})
 	}
 	return slices, nil
+}
+
+// SessionRequiredFacts reports the committed facts a restart of one agent
+// session chain still reads back: the read dependencies every mounted holder
+// states beside the material it states about that chain, gathered in identity
+// order. The list is the chain's retention on the fact side — the chain keeps
+// the events its consumers declare they read back and never the ones they
+// already folded into the state they stated — and the framework answers it from
+// the declarations alone: no payload is parsed, so a holder's private wire stays
+// its own business and no reader of the chain learns state the holder did not
+// state.
+//
+// A chain whose holders state no material reads nothing back and answers no
+// fact. That is not the same as a chain whose material names no dependency: a
+// holder may state its state without reading one committed fact to restore it.
+func (r *StateRegistry) SessionRequiredFacts(ctx context.Context, addr event.Address) ([]event.EventID, error) {
+	slices, err := r.SnapshotSessionState(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	var facts []event.EventID
+	for _, slice := range slices {
+		facts = append(facts, slice.RequiredFacts...)
+	}
+	return requiredFactsOf(facts), nil
+}
+
+// requiredFactsOf orders the read dependencies one holder states so a cut
+// renders the same bytes for the same state, and drops the empty identity the
+// holder might have derived from an entry of its own. The list is copied: the
+// slice a cut files never aliases state the holder keeps.
+func requiredFactsOf(facts []event.EventID) []event.EventID {
+	if len(facts) == 0 {
+		return nil
+	}
+	ordered := append([]event.EventID(nil), facts...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	kept := ordered[:0]
+	for _, key := range ordered {
+		if key == "" || (len(kept) > 0 && kept[len(kept)-1] == key) {
+			continue
+		}
+		kept = append(kept, key)
+	}
+	return kept
 }
 
 // RestoreState hands every stated slice to the holder that owns it, in the order the

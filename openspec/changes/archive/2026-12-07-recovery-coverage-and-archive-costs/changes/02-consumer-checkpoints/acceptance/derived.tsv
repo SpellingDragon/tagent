@@ -1,0 +1,2 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+taskSourceIndex	来源会话中的任务声明事实（spec: 键）是权威，索引只是 taskID → Source 的派生缓存	Declare	repairSourceLocked	runtime/state/durable.go

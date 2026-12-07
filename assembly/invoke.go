@@ -454,19 +454,23 @@ func (s runUnsettled) Unconsumed(ctx context.Context) ([]task.UnsettledNotice, e
 // beside a cursor kept in memory — and a restart over the same chain reads the
 // very same rounds, because the boundary is the one fact the chain records.
 //
-// The rounds split by the cut of the newest checkpoint: the rounds it covered
-// come back from the checkpoint by identity and are read out of the durable chain
-// the run holds, and the rounds that landed past it are the resident window of
-// each chain. A run beside no storage tier restores no cut and reads the window
-// alone.
+// The rounds read the chain the session committed, in commit order: a restart
+// replays only the material past the newest cut, so the material the cut covers
+// answers an answer that stands below it only as one the checkpoint stated. The
+// rounds the checkpoint stated come first, because they stand in that material,
+// and the chain's own tail closes the window from the answer it holds (see
+// unansweredChainFacts). A run beside no storage tier reads the resident window
+// for both.
 func (s runUnsettled) Unanswered(ctx context.Context) ([]task.UnsettledInput, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var unanswered []task.UnsettledInput
 	for _, addr := range s.run.ActiveSessions("") {
-		facts := s.run.restoredInputFacts(ctx, addr)
-		facts = append(facts, s.run.SessionFacts(addr)...)
+		facts, err := s.run.unansweredChainFacts(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
 		pending := agent.PendingInputs(facts)
 		if len(pending) == 0 {
 			continue

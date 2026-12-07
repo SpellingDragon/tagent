@@ -43,7 +43,9 @@ func hostApprovalSeat(seated bool) []approval.ApprovalOption {
 //
 // The mount is what makes the governance state the framework's: a slice no cut
 // names waits nowhere, and a cut this host cannot seat is refused by the pending
-// restore the boot reads after it.
+// restore the boot reads after it. The face handed to the seat answers the
+// framework range, so the two streams' tail reads and the approval book's
+// attention facts pay that range's WAL alone.
 func (h *Host) seatGovernance(ctx context.Context, seat *governance.StateSeat) error {
 	if h == nil || h.run == nil || seat == nil {
 		return nil
@@ -60,7 +62,7 @@ func (h *Host) seatGovernance(ctx context.Context, seat *governance.StateSeat) e
 	}
 	var log durable.FactLog
 	if run.tier != nil {
-		log = ledger.TierFactLog(run.tier)
+		log = ledger.TierFactLog(run.tier).In(durable.Framework())
 	}
 	return seat.Bind(ctx, log)
 }

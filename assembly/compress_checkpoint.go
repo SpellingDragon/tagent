@@ -19,6 +19,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
 // compressStateSlice is the compression slice of one run: the account the
@@ -62,6 +63,25 @@ type compressSliceJudgment struct {
 	At     int64         `json:"at,omitempty"`
 }
 
+// requiredFacts states the committed facts a restore of this payload reads back:
+// the judgment fact of every judgment the account still owes, in identity order.
+// A judgment is quoted by the identity its request fact is committed under, so
+// the account names the chain's own fact as the dependency it reads instead of
+// keeping a registry of its own. A judgment a product answers states nothing
+// here: its request and its answer stand on the chain, and no restore owes it.
+func (w compressSliceWire) requiredFacts() []event.EventID {
+	var facts []event.EventID
+	for _, session := range w.Sessions {
+		for _, judgment := range session.Judgments {
+			if judgment.ID == "" {
+				continue
+			}
+			facts = append(facts, judgment.ID)
+		}
+	}
+	return facts
+}
+
 // owedJudgments states the batch one chain still owes, in filing order, as the
 // checkpoint states it. The consumer holds no other judgment, so the batch is the
 // account: a judgment a product answers stands on the chain and costs the
@@ -91,8 +111,24 @@ func (s compressStateSlice) SnapshotState(context.Context) ([]byte, error) {
 // the identities a product answers among them. A chain that filed no judgment
 // answers nil: the account of a chain is the batch it owes a fold for, and a chain
 // that owes none states nothing.
-func (s compressStateSlice) SnapshotSessionState(_ context.Context, addr event.Address) ([]byte, error) {
-	return s.run.compressSliceOf(addr)
+//
+// The batch is stated whole, so a boot executes an owed judgment without reading
+// its material back, and the slice declares the judgment fact of every owed
+// judgment as its required fact: that fact is the request the chain holds and the
+// identity the account is rebuilt from, so the chain keeps it in its active log
+// instead of leaving it to a history the healthy recovery never reads. A judgment
+// a product answers stands on the chain instead of in this account, and declares
+// nothing.
+func (s compressStateSlice) SnapshotSessionState(_ context.Context, addr event.Address) (state.SessionMaterial, error) {
+	payload, err := s.run.compressSliceOf(addr)
+	if err != nil || payload == nil {
+		return state.SessionMaterial{}, err
+	}
+	var wire compressSliceWire
+	if err := json.Unmarshal(payload, &wire); err != nil {
+		return state.SessionMaterial{}, err
+	}
+	return state.SessionMaterial{Payload: payload, RequiredFacts: wire.requiredFacts()}, nil
 }
 
 // RestoreState puts the stated judgments and answers back into the consumer of
@@ -263,7 +299,7 @@ func inheritCompressSliceAgents(slices []event.CheckpointSlice, owner event.Addr
 	}
 	normalized := make([]event.CheckpointSlice, len(slices))
 	copy(normalized, slices)
-	normalized[at] = event.CheckpointSlice{Name: slices[at].Name, Payload: json.RawMessage(payload)}
+	normalized[at] = event.CheckpointSlice{Name: slices[at].Name, Payload: json.RawMessage(payload), RequiredFacts: slices[at].RequiredFacts}
 	return normalized, nil
 }
 

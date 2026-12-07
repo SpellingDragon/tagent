@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
@@ -23,6 +24,89 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
+
+// TestSessionQueryPreservesAuthorization verifies the durable query face keeps default-nothing and scoped reads.
+func TestSessionQueryPreservesAuthorization(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	run := recoveryChainRun(t, ctx, WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()}))
+	t.Cleanup(func() { endRun(t, run) })
+	run.stopCheckpointFiler()
+	commitSessionTurns(t, ctx, run, event.Address{AgentID: "agent-a", SessionID: "session-a"}, "authorized-a", 2)
+	commitSessionTurns(t, ctx, run, event.Address{AgentID: "agent-b", SessionID: "session-b"}, "unauthorized-b", 1)
+	query := NewTierQuerySource(run.tier.Segments)
+	empty, err := query.QueryEvents(ctx, memory.QueryOptions{})
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("the default-nothing query answered %v, %v", empty, err)
+	}
+	refs, err := query.QueryEvents(ctx, memory.QueryOptions{PartitionIDs: []int{memory.PartitionIDFromName("agent-a")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) == 0 {
+		t.Fatal("the authorized session returned no facts, so the scope was not exercised")
+	}
+	for _, ref := range refs {
+		if strings.HasPrefix(string(ref.Key), "unauthorized-b") {
+			t.Fatalf("the scoped query leaked another agent's event %s", ref.Key)
+		}
+	}
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	authorized := []int{memory.PartitionIDFromName("agent-a")}
+	// The fixture commits two closed turns of four legs under keys the tag keeps
+	// apart, at one minute per leg, so the ascending order is the fixture's own.
+	var expected []event.EventID
+	for turn := 0; turn < 2; turn++ {
+		for position := 0; position < 4; position++ {
+			expected = append(expected, event.EventID(fmt.Sprintf("authorized-a-%d-%d", turn, position)))
+		}
+	}
+	page := func(offset int) []memory.EventReference {
+		t.Helper()
+		refs, err := query.QueryEvents(ctx, memory.QueryOptions{PartitionIDs: authorized, Limit: 5, Offset: offset, OrderBy: memory.QueryOrderByAsc})
+		if err != nil {
+			t.Fatalf("the page at offset %d: %v", offset, err)
+		}
+		return refs
+	}
+	var paged []memory.EventReference
+	for offset := 0; offset < len(expected); offset += 5 {
+		paged = append(paged, page(offset)...)
+	}
+	if len(paged) != len(expected) {
+		t.Fatalf("the pages cover %d event(s), want the %d the chain holds", len(paged), len(expected))
+	}
+	for at, ref := range paged {
+		if ref.Key != expected[at] {
+			t.Fatalf("the page order at %d is %s, want %s: the ascending walk is the fixture's own order", at, ref.Key, expected[at])
+		}
+		if ref.PartitionID != authorized[0] {
+			t.Fatalf("the page states %s under partition %d, want the authorized partition alone", ref.Key, ref.PartitionID)
+		}
+	}
+	again := page(0)
+	for at, ref := range again {
+		if ref.Key != paged[at].Key {
+			t.Fatalf("the same page answered %s then %s at %d, want one deterministic order", paged[at].Key, ref.Key, at)
+		}
+	}
+	inWindow, err := query.QueryEvents(ctx, memory.QueryOptions{PartitionIDs: authorized, StartTime: base.UnixMilli(), EndTime: base.Add(time.Minute - time.Millisecond).UnixMilli()})
+	if err != nil || len(inWindow) != 1 || inWindow[0].Key != expected[0] {
+		t.Fatalf("the one-minute window answered %+v, %v, want the single event at its bound", inWindow, err)
+	}
+	typed, err := query.QueryEvents(ctx, memory.QueryOptions{PartitionIDs: authorized, EventTypes: []string{event.TypeExternalInput}, OrderBy: memory.QueryOrderByAsc})
+	if err != nil || len(typed) != 2 {
+		t.Fatalf("the typed query answered %d event(s), %v", len(typed), err)
+	}
+	for at, ref := range typed {
+		if ref.Type != event.TypeExternalInput || ref.Key != expected[at*4] {
+			t.Fatalf("the typed query answered %s of type %q at %d, want the input leg of turn %d", ref.Key, ref.Type, at, at)
+		}
+	}
+	if len(refs) != len(expected) {
+		t.Fatalf("the unpaged query answers %d event(s), want the %d the chain holds", len(refs), len(expected))
+	}
+}
 
 // recordingEmbedder records every text the query-time embedder is asked to embed.
 type recordingEmbedder struct {
@@ -705,7 +789,7 @@ func TestPredecessorQueryBoundsTheWalkToTheChain(t *testing.T) {
 		if err := tier.Segments.Close(); err != nil {
 			t.Fatalf("close the store of %d newer facts: %v", after, err)
 		}
-		if err := os.Remove(filepath.Join(root, "kv", "order.line")); err != nil {
+		if err := os.Remove(filepath.Join(root, "framework", "order.line")); err != nil {
 			t.Fatalf("drop the order-line index of %d newer facts: %v", after, err)
 		}
 		control, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: root})
@@ -722,7 +806,7 @@ func TestPredecessorQueryBoundsTheWalkToTheChain(t *testing.T) {
 		if err := control.Segments.Close(); err != nil {
 			t.Fatalf("close the reading view of %d newer facts: %v", after, err)
 		}
-		if _, err := os.Stat(filepath.Join(root, "kv", "order.line")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(root, "framework", "order.line")); !os.IsNotExist(err) {
 			t.Fatalf("the reading view of %d newer facts left the order-line index behind (%v), want the byte it never stated", after, err)
 		}
 		t.Logf("newer-history=%d old-target-named=%d newest-named=%d walk-named=%d",
@@ -833,7 +917,7 @@ func TestHistoricalReadsAvoidUnrelatedHistory(t *testing.T) {
 	if err := tier.Segments.Close(); err != nil {
 		t.Fatalf("close the store of the fixture: %v", err)
 	}
-	lines := filepath.Join(root, "kv", "order.line")
+	lines := filepath.Join(root, "framework", "order.line")
 	if err := os.Remove(lines); err != nil {
 		t.Fatalf("drop the order-line index of the root: %v", err)
 	}
@@ -947,14 +1031,18 @@ func TestParentLookupKeepsSessionIsolation(t *testing.T) {
 	}
 }
 
-// TestParentHistoryFallbackUsesGreatestOlderSequence pins chain isolation and greatest-older-sequence selection.
+// TestParentChainTakesTheGreatestOlderSequenceOfItsChain pins chain isolation and greatest-older-sequence selection over the one WAL a session writes.
+//   - the parent of a fact is the older fact of its own session chain that stands at the greatest sequence below it, whatever landed between them
+//   - a synthetic key, another session and another partition are no parent
+//   - the framework cut filed between the facts moves none of them out of the session's WAL, so the selection reads the same chain it read before the cut
+//   - the chain commits in sequence order, because the sequence is the slot the chain's own order states
+//   - a store that appended a greater sequence after a smaller one would state a chain whose two orders disagree
 //
 // 契约: docs/wiki/memory/memory-architecture.md#read-paths
-func TestParentHistoryFallbackUsesGreatestOlderSequence(t *testing.T) {
+func TestParentChainTakesTheGreatestOlderSequenceOfItsChain(t *testing.T) {
 	ctx := context.Background()
-	root, archiveRoot := t.TempDir(), t.TempDir()
+	root := t.TempDir()
 	cfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: root, WriteRights: true}
-	cfg.ArchiveRoot = archiveRoot
 	writer, err := ledger.OpenTier(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open the archive-backed writer: %v", err)
@@ -992,33 +1080,33 @@ func TestParentHistoryFallbackUsesGreatestOlderSequence(t *testing.T) {
 			t.Fatalf("store %s: %v", key, err)
 		}
 	}
-	store(partition, "agent-chain", "session-chain", "history-high", 5)
 	store(partition, "agent-chain", "session-chain", "history-low", 3)
+	store(partition, "agent-chain", "session-chain", "history-high", 5)
 	store(partition, "agent-chain", "session-foreign", "foreign-session", 9)
 	store(partition, "agent-chain", "session-chain", "-synthetic", 8)
 	store(otherPartition, "agent-other", "session-chain", "foreign-partition", 9)
-	if err := writer.Store.Commit(ctx, ledger.Batch{Puts: []ledger.Pair{{Key: fmt.Sprintf("checkpoint:%d:1", partition), Value: []byte("cut")}}}); err != nil {
+	if err := writer.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Puts: []ledger.Pair{{Key: fmt.Sprintf("checkpoint:%d:1", partition), Value: []byte("cut")}}}); err != nil {
 		t.Fatalf("commit the first checkpoint: %v", err)
 	}
 	store(partition, "agent-chain", "session-chain", "history-self", 10)
-	if err := writer.Store.Commit(ctx, ledger.Batch{Puts: []ledger.Pair{{Key: fmt.Sprintf("checkpoint:%d:2", partition), Value: []byte("cut")}}}); err != nil {
+	if err := writer.Store.Commit(ctx, ledger.Batch{Owner: durable.Framework(), Puts: []ledger.Pair{{Key: fmt.Sprintf("checkpoint:%d:2", partition), Value: []byte("cut")}}}); err != nil {
 		t.Fatalf("commit the second checkpoint: %v", err)
 	}
 	if err := writer.Close(); err != nil {
-		t.Fatalf("close the archive writer: %v", err)
+		t.Fatalf("close the writer: %v", err)
 	}
 	cfg.WriteRights = false
 	reader, err := ledger.OpenTier(ctx, cfg)
 	if err != nil {
-		t.Fatalf("reopen the archive reader: %v", err)
+		t.Fatalf("reopen the reader: %v", err)
 	}
 	t.Cleanup(func() { reader.Close() })
 	source := NewTierQuerySource(reader.Segments)
 	if parent, err := source.GetParent("history-self"); err != nil || parent != "history-high" {
-		t.Fatalf("the archived fallback parent = (%q, %v), want history-high", parent, err)
+		t.Fatalf("the parent of the newest fact of the chain = (%q, %v), want history-high", parent, err)
 	}
 	if parent, err := source.GetParent("history-high"); err != nil || parent != "history-low" {
-		t.Fatalf("the archived predecessor's parent = (%q, %v), want history-low", parent, err)
+		t.Fatalf("the predecessor's parent = (%q, %v), want history-low", parent, err)
 	}
 }
 
