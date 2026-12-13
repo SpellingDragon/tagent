@@ -1,0 +1,11 @@
+$ go test ./memory/ledger -run '^(TestHistoryOpenReadsZeroBytesAndStreamsPointRead|TestHistoryMiddleCorruptionPreservesBytesAndRefuses)$' -count=1 -v
+exit=1
+=== RUN   TestHistoryMiddleCorruptionPreservesBytesAndRefuses
+    scoped_purity_anchor_test.go:79: history.log bytes mutated on middle-frame CRC corruption: len=0 want=5376 (must never truncate damaged frames)
+--- FAIL: TestHistoryMiddleCorruptionPreservesBytesAndRefuses (0.44s)
+=== RUN   TestHistoryOpenReadsZeroBytesAndStreamsPointRead
+    scoped_purity_anchor_test.go:117: opening range for hot read touched or truncated history.log: len=0 want=5312
+--- FAIL: TestHistoryOpenReadsZeroBytesAndStreamsPointRead (1.16s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/memory/ledger	1.790s
+FAIL

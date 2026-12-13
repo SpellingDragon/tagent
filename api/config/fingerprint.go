@@ -59,18 +59,15 @@ type canonicalAgentCore struct {
 	TaskPolicy string               `json:"task_policy"`
 	Files      []canonicalFileRef   `json:"files"`
 	FinalRound *canonicalFinalRound `json:"final_round,omitempty"`
-	// CompressThreshold and KeepRecentTasks are the fold settings of the agent
-	// beside EnvironmentBlock, the request-context switch: an agent that declares
-	// none of them carries no entry of its own, so its canonical form names no
-	// fold setting and its fingerprint stays the one the declaration surface had
-	// before they existed.
+	// CompressThreshold and KeepRecentTasks are the fold settings of the agent:
+	// an agent that declares neither carries no entry of its own, so its
+	// canonical form names no fold setting and its fingerprint stays stable.
 	CompressThreshold float64 `json:"compress_threshold,omitempty"`
 	KeepRecentTasks   int     `json:"keep_recent_tasks,omitempty"`
 	// ContextWindow is the session context size the agent declares. It encodes
 	// even at zero, so a declaration's capacity is visible in the one fingerprint
 	// that decides whether a reload republishes.
-	ContextWindow    int  `json:"context_window"`
-	EnvironmentBlock bool `json:"environment_block,omitempty"`
+	ContextWindow int `json:"context_window"`
 	// Temperature, ThinkingEnabled, ReasoningEffort and MaxTokens are the request
 	// sampling and output limit the agent declares beside MaxToolIterations, the
 	// tool-round bound. A nil pointer or a zero omits the key, so a declaration
@@ -208,7 +205,6 @@ func canonicalAgents(in []AgentSpec) []canonicalAgent {
 				KeepRecentTasks:   a.KeepRecentTasks,
 
 				ContextWindow:     a.ContextWindow,
-				EnvironmentBlock:  a.EnvironmentBlock,
 				Temperature:       a.Temperature,
 				ThinkingEnabled:   a.ThinkingEnabled,
 				ReasoningEffort:   strings.TrimSpace(a.ReasoningEffort),

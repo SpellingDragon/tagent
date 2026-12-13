@@ -1,0 +1,11 @@
+--- a/assembly/request.go
++++ b/assembly/request.go
+@@ -827,7 +827,7 @@
+ 		VisibleSkills: visibleSkills,
+ 	}
+ 	if prompts := a.dynamicPrompts(); prompts != "" {
+-		view = view.WithDynamicPrompt(prompts)
++		view.Messages = append([]model.Message{{Role: model.RoleSystem, Content: prompts}}, view.Messages...)
+ 	}
+ 	if skills := a.dynamicSkillBodies(visibleSkills); skills != "" {
+ 		view = view.WithDynamicSkills(skills)

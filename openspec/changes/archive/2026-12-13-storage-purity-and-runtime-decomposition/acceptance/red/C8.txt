@@ -1,0 +1,20 @@
+$ go test ./assembly ./tests/integration/acceptance -run '^(TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment|TestFailingEnvironmentInjectPluginRefusesRequestAssembly|TestScenario13ContextClosedSet)$' -count=1 -v
+exit=1
+=== RUN   TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment
+2026-12-13T02:37:36+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    tail_and_decomposition_anchor_test.go:327: tail role = "user", want RoleSystem
+2026-12-13T02:37:41+08:00	[33mWARN[0m	assembly/checkpoint.go:702	tagent: the close reached its budget before the final checkpoint was filed: context deadline exceeded
+--- FAIL: TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment (5.04s)
+=== RUN   TestFailingEnvironmentInjectPluginRefusesRequestAssembly
+2026-12-13T02:37:42+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    tail_and_decomposition_anchor_test.go:375: Invoke with failing EnvironmentInject = <nil>, want error containing "env injector failed"
+--- FAIL: TestFailingEnvironmentInjectPluginRefusesRequestAssembly (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	5.667s
+=== RUN   TestScenario13ContextClosedSet
+2026-12-13T02:37:36+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    scenario_s13_test.go:59: TAGENT-SCENARIO-RECORD:{"scenario_id":"S13","test_package":"tests/integration/acceptance","test_name":"TestScenario13ContextClosedSet","event_refs":["inv-scenario-13","-seg-0dc043e75387dfca","-seg-71da8f364d5d2408","-seg-17cbc84220945512"],"observations":{"environment_block_before_transcript":false,"folded_summary_leads_projection":false,"part_count_closed":4,"static_head_order":["prompt","skill"]}}
+--- PASS: TestScenario13ContextClosedSet (0.03s)
+PASS
+ok  	github.com/SpellingDragon/tagent/tests/integration/acceptance	0.367s
+FAIL

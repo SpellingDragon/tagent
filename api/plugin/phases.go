@@ -70,7 +70,7 @@ type RiskAssessor interface {
 // observes one fact after its canonical commit, as a read-only duty. One face
 // carries one of two duties, and the duty is read from the face itself when the
 // flow is assembled: an observer-only face reads the fact and owes nothing of it,
-// while a driver face (driverObservation) is asked by the fact to start work
+// while a driver face is asked by the fact to start work
 // somebody owes, such as a follow-up turn or a delivery.
 //
 // The redline list (4 rules):
@@ -188,17 +188,14 @@ type Pipeline struct {
 // material it reads, so both registration faces are assembled by one path.
 type declaration struct {
 	name     string
-	port     Port
 	material Material
 	impl     any
 }
 
 // assemble groups the declarations into the face set of the material each one
-// reads, in the declared order, refusing a port the closed table does not declare
-// and a port contradicting the material its instance declares. Every observation
-// face keeps the material it declared beside its name, so the pass answering a
-// failure reads the strategy the face stated instead of inferring one from the
-// face set it landed in.
+// reads, in the declared order, refusing any declaration whose narrow interface
+// is missing. Every observation face keeps the material it declared beside its
+// name, so the pass answering a failure reads the strategy the face stated.
 func assemble(declarations []declaration) (Pipeline, error) {
 	var out Pipeline
 	names := make(map[string]struct{}, len(declarations))
@@ -207,11 +204,12 @@ func assemble(declarations []declaration) (Pipeline, error) {
 			return Pipeline{}, fmt.Errorf("plugin: %q is declared twice: a product's name must trace back to the one element that wrote it", element.name)
 		}
 		names[element.name] = struct{}{}
-		if err := validatePort(element.port); err != nil {
+		port := element.material.Reads
+		if err := validatePort(port); err != nil {
 			return Pipeline{}, fmt.Errorf("plugin: %q declares %v", element.name, err)
 		}
 		servedAny := false
-		switch element.port {
+		switch port {
 		case PortCallTransform:
 			if impl, ok := element.impl.(TransformCall); ok {
 				out.transforms = append(out.transforms, served[TransformCall]{name: element.name, impl: impl})
@@ -251,10 +249,7 @@ func assemble(declarations []declaration) (Pipeline, error) {
 			}
 		}
 		if !servedAny {
-			return Pipeline{}, fmt.Errorf("plugin: %q declares the port %s but implements no narrow interface of that port", element.name, element.port)
-		}
-		if element.port != element.material.Reads {
-			return Pipeline{}, fmt.Errorf("plugin: %q declares the port %s but its material reads %s", element.name, element.port, element.material.Reads)
+			return Pipeline{}, fmt.Errorf("plugin: %q declares the port %s but implements no narrow interface of that port", element.name, port)
 		}
 	}
 	return out, nil

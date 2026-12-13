@@ -13,9 +13,9 @@ type allowReads struct{}
 // Name reports the stable name of the element.
 func (allowReads) Name() string { return "allow-reads" }
 
-// Port reports the call->ruling port the element serves.
-func (allowReads) Port() plugin.Port {
-	return plugin.PortCallRuling
+// Material reports the material declaration this element serves.
+func (allowReads) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // Judge renders the ruling of one call over the one Before pass that call carries:

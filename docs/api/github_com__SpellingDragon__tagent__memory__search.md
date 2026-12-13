@@ -252,9 +252,10 @@ type StoreSearcher struct {
 	// Has unexported fields.
 }
     StoreSearcher is the Searcher over a real store: the durable query source
-    both legs read through and the embedder called only for the current query's
-    candidates. A searcher beside no embedder answers through the keyword leg
-    alone, which is the byte-identical fallback the hybrid contract states.
+    both legs read through and the embedder whose candidate vectors are cached
+    in memory by live event identity and text digest. A searcher beside no
+    embedder answers through the keyword leg alone, which is the byte-identical
+    fallback the hybrid contract states.
 
     Both leg bounds are the one page bound of this package and the fusion runs
     under its canonical rank constant: the retrieval rules are the mechanism's

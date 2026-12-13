@@ -46,31 +46,28 @@ type RequestBoundary struct {
 	FinalRound bool
 }
 
-// BoundaryView is what the request boundary settled on: the prefix messages
-// the request carries in front of the transcript, in the fixed layout the
-// request face assembles, the dynamic environment block the request closes
-// with, the content version the request runs on, and the skill names that
-// material makes visible. An empty PromptVersion keeps the version the binding
-// already carries: a binding that names no files fixes no content version of
-// its own.
+// BoundaryView is what the request boundary settled on: the stable session
+// history projection prefix ahead of the current turn transcript, the trailing
+// dynamic system section carrying prompt instructions, visible skill bodies,
+// contributed environment blocks and the runtime environment inventory, the
+// content version fixed at this boundary, and the visible skill names.
 type BoundaryView struct {
-	// Messages are the prefix messages of the request, in fixed layout order.
+	// Messages are the stable history projection messages ahead of the transcript.
 	Messages []model.Message
-	// DynamicSystem is the dynamic system section the request closes with: the
-	// bodies the skill loads published beside the environment block an agent
-	// declares, rendered as one system message the loop appends as the last
-	// message of the request. Each body carries its own trailing blank line and
-	// the appended section loses exactly the one final newline, so every body
-	// keeps its framing byte for byte. The stable prefix ahead of it keeps the
-	// provider cache; an empty section appends nothing.
+	// DynamicSystem is the trailing dynamic system section appended as the final
+	// RoleSystem message of the request so dynamic updates preserve the cached
+	// leading history prefix.
 	DynamicSystem string
 	// PromptVersion is the content version the request boundary fixed.
 	PromptVersion string
-	// VisibleSkills lists the skill names the boundary material makes visible to
-	// the request, in name order and once each: the skill bodies it fixed into
-	// the prefix beside the bodies the binding already loaded. A boundary that
-	// names no skill reports none, and the names carry no version of their own.
+	// VisibleSkills lists the skill names visible to the request in name order.
 	VisibleSkills []string
+}
+
+// WithDynamicPrompt appends system prompt material to the trailing dynamic section.
+func (v BoundaryView) WithDynamicPrompt(body string) BoundaryView {
+	v.DynamicSystem += body
+	return v
 }
 
 // WithDynamicSkills appends the skill bodies a load published to the dynamic

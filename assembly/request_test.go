@@ -608,12 +608,12 @@ func TestFoldWindowSemanticsUnchanged(t *testing.T) {
 	})
 	request := drive.oneRequest(t, "fold window")
 	if want := len(expected) + 2; len(request.Messages) != want {
-		t.Fatalf("the request carries %d messages, want the prompt beside the %d context-window entries and the input (%d)", len(request.Messages), len(expected), want)
+		t.Fatalf("the request carries %d messages, want the %d context-window entries, the input and the trailing dynamic system (%d)", len(request.Messages), len(expected), want)
 	}
 	for i, entry := range expected {
 		want := replay.TicketOf(entry.Key, entry.Type) + " " + entry.Content
-		if request.Messages[i+1].Content != want {
-			t.Fatalf("projected entry %d = %q, want %q: the context window must present the projection it always did, under the ticket injection", i, boundaryAnchorPreview(request.Messages[i+1].Content, 120), boundaryAnchorPreview(want, 120))
+		if request.Messages[i].Content != want {
+			t.Fatalf("projected entry %d = %q, want %q: the context window must present the projection it always did, under the ticket injection", i, boundaryAnchorPreview(request.Messages[i].Content, 120), boundaryAnchorPreview(want, 120))
 		}
 	}
 	for _, message := range request.Messages {
@@ -662,12 +662,11 @@ type snapshotTestGeneration struct {
 func snapshotTestGenerations(t *testing.T, ctx context.Context) snapshotTestGeneration {
 	t.Helper()
 	first := config.AgentSpec{
-		ID:               string(snapshotTestAgent),
-		Model:            "model-snapshot",
-		EnvironmentBlock: true,
-		ContextWindow:    4096,
-		MaxTokens:        1,
-		Files:            []config.FileRef{budgetTestFileRef(t, "system.md", "snapshot generation one prompt", config.FileKindPrompt)},
+		ID:            string(snapshotTestAgent),
+		Model:         "model-snapshot",
+		ContextWindow: 4096,
+		MaxTokens:     1,
+		Files:         []config.FileRef{budgetTestFileRef(t, "system.md", "snapshot generation one prompt", config.FileKindPrompt)},
 	}
 	natives := map[event.AgentID]NativeAgent{snapshotTestAgent: {Model: &snapshotTestModel{answer: boundaryAnchorAnswer("the snapshot answer")}}}
 	run, err := Assemble(ctx, &config.Declaration{Entry: string(snapshotTestAgent), Agents: []config.AgentSpec{first}}, natives,
@@ -699,17 +698,17 @@ func snapshotTestGenerations(t *testing.T, ctx context.Context) snapshotTestGene
 func (g snapshotTestGeneration) next(t *testing.T, ctx context.Context) {
 	t.Helper()
 	second := config.AgentSpec{
-		ID:               string(snapshotTestAgent),
-		Model:            "model-snapshot",
-		EnvironmentBlock: false,
-		ContextWindow:    65536,
-		MaxTokens:        1,
-		Files:            g.files,
+		ID:            string(snapshotTestAgent),
+		Model:         "model-snapshot",
+		ContextWindow: 65536,
+		MaxTokens:     1,
+		Files:         g.files,
+		Tools:         []config.ToolRef{{Name: "docs", Endpoint: "http://mcp.next"}},
 	}
 	if _, err := g.run.Publish(ctx, &config.Declaration{Entry: string(snapshotTestAgent), Agents: []config.AgentSpec{second}}, g.natives); err != nil {
 		t.Fatalf("publish the next generation: %v", err)
 	}
-	if spec := g.run.agentSpecOf(snapshotTestAgent); spec.EnvironmentBlock || spec.ContextWindow != 65536 {
+	if spec := g.run.agentSpecOf(snapshotTestAgent); spec.ContextWindow != 65536 {
 		t.Fatalf("spec in effect = %+v, want the later generation published", spec)
 	}
 }
@@ -765,12 +764,11 @@ func TestRequestToolAndSkillFacesStayOnTheStartingGeneration(t *testing.T) {
 	}
 	declarationOf := func(skill config.FileRef) *config.Declaration {
 		return &config.Declaration{Entry: string(facesAgent), Agents: []config.AgentSpec{{
-			ID:               string(facesAgent),
-			Model:            "model-snapshot",
-			EnvironmentBlock: true,
-			ContextWindow:    4096,
-			MaxTokens:        1,
-			Files:            []config.FileRef{prompt, skill},
+			ID:            string(facesAgent),
+			Model:         "model-snapshot",
+			ContextWindow: 4096,
+			MaxTokens:     1,
+			Files:         []config.FileRef{prompt, skill},
 		}}}
 	}
 
@@ -879,8 +877,8 @@ func TestRequestSnapshotNotCachedAcrossRequests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the request that begins after the publication: %v", err)
 	}
-	if strings.Contains(second.DynamicSystem, "## Environment") {
-		t.Fatalf("second dynamic section = %q, want no environment block: the later generation declares none", second.DynamicSystem)
+	if !strings.Contains(second.DynamicSystem, "- mcp: docs@http://mcp.next") {
+		t.Fatalf("second dynamic section = %q, want updated generation MCP inventory without stale snapshot caching", second.DynamicSystem)
 	}
 }
 
@@ -1069,7 +1067,7 @@ func TestRequestSendsWholeAfterFold(t *testing.T) {
 
 	whole := false
 	for _, message := range request.Messages {
-		if message.Content == prompt {
+		if message.Role == model.RoleSystem && strings.HasPrefix(message.Content, prompt) {
 			whole = true
 		}
 	}

@@ -24,8 +24,11 @@ type Pair struct {
 
 // Fetch names one read: the single key it names, or every key carrying the
 // prefix it names when no key is named. An empty fetch reads the whole store,
-// ordered by key.
+// ordered by key; a non-zero Owner bounds the read to that single range.
 type Fetch struct {
+	// Owner names the single range this read addresses; the zero Scope reads
+	// across every range the store holds.
+	Owner durable.Scope
 	// Key names the one entry to read.
 	Key string
 	// Prefix names the entries to read when Key is empty.

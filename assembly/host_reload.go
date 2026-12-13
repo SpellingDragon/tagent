@@ -721,7 +721,6 @@ func bindingChangeDescription(before, after config.AgentSpec) string {
 	note("context_window", before.ContextWindow != after.ContextWindow ||
 		before.CompressThreshold != after.CompressThreshold ||
 		before.KeepRecentTasks != after.KeepRecentTasks)
-	note("environment_block", before.EnvironmentBlock != after.EnvironmentBlock)
 	note("sampling", !reflect.DeepEqual(before.Temperature, after.Temperature) ||
 		!reflect.DeepEqual(before.ThinkingEnabled, after.ThinkingEnabled) ||
 		before.ReasoningEffort != after.ReasoningEffort)

@@ -38,7 +38,7 @@ func TestEnvironmentBlockGenerationIsObserved(t *testing.T) {
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{
-			{ID: "agent-a", Model: "model-a", EnvironmentBlock: true},
+			{ID: "agent-a", Model: "model-a"},
 			{ID: "agent-b", Model: "model-a"},
 		},
 	}
@@ -53,16 +53,16 @@ func TestEnvironmentBlockGenerationIsObserved(t *testing.T) {
 	before := assembly.EnvironmentBlockGenerations()
 	invokeTurn(t, run, "inv-block-1", event.Address{AgentID: "agent-a", SessionID: "session-block"}, "带上环境块")
 	invokeTurn(t, run, "inv-block-2", event.Address{AgentID: "agent-a", SessionID: "session-block"}, "再带一次")
-	invokeTurn(t, run, "inv-no-block", event.Address{AgentID: "agent-b", SessionID: "session-no-block"}, "不带环境块")
-	if got := assembly.EnvironmentBlockGenerations() - before; got != 2 {
-		t.Fatalf("environment block generations = %d, want one per declaring request and none for the undeclared agent", got)
+	invokeTurn(t, run, "inv-block-3", event.Address{AgentID: "agent-b", SessionID: "session-block-b"}, "统一常驻环境块")
+	if got := assembly.EnvironmentBlockGenerations() - before; got != 3 {
+		t.Fatalf("environment block generations = %d, want one per assembled request", got)
 	}
 
 	generations := 0
 	for _, line := range logger.at("debug") {
 		if strings.Contains(line, "environment block generated") {
 			generations++
-			if !strings.Contains(line, "reason=request-boundary") || !strings.Contains(line, "agent=agent-a") {
+			if !strings.Contains(line, "reason=request-boundary") || (!strings.Contains(line, "agent=agent-a") && !strings.Contains(line, "agent=agent-b")) {
 				t.Fatalf("generation line = %q, want the trigger and the agent", line)
 			}
 			if strings.Contains(line, "tasks=") {
@@ -73,8 +73,8 @@ func TestEnvironmentBlockGenerationIsObserved(t *testing.T) {
 			}
 		}
 	}
-	if generations != 2 {
-		t.Fatalf("generation lines = %d, want one per declaring request: %v", generations, logger.at("debug"))
+	if generations != 3 {
+		t.Fatalf("generation lines = %d, want one per assembled request: %v", generations, logger.at("debug"))
 	}
 	for _, line := range logger.at("info") {
 		if strings.Contains(line, "environment block generated") {

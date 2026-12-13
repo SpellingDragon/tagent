@@ -43,7 +43,6 @@ var (
 		CompressThreshold: 0,
 		KeepRecentTasks:   0,
 		ContextWindow:     0,
-		EnvironmentBlock:  false,
 		Temperature:       nil,
 		ThinkingEnabled:   nil,
 		ReasoningEffort:   "",

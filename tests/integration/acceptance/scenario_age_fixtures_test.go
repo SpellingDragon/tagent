@@ -161,11 +161,10 @@ func scenarioContextRun(t *testing.T, projection *replay.ReplayProjection) (*ass
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:               "agent-a",
-			Model:            "model-a",
-			ContextWindow:    1 << 16,
-			EnvironmentBlock: true,
-			Files:            files,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: 1 << 16,
+			Files:         files,
 		}},
 	}
 	run, err := assembly.Assemble(context.Background(), decl, map[event.AgentID]assembly.NativeAgent{
@@ -203,7 +202,7 @@ func scenarioInvokeOnce(t *testing.T, run *assembly.Run, provider *scenarioModel
 // cover.
 func scenarioPartOf(msg model.Message, input, promptBody, skillBody string) string {
 	switch {
-	case strings.HasPrefix(msg.Content, scenarioEnvironmentPrefix):
+	case msg.Role == model.RoleSystem && strings.Contains(msg.Content, scenarioEnvironmentPrefix):
 		return scenarioPartEnvironment
 	case msg.Content == input:
 		return scenarioPartTranscript

@@ -15,9 +15,9 @@ type argumentSize struct{}
 // Name reports the stable name of the element.
 func (argumentSize) Name() string { return "argument-size" }
 
-// Port reports the call->ruling port the element serves.
-func (argumentSize) Port() plugin.Port {
-	return plugin.PortCallRuling
+// Material reports the material declaration this element serves.
+func (argumentSize) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // AssessRisk grades one call before its side effect and answers one declared grade.

@@ -23,25 +23,25 @@
       "review_by": "2027-05-05"
     },
     {
-      "id": "assembly.delivery-migration",
+      "id": "runtime.delivery.migration",
       "kind": "fact-key",
-      "owner": "assembly",
+      "owner": "runtime/delivery",
       "files": [
-        "assembly/host_delivery.go"
+        "runtime/delivery/facts.go"
       ],
       "prefixes": [
         {
-          "file": "assembly/host_delivery.go",
+          "file": "runtime/delivery/facts.go",
           "name": "deliveryFactPrefix",
           "value": "delivery."
         },
         {
-          "file": "assembly/host_delivery.go",
+          "file": "runtime/delivery/facts.go",
           "name": "hostDeliveryPrefix",
           "value": "tagent/task/v1/delivery:"
         },
         {
-          "file": "assembly/host_delivery.go",
+          "file": "runtime/delivery/facts.go",
           "name": "deliveryRetryPrefix",
           "value": "retry."
         }
@@ -312,15 +312,15 @@
       "review_by": "2027-05-05"
     },
     {
-      "id": "assembly.checkpoint-quiet-point",
+      "id": "runtime.checkpoint.quiet-point",
       "kind": "kv-store",
-      "owner": "assembly",
+      "owner": "runtime/checkpoint",
       "files": [
-        "assembly/checkpoint.go"
+        "runtime/checkpoint/quiet.go"
       ],
       "prefixes": [
         {
-          "file": "assembly/checkpoint.go",
+          "file": "runtime/checkpoint/quiet.go",
           "name": "quietPointKeyPrefix",
           "value": "tagent/checkpoint/v1/quiet:"
         }
@@ -373,7 +373,7 @@
   ],
   "non_truth_prefixes": [
     {
-      "file": "assembly/host_delivery.go",
+      "file": "runtime/delivery/facts.go",
       "name": "hostDeliveryFreshPrefix",
       "value": "delivery-fresh-",
       "reason": "Names an obligation identity; the fact key, not this prefix, is the durable record."

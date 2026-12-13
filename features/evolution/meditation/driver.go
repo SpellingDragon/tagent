@@ -97,12 +97,6 @@ func NewDriver(reflection *Reflection, interval, minGap time.Duration,
 // Name reports the stable name of this plugin instance.
 func (d *Driver) Name() string { return "meditation-driver" }
 
-// Port reports the consumption the driver serves: one committed fact in, one
-// observation out. The observation is the reflection pass the fact may fire.
-func (d *Driver) Port() plugin.Port {
-	return plugin.PortFactObservation
-}
-
 // Material declares what this driver reads, when it reads it and what a failed
 // reading leaves behind: one committed fact read after its commit, where a failed
 // reflection is a named gap and the fact keeps standing. The reflection a later

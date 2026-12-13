@@ -315,8 +315,23 @@ type scenarioPhasePlugin struct {
 // Name reports the stable name of the element.
 func (p *scenarioPhasePlugin) Name() string { return p.name }
 
-// Port reports the one port the element serves.
-func (p *scenarioPhasePlugin) Port() plugin.Port { return p.port }
+// Material reports the single material declaration the element serves.
+func (p *scenarioPhasePlugin) Material() plugin.Material {
+	switch p.port {
+	case plugin.PortCallTransform, plugin.PortCallRuling:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+	case plugin.PortRequestEnvironment:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingRead, Failure: plugin.FailClosed}
+	case plugin.PortFactObservation:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+	case plugin.PortFactView:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPostCommit, Failure: plugin.ReportLoss}
+	case plugin.PortFactCompression:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPostCommit, Failure: plugin.PreserveObligation}
+	default:
+		return plugin.Material{Reads: p.port}
+	}
+}
 
 // TransformCall files the Before pass visit of a call-transform element.
 func (p *scenarioPhasePlugin) TransformCall(context.Context, *trpcmodel.ToolCall) error {
@@ -384,7 +399,7 @@ func scenarioDeclaredAgent(t *testing.T, decl *orgconfig.Declaration) orgconfig.
 func scenarioDeclaredOrder(names []string, elements []plugin.Instance, ports ...plugin.Port) []string {
 	portOf := make(map[string]plugin.Port, len(elements))
 	for _, element := range elements {
-		portOf[element.Name()] = element.Port()
+		portOf[element.Name()] = element.Material().Reads
 	}
 	out := make([]string, 0, len(names))
 	for _, name := range names {

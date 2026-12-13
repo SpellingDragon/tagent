@@ -407,7 +407,7 @@
     },
     {
       "id": "S13",
-      "title": "上下文闭集：静态头（prompt/skill 结构序）→投影→环境块→transcript（W1.3 布局），每个消息恰属一部件；首折态记四部件，综述部件与领投影由晋升折后的 history 锚承接",
+      "title": "上下文闭集：投影→transcript→尾部统一动态段（prompt/skill/environment 结构序），每个消息恰属一部件；首折态记三部件，综述部件与领投影由晋升折后的 history 锚承接",
       "task_ids": [
         "03.4",
         "02.5"
@@ -421,13 +421,14 @@
         "tests/integration/history:TestAgeBandsReachTheRequest"
       ],
       "observations": {
-        "static_head_order": [
+        "dynamic_tail_order": [
           "prompt",
-          "skill"
+          "skill",
+          "environment"
         ],
         "folded_summary_leads_projection": false,
         "environment_block_before_transcript": false,
-        "part_count_closed": 4
+        "part_count_closed": 3
       }
     },
     {

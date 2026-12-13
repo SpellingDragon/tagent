@@ -63,8 +63,21 @@ func (p *stubPlugin) Name() string {
 	return p.name
 }
 
-func (p *stubPlugin) Port() plugin.Port {
-	return p.port
+func (p *stubPlugin) Material() plugin.Material {
+	switch p.port {
+	case plugin.PortCallTransform, plugin.PortCallRuling:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+	case plugin.PortRequestEnvironment:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingRead, Failure: plugin.FailClosed}
+	case plugin.PortFactObservation:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+	case plugin.PortFactView:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPostCommit, Failure: plugin.ReportLoss}
+	case plugin.PortFactCompression:
+		return plugin.Material{Reads: p.port, Timing: plugin.TimingPostCommit, Failure: plugin.PreserveObligation}
+	default:
+		return plugin.Material{Reads: p.port}
+	}
 }
 
 // TestStateOwnsPipeline checks how the state owner holds the candidate live bindings and hands one generation to each request as its execution begins.

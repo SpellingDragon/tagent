@@ -292,15 +292,20 @@ type FileSegmentStore struct {
 	indexWalkVisits     atomic.Int64
 	indexWalkValueBytes atomic.Int64
 	indexWalkValueReads atomic.Int64
+	seatLoaded          bool
 }
 
 // newFileSegmentStore opens the segment store held in kv and publishes the
 // partitions the chain states, leaving every event body and every index position
-// on the key-value seam until a read names one.
+// on the key-value seam until a read names one. A multi-range root defers cross-range
+// seat aggregation until an unscoped reader asks for it so cold opens touch zero ranges.
 func newFileSegmentStore(kv AtomicStore) (*FileSegmentStore, error) {
 	store := &FileSegmentStore{
 		kv:    kv,
 		cache: newSegmentCache(),
+	}
+	if _, ranged := kv.(rangedSeatSource); ranged {
+		return store, nil
 	}
 	if err := store.Load(context.Background()); err != nil {
 		return nil, err
@@ -332,6 +337,37 @@ func (s *FileSegmentStore) Load(ctx context.Context) error {
 	s.commitSeq = seat.CommitSeq
 	s.partitions = append([]int(nil), seat.Partitions...)
 	s.entriesRead = 0
+	s.seatLoaded = true
+	return nil
+}
+
+// ensureSeatLoadedLocked aggregates range seats on demand for unscoped queries over a
+// multi-range storage root. The caller holds s.mu.
+func (s *FileSegmentStore) ensureSeatLoadedLocked(ctx context.Context) error {
+	if s.seatLoaded {
+		return nil
+	}
+	ranged, holds := s.kv.(rangedSeatSource)
+	if !holds {
+		s.seatLoaded = true
+		return nil
+	}
+	seat, stated, err := ranged.aggregateSeat(ctx)
+	if err != nil {
+		return err
+	}
+	s.entriesRead = 0
+	s.seatLoaded = true
+	if !stated {
+		return nil
+	}
+	s.count = seat.Count
+	if seat.CommitSeq > s.commitSeq {
+		s.commitSeq = seat.CommitSeq
+	}
+	for _, partition := range seat.Partitions {
+		s.partitions = withPartition(s.partitions, partition)
+	}
 	return nil
 }
 
@@ -354,6 +390,7 @@ func (s *FileSegmentStore) loadRanges(ctx context.Context, ranged rangedSeatSour
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.entriesRead = 0
+	s.seatLoaded = true
 	if !stated {
 		s.count = 0
 		s.commitSeq = 0
@@ -396,6 +433,7 @@ func (s *FileSegmentStore) rederive(ctx context.Context, seat storeSeat, seated 
 	s.commitSeq = commitSeq
 	s.partitions = partitions
 	s.entriesRead = len(entries)
+	s.seatLoaded = true
 	return nil
 }
 
@@ -505,7 +543,11 @@ func withPartition(partitions []int, partition int) []int {
 // failed answers its error, because a store that could not read a key states no
 // count at all.
 func (s *FileSegmentStore) readSeat(ctx context.Context) (storeSeat, bool, error) {
-	pairs, err := s.kv.Read(ctx, Fetch{Key: storeSeatKey})
+	return s.readSeatInScope(ctx, durable.Scope{})
+}
+
+func (s *FileSegmentStore) readSeatInScope(ctx context.Context, scope durable.Scope) (storeSeat, bool, error) {
+	pairs, err := s.kv.Read(ctx, Fetch{Owner: scope, Key: storeSeatKey})
 	if err != nil {
 		return storeSeat{}, false, err
 	}
@@ -542,6 +584,11 @@ type storeSeat struct {
 	Partitions []int `json:"partitions"`
 }
 
+// hotKeySource probes whether any range answering key holds or withdraws it in active hot WAL state.
+type hotKeySource interface {
+	statesHotKey(key string) bool
+}
+
 // publishedPositionLocked answers the position of the event filed under key, and
 // whether the store published one: the index entry the chain holds for that
 // identity in one of the partitions it states, beside the window meta of the
@@ -549,6 +596,27 @@ type storeSeat struct {
 // small read per partition and never the entries behind them. The caller holds the
 // lock.
 func (s *FileSegmentStore) publishedPositionLocked(ctx context.Context, key event.EventID) (indexPosition, bool, error) {
+	if hot, ok := s.kv.(hotKeySource); ok {
+		for _, partition := range s.partitions {
+			if !hot.statesHotKey(segmentIndexKey(partition, key)) {
+				continue
+			}
+			position, held, err := s.partitionPositionLocked(ctx, partition, key)
+			if err != nil || held {
+				return position, held, err
+			}
+		}
+		for _, partition := range s.partitions {
+			if hot.statesHotKey(segmentIndexKey(partition, key)) {
+				continue
+			}
+			position, held, err := s.partitionPositionLocked(ctx, partition, key)
+			if err != nil || held {
+				return position, held, err
+			}
+		}
+		return indexPosition{}, false, nil
+	}
 	for _, partition := range s.partitions {
 		position, held, err := s.partitionPositionLocked(ctx, partition, key)
 		if err != nil || held {
@@ -558,6 +626,21 @@ func (s *FileSegmentStore) publishedPositionLocked(ctx context.Context, key even
 	return indexPosition{}, false, nil
 }
 
+type scopedStatementOrder interface {
+	EachStatementInScopeNewestFirst(ctx context.Context, scope durable.Scope, key string, visit func(value []byte, deleted bool) (bool, error)) error
+}
+
+func (s *FileSegmentStore) eachStatementInScope(ctx context.Context, scope durable.Scope, key string, visit func(value []byte, deleted bool) (bool, error)) (bool, error) {
+	if scoped, holds := s.kv.(scopedStatementOrder); holds {
+		return true, scoped.EachStatementInScopeNewestFirst(ctx, scope, key, visit)
+	}
+	order, holds := s.kv.(factStatementOrder)
+	if !holds {
+		return false, nil
+	}
+	return true, order.EachStatementNewestFirst(ctx, key, visit)
+}
+
 // partitionPositionLocked answers the position of the published index entry one
 // partition files under key, and false beside an entry that partition does not
 // hold or one whose window meta does not publish.
@@ -565,16 +648,20 @@ func (s *FileSegmentStore) publishedPositionLocked(ctx context.Context, key even
 //
 // The caller holds the lock.
 func (s *FileSegmentStore) partitionPositionLocked(ctx context.Context, partition int, key event.EventID) (indexPosition, bool, error) {
-	position, named, err := s.indexedPositionLocked(ctx, partition, key)
+	return s.partitionPositionInScopeLocked(ctx, durable.Scope{}, partition, key)
+}
+
+func (s *FileSegmentStore) partitionPositionInScopeLocked(ctx context.Context, scope durable.Scope, partition int, key event.EventID) (indexPosition, bool, error) {
+	position, named, err := s.indexedPositionInScopeLocked(ctx, scope, partition, key)
 	if err != nil {
 		return indexPosition{}, false, err
 	}
 	if named {
-		if published, held, err := s.publishedPosition(ctx, position); err != nil || held {
+		if published, held, err := s.publishedPositionInScope(ctx, scope, position); err != nil || held {
 			return published, held, err
 		}
 	}
-	return s.repairedPositionLocked(ctx, partition, key)
+	return s.repairedPositionInScopeLocked(ctx, scope, partition, key)
 }
 
 // segmentIndexKey names the identity index entry one partition files an event under.
@@ -582,11 +669,11 @@ func segmentIndexKey(partition int, key event.EventID) string {
 	return fmt.Sprintf("%d:%s%s", partition, segmentIndexPrefix, key)
 }
 
-// indexedPositionLocked answers the position the index entry of one partition states for
-// key, without consulting the window meta, and false beside a key that partition states no
+// indexedPositionInScopeLocked answers the position the index entry of one partition states for
+// key inside scope, without consulting the window meta, and false beside a key that partition states no
 // entry this build places. The caller holds the lock.
-func (s *FileSegmentStore) indexedPositionLocked(ctx context.Context, partition int, key event.EventID) (indexPosition, bool, error) {
-	pairs, err := s.kv.Read(ctx, Fetch{Key: segmentIndexKey(partition, key)})
+func (s *FileSegmentStore) indexedPositionInScopeLocked(ctx context.Context, scope durable.Scope, partition int, key event.EventID) (indexPosition, bool, error) {
+	pairs, err := s.kv.Read(ctx, Fetch{Owner: scope, Key: segmentIndexKey(partition, key)})
 	if err != nil {
 		return indexPosition{}, false, err
 	}
@@ -597,7 +684,7 @@ func (s *FileSegmentStore) indexedPositionLocked(ctx context.Context, partition 
 	return position, named, nil
 }
 
-// repairedPositionLocked answers the position an identity's navigation states no entry for,
+// repairedPositionInScopeLocked answers the position an identity's navigation states no entry for,
 // read from the committed statements of the range that owns it: the newest index entry
 // statement this build places, besides the statement the window meta carries.
 //   - The newest statement of an entry is read first and a later one only where it names no position this build places or withdraws the key, so a damaged navigation costs the statements behind it and never a table of every key the log holds
@@ -605,14 +692,10 @@ func (s *FileSegmentStore) indexedPositionLocked(ctx context.Context, partition 
 //   - A window whose meta the range states published the entry, and so does one whose meta a commit withdrew: the withdrawal states the navigation and never the fact. A window no commit ever stated publishes nothing, so an entry whose meta never arrived stays absent
 //
 // The caller holds the lock.
-func (s *FileSegmentStore) repairedPositionLocked(ctx context.Context, partition int, key event.EventID) (indexPosition, bool, error) {
-	order, holds := s.kv.(factStatementOrder)
-	if !holds {
-		return indexPosition{}, false, nil
-	}
+func (s *FileSegmentStore) repairedPositionInScopeLocked(ctx context.Context, scope durable.Scope, partition int, key event.EventID) (indexPosition, bool, error) {
 	var found indexPosition
 	placed := false
-	if err := order.EachStatementNewestFirst(ctx, segmentIndexKey(partition, key), func(value []byte, deleted bool) (bool, error) {
+	holds, err := s.eachStatementInScope(ctx, scope, segmentIndexKey(partition, key), func(value []byte, deleted bool) (bool, error) {
 		if deleted {
 			return true, nil
 		}
@@ -622,42 +705,41 @@ func (s *FileSegmentStore) repairedPositionLocked(ctx context.Context, partition
 		}
 		found, placed = position, true
 		return false, nil
-	}); err != nil {
+	})
+	if err != nil || !holds || !placed {
 		return indexPosition{}, false, err
 	}
-	if !placed {
-		return indexPosition{}, false, nil
-	}
-	if published, held, err := s.publishedPosition(ctx, found); err != nil || held {
+	if published, held, err := s.publishedPositionInScope(ctx, scope, found); err != nil || held {
 		return published, held, err
 	}
-	withdrawn, err := s.windowMetaWithdrawn(ctx, order, found)
+	withdrawn, err := s.windowMetaWithdrawnInScope(ctx, scope, found)
 	if err != nil || !withdrawn {
 		return indexPosition{}, false, err
 	}
 	return found, true, nil
 }
 
-// windowMetaWithdrawn reports whether a commit withdrew the window meta one position names,
+// windowMetaWithdrawnInScope reports whether a commit withdrew the window meta one position names,
 // which is the statement a published window leaves once a later commit of the navigation
 // deleted it. A window no commit ever stated answers false, so an entry whose meta never
 // arrived stays unpublished. The caller holds the lock.
-func (s *FileSegmentStore) windowMetaWithdrawn(ctx context.Context, order factStatementOrder, position indexPosition) (bool, error) {
+func (s *FileSegmentStore) windowMetaWithdrawnInScope(ctx context.Context, scope durable.Scope, position indexPosition) (bool, error) {
 	withdrawn := false
-	if err := order.EachStatementNewestFirst(ctx, windowMetaKey(position.partition, position.window), func(_ []byte, deleted bool) (bool, error) {
+	_, err := s.eachStatementInScope(ctx, scope, windowMetaKey(position.partition, position.window), func(_ []byte, deleted bool) (bool, error) {
 		withdrawn = deleted
 		return false, nil
-	}); err != nil {
+	})
+	if err != nil {
 		return false, err
 	}
 	return withdrawn, nil
 }
 
-// publishedPosition answers position beside the window meta that publishes it: an
+// publishedPositionInScope answers position beside the window meta that publishes it: an
 // entry whose window states no meta is not a published record, so a read of it
 // answers absence instead of a body the count never covered.
-func (s *FileSegmentStore) publishedPosition(ctx context.Context, position indexPosition) (indexPosition, bool, error) {
-	pairs, err := s.kv.Read(ctx, Fetch{Key: windowMetaKey(position.partition, position.window)})
+func (s *FileSegmentStore) publishedPositionInScope(ctx context.Context, scope durable.Scope, position indexPosition) (indexPosition, bool, error) {
+	pairs, err := s.kv.Read(ctx, Fetch{Owner: scope, Key: windowMetaKey(position.partition, position.window)})
 	if err != nil {
 		return indexPosition{}, false, err
 	}
@@ -706,7 +788,7 @@ func (s *FileSegmentStore) StoreEvent(ctx context.Context, rec SegmentRecord) er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	plan, err := s.planEventLocked(ctx, rec)
+	plan, err := s.planEventScopedLocked(ctx, durable.Framework(), rec)
 	if err != nil {
 		return err
 	}
@@ -720,11 +802,19 @@ func (s *FileSegmentStore) StoreEvent(ctx context.Context, rec SegmentRecord) er
 	return nil
 }
 
-// planEventLocked answers the event family of one commit: the pairs one batch
-// carries, or the duplicate the store already holds under the record's identity.
-// The caller checks the record's own fields and holds the lock.
 func (s *FileSegmentStore) planEventLocked(ctx context.Context, rec SegmentRecord) (*segmentEventPlan, error) {
-	prior, held, err := s.heldPositionLocked(ctx, rec)
+	return s.planEventScopedLocked(ctx, durable.Scope{}, rec)
+}
+
+// planEventScopedLocked answers the event family of one commit inside scope: the pairs
+// one batch carries, or the duplicate the store already holds under the record's identity.
+// The caller checks the record's own fields and holds the lock.
+func (s *FileSegmentStore) planEventScopedLocked(ctx context.Context, scope durable.Scope, rec SegmentRecord) (*segmentEventPlan, error) {
+	stated, seated, err := s.readSeatInScope(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	prior, held, err := s.heldPositionInScopeLocked(ctx, scope, stated, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -732,7 +822,7 @@ func (s *FileSegmentStore) planEventLocked(ctx context.Context, rec SegmentRecor
 		if prior.partition != rec.PartitionID || prior.window != rec.WindowTS || prior.seq != rec.Seq {
 			return nil, ErrContentConflict
 		}
-		existing, found, err := s.duplicateBodyLocked(ctx, rec.EventKey, prior)
+		existing, found, err := s.duplicateBodyInScopeLocked(ctx, scope, rec.EventKey, prior)
 		if err != nil {
 			return nil, err
 		}
@@ -744,7 +834,7 @@ func (s *FileSegmentStore) planEventLocked(ctx context.Context, rec SegmentRecor
 		}
 		return &segmentEventPlan{duplicate: true}, nil
 	}
-	meta, err := s.nextWindowMeta(ctx, rec)
+	meta, err := s.nextWindowMetaInScope(ctx, scope, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -753,6 +843,9 @@ func (s *FileSegmentStore) planEventLocked(ctx context.Context, rec SegmentRecor
 	metaKey := windowMetaKey(rec.PartitionID, rec.WindowTS)
 	evtValue := append([]byte(nil), rec.Body...)
 	commit := s.commitSeq + 1
+	if seated && stated.CommitSeq+1 > commit {
+		commit = stated.CommitSeq + 1
+	}
 	idxMeta, err := json.Marshal(segmentIndexCarried{Type: rec.typ, Session: rec.session, Commit: commit})
 	if err != nil {
 		return nil, fmt.Errorf("tagent: encode the index type of %s: %w", rec.EventKey, err)
@@ -762,10 +855,7 @@ func (s *FileSegmentStore) planEventLocked(ctx context.Context, rec SegmentRecor
 	if err != nil {
 		return nil, err
 	}
-	seat, err := s.seatOfCommitLocked(ctx, rec, commit)
-	if err != nil {
-		return nil, err
-	}
+	seat := s.seatOfCommitScopedLocked(scope, stated, seated, rec, commit)
 	seatValue, err := json.Marshal(seat)
 	if err != nil {
 		return nil, fmt.Errorf("tagent: encode the seat of the store: %w", err)
@@ -783,23 +873,24 @@ func (s *FileSegmentStore) planEventLocked(ctx context.Context, rec SegmentRecor
 	}, nil
 }
 
-// seatOfCommitLocked answers the seat one commit states: the count one past the
-// greater of the count this process published and the count the seat states, the
-// commit sequence of the greater of this commit's rank and the sequence the seat
-// states, and the partitions of every frame the log already holds beside the one
-// this commit lands, so a frame that landed without its barrier naming the outcome
-// stays counted and stays stated instead of leaving the seat of the next frame. The
-// caller holds the lock.
-//   - The frame writes the union of the partitions the store published in this process, the partitions the seat states and the record's own, because a commit publishes nothing to the process state when its barrier names no outcome, and a seat recomputed from that state alone drops the partition an uncertain commit landed in
-//   - The seat is read here and written back in the same batch, so the set it states only ever gains a partition, and the write costs one small read whatever the history behind it
-func (s *FileSegmentStore) seatOfCommitLocked(ctx context.Context, rec SegmentRecord, commit int64) (storeSeat, error) {
-	next := storeSeat{Count: s.count + 1, CommitSeq: commit, Partitions: withPartition(append([]int(nil), s.partitions...), rec.PartitionID)}
-	stated, seated, err := s.readSeat(ctx)
-	if err != nil {
-		return storeSeat{}, err
+// seatOfCommitScopedLocked answers the seat one commit states inside scope without
+// triggering an aggregate seat scan across sibling session ranges.
+func (s *FileSegmentStore) seatOfCommitScopedLocked(scope durable.Scope, stated storeSeat, seated bool, rec SegmentRecord, commit int64) storeSeat {
+	baseCount := s.count
+	basePartitions := append([]int(nil), s.partitions...)
+	if !scope.IsZero() {
+		if _, ranged := s.kv.(rangedSeatSource); ranged {
+			baseCount = 0
+			basePartitions = nil
+		}
+	}
+	next := storeSeat{
+		Count:      baseCount + 1,
+		CommitSeq:  commit,
+		Partitions: withPartition(basePartitions, rec.PartitionID),
 	}
 	if !seated {
-		return next, nil
+		return next
 	}
 	if stated.Count+1 > next.Count {
 		next.Count = stated.Count + 1
@@ -810,26 +901,32 @@ func (s *FileSegmentStore) seatOfCommitLocked(ctx context.Context, rec SegmentRe
 	for _, partition := range stated.Partitions {
 		next.Partitions = withPartition(next.Partitions, partition)
 	}
-	return next, nil
+	return next
 }
 
-// heldPositionLocked answers the published position the store holds the record's
-// event under, and whether it holds one at all: the record's own partition first,
-// so a repeat of a committed fact costs one small read, then every other partition
-// the chain states, so an identity filed under another partition is the conflict it
-// was. The caller holds the lock.
-func (s *FileSegmentStore) heldPositionLocked(ctx context.Context, rec SegmentRecord) (indexPosition, bool, error) {
-	position, held, err := s.partitionPositionLocked(ctx, rec.PartitionID, rec.EventKey)
+// heldPositionInScopeLocked answers the published position the target scope holds the
+// record's event under without opening or reading sibling session ranges.
+func (s *FileSegmentStore) heldPositionInScopeLocked(ctx context.Context, scope durable.Scope, stated storeSeat, rec SegmentRecord) (indexPosition, bool, error) {
+	position, held, err := s.partitionPositionInScopeLocked(ctx, scope, rec.PartitionID, rec.EventKey)
 	if err != nil || held {
 		return position, held, err
 	}
-	for _, partition := range s.partitions {
+	partitions := s.partitions
+	if !scope.IsZero() {
+		partitions = stated.Partitions
+	}
+	for _, partition := range partitions {
 		if partition == rec.PartitionID {
 			continue
 		}
-		position, held, err := s.partitionPositionLocked(ctx, partition, rec.EventKey)
+		position, held, err := s.partitionPositionInScopeLocked(ctx, scope, partition, rec.EventKey)
 		if err != nil || held {
 			return position, held, err
+		}
+	}
+	if !scope.IsZero() {
+		if cached, ok := s.cache.get(rec.EventKey); ok {
+			return indexPosition{partition: cached.PartitionID, window: cached.WindowTS, seq: cached.Seq}, true, nil
 		}
 	}
 	return indexPosition{}, false, nil
@@ -970,14 +1067,14 @@ func CommitFact(ctx context.Context, tier *Tier, fact FactCommit) (FactCommitOut
 	defer segments.mu.Unlock()
 	originals.mu.Lock()
 	defer originals.mu.Unlock()
-	eventPlan, err := segments.planEventLocked(ctx, rec)
+	eventPlan, err := segments.planEventScopedLocked(ctx, scope, rec)
 	if err != nil {
 		return factCommitOutcomeOf(err), err
 	}
 	if eventPlan.duplicate {
 		return FactAlreadyPresent, nil
 	}
-	originalPlan, err := originals.planFactLocked(ctx, fact.Ref, fact.Body, digest, length)
+	originalPlan, err := originals.planFactScopedLocked(ctx, scope, fact.Ref, fact.Body, digest, length)
 	if err != nil {
 		return factCommitOutcomeOf(err), err
 	}
@@ -1035,11 +1132,14 @@ func (s *FileSegmentStore) GetEvent(ctx context.Context, key event.EventID) (Sto
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureSeatLoadedLocked(ctx); err != nil {
+		return StoredEvent{}, false, err
+	}
 	position, held, err := s.publishedPositionLocked(ctx, key)
 	if err != nil || !held {
 		return StoredEvent{}, false, err
 	}
-	return s.storedAtLocked(ctx, key, position)
+	return s.storedAtInScopeLocked(ctx, durable.Scope{}, key, position)
 }
 
 // GetEventInPartition returns the committed event under key that one named
@@ -1050,28 +1150,60 @@ func (s *FileSegmentStore) GetEvent(ctx context.Context, key event.EventID) (Sto
 // read back from its persisted entry; an index entry whose body cannot be read
 // reports ErrSegmentBodyMissing instead of an absent event.
 func (s *FileSegmentStore) GetEventInPartition(ctx context.Context, key event.EventID, partition int) (StoredEvent, bool, error) {
+	return s.GetEventInScope(ctx, durable.Scope{}, key, partition)
+}
+
+// GetEventInScope returns the committed event under key inside one named scope and
+// partition without enumerating sibling session ranges.
+func (s *FileSegmentStore) GetEventInScope(ctx context.Context, scope durable.Scope, key event.EventID, partition int) (StoredEvent, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredEvent{}, false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	position, held, err := s.partitionPositionLocked(ctx, partition, key)
+	position, held, err := s.partitionPositionInScopeLocked(ctx, scope, partition, key)
 	if err != nil || !held {
 		return StoredEvent{}, false, err
 	}
-	return s.storedAtLocked(ctx, key, position)
+	return s.storedAtInScopeLocked(ctx, scope, key, position)
 }
 
-// duplicateBodyLocked answers the committed body of one indexed event for a
-// duplicate commit check: the hot cache first, then the persisted entry. The
-// caller holds the lock.
-func (s *FileSegmentStore) duplicateBodyLocked(ctx context.Context, key event.EventID, position indexPosition) ([]byte, bool, error) {
-	if !s.readsOutsideHot(position) {
+// getEventInOwnerScope probes only the partitions stated by scope's own seat for key,
+// avoiding any cross-session range enumeration when the caller knows the owner scope.
+func (s *FileSegmentStore) getEventInOwnerScope(ctx context.Context, scope durable.Scope, key event.EventID) (StoredEvent, bool, error) {
+	if scope.IsZero() {
+		return s.GetEvent(ctx, key)
+	}
+	if err := ctx.Err(); err != nil {
+		return StoredEvent{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seat, stated, err := s.readSeatInScope(ctx, scope)
+	if err != nil || !stated {
+		return StoredEvent{}, false, err
+	}
+	for _, partition := range seat.Partitions {
+		position, held, err := s.partitionPositionInScopeLocked(ctx, scope, partition, key)
+		if err != nil {
+			return StoredEvent{}, false, err
+		}
+		if held {
+			return s.storedAtInScopeLocked(ctx, scope, key, position)
+		}
+	}
+	return StoredEvent{}, false, nil
+}
+
+// duplicateBodyInScopeLocked answers the committed body of one indexed event for a
+// duplicate commit check: the hot cache first, then the persisted entry inside scope.
+func (s *FileSegmentStore) duplicateBodyInScopeLocked(ctx context.Context, scope durable.Scope, key event.EventID, position indexPosition) ([]byte, bool, error) {
+	if !s.readsOutsideHotInScope(scope, position) {
 		if cached, held := s.cache.get(key); held {
 			return append([]byte(nil), cached.Body...), true, nil
 		}
 	}
-	return s.readBodyLocked(ctx, position)
+	return s.readBodyInScopeLocked(ctx, scope, position)
 }
 
 // coldReadSource reports whether one persisted key is served from outside the hot
@@ -1080,28 +1212,31 @@ type coldReadSource interface {
 	readsOutsideHot(key string) bool
 }
 
-// readsOutsideHot reports whether the persisted body at position comes from outside the
+type scopedColdReadSource interface {
+	readsOutsideHotInScope(scope durable.Scope, key string) bool
+}
+
+// readsOutsideHotInScope reports whether the persisted body at position comes from outside the
 // hot WAL rather than a hot journal slot.
-func (s *FileSegmentStore) readsOutsideHot(position indexPosition) bool {
+func (s *FileSegmentStore) readsOutsideHotInScope(scope durable.Scope, position indexPosition) bool {
+	if scoped, ok := s.kv.(scopedColdReadSource); ok {
+		return scoped.readsOutsideHotInScope(scope, segmentBodyKey(position))
+	}
 	source, ok := s.kv.(coldReadSource)
 	return ok && source.readsOutsideHot(segmentBodyKey(position))
 }
 
-// storedAtLocked answers one event at a position the caller already resolved: the
-// body from the read cache, or the persisted entry the position names. An index
-// entry whose body cannot be read reports ErrSegmentBodyMissing, so a record the
-// index names is never published as an absent one. A body served from outside the hot
-// WAL — the session's history log — bypasses the cache on both hit and
-// fill. The caller holds the lock.
-func (s *FileSegmentStore) storedAtLocked(ctx context.Context, key event.EventID, position indexPosition) (StoredEvent, bool, error) {
-	fromOutsideHot := s.readsOutsideHot(position)
+// storedAtInScopeLocked answers one event at a position the caller already resolved: the
+// body from the read cache, or the persisted entry the position names inside scope.
+func (s *FileSegmentStore) storedAtInScopeLocked(ctx context.Context, scope durable.Scope, key event.EventID, position indexPosition) (StoredEvent, bool, error) {
+	fromOutsideHot := s.readsOutsideHotInScope(scope, position)
 	if !fromOutsideHot {
 		if cached, held := s.cache.get(key); held {
 			cached.Body = append([]byte(nil), cached.Body...)
 			return cached, true, nil
 		}
 	}
-	body, found, err := s.readBodyLocked(ctx, position)
+	body, found, err := s.readBodyInScopeLocked(ctx, scope, position)
 	if err != nil {
 		return StoredEvent{}, false, err
 	}
@@ -1121,10 +1256,9 @@ func (s *FileSegmentStore) storedAtLocked(ctx context.Context, key event.EventID
 	return stored, true, nil
 }
 
-// readBodyLocked reads the persisted body of one indexed event. The caller
-// holds the lock.
-func (s *FileSegmentStore) readBodyLocked(ctx context.Context, position indexPosition) ([]byte, bool, error) {
-	return readBodyAt(ctx, s.kv, position)
+// readBodyInScopeLocked reads the persisted body of one indexed event inside scope.
+func (s *FileSegmentStore) readBodyInScopeLocked(ctx context.Context, scope durable.Scope, position indexPosition) ([]byte, bool, error) {
+	return readBodyAtInScope(ctx, s.kv, scope, position)
 }
 
 // segmentBodyKey names the persisted body of one indexed event.
@@ -1132,9 +1266,9 @@ func segmentBodyKey(position indexPosition) string {
 	return fmt.Sprintf("%d:evt:%d:%d", position.partition, position.window, position.seq)
 }
 
-// readBodyAt reads the persisted body of one indexed event from kv.
-func readBodyAt(ctx context.Context, kv AtomicStore, position indexPosition) ([]byte, bool, error) {
-	pairs, err := kv.Read(ctx, Fetch{Key: segmentBodyKey(position)})
+// readBodyAtInScope reads the persisted body of one indexed event from kv inside scope.
+func readBodyAtInScope(ctx context.Context, kv AtomicStore, scope durable.Scope, position indexPosition) ([]byte, bool, error) {
+	pairs, err := kv.Read(ctx, Fetch{Owner: scope, Key: segmentBodyKey(position)})
 	if err != nil {
 		return nil, false, err
 	}
@@ -1195,6 +1329,7 @@ func segmentMetaSlot(key string) (windowSlot, bool) {
 func (s *FileSegmentStore) EventCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.ensureSeatLoadedLocked(context.Background())
 	return s.count
 }
 
@@ -1277,6 +1412,7 @@ func (s *FileSegmentStore) statedPartitions(partitions []int) []int {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.ensureSeatLoadedLocked(context.Background())
 	return append([]int(nil), s.partitions...)
 }
 
@@ -1286,7 +1422,7 @@ func (s *FileSegmentStore) statedPartitions(partitions []int) []int {
 func (s *FileSegmentStore) storedOfLocked(ctx context.Context, key event.EventID, position indexPosition) (StoredEvent, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.storedAtLocked(ctx, key, position)
+	return s.storedAtInScopeLocked(ctx, durable.Scope{}, key, position)
 }
 
 // NewestOfType answers the identity of the newest index entry of one frozen event
@@ -1353,6 +1489,25 @@ func (s *FileSegmentStore) EachIndexNewestFirst(ctx context.Context, visit func(
 		}
 		return true, nil
 	})
+}
+
+// EachHotIndexInScopeNewestFirstUntil streams the hot WAL index of one named scope in
+// commit order, newest commit first, without opening sibling ranges or reading history logs.
+func (s *FileSegmentStore) EachHotIndexInScopeNewestFirstUntil(ctx context.Context, scope durable.Scope, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error {
+	if scope.IsZero() {
+		return s.EachHotIndexNewestFirstUntil(ctx, visit)
+	}
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if keys, holds := s.kv.(scopedIndexHotKeyOrder); holds {
+		return s.walkNamedIndexValuesInScope(ctx, scope, func(ctx context.Context, step func(key string) (bool, error)) error {
+			return keys.eachHotCommittedInScopeNewestFirst(ctx, scope, step)
+		}, func(key event.EventID, position indexPosition) (bool, error) {
+			return visit(key, position.partition, position.seq, position.typ, position.session)
+		})
+	}
+	return s.EachHotIndexNewestFirstUntil(ctx, visit)
 }
 
 // EachHotIndexNewestFirstUntil streams the index of the records the active WALs state, in
@@ -1444,6 +1599,10 @@ func (s *FileSegmentStore) eachIndexNewestFirstFrom(ctx context.Context, from ev
 // states and never a walk of the entries behind them.
 func (s *FileSegmentStore) indexEntrySeek(ctx context.Context, seek commitOrderSeek, from event.EventID) (int64, bool, error) {
 	s.mu.Lock()
+	if err := s.ensureSeatLoadedLocked(ctx); err != nil {
+		s.mu.Unlock()
+		return 0, false, err
+	}
 	position, held, err := s.publishedPositionLocked(ctx, from)
 	s.mu.Unlock()
 	if err != nil || !held {
@@ -1469,7 +1628,14 @@ type indexHotKeyOrder interface {
 	eachHotCommittedNewestFirst(ctx context.Context, visit func(key string) (bool, error)) error
 }
 
-var _ indexHotKeyOrder = (*journalKV)(nil)
+type scopedIndexHotKeyOrder interface {
+	eachHotCommittedInScopeNewestFirst(ctx context.Context, scope durable.Scope, visit func(key string) (bool, error)) error
+}
+
+var (
+	_ indexHotKeyOrder       = (*journalKV)(nil)
+	_ scopedIndexHotKeyOrder = (*journalKV)(nil)
+)
 
 // eachIndexEntryNewestFirst walks the published index in commit order, newest
 // first, and stops where visit answers false. The order is the one the engine's
@@ -1521,6 +1687,10 @@ func (s *FileSegmentStore) eachIndexEntryNewestFirst(ctx context.Context, visit 
 //   - The walk reads the value of an index key and no value of another family, on the terms
 //     eachIndexEntryNewestFirst states
 func (s *FileSegmentStore) walkNamedIndexValues(ctx context.Context, order func(ctx context.Context, visit func(key string) (bool, error)) error, visit func(key event.EventID, position indexPosition) (bool, error)) error {
+	return s.walkNamedIndexValuesInScope(ctx, durable.Scope{}, order, visit)
+}
+
+func (s *FileSegmentStore) walkNamedIndexValuesInScope(ctx context.Context, scope durable.Scope, order func(ctx context.Context, visit func(key string) (bool, error)) error, visit func(key event.EventID, position indexPosition) (bool, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1533,7 +1703,7 @@ func (s *FileSegmentStore) walkNamedIndexValues(ctx context.Context, order func(
 		if _, placed := walked[key]; placed {
 			return true, nil
 		}
-		pairs, err := s.kv.Read(ctx, Fetch{Key: rawKey})
+		pairs, err := s.kv.Read(ctx, Fetch{Owner: scope, Key: rawKey})
 		if err != nil {
 			return false, err
 		}
@@ -1605,17 +1775,17 @@ func (s *FileSegmentStore) Close() error {
 	return errors.Join(barrierErr, closer.Close())
 }
 
-// nextWindowMeta returns the window meta the record leaves behind: one more
+// nextWindowMetaInScope returns the window meta the record leaves behind: one more
 // event in the window, and the event time range widened to cover this one. The
 // meta the window was last committed under is the record of the chain under
 // {pid}:meta:{window}, read here and nowhere else, so the store holds no window
 // table that a window count could grow.
 //
 // 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
-func (s *FileSegmentStore) nextWindowMeta(ctx context.Context, rec SegmentRecord) (*storedWindowMeta, error) {
+func (s *FileSegmentStore) nextWindowMetaInScope(ctx context.Context, scope durable.Scope, rec SegmentRecord) (*storedWindowMeta, error) {
 	meta := &storedWindowMeta{PartitionID: rec.PartitionID, WindowTS: rec.WindowTS, MinTime: rec.EventTime, MaxTime: rec.EventTime}
 	key := windowMetaKey(rec.PartitionID, rec.WindowTS)
-	pairs, err := s.kv.Read(ctx, Fetch{Key: key})
+	pairs, err := s.kv.Read(ctx, Fetch{Owner: scope, Key: key})
 	if err != nil {
 		return nil, err
 	}

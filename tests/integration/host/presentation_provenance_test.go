@@ -23,9 +23,9 @@ type provenancePresenter struct {
 // Name reports the stable name of the presenter.
 func (p *provenancePresenter) Name() string { return p.name }
 
-// Port reports the fact->view port the presenter serves.
-func (p *provenancePresenter) Port() plugin.Port {
-	return plugin.PortFactView
+// Material reports the fact->view material declaration the presenter serves.
+func (p *provenancePresenter) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactView, Timing: plugin.TimingPostCommit, Failure: plugin.ReportLoss}
 }
 
 // Present records the source fact and answers the view this presenter writes.

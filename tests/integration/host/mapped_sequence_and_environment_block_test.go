@@ -73,8 +73,8 @@ func TestProjectionCarriesTheCommittedSequence(t *testing.T) {
 		t.Fatalf("recorded requests = %d, want one request per invocation", len(requests))
 	}
 	got := requests[1].Messages
-	if len(got) != 3 {
-		t.Fatalf("second request carries %d messages, want the two mapped facts and the range input: %v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("second request carries %d messages, want the two mapped facts, the range input and the trailing dynamic system: %v", len(got), got)
 	}
 	key, typ, rest := splitPresentedTicket(t, got[0].Content)
 	if got[0].Role != model.RoleUser || typ != event.TypeExternalInput || rest != "第一轮输入" {
@@ -88,6 +88,9 @@ func TestProjectionCarriesTheCommittedSequence(t *testing.T) {
 	requireTicketNamesACommittedFact(t, run, addr, key)
 	if got[2].Role != model.RoleUser || got[2].Content != "第二轮输入" {
 		t.Fatalf("message 2 = (%q, %q), want the range in flight carried by the transcript alone", got[2].Role, got[2].Content)
+	}
+	if got[3].Role != model.RoleSystem || !strings.Contains(got[3].Content, "## Environment\n") {
+		t.Fatalf("message 3 = (%q, %q), want the trailing dynamic system block", got[3].Role, got[3].Content)
 	}
 }
 
@@ -128,8 +131,8 @@ func TestProjectionAbsentKeepsTheTranscript(t *testing.T) {
 		t.Fatalf("recorded requests = %d, want one request per invocation", len(requests))
 	}
 	got := requests[1].Messages
-	if len(got) != 3 {
-		t.Fatalf("second request carries %d messages, want the two mapped facts and the range input: %v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("second request carries %d messages, want the two mapped facts, the range input and the trailing dynamic system: %v", len(got), got)
 	}
 	wantCarried := []struct {
 		role    model.Role
@@ -156,10 +159,8 @@ func TestProjectionAbsentKeepsTheTranscript(t *testing.T) {
 				i, got[i].Role, got[i].Content, want.role, want.content, want.typ)
 		}
 	}
-	for _, message := range got {
-		if strings.Contains(message.Content, "## Environment") {
-			t.Fatalf("request carries an environment block the agent never declared: %v", got)
-		}
+	if got[3].Role != model.RoleSystem || !strings.Contains(got[3].Content, "## Environment") {
+		t.Fatalf("message 3 = (%q, %q), want the trailing environment block closing the request", got[3].Role, got[3].Content)
 	}
 	carried := 0
 	for _, message := range got {
@@ -237,10 +238,9 @@ func TestEnvironmentBlockClosesTheRequestAssembly(t *testing.T) {
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:               "agent-a",
-			Model:            "model-a",
-			ContextWindow:    100,
-			EnvironmentBlock: true,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: 100,
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
@@ -313,9 +313,8 @@ func TestEnvironmentBlockNamesTheAvailableFaces(t *testing.T) {
 		return entryFinalTurn("settled")
 	}}
 	spec := config.AgentSpec{
-		ID:               "agent-a",
-		Model:            "model-a",
-		EnvironmentBlock: true,
+		ID:    "agent-a",
+		Model: "model-a",
 		Files: []config.FileRef{
 			{Path: filepath.Join(root, "prompts", "system.md"), Kind: config.FileKindPrompt},
 			{Path: filepath.Join(root, "skills", "greet", skill.SkillFile), Kind: config.FileKindSkill},
@@ -343,18 +342,18 @@ func TestEnvironmentBlockNamesTheAvailableFaces(t *testing.T) {
 		t.Fatalf("recorded requests = %d, want exactly one formal request", len(requests))
 	}
 	got := requests[0].Messages
-	if len(got) != 4 {
-		t.Fatalf("request carries %d messages, want the prompt, the skill body, the block and the input: %v", len(got), got)
+	if len(got) != 2 {
+		t.Fatalf("request carries %d messages, want the range input and the unified trailing dynamic system block: %v", len(got), got)
 	}
 	block := got[len(got)-1]
-	if block.Role != model.RoleSystem || !strings.HasPrefix(block.Content, "## Environment\n") {
-		t.Fatalf("message %d = (%q, %q), want the environment block closing the request", len(got)-1, block.Role, block.Content)
+	if block.Role != model.RoleSystem || !strings.Contains(block.Content, "## Environment\n") {
+		t.Fatalf("message %d = (%q, %q), want the unified dynamic system block closing the request", len(got)-1, block.Role, block.Content)
 	}
 	if last := got[len(got)-2]; last.Role != model.RoleUser || last.Content != "看看环境" {
 		t.Fatalf("message %d = (%q, %q), want the range input ahead of the block", len(got)-2, last.Role, last.Content)
 	}
-	if !strings.Contains(got[0].Content, "system prompt") || !strings.Contains(got[1].Content, "greet body v1") {
-		t.Fatalf("request prefix = %v, want the fixed prompt and skill bodies in front of the block", got[:2])
+	if !strings.Contains(block.Content, "system prompt") || !strings.Contains(block.Content, "greet body v1") {
+		t.Fatalf("trailing dynamic block = %q, want the fixed prompt and skill bodies ahead of ## Environment", block.Content)
 	}
 	listed := map[string]bool{}
 	for _, line := range strings.Split(block.Content, "\n") {
@@ -443,7 +442,7 @@ func TestEnvironmentBlockCarriesNoTaskTable(t *testing.T) {
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{
 			{ID: "agent-a", Model: "model-a"},
-			{ID: "agent-b", Model: "model-b", EnvironmentBlock: true},
+			{ID: "agent-b", Model: "model-b"},
 		},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{

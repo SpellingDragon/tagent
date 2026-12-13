@@ -15,9 +15,9 @@ type argumentDefaults struct{}
 // Name reports the stable name of the element.
 func (argumentDefaults) Name() string { return "argument-defaults" }
 
-// Port reports the call->call port the element serves.
-func (argumentDefaults) Port() plugin.Port {
-	return plugin.PortCallTransform
+// Material reports the material declaration this element serves.
+func (argumentDefaults) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallTransform, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // TransformCall fills in the argument a call left out, keeping the ID the call was

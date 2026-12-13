@@ -432,10 +432,10 @@ func TestPolicyDeclaresTheRulingPort(t *testing.T) {
 		t.Fatalf("policy name = %q, want %q", got, want)
 	}
 	want := plugin.PortCallRuling
-	if got := policy.Port(); got != want {
+	if got := policy.Material().Reads; got != want {
 		t.Fatalf("policy port = %s, want %s", got, want)
 	}
-	if got, want := policy.Port().String(), "call->ruling"; got != want {
+	if got, want := policy.Material().Reads.String(), "call->ruling"; got != want {
 		t.Fatalf("policy port reads = %q, want %q", got, want)
 	}
 	if _, err := plugin.NewFlow([]plugin.Instance{policy}); err != nil {
@@ -458,9 +458,9 @@ func TestDeclaredPortMustMatchTheFace(t *testing.T) {
 // governance ruling face, so the flow must refuse it by name.
 type misdeclaredPolicy struct{ *Policy }
 
-// Port reports a port the embedded policy does not implement.
-func (misdeclaredPolicy) Port() plugin.Port {
-	return plugin.PortFactCompression
+// Material reports a port material the embedded policy does not implement.
+func (misdeclaredPolicy) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactCompression, Timing: plugin.TimingPostCommit, Failure: plugin.PreserveObligation}
 }
 
 // TestHoldRegistersApprovalRequest pins the registration a critical hold leaves on the approval book, over the real manager and a persisted request directory.

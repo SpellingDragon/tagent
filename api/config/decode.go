@@ -161,7 +161,7 @@ func agentsField(source string, e *sourceEntry) ([]AgentSpec, error) {
 var agentKeys = []string{
 	"id", "parent_id", "model", "tools", "plugins", "task_policy", "files",
 	"final_round", "compress_threshold", "keep_recent_tasks", "context_window",
-	"environment_block", "temperature", "thinking_enabled", "reasoning_effort",
+	"temperature", "thinking_enabled", "reasoning_effort",
 	"max_tokens", "max_tool_iterations", "max_calls_per_response",
 	"memory", "meditation", "file", "exec",
 }
@@ -208,9 +208,6 @@ func decodeAgent(source, path string, n *sourceNode) (*AgentSpec, error) {
 		return nil, err
 	}
 	if a.ContextWindow, err = countField(source, joinField(path, "context_window"), fields["context_window"]); err != nil {
-		return nil, err
-	}
-	if a.EnvironmentBlock, err = boolField(source, joinField(path, "environment_block"), fields["environment_block"]); err != nil {
 		return nil, err
 	}
 	if a.Temperature, err = optionalFloatField(source, joinField(path, "temperature"), fields["temperature"]); err != nil {

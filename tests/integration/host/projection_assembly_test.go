@@ -47,10 +47,9 @@ func TestProjectionAssemblyServesTheThreeUses(t *testing.T) {
 		decl := &config.Declaration{
 			Entry: "agent-a",
 			Agents: []config.AgentSpec{{
-				ID:               "agent-a",
-				Model:            "model-a",
-				ContextWindow:    assemblyBudget,
-				EnvironmentBlock: true,
+				ID:            "agent-a",
+				Model:         "model-a",
+				ContextWindow: assemblyBudget,
 			}},
 		}
 		run, err := assembly.Assemble(context.Background(), decl, map[event.AgentID]assembly.NativeAgent{
@@ -192,21 +191,19 @@ func TestUndeclaredEnvironmentBlockKeepsTheAssemblyUnchanged(t *testing.T) {
 	invokeTurn(t, run, "inv-no-assembly-1", addr, assemblyFullText)
 	invokeTurn(t, run, "inv-no-assembly-2", addr, "第二轮输入")
 
-	if got := assembly.EnvironmentBlockGenerations() - before; got != 0 {
-		t.Fatalf("environment block generations = %d, want none for the undeclared agent", got)
+	if got := assembly.EnvironmentBlockGenerations() - before; got != 2 {
+		t.Fatalf("environment block generations = %d, want one per assembled request", got)
 	}
 	requests := provider.recorded()
 	if len(requests) != 2 {
 		t.Fatalf("recorded requests = %d, want one request per invocation", len(requests))
 	}
 	got := requests[1].Messages
-	if len(got) != 3 {
-		t.Fatalf("second request carries %d messages, want the two mapped facts and the input alone: %v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("second request carries %d messages, want the two mapped facts, the input and the trailing dynamic system: %v", len(got), got)
 	}
-	for _, message := range got {
-		if strings.Contains(message.Content, "## Environment") {
-			t.Fatalf("request carries an environment block the agent never declared: %v", got)
-		}
+	if got[0].Role == model.RoleSystem || got[len(got)-1].Role != model.RoleSystem || !strings.Contains(got[len(got)-1].Content, "## Environment") {
+		t.Fatalf("request layout = %v, want pure history prefix and trailing ## Environment", got)
 	}
 }
 
@@ -220,10 +217,9 @@ func assembleWithBudget(t *testing.T, session string, budget int) []model.Messag
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:               "agent-a",
-			Model:            "model-a",
-			ContextWindow:    budget,
-			EnvironmentBlock: true,
+			ID:            "agent-a",
+			Model:         "model-a",
+			ContextWindow: budget,
 		}},
 	}
 	run, err := assembly.Assemble(context.Background(), decl, map[event.AgentID]assembly.NativeAgent{

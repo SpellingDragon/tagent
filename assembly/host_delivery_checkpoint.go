@@ -1,185 +1,672 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
-//
-// The delivery state slice: the host's whole deliverable account as the
-// framework checkpoint carries it. The account is the obligations still owed
-// with the body, target, lineage, hold moment and retry attempt they stand
-// under and the hold ordering sequence. A slice of this size is the size of the
-// work in flight, never the size of the history the
-// process committed — that is the whole point of the checkpoint: a restarted
-// host restores an account that does not grow with the chains it already
-// settled.
-//   - The settled set is stated by the cut instead of by a token per obligation: a settlement fact whose landing sits at or before the checkpoint's offset is covered, so every obligation outside the owed list that landed before the cut is settled by construction. A state token per settled identity would make the checkpoint grow with the history it exists to bound, and the chain behind it still answers any one obligation by its exact key.
-//   - The settlement fact of every owed obligation travels as the slice's required fact, derived from the identity and state the payload states: the retention of the chain keeps the events its consumers declare they read back, so the account states the dependency instead of leaving it to a registry beside the state.
+// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
+// 契约: docs/FACT-VOCABULARY.md#families
 package assembly
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
 	"sort"
+	"sync"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/agent"
+	pkgdelivery "github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
-// deliverySliceWire is the payload of the delivery state slice: the obligations
-// still owed with the state they stand in, the redrive each of them is waiting
-// on, and the sequence their holds are ordered by. The settled history is not
-// stated here: it is the cut (see the package comment), so the payload is the
-// size of the open account.
-//
-// The settlement fact each owed obligation stands at is also stated as the
-// slice's required fact (see requiredFacts): the dependency the account reads
-// back is derived from the (identity, state) pair the payload already carries, so
-// the chain declares what it keeps without a second table of its own.
 type deliverySliceWire struct {
-	// HeldSeq is the sequence the parked holds are ordered by.
-	HeldSeq uint64 `json:"held_seq"`
-	// Attempts is the redrive still pending for the obligations the account
-	// retried, so a restarted host resumes the bounded backoff where the process
-	// before it stopped instead of starting it over or forgetting the redrive.
+	HeldSeq  uint64               `json:"held_seq"`
 	Attempts []deliverySliceRetry `json:"attempts,omitempty"`
-	// Owed is every obligation the account still owes a target, in the order
-	// the holds were parked.
-	Owed []deliverySliceOwed `json:"owed,omitempty"`
+	Owed     []deliverySliceOwed  `json:"owed,omitempty"`
 }
 
-// deliverySliceOwed is one obligation the account still owes: the identity an
-// approval or refusal names, the body it delivers, the target and lineage it was
-// declared with, the moment it was parked and the settlement state it stands at.
 type deliverySliceOwed struct {
-	// Identity is the identity the obligation is deduplicated and resolved by.
-	Identity string `json:"identity"`
-	// Content, Lineage, Agent and Session are the delivery the obligation owes.
-	Content string `json:"content,omitempty"`
-	Lineage string `json:"lineage,omitempty"`
-	Agent   string `json:"agent,omitempty"`
-	Session string `json:"session,omitempty"`
-	// HeldAt is the moment the obligation was parked, stated at the fidelity the
-	// settlement fact states it: the account's checkpoint and its chain spell one
-	// moment one way, so a restart that reads the checkpoint holds the moment the
-	// process recorded rather than the millisecond it fell in.
-	HeldAt time.Time `json:"held_at"`
-	// State is the settlement state token the obligation stands at.
-	State string `json:"state,omitempty"`
+	Identity string    `json:"identity"`
+	Content  string    `json:"content,omitempty"`
+	Lineage  string    `json:"lineage,omitempty"`
+	Agent    string    `json:"agent,omitempty"`
+	Session  string    `json:"session,omitempty"`
+	HeldAt   time.Time `json:"held_at"`
+	State    string    `json:"state,omitempty"`
 }
 
-// deliverySliceRetry is one redrive the account still owes: the identity, the
-// delivery to send again and the attempt number it stands at.
 type deliverySliceRetry struct {
-	// Identity is the identity the redrive is deduplicated under.
 	Identity string `json:"identity"`
-	// Content, Lineage, Agent and Session are the delivery to send again.
-	Content string `json:"content,omitempty"`
-	Lineage string `json:"lineage,omitempty"`
-	Agent   string `json:"agent,omitempty"`
-	Session string `json:"session,omitempty"`
-	// Attempt is the attempt number the redrive resumes at.
-	Attempt int `json:"attempt,omitempty"`
+	Content  string `json:"content,omitempty"`
+	Lineage  string `json:"lineage,omitempty"`
+	Agent    string `json:"agent,omitempty"`
+	Session  string `json:"session,omitempty"`
+	Attempt  int    `json:"attempt,omitempty"`
 }
 
-// requiredFacts states the committed facts a restore of this payload reads back:
-// the settlement fact every owed obligation still stands at, in identity order.
-// The fact's key is derived from the identity and the state token the payload
-// already states (see deliverySettlementKey), so the account names its read
-// dependency out of the state it saved instead of keeping a registry of its own.
-// A settled entry names no dependency: its settlement is covered by the cut, and
-// a restore reads it back from the chain by its own key.
-func (w deliverySliceWire) requiredFacts() []event.EventID {
-	facts := make([]event.EventID, 0, len(w.Owed))
-	for _, owed := range w.Owed {
-		if owed.Identity == "" || !deliveryStateUnsettled(owed.State) {
-			continue
-		}
-		facts = append(facts, deliverySettlementKey(owed.Identity, owed.State))
+type deliveryRetry struct {
+	delivery plugin.Delivery
+	attempt  int
+	due      time.Time
+}
+
+type deliveryConsumer struct {
+	host    *Host
+	mu      sync.Mutex
+	queue   map[string]*deliveryRetry
+	started bool
+	stopped bool
+	wake    chan struct{}
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func newDeliveryConsumer(host *Host) *deliveryConsumer {
+	return &deliveryConsumer{
+		host:  host,
+		queue: map[string]*deliveryRetry{},
+		wake:  make(chan struct{}, 1),
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
 	}
-	return facts
 }
 
-// pendingRedrives reports the redrives the consumer still owes, in identity
-// order, so a checkpoint states the redrive the account is waiting on.
-func (c *deliveryConsumer) pendingRedrives() []deliverySliceRetry {
+func (c *deliveryConsumer) start() {
 	if c == nil {
-		return nil
+		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	identities := make([]string, 0, len(c.queue))
-	for identity := range c.queue {
-		identities = append(identities, identity)
+	if c.started || c.stopped {
+		c.mu.Unlock()
+		return
 	}
-	sort.Strings(identities)
-	out := make([]deliverySliceRetry, 0, len(identities))
-	for _, identity := range identities {
-		retry := c.queue[identity]
-		if retry == nil {
-			continue
+	c.started = true
+	c.mu.Unlock()
+	go func() {
+		defer close(c.done)
+		pkgdelivery.RunRetryLoop(c.wake, c.stop, c.hostDone, c.nextWait, c.deliverDue)
+	}()
+}
+
+func (c *deliveryConsumer) stopAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	started := c.started
+	c.stopped = true
+	c.mu.Unlock()
+	close(c.stop)
+	if started {
+		<-c.done
+	}
+}
+
+func (c *deliveryConsumer) schedule(identity string, d plugin.Delivery, attempt int) {
+	if c == nil || identity == "" || attempt >= deliveryRetryLimit {
+		return
+	}
+	wait := c.host.deliveryBackoffWait(attempt)
+	c.mu.Lock()
+	if c.queue == nil {
+		c.queue = map[string]*deliveryRetry{}
+	}
+	c.queue[identity] = &deliveryRetry{delivery: d, attempt: attempt, due: time.Now().Add(wait)}
+	c.mu.Unlock()
+	c.start()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *deliveryConsumer) cancel(identity string) {
+	if c != nil && identity != "" {
+		c.mu.Lock()
+		delete(c.queue, identity)
+		c.mu.Unlock()
+	}
+}
+
+func (c *deliveryConsumer) nextWait() (time.Duration, bool) {
+	c.mu.Lock()
+	dues := make([]time.Time, 0, len(c.queue))
+	for _, entry := range c.queue {
+		dues = append(dues, entry.due)
+	}
+	c.mu.Unlock()
+	return pkgdelivery.NextDueWait(dues, time.Now())
+}
+
+func (c *deliveryConsumer) hostDone() <-chan struct{} {
+	if c == nil || c.host == nil {
+		return nil
+	}
+	c.host.mu.Lock()
+	ctx := c.host.ctx
+	c.host.mu.Unlock()
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Done()
+}
+
+func (c *deliveryConsumer) deliverDue() {
+	now := time.Now()
+	c.mu.Lock()
+	var due []*deliveryRetry
+	var ids []string
+	for id, entry := range c.queue {
+		if !entry.due.After(now) {
+			ids = append(ids, id)
+			due = append(due, entry)
 		}
-		out = append(out, deliverySliceRetry{
-			Identity: identity,
-			Content:  retry.delivery.Content,
-			Lineage:  retry.delivery.Lineage,
-			Agent:    string(retry.delivery.Target.AgentID),
-			Session:  string(retry.delivery.Target.SessionID),
-			Attempt:  retry.attempt,
-		})
 	}
+	for _, id := range ids {
+		delete(c.queue, id)
+	}
+	c.mu.Unlock()
+	for i, id := range ids {
+		c.fire(id, due[i])
+	}
+}
+
+func (c *deliveryConsumer) fire(identity string, entry *deliveryRetry) {
+	host := c.host
+	if host == nil || entry == nil {
+		return
+	}
+	host.mu.Lock()
+	halted := host.closed || host.halted
+	sender := host.sender
+	ctx := host.ctx
+	host.mu.Unlock()
+	if halted || sender == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pkgdelivery.FireRedrive(
+		ctx, identity, entry.delivery, entry.attempt,
+		host.deliveryStateOf, sender.Send, host.settleDelivery,
+		host.writeDeliveryState, host.parkHeld, host.writeDeliveryRetryAttempt,
+		func(id string, d plugin.Delivery, next int) { host.retryConsumer().schedule(id, d, next) },
+		assemblyWarn, assemblyInfo,
+	)
+}
+
+func (h *Host) retryConsumer() *deliveryConsumer {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	if h.retries == nil {
+		h.retries = newDeliveryConsumer(h)
+	}
+	consumer := h.retries
+	h.mu.Unlock()
+	consumer.start()
+	return consumer
+}
+
+func (h *Host) deliveryBackoffWait(attempt int) time.Duration {
+	var unit time.Duration
+	if h != nil {
+		unit = h.deliveryBackoff
+	}
+	return pkgdelivery.BackoffWait(unit, attempt)
+}
+
+func (h *Host) settlementFactInSession(ctx context.Context, target event.Address, key event.EventID) (event.Event, bool, error) {
+	if h == nil || h.run == nil || key == "" {
+		return event.Event{}, false, nil
+	}
+	if !target.IsComplete() || h.run.tier == nil || h.run.tier.Segments == nil {
+		return h.settlementFactOf(ctx, key)
+	}
+	if evt, held := h.run.factOf(key); held {
+		return evt, true, nil
+	}
+	stored, held, err := h.run.tier.Segments.GetEventInScope(ctx, durable.Session(target), key, memory.PartitionIDFromName(string(target.AgentID)))
+	if err != nil || !held {
+		return event.Event{}, false, err
+	}
+	body, err := memory.DecodeEventBody(stored.Body)
+	if err != nil {
+		return event.Event{}, false, err
+	}
+	evt := body.Event()
+	evt.Key = key
+	return evt, true, nil
+}
+
+func (h *Host) scheduleRedrive(ctx context.Context, identity string, d plugin.Delivery) {
+	if h == nil || identity == "" {
+		return
+	}
+	pkgdelivery.ScheduleRedrive(
+		ctx, identity, d,
+		func(callCtx context.Context, id string) (int, error) {
+			return pkgdelivery.RecordedRetryAttempt(callCtx, id, func(c context.Context, k event.EventID) (event.Event, bool, error) {
+				return h.settlementFactInSession(c, d.Target, k)
+			})
+		},
+		h.writeDeliveryRetryAttempt,
+		func(id string, body plugin.Delivery, attempt int) { h.retryConsumer().schedule(id, body, attempt) },
+		assemblyWarn, assemblyInfo,
+	)
+}
+
+func (h *Host) writeDeliveryRetryAttempt(ctx context.Context, target event.Address, identity string, attempt int, d plugin.Delivery) error {
+	if h == nil || h.run == nil {
+		return nil
+	}
+	evt := pkgdelivery.BuildRetryAttemptEvent(target, identity, attempt, d, time.Now())
+	if _, held, err := h.settlementFactInSession(ctx, target, evt.Key); err != nil {
+		return err
+	} else if held {
+		return nil
+	}
+	if _, err := h.run.CommitToSession(ctx, target, evt); err != nil {
+		return fmt.Errorf("tagent: the delivery retry attempt %d of %s did not commit: %w", attempt, identity, err)
+	}
+	return nil
+}
+
+func (h *Host) cancelRedrive(identity string) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	consumer := h.retries
+	h.mu.Unlock()
+	if consumer != nil {
+		consumer.cancel(identity)
+	}
+}
+
+func (h *Host) claimDelivery(identity string) bool {
+	if h == nil || identity == "" {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.deliveryClaims == nil {
+		h.deliveryClaims = map[string]bool{}
+	}
+	if h.deliveryClaims[identity] {
+		return false
+	}
+	h.deliveryClaims[identity] = true
+	return true
+}
+
+func (h *Host) releaseDelivery(identity string) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.deliveryClaims, identity)
+	h.mu.Unlock()
+}
+
+func (h *Host) parkedDelivery(identity string) (*heldDelivery, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, account := range h.deliveryAccounts {
+		if held, parked := account.held[identity]; parked {
+			return held, true
+		}
+	}
+	return nil, false
+}
+
+func (h *Host) deliveryStateOf(session event.SessionID, identity string) (string, bool) {
+	if h == nil || identity == "" {
+		return "", false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	account := h.deliveryAccountLocked(session, false)
+	if account == nil {
+		return "", false
+	}
+	state, held := account.states[identity]
+	return state, held
+}
+
+func (h *Host) noteDeliveryState(session event.SessionID, identity, state string) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	account := h.deliveryAccountLocked(session, true)
+	if account.states == nil {
+		account.states = map[string]string{}
+	}
+	account.states[identity] = state
+	delete(account.declared, identity)
+	h.mu.Unlock()
+}
+
+func (h *Host) parkHeld(identity string, d plugin.Delivery, heldAt time.Time) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	account := h.deliveryAccountLocked(d.Target.SessionID, true)
+	if account.held == nil {
+		account.held = map[string]*heldDelivery{}
+	}
+	if _, held := account.held[identity]; held {
+		return
+	}
+	if heldAt.IsZero() {
+		heldAt = time.Now()
+	}
+	account.held[identity] = &heldDelivery{id: identity, delivery: d, heldAt: heldAt}
+}
+
+func (h *Host) dropHeld(session event.SessionID, identity string) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	if account := h.deliveryAccountLocked(session, false); account != nil {
+		delete(account.held, identity)
+	}
+	h.mu.Unlock()
+}
+
+func (h *Host) heldReasonAt(addr event.Address) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	account := h.deliveryAccountLocked(addr.SessionID, false)
+	if account == nil {
+		return "", false
+	}
+	return pkgdelivery.SelectHeldReason(func(yield func(event.Address, string)) {
+		for id, held := range account.held {
+			if held.delivery.Target == addr {
+				yield(addr, account.states[id])
+			}
+		}
+	})
+}
+
+func (h *Host) noteFailureNotice(ctx context.Context, addr event.Address, turn agent.Turn) {
+	if h == nil || h.run == nil {
+		return
+	}
+	if _, err := h.run.CommitToSession(ctx, addr, pkgdelivery.BuildFailureFeedbackEvent(turn, mappedSummaryRunes, time.Now())); err != nil {
+		assemblyWarn("tagent: the failure notice of %s left no fact: %v", addr.SessionID, err)
+	}
+}
+
+func (h *Host) noteHeldSeq(identity string) {
+	if h == nil || identity == "" {
+		return
+	}
+	if seq := pkgdelivery.HeldSeqOf(identity); seq > 0 {
+		h.mu.Lock()
+		if seq > h.heldSeq {
+			h.heldSeq = seq
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (h *Host) reduceDeliveryFact(_ context.Context, evt event.Event) error {
+	return pkgdelivery.ReduceFact(evt, h.noteHeldSeq, h.parkHeld, h.dropHeld, h.noteDeliveryState, func(target event.Address, fn func()) {
+		if h != nil && h.run != nil {
+			h.run.flight.enterSession(target)
+			defer h.run.flight.leaveSession(target)
+		}
+		fn()
+	}, h.declareObligation)
+}
+
+func (h *Host) declareObligation(evt event.Event) {
+	if h == nil {
+		return
+	}
+	declaration, ok := declaredObligationOf(evt)
+	if !ok {
+		return
+	}
+	heldAt := evt.Timestamp
+	if heldAt.IsZero() {
+		heldAt = time.Now()
+	}
+	session := declaration.delivery.Target.SessionID
+	if h.deliveryStated(session, declaration.identity) {
+		return
+	}
+	var bindings []event.Address
+	if h.run != nil && session != "" {
+		for _, addr := range h.run.ActiveSessions("") {
+			if addr.SessionID == session {
+				bindings = append(bindings, addr)
+			}
+		}
+	}
+	target, refusal := pkgdelivery.AcceptTarget(declaration.delivery.Target, bindings)
+	if refusal != "" {
+		h.noteDeliveryState(session, declaration.identity, deliveryStateRefused)
+		assemblyWarn("tagent: the delivery of %s against %s was refused at its acceptance: %s", declaration.identity, session, refusal)
+		return
+	}
+	declaration.delivery.Target = target
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	account := h.deliveryAccountLocked(session, true)
+	if account.declared == nil {
+		account.declared = map[string]*heldDelivery{}
+	}
+	if _, stated := account.declared[declaration.identity]; !stated {
+		account.declared[declaration.identity] = &heldDelivery{id: declaration.identity, delivery: declaration.delivery, heldAt: heldAt}
+	}
+}
+
+func (h *Host) deliveryStated(session event.SessionID, identity string) bool {
+	if h == nil || identity == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	account := h.deliveryAccountLocked(session, false)
+	if account == nil {
+		return false
+	}
+	_, stated := account.declared[identity]
+	_, parked := account.held[identity]
+	_, settled := account.states[identity]
+	return stated || parked || settled
+}
+
+func (h *Host) deliveryObligations() []deliverySettlement {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []deliverySettlement
+	seen := map[string]bool{}
+	at := func(id, state string, held *heldDelivery) {
+		if id == "" || seen[id] || deliveryStateSettled(state) {
+			return
+		}
+		seen[id] = true
+		s := deliverySettlement{identity: id, state: state}
+		if held != nil {
+			s.delivery = held.delivery
+			s.heldAt = held.heldAt
+		}
+		out = append(out, s)
+	}
+	for _, account := range h.deliveryAccounts {
+		for id, held := range account.held {
+			at(id, account.states[id], held)
+		}
+		for id, dec := range account.declared {
+			at(id, account.states[id], dec)
+		}
+		for id, state := range account.states {
+			at(id, state, nil)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].identity < out[j].identity })
 	return out
 }
 
-// deliveryStateSlice is the Host's recoverable state as the framework sees it.
-type deliveryStateSlice struct {
-	host *Host
+func (h *Host) restoreUnconsumedEvents(ctx context.Context, _ interface{ Wake() }) error {
+	if err := h.restorePendingDeliveries(ctx); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	redrives := h.restoredRedrives
+	h.restoredRedrives = nil
+	h.mu.Unlock()
+	ids := make([]string, 0, len(redrives))
+	for id := range redrives {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		r := redrives[id]
+		if st, ok := h.deliveryStateOf(event.SessionID(r.Session), id); ok && deliveryStateSettled(st) {
+			continue
+		}
+		h.retryConsumer().schedule(id, plugin.Delivery{
+			Content: r.Content, Lineage: r.Lineage,
+			Target: event.Address{AgentID: event.AgentID(r.Agent), SessionID: event.SessionID(r.Session)},
+		}, r.Attempt)
+	}
+	return nil
 }
 
-// StateName reports the name the delivery slice is keyed by.
-func (s deliveryStateSlice) StateName() string { return checkpointSliceDelivery }
+func (h *Host) restorePendingDeliveries(ctx context.Context) error {
+	if h == nil || h.run == nil {
+		return nil
+	}
+	if err := pkgdelivery.MigrateRetiredRecords(ctx, h.deliveryDurable(), func(seq uint64) {
+		h.mu.Lock()
+		if seq > h.heldSeq {
+			h.heldSeq = seq
+		}
+		h.mu.Unlock()
+	}, h.writeDeliverySettlement, assemblyInfo); err != nil {
+		return err
+	}
+	return h.restoreEventifiedDeliveries(ctx)
+}
 
-// SnapshotState states the whole deliverable account of the host.
-func (s deliveryStateSlice) SnapshotState(ctx context.Context) ([]byte, error) {
+func (h *Host) replayDeliveryFacts(ctx context.Context) (map[string]int, error) {
+	seed := map[string]int{}
+	h.mu.Lock()
+	for id, r := range h.restoredRedrives {
+		if id != "" && r.Attempt > seed[id] {
+			seed[id] = r.Attempt
+		}
+	}
+	h.mu.Unlock()
+	consumer := h.retryConsumer()
+	consumer.mu.Lock()
+	for id, r := range consumer.queue {
+		if r != nil && id != "" && r.attempt > seed[id] {
+			seed[id] = r.attempt
+		}
+	}
+	consumer.mu.Unlock()
+	h.run.mu.Lock()
+	tier := h.run.tier
+	h.run.mu.Unlock()
+	if tier == nil {
+		return seed, nil
+	}
+	return pkgdelivery.ReplayPastCut(ctx, seed, h.run.registeredPartitions(), func(callCtx context.Context, slice string, fn func(ledger.StoredEvent) error) error {
+		return h.run.eachFactPastItsChainsCut(callCtx, tier, slice, fn)
+	}, h.reduceDeliveryFact)
+}
+
+func (h *Host) restoreEventifiedDeliveries(ctx context.Context) error {
+	attempts, err := h.replayDeliveryFacts(ctx)
+	if err != nil {
+		return err
+	}
+	return pkgdelivery.DriveRestoredObligations(
+		ctx, attempts,
+		func(yield func(string, string, plugin.Delivery, time.Time, time.Time)) {
+			for _, ob := range h.deliveryObligations() {
+				yield(ob.identity, ob.state, ob.delivery, ob.heldAt, ob.fact.Timestamp)
+			}
+		},
+		func(callCtx context.Context, target event.Address, id string) (event.Event, string, plugin.Delivery, time.Time, bool, error) {
+			return pkgdelivery.NewestSettlement(callCtx, id, func(c context.Context, k event.EventID) (event.Event, bool, error) {
+				return h.settlementFactInSession(c, target, k)
+			})
+		},
+		func(callCtx context.Context, id, st string, d plugin.Delivery, heldAt, factTime time.Time) error {
+			return h.restoreObligation(callCtx, deliverySettlement{identity: id, state: st, delivery: d, heldAt: heldAt, fact: event.Event{Timestamp: factTime}})
+		},
+		h.deliveryStateOf,
+		func(id string) (plugin.Delivery, bool) {
+			held, ok := h.parkedDelivery(id)
+			if !ok {
+				return plugin.Delivery{}, false
+			}
+			return held.delivery, true
+		},
+		h.writeDeliveryState,
+		func(id string, d plugin.Delivery, attempt int) { h.retryConsumer().schedule(id, d, attempt) },
+		assemblyInfo, assemblyWarn,
+	)
+}
+
+func (h *Host) restoreObligation(ctx context.Context, s deliverySettlement) error {
+	return pkgdelivery.RestoreSingleObligation(
+		ctx, s.identity, s.state, s.delivery, s.heldAt, s.fact.Timestamp, h.entryAgent(), h.sender != nil,
+		h.dropHeld, h.noteDeliveryState, h.parkHeld, h.retireHeadlessDelivery,
+		h.claimDelivery, h.releaseDelivery,
+		func(callCtx context.Context, id string, d plugin.Delivery) (int, string) {
+			out, cause := h.deliverObligation(callCtx, id, h.sender, d)
+			return int(out), cause
+		},
+		assemblyInfo, assemblyWarn,
+	)
+}
+
+type deliveryStateSlice struct{ host *Host }
+
+func (s deliveryStateSlice) StateName() string { return checkpointSliceDelivery }
+func (s deliveryStateSlice) SnapshotState(context.Context) ([]byte, error) {
 	return s.host.deliverySlice()
 }
+func (s deliveryStateSlice) RestoreState(_ context.Context, p []byte) error {
+	return s.host.restoreDeliverySlice(p)
+}
+func (s deliveryStateSlice) DrivesObservation() {}
+func (s deliveryStateSlice) Reduce(ctx context.Context, evt event.Event) error {
+	if s.host == nil {
+		return nil
+	}
+	return s.host.reduceDeliveryFact(ctx, evt)
+}
 
-// SnapshotSessionState states the part of the account one agent session chain
-// owns: the obligations whose target is that chain, with the redrive, the hold
-// moment and the state they stand under. The account of a chain is what the chain
-// is owed, so the checkpoint of one chain states nothing about the obligations
-// another chain is owed — and an obligation whose target names one agent is stated
-// by that agent's cut alone, never by the cut of another agent that shares the
-// session id.
-//
-// The slice declares the settlement fact of every owed obligation as its required
-// fact, derived from the identity and state the payload states: the account reads
-// those facts back to judge an obligation after a restart, so the chain keeps them
-// in its active log instead of holding them in a registry beside the state they
-// belong to.
-func (s deliveryStateSlice) SnapshotSessionState(ctx context.Context, addr event.Address) (state.SessionMaterial, error) {
+func (s deliveryStateSlice) SnapshotSessionState(_ context.Context, addr event.Address) (state.SessionMaterial, error) {
 	payload, err := s.host.deliverySliceOf(addr)
 	if err != nil || payload == nil {
 		return state.SessionMaterial{}, err
 	}
-	var wire deliverySliceWire
-	if err := json.Unmarshal(payload, &wire); err != nil {
-		return state.SessionMaterial{}, err
-	}
-	return state.SessionMaterial{Payload: payload, RequiredFacts: wire.requiredFacts()}, nil
+	return pkgdelivery.SessionMaterialFromPayload(payload)
 }
 
-// RestoreState puts the account back: every settlement state, every owed obligation
-// with the delivery it carries, the retry attempts and the hold sequence. The
-// attempts are recorded, not started — the completion point of the boot drives
-// them (see restoreDeliverySlice).
-func (s deliveryStateSlice) RestoreState(ctx context.Context, payload []byte) error {
-	return s.host.restoreDeliverySlice(payload)
-}
-
-// registerDeliverySlice mounts the delivery account on the run's state seam, so
-// every checkpoint the framework files carries it and a boot restores it instead
-// of scanning the committed history for settlements. The same mount seats the
-// account among the consumers a landed fact is folded into, so the obligation a
-// fact declares enters the account inside that fact's landing unit and no cut
-// falls between the declaration and the account that owes it.
 func (h *Host) registerDeliverySlice() error {
 	if h == nil || h.run == nil {
 		return nil
@@ -188,25 +675,8 @@ func (h *Host) registerDeliverySlice() error {
 	return err
 }
 
-// deliverySlice states the whole open account of the host: the obligations still
-// owed with the delivery they carry and the state they stand in, the retry
-// attempt they stand at and the sequence the holds are ordered by. The settled
-// history is stated by the cut the checkpoint carries, so the payload is the
-// open account alone.
-//
-// An obligation is open whether the account holds it in the review table or in
-// the declarations no settlement has answered, so both sets are stated: a body
-// the chain declared and the live path had not settled when the cut was taken is
-// owed a send, and a checkpoint that omitted it would leave the cut claiming a
-// settlement that never happened.
-func (h *Host) deliverySlice() ([]byte, error) {
-	return h.deliverySliceWhere(event.Address{})
-}
+func (h *Host) deliverySlice() ([]byte, error) { return h.deliverySliceWhere(event.Address{}) }
 
-// deliverySliceOf states the open account one agent session chain owns: the
-// obligations whose target is that chain and the redrive still pending for them.
-// A chain the account owes nothing answers nil, so the checkpoint of a settled
-// chain carries no delivery slice.
 func (h *Host) deliverySliceOf(addr event.Address) ([]byte, error) {
 	if h == nil || addr.SessionID == "" {
 		return nil, nil
@@ -215,185 +685,106 @@ func (h *Host) deliverySliceOf(addr event.Address) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var wire deliverySliceWire
-	if err := json.Unmarshal(payload, &wire); err != nil {
-		return nil, err
-	}
-	if len(wire.Owed) == 0 {
-		return nil, nil
-	}
-	return payload, nil
+	return pkgdelivery.FilterSessionPayload(payload)
 }
 
-// deliverySliceWhere states the open account of the chains one address selects, or
-// the whole account beside no address. A chain's payload is read from that chain's
-// slice alone, so the checkpoint of one chain costs what that chain owes and never
-// what another chain owes beside it.
-//
-// The selection is the complete address, so two agents sharing one session id each
-// state the obligations that target them. An obligation whose target names no agent
-// is scoped to the session rather than to one of its agents, so every agent's cut of
-// that session states it and none of them loses it.
 func (h *Host) deliverySliceWhere(addr event.Address) ([]byte, error) {
 	if h == nil {
 		return []byte("null"), nil
 	}
 	h.mu.Lock()
-	slices := make([]*deliveryAccount, 0, len(h.deliveryAccounts))
-	wire := deliverySliceWire{
-		HeldSeq:  h.heldSeq,
-		Attempts: []deliverySliceRetry{},
-		Owed:     make([]deliverySliceOwed, 0),
-	}
+	heldSeq := h.heldSeq
 	retries := h.retries
+	var sessions []event.SessionID
 	if addr.SessionID == "" {
-		names := make([]event.SessionID, 0, len(h.deliveryAccounts))
 		for name := range h.deliveryAccounts {
-			names = append(names, name)
+			sessions = append(sessions, name)
 		}
-		sort.Slice(names, func(i, j int) bool { return names[i] < names[j] })
-		for _, name := range names {
-			slices = append(slices, h.deliveryAccounts[name])
-		}
-	} else if account := h.deliveryAccountLocked(addr.SessionID, false); account != nil {
-		slices = append(slices, account)
+	} else if h.deliveryAccounts[addr.SessionID] != nil {
+		sessions = []event.SessionID{addr.SessionID}
 	}
-	for _, slice := range slices {
-		identities := make([]string, 0, len(slice.held)+len(slice.declared))
-		for identity := range slice.held {
-			identities = append(identities, identity)
+	payload, err := pkgdelivery.MarshalSlicePayload(heldSeq, addr, sessions, func(session event.SessionID, yield func(string, string, plugin.Delivery, time.Time)) {
+		acc := h.deliveryAccounts[session]
+		if acc == nil {
+			return
 		}
-		for identity := range slice.declared {
-			if _, parked := slice.held[identity]; parked {
-				continue
+		for id, held := range acc.held {
+			if held != nil {
+				yield(id, acc.states[id], held.delivery, held.heldAt)
 			}
-			identities = append(identities, identity)
 		}
-		sort.Strings(identities)
-		for _, identity := range identities {
-			held := slice.held[identity]
-			if held == nil {
-				held = slice.declared[identity]
+		for id, dec := range acc.declared {
+			if dec != nil {
+				if _, parked := acc.held[id]; !parked {
+					yield(id, acc.states[id], dec.delivery, dec.heldAt)
+				}
 			}
-			if held == nil {
-				continue
-			}
-			if addr.SessionID != "" && !deliveryOwnedBy(held.delivery.Target, addr) {
-				continue
-			}
-			wire.Owed = append(wire.Owed, deliverySliceOwed{
-				Identity: identity,
-				Content:  held.delivery.Content,
-				Lineage:  held.delivery.Lineage,
-				Agent:    string(held.delivery.Target.AgentID),
-				Session:  string(held.delivery.Target.SessionID),
-				HeldAt:   held.heldAt,
-				State:    slice.states[identity],
-			})
 		}
-	}
+	}, func(yield func(string, plugin.Delivery, int)) {
+		if retries == nil {
+			return
+		}
+		retries.mu.Lock()
+		defer retries.mu.Unlock()
+		for id, r := range retries.queue {
+			if r != nil {
+				yield(id, r.delivery, r.attempt)
+			}
+		}
+	})
 	h.mu.Unlock()
-	if retries != nil {
-		for _, retry := range retries.pendingRedrives() {
-			if addr.SessionID != "" && !deliveryOwnedBy(event.Address{
-				AgentID:   event.AgentID(retry.Agent),
-				SessionID: event.SessionID(retry.Session),
-			}, addr) {
-				continue
-			}
-			wire.Attempts = append(wire.Attempts, retry)
-		}
-	}
-	return json.Marshal(wire)
+	return payload, err
 }
 
-// deliveryOwnedBy reports whether one delivery belongs to the chain an address
-// names: its target is that complete address, or it names no agent and so belongs
-// to the session rather than to one of the agents that share it.
-func deliveryOwnedBy(target, addr event.Address) bool {
-	if target.SessionID != addr.SessionID {
-		return false
-	}
-	return target.AgentID == "" || target.AgentID == addr.AgentID
-}
-
-// restoreDeliverySlice puts the open account back: every owed obligation under
-// the identity, delivery, hold moment and state the checkpoint recorded, in the
-// slice of the chain the checkpoint states it against, and the sequence the holds
-// are ordered by. The obligations already settled are not stated by the checkpoint
-// at all — they are the cut — so the restart never delivers a body the process
-// before it delivered, and a state the table does not hold is answered by the
-// settlement facts the chain keeps.
-//
-//   - the state an owed entry carries decides what the account owes: a cut taken between a settlement and the release of its hold states both, and the settled token is the one that stands, so the restart never parks an obligation its own account already discharged.
-//   - the redrive a checkpoint states is recorded, never started: the slice lands while the host is not open for service, so the obligation waits for the boot's completion point instead of reaching the channel beside a restore that has not finished.
 func (h *Host) restoreDeliverySlice(payload []byte) error {
 	if h == nil {
 		return nil
 	}
-	var wire deliverySliceWire
-	if err := json.Unmarshal(payload, &wire); err != nil {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	err := pkgdelivery.UnmarshalSlicePayload(payload, func(seq uint64) {
+		if seq > h.heldSeq {
+			h.heldSeq = seq
+		}
+	}, func(id, st string, d plugin.Delivery, heldAt time.Time) {
+		acc := h.deliveryAccountLocked(d.Target.SessionID, true)
+		if st != "" {
+			if acc.states == nil {
+				acc.states = map[string]string{}
+			}
+			acc.states[id] = st
+		}
+		if deliveryStateSettled(st) {
+			return
+		}
+		item := &heldDelivery{id: id, delivery: d, heldAt: heldAt}
+		if st == "" {
+			if acc.declared == nil {
+				acc.declared = map[string]*heldDelivery{}
+			}
+			if _, ok := acc.declared[id]; !ok {
+				acc.declared[id] = item
+			}
+			return
+		}
+		if acc.held == nil {
+			acc.held = map[string]*heldDelivery{}
+		}
+		if _, ok := acc.held[id]; !ok {
+			acc.held[id] = item
+		}
+	}, func(id string, d plugin.Delivery, attempt int) {
+		if h.restoredRedrives == nil {
+			h.restoredRedrives = map[string]deliverySliceRetry{}
+		}
+		h.restoredRedrives[id] = deliverySliceRetry{
+			Identity: id, Content: d.Content, Lineage: d.Lineage,
+			Agent: string(d.Target.AgentID), Session: string(d.Target.SessionID), Attempt: attempt,
+		}
+	})
+	if err != nil {
 		return err
 	}
-	h.mu.Lock()
-	if wire.HeldSeq > h.heldSeq {
-		h.heldSeq = wire.HeldSeq
-	}
-	for _, owed := range wire.Owed {
-		if owed.Identity == "" {
-			continue
-		}
-		account := h.deliveryAccountLocked(event.SessionID(owed.Session), true)
-		if owed.State != "" {
-			if account.states == nil {
-				account.states = map[string]string{}
-			}
-			account.states[owed.Identity] = owed.State
-		}
-		if deliveryStateSettled(owed.State) {
-			continue
-		}
-		restored := &heldDelivery{
-			id: owed.Identity,
-			delivery: plugin.Delivery{
-				Content: owed.Content,
-				Lineage: owed.Lineage,
-				Target: event.Address{
-					AgentID:   event.AgentID(owed.Agent),
-					SessionID: event.SessionID(owed.Session),
-				},
-			},
-			heldAt: owed.HeldAt,
-		}
-		if owed.State == "" {
-			if _, stated := account.declared[owed.Identity]; !stated {
-				if account.declared == nil {
-					account.declared = map[string]*heldDelivery{}
-				}
-				account.declared[owed.Identity] = restored
-			}
-			continue
-		}
-		if _, parked := account.held[owed.Identity]; parked {
-			continue
-		}
-		if account.held == nil {
-			account.held = map[string]*heldDelivery{}
-		}
-		account.held[owed.Identity] = restored
-	}
-	if len(wire.Attempts) > 0 {
-		if h.restoredRedrives == nil {
-			h.restoredRedrives = make(map[string]deliverySliceRetry, len(wire.Attempts))
-		}
-		for _, retry := range wire.Attempts {
-			if retry.Identity == "" {
-				continue
-			}
-			h.restoredRedrives[retry.Identity] = retry
-		}
-	}
 	h.restoredDelivery = true
-	h.mu.Unlock()
 	return nil
 }

@@ -15,9 +15,9 @@ type brokenAudit struct{}
 // Name reports the stable name of the element.
 func (brokenAudit) Name() string { return "broken-audit" }
 
-// Port reports the fact->observation port the element serves.
-func (brokenAudit) Port() plugin.Port {
-	return plugin.PortFactObservation
+// Material reports the material declaration this element serves.
+func (brokenAudit) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
 }
 
 // ObserveCommit fails on every committed fact, so the After pass records a gap.

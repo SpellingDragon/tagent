@@ -1,0 +1,12 @@
+--- a/runtime/checkpoint/chain.go
++++ b/runtime/checkpoint/chain.go
+@@ -52,7 +52,8 @@
+ 	scope := durable.Session(addr)
+ 	var tail []tailEntry
+ 	answered := false
+-	err := tier.Segments.EachHotIndexInScopeNewestFirstUntil(ctx, scope, func(key event.EventID, at int, seq int64, typ string, session event.SessionID) (bool, error) {
++	_ = scope
++	err := tier.Segments.EachHotIndexNewestFirstUntil(ctx, func(key event.EventID, at int, seq int64, typ string, session event.SessionID) (bool, error) {
+ 		if at != partition || session != addr.SessionID {
+ 			return true, nil
+ 		}

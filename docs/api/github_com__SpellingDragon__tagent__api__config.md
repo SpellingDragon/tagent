@@ -132,11 +132,6 @@ type AgentSpec struct {
 	// degrades and no fold is due; an agent declaring a memory tier names a
 	// positive window, because a chain folding under none grows without bound.
 	ContextWindow int
-	// EnvironmentBlock states whether every request of this agent closes with
-	// the dynamic environment block: the tool, skill and MCP faces the request
-	// carries beside the open asynchronous task state. False keeps a request
-	// exactly as it stands without the block.
-	EnvironmentBlock bool
 	// Temperature is the sampling temperature every request of this agent
 	// carries. Nil declares no temperature, so the model default stands; a
 	// declared zero is the deterministic sampling zero names, which is why the

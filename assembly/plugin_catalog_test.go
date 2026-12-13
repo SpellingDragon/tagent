@@ -239,8 +239,10 @@ type namedInstance struct{ name string }
 // Name reports the instance's stable name.
 func (n namedInstance) Name() string { return n.name }
 
-// Port reports the consumption the instance serves.
-func (n namedInstance) Port() plugin.Port { return plugin.PortFactObservation }
+// Material reports the material consumption the instance serves.
+func (n namedInstance) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+}
 
 // TestPluginDeclarationCarriesAContributedInstance pins the extension surface.
 //   - a name the host contributed in the native face resolves

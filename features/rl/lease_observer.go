@@ -70,13 +70,6 @@ func NewLeaseObserver(agent event.AgentID, lease *ModelLease, lookup plugin.Fact
 // Name reports the stable name of this plugin instance.
 func (o *LeaseObserver) Name() string { return "model-lease" }
 
-// Port reports the consumption the observer serves: one committed fact in, one
-// observation out. The observation is the replacement the fact applies to the
-// lease.
-func (o *LeaseObserver) Port() plugin.Port {
-	return plugin.PortFactObservation
-}
-
 // Material declares what this observer reads, when it reads it and what a failed
 // reading leaves behind: one committed fact read after its commit, where a failed
 // observation is a named gap and the fact keeps standing.

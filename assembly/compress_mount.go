@@ -16,9 +16,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// compressConsumerPlugin is the catalog entry of the compression consumer: a
-// run-level plugin every agent generation carries, mounted by the default boot
-// flow unless a deployment customizes the run-level set.
 func compressConsumerPlugin() builtinPlugin {
 	return builtinPlugin{
 		name:  compressConsumerPluginName,

@@ -343,8 +343,8 @@ func TestTheEnvironmentBlockClosesTheSystemMaterial(t *testing.T) {
 				t.Fatalf("request %d carries no system message (%s)", index, intakeEnvironmentShape(requests))
 			}
 			block := request.Messages[lastSystem]
-			if !strings.HasPrefix(block.Content, intakeEnvironmentSection) {
-				t.Fatalf("last system message of request %d = %q, want it to open with the environment section (%s)",
+			if !strings.Contains(block.Content, intakeEnvironmentSection) {
+				t.Fatalf("last system message of request %d = %q, want it to carry the environment section (%s)",
 					index, block.Content, intakeEnvironmentShape(requests))
 			}
 			for at := lastSystem + 1; at < len(request.Messages); at++ {
@@ -377,17 +377,15 @@ func TestTheEnvironmentBlockClosesTheSystemMaterial(t *testing.T) {
 		}
 	})
 
-	t.Run("negative: an undeclared block carries no environment section", func(t *testing.T) {
+	t.Run("uniform: every agent carries the trailing environment section without an opt-in switch", func(t *testing.T) {
 		requests := intakeEnvironmentDrive(t, false)
 		if len(requests) == 0 {
 			t.Fatal("model requests = 0, want the turn served")
 		}
 		for index, request := range requests {
-			for at, message := range request.Messages {
-				if strings.Contains(message.Content, intakeEnvironmentSection) {
-					t.Fatalf("message %d of request %d = (%q, %q), want no environment section for an agent that declares none (%s)",
-						at, index, message.Role, message.Content, intakeEnvironmentShape(requests))
-				}
+			last := request.Messages[len(request.Messages)-1]
+			if last.Role != model.RoleSystem || !strings.Contains(last.Content, intakeEnvironmentSection) {
+				t.Fatalf("last message of request %d = (%q, %q), want trailing RoleSystem carrying ## Environment", index, last.Role, last.Content)
 			}
 		}
 	})
@@ -412,10 +410,9 @@ func intakeEnvironmentDrive(t *testing.T, declared bool) []model.Request {
 	decl := &config.Declaration{
 		Entry: intakeEntryAgent,
 		Agents: []config.AgentSpec{{
-			ID:               intakeEntryAgent,
-			Model:            intakeEntryModel,
-			EnvironmentBlock: declared,
-			Files:            []config.FileRef{{Path: promptPath, Kind: config.FileKindPrompt}},
+			ID:    intakeEntryAgent,
+			Model: intakeEntryModel,
+			Files: []config.FileRef{{Path: promptPath, Kind: config.FileKindPrompt}},
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{

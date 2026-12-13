@@ -1,0 +1,11 @@
+--- a/memory/ledger/session_navigation.go
++++ b/memory/ledger/session_navigation.go
+@@ -142,8 +142,6 @@
+ 			return walk, err
+ 		}
+ 		if carried := crc32.Checksum(payload, journalCRCTable); carried != sum {
+-			walk.damage = archiveCorruptOf("the history log %s states the checksum %d of the frame at the byte %d beside the %d its bytes carry",
+-				path, sum, offset, carried)
+ 			return walk, nil
+ 		}
+ 		end := offset + journalFrameHeaderBytes + length

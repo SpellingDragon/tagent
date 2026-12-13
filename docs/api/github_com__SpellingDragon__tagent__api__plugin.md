@@ -1,13 +1,9 @@
 package plugin // import "github.com/SpellingDragon/tagent/api/plugin"
 
-This file names the two duties one fact->observation face may carry and the one
-error a retained obligation is reported beside. An observer-only face reads the
-committed fact; a driver face is asked by the fact to start work somebody owes
-— a follow-up turn, a delivery — and the After pass answers the two failures
-differently, because only one of them leaves work owed. The two duties are the
-two failure semantics the observation port admits: a face declaring its Material
-states which one it lands, and a face declaring only its port is read from the
-marker below.
+This file names the two failure outcomes one fact->observation face may land and
+the sentinel error a retained obligation wraps. An observer-only face declares
+RecordGap; a driver face declares PreserveObligation because the work its
+observation starts stays owed in its own durable account.
 
 Package plugin declares the material flow through which tagent injects its
 differentiated capabilities into the framework event flow: the six ports the
@@ -370,21 +366,19 @@ type Instance interface {
 	// Name returns the stable name of this instance.
 	Name() string
 
-	// Port reports the port this instance serves: the compatibility read of the
-	// material the face declares, kept until every face declares one.
-	Port() Port
+	// Material reports the material, timing and failure strategy this instance declares.
+	Material() Material
 }
     Instance is one instance of the material flow. The drive that runs one
-    decision, the tick that runs one reflection and the assembler that
-    builds one request are built-in instances; a plugin is an instance the
-    composition root mounts. What an instance is differs only in who mounts it:
-    the flow dispatches every instance by the material it declares, read
-    from the instance itself at assembly, and the port a face answers is the
-    compatibility read beside that declaration while the named ports migrate.
+    decision, the tick that runs one reflection and the assembler that builds
+    one request are built-in instances; a plugin is an instance the composition
+    root mounts. What an instance is differs only in who mounts it: the flow
+    dispatches every instance solely by the Material it declares at assembly.
 
-    The redline list (3 rules): MUST declare the one port it serves and
-    implement that port's narrow interface. MUST NOT declare a port it does not
-    implement. MUST NOT declare a material its port's pass cannot run or land.
+    The redline list (3 rules): MUST declare the Material it serves and
+    implement that port's narrow interface. MUST NOT declare a port in
+    Material.Reads whose narrow interface it does not implement. MUST NOT
+    declare a timing or failure strategy its port's pass cannot run or land.
 
 type Layer string
     Layer names one layer of the layered SDK observation attempted for one
@@ -642,8 +636,8 @@ type PostCommitObserver interface {
     ObserveCommit observes one fact after its canonical commit, as a read-only
     duty. One face carries one of two duties, and the duty is read from the face
     itself when the flow is assembled: an observer-only face reads the fact and
-    owes nothing of it, while a driver face (driverObservation) is asked by the
-    fact to start work somebody owes, such as a follow-up turn or a delivery.
+    owes nothing of it, while a driver face is asked by the fact to start work
+    somebody owes, such as a follow-up turn or a delivery.
 
     The redline list (4 rules): MUST observe a fact whose canonical commit
     already happened. MUST NOT roll the committed fact back or re-run the

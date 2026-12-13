@@ -107,6 +107,14 @@ var (
 
 FUNCTIONS
 
+func CarriedTextOf(entry ProjectionEntry) string
+    CarriedTextOf reports the fold-minted text a checkpoint must carry for
+    entry, or empty for entries readable from chain facts.
+
+func EncodeAnchorSurvivors(entries []ProjectionEntry) []byte
+    EncodeAnchorSurvivors serializes projection entries into an opaque fold
+    survivor checkpoint payload.
+
 func LevelOfAge(age, keepRecent int) int
     LevelOfAge reports the compress level the age of one closed segment reads
     under the deterministic rule the age axis is shared with: the recent window
@@ -134,6 +142,10 @@ func TicketOf(key event.EventID, typ string) string
     or the synthetic key a fold minted — answers the empty ticket, because
     that address can only answer missing: a caller states no ticket rather than
     promise one.
+
+func ValidAnchorSurvivors(raw []byte) bool
+    ValidAnchorSurvivors reports whether raw decodes cleanly as an encoded fold
+    survivor list.
 
 TYPES
 
@@ -326,6 +338,10 @@ type FoldProduct struct {
     what a producer judges and what a consumer executes, so the judgment and the
     execution never share a step.
 
+func CoverEntriesOfType(product FoldProduct, projection *ReplayProjection, entryType string) FoldProduct
+    CoverEntriesOfType extends a history summary product so entries of entryType
+    standing inside its covered span are consumed with the band.
+
 type FoldedCounts struct {
 	// Segment counts the process-detail entries a segment product consumes.
 	Segment int
@@ -446,6 +462,10 @@ type ReplayProjection struct {
 
 func NewReplayProjection() *ReplayProjection
     NewReplayProjection returns an empty replayable projection.
+
+func ProjectionWithoutType(ctx context.Context, projection *ReplayProjection, excludedType string) *ReplayProjection
+    ProjectionWithoutType derives a projection copy omitting entries of
+    excludedType.
 
 func (p *ReplayProjection) Append(_ context.Context, entry ProjectionEntry) bool
     Append adds the canonical entry of one committed fact: a keyed entry already

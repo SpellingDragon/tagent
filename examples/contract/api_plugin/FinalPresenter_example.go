@@ -14,9 +14,9 @@ type presentText struct{}
 // Name reports the stable name of the element.
 func (presentText) Name() string { return "present-text" }
 
-// Port reports the fact->view port the element serves.
-func (presentText) Port() plugin.Port {
-	return plugin.PortFactView
+// Material reports the material declaration this element serves.
+func (presentText) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactView, Timing: plugin.TimingPostCommit, Failure: plugin.ReportLoss}
 }
 
 // Present renders the presentation of one committed fact and reports it beside whether

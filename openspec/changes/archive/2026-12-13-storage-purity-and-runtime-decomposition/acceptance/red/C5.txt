@@ -1,0 +1,10 @@
+$ go test ./api/plugin -run '^(TestInstanceContractConvergesOnSingleMaterialFace|TestNewFlowRefusesUndeclaredMaterialStrategies)$' -count=1 -v
+exit=1
+=== RUN   TestInstanceContractConvergesOnSingleMaterialFace
+    material_convergence_anchor_test.go:30: plugin.Instance still exposes legacy Port() method; want Name() and Material() only
+--- FAIL: TestInstanceContractConvergesOnSingleMaterialFace (0.00s)
+=== RUN   TestNewFlowRefusesUndeclaredMaterialStrategies
+--- PASS: TestNewFlowRefusesUndeclaredMaterialStrategies (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/api/plugin	0.180s
+FAIL

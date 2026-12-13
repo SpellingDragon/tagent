@@ -22,7 +22,7 @@ import (
 var (
 	_ func(Instance) string = Instance.Name
 
-	_ func(Instance) Port = Instance.Port
+	_ func(Instance) Material = Instance.Material
 
 	_ func(TransformCall, context.Context, *trpcmodel.ToolCall) error = TransformCall.TransformCall
 
@@ -57,10 +57,6 @@ var (
 	_ func(Port) error = validatePort
 
 	_ func(Port) string = Port.String
-
-	_ func(Instance) Material = materialOf
-
-	_ func(materialDeclarer) Material = materialDeclarer.Material
 
 	_ func(Material) error = validateMaterial
 

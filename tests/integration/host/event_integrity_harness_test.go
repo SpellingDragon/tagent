@@ -301,14 +301,18 @@ func integrityViolationsOf(violations []integrityViolation, kind string) []integ
 	return out
 }
 
-// requestTail matches the request whose last message is the user input given.
+// requestTail matches the request whose last non-system conversation message is
+// the user input given.
 func requestTail(input string) func(scriptedRequest) bool {
 	return func(request scriptedRequest) bool {
-		if len(request.Messages) == 0 {
-			return false
+		for i := len(request.Messages) - 1; i >= 0; i-- {
+			msg := request.Messages[i]
+			if msg.Role == string(model.RoleSystem) {
+				continue
+			}
+			return msg.Role == string(model.RoleUser) && msg.Content == input
 		}
-		last := request.Messages[len(request.Messages)-1]
-		return last.Role == string(model.RoleUser) && last.Content == input
+		return false
 	}
 }
 

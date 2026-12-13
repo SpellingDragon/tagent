@@ -36,8 +36,10 @@ type pluginAssemblyObserver struct {
 // Name returns the stable name of this instance.
 func (o *pluginAssemblyObserver) Name() string { return o.name }
 
-// Port reports the port this instance serves.
-func (o *pluginAssemblyObserver) Port() plugin.Port { return plugin.PortFactObservation }
+// Material reports the material declaration this instance serves.
+func (o *pluginAssemblyObserver) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+}
 
 // ObserveCommit records one committed fact the observation pass dispatched.
 func (o *pluginAssemblyObserver) ObserveCommit(_ context.Context, id event.EventID) error {
@@ -240,8 +242,10 @@ type contributedRuler struct {
 // Name returns the stable name of this instance.
 func (r *contributedRuler) Name() string { return r.name }
 
-// Port reports the port this instance serves.
-func (r *contributedRuler) Port() plugin.Port { return plugin.PortCallRuling }
+// Material reports the material declaration this instance serves.
+func (r *contributedRuler) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+}
 
 // Judge records one pass and allows the call.
 func (r *contributedRuler) Judge(pass plugin.CallPass) (plugin.Decision, error) {

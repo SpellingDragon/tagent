@@ -1239,8 +1239,10 @@ type pipelineRuler struct {
 // Name returns the stable name of this instance.
 func (g *pipelineRuler) Name() string { return g.name }
 
-// Port reports the port this instance serves.
-func (g *pipelineRuler) Port() plugin.Port { return plugin.PortCallRuling }
+// Material reports the material declaration this instance serves.
+func (g *pipelineRuler) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+}
 
 // Judge records the pass and answers the scripted ruling over it.
 func (g *pipelineRuler) Judge(pass plugin.CallPass) (plugin.Decision, error) {
@@ -1446,9 +1448,11 @@ type observationPortRuler struct {
 // Name returns the stable name of this instance.
 func (g *observationPortRuler) Name() string { return g.name }
 
-// Port reports the port this instance serves: the observation port, never the
+// Material reports the material declaration this instance serves: the observation port, never the
 // ruling one.
-func (g *observationPortRuler) Port() plugin.Port { return plugin.PortFactObservation }
+func (g *observationPortRuler) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+}
 
 // ObserveCommit answers the observation duty of the port this face declares.
 func (g *observationPortRuler) ObserveCommit(context.Context, event.EventID) error {

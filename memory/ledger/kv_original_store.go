@@ -254,7 +254,7 @@ func (s *kvOriginalStore) resolveLocked(ctx context.Context, key event.EventID) 
 	if err != nil || !held || entry.blob != nil {
 		return entry, held, err
 	}
-	body, err := s.eventBodyLocked(ctx, key)
+	body, err := s.eventBodyLocked(ctx, key, entry)
 	if err != nil {
 		return nil, false, err
 	}
@@ -276,13 +276,38 @@ func (s *kvOriginalStore) resolveLocked(ctx context.Context, key event.EventID) 
 // reads through is opened over the engine this store already holds, so the original
 // side names no second store, and a reference the chain holds no event for is refused
 // by name instead of reported as an absent original. The caller holds the lock.
-func (s *kvOriginalStore) eventBodyLocked(ctx context.Context, key event.EventID) ([]byte, error) {
+func (s *kvOriginalStore) eventBodyLocked(ctx context.Context, key event.EventID, entry *originalEntry) ([]byte, error) {
 	if s.segments == nil {
 		segments, err := newFileSegmentStore(s.kv)
 		if err != nil {
 			return nil, err
 		}
 		s.segments = segments
+	}
+	if entry != nil && len(entry.refs) > 0 {
+		seen := make(map[event.Address]bool, len(entry.refs))
+		owners := make([]event.Address, 0, len(entry.refs))
+		for _, record := range entry.refs {
+			if record.ref.Owner.IsComplete() && !seen[record.ref.Owner] {
+				seen[record.ref.Owner] = true
+				owners = append(owners, record.ref.Owner)
+			}
+		}
+		sort.Slice(owners, func(i, j int) bool {
+			if owners[i].AgentID != owners[j].AgentID {
+				return owners[i].AgentID < owners[j].AgentID
+			}
+			return owners[i].SessionID < owners[j].SessionID
+		})
+		for _, owner := range owners {
+			stored, held, err := s.segments.getEventInOwnerScope(ctx, durable.Session(owner), key)
+			if err != nil {
+				return nil, err
+			}
+			if held {
+				return stored.Body, nil
+			}
+		}
 	}
 	stored, held, err := s.segments.GetEvent(ctx, key)
 	if err != nil {
@@ -521,6 +546,40 @@ func (s *kvOriginalStore) planFactLocked(ctx context.Context, ref OriginalRef, b
 	if err != nil {
 		return nil, err
 	}
+	return s.buildFactOriginalPlanLocked(entry, held, ref, body, digest, length)
+}
+
+// planFactScopedLocked plans one original commit inside owner without enumerating
+// sibling ranges when owner names a single scope.
+func (s *kvOriginalStore) planFactScopedLocked(ctx context.Context, owner durable.Scope, ref OriginalRef, body []byte, digest string, length int64) (*factOriginalPlan, error) {
+	if owner.IsZero() {
+		return s.planFactLocked(ctx, ref, body, digest, length)
+	}
+	entry, held := s.byKey[ref.Key]
+	if !held {
+		refPairs, err := s.kv.Read(ctx, Fetch{Owner: owner, Key: refKVKey(ref.Key)})
+		if err != nil {
+			return nil, err
+		}
+		s.identityKeys.Add(1)
+		blobPairs, err := s.kv.Read(ctx, Fetch{Owner: owner, Key: blobKVKey(ref.Key)})
+		if err != nil {
+			return nil, err
+		}
+		s.identityKeys.Add(1)
+		entries, err := originalsOf(blobPairs, refPairs)
+		if err != nil {
+			return nil, err
+		}
+		entry, held = entries[ref.Key]
+		if held {
+			s.byKey[ref.Key] = entry
+		}
+	}
+	return s.buildFactOriginalPlanLocked(entry, held, ref, body, digest, length)
+}
+
+func (s *kvOriginalStore) buildFactOriginalPlanLocked(entry *originalEntry, held bool, ref OriginalRef, body []byte, digest string, length int64) (*factOriginalPlan, error) {
 	if held {
 		if err := entry.refuseOtherBytes(digest); err != nil {
 			return nil, err

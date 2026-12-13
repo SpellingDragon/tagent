@@ -124,8 +124,7 @@ var (
 
 	_ func(SessionFolds) *AgeFoldPlugin = NewAgeFoldPlugin
 
-	_ func(*AgeFoldPlugin) string      = (*AgeFoldPlugin).Name
-	_ func(*AgeFoldPlugin) plugin.Port = (*AgeFoldPlugin).Port
+	_ func(*AgeFoldPlugin) string = (*AgeFoldPlugin).Name
 
 	_ string = AgeFoldPluginName
 
@@ -152,7 +151,6 @@ var (
 	_ func(*CompressionConsumer, event.Address, event.CompressRequest, FoldWindow) = (*CompressionConsumer).Record
 	_ func(*CompressionConsumer, event.CompressProduct)                            = (*CompressionConsumer).NoteProduct
 	_ func(*CompressionConsumer) string                                            = (*CompressionConsumer).Name
-	_ func(*CompressionConsumer) plugin.Port                                       = (*CompressionConsumer).Port
 
 	_ string = CompressionConsumerName
 )
@@ -167,8 +165,7 @@ var (
 
 	_ func(agent.FinalRoundChain, func(event.AgentID) agent.FinalRoundPolicy) *agent.FinalRoundPlanner = agent.NewFinalRoundPlanner
 
-	_ func(*agent.FinalRoundPlanner) string      = (*agent.FinalRoundPlanner).Name
-	_ func(*agent.FinalRoundPlanner) plugin.Port = (*agent.FinalRoundPlanner).Port
+	_ func(*agent.FinalRoundPlanner) string = (*agent.FinalRoundPlanner).Name
 
 	_ = agent.FinalRoundSegment{}
 

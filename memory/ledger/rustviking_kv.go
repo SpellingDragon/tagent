@@ -59,6 +59,11 @@ var _ AtomicStore = (*rustvikingKV)(nil)
 // Read returns the pairs the fetch names: one `kv get` for the key it names,
 // or one bounded `kv scan` page in key order for the prefix it names.
 func (r *rustvikingKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
+	if !fetch.Owner.IsZero() {
+		if err := fetch.Owner.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	if fetch.Key != "" {
 		data, err := r.call(ctx, "kv", "get", "-k", fetch.Key)
 		if err != nil {

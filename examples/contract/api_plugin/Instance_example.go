@@ -15,9 +15,9 @@ type registrationOnly struct{}
 // Name reports the stable name of the element.
 func (registrationOnly) Name() string { return "registration-only" }
 
-// Port reports the call->call port the element declares.
-func (registrationOnly) Port() plugin.Port {
-	return plugin.PortCallTransform
+// Material reports the material declaration this element serves.
+func (registrationOnly) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallTransform, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // TransformFace is the canonical instance: one name, the one port it serves and the one
@@ -27,9 +27,9 @@ type TransformFace struct{}
 // Name reports the stable name of the element.
 func (TransformFace) Name() string { return "transform-face" }
 
-// Port reports the call->call port the element serves.
-func (TransformFace) Port() plugin.Port {
-	return plugin.PortCallTransform
+// Material reports the material declaration this element serves.
+func (TransformFace) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallTransform, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // TransformCall corrects one call before its side effect; the corrected call is the one

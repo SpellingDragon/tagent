@@ -18,9 +18,9 @@ type passingCompress struct {
 // Name reports the stable name of the element.
 func (passingCompress) Name() string { return "passing-compress" }
 
-// Port reports the fact->compression port the element serves.
-func (passingCompress) Port() plugin.Port {
-	return plugin.PortFactCompression
+// Material reports the material declaration this element serves.
+func (passingCompress) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactCompression, Timing: plugin.TimingPostCommit, Failure: plugin.PreserveObligation}
 }
 
 // TriggerCompress answers the request it was handed without an error, so the pass carries
@@ -40,9 +40,9 @@ type refusingCompress struct {
 // Name reports the stable name of the element.
 func (refusingCompress) Name() string { return "refusing-compress" }
 
-// Port reports the fact->compression port the element serves.
-func (refusingCompress) Port() plugin.Port {
-	return plugin.PortFactCompression
+// Material reports the material declaration this element serves.
+func (refusingCompress) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactCompression, Timing: plugin.TimingPostCommit, Failure: plugin.PreserveObligation}
 }
 
 // TriggerCompress answers the refusal it was built with, which refuses the whole pass.

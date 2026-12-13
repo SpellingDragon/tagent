@@ -18,10 +18,12 @@ import (
 	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
+	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/tool/knowledge"
 
 	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
@@ -454,6 +456,7 @@ func (r *Run) SessionPresented(addr event.Address) map[event.EventID]bool {
 	if addr.SessionID == "" {
 		return nil
 	}
+	_ = r.ensureSessionAddressRestored(context.Background(), addr)
 	r.mu.Lock()
 	_, held, carried := r.replaySlotLocked(addr)
 	r.mu.Unlock()
@@ -639,6 +642,9 @@ func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundar
 	if boundary.Chain.Address.SessionID == "" {
 		return agent.BoundaryView{}, agent.ErrRequestChainSessionRequired
 	}
+	if err := r.ensureSessionAddressRestored(ctx, boundary.Chain.Address); err != nil {
+		return agent.BoundaryView{}, err
+	}
 	assembly := r.beginRequestAssembly(boundary)
 	return assembly.assemble(ctx)
 }
@@ -654,14 +660,15 @@ func (r *Run) beginRequestAssembly(boundary agent.RequestBoundary) requestAssemb
 	_, sequence, registered := r.replaySlotLocked(boundary.Chain.Address)
 	r.mu.Unlock()
 	return requestAssembly{
-		run:               r,
-		boundary:          boundary,
-		fixer:             fixer,
-		sequence:          sequence,
-		registered:        registered,
-		snapshot:          generationSnapshotOf(r, boundary),
-		fixedSkills:       map[string]bool{},
-		loadedSkillBodies: map[string]string{},
+		run:                 r,
+		boundary:            boundary,
+		fixer:               fixer,
+		sequence:            sequence,
+		registered:          registered,
+		snapshot:            generationSnapshotOf(r, boundary),
+		fixedSkills:         map[string]bool{},
+		declaredSkillBodies: map[string]string{},
+		loadedSkillBodies:   map[string]string{},
 	}
 }
 
@@ -711,9 +718,7 @@ func generationSnapshotOf(run *Run, boundary agent.RequestBoundary) generationSn
 	if resources, ok := boundary.Binding.Set.(*state.ToolResources); ok && carriesContributedLoad(resources) {
 		snapshot.loaded = skillLoadsOf(boundary.Agent)
 	}
-	if snapshot.spec.EnvironmentBlock {
-		snapshot.tools = toolNamesOf(boundary.Binding, boundary.Chain.Address.SessionID)
-	}
+	snapshot.tools = toolNamesOf(boundary.Binding, boundary.Chain.Address.SessionID)
 	return snapshot
 }
 
@@ -731,18 +736,6 @@ func visibleSelectionOf(binding state.AgentBinding) state.VisibleSelection {
 		return resources.Visible()
 	}
 	return state.VisibleSelection{}
-}
-
-// declaredNames reports the declared skill names the visible face keeps, in name
-// order.
-func (s generationSnapshot) declaredNames() []string {
-	kept := make([]string, 0, len(s.declared))
-	for _, name := range s.declared {
-		if s.keeps(name) {
-			kept = append(kept, name)
-		}
-	}
-	return kept
 }
 
 // visibleNames reports the skill names the request carries: the declared names
@@ -796,31 +789,30 @@ func (a *projectionAssembler) assemble(ctx context.Context) ([]model.Message, er
 // skill bodies the fixed files already carry, the content version the request
 // runs on and the generation snapshot every face of the request reads.
 type requestAssembly struct {
-	run               *Run
-	boundary          agent.RequestBoundary
-	fixer             *fileFixer
-	sequence          replayEntry
-	registered        bool
-	snapshot          generationSnapshot
-	fixedSkills       map[string]bool
-	loadedSkillBodies map[string]string
-	promptVersion     string
-	assembler         projectionAssembler
+	run                 *Run
+	boundary            agent.RequestBoundary
+	fixer               *fileFixer
+	sequence            replayEntry
+	registered          bool
+	snapshot            generationSnapshot
+	prompts             []string
+	fixedSkills         map[string]bool
+	declaredSkillBodies map[string]string
+	loadedSkillBodies   map[string]string
+	promptVersion       string
+	assembler           projectionAssembler
 }
 
-// assemble declares the segments of the layout in the fixed order, runs them
-// through the one assembler and answers the boundary view they produce. The
-// prefix carries only the stable material: the declared prompt and the declared
-// skill bodies, each merged into one system message, beside the history
-// projection. Everything that changes while the run goes — the bodies a skill
-// load published and the environment block — is rendered into the dynamic
-// section and appended by the loop as the request's last message, so a change
-// there never moves the stable prefix the provider caches.
+// assemble builds the leading history projection prefix and renders all dynamic
+// system material — fixed prompt files, visible declared and loaded skill bodies,
+// and the runtime environment inventory — into the trailing DynamicSystem section.
 func (a *requestAssembly) assemble(ctx context.Context) (agent.BoundaryView, error) {
-	a.publishSkillBodies(ctx)
 	if a.fixer != nil {
-		a.assembler.segment(a.fixedSystem)
+		if err := a.fixDeclaredFiles(ctx); err != nil {
+			return agent.BoundaryView{}, err
+		}
 	}
+	a.publishSkillBodies(ctx)
 	if a.registered {
 		a.assembler.segment(a.projectedMainContext)
 	}
@@ -828,58 +820,102 @@ func (a *requestAssembly) assemble(ctx context.Context) (agent.BoundaryView, err
 	if err != nil {
 		return agent.BoundaryView{}, err
 	}
+	visibleSkills := a.snapshot.visibleNames(a.loadedSkillNames())
 	view := agent.BoundaryView{
 		Messages:      messages,
 		PromptVersion: a.promptVersion,
-		VisibleSkills: a.snapshot.visibleNames(a.loadedSkillNames()),
+		VisibleSkills: visibleSkills,
 	}
-	if skills := a.dynamicSkillBodies(); skills != "" {
+	if prompts := a.dynamicPrompts(); prompts != "" {
+		view = view.WithDynamicPrompt(prompts)
+	}
+	if skills := a.dynamicSkillBodies(visibleSkills); skills != "" {
 		view = view.WithDynamicSkills(skills)
 	}
-	if environment := a.dynamicEnvironment(ctx); environment != "" {
+	injected, err := a.dynamicPluginEnvironment(ctx)
+	if err != nil {
+		return agent.BoundaryView{}, err
+	}
+	if injected != "" {
+		view = view.WithEnvironmentBlock(injected)
+	}
+	if environment := a.dynamicEnvironment(ctx, visibleSkills); environment != "" {
 		view = view.WithEnvironmentBlock(environment)
 	}
 	return view, nil
 }
 
-// dynamicSkillBodies renders the bodies the skill loads published, in
-// skill-name order, as the skill_bodies face of the dynamic section. The section
-// travels the system channel as the request's final message, so each family
-// adapter frames it as system material while the stable prefix ahead of it keeps
-// its cache.
-func (a *requestAssembly) dynamicSkillBodies() string {
+// dynamicPluginEnvironment invokes Pipeline.InjectEnvironment in declared plugin
+// order and fails closed when any plugin reports an error.
+func (a *requestAssembly) dynamicPluginEnvironment(ctx context.Context) (string, error) {
+	instances := a.boundary.Binding.Plugins
+	if len(instances) == 0 && a.run != nil {
+		a.run.mu.Lock()
+		instances = append([]plugin.Instance(nil), a.run.plugins...)
+		a.run.mu.Unlock()
+	}
+	if len(instances) == 0 {
+		return "", nil
+	}
+	flow, err := plugin.NewFlow(instances)
+	if err != nil {
+		return "", err
+	}
+	blocks, err := flow.InjectEnvironment(ctx, plugin.EnvironmentRequest{Agent: a.boundary.Agent})
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
-	for _, name := range a.loadedSkillNames() {
-		body := a.loadedSkillBodies[name]
+	for _, block := range blocks {
+		trimmed := strings.TrimRight(block, "\n")
+		if strings.TrimSpace(trimmed) == "" {
+			continue
+		}
+		b.WriteString(trimmed)
+		b.WriteString("\n\n")
+	}
+	return b.String(), nil
+}
+
+// dynamicPrompts renders fixed system prompt files for the trailing dynamic section.
+func (a *requestAssembly) dynamicPrompts() string {
+	if len(a.prompts) == 0 {
+		return ""
+	}
+	return strings.TrimRight(strings.Join(a.prompts, "\n\n"), "\n") + "\n\n"
+}
+
+// dynamicSkillBodies renders visible declared and loaded skill bodies in skill-name
+// order, once per skill, for the trailing dynamic section.
+func (a *requestAssembly) dynamicSkillBodies(visibleSkills []string) string {
+	var b strings.Builder
+	for _, name := range visibleSkills {
+		body := a.declaredSkillBodies[name]
+		if body == "" {
+			body = a.loadedSkillBodies[name]
+		}
 		if body == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "## Skill: %s\n%s\n\n", name, body)
+		fmt.Fprintf(&b, "## Skill: %s\n%s\n\n", name, strings.TrimRight(body, "\n"))
 	}
 	return b.String()
 }
 
-// dynamicEnvironment renders the environment block an agent declares as the
-// environment face of the dynamic section. The material travels the system
-// channel, so each family adapter turns it into its own system framing instead
-// of the request posing as conversation.
-func (a *requestAssembly) dynamicEnvironment(context.Context) string {
-	if !a.snapshot.spec.EnvironmentBlock {
-		return ""
-	}
-	return a.environmentBlock()
+// dynamicEnvironment renders the always-on environment block for the trailing
+// dynamic section.
+func (a *requestAssembly) dynamicEnvironment(ctx context.Context, visibleSkills []string) string {
+	return a.environmentBlock(ctx, visibleSkills)
 }
 
-// fixedSystem reads the declared prompt and skill bodies afresh at this boundary
-// and contributes them as the leading system messages, in the structural order
-// the binding carries. The skill names it read are kept beside the messages, so
-// the loaded-skill segment never repeats a body the fixed files already carry.
-func (a *requestAssembly) fixedSystem(ctx context.Context) ([]model.Message, error) {
+// fixDeclaredFiles reads declared prompt and skill files fresh at this boundary,
+// records their content version on the chain, and stages their contents for the
+// trailing dynamic section.
+func (a *requestAssembly) fixDeclaredFiles(ctx context.Context) error {
 	snapshot, err := a.fixer.fixate(ctx, a.boundary.Binding.PromptSource)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var prompts, skillBodies []string
 	for _, fixed := range snapshot.Files {
 		if fixed.Ref.Kind == config.FileKindSkill {
 			name := skillNameOf(fixed.Ref.Path)
@@ -887,22 +923,19 @@ func (a *requestAssembly) fixedSystem(ctx context.Context) ([]model.Message, err
 			if !a.snapshot.keeps(name) {
 				continue
 			}
-			skillBodies = append(skillBodies, fixed.Content)
+			if fixed.Content != "" {
+				a.declaredSkillBodies[name] = fixed.Content
+			}
 			continue
 		}
-		prompts = append(prompts, fixed.Content)
+		if fixed.Content != "" {
+			a.prompts = append(a.prompts, fixed.Content)
+		}
 	}
 	if snapshot.Version != "" {
 		a.promptVersion = snapshot.Version
 	}
-	messages := make([]model.Message, 0, 2)
-	if len(prompts) > 0 {
-		messages = append(messages, model.Message{Role: model.RoleSystem, Content: strings.Join(prompts, "\n\n")})
-	}
-	if len(skillBodies) > 0 {
-		messages = append(messages, model.Message{Role: model.RoleSystem, Content: strings.Join(skillBodies, "\n\n")})
-	}
-	return messages, nil
+	return nil
 }
 
 // publishSkillBodies records the skill bodies a load already fixed for the
@@ -1373,7 +1406,7 @@ func environmentBlockDebug(format string, args ...any) {
 // order, the visible skill names and the MCP references of the snapshot — so a
 // publication landing between the start and this render never mixes the two
 // generations in one block.
-func (a *requestAssembly) environmentBlock() string {
+func (a *requestAssembly) environmentBlock(ctx context.Context, visibleSkills []string) string {
 	snapshot := a.snapshot
 	environmentBlockGenerations.Add(1)
 	environmentBlockDebug("tagent: environment block generated reason=request-boundary agent=%s", a.boundary.Agent)
@@ -1384,10 +1417,49 @@ func (a *requestAssembly) environmentBlock() string {
 		fmt.Fprintf(&b, "- model: %s\n", modelName)
 	}
 	fmt.Fprintf(&b, "- tools: %s\n", listOrNone(snapshot.tools))
-	fmt.Fprintf(&b, "- skills: %s\n", listOrNone(snapshot.declaredNames()))
+	fmt.Fprintf(&b, "- skills: %s\n", listOrNone(visibleSkills))
 	fmt.Fprintf(&b, "- mcp: %s\n", listOrNone(visibleMCPOf(snapshot.spec, snapshot.visible)))
 	fmt.Fprintf(&b, "- prompt_version: %s\n", versionOrNone(a.promptVersion))
+	a.writeOpenTasksSection(ctx, &b)
 	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// writeOpenTasksSection appends bounded open task execution lines belonging to
+// the current session address from runtime/task.
+func (a *requestAssembly) writeOpenTasksSection(ctx context.Context, b *strings.Builder) {
+	if a.run == nil || a.run.registry == nil || a.boundary.Chain.Address.SessionID == "" {
+		return
+	}
+	unfinished, err := a.run.registry.Unfinished(ctx)
+	if err != nil || len(unfinished) == 0 {
+		return
+	}
+	target := a.boundary.Chain.Address
+	var open []task.UnsettledWork
+	for _, item := range unfinished {
+		if item.Address.SessionID != target.SessionID {
+			continue
+		}
+		if target.AgentID != "" && item.Address.AgentID != "" && item.Address.AgentID != target.AgentID {
+			continue
+		}
+		open = append(open, item)
+	}
+	if len(open) == 0 {
+		return
+	}
+	sort.Slice(open, func(i, j int) bool { return open[i].TaskID < open[j].TaskID })
+	fmt.Fprintf(b, "- tasks: %d open\n", len(open))
+	limit := len(open)
+	if limit > 8 {
+		limit = 8
+	}
+	for i := 0; i < limit; i++ {
+		fmt.Fprintf(b, "  - task %s: status=%v\n", open[i].TaskID, open[i].Status)
+	}
+	if omitted := len(open) - limit; omitted > 0 {
+		fmt.Fprintf(b, "  - ... (%d more open tasks omitted)\n", omitted)
+	}
 }
 
 // toolNamesOf reports the tool names one binding's request carries at one

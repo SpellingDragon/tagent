@@ -8,7 +8,7 @@
 <a id="pipeline-phases"></a>
 ## 一、plugin：六个端口，每个端口一个窄接口
 
-扩展者只需做两件事：实现 `plugin.Instance`（报一个稳定名字**和恰好一个** `plugin.Port`），再实现该端口的那一个窄接口；可选地实现 `Material()` 自陈时机与失败语义，不实现则按端口的兼容映射读出（迁移期不改变既有失败行为）。端口是一个**具名常量**（`plugin.PortCallTransform` 到 `plugin.PortFactCompression` 六个之一）：常量名直接拼出它代表的转向——读的那一面材料挨着答的那一面产物——它表达路由并决定实例被派发进哪个接口集，而一个面完整的声明是 `Material{Reads, Timing, Failure}`，流程按声明的材料派发、端口是迁移期的兼容读法；`plugin.NewFlow` 按声明序逐个核对，闭集外的名字一律具名拒绝。名字是产物的溯源标签：f 的产物（presenter 的视图、环境块——每块各自一个产物）可回查来源，g 的产物（新事实）自己就是源头——两类义务的差别正在这里，而一个名字只标识写它的那一个元素，重复即按破坏溯源拒绝。
+扩展者只需做两件事：实现 `plugin.Instance`（`Name() string` 与 `Material() plugin.Material`，报一个稳定名字与完整的 `Material{Reads, Timing, Failure}`），再实现 `Material.Reads` 所指端口的那一个窄接口。端口是一个**具名常量**（`plugin.PortCallTransform` 到 `plugin.PortFactCompression` 六个之一）：常量名直接拼出它代表的转向——读的那一面材料挨着答的那一面产物——它决定实例被派发进哪个窄接口集，流程按实例声明的 `Material{Reads, Timing, Failure}` 单轨核验时机、失败落点并派发；`plugin.NewFlow` 按声明序逐个核对，闭集外的端口或非法时机／失败组合一律具名拒绝。名字是产物的溯源标签：f 的产物（presenter 的视图、环境块——每块各自一个产物）可回查来源，g 的产物（新事实）自己就是源头——两类义务的差别正在这里，而一个名字只标识写它的那一个元素，重复即按破坏溯源拒绝。
 
 | 端口（具名 `plugin.Port` 常量） | 扩展者实现的接口 | 出现在哪一趟 | 与什么有关系 | 拒绝语义 |
 |---|---|---|---|---|
@@ -23,9 +23,9 @@
 
 - **Before 一趟**：每个调用恰好一次，先跑全部 transforms（各自在私有副本上改），再跑全部 risk faces，产出 `plugin.CallPass{Final, Risk}`。改后的 `Final` 是**被执行、也被记录**的那一个，且仍要过核心的受理路径（身份、权限、审批、去重都在核心，plugin 不自己执行调用）。没有风险面时 `Risk` 为空，裁决读作 `RiskMedium`——空等级不是一张免检通行证。
 - **After 一趟**：提交之后才跑，先 observers 再 presenters，每个 presenter 各产一视图、按声明序追加（视图数即注册 presenter 数，可为 0），返回 `view.Presentation{Fact, Views, Gaps}` 且**没有 error 返回值**——这个趟的任何失败都不能成为动已提交事实的理由。被拒绝的调用与提交失败的调用不产生呈现。
-- **Request 一趟**：每次请求装配跑一次，只跑 `request->environment` 端口的面，按声明序追加每个块（块数即各面回答的块数和，可为 0）。
+- **Request 一趟**：每次请求装配尾部动态上下文跑一次，只跑 `request->environment` 端口的面（`InjectEnvironment`），按声明序追加每个动态环境块（块数即各面回答的块数和，可为 0；单面返回 error 即拒绝当次请求装配）。
 
-装配上的六条拒绝（`plugin.NewFlow` 与 `assemble` 的原文）：nil 实例报 `plugin: the flow holds a nil instance`；端口不在闭合表内报 `plugin: %q declares ...`，内层原文是 `plugin: %q is not one of the declared ports of the flow`；声明的时机／失败不是该端口趟能跑能落的报 `plugin: %q declares ...`（内层 `%s runs at the %s timing, not %s` 或 `%s lands %v, not %s`）；端口合法但没实现该端口的窄接口报 `plugin: %q declares the port %s but implements no narrow interface of that port`；端口与所声明材料相矛盾报 `plugin: %q declares the port %s but its material reads %s`；同一个名字声明两次报 `plugin: %q is declared twice: a product's name must trace back to the one element that wrote it`。实例也不得服务两个端口：一个注册实例一个端口，ruling 端口的两个面可以同时带。
+装配上的五条拒绝（`plugin.NewFlow` 与 `assemble` 的原文）：nil 实例报 `plugin: the flow holds a nil instance`；`Material.Reads` 不在闭合端口表内报 `plugin: %q declares ...`，内层原文是 `plugin: %q is not one of the declared ports of the flow`；声明的 `Timing`／`Failure` 不是该端口趟能跑能落的报 `plugin: %q declares ...`（内层 `%s runs at the %s timing, not %s` 或 `%s lands %v, not %s`）；端口合法但没实现该端口的窄接口报 `plugin: %q declares the port %s but implements no narrow interface of that port`；同一个名字声明两次报 `plugin: %q is declared twice: a product's name must trace back to the one element that wrote it`。实例也不得服务两个端口：一个注册实例一个 `Material.Reads` 端口，ruling 端口的两个面可以同时带。
 
 **与什么有关系**：`Pipeline` 每次派发从借用代（borrowed generation）的实例装配一次，请求中途不重组；所以扩展者看到的次序就是宿主贡献实例的次序，pipeline 不改写它。契约在 `api/plugin/phases.go` 与 `api/plugin/present.go`，呈现词汇（`Presentation`/`RenderedView`/`ObservationGap`）在 `api/view/presentation.go`，只引用 `event` 的事实身份。观测面复用框架面、不自造第二套：已提交事实由 `telemetry.LogObserver` 写进 `trpc-agent-go/log.Logger`，端口派发与消费器执行两面直接写 `log.Default`，模型响应只写 `log.Default` 的一行 INFO（generation span 归驱动模型的一方，本仓不再开），四类的观察点与 Langfuse 装配见 OPERATION §七·E。
 

@@ -308,10 +308,6 @@ func (d *Driver) ObserveCommit(ctx context.Context, id event.EventID) error
     opens, so the floor postpones the pass that answers it and never drops the
     commit.
 
-func (d *Driver) Port() plugin.Port
-    Port reports the consumption the driver serves: one committed fact in, one
-    observation out. The observation is the reflection pass the fact may fire.
-
 func (d *Driver) SetObserver(observer func(TickOutcome))
     SetObserver attaches the reading of each pass this driver runs. It is the
     host's log face; a nil observer drops the readings.

@@ -239,8 +239,8 @@ func TestRequestCarriesProjectedBudget(t *testing.T) {
 		t.Fatalf("recorded requests = %d, want exactly one formal request", len(requests))
 	}
 	got := requests[0].Messages
-	if len(got) != len(presented)+1 {
-		t.Fatalf("request carries %d messages, want the %d projected entries in front of the transcript", len(got), len(presented))
+	if len(got) != len(presented)+2 {
+		t.Fatalf("request carries %d messages, want the %d projected entries, the transcript and the trailing dynamic system", len(got), len(presented))
 	}
 	wantRoles := map[string]model.Role{
 		event.TypeExternalInput: model.RoleUser,

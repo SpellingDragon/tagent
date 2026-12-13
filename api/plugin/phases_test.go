@@ -23,8 +23,13 @@ type invariantPlugin struct {
 // Name reports the stable name of the element.
 func (p invariantPlugin) Name() string { return p.name }
 
-// Port reports the one port the element serves.
-func (p invariantPlugin) Port() Port { return p.port }
+// Material reports the default material of the port the element serves.
+func (p invariantPlugin) Material() Material {
+	if rule, ok := admitted[p.port]; ok {
+		return Material{Reads: p.port, Timing: rule.timing, Failure: rule.failures[0]}
+	}
+	return Material{Reads: p.port}
+}
 
 // invariantTransform is a call-transform element running the given correction.
 type invariantTransform struct {

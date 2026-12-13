@@ -1406,10 +1406,6 @@ func newGenerationReflection(port *hostMeditationPort) *generationReflection {
 // reflection driver answers, because the instance serves the driver's port.
 func (g *generationReflection) Name() string { return "meditation-driver" }
 
-// Port reports the consumption the reflection serves: one committed fact in,
-// one observation out.
-func (g *generationReflection) Port() plugin.Port { return plugin.PortFactObservation }
-
 // Material declares what this reflection reads, when it reads it and what a failed
 // reading leaves behind: one committed fact read after its commit, where a failed
 // reflection is a named gap and the fact keeps standing.

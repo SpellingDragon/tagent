@@ -110,11 +110,11 @@ type TransformFace struct{}
     TransformFace is the canonical instance: one name, the one port it serves
     and the one narrow face of that port.
 
+func (TransformFace) Material() plugin.Material
+    Material reports the material declaration this element serves.
+
 func (TransformFace) Name() string
     Name reports the stable name of the element.
-
-func (TransformFace) Port() plugin.Port
-    Port reports the call->call port the element serves.
 
 func (TransformFace) TransformCall(context.Context, *trpcmodel.ToolCall) error
     TransformCall corrects one call before its side effect; the corrected call

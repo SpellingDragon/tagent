@@ -1,61 +1,5 @@
 package assembly // import "github.com/SpellingDragon/tagent/assembly"
 
-The checkpoint coordinator of one run: the framework's half of state management.
-Consumers that hold recoverable state register a slice on the state seam; the
-coordinator aggregates those slices at one partition-sequence cut and files the
-aggregated state as one checkpoint fact. Recovery is the mirror of it — read the
-newest checkpoint, hand every slice back to its holder, then replay the facts
-that landed past the cut through seedFact's isolated rebuild (memory ledger
-only, no After pass, no side effects) — so no consumer owns a recovery read path
-of its own. The newest framework checkpoint comes from a backwards walk of the
-commit order that stops at the first entry of the checkpoint type stating no
-session, so the commits since that checkpoint bound the walk; anchor discovery
-is one pass of the resident commit order that copies nothing and reads no body;
-and the bodies read are the ones committed past each chain's cut, except a chain
-the restored slices carry beside no fold product, which replays its whole chain.
-
-The cut is consistent by construction, and the construction is an ordering of
-the single-writer pipeline rather than a lock over it: the coordinator reads the
-watermark, drains the pipeline to a quiet point, reads every slice there with no
-lock of the run held, and files the checkpoint through one ordinary append.
-  - The quiet point is a drain and not a fence: a commit holds the flight from
-    its landing to the state it leaves its holder in, so a pipeline holding no
-    flight has applied every fact it landed.
-  - A settlement that lands past the cut is replayed again, and its settlement
-    is idempotent, so the restored account is at worst caught up twice and never
-    short.
-  - Nothing is held across the holders' reads, so a holder that commits under
-    its own lock never waits on the cut that is asking it for its state.
-
-The owed-input state slice: the input rounds the chains of this run hold with
-no answer, as the framework checkpoint carries them. The projection slice
-states the material a restart presents, not the rounds nobody drove, so a cut
-that covered an unanswered input would otherwise lose the drive it owes. The
-slice states each owed round beside the address it belongs to and the instance
-that accepted it, and a boot reads it as the rounds committed before the cut
-so an answer that landed past the cut still settles the round it answers.
-The rounds are also the material's required facts: a restore reads each one back
-by identity, and a chain that states no entry for one refuses the restore by
-name instead of losing the drive.
-
-The same file states what one chain's retention keeps (see SessionRetention):
-the read dependencies every holder states beside its material are the events the
-chain still needs, so the active log of a chain is bounded by what its consumers
-read back and never by how recently a fact landed.
-
-The compression consumer's state slice: the judgments a chain filed that no
-product answers yet. The cut states that batch beside the projections it serves,
-so a boot executes every judgment the covered facts filed without reading one of
-those facts back, and a judgment a product answers states nothing: its request,
-its answer and the folding it caused stay on the chain, which is what bounds the
-slice by the batch still owed instead of by the judgments the chain ever filed.
-
-The compression consumer: the execution half of compression. A producer judges
-material over its bound and files a compress request; the consumer reads the
-material that request names, folds it through the projection and files the
-compress product the execution minted. Judgment and execution share no step,
-so what material went is a fact of the chain beside why it went.
-
 The compression consumer's own mount: the one place its concrete type
 is constructed. The consumer executes the judgments the age fold files,
 so its mount also installs it as that plugin's executor; the age fold finds it
@@ -65,26 +9,6 @@ The mount is also where the account declares the read a restored cut leaves it:
 the slice states its own coverage, so the boot reads the compression facts a
 cut carrying no such slice leaves unstated without the coordinator naming a
 consumer.
-
-The governance state of a host as the framework checkpoint carries it:
-the ledger and the goal registry that fold the two governance streams and
-the approval book the rulings park calls with. The host seats that state on
-the run's state seam, so one cut states it and one restore puts it back — a
-restarted process reads a state the size of the governance state it holds
-instead of the stream and the request files it committed.
-
-The seat and the streams are one recovery: the cut states where each stream
-ended and the index it folded, and the events past the cut are the tail the bind
-folds beside it. A process whose checkpoint states no governance cut restores
-the zero cut, so the tail past it is the whole stream and the approval book
-reads the request files — the same state a young run starts from.
-
-Boot is the turnkey entry of the composition root: it reads one host document,
-resolves the declaration it carries, and returns the Host the application
-drives. The Host owns the assembled run, the scheduled reflection and the
-two loopback endpoints; the application fills the outbound message face,
-the approval face and the reflection delivery face through the options,
-and reads nothing else out of the document.
 
 The trajectory capture of a booted host: one account per assembled run.
 Boot opens the file writer under the storage tier's trajectory directory and one
@@ -96,37 +20,6 @@ loop seals the capture it holds at the end of every drive. The scope therefore
 keeps the loop's per-turn seal from closing the run-wide sink: a turn ends
 without ending the account, and Close seals the real capture once, after the run
 drained.
-
-The delivery account of the host: the assistant bodies one drive generates
-become delivery obligations on the fact chain itself before any body leaves,
-and a restart resumes every obligation the chain still names.
-
-- owed 声明嵌在 agent_output 的 Meta 里，随答案同一笔提交：链上不会出现“答案已落链而义务未立”的形态。 - 结算事实族
-delivery.settlement 追加式落链：键 = delivery.<交付身份>.<终态>，终态 ∈ {held.<reason>, sent,
-refused, headless-retired} ∪ 迁移专用 owed；同（身份,终态）键重放不添第二条，同键异内容按既有事实键冲突拒收；held
-的 reason ∈ {approval, retrying, retry-exhausted, unknown}。 - DeliveryConsumer
-是消费挂点：读链驱动的、自持计时的重试状态机（1s/4s/16s，上限 3 次；明确失败才自动重试，纯超时/不可辨归未知不重发）。 - 恢复只读链：补送范围 =
-无结算事实 ∪ held(retrying)，已确认 sent 不重发（at-least-once：发过未销账的窗口内可能重发一次，收方按交付身份去重）。 -
-旁路 KV 记录保留迁移读：迁移把记录转成事实并保留只读审计；事件化是唯一路径，没有回退账本，也没有开关。
-
-The delivery state slice: the host's whole deliverable account as the framework
-checkpoint carries it. The account is the obligations still owed with the body,
-target, lineage, hold moment and retry attempt they stand under and the hold
-ordering sequence. A slice of this size is the size of the work in flight,
-never the size of the history the process committed — that is the whole point of
-the checkpoint: a restarted host restores an account that does not grow with the
-chains it already settled.
-  - The settled set is stated by the cut instead of by a token per obligation:
-    a settlement fact whose landing sits at or before the checkpoint's offset
-    is covered, so every obligation outside the owed list that landed before
-    the cut is settled by construction. A state token per settled identity would
-    make the checkpoint grow with the history it exists to bound, and the chain
-    behind it still answers any one obligation by its exact key.
-  - The settlement fact of every owed obligation travels as the slice's required
-    fact, derived from the identity and state the payload states: the retention
-    of the chain keeps the events its consumers declare they read back, so the
-    account states the dependency instead of leaving it to a registry beside the
-    state.
 
 The diagnostic visibility face of the host: the unified runtime reading beside
 the reflection, training and observation faces, each opened by the switch the
@@ -181,6 +74,12 @@ session, and the request shape an inbound channel posts to the task endpoint.
 Each one is a face the host contributes to the assembly, so the host builds it
 here rather than leaving the wiring to every deployment.
 
+Cold-boot dormant session filtering and on-demand single-session hydration. When
+a clean framework checkpoint records session WAL and history byte watermarks,
+cold boot opens only the framework range and dirty or active session ranges
+while keeping untouched dormant session ranges unopened until an access path
+names one.
+
 The builtin plugin catalog: one entry per feature the framework mounts out of
 the box, beside the resolution the default boot flow, the host assembly and a
 plugins: declaration drive. The assembly root names no feature: it forwards
@@ -192,25 +91,6 @@ implementation registered under mounting.registry_implementation in
 golden/runtime/architecture.json. That is why the R5a mount rule does not judge
 the concrete constructions they carry: they are the one legal place a plugin is
 built, and judging them would make the rule unsatisfiable.
-
-The binding-window observer (stable plugin name replay-window): a binding
-configuration change is the one committed fact that states a declaration moved,
-so the fold window of the session chains this run already holds is read again
-from the declaration the publication put in service instead of waiting for the
-next attach of that chain.
-
-The minimal public assembly entry of the runtime: one Run assembles the shared
-faces once, publishes the candidate bindings of one declaration through the
-sole publication entry, and drives the agent's own persistent event loop per
-invocation. This entry is the only public door the execution domain opens;
-a later host assembly builds on it instead of assembling a second runtime beside
-it.
-
-The assembly is real, not a test stand-in: the model, tools and binding
-generation come from prepare and the state owner exactly as a production
-assembly would, the tool calls are admitted through the task registration
-wrapper, and the terminal of every decision is reduced by the model package's
-single reduction entry.
 
 SettleDriver is the event-driven face of one unattended settle: it observes the
 delivery facts this run commits for a terminal task notification and drives one
@@ -241,15 +121,6 @@ blacklist:
     the notification a turn it drives instead of an obligation no reader ever
     closes.
 
-The semantic summary of one oldest band: the model face behind the history
-summary a fold files. The mechanical reads of the band are handed to the model
-of the session's agent, and the answer becomes the summary fact's text, so what
-the model reads for the oldest material is a gist of it rather than one line
-per consumed entry. The answer carries no byte bound of its own: the sampling
-the agent declared bounds the model's output, and the projection truncates the
-mapped line it presents. A session whose agent holds no model answers no gist at
-all: the consumer keeps the mechanical form instead of inventing one.
-
 Package assembly is the composition root of the runtime: the single point
 where a pure organization declaration becomes a live runtime, and the only
 dependency-injection site of the process. Assemble is the sole assembly entry
@@ -267,23 +138,6 @@ execution scene's read-out face and not a copy of anything an owner holds;
 the serializable scene is its facts beside its configuration, never a snapshot
 of the conversation body, so a later process recovers the body by replaying the
 durable fact chain instead of restoring a body snapshot kept beside the facts.
-
-The task state slice: the account of the task registry as the framework
-checkpoint carries it. Every other slice states work the process holds in
-flight; this one states the tasks the registry is still driving, so a restarted
-run knows its open work before it reads a single chain. A task the run finished
-states nothing here, and the chain stays the truth of it: the slice spares the
-covered part of every open chain and nothing else, which is what keeps its body
-equal however many tasks the storage already settled.
-
-The slice is also the owner of the restore prerequisite that account carries: it
-seats the durable account from the payload it states before any holder restores
-the state that reads it (see SeatRestore), so the boot that restores the mailbox
-reads a seated account without the coordinator reading what this slice states.
-
-The bounded read the rest criterion owes one session chain: the rounds the chain
-holds past its newest answer, read from the chain's own range instead of from
-the window the cut bounded.
 
 CONSTANTS
 
@@ -304,10 +158,10 @@ const (
     queryable afterwards rather than living only in the sentence the caller was
     answered with.
 
-const AgeFoldPluginName = "age-fold"
+const AgeFoldPluginName = compress.AgeFoldPluginName
     AgeFoldPluginName is the stable name the age fold plugin instance answers.
 
-const CompressionConsumerName = "compress-consumer"
+const CompressionConsumerName = compress.CompressionConsumerName
     CompressionConsumerName is the stable name the compression consumer answers.
 
 const DeliveryReceiptSent = "sent"
@@ -323,62 +177,30 @@ const DiagnosticSwitchEnv = "TAGENT_DIAGNOSTICS"
 
 VARIABLES
 
-var (
-	// ErrModelLeaseMissing reports a model lease option that names no lease: a
-	// version in effect is never invented by the assembly.
-	ErrModelLeaseMissing = errors.New("tagent: the model lease option names no lease")
-	// ErrModelLeaseUndeclared reports a model lease attached to an agent the
-	// declaration does not declare: the declaration is the authorization, so a
-	// lease beside no declared agent is refused rather than mounted unwired.
-	ErrModelLeaseUndeclared = errors.New("tagent: the model lease names an agent the declaration does not declare")
-	// ErrModelChangeOwnerMissing reports a model change naming an agent this
-	// run holds no lease for: no lease means no version to move, and the change
-	// is refused by name rather than committed against nobody.
-	ErrModelChangeOwnerMissing = errors.New("tagent: the model change names an agent this run holds no model lease for")
-	// ErrModelChangeTargetMissing reports a model change that names no target
-	// version: an unidentified version is never installed.
-	ErrModelChangeTargetMissing = errors.New("tagent: the model change names no target version")
-	// ErrModelChangeUncommitted reports a model change whose fact did not commit:
-	// the judgment reached no ledger, so no observation can read it back.
-	ErrModelChangeUncommitted = errors.New("tagent: the model change fact did not commit")
-	// ErrCaptureUnscoped reports a capture this assembly cannot scope to one
-	// request view: the loop hands a decision's view material per request, and a
-	// capture beside no scope would have to invent the view it fixes.
-	ErrCaptureUnscoped = errors.New("tagent: the capture cannot be scoped to one request view")
-)
-    ErrModelLeaseMissing and the lease wiring errors beside it name the way the
-    model lease wiring was refused, so a host routes each by name instead of
-    matching on message text.
+var ErrCaptureUnscoped = errors.New("tagent: the capture cannot be scoped to one request view")
+    ErrCaptureUnscoped reports a trajectory capture that cannot be scoped to one
+    request view.
 
-var ErrCheckpointRequiredFactUnstated = errors.New("assembly: the checkpoint names a required fact the chain no longer holds")
-    ErrCheckpointRequiredFactUnstated reports a checkpoint naming a committed
-    fact its restore reads back that the chain states no entry for. The slice
-    states the identity of every fact it still reads, so a chain that answers
-    none for it is a checkpoint no boot can complete: the consumer would start
-    beside state it never restored, and the work the fact carries would be
-    silently lost instead of the restore refused by name.
+var ErrCheckpointRequiredFactUnstated = pkgcheckpoint.ErrRequiredFactUnstated
+    ErrCheckpointRequiredFactUnstated reports a slice-required fact absent from
+    durable storage on restore.
 
-var ErrCheckpointSurvivorUnstated = errors.New("assembly: the checkpoint names a survivor the chain states no entry for")
-    ErrCheckpointSurvivorUnstated reports a checkpoint naming a survivor the
-    chain states no entry for. The checkpoint names every survivor by identity,
-    type, summary and moment and leaves the text to the chain, so a key the
-    chain does not state is a checkpoint no boot can rebuild: restoring the
-    entry beside no text would present the model material the process never
-    wrote.
+var ErrCheckpointSurvivorUnstated = pkgcheckpoint.ErrSurvivorUnstated
+    ErrCheckpointSurvivorUnstated reports a projection survivor missing both
+    chain body and carried fold text.
 
-var ErrCheckpointUnreadable = errors.New("assembly: the checkpoint fact states no readable checkpoint")
-    ErrCheckpointUnreadable reports a checkpoint fact whose payload does not
-    state the cut and slices its identity was content-addressed over, so no
-    state is restored from it.
+var ErrCheckpointUnreadable = pkgcheckpoint.ErrUnreadable
+    ErrCheckpointUnreadable reports a checkpoint fact whose payload fails
+    decoding or verification.
 
 var ErrCommittedFactMissing = errors.New("tagent: the committed fact is not held by this run")
     ErrCommittedFactMissing reports a fact identity this run holds neither in
     its live ledger nor in the storage tier it was assembled over.
 
-var ErrDeliveryNotFound = errors.New("tagent: no held delivery names that identity")
+var ErrDeliveryNotFound = pkgdelivery.ErrDeliveryNotFound
     ErrDeliveryNotFound reports an approval or refusal that names no held
     delivery: no hold was issued under that identity, or a decision already
-    consumed it. A repeated decision is refused by name and delivers nothing.
+    consumed it.
 
 var ErrDiagnosticSwitchUnknown = errors.New("tagent: the diagnostic switch names no subsystem of this host")
     ErrDiagnosticSwitchUnknown reports a diagnostic switch naming no subsystem
@@ -400,8 +222,6 @@ var ErrHostAgentUndeclared = errors.New("tagent: the invocation names an agent t
     the declaration in effect does not declare: a generation that removed an
     agent answers new input at that address by name, while every fact the agent
     already committed stays on the chain and no cancellation is invented for it.
-    The address of an agent the generation still declares is never refused here,
-    even when it stopped being the entry.
 
 var ErrHostClosed = errors.New("tagent: the host is closed")
     ErrHostClosed reports an invocation or endpoint drive that reached a host
@@ -420,13 +240,6 @@ var ErrHostMeditationToolMisplaced = meditation.ErrToolMisplaced
     deliver through a face it does not carry: an independent curation agent that
     enables meditation with a declared deliver_to white list but declares no
     send tool could never write its delivery, so the boot refuses it by name.
-    Host self-reflection is not judged here: its dedicated reflection session is
-    granted send by the meditation plugin (session-scoped), while the entry tool
-    face deliberately carries none.
-
-    The refusal is the plugin's own: the mount judges the declaration it depends
-    on, and the host exports that verdict beside its other boot refusals so a
-    caller reads one error identity whichever layer answers.
 
 var ErrHostNoActiveSession = errors.New("tagent: no user session has been admitted yet")
     ErrHostNoActiveSession reports a task request arriving before any user turn:
@@ -455,8 +268,7 @@ var ErrHostReloadStructural = errors.New("tagent: the reload cannot apply its ch
 var ErrHostSenderMissing = errors.New("tagent: the host carries no outbound message sender")
     ErrHostSenderMissing reports a host that admits an invocation or a drive at
     the user address beside no outbound message sender: the turn would produce
-    output nothing can deliver, so the run is refused by name. A document that
-    grants the send tool demands no sender, because a send reaches no channel.
+    output nothing can deliver, so the run is refused by name.
 
 var ErrHostUnauthenticated = errors.New("tagent: the task request is not authenticated")
     ErrHostUnauthenticated reports a task request whose subject did not
@@ -475,10 +287,25 @@ var ErrMemoryEngine = errors.New("tagent: the memory engine declaration is inval
     assemble: an unknown backend, a negative retrieval bound, or an embedding
     connection that does not name what its provider needs.
 
-var ErrNoSummaryModel = errors.New("assembly: the session names no model for a band summary")
+var ErrModelChangeOwnerMissing = errors.New("tagent: the model change names an agent this run holds no model lease for")
+    ErrModelChangeOwnerMissing reports a model change naming an agent without a
+    mounted model lease.
+
+var ErrModelChangeTargetMissing = errors.New("tagent: the model change names no target version")
+    ErrModelChangeTargetMissing reports a model change naming no target version.
+
+var ErrModelChangeUncommitted = errors.New("tagent: the model change fact did not commit")
+    ErrModelChangeUncommitted reports a model change fact that failed to commit.
+
+var ErrModelLeaseMissing = errors.New("tagent: the model lease option names no lease")
+    ErrModelLeaseMissing reports a model lease option naming no lease.
+
+var ErrModelLeaseUndeclared = errors.New("tagent: the model lease names an agent the declaration does not declare")
+    ErrModelLeaseUndeclared reports a model lease naming an undeclared agent.
+
+var ErrNoSummaryModel = compress.ErrNoSummaryModel
     ErrNoSummaryModel reports a band summary asked of a session whose agent
-    holds no model: the consumer reads it as the degradation the mechanical form
-    stands for, never as a failed fold.
+    holds no model.
 
 var ErrNoticeTurnIncomplete = errors.New("tagent: the follow-up turn did not complete its delivery")
     ErrNoticeTurnIncomplete reports a follow-up turn that ended without the
@@ -555,72 +382,7 @@ func Boot(configPath string, opts ...HostOption) (*Host, error)
     is resolved from the document, the models, tool instances, storage tier,
     embedder and reflection plan are built for it, the run is assembled through
     Assemble, and the reflection driver and the loopback endpoints start beside
-    it. Every failure before the assembly returns the named refusal and leaves
-    nothing running.
-
-    - The meditation pass yields to the model requests of the observed session,
-    and the read of them is the consumption loop's own: the driver is assembled
-    before the loop is, so the face is a method value that reads it when a pass
-    runs.
-
-    - Every decision of a segment runs under the lineage of the material that
-    opened it, so a body a call of that decision sends leaves under the line of
-    its own turn instead of the send tool's own default; the direct drive stamps
-    the same line on its context.
-
-    - The one approval book of a boot is the host-attached book when the
-    caller mounted it, and a boot-local book under <root>/approvals only fills
-    a process that declared none, so a caller that mounted the default book
-    keeps ruling the very book it handed over; the risk-rule gate, the loop's
-    batch fuse and the assembly's attention reading read that same book,
-    so the presence a reader sees and the seat a held call is parked through are
-    one book and never two.
-
-    - A fuse declaration on the entry agent wires the loop: a response above the
-    call cap parks its whole batch on that one book before anything executes,
-    and a declaration that names no cap leaves the limit the process already
-    declared in place.
-
-    - TAGENT_GCTRACE=1 asks for the runtime's GC trace, which the runtime
-    reads when the process starts: a boot merges GODEBUG=gctrace=1 so the
-    subprocesses this host starts trace, and names in one line that the host
-    process itself traces only when it was launched beside it. - nativeFor is
-    the one construction of an added agent's shared model: Boot builds the
-    first generation through it, and a reload builds an agent its document adds
-    through it over the ports bound in this call. The tools of that agent are
-    not part of it, because they belong to the face its generation rebuilds.
-    - The generation-scoped consumers mount unconditionally: the execution
-    consumer and the host's own native face consumer are wired by this call,
-    so a declaration that grants neither still builds over them and a reload
-    that adds an agent carrying either takes effect without a restart.
-    The execution consumer resolves the tmux capability on the first call of its
-    face, so a host that never runs an execution pays nothing for the mount.
-    - The reflection instance is mounted unconditionally and forwards every
-    commit to the driver of the generation in effect, so a reload that moves or
-    adds a meditation section replaces the driver behind an instance this run
-    already holds. - The host's own native face consumer mounts last, after the
-    meditation consumer whose reflection plan the tool, skill and file face it
-    composes builds over: the order these options are applied in is the order
-    the registry builds. - The reflection anchor store is wired whether or not
-    the boot document enables meditation: each generation mounts its loop over
-    the store of the record its own plan names, so a generation that enables,
-    moves or drops meditation reads the anchor record it declares and a rebuilt
-    loop continues from the watermark the previous one consumed. - The caller's
-    own contributions reach this assembly: every builder attached through
-    WithPlugins and every consumer mounted through WithGenerationConsumer
-    is replayed ahead of the ones this entry mounts itself, so a contributed
-    factory runs once in the caller's declared order and a caller's consumer
-    registers before the host's own. - Every state slice the caller mounts
-    through WithStateSlice is replayed into the same assembly, so it mounts
-    on the run's state seam before the boot restore and the cut restores into
-    the caller's holder; a slice the checkpoint states beside no holder is
-    still refused by name. - A face this entry builds itself — the capture, the
-    embedder, the memory plan, the model leases, the observation and recording
-    faces, the execution ledger, the generation faces and ports, the reflection
-    anchors, the task terminal TTL and the boot reconciliation — is refused by
-    name when a caller declares one through an option, because the value would
-    be dropped without effect; Assemble is the entry that seats a caller's face.
-    The contributions listed above are replayed as before.
+    it.
 
 func DiagnosticSwitchesFromEnv() (DiagnosticSwitches, error)
     DiagnosticSwitchesFromEnv reads the diagnostic switches the host process
@@ -635,16 +397,7 @@ func EnvironmentBlockGenerations() int64
 func MemoryPlanOf(decl *config.Declaration, storageType, storageRoot string) (*MemoryPlan, error)
     MemoryPlanOf merges every agent's memory declaration into the one plan the
     assembly opens, beside the storage section the document states at its top
-    level. Every declaring agent must name the same tier and the same engine:
-    a shared store read under two different engines would answer one query two
-    ways. An engine beside no tier is refused by name: without a durable chain
-    query-time embedding has no candidates. A declaring agent that names no
-    positive context window is refused too: the window is the size its chain
-    folds under, so a chain beside none grows without bound. The two tier
-    sources — an agent's memory section and the top-level storage section —
-    state one type and one root through the one step that maps a declaration
-    onto a storage config. A document that declares neither reports a nil plan,
-    which wires no storage face and no embedder.
+    level.
 
 func NewSkillLoadSink(agent event.AgentID) knowledge.LoadSink
     NewSkillLoadSink mounts a fresh loaded-skill ledger on one agent and answers
@@ -672,162 +425,56 @@ TYPES
 type AgeFoldPlugin struct {
 	// Has unexported fields.
 }
-    AgeFoldPlugin judges the projection of the session the committed fact
-    belongs to once its rendered volume passes the window threshold: the process
-    detail of the older task turns is due for a fold and the middle band for one
-    history summary. The plugin files each judgment as a compress request and
-    executes nothing of it, so why material goes is a fact beside the product
-    that says what went, and the consumer that reads the request does the
-    folding.
-
-    The plugin is an instance of the material flow like any other: it reads
-    the fact material and answers an observation, so the pipeline dispatches it
-    beside the reflection driver and the commit that grew the projection is the
-    trigger. How material folds stays the projection's own rule — the plugin
-    judges nothing about it.
+    AgeFoldPlugin delegates session fold threshold judgments to
+    runtime/compress.
 
 func NewAgeFoldPlugin(sessions SessionFolds) *AgeFoldPlugin
     NewAgeFoldPlugin assembles the fold plugin over the session face of one run.
-    A nil face answers no session, so an assembly mounted beside none folds
-    nothing instead of failing on the first commit.
 
 func (p *AgeFoldPlugin) Material() plugin.Material
-    Material declares what this plugin reads, when it reads it and what a
-    failed reading leaves behind: one committed fact read after its commit,
-    where a failed fold is a named gap and the fact keeps standing.
+    Material declares post-commit fact observation with gap recording on
+    failure.
 
 func (p *AgeFoldPlugin) Name() string
     Name reports the stable name of this plugin instance.
 
 func (p *AgeFoldPlugin) ObserveCommit(ctx context.Context, id event.EventID) error
-    ObserveCommit judges the projection of the chain the committed fact belongs
-    to once that projection's rendered volume passes the window threshold,
-    asks for a checkpoint of that chain and files the judgment of every product
-    the fold would mint. The material itself is left as it stands: the consumer
-    that reads the judgment does the folding.
-
-    The duty is read-only over the fact and over the projection: a fact whose
-    chain registered no projection, a chain whose window names no positive
-    token window and a projection still inside its threshold each leave the
-    commit as it stands. A failed judgment is reported without rolling the
-    commit back. - The presented projection is read first as the cheap gate:
-    inside the threshold, the accounting-free view is inside it too,
-    so the common commit pays one read and no rebuilt view. - The fold judges
-    that accounting-free view, because delivery accounting is presented to the
-    model but never counts as the history that trips a fold (foldProjectionOf).
-    - The checkpoint is asked for only once both judgments stand: the cheap gate
-    names material over the threshold of the presented view, and the fold's
-    own report names the material it will actually drop. A request filed at the
-    cheap gate alone would take a cut of a chain whose fold minted no product.
-    - The window the judgment was made under travels beside the request,
-    so the execution folds the material under the declaration that judged it
-    even when a binding change lands between the judgment and the execution (see
-    CompressionConsumer.pending).
-
-func (p *AgeFoldPlugin) Port() plugin.Port
-    Port reports the consumption the plugin serves: one committed fact in,
-    one observation out. The observation is the fold the fact may trigger.
+    ObserveCommit delegates age fold threshold judgment and judgment filing to
+    runtime/compress.
 
 type CompressionConsumer struct {
 	// Has unexported fields.
 }
-    CompressionConsumer executes the compression judgments filed on a chain.
-    It reads the material one request names, executes the fold the judgment
-    already made and files the product, so the projection restores that product
-    from the chain instead of folding the material a second time.
-
-    The redline list (3 rules): MUST file at most one product per request:
-    the product identity is content-addressed over the judgment. MUST NOT judge
-    material of its own: only the requests already on the chain are executed.
-    MUST NOT execute a judgment whose material does not stand: it stays pending
-    rather than answering a product of other material.
+    CompressionConsumer holds unanswered session judgments and delegates fold
+    execution to runtime/compress.
 
 func NewCompressionConsumer(sessions compressSessionSource, products compressProductStore) *CompressionConsumer
-    NewCompressionConsumer assembles the consumer over the session replay face
-    and the product ledger face of one run. A nil face answers no session and
-    files no product, so an assembly mounted beside none executes nothing
-    instead of failing on the first commit.
+    NewCompressionConsumer constructs a compression consumer over the session
+    source and product store.
 
 func (c *CompressionConsumer) Execute(ctx context.Context, addr event.Address) error
-    Execute runs every judgment of one chain no product answers yet: it reads
-    the material the judgment named, folds it and files the product beside it.
-    A chain whose projection the run registered none of, and a window naming no
-    positive token window, execute nothing — the judgment stays pending as the
-    unexecuted judgment it is.
-
-    The pass reads the projection and never judges the material afresh: whether
-    material is over its bound is already the request on the chain, and the plan
-    only answers which product that request names. - The plan runs under the
-    window each judgment was made with, never under the window in effect now:
-    a binding change that lands between the judgment and its execution changes
-    the next judgment, and the pending one still folds what it judged under the
-    declaration that judged it. The plans are taken once per distinct window,
-    so an execution owing several judgments under one declaration pays for that
-    declaration once. - A judgment a checkpoint restored states no window:
-    the cut recorded the judgment and not the declaration behind it, so it is
-    judged again under the declaration in effect now instead of being executed
-    under a window it never judged by. A re-judged judgment whose plan does not
-    name it stays pending, because the material it named does not stand as that
-    declaration folds it. - The plan is executed over the accounting-free view
-    the production judged (foldProjectionOf): the products name the conversation
-    material, and delivery settlement lines stay in the projection the model
-    reads. - A history summary covers every settlement fact inside the band it
-    folds: settlement lines never count as fold material (foldProjectionOf),
-    the summary consumes their accounting beside the turns, and the facts stay
-    on the chain readable by identity. - The checkpoint is a pure whole-batch
-    preflight, so its survivors equal the entries left by applying that same
-    batch. - A judgment the chain already answers is struck before the material
-    is summarized: the product identity is content-addressed over the judgment,
-    the producer and the fold product key, so the answer is read back by
-    identity and the execution costs no model call and no second product. - The
-    oldest-band gist is read before the checkpoint, so the survivors a restart
-    rebuilds state the text the chain records rather than the mechanical form
-    the fold minted. - Every product is filed through the product ledger face,
-    which answers the judgment it names: the batch shrinks as it is filed,
-    so the account the consumer holds is never one the chain disagrees with.
+    Execute delegates batch planning, gist upgrades, and product filing for addr
+    to runtime/compress.
 
 func (c *CompressionConsumer) Material() plugin.Material
-    Material declares what this consumer reads, when it reads it and what a
-    failed reading leaves behind: one committed fact read after its commit,
-    where a failed execution is a named gap and the judgments on the chain keep
-    standing for the next reading.
+    Material declares post-commit fact observation with gap recording on
+    failure.
 
 func (c *CompressionConsumer) Name() string
     Name reports the stable name of this plugin instance.
 
 func (c *CompressionConsumer) NoteProduct(product event.CompressProduct)
-    NoteProduct notes one product a chain already carries, so the judgment
-    it answers is never executed a second time: this is the restart path,
-    where the products of a chain answer judgments the process does not owe yet.
-    The account holds the batch still owed and never the answers it read, so the
-    note removes the judgment and the answer stays where the chain states it.
+    NoteProduct strikes the pending judgment answered by product.
 
 func (c *CompressionConsumer) ObserveCommit(ctx context.Context, id event.EventID) error
-    ObserveCommit executes the judgments one chain filed that no product answers
-    yet: the fact that triggered it names the chain, and every judgment of that
-    chain stands where the producer left it.
-
-func (c *CompressionConsumer) Port() plugin.Port
-    Port reports the consumption the consumer serves: one committed fact in,
-    one execution of the judgments already on the chain.
+    ObserveCommit executes unanswered judgments of the chain that owns id.
 
 func (c *CompressionConsumer) Record(addr event.Address, request event.CompressRequest, window FoldWindow)
-    Record notes one judgment a producer filed for a chain, beside the window
-    the judgment was made under, so the consumer executes it under that
-    declaration. A judgment already noted is noted once: the identity is
-    content-addressed, so a re-filed judgment is the same judgment.
+    Record notes one judgment filed under window in filing order.
 
-func (c *CompressionConsumer) Reduce(ctx context.Context, evt event.Event) error
-    Reduce folds one committed compression fact into the account this consumer
-    derives: a judgment the chain carries is a batch the consumer still owes,
-    and a product answers the judgment it names, whichever process committed it.
-    The fold is the consumer's whole derivation face — the live commit and the
-    rebuild of a chain past its cut both drive it — so a restarted run reads the
-    judgments the chain filed instead of waiting for the material to be judged a
-    second time, and a judgment a product answers executes nothing.
-
-    The fold starts no work: the judgments it seats wait for the observation
-    duty of this consumer (Execute), which the recovery never drives.
+func (c *CompressionConsumer) Reduce(_ context.Context, evt event.Event) error
+    Reduce folds one committed compression request or product fact into the
+    consumer account.
 
 type DeliveryLedger struct {
 	// Has unexported fields.
@@ -1079,35 +726,9 @@ type DiagnosticWatermark struct {
     consumed reflection turn advanced it to, read from the anchor store that
     persists it.
 
-type FoldWindow struct {
-	// ContextWindow is the session context size the chain presents, in tokens.
-	ContextWindow int
-	// CompressThreshold is the share of that window the replayed projection may
-	// fill before the age fold runs.
-	CompressThreshold float64
-	// KeepRecentTasks is the number of recent task turns the age fold keeps whole.
-	KeepRecentTasks int
-}
-    FoldWindow is the session window one session chain registered: the context
-    window the chain is replayed into, in tokens, and the fold settings the
-    declaration gave that window. The unset settings read their declaration
-    defaults when the window is normalized, so a declaration naming only its
-    context window folds under the default share of its own window.
-
-func (w FoldWindow) VolumeThresholdBytes() int
-    VolumeThresholdBytes reports the rendered volume a projection of this window
-    may carry before an age fold is due, in bytes: the share of the window the
-    declaration allows, converted at the one character-to-token ratio the budget
-    assembly packs requests under, so the fold fires where the assembly would
-    start degrading the projection rather than after it already had. A window
-    naming no tokens reports no threshold, and a fold read under it never fires.
-
-    The threshold bounds the conversation alone. The delivery settlement
-    receipts a projection carries beside it state what the host owes and how far
-    a delivery got: they are presented to the model, but they are not a turn,
-    so they neither spend this threshold nor make the material beside them fold
-    sooner. A receipt leaves the projection with the turns it arrived beside,
-    covered by the fold that overtakes them (see coverSettlementFacts).
+type FoldWindow = compress.FoldWindow
+    FoldWindow is the session context window and fold policy one session chain
+    registered.
 
 type GenHostSpec struct {
 	// Document is the host document the generation was read from: the tool
@@ -1129,15 +750,8 @@ type GenHostSpec struct {
     another document.
 
 type GenerationConsumer struct {
-	// Name is the consumer's registered name.
-	Name string
-	// Exclusive is the frozen key of its exclusive registration in one
-	// generation, in the form "gen:<id>:<consumer>".
-	Exclusive string
-	// Registered reports whether the generation the run serves carries that
-	// exclusive registration: a consumer that acquired nothing exclusive
-	// registers none, and a consumer a generation never built carries none
-	// either.
+	Name       string
+	Exclusive  string
 	Registered bool
 }
     GenerationConsumer is one consumer of the generation-scoped registry as the
@@ -1146,79 +760,29 @@ type GenerationConsumer struct {
     the run serves carries that registration.
 
 type GenerationFaces interface {
-	// Face reports the composed natives of one generation, and false beside a
-	// generation the source never built.
 	Face(gen state.Generation) (map[event.AgentID]NativeAgent, bool)
 }
     GenerationFaces reports the per-generation native face of every declared
-    agent of one generation. A generation-scoped consumer builds the face of a
-    candidate generation from the declaration that generation publishes, and
-    the publication path reads it here when it composes the candidate binding:
-    the model of an agent is the shared native that survives every switch,
-    while the tools, skill roots, read root, file surface and reflection scope
-    are the face of exactly one generation.
+    agent of one generation.
 
-type HeldDelivery struct {
-	// ID names this hold and is the identity ApproveDelivery and
-	// RefuseDelivery resolve.
-	ID string
-
-	// Delivery is the semantic the ruler held.
-	Delivery plugin.Delivery
-
-	// HeldAt is the moment the host recorded the hold.
-	HeldAt time.Time
-}
-    HeldDelivery is one outbound body the review plugin held before the sending
-    plugin delivered it: the identity an approval or refusal names, the delivery
-    semantic the ruler read, and the moment the hold was recorded.
+type HeldDelivery = pkgdelivery.HeldDelivery
+    HeldDelivery describes one obligation currently parked for operator review
+    or retry.
 
 type Host struct {
 	// Has unexported fields.
 }
     Host is the assembled runtime of one host document: the run the entry
-    drives, the scheduled reflection beside it and the two loopback endpoints
-    a supervisor and an inbound channel reach. The host holds no application
-    concept of its own: every channel identity, approval ruling and delivery
-    target arrives through the options and the invocation address.
+    drives, the scheduled reflection beside it and the two loopback endpoints a
+    supervisor and an inbound channel reach.
 
 func (h *Host) ApproveDelivery(ctx context.Context, id string) error
-    ApproveDelivery re-delivers one held body exactly once: the body is sent to
-    the target it named, and the hold is consumed, so a repeated approval names
-    no hold and delivers no second copy. A send the channel refuses restores the
-    hold for a later decision and is reported to the caller; a definite refusal
-    also re-enters the redrive, so an approval that meets a transient outage is
-    carried by the same bounded backoff the live path uses.
-
-    The receipt of the approval lands only after the send it confirms returned:
-    a receipt the account refuses leaves the obligation owed and answers the
-    landed delivery by name, so the caller learns the body reached the channel
-    and the account did not — a restart delivers the body once more, which is
-    the one extra copy an unconfirmed receipt tolerates.
+    ApproveDelivery dispatches one held obligation through the outbound sender
+    and records its sent settlement.
 
 func (h *Host) Close(ctx context.Context) (first error)
     Close stops injection into this host, quiesces the run it drives and only
     then stops the consumers, the settle driver and the facilities behind them.
-    One deadline bounds the quiesce and the run close behind it, so a cancelled
-    caller never abandons the run close half-way. Every stop here is a join:
-    a consumer set, a driver and a face answer only once the writers they
-    cancelled returned, so the writer barrier this close reads is a barrier
-    over writers that are truly stopped — a segment a cancelled decision
-    still unwinds is landed by that loop before the close reads its stop,
-    never after the close returned. A repeated close reports the first result
-    and runs no second quiesce; a close that follows a bare quiesce still stops
-    the facilities that quiesce left running. - Every facility behind the run
-    is torn down however the close ended: a close that could not judge the run
-    still stops its servers, seals the trajectory, stops telemetry and releases
-    the execution face, and a broken judgment is what a repeated close reports.
-    - The producers stop before the host declares itself halted: only past their
-    join does a closed host refuse a delivery, so what a stopping producer
-    hands in is settled instead of dropped. - The report of the run close is
-    folded in whichever way that close ended, so the two faces of one close
-    never disagree. - The redrive stops before the drain starts: a send that
-    starts after the quiesce would land on a chain the close is already judging,
-    and an attempt already in flight finishes the send it began and records its
-    own state.
 
 func (h *Host) CloseReport() agent.DrainReport
     CloseReport reports the state the last close of this host ended in, beside
@@ -1229,13 +793,7 @@ func (h *Host) FaceAddr() string
     address beside a host that serves none.
 
 func (h *Host) HeldDeliveries() []HeldDelivery
-    HeldDeliveries reports the bodies the host owes a target before delivery:
-    the holds the review plugin parked and the redeliveries a refused send owes,
-    oldest first, across every chain the host owes. The result is a copy the
-    caller owns: reading here changes no hold, and only ApproveDelivery or
-    RefuseDelivery resolves one. The table is rebuilt from the settlement
-    facts on every boot, so a hold survives a restart under the identity it was
-    recorded with.
+    HeldDeliveries returns all currently parked obligations ordered by identity.
 
 func (h *Host) Invoke(ctx context.Context, req InvokeRequest) (agent.Turn, error)
     Invoke drives one invocation through the resident instance of its address:
@@ -1243,19 +801,7 @@ func (h *Host) Invoke(ctx context.Context, req InvokeRequest) (agent.Turn, error
     pulls the message with whatever else arrived, batches them into one model
     request, and the call answers with the aggregated turn of the segment that
     consumed it — a second entry whose message the same segment consumed answers
-    the same turn. The segment identity the answer carries is the one the
-    instance minted, never the arrival identity the caller named: the address is
-    driven by its instance and by nothing beside it.
-
-    An invocation at the user address of the entry agent delivers the fresh
-    assistant output through the message sender from the delivery face of
-    that instance, once per closed segment, so an entry that only waits on the
-    segment never delivers a body a second time. Every other declared agent's
-    address is driven headless: its answer stays on its own chain. The entry
-    agent and the declared agent set are read from the generation in effect:
-    a reload that moves the entry speaks for the next turn, while a turn already
-    running keeps the entry it was admitted under, and an address the generation
-    removed answers new input by name.
+    the same turn.
 
 func (h *Host) Quiesce(ctx context.Context, req agent.CloseRequest) (agent.DrainReport, error)
     Quiesce stops injection into this host and runs it to its fixed point:
@@ -1283,21 +829,13 @@ func (h *Host) Quiesce(ctx context.Context, req agent.CloseRequest) (agent.Drain
     cannot report the run at rest beside work this released.
 
 func (h *Host) RefuseDelivery(ctx context.Context, id string) error
-    RefuseDelivery discards one held body: nothing is delivered, the hold is
-    consumed, and an audit feedback fact without a model payload records the
-    refusal at the target address. The settlement fact records the refusal as
-    well, so no later boot owes the body again.
-
-    Both commits are checked before the refusal publishes: a receipt or an audit
-    fact the chain refused answers the caller by name and leaves the body in the
-    review table, so a refusal no account accepted is never read as a decision.
+    RefuseDelivery settles one held obligation as refused and records a refusal
+    feedback fact.
 
 func (h *Host) Rejections() []state.Rejection
     Rejections reports the feedback fact of every notification a target refused,
     as the state account of this host holds it: the notification each refusal
     answers beside the routing it was offered to and the reason the target gave.
-    A refusal is a consumption result, so it is the diagnostic face of what the
-    account already answered rather than a second criterion of the close.
 
 func (h *Host) Reload(ctx context.Context) (hostReloadReport, error)
     Reload reads the configuration source again, commits the declaration
@@ -1329,39 +867,23 @@ func (h *Host) Run() *Run
     Run reports the assembled run the host drives.
 
 type HostOption func(*assemblyConfig)
-    HostOption configures one Boot call. It is the host-facing name of the
-    assembly option, so the host protocol's option type is declared here rather
-    than borrowed by alias.
+    HostOption configures one Boot call.
 
 func WithDeliveryRuler(ruler plugin.DeliveryRuler) HostOption
     WithDeliveryRuler attaches the review plugin's delivery face: the host rules
-    every outbound body through it before the sender is called. A host beside no
-    ruler delivers every body, so the default review allows every delivery.
+    every outbound body through it before the sender is called.
 
 func WithSender(sender MessageSender) HostOption
     WithSender attaches the outbound message face every turn output of the host
     is delivered through.
 
 type InvokeRequest struct {
-	// InvocationID identifies the responsibility range.
-	InvocationID event.InvocationID
-	// Address is the explicit agent session address of the range; it is never
-	// defaulted to a most-recent session.
-	Address event.Address
-	// Episode names the application's own episode boundary the range belongs
-	// to. It is read from this input alone and never guessed from a session or
-	// a trace: a range that names no episode records no episode.
-	Episode event.EpisodeID
-	// TriggerSource is the trigger-source stamp every input fact of the range
-	// carries. An empty stamp records none, so an assembly that names no
-	// lineage behaves exactly as it did before the stamp existed.
+	InvocationID  event.InvocationID
+	Address       event.Address
+	Episode       event.EpisodeID
 	TriggerSource string
-	// Input is the native input of the range, in the order the caller admits it.
-	Input []model.Message
-	// InputMeta carries the per-message metadata of Input, one entry per
-	// message in the same order; a nil entry stamps nothing, so a caller that
-	// names none behaves exactly as it did before the face existed.
-	InputMeta []map[string]string
+	Input         []model.Message
+	InputMeta     []map[string]string
 }
     InvokeRequest is one invocation admitted at the assembly entry: the
     responsibility range identity, the explicit agent session address it belongs
@@ -1378,15 +900,12 @@ type MemoryPlan struct {
 }
     MemoryPlan is the merged memory declaration of one organization: the one
     storage tier every declaring agent shares and the one semantic engine its
-    recall vocabulary generates embeddings under. The plan is resolved once
-    at assembly and caches the binding it built, so the storage face and the
-    retrieval face of one run run over the one embedder.
+    recall vocabulary generates embeddings under.
 
 func (p *MemoryPlan) Embedder() (memory.Embedder, error)
     Embedder reports the binding candidate queries call on demand: the core
     default implementation over the declared engine, built on the first call and
-    cached so one run runs over one binding. A plan beside no engine reports no
-    embedder, which is the keyword-only retrieval.
+    cached so one run runs over one binding.
 
 func (p *MemoryPlan) Engine() *config.EngineSpec
     Engine reports the merged semantic engine, or nil beside no engine.
@@ -1395,7 +914,6 @@ func (p *MemoryPlan) Storage() *ledger.StorageConfig
     Storage reports the storage tier the plan opens, or nil beside no tier.
 
 type MessageSender interface {
-	// Send delivers one body to the target address.
 	Send(ctx context.Context, target event.Address, content string) error
 }
     MessageSender is the outbound message face the host delivers turn output
@@ -1411,18 +929,12 @@ type ModelLeaseOption func(*leaseState)
 
 func WithLeaseRebuild(rebuild func(version string) (model.Model, error)) ModelLeaseOption
     WithLeaseRebuild names the rebuild step a model configuration change runs:
-    the step receives the version the change asks for and answers the model
-    that version is installed as. A rebuild that fails installs no version,
-    and the lease keeps the version in effect.
+    the step receives the version the change asks for and answers the model that
+    version is installed as.
 
 type NativeAgent struct {
-	// Model is the native model of the agent; a nil model refuses the assembly.
-	Model model.Model
-	// Tools lists the native callable tools of the agent.
-	Tools []trpctool.CallableTool
-	// Plugins lists the plugin instances the agent's binding generation
-	// carries: the one Before pass grades and the After pass presents every call
-	// of that generation over these instances, in the declared order.
+	Model   model.Model
+	Tools   []trpctool.CallableTool
 	Plugins []plugin.Instance
 
 	// Has unexported fields.
@@ -1440,56 +952,39 @@ type NativeAgent struct {
     beside the admission the task face keeps.
 
 type Option = HostOption
-    Option configures the formal assembly at construction. It is the assembly
-    name of the host option: one config struct, so the manual and the host entry
-    accept the same constructors.
+    Option configures the formal assembly at construction.
 
 func WithApprovals(approvals *approval.ApprovalManager) Option
     WithApprovals attaches the approval book a host document's risk table grades
     through: a document that declares risk_rules is opened as a policy over this
     book, so a call at the critical grade registers one approval request and
     parks in the approval wait, and the book stays the one external approvers
-    rule through. An assembly beside no book keeps the named refusal of the
-    critical grade instead of parking anything.
+    rule through.
 
 func WithApprover(approve task.Approver) Option
     WithApprover attaches the approval ruling every call admitted through the
-    registration wrapper of this assembly is decided under. A policy attached
-    through WithPolicy occupies this seat instead: the pre-execution ruling then
-    comes from that policy alone and this approver is not consulted.
+    registration wrapper of this assembly is decided under.
 
 func WithCapture(capture rl.Capture) Option
     WithCapture attaches the trajectory capture this assembly fixes each request
     view through, admits each observed attempt through and seals each turn
-    through. The capture must be scoped, because the loop hands a decision's
-    view material per request and the capture fixes the snapshot against that
-    view; a capture beside no scope is refused by name at assembly.
+    through.
 
 func WithEmbedder(embedder memory.Embedder) Option
-    WithEmbedder attaches the binding the retrieval face calls only while
-    a query scores its candidates. An assembly beside no embedder calls no
-    embedding at all: recall answers through the keyword leg alone and behaves
-    exactly as it did before the embedding existed. The binding is used on
-    demand and never owns a runtime vector table.
+    WithEmbedder attaches the binding the retrieval face calls only while a
+    query scores its candidates.
 
 func WithEnforcement(grade governance.Enforcement) Option
     WithEnforcement names the enforcement grade this assembly admits calls
-    under. The zero grade behaves as the warn grade beside no approver: a call
-    is admitted for execution. The strict grade beside no approver refuses the
-    call before any execution instead of admitting it by default.
+    under.
 
 func WithExecManager(manager *tagentexec.Manager) Option
     WithExecManager attaches the execution resource ledger this assembly
-    acquires through and explains its registered leases by: a declaration
-    that grants the exec face acquires through this ledger under the monitor
-    rhythm its own declaration fixes, and the blocker explanation read of
-    the run reports each registration beside the retention facts the ledger
-    records under its key. The ledger also mounts the execution consumer on the
-    generation-scoped registry, so every published generation rebuilds its exec
-    instance over this ledger's executor and options. An assembly beside no
-    ledger still explains its task and notification blockers, refuses to explain
-    a registered lease by name, and refuses a call of the granted exec face by
-    name instead of starting anything.
+    acquires through and explains its registered leases by: a declaration that
+    grants the exec face acquires through this ledger under the monitor rhythm
+    its own declaration fixes, and the blocker explanation read of the run
+    reports each registration beside the retention facts the ledger records
+    under its key.
 
 func WithGenerationConsumer(reg state.GenRegistration) Option
     WithGenerationConsumer mounts one consumer on the generation-scoped registry
@@ -1498,115 +993,62 @@ func WithGenerationConsumer(reg state.GenRegistration) Option
     without naming the consumer, and the order the options are applied in is the
     order the registry builds.
 
-      - The builder owns the whole life of its instance: it constructs the
-        instance, installs it as the face the candidate's binding construction
-        reads, and answers the exclusive resources it acquired beside the
-        restore that puts the previous face back; a builder that acquires
-        nothing exclusive answers a nil resource ledger and is registered
-        nowhere.
-      - Only the process-private resources of one generation enter that ledger:
-        an external durable resource survives the switch and is re-probed
-        by the next generation, and a shared native is reused as it stands,
-        so a retirement releases neither.
-
 func WithGenerationFaces(source GenerationFaces) Option
     WithGenerationFaces wires the source of the per-generation native face.
-    A run assembled beside none composes every candidate over the natives its
-    caller handed over, which is the shape a caller that owns its own agent
-    materials reads; a host wires the consumer that rebuilds the face from its
-    document.
 
 func WithGovernance(governance state.Governance) Option
-    WithGovernance attaches the governance every publication of this assembly
-    is decided under. The formal assembly carries no stand-in governance: an
-    assembly beside no governance is refused by name before anything is built.
+    WithGovernance attaches the governance every publication of this assembly is
+    decided under.
 
 func WithMemoryPlan(plan *MemoryPlan) Option
-    WithMemoryPlan opens the merged memory declaration of one organization: the
-    storage tier every declaring agent shares, the embedding binding its recall
-    vocabulary generates its vectors under and the retrieval tuning its engine
-    names. The plan is resolved once, so the storage face and the retrieval face
-    of this assembly run over the one binding it built. An assembly beside no
-    plan keeps the faces its other options state, exactly as it did before the
-    plan existed.
+    WithMemoryPlan opens the merged memory declaration of one organization:
+    the storage tier every declaring agent shares, the embedding binding its
+    recall vocabulary generates its vectors under and the retrieval tuning its
+    engine names.
 
 func WithModelLease(agentID event.AgentID, lease *rl.ModelLease, opts ...ModelLeaseOption) Option
     WithModelLease attaches the model lease of one agent to this assembly:
     the agent's binding carries the lease's stable model handle instead of the
     model the host contributed, every committed model configuration change owned
     by the agent is consumed by the lease observer mounted on its pipeline,
-    and the lease's rebuild-publication-installation order decides whether
-    the requested version takes effect. A rebuild and a publication entry are
-    configured through the model lease options; a lease attached beside no
-    rebuild refuses every change at that step by name.
-
-    The lease agent must be declared by the assembly's declaration: the
-    declaration is the authorization, and a lease beside no declared agent is
-    refused by name.
+    and the lease's rebuild-publication-installation order decides whether the
+    requested version takes effect.
 
 func WithPlugins(build func(*Run) ([]plugin.Instance, error)) Option
-    WithPlugins appends one builder of the run-level plugin instances
-    every agent generation carries: an event-driven face attached here
-    observes every commit of the run, whichever agent session committed it,
-    exactly as a contributed instance observes the commits of its own agent.
-    Each builder runs once per assembly, in the order its option was applied,
-    after the watermark gate is established and before the first publication,
-    and the run-level set is the answers of the builders in that order. A reload
-    publishes a new generation of the generation-scoped consumers and leaves
-    this set in place, so changing it takes another boot.
-
-    - A builder that fails stops the sequence: the failure names the position
-    it holds beside the cause it answered, and no instance any builder answered
-    reaches the run.
+    WithPlugins appends one builder of the run-level plugin instances every
+    agent generation carries: an event-driven face attached here observes
+    every commit of the run, whichever agent session committed it, exactly as a
+    contributed instance observes the commits of its own agent.
 
 func WithPolicy(policy plugin.Governor) Option
     WithPolicy attaches the governance policy the calls admitted through the
     registration wrapper of this assembly are ruled by when the published
     pipeline declares no Governor of its own: the ruling consumes the one Before
-    pass the call carries — the final call beside the risk grade its risk
-    faces rendered — exactly once per call, before any execution. A Governor a
-    published pipeline declares is the ruling of that pipeline's calls instead,
-    so this policy is the default a declaration supersedes rather than a second
-    ruling beside it. A refused call is turned away before any execution with
-    its named paired result, and a held call parks in the approval wait.
+    pass the call carries — the final call beside the risk grade its risk faces
+    rendered — exactly once per call, before any execution.
 
 func WithRecorder(recorder rl.Recorder) Option
     WithRecorder attaches the training record pipeline this assembly derives
     its attempt records through: the run admits a decision's request view and an
     attempt's reduced outcome once, and the pipeline writes one attempt record
-    per admission exactly as the attempt observed it, so a recorded outcome
-    is never re-derived beside the model's own. The episode boundary and the
-    stored input of a decision are not observed at this admission: a pipeline
-    that needs those derives them from the capture's evidence beside the chain
-    the run keeps. A write the recorder refuses is counted in the explicit
-    recording-loss account of the run instead of being dropped silently.
+    per admission exactly as the attempt observed it, so a recorded outcome is
+    never re-derived beside the model's own.
 
 func WithReflectionAnchors(path string) Option
     WithReflectionAnchors points the reflection face of this assembly at the
     anchor record its watermark is read from: the store owns that record and
-    answers the watermark the diagnostic reading reports. An assembly beside
-    no path carries no reflection anchor store, and its reflection face reports
-    that absence instead of a watermark of its own.
+    answers the watermark the diagnostic reading reports.
 
 func WithStateSlice(holder state.Stateful) Option
     WithStateSlice appends one consumer's recoverable state to this assembly:
     the holder mounts on the run's state seam before the boot restore runs,
     through the same StateRegistry.Register a consumer mounts with after boot,
-    so a checkpoint stating the slice restores into this holder instead of
-    failing as a slice no holder mounts. Slices append in the order the options
-    are applied, so the wiring renders the same order and the same bytes.
-
-    - The holder states and restores its own payload; the assembly interprets
-    none of it and names no consumer. - A holder naming no state, and a
-    name another slice already owns, refuse the assembly by name instead of
-    overwriting a slice a consumer owns.
+    so a
 
 func WithStorage(cfg ledger.StorageConfig) Option
     WithStorage opens the named storage tier for this assembly and stores the
     task facts through it: every fact the run commits lands on the tier's own
     fact log, and the chains that log already holds are folded back at assembly.
-    An assembly beside no storage keeps its facts in memory and restores
-    nothing.
 
 func WithTelemetry(observer plugin.Observer) Option
     WithTelemetry attaches the post-commit observation face this assembly
@@ -1732,58 +1174,16 @@ func (r *Run) AttachReplay(chain agent.RequestChain, window FoldWindow, projecti
     attachScopedReplay for the chains this run commits).
 
 func (r *Run) Checkpoint(ctx context.Context) (event.EventID, bool, error)
-    Checkpoint takes one checkpoint of the whole run now and files the fact
-    it states. The cut names the last fact each partition had committed when
-    the cut began, and the state is read at the quiet point that follows it,
-    with no lock of this run held: the coordinator drains the pipeline — no
-    commit and no state application in flight — and asks every holder for its
-    account there. A fact that lands while the cut waits for the drain is at
-    worst caught up twice by the restore — its slice entry and its replay both
-    apply — and never one the restore skips, because every replay path applies a
-    fact by its identity.
-
-      - The run-level cut is this management face and the close of the
-        run (see fileClosingCheckpoint), and no commit states it: the
-        automatic checkpoint of a session chain is that chain's own cut (see
-        requestSessionCheckpoint), so a chain that keeps committing widens no
-        account of the run.
-
-    The redline list (3 rules): MUST read the watermark before the state,
-    so the cut never states a position past the state it carries. MUST read
-    the holders' state with no lock of this run held, so a holder that commits
-    under its own lock never waits on the cut asking it for that state.
-    MUST refuse the whole checkpoint when one slice refuses to state itself,
-    rather than restore that consumer beside an empty state. MUST NOT file a
-    checkpoint the run cannot name an owner for: a fact naming no owner never
-    reaches the storage tier.
+    Checkpoint awaits a global quiet point and files an aggregated framework
+    checkpoint fact.
 
 func (r *Run) CheckpointFiled() (event.EventID, event.CheckpointOffset)
-    CheckpointFiled reports the identity of the newest checkpoint this run filed
-    and the cut it states, so a caller reads the coverage of the checkpoint it
-    holds.
+    CheckpointFiled reports the key and watermark offset of the last framework
+    checkpoint filed or restored.
 
 func (r *Run) CheckpointSession(ctx context.Context, addr event.Address) (event.EventID, bool, error)
-    CheckpointSession takes one cut of the named session chain and files the
-    fact it states. The cut names the last fact each partition had committed
-    when the cut began — the same watermark the framework's own cut names,
-    so a session checkpoint and a framework checkpoint are read back on one
-    axis — while the state is the state of that chain alone: the cut drains the
-    commits of the chain, asks every holder what it states about the session,
-    and files a checkpoint whose slices are that session's.
-
-      - The checkpoint is filed under the session's own address under the
-        content identity of the state it states, so the index answers which
-        chain a checkpoint belongs to without reading its body and without the
-        checkpoint entering that chain's projection.
-      - A commit of another chain that lands beside the cut is past its
-        watermark and is replayed by the boot, so the cut pays nothing for it
-        and never waits on it.
-
-    The redline list (3 rules): MUST read the watermark before the state, so
-    the cut never states a position past the state it carries. MUST drain only
-    the named chain, so a cut of one session waits for no commit of another.
-    MUST state nothing about a holder that keeps no state of a session, rather
-    than copy another chain's account into this checkpoint.
+    CheckpointSession awaits a session quiet point and files a per-session
+    checkpoint fact for addr.
 
 func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (report agent.DrainReport, closeErr error)
     Close closes the runtime's own side for the named session address: the
@@ -1832,8 +1232,7 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (report agent.D
 func (r *Run) CloseMCPServers() error
     CloseMCPServers releases every MCP server the live registry holds: the close
     closes each server's connection exactly once, waits for the calls still in
-    flight and answers the release errors it accumulated. An embedding process
-    calls it beside the close of the run; a repeated call releases nothing anew.
+    flight and answers the release errors it accumulated.
 
 func (r *Run) CommitHistory(addr event.Address, msgs []model.Message)
     CommitHistory is the write side of the same one face: the transcript one
@@ -1856,40 +1255,14 @@ func (r *Run) CommitToSession(ctx context.Context, addr event.Address, evt event
     any other commit of this run: an address the run cannot establish is refused
     by name.
 
-    The commit is a write of this run, never a second store beside it: the fact
-    lands in the same live ledger, on the same durable log and in the same
-    mapped sequence as the target session's own input, so that session's next
-    assembly reads it like any other external input. The address block of the
-    event is backfilled, never overwritten: a source, target or owner the caller
-    already stamped is kept as the caller wrote it, and only an unstated stamp
-    reads as the target address of the commit. The purposes it serves are these:
-
-    - a task notification's material: the notice lands as the user message its
-    address pulls, so the attention projection reads it as input rather than
-    as a line beside it - the audit facts of the host: an execution state,
-    a refused delivery and a delivered failure notice each land as one
-    feedback fact that carries no model payload - the shared write seam of
-    the full-duplex face: a send from one session to another and a reflection
-    delivery both land their body through the commit-only segment below, which
-    backfills the address block by this face's rule and leaves the observation
-    to the target's own next boundary
-
 func (r *Run) CommittedEvent(ctx context.Context, id event.EventID) (event.Event, error)
     CommittedEvent reports the fact an identity names: the live fact of this
     process when it holds one, and otherwise the event the storage tier already
-    committed. A committed body carries every field the event committed with,
-    so a fact restored from the tier carries the whole metadata projection, the
-    native payload and the lineage its bytes carry and never an invented one.
+    committed.
 
 func (r *Run) CommittedFacts() int
     CommittedFacts reports how many facts this run holds: the counter the
     metrics endpoint reports beside the turns and deliveries of the host.
-
-    The control-plane records of the configuration chain are not part of it:
-    a generation retirement is filed under the configuration change type with
-    the frozen generation key and names no session chain, so it is held and
-    readable by identity while it never stands for a fact of the material this
-    run carries.
 
 func (r *Run) DeliveryLedger() *DeliveryLedger
     DeliveryLedger reports the delivery ledger of this run, or nil beside no
@@ -1909,56 +1282,26 @@ func (r *Run) Diagnostics(ctx context.Context, filter query.ListFilter, switches
 
 func (r *Run) DurableFactReader() rl.FactReader
     DurableFactReader returns the read-only export face over this run's durable
-    session chains. EachSessionFact enumerates the identities and reads their
-    bodies by identity, so archived facts use the same locator as hot facts and
-    a failed read is returned rather than hidden behind a partial chain.
+    session chains.
 
 func (r *Run) EachSessionFact(ctx context.Context, addr event.Address, visit func(event.Event) error) error
     EachSessionFact streams the durable chain of one session in commit order:
     the cold-start read of a chain, which names every fact the session committed
-    beside the window the live ledger still presents. The store seat and index
-    entries name hot and moved identities; each body used below is read through
-    GetEvent and decoded the way CommittedEvent decodes one identity. The order
-    is the global commit rank the landing path assigned, which a replay refolds
-    at the boundaries the commits recorded. A run beside no storage tier holds
-    no durable chain, so the visit answers the resident window alone in commit
-    order. A visit error ends the stream and is returned.
-
-    A framework checkpoint names the chain it states without entering it,
-    so the stream leaves it out under either branch: the index answers which
-    chain a checkpoint belongs to, while the state it carries is the boundary a
-    boot starts from rather than material the chain committed. The commit path
-    already holds that line by keeping a checkpoint out of the resident ledger,
-    so a stream that read the stored checkpoint back would hand a reader — a
-    projection rebuild above all — the state slices as transcript lines the run
-    never committed.
+    beside the window the live ledger still presents.
 
 func (r *Run) ExecState(key tagentexec.ResourceKey) (tagentexec.Explanation, error)
     ExecState reports the retained state of one execution resource the ledger
     of this run holds: the lease deadline, the renewals observed after the
     acquiring call returned and the stop the resource was last seen under.
-    The read is the diagnostic face of the same ledger the exec face acquires
-    through, so it moves nothing; a run assembled beside no ledger refuses the
-    read by name instead of answering an empty state.
 
 func (r *Run) GenerationConsumers(gen state.Generation) []GenerationConsumer
     GenerationConsumers reports the consumers the generation-scoped registry
-    rebuilds, in build order: the name each registration is keyed by beside
-    the exclusive registration the served generation carries for it.
-    The read is the diagnostic face of the registry the publication path drives,
-    so it moves nothing; it names a generation other than the served one as the
-    registrations that generation would take rather than the ones in service.
+    rebuilds, in build order: the name each registration is keyed by beside the
+    exclusive registration the served generation carries for it.
 
 func (r *Run) InjectEvent(ctx context.Context, evt event.Event, invocationID event.InvocationID) (agent.Turn, event.EventID, error)
     InjectEvent commits one explicit input event and wakes its address Consumer,
-    exactly as Invoke does. The input keeps its source invocation, while the
-    Consumer mints the segment identity that answers it. The caller owns the
-    event's address and lineage; this entry backfills only the stamps the caller
-    left unstated — an unstated source and target read as the owner of the
-    event, an unstated invocation identity as the one this call names — while
-    the runtime instance stamp is always this run's own and never the caller's
-    to write. The fact commits under the identity the event carries after the
-    backfill, and the drive runs the range under that same identity.
+    exactly as Invoke does.
 
 func (r *Run) Invoke(ctx context.Context, req InvokeRequest) (agent.Turn, error)
 
@@ -2000,9 +1343,7 @@ func (r *Run) ModelInFlight(addr event.Address, instance event.InstanceID) (even
 func (r *Run) NarrowFace(ctx context.Context, agent event.AgentID, selection state.VisibleSelection) error
     NarrowFace narrows the face one agent may see from the next request boundary
     on, or opens it again when the selection carries no list: the binding is not
-    republished, so the change reaches the very next request. The host and the
-    plugins that guard one agent call this; the request's tools, the environment
-    block and the capture view all read the narrowed face.
+    republished, so the change reaches the very next request.
 
 func (r *Run) ObservationFacts() meditation.ObservedFacts
     ObservationFacts returns the read-only fact-chain face the scheduled
@@ -2010,9 +1351,8 @@ func (r *Run) ObservationFacts() meditation.ObservedFacts
     carrying the lineage each fact was committed under.
 
 func (r *Run) ObservedEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error)
-    ObservedEvents answers one query over the durable fact chain, independent
-    of the runtime window and of any landing pass. A run assembled beside no
-    storage tier refuses the read by name.
+    ObservedEvents answers one query over the durable fact chain, independent of
+    the runtime window and of any landing pass.
 
 func (r *Run) Presentations() []view.Presentation
     Presentations reports the After pass presentations this run handed to
@@ -2027,15 +1367,7 @@ func (r *Run) Progress() <-chan struct{}
 
 func (r *Run) Publish(ctx context.Context, decl *config.Declaration, agents map[event.AgentID]NativeAgent) (state.PublishOutcome, error)
     Publish runs one declaration's candidate binding through the sole
-    publication entry and reports how the attempt took effect. The candidate
-    records the baseline of the entry at construction and carries the canonical
-    fingerprint of the declaration, so a byte-identical reload publishes nothing
-    while a changed declaration takes effect as the generation a request that
-    begins executing afterwards borrows.
-
-    The configuration and lease dimensions of the diagnostic read take the
-    account the publication just admitted, so the read source follows the owner
-    of the live scene instead of a static copy or an empty ledger.
+    publication entry and reports how the attempt took effect.
 
 func (r *Run) Query(ctx context.Context, filter query.ListFilter) (query.Snapshot, error)
 
@@ -2065,20 +1397,14 @@ func (r *Run) RecordingLosses() []agent.RecordingLoss
 
 func (r *Run) Recovery() task.RestoreReport
     Recovery reports how the assembly folded the durable chains its storage
-    already held at startup: one outcome per task the fold covered, which is
-    the open work of the cut beside the chains the storage committed past it.
-    A task that finished before the cut states no outcome here — the checkpoint
-    that cut carries names none of them, so the boot never enumerated them
-    — and the whole history behind the report is the read a caller asks for
-    through the task account's own enumeration, which is linear in that history.
-    The report is empty for an assembly beside no storage.
+    already held at startup: one outcome per task the fold covered, which is the
+    open work of the cut beside the chains the storage committed past it.
 
 func (r *Run) ReflectionGate() meditation.WatermarkGate
     ReflectionGate reports the watermark gate of the generation in effect:
     the anchor store the reflection loop it mounted reads its consumed watermark
-    from, and the store the assembly holds beside a generation that enables
-    no meditation. It answers nil only beside an assembly wired with no anchor
-    record at all.
+    from, and the store the assembly holds beside a generation that enables no
+    meditation.
 
 func (r *Run) ReflectionInput() meditation.ReflectionInput
     ReflectionInput returns the injection face the scheduled reflection of this
@@ -2087,9 +1413,8 @@ func (r *Run) ReflectionInput() meditation.ReflectionInput
     session with it and reports what became of the turn.
 
 func (r *Run) RegisterStateSlice(holder state.Stateful) (func() error, error)
-    RegisterStateSlice mounts one consumer's recoverable state on the state seam
-    and answers the disposer that unmounts it, which refuses by name while the
-    slice still declares unfinished work.
+    RegisterStateSlice binds a recoverable state slice holder onto this run's
+    state seam.
 
 func (r *Run) Rejections() []state.Rejection
     Rejections reports the feedback fact of every notification a target refused,
@@ -2121,8 +1446,7 @@ func (r *Run) SessionFacts(addr event.Address) []event.Event
     SessionFacts reports the facts of one session in the order they committed:
     the chain one address wrote, as the run holds it — the facts this process
     committed beside every fact the storage tier already held at assembly,
-    both read through the one ledger. A fact outside the session the address
-    names is answered never.
+    both read through the one ledger.
 
 func (r *Run) SessionHistory(addr event.Address) []model.Message
     SessionHistory reports the transcript the named session accumulated across
@@ -2158,35 +1482,15 @@ func (r *Run) SessionPresented(addr event.Address) map[event.EventID]bool
     presented there.
 
 func (r *Run) SessionRetention(ctx context.Context, addr event.Address) (SessionRetention, error)
-    SessionRetention reports the effective event set of one agent session chain,
-    which is what the retention of that chain keeps in its active log. The set
-    is read from the chain's own material beside the index the storage files:
-    the walk states the facts the chain committed at or past its newest
-    checkpoint — the increment the cut does not cover yet — and the material
-    adds the facts its consumers still read back, so the set is exact on both
-    sides and needs no guess about which event is old.
-
-      - The walk reads index entries newest first and stops at the chain's own
-        cut, so it costs the increment of this chain beside the entries other
-        chains committed since that cut, and no body of the history behind it.
-      - The index states the partition beside the session, so the two agents
-        of one session id each answer the set of their own chain and never the
-        other's.
-      - A storage that holds no cut of the chain answers a set that keeps
-        everything: with no state stated past any fact, nothing can be spared,
-        and an entry that landed without its index being readable keeps the log
-        whole rather than moving material a reader may still need.
+    SessionRetention computes the hot-log retention set bounded by addr's newest
+    session checkpoint cut.
 
 func (r *Run) SessionToolNames(agent event.AgentID, session event.SessionID) ([]string, error)
     SessionToolNames reports the tool names one session's request face exposes,
-    in the order the request emits them. It reads the live, session-scoped tool
-    face of the agent's current binding — reflection-only tools appear only for
-    the agent's dedicated reflection session — so a caller observes exactly the
-    face a request at that session would carry, without driving a turn.
+    in the order the request emits them.
 
 func (r *Run) StateRegistry() *state.StateRegistry
-    StateRegistry reports the state seam of this run: the registry a consumer
-    mounts its recoverable state on.
+    StateRegistry returns the state slice registry owned by this run.
 
 func (r *Run) Unsettled(ctx context.Context) task.Unsettled
     Unsettled reports the rest criterion of this run: the work it accepted
@@ -2195,56 +1499,22 @@ func (r *Run) Unsettled(ctx context.Context) task.Unsettled
     chain and the consumption ledger are judged once.
 
 type SessionFolds interface {
-	// SessionOf reports the agent session chain one committed fact belongs to.
 	SessionOf(ctx context.Context, id event.EventID) (event.Address, bool)
-	// ProjectionOf reports the projection one chain registered for replay beside
-	// the window it was registered under.
 	ProjectionOf(ctx context.Context, addr event.Address) (*replay.ReplayProjection, FoldWindow, bool)
-	// RequestCheckpoint asks for a checkpoint of one chain. The request is a
-	// signal: the filer takes the cut at a quiet point, and the caller never waits
-	// for the cut it asked for.
 	RequestCheckpoint(ctx context.Context, addr event.Address)
-	// FileCompressRequest files one compression judgment the fold answered on the
-	// chain of the address whose material was judged, beside the window the
-	// judgment was made under.
 	FileCompressRequest(ctx context.Context, addr event.Address, request event.CompressRequest, window FoldWindow) error
 }
-    SessionFolds is the age fold's address face: it resolves a fact's chain,
-    projection, window, checkpoint request and compression judgment filing.
-    The composition root implements it over the live ledger and replay registry,
-    and the full agent+session address keeps shared session ids isolated.
+    SessionFolds is the age fold's address face resolving fact ownership,
+    replay projections, checkpoint signals and judgment filing.
 
     红线清单（3 条）： MUST answer a fact no session chain owns as unowned. MUST answer
     the projection and the window the session registered, never one the plugin
     invents. MUST NOT fold a session whose registered window names no positive
     token window.
 
-type SessionRetention struct {
-	// Has unexported fields.
-}
-    SessionRetention is the effective event set of one agent session chain:
-    the committed facts a restart of the chain still reads back, the checkpoint
-    that states the material those facts belong to, and every fact the chain
-    committed at or past that checkpoint. The set is what the active log of the
-    chain keeps; an event outside it is one the chain already folded into the
-    state the checkpoint states, so the chain reads it back from its history and
-    never replays it from the log it keeps.
-
-    Nothing here guesses. The read dependencies are the ones the holders state
-    beside their material (never a payload read, never a judgment about how
-    old a fact is, never an inference from an unfinished task), the checkpoint
-    is the newest one the chain filed, and the facts at or past it are the
-    increment that checkpoint does not cover yet. A chain the storage holds no
-    checkpoint of keeps its whole log, because no state has been stated past
-    which a fact could be spared; a chain whose material names no dependency
-    keeps the checkpoint and its increment alone, rather than the whole history
-    behind it.
-
-func (s SessionRetention) Retains(key event.EventID) bool
-    Retains reports whether one committed fact of the chain stands in the
-    effective event set. The answer is for the facts of the chain the set
-    belongs to: a chain the storage holds no checkpoint of retains every fact of
-    its log.
+type SessionRetention = pkgcheckpoint.SessionRetention
+    SessionRetention describes the hot-log fact retention set bounded by a
+    session's newest checkpoint cut.
 
 type SettleDriver struct {
 	// Has unexported fields.
@@ -2299,10 +1569,6 @@ func (d *SettleDriver) ObserveCommit(ctx context.Context, id event.EventID) erro
     started. A fact that is not a terminal delivery fact is ignored in silence:
     those are not settles nobody drives, they are settles somebody already read.
     A failed read is reported back and never rolls the committed fact back.
-
-func (d *SettleDriver) Port() plugin.Port
-    Port reports the consumption this driver serves: one committed fact in, one
-    observation out. The observation is the follow-up turn the fact may fire.
 
 func (d *SettleDriver) Stop()
     Stop ends the driver: no further commit wakes the pump, the turn in flight

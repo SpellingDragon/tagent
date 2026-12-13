@@ -101,6 +101,11 @@ func (r *Run) commitFactCheckedScoped(ctx context.Context, evt event.Event, scop
 	}
 	session := sessionOf(evt)
 	addr := replayAddressOf(evt)
+	if evt.Type != event.TypeCheckpoint && addr.IsComplete() {
+		if err := r.ensureSessionRestored(ctx, addr); err != nil {
+			return "", err
+		}
+	}
 	r.flight.enterSession(addr)
 	defer r.flight.leaveSession(addr)
 	r.mu.Lock()
@@ -117,11 +122,11 @@ func (r *Run) commitFactCheckedScoped(ctx context.Context, evt event.Event, scop
 		r.reduceCommittedRepeat(ctx, held)
 		return evt.Key, nil
 	}
-	_, carried, err := r.chainRecord(ctx, evt)
+	_, carried, err := r.chainRecordScoped(ctx, evt, scope)
 	if err != nil {
 		return "", err
 	}
-	stored, chainHolds, err := r.chainRecord(ctx, evt)
+	stored, chainHolds, err := r.chainRecordScoped(ctx, evt, scope)
 	if err != nil {
 		return "", err
 	}
@@ -551,6 +556,10 @@ func (r *Run) persistFactOrdered(ctx context.Context, evt event.Event, stored le
 // naming no owning agent keep no durable record, so the live ledger is the only
 // order they state.
 func (r *Run) chainRecord(ctx context.Context, evt event.Event) (ledger.StoredEvent, bool, error) {
+	return r.chainRecordScoped(ctx, evt, durable.Scope{})
+}
+
+func (r *Run) chainRecordScoped(ctx context.Context, evt event.Event, scope durable.Scope) (ledger.StoredEvent, bool, error) {
 	r.mu.Lock()
 	tier := r.tier
 	r.mu.Unlock()
@@ -558,6 +567,17 @@ func (r *Run) chainRecord(ctx context.Context, evt event.Event) (ledger.StoredEv
 		return ledger.StoredEvent{}, false, nil
 	}
 	partition := memory.PartitionIDFromName(string(evt.Owner.AgentID))
+	resolved := scope
+	if resolved.IsZero() {
+		if evt.Owner.IsComplete() {
+			resolved = durable.Session(evt.Owner)
+		} else if evt.Owner.SessionID == "" {
+			resolved = durable.Framework()
+		}
+	}
+	if !resolved.IsZero() {
+		return tier.Segments.GetEventInScope(ctx, resolved, evt.Key, partition)
+	}
 	return tier.Segments.GetEventInPartition(ctx, evt.Key, partition)
 }
 
@@ -776,6 +796,7 @@ func (r *Run) refreshReplayWindows(agent event.AgentID, window FoldWindow) {
 // caller reads the sequence the request boundary presents without driving a
 // request.
 func (r *Run) ReplayEntries(session event.SessionID) ([]replay.ProjectionEntry, bool) {
+	_ = r.ensureSessionAddressRestored(context.Background(), event.Address{SessionID: session})
 	r.mu.Lock()
 	held, carried := r.replayOfSessionLocked(session)
 	r.mu.Unlock()
@@ -1246,11 +1267,6 @@ var (
 
 // Name returns the stable plugin name recorded in every observation gap.
 func (p observePlugin) Name() string { return "commit-observer" }
-
-// Port reports the fact->observation port this instance serves.
-func (p observePlugin) Port() plugin.Port {
-	return plugin.PortFactObservation
-}
 
 // Material declares what this observer reads, when it reads it and what a failed
 // reading leaves behind: one committed fact read after its commit, where a failed

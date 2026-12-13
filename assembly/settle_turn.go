@@ -319,12 +319,6 @@ func NewSettleDriver(
 // Name reports the stable name of this plugin instance.
 func (d *SettleDriver) Name() string { return "settle-driver" }
 
-// Port reports the consumption this driver serves: one committed fact in, one
-// observation out. The observation is the follow-up turn the fact may fire.
-func (d *SettleDriver) Port() plugin.Port {
-	return plugin.PortFactObservation
-}
-
 // Material declares what this driver reads, when it reads it and what a failed
 // reading leaves behind: one committed fact read after its commit, where a failed
 // observation keeps the follow-up turn owed on the mailbox account.

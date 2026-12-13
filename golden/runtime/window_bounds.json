@@ -53,6 +53,14 @@
       "numeric": []
     },
     {
+      "file": "runtime/checkpoint/quiet.go",
+      "numeric": []
+    },
+    {
+      "file": "runtime/checkpoint/cuts.go",
+      "numeric": []
+    },
+    {
       "file": "memory/ledger/journal_kv.go",
       "numeric": []
     }

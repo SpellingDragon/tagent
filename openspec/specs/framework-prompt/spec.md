@@ -25,26 +25,19 @@ ContextManager SHALL prepend a framework runtime description before the user-con
 
 ### Requirement: 环境块作为动态能力清单追加在请求末尾
 
-环境块 SHALL 由运行面在请求边界现算（`Run.environmentBlock`；插件注入端口是另一面，不承载该块）（含 agent/model/tools/skills/mcp/prompt_version 与开放任务行），SHALL 与运行时加载的技能正文合并为一条动态 system 段（`## Environment` 收尾），并作为请求**最后一条消息**追加（transcript 与收尾指令之后）：稳定内容（声明的 prompt 与声明的技能正文，各合并为一条 system 消息）在前，逐轮可变的内容收尾，服务端前缀缓存只截断末尾最小一段。模型家族的特殊 token 环绕 SHALL 由各 adapter 按惯例完成，框架 MUST NOT 自造标记、MUST NOT 以 user 消息冒充环境信息；adapter 的缓存重排（把 system 消息统一抽到最前）SHALL 关闭，否则末条动态段被抽走、前缀排序失效。工具面 SHALL 走原生 `Request.Tools` 字段（工具定义不进任何消息正文），其定义顺序 SHALL 经 `ToolOrder` 表达：随绑定发布的工具在前（名序），运行期后加载的工具在后（注册序）。环境块开关关闭时该段只含后加载技能正文或为空（行为=基线）。
+每次模型请求装配 SHALL 采用单一常驻布局：请求消息前部 MUST 仅按时间序承载历史会话投影与当轮已落定对话轨迹（及终轮收尾提示），系统提示词、当前可见声明与后加载技能正文、插件环境注入趟产出的环境块、以及包含可用工具与技能与外部服务清单和提示词版本与未结任务执行情况的运行环境节 SHALL 合并为最后一条系统角色消息追加在请求末尾 [C6] [C7] [C8]。配置声明面 MUST NOT 保留控制尾部环境段开关的布尔字段，严格配置解码遇到该已退役字段名时 MUST 具名拒绝 [C6]。模型适配器的系统消息前置重排 SHALL 保持关闭，使系统提示词热更新、技能可见面窄化或未结任务状态演进均不改变前部历史消息前缀字节 [C7]；原生工具声明 SHALL 继续通过请求顶层工具字段按稳定顺序传递；插件环境注入趟任一实例返回错误时 MUST 拒绝当次请求装配 [C8]。
 
-可见面 SHALL 以配置为上限：声明的 prompt 文件、技能文件与工具引用构成配置全集，agent 每请求可见的部分 SHALL 是它的子集，默认 SHALL 为全集（零行为基线）；`nil` 名单 SHALL 表示全集，空名单 SHALL 表示该类什么都不给，二者 SHALL 可区分。窄化 SHALL 属于当前发布代，发布换代后可见面回到全集。可见面 SHALL 可在运行期热变更（`ToolResources.SetVisible` 经 `Run.NarrowFace`），MUST NOT 重发布绑定，变更 SHALL 在下一请求边界生效；插件是后续的干预者，接缝即该入口。请求的 `Request.Tools`、`ToolOrder`、环境块的 tools/mcp/skills 三行、技能正文（固定段与动态段）与 capture 视图 SHALL 同源读取该可见面——模型 MUST NOT 看到本身调不到的名字，也 MUST NOT 读到一个清单未列出的正文。
+#### Scenario: 严格解码具名拒绝已下线的环境块开关字段
 
-#### Scenario: 末尾追加
+- **WHEN** 使用 `DecodeStrict` 加载包含 `environment_block` 键的配置文档或检查 `config.AgentSpec` 结构体字段
+- **THEN** `AgentSpec` 不含 `EnvironmentBlock` 字段，且 `DecodeStrict` 返回指明未知字段 `environment_block` 的错误（`TestAgentSpecOmitsEnvironmentBlockSwitch`、`TestStrictDecodeRejectsRemovedEnvironmentBlockField`）
 
-- **WHEN** 环境块开关打开且请求装配完成
-- **THEN** `Request.Messages` 最后一条 SHALL 为带标记的环境块
+#### Scenario: 提示词与技能热变更不扰动前部历史会话前缀
 
-#### Scenario: 清单完整
+- **WHEN** 会话连续执行多轮请求，中途热修改系统提示词文件并动态变更可见技能与工具集合
+- **THEN** 请求前部的历史会话投影消息字节保持恒定不变，系统提示词、可见技能正文与可用插件清单统一出现在末尾最后一条 `RoleSystem` 消息中（`TestRequestPrefixHoldsHistoryOnlyWhileTailCarriesPromptAndSkills`、`TestPromptAndSkillHotChangePreservesHistoryPrefixBytes`）
 
-- **WHEN** 环境块生成
-- **THEN** 其内容 SHALL 含 tools/skills/mcp 清单与 prompt_version 行
+#### Scenario: 尾部动态段携带未结任务执行情况与插件环境注入且失败闭锁
 
-#### Scenario: 前缀不受染
-
-- **WHEN** 检查任何前部消息
-- **THEN** 其中 SHALL NOT 出现环境块标记
-
-#### Scenario: 开关关闭
-
-- **WHEN** EnvironmentBlock 为假
-- **THEN** SHALL NOT 追加末尾环境消息
+- **WHEN** 运行中存在未结异步任务且挂载了 `EnvironmentInject` 插件（分别验证正常产出块与返回错误两种情形）
+- **THEN** 正常情形下末尾 `RoleSystem` 消息同时包含未结任务状态行与插件注入块；插件返回错误时请求装配立即失败且不发出残缺模型请求（`TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment`、`TestFailingEnvironmentInjectPluginRefusesRequestAssembly`）

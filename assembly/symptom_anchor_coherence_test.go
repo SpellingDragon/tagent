@@ -24,8 +24,10 @@ type symptomAnchorObserver struct {
 // Name returns the stable name of this instance.
 func (o *symptomAnchorObserver) Name() string { return o.name }
 
-// Port reports the port this instance serves.
-func (o *symptomAnchorObserver) Port() plugin.Port { return plugin.PortFactObservation }
+// Material reports the material declaration this instance serves.
+func (o *symptomAnchorObserver) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+}
 
 // ObserveCommit records one committed fact the observation pass dispatched.
 func (o *symptomAnchorObserver) ObserveCommit(_ context.Context, id event.EventID) error {

@@ -1231,11 +1231,6 @@ func (o *LeaseObserver) ObserveCommit(ctx context.Context, id event.EventID) err
     name; and the move itself is the lease's own rebuild, publication and
     installation, so a refused step installs no version.
 
-func (o *LeaseObserver) Port() plugin.Port
-    Port reports the consumption the observer serves: one committed fact in,
-    one observation out. The observation is the replacement the fact applies to
-    the lease.
-
 type Line struct {
 	// Schema is the record schema version the line was written with.
 	Schema SchemaVersion `json:"schema"`

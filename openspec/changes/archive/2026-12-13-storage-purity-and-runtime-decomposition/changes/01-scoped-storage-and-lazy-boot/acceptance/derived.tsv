@@ -1,0 +1,2 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+historyNavigation	会话 history.log 的已确认完整帧为唯一事实来源	fresh	locate	memory/ledger/session_navigation.go

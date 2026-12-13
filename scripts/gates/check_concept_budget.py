@@ -164,10 +164,8 @@ BASELINE = (
     ("struct-fields", "tool/subagent/subagent.go:Definition", 10),
     # Declaration 6f（声明面本体）：组织声明=入口/代理/引用/基线/MCP 服务器代际/原始文档，MCP 面随 mcp_servers 声明下沉各成一格，拆开会让声明面出现影子结构。
     ("struct-fields", "api/config/config.go:Declaration", 6),
-    # AgentSpec 22f（声明面本体）：单个 agent 的声明格＝核心（身份/模型/引用/任务策略/回合预算）＋请求预算两字段（context_window 容量唯一来源、max_tokens 输出限；导出是 YAML 解码前提，MUST NOT 退回未导出访问）＋折叠策略（compress_threshold/keep_recent_tasks）＋采样三字段（temperature/thinking_enabled/reasoning_effort）＋熔断一镜（max_calls_per_response，单响应调用量上限，人审挂起式）＋ max_tool_iterations/environment_block ＋ memory/meditation/file/exec 四个域段平铺在同一格；这些键与 max_tool_iterations 同模式，是声明字段不是影子结构。
-    # checkpoint-driven-retention 01.101 退役回放窗、摘要预算与长上下文三段声明字段
-    # （折叠分母直接是 context_window），棘轮随字段减少 25->22。
-    ("struct-fields", "api/config/config.go:AgentSpec", 22),
+    # AgentSpec 21f（声明面本体）：单个 agent 的声明格＝核心（身份/模型/引用/任务策略/回合预算）＋请求预算两字段（context_window 容量唯一来源、max_tokens 输出限；导出是 YAML 解码前提，MUST NOT 退回未导出访问）＋折叠策略（compress_threshold/keep_recent_tasks）＋采样三字段（temperature/thinking_enabled/reasoning_effort）＋熔断一镜（max_calls_per_response，单响应调用量上限，人审挂起式）＋ max_tool_iterations ＋ memory/meditation/file/exec 四个域段平铺在同一格；这些键与 max_tool_iterations 同模式，是声明字段不是影子结构。
+    ("struct-fields", "api/config/config.go:AgentSpec", 21),
     # MeditationSpec 6f：冥想运行声明本体，六个格分别是启用、节奏两格、提示、观察面与回流白名单，字段即声明形状。
     ("struct-fields", "api/config/config.go:MeditationSpec", 6),
     # event.ParsedMeta 9f（00.25 具名登记）：ParseEventMeta 的解析结果本体＝数据面，

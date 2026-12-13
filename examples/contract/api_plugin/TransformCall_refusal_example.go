@@ -16,9 +16,9 @@ type refusingTransform struct{}
 // Name reports the stable name of the element.
 func (refusingTransform) Name() string { return "refusing-transform" }
 
-// Port reports the call->call port the element serves.
-func (refusingTransform) Port() plugin.Port {
-	return plugin.PortCallTransform
+// Material reports the material declaration this element serves.
+func (refusingTransform) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallTransform, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // TransformCall refuses the call it was handed by answering an error.
@@ -33,9 +33,9 @@ type identityMover struct{}
 // Name reports the stable name of the element.
 func (identityMover) Name() string { return "identity-mover" }
 
-// Port reports the call->call port the element serves.
-func (identityMover) Port() plugin.Port {
-	return plugin.PortCallTransform
+// Material reports the material declaration this element serves.
+func (identityMover) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallTransform, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // TransformCall rewrites the CallID, which a transform is never allowed to move.

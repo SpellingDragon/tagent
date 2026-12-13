@@ -771,9 +771,9 @@ type govGrader struct {
 // Name reports the stable name of the risk face.
 func (g *govGrader) Name() string { return g.name }
 
-// Port reports the call->ruling port the risk face serves.
-func (g *govGrader) Port() plugin.Port {
-	return plugin.PortCallRuling
+// Material reports the call->ruling material declaration the risk face serves.
+func (g *govGrader) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // AssessRisk grades one tool call before its side effect runs.

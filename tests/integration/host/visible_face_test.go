@@ -46,9 +46,8 @@ func TestTheNarrowedFaceNarrowsEveryFace(t *testing.T) {
 		return entryFinalTurn("settled")
 	}}
 	spec := config.AgentSpec{
-		ID:               "agent-a",
-		Model:            "model-a",
-		EnvironmentBlock: true,
+		ID:    "agent-a",
+		Model: "model-a",
 		Files: []config.FileRef{
 			{Path: filepath.Join(root, "prompts", "system.md"), Kind: config.FileKindPrompt},
 			{Path: filepath.Join(root, "skills", "greet", "SKILL.md"), Kind: config.FileKindSkill},
@@ -128,9 +127,8 @@ func TestTheNarrowedFaceReachesTheNextRequest(t *testing.T) {
 	decl := &config.Declaration{
 		Entry: "agent-a",
 		Agents: []config.AgentSpec{{
-			ID:               "agent-a",
-			Model:            "model-a",
-			EnvironmentBlock: true,
+			ID:    "agent-a",
+			Model: "model-a",
 		}},
 	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{

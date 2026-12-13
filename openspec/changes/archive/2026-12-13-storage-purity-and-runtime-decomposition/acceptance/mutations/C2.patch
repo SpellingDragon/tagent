@@ -1,0 +1,12 @@
+--- a/memory/ledger/session_journal.go
++++ b/memory/ledger/session_journal.go
+@@ -1548,6 +1548,9 @@
+ 	}
+ 	if !info.IsDir() {
+ 		history.stated = true
++		if _, err := history.navigation.generation(); err != nil {
++			return nil, err
++		}
+ 	}
+ 	return history, nil
+ }

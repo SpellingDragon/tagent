@@ -1,0 +1,1367 @@
+{
+  "change": "storage-purity-and-runtime-decomposition",
+  "why": "消除基线 fd31b1fe 遗留的五组设计承诺与实际运行背离根因：按 durable.Scope 纯化存储读写并守护损坏历史日志零截断与冷启动惰性打开热 WAL、单轨收口 api/plugin.Material、将系统提示词与可用插件清单及未结任务执行情况和 EnvironmentInject 统一迁入请求尾部常驻动态上下文并下线 environment_block 开关、为混合检索 vectorLeg 补齐纯内存派生向量缓存、以及将压缩折叠与交付账本与检查点恢复三大子系统从 assembly/ 下沉且不抬升概念预算棘轮",
+  "symptom": {
+    "user_quotes": [
+      {
+        "id": "S1",
+        "quote": "会话物理目录已分家但读写与未答尾扫描仍跨全仓会话枚举，openSessionHistory 急切整文件读入且把中间帧损坏误当短尾截断，冷启动无条件打开全部休眠会话热 WAL"
+      },
+      {
+        "id": "S2",
+        "quote": "api/plugin.Instance 同时维持 Port() 与 Material() 两套契约读面，保留不必要的向后兼容双轨"
+      },
+      {
+        "id": "S3",
+        "quote": "上下文应在尾部注入动态上下文，动态上下文包括系统提示词、可用插件（tool、skill）、任务执行情况与环境注入块，前部仅保留历史会话前缀且下线 environment_block 开关"
+      },
+      {
+        "id": "S4",
+        "quote": "混合检索 vectorLeg 每次查询对全部不可变候选事件现算嵌入向量，缺少以事件存活身份为权威的纯派生内存缓存"
+      },
+      {
+        "id": "S5",
+        "quote": "组合根 assembly/ 堆叠压缩折叠、交付义务结算与检查点恢复三大领域引擎，需在零概念预算抬升下拆解下沉并完成全域契约同步"
+      }
+    ],
+    "anchor_test": {
+      "command": "go test ./assembly -run '^(TestColdBootSkipsDormantSessionWALsAndRestoresLazily|TestColdBootRecoversDirtySessionPastFrameworkCut)$' -count=1 -v",
+      "test_cases": [
+        "TestColdBootSkipsDormantSessionWALsAndRestoresLazily",
+        "TestColdBootRecoversDirtySessionPastFrameworkCut"
+      ],
+      "red_log": "acceptance/red/C4.txt"
+    },
+    "must_answer_no": {
+      "question": "若全部 15 个叶任务与收尾门禁全绿归档，单会话读写或冷启动是否仍可能跨范围扫描休眠/损坏兄弟会话、提示词与技能热更是否仍会改动请求前部历史会话前缀、或兼容双轨与概念棘轮是否仍会回潮？",
+      "answer": "不会——单会话读写与热索引扫描均受 durable.Scope 硬约束且冷启动按框架切点二元字节水位跳过静态休眠会话，请求前部仅承载历史对话投影而系统提示词与插件及任务状态统一常驻尾部 RoleSystem，Port() 与 environment_block 已物理删除并由严格解码与反射契约测试及 C1-C10 变异击杀闭锁。"
+    }
+  },
+  "architecture": {
+    "modules": [
+      {
+        "id": "api_config",
+        "path_prefix": "api/config",
+        "role": "严格配置解码与声明面契约"
+      },
+      {
+        "id": "api_plugin",
+        "path_prefix": "api/plugin",
+        "role": "插件单一 Material 契约与阶段分派"
+      },
+      {
+        "id": "memory_ledger",
+        "path_prefix": "memory/ledger",
+        "role": "按 Scope 隔离的热 WAL 与流式定点读历史归档"
+      },
+      {
+        "id": "memory_search",
+        "path_prefix": "memory/search",
+        "role": "混合检索与纯内存派生向量缓存"
+      },
+      {
+        "id": "memory_replay",
+        "path_prefix": "memory/replay",
+        "role": "回放折叠投影子包"
+      },
+      {
+        "id": "runtime_compress",
+        "path_prefix": "runtime/compress",
+        "role": "年龄折叠、摘要提炼与压缩检查点协调"
+      },
+      {
+        "id": "runtime_delivery",
+        "path_prefix": "runtime/delivery",
+        "role": "交付义务账本、重试与结算切片"
+      },
+      {
+        "id": "runtime_checkpoint",
+        "path_prefix": "runtime/checkpoint",
+        "role": "检查点切点水位、未答尾链与恢复切片编排"
+      },
+      {
+        "id": "runtime_agent",
+        "path_prefix": "runtime/agent",
+        "role": "请求装配布局与回合循环"
+      },
+      {
+        "id": "assembly",
+        "path_prefix": "assembly",
+        "role": "组合根薄接线、惰性会话恢复门与宿主生命周期"
+      }
+    ],
+    "allow_edges": [
+      {
+        "from": "assembly",
+        "to": "memory_ledger",
+        "reason": "组合根装配按 Scope 隔离的存储层"
+      },
+      {
+        "from": "assembly",
+        "to": "runtime_compress",
+        "reason": "组合根委托压缩折叠子系统"
+      },
+      {
+        "from": "assembly",
+        "to": "runtime_delivery",
+        "reason": "组合根委托交付结算子系统"
+      },
+      {
+        "from": "assembly",
+        "to": "runtime_checkpoint",
+        "reason": "组合根委托检查点恢复子系统"
+      },
+      {
+        "from": "assembly",
+        "to": "api_plugin",
+        "reason": "组合根按单一 Material 契约挂载插件管线"
+      }
+    ],
+    "forbidden_edges": [
+      {
+        "from": "api_config",
+        "to": "assembly",
+        "reason": "配置契约层严禁反向依赖组合根"
+      },
+      {
+        "from": "api_plugin",
+        "to": "assembly",
+        "reason": "插件契约层严禁反向依赖组合根"
+      },
+      {
+        "from": "memory_ledger",
+        "to": "assembly",
+        "reason": "底层存储层严禁反向依赖组合根"
+      },
+      {
+        "from": "memory_search",
+        "to": "assembly",
+        "reason": "检索层严禁反向依赖组合根"
+      },
+      {
+        "from": "memory_replay",
+        "to": "assembly",
+        "reason": "回放投影子包严禁反向依赖组合根"
+      },
+      {
+        "from": "runtime_compress",
+        "to": "assembly",
+        "reason": "下沉压缩子包严禁反向依赖组合根"
+      },
+      {
+        "from": "runtime_delivery",
+        "to": "assembly",
+        "reason": "下沉交付子包严禁反向依赖组合根"
+      },
+      {
+        "from": "runtime_checkpoint",
+        "to": "assembly",
+        "reason": "下沉检查点子包严禁反向依赖组合根"
+      }
+    ]
+  },
+  "dataflow": {
+    "before": [
+      "OpenTier -> os.ReadFile 整份 history.log + 中间损坏误截断；CommitFact/Fetch 跨全量会话盲扫；冷启动打开全部休眠会话 WAL",
+      "RequestAssembly -> 首部 RoleSystem 拼接动态重读提示词与技能（热更击穿历史前缀缓存） + environment_block 布尔开关双轨且缺任务状态与 InjectEnvironment",
+      "StoreSearcher.vectorLeg -> 每次查询全量重算候选事件嵌入向量；assembly/ 单包承载压缩、交付与检查点三大引擎"
+    ],
+    "after": [
+      "OpenTier(Scope) -> os.Stat 零读探测 + 流式帧偏移索引 ReadAt 点读（损坏零截断返 ErrArchiveCorrupt）；冷启动仅读 framework 切点与脏会话，休眠会话首次访问惰性恢复",
+      "RequestAssembly -> 前部仅保留历史会话投影，尾部单一常驻 RoleSystem 汇总提示词、可见技能、tools/skills/mcp 清单、未结任务与 InjectEnvironment（失败闭锁）",
+      "StoreSearcher.vectorLeg -> 按 (EventID, textSHA256) 复用纯内存派生向量缓存并随存活引用即时剔除；压缩、交付、检查点下沉独立子包且 assembly 净减 >=5500 行"
+    ]
+  },
+  "orchestration_spec": {
+    "purpose": "定义 `storage-purity-and-runtime-decomposition` 多级变更的顶层编排契约：启动门首日红证、域间解锁与并发隔离、概念与架构门禁守恒以及收尾双证据放行准则。",
+    "sections": [
+      {
+        "kind": "ADDED",
+        "requirements": [
+          {
+            "name": "首日直译红证先于生产实现落盘",
+            "statement": "编排者在修改任何非测试生产源码之前 SHALL 先将覆盖存储隔离与惰性启动、单一插件材料契约、尾部动态上下文注入、派生向量缓存及组合根解耦的首日必红测试锚落盘并采集真实失败日志，且 MUST 经承诺机判与独立语义审查放行后方可进入生产实施阶段。",
+            "scenarios": [
+              {
+                "name": "S5 生产零改动且红证可机判",
+                "when": "变更处于 S5 自审收口并准备进入 S6",
+                "then": "非 `_test.go` 的生产源码相对于基线 `fd31b1fe` SHALL 保持零改动",
+                "and": [
+                  "`acceptance/claims.tsv` 中的全部承诺锚 SHALL 真实运行失败并在 `acceptance/red/` 留有含 `FAIL` 标记的原始输出"
+                ]
+              }
+            ]
+          },
+          {
+            "name": "并发派发受传递闭包与单写白名单约束",
+            "statement": "编排者 SHALL 依据波次调度脚本计算的就绪集派发叶任务；仅当两个就绪叶的文件触碰集与包编译测试闭包互不冲突时方可并发执行，任何叶任务完成 MUST 经生命周期脚本在验证命令成功退出后登记入台账。",
+            "scenarios": [
+              {
+                "name": "跨域共享组合根串行解锁",
+                "when": "`05-assembly-subsystem-extraction` 尚未满足 `01-scoped-storage-and-lazy-boot` 与 `03-tail-dynamic-context` 全部叶完成前置",
+                "then": "调度器 SHALL NOT 解锁 `05` 域下任何子系统搬迁叶，防止语义修改与文件迁移同场冲突"
+              }
+            ]
+          },
+          {
+            "name": "架构棘轮与收尾双证据守恒",
+            "statement": "全变更实施完成进入收尾阶段时，全仓门禁套件 SHALL 成功退出，架构策略登记的新增概念上限与导出接口上限 MUST NOT 上调，且承诺登记表每条记录 MUST 同时具备首日红日志与非测试代码变异击杀凭据。",
+            "scenarios": [
+              {
+                "name": "收尾门禁与变异击杀全绿",
+                "when": "全部六个二级子域叶任务完成并进入 F2 与 F3 验收",
+                "then": "`validate.sh review`、`validate.sh witness`、`validate.sh comments`、`validate.sh closure`、`validate.sh claims f`、`validate.sh verify f` 与 `bash scripts/lint.sh` SHALL 全部退出 0"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "contracts": [
+    {
+      "id": "C1",
+      "kind": "MUST",
+      "capability": "log-archival",
+      "domain": "01-scoped-storage-and-lazy-boot",
+      "title": "历史日志中间损坏零截断与流式定点读",
+      "when": "某会话 history.log 中间帧发生字节翻转后通过 OpenTier 或按身份点读触及该会话历史",
+      "then": "返回包装 ErrArchiveCorrupt 的错误且磁盘原始字节零截断",
+      "witness": "test",
+      "leaf": "01-scoped-storage-and-lazy-boot#01.101",
+      "test": "TestHistoryMiddleCorruptionPreservesBytesAndRefuses",
+      "command": "go test ./memory/ledger -run '^(TestHistoryOpenReadsZeroBytesAndStreamsPointRead|TestHistoryMiddleCorruptionPreservesBytesAndRefuses)$' -count=1 -v",
+      "red_log": "acceptance/red/C1.txt",
+      "mutation": "acceptance/mutations/C1.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C2",
+      "kind": "MUST",
+      "capability": "log-archival",
+      "domain": "01-scoped-storage-and-lazy-boot",
+      "title": "历史日志范围打开零读与流式定点读",
+      "when": "打开已存在 history.log 的会话范围并执行单条历史事件按身份点读",
+      "then": "打开阶段对 history.log 读取字节为 0，点读按帧偏移定点读取而不驻留整份文件切片",
+      "witness": "test",
+      "leaf": "01-scoped-storage-and-lazy-boot#01.101",
+      "test": "TestHistoryOpenReadsZeroBytesAndStreamsPointRead",
+      "command": "go test ./memory/ledger -run '^(TestHistoryOpenReadsZeroBytesAndStreamsPointRead|TestHistoryMiddleCorruptionPreservesBytesAndRefuses)$' -count=1 -v",
+      "red_log": "acceptance/red/C2.txt",
+      "mutation": "acceptance/mutations/C2.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C3",
+      "kind": "MUST",
+      "capability": "event-segment-store",
+      "domain": "01-scoped-storage-and-lazy-boot",
+      "title": "单会话读写与热索引尾扫描范围隔离",
+      "when": "存在休眠及历史损坏兄弟会话时，活跃会话提交新事件并执行未答尾扫描",
+      "then": "操作成功完成且对全部兄弟会话目录的热日志与历史日志读取次数均为 0",
+      "witness": "test",
+      "leaf": "01-scoped-storage-and-lazy-boot#01.102",
+      "test": "TestScopedCommitAndUnansweredTailTouchZeroSiblings",
+      "command": "go test ./memory/ledger ./assembly -run '^(TestScopedCommitAndUnansweredTailTouchZeroSiblings|TestScopedWriteIsolatesCorruptSiblingHistory)$' -count=1 -v",
+      "red_log": "acceptance/red/C3.txt",
+      "mutation": "acceptance/mutations/C3.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C4",
+      "kind": "MUST",
+      "capability": "bounded-recovery",
+      "domain": "01-scoped-storage-and-lazy-boot",
+      "title": "冷启动按框架切点水位惰性打开休眠会话热日志",
+      "when": "多会话落盘框架检查点后冷启动且未访问静态休眠会话，或存在切点后追加的脏会话",
+      "then": "静态休眠会话冷启动零打开且首次访问按需恢复，脏会话启动即恢复切点后增量",
+      "witness": "test",
+      "leaf": "01-scoped-storage-and-lazy-boot#01.103",
+      "test": "TestColdBootSkipsDormantSessionWALsAndRestoresLazily",
+      "command": "go test ./assembly -run '^(TestColdBootSkipsDormantSessionWALsAndRestoresLazily|TestColdBootRecoversDirtySessionPastFrameworkCut)$' -count=1 -v",
+      "red_log": "acceptance/red/C4.txt",
+      "mutation": "acceptance/mutations/C4.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C5",
+      "kind": "MUST",
+      "capability": "session-checkpoint-material",
+      "domain": "02-plugin-material-convergence",
+      "title": "插件实例契约单轨收敛至材料声明",
+      "when": "检查 plugin.Instance 方法集并经 NewFlow 装配全体插件或传入越界策略",
+      "then": "Instance 仅含 Name 与 Material 且无 Port 方法，非法材料被 NewFlow 具名拒绝",
+      "witness": "test",
+      "leaf": "02-plugin-material-convergence#02.201",
+      "test": "TestInstanceContractConvergesOnSingleMaterialFace",
+      "command": "go test ./api/plugin -run '^(TestInstanceContractConvergesOnSingleMaterialFace|TestNewFlowRefusesUndeclaredMaterialStrategies)$' -count=1 -v",
+      "red_log": "acceptance/red/C5.txt",
+      "mutation": "acceptance/mutations/C5.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C6",
+      "kind": "MUST-NOT",
+      "capability": "framework-prompt",
+      "domain": "03-tail-dynamic-context",
+      "title": "严格解码具名拒绝已下线的环境块开关字段",
+      "when": "使用 DecodeStrict 加载含 environment_block 的配置或检查 config.AgentSpec 字段",
+      "then": "AgentSpec 不含 EnvironmentBlock 字段且 DecodeStrict 具名拒绝未知字段 environment_block",
+      "witness": "test",
+      "leaf": "03-tail-dynamic-context#03.301",
+      "test": "TestStrictDecodeRejectsRemovedEnvironmentBlockField",
+      "command": "go test ./api/config -run '^(TestAgentSpecOmitsEnvironmentBlockSwitch|TestStrictDecodeRejectsRemovedEnvironmentBlockField)$' -count=1 -v",
+      "red_log": "acceptance/red/C6.txt",
+      "mutation": "acceptance/mutations/C6.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C7",
+      "kind": "MUST",
+      "capability": "framework-prompt",
+      "domain": "03-tail-dynamic-context",
+      "title": "提示词与技能热变更不扰动前部历史会话前缀",
+      "when": "连续执行多轮请求并在中途热修改系统提示词文件与可见技能工具集合",
+      "then": "请求前部历史会话投影消息字节恒定不变，提示词与技能及插件清单统一落在末尾 RoleSystem",
+      "witness": "test",
+      "leaf": "03-tail-dynamic-context#03.302",
+      "test": "TestPromptAndSkillHotChangePreservesHistoryPrefixBytes",
+      "command": "go test ./assembly -run '^(TestRequestPrefixHoldsHistoryOnlyWhileTailCarriesPromptAndSkills|TestPromptAndSkillHotChangePreservesHistoryPrefixBytes)$' -count=1 -v",
+      "red_log": "acceptance/red/C7.txt",
+      "mutation": "acceptance/mutations/C7.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C8",
+      "kind": "MUST",
+      "capability": "framework-prompt",
+      "domain": "03-tail-dynamic-context",
+      "title": "尾部动态段携带未结任务执行情况与插件环境注入且失败闭锁",
+      "when": "运行中存在未结异步任务且挂载 EnvironmentInject 插件（正常返回与报错两种情形）",
+      "then": "正常时末尾 RoleSystem 同时含未结任务与插件注入块，插件报错时立即拒绝当次请求装配",
+      "witness": "test",
+      "leaf": "03-tail-dynamic-context#03.303",
+      "test": "TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment",
+      "command": "go test ./assembly ./tests/integration/acceptance -run '^(TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment|TestFailingEnvironmentInjectPluginRefusesRequestAssembly|TestScenario13ContextClosedSet)$' -count=1 -v",
+      "red_log": "acceptance/red/C8.txt",
+      "mutation": "acceptance/mutations/C8.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C9",
+      "kind": "MUST",
+      "capability": "recall-hybrid-fusion",
+      "domain": "04-derived-vector-recall",
+      "title": "向量检索支路对存活不可变事件复用纯派生内存缓存",
+      "when": "对持有不可变历史事件的存储源连续发起混合检索并追加新事件",
+      "then": "已缓存历史事件零重复调用 Embed，仅查询词与新事件调用嵌入且排序与全量现算一致",
+      "witness": "test",
+      "leaf": "04-derived-vector-recall#04.401",
+      "test": "TestVectorLegCachesImmutableCandidateEmbeddingsAcrossQueries",
+      "command": "go test ./memory/search -run '^(TestVectorLegCachesImmutableCandidateEmbeddingsAcrossQueries|TestVectorLegDegradesCleanlyWhenEmbedderFails)$' -count=1 -v",
+      "red_log": "acceptance/red/C9.txt",
+      "mutation": "acceptance/mutations/C9.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C10",
+      "kind": "MUST",
+      "capability": "architecture-guardrails",
+      "domain": "05-assembly-subsystem-extraction",
+      "title": "组合根仅保留装配接线并将领域引擎下沉至内聚子包",
+      "when": "完成压缩折叠、交付义务与检查点三大子包下沉并运行真实装配与架构概念门禁",
+      "then": "三大一方子包承载引擎实现，assembly 非测试代码净减不少于 5500 行且架构与概念预算门全绿",
+      "witness": "test",
+      "leaf": "05-assembly-subsystem-extraction#05.503",
+      "test": "TestExtractedCheckpointSubsystemSlimsCompositionRootUnderRatchet",
+      "command": "go test ./assembly -run '^(TestExtractedCheckpointSubsystemSlimsCompositionRootUnderRatchet|TestExtractedCheckpointSubsystemRefusesCorruptCheckpointCut)$' -count=1 -v",
+      "red_log": "acceptance/red/C10.txt",
+      "mutation": "acceptance/mutations/C10.patch",
+      "require": "-",
+      "forbid": "-"
+    }
+  ],
+  "domains": [
+    {
+      "id": "01-scoped-storage-and-lazy-boot",
+      "milestone": "M1: 存储范围纯化、历史流式定点读与冷启动惰性打开热 WAL",
+      "responsibility": "按 durable.Scope 隔离存储读写与热索引尾扫描、流式定点读历史且中间损坏零截断、冷启动按框架切点水位跳过静态休眠会话 WAL",
+      "depends_on": [],
+      "interface": "memory/ledger.OpenTier / FileSegmentStore.CommitFact / assembly.Assemble",
+      "forbidden": "禁止跨会话范围盲扫兄弟会话日志、禁止在中间帧损坏时截断 history.log、禁止 memory/ledger 反向导入 assembly",
+      "capability": "bounded-recovery",
+      "design_notes": "openSessionHistory 仅 os.Stat 探测存在性，historyNavigation 流式构建帧偏移索引并通过 ReadAt 定点读帧；冷启动按框架切点二元字节水位跳过静态休眠会话。",
+      "derived": [
+        {
+          "structure": "historyNavigation",
+          "authority": "会话 history.log 的已确认完整帧为唯一事实来源",
+          "invalidated_by": "fresh",
+          "rebuilt_by": "locate",
+          "evidence_file": "memory/ledger/session_navigation.go"
+        }
+      ],
+      "specs": {
+        "log-archival": {
+          "sections": [
+            {
+              "kind": "ADDED",
+              "requirements": [
+                {
+                  "name": "历史日志中间损坏零截断与流式定点读 [C1] [C2]",
+                  "statement": "会话范围打开时 SHALL 仅通过元数据检查确认历史日志文件是否存在而不读取文件内容；历史定位与按身份读取 SHALL 通过流式帧偏移索引与定点区间读取获取目标记录而不驻留整份历史文件字节；当历史日志存在帧校验损坏时，系统 MUST 保持磁盘原始字节不变并具名返回归档损坏错误，仅在前缀帧全部完好且末尾残留未完成短尾并持有写权时方可截断短尾。",
+                  "scenarios": [
+                    {
+                      "name": "中间帧损坏保留原字节并具名拒绝",
+                      "when": "某会话 `history.log` 中间帧发生字节翻转且其后仍存完好帧，随后通过 `OpenTier` 或按身份读取触及该会话历史",
+                      "then": "调用 MUST 返回包装 `ErrArchiveCorrupt` 的错误，且磁盘上 `history.log` 的文件大小与全部原始字节保持不变（`TestHistoryMiddleCorruptionPreservesBytesAndRefuses`）"
+                    },
+                    {
+                      "name": "范围打开零读历史且点读定点读取",
+                      "when": "打开已存在 `history.log` 的会话范围并执行单条历史事件按身份点读",
+                      "then": "打开范围阶段对 `history.log` 的内容读取字节数为 0，点读仅按帧偏移读取目标帧而不驻留整份历史文件切片（`TestHistoryOpenReadsZeroBytesAndStreamsPointRead`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "event-segment-store": {
+          "sections": [
+            {
+              "kind": "ADDED",
+              "requirements": [
+                {
+                  "name": "单会话读写与热索引尾扫描范围隔离 [C3]",
+                  "statement": "携带显式会话范围的事件提交判重、导航修复、按身份读取与单会话热索引尾扫描 SHALL 严格只访问目标会话范围，MUST NOT 打开或读取任何其他兄弟会话范围的热日志或历史日志。",
+                  "scenarios": [
+                    {
+                      "name": "活跃会话写入与尾扫描零触碰兄弟会话且隔离损坏兄弟",
+                      "when": "仓内存在多个休眠兄弟会话（其中某一兄弟会话的 `history.log` 中间帧已损坏），活跃会话经真实存储与运行入口提交新事件并执行未答尾扫描",
+                      "then": "操作 MUST 成功完成，且对全部兄弟会话目录的热日志与历史日志内容读取次数均为 0（`TestScopedCommitAndUnansweredTailTouchZeroSiblings`、`TestScopedWriteIsolatesCorruptSiblingHistory`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "bounded-recovery": {
+          "sections": [
+            {
+              "kind": "ADDED",
+              "requirements": [
+                {
+                  "name": "冷启动按框架切点水位惰性打开休眠会话热日志 [C4]",
+                  "statement": "正常冷启动恢复期间，系统 SHALL 先仅打开框架范围读取最新框架检查点，并仅对存在未结跨会话工作或热日志字节水位异于框架切点记录的会话打开热日志恢复增量；对其余静态休眠会话的热日志与全部会话的历史日志 MUST 保持零打开与零内容读取，直至该休眠会话首次被运行或查询入口按范围访问时按需打开并恢复其会话状态。",
+                  "scenarios": [
+                    {
+                      "name": "静态休眠会话冷启动零打开且首次访问惰性恢复",
+                      "when": "多会话干净关闭落盘框架检查点后重新冷启动，且启动期间未访问休眠会话",
+                      "then": "冷启动期间静态休眠会话的 `journal.log` 与全部 `history.log` 读取字节数均为 0，后续首次调用休眠会话时透明恢复其完整会话投影与历史可读性（`TestColdBootSkipsDormantSessionWALsAndRestoresLazily`）"
+                    },
+                    {
+                      "name": "框架切点后发生追加的脏会话启动即恢复",
+                      "when": "某会话在框架检查点落盘后又追加了新事实并发生非干净重启",
+                      "then": "冷启动检测到该会话 `journal.log` 字节水位变化并立即打开其热日志恢复切点后增量事实（`TestColdBootRecoversDirtySessionPastFrameworkCut`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "leaves": [
+        {
+          "id": "01.101",
+          "goal": "改造 openSessionHistory 为纯 os.Stat 零字节探测并守卫 walk.damage != nil 零截断返回 ErrArchiveCorrupt，将 session_navigation 改为流式帧偏移索引加 ReadAt 单帧定点读",
+          "symptom_ids": [
+            "S1"
+          ],
+          "depends_on": [],
+          "touches": [
+            "memory/ledger/config.go",
+            "memory/ledger/session_journal.go",
+            "memory/ledger/session_navigation.go",
+            "memory/ledger/session_navigation_test.go",
+            "memory/ledger/tier_facts.go"
+          ],
+          "verify": "go test ./memory/ledger -run '^(TestHistoryOpenReadsZeroBytesAndStreamsPointRead|TestHistoryMiddleCorruptionPreservesBytesAndRefuses)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestHistoryOpenReadsZeroBytesAndStreamsPointRead"
+            ],
+            "neg": [
+              "TestHistoryMiddleCorruptionPreservesBytesAndRefuses"
+            ],
+            "consumer": "memory/ledger/config.go#OpenTier"
+          },
+          "closure": {
+            "entry_file": "memory/ledger/config.go",
+            "entry_symbol": "OpenTier",
+            "e2e_anchor": "TestHistoryOpenReadsZeroBytesAndStreamsPointRead",
+            "failure_anchor": "TestHistoryMiddleCorruptionPreservesBytesAndRefuses",
+            "post_disk": "中间帧CRC损坏零截断保留磁盘原字节，仅纯短尾且持写权截尾",
+            "post_memory": "仅缓存帧偏移跨度元数据，不驻留整份history.log字节切片",
+            "post_retry": "损坏未修复前重读恒定返回ErrArchiveCorrupt，短尾截断后重试正常可读",
+            "recovery_anchor": "TestHistoryOpenReadsZeroBytesAndStreamsPointRead",
+            "derived": "historyNavigation"
+          }
+        },
+        {
+          "id": "01.102",
+          "goal": "为 ledger.Fetch 增补 Owner durable.Scope 并将 FileSegmentStore 判重、修复、点读与单会话热索引尾扫描及 unanswered_chain 彻底 Scope 化",
+          "symptom_ids": [
+            "S1"
+          ],
+          "depends_on": [
+            "01.101"
+          ],
+          "touches": [
+            "memory/ledger/atomic_store.go",
+            "memory/ledger/journal_kv.go",
+            "memory/ledger/kv_original_store.go",
+            "memory/ledger/rustviking_kv.go",
+            "memory/ledger/segment_store.go",
+            "memory/ledger/session_journal.go",
+            "assembly/unanswered_chain.go"
+          ],
+          "verify": "go test ./memory/ledger ./assembly -run '^(TestScopedCommitAndUnansweredTailTouchZeroSiblings|TestScopedWriteIsolatesCorruptSiblingHistory)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestScopedCommitAndUnansweredTailTouchZeroSiblings"
+            ],
+            "neg": [
+              "TestScopedWriteIsolatesCorruptSiblingHistory"
+            ],
+            "consumer": "memory/ledger/segment_store.go#CommitFact"
+          },
+          "closure": {
+            "entry_file": "memory/ledger/segment_store.go",
+            "entry_symbol": "CommitFact",
+            "e2e_anchor": "TestScopedCommitAndUnansweredTailTouchZeroSiblings",
+            "failure_anchor": "TestScopedWriteIsolatesCorruptSiblingHistory",
+            "post_disk": "单会话写失败只影响该会话范围，兄弟会话目录零打开零改动",
+            "post_memory": "失败批次不进读缓存与分区集，不污染兄弟会话视图",
+            "post_retry": "同身份重试幂等去重，损坏兄弟会话不阻塞目标会话重试",
+            "recovery_anchor": "TestScopedCommitAndUnansweredTailTouchZeroSiblings",
+            "derived": ""
+          }
+        },
+        {
+          "id": "01.103",
+          "goal": "在 framework 检查点记录已覆盖会话热 WAL 字节水位，实现冷启动跳过静态休眠会话热 WAL 打开并在首次会话访问时经幂等恢复门按需恢复",
+          "symptom_ids": [
+            "S1"
+          ],
+          "depends_on": [
+            "01.102"
+          ],
+          "touches": [
+            "assembly/checkpoint.go",
+            "assembly/invoke.go",
+            "assembly/lazy_session.go",
+            "assembly/lazy_session_test.go",
+            "assembly/run.go",
+            "assembly/run_test.go",
+            "memory/ledger/session_journal.go"
+          ],
+          "verify": "go test ./assembly -run '^(TestColdBootSkipsDormantSessionWALsAndRestoresLazily|TestColdBootRecoversDirtySessionPastFrameworkCut)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestColdBootSkipsDormantSessionWALsAndRestoresLazily"
+            ],
+            "neg": [
+              "TestColdBootRecoversDirtySessionPastFrameworkCut"
+            ],
+            "consumer": "assembly/run.go#Assemble"
+          },
+          "closure": {
+            "entry_file": "assembly/run.go",
+            "entry_symbol": "Assemble",
+            "e2e_anchor": "TestColdBootSkipsDormantSessionWALsAndRestoresLazily",
+            "failure_anchor": "TestColdBootRecoversDirtySessionPastFrameworkCut",
+            "post_disk": "冷启动只读framework范围与脏会话热WAL，静态休眠会话文件零打开零修改",
+            "post_memory": "未访问休眠会话不建内存投影槽，惰性恢复失败不发布半初始化槽位",
+            "post_retry": "首次访问失败后下次访问重新按会话切点加尾帧幂等恢复",
+            "recovery_anchor": "TestColdBootSkipsDormantSessionWALsAndRestoresLazily",
+            "derived": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-plugin-material-convergence",
+      "milestone": "M2: 插件 Material 单一契约收口与 Port() 双轨退役",
+      "responsibility": "将 api/plugin.Instance 收口为 Name() + Material() 单一契约，删除全仓生产插件及范例中的冗余 Port() 兼容双轨",
+      "depends_on": [],
+      "interface": "api/plugin.Instance / api/plugin.NewFlow / assembly.Boot",
+      "forbidden": "禁止保留 Port() 兼容读取分支或默认策略推导、禁止 api/plugin 反向依赖 assembly",
+      "capability": "session-checkpoint-material",
+      "design_notes": "删除 compatMaterialOf 与 materialDeclarer 双轨，使 NewFlow 唯一按 Material 声明校验读取端口、时机与失败策略。",
+      "specs": {
+        "session-checkpoint-material": {
+          "sections": [
+            {
+              "kind": "ADDED",
+              "requirements": [
+                {
+                  "name": "插件实例契约单轨收敛至材料声明 [C5]",
+                  "statement": "插件实例根接口 SHALL 仅由稳定名称与材料声明两项方法构成，管线装配与运行期分派 MUST 唯一读取实例声明的材料结构（读取端口、执行时机与失败策略），MUST NOT 保留端口兼容读法或默认回退推导。",
+                  "scenarios": [
+                    {
+                      "name": "实例接口不含旧端口方法且非法材料具名拒绝",
+                      "when": "检查 `plugin.Instance` 接口方法集并通过 `NewFlow` 装配全体内置与贡献插件或传入时机策略越界的材料声明",
+                      "then": "`plugin.Instance` 仅含 `Name` 与 `Material` 且全仓已挂载插件均无 `Port` 方法，非法材料声明被 `NewFlow` 具名拒绝（`TestInstanceContractConvergesOnSingleMaterialFace`、`TestNewFlowRefusesUndeclaredMaterialStrategies`、`TestAllMountedPluginsDeclareMaterialWithoutPortMethod`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "leaves": [
+        {
+          "id": "02.201",
+          "goal": "将 api/plugin.Instance 收口为 Name() 与 Material()，删除 compatMaterialOf 双轨并更新同包骨架断言与契约范例",
+          "symptom_ids": [
+            "S2"
+          ],
+          "depends_on": [],
+          "touches": [
+            "api/plugin/material.go",
+            "api/plugin/material_test.go",
+            "api/plugin/observe_duty.go",
+            "api/plugin/observe_duty_test.go",
+            "api/plugin/phases.go",
+            "api/plugin/phases_test.go",
+            "api/plugin/present_test.go",
+            "api/plugin/skeleton_assert.go",
+            "examples/contract/api_plugin/CompressTrigger_example.go",
+            "examples/contract/api_plugin/EnvironmentInject_example.go",
+            "examples/contract/api_plugin/FinalPresenter_example.go",
+            "examples/contract/api_plugin/Governor_example.go",
+            "examples/contract/api_plugin/Instance_example.go",
+            "examples/contract/api_plugin/PostCommitObserver_example.go",
+            "examples/contract/api_plugin/Presentation_example.go",
+            "examples/contract/api_plugin/RiskAssessor_example.go",
+            "examples/contract/api_plugin/RiskPolicy_example.go",
+            "examples/contract/api_plugin/TransformCall_example.go",
+            "examples/contract/api_plugin/TransformCall_refusal_example.go"
+          ],
+          "verify": "go test ./api/plugin -run '^(TestInstanceContractConvergesOnSingleMaterialFace|TestNewFlowRefusesUndeclaredMaterialStrategies)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestInstanceContractConvergesOnSingleMaterialFace"
+            ],
+            "neg": [
+              "TestNewFlowRefusesUndeclaredMaterialStrategies"
+            ],
+            "consumer": "api/plugin/material.go#NewFlow"
+          },
+          "closure": {
+            "entry_file": "api/plugin/material.go",
+            "entry_symbol": "NewFlow",
+            "e2e_anchor": "TestInstanceContractConvergesOnSingleMaterialFace",
+            "failure_anchor": "TestNewFlowRefusesUndeclaredMaterialStrategies",
+            "post_disk": "纯内存契约校验无磁盘写入",
+            "post_memory": "非法Material在NewFlow阶段整批拒绝，不产半成品Pipeline",
+            "post_retry": "修正Material声明后重新NewFlow确定性成功",
+            "recovery_anchor": "TestInstanceContractConvergesOnSingleMaterialFace",
+            "derived": ""
+          }
+        },
+        {
+          "id": "02.202",
+          "goal": "删除全仓生产插件及测试替身上的冗余 Port() 方法并通过 Boot 挂载目录校验",
+          "symptom_ids": [
+            "S2"
+          ],
+          "depends_on": [
+            "02.201"
+          ],
+          "touches": [
+            "features/evolution/governance/policy.go",
+            "features/evolution/governance/policy_test.go",
+            "features/evolution/governance/skeleton_assert.go",
+            "features/evolution/meditation/driver.go",
+            "features/evolution/meditation/skeleton_assert.go",
+            "features/rl/lease_observer.go",
+            "runtime/agent/final_round_planner.go",
+            "assembly/age_fold.go",
+            "assembly/compress_consumer.go",
+            "assembly/facts.go",
+            "assembly/host.go",
+            "assembly/host_tools.go",
+            "assembly/plugin_assembly_test.go",
+            "assembly/plugin_catalog_test.go",
+            "assembly/replay_window.go",
+            "assembly/settle_turn.go",
+            "assembly/skeleton_assert.go"
+          ],
+          "verify": "go test ./assembly ./features/rl ./features/evolution/governance ./features/evolution/meditation ./runtime/agent -run '^(TestAllMountedPluginsDeclareMaterialWithoutPortMethod|TestPluginCatalogRefusesUnknownPluginByName)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestAllMountedPluginsDeclareMaterialWithoutPortMethod"
+            ],
+            "neg": [
+              "TestPluginCatalogRefusesUnknownPluginByName"
+            ],
+            "consumer": "assembly/host.go#Boot"
+          },
+          "closure": {
+            "entry_file": "assembly/host.go",
+            "entry_symbol": "Boot",
+            "e2e_anchor": "TestAllMountedPluginsDeclareMaterialWithoutPortMethod",
+            "failure_anchor": "TestPluginCatalogRefusesUnknownPluginByName",
+            "post_disk": "插件挂载失败在Boot发布前中止，不污染配置事实链",
+            "post_memory": "未通过NewFlow校验的候选代不发布、不泄漏运行实例",
+            "post_retry": "修正插件配置后重试Boot正常挂载全体内置与贡献面",
+            "recovery_anchor": "TestAllMountedPluginsDeclareMaterialWithoutPortMethod",
+            "derived": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-tail-dynamic-context",
+      "milestone": "M3: 请求尾部动态上下文统一常驻注入与 environment_block 下线",
+      "responsibility": "零兼容移除 environment_block 开关，将系统提示词、可见技能正文、可用插件清单、未结任务执行情况与 Pipeline.InjectEnvironment 统一迁入请求尾部常驻 RoleSystem",
+      "depends_on": [
+        "02-plugin-material-convergence"
+      ],
+      "interface": "api/config.DecodeStrict / assembly.RequestSnapshots / api/plugin.Pipeline.InjectEnvironment",
+      "forbidden": "禁止在配置面保留 environment_block 开关、禁止动态提示词或技能变更扰动前部历史会话前缀、禁止吞掉 EnvironmentInject 错误",
+      "capability": "framework-prompt",
+      "design_notes": "请求前部仅保留历史会话投影与当轮已落定对话轨迹；动态上下文统一作为最后一条 RoleSystem 消息追加在请求末尾，保持模型适配器系统消息前置重排关闭。",
+      "specs": {
+        "framework-prompt": {
+          "sections": [
+            {
+              "kind": "MODIFIED",
+              "requirements": [
+                {
+                  "name": "环境块作为动态能力清单追加在请求末尾",
+                  "statement": "每次模型请求装配 SHALL 采用单一常驻布局：请求消息前部 MUST 仅按时间序承载历史会话投影与当轮已落定对话轨迹（及终轮收尾提示），系统提示词、当前可见声明与后加载技能正文、插件环境注入趟产出的环境块、以及包含可用工具与技能与外部服务清单和提示词版本与未结任务执行情况的运行环境节 SHALL 合并为最后一条系统角色消息追加在请求末尾 [C6] [C7] [C8]。配置声明面 MUST NOT 保留控制尾部环境段开关的布尔字段，严格配置解码遇到该已退役字段名时 MUST 具名拒绝 [C6]。模型适配器的系统消息前置重排 SHALL 保持关闭，使系统提示词热更新、技能可见面窄化或未结任务状态演进均不改变前部历史消息前缀字节 [C7]；原生工具声明 SHALL 继续通过请求顶层工具字段按稳定顺序传递；插件环境注入趟任一实例返回错误时 MUST 拒绝当次请求装配 [C8]。",
+                  "scenarios": [
+                    {
+                      "name": "严格解码具名拒绝已下线的环境块开关字段",
+                      "when": "使用 `DecodeStrict` 加载包含 `environment_block` 键的配置文档或检查 `config.AgentSpec` 结构体字段",
+                      "then": "`AgentSpec` 不含 `EnvironmentBlock` 字段，且 `DecodeStrict` 返回指明未知字段 `environment_block` 的错误（`TestAgentSpecOmitsEnvironmentBlockSwitch`、`TestStrictDecodeRejectsRemovedEnvironmentBlockField`）"
+                    },
+                    {
+                      "name": "提示词与技能热变更不扰动前部历史会话前缀",
+                      "when": "会话连续执行多轮请求，中途热修改系统提示词文件并动态变更可见技能与工具集合",
+                      "then": "请求前部的历史会话投影消息字节保持恒定不变，系统提示词、可见技能正文与可用插件清单统一出现在末尾最后一条 `RoleSystem` 消息中（`TestRequestPrefixHoldsHistoryOnlyWhileTailCarriesPromptAndSkills`、`TestPromptAndSkillHotChangePreservesHistoryPrefixBytes`）"
+                    },
+                    {
+                      "name": "尾部动态段携带未结任务执行情况与插件环境注入且失败闭锁",
+                      "when": "运行中存在未结异步任务且挂载了 `EnvironmentInject` 插件（分别验证正常产出块与返回错误两种情形）",
+                      "then": "正常情形下末尾 `RoleSystem` 消息同时包含未结任务状态行与插件注入块；插件返回错误时请求装配立即失败且不发出残缺模型请求（`TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment`、`TestFailingEnvironmentInjectPluginRefusesRequestAssembly`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "leaves": [
+        {
+          "id": "03.301",
+          "goal": "零兼容移除 config.AgentSpec.EnvironmentBlock 及解码、指纹、热重载比对与概念预算中的 environment_block 键",
+          "symptom_ids": [
+            "S3"
+          ],
+          "depends_on": [
+            "02-plugin-material-convergence#02.202"
+          ],
+          "touches": [
+            "api/config/config.go",
+            "api/config/decode.go",
+            "api/config/fingerprint.go",
+            "api/config/skeleton_assert.go",
+            "api/config/source_test.go",
+            "assembly/host_reload.go",
+            "scripts/gates/check_concept_budget.py"
+          ],
+          "verify": "go test ./api/config -run '^(TestAgentSpecOmitsEnvironmentBlockSwitch|TestStrictDecodeRejectsRemovedEnvironmentBlockField)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestAgentSpecOmitsEnvironmentBlockSwitch"
+            ],
+            "neg": [
+              "TestStrictDecodeRejectsRemovedEnvironmentBlockField"
+            ],
+            "consumer": "api/config/strict.go#DecodeStrict"
+          },
+          "closure": {
+            "entry_file": "api/config/strict.go",
+            "entry_symbol": "DecodeStrict",
+            "e2e_anchor": "TestAgentSpecOmitsEnvironmentBlockSwitch",
+            "failure_anchor": "TestStrictDecodeRejectsRemovedEnvironmentBlockField",
+            "post_disk": "解码失败不落盘任何配置事实",
+            "post_memory": "拒绝含environment_block的文档，不发布新配置代",
+            "post_retry": "移除废弃字段后重新加载即正常发布配置代",
+            "recovery_anchor": "TestAgentSpecOmitsEnvironmentBlockSwitch",
+            "derived": ""
+          }
+        },
+        {
+          "id": "03.302",
+          "goal": "将系统提示词、可见声明技能与已加载技能正文及可用 tools/skills/mcp 环境节迁入尾部常驻 DynamicSystem，令前部仅保留历史会话投影",
+          "symptom_ids": [
+            "S3"
+          ],
+          "depends_on": [
+            "03.301"
+          ],
+          "touches": [
+            "assembly/request.go",
+            "assembly/request_test.go",
+            "runtime/agent/request_assembly.go"
+          ],
+          "verify": "go test ./assembly -run '^(TestRequestPrefixHoldsHistoryOnlyWhileTailCarriesPromptAndSkills|TestPromptAndSkillHotChangePreservesHistoryPrefixBytes)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestRequestPrefixHoldsHistoryOnlyWhileTailCarriesPromptAndSkills"
+            ],
+            "neg": [
+              "TestPromptAndSkillHotChangePreservesHistoryPrefixBytes"
+            ],
+            "consumer": "assembly/request.go#RequestSnapshots"
+          },
+          "closure": {
+            "entry_file": "assembly/request.go",
+            "entry_symbol": "RequestSnapshots",
+            "e2e_anchor": "TestRequestPrefixHoldsHistoryOnlyWhileTailCarriesPromptAndSkills",
+            "failure_anchor": "TestPromptAndSkillHotChangePreservesHistoryPrefixBytes",
+            "post_disk": "提示词文件读失败时拒绝当次装配，不写入半截config_change事实",
+            "post_memory": "每次装配持有独立generationSnapshot，失败不污染Run常驻投影",
+            "post_retry": "文件恢复可读后下一请求边界重新组装完整尾部动态段",
+            "recovery_anchor": "TestRequestPrefixHoldsHistoryOnlyWhileTailCarriesPromptAndSkills",
+            "derived": ""
+          }
+        },
+        {
+          "id": "03.303",
+          "goal": "在尾部 Environment 重接未结任务执行情况并在 requestAssembly 生产接线 Pipeline.InjectEnvironment（失败闭锁），同步更新 scenarios.json S13 与集成测试",
+          "symptom_ids": [
+            "S3"
+          ],
+          "depends_on": [
+            "03.302"
+          ],
+          "touches": [
+            "assembly/request.go",
+            "assembly/run.go",
+            "golden/runtime/scenarios.json",
+            "tests/integration/acceptance/scenario_age_fixtures_test.go",
+            "tests/integration/acceptance/scenario_s04_test.go",
+            "tests/integration/acceptance/scenario_s11_test.go",
+            "tests/integration/acceptance/scenario_s13_test.go",
+            "tests/integration/capabilities/critical_calls_hold_through_formal_path_test.go",
+            "tests/integration/capabilities/formal_loop_enforces_policy_test.go",
+            "tests/integration/capabilities/governance_test.go",
+            "tests/integration/execution/plugin_phase_ordering_test.go",
+            "tests/integration/execution/unified_intake_test.go",
+            "tests/integration/history/event_integrity_test.go",
+            "tests/integration/host/environment_block_observation_test.go",
+            "tests/integration/host/event_integrity_harness_test.go",
+            "tests/integration/host/mapped_sequence_and_environment_block_test.go",
+            "tests/integration/host/presentation_provenance_test.go",
+            "tests/integration/host/projection_assembly_test.go",
+            "tests/integration/host/request_boundary_test.go",
+            "tests/integration/host/visible_face_test.go",
+            "tests/integration/inspection/observation_test.go",
+            "tests/integration/state/state_owns_pipeline_test.go"
+          ],
+          "verify": "go test ./assembly ./tests/integration/acceptance -run '^(TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment|TestFailingEnvironmentInjectPluginRefusesRequestAssembly|TestScenario13ContextClosedSet)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment"
+            ],
+            "neg": [
+              "TestFailingEnvironmentInjectPluginRefusesRequestAssembly"
+            ],
+            "consumer": "api/plugin/phases.go#InjectEnvironment"
+          },
+          "closure": {
+            "entry_file": "api/plugin/phases.go",
+            "entry_symbol": "InjectEnvironment",
+            "e2e_anchor": "TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment",
+            "failure_anchor": "TestFailingEnvironmentInjectPluginRefusesRequestAssembly",
+            "post_disk": "插件环境注入只读不写磁盘，失败不产模型输出事实",
+            "post_memory": "任一EnvironmentInject返回error即中止当次请求且不污染任务板",
+            "post_retry": "故障插件恢复或卸载后重试Invoke按最新任务板与插件集正常装配",
+            "recovery_anchor": "TestTailDynamicContextCarriesOpenTasksAndPluginEnvironment",
+            "derived": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-derived-vector-recall",
+      "milestone": "M4: 混合检索 vectorLeg 纯内存派生向量缓存",
+      "responsibility": "在 StoreSearcher 内建立以存活不可变事件引用和文本摘要为权威的纯内存派生向量缓存，消除重复查询全量重算并严守分区授权",
+      "depends_on": [],
+      "interface": "memory/search.NewStoreSearcher / StoreSearcher.Search",
+      "forbidden": "禁止落盘第二真相向量文件、禁止缓存 Embed 失败或空向量、禁止跨未授权分区泄露缓存向量",
+      "capability": "recall-hybrid-fusion",
+      "design_notes": "以 (EventID, textSHA256) 为键在内存复用已提交不可变事件向量；Search 入口按当前 source.Reference 存活集即时剔除失效项。",
+      "derived": [
+        {
+          "structure": "vectorEmbeddingCache",
+          "authority": "存储源持有的已提交不可变事件引用与原文为唯一真相",
+          "invalidated_by": "Search",
+          "rebuilt_by": "vectorLeg",
+          "evidence_file": "memory/search/store_searcher.go"
+        }
+      ],
+      "specs": {
+        "recall-hybrid-fusion": {
+          "sections": [
+            {
+              "kind": "ADDED",
+              "requirements": [
+                {
+                  "name": "向量检索支路对存活不可变事件复用纯派生内存缓存 [C9]",
+                  "statement": "混合检索的向量支路 SHALL 以存储源当前持有的事件引用与候选文本摘要作为唯一权威，在内存中缓存已计算事件的嵌入向量；在连续检索中对文本未变且仍存活的候选事件 MUST 直接复用缓存向量而不重复调用嵌入模型，当事件引用失效或文本摘要改变时 MUST 自动失效并按需重建，且 MUST NOT 建立独立持久化向量文件或泄露未授权分区事件。",
+                  "scenarios": [
+                    {
+                      "name": "重复查询复用已缓存候选向量且新事件增量计算",
+                      "when": "对持有若干不可变历史事件的存储源连续发起多次不同查询词的混合检索，并在两次检索之间追加新事件",
+                      "then": "已缓存的历史候选事件在后续检索中的嵌入调用次数为零，仅查询词与新追加事件触发嵌入调用，且召回排序结果与全量现算完全一致（`TestVectorLegCachesImmutableCandidateEmbeddingsAcrossQueries`）"
+                    },
+                    {
+                      "name": "引用撤回与文本变更自动失效且严守分区授权",
+                      "when": "某已缓存事件从存储引用集撤回或候选文本更新，或以受限授权分区集合发起检索",
+                      "then": "撤回事件从缓存剔除、文本变更事件重新计算向量，且未授权分区的已缓存事件绝不出现在检索结果中（`TestVectorLegEvictsWithdrawnReferencesAndRebuildsOnDigestChange`、`TestVectorLegRespectsPartitionAuthorizationOnCachedVectors`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "leaves": [
+        {
+          "id": "04.401",
+          "goal": "在 StoreSearcher 内实现并发安全的 (EventID, textSHA256) 纯内存派生向量缓存，保持 Embedder 故障关键词降级",
+          "symptom_ids": [
+            "S4"
+          ],
+          "depends_on": [],
+          "touches": [
+            "memory/search/store_searcher.go",
+            "memory/search/fusion_test.go"
+          ],
+          "verify": "go test ./memory/search -run '^(TestVectorLegCachesImmutableCandidateEmbeddingsAcrossQueries|TestVectorLegDegradesCleanlyWhenEmbedderFails)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestVectorLegCachesImmutableCandidateEmbeddingsAcrossQueries"
+            ],
+            "neg": [
+              "TestVectorLegDegradesCleanlyWhenEmbedderFails"
+            ],
+            "consumer": "memory/search/store_searcher.go#NewStoreSearcher"
+          },
+          "closure": {
+            "entry_file": "memory/search/store_searcher.go",
+            "entry_symbol": "NewStoreSearcher",
+            "e2e_anchor": "TestVectorLegCachesImmutableCandidateEmbeddingsAcrossQueries",
+            "failure_anchor": "TestVectorLegDegradesCleanlyWhenEmbedderFails",
+            "post_disk": "纯内存派生缓存零磁盘写入",
+            "post_memory": "Embed失败或空向量绝不写入缓存表，已持有健康条目不受污染",
+            "post_retry": "Embedder恢复后下次查询自动补算未命中条目并缓存",
+            "recovery_anchor": "TestVectorLegCachesImmutableCandidateEmbeddingsAcrossQueries",
+            "derived": "vectorEmbeddingCache"
+          }
+        },
+        {
+          "id": "04.402",
+          "goal": "补齐事件退出 source.Reference 时的缓存失效剔除、文本摘要变化重算与跨分区授权隔离校验",
+          "symptom_ids": [
+            "S4"
+          ],
+          "depends_on": [
+            "04.401"
+          ],
+          "touches": [
+            "memory/search/store_searcher.go",
+            "memory/search/fusion_test.go"
+          ],
+          "verify": "go test ./memory/search -run '^(TestVectorLegEvictsWithdrawnReferencesAndRebuildsOnDigestChange|TestVectorLegRespectsPartitionAuthorizationOnCachedVectors)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestVectorLegEvictsWithdrawnReferencesAndRebuildsOnDigestChange"
+            ],
+            "neg": [
+              "TestVectorLegRespectsPartitionAuthorizationOnCachedVectors"
+            ],
+            "consumer": "memory/search/store_searcher.go#Search"
+          },
+          "closure": {
+            "entry_file": "memory/search/store_searcher.go",
+            "entry_symbol": "Search",
+            "e2e_anchor": "TestVectorLegEvictsWithdrawnReferencesAndRebuildsOnDigestChange",
+            "failure_anchor": "TestVectorLegRespectsPartitionAuthorizationOnCachedVectors",
+            "post_disk": "纯内存失效剔除零磁盘写入",
+            "post_memory": "引用撤回即删键、摘要变化即覆写，内存与存活引用集一致",
+            "post_retry": "进程重启从空缓存按需透明重建，召回结果与重启前一致",
+            "recovery_anchor": "TestVectorLegEvictsWithdrawnReferencesAndRebuildsOnDigestChange",
+            "derived": "vectorEmbeddingCache"
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-assembly-subsystem-extraction",
+      "milestone": "M5: 组合根 assembly 三大子系统下沉与架构棘轮守恒",
+      "responsibility": "将压缩折叠、交付义务账本与检查点恢复三大领域引擎从 assembly/ 下沉至 memory/replay、runtime/compress、runtime/delivery 与 runtime/checkpoint，保持概念预算棘轮零抬升",
+      "depends_on": [
+        "01-scoped-storage-and-lazy-boot",
+        "03-tail-dynamic-context"
+      ],
+      "interface": "assembly.NewAgeFoldPlugin / assembly.HeldDeliveries / assembly.Assemble",
+      "forbidden": "禁止下沉子包反向依赖 assembly、禁止抬升概念预算棘轮上限（new <= 59, exported_interfaces <= 85）、禁止新建产品文件超过 500 行",
+      "capability": "architecture-guardrails",
+      "design_notes": "在 01 与 03 对 assembly 的语义修改全部稳定后执行纯行为保持下沉，并同步 golden/runtime/{architecture,durable_truth,window_bounds}.json 与竞态检查。",
+      "specs": {
+        "architecture-guardrails": {
+          "sections": [
+            {
+              "kind": "ADDED",
+              "requirements": [
+                {
+                  "name": "组合根仅保留装配接线并将领域引擎下沉至内聚子包 [C10]",
+                  "statement": "组合根包 SHALL 仅承担配置解析绑定、跨包依赖接线、生命周期启停与既有公共入口薄转发；年龄折叠与压缩协调、交付义务与结算账本、检查点与恢复协调三大领域引擎 MUST 下沉至独立注册的一方领域子包，各新建生产源文件行数 MUST 受结构上限约束，且下沉过程 MUST NOT 抬升概念预算棘轮上限或产生包依赖环。",
+                  "scenarios": [
+                    {
+                      "name": "三大子系统下沉后组合根显著瘦身且架构门禁全绿",
+                      "when": "完成压缩折叠、交付义务与检查点协调三大子包下沉并运行真实装配与架构概念门禁检查",
+                      "then": "`runtime/compress`、`runtime/delivery`、`runtime/checkpoint` 作为已登记一方包承载各自引擎实现，`assembly` 非测试生产代码较基线净减不少于 5500 行，新建产品 `.go` 文件均不超过 500 行，且架构策略、概念预算、持久真相与窗口边界门禁全部通过（`TestExtractedCompressionSubsystemPreservesAgeFoldAndGist`、`TestExtractedDeliverySubsystemPreservesHeldAndSettlementFlow`、`TestExtractedCheckpointSubsystemSlimsCompositionRootUnderRatchet`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "leaves": [
+        {
+          "id": "05.501",
+          "goal": "将年龄折叠、摘要提炼与压缩消费及压缩检查点切片从 assembly/ 下沉至 memory/replay 与 runtime/compress 并同步架构真源",
+          "symptom_ids": [
+            "S5"
+          ],
+          "depends_on": [
+            "01-scoped-storage-and-lazy-boot#01.103",
+            "03-tail-dynamic-context#03.303"
+          ],
+          "touches": [
+            "memory/replay/fold_view.go",
+            "runtime/compress/checkpoint.go",
+            "runtime/compress/consumer.go",
+            "runtime/compress/gist.go",
+            "runtime/compress/window.go",
+            "runtime/compress/window_test.go",
+            "assembly/age_fold.go",
+            "assembly/compress_checkpoint.go",
+            "assembly/compress_consumer.go",
+            "assembly/compress_mount.go",
+            "assembly/replay_window.go",
+            "assembly/run.go",
+            "assembly/summary_gist.go",
+            "golden/runtime/architecture.json",
+            "golden/runtime/durable_truth.json"
+          ],
+          "verify": "go test ./assembly ./memory/replay -run '^(TestExtractedCompressionSubsystemPreservesAgeFoldAndGist|TestExtractedCompressionRefusesInvalidFoldRequest)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestExtractedCompressionSubsystemPreservesAgeFoldAndGist"
+            ],
+            "neg": [
+              "TestExtractedCompressionRefusesInvalidFoldRequest"
+            ],
+            "consumer": "assembly/age_fold.go#NewAgeFoldPlugin"
+          },
+          "closure": {
+            "entry_file": "assembly/age_fold.go",
+            "entry_symbol": "NewAgeFoldPlugin",
+            "e2e_anchor": "TestExtractedCompressionSubsystemPreservesAgeFoldAndGist",
+            "failure_anchor": "TestExtractedCompressionRefusesInvalidFoldRequest",
+            "post_disk": "压缩触发失败不写入残缺压缩产物，原压缩请求事实保持待处理",
+            "post_memory": "折叠失败不覆写原ReplayProjection条目",
+            "post_retry": "下一轮触发按原未结压缩义务幂等重试收敛",
+            "recovery_anchor": "TestExtractedCompressionSubsystemPreservesAgeFoldAndGist",
+            "derived": ""
+          }
+        },
+        {
+          "id": "05.502",
+          "goal": "将交付义务账本、重试投递、挂起审批与交付检查点切片从 assembly/host_delivery*.go 下沉至 runtime/delivery 并同步架构真源",
+          "symptom_ids": [
+            "S5"
+          ],
+          "depends_on": [
+            "05.501"
+          ],
+          "touches": [
+            "runtime/delivery/checkpoint.go",
+            "runtime/delivery/dispatch.go",
+            "runtime/delivery/facts.go",
+            "runtime/delivery/facts_test.go",
+            "runtime/delivery/restore.go",
+            "runtime/delivery/retry.go",
+            "runtime/delivery/settlement.go",
+            "assembly/host.go",
+            "assembly/host_delivery.go",
+            "assembly/host_delivery_checkpoint.go",
+            "assembly/run.go",
+            "golden/runtime/architecture.json",
+            "golden/runtime/durable_truth.json"
+          ],
+          "verify": "go test ./assembly -run '^(TestExtractedDeliverySubsystemPreservesHeldAndSettlementFlow|TestExtractedDeliverySubsystemRefusesUnknownDeliveryByName)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestExtractedDeliverySubsystemPreservesHeldAndSettlementFlow"
+            ],
+            "neg": [
+              "TestExtractedDeliverySubsystemRefusesUnknownDeliveryByName"
+            ],
+            "consumer": "assembly/host_delivery.go#HeldDeliveries"
+          },
+          "closure": {
+            "entry_file": "assembly/host_delivery.go",
+            "entry_symbol": "HeldDeliveries",
+            "e2e_anchor": "TestExtractedDeliverySubsystemPreservesHeldAndSettlementFlow",
+            "failure_anchor": "TestExtractedDeliverySubsystemRefusesUnknownDeliveryByName",
+            "post_disk": "未知交付拒绝不落盘伪结算事实，真实结算单批落目标会话WAL",
+            "post_memory": "发送失败或挂起项保留在目标会话交付账中不丢失",
+            "post_retry": "重启或重试按交付身份幂等续投，已结算项不重发",
+            "recovery_anchor": "TestExtractedDeliverySubsystemPreservesHeldAndSettlementFlow",
+            "derived": ""
+          }
+        },
+        {
+          "id": "05.503",
+          "goal": "将检查点切点协调、未答尾链判定与输入任务治理切片编排下沉至 runtime/checkpoint，确保 assembly 净减 >=5500 行且概念棘轮不抬升",
+          "symptom_ids": [
+            "S5"
+          ],
+          "depends_on": [
+            "05.502"
+          ],
+          "touches": [
+            "runtime/checkpoint/anchored.go",
+            "runtime/checkpoint/chain.go",
+            "runtime/checkpoint/cuts.go",
+            "runtime/checkpoint/inputs.go",
+            "runtime/checkpoint/projection.go",
+            "runtime/checkpoint/quiet.go",
+            "runtime/checkpoint/quiet_test.go",
+            "runtime/checkpoint/replay.go",
+            "runtime/checkpoint/slices.go",
+            "assembly/checkpoint.go",
+            "assembly/checkpoint_inputs.go",
+            "assembly/governance_checkpoint.go",
+            "assembly/run.go",
+            "assembly/task_checkpoint.go",
+            "assembly/unanswered_chain.go",
+            "golden/runtime/architecture.json",
+            "golden/runtime/durable_truth.json",
+            "golden/runtime/window_bounds.json",
+            "scripts/gates/race_check.sh",
+            "scripts/gates/test_check_runtime_workflow.py"
+          ],
+          "verify": "go test ./assembly -run '^(TestExtractedCheckpointSubsystemSlimsCompositionRootUnderRatchet|TestExtractedCheckpointSubsystemRefusesCorruptCheckpointCut)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestExtractedCheckpointSubsystemSlimsCompositionRootUnderRatchet"
+            ],
+            "neg": [
+              "TestExtractedCheckpointSubsystemRefusesCorruptCheckpointCut"
+            ],
+            "consumer": "assembly/run.go#Assemble"
+          },
+          "closure": {
+            "entry_file": "assembly/run.go",
+            "entry_symbol": "Assemble",
+            "e2e_anchor": "TestExtractedCheckpointSubsystemSlimsCompositionRootUnderRatchet",
+            "failure_anchor": "TestExtractedCheckpointSubsystemRefusesCorruptCheckpointCut",
+            "post_disk": "损坏或不可读checkpoint切点具名拒绝且不覆写磁盘WAL",
+            "post_memory": "恢复失败中止Assemble，不发布半恢复Run实例",
+            "post_retry": "有效切点与尾帧重开恢复与拆分前字节级行为一致",
+            "recovery_anchor": "TestExtractedCheckpointSubsystemSlimsCompositionRootUnderRatchet",
+            "derived": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "06-coherence-and-contract-sync",
+      "milestone": "M6: 全域契约快照、权威文档同步与公共宿主端到端联合验收",
+      "responsibility": "刷新 Godoc API 快照与公开产品面基线、同步 EXTENSIONS/OPERATION/wiki 权威文档，并在公共宿主 Boot 入口完成五大问题域联合回归与全仓门禁验收",
+      "depends_on": [
+        "04-derived-vector-recall",
+        "05-assembly-subsystem-extraction"
+      ],
+      "interface": "assembly.Boot",
+      "forbidden": "禁止公开反射面残留已退役 Port 或 EnvironmentBlock、禁止文档增长突破 doc_budget 棘轮",
+      "capability": "symptom-anchors",
+      "design_notes": "汇聚 01-05 全部改造后刷新 docs/api 快照与产品表面基线，并通过 Boot 端到端验证冷启动零读休眠会话、历史损坏零截断、提示词热更保历史前缀与故障注入闭锁。",
+      "specs": {
+        "symptom-anchors": {
+          "sections": [
+            {
+              "kind": "ADDED",
+              "requirements": [
+                {
+                  "name": "存储纯化与尾部动态上下文联合症状锚",
+                  "statement": "系统 SHALL 提供经公共宿主启动入口驱动的端到端症状验证，在同一次生命周期内同时断言：冷启动不打开静态休眠会话热日志与历史日志、活跃会话写入与未答尾扫描不受中间损坏兄弟历史日志波及且损坏文件原字节不截断、系统提示词与技能热变更不改变模型请求前部的历史会话前缀而与未结任务状态及插件环境块一并落在请求尾部动态系统消息中、已下线的配置与插件兼容面在公开契约中彻底缺席。",
+                  "scenarios": [
+                    {
+                      "name": "公共宿主入口全链路直译症状联合通过且故障隔离",
+                      "when": "经 `Boot` 启动携带多个休眠兄弟会话（含中间帧损坏的兄弟 `history.log`）、`EnvironmentInject` 插件与异步任务的宿主，连续执行多轮对话并热修改提示词文件",
+                      "then": "冷启动对休眠会话零读取、活跃会话正常推进且历史前缀字节跨提示词热更保持不变、尾部动态消息完整包含提示词与可用插件清单与未结任务及插件环境块，而直接读取损坏兄弟历史具名返回 `ErrArchiveCorrupt` 且原文件字节未变（`TestEndToEndStorageIsolationLazyBootAndTailDynamicContext`、`TestEndToEndCorruptSiblingAndFailingInjectStayContained`、`TestPublicContractSurfaceAndGatesStayAligned`、`TestRemovedCompatFacesStayAbsentAcrossSurface`）"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "leaves": [
+        {
+          "id": "06.601",
+          "goal": "运行 gen_godoc.sh 刷新 docs/api/，同步 docs/EXTENSIONS.md、docs/OPERATION.md 与 wiki 并核验公开契约面与已退役兼容面",
+          "symptom_ids": [
+            "S2",
+            "S3",
+            "S5"
+          ],
+          "depends_on": [
+            "04-derived-vector-recall#04.402",
+            "05-assembly-subsystem-extraction#05.503"
+          ],
+          "touches": [
+            "docs/EXTENSIONS.md",
+            "docs/OPERATION.md",
+            "docs/api/github_com__SpellingDragon__tagent__api__config.md",
+            "docs/api/github_com__SpellingDragon__tagent__api__plugin.md",
+            "docs/api/github_com__SpellingDragon__tagent__assembly.md",
+            "docs/api/github_com__SpellingDragon__tagent__examples__contract__api_plugin.md",
+            "docs/api/github_com__SpellingDragon__tagent__features__evolution__governance.md",
+            "docs/api/github_com__SpellingDragon__tagent__features__evolution__meditation.md",
+            "docs/api/github_com__SpellingDragon__tagent__features__rl.md",
+            "docs/api/github_com__SpellingDragon__tagent__memory__ledger.md",
+            "docs/api/github_com__SpellingDragon__tagent__memory__replay.md",
+            "docs/api/github_com__SpellingDragon__tagent__memory__search.md",
+            "docs/api/github_com__SpellingDragon__tagent__runtime__agent.md",
+            "docs/api/github_com__SpellingDragon__tagent__runtime__checkpoint.md",
+            "docs/api/github_com__SpellingDragon__tagent__runtime__compress.md",
+            "docs/api/github_com__SpellingDragon__tagent__runtime__delivery.md",
+            "docs/api/index.md",
+            "docs/wiki/platform/org-hot-reload.md",
+            "scripts/gates/product_surface_baseline.json",
+            "assembly/symptom_anchor_coherence_test.go"
+          ],
+          "verify": "go test ./assembly -run '^(TestPublicContractSurfaceAndGatesStayAligned|TestRemovedCompatFacesStayAbsentAcrossSurface)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestPublicContractSurfaceAndGatesStayAligned"
+            ],
+            "neg": [
+              "TestRemovedCompatFacesStayAbsentAcrossSurface"
+            ],
+            "consumer": "assembly/host.go#Boot"
+          },
+          "closure": {
+            "entry_file": "assembly/host.go",
+            "entry_symbol": "Boot",
+            "e2e_anchor": "TestPublicContractSurfaceAndGatesStayAligned",
+            "failure_anchor": "TestRemovedCompatFacesStayAbsentAcrossSurface",
+            "post_disk": "无效配置或已下线字段在Boot前拒绝，不改写磁盘数据",
+            "post_memory": "已下线Port与EnvironmentBlock在公开反射面彻底缺席",
+            "post_retry": "合法声明下Boot与Reload稳定运行",
+            "recovery_anchor": "TestPublicContractSurfaceAndGatesStayAligned",
+            "derived": ""
+          }
+        },
+        {
+          "id": "06.602",
+          "goal": "完成五大问题域在公共 Boot 宿主入口上的端到端联合回归并跑通全仓门禁套件零错误",
+          "symptom_ids": [
+            "S1",
+            "S2",
+            "S3",
+            "S4",
+            "S5"
+          ],
+          "depends_on": [
+            "06.601"
+          ],
+          "touches": [
+            "assembly/prepare_test.go",
+            "assembly/symptom_anchor_coherence_test.go"
+          ],
+          "verify": "go test ./assembly -run '^(TestEndToEndStorageIsolationLazyBootAndTailDynamicContext|TestEndToEndCorruptSiblingAndFailingInjectStayContained)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestEndToEndStorageIsolationLazyBootAndTailDynamicContext"
+            ],
+            "neg": [
+              "TestEndToEndCorruptSiblingAndFailingInjectStayContained"
+            ],
+            "consumer": "assembly/host.go#Boot"
+          },
+          "closure": {
+            "entry_file": "assembly/host.go",
+            "entry_symbol": "Boot",
+            "e2e_anchor": "TestEndToEndStorageIsolationLazyBootAndTailDynamicContext",
+            "failure_anchor": "TestEndToEndCorruptSiblingAndFailingInjectStayContained",
+            "post_disk": "损坏兄弟history.log原字节零截断，活跃会话提交原子落自身WAL",
+            "post_memory": "休眠会话未访问不占投影槽，故障注入插件不污染会话前缀",
+            "post_retry": "重启后活跃会话从切点加尾帧一致恢复，休眠会话按需恢复",
+            "recovery_anchor": "TestEndToEndStorageIsolationLazyBootAndTailDynamicContext",
+            "derived": ""
+          }
+        }
+      ]
+    }
+  ],
+  "f_gates": {
+    "allowed_roots": [
+      "api",
+      "assembly",
+      "docs",
+      "examples",
+      "features",
+      "golden",
+      "memory",
+      "openspec",
+      "runtime",
+      "scripts",
+      "tests"
+    ],
+    "f1_command": "test -z \"$(git diff --name-only HEAD -- . ':!api' ':!assembly' ':!docs' ':!examples' ':!features' ':!golden' ':!memory' ':!openspec' ':!runtime' ':!scripts' ':!tests')\"",
+    "f2_command": "bash scripts/lint.sh && bash /Users/pengweiye/.qoder/skills/openspec-multilevel-planning-8b6edcb4/scripts/validate.sh review openspec/changes/storage-purity-and-runtime-decomposition && bash /Users/pengweiye/.qoder/skills/openspec-multilevel-planning-8b6edcb4/scripts/validate.sh witness openspec/changes/storage-purity-and-runtime-decomposition && bash /Users/pengweiye/.qoder/skills/openspec-multilevel-planning-8b6edcb4/scripts/validate.sh comments openspec/changes/storage-purity-and-runtime-decomposition --root /Users/pengweiye/Documents/codes/tagent-recovery-archive",
+    "f3_command": "bash /Users/pengweiye/.qoder/skills/openspec-multilevel-planning-8b6edcb4/scripts/validate.sh closure openspec/changes/storage-purity-and-runtime-decomposition && bash /Users/pengweiye/.qoder/skills/openspec-multilevel-planning-8b6edcb4/scripts/validate.sh claims openspec/changes/storage-purity-and-runtime-decomposition f && bash /Users/pengweiye/.qoder/skills/openspec-multilevel-planning-8b6edcb4/scripts/validate.sh verify openspec/changes/storage-purity-and-runtime-decomposition f",
+    "f4_command": "bash scripts/gates/check-openspec.sh && python3 scripts/gates/check_spec_hygiene.py && python3 scripts/gates/check_doc_budget.py"
+  }
+}

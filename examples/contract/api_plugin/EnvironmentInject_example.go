@@ -13,9 +13,9 @@ type environmentBlocks struct{}
 // Name reports the stable name of the element.
 func (environmentBlocks) Name() string { return "environment-blocks" }
 
-// Port reports the request->environment port the element serves.
-func (environmentBlocks) Port() plugin.Port {
-	return plugin.PortRequestEnvironment
+// Material reports the material declaration this element serves.
+func (environmentBlocks) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortRequestEnvironment, Timing: plugin.TimingRead, Failure: plugin.FailClosed}
 }
 
 // InjectEnvironment renders the environment material of one assembly: the clock and the
@@ -32,9 +32,9 @@ type silentEnvironment struct{}
 // Name reports the stable name of the element.
 func (silentEnvironment) Name() string { return "silent-environment" }
 
-// Port reports the request->environment port the element serves.
-func (silentEnvironment) Port() plugin.Port {
-	return plugin.PortRequestEnvironment
+// Material reports the material declaration this element serves.
+func (silentEnvironment) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortRequestEnvironment, Timing: plugin.TimingRead, Failure: plugin.FailClosed}
 }
 
 // InjectEnvironment answers no block and no error for the assembly it holds nothing for.

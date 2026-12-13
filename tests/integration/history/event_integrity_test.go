@@ -880,9 +880,9 @@ type handoverProbe struct {
 // Name returns the stable name of the probe.
 func (p *handoverProbe) Name() string { return "handover-probe" }
 
-// Port returns the single port the probe serves.
-func (p *handoverProbe) Port() plugin.Port {
-	return plugin.PortFactObservation
+// Material returns the single material declaration the probe serves.
+func (p *handoverProbe) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
 }
 
 // deliveryFactKeyPrefix opens the identity the delivery family mints for one

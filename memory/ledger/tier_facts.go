@@ -15,7 +15,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 
 	"github.com/SpellingDragon/tagent/api/durable"
 )
@@ -80,14 +79,10 @@ func (b boundFacts) Put(ctx context.Context, scope durable.Scope, key string, va
 // answers no pair of another range: the range's WAL is the one this read opens,
 // so a consumer that folds one range never pays the WALs of every session.
 func (b boundFacts) Scan(ctx context.Context, prefix string) (map[string][]byte, error) {
-	view, err := b.readRange(ctx)
-	if err != nil {
+	if err := b.scope.Validate(); err != nil {
 		return nil, err
 	}
-	if view == nil {
-		return map[string][]byte{}, nil
-	}
-	pairs, err := view.Read(ctx, Fetch{Prefix: prefix})
+	pairs, err := b.kv.Read(ctx, Fetch{Owner: b.scope, Prefix: prefix})
 	if err != nil {
 		return nil, err
 	}
@@ -102,14 +97,10 @@ func (b boundFacts) Scan(ctx context.Context, prefix string) (map[string][]byte,
 // holds one: a key another range holds is answered as absent, because this read
 // opens that one range's WAL and never the ranges beside it.
 func (b boundFacts) Get(ctx context.Context, key string) ([]byte, bool, error) {
-	view, err := b.readRange(ctx)
-	if err != nil || view == nil {
+	if err := b.scope.Validate(); err != nil {
 		return nil, false, err
 	}
-	if held, journal := view.(*journalKV); journal && !held.answersKey(key) {
-		return nil, false, nil
-	}
-	pairs, err := view.Read(ctx, Fetch{Key: key})
+	pairs, err := b.kv.Read(ctx, Fetch{Owner: b.scope, Key: key})
 	if err != nil || len(pairs) == 0 {
 		return nil, false, err
 	}
@@ -119,33 +110,6 @@ func (b boundFacts) Get(ctx context.Context, key string) ([]byte, bool, error) {
 // Sync completes the write barrier over everything staged so far.
 func (b boundFacts) Sync(ctx context.Context) error {
 	return b.kv.Commit(ctx, Batch{})
-}
-
-// readRange answers the store this face reads, and nil when its range holds no
-// WAL yet: the one range's own view of a storage root, and the engine itself
-// beside an engine that states no ranges.
-//   - The range's WAL is opened only when the storage root already holds one, so a
-//     read of a range no commit wrote files no WAL a later reader would take as one
-func (b boundFacts) readRange(ctx context.Context) (AtomicStore, error) {
-	if err := b.scope.Validate(); err != nil {
-		return nil, err
-	}
-	root, journal := b.kv.(*journalKV)
-	if !journal || !root.holdsRanges() {
-		return b.kv, nil
-	}
-	key, err := rangeKeyOfScope(b.scope)
-	if err != nil {
-		return nil, err
-	}
-	name := journalFileName
-	if key == frameworkRangeKey {
-		name = frameworkJournalFileName
-	}
-	if !rangeHoldsLog(filepath.Join(root.root, filepath.FromSlash(key)), name) {
-		return nil, nil
-	}
-	return root.rangeView(ctx, key)
 }
 
 // rangeKeyOfScope answers the directory one scope's WAL is filed in, the same

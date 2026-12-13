@@ -119,9 +119,9 @@ type observePlugin struct {
 // Name returns the stable plugin name recorded in every gap.
 func (p observePlugin) Name() string { return "observation" }
 
-// Port reports the fact->observation port this instance serves.
-func (p observePlugin) Port() plugin.Port {
-	return plugin.PortFactObservation
+// Material reports the fact->observation material declaration this instance serves.
+func (p observePlugin) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
 }
 
 // ObserveCommit delegates one committed fact to the wired observer.

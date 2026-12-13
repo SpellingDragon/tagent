@@ -231,9 +231,9 @@ type policyGrader struct {
 // Name returns the stable name of the test plugin.
 func (g *policyGrader) Name() string { return "policy-grader" }
 
-// Port returns the single port the test instance serves.
-func (g *policyGrader) Port() plugin.Port {
-	return plugin.PortCallRuling
+// Material returns the single material declaration the test instance serves.
+func (g *policyGrader) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // AssessRisk grades one tool call from the name it carries.
@@ -278,9 +278,9 @@ type policyObserver struct {
 // Name returns the stable name of the test plugin.
 func (o *policyObserver) Name() string { return o.name }
 
-// Port returns the single port the test instance serves.
-func (o *policyObserver) Port() plugin.Port {
-	return plugin.PortFactObservation
+// Material returns the single material declaration the test instance serves.
+func (o *policyObserver) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
 }
 
 // ObserveCommit fails the observation beside the plugin name and the fact.
@@ -297,9 +297,9 @@ type policyPresenter struct {
 // Name returns the stable name of the test plugin.
 func (p *policyPresenter) Name() string { return p.name }
 
-// Port returns the single port the test instance serves.
-func (p *policyPresenter) Port() plugin.Port {
-	return plugin.PortFactView
+// Material returns the single material declaration the test instance serves.
+func (p *policyPresenter) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactView, Timing: plugin.TimingPostCommit, Failure: plugin.ReportLoss}
 }
 
 // Present renders the presentation text of one committed fact.

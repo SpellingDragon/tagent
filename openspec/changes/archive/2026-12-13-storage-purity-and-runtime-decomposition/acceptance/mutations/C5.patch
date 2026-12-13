@@ -1,0 +1,12 @@
+--- a/api/plugin/phases.go
++++ b/api/plugin/phases.go
+@@ -389,6 +389,9 @@
+ // face runs and the assembly answers with the refusal instead of carrying a
+ // block it could not render.
+ func (p Pipeline) InjectEnvironment(ctx context.Context, request EnvironmentRequest) ([]string, error) {
++	if len(p.injects) >= 0 {
++		return nil, nil
++	}
+ 	var blocks []string
+ 	for _, face := range p.injects {
+ 		started := time.Now()

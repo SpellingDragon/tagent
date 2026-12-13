@@ -59,6 +59,67 @@ const (
 	rangeHexDigits = "0123456789abcdef"
 )
 
+// SessionRangeKey answers the storage range key one complete session address maps to.
+func SessionRangeKey(addr event.Address) string {
+	return sessionRangeKey(addr)
+}
+
+// StatSessionWatermarks inspects every session range directory under tier's root via
+// os.Stat alone, returning [2]int64{journalBytes, historyBytes} keyed by range key
+// without opening any WAL or reading file contents. Non-ranged engines answer nil, nil.
+func StatSessionWatermarks(tier *Tier) (map[string][2]int64, error) {
+	if tier == nil || tier.Store == nil {
+		return nil, nil
+	}
+	rootKV, ok := tier.Store.(*journalKV)
+	if !ok || !rootKV.holdsRanges() {
+		return nil, nil
+	}
+	marks := map[string][2]int64{}
+	agentsDir := filepath.Join(rootKV.root, sessionRangeDirName)
+	agents, err := os.ReadDir(agentsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return marks, nil
+		}
+		return nil, err
+	}
+	for _, agentEntry := range agents {
+		if !agentEntry.IsDir() {
+			continue
+		}
+		sessions, err := os.ReadDir(filepath.Join(agentsDir, agentEntry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, sessionEntry := range sessions {
+			if !sessionEntry.IsDir() {
+				continue
+			}
+			dir := filepath.Join(agentsDir, agentEntry.Name(), sessionEntry.Name())
+			jStat, err := os.Stat(filepath.Join(dir, journalFileName))
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, err
+			}
+			if jStat.IsDir() {
+				continue
+			}
+			var hBytes int64
+			if hStat, err := os.Stat(filepath.Join(dir, sessionHistoryFileName)); err == nil && !hStat.IsDir() {
+				hBytes = hStat.Size()
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			key := sessionRangeDirName + "/" + agentEntry.Name() + "/" + sessionEntry.Name()
+			marks[key] = [2]int64{jStat.Size(), hBytes}
+		}
+	}
+	return marks, nil
+}
+
 // sessionRangeKey answers the name one session's range is opened under: the directory
 // its WAL is filed in, relative to the storage root.
 func sessionRangeKey(addr event.Address) string {
@@ -215,6 +276,14 @@ func (k *journalKV) refreshSeat(ctx context.Context) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.seatStated = len(pairs) > 0
+	if len(pairs) > 0 {
+		var seat storeSeat
+		if json.Unmarshal(pairs[0].Value, &seat) == nil {
+			k.seatPartitions = append([]int(nil), seat.Partitions...)
+		}
+	} else {
+		k.seatPartitions = nil
+	}
 	return nil
 }
 
@@ -351,14 +420,173 @@ func rangeHoldsLog(dir, name string) bool {
 	return err == nil && !stat.IsDir()
 }
 
+// readRangeView answers the view of one named scope without enumerating sibling ranges
+// or creating a WAL directory when none exists on disk.
+func (k *journalKV) readRangeView(ctx context.Context, scope durable.Scope) (*journalKV, error) {
+	key, err := rangeKeyOfScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	return k.readRangeByKey(ctx, key)
+}
+
+// readRangeByKey answers the view of one range key without enumerating sibling ranges
+// or creating a WAL directory when none exists on disk.
+func (k *journalKV) readRangeByKey(ctx context.Context, key string) (*journalKV, error) {
+	if !k.holdsRanges() {
+		return k, nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed {
+		return nil, ErrReadAfterClose
+	}
+	if view, held := k.ranges[key]; held {
+		return view, nil
+	}
+	name := journalFileName
+	if key == frameworkRangeKey {
+		name = frameworkJournalFileName
+	}
+	if !rangeHoldsLog(filepath.Join(k.root, filepath.FromSlash(key)), name) {
+		return nil, nil
+	}
+	return k.openRangeLocked(ctx, key)
+}
+
+// EachHotIndexInRangeNewestFirstUntil streams the hot WAL index of one range key in
+// commit order without opening sibling session ranges.
+func EachHotIndexInRangeNewestFirstUntil(ctx context.Context, tier *Tier, rangeKey string, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error {
+	if tier == nil || tier.Segments == nil {
+		return nil
+	}
+	rootKV, ok := tier.Store.(*journalKV)
+	if !ok || !rootKV.holdsRanges() {
+		return tier.Segments.EachHotIndexNewestFirstUntil(ctx, visit)
+	}
+	view, err := rootKV.readRangeByKey(ctx, rangeKey)
+	if err != nil || view == nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	walked := map[event.EventID]struct{}{}
+	return view.eachHotNewestFirstOwnRange(ctx, func(rawKey string) (bool, error) {
+		partition, key, named := segmentIndexEntry(rawKey)
+		if !named {
+			return true, nil
+		}
+		if _, placed := walked[key]; placed {
+			return true, nil
+		}
+		pairs, err := view.readOwnRange(ctx, Fetch{Key: rawKey})
+		if err != nil {
+			return false, err
+		}
+		if len(pairs) == 0 {
+			return false, fmt.Errorf("%w: the commit order named %s and the store holds no value for it", ErrJournalCorrupt, rawKey)
+		}
+		value := pairs[0].Value
+		tier.Segments.indexWalkValueBytes.Add(int64(len(value)))
+		tier.Segments.indexWalkValueReads.Add(1)
+		position, named := indexPositionOf(partition, value)
+		if !named {
+			return true, nil
+		}
+		walked[key] = struct{}{}
+		tier.Segments.indexWalkVisits.Add(1)
+		return visit(key, position.partition, position.seq, position.typ, position.session)
+	})
+}
+
+// EachCommittedInRangeNewestFirst streams committed pairs of one range key newest first
+// without opening sibling session ranges.
+func EachCommittedInRangeNewestFirst(ctx context.Context, tier *Tier, rangeKey string, visit func(key string, value []byte) (bool, error)) error {
+	if tier == nil || tier.Store == nil {
+		return nil
+	}
+	rootKV, ok := tier.Store.(*journalKV)
+	if !ok || !rootKV.holdsRanges() {
+		if ordered, holds := tier.Store.(CommitOrder); holds {
+			return ordered.EachCommittedNewestFirst(ctx, visit)
+		}
+		return nil
+	}
+	view, err := rootKV.readRangeByKey(ctx, rangeKey)
+	if err != nil || view == nil {
+		return err
+	}
+	return view.eachCommittedNewestFirstOwnRangeValue(ctx, visit)
+}
+
+// GetEventInRange reads one committed event by identity and partition inside one named
+// range key without enumerating sibling session ranges.
+func GetEventInRange(ctx context.Context, tier *Tier, rangeKey string, key event.EventID, partition int) (StoredEvent, bool, error) {
+	if tier == nil || tier.Segments == nil {
+		return StoredEvent{}, false, nil
+	}
+	rootKV, ok := tier.Store.(*journalKV)
+	if !ok || !rootKV.holdsRanges() {
+		return tier.Segments.GetEventInPartition(ctx, key, partition)
+	}
+	view, err := rootKV.readRangeByKey(ctx, rangeKey)
+	if err != nil || view == nil {
+		return StoredEvent{}, false, err
+	}
+	idxPairs, err := view.readOwnRange(ctx, Fetch{Key: segmentIndexKey(partition, key)})
+	if err != nil || len(idxPairs) == 0 {
+		return StoredEvent{}, false, err
+	}
+	pos, named := indexPositionOf(partition, idxPairs[0].Value)
+	if !named {
+		return StoredEvent{}, false, nil
+	}
+	metaPairs, err := view.readOwnRange(ctx, Fetch{Key: windowMetaKey(pos.partition, pos.window)})
+	if err != nil || len(metaPairs) == 0 {
+		return StoredEvent{}, false, err
+	}
+	bodyPairs, err := view.readOwnRange(ctx, Fetch{Key: segmentBodyKey(pos)})
+	if err != nil {
+		return StoredEvent{}, false, err
+	}
+	if len(bodyPairs) == 0 {
+		return StoredEvent{}, false, fmt.Errorf("%w: %s", ErrSegmentBodyMissing, key)
+	}
+	return StoredEvent{
+		Key:         key,
+		PartitionID: pos.partition,
+		WindowTS:    pos.window,
+		Seq:         pos.seq,
+		Body:        append([]byte(nil), bodyPairs[0].Value...),
+	}, true, nil
+}
+
 // Read answers the pairs the fetch names across every range the root states: the root's
 // own log first, then the framework range, then each session's WAL in name order. A key
 // is answered from the one range that owns it, and a seat is answered as the aggregate
 // the ranges state, so a reader of the count sums the ranges instead of reading a value
-// one batch shared with every other range.
+// one batch shared with every other range. When fetch.Owner names one scope, only that
+// range is consulted.
 //   - A session range stating no seat answers none of its event family, so a family whose
 //     commit landed without its seat is not answered as half a fact
 func (k *journalKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
+	if !fetch.Owner.IsZero() {
+		if !k.holdsRanges() {
+			if err := fetch.Owner.Validate(); err != nil {
+				return nil, err
+			}
+			return k.readOwnRange(ctx, fetch)
+		}
+		view, err := k.readRangeView(ctx, fetch.Owner)
+		if err != nil || view == nil {
+			return nil, err
+		}
+		if fetch.Key != "" && fetch.Key != storeSeatKey && !view.answersKey(fetch.Key) {
+			return nil, nil
+		}
+		return view.readOwnRange(ctx, fetch)
+	}
 	if !k.holdsRanges() {
 		return k.readOwnRange(ctx, fetch)
 	}
@@ -416,14 +644,86 @@ func (k *journalKV) readKeyAcrossRanges(ctx context.Context, key string) ([]Pair
 	return out, nil
 }
 
-// answersKey reports whether this range answers one key it is asked for: a session range
-// stating no seat answers none of its event family, because the frame that family travels
-// in states the seat that publishes it.
+// statesHotKey reports whether any range answering key holds or withdraws it in its
+// active hot WAL, without reading any session history.log file.
+func (k *journalKV) statesHotKey(key string) bool {
+	if k == nil {
+		return false
+	}
+	if !k.holdsRanges() {
+		return k.statesHot(key)
+	}
+	views, err := k.rangeViews(context.Background())
+	if err != nil {
+		return false
+	}
+	for _, view := range views {
+		if !view.answersKey(key) {
+			continue
+		}
+		if view.statesHot(key) {
+			return true
+		}
+	}
+	return false
+}
+
 func (k *journalKV) answersKey(key string) bool {
 	if !k.rangeSession || !eventFamilyKey(key) {
 		return true
 	}
-	return k.publishesEvents()
+	if !k.publishesEvents() {
+		return false
+	}
+	return k.matchesSessionEventPartition(key)
+}
+
+// matchesSessionEventPartition checks whether an event-family key belongs to one of
+// the partitions stated by this session range's monotonic seat or active hot WAL.
+func (k *journalKV) matchesSessionEventPartition(key string) bool {
+	wantPrefixStr, _, ok := strings.Cut(key, ":")
+	if !ok {
+		return true
+	}
+	wantPart, partErr := strconv.Atoi(wantPrefixStr)
+	if partErr != nil {
+		return true
+	}
+	wantPrefix := wantPrefixStr + ":"
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if len(k.seatPartitions) > 0 {
+		for _, p := range k.seatPartitions {
+			if p == wantPart {
+				return true
+			}
+		}
+		return false
+	}
+	if k.history != nil && k.history.stated {
+		return true
+	}
+	if err := k.takeRangeHandlesLocked(context.Background()); err != nil {
+		return true
+	}
+	defer k.dropRangeHandlesLocked()
+	if k.log == nil {
+		return true
+	}
+	matched, err := k.log.keys(wantPrefix)
+	if err != nil || len(matched) > 0 {
+		return true
+	}
+	allHot, err := k.log.keys("")
+	if err != nil {
+		return true
+	}
+	for _, existing := range allHot {
+		if eventFamilyKey(existing) {
+			return false
+		}
+	}
+	return true
 }
 
 // rangeViews answers the root's own view beside every range it holds, in the order a read
@@ -797,6 +1097,25 @@ func (k *journalKV) eachHotCommittedNewestFirst(ctx context.Context, visit func(
 	return nil
 }
 
+// eachHotCommittedInScopeNewestFirst names each held key of the active WAL inside scope,
+// newest commit first, without opening sibling ranges or reading history logs.
+func (k *journalKV) eachHotCommittedInScopeNewestFirst(ctx context.Context, scope durable.Scope, visit func(key string) (bool, error)) error {
+	if scope.IsZero() {
+		return k.eachHotCommittedNewestFirst(ctx, visit)
+	}
+	if !k.holdsRanges() {
+		if err := scope.Validate(); err != nil {
+			return err
+		}
+		return k.eachHotNewestFirstOwnRange(ctx, visit)
+	}
+	view, err := k.readRangeView(ctx, scope)
+	if err != nil || view == nil {
+		return err
+	}
+	return view.eachHotNewestFirstOwnRange(ctx, visit)
+}
+
 // EachCommittedNewestFirstFrom names held keys from a commit through every range the root
 // states.
 func (k *journalKV) EachCommittedNewestFirstFrom(ctx context.Context, from int64, visit func(key string, value []byte) (bool, error)) error {
@@ -851,6 +1170,28 @@ func (k *journalKV) OrderLineEnd(ctx context.Context, key string) (int64, bool, 
 		}
 	}
 	return 0, false, nil
+}
+
+// EachStatementInScopeNewestFirst answers every committed statement of key inside scope,
+// newest first, or across every range when scope is zero.
+func (k *journalKV) EachStatementInScopeNewestFirst(ctx context.Context, scope durable.Scope, key string, visit func(value []byte, deleted bool) (bool, error)) error {
+	if scope.IsZero() {
+		return k.EachStatementNewestFirst(ctx, key, visit)
+	}
+	if !k.holdsRanges() {
+		if err := scope.Validate(); err != nil {
+			return err
+		}
+		return k.eachStatementNewestFirstOwnRange(ctx, key, visit)
+	}
+	view, err := k.readRangeView(ctx, scope)
+	if err != nil || view == nil {
+		return err
+	}
+	if !view.answersKey(key) {
+		return nil
+	}
+	return view.eachStatementNewestFirstOwnRange(ctx, key, visit)
 }
 
 // EachStatementNewestFirst answers every committed statement of one key across the ranges
@@ -1186,35 +1527,27 @@ type sessionHistory struct {
 	writeRights bool
 }
 
-// openSessionHistory opens the history log of one session range. The file the first
-// move out has not created yet is a history the range does not state, so the open
-// creates no file; a file that ends in a frame its writer did not finish, or in a
-// frame its checksum does not cover, is cut back to the last complete frame and
-// reported by name, because the records before it stay readable and refusing the
-// open would serve them as absent.
-//   - A view holding the root's write rights cuts the tail; a view holding none serves the frames before it and cuts nothing
-//   - The file this open finds is the statement that the range moved records out of its WAL, so a read that finds none of it names the absent file rather than answering its keys as ones no statement carries
+// openSessionHistory records whether the history log of one session range exists on
+// disk via os.Stat without reading file bytes. Frame validation and torn-tail truncation
+// happen lazily when history is first read; mid-log CRC corruption is never truncated
+// and always returns ErrArchiveCorrupt.
 func openSessionHistory(dir string, writeRights bool) (*sessionHistory, error) {
 	path := filepath.Join(dir, sessionHistoryFileName)
-	history := &sessionHistory{path: path, navigation: &historyNavigation{path: path}, writeRights: writeRights}
-	body, err := os.ReadFile(path)
+	history := &sessionHistory{path: path, writeRights: writeRights}
+	history.navigation = &historyNavigation{
+		path:        path,
+		writeRights: writeRights,
+		notice:      &history.notice,
+	}
+	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return history, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	history.stated = true
-	walk := readHistoryFrames(body, path)
-	if walk.complete == int64(len(body)) {
-		return history, nil
-	}
-	history.notice = fmt.Sprintf("the history log %s ends in a frame its writer did not finish at the byte %d: %d byte(s) past the last complete frame are cut",
-		path, walk.complete, int64(len(body))-walk.complete)
-	if writeRights {
-		if err := os.Truncate(path, walk.complete); err != nil {
-			return nil, fmt.Errorf("tagent: cut the torn tail of the history log %s: %w", path, err)
-		}
+	if !info.IsDir() {
+		history.stated = true
 	}
 	return history, nil
 }
@@ -1237,9 +1570,9 @@ func (h *sessionHistory) locate(key string) (historyLocation, bool, error) {
 	return location, true, nil
 }
 
-// read answers the newest value one key's history records state, and whether the key
-// is held at all: a record that deletes the key answers it as not held, so a moved
-// tombstone never resurrects a value behind it (see locate for the failures it names).
+// read answers the newest value one key's history records state via ReadAt on the
+// located span, and whether the key is held at all: a record that deletes the key
+// answers it as not held, so a moved tombstone never resurrects a value behind it.
 func (h *sessionHistory) read(key string) ([]byte, bool, error) {
 	location, _, err := h.locate(key)
 	if err != nil {
@@ -1259,23 +1592,28 @@ type historyStatement struct {
 }
 
 // eachStatementNewestFirst answers every statement of one key the history log carries,
-// newest first. The file is read whole, so its records arrive in commit order and the
-// statements are handed back from the last of them; a range that states no history log
-// answers none, and one whose stated file is absent answers ErrArchiveMissing.
+// newest first, streaming frame headers and reading matching value spans via ReadAt.
 func (h *sessionHistory) eachStatementNewestFirst(key string, visit func(value []byte, deleted bool) (bool, error)) error {
 	if h == nil || h.path == "" || !h.stated {
 		return nil
 	}
-	body, err := os.ReadFile(h.path)
+	walk, err := streamHistoryFrames(h.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: %s", ErrArchiveMissing, h.path)
 	}
 	if err != nil {
 		return err
 	}
-	walk := readHistoryFrames(body, h.path)
 	if walk.damage != nil {
 		return walk.damage
+	}
+	if walk.complete < walk.fileSize && h.writeRights {
+		msg := fmt.Sprintf("the history log %s ends in a frame its writer did not finish at the byte %d: %d byte(s) past the last complete frame are cut",
+			h.path, walk.complete, walk.fileSize-walk.complete)
+		if err := os.Truncate(h.path, walk.complete); err != nil {
+			return fmt.Errorf("tagent: cut the torn tail of the history log %s: %w", h.path, err)
+		}
+		h.notice = msg
 	}
 	var stated []historyStatement
 	for _, frame := range walk.whole {
@@ -1287,7 +1625,7 @@ func (h *sessionHistory) eachStatementNewestFirst(key string, visit func(value [
 			if put.key != key {
 				continue
 			}
-			value, err := historyValueOf(frame, put, h.path)
+			value, err := readLocationValue(h.path, frame.begin, frame.end, put)
 			if err != nil {
 				return err
 			}

@@ -157,7 +157,6 @@ var (
 	_ func(*Reflection, time.Duration, time.Duration, func(event.Address, event.InstanceID) (event.InvocationID, event.DecisionID, bool), event.InstanceID) *Driver = NewDriver
 
 	_ func(*Driver) string                                = (*Driver).Name
-	_ func(*Driver) plugin.Port                           = (*Driver).Port
 	_ func(*Driver, context.Context, event.EventID) error = (*Driver).ObserveCommit
 	_ func(*Driver)                                       = (*Driver).Stop
 

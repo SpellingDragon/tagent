@@ -630,8 +630,23 @@ type phaseFace struct {
 // Name returns the stable name of the test instance.
 func (f *phaseFace) Name() string { return f.name }
 
-// Port returns the single port the test instance serves.
-func (f *phaseFace) Port() plugin.Port { return f.port }
+// Material returns the single material declaration the test instance serves.
+func (f *phaseFace) Material() plugin.Material {
+	switch f.port {
+	case plugin.PortCallTransform, plugin.PortCallRuling:
+		return plugin.Material{Reads: f.port, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+	case plugin.PortRequestEnvironment:
+		return plugin.Material{Reads: f.port, Timing: plugin.TimingRead, Failure: plugin.FailClosed}
+	case plugin.PortFactObservation:
+		return plugin.Material{Reads: f.port, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+	case plugin.PortFactView:
+		return plugin.Material{Reads: f.port, Timing: plugin.TimingPostCommit, Failure: plugin.ReportLoss}
+	case plugin.PortFactCompression:
+		return plugin.Material{Reads: f.port, Timing: plugin.TimingPostCommit, Failure: plugin.PreserveObligation}
+	default:
+		return plugin.Material{Reads: f.port}
+	}
+}
 
 // TransformCall logs the entry and runs the armed transform closure.
 func (f *phaseFace) TransformCall(_ context.Context, call *model.ToolCall) error {

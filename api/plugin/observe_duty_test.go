@@ -30,8 +30,10 @@ type layeredDriver struct {
 	owed *bool
 }
 
-// DrivesObligation marks the face's driver duty.
-func (p *layeredDriver) DrivesObligation() {}
+// Material reports the obligation-retaining material this driver declares.
+func (p *layeredDriver) Material() Material {
+	return Material{Reads: PortFactObservation, Timing: TimingPostCommit, Failure: PreserveObligation}
+}
 
 // ObserveCommit records the dispatch, keeps the obligation owed exactly while the
 // observation failed, and answers that failure.

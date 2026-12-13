@@ -368,6 +368,11 @@ func (m *memKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !fetch.Owner.IsZero() {
+		if err := fetch.Owner.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if fetch.Key != "" {

@@ -87,10 +87,6 @@ func NewFinalRoundPlanner(chain FinalRoundChain, policy func(event.AgentID) Fina
 // Name reports the stable name of this planner instance.
 func (p *FinalRoundPlanner) Name() string { return FinalRoundPlannerName }
 
-// Port reports the consumption the planner serves: one committed fact in, the
-// judgment of one spent budget out.
-func (p *FinalRoundPlanner) Port() plugin.Port { return plugin.PortFactObservation }
-
 // Material declares what this planner reads, when it reads it and what a failed
 // reading leaves behind: one committed fact read after its commit, where a failed
 // judgment is a named gap and the fact keeps standing.

@@ -65,21 +65,18 @@ func validatePort(port Port) error {
 // decision, the tick that runs one reflection and the assembler that builds one
 // request are built-in instances; a plugin is an instance the composition root
 // mounts. What an instance is differs only in who mounts it: the flow dispatches
-// every instance by the material it declares, read from the instance itself at
-// assembly, and the port a face answers is the compatibility read beside that
-// declaration while the named ports migrate.
+// every instance solely by the Material it declares at assembly.
 //
 // The redline list (3 rules):
-// MUST declare the one port it serves and implement that port's narrow interface.
-// MUST NOT declare a port it does not implement.
-// MUST NOT declare a material its port's pass cannot run or land.
+// MUST declare the Material it serves and implement that port's narrow interface.
+// MUST NOT declare a port in Material.Reads whose narrow interface it does not implement.
+// MUST NOT declare a timing or failure strategy its port's pass cannot run or land.
 type Instance interface {
 	// Name returns the stable name of this instance.
 	Name() string
 
-	// Port reports the port this instance serves: the compatibility read of the
-	// material the face declares, kept until every face declares one.
-	Port() Port
+	// Material reports the material, timing and failure strategy this instance declares.
+	Material() Material
 }
 
 // Timing names when a face consumes the material it reads. It is a strategy
@@ -146,19 +143,6 @@ type Material struct {
 	Failure Failure
 }
 
-// materialDeclarer is the declaration a face may carry beside the port it serves.
-// The declaration is read from the instance itself at assembly — the same way the
-// observation duty is read — so a face states its timing and its failure once and
-// no pass infers either from a name.
-//
-// The redline list (2 rules):
-// MUST declare the timing and the failure its own pass runs and lands.
-// MUST declare the reads of the port the instance serves.
-type materialDeclarer interface {
-	// Material reports the material this face declares.
-	Material() Material
-}
-
 // admittedMaterial is the material one declared port's pass runs at: the timing
 // that pass runs at beside every failure semantics it can land.
 type admittedMaterial struct {
@@ -170,10 +154,7 @@ type admittedMaterial struct {
 // pass runs at and the failures that pass can land. A pass answering its caller
 // an error can only refuse; a pass running beside a commit answers no error of
 // its own, so its failure lands as the gap, the retained obligation or the
-// dropped product its face declares. The observation port is the one port
-// carrying two duties, and the order here is the compatibility read: a face
-// declaring no material reads the first failure, and a face carrying the driver
-// duty reads the second.
+// dropped view its face declares.
 var admitted = map[Port]admittedMaterial{
 	PortCallTransform:      {timing: TimingPreSideEffect, failures: []Failure{FailClosed}},
 	PortCallRuling:         {timing: TimingPreSideEffect, failures: []Failure{FailClosed}},
@@ -181,36 +162,6 @@ var admitted = map[Port]admittedMaterial{
 	PortFactObservation:    {timing: TimingPostCommit, failures: []Failure{RecordGap, PreserveObligation}},
 	PortFactView:           {timing: TimingPostCommit, failures: []Failure{ReportLoss}},
 	PortFactCompression:    {timing: TimingPostCommit, failures: []Failure{PreserveObligation}},
-}
-
-// materialOf reports the material one instance declares: a face declaring
-// Material() states its own timing and failure and the passes answer by that
-// statement, while a face declaring only its port reads the compatibility mapping
-// of that port until it migrates.
-func materialOf(instance Instance) Material {
-	if declarer, ok := instance.(materialDeclarer); ok {
-		return declarer.Material()
-	}
-	return compatMaterialOf(instance)
-}
-
-// compatMaterialOf reads the material of a face that declares none: the port it
-// serves already spells the material it reads beside the product it answers, so
-// the mapping answers the timing that port's pass runs at and the failure that
-// pass lands. A face whose failed reading leaves work owed carries the driver
-// duty, so it answers the obligation semantics and every other observation the
-// gap semantics.
-func compatMaterialOf(instance Instance) Material {
-	port := instance.Port()
-	rule, declared := admitted[port]
-	if !declared {
-		return Material{Reads: port}
-	}
-	material := Material{Reads: port, Timing: rule.timing, Failure: rule.failures[0]}
-	if dutyOfObserved(instance) && len(rule.failures) > 1 {
-		material.Failure = rule.failures[1]
-	}
-	return material
 }
 
 // validateMaterial refuses a declared material its port's pass cannot run or
@@ -247,11 +198,11 @@ func NewFlow(instances []Instance) (Pipeline, error) {
 		if instance == nil {
 			return Pipeline{}, errors.New("plugin: the flow holds a nil instance")
 		}
-		material := materialOf(instance)
+		material := instance.Material()
 		if err := validateMaterial(material); err != nil {
 			return Pipeline{}, fmt.Errorf("plugin: %q declares %v", instance.Name(), err)
 		}
-		declarations = append(declarations, declaration{name: instance.Name(), port: instance.Port(), material: material, impl: instance})
+		declarations = append(declarations, declaration{name: instance.Name(), material: material, impl: instance})
 	}
 	return assemble(declarations)
 }

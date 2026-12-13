@@ -1,0 +1,12 @@
+--- a/runtime/checkpoint/cuts.go
++++ b/runtime/checkpoint/cuts.go
+@@ -246,6 +246,9 @@
+ 			}
+ 		})
+ 	}
++	if tier != nil {
++		return fallback()
++	}
+ 	var fwKey event.EventID
+ 	var fwPart int
+ 	var fwSeq int64

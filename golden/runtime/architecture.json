@@ -329,6 +329,24 @@
       "role": "benchmark-report",
       "required": true,
       "reason": "运行目录里的 Markdown 对照报告渲染（boundary-closure 06.1.2）：只读 metrics 文档，不 import 任何 runner。"
+    },
+    {
+      "pattern": "runtime/compress",
+      "role": "compression-engine",
+      "required": true,
+      "reason": "年龄折叠判定、语义频段摘要提炼、未结压缩义务执行与压缩检查点切片编解码（storage-purity-and-runtime-decomposition 05.501）：消费 replay 折叠计划与 ledger 压缩事实，不反向依赖组合根。"
+    },
+    {
+      "pattern": "runtime/delivery",
+      "role": "delivery-engine",
+      "required": true,
+      "reason": "交付义务账本、审批挂起、指数退避重试、结算事实持久化与交付检查点切片编解码（storage-purity-and-runtime-decomposition 05.502）：消费事件与插件裁决词汇、ledger 存储事实与 state 会话材料，不反向依赖组合根。"
+    },
+    {
+      "pattern": "runtime/checkpoint",
+      "role": "checkpoint-coordinator",
+      "required": true,
+      "reason": "静点围栏、切点发现与编解码、未答尾链扫描与投影/输入/任务/治理切片协调（storage-purity-and-runtime-decomposition 05.503）：消费事件、replay 投影、ledger 存储与 state/task/governance 恢复接缝，不反向依赖组合根。"
     }
   ],
   "edges": [
@@ -341,6 +359,9 @@
         "runtime/state",
         "runtime/agent",
         "runtime/task",
+        "runtime/compress",
+        "runtime/delivery",
+        "runtime/checkpoint",
         "memory",
         "memory/embedder",
         "api/plugin",
@@ -377,6 +398,62 @@
       ],
       "forbidden": [],
       "reason": "组合根是唯一装配与发布点，必须显式列出全部自有包（禁止用通配；event 亦显式，以便有新增时强制复核；view 自 fact-loop-convergence 03.3 起显式登记；memory/ledger、memory/replay、evolution/meditation 随 package-restructure 01.1/02.1/02.2 显式登记；governance/telemetry/task/approval 随 package-zero-debt 终审反转显式登记；cli 随终审第五弹显式登记）。"
+    },
+    {
+      "from": "runtime/compress",
+      "allow": [
+        "api/config",
+        "api/event",
+        "api/model",
+        "api/plugin",
+        "memory",
+        "memory/ledger",
+        "memory/replay",
+        "runtime/state"
+      ],
+      "forbidden": [
+        "assembly",
+        "cli"
+      ],
+      "reason": "压缩与折叠执行引擎：读配置默认阈值、事件/模型/插件契约、replay 投影折叠计划、ledger 存储事实与 state 会话材料，绝不反向依赖组合根或宿主壳。"
+    },
+    {
+      "from": "runtime/delivery",
+      "allow": [
+        "api/durable",
+        "api/event",
+        "api/model",
+        "api/plugin",
+        "memory",
+        "memory/ledger",
+        "runtime/agent",
+        "runtime/state"
+      ],
+      "forbidden": [
+        "assembly",
+        "cli"
+      ],
+      "reason": "交付与结算引擎：读耐久事实日志、事件/模型/插件契约、ledger 存储事实、agent 回合终态与 state 会话材料，绝不反向依赖组合根或宿主壳。"
+    },
+    {
+      "from": "runtime/checkpoint",
+      "allow": [
+        "api/durable",
+        "api/event",
+        "features/evolution/governance",
+        "memory",
+        "memory/ledger",
+        "memory/replay",
+        "runtime/agent",
+        "runtime/state",
+        "runtime/task",
+        "runtime/task/approval"
+      ],
+      "forbidden": [
+        "assembly",
+        "cli"
+      ],
+      "reason": "检查点与恢复协调引擎：读耐久事实、事件与投影载体、ledger 段存储以及 state/task/approval/governance 恢复切片接缝，绝不反向依赖组合根或宿主壳。"
     },
     {
       "from": "cli",

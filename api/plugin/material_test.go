@@ -21,8 +21,13 @@ type flowInstance struct {
 // Name reports the stable name of the instance.
 func (i flowInstance) Name() string { return i.name }
 
-// Port reports the port the instance declares.
-func (i flowInstance) Port() Port { return i.port }
+// Material reports the material the instance declares.
+func (i flowInstance) Material() Material {
+	if rule, ok := admitted[i.port]; ok {
+		return Material{Reads: i.port, Timing: rule.timing, Failure: rule.failures[0]}
+	}
+	return Material{Reads: i.port}
+}
 
 // flowTransform is one call->call instance answering a corrected call.
 type flowTransform struct {
@@ -406,7 +411,7 @@ type markerObserver struct {
 	statesMaterial
 }
 
-// DrivesObligation marks the driver duty the face carries whether or not its declaration keeps one.
+// DrivesObligation is a plain marker; Material() alone decides the failure strategy.
 func (markerObserver) DrivesObligation() {}
 
 // observationMaterial is the declaration one observation face states under the failure it lands.
@@ -555,7 +560,7 @@ func TestPortNameInfersNoStrategy(t *testing.T) {
 			statesMaterial: statesMaterial{material: Material{Reads: PortFactView, Timing: TimingPostCommit, Failure: ReportLoss}},
 		}
 		_, err := NewFlow([]Instance{contradicting})
-		if err == nil || !strings.Contains(err.Error(), "declares the port fact->observation but its material reads fact->view") {
+		if err == nil || !strings.Contains(err.Error(), "declares the port fact->view but implements no narrow interface of that port") {
 			t.Fatalf("register the contradicting face = %v, want a named refusal of the two faces it declared", err)
 		}
 	})
@@ -636,7 +641,7 @@ func TestSixPortFailureBehaviorUnchangedAfterMigration(t *testing.T) {
 
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			if legacy, migrated := materialOf(row.legacy), materialOf(row.migrated); legacy != migrated {
+			if legacy, migrated := (row.legacy).Material(), (row.migrated).Material(); legacy != migrated {
 				t.Fatalf("material = (%+v, %+v), want the migrated declaration to be the material the port already read", legacy, migrated)
 			}
 			legacyOutcome := passOutcome(t, newFlow(t, row.legacy), row.reads, ctx)
@@ -855,10 +860,10 @@ func TestCompatMaterialKeepsPortBehavior(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			if got := materialOf(row.instance); got != row.want {
+			if got := (row.instance).Material(); got != row.want {
 				t.Fatalf("material = %+v, want the port's admitted material %+v", got, row.want)
 			}
-			if got := compatMaterialOf(row.instance); got != row.want {
+			if got := (row.instance).Material(); got != row.want {
 				t.Fatalf("compat material = %+v, want %+v", got, row.want)
 			}
 			rule, declared := admitted[row.want.Reads]
@@ -904,32 +909,32 @@ func TestMaterialContradictingItsPassIsRefused(t *testing.T) {
 		{
 			name:     "a call->call face declaring the ruling material",
 			instance: &migratedTransform{invariantTransform: &invariantTransform{invariantPlugin: invariantPlugin{name: "moved", port: PortCallTransform}}, statesMaterial: statesMaterial{material: Material{Reads: PortCallRuling, Timing: TimingPreSideEffect, Failure: FailClosed}}},
-			want:     "declares the port call->call but its material reads call->ruling",
+			want:     "declares the port call->ruling but implements no narrow interface of that port",
 		},
 		{
 			name:     "a call->ruling face declaring the call material",
 			instance: migratedRisk{invariantRisk: invariantRisk{invariantPlugin: invariantPlugin{name: "moved", port: PortCallRuling}}, statesMaterial: statesMaterial{material: Material{Reads: PortCallTransform, Timing: TimingPreSideEffect, Failure: FailClosed}}},
-			want:     "declares the port call->ruling but its material reads call->call",
+			want:     "declares the port call->call but implements no narrow interface of that port",
 		},
 		{
 			name:     "a request->environment face declaring the call material",
 			instance: migratedInject{invariantInject: invariantInject{invariantPlugin: invariantPlugin{name: "moved", port: PortRequestEnvironment}}, statesMaterial: statesMaterial{material: Material{Reads: PortCallTransform, Timing: TimingPreSideEffect, Failure: FailClosed}}},
-			want:     "declares the port request->environment but its material reads call->call",
+			want:     "declares the port call->call but implements no narrow interface of that port",
 		},
 		{
 			name:     "a fact->observation face declaring the view material",
 			instance: migratedObserver{invariantObserver: invariantObserver{invariantPlugin: invariantPlugin{name: "moved", port: PortFactObservation}, order: newOrder()}, statesMaterial: statesMaterial{material: Material{Reads: PortFactView, Timing: TimingPostCommit, Failure: ReportLoss}}},
-			want:     "declares the port fact->observation but its material reads fact->view",
+			want:     "declares the port fact->view but implements no narrow interface of that port",
 		},
 		{
 			name:     "a fact->view face declaring the observation material",
 			instance: migratedPresenter{invariantPresenter: invariantPresenter{invariantPlugin: invariantPlugin{name: "moved", port: PortFactView}, order: newOrder()}, statesMaterial: statesMaterial{material: observationMaterial(RecordGap)}},
-			want:     "declares the port fact->view but its material reads fact->observation",
+			want:     "declares the port fact->observation but implements no narrow interface of that port",
 		},
 		{
 			name:     "a fact->compression face declaring the view material",
 			instance: migratedTrigger{invariantTrigger: invariantTrigger{invariantPlugin: invariantPlugin{name: "moved", port: PortFactCompression}}, statesMaterial: statesMaterial{material: Material{Reads: PortFactView, Timing: TimingPostCommit, Failure: ReportLoss}}},
-			want:     "declares the port fact->compression but its material reads fact->view",
+			want:     "declares the port fact->view but implements no narrow interface of that port",
 		},
 		{
 			name:     "a pre-side-effect face declared post-commit",

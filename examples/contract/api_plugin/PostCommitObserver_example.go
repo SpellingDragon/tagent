@@ -15,9 +15,9 @@ type auditObserver struct{}
 // Name reports the stable name of the element.
 func (auditObserver) Name() string { return "audit-observer" }
 
-// Port reports the fact->observation port the element serves.
-func (auditObserver) Port() plugin.Port {
-	return plugin.PortFactObservation
+// Material reports the material declaration this element serves.
+func (auditObserver) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
 }
 
 // ObserveCommit observes one committed fact as a read-only duty: a failure returns an

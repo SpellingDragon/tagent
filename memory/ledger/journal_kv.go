@@ -9,6 +9,7 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -84,7 +86,8 @@ type journalKV struct {
 	gatesEventFamily bool
 	// seatStated reports whether this view's WAL states a seat, which publishes the event
 	// family it holds.
-	seatStated bool
+	seatStated     bool
+	seatPartitions []int
 	// rangeSeat reports that this view's WAL states the seat of its own range: the root's own
 	// log and a session's WAL each restate the seat one commit carries as its own count.
 	rangeSeat bool
@@ -374,6 +377,7 @@ func (k *journalKV) commitOwnRange(ctx context.Context, batch Batch) error {
 		cut, filesCut = recognized, carries
 	}
 	seatStated := false
+	var seatValue []byte
 	if len(batch.Puts) > 0 || len(batch.Deletes) > 0 {
 		if k.log.addr != nil && k.log.addr.window != nil {
 			return ErrCommitWithoutWriteRights
@@ -391,7 +395,10 @@ func (k *journalKV) commitOwnRange(ctx context.Context, batch Batch) error {
 			return fmt.Errorf("%w: %w", ErrCommitUncertain, err)
 		}
 		for _, put := range batch.Puts {
-			seatStated = seatStated || put.Key == storeSeatKey
+			if put.Key == storeSeatKey {
+				seatStated = true
+				seatValue = put.Value
+			}
 		}
 	}
 	if err := k.log.sync(); err != nil {
@@ -405,6 +412,12 @@ func (k *journalKV) commitOwnRange(ctx context.Context, batch Batch) error {
 	}
 	if seatStated {
 		k.seatStated = true
+		var seat storeSeat
+		if json.Unmarshal(seatValue, &seat) == nil {
+			for _, p := range seat.Partitions {
+				k.seatPartitions = withPartition(k.seatPartitions, p)
+			}
+		}
 	}
 	if !filesCut {
 		return nil
@@ -480,6 +493,7 @@ func (k *journalKV) restateRangeLocked(ctx context.Context) error {
 	reopened.log = nil
 	k.history = reopened.history
 	k.seatStated = reopened.seatStated
+	k.seatPartitions = reopened.seatPartitions
 	return previous.close()
 }
 
@@ -646,6 +660,22 @@ func (k *journalKV) readsOutsideHot(key string) bool {
 		cold = cold || view.holdsColdSource()
 	}
 	return cold
+}
+
+// readsOutsideHotInScope reports whether key is served from outside the hot WAL of the
+// named scope, or across every range when scope is zero.
+func (k *journalKV) readsOutsideHotInScope(scope durable.Scope, key string) bool {
+	if k == nil {
+		return false
+	}
+	if scope.IsZero() || !k.holdsRanges() {
+		return k.readsOutsideHot(key)
+	}
+	view, err := k.readRangeView(context.Background(), scope)
+	if err != nil || view == nil {
+		return false
+	}
+	return view.statesCold(key)
 }
 
 // statesCold reports whether this range answers key from outside its own log: the log

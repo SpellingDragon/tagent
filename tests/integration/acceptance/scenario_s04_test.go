@@ -26,9 +26,9 @@ type scenarioTransform struct {
 // Name reports the stable name of the element.
 func (p *scenarioTransform) Name() string { return "scenario-transform" }
 
-// Port reports the call->call port.
-func (p *scenarioTransform) Port() plugin.Port {
-	return plugin.PortCallTransform
+// Material reports the call->call material declaration.
+func (p *scenarioTransform) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallTransform, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // TransformCall rewrites one call's arguments to the final body.
@@ -59,9 +59,9 @@ type scenarioPolicy struct {
 // Name reports the stable name of the element.
 func (p *scenarioPolicy) Name() string { return "scenario-policy" }
 
-// Port reports the call->ruling port the ruling belongs to.
-func (p *scenarioPolicy) Port() plugin.Port {
-	return plugin.PortCallRuling
+// Material reports the call->ruling material declaration the ruling belongs to.
+func (p *scenarioPolicy) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // Judge renders the one ruling of a call.
@@ -118,9 +118,9 @@ type scenarioPresenter struct{}
 // Name reports the stable name of the element.
 func (p *scenarioPresenter) Name() string { return "scenario-presenter" }
 
-// Port reports the fact->view port.
-func (p *scenarioPresenter) Port() plugin.Port {
-	return plugin.PortFactView
+// Material reports the fact->view material declaration.
+func (p *scenarioPresenter) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactView, Timing: plugin.TimingPostCommit, Failure: plugin.ReportLoss}
 }
 
 // Present renders the presentation text of one fact identity.

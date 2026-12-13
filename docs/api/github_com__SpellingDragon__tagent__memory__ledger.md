@@ -68,10 +68,9 @@ The navigation of one session's history log. A key the active WAL states no
 entry for is located in the frames the history log carries: the walk enters at
 the newest frame and stops at the first frame that states the key, so one read
 costs the frames in front of the statement it answers and never a table of every
-key the log holds. The frames of one generation are decoded once and serve every
-read of that generation, and the generation is the history file itself: a write,
-a rewrite in place or a rename states the next one, so the read after it reads
-the file again.
+key the log holds. Frame headers and key spans are streamed without retaining
+whole-file frame payloads in memory, and point reads fetch only the target value
+span via ReadAt.
 
 Skeleton compile-time assertions for the ledger shapes: every declared field
 name and type, every declared method signature, and every constant that must
@@ -281,6 +280,26 @@ var ErrUnknownTier = errors.New("memory: unknown storage tier")
     ErrUnknownTier reports a storage config whose tier name matches no known
     tier.
 
+FUNCTIONS
+
+func EachCommittedInRangeNewestFirst(ctx context.Context, tier *Tier, rangeKey string, visit func(key string, value []byte) (bool, error)) error
+    EachCommittedInRangeNewestFirst streams committed pairs of one range key
+    newest first without opening sibling session ranges.
+
+func EachHotIndexInRangeNewestFirstUntil(ctx context.Context, tier *Tier, rangeKey string, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error
+    EachHotIndexInRangeNewestFirstUntil streams the hot WAL index of one range
+    key in commit order without opening sibling session ranges.
+
+func SessionRangeKey(addr event.Address) string
+    SessionRangeKey answers the storage range key one complete session address
+    maps to.
+
+func StatSessionWatermarks(tier *Tier) (map[string][2]int64, error)
+    StatSessionWatermarks inspects every session range directory under tier's
+    root via os.Stat alone, returning [2]int64{journalBytes, historyBytes} keyed
+    by range key without opening any WAL or reading file contents. Non-ranged
+    engines answer nil, nil.
+
 TYPES
 
 type AtomicStore interface {
@@ -433,6 +452,9 @@ func CommitFact(ctx context.Context, tier *Tier, fact FactCommit) (FactCommitOut
         whole
 
 type Fetch struct {
+	// Owner names the single range this read addresses; the zero Scope reads
+	// across every range the store holds.
+	Owner durable.Scope
 	// Key names the one entry to read.
 	Key string
 	// Prefix names the entries to read when Key is empty.
@@ -440,7 +462,7 @@ type Fetch struct {
 }
     Fetch names one read: the single key it names, or every key carrying the
     prefix it names when no key is named. An empty fetch reads the whole store,
-    ordered by key.
+    ordered by key; a non-zero Owner bounds the read to that single range.
 
 type FileSegmentStore struct {
 	// Has unexported fields.
@@ -496,6 +518,11 @@ func (s *FileSegmentStore) EachEventOfPartitions(ctx context.Context, partitions
     A partition the chain states no entry in answers nothing rather than a
     failure: a partition no commit filed an event under holds no event to
     present.
+
+func (s *FileSegmentStore) EachHotIndexInScopeNewestFirstUntil(ctx context.Context, scope durable.Scope, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error)) error
+    EachHotIndexInScopeNewestFirstUntil streams the hot WAL index of one named
+    scope in commit order, newest commit first, without opening sibling ranges
+    or reading history logs.
 
 func (s *FileSegmentStore) EachHotIndexNewestFirst(ctx context.Context, visit func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) error) error
     EachHotIndexNewestFirst streams the hot index in commit order, newest commit
@@ -606,6 +633,10 @@ func (s *FileSegmentStore) GetEventInPartition(ctx context.Context, key event.Ev
     the partition pays that read whatever the seat states. A body the cache
     evicted is read back from its persisted entry; an index entry whose body
     cannot be read reports ErrSegmentBodyMissing instead of an absent event.
+
+func (s *FileSegmentStore) GetEventInScope(ctx context.Context, scope durable.Scope, key event.EventID, partition int) (StoredEvent, bool, error)
+    GetEventInScope returns the committed event under key inside one named scope
+    and partition without enumerating sibling session ranges.
 
 func (s *FileSegmentStore) IndexEntriesRead() int
     IndexEntriesRead reports the index entries this store's load enumerated:
@@ -1060,6 +1091,10 @@ type StoredEvent struct {
 }
     StoredEvent is one committed event as a read returns it: the bytes that were
     committed and the index position they were committed at.
+
+func GetEventInRange(ctx context.Context, tier *Tier, rangeKey string, key event.EventID, partition int) (StoredEvent, bool, error)
+    GetEventInRange reads one committed event by identity and partition inside
+    one named range key without enumerating sibling session ranges.
 
 type Tier struct {
 	// Originals commits and recalls original bytes.

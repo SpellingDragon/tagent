@@ -42,6 +42,9 @@ func (r *Run) Invoke(ctx context.Context, req InvokeRequest) (agent.Turn, error)
 	if err := r.establish(ctx, req.Address); err != nil {
 		return agent.Turn{}, err
 	}
+	if err := r.ensureSessionRestored(ctx, req.Address); err != nil {
+		return agent.Turn{}, err
+	}
 	keys := make([]event.EventID, 0, len(req.Input))
 	now := time.Now()
 	for index, msg := range req.Input {
@@ -467,6 +470,9 @@ func (s runUnsettled) Unanswered(ctx context.Context) ([]task.UnsettledInput, er
 	}
 	var unanswered []task.UnsettledInput
 	for _, addr := range s.run.ActiveSessions("") {
+		if s.run.isDormantSession(addr) {
+			continue
+		}
 		facts, err := s.run.unansweredChainFacts(ctx, addr)
 		if err != nil {
 			return nil, err

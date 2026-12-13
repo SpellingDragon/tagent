@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
@@ -61,10 +62,19 @@ type cursorToken struct {
 	Sig    string `json:"sig"`
 }
 
+// derivedEmbedding caches one event's embedding beside the SHA-256 digest of
+// the candidate text it was computed from; the durable source remains the sole
+// truth of event presence and text.
+type derivedEmbedding struct {
+	digest [32]byte
+	vector []float32
+}
+
 // StoreSearcher is the Searcher over a real store: the durable query source
-// both legs read through and the embedder called only for the current query's
-// candidates. A searcher beside no embedder answers through the keyword leg
-// alone, which is the byte-identical fallback the hybrid contract states.
+// both legs read through and the embedder whose candidate vectors are cached in
+// memory by live event identity and text digest. A searcher beside no embedder
+// answers through the keyword leg alone, which is the byte-identical fallback
+// the hybrid contract states.
 //
 // Both leg bounds are the one page bound of this package and the fusion runs
 // under its canonical rank constant: the retrieval rules are the mechanism's
@@ -75,6 +85,8 @@ type StoreSearcher struct {
 	fusion      Fusion
 	vectorTopK  int
 	keywordTopK int
+	mu          sync.Mutex
+	vectors     map[event.EventID]derivedEmbedding
 }
 
 // NewStoreSearcher returns a searcher over source. embedder may name nothing,
@@ -88,6 +100,7 @@ func NewStoreSearcher(source ReferenceSource, embedder memory.Embedder) *StoreSe
 		fusion:      NewRRFFusion(),
 		vectorTopK:  DefaultLimit,
 		keywordTopK: DefaultLimit,
+		vectors:     map[event.EventID]derivedEmbedding{},
 	}
 }
 
@@ -102,6 +115,7 @@ func (s *StoreSearcher) Search(ctx context.Context, q Query) (Result, error) {
 	if err := q.Validate(); err != nil {
 		return Result{}, err
 	}
+	s.pruneWithdrawnVectors()
 	strategy := q.Strategy
 	if strategy == "" {
 		strategy = StrategyHybrid
@@ -151,13 +165,68 @@ type candidateTextSource interface {
 	Text(event.EventID) (string, bool)
 }
 
+// pruneWithdrawnVectors drops cached embeddings whose event identity is absent
+// from the durable source, keeping the derived map bounded to live refs.
+func (s *StoreSearcher) pruneWithdrawnVectors() {
+	if s.source == nil {
+		return
+	}
+	s.mu.Lock()
+	if len(s.vectors) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	keys := make([]event.EventID, 0, len(s.vectors))
+	for key := range s.vectors {
+		keys = append(keys, key)
+	}
+	s.mu.Unlock()
+
+	var withdrawn []event.EventID
+	for _, key := range keys {
+		if _, held := s.source.Reference(key); !held {
+			withdrawn = append(withdrawn, key)
+		}
+	}
+	if len(withdrawn) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for _, key := range withdrawn {
+		delete(s.vectors, key)
+	}
+	s.mu.Unlock()
+}
+
+// cachedVector returns the cached embedding of key when its text digest matches.
+func (s *StoreSearcher) cachedVector(key event.EventID, digest [32]byte) ([]float32, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, held := s.vectors[key]
+	if !held || entry.digest != digest {
+		return nil, false
+	}
+	return entry.vector, true
+}
+
+// storeVector caches a defensive copy of vector under key and its text digest.
+func (s *StoreSearcher) storeVector(key event.EventID, digest [32]byte, vector []float32) {
+	copied := append([]float32(nil), vector...)
+	s.mu.Lock()
+	if s.vectors == nil {
+		s.vectors = map[event.EventID]derivedEmbedding{}
+	}
+	s.vectors[key] = derivedEmbedding{digest: digest, vector: copied}
+	s.mu.Unlock()
+}
+
 // vectorLeg returns the vector leg of q: the references of the authorized
 // partition set ranked by the cosine of their embedding against the embedding
-// of the query text. Each candidate's original text is embedded only for this
-// query, and the declared vector bound cuts the best hits after scoring. A bound
-// of one still recalls the old relevant record rather than just the newest
-// candidate. No embedder, or a failed/empty query or candidate vector, answers
-// the keyword-only fallback rather than a failed retrieval.
+// of the query text. Live candidates reuse their derived in-memory vector while
+// their text digest holds, and the declared vector bound cuts the best hits
+// after scoring. A bound of one still recalls the old relevant record rather
+// than just the newest candidate. No embedder, or a failed/empty query or
+// candidate vector, answers the keyword-only fallback rather than a failed retrieval.
 func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, partitions []int, strategy Strategy) ([]ledger.OriginalRef, error) {
 	if strategy == StrategyKeywordOnly || s.embedder == nil {
 		return nil, nil
@@ -191,9 +260,15 @@ func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, partitions []int
 				text = originalText
 			}
 		}
-		vector, err := s.embedder.Embed(ctx, text)
-		if err != nil || len(vector) == 0 {
-			continue
+		digest := sha256.Sum256([]byte(text))
+		vector, cached := s.cachedVector(ref.Key, digest)
+		if !cached {
+			computed, err := s.embedder.Embed(ctx, text)
+			if err != nil || len(computed) == 0 {
+				continue
+			}
+			s.storeVector(ref.Key, digest, computed)
+			vector = computed
 		}
 		score := cosine(queryVector, vector)
 		if score <= 0 {

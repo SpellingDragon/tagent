@@ -56,6 +56,9 @@
 | `github.com/SpellingDragon/tagent/memory/replay` | [github_com__SpellingDragon__tagent__memory__replay.md](github_com__SpellingDragon__tagent__memory__replay.md) |
 | `github.com/SpellingDragon/tagent/memory/search` | [github_com__SpellingDragon__tagent__memory__search.md](github_com__SpellingDragon__tagent__memory__search.md) |
 | `github.com/SpellingDragon/tagent/runtime/agent` | [github_com__SpellingDragon__tagent__runtime__agent.md](github_com__SpellingDragon__tagent__runtime__agent.md) |
+| `github.com/SpellingDragon/tagent/runtime/checkpoint` | [github_com__SpellingDragon__tagent__runtime__checkpoint.md](github_com__SpellingDragon__tagent__runtime__checkpoint.md) |
+| `github.com/SpellingDragon/tagent/runtime/compress` | [github_com__SpellingDragon__tagent__runtime__compress.md](github_com__SpellingDragon__tagent__runtime__compress.md) |
+| `github.com/SpellingDragon/tagent/runtime/delivery` | [github_com__SpellingDragon__tagent__runtime__delivery.md](github_com__SpellingDragon__tagent__runtime__delivery.md) |
 | `github.com/SpellingDragon/tagent/runtime/state` | [github_com__SpellingDragon__tagent__runtime__state.md](github_com__SpellingDragon__tagent__runtime__state.md) |
 | `github.com/SpellingDragon/tagent/runtime/task` | [github_com__SpellingDragon__tagent__runtime__task.md](github_com__SpellingDragon__tagent__runtime__task.md) |
 | `github.com/SpellingDragon/tagent/runtime/task/approval` | [github_com__SpellingDragon__tagent__runtime__task__approval.md](github_com__SpellingDragon__tagent__runtime__task__approval.md) |
@@ -85,4 +88,4 @@
 | `wechat-bot` | [wechat-bot.md](wechat-bot.md) |
 | `wechat-bot/cmd/bench-bridge` | [wechat-bot__cmd__bench-bridge.md](wechat-bot__cmd__bench-bridge.md) |
 
-包总数：80。文档覆盖由 scripts/comment_policy 单点判定。
+包总数：83。文档覆盖由 scripts/comment_policy 单点判定。

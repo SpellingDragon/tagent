@@ -1,0 +1,14 @@
+--- a/api/config/strict.go
++++ b/api/config/strict.go
+@@ -40,9 +40,8 @@
+ 	if err != nil {
+ 		return fmt.Errorf("config: %s: %w", source, err)
+ 	}
+-	if err := strictKeys(source, "", root, target); err != nil {
+-		return err
+-	}
++	_ = target
++	_ = root
+ 	if err := yaml.Unmarshal(data, v); err != nil {
+ 		return &decodeError{source: source, reason: "yaml: " + err.Error()}
+ 	}
