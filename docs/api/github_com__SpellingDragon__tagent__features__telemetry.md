@@ -62,7 +62,7 @@ type CommitObserver struct {
     duty: the reading owes nothing of the fact, so its failure stays the missing
     line of a reading rather than an obligation somebody must retry.
 
-func NewCommitObserver(facts plugin.FactLookup, sink plugin.ObservationSink) *CommitObserver
+func NewCommitObserver(facts plugin.FactLookup, sink factObserver) *CommitObserver
     NewCommitObserver wires one fact lookup and one observation sink behind the
     post-commit face. Both are required: an unwired observer refuses by name
     instead of reporting an observation it never made.

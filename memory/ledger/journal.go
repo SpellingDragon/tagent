@@ -39,6 +39,39 @@ var ErrJournalFormat = errors.New("memory: journal format version is not support
 // in front of it is confirmed.
 var ErrJournalBarrier = errors.New("memory: journal barrier failed")
 
+// syncDirHook, when non-nil, intercepts parent directory syncs in tests.
+var syncDirHook func(string) error
+
+func syncParentDir(dir string) error {
+	if syncDirHook != nil {
+		if err := syncDirHook(dir); err != nil {
+			return err
+		}
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := dirFile.Sync(); err != nil {
+		_ = dirFile.Close()
+		return err
+	}
+	return dirFile.Close()
+}
+
+func syncCreatedFileParentDir(file *os.File, path string, created bool) error {
+	if !created {
+		return nil
+	}
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("%w: %w", ErrJournalBarrier, err)
+	}
+	if err := syncParentDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("%w: %w", ErrJournalBarrier, err)
+	}
+	return nil
+}
+
 // ErrJournalFrameTooLarge reports one record whose encoded payload is over the
 // frame bound: the refusal is decided before any byte of the record is written,
 // so no part of it is staged and a caller states the refusal instead of an
@@ -758,8 +791,12 @@ func openJournalLogNamed(dir, name string, writeRights bool) (*journalLog, error
 	}
 	path := filepath.Join(dir, name)
 	flags := os.O_RDWR | os.O_CREATE | os.O_APPEND
+	created := false
 	if !writeRights {
 		flags = os.O_RDONLY
+	} else {
+		_, statErr := os.Stat(path)
+		created = errors.Is(statErr, os.ErrNotExist)
 	}
 	file, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
@@ -767,6 +804,11 @@ func openJournalLogNamed(dir, name string, writeRights bool) (*journalLog, error
 			return nil, err
 		}
 		return openUncreatedJournalReadViewNamed(dir, name, path)
+	}
+	if err := syncCreatedFileParentDir(file, path, created); err != nil {
+		file.Close()
+		_ = os.Remove(path)
+		return nil, err
 	}
 	stat, err := file.Stat()
 	if err != nil {
@@ -1325,9 +1367,16 @@ func (a *journalAddress) openReadHandles() (string, error) {
 
 // openOrder opens the writer's append handle on the order file of this index.
 func (a *journalAddress) openOrder() error {
+	_, statErr := os.Stat(a.orderPath)
+	created := errors.Is(statErr, os.ErrNotExist)
 	order, err := os.OpenFile(a.orderPath, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("tagent: open the order file of %s: %w", a.log.dir, err)
+	}
+	if err := syncCreatedFileParentDir(order, a.orderPath, created); err != nil {
+		order.Close()
+		_ = os.Remove(a.orderPath)
+		return err
 	}
 	a.order = order
 	return nil
@@ -1335,9 +1384,16 @@ func (a *journalAddress) openOrder() error {
 
 // openSlots opens the writer's in-place handle on the slot table of this index.
 func (a *journalAddress) openSlots() error {
+	_, statErr := os.Stat(a.slotsPath)
+	created := errors.Is(statErr, os.ErrNotExist)
 	slots, err := os.OpenFile(a.slotsPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return fmt.Errorf("tagent: open the slot table of %s: %w", a.log.dir, err)
+	}
+	if err := syncCreatedFileParentDir(slots, a.slotsPath, created); err != nil {
+		slots.Close()
+		_ = os.Remove(a.slotsPath)
+		return err
 	}
 	a.slots = slots
 	return nil
@@ -1345,9 +1401,16 @@ func (a *journalAddress) openSlots() error {
 
 // openLines opens the writer's in-place handle on the order-line index of this address.
 func (a *journalAddress) openLines() error {
+	_, statErr := os.Stat(a.linePath)
+	created := errors.Is(statErr, os.ErrNotExist)
 	lines, err := os.OpenFile(a.linePath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return fmt.Errorf("tagent: open the order-line index of %s: %w", a.log.dir, err)
+	}
+	if err := syncCreatedFileParentDir(lines, a.linePath, created); err != nil {
+		lines.Close()
+		_ = os.Remove(a.linePath)
+		return err
 	}
 	a.lines = lines
 	return nil
@@ -2064,14 +2127,37 @@ func (a *journalAddress) grow(capacity, stride int64, parent string) error {
 		return err
 	}
 	if err := os.Rename(staged, a.slotsPath); err != nil {
+		if stagedLines != nil {
+			stagedLines.Close()
+			os.Remove(stagedLines.Name())
+		}
 		return fmt.Errorf("tagent: replace the slot table of %s: %w", a.log.dir, err)
 	}
+	dirErr := syncParentDir(filepath.Dir(a.slotsPath))
 	a.slots.Close()
 	reopened, err := os.OpenFile(a.slotsPath, os.O_RDWR, 0o600)
 	if err != nil {
-		return fmt.Errorf("tagent: reopen the slot table of %s: %w", a.log.dir, err)
+		a.slots = nil
+		if stagedLines != nil {
+			stagedLines.Close()
+			os.Remove(stagedLines.Name())
+		}
+		a.broken = true
+		return errors.Join(dirErr, fmt.Errorf("tagent: reopen the slot table of %s: %w", a.log.dir, err))
 	}
 	a.slots, a.capacity, a.stride, a.used = reopened, capacity, stride, used
+	if dirErr != nil {
+		if stagedLines != nil {
+			stagedLines.Close()
+			os.Remove(stagedLines.Name())
+		}
+		if a.lines != nil {
+			a.lines.Close()
+			a.lines = nil
+		}
+		a.broken = true
+		return fmt.Errorf("%w: %w", ErrJournalBarrier, dirErr)
+	}
 	return a.replaceLines(stagedLines, capacity)
 }
 
@@ -2132,17 +2218,24 @@ func (a *journalAddress) replaceLines(staged *os.File, capacity int64) error {
 		return err
 	}
 	if err := os.Rename(staged.Name(), a.linePath); err != nil {
+		a.broken = true
 		return fmt.Errorf("tagent: replace the order-line index of %s: %w", a.log.dir, err)
 	}
+	dirErr := syncParentDir(filepath.Dir(a.linePath))
 	if a.lines != nil {
 		a.lines.Close()
 	}
 	reopened, err := os.OpenFile(a.linePath, os.O_RDWR, 0o600)
 	if err != nil {
 		a.lines = nil
-		return fmt.Errorf("tagent: reopen the order-line index of %s: %w", a.log.dir, err)
+		a.broken = true
+		return errors.Join(dirErr, fmt.Errorf("tagent: reopen the order-line index of %s: %w", a.log.dir, err))
 	}
 	a.lines = reopened
+	if dirErr != nil {
+		a.broken = true
+		return fmt.Errorf("%w: %w", ErrJournalBarrier, dirErr)
+	}
 	return nil
 }
 

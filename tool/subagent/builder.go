@@ -1,9 +1,7 @@
 // 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 //
-// builder maps one resolved assembly onto the tRPC agent builder and runs one turn of
-// the agent that builder returns. The provider, the stream and the tool protocol stay
-// the tRPC agent's own: this file resolves the reference names an assembly carries and
-// drains the events of one turn.
+// builder resolves one sub-agent assembly into the live binding that the
+// runtime/agent loop executes delegated turns on.
 package subagent
 
 import (
@@ -16,16 +14,10 @@ import (
 	"strings"
 
 	"github.com/SpellingDragon/tagent/features/rl"
-	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
-	trpcagent "trpc.group/trpc-go/trpc-agent-go/agent"
-	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
-	trpcevent "trpc.group/trpc-go/trpc-agent-go/event"
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
-	"trpc.group/trpc-go/trpc-agent-go/runner"
-	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 	toolskill "trpc.group/trpc-go/trpc-agent-go/tool/skill"
@@ -43,9 +35,9 @@ type ToolResolver func(ctx context.Context, names []string) ([]trpctool.Tool, er
 // ToolSetResolver resolves one MCP server reference list into the tool sets they name.
 type ToolSetResolver func(ctx context.Context, names []string) ([]trpctool.ToolSet, error)
 
-// Builder resolves one assembly and hands it to the tRPC agent builder. Every resolver
-// is injected: this package holds no model registry, no skill repository and no tool
-// store of its own.
+// Builder resolves one assembly into the live binding the runtime/agent loop
+// runs on. Every resolver is injected: this package holds no model registry, no
+// skill repository and no tool store of its own.
 type Builder struct {
 	// Model resolves the model reference an assembly names; an assembly that names a
 	// model with no resolver attached is refused by name.
@@ -56,18 +48,10 @@ type Builder struct {
 	Tools ToolResolver
 	// MCP resolves the MCP server references into the tool sets they name.
 	MCP ToolSetResolver
-	// Sessions is the session service a delegated turn runs on; nil gives every turn
-	// an in-memory session service of its own.
-	Sessions session.Service
 	// Facts reads the committed fact one handoff reference names: the delegated
-	// round resolves the references of its call into the materials it commits, and
-	// the external face renders the content of each ref under the projection budget
-	// instead of its bare identity. A builder beside no reader resolves no material
-	// and renders the identities alone, exactly as it did before the reader existed.
+	// round resolves the references of its call into the materials it commits. A
+	// builder beside no reader resolves no material and keeps the round runnable.
 	Facts FactReader
-	// RefBudget is the token budget the handoff refs render under; zero keeps the
-	// package default, the budget unit the request assembly packs under.
-	RefBudget int
 	// Capture is the trajectory capture the delegated turn records its model
 	// calls through: every call of the turn is fixed and admitted under one scope
 	// of the request view it runs on, and the turn seals the capture when it ends.
@@ -75,7 +59,7 @@ type Builder struct {
 	Capture rl.CaptureScope
 }
 
-// ErrAssemblyMissing reports a build or a turn asked for without an assembly.
+// ErrAssemblyMissing reports a bind asked for without an assembly.
 var ErrAssemblyMissing = errors.New("subagent: no assembly was given")
 
 // ErrModelMissing reports an assembly that names no model a turn could run on.
@@ -86,72 +70,6 @@ var ErrModelUnresolved = errors.New("subagent: the model reference resolved to n
 
 // ErrResolverMissing reports a declared reference list the builder holds no resolver for.
 var ErrResolverMissing = errors.New("subagent: no resolver is attached for the declared references")
-
-// ErrTurnFailed reports a turn whose stream reached a terminal error.
-var ErrTurnFailed = errors.New("subagent: the delegated turn failed")
-
-// TurnResult is the outcome of one turn: the assistant text the turn ended on.
-type TurnResult struct {
-	// Content is the assistant text of the turn; empty when the turn produced none.
-	Content string
-}
-
-// Turn names one delegated turn: the session the application selected for it, the
-// request it starts from and the structured handoff that request carries.
-type Turn struct {
-	// UserID is the user the selected session belongs to.
-	UserID string
-	// SessionID is the session the delegated turn runs in.
-	SessionID string
-	// Input is the request the turn starts from; empty runs on the instruction alone.
-	Input string
-	// Handoff is the structured handoff the turn receives beside that request; nil
-	// when the call declared none.
-	Handoff *agent.HandoffEnvelope
-}
-
-// Build returns the live agent one assembly describes: the model, the skill repository,
-// the tools and the MCP tool sets the assembly names are resolved through the injected
-// resolvers and handed to the tRPC builder, and a reference that cannot be resolved
-// refuses the build with no agent beside it.
-func (b Builder) Build(ctx context.Context, a *Assembly) (trpcagent.Agent, error) {
-	if a == nil {
-		return nil, ErrAssemblyMissing
-	}
-	model, err := b.resolveModel(ctx, a)
-	if err != nil {
-		return nil, err
-	}
-	model = withCapture(model, a.Name, b.Capture)
-	model = withSampling(model, a.Definition)
-	opts := []llmagent.Option{
-		llmagent.WithModel(model),
-		llmagent.WithDescription(a.Description),
-		llmagent.WithInstruction(a.Instruction),
-	}
-	if len(a.Skills) > 0 {
-		repository, err := b.resolveSkills(ctx, a.Skills)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, llmagent.WithSkills(repository))
-	}
-	if len(a.Tools) > 0 {
-		tools, err := b.resolveTools(ctx, a.Tools)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, llmagent.WithTools(tools))
-	}
-	if len(a.MCP) > 0 {
-		sets, err := b.resolveToolSets(ctx, a.MCP)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, llmagent.WithToolSets(sets))
-	}
-	return llmagent.New(a.Name, opts...), nil
-}
 
 // Bind resolves the live material one assembly binds a delegated turn to: the model the
 // assembly names, wrapped with the capture scope and the declared sampling every request
@@ -193,32 +111,6 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 	return bound, nil
 }
 
-// Serve builds the agent of one assembly and runs one turn of it through the tRPC
-// runner, reporting the assistant text the turn ended on. The runner owns the session
-// append of the turn, so a turn that ends never waits on a completion no one signals.
-func (b Builder) Serve(ctx context.Context, a *Assembly, turn Turn) (TurnResult, error) {
-	built, err := b.Build(ctx, a)
-	if err != nil {
-		return TurnResult{}, err
-	}
-	defer b.sealCapture(ctx)
-	opts := make([]runner.Option, 0, 1)
-	if b.Sessions != nil {
-		opts = append(opts, runner.WithSessionService(b.Sessions))
-	}
-	driven := runner.NewRunner(a.Name, built, opts...)
-	defer func() { _ = driven.Close() }()
-	var input trpcmodel.Message
-	if content := externalMaterial(ctx, turn, b.Facts); content != "" {
-		input = trpcmodel.NewUserMessage(content)
-	}
-	events, err := driven.Run(ctx, turn.UserID, turn.SessionID, input)
-	if err != nil {
-		return TurnResult{}, err
-	}
-	return reduce(ctx, events)
-}
-
 // sealCapture seals the capture of the delegated turn this builder served, or
 // seals nothing while the builder carries none. A refused seal is a counted loss
 // at the capture and never reaches the turn's outcome.
@@ -227,29 +119,6 @@ func (b Builder) sealCapture(ctx context.Context) {
 		return
 	}
 	_, _ = b.Capture.Seal(ctx)
-}
-
-// reduce drains one turn's stream into its single outcome: the assistant text the turn
-// ended on, or the named terminal error the stream reported.
-func reduce(ctx context.Context, events <-chan *trpcevent.Event) (TurnResult, error) {
-	var out TurnResult
-	for event := range events {
-		if event == nil || event.Response == nil {
-			continue
-		}
-		if event.IsTerminalError() {
-			return out, fmt.Errorf("%w: %s", ErrTurnFailed, event.Response.Error.Message)
-		}
-		for _, choice := range event.Choices {
-			if choice.Message.Role == trpcmodel.RoleAssistant && choice.Message.Content != "" {
-				out.Content = choice.Message.Content
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return out, err
-	}
-	return out, nil
 }
 
 // resolveModel settles the model one assembly runs on.

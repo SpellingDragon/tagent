@@ -7,16 +7,16 @@ import (
 
 // 契约: docs/wiki/plugin/plugin-architecture.md#overview
 //
-// Port names one declared port of the material flow. Exactly six exist, each
+// Port names one declared port of the material flow. Seven declared ports exist, each
 // spelling the routing it stands for — the material the face reads beside the
 // product it answers — and a face serves one of them by name. Nothing routes by
 // a material or a product read on its own, because no pass ever walks the
 // materials as a set: a port constant is the whole declaration.
 //
 // The redline list (2 rules) and the one candidate note:
-// MUST serve one of the six declared ports; a name outside the set is refused rather than matched to a port.
+// MUST serve one of the seven declared ports; a name outside the set is refused rather than matched to a port.
 // MUST implement the narrow interface of the declared port.
-// - `route` (event->ownership: one committed event read as the decision over whom it belongs to) is the candidate for a seventh port, recorded as a note and holding no slot: no constant, no narrow interface and no dispatch beside the six, so a face declaring it is refused by name like any undeclared name. It opens only when the work-relation core it would decide on exists and a real consumer declares it; until then the table stays closed at six.
+// - `route` (event->ownership: one committed event read as the decision over whom it belongs to) is the candidate for an eighth port, recorded as a note and holding no slot: no constant, no narrow interface and no dispatch beside the seven, so a face declaring it is refused by name like any undeclared name. It opens only when the work-relation core it would decide on exists and a real consumer declares it; until then the table stays closed at seven.
 type Port string
 
 const (
@@ -27,6 +27,10 @@ const (
 	// PortCallRuling is the port the pre-execution ruling serves: it reads the
 	// call and answers the ruling over it, the risk grade beside the decision.
 	PortCallRuling Port = "call->ruling"
+
+	// PortDeliveryRuling is the port an outbound delivery ruling serves: it reads
+	// one outbound delivery before it reaches a channel and answers its disposition.
+	PortDeliveryRuling Port = "delivery->ruling"
 
 	// PortRequestEnvironment is the port environment injection serves: it reads
 	// one request assembly and answers the environment blocks of it.
@@ -49,12 +53,12 @@ const (
 func (p Port) String() string { return string(p) }
 
 // validatePort refuses a port the closed table does not declare, by name. The
-// table holds the six ports above, so a face is dispatched by the one narrow
+// table holds the seven ports above, so a face is dispatched by the one narrow
 // interface its port names, never by a classification of the parts the name
 // spells.
 func validatePort(port Port) error {
 	switch port {
-	case PortCallTransform, PortCallRuling, PortRequestEnvironment, PortFactObservation, PortFactView, PortFactCompression:
+	case PortCallTransform, PortCallRuling, PortDeliveryRuling, PortRequestEnvironment, PortFactObservation, PortFactView, PortFactCompression:
 		return nil
 	default:
 		return fmt.Errorf("plugin: %q is not one of the declared ports of the flow", string(port))
@@ -150,7 +154,7 @@ type admittedMaterial struct {
 	failures []Failure
 }
 
-// admitted is the frozen mapping of the six declared ports onto the timing their
+// admitted is the frozen mapping of the seven declared ports onto the timing their
 // pass runs at and the failures that pass can land. A pass answering its caller
 // an error can only refuse; a pass running beside a commit answers no error of
 // its own, so its failure lands as the gap, the retained obligation or the
@@ -158,6 +162,7 @@ type admittedMaterial struct {
 var admitted = map[Port]admittedMaterial{
 	PortCallTransform:      {timing: TimingPreSideEffect, failures: []Failure{FailClosed}},
 	PortCallRuling:         {timing: TimingPreSideEffect, failures: []Failure{FailClosed}},
+	PortDeliveryRuling:     {timing: TimingPreSideEffect, failures: []Failure{FailClosed}},
 	PortRequestEnvironment: {timing: TimingRead, failures: []Failure{FailClosed}},
 	PortFactObservation:    {timing: TimingPostCommit, failures: []Failure{RecordGap, PreserveObligation}},
 	PortFactView:           {timing: TimingPostCommit, failures: []Failure{ReportLoss}},

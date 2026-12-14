@@ -59,12 +59,15 @@ func ExamplePort_riskPolicy() {
 	if err != nil || pass.Risk != plugin.RiskMedium {
 		return
 	}
-	graded, err := element.Judge(pass)
+	graded, err := pipeline.JudgeCall(context.Background(), pass)
 	if err != nil || graded.Risk != pass.Risk {
 		return
 	}
-	gate := governance.Open()
-	ungraded, err := gate.Judge(plugin.CallPass{
+	gatePipeline, err := plugin.NewFlow([]plugin.Instance{governance.Open()})
+	if err != nil {
+		return
+	}
+	ungraded, err := gatePipeline.JudgeCall(context.Background(), plugin.CallPass{
 		Final: trpcmodel.ToolCall{ID: "call-2", Function: trpcmodel.FunctionDefinitionParam{Name: "write"}},
 	})
 	if err != nil || ungraded.Risk != plugin.RiskMedium {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -39,33 +40,36 @@ func ApproveHeld(
 	id string,
 	d plugin.Delivery,
 	heldAt time.Time,
-	hasSender bool,
 	missingSenderErr error,
-	send func(context.Context, event.Address, string) error,
-	scheduleRedrive func(context.Context, string, plugin.Delivery),
-	settle func(context.Context, string, plugin.Delivery) error,
-	restoreHeld func(context.Context, string, plugin.Delivery, time.Time, string) error,
-	infof func(string, ...any),
+	ports interface {
+		HasSender() bool
+		Send(context.Context, event.Address, string) error
+		ScheduleRedrive(context.Context, string, plugin.Delivery)
+		Settle(context.Context, string, plugin.Delivery) error
+		RestoreHeld(context.Context, string, plugin.Delivery, time.Time, string) error
+		Infof(string, ...any)
+	},
 ) error {
-	if !hasSender || send == nil {
+	if ports == nil || !ports.HasSender() {
 		missing := fmt.Errorf("%w: the held delivery of %s", missingSenderErr, id)
-		return errors.Join(missing, restoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
+		if ports == nil {
+			return missing
+		}
+		return errors.Join(missing, ports.RestoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
 	}
-	if err := send(ctx, d.Target, d.Content); err != nil {
+	if err := ports.Send(ctx, d.Target, d.Content); err != nil {
 		refused := fmt.Errorf("tagent: the approved delivery of %s was refused: %w", id, err)
 		state, definite := FailureStateOf(err)
-		if definite && scheduleRedrive != nil {
-			scheduleRedrive(ctx, id, d)
+		if definite {
+			ports.ScheduleRedrive(ctx, id, d)
 		}
-		return errors.Join(refused, restoreHeld(ctx, id, d, heldAt, state))
+		return errors.Join(refused, ports.RestoreHeld(ctx, id, d, heldAt, state))
 	}
-	if err := settle(ctx, id, d); err != nil {
+	if err := ports.Settle(ctx, id, d); err != nil {
 		landed := fmt.Errorf("tagent: the delivery of %s landed but its receipt did not: %w", id, err)
-		return errors.Join(landed, restoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
+		return errors.Join(landed, ports.RestoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
 	}
-	if infof != nil {
-		infof("tagent: the held delivery of %s was approved and sent", id)
-	}
+	ports.Infof("tagent: the held delivery of %s was approved and sent", id)
 	return nil
 }
 
@@ -75,88 +79,81 @@ func RefuseHeld(
 	id string,
 	d plugin.Delivery,
 	heldAt time.Time,
-	writeState func(context.Context, string, plugin.Delivery, string, time.Time) error,
-	cancelRedrive func(string),
-	noteRefusal func(context.Context, string, plugin.Delivery) error,
-	restoreHeld func(context.Context, string, plugin.Delivery, time.Time, string) error,
-	infof func(string, ...any),
+	ports interface {
+		WriteState(context.Context, string, plugin.Delivery, string, time.Time) error
+		CancelRedrive(string)
+		NoteRefusal(context.Context, string, plugin.Delivery) error
+		RestoreHeld(context.Context, string, plugin.Delivery, time.Time, string) error
+		Infof(string, ...any)
+	},
 ) error {
-	if err := writeState(ctx, id, d, StateRefused, heldAt); err != nil {
+	if ports == nil {
+		return nil
+	}
+	if err := ports.WriteState(ctx, id, d, StateRefused, heldAt); err != nil {
 		unrecorded := fmt.Errorf("tagent: the refusal of the held delivery %s was not recorded: %w", id, err)
-		return errors.Join(unrecorded, restoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
+		return errors.Join(unrecorded, ports.RestoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
 	}
-	if cancelRedrive != nil {
-		cancelRedrive(id)
+	ports.CancelRedrive(id)
+	if err := ports.NoteRefusal(ctx, id, d); err != nil {
+		return errors.Join(err, ports.RestoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
 	}
-	if noteRefusal != nil {
-		if err := noteRefusal(ctx, id, d); err != nil {
-			return errors.Join(err, restoreHeld(ctx, id, d, heldAt, HeldStateOf(ReasonApproval)))
-		}
-	}
-	if infof != nil {
-		infof("tagent: the held delivery of %s was refused", id)
-	}
+	ports.Infof("tagent: the held delivery of %s was refused", id)
 	return nil
 }
 
-// ExecuteObligation evaluates policy review, sends d through send, and records hold/retry/settlement receipts.
+// ExecuteObligation evaluates policy review, sends d through ports, and records hold/retry/settlement receipts.
 func ExecuteObligation(
 	ctx context.Context,
 	obligation string,
 	d plugin.Delivery,
 	ruler plugin.DeliveryRuler,
-	hasSender bool,
-	send func(context.Context, event.Address, string) error,
-	hold func(context.Context, string, plugin.Delivery, string, string) (string, error),
-	scheduleRedrive func(context.Context, string, plugin.Delivery),
-	settle func(context.Context, string, plugin.Delivery) error,
-	warnf func(string, ...any),
+	ports interface {
+		HasSender() bool
+		Send(context.Context, event.Address, string) error
+		Hold(context.Context, string, plugin.Delivery, string, string) (string, error)
+		ScheduleRedrive(context.Context, string, plugin.Delivery)
+		Settle(context.Context, string, plugin.Delivery) error
+		Warnf(string, ...any)
+	},
 ) (int, string) {
-	if !hasSender || send == nil {
+	if ports == nil || !ports.HasSender() {
 		return OutcomeRefused, "the host carries no outbound message sender"
 	}
 	if ruler != nil {
 		disposition, err := ruler.Rule(ctx, d)
 		switch {
 		case err != nil:
-			if warnf != nil {
-				warnf("tagent: the review of the delivery to %s failed: %v", d.Target.SessionID, err)
-			}
+			ports.Warnf("tagent: the review of the delivery to %s failed: %v", d.Target.SessionID, err)
 			cause := "the delivery review failed: " + err.Error()
-			_, holdErr := hold(ctx, obligation, d, cause, HeldStateOf(ReasonApproval))
+			_, holdErr := ports.Hold(ctx, obligation, d, cause, HeldStateOf(ReasonApproval))
 			return OutcomeHeld, cause + holdRecordNote(holdErr)
 		case disposition == plugin.DispositionHold:
 			cause := "the review held the delivery"
-			_, holdErr := hold(ctx, obligation, d, cause, HeldStateOf(ReasonApproval))
+			_, holdErr := ports.Hold(ctx, obligation, d, cause, HeldStateOf(ReasonApproval))
 			return OutcomeHeld, cause + holdRecordNote(holdErr)
 		case disposition == plugin.DispositionAllow, disposition == plugin.DispositionRecord:
 		default:
-			if warnf != nil {
-				warnf("tagent: the review of the delivery to %s returned %q", d.Target.SessionID, disposition)
-			}
+			ports.Warnf("tagent: the review of the delivery to %s returned %q", d.Target.SessionID, disposition)
 			cause := fmt.Sprintf("the delivery review returned %q", disposition)
-			_, holdErr := hold(ctx, obligation, d, cause, HeldStateOf(ReasonApproval))
+			_, holdErr := ports.Hold(ctx, obligation, d, cause, HeldStateOf(ReasonApproval))
 			return OutcomeHeld, cause + holdRecordNote(holdErr)
 		}
 	}
-	if err := send(ctx, d.Target, d.Content); err != nil {
-		if warnf != nil {
-			warnf("tagent: the host delivery to %s was refused: %v", d.Target.SessionID, err)
-		}
+	if err := ports.Send(ctx, d.Target, d.Content); err != nil {
+		ports.Warnf("tagent: the host delivery to %s was refused: %v", d.Target.SessionID, err)
 		cause := "the channel refused the delivery: " + err.Error()
 		state, definite := FailureStateOf(err)
-		id, holdErr := hold(ctx, obligation, d, cause, state)
+		id, holdErr := ports.Hold(ctx, obligation, d, cause, state)
 		scheduled := definite && holdErr == nil
-		if scheduled && scheduleRedrive != nil {
-			scheduleRedrive(ctx, id, d)
+		if scheduled {
+			ports.ScheduleRedrive(ctx, id, d)
 		}
 		return OutcomeRefused, err.Error() + retryNote(scheduled) + holdRecordNote(holdErr)
 	}
-	if obligation != "" && settle != nil {
-		if err := settle(ctx, obligation, d); err != nil {
-			if warnf != nil {
-				warnf("tagent: the delivery of %s landed but its receipt did not: %v", obligation, err)
-			}
+	if obligation != "" {
+		if err := ports.Settle(ctx, obligation, d); err != nil {
+			ports.Warnf("tagent: the delivery of %s landed but its receipt did not: %v", obligation, err)
 			return OutcomeSent, sentRecordNote(err)
 		}
 	}
@@ -195,52 +192,45 @@ func DeliverFreshTurn(
 	turn agent.Turn,
 	facts []event.Event,
 	deliversAt bool,
-	hasSender bool,
-	known func(context.Context, event.SessionID, string) (bool, error),
-	retireHeadless func(context.Context, event.Address, string, plugin.Delivery),
-	noteFailure func(context.Context, event.Address, agent.Turn),
-	deliverOne func(context.Context, plugin.Delivery),
-	heldReasonAt func(event.Address) (string, bool),
-	claim func(string) bool,
-	release func(string),
-	deliverObligation func(context.Context, string, plugin.Delivery) (int, string),
-	infof func(string, ...any),
-	warnf func(string, ...any),
-	debugf func(string, ...any),
+	ports interface {
+		HasSender() bool
+		Known(context.Context, event.SessionID, string) (bool, error)
+		RetireHeadless(context.Context, event.Address, string, plugin.Delivery)
+		NoteFailure(context.Context, event.Address, agent.Turn)
+		DeliverOne(context.Context, plugin.Delivery)
+		HeldReasonAt(event.Address) (string, bool)
+		Claim(string) bool
+		Release(string)
+		DeliverObligation(context.Context, string, plugin.Delivery) (int, string)
+		Infof(string, ...any)
+		Warnf(string, ...any)
+		Debugf(string, ...any)
+	},
 ) {
-	keys, contents := GeneratedBodies(facts, turn.InvocationID)
-	if !deliversAt {
-		retireBodies(ctx, addr, lineage, keys, contents, known, retireHeadless, warnf)
+	if ports == nil {
 		return
 	}
-	if !hasSender {
+	keys, contents := GeneratedBodies(facts, turn.InvocationID)
+	if !deliversAt {
+		retireBodies(ctx, addr, lineage, keys, contents, ports)
+		return
+	}
+	if !ports.HasSender() {
 		return
 	}
 	if len(keys) == 0 {
 		if turn.Terminal == model.KindFailed {
 			if notice := FailureNoticeText(turn.Failure); notice != "" {
-				if noteFailure != nil {
-					noteFailure(ctx, addr, turn)
-				}
-				if deliverOne != nil {
-					deliverOne(ctx, plugin.Delivery{Content: notice, Lineage: lineage, Target: addr})
-				}
+				ports.NoteFailure(ctx, addr, turn)
+				ports.DeliverOne(ctx, plugin.Delivery{Content: notice, Lineage: lineage, Target: addr})
 				return
 			}
-			if debugf != nil {
-				debugf("tagent: the invocation of %s failed without a recorded cause", addr.SessionID)
-			}
+			ports.Debugf("tagent: the invocation of %s failed without a recorded cause", addr.SessionID)
 			return
 		}
-		if heldReasonAt != nil {
-			if reason, held := heldReasonAt(addr); held {
-				if infof != nil {
-					infof("tagent: the round of %s ended beside no output; the held obligation is announced (%s)", addr.SessionID, reason)
-				}
-				if deliverOne != nil {
-					deliverOne(ctx, plugin.Delivery{Content: DelayedNoticeText(reason), Lineage: lineage, Target: addr})
-				}
-			}
+		if reason, held := ports.HeldReasonAt(addr); held {
+			ports.Infof("tagent: the round of %s ended beside no output; the held obligation is announced (%s)", addr.SessionID, reason)
+			ports.DeliverOne(ctx, plugin.Delivery{Content: DelayedNoticeText(reason), Lineage: lineage, Target: addr})
 		}
 		return
 	}
@@ -249,26 +239,22 @@ func DeliverFreshTurn(
 		if !ok {
 			continue
 		}
-		isKnown, err := known(ctx, addr.SessionID, identity)
+		isKnown, err := ports.Known(ctx, addr.SessionID, identity)
 		if err != nil {
-			if warnf != nil {
-				warnf("tagent: the delivery of %s stands unread and is not resent: %v", identity, err)
-			}
+			ports.Warnf("tagent: the delivery of %s stands unread and is not resent: %v", identity, err)
 			continue
 		}
 		if isKnown {
 			continue
 		}
-		if claim != nil && !claim(identity) {
+		if !ports.Claim(identity) {
 			continue
 		}
 		d := plugin.Delivery{Content: contents[i], Lineage: lineage, Target: addr}
-		if _, cause := deliverObligation(ctx, identity, d); cause != "" && debugf != nil {
-			debugf("tagent: the delivery to %s stands owed: %s", addr.SessionID, cause)
+		if _, cause := ports.DeliverObligation(ctx, identity, d); cause != "" {
+			ports.Debugf("tagent: the delivery to %s stands owed: %s", addr.SessionID, cause)
 		}
-		if release != nil {
-			release(identity)
-		}
+		ports.Release(identity)
 	}
 }
 
@@ -280,20 +266,25 @@ func HandoffSettled(
 	facts []event.Event,
 	deliversAt bool,
 	restoredAccount bool,
-	known func(context.Context, event.SessionID, string) (bool, error),
-	stateOf func(event.SessionID, string) (string, bool),
-	settledOnChain func(context.Context, string) (string, bool, error),
-	retireHeadless func(context.Context, event.Address, string, plugin.Delivery),
-	claim func(string) bool,
-	release func(string),
-	deliverObligation func(context.Context, string, plugin.Delivery) (int, string),
-	warnf func(string, ...any),
-	debugf func(string, ...any),
+	ports interface {
+		Known(context.Context, event.SessionID, string) (bool, error)
+		StateOf(event.SessionID, string) (string, bool)
+		SettledOnChain(context.Context, string) (string, bool, error)
+		RetireHeadless(context.Context, event.Address, string, plugin.Delivery)
+		Claim(string) bool
+		Release(string)
+		DeliverObligation(context.Context, string, plugin.Delivery) (int, string)
+		Warnf(string, ...any)
+		Debugf(string, ...any)
+	},
 ) error {
+	if ports == nil {
+		return nil
+	}
 	keys, contents := GeneratedBodies(facts, invocation)
 	lineage := LineageOf("task")
 	if !deliversAt {
-		retireBodies(ctx, addr, lineage, keys, contents, known, retireHeadless, warnf)
+		retireBodies(ctx, addr, lineage, keys, contents, ports)
 		return nil
 	}
 	for i, key := range keys {
@@ -301,13 +292,11 @@ func HandoffSettled(
 		if !ok {
 			continue
 		}
-		state, isKnown := stateOf(addr.SessionID, identity)
-		if !isKnown && restoredAccount && settledOnChain != nil {
-			_, settled, err := settledOnChain(ctx, identity)
+		state, isKnown := ports.StateOf(addr.SessionID, identity)
+		if !isKnown && restoredAccount {
+			_, settled, err := ports.SettledOnChain(ctx, identity)
 			if err != nil {
-				if warnf != nil {
-					warnf("tagent: the delivery of %s stands unread and is not sent again: %v", identity, err)
-				}
+				ports.Warnf("tagent: the delivery of %s stands unread and is not sent again: %v", identity, err)
 				continue
 			}
 			if settled {
@@ -320,16 +309,14 @@ func HandoffSettled(
 		if isKnown && StateUnsettled(state) && state != StateOwed {
 			continue
 		}
-		if claim != nil && !claim(identity) {
+		if !ports.Claim(identity) {
 			continue
 		}
 		d := plugin.Delivery{Content: contents[i], Lineage: lineage, Target: addr}
-		if _, cause := deliverObligation(ctx, identity, d); cause != "" && debugf != nil {
-			debugf("tagent: the hand-off delivery to %s stands owed: %s", addr.SessionID, cause)
+		if _, cause := ports.DeliverObligation(ctx, identity, d); cause != "" {
+			ports.Debugf("tagent: the hand-off delivery to %s stands owed: %s", addr.SessionID, cause)
 		}
-		if release != nil {
-			release(identity)
-		}
+		ports.Release(identity)
 	}
 	return nil
 }
@@ -341,29 +328,155 @@ func retireBodies(
 	lineage string,
 	keys []event.EventID,
 	contents []string,
-	known func(context.Context, event.SessionID, string) (bool, error),
-	retireHeadless func(context.Context, event.Address, string, plugin.Delivery),
-	warnf func(string, ...any),
+	ports interface {
+		Known(context.Context, event.SessionID, string) (bool, error)
+		RetireHeadless(context.Context, event.Address, string, plugin.Delivery)
+		Warnf(string, ...any)
+	},
 ) {
 	for i, key := range keys {
 		identity, ok := FreshObligationID(key)
 		if !ok {
 			continue
 		}
-		if known != nil {
-			isKnown, err := known(ctx, addr.SessionID, identity)
-			if err != nil {
-				if warnf != nil {
-					warnf("tagent: the headless delivery of %s stands unread and is not retired: %v", identity, err)
-				}
-				continue
-			}
-			if isKnown {
-				continue
-			}
+		isKnown, err := ports.Known(ctx, addr.SessionID, identity)
+		if err != nil {
+			ports.Warnf("tagent: the headless delivery of %s stands unread and is not retired: %v", identity, err)
+			continue
 		}
-		if retireHeadless != nil {
-			retireHeadless(ctx, addr, identity, plugin.Delivery{Content: contents[i], Lineage: lineage, Target: addr})
+		if isKnown {
+			continue
+		}
+		ports.RetireHeadless(ctx, addr, identity, plugin.Delivery{Content: contents[i], Lineage: lineage, Target: addr})
+	}
+}
+
+type senderPort = interface {
+	Send(context.Context, event.Address, string) error
+}
+
+// HeldDeliveries returns all currently parked obligations ordered by identity.
+func (h *host) HeldDeliveries() []HeldDelivery {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	held := make([]HeldDelivery, 0)
+	for _, acc := range h.accounts {
+		for _, entry := range acc.held {
+			held = append(held, HeldDelivery{ID: entry.id, Delivery: entry.delivery, HeldAt: entry.heldAt})
 		}
 	}
+	h.mu.Unlock()
+	sort.Slice(held, func(i, j int) bool { return held[i].ID < held[j].ID })
+	return held
+}
+
+// PendingAt reports whether any unsettled obligation targets addr.
+func (h *host) PendingAt(addr event.Address) bool {
+	if h == nil {
+		return false
+	}
+	var pending bool
+	h.Obligations(func(_ string, _ string, d plugin.Delivery, _ time.Time) {
+		if !pending && d.Target.SessionID != "" && OwnedBy(d.Target, addr) {
+			pending = true
+		}
+	})
+	return pending
+}
+
+// Approve dispatches one held obligation through sender and settles or restores it.
+func (h *host) Approve(ctx context.Context, id string, sender senderPort) error {
+	held, ok := h.takeHeld(id)
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrDeliveryNotFound, id)
+	}
+	h.syncMirror()
+	return ApproveHeld(ctx, id, held.delivery, held.heldAt, h.ports.MissingSenderErr(), senderHostPort{hostPort: hostPort{h: h}, sender: sender})
+}
+
+// Refuse settles one held obligation as refused and records a refusal feedback fact.
+func (h *host) Refuse(ctx context.Context, id string) error {
+	held, ok := h.takeHeld(id)
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrDeliveryNotFound, id)
+	}
+	h.syncMirror()
+	return RefuseHeld(ctx, id, held.delivery, held.heldAt, hostPort{h: h})
+}
+
+// DeliverObligation evaluates policy review, sends d through sender, and records settlement or hold receipts.
+func (h *host) DeliverObligation(ctx context.Context, obligation string, sender senderPort, d plugin.Delivery) (int, string) {
+	var ruler plugin.DeliveryRuler
+	if h.ports != nil {
+		ruler = h.ports.Ruler()
+	}
+	return ExecuteObligation(ctx, obligation, d, ruler, senderHostPort{hostPort: hostPort{h: h}, sender: sender})
+}
+
+// DeliverFresh dispatches newly generated assistant bodies, headless retirements, failure notices, or delayed notices.
+func (h *host) DeliverFresh(ctx context.Context, addr event.Address, lineage string, turn agent.Turn, sender senderPort) {
+	DeliverFreshTurn(ctx, addr, lineage, turn, h.ports.SessionFacts(addr), h.ports.DeliversAt(addr), senderHostPort{hostPort: hostPort{h: h}, sender: sender})
+}
+
+// HandoffSettled dispatches or retires settled background task bodies for invocation.
+func (h *host) HandoffSettled(ctx context.Context, addr event.Address, invocation event.InvocationID) error {
+	h.mu.Lock()
+	restored := h.restored
+	h.mu.Unlock()
+	return HandoffSettled(ctx, addr, invocation, h.ports.SessionFacts(addr), h.ports.DeliversAt(addr), restored, hostPort{h: h})
+}
+
+func (h *host) noteRefusalRecord(ctx context.Context, id string, d plugin.Delivery) error {
+	if _, err := h.ports.CommitToSession(ctx, d.Target, BuildRefusalFeedbackEvent(id, d, time.Now())); err != nil {
+		return fmt.Errorf("tagent: the refusal of the held delivery %s left no fact: %w", id, err)
+	}
+	return nil
+}
+
+func (h *host) noteFailureNotice(ctx context.Context, addr event.Address, turn agent.Turn) {
+	if _, err := h.ports.CommitToSession(ctx, addr, BuildFailureFeedbackEvent(turn, h.ports.SummaryMaxRunes(), time.Now())); err != nil {
+		h.ports.Warnf("tagent: the failure notice of %s left no fact: %v", addr.SessionID, err)
+	}
+}
+
+// NoteDeliveryState records state for identity in session and clears any redundant declared entry.
+func (h *host) NoteDeliveryState(session event.SessionID, identity, state string) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	acc := h.accountLocked(session, true)
+	if acc.states == nil {
+		acc.states = map[string]string{}
+	}
+	acc.states[identity] = state
+	delete(acc.declared, identity)
+	h.rev++
+	h.mu.Unlock()
+	h.syncMirror()
+}
+
+// ParkHeld stores one held delivery onto the session account unless already parked.
+func (h *host) ParkHeld(identity string, d plugin.Delivery, heldAt time.Time) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	acc := h.accountLocked(d.Target.SessionID, true)
+	if acc.held == nil {
+		acc.held = map[string]*heldEntry{}
+	}
+	if _, held := acc.held[identity]; held {
+		h.mu.Unlock()
+		return
+	}
+	if heldAt.IsZero() {
+		heldAt = time.Now()
+	}
+	acc.held[identity] = &heldEntry{id: identity, delivery: d, heldAt: heldAt}
+	h.rev++
+	h.mu.Unlock()
+	h.syncMirror()
 }

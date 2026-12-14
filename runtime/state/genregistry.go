@@ -15,7 +15,28 @@ import (
 	"sync"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/event"
 )
+
+// GenLeaseKind names the resource kind of a generation-scoped consumer's
+// exclusive registration.
+const GenLeaseKind = "gen"
+
+// GenerationFaces reports the per-generation native face of every declared
+// agent of one generation.
+type GenerationFaces[F any] interface {
+	Face(gen Generation) (map[event.AgentID]F, bool)
+}
+
+// GenerationConsumer is one consumer of the generation-scoped registry: the
+// name its registration is keyed by, the frozen key its exclusive registration
+// takes in one generation, and whether the served generation carries that
+// registration.
+type GenerationConsumer struct {
+	Name       string
+	Exclusive  string
+	Registered bool
+}
 
 // GenBuilder constructs the per-generation instance of one registered consumer
 // from the declaration the candidate generation publishes. The builder
@@ -107,6 +128,7 @@ func GenLeaseKey(gen Generation, consumer string) string {
 // path drives the registry and never names a consumer.
 type GenRegistry struct {
 	mu            sync.Mutex
+	publishMu     sync.Mutex
 	registrations []GenRegistration
 }
 
@@ -159,4 +181,44 @@ func (g *GenRegistry) Build(ctx context.Context, decl *config.Declaration, gen G
 		built = append(built, GenBuilt{Name: reg.Name, Resources: resources})
 	}
 	return built, nil
+}
+
+// LockPublish acquires the publication entry lock of this registry.
+func (g *GenRegistry) LockPublish() {
+	if g != nil {
+		g.publishMu.Lock()
+	}
+}
+
+// UnlockPublish releases the publication entry lock of this registry.
+func (g *GenRegistry) UnlockPublish() {
+	if g != nil {
+		g.publishMu.Unlock()
+	}
+}
+
+// Consumers reports the registered consumers in build order beside whether the
+// served generation's leases carry each consumer's exclusive registration.
+func (g *GenRegistry) Consumers(gen Generation, leases []LeaseRef) []GenerationConsumer {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	names := make([]string, len(g.registrations))
+	for i, reg := range g.registrations {
+		names[i] = reg.Name
+	}
+	g.mu.Unlock()
+	registered := make(map[string]bool, len(leases))
+	for _, ref := range leases {
+		if ref.Kind == GenLeaseKind {
+			registered[ref.Key] = true
+		}
+	}
+	out := make([]GenerationConsumer, 0, len(names))
+	for _, name := range names {
+		key := GenLeaseKey(gen, name)
+		out = append(out, GenerationConsumer{Name: name, Exclusive: key, Registered: registered[key]})
+	}
+	return out
 }

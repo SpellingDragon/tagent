@@ -191,15 +191,15 @@ BASELINE = (
     ("struct-fields", "memory/ledger/segment_store.go:SegmentRecord", 6),
     ("struct-fields", "features/evolution/governance/denial.go:DenialRecord", 9),
     ("struct-fields", "features/evolution/governance/goal.go:Goal", 6),
-    ("struct-fields", "memory/query/inventory.go:InventoryCounts", 6),
+    ("struct-fields", "runtime/query/inventory.go:InventoryCounts", 6),
     # assembly.InvokeRequest 6f：投递元数据随输入行（send 线 2026-11-01，InputMeta
     # 与 Input 同生命周期），不拆块；可读性由字段块文档承担。
     ("struct-fields", "assembly/run.go:InvokeRequest", 6),
-    ("struct-fields", "memory/query/inventory.go:NoticeEntry", 9),
-    ("struct-fields", "memory/query/inventory.go:SessionEntry", 6),
-    ("struct-fields", "memory/query/snapshot.go:DetailState", 6),
-    ("struct-fields", "memory/query/subscribe.go:Update", 6),
-    ("struct-fields", "memory/query/types.go:ObjectRef", 7),
+    ("struct-fields", "runtime/query/inventory.go:NoticeEntry", 9),
+    ("struct-fields", "runtime/query/inventory.go:SessionEntry", 6),
+    ("struct-fields", "runtime/query/snapshot.go:DetailState", 6),
+    ("struct-fields", "runtime/query/subscribe.go:Update", 6),
+    ("struct-fields", "runtime/query/types.go:ObjectRef", 7),
     ("struct-fields", "features/rl/capture.go:CaptureManifest", 9),
     ("struct-fields", "features/rl/capture.go:RequestSnapshot", 11),
     # 数据保真面（记录 schema＝序列化载体，字段为数据语义本体非配置选择面——
@@ -258,11 +258,9 @@ BASELINE = (
     # 结算携带结果正文引入的可选拓展面，范例与红线随后续批次补齐；在此之前显式
     # 计入债务，新增接口不因“尚未补范例”而免检。
     ("contract-surface", "tool/subagent/tool.go:ResultDelegation", None),
-    # hot-update-and-purity-closure 引入叶的三条 S4 债务（同 ResultDelegation 先例：范例与
+    # hot-update-and-purity-closure 引入叶的两条 S4 债务（同 ResultDelegation 先例：范例与
     # Godoc 红线随后续批次补齐，在此之前显式计入，新增接口不因“尚未补范例”而免检）：
-    # GenerationFaces＝每代 native 面的报告口，AtomicStore＝每层打开的原子存储引擎口，
-    # ChainFailureNamer＝durable 读面具名说出“无正文”的原因。
-    ("contract-surface", "assembly/run.go:GenerationFaces", None),
+    # AtomicStore＝每层打开的原子存储引擎口，ChainFailureNamer＝durable 读面具名说出“无正文”的原因。
     ("contract-surface", "memory/ledger/atomic_store.go:AtomicStore", None),
     ("contract-surface", "tool/recall/get.go:ChainFailureNamer", None),
     # 同批 rl 证据导出的两个读面口（EvidenceLines 只读行记录面、SnapshotReadBack 快照
@@ -865,7 +863,8 @@ def exported_type_inventory(repo_root, arch_path):
     return {name: sorted(files) for name, files in inventory.items()}
 
 
-def extract_baseline_commit(repo_root, commit, dest):
+def extract_baseline_commit(repo_root, commit, dest,
+                            arch_rel="golden/runtime/architecture.json"):
     """git archive 基线提交，落盘其中的 .go 成员；失败即 fail-closed。"""
     try:
         proc = subprocess.run(["git", "-C", repo_root, "archive", commit],
@@ -881,7 +880,9 @@ def extract_baseline_commit(repo_root, commit, dest):
     try:
         with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as archive:
             for member in archive.getmembers():
-                if not member.isfile() or not member.name.endswith(".go"):
+                if not member.isfile() or not (
+                    member.name.endswith(".go") or member.name == arch_rel
+                ):
                     continue
                 parts = member.name.split("/")
                 if member.name.startswith("/") or ".." in parts:
@@ -902,7 +903,8 @@ def extract_baseline_commit(repo_root, commit, dest):
     return dest
 
 
-def materialize_baseline(repo_root, baseline_cfg, dest):
+def materialize_baseline(repo_root, baseline_cfg, dest,
+                         arch_rel="golden/runtime/architecture.json"):
     """按 concept_bindings.baseline 解析基线树：commit（git）或 tree（本地快照）。"""
     if not isinstance(baseline_cfg, dict):
         raise lib.CheckFailure("concept_bindings.baseline must be an object with "
@@ -913,7 +915,8 @@ def materialize_baseline(repo_root, baseline_cfg, dest):
         raise lib.CheckFailure(
             "concept_bindings.baseline: provide exactly one of commit/tree")
     if isinstance(commit, str) and commit.strip():
-        return extract_baseline_commit(repo_root, commit.strip(), dest)
+        return extract_baseline_commit(repo_root, commit.strip(), dest,
+                                       arch_rel=arch_rel)
     if isinstance(tree, str) and tree.strip():
         path = tree.strip()
         if not os.path.isabs(path):
@@ -973,10 +976,18 @@ def domain_surface_report(repo_root, arch_path):
         raise lib.CheckFailure("concept_bindings.bindings must be an object: symbol -> "
                                "{concept, kind, spec, renamed_from?}")
     current = exported_type_inventory(repo_root, arch_path)
+    rel_arch = os.path.relpath(os.path.abspath(arch_path),
+                               os.path.abspath(repo_root)).replace(os.sep, "/")
+    if rel_arch.startswith("..") or os.path.isabs(rel_arch):
+        rel_arch = "golden/runtime/architecture.json"
     with tempfile.TemporaryDirectory() as tmp:
         baseline_root = materialize_baseline(repo_root, config.get("baseline"),
-                                             os.path.join(tmp, "baseline"))
-        base = exported_type_inventory(baseline_root, arch_path)
+                                             os.path.join(tmp, "baseline"),
+                                             arch_rel=rel_arch)
+        baseline_arch = os.path.join(baseline_root, *rel_arch.split("/"))
+        if not os.path.isfile(baseline_arch):
+            baseline_arch = arch_path
+        base = exported_type_inventory(baseline_root, baseline_arch)
 
     new_names = sorted(set(current) - set(base))
     removed_names = sorted(set(base) - set(current))

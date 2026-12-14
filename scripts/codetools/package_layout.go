@@ -67,6 +67,18 @@ var mirrorExemptTrees = []string{contractExamplesDir, "tests/integration/"}
 //   - assembly/symptom_anchor_coherence_test.go: the host-entry contribution anchor across host's boot wiring, run's option face and the invocation it publishes; naming it after one file would misstate the entry it proves
 //   - assembly/plugin_assembly_test.go: the contributed factory sequence across run's option face, host's boot handoff and the reload path that keeps the set; no single production file carries the assembly it guards
 //   - memory/replay/fold_test.go: the independent measurements the fold-cost decision cites, read from repository files; the production fold it once mirrored is retired while the measurement pin outlives it
+//   - api/plugin/single_track_anchor_test.go: single-track material pipeline proof across delivery, governance, material and phases
+//   - assembly/gomod_alignment_anchor_test.go: cross-module go.mod version alignment across root, examples/cli-host and examples/wechat-bot
+//   - assembly/purification_coherence_anchor_test.go: five-domain purified architecture coherence proof through assembly.Boot
+//   - assembly/ratchet_surface_anchor_test.go: concept-budget and product-surface ratchet proof across golden, scripts and docs
+//   - assembly/single_track_boot_anchor_test.go: single-track Material governance, delivery and observation proof through assembly.Boot
+//   - assembly/state_ownership_anchor_test.go: domain subsystem state ownership proof across assembly, runtime and features
+//   - assembly/subagent_isomorphism_anchor_test.go: main/subagent kernel isomorphism proof across assembly, tool/subagent and runtime/agent
+//   - assembly/sublinear_query_anchor_test.go: sublinear QueryEvents index pushdown proof across assembly/read and memory/ledger
+//   - assembly/thin_root_anchor_test.go: composition-root field budget and generation reload proof across assembly, runtime/state and features/rl
+//   - memory/ledger/durability_barrier_anchor_test.go: parent-directory fsync durability barrier proof across journal, session_journal and config
+//   - memory/search/bounded_lru_anchor_test.go: single-pass lock-free embed and bounded LRU proof for StoreSearcher
+//   - runtime/checkpoint/unidirectional_layers_anchor_test.go: package-graph unidirectionality and governance-slice seat proof across runtime and memory
 var mirrorExemptFiles = []string{
 	"examples/wechat-bot/smoke_test.go",
 	"examples/wechat-bot/smoke_harness_test.go",
@@ -78,23 +90,35 @@ var mirrorExemptFiles = []string{
 	"examples/wechat-bot/smoke_mcp_test.go",
 	"examples/wechat-bot/smoke_exec_test.go",
 	"tool/exec/event_integrity_test.go",
+	"api/plugin/single_track_anchor_test.go",
 	"assembly/anchored_boot_parity_test.go",
 	"assembly/genregistry_rebuild_test.go",
+	"assembly/gomod_alignment_anchor_test.go",
 	"assembly/host_delivery_bench_test.go",
 	"assembly/hotupdate_anchor_test.go",
 	"assembly/hotupdate_generation_test.go",
+	"assembly/purification_coherence_anchor_test.go",
+	"assembly/ratchet_surface_anchor_test.go",
 	"assembly/recovery_judgment_test.go",
 	"assembly/recovery_sites_test.go",
 	"assembly/reload_outcome_test.go",
 	"assembly/retired_state_hygiene_test.go",
+	"assembly/single_track_boot_anchor_test.go",
+	"assembly/state_ownership_anchor_test.go",
+	"assembly/subagent_isomorphism_anchor_test.go",
+	"assembly/sublinear_query_anchor_test.go",
 	"assembly/symptom_anchor_longrun_test.go",
 	"assembly/symptom_anchor_recovery_test.go",
 	"assembly/symptom_anchor_coherence_test.go",
 	"assembly/plugin_assembly_test.go",
+	"assembly/thin_root_anchor_test.go",
+	"memory/ledger/durability_barrier_anchor_test.go",
 	"memory/ledger/original_write_ahead_test.go",
 	"memory/replay/fold_test.go",
+	"memory/search/bounded_lru_anchor_test.go",
 	"runtime/agent/consumer_round_seed_test.go",
 	"runtime/agent/effective_config_test.go",
+	"runtime/checkpoint/unidirectional_layers_anchor_test.go",
 	"runtime/task/task_slice_receipt_anchor_test.go",
 	"tool/recall/get_public_test.go",
 }

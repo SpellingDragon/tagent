@@ -9,6 +9,5 @@
 // it, so the durable side cannot be reversed into the intelligent or governing
 // side. Its files sit under the ledger unit by the mechanism-subpackage rule of
 // CONTRIBUTING.md: the fact vocabulary (OriginalRef, Integrity), the read face
-// (the stores, RecallResult) and the per-tier strategies (localfile,
-// rustviking).
+// (the stores, RecallResult) and the durable local strategy (localfile).
 package ledger

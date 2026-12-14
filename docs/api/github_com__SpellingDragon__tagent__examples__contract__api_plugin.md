@@ -24,7 +24,7 @@ func ExampleCompressTrigger()
     runs, and the request stays pending.
 
 func ExampleDeliveryRuler()
-    ExampleDeliveryRuler rules one turn body before the sending plugin delivers
+    ExampleDeliveryRuler rules one turn body through the pipeline before sending
     it: the allowed body is sent, and a held body waits for the host's decision.
 
 func ExampleEnvironmentInject()
@@ -54,21 +54,6 @@ func ExampleInstance()
     declares a port without the narrow face of that port is refused by name,
     while an instance that carries the face is dispatched into that port's set
     and runs in the one Before pass.
-
-func ExampleObservationSink()
-    ExampleObservationSink hands one committed fact to the observation side: the
-    sink never rewrites the fact and never withholds it, so a failed observation
-    stays a gap beside the committed fact.
-
-func ExampleObservationSource()
-    ExampleObservationSource reads the authorized face of one reflection:
-    an undeclared face is the agent's own partition, and a chain that cannot be
-    read keeps the gate closed instead of falling back to another criterion.
-
-func ExampleObserver()
-    ExampleObserver reports one committed fact after it is durable: the fact
-    arrives unchanged and is tallied, and a failure to record it is returned as
-    an observation gap while the fact itself stays committed.
 
 func ExamplePort_riskPolicy()
     ExamplePort_riskPolicy drives the two faces of the risk port beside each

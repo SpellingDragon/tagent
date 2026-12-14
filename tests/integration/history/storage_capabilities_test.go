@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
@@ -19,7 +20,6 @@ import (
 // - the durable tier reads back byte for byte across an independent reopen
 // - damaged record content refuses the open
 // - a failed barrier reports no durable success and publishes no part of the record
-// - the file tier runs the real rustviking CLI, commits one key per call, and names the batch it cannot carry
 //
 // 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestStorageCapabilities(t *testing.T) {
@@ -254,7 +254,15 @@ func TestStorageCapabilities(t *testing.T) {
 			t.Fatalf("close the tier this view wrote through: %v", err)
 		}
 		corruptLastRecord(t, root)
-		if _, err := ledger.OpenTier(ctx, cfg); !errors.Is(err, ledger.ErrJournalCorrupt) {
+		reopened, err := ledger.OpenTier(ctx, cfg)
+		if err == nil {
+			err = reopened.Segments.Load(ctx)
+			if err == nil {
+				_, _, err = reopened.Segments.GetEvent(ctx, rec.EventKey)
+			}
+			_ = reopened.Close()
+		}
+		if !errors.Is(err, ledger.ErrJournalCorrupt) {
 			t.Fatalf("reopen over a damaged record = %v, want %v", err, ledger.ErrJournalCorrupt)
 		}
 	})
@@ -317,50 +325,209 @@ func TestStorageCapabilities(t *testing.T) {
 		}
 	})
 
-	t.Run("file tier runs the real rustviking CLI and names the batch it cannot carry", func(t *testing.T) {
-		binary := os.Getenv("TAGENT_RUSTVIKING")
-		if binary == "" {
-			binary = "rustviking"
+	t.Run("all registered persistent backends declare durable atomic batch and pass multi-key commit", func(t *testing.T) {
+		for _, st := range []ledger.StorageType{ledger.StorageLocalFile, ledger.StorageJournal} {
+			root := t.TempDir()
+			cfg := ledger.StorageConfig{Type: st, Root: root, WriteRights: true}
+			tier, err := ledger.OpenTier(ctx, cfg)
+			if err != nil {
+				t.Fatalf("OpenTier(%q): %v", st, err)
+			}
+			if tier.Capabilities.Tier != st || !tier.Capabilities.Durable || !tier.Capabilities.AtomicBatch {
+				tier.Close()
+				t.Fatalf("Capabilities(%q) = %+v, want Durable=true AtomicBatch=true", st, tier.Capabilities)
+			}
+			initialBatch := ledger.Batch{
+				Owner: durable.Framework(),
+				Puts: []ledger.Pair{
+					{Key: fmt.Sprintf("%s:batch-1", st), Value: []byte("v1")},
+					{Key: fmt.Sprintf("%s:batch-2", st), Value: []byte("v2")},
+					{Key: fmt.Sprintf("%s:batch-3", st), Value: []byte("v3")},
+				},
+			}
+			if err := tier.Store.Commit(ctx, initialBatch); err != nil {
+				tier.Close()
+				t.Fatalf("Commit initial multi-key batch(%q): %v", st, err)
+			}
+			mixedBatch := ledger.Batch{
+				Owner: durable.Framework(),
+				Puts: []ledger.Pair{
+					{Key: fmt.Sprintf("%s:batch-2", st), Value: []byte("v2-updated")},
+					{Key: fmt.Sprintf("%s:batch-4", st), Value: []byte("v4")},
+				},
+				Deletes: []string{fmt.Sprintf("%s:batch-1", st)},
+			}
+			if err := tier.Store.Commit(ctx, mixedBatch); err != nil {
+				tier.Close()
+				t.Fatalf("Commit mixed multi-key batch(%q): %v", st, err)
+			}
+			if err := tier.Close(); err != nil {
+				t.Fatalf("Close(%q): %v", st, err)
+			}
+
+			reopened, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: st, Root: root})
+			if err != nil {
+				t.Fatalf("reopen OpenTier(%q): %v", st, err)
+			}
+			if pairs, err := reopened.Store.Read(ctx, ledger.Fetch{Key: fmt.Sprintf("%s:batch-1", st)}); err != nil || len(pairs) != 0 {
+				reopened.Close()
+				t.Fatalf("Read deleted key(%q) = (%+v, %v), want absent", st, pairs, err)
+			}
+			for _, want := range []ledger.Pair{
+				{Key: fmt.Sprintf("%s:batch-2", st), Value: []byte("v2-updated")},
+				{Key: fmt.Sprintf("%s:batch-3", st), Value: []byte("v3")},
+				{Key: fmt.Sprintf("%s:batch-4", st), Value: []byte("v4")},
+			} {
+				got, err := reopened.Store.Read(ctx, ledger.Fetch{Key: want.Key})
+				if err != nil || len(got) != 1 || !bytes.Equal(got[0].Value, want.Value) {
+					reopened.Close()
+					t.Fatalf("Read(%q, %q) = (%+v, %v), want %q", st, want.Key, got, err, want.Value)
+				}
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatalf("Close reopened(%q): %v", st, err)
+			}
+
+			engine, err := ledger.OpenAtomicStore(ctx, ledger.StorageConfig{Type: st, Root: root, WriteRights: true})
+			if err != nil {
+				t.Fatalf("OpenAtomicStore(%q): %v", st, err)
+			}
+			faults := &failingCommitStore{inner: engine, fail: true}
+			guarded, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: st, Root: root, Engine: faults})
+			if err != nil {
+				t.Fatalf("OpenTier guarded(%q): %v", st, err)
+			}
+			abortedBatch := ledger.Batch{
+				Owner: durable.Framework(),
+				Puts: []ledger.Pair{
+					{Key: fmt.Sprintf("%s:abort-a", st), Value: []byte("partial-a")},
+					{Key: fmt.Sprintf("%s:abort-b", st), Value: []byte("partial-b")},
+				},
+			}
+			if err := guarded.Store.Commit(ctx, abortedBatch); !errors.Is(err, errInjectedCommit) {
+				guarded.Close()
+				t.Fatalf("aborted Commit(%q) = %v, want %v", st, err, errInjectedCommit)
+			}
+			faults.fail = false
+			if err := guarded.Close(); err != nil {
+				t.Fatalf("Close guarded(%q): %v", st, err)
+			}
+			if closer, ok := engine.(interface{ Close() error }); ok {
+				if err := closer.Close(); err != nil {
+					t.Fatalf("Close engine(%q): %v", st, err)
+				}
+			}
+			afterAbort, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: st, Root: root, WriteRights: true})
+			if err != nil {
+				t.Fatalf("reopen after abort(%q): %v", st, err)
+			}
+			for _, pair := range abortedBatch.Puts {
+				if got, err := afterAbort.Store.Read(ctx, ledger.Fetch{Key: pair.Key}); err != nil || len(got) != 0 {
+					afterAbort.Close()
+					t.Fatalf("aborted key %q(%q) leaked = (%+v, %v)", pair.Key, st, got, err)
+				}
+			}
+			if err := afterAbort.Close(); err != nil {
+				t.Fatalf("Close afterAbort(%q): %v", st, err)
+			}
 		}
-		cfg := ledger.StorageConfig{
-			Type: ledger.StorageFile,
-			Root: t.TempDir(),
+	})
+
+	t.Run("all registered persistent backends persist session WAL switch and reopen cleanly", func(t *testing.T) {
+		for _, st := range []ledger.StorageType{ledger.StorageLocalFile, ledger.StorageJournal} {
+			root := t.TempDir()
+			tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: st, Root: root, WriteRights: true})
+			if err != nil {
+				t.Fatalf("OpenTier(%q): %v", st, err)
+			}
+			addr := event.Address{AgentID: "agent-cap", SessionID: event.SessionID(fmt.Sprintf("session-%s", st))}
+			const partition = 1
+			commitFact := func(id event.EventID, typ string, seq int64, payload []byte) {
+				body := []byte(fmt.Sprintf(`{"key":%q,"message":{"content":%q}}`, id, string(payload)))
+				outcome, err := ledger.CommitFact(ctx, tier, ledger.FactCommit{
+					Record: ledger.SegmentRecord{
+						PartitionID: partition,
+						WindowTS:    seq,
+						Seq:         seq,
+						EventKey:    id,
+						EventTime:   seq,
+						Body:        body,
+					}.WithChain(typ, addr.SessionID),
+					Ref: ledger.OriginalRef{
+						Key:             id,
+						Owner:           addr,
+						Format:          "text/plain",
+						RetentionPolicy: "keep",
+					},
+					Body: payload,
+				})
+				if err != nil || outcome != ledger.FactCommitted {
+					tier.Close()
+					t.Fatalf("CommitFact(%q, %q) = (%v, %v), want FactCommitted", st, id, outcome, err)
+				}
+			}
+			commitFact("cap-ev-1", event.TypeExternalInput, 1, []byte("first-fact"))
+			offset := event.CheckpointOffset{partition: 1}
+			slices := []event.CheckpointSlice{{Name: "session", Payload: []byte(`{"ok":true}`)}}
+			cp, err := event.CheckpointFor(offset, slices)
+			if err != nil {
+				tier.Close()
+				t.Fatalf("CheckpointFor(%q): %v", st, err)
+			}
+			cpPayload, err := event.CheckpointPayloadOf(cp)
+			if err != nil {
+				tier.Close()
+				t.Fatalf("CheckpointPayloadOf(%q): %v", st, err)
+			}
+			cpKey, err := event.CheckpointSessionKey(addr, offset, slices)
+			if err != nil {
+				tier.Close()
+				t.Fatalf("CheckpointSessionKey(%q): %v", st, err)
+			}
+			commitFact(event.EventID(cpKey), event.TypeCheckpoint, 2, cpPayload)
+
+			marks, err := ledger.StatSessionWatermarks(tier)
+			if err != nil {
+				tier.Close()
+				t.Fatalf("StatSessionWatermarks(%q): %v", st, err)
+			}
+			rangeMarks, ok := marks[ledger.SessionRangeKey(addr)]
+			if !ok || rangeMarks[0] <= 0 || rangeMarks[1] <= 0 {
+				tier.Close()
+				t.Fatalf("StatSessionWatermarks(%q) = %+v, want positive journal and history sizes after WAL switch", st, marks)
+			}
+			if err := tier.Close(); err != nil {
+				t.Fatalf("Close(%q): %v", st, err)
+			}
+
+			reopened, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: st, Root: root})
+			if err != nil {
+				t.Fatalf("reopen OpenTier(%q): %v", st, err)
+			}
+			for _, id := range []event.EventID{"cap-ev-1", event.EventID(cpKey)} {
+				if _, held, err := reopened.Segments.GetEventInPartition(ctx, id, partition); err != nil || !held {
+					reopened.Close()
+					t.Fatalf("reopened GetEventInPartition(%q, %q) = (held=%t, %v), want true", st, id, held, err)
+				}
+			}
+			if got := reopened.Originals.Get(ctx, "cap-ev-1"); got.Outcome != ledger.RecallFound || !bytes.Equal(got.Body, []byte("first-fact")) {
+				reopened.Close()
+				t.Fatalf("reopened Originals.Get(%q, cap-ev-1) = %+v, want first-fact", st, got)
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatalf("Close reopened(%q): %v", st, err)
+			}
 		}
-		cfg.RustVikingBinary = binary
-		cfg.RustVikingConfig = os.Getenv("TAGENT_RUSTVIKING_CONFIG")
-		tier, err := ledger.OpenTier(ctx, cfg)
-		if errors.Is(err, ledger.ErrRustVikingMissing) {
-			t.Skipf("rustviking CLI %q is not executable here: the file tier barrier evidence belongs to the resource-gated run, and no mock stands in for it", binary)
-		}
-		if err != nil {
-			t.Fatalf("OpenTier(file): %v", err)
-		}
-		if tier.Capabilities.Tier != ledger.StorageFile || !tier.Capabilities.Durable || tier.Capabilities.AtomicBatch {
-			t.Fatalf("Capabilities = %+v, want the file tier declaring itself durable and unable to commit a batch whole", tier.Capabilities)
-		}
-		single := ledger.Batch{Puts: []ledger.Pair{{Key: "0:evt:1:1", Value: []byte("one key")}}}
-		if err := tier.Store.Commit(ctx, single); err != nil {
-			t.Fatalf("commit the one key the engine carries: %v", err)
-		}
-		rec := ledger.SegmentRecord{PartitionID: 2, WindowTS: 200, Seq: 1, EventKey: "f1f1", EventTime: 5, Body: eventBody}
-		if err := tier.Segments.StoreEvent(ctx, rec); !errors.Is(err, ledger.ErrBatchNotAtomic) {
-			t.Fatalf("StoreEvent(f1f1) = %v, want the capability the tier lacks named", err)
-		}
-		if n := tier.Segments.EventCount(); n != 0 {
-			t.Fatalf("EventCount() = %d after a refused fact, want none published", n)
-		}
-		if _, held, err := tier.Segments.GetEvent(ctx, rec.EventKey); err != nil || held {
-			t.Fatalf("GetEvent(f1f1) = held %v, %v, want nothing published", held, err)
-		}
-		reopened, err := ledger.OpenTier(ctx, cfg)
-		if err != nil {
-			t.Fatalf("reopen OpenTier(file): %v", err)
-		}
-		if learned, err := reopened.Store.Read(ctx, ledger.Fetch{Key: "0:evt:1:1"}); err != nil || len(learned) != 1 || !bytes.Equal(learned[0].Value, []byte("one key")) {
-			t.Fatalf("reopened read of the one committed key = (%+v, %v), want the bytes it carried", learned, err)
-		}
-		if _, held, err := reopened.Segments.GetEvent(ctx, rec.EventKey); err != nil || held {
-			t.Fatalf("reopened GetEvent(f1f1) = held %v, %v, want the refused fact absent", held, err)
+	})
+
+	t.Run("removed single-key CLI backends are refused at open with ErrUnknownTier", func(t *testing.T) {
+		for _, st := range []ledger.StorageType{ledger.StorageType("file"), ledger.StorageType("rustviking")} {
+			if _, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: st, Root: t.TempDir()}); !errors.Is(err, ledger.ErrUnknownTier) {
+				t.Fatalf("OpenTier(%q) = %v, want ErrUnknownTier", st, err)
+			}
+			if _, err := ledger.OpenAtomicStore(ctx, ledger.StorageConfig{Type: st, Root: t.TempDir()}); !errors.Is(err, ledger.ErrUnknownTier) {
+				t.Fatalf("OpenAtomicStore(%q) = %v, want ErrUnknownTier", st, err)
+			}
 		}
 	})
 }

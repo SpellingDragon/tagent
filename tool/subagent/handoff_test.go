@@ -137,61 +137,91 @@ func TestDeclaredHandoffEnvelope(t *testing.T) {
 // The handoff declaration carries the shape the tool declaration embeds.
 var _ *trpctool.Schema = handoffSchema()
 
-// TestDelegatedTurnReadsTheRefsContent holds the request one served turn carrying refs reads:
-// - the external-context block of that request carries the content of each ref
-// - the bare identity of the ref still heads its entry, so the turn can cite it
-// - a turn carrying no reader keeps the block it carried before refs rendered details
+// TestDelegatedTurnReadsTheRefsContent holds the request one NewTool delegated turn carrying refs reads:
+// - the delegated request carries the fact behind each ref and the admission material keeps its ref identity
+// - a turn carrying no reader resolves no unbacked fact and still completes
 // 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedTurnReadsTheRefsContent(t *testing.T) {
-	ctx := context.Background()
 	const content = "the migration decision is recorded under 0a01"
+	addr := event.Address{AgentID: "caller", SessionID: "session-handoff-refs"}
+
+	newDelegationTool := func(t *testing.T, provider *serveModel, delegation *stubDelegation, facts FactReader) *Tool {
+		t.Helper()
+		bindings := state.NewBindings()
+		holdBinding(t, bindings, addr)
+		tool, _, err := NewTool(ToolOptions{
+			Parent: &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}},
+			Builder: Builder{
+				Model: func(context.Context, string) (trpcmodel.Model, error) { return provider, nil },
+				Facts: facts,
+			},
+			Delegation: delegation,
+			Bindings:   bindings,
+		})
+		if err != nil {
+			t.Fatalf("construct call_subagent tool: %v", err)
+		}
+		return tool
+	}
 
 	t.Run("the delegated request carries the fact behind each ref", func(t *testing.T) {
 		provider := &serveModel{name: "model-reviewer", answer: "review recorded"}
-		builder := Builder{
-			Model: func(context.Context, string) (trpcmodel.Model, error) { return provider, nil },
-			Facts: factTable{"ev-small": fact("ev-small", content)}.read,
+		delegation := &stubDelegation{}
+		tool := newDelegationTool(t, provider, delegation, factTable{"ev-small": fact("ev-small", content)}.read)
+
+		out, err := tool.Call(callFrameContext(addr), []byte(`{"name":"reviewer","model":"model-reviewer","input":"the change under review","handoff":{"intent":"review the change","constraints":["cite refs"],"refs":["ev-small"]}}`))
+		if err != nil {
+			t.Fatalf("call_subagent = %v, want admission", err)
 		}
-		assembly := &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}}
-		if _, err := builder.Serve(ctx, assembly, Turn{
-			UserID:    "tenant-review",
-			SessionID: "session-review",
-			Input:     "the change under review",
-			Handoff:   refEnvelopePtr("ev-small"),
-		}); err != nil {
-			t.Fatalf("serve one turn carrying refs = %v, want the assembled agent to answer", err)
+		if _, ok := out.(task.AdmissionReceipt); !ok {
+			t.Fatalf("call result = %#v, want admission receipt", out)
 		}
-		requests := provider.recorded()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want exactly one turn", len(requests))
+		waitCompletions(t, delegation, 1)
+
+		delegation.mu.Lock()
+		rounds := append([]agent.DelegatedInput(nil), delegation.rounds...)
+		delegation.mu.Unlock()
+		if len(rounds) != 1 || len(rounds[0].Materials) != 1 || rounds[0].Materials[0].Key != "ev-small" {
+			t.Fatalf("delegated materials = %+v, want ref identity ev-small", rounds)
 		}
-		got := requestContent(requests[0])
-		if want := "refs:\n- ev-small\n  " + content + "\n"; !strings.Contains(got, want) {
-			t.Fatalf("delegated request carries no refs content %q:\n%s", want, got)
+		got := requestAllText(provider.recorded()[0])
+		if !strings.Contains(got, content) {
+			t.Fatalf("delegated request carries no refs content %q:\n%s", content, got)
 		}
 		if !strings.Contains(got, "the change under review") {
 			t.Fatalf("delegated request dropped the natural-language request: %q", got)
 		}
 	})
 
-	t.Run("a turn carrying no reader keeps the bare identity", func(t *testing.T) {
+	t.Run("a turn carrying no reader resolves no missing fact and still completes", func(t *testing.T) {
 		provider := &serveModel{name: "model-reviewer", answer: "review recorded"}
-		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) { return provider, nil }}
-		assembly := &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}}
-		if _, err := builder.Serve(ctx, assembly, Turn{
-			UserID:    "tenant-review",
-			SessionID: "session-review",
-			Input:     "the change under review",
-			Handoff:   refEnvelopePtr("ev-small"),
-		}); err != nil {
-			t.Fatalf("serve one turn beside no reader = %v, want the assembled agent to answer", err)
+		delegation := &stubDelegation{}
+		tool := newDelegationTool(t, provider, delegation, nil)
+
+		out, err := tool.Call(callFrameContext(addr), []byte(`{"name":"reviewer","model":"model-reviewer","input":"the change under review","handoff":{"intent":"review the change","constraints":["cite refs"],"refs":["ev-small"]}}`))
+		if err != nil {
+			t.Fatalf("call_subagent beside no reader = %v, want admission", err)
 		}
-		got := requestContent(provider.recorded()[0])
-		if want := "refs:\n- ev-small\n"; !strings.Contains(got, want) {
-			t.Fatalf("delegated request carries no %q:\n%s", want, got)
+		if _, ok := out.(task.AdmissionReceipt); !ok {
+			t.Fatalf("call result = %#v, want admission receipt", out)
+		}
+		waitCompletions(t, delegation, 1)
+
+		delegation.mu.Lock()
+		rounds := append([]agent.DelegatedInput(nil), delegation.rounds...)
+		delegation.mu.Unlock()
+		if len(rounds) != 1 || len(rounds[0].Materials) != 0 {
+			t.Fatalf("delegated materials = %+v, want none beside nil FactReader", rounds)
+		}
+		got := requestAllText(provider.recorded()[0])
+		if strings.Contains(got, "ev-small") {
+			t.Fatalf("delegated request carries unbacked ref identity: %q", got)
 		}
 		if strings.Contains(got, content) {
 			t.Fatalf("delegated request carries a fact no reader answered: %q", got)
+		}
+		if !strings.Contains(got, "the change under review") {
+			t.Fatalf("delegated request dropped the natural-language request: %q", got)
 		}
 	})
 }

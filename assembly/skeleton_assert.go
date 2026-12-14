@@ -9,9 +9,9 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/api/view"
 	"github.com/SpellingDragon/tagent/features/rl"
-	"github.com/SpellingDragon/tagent/memory/query"
 	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/agent"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/tool/recall"
@@ -43,9 +43,7 @@ var (
 
 	// The post-commit observation face is attached through its own option, so
 	// the composed observer reads committed facts and observes nothing else.
-	_ func(plugin.Observer) Option = WithTelemetry
-
-	_ plugin.ObservationSink = plugin.Observer(nil)
+	_ func(telemetryObserver) Option = WithTelemetry
 
 	_ func(*Run, context.Context, InvokeRequest) (agent.Turn, error) = (*Run).Invoke
 

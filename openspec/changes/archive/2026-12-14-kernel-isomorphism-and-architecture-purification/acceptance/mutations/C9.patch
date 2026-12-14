@@ -1,0 +1,12 @@
+--- a/tool/subagent/builder.go
++++ b/tool/subagent/builder.go
+@@ -84,6 +84,9 @@
+ // tools of a resolved MCP server are registered beside them. A declared face the builder
+ // holds no resolver for is refused by name.
+ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, error) {
++	if a != nil {
++		return state.AgentBinding{}, ErrModelMissing
++	}
+ 	if a == nil {
+ 		return state.AgentBinding{}, ErrAssemblyMissing
+ 	}

@@ -1,0 +1,11 @@
+--- a/memory/ledger/journal.go
++++ b/memory/ledger/journal.go
+@@ -2221,7 +2221,7 @@
+ 		a.broken = true
+ 		return fmt.Errorf("tagent: replace the order-line index of %s: %w", a.log.dir, err)
+ 	}
+-	dirErr := syncParentDir(filepath.Dir(a.linePath))
++	var dirErr error
+ 	if a.lines != nil {
+ 		a.lines.Close()
+ 	}

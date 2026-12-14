@@ -1,0 +1,11 @@
+--- a/runtime/checkpoint/slices.go
++++ b/runtime/checkpoint/slices.go
+@@ -105,7 +105,7 @@
+ 	},
+ ) error {
+ 	if seat == nil || (reflect.ValueOf(seat).Kind() == reflect.Ptr && reflect.ValueOf(seat).IsNil()) || registry == nil || register == nil {
+-		return nil
++		return fmt.Errorf("mutated nil seat")
+ 	}
+ 	stated := false
+ 	for _, pending := range registry.PendingRestore() {

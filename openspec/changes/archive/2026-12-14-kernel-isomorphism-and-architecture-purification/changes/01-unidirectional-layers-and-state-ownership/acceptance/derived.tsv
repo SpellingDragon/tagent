@@ -1,0 +1,2 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+runtime_diagnostic_projection	runtime/state 会话代际状态与 runtime/task 任务审批通知账本	AttentionReading	AttentionReading	runtime/query/reading.go

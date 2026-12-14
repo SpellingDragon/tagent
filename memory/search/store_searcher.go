@@ -9,6 +9,7 @@
 package search
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -62,12 +63,120 @@ type cursorToken struct {
 	Sig    string `json:"sig"`
 }
 
-// derivedEmbedding caches one event's embedding beside the SHA-256 digest of
-// the candidate text it was computed from; the durable source remains the sole
-// truth of event presence and text.
-type derivedEmbedding struct {
+const defaultMaxCachedVectors = 1024
+
+// vectorCacheEntry holds one cached candidate embedding beside its event identity
+// and candidate text SHA-256 digest inside the LRU list.
+type vectorCacheEntry struct {
+	key    event.EventID
 	digest [32]byte
 	vector []float32
+}
+
+// boundedVectorLRU maintains derived candidate embeddings under an entry cap
+// ordered from most-recently-used at the front to least-recently-used at the
+// back; the durable source remains the sole truth of event presence and text.
+type boundedVectorLRU struct {
+	maxEntries int
+	order      *list.List
+	items      map[event.EventID]*list.Element
+}
+
+// newBoundedVectorLRU creates an empty bounded LRU with maxEntries capacity,
+// falling back to defaultMaxCachedVectors when maxEntries is non-positive.
+func newBoundedVectorLRU(maxEntries int) *boundedVectorLRU {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxCachedVectors
+	}
+	return &boundedVectorLRU{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		items:      map[event.EventID]*list.Element{},
+	}
+}
+
+// setMaxEntries updates the LRU capacity and evicts oldest entries when the
+// cache exceeds the new cap.
+func (c *boundedVectorLRU) setMaxEntries(maxEntries int) {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxCachedVectors
+	}
+	c.maxEntries = maxEntries
+	c.trim()
+}
+
+// get returns a copy of the cached embedding for key when its text digest
+// matches, promoting the entry to the front; a mismatched digest removes the
+// stale entry and reports a miss.
+func (c *boundedVectorLRU) get(key event.EventID, digest [32]byte) ([]float32, bool) {
+	elem, held := c.items[key]
+	if !held {
+		return nil, false
+	}
+	entry := elem.Value.(*vectorCacheEntry)
+	if entry.digest != digest {
+		c.removeElement(elem)
+		return nil, false
+	}
+	c.order.MoveToFront(elem)
+	return append([]float32(nil), entry.vector...), true
+}
+
+// put inserts or refreshes key at the front of the LRU and evicts the least
+// recently used tail entries when the entry count exceeds maxEntries.
+func (c *boundedVectorLRU) put(key event.EventID, digest [32]byte, vector []float32) {
+	if len(vector) == 0 || c.maxEntries <= 0 {
+		return
+	}
+	copied := append([]float32(nil), vector...)
+	if elem, held := c.items[key]; held {
+		entry := elem.Value.(*vectorCacheEntry)
+		entry.digest = digest
+		entry.vector = copied
+		c.order.MoveToFront(elem)
+	} else {
+		elem = c.order.PushFront(&vectorCacheEntry{
+			key:    key,
+			digest: digest,
+			vector: copied,
+		})
+		c.items[key] = elem
+	}
+	c.trim()
+}
+
+// remove deletes key from both the map and the recency list when present.
+func (c *boundedVectorLRU) remove(key event.EventID) {
+	if elem, held := c.items[key]; held {
+		c.removeElement(elem)
+	}
+}
+
+// keys returns a snapshot of all currently cached event keys.
+func (c *boundedVectorLRU) keys() []event.EventID {
+	out := make([]event.EventID, 0, len(c.items))
+	for key := range c.items {
+		out = append(out, key)
+	}
+	return out
+}
+
+// trim evicts tail entries while len(items) exceeds maxEntries.
+func (c *boundedVectorLRU) trim() {
+	for c.order.Len() > c.maxEntries {
+		back := c.order.Back()
+		if back == nil {
+			return
+		}
+		c.removeElement(back)
+	}
+}
+
+// removeElement removes elem from both order and items.
+func (c *boundedVectorLRU) removeElement(elem *list.Element) {
+	entry := elem.Value.(*vectorCacheEntry)
+	c.order.Remove(elem)
+	delete(c.items, entry.key)
 }
 
 // StoreSearcher is the Searcher over a real store: the durable query source
@@ -86,7 +195,7 @@ type StoreSearcher struct {
 	vectorTopK  int
 	keywordTopK int
 	mu          sync.Mutex
-	vectors     map[event.EventID]derivedEmbedding
+	vectors     *boundedVectorLRU
 }
 
 // NewStoreSearcher returns a searcher over source. embedder may name nothing,
@@ -100,11 +209,28 @@ func NewStoreSearcher(source ReferenceSource, embedder memory.Embedder) *StoreSe
 		fusion:      NewRRFFusion(),
 		vectorTopK:  DefaultLimit,
 		keywordTopK: DefaultLimit,
-		vectors:     map[event.EventID]derivedEmbedding{},
+		vectors:     newBoundedVectorLRU(defaultMaxCachedVectors),
 	}
 }
 
 var _ Searcher = (*StoreSearcher)(nil)
+
+// setMaxCachedVectors updates the bounded LRU capacity of the searcher and
+// evicts oldest entries if the current size exceeds the new cap.
+func (s *StoreSearcher) setMaxCachedVectors(maxEntries int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureVectorCacheLocked()
+	s.vectors.setMaxEntries(maxEntries)
+}
+
+// ensureVectorCacheLocked initializes the bounded LRU when accessed on a
+// zero-initialized searcher.
+func (s *StoreSearcher) ensureVectorCacheLocked() {
+	if s.vectors == nil {
+		s.vectors = newBoundedVectorLRU(defaultMaxCachedVectors)
+	}
+}
 
 // Search returns the reference set of q, ranked by the retrieval rule the
 // query runs under and cut to the page the query asks for.
@@ -128,12 +254,26 @@ func (s *StoreSearcher) Search(ctx context.Context, q Query) (Result, error) {
 		}
 		offset = resumed
 	}
-	partitions := partitionIDsOf(q.Partitions)
-	keyword, err := s.keywordLeg(ctx, q, partitions)
-	if err != nil {
-		return Result{}, err
+	if strategy != StrategyHybrid && strategy != StrategyKeywordOnly {
+		return s.fusion.Fuse(ctx, strategy, nil, nil)
 	}
-	vector, err := s.vectorLeg(ctx, q, partitions, strategy)
+
+	partitions := partitionIDsOf(q.Partitions)
+	var (
+		vector  []ledger.OriginalRef
+		keyword []ledger.OriginalRef
+		err     error
+	)
+	if strategy == StrategyHybrid && s.embedder != nil && len(partitions) > 0 {
+		queryVector, embedErr := s.embedder.Embed(ctx, q.Text)
+		if embedErr == nil && len(queryVector) > 0 {
+			vector, keyword, err = s.searchSinglePass(ctx, q, partitions, queryVector)
+		} else {
+			keyword, err = s.keywordOnlyScan(ctx, q, partitions)
+		}
+	} else {
+		keyword, err = s.keywordOnlyScan(ctx, q, partitions)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -144,12 +284,9 @@ func (s *StoreSearcher) Search(ctx context.Context, q Query) (Result, error) {
 	return s.page(fused.Refs, offset, q), nil
 }
 
-// keywordLeg returns the keyword leg of q: the references whose event matches
-// the query text on the query semantics of the read face, inside the partition
-// set this search is authorized for. The leg carries at most the declared
-// keyword bound; an undeclared bound leaves the whole matching set on the leg
-// and the page is cut after the fusion, which is the historical behaviour.
-func (s *StoreSearcher) keywordLeg(ctx context.Context, q Query, partitions []int) ([]ledger.OriginalRef, error) {
+// keywordOnlyScan queries the authorized partition set once with keyword
+// pushdown and resolves live original references.
+func (s *StoreSearcher) keywordOnlyScan(ctx context.Context, q Query, partitions []int) ([]ledger.OriginalRef, error) {
 	opts := q.QueryOptions()
 	opts.PartitionIDs = partitions
 	opts.Limit = s.keywordTopK
@@ -166,20 +303,17 @@ type candidateTextSource interface {
 }
 
 // pruneWithdrawnVectors drops cached embeddings whose event identity is absent
-// from the durable source, keeping the derived map bounded to live refs.
+// from the durable source, keeping the derived LRU bounded to live refs.
 func (s *StoreSearcher) pruneWithdrawnVectors() {
 	if s.source == nil {
 		return
 	}
 	s.mu.Lock()
-	if len(s.vectors) == 0 {
+	if s.vectors == nil || len(s.vectors.items) == 0 {
 		s.mu.Unlock()
 		return
 	}
-	keys := make([]event.EventID, 0, len(s.vectors))
-	for key := range s.vectors {
-		keys = append(keys, key)
-	}
+	keys := s.vectors.keys()
 	s.mu.Unlock()
 
 	var withdrawn []event.EventID
@@ -192,79 +326,100 @@ func (s *StoreSearcher) pruneWithdrawnVectors() {
 		return
 	}
 	s.mu.Lock()
-	for _, key := range withdrawn {
-		delete(s.vectors, key)
+	if s.vectors != nil {
+		for _, key := range withdrawn {
+			s.vectors.remove(key)
+		}
 	}
 	s.mu.Unlock()
 }
 
-// cachedVector returns the cached embedding of key when its text digest matches.
+// cachedVector returns a copy of the cached embedding of key when its text
+// digest matches, refreshing its LRU position.
 func (s *StoreSearcher) cachedVector(key event.EventID, digest [32]byte) ([]float32, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry, held := s.vectors[key]
-	if !held || entry.digest != digest {
+	if s.vectors == nil {
 		return nil, false
 	}
-	return entry.vector, true
+	return s.vectors.get(key, digest)
 }
 
-// storeVector caches a defensive copy of vector under key and its text digest.
+// storeVector caches a defensive copy of vector under key and its text digest
+// inside the bounded LRU.
 func (s *StoreSearcher) storeVector(key event.EventID, digest [32]byte, vector []float32) {
 	copied := append([]float32(nil), vector...)
 	s.mu.Lock()
-	if s.vectors == nil {
-		s.vectors = map[event.EventID]derivedEmbedding{}
-	}
-	s.vectors[key] = derivedEmbedding{digest: digest, vector: copied}
+	s.ensureVectorCacheLocked()
+	s.vectors.put(key, digest, copied)
 	s.mu.Unlock()
 }
 
-// vectorLeg returns the vector leg of q: the references of the authorized
-// partition set ranked by the cosine of their embedding against the embedding
-// of the query text. Live candidates reuse their derived in-memory vector while
-// their text digest holds, and the declared vector bound cuts the best hits
-// after scoring. A bound of one still recalls the old relevant record rather
-// than just the newest candidate. No embedder, or a failed/empty query or
-// candidate vector, answers the keyword-only fallback rather than a failed retrieval.
-func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, partitions []int, strategy Strategy) ([]ledger.OriginalRef, error) {
-	if strategy == StrategyKeywordOnly || s.embedder == nil {
-		return nil, nil
+// removeCachedVector drops one key from the bounded vector LRU if present.
+func (s *StoreSearcher) removeCachedVector(key event.EventID) {
+	s.mu.Lock()
+	if s.vectors != nil {
+		s.vectors.remove(key)
 	}
-	queryVector, err := s.embedder.Embed(ctx, q.Text)
-	if err != nil || len(queryVector) == 0 {
-		return nil, nil
-	}
+	s.mu.Unlock()
+}
+
+// searchSinglePass scans the authorized partition candidates once via
+// QueryEvents and builds both the keyword leg and the vector leg from the same
+// ordered candidate sequence while keeping embedder.Embed calls outside s.mu.
+func (s *StoreSearcher) searchSinglePass(ctx context.Context, q Query, partitions []int, queryVector []float32) ([]ledger.OriginalRef, []ledger.OriginalRef, error) {
 	opts := q.QueryOptions()
 	opts.PartitionIDs = partitions
 	opts.Limit = 0
 	opts.Keyword = ""
 	refs, err := s.source.QueryEvents(ctx, opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	textSource, _ := s.source.(candidateTextSource)
+	queryFold := strings.ToLower(q.Text)
+	seen := make(map[event.EventID]struct{}, len(refs))
+
 	type scoredRef struct {
 		ref   ledger.OriginalRef
 		score float64
 		key   event.EventID
 	}
-	var hits []scoredRef
+	var (
+		keyword []ledger.OriginalRef
+		hits    []scoredRef
+	)
 	for _, ref := range refs {
-		original, held := s.source.Reference(ref.Key)
-		if !held {
+		if _, dup := seen[ref.Key]; dup {
 			continue
 		}
+		seen[ref.Key] = struct{}{}
+
+		original, held := s.source.Reference(ref.Key)
+		if !held {
+			s.removeCachedVector(ref.Key)
+			continue
+		}
+
 		text := ref.Summary
-		if source, ok := s.source.(candidateTextSource); ok {
-			if originalText, stated := source.Text(ref.Key); stated {
+		hasOriginalText := false
+		if textSource != nil {
+			if originalText, stated := textSource.Text(ref.Key); stated {
 				text = originalText
+				hasOriginalText = true
 			}
 		}
+
+		if (s.keywordTopK <= 0 || len(keyword) < s.keywordTopK) && matchesKeyword(queryFold, ref.Summary, text, hasOriginalText) {
+			keyword = append(keyword, original)
+		}
+
 		digest := sha256.Sum256([]byte(text))
 		vector, cached := s.cachedVector(ref.Key, digest)
 		if !cached {
-			computed, err := s.embedder.Embed(ctx, text)
-			if err != nil || len(computed) == 0 {
+			computed, embedErr := s.embedder.Embed(ctx, text)
+			if embedErr != nil || len(computed) == 0 {
 				continue
 			}
 			s.storeVector(ref.Key, digest, computed)
@@ -276,21 +431,33 @@ func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, partitions []int
 		}
 		hits = append(hits, scoredRef{ref: original, score: score, key: ref.Key})
 	}
+
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].score != hits[j].score {
 			return hits[i].score > hits[j].score
 		}
 		return hits[i].key > hits[j].key
 	})
-	refs = nil
-	out := make([]ledger.OriginalRef, 0, len(hits))
+	vector := make([]ledger.OriginalRef, 0, len(hits))
 	for _, hit := range hits {
-		out = append(out, hit.ref)
+		vector = append(vector, hit.ref)
 	}
-	if s.vectorTopK > 0 && len(out) > s.vectorTopK {
-		out = out[:s.vectorTopK]
+	if s.vectorTopK > 0 && len(vector) > s.vectorTopK {
+		vector = vector[:s.vectorTopK]
 	}
-	return out, nil
+	return vector, keyword, nil
+}
+
+// matchesKeyword reports whether the case-folded query substring appears in the
+// candidate summary or original text.
+func matchesKeyword(queryFold, summary, candidateText string, hasCandidateText bool) bool {
+	if queryFold == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(summary), queryFold) {
+		return true
+	}
+	return hasCandidateText && strings.Contains(strings.ToLower(candidateText), queryFold)
 }
 
 // referencesOf resolves the recall reference of each event reference, dropping

@@ -109,11 +109,6 @@ func WithSender(sender MessageSender) HostOption {
 	return func(c *assemblyConfig) { c.hostSender = sender }
 }
 
-// WithDeliveryRuler attaches the review plugin's delivery face: the host rules every outbound body through it before the sender is called.
-func WithDeliveryRuler(ruler plugin.DeliveryRuler) HostOption {
-	return func(c *assemblyConfig) { c.deliveryRuler = ruler }
-}
-
 type hostNativeBuilder func(context.Context, *hostDocument, event.AgentID) (NativeAgent, error)
 
 // Host is the assembled runtime of one host document: the run the entry drives, the scheduled reflection beside it and the two loopback endpoints a supervisor and an inbound channel reach.
@@ -168,7 +163,6 @@ type Host struct {
 var (
 	_ func(string, ...HostOption) (*Host, error)                                  = Boot
 	_ func(MessageSender) HostOption                                              = WithSender
-	_ func(plugin.DeliveryRuler) HostOption                                       = WithDeliveryRuler
 	_ func(task.Approver) HostOption                                              = WithApprover
 	_ func(state.Governance) HostOption                                           = WithGovernance
 	_ func(*Host, context.Context, InvokeRequest) (agent.Turn, error)             = (*Host).Invoke
@@ -364,7 +358,7 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 	if spec, err := specOfDocument(doc); err == nil {
 		specs.install(spec)
 	}
-	telemetryFaces := newHostTelemetryFaces(specs, func(_ context.Context, section config.TelemetrySpec) (plugin.Observer, func(context.Context) error, error) {
+	telemetryFaces := newHostTelemetryFaces(specs, func(_ context.Context, section config.TelemetrySpec) (telemetryObserver, func(context.Context) error, error) {
 		return hostTelemetryObserver(ctx, section)
 	})
 	memoryFaces := newHostMemoryFaces(specs, plan)
@@ -393,9 +387,6 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 		return NativeAgent{Model: native}, nil
 	}
 	var host *Host
-	var governanceLedger *governance.DenialLedger
-	var governanceGoals *governance.GoalRegistry
-	var governanceState *governance.StateSeat
 	hostApprovals := cfg.approvals
 	if hostApprovals == nil {
 		if root := storageRootOf(plan); root != "" {
@@ -404,15 +395,13 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 				cancel()
 				return nil, fmt.Errorf("tagent: create the approvals directory %s: %w", dir, err)
 			}
-			book := approval.NewApprovalManager(dir, 0, hostApprovalSeat(cfg.policy == nil)...)
+			book := approval.NewApprovalManager(dir, 0, hostApprovalSeat(true)...)
 			hostApprovals = book
 		}
 	}
-	if cfg.policy == nil {
-		governanceLedger = governance.NewDenialLedger()
-		governanceGoals = governance.NewGoalRegistry()
-		governanceState = governance.NewStateSeat(governanceLedger, governanceGoals, hostApprovals)
-	}
+	governanceLedger := governance.NewDenialLedger()
+	governanceGoals := governance.NewGoalRegistry()
+	governanceState := governance.NewStateSeat(governanceLedger, governanceGoals, hostApprovals)
 	var capture *rl.TrajectoryCapture
 	if root := storageRootOf(plan); root != "" {
 		capture, err = openHostCapture(root)
@@ -444,22 +433,17 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 	}
 	trace("telemetry boot")
 	stopTelemetry = func(ctx context.Context) error { return telemetryFaces.close(ctx) }
-	var governanceFaces *hostGovernanceFaces
-	if cfg.policy == nil {
-		governanceFaces = newHostGovernanceFaces(specs, func(rules []governance.ToolRiskRule) plugin.Governor {
-			if len(rules) == 0 {
-				return nil
-			}
-			return governance.Open(
-				governance.WithRiskRules(rules...),
-				governance.WithApprovals(hostApprovals),
-				governance.WithLedger(governanceLedger),
-				governance.WithGoals(governanceGoals),
-			)
-		})
-	} else {
-		governanceFaces = newHostGovernanceFaces(specs, nil)
-	}
+	governanceFaces := newHostGovernanceFaces(specs, func(rules []governance.ToolRiskRule) plugin.Governor {
+		if len(rules) == 0 {
+			return nil
+		}
+		return governance.Open(
+			governance.WithRiskRules(rules...),
+			governance.WithApprovals(hostApprovals),
+			governance.WithLedger(governanceLedger),
+			governance.WithGoals(governanceGoals),
+		)
+	})
 	var options []Option
 	for _, build := range cfg.pluginBuilders {
 		options = append(options, WithPlugins(build))
@@ -496,14 +480,10 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 		cancel()
 		return nil, err
 	}
-	if len(riskRules) > 0 && cfg.policy != nil {
-		cancel()
-		return nil, fmt.Errorf("tagent: the document declares governance risk rules beside a policy attached through WithPolicy")
-	}
 	governanceFaces.boot(riskRules)
-	if policy := governanceFaces.policyInEffect(); policy != nil {
-		options = append(options, WithPolicy(policy))
-	}
+	options = append(options, WithPlugins(func(run *Run) ([]plugin.Instance, error) {
+		return []plugin.Instance{hostGovernancePlugin{run: run}}, nil
+	}))
 	if capture != nil {
 		options = append(options, WithCapture(&hostRunCapture{trajectory: capture}))
 	}
@@ -547,9 +527,6 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 	if cfg.approver != nil {
 		options = append(options, WithApprover(cfg.approver))
 	}
-	if cfg.policy != nil {
-		options = append(options, WithPolicy(cfg.policy))
-	}
 	if cfg.enforcement != "" {
 		options = append(options, WithEnforcement(cfg.enforcement))
 	}
@@ -589,7 +566,6 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 		entry:         event.AgentID(decl.Entry),
 		sender:        cfg.hostSender,
 		deliveries:    deliveryMeter,
-		deliveryRuler: cfg.deliveryRuler,
 		meditation:    driver,
 		settle:        settleDriver,
 		execManager:   execManager,
@@ -652,7 +628,7 @@ func governanceOf(governance state.Governance) state.Governance {
 
 const hostTelemetryMeter = "tagent/telemetry"
 
-func hostTelemetryObserver(ctx context.Context, spec config.TelemetrySpec) (plugin.Observer, func(context.Context) error, error) {
+func hostTelemetryObserver(ctx context.Context, spec config.TelemetrySpec) (telemetryObserver, func(context.Context) error, error) {
 	endpoint := strings.TrimSpace(spec.Endpoint)
 	if !spec.OTelEnabled {
 		if endpoint != "" {

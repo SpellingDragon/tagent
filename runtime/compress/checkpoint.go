@@ -297,3 +297,100 @@ func ReadHistoryCoverage(
 	}
 	return len(refs), nil
 }
+
+// MarshalSlice encodes all unanswered judgments held by this host into a compression slice payload.
+func (h *consumerHost) MarshalSlice() ([]byte, error) {
+	if h == nil {
+		return nil, nil
+	}
+	h.mu.Lock()
+	owed := make(map[event.Address][]event.CompressRequest, len(h.judgments))
+	for addr, filed := range h.judgments {
+		if len(filed) == 0 {
+			continue
+		}
+		reqs := make([]event.CompressRequest, 0, len(filed))
+		for _, item := range filed {
+			reqs = append(reqs, item.request)
+		}
+		owed[addr] = reqs
+	}
+	h.mu.Unlock()
+	return MarshalSlice(owed)
+}
+
+// MarshalSessionSlice encodes unanswered judgments held by this host for addr alone.
+func (h *consumerHost) MarshalSessionSlice(addr event.Address) ([]byte, error) {
+	if h == nil || addr.SessionID == "" {
+		return nil, nil
+	}
+	h.mu.Lock()
+	held := h.judgments[addr]
+	var reqs []event.CompressRequest
+	if len(held) > 0 {
+		reqs = make([]event.CompressRequest, 0, len(held))
+		for _, item := range held {
+			reqs = append(reqs, item.request)
+		}
+	}
+	h.mu.Unlock()
+	return MarshalSessionSlice(addr, reqs)
+}
+
+// RestoreSlice decodes payload and seats its unanswered judgments onto this host.
+func (h *consumerHost) RestoreSlice(payload []byte, unreadableErr error) error {
+	if h == nil {
+		return nil
+	}
+	decoded, err := UnmarshalSlice(payload, unreadableErr)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.judgments == nil {
+		h.judgments = map[event.Address][]pendingItem{}
+	}
+	for addr, reqs := range decoded {
+		if len(reqs) == 0 {
+			continue
+		}
+		filed := make([]pendingItem, 0, len(reqs))
+		for _, req := range reqs {
+			filed = append(filed, pendingItem{request: req})
+		}
+		h.judgments[addr] = filed
+	}
+	h.rev++
+	return nil
+}
+
+// Reduce folds one committed compression request or product fact into this host.
+func (h *consumerHost) Reduce(_ context.Context, evt event.Event) error {
+	if h == nil {
+		return nil
+	}
+	if addr, request, judgment := JudgmentOf(evt); judgment {
+		h.RecordRestored(addr, request)
+		return nil
+	}
+	if product, stated := ProductOf(evt); stated {
+		h.NoteProduct(product)
+	}
+	return nil
+}
+
+// RestoreCoverage replays committed compression facts from tier into this host.
+func (h *consumerHost) RestoreCoverage(ctx context.Context, tier *ledger.Tier) (int, int, error) {
+	read, err := ReadHistoryCoverage(ctx, tier, h.Reduce)
+	if err != nil {
+		return 0, 0, err
+	}
+	h.mu.Lock()
+	owed := 0
+	for _, filed := range h.judgments {
+		owed += len(filed)
+	}
+	h.mu.Unlock()
+	return read, owed, nil
+}

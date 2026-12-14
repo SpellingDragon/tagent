@@ -66,4 +66,4 @@ require (
 
 // R1 (design D6): pinned to the published producer-done fork tag; must stay
 // identical to the root module's replacement so one binary shares one runtime.
-replace trpc.group/trpc-go/trpc-agent-go => github.com/SpellingDragon/trpc-agent-go v1.11.2-tagent.2
+replace trpc.group/trpc-go/trpc-agent-go => github.com/SpellingDragon/trpc-agent-go v1.11.2-tagent.3

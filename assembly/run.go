@@ -26,10 +26,10 @@ import (
 	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/embedder"
-	"github.com/SpellingDragon/tagent/memory/query"
 	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	pkgcheckpoint "github.com/SpellingDragon/tagent/runtime/checkpoint"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
@@ -120,6 +120,85 @@ func (m runMovement) Read() uint64 {
 	return seq
 }
 
+type rlSamplingHost interface {
+	OpenSampling() (*rl.CaptureAdapter, *rl.RecorderAdapter, rl.Capture, error)
+	SamplingState() (bool, rl.CaptureScope, []rl.DecisionSnapshot)
+	CaptureScope() rl.CaptureScope
+}
+
+type rlLeaseHost interface {
+	BindLease(agentID event.AgentID, lease *rl.ModelLease, rebuild func(string) (model.Model, error), publish func(rl.ModelIdentity, model.Model) error, observer *rl.LeaseObserver, onlyIfAbsent bool)
+	LeaseEntry(agentID event.AgentID) (*rl.ModelLease, func(string) (model.Model, error), func(rl.ModelIdentity, model.Model) error, bool)
+	LeaseAgentIDs() []event.AgentID
+}
+
+type rlObserverHost interface {
+	SetObserver(agentID event.AgentID, observer *rl.LeaseObserver)
+	ObserverOf(agentID event.AgentID) *rl.LeaseObserver
+}
+
+type rlAccountHost interface {
+	RecordPublication(identity rl.ModelIdentity)
+	RecordLoss(err error)
+	LeaseRecords() ([]rl.ModelIdentity, []error)
+}
+
+type runLifecycleState struct {
+	current            state.StatePlan
+	natives            map[event.AgentID]NativeAgent
+	recovery           task.RestoreReport
+	restoreStage       stageSpan
+	observationEnabled bool
+	occupancy          *state.Occupancy
+	authority          *state.Authority
+	inspector          state.Subject
+	admission          *task.MemoryAdmission
+	writers            writerLedger
+	progress           chan struct{}
+	continuations      continuationTable
+}
+
+type runFactState struct {
+	watermark      meditation.WatermarkGate
+	projection     *query.Projection
+	retrieval      *retrievalSupply
+	embedder       memory.Embedder
+	factOrder      []event.EventID
+	controlFacts   int
+	controlScanned int
+	plugins        []plugin.Instance
+	factSeq        uint64
+	holds          []*task.HoldBook
+}
+
+type runCheckpointState struct {
+	landing          sync.Mutex
+	flight           commitFence
+	checkpointSlices map[string]bool
+	landedSeq        map[int]int64
+	records          publicationRecords
+}
+
+type runHostSeams struct {
+	approver    task.Approver
+	policy      plugin.Governor
+	enforcement governance.Enforcement
+	execManager *tagentexec.Manager
+	genFaces    GenerationFaces
+	mcpServers  *mcpgw.ServerRegistry
+	mcpGateways *mcpgw.Gateways
+	mcpBinder   *mcpgw.Binder
+	observer    telemetryObserver
+	presented   []view.Presentation
+	fixers      map[event.AgentID]*fileFixer
+	ageFold     *AgeFoldPlugin
+	finalRound  *agent.FinalRoundPlanner
+	rlSampling  rlSamplingHost
+	rlBinder    rlLeaseHost
+	rlWatchers  rlObserverHost
+	rlAccount   rlAccountHost
+}
+
 // Run is the assembled runtime of the minimal entry: the shared faces, the
 // sole publication entry, the execution loop over them, the fact ledger the
 // tool results are recorded in, and the close and read faces the public SDK
@@ -139,102 +218,34 @@ func (m runMovement) Read() uint64 {
 // MUST NOT keep a second live copy of the scene inside the run.
 // MUST NOT admit new input past the gate the close already closed.
 type Run struct {
-	mu                 sync.Mutex
-	instance           event.InstanceID
-	current            state.StatePlan
-	natives            map[event.AgentID]NativeAgent
-	recovery           task.RestoreReport
-	restoreStage       stageSpan
-	bindings           *state.Bindings
-	publisher          *state.Publisher
-	observationEnabled bool
-	occupancy          *state.Occupancy
-	authority          *state.Authority
-	store              *state.MemoryStore
-	inspector          state.Subject
-	admission          *task.MemoryAdmission
-	commit             *runCommit
-	registry           *task.MemoryRegistry
-	manager            *task.MemoryManager
-	writers            writerLedger
-	delegations        *agent.Delegator
-	progress           chan struct{}
+	mu               sync.Mutex
+	instance         event.InstanceID
+	bindings         *state.Bindings
+	publisher        *state.Publisher
+	store            *state.MemoryStore
+	commit           *runCommit
+	registry         *task.MemoryRegistry
+	manager          *task.MemoryManager
+	delegations      *agent.Delegator
+	tier             *ledger.Tier
+	loop             *agent.Loop
+	sites            map[event.Address]bool
+	facts            map[event.EventID]event.Event
+	sessionFactCount map[event.SessionID]int
+	movement         runMovement
+	states           *state.StateRegistry
+	sessionCuts      map[anchorSlot]event.CheckpointOffset
+	genRegistry      *state.GenRegistry
+	replays          map[event.Address]replayEntry
+	compress         *CompressionConsumer
+	closing          bool
+	closeDrained     bool
+	closeReturned    bool
 
-	continuations            continuationTable
-	watermark                meditation.WatermarkGate
-	projection               *query.Projection
-	retrieval                *retrievalSupply
-	tier                     *ledger.Tier
-	embedder                 memory.Embedder
-	loop                     *agent.Loop
-	sites                    map[event.Address]bool
-	facts                    map[event.EventID]event.Event
-	factOrder                []event.EventID
-	controlFacts             int
-	controlScanned           int
-	sessionFactCount         map[event.SessionID]int
-	plugins                  []plugin.Instance
-	factSeq                  uint64
-	movement                 runMovement
-	holds                    []*task.HoldBook
-	landing                  sync.Mutex
-	checkpointMu             sync.Mutex
-	flight                   commitFence
-	states                   *state.StateRegistry
-	restoreSeats             []restoreSeat
-	coverageRestores         []coverageRestore
-	obligations              func(event.Event)
-	checkpointDue            chan struct{}
-	checkpointSessionPending map[event.Address]struct{}
-	checkpointStop           chan struct{}
-	checkpointStopOnce       sync.Once
-	checkpointDone           chan struct{}
-	checkpointDoneOnce       sync.Once
-	checkpointFiled          event.EventID
-	checkpointOffset         event.CheckpointOffset
-	sessionCuts              map[anchorSlot]event.CheckpointOffset
-	restoredProjection       map[event.Address]*restoredChain
-	bootFilterActive         bool
-	dormantRanges            map[string]bool
-	activeBootRanges         []string
-	slotRangeKeys            map[anchorSlot]string
-	dormantSeeds             map[event.Address]*restoredChain
-	wakingSessions           map[event.Address]chan struct{}
-	wakeErrors               map[event.Address]error
-	checkpointSlices         map[string]bool
-	restoredSlices           map[string]bool
-	fullReplayOnBoot         bool
-	restoredInputs           []restoredInput
-	landedSeq                map[int]int64
-	records                  publicationRecords
-	approver                 task.Approver
-	policy                   plugin.Governor
-	enforcement              governance.Enforcement
-	execManager              *tagentexec.Manager
-	genRegistry              *state.GenRegistry
-	genFaces                 GenerationFaces
-	genConsumers             []string
-	publishMu                sync.Mutex
-	mcpServers               *mcpgw.ServerRegistry
-	mcpGateways              *mcpgw.Gateways
-	mcpBinder                *mcpgw.Binder
-	recorder                 rl.Recorder
-	observer                 plugin.Observer
-	leases                   map[event.AgentID]*leaseState
-	leaseObservers           map[event.AgentID]*rl.LeaseObserver
-	leasePublications        []rl.ModelIdentity
-	leaseLosses              []error
-	capture                  rl.Capture
-	captureScope             rl.CaptureScope
-	presented                []view.Presentation
-	fixers                   map[event.AgentID]*fileFixer
-	replays                  map[event.Address]replayEntry
-	ageFold                  *AgeFoldPlugin
-	compress                 *CompressionConsumer
-	finalRound               *agent.FinalRoundPlanner
-	closing                  bool
-	closeDrained             bool
-	closeReturned            bool
+	runLifecycleState
+	runFactState
+	runCheckpointState
+	runHostSeams
 }
 
 // Assemble builds the minimal public assembly of the runtime and publishes the
@@ -288,35 +299,38 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 			return nil, fmt.Errorf("%w: agent %q", ErrModelLeaseUndeclared, id)
 		}
 	}
+	rlRuntime := rl.NewLeaseRuntime(cfg.recorder, cfg.capture)
 	r := &Run{
 		instance:         newInstanceID(),
 		bindings:         state.NewBindings(),
-		occupancy:        state.NewOccupancy(),
-		inspector:        inspectorSubject,
-		admission:        task.NewMemoryAdmission(),
-		progress:         make(chan struct{}, 1),
 		sites:            map[event.Address]bool{},
 		facts:            map[event.EventID]event.Event{},
 		sessionFactCount: map[event.SessionID]int{},
-		fixers:           map[event.AgentID]*fileFixer{},
 		replays:          map[event.Address]replayEntry{},
-		landedSeq:        map[int]int64{},
 		sessionCuts:      map[anchorSlot]event.CheckpointOffset{},
 		states:           state.NewStateRegistry(),
-		checkpointDue:    make(chan struct{}, 1),
-		checkpointStop:   make(chan struct{}),
-		checkpointDone:   make(chan struct{}),
-		approver:         cfg.approver,
-		policy:           cfg.policy,
-		enforcement:      cfg.enforcement,
-		recorder:         cfg.recorder,
-		observer:         cfg.observer,
-		execManager:      cfg.execManager,
 		genRegistry:      state.NewGenRegistry(),
-		genFaces:         cfg.genFaces,
-		capture:          cfg.capture,
-		leases:           map[event.AgentID]*leaseState{},
-		leaseObservers:   map[event.AgentID]*rl.LeaseObserver{},
+		runLifecycleState: runLifecycleState{
+			occupancy: state.NewOccupancy(),
+			inspector: inspectorSubject,
+			admission: task.NewMemoryAdmission(),
+			progress:  make(chan struct{}, 1),
+		},
+		runCheckpointState: runCheckpointState{
+			landedSeq: map[int]int64{},
+		},
+		runHostSeams: runHostSeams{
+			approver:    cfg.approver,
+			enforcement: cfg.enforcement,
+			observer:    cfg.observer,
+			execManager: cfg.execManager,
+			genFaces:    cfg.genFaces,
+			fixers:      map[event.AgentID]*fileFixer{},
+			rlSampling:  rlRuntime,
+			rlBinder:    rlRuntime,
+			rlWatchers:  rlRuntime,
+			rlAccount:   rlRuntime,
+		},
 	}
 	if cfg.observer != nil {
 		r.enableGenerationObservation()
@@ -335,14 +349,12 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		}
 	}
 	for id, held := range cfg.leases {
-		lease := held
-		r.leases[id] = &lease
+		r.rlBinder.BindLease(id, held.lease, held.rebuild, held.publish, nil, false)
 	}
 	for _, reg := range cfg.genRegistrations {
 		if err := r.genRegistry.Register(reg); err != nil {
 			return nil, err
 		}
-		r.genConsumers = append(r.genConsumers, reg.Name)
 	}
 	for _, port := range cfg.genPorts {
 		port.bind(r)
@@ -378,6 +390,12 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	r.authority = state.NewAuthority()
 	var durable *state.DurableCommit
 	var tier *ledger.Tier
+	assembled := false
+	defer func() {
+		if !assembled && tier != nil {
+			_ = tier.Close()
+		}
+	}()
 	if cfg.storage != nil {
 		storage := *cfg.storage
 		storage.WriteRights = true
@@ -414,7 +432,7 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		return nil, err
 	}
 	if durable != nil {
-		r.restoreSeats = append(r.restoreSeats, tasks)
+		r.flight.fence().RegisterRestoreSeat(tasks)
 	}
 	r.movement = runMovement{registry: r.registry, store: r.store}
 	r.manager = task.NewMemoryManager(r.registry, nil, task.WithEnvelopeDeliverer(r.deliver))
@@ -427,6 +445,16 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	r.loop.SetHistory(r)
 	r.loop.SetPresentations(r.takePresentation)
 	r.loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+		if evt.Type == event.TypeExternalInput && evt.Meta[event.MetaKeyTriggerSource] == event.LineageDelegation && evt.Owner.IsComplete() {
+			r.mu.Lock()
+			established := r.sites[evt.Owner]
+			r.mu.Unlock()
+			if !established {
+				if err := r.establish(context.Background(), evt.Owner); err != nil {
+					return "", err
+				}
+			}
+		}
 		return r.commitFactChecked(context.Background(), evt)
 	})
 	r.loop.SetFactCommitScoped(func(evt event.Event, scope durableapi.Scope) (event.EventID, error) {
@@ -500,6 +528,7 @@ func assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	}
 	booTTrace("converge")
 	r.startCheckpointFiler(ctx)
+	assembled = true
 	return r, nil
 }
 
@@ -514,8 +543,8 @@ func (r *Run) publishDeclared(ctx context.Context, decl *config.Declaration, age
 	if decl == nil {
 		return state.PublishOutcome{}, errors.New("tagent: the candidate carries no declaration")
 	}
-	r.publishMu.Lock()
-	defer r.publishMu.Unlock()
+	r.genRegistry.LockPublish()
+	defer r.genRegistry.UnlockPublish()
 	fingerprint, err := config.Fingerprint(*decl)
 	if err != nil {
 		return state.PublishOutcome{}, err
@@ -956,18 +985,20 @@ var ErrGovernanceMissing = errors.New("tagent: the formal assembly carries no go
 // ErrRetrievalUnwired reports a recall against a run assembled beside no storage tier: the retrieval face reads the durable chain on demand, and a run whose facts live only in memory carries no such store, so the recall is refused by name instead of answered as an empty reference set that would read as "nothing was found".
 var ErrRetrievalUnwired = errors.New("tagent: the run carries no retrieval face (assembled beside no storage)")
 
+type telemetryObserver interface {
+	Observe(ctx context.Context, evt event.Event) error
+}
+
 type assemblyConfig struct {
 	hostSender        MessageSender
-	deliveryRuler     plugin.DeliveryRuler
 	governance        state.Governance
 	approver          task.Approver
-	policy            plugin.Governor
 	approvals         *approval.ApprovalManager
 	enforcement       governance.Enforcement
 	storage           *ledger.StorageConfig
 	embedder          memory.Embedder
 	recorder          rl.Recorder
-	observer          plugin.Observer
+	observer          telemetryObserver
 	execManager       *tagentexec.Manager
 	genRegistrations  []state.GenRegistration
 	genFaces          GenerationFaces
@@ -1020,11 +1051,6 @@ func WithApprovals(approvals *approval.ApprovalManager) Option {
 	return func(c *assemblyConfig) { c.approvals = approvals }
 }
 
-// WithPolicy attaches the governance policy the calls admitted through the registration wrapper of this assembly are ruled by when the published pipeline declares no Governor of its own: the ruling consumes the one Before pass the call carries — the final call beside the risk grade its risk faces rendered — exactly once per call, before any execution.
-func WithPolicy(policy plugin.Governor) Option {
-	return func(c *assemblyConfig) { c.policy = policy }
-}
-
 // WithEnforcement names the enforcement grade this assembly admits calls under.
 func WithEnforcement(grade governance.Enforcement) Option {
 	return func(c *assemblyConfig) { c.enforcement = grade }
@@ -1046,7 +1072,7 @@ func WithRecorder(recorder rl.Recorder) Option {
 }
 
 // WithTelemetry attaches the post-commit observation face this assembly observes every committed fact through: the fact is read back from the committed ledger unchanged and handed to the observer, so the observation is a read-only attachment to facts that already committed and never a second source of truth beside that ledger.
-func WithTelemetry(observer plugin.Observer) Option {
+func WithTelemetry(observer telemetryObserver) Option {
 	return func(c *assemblyConfig) { c.observer = observer }
 }
 
@@ -1082,9 +1108,7 @@ func WithGenerationConsumer(reg state.GenRegistration) Option {
 }
 
 // GenerationFaces reports the per-generation native face of every declared agent of one generation.
-type GenerationFaces interface {
-	Face(gen state.Generation) (map[event.AgentID]NativeAgent, bool)
-}
+type GenerationFaces = state.GenerationFaces[NativeAgent]
 
 // WithGenerationFaces wires the source of the per-generation native face.
 func WithGenerationFaces(source GenerationFaces) Option {
@@ -1111,11 +1135,7 @@ func WithExecManager(manager *tagentexec.Manager) Option {
 }
 
 // GenerationConsumer is one consumer of the generation-scoped registry as the run reports it: the name its registration is keyed by, the frozen key its exclusive registration takes in one generation, and whether the generation the run serves carries that registration.
-type GenerationConsumer struct {
-	Name       string
-	Exclusive  string
-	Registered bool
-}
+type GenerationConsumer = state.GenerationConsumer
 
 // GenerationConsumers reports the consumers the generation-scoped registry rebuilds, in build order: the name each registration is keyed by beside the exclusive registration the served generation carries for it.
 func (r *Run) GenerationConsumers(gen state.Generation) []GenerationConsumer {
@@ -1123,20 +1143,13 @@ func (r *Run) GenerationConsumers(gen state.Generation) []GenerationConsumer {
 		return nil
 	}
 	r.mu.Lock()
-	names := append([]string(nil), r.genConsumers...)
-	registered := make(map[string]bool, len(r.current.Leases))
-	for _, ref := range r.current.Leases {
-		if ref.Kind == generationLeaseKind {
-			registered[ref.Key] = true
-		}
-	}
+	leases := append([]state.LeaseRef(nil), r.current.Leases...)
+	reg := r.genRegistry
 	r.mu.Unlock()
-	out := make([]GenerationConsumer, 0, len(names))
-	for _, name := range names {
-		key := state.GenLeaseKey(gen, name)
-		out = append(out, GenerationConsumer{Name: name, Exclusive: key, Registered: registered[key]})
+	if reg == nil {
+		return nil
 	}
-	return out
+	return reg.Consumers(gen, leases)
 }
 
 const generationRetireDimension = "generation-retire"
@@ -1241,7 +1254,7 @@ func (r *Run) trackGenerationConsumers(ctx context.Context, gen state.Generation
 	return r.publisher.TrackGeneration(ctx, gen, resources)
 }
 
-func (r *Run) installObserver(observer plugin.Observer) {
+func (r *Run) installObserver(observer telemetryObserver) {
 	if r == nil {
 		return
 	}
@@ -1250,7 +1263,7 @@ func (r *Run) installObserver(observer plugin.Observer) {
 	r.mu.Unlock()
 }
 
-func (r *Run) observerInEffect() plugin.Observer {
+func (r *Run) observerInEffect() telemetryObserver {
 	if r == nil {
 		return nil
 	}
@@ -1516,7 +1529,7 @@ type generationObserver struct {
 	run *Run
 }
 
-var _ plugin.Observer = generationObserver{}
+var _ telemetryObserver = generationObserver{}
 
 // Observe reports one committed fact to the observation face in effect.
 func (o generationObserver) Observe(ctx context.Context, evt event.Event) error {
@@ -1545,47 +1558,105 @@ func (r *Run) observationWired() bool {
 	return r.observationEnabled
 }
 
-func (r *Run) declaredGovernor() plugin.Governor {
-	if r == nil {
-		return nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	decl := r.current.Plan.Declaration
-	if decl == nil {
-		return nil
-	}
-	for _, spec := range decl.Agents {
-		binding, published := r.current.Agents[event.AgentID(spec.ID)]
-		if !published {
-			continue
-		}
-		if governor := declaredGovernorOf(binding.Plugins); governor != nil {
-			return governor
-		}
-	}
-	return nil
+const hostGovernancePluginName = "host-governance"
+
+type hostGovernancePlugin struct {
+	run *Run
 }
 
-func declaredGovernorOf(instances []plugin.Instance) plugin.Governor {
+func (p hostGovernancePlugin) Name() string { return hostGovernancePluginName }
+
+func (p hostGovernancePlugin) Material() plugin.Material {
+	return plugin.Material{
+		Reads:   plugin.PortCallRuling,
+		Timing:  plugin.TimingPreSideEffect,
+		Failure: plugin.FailClosed,
+	}
+}
+
+func (p hostGovernancePlugin) Judge(pass plugin.CallPass) (plugin.Decision, error) {
+	if p.run == nil {
+		return plugin.Decision{Disposition: plugin.DispositionAllow, Risk: pass.Risk}, nil
+	}
+	governor := p.run.governorInEffect()
+	if governor == nil {
+		return plugin.Decision{Disposition: plugin.DispositionAllow, Risk: pass.Risk}, nil
+	}
+	return governor.Judge(pass)
+}
+
+func (r *Run) activeCallPipeline(ctx context.Context) (plugin.Pipeline, bool, error) {
+	if r == nil {
+		return plugin.Pipeline{}, false, nil
+	}
+	var agentID event.AgentID
+	var site event.Address
+	if frame, ok := task.CallFrameFrom(ctx); ok {
+		site = frame.Address
+		agentID = frame.Address.AgentID
+	}
+	var fallbackIssuer event.AgentID
+	if site.IsComplete() && r.delegations != nil {
+		fallbackIssuer, _ = r.delegations.IssuerOf(site)
+	}
+	r.mu.Lock()
+	if agentID == "" {
+		agentID = entryOfDeclaration(r.current.Plan.Declaration)
+	}
+	binding, published := r.current.Agents[agentID]
+	if !published && fallbackIssuer != "" && fallbackIssuer != agentID {
+		binding, published = r.current.Agents[fallbackIssuer]
+	}
+	if !published {
+		if entry := entryOfDeclaration(r.current.Plan.Declaration); entry != "" && entry != agentID {
+			binding, published = r.current.Agents[entry]
+		}
+	}
+	instances := binding.Plugins
+	r.mu.Unlock()
+	if !published {
+		return plugin.Pipeline{}, false, nil
+	}
+	hasGovernor := false
 	for _, instance := range instances {
-		governor, ok := instance.(plugin.Governor)
-		if !ok || instance.Material().Reads != plugin.PortCallRuling {
+		if instance == nil || instance.Material().Reads != plugin.PortCallRuling {
 			continue
 		}
-		return governor
+		if _, ok := instance.(plugin.Governor); !ok {
+			continue
+		}
+		if _, isHost := instance.(hostGovernancePlugin); isHost && r.governorInEffect() == nil {
+			continue
+		}
+		hasGovernor = true
+		break
 	}
-	return nil
+	if !hasGovernor {
+		return plugin.Pipeline{}, false, nil
+	}
+	pipeline, err := plugin.NewFlow(instances)
+	if err != nil {
+		return plugin.Pipeline{}, false, err
+	}
+	return pipeline, true, nil
 }
 
 func (r *Run) admissionRuling() task.Approver {
 	return func(ctx context.Context, name string, jsonArgs []byte) (task.Ruling, error) {
-		governor := r.declaredGovernor()
-		if governor == nil {
-			governor = r.governorInEffect()
+		pipeline, ruled, err := r.activeCallPipeline(ctx)
+		if err != nil {
+			return task.Ruling{}, err
 		}
-		if governor != nil {
-			return policyRuling(governor)(ctx, name, jsonArgs)
+		if ruled {
+			pass, ok := plugin.CallPassFrom(ctx)
+			if !ok {
+				return task.Ruling{}, errors.New("tagent: the call carries no Before pass to rule over")
+			}
+			decision, err := pipeline.JudgeCall(ctx, pass)
+			if err != nil {
+				return task.Ruling{}, err
+			}
+			return decisionToRuling(decision), nil
 		}
 		if r.approver != nil {
 			return r.approver(ctx, name, jsonArgs)
@@ -1635,9 +1706,8 @@ func (r *Run) factWindowQuery(ctx context.Context, opts memory.QueryOptions) ([]
 
 func (r *Run) registeredPartitions() []int {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	seen := make(map[int]bool, len(r.replays)+len(r.dormantSeeds))
-	partitions := make([]int, 0, len(r.replays)+len(r.dormantSeeds))
+	seen := make(map[int]bool, len(r.replays))
+	partitions := make([]int, 0, len(r.replays))
 	for addr := range r.replays {
 		if addr.AgentID == "" {
 			continue
@@ -1649,17 +1719,18 @@ func (r *Run) registeredPartitions() []int {
 		seen[partition] = true
 		partitions = append(partitions, partition)
 	}
-	for addr := range r.dormantSeeds {
+	r.mu.Unlock()
+	r.flight.fence().VisitDormantAddresses(func(addr event.Address) {
 		if addr.AgentID == "" {
-			continue
+			return
 		}
 		partition := memory.PartitionIDFromName(string(addr.AgentID))
 		if seen[partition] {
-			continue
+			return
 		}
 		seen[partition] = true
 		partitions = append(partitions, partition)
-	}
+	})
 	sort.Ints(partitions)
 	return partitions
 }
@@ -1795,18 +1866,10 @@ func (r *Run) seedReplay(ctx context.Context, tier *ledger.Tier) (map[int]int64,
 }
 
 func (r *Run) seedBootChains(ctx context.Context, tier *ledger.Tier) (map[event.Address]*sessionSeed, seedReport, error) {
-	r.mu.Lock()
-	whole := r.fullReplayOnBoot
-	r.mu.Unlock()
-	if !whole {
+	if !r.flight.fence().FullReplayOnBoot() {
 		return r.seedAnchoredReplay(ctx, tier)
 	}
-	r.mu.Lock()
-	r.bootFilterActive = false
-	r.dormantRanges = nil
-	r.dormantSeeds = nil
-	r.mu.Unlock()
-	r.takeRestoredProjection()
+	r.flight.fence().ResetBootReplay()
 	seeds, landed, report, err := r.seedFullReplay(ctx, tier)
 	if err != nil {
 		return nil, report, err
@@ -1827,25 +1890,42 @@ func (r *Run) seedSites(ctx context.Context, order []event.Address) error {
 	return nil
 }
 
+type fullReplayPorts struct {
+	run   *Run
+	seeds map[event.Address]*sessionSeed
+	order *[]event.Address
+}
+
+func (p fullReplayPorts) SeedFact(ctx context.Context, evt event.Event) error {
+	return p.run.seedFact(ctx, evt)
+}
+func (p fullReplayPorts) AddressOf(evt event.Event) event.Address { return replayAddressOf(evt) }
+func (p fullReplayPorts) AgentOf(evt event.Event) event.AgentID   { return agentOf(evt) }
+func (p fullReplayPorts) DecodeProduct(evt event.Event) (event.CompressProduct, bool) {
+	return compressProductOf(evt)
+}
+func (p fullReplayPorts) NoteProduct(prod event.CompressProduct) { p.run.compress.NoteProduct(prod) }
+func (p fullReplayPorts) MapEntry(evt event.Event) (replay.ProjectionEntry, bool) {
+	return mappedEntryOf(evt)
+}
+func (p fullReplayPorts) FoldEntry(ctx context.Context, addr event.Address, agentID event.AgentID, entry replay.ProjectionEntry) {
+	seed, held := p.seeds[addr]
+	if !held {
+		p.run.mu.Lock()
+		window := foldWindowOf(specOfLocked(p.run.current.Plan.Declaration, agentID))
+		p.run.mu.Unlock()
+		seed = &sessionSeed{projection: replay.NewReplayProjection(), window: window}
+		p.seeds[addr] = seed
+		*p.order = append(*p.order, addr)
+	}
+	seed.projection, _ = foldIntoProjection(ctx, seed.projection, entry, seed.window)
+}
+func (p fullReplayPorts) Warnf(format string, args ...any) { assemblyWarn(format, args...) }
+
 func (r *Run) seedFullReplay(ctx context.Context, tier *ledger.Tier) (map[event.Address]*sessionSeed, map[int]int64, seedReport, error) {
 	seeds := map[event.Address]*sessionSeed{}
 	var order []event.Address
-	products, landed, decoded, err := pkgcheckpoint.FullReplay(
-		ctx, tier, r.seedFact, replayAddressOf, agentOf, compressProductOf, r.compress.NoteProduct, mappedEntryOf,
-		func(callCtx context.Context, addr event.Address, agentID event.AgentID, entry replay.ProjectionEntry) {
-			seed, held := seeds[addr]
-			if !held {
-				r.mu.Lock()
-				window := foldWindowOf(specOfLocked(r.current.Plan.Declaration, agentID))
-				r.mu.Unlock()
-				seed = &sessionSeed{projection: replay.NewReplayProjection(), window: window}
-				seeds[addr] = seed
-				order = append(order, addr)
-			}
-			seed.projection, _ = foldIntoProjection(callCtx, seed.projection, entry, seed.window)
-		},
-		assemblyWarn,
-	)
+	products, landed, decoded, err := pkgcheckpoint.FullReplay(ctx, tier, fullReplayPorts{run: r, seeds: seeds, order: &order})
 	report := seedReport{Decoded: decoded}
 	if err != nil {
 		return nil, nil, report, err
@@ -1874,13 +1954,7 @@ func (r *Run) bootIndexWalk(ctx context.Context, tier *ledger.Tier) ([]anchorRef
 	framework := r.checkpointCut(checkpointSliceProjection)
 	var refs []anchorRef
 	landed := map[int]int64{}
-	r.mu.Lock()
-	for part, seq := range r.checkpointOffset {
-		if seq > landed[part] {
-			landed[part] = seq
-		}
-	}
-	r.mu.Unlock()
+	r.flight.fence().CopyLandedOffsets(landed)
 	if err := r.eachBootHotIndexNewestFirstUntil(ctx, tier, func(key event.EventID, partition int, seq int64, typ string, session event.SessionID) (bool, error) {
 		ref := anchorRef{key: key, partition: partition, seq: seq, typ: typ, session: session}
 		if seq > landed[partition] {
@@ -2434,10 +2508,48 @@ func declaresAgent(decl *config.Declaration, agentID event.AgentID) bool {
 	return false
 }
 
+func (r *Run) hasRecorder() bool {
+	if r == nil || r.rlSampling == nil {
+		return false
+	}
+	hasRecorder, _, _ := r.rlSampling.SamplingState()
+	return hasRecorder
+}
+
+func (r *Run) captureScopeOf() rl.CaptureScope {
+	if r == nil || r.rlSampling == nil {
+		return nil
+	}
+	return r.rlSampling.CaptureScope()
+}
+
 func (r *Run) leaseOf(agentID event.AgentID) *leaseState {
+	if r == nil || r.rlBinder == nil {
+		return nil
+	}
+	lease, rebuild, publish, ok := r.rlBinder.LeaseEntry(agentID)
+	if !ok {
+		return nil
+	}
+	return &leaseState{lease: lease, rebuild: rebuild, publish: publish}
+}
+
+// servingModelFor resolves the active serving model for agentID with host model parameters applied.
+func (r *Run) servingModelFor(agentID event.AgentID) (model.Model, bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.leases[agentID]
+	native, held := r.natives[agentID]
+	r.mu.Unlock()
+	lease := r.leaseOf(agentID)
+	var serving model.Model
+	switch {
+	case lease != nil:
+		serving = rl.NewLeaseModel(lease.lease)
+	case held && native.Model != nil:
+		serving = native.Model
+	default:
+		return nil, false
+	}
+	return withHostModelParams(serving, r.agentSpecOf(agentID)), true
 }
 
 type modelLeaseBinding struct {
@@ -2447,12 +2559,19 @@ type modelLeaseBinding struct {
 }
 
 func (r *Run) mountLeaseObservers() error {
-	for id, held := range r.leases {
+	if r == nil || r.rlBinder == nil || r.rlWatchers == nil {
+		return nil
+	}
+	for _, id := range r.rlBinder.LeaseAgentIDs() {
+		held := r.leaseOf(id)
+		if held == nil {
+			continue
+		}
 		binding, err := r.buildModelLeaseBinding(id, *held)
 		if err != nil {
 			return err
 		}
-		r.leaseObservers[id] = binding.observer
+		r.rlWatchers.SetObserver(id, binding.observer)
 	}
 	return nil
 }
@@ -2466,18 +2585,11 @@ func (r *Run) buildModelLeaseBinding(agentID event.AgentID, held leaseState) (mo
 }
 
 func (r *Run) installModelLeases(bindings []modelLeaseBinding) {
-	if len(bindings) == 0 {
+	if r == nil || r.rlBinder == nil || len(bindings) == 0 {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, binding := range bindings {
-		if _, held := r.leases[binding.agent]; held {
-			continue
-		}
-		held := binding.held
-		r.leases[binding.agent] = &held
-		r.leaseObservers[binding.agent] = binding.observer
+		r.rlBinder.BindLease(binding.agent, binding.held.lease, binding.held.rebuild, binding.held.publish, binding.observer, true)
 	}
 }
 
@@ -2496,29 +2608,30 @@ func (r *Run) publishLease(agentID event.AgentID) func(rl.ModelIdentity, model.M
 		if held := r.leaseOf(agentID); held != nil && held.publish != nil {
 			return held.publish(identity, rebuilt)
 		}
-		r.mu.Lock()
-		r.leasePublications = append(r.leasePublications, identity)
-		r.mu.Unlock()
+		if r != nil && r.rlAccount != nil {
+			r.rlAccount.RecordPublication(identity)
+		}
 		return nil
 	}
 }
 
 func (r *Run) mountCapture() error {
-	faces := make([]agent.Capture, 0, 2)
-	if r.capture != nil {
-		scope, ok := r.capture.(rl.CaptureScope)
-		if !ok {
-			return fmt.Errorf("%w: %T", ErrCaptureUnscoped, r.capture)
-		}
-		adapter, err := rl.NewCaptureAdapter(scope)
-		if err != nil {
-			return err
-		}
-		faces = append(faces, adapter)
-		r.captureScope = scope
+	if r == nil || r.rlSampling == nil {
+		return nil
 	}
-	if r.recorder != nil {
-		faces = append(faces, rl.NewRecorderAdapter(r.recorder))
+	capAdapter, recAdapter, capFace, err := r.rlSampling.OpenSampling()
+	if err != nil {
+		if errors.Is(err, rl.ErrCaptureUnscoped) {
+			return fmt.Errorf("%w: %T", ErrCaptureUnscoped, capFace)
+		}
+		return err
+	}
+	faces := make([]agent.Capture, 0, 2)
+	if capAdapter != nil {
+		faces = append(faces, capAdapter)
+	}
+	if recAdapter != nil {
+		faces = append(faces, *recAdapter)
 	}
 	if len(faces) == 0 {
 		return nil
@@ -2585,26 +2698,28 @@ func (r *Run) noteModelConfigurationChange(ctx context.Context, agentID event.Ag
 }
 
 func (r *Run) recordLeaseLoss(err error) {
-	if err == nil {
+	if r == nil || r.rlAccount == nil || err == nil {
 		return
 	}
-	r.mu.Lock()
-	r.leaseLosses = append(r.leaseLosses, err)
-	r.mu.Unlock()
+	r.rlAccount.RecordLoss(err)
 }
 
 // LeasePublications reports the versions the model leases installed through this run's default publication entry, in installation order, as a copy the caller owns.
 func (r *Run) LeasePublications() []rl.ModelIdentity {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]rl.ModelIdentity(nil), r.leasePublications...)
+	if r == nil || r.rlAccount == nil {
+		return nil
+	}
+	publications, _ := r.rlAccount.LeaseRecords()
+	return publications
 }
 
 // LeaseLosses reports the model configuration changes whose fact could not commit, as a copy the caller owns: a judgment that reached no ledger is named here rather than read as a move that happened.
 func (r *Run) LeaseLosses() []error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]error(nil), r.leaseLosses...)
+	if r == nil || r.rlAccount == nil {
+		return nil
+	}
+	_, losses := r.rlAccount.LeaseRecords()
+	return losses
 }
 
 type finalRoundChain struct{ run *Run }

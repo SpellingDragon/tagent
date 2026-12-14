@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -2047,7 +2048,7 @@ func assertNoFactKey(t *testing.T, ctx context.Context, view *Tier, fact FactCom
 }
 
 // TestFactCommitClassifiesEveryPrewriteRefusal pins the answer one fact commit gives when the engine refuses it before writing any key.
-//   - the file engine carrying several keys, a view holding no write rights, a view Close ended and a record over the frame bound all answer the refused outcome
+//   - an engine refusing a batch as non-atomic, a view holding no write rights, a view Close ended and a record over the frame bound all answer the refused outcome
 //   - each of them answers its own name beside that outcome, and none of them answers the uncertain outcome
 //   - no key family of the refused fact lands, in the view that committed or in an open of the root that took no part in it
 //
@@ -2056,24 +2057,12 @@ func TestFactCommitClassifiesEveryPrewriteRefusal(t *testing.T) {
 	ctx := context.Background()
 	fact := factProbeFact([]byte("the fact every refusal leaves unlanded"))
 
-	t.Run("the file engine refuses a batch carrying several keys", func(t *testing.T) {
-		root, cli := t.TempDir(), t.TempDir()
-		writeRustVikingStub(t, cli)
-		cfg := StorageConfig{Type: StorageFile, Root: root}
-		cfg.RustVikingBinary = rustVikingStubPath(cli)
-		cfg.RustVikingConfig = cli
-		tier, err := OpenTier(ctx, cfg)
-		if err != nil {
-			t.Fatalf("open the file tier: %v", err)
-		}
+	t.Run("an engine refuses a batch carrying several keys as non-atomic", func(t *testing.T) {
+		root := t.TempDir()
+		probe := &factProbeEngine{refuse: func(Batch) error { return ErrBatchNotAtomic }}
+		tier := factProbeRoot(t, ctx, root, probe)
 		defer tier.Close()
 		requirePrewriteRefusal(t, ctx, tier, fact, ErrBatchNotAtomic)
-		if ran := rustVikingMutations(t, cli); ran != 0 {
-			t.Fatalf("the refused fact ran %d CLI mutation(s), want none: the tier refuses the batch before any call", ran)
-		}
-		if got := tier.Capabilities.AtomicBatch; got {
-			t.Fatalf("the file tier declares AtomicBatch=%v, want the limit its refusal states", got)
-		}
 	})
 
 	t.Run("the view holds no write rights", func(t *testing.T) {
@@ -2212,4 +2201,483 @@ func TestUncertainFactCommitRequiresAuthoritativeRead(t *testing.T) {
 	if got := authoritative.Segments.EventCount(); got != 1 {
 		t.Fatalf("the repeat left the count at %d, want the one sequence slot the unsettled commit took", got)
 	}
+}
+
+// TestEventSummaryIndexSynchronizesCommitFailureAndReopen verifies summary index updates across commits, failures, and reopens.
+// - loaded partitions absorb successful commits, reject refused commits, and skip compression mechanism types
+// - reopening with a seat keeps IndexEntriesRead at zero while rederive populates the index without reading event bodies
+//
+// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
+func TestEventSummaryIndexSynchronizesCommitFailureAndReopen(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	probe := &factProbeEngine{}
+	tier := factProbeRoot(t, ctx, root, probe)
+	const part = 3
+	owner := event.Address{AgentID: "summary-agent", SessionID: "summary-sess"}
+	commit := func(key event.EventID, typ string, windowTS, eventTS, seq int64) {
+		t.Helper()
+		rec := SegmentRecord{
+			PartitionID: part,
+			WindowTS:    windowTS,
+			Seq:         seq,
+			EventKey:    key,
+			EventTime:   eventTS,
+			Body:        factProbeEventBody([]byte("body-" + key)),
+		}.WithChain(typ, owner.SessionID)
+		outcome, commitErr := CommitFact(ctx, tier, FactCommit{
+			Record: rec,
+			Ref:    OriginalRef{Key: key, Owner: owner, Format: "text/plain", RetentionPolicy: "keep"},
+			Body:   []byte("body-" + key),
+		})
+		if commitErr != nil || outcome != FactCommitted {
+			t.Fatalf("commit %s = (%v, %v), want FactCommitted", key, outcome, commitErr)
+		}
+	}
+
+	commit("deliv.a", event.TypeAgentOutput, 1000, 1250, 1)
+	commit("deliv.b", event.TypeAgentOutput, 1000, 1500, 2)
+	commit("cmp.skip", event.CompressProductType, 1000, 1300, 3)
+	commit("other.c", event.TypeTaskSettled, 2000, 2100, 1)
+
+	collect := func(store *FileSegmentStore, eventTypes []string, startTS, endTS int64, prefix string, desc bool, limit int) []event.EventID {
+		t.Helper()
+		var keys []event.EventID
+		queryErr := store.QuerySummaryEvents(ctx, []int{part}, eventTypes, "", startTS, endTS, prefix, desc, 0, nil, func(stored StoredEvent) (bool, error) {
+			keys = append(keys, stored.Key)
+			return limit <= 0 || len(keys) < limit, nil
+		})
+		if queryErr != nil {
+			t.Fatalf("QuerySummaryEvents failed: %v", queryErr)
+		}
+		return keys
+	}
+
+	gotAsc := collect(tier.Segments, []string{event.TypeAgentOutput}, 1200, 1500, "deliv.", false, 0)
+	if !slices.Equal(gotAsc, []event.EventID{"deliv.a", "deliv.b"}) {
+		t.Fatalf("initial asc summary query = %v, want [deliv.a deliv.b]", gotAsc)
+	}
+
+	probe.mu.Lock()
+	probe.refuse = func(Batch) error { return errors.New("injected prewrite refusal") }
+	probe.mu.Unlock()
+	failedRec := SegmentRecord{
+		PartitionID: part,
+		WindowTS:    1000,
+		Seq:         4,
+		EventKey:    "deliv.failed",
+		EventTime:   1400,
+		Body:        factProbeEventBody([]byte("failed")),
+	}.WithChain(event.TypeAgentOutput, owner.SessionID)
+	if outcome, failErr := CommitFact(ctx, tier, FactCommit{
+		Record: failedRec,
+		Ref:    OriginalRef{Key: failedRec.EventKey, Owner: owner, Format: "text/plain", RetentionPolicy: "keep"},
+		Body:   []byte("failed"),
+	}); failErr == nil || outcome != FactRefused {
+		t.Fatalf("failed CommitFact = (%v, %v), want FactRefused", outcome, failErr)
+	}
+	probe.mu.Lock()
+	probe.refuse = nil
+	probe.mu.Unlock()
+
+	commit("deliv.c", event.TypeAgentOutput, 1000, 1400, 5)
+	gotDescLimited := collect(tier.Segments, []string{event.TypeAgentOutput}, 1250, 1500, "deliv.", true, 2)
+	if !slices.Equal(gotDescLimited, []event.EventID{"deliv.b", "deliv.c"}) {
+		t.Fatalf("incremental desc limited query = %v, want [deliv.b deliv.c]", gotDescLimited)
+	}
+	if err := tier.Close(); err != nil {
+		t.Fatalf("close writer tier: %v", err)
+	}
+
+	reopened, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root})
+	if err != nil {
+		t.Fatalf("reopen seated tier: %v", err)
+	}
+	if err := reopened.Segments.Load(ctx); err != nil {
+		t.Fatalf("Load seated tier: %v", err)
+	}
+	if reads := reopened.Segments.IndexEntriesRead(); reads != 0 {
+		t.Fatalf("seated Load enumerated %d index entries, want 0", reads)
+	}
+	gotReopened := collect(reopened.Segments, []string{event.TypeAgentOutput}, 0, 0, "deliv.", false, 0)
+	if !slices.Equal(gotReopened, []event.EventID{"deliv.a", "deliv.c", "deliv.b"}) {
+		t.Fatalf("reopened summary query = %v, want [deliv.a deliv.c deliv.b]", gotReopened)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close seated tier: %v", err)
+	}
+
+	rederiveRoot := t.TempDir()
+	baseStore, _ := openJournalSegmentStore(t, rederiveRoot)
+	for _, rec := range []SegmentRecord{
+		SegmentRecord{PartitionID: part, WindowTS: 1000, Seq: 1, EventKey: "deliv.a", EventTime: 1250, Body: factProbeEventBody([]byte("a"))}.WithChain(event.TypeAgentOutput, owner.SessionID),
+		SegmentRecord{PartitionID: part, WindowTS: 1000, Seq: 2, EventKey: "deliv.b", EventTime: 1500, Body: factProbeEventBody([]byte("b"))}.WithChain(event.TypeAgentOutput, owner.SessionID),
+		SegmentRecord{PartitionID: part, WindowTS: 1000, Seq: 3, EventKey: "deliv.c", EventTime: 1400, Body: factProbeEventBody([]byte("c"))}.WithChain(event.TypeAgentOutput, owner.SessionID),
+	} {
+		if err := baseStore.StoreEvent(ctx, rec); err != nil {
+			t.Fatalf("StoreEvent %s: %v", rec.EventKey, err)
+		}
+	}
+	if err := baseStore.Close(); err != nil {
+		t.Fatalf("close base store: %v", err)
+	}
+	dropRawSeat(t, rederiveRoot)
+	rederiveStore, _ := openJournalSegmentStore(t, rederiveRoot)
+	defer rederiveStore.Close()
+	gotRederived := collect(rederiveStore, []string{event.TypeAgentOutput}, 0, 0, "deliv.", false, 0)
+	if !slices.Equal(gotRederived, []event.EventID{"deliv.a", "deliv.c", "deliv.b"}) {
+		t.Fatalf("rederived summary query = %v, want [deliv.a deliv.c deliv.b]", gotRederived)
+	}
+}
+
+// TestEventSummaryIndexDropsWithdrawnAndReportsMissingBody verifies withdrawal eviction from loaded index and cache while preserving corruption reporting.
+// - direct KV Deletes evict cached summary and body entries on the next query without returning withdrawn events
+// - missing body bytes with a live index entry report ErrSegmentBodyMissing
+//
+// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
+func TestEventSummaryIndexDropsWithdrawnAndReportsMissingBody(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	tier, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open tier: %v", err)
+	}
+	defer tier.Close()
+
+	const part = 5
+	owner := event.Address{AgentID: "withdraw-agent", SessionID: "withdraw-sess"}
+	records := []SegmentRecord{
+		SegmentRecord{PartitionID: part, WindowTS: 1000, Seq: 1, EventKey: "ev-1", EventTime: 1000, Body: factProbeEventBody([]byte("one"))}.WithChain(event.TypeAgentOutput, owner.SessionID),
+		SegmentRecord{PartitionID: part, WindowTS: 1000, Seq: 2, EventKey: "ev-2", EventTime: 2000, Body: factProbeEventBody([]byte("two"))}.WithChain(event.TypeAgentOutput, owner.SessionID),
+		SegmentRecord{PartitionID: part, WindowTS: 1000, Seq: 3, EventKey: "ev-3", EventTime: 3000, Body: factProbeEventBody([]byte("three"))}.WithChain(event.TypeAgentOutput, owner.SessionID),
+	}
+	for _, rec := range records {
+		if err := tier.Segments.StoreEvent(ctx, rec); err != nil {
+			t.Fatalf("StoreEvent %s: %v", rec.EventKey, err)
+		}
+	}
+
+	var firstPass []event.EventID
+	if err := tier.Segments.QuerySummaryEvents(ctx, []int{part}, nil, "", 0, 0, "", false, 0, nil, func(stored StoredEvent) (bool, error) {
+		firstPass = append(firstPass, stored.Key)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("warm QuerySummaryEvents: %v", err)
+	}
+	if !slices.Equal(firstPass, []event.EventID{"ev-1", "ev-2", "ev-3"}) {
+		t.Fatalf("warm query = %v, want [ev-1 ev-2 ev-3]", firstPass)
+	}
+
+	if err := tier.Store.Commit(ctx, Batch{
+		Owner:   durable.Framework(),
+		Deletes: []string{segmentIndexKey(part, "ev-1"), segmentBodyKey(indexPosition{partition: part, window: 1000, seq: 1})},
+	}); err != nil {
+		t.Fatalf("withdraw ev-1: %v", err)
+	}
+
+	var afterWithdraw []event.EventID
+	if err := tier.Segments.QuerySummaryEvents(ctx, []int{part}, nil, "", 0, 0, "", false, 0, nil, func(stored StoredEvent) (bool, error) {
+		afterWithdraw = append(afterWithdraw, stored.Key)
+		return len(afterWithdraw) < 2, nil
+	}); err != nil {
+		t.Fatalf("QuerySummaryEvents after withdrawal: %v", err)
+	}
+	if !slices.Equal(afterWithdraw, []event.EventID{"ev-2", "ev-3"}) {
+		t.Fatalf("query after withdrawal = %v, want [ev-2 ev-3]", afterWithdraw)
+	}
+
+	if err := tier.Store.Commit(ctx, Batch{
+		Owner:   durable.Framework(),
+		Deletes: []string{segmentBodyKey(indexPosition{partition: part, window: 1000, seq: 2})},
+	}); err != nil {
+		t.Fatalf("delete body of ev-2: %v", err)
+	}
+	dropSegmentCache(tier.Segments)
+	err = tier.Segments.QuerySummaryEvents(ctx, []int{part}, nil, "", 0, 0, "", false, 0, nil, func(StoredEvent) (bool, error) {
+		return true, nil
+	})
+	if !errors.Is(err, ErrSegmentBodyMissing) {
+		t.Fatalf("corrupt body query error = %v, want ErrSegmentBodyMissing", err)
+	}
+}
+
+// evtReadCountingKV wraps an AtomicStore to count event body key reads.
+type evtReadCountingKV struct {
+	inner    AtomicStore
+	evtReads atomic.Int64
+}
+
+// Read forwards reads to inner and increments evtReads when an event body key is fetched.
+func (c *evtReadCountingKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
+	pairs, err := c.inner.Read(ctx, fetch)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(fetch.Key, ":evt:") || strings.Contains(fetch.Key, ":ev:") {
+		c.evtReads.Add(1)
+	} else {
+		for _, pair := range pairs {
+			if strings.Contains(pair.Key, ":evt:") || strings.Contains(pair.Key, ":ev:") {
+				c.evtReads.Add(1)
+			}
+		}
+	}
+	return pairs, nil
+}
+
+// Keys forwards prefix listings to inner.
+func (c *evtReadCountingKV) Keys(ctx context.Context, prefix string) ([]string, error) {
+	return c.inner.Keys(ctx, prefix)
+}
+
+// Namespaces forwards namespace listings to inner.
+func (c *evtReadCountingKV) Namespaces(ctx context.Context) ([]string, error) {
+	return c.inner.Namespaces(ctx)
+}
+
+// Commit forwards atomic batch commits to inner.
+func (c *evtReadCountingKV) Commit(ctx context.Context, batch Batch) error {
+	return c.inner.Commit(ctx, batch)
+}
+
+// Close forwards closing to inner when supported.
+func (c *evtReadCountingKV) Close() error {
+	if closer, ok := c.inner.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+// TestQuerySummaryEventsSublinearOffsetSkipsWithoutReadingBodies verifies offset skipping reads zero bodies for skipped entries.
+// - cold load with offset=25 and limit=5 returns ev-25..ev-29 and reads 5 event bodies
+// - cached load after withdrawing ev-05 returns ev-26..ev-30 and reads 5 event bodies
+//
+// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
+func TestQuerySummaryEventsSublinearOffsetSkipsWithoutReadingBodies(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	const (
+		part     = 7
+		total    = 45
+		windowTS = int64(10_000)
+	)
+	writer, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open writer tier: %v", err)
+	}
+	for i := 0; i < total; i++ {
+		key := event.EventID(fmt.Sprintf("ev-%02d", i))
+		rec := SegmentRecord{
+			PartitionID: part,
+			WindowTS:    windowTS,
+			Seq:         int64(i + 1),
+			EventKey:    key,
+			EventTime:   windowTS + int64(i)*100,
+			Body:        factProbeEventBody([]byte("body-" + key)),
+		}.WithChain(event.TypeAgentOutput, "offset-sess")
+		if err := writer.Segments.StoreEvent(ctx, rec); err != nil {
+			t.Fatalf("StoreEvent %s: %v", key, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer tier: %v", err)
+	}
+
+	rawKV, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open atomic store: %v", err)
+	}
+	counting := &evtReadCountingKV{inner: rawKV}
+	reader, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true, Engine: counting})
+	if err != nil {
+		t.Fatalf("open counting reader tier: %v", err)
+	}
+	defer reader.Close()
+
+	runPagedQuery := func() []event.EventID {
+		t.Helper()
+		counting.evtReads.Store(0)
+		var keys []event.EventID
+		if err := reader.Segments.QuerySummaryEvents(ctx, []int{part}, []string{event.TypeAgentOutput}, "", 0, 0, "", false, 25, nil, func(stored StoredEvent) (bool, error) {
+			keys = append(keys, stored.Key)
+			return len(keys) < 5, nil
+		}); err != nil {
+			t.Fatalf("QuerySummaryEvents paged: %v", err)
+		}
+		return keys
+	}
+
+	gotCold := runPagedQuery()
+	wantCold := []event.EventID{"ev-25", "ev-26", "ev-27", "ev-28", "ev-29"}
+	if !slices.Equal(gotCold, wantCold) {
+		t.Fatalf("cold paged keys = %v, want %v", gotCold, wantCold)
+	}
+	if reads := counting.evtReads.Load(); reads != 5 {
+		t.Fatalf("cold paged :evt: reads = %d, want 5", reads)
+	}
+
+	if err := reader.Store.Commit(ctx, Batch{
+		Owner:   durable.Framework(),
+		Deletes: []string{segmentIndexKey(part, "ev-05"), segmentBodyKey(indexPosition{partition: part, window: windowTS, seq: 6})},
+	}); err != nil {
+		t.Fatalf("withdraw ev-05: %v", err)
+	}
+	dropSegmentCache(reader.Segments)
+
+	gotWarm := runPagedQuery()
+	wantWarm := []event.EventID{"ev-26", "ev-27", "ev-28", "ev-29", "ev-30"}
+	if !slices.Equal(gotWarm, wantWarm) {
+		t.Fatalf("cached paged keys after withdrawal = %v, want %v", gotWarm, wantWarm)
+	}
+	if reads := counting.evtReads.Load(); reads != 5 {
+		t.Fatalf("cached paged :evt: reads = %d, want 5", reads)
+	}
+}
+
+// TestQuerySummaryEventsFiltersBySessionWithoutReadingOtherBodies verifies session pushdown skips reading other sessions.
+// - querying session-a returns only its 3 events in timestamp order and reads 3 event bodies
+//
+// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
+func TestQuerySummaryEventsFiltersBySessionWithoutReadingOtherBodies(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	const (
+		part     = 8
+		windowTS = int64(20_000)
+	)
+	writer, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open writer tier: %v", err)
+	}
+	entries := []struct {
+		key     event.EventID
+		session event.SessionID
+		ts      int64
+	}{
+		{key: "sb-1", session: "session-b", ts: windowTS + 100},
+		{key: "sa-1", session: "session-a", ts: windowTS + 200},
+		{key: "sb-2", session: "session-b", ts: windowTS + 300},
+		{key: "sa-2", session: "session-a", ts: windowTS + 400},
+		{key: "sb-3", session: "session-b", ts: windowTS + 500},
+		{key: "sb-4", session: "session-b", ts: windowTS + 600},
+		{key: "sa-3", session: "session-a", ts: windowTS + 700},
+		{key: "sb-5", session: "session-b", ts: windowTS + 800},
+	}
+	for i, item := range entries {
+		rec := SegmentRecord{
+			PartitionID: part,
+			WindowTS:    windowTS,
+			Seq:         int64(i + 1),
+			EventKey:    item.key,
+			EventTime:   item.ts,
+			Body:        factProbeEventBody([]byte("body-" + item.key)),
+		}.WithChain(event.TypeAgentOutput, item.session)
+		if err := writer.Segments.StoreEvent(ctx, rec); err != nil {
+			t.Fatalf("StoreEvent %s: %v", item.key, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer tier: %v", err)
+	}
+
+	rawKV, err := OpenAtomicStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: false})
+	if err != nil {
+		t.Fatalf("open atomic store: %v", err)
+	}
+	counting := &evtReadCountingKV{inner: rawKV}
+	reader, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: false, Engine: counting})
+	if err != nil {
+		t.Fatalf("open counting reader tier: %v", err)
+	}
+	defer reader.Close()
+
+	counting.evtReads.Store(0)
+	var got []event.EventID
+	if err := reader.Segments.QuerySummaryEvents(ctx, []int{part}, nil, "session-a", 0, 0, "", false, 0, nil, func(stored StoredEvent) (bool, error) {
+		got = append(got, stored.Key)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("QuerySummaryEvents by session: %v", err)
+	}
+	want := []event.EventID{"sa-1", "sa-2", "sa-3"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("session-filtered keys = %v, want %v", got, want)
+	}
+	if reads := counting.evtReads.Load(); reads != 3 {
+		t.Fatalf("session-filtered :evt: reads = %d, want 3", reads)
+	}
+
+	dropSegmentCache(reader.Segments)
+	counting.evtReads.Store(0)
+	var gotCached []event.EventID
+	if err := reader.Segments.QuerySummaryEvents(ctx, []int{part}, nil, "session-a", 0, 0, "", false, 0, nil, func(stored StoredEvent) (bool, error) {
+		gotCached = append(gotCached, stored.Key)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("cached QuerySummaryEvents by session: %v", err)
+	}
+	if !slices.Equal(gotCached, want) {
+		t.Fatalf("cached session-filtered keys = %v, want %v", gotCached, want)
+	}
+	if reads := counting.evtReads.Load(); reads != 3 {
+		t.Fatalf("cached session-filtered :evt: reads = %d, want 3", reads)
+	}
+}
+
+// TestQuerySummaryEventsIncompleteSummaryUsesAdmitPredicate verifies incomplete summary entries use admitLegacy while skipping offset.
+// - entries lacking explicit EventTime fall back to admitLegacy both in memory and after reopen
+//
+// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
+func TestQuerySummaryEventsIncompleteSummaryUsesAdmitPredicate(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	const (
+		part     = 9
+		windowTS = int64(30_000)
+	)
+	tier, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open tier: %v", err)
+	}
+
+	for i, key := range []event.EventID{"a-skip-reject", "b-skip-admit", "c-page-admit"} {
+		rec := SegmentRecord{
+			PartitionID: part,
+			WindowTS:    windowTS,
+			Seq:         int64(i + 1),
+			EventKey:    key,
+			EventTime:   0,
+			Body:        factProbeEventBody([]byte("body-" + key)),
+		}.WithChain(event.TypeAgentOutput, "incomplete-sess")
+		if err := tier.Segments.StoreEvent(ctx, rec); err != nil {
+			t.Fatalf("StoreEvent %s: %v", key, err)
+		}
+	}
+
+	assertAdmitFallback := func(store *FileSegmentStore, phase string) {
+		t.Helper()
+		var got []event.EventID
+		if err := store.QuerySummaryEvents(ctx, []int{part}, nil, "", 0, 0, "", false, 1, func(stored StoredEvent) (bool, error) {
+			return stored.Key != "a-skip-reject", nil
+		}, func(stored StoredEvent) (bool, error) {
+			got = append(got, stored.Key)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("%s QuerySummaryEvents incomplete summary: %v", phase, err)
+		}
+		if !slices.Equal(got, []event.EventID{"c-page-admit"}) {
+			t.Fatalf("%s incomplete summary offset query = %v, want [c-page-admit]", phase, got)
+		}
+	}
+
+	assertAdmitFallback(tier.Segments, "in-memory")
+	if err := tier.Close(); err != nil {
+		t.Fatalf("close tier: %v", err)
+	}
+	reopened, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root})
+	if err != nil {
+		t.Fatalf("reopen tier: %v", err)
+	}
+	defer reopened.Close()
+	assertAdmitFallback(reopened.Segments, "reopened")
 }

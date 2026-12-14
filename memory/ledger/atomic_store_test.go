@@ -294,30 +294,24 @@ func TestAtomicStoreContract(t *testing.T) {
 }
 
 // capabilityEngine names one engine the capability check opens: the tier config it
-// opens over a root, with the stub CLI's state directory filled in for the file tier.
+// opens over a root.
 type capabilityEngine struct {
 	name string
-	cfg  func(root, cli string) StorageConfig
+	cfg  func(root string) StorageConfig
 }
 
 // capabilityEngines are the engines the capability check runs over: every tier the
-// build opens, the file tier through a stub CLI so the check runs without the real one.
+// build opens.
 func capabilityEngines() []capabilityEngine {
 	return []capabilityEngine{
-		{name: "journal", cfg: func(root, _ string) StorageConfig {
+		{name: "journal", cfg: func(root string) StorageConfig {
 			return StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}
 		}},
-		{name: "retired_name", cfg: func(root, _ string) StorageConfig {
+		{name: "retired_name", cfg: func(root string) StorageConfig {
 			return StorageConfig{Type: StorageLocalFile, Root: root, WriteRights: true}
 		}},
-		{name: "memory", cfg: func(_, _ string) StorageConfig {
+		{name: "memory", cfg: func(_ string) StorageConfig {
 			return StorageConfig{Type: StorageMemory}
-		}},
-		{name: "file", cfg: func(root, cli string) StorageConfig {
-			cfg := StorageConfig{Type: StorageFile, Root: root}
-			cfg.RustVikingBinary = rustVikingStubPath(cli)
-			cfg.RustVikingConfig = cli
-			return cfg
 		}},
 	}
 }
@@ -326,7 +320,7 @@ func capabilityEngines() []capabilityEngine {
 //   - a tier declaring AtomicBatch lands every key of a three-key batch, and a durable one reads them back after a reopen
 //   - a tier declaring no AtomicBatch answers ErrBatchNotAtomic and lands no key of the batch, in this view and in a reopened one
 //
-// 契约: docs/wiki/memory/memory-architecture.md#rv-cli
+// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestEveryEngineCommitsABatchWholeOrNamesTheCapabilityItLacks(t *testing.T) {
 	ctx := context.Background()
 	pairs := []Pair{
@@ -336,9 +330,8 @@ func TestEveryEngineCommitsABatchWholeOrNamesTheCapabilityItLacks(t *testing.T) 
 	}
 	for _, engine := range capabilityEngines() {
 		t.Run(engine.name, func(t *testing.T) {
-			root, cli := t.TempDir(), t.TempDir()
-			writeRustVikingStub(t, cli)
-			cfg := engine.cfg(root, cli)
+			root := t.TempDir()
+			cfg := engine.cfg(root)
 			tier, err := OpenTier(ctx, cfg)
 			if err != nil {
 				t.Fatalf("open the %s tier: %v", engine.name, err)
@@ -362,41 +355,6 @@ func TestEveryEngineCommitsABatchWholeOrNamesTheCapabilityItLacks(t *testing.T) 
 				assertKeysHeld(t, reopenTier(t, cfg).Store, pairs)
 			}
 		})
-	}
-}
-
-// TestASecondKeyFailureLeavesNoFirstKeyPublished commits two keys to the file engine whose CLI stub fails its second mutation.
-//   - the batch answers ErrBatchNotAtomic, so the store never meets the second-key failure the stub would have produced
-//   - the engine ran no CLI mutation, so the first key of the batch landed nowhere
-//   - neither the committing view nor a reopened one answers a key of the batch
-//
-// 契约: docs/wiki/memory/memory-architecture.md#rv-cli
-func TestASecondKeyFailureLeavesNoFirstKeyPublished(t *testing.T) {
-	ctx := context.Background()
-	root, cli := t.TempDir(), t.TempDir()
-	writeRustVikingStub(t, cli)
-	if err := os.WriteFile(filepath.Join(cli, "fail-at"), []byte("2\n"), 0o600); err != nil {
-		t.Fatalf("arm the stub to fail its second mutation: %v", err)
-	}
-	cfg := StorageConfig{Type: StorageFile, Root: root}
-	cfg.RustVikingBinary = rustVikingStubPath(cli)
-	cfg.RustVikingConfig = cli
-	store, err := OpenAtomicStore(ctx, cfg)
-	if err != nil {
-		t.Fatalf("open the file engine: %v", err)
-	}
-	pairs := []Pair{
-		{Key: "0:evt:1:1", Value: []byte("first")},
-		{Key: "0:evt:1:2", Value: []byte("second")},
-	}
-	refused := store.Commit(ctx, Batch{Puts: pairs})
-	assertNoKeyHeld(t, store, pairs)
-	assertNoKeyHeld(t, reopenStore(t, cfg), pairs)
-	if ran := rustVikingMutations(t, cli); ran != 0 {
-		t.Fatalf("the engine ran %d CLI mutation(s) of a batch it cannot commit whole, want none", ran)
-	}
-	if !errors.Is(refused, ErrBatchNotAtomic) {
-		t.Fatalf("the two-key commit answered %v, want the capability the engine lacks named", refused)
 	}
 }
 
@@ -446,41 +404,6 @@ func TestSessionCommitFailureIsAtomic(t *testing.T) {
 	}
 }
 
-// TestTheFileTierNamesTheFactLayerItCannotCarry commits one fact through the two stores of the file tier over a stub CLI.
-//   - the original store refuses the fact's two-key batch and the segment store refuses its three-key batch, each naming ErrBatchNotAtomic
-//   - the CLI ran no mutation and neither store landed a key, so the tier fails at its first fact instead of half-committing one
-//
-// 契约: docs/wiki/memory/memory-architecture.md#rv-cli
-func TestTheFileTierNamesTheFactLayerItCannotCarry(t *testing.T) {
-	ctx := context.Background()
-	root, cli := t.TempDir(), t.TempDir()
-	writeRustVikingStub(t, cli)
-	cfg := StorageConfig{Type: StorageFile, Root: root}
-	cfg.RustVikingBinary = rustVikingStubPath(cli)
-	cfg.RustVikingConfig = cli
-	tier, err := OpenTier(ctx, cfg)
-	if err != nil {
-		t.Fatalf("open the file tier: %v", err)
-	}
-	ref := OriginalRef{Key: "f1f1", Owner: event.Address{AgentID: "writer", SessionID: "s1"}, Format: "text/plain", RetentionPolicy: "keep"}
-	if err := tier.Originals.Put(ctx, ref, []byte("first")); !errors.Is(err, ErrBatchNotAtomic) {
-		t.Fatalf("Put(f1f1) = %v, want the capability the tier lacks named", err)
-	}
-	rec := SegmentRecord{PartitionID: 2, WindowTS: 200, Seq: 1, EventKey: "f1f1", EventTime: 5, Body: []byte(`{"fact":"first"}`)}
-	if err := tier.Segments.StoreEvent(ctx, rec); !errors.Is(err, ErrBatchNotAtomic) {
-		t.Fatalf("StoreEvent(f1f1) = %v, want the capability the tier lacks named", err)
-	}
-	if ran := rustVikingMutations(t, cli); ran != 0 {
-		t.Fatalf("the tier ran %d CLI mutation(s) of batches it cannot commit whole, want none", ran)
-	}
-	if got := tier.Originals.Get(ctx, ref.Key); got.Outcome != RecallMissing {
-		t.Fatalf("Get(f1f1) = outcome %v, want missing", got.Outcome)
-	}
-	if n := tier.Segments.EventCount(); n != 0 {
-		t.Fatalf("EventCount() = %d after a refused fact, want none published", n)
-	}
-}
-
 // assertNoKeyHeld fails when a store answers a key of a batch it refused.
 func assertNoKeyHeld(t *testing.T, store AtomicStore, pairs []Pair) {
 	t.Helper()
@@ -502,8 +425,6 @@ func assertKeysHeld(t *testing.T, store AtomicStore, pairs []Pair) {
 	}
 }
 
-// reopenTier opens a second tier over the same config, which is the reopen a
-// process restart performs.
 // reopenTier opens a second view of the same root beside the tier already open,
 // which is the view a reader holds while the writer keeps committing.
 func reopenTier(t *testing.T, cfg StorageConfig) *Tier {
@@ -516,85 +437,194 @@ func reopenTier(t *testing.T, cfg StorageConfig) *Tier {
 	return tier
 }
 
-// reopenStore opens a second engine over the same config.
-func reopenStore(t *testing.T, cfg StorageConfig) AtomicStore {
-	t.Helper()
-	store, err := OpenAtomicStore(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("reopen the engine: %v", err)
-	}
-	return store
-}
+func TestJournalCreateAndIndexRenameSyncParentDirectoryAndPropagateError(t *testing.T) {
+	ctx := context.Background()
+	errInjectedDirSync := errors.New("injected parent dir sync failure")
 
-// rustVikingStubPath names the stub CLI the capability checks drive.
-func rustVikingStubPath(dir string) string {
-	return filepath.Join(dir, "rustviking")
-}
+	t.Run("create_journal_log_syncs_parent_dir_and_skips_existing_or_readonly", func(t *testing.T) {
+		dir := t.TempDir()
+		var syncedDirs []string
+		syncDirHook = func(got string) error {
+			syncedDirs = append(syncedDirs, got)
+			return nil
+		}
+		t.Cleanup(func() { syncDirHook = nil })
 
-// writeRustVikingStub writes the stub rustviking CLI into dir: it keeps one file
-// per key holding the value a put carried, answers a get from that file, and fails
-// the mutation numbered in its fail-at file so a check can fail the Nth key.
-func writeRustVikingStub(t *testing.T, dir string) {
-	t.Helper()
-	script := `#!/bin/sh
-store="$2"
-sub="$4"
-key="$6"
-case "$sub" in
-put)
-	n=$(cat "$store/mutations" 2>/dev/null || echo 0)
-	n=$((n + 1))
-	printf '%s\n' "$n" >> "$store/mutations"
-	if [ -f "$store/fail-at" ] && [ "$n" -eq "$(cat "$store/fail-at")" ]; then
-		printf 'the stub fails mutation %s\n' "$n" >&2
-		exit 1
-	fi
-	mkdir -p "$store/keys"
-	printf '%s' "$8" > "$store/keys/$key"
-	printf '{"success":true,"data":null}'
-	;;
-del)
-	n=$(cat "$store/mutations" 2>/dev/null || echo 0)
-	n=$((n + 1))
-	printf '%s\n' "$n" >> "$store/mutations"
-	if [ -f "$store/fail-at" ] && [ "$n" -eq "$(cat "$store/fail-at")" ]; then
-		printf 'the stub fails mutation %s\n' "$n" >&2
-		exit 1
-	fi
-	rm -f "$store/keys/$key"
-	printf '{"success":true,"data":null}'
-	;;
-get)
-	if [ -f "$store/keys/$key" ]; then
-		printf '{"success":true,"data":{"key":"%s","value":"%s"}}' "$key" "$(cat "$store/keys/$key")"
-	else
-		printf '{"success":true,"data":{"key":"%s","value":null}}' "$key"
-	fi
-	;;
-scan)
-	printf '{"success":true,"data":{"prefix":"","count":0,"entries":[]}}'
-	;;
-*)
-	printf 'the stub carries no subcommand %s\n' "$sub" >&2
-	exit 1
-	;;
-esac
-`
-	if err := os.WriteFile(rustVikingStubPath(dir), []byte(script), 0o700); err != nil {
-		t.Fatalf("write the stub CLI: %v", err)
-	}
-}
+		log, err := openJournalLog(dir)
+		if err != nil {
+			t.Fatalf("openJournalLog(new): %v", err)
+		}
+		if len(syncedDirs) == 0 {
+			t.Fatalf("expected parent dir sync calls on new journal creation, got 0")
+		}
+		for _, got := range syncedDirs {
+			if got != dir {
+				t.Fatalf("syncParentDir called with %q, want %q", got, dir)
+			}
+		}
+		if err := log.close(); err != nil {
+			t.Fatalf("close created journal log: %v", err)
+		}
 
-// rustVikingMutations counts the mutations the stub CLI ran, so a check tells a
-// refused batch from one that reached the CLI.
-func rustVikingMutations(t *testing.T, dir string) int {
-	t.Helper()
-	content, err := os.ReadFile(filepath.Join(dir, "mutations"))
-	if errors.Is(err, os.ErrNotExist) {
-		return 0
-	}
-	if err != nil {
-		t.Fatalf("read the stub CLI's mutation log: %v", err)
-	}
-	return bytes.Count(content, []byte("\n"))
+		syncedDirs = nil
+		readonly, err := openJournalLogFace(dir, false)
+		if err != nil {
+			t.Fatalf("openJournalLogFace(readonly): %v", err)
+		}
+		if err := readonly.close(); err != nil {
+			t.Fatalf("close readonly journal log: %v", err)
+		}
+		existing, err := openJournalLog(dir)
+		if err != nil {
+			t.Fatalf("openJournalLog(existing): %v", err)
+		}
+		if err := existing.close(); err != nil {
+			t.Fatalf("close existing journal log: %v", err)
+		}
+		if len(syncedDirs) != 0 {
+			t.Fatalf("expected 0 parent dir syncs on readonly or existing open, got %v", syncedDirs)
+		}
+	})
+
+	t.Run("create_journal_log_propagates_dir_sync_error_and_recovers", func(t *testing.T) {
+		dir := t.TempDir()
+		syncDirHook = func(string) error { return errInjectedDirSync }
+		t.Cleanup(func() { syncDirHook = nil })
+
+		if _, err := openJournalLog(dir); !errors.Is(err, errInjectedDirSync) || !errors.Is(err, ErrJournalBarrier) {
+			t.Fatalf("openJournalLog with dir sync fault = %v, want ErrJournalBarrier wrapping errInjectedDirSync", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, journalFileName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("journal.log after failed create dir sync stat = %v, want os.ErrNotExist", statErr)
+		}
+
+		syncDirHook = nil
+		recovered, err := openJournalLog(dir)
+		if err != nil {
+			t.Fatalf("openJournalLog after clearing dir sync fault: %v", err)
+		}
+		if err := recovered.close(); err != nil {
+			t.Fatalf("close recovered journal log: %v", err)
+		}
+	})
+
+	t.Run("tier_commit_propagates_create_dir_sync_error", func(t *testing.T) {
+		root := t.TempDir()
+		tier, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+		if err != nil {
+			t.Fatalf("OpenTier: %v", err)
+		}
+		defer tier.Close()
+
+		syncDirHook = func(string) error { return errInjectedDirSync }
+		t.Cleanup(func() { syncDirHook = nil })
+
+		err = tier.Store.Commit(ctx, Batch{
+			Owner: durable.Framework(),
+			Puts:  []Pair{{Key: "fw:create", Value: []byte("v")}},
+		})
+		if !errors.Is(err, errInjectedDirSync) || !errors.Is(err, ErrJournalBarrier) {
+			t.Fatalf("initial Commit with dir sync fault = %v, want ErrJournalBarrier wrapping errInjectedDirSync", err)
+		}
+	})
+
+	t.Run("append_session_history_syncs_parent_dir_only_on_create_and_propagates_error", func(t *testing.T) {
+		dir := t.TempDir()
+		historyPath := filepath.Join(dir, sessionHistoryFileName)
+
+		syncDirHook = func(string) error { return errInjectedDirSync }
+		t.Cleanup(func() { syncDirHook = nil })
+
+		if err := appendSessionHistoryFile(historyPath, []byte("frame-1")); !errors.Is(err, errInjectedDirSync) || !errors.Is(err, ErrJournalBarrier) {
+			t.Fatalf("appendSessionHistoryFile(create) with fault = %v, want ErrJournalBarrier wrapping errInjectedDirSync", err)
+		}
+
+		var synced []string
+		syncDirHook = func(got string) error {
+			synced = append(synced, got)
+			return nil
+		}
+		if err := appendSessionHistoryFile(historyPath, []byte("frame-1")); err != nil {
+			t.Fatalf("appendSessionHistoryFile(create): %v", err)
+		}
+		if len(synced) != 1 || synced[0] != dir {
+			t.Fatalf("appendSessionHistoryFile(create) dir syncs = %v, want [%q]", synced, dir)
+		}
+
+		synced = nil
+		if err := appendSessionHistoryFile(historyPath, []byte("frame-2")); err != nil {
+			t.Fatalf("appendSessionHistoryFile(existing): %v", err)
+		}
+		if len(synced) != 0 {
+			t.Fatalf("appendSessionHistoryFile(existing) dir syncs = %v, want none", synced)
+		}
+	})
+
+	t.Run("index_grow_and_replace_lines_renames_sync_parent_dir_and_propagate_errors", func(t *testing.T) {
+		for _, failOnRenameSync := range []int{1, 2} {
+			root := t.TempDir()
+			tier, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+			if err != nil {
+				t.Fatalf("OpenTier: %v", err)
+			}
+			baseKey := "0:base"
+			baseVal := []byte("base-value")
+			if err := tier.Store.Commit(ctx, Batch{
+				Owner: durable.Framework(),
+				Puts:  []Pair{{Key: baseKey, Value: baseVal}},
+			}); err != nil {
+				t.Fatalf("commit base key: %v", err)
+			}
+
+			var syncCalls int
+			syncDirHook = func(string) error {
+				syncCalls++
+				if syncCalls == failOnRenameSync {
+					return errInjectedDirSync
+				}
+				return nil
+			}
+			longKey := "0:" + string(bytes.Repeat([]byte("k"), journalSlotStride))
+			longVal := []byte("wide-value")
+			err = tier.Store.Commit(ctx, Batch{
+				Owner: durable.Framework(),
+				Puts:  []Pair{{Key: longKey, Value: longVal}},
+			})
+			syncDirHook = nil
+			if !errors.Is(err, ErrCommitUncertain) || !errors.Is(err, ErrJournalBarrier) || !errors.Is(err, errInjectedDirSync) {
+				t.Fatalf("grow failOn=%d Commit = %v, want ErrCommitUncertain + ErrJournalBarrier + errInjectedDirSync", failOnRenameSync, err)
+			}
+			if syncCalls < failOnRenameSync {
+				t.Fatalf("grow failOn=%d syncCalls = %d, want at least %d", failOnRenameSync, syncCalls, failOnRenameSync)
+			}
+
+			if err := tier.Store.Commit(ctx, Batch{
+				Owner: durable.Framework(),
+				Puts:  []Pair{{Key: "0:after", Value: []byte("after-value")}},
+			}); err != nil {
+				t.Fatalf("grow failOn=%d recovery Commit = %v", failOnRenameSync, err)
+			}
+			if err := tier.Close(); err != nil {
+				t.Fatalf("grow failOn=%d Close = %v", failOnRenameSync, err)
+			}
+
+			reopened, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root})
+			if err != nil {
+				t.Fatalf("grow failOn=%d reopen = %v", failOnRenameSync, err)
+			}
+			for _, want := range []Pair{
+				{Key: baseKey, Value: baseVal},
+				{Key: longKey, Value: longVal},
+				{Key: "0:after", Value: []byte("after-value")},
+			} {
+				got, held := readOne(t, reopened.Store, want.Key)
+				if !held || !bytes.Equal(got, want.Value) {
+					t.Fatalf("grow failOn=%d Read(%q) = (%q, %v), want %q", failOnRenameSync, want.Key, got, held, want.Value)
+				}
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatalf("grow failOn=%d close reopened = %v", failOnRenameSync, err)
+			}
+		}
+	})
 }

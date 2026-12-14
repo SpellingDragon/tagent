@@ -183,6 +183,24 @@ func (c *segmentCache) put(stored StoredEvent) {
 	}
 }
 
+// delete evicts key from the read cache and refreshes the fast-path front mirror.
+func (c *segmentCache) delete(key event.EventID) {
+	element, held := c.entries[key]
+	if !held {
+		return
+	}
+	entry := element.Value.(*segmentCacheEntry)
+	c.bytes -= entry.size
+	delete(c.entries, key)
+	c.order.Remove(element)
+	if front := c.order.Front(); front != nil {
+		frontEntry := front.Value.(*segmentCacheEntry)
+		c.frontKey, c.front = frontEntry.stored.Key, *frontEntry
+	} else {
+		c.frontKey, c.front = "", segmentCacheEntry{}
+	}
+}
+
 // segmentCacheEntrySize is the accounted size of one cached event: its body and
 // key bytes plus the fixed cost of its position and payload metadata.
 func segmentCacheEntrySize(stored StoredEvent) int64 {
@@ -225,17 +243,20 @@ type indexPosition struct {
 	window    int64
 	seq       int64
 	commit    int64
+	eventTime int64
 	typ       string
 	session   event.SessionID
+	exactTime bool
 }
 
 // segmentIndexCarried is the index entry material a commit files beside the window
-// and the sequence slot of the event: the frozen type and session the entry states
-// and the store-wide commit sequence the commit was assigned.
+// and the sequence slot of the event: the frozen type and session the entry states,
+// the store-wide commit sequence the commit was assigned, and the event time in Unix milliseconds.
 type segmentIndexCarried struct {
-	Type    string          `json:"type"`
-	Session event.SessionID `json:"session"`
-	Commit  int64           `json:"commit"`
+	Type      string          `json:"type"`
+	Session   event.SessionID `json:"session"`
+	Commit    int64           `json:"commit"`
+	EventTime int64           `json:"event_time,omitempty"`
 }
 
 // FileSegmentStore commits events into time-window segments over one atomic
@@ -293,6 +314,7 @@ type FileSegmentStore struct {
 	indexWalkValueBytes atomic.Int64
 	indexWalkValueReads atomic.Int64
 	seatLoaded          bool
+	summaryIndex        *eventSummaryIndex
 }
 
 // newFileSegmentStore opens the segment store held in kv and publishes the
@@ -301,8 +323,9 @@ type FileSegmentStore struct {
 // seat aggregation until an unscoped reader asks for it so cold opens touch zero ranges.
 func newFileSegmentStore(kv AtomicStore) (*FileSegmentStore, error) {
 	store := &FileSegmentStore{
-		kv:    kv,
-		cache: newSegmentCache(),
+		kv:           kv,
+		cache:        newSegmentCache(),
+		summaryIndex: newEventSummaryIndex(),
 	}
 	if _, ranged := kv.(rangedSeatSource); ranged {
 		return store, nil
@@ -338,6 +361,7 @@ func (s *FileSegmentStore) Load(ctx context.Context) error {
 	s.partitions = append([]int(nil), seat.Partitions...)
 	s.entriesRead = 0
 	s.seatLoaded = true
+	s.ensureSummaryIndexLocked().reset()
 	return nil
 }
 
@@ -391,6 +415,7 @@ func (s *FileSegmentStore) loadRanges(ctx context.Context, ranged rangedSeatSour
 	defer s.mu.Unlock()
 	s.entriesRead = 0
 	s.seatLoaded = true
+	s.ensureSummaryIndexLocked().reset()
 	if !stated {
 		s.count = 0
 		s.commitSeq = 0
@@ -434,6 +459,7 @@ func (s *FileSegmentStore) rederive(ctx context.Context, seat storeSeat, seated 
 	s.partitions = partitions
 	s.entriesRead = len(entries)
 	s.seatLoaded = true
+	s.ensureSummaryIndexLocked().replaceFromPublished(partitions, entries)
 	return nil
 }
 
@@ -846,7 +872,12 @@ func (s *FileSegmentStore) planEventScopedLocked(ctx context.Context, scope dura
 	if seated && stated.CommitSeq+1 > commit {
 		commit = stated.CommitSeq + 1
 	}
-	idxMeta, err := json.Marshal(segmentIndexCarried{Type: rec.typ, Session: rec.session, Commit: commit})
+	idxMeta, err := json.Marshal(segmentIndexCarried{
+		Type:      rec.typ,
+		Session:   rec.session,
+		Commit:    commit,
+		EventTime: rec.EventTime,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("tagent: encode the index type of %s: %w", rec.EventKey, err)
 	}
@@ -946,6 +977,7 @@ func (s *FileSegmentStore) publishEventLocked(plan *segmentEventPlan) {
 	})
 	s.commitSeq = plan.commit
 	s.count++
+	s.ensureSummaryIndexLocked().publish(rec, plan.commit)
 }
 
 // segmentEventPlan is the event family of one whole-fact commit: the pairs the one
@@ -1231,7 +1263,10 @@ func (s *FileSegmentStore) readsOutsideHotInScope(scope durable.Scope, position 
 func (s *FileSegmentStore) storedAtInScopeLocked(ctx context.Context, scope durable.Scope, key event.EventID, position indexPosition) (StoredEvent, bool, error) {
 	fromOutsideHot := s.readsOutsideHotInScope(scope, position)
 	if !fromOutsideHot {
-		if cached, held := s.cache.get(key); held {
+		if cached, held := s.cache.get(key); held &&
+			cached.PartitionID == position.partition &&
+			cached.WindowTS == position.window &&
+			cached.Seq == position.seq {
 			cached.Body = append([]byte(nil), cached.Body...)
 			return cached, true, nil
 		}
@@ -1294,13 +1329,17 @@ func indexPositionOf(partition int, value []byte) (indexPosition, bool) {
 	if err != nil {
 		return indexPosition{}, false
 	}
-	position := indexPosition{partition: partition, window: window, seq: seq}
+	position := indexPosition{partition: partition, window: window, seq: seq, eventTime: window}
 	if len(fields) == 3 {
 		var carried segmentIndexCarried
 		if json.Unmarshal([]byte(fields[2]), &carried) == nil {
 			position.typ = carried.Type
 			position.session = carried.Session
 			position.commit = carried.Commit
+			if carried.EventTime != 0 {
+				position.eventTime = carried.EventTime
+				position.exactTime = true
+			}
 		}
 	}
 	return position, true

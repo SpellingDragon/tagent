@@ -107,7 +107,7 @@ func TestFormalInvokeProducesTrainingRecords(t *testing.T) {
 		var requests []model.Request
 		run := formalRun(t, ctx, records, func(req *model.Request) *model.Response {
 			requests = append(requests, *req)
-			if last := req.Messages[len(req.Messages)-1]; last.Content == "learn me" {
+			if lastConversationMessage(req.Messages).Content == "learn me" {
 				return learnToolTurn(learnCall("call-1", "echo-a", `{"x":1}`))
 			}
 			return learnFinalTurn("settled")
@@ -190,7 +190,7 @@ func TestFormalInvokeProducesTrainingRecords(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		run := formalRun(t, ctx, failingRecorder{}, func(req *model.Request) *model.Response {
-			if last := req.Messages[len(req.Messages)-1]; last.Content == "learn me" {
+			if lastConversationMessage(req.Messages).Content == "learn me" {
 				return learnToolTurn(learnCall("call-1", "echo-a", `{"x":1}`))
 			}
 			return learnFinalTurn("settled")

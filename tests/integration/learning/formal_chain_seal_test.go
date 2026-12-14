@@ -41,7 +41,7 @@ func (refusingWriter) Commit(rl.CaptureManifest) error {
 // request the user input opens and one settled final turn on the request the
 // tool result answers.
 func sealAnswer(req *model.Request) *model.Response {
-	if last := req.Messages[len(req.Messages)-1]; last.Content == "learn me" {
+	if lastConversationMessage(req.Messages).Content == "learn me" {
 		return learnToolTurn(learnCall("call-1", "echo-a", `{"x":1}`))
 	}
 	return learnFinalTurn("settled")

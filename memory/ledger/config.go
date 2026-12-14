@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -32,9 +31,6 @@ const (
 	// append-only journal under a root directory. A commit is one frame, and the
 	// log's sync is its only barrier.
 	StorageJournal StorageType = "journal"
-	// StorageFile is the tier whose key values live in a rustviking store reached
-	// through the rustviking CLI.
-	StorageFile StorageType = "file"
 )
 
 // legacySealedDirName names the directory the replaced sealed-segment layout filed its
@@ -50,15 +46,13 @@ const legacySealedDirName = "segments"
 // legacySharedDirName names.
 const kvDirName = "journal"
 
-// StorageConfig locates one storage tier: the tier name, the root directory the
-// persistent tiers persist under, and the rustviking executable and config the file
-// tier drives.
+// StorageConfig locates one storage tier: the tier name and the root directory
+// the persistent tiers persist under.
 type StorageConfig struct {
 	// Type names the tier to open.
 	Type StorageType
-	// Root is the directory the localfile and file tiers persist under.
+	// Root is the directory the durable tiers persist under.
 	Root string
-	rustVikingOptions
 	// Engine, when set, is the engine the tier opens over instead of the one Type
 	// names. It is the seam a caller wraps to observe, delay or fail commits: the
 	// wrapper implements the same AtomicStore, so the injection works over any
@@ -77,17 +71,6 @@ type StorageConfig struct {
 	// registered window keeps its references readable indefinitely, and a window
 	// of zero or less reports every read of that policy as expired.
 	RetentionWindows map[string]time.Duration
-}
-
-// rustVikingOptions names the rustviking CLI one file tier drives: the
-// executable to run and the config file to pass it.
-type rustVikingOptions struct {
-	// RustVikingBinary names or locates the rustviking executable; empty means
-	// "rustviking" looked up on PATH.
-	RustVikingBinary string
-	// RustVikingConfig is the config file passed to the rustviking CLI; empty
-	// means the config.toml under Root.
-	RustVikingConfig string
 }
 
 // StoreCapabilities names what one opened tier guarantees, so a tier that holds
@@ -169,10 +152,6 @@ func rejectLegacyShardLayout(dir string) error {
 	}
 	return nil
 }
-
-// ErrRustVikingMissing reports a file tier whose rustviking CLI is not executable
-// on this machine.
-var ErrRustVikingMissing = errors.New("memory: rustviking CLI is not executable")
 
 // rootWriteLockFileName names the file inside a storage root that carries the
 // root's write lock: the kernel records which process holds the lock, so the file
@@ -268,29 +247,12 @@ func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error
 		}
 		store.lock = lock
 		return store, nil
-	case StorageFile:
-		if cfg.Root == "" {
-			return nil, ErrRootRequired
-		}
-		binary := cfg.RustVikingBinary
-		if binary == "" {
-			binary = "rustviking"
-		}
-		path, err := exec.LookPath(binary)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrRustVikingMissing, binary)
-		}
-		config := cfg.RustVikingConfig
-		if config == "" {
-			config = filepath.Join(cfg.Root, "config.toml")
-		}
-		return newRustVikingKV(path, config), nil
 	}
 	return nil, fmt.Errorf("%w: %q", ErrUnknownTier, cfg.Type)
 }
 
 // OpenTier opens one storage tier over its backend.
-//   - The memory tier holds only what the process holds; the durable local tier appends to the journal under Root; the file tier drives the rustviking CLI and reports ErrRustVikingMissing when no such executable is found
+//   - The memory tier holds only what the process holds; the durable local tier appends to the journal under Root
 //   - Each call opens its own store over the same backend, so a caller reads exactly what an earlier process committed
 //   - A config that carries an engine opens the tier over that engine instead, so a caller wraps the engine at the seam and the tier takes the wrapper unchanged
 //   - The journal tier's write path is one append-only file with one writer handle per opened view, and each commit is appended as one whole frame, so a view reading beside a writer cannot see half a frame
@@ -321,7 +283,7 @@ func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
 		Originals:    originals,
 		Segments:     segments,
 		Store:        store,
-		Capabilities: StoreCapabilities{Tier: cfg.Type, Durable: cfg.Type != StorageMemory, AtomicBatch: cfg.Type != StorageFile},
+		Capabilities: StoreCapabilities{Tier: cfg.Type, Durable: cfg.Type != StorageMemory, AtomicBatch: true},
 	}, nil
 }
 

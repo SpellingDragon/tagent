@@ -84,40 +84,36 @@ func TestFormalRequestSnapshotHasNoSecrets(t *testing.T) {
 			t.Fatalf("recorded (%d requests, %d snapshots), want one snapshot beside each of the two model requests", len(requests), len(snaps))
 		}
 		first := snaps[0].Snapshot.Messages
-		if len(first) != 5 {
-			t.Fatalf("first request snapshot carries %d messages, want five: prompt, skill, two projected entries and the input", len(first))
+		if len(first) != 4 {
+			t.Fatalf("first request snapshot carries %d messages, want four: two projected entries, the input and the trailing dynamic system", len(first))
 		}
-		if first[0].Role != model.RoleSystem || !strings.Contains(first[0].Content, "prompt body v1") {
-			t.Fatalf("snapshot message 0 = %+v, want the fixed prompt body", first[0])
+		if first[0].Role != snapshotRoleOf(t, event.TypeExternalInput) || withoutPresentedTicket(first[0].Content) != "投影原文一" {
+			t.Fatalf("snapshot message 0 = %+v, want the first projected entry under the frozen role table", first[0])
 		}
-		if first[1].Role != model.RoleSystem || !strings.Contains(first[1].Content, "greet body v1") {
-			t.Fatalf("snapshot message 1 = %+v, want the fixed skill body", first[1])
+		if first[1].Role != snapshotRoleOf(t, event.TypeAgentOutput) || withoutPresentedTicket(first[1].Content) != "投影原文二" {
+			t.Fatalf("snapshot message 1 = %+v, want the second projected entry under the frozen role table", first[1])
 		}
-		if first[2].Role != snapshotRoleOf(t, event.TypeExternalInput) || withoutPresentedTicket(first[2].Content) != "投影原文一" {
-			t.Fatalf("snapshot message 2 = %+v, want the first projected entry under the frozen role table", first[2])
+		if first[2].Role != model.RoleUser || first[2].Content != "first" {
+			t.Fatalf("snapshot message 2 = %+v, want the input the invocation carried", first[2])
 		}
-		if first[3].Role != snapshotRoleOf(t, event.TypeAgentOutput) || withoutPresentedTicket(first[3].Content) != "投影原文二" {
-			t.Fatalf("snapshot message 3 = %+v, want the second projected entry under the frozen role table", first[3])
-		}
-		if first[4].Role != model.RoleUser || first[4].Content != "first" {
-			t.Fatalf("snapshot message 4 = %+v, want the input the invocation carried", first[4])
-		}
+		assertTrailingDynamicSystem(t, first)
 		following := snaps[1].Snapshot.Messages
-		if len(following) != 7 {
-			t.Fatalf("second request snapshot carries %d messages, want seven: the boundary material plus the whole transcript", len(following))
+		if len(following) != 6 {
+			t.Fatalf("second request snapshot carries %d messages, want six: both projected entries, the whole transcript and the trailing dynamic system", len(following))
 		}
-		if withoutPresentedTicket(following[2].Content) != "投影原文一" || withoutPresentedTicket(following[3].Content) != "投影原文二" {
-			t.Fatalf("snapshot messages 2-3 = (%q, %q), want both projected entries again", following[2].Content, following[3].Content)
+		if withoutPresentedTicket(following[0].Content) != "投影原文一" || withoutPresentedTicket(following[1].Content) != "投影原文二" {
+			t.Fatalf("snapshot messages 0-1 = (%q, %q), want both projected entries again", following[0].Content, following[1].Content)
 		}
-		if following[4].Role != model.RoleUser || withoutPresentedTicket(following[4].Content) != "first" {
-			t.Fatalf("snapshot message 4 = %+v, want the settled input of the previous drive", following[4])
+		if following[2].Role != model.RoleUser || withoutPresentedTicket(following[2].Content) != "first" {
+			t.Fatalf("snapshot message 2 = %+v, want the settled input of the previous drive", following[2])
 		}
-		if following[5].Role != model.RoleAssistant || withoutPresentedTicket(following[5].Content) != "settled" {
-			t.Fatalf("snapshot message 5 = %+v, want the settled answer of the previous drive", following[5])
+		if following[3].Role != model.RoleAssistant || withoutPresentedTicket(following[3].Content) != "settled" {
+			t.Fatalf("snapshot message 3 = %+v, want the settled answer of the previous drive", following[3])
 		}
-		if following[6].Role != model.RoleUser || withoutPresentedTicket(following[6].Content) != "second" {
-			t.Fatalf("snapshot message 6 = %+v, want the input of this drive", following[6])
+		if following[4].Role != model.RoleUser || withoutPresentedTicket(following[4].Content) != "second" {
+			t.Fatalf("snapshot message 4 = %+v, want the input of this drive", following[4])
 		}
+		assertTrailingDynamicSystem(t, following)
 		view := snaps[0].Snapshot
 		if view.Model != "model-a" || view.PromptVersion == "" {
 			t.Fatalf("snapshot view = (%q, prompt %q), want the model name beside a fixed prompt version", view.Model, view.PromptVersion)
@@ -322,6 +318,33 @@ func snapshotRoleOf(t *testing.T, eventType string) model.Role {
 		t.Fatalf("map %s onto a role: %v", eventType, err)
 	}
 	return role
+}
+
+// assertTrailingDynamicSystem checks that the request ends on the one dynamic
+// system message carrying the fixed prompt body ahead of the fixed skill body.
+func assertTrailingDynamicSystem(t *testing.T, messages []model.Message) {
+	t.Helper()
+	for i, message := range messages[:len(messages)-1] {
+		if message.Role == model.RoleSystem {
+			t.Fatalf("snapshot message %d = %+v, want no system message ahead of the trailing dynamic system", i, message)
+		}
+	}
+	tail := messages[len(messages)-1]
+	prompt, body := strings.Index(tail.Content, "prompt body v1"), strings.Index(tail.Content, "greet body v1")
+	if tail.Role != model.RoleSystem || prompt < 0 || body < prompt {
+		t.Fatalf("snapshot tail = %+v, want the trailing dynamic system carrying the fixed prompt body ahead of the fixed skill body", tail)
+	}
+}
+
+// lastConversationMessage returns the last message before the trailing dynamic
+// system context.
+func lastConversationMessage(messages []model.Message) model.Message {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != model.RoleSystem {
+			return messages[i]
+		}
+	}
+	return model.Message{}
 }
 
 // learnRequests reports a copy of the native requests the scripted provider was driven with.

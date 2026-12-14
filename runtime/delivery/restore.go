@@ -3,6 +3,7 @@ package delivery
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -13,28 +14,321 @@ import (
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
-// ReplayPastCut folds committed delivery facts past each chain's cut and returns observed retry attempt high-water marks.
-func ReplayPastCut(
-	ctx context.Context,
-	seedAttempts map[string]int,
-	partitions []int,
-	walk func(context.Context, string, func(ledger.StoredEvent) error) error,
-	reduce func(context.Context, event.Event) error,
-) (map[string]int, error) {
-	attempts := make(map[string]int, len(seedAttempts))
-	for id, count := range seedAttempts {
-		if id != "" {
-			attempts[id] = count
+// DropHeld removes a parked delivery from session without altering its terminal state entry.
+func (h *host) DropHeld(session event.SessionID, identity string) {
+	if h == nil || identity == "" {
+		return
+	}
+	h.mu.Lock()
+	changed := false
+	if acc := h.accountLocked(session, false); acc != nil {
+		if _, ok := acc.held[identity]; ok {
+			delete(acc.held, identity)
+			h.rev++
+			changed = true
 		}
 	}
-	if walk == nil {
+	h.mu.Unlock()
+	if changed {
+		h.syncMirror()
+	}
+}
+
+func (h *host) accountLocked(session event.SessionID, create bool) *sessionAccount {
+	acc := h.accounts[session]
+	if acc == nil && create {
+		if h.accounts == nil {
+			h.accounts = map[event.SessionID]*sessionAccount{}
+		}
+		acc = &sessionAccount{}
+		h.accounts[session] = acc
+	}
+	return acc
+}
+
+func (h *host) migrateRetiredRecords(ctx context.Context) error {
+	log := h.ports.DurableLog()
+	if log == nil {
+		return nil
+	}
+	records, err := log.Scan(ctx, hostDeliveryPrefix)
+	if err != nil {
+		return fmt.Errorf("tagent: read the retired delivery records: %w", err)
+	}
+	keys := make([]string, 0, len(records))
+	for key := range records {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		var record retiredRecord
+		if err := json.Unmarshal(records[key], &record); err != nil {
+			return fmt.Errorf("tagent: the delivery record %s does not unmarshal: %w", key, err)
+		}
+		state, known := SettlementStateOfRetired(record.Status)
+		if !known {
+			continue
+		}
+		if record.ID == "" {
+			return fmt.Errorf("tagent: the delivery record %s names no identity", key)
+		}
+		h.noteHeldSeqNum(HeldSeqOf(record.ID))
+		d := plugin.Delivery{Content: record.Content, Lineage: record.Lineage, Target: record.Target}
+		if err := h.WriteDeliverySettlement(ctx, record.Target, record.ID, state, d, record.HeldAt, map[string]string{MetaMigrated: key}); err != nil {
+			return fmt.Errorf("tagent: the delivery record %s did not migrate: %w", key, err)
+		}
+		h.ports.Infof("tagent: the retired delivery record %s migrated as %s", record.ID, state)
+	}
+	return nil
+}
+
+func (h *host) noteHeldSeqNum(seq uint64) {
+	if h == nil || seq == 0 {
+		return
+	}
+	h.mu.Lock()
+	changed := seq > h.heldSeq
+	if changed {
+		h.heldSeq = seq
+		h.rev++
+	}
+	h.mu.Unlock()
+	if changed {
+		h.syncMirror()
+	}
+}
+
+func (h *host) heldReasonAt(addr event.Address) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	acc := h.accountLocked(addr.SessionID, false)
+	if acc == nil {
+		return "", false
+	}
+	retrying := ""
+	for id, held := range acc.held {
+		if held == nil || held.delivery.Target != addr {
+			continue
+		}
+		reason, isHeld := HeldReasonOf(acc.states[id])
+		if !isHeld {
+			continue
+		}
+		if reason != ReasonRetrying {
+			return reason, true
+		}
+		retrying = reason
+	}
+	if retrying != "" {
+		return retrying, true
+	}
+	return "", false
+}
+
+func (h *host) noteHeldSeq(identity string) {
+	h.noteHeldSeqNum(HeldSeqOf(identity))
+}
+
+func (h *host) stated(session event.SessionID, identity string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	acc := h.accountLocked(session, false)
+	if acc == nil {
+		return false
+	}
+	_, dec := acc.declared[identity]
+	_, parked := acc.held[identity]
+	_, st := acc.states[identity]
+	return dec || parked || st
+}
+
+// Obligations yields all unsettled delivery obligations in sorted identity order.
+func (h *host) Obligations(yield func(identity, state string, d plugin.Delivery, heldAt time.Time)) {
+	if h == nil || yield == nil {
+		return
+	}
+	type ob struct {
+		id, st string
+		d      plugin.Delivery
+		heldAt time.Time
+	}
+	h.mu.Lock()
+	var out []ob
+	seen := map[string]bool{}
+	at := func(id, st string, held *heldEntry) {
+		if id == "" || seen[id] || StateSettled(st) {
+			return
+		}
+		seen[id] = true
+		item := ob{id: id, st: st}
+		if held != nil {
+			item.d, item.heldAt = held.delivery, held.heldAt
+		}
+		out = append(out, item)
+	}
+	for _, acc := range h.accounts {
+		for id, held := range acc.held {
+			at(id, acc.states[id], held)
+		}
+		for id, dec := range acc.declared {
+			at(id, acc.states[id], dec)
+		}
+		for id, st := range acc.states {
+			at(id, st, nil)
+		}
+	}
+	h.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	for _, item := range out {
+		yield(item.id, item.st, item.d, item.heldAt)
+	}
+}
+
+// VisitAccounts visits a consistent snapshot of all held, declared, and state entries and returns the revision.
+func (h *host) VisitAccounts(yield func(session event.SessionID, kind, id, state string, d plugin.Delivery, heldAt time.Time)) uint64 {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	rev := h.rev
+	type snap struct {
+		s         event.SessionID
+		k, id, st string
+		d         plugin.Delivery
+		heldAt    time.Time
+	}
+	var items []snap
+	if yield != nil {
+		for s, acc := range h.accounts {
+			for id, st := range acc.states {
+				items = append(items, snap{s: s, k: "state", id: id, st: st})
+			}
+			for id, held := range acc.held {
+				if held != nil {
+					items = append(items, snap{s: s, k: "held", id: id, st: acc.states[id], d: held.delivery, heldAt: held.heldAt})
+				}
+			}
+			for id, dec := range acc.declared {
+				if dec != nil {
+					items = append(items, snap{s: s, k: "declared", id: id, st: acc.states[id], d: dec.delivery, heldAt: dec.heldAt})
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+	for _, item := range items {
+		yield(item.s, item.k, item.id, item.st, item.d, item.heldAt)
+	}
+	return rev
+}
+
+// MetaSnapshot returns heldSeq and restored flag.
+func (h *host) MetaSnapshot() (uint64, bool) {
+	if h == nil {
+		return 0, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.heldSeq, h.restored
+}
+
+// Reduce folds one committed settlement or obligation fact into this delivery host.
+func (h *host) Reduce(_ context.Context, evt event.Event) error {
+	if h == nil || h.ports == nil {
+		return nil
+	}
+	if id, state, d, heldAt, ok := ParseSettlement(evt); ok {
+		h.noteHeldSeq(id)
+		session := d.Target.SessionID
+		if state != "" && state != StateOwed && !StateSettled(state) {
+			if heldAt.IsZero() {
+				heldAt = evt.Timestamp
+			}
+			h.ParkHeld(id, d, heldAt)
+		}
+		if StateSettled(state) {
+			h.DropHeld(session, id)
+		}
+		h.NoteDeliveryState(session, id, state)
+		return nil
+	}
+	if id, d, ok := ParseDeclaredObligation(evt); ok {
+		h.noteHeldSeq(id)
+		if d.Target.SessionID != "" {
+			h.ports.EnterSessionFence(d.Target)
+			defer h.ports.LeaveSessionFence(d.Target)
+		}
+		h.DeclareObligation(evt)
+	}
+	return nil
+}
+
+// DeclareObligation registers one declared obligation onto the session account after resolving its target binding.
+func (h *host) DeclareObligation(evt event.Event) {
+	if h == nil || h.ports == nil {
+		return
+	}
+	id, d, ok := ParseDeclaredObligation(evt)
+	if !ok {
+		return
+	}
+	heldAt := evt.Timestamp
+	if heldAt.IsZero() {
+		heldAt = time.Now()
+	}
+	session := d.Target.SessionID
+	if h.stated(session, id) {
+		return
+	}
+	target, refusal := AcceptTarget(d.Target, h.ports.ActiveBindings(session))
+	if refusal != "" {
+		h.NoteDeliveryState(session, id, StateRefused)
+		h.ports.Warnf("tagent: the delivery of %s against %s was refused at its acceptance: %s", id, session, refusal)
+		return
+	}
+	d.Target = target
+	h.mu.Lock()
+	acc := h.accountLocked(session, true)
+	if acc.declared == nil {
+		acc.declared = map[string]*heldEntry{}
+	}
+	changed := false
+	if _, stated := acc.declared[id]; !stated {
+		acc.declared[id] = &heldEntry{id: id, delivery: d, heldAt: heldAt}
+		h.rev++
+		changed = true
+	}
+	h.mu.Unlock()
+	if changed {
+		h.syncMirror()
+	}
+}
+
+// ReplayFacts seeds retry attempts and replays committed delivery facts past each chain cut.
+func (h *host) ReplayFacts(ctx context.Context) (map[string]int, error) {
+	attempts := map[string]int{}
+	h.mu.Lock()
+	for id, r := range h.restoredRedrive {
+		if id != "" && r.Attempt > attempts[id] {
+			attempts[id] = r.Attempt
+		}
+	}
+	h.mu.Unlock()
+	h.retryMu.Lock()
+	for id, r := range h.retryQueue {
+		if r != nil && id != "" && r.attempt > attempts[id] {
+			attempts[id] = r.attempt
+		}
+	}
+	h.retryMu.Unlock()
+	if h.ports == nil || !h.ports.HasTier() {
 		return attempts, nil
 	}
-	allowed := make(map[int]bool, len(partitions))
-	for _, partition := range partitions {
+	allowed := map[int]bool{}
+	for _, partition := range h.ports.RegisteredPartitions() {
 		allowed[partition] = true
 	}
-	err := walk(ctx, CheckpointSliceName, func(stored ledger.StoredEvent) error {
+	err := h.ports.EachPastCut(ctx, CheckpointSliceName, func(stored ledger.StoredEvent) error {
 		if !allowed[stored.PartitionID] {
 			return nil
 		}
@@ -50,10 +344,7 @@ func ReplayPastCut(
 			}
 			return nil
 		}
-		if reduce != nil {
-			return reduce(ctx, evt)
-		}
-		return nil
+		return h.Reduce(ctx, evt)
 	})
 	if err != nil {
 		return nil, err
@@ -61,32 +352,11 @@ func ReplayPastCut(
 	return attempts, nil
 }
 
-// RestoreSingleObligation reconciles one unsettled obligation recovered during restart.
-func RestoreSingleObligation(
-	ctx context.Context,
-	identity, state string,
-	d plugin.Delivery,
-	heldAt, factTime time.Time,
-	entryAgent event.AgentID,
-	hasSender bool,
-	dropHeld func(event.SessionID, string),
-	noteState func(event.SessionID, string, string),
-	parkHeld func(string, plugin.Delivery, time.Time),
-	retireHeadless func(context.Context, event.Address, string, plugin.Delivery),
-	claim func(string) bool,
-	release func(string),
-	deliverObligation func(context.Context, string, plugin.Delivery) (int, string),
-	infof func(string, ...any),
-	warnf func(string, ...any),
-) error {
+func (h *host) restoreOne(ctx context.Context, identity, state string, d plugin.Delivery, heldAt, factTime time.Time) error {
 	session := d.Target.SessionID
 	if StateSettled(state) {
-		if dropHeld != nil {
-			dropHeld(session, identity)
-		}
-		if noteState != nil {
-			noteState(session, identity, state)
-		}
+		h.DropHeld(session, identity)
+		h.NoteDeliveryState(session, identity, state)
 		return nil
 	}
 	if state != "" && state != StateOwed {
@@ -94,93 +364,78 @@ func RestoreSingleObligation(
 		if stamp.IsZero() {
 			stamp = factTime
 		}
-		if parkHeld != nil {
-			parkHeld(identity, d, stamp)
-		}
-		if noteState != nil {
-			noteState(session, identity, state)
-		}
-		if infof != nil {
-			infof("tagent: the delivery %s stands %s beside the restart", identity, state)
-		}
+		h.ParkHeld(identity, d, stamp)
+		h.NoteDeliveryState(session, identity, state)
+		h.ports.Infof("tagent: the delivery %s stands %s beside the restart", identity, state)
 		return nil
 	}
 	if d.Content == "" {
 		return fmt.Errorf("tagent: the owed delivery %s carries no body and no settlement fact states it", identity)
 	}
-	if d.Target.AgentID != entryAgent {
-		if retireHeadless != nil {
-			retireHeadless(ctx, d.Target, identity, d)
-		}
+	if d.Target.AgentID != h.ports.EntryAgent() {
+		h.retireHeadlessDelivery(ctx, d.Target, identity, d)
 		return nil
 	}
-	if claim != nil && !claim(identity) {
+	if !h.claimDelivery(identity) {
 		return nil
 	}
-	if release != nil {
-		defer release(identity)
-	}
-	if !hasSender {
-		if warnf != nil {
-			warnf("tagent: the owed delivery of %s waits for an outbound sender", identity)
-		}
+	defer h.releaseDelivery(identity)
+	if !h.ports.HasSender() {
+		h.ports.Warnf("tagent: the owed delivery of %s waits for an outbound sender", identity)
 		return nil
 	}
-	if _, cause := deliverObligation(ctx, identity, d); cause != "" {
-		if warnf != nil {
-			warnf("tagent: the owed delivery of %s still stands owed: %s", identity, cause)
-		}
+	if _, cause := h.DeliverObligation(ctx, identity, h.defaultSender(), d); cause != "" {
+		h.ports.Warnf("tagent: the owed delivery of %s still stands owed: %s", identity, cause)
 		return nil
 	}
-	if infof != nil {
-		infof("tagent: the owed delivery of %s was delivered beside the restart", identity)
-	}
+	h.ports.Infof("tagent: the owed delivery of %s was delivered beside the restart", identity)
 	return nil
 }
 
-// DriveRestoredObligations resolves each recovered obligation and resumes or exhausts retrying entries.
-func DriveRestoredObligations(
-	ctx context.Context,
-	attempts map[string]int,
-	collect func(func(identity, state string, d plugin.Delivery, heldAt, factTime time.Time)),
-	exactState func(context.Context, event.Address, string) (event.Event, string, plugin.Delivery, time.Time, bool, error),
-	restoreOne func(context.Context, string, string, plugin.Delivery, time.Time, time.Time) error,
-	stateOf func(event.SessionID, string) (string, bool),
-	parkedOf func(string) (plugin.Delivery, bool),
-	writeState func(context.Context, string, plugin.Delivery, string, time.Time) error,
-	enqueueRetry func(string, plugin.Delivery, int),
-	infof func(string, ...any),
-	warnf func(string, ...any),
-) error {
-	type item struct {
-		id       string
-		state    string
-		d        plugin.Delivery
-		heldAt   time.Time
-		factTime time.Time
+// RestorePending migrates retired KV records and restores open obligations from durable storage.
+func (h *host) RestorePending(ctx context.Context) error {
+	if h == nil || h.ports == nil {
+		return nil
 	}
-	var list []item
-	if collect != nil {
-		collect(func(id, state string, d plugin.Delivery, heldAt, factTime time.Time) {
-			list = append(list, item{id: id, state: state, d: d, heldAt: heldAt, factTime: factTime})
-		})
+	if err := h.migrateRetiredRecords(ctx); err != nil {
+		return err
 	}
+	return h.RestoreEventified(ctx)
+}
+
+// RestoreEventified replays settlement facts past chain cuts and reconciles unsettled obligations.
+func (h *host) RestoreEventified(ctx context.Context) error {
+	if h == nil || h.ports == nil {
+		return nil
+	}
+	attempts, err := h.ReplayFacts(ctx)
+	if err != nil {
+		return err
+	}
+	type ob struct {
+		id, state string
+		d         plugin.Delivery
+		heldAt    time.Time
+		factTime  time.Time
+	}
+	var list []ob
+	h.Obligations(func(id, state string, d plugin.Delivery, heldAt time.Time) {
+		list = append(list, ob{id: id, state: state, d: d, heldAt: heldAt})
+	})
 	resumed := make(map[string]event.SessionID)
-	for _, entry := range list {
-		cur := entry
-		if (cur.state == "" || cur.d.Content == "") && exactState != nil {
-			evt, st, d, heldAt, stated, err := exactState(ctx, cur.d.Target, cur.id)
+	for _, cur := range list {
+		if cur.state == "" || cur.d.Content == "" {
+			evt, st, d, heldAt, stated, err := NewestSettlement(ctx, cur.id, func(c context.Context, k event.EventID) (event.Event, bool, error) {
+				return h.settlementFactInSession(c, cur.d.Target, k)
+			})
 			if err != nil {
 				return err
 			}
 			if stated {
-				cur.state = st
-				cur.d = d
-				cur.heldAt = heldAt
-				cur.factTime = evt.Timestamp
+				cur.state, cur.d, cur.heldAt, cur.factTime = st, d, heldAt, evt.Timestamp
 			}
 		}
-		if err := restoreOne(ctx, cur.id, cur.state, cur.d, cur.heldAt, cur.factTime); err != nil {
+		if err := h.restoreOne(ctx, cur.id, cur.state, cur.d, cur.heldAt, cur.factTime); err != nil {
 			return err
 		}
 		if cur.state == HeldStateOf(ReasonRetrying) {
@@ -193,109 +448,49 @@ func DriveRestoredObligations(
 	}
 	sort.Strings(identities)
 	for _, identity := range identities {
-		session := resumed[identity]
-		if state, known := stateOf(session, identity); !known || state != HeldStateOf(ReasonRetrying) {
+		if st, known := h.StateOf(resumed[identity], identity); !known || st != HeldStateOf(ReasonRetrying) {
 			continue
 		}
-		d, parked := parkedOf(identity)
+		d, _, parked := h.Parked(identity)
 		if !parked {
 			continue
 		}
 		attempt := attempts[identity]
 		if attempt >= RetryLimit {
-			if writeState != nil {
-				if writeErr := writeState(ctx, identity, d, HeldStateOf(ReasonRetryExhausted), time.Time{}); writeErr != nil && warnf != nil {
-					warnf("tagent: the exhausted retry state of %s did not commit beside the restart: %v", identity, writeErr)
-				}
+			if writeErr := h.writeDeliveryState(ctx, identity, d, HeldStateOf(ReasonRetryExhausted), time.Time{}); writeErr != nil {
+				h.ports.Warnf("tagent: the exhausted retry state of %s did not commit beside the restart: %v", identity, writeErr)
 			}
-			if infof != nil {
-				infof("tagent: the redelivery of %s refused beside the restart: the chain records %d attempts at the bound", identity, attempt)
-			}
+			h.ports.Infof("tagent: the redelivery of %s refused beside the restart: the chain records %d attempts at the bound", identity, attempt)
 			continue
 		}
-		if enqueueRetry != nil {
-			enqueueRetry(identity, d, attempt)
-		}
+		h.ScheduleRetry(identity, d, attempt)
 	}
 	return nil
 }
 
-// ReduceFact folds one committed settlement or declared obligation fact into the delivery account callbacks.
-func ReduceFact(
-	evt event.Event,
-	observeSeq func(string),
-	parkHeld func(string, plugin.Delivery, time.Time),
-	dropHeld func(event.SessionID, string),
-	noteState func(event.SessionID, string, string),
-	withFence func(event.Address, func()),
-	declare func(event.Event),
-) error {
-	if id, state, d, heldAt, ok := ParseSettlement(evt); ok {
-		if observeSeq != nil {
-			observeSeq(id)
-		}
-		session := d.Target.SessionID
-		if state != "" && state != StateOwed && !StateSettled(state) {
-			if heldAt.IsZero() {
-				heldAt = evt.Timestamp
-			}
-			if parkHeld != nil {
-				parkHeld(id, d, heldAt)
-			}
-		}
-		if StateSettled(state) && dropHeld != nil {
-			dropHeld(session, id)
-		}
-		if noteState != nil {
-			noteState(session, id, state)
-		}
-		return nil
+// RestoreUnconsumed migrates retired delivery records, replays open obligations, and resumes restored retry entries.
+func (h *host) RestoreUnconsumed(ctx context.Context) error {
+	if err := h.RestorePending(ctx); err != nil {
+		return err
 	}
-	if id, d, ok := ParseDeclaredObligation(evt); ok {
-		if observeSeq != nil {
-			observeSeq(id)
+	h.mu.Lock()
+	redrives := h.restoredRedrive
+	h.restoredRedrive = nil
+	h.mu.Unlock()
+	ids := make([]string, 0, len(redrives))
+	for id := range redrives {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		r := redrives[id]
+		if st, ok := h.StateOf(event.SessionID(r.Session), id); ok && StateSettled(st) {
+			continue
 		}
-		if d.Target.SessionID != "" && withFence != nil {
-			withFence(d.Target, func() {
-				if declare != nil {
-					declare(evt)
-				}
-			})
-			return nil
-		}
-		if declare != nil {
-			declare(evt)
-		}
+		h.ScheduleRetry(id, plugin.Delivery{
+			Content: r.Content, Lineage: r.Lineage,
+			Target: event.Address{AgentID: event.AgentID(r.Agent), SessionID: event.SessionID(r.Session)},
+		}, r.Attempt)
 	}
 	return nil
-}
-
-// SelectHeldReason chooses manual hold precedence over retrying hold among parked obligations for addr.
-func SelectHeldReason(visit func(func(target event.Address, state string))) (string, bool) {
-	if visit == nil {
-		return "", false
-	}
-	manual := ""
-	retrying := ""
-	visit(func(_ event.Address, state string) {
-		if manual != "" {
-			return
-		}
-		reason, isHeld := HeldReasonOf(state)
-		if !isHeld {
-			return
-		}
-		if reason == ReasonRetrying {
-			retrying = reason
-			return
-		}
-		manual = reason
-	})
-	if manual != "" {
-		return manual, true
-	}
-	if retrying != "" {
-		return retrying, true
-	}
-	return "", false
 }

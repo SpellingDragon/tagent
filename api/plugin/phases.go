@@ -1,7 +1,7 @@
 // 契约: docs/wiki/plugin/plugin-architecture.md#overview
 //
 // Package plugin declares the material flow through which tagent injects its
-// differentiated capabilities into the framework event flow: the six ports the
+// differentiated capabilities into the framework event flow: the declared ports the
 // flow serves, each dispatched by the material its port reads.
 //
 // An instance is a registration unit: it reports the stable name of one flow
@@ -175,13 +175,14 @@ type served[T any] struct {
 //   - provenance refusal: a name identifies the one element that wrote a product, so a second element declared under one name is refused by name instead of leaving two products untraceable;
 //   - composition closure: one After pass answers one Presentation for one fact, and every view it carries names the presenter that wrote it beside the fact it was rendered from, so every product of the chain stays traceable.
 type Pipeline struct {
-	transforms []served[TransformCall]
-	risks      []served[RiskAssessor]
-	governors  []served[Governor]
-	injects    []served[EnvironmentInject]
-	observers  []observedFace
-	presenters []served[FinalPresenter]
-	triggers   []served[CompressTrigger]
+	transforms     []served[TransformCall]
+	risks          []served[RiskAssessor]
+	governors      []served[Governor]
+	deliveryRulers []served[DeliveryRuler]
+	injects        []served[EnvironmentInject]
+	observers      []observedFace
+	presenters     []served[FinalPresenter]
+	triggers       []served[CompressTrigger]
 }
 
 // declaration is one registered element beside the port it declares and the
@@ -222,6 +223,11 @@ func assemble(declarations []declaration) (Pipeline, error) {
 			}
 			if impl, ok := element.impl.(Governor); ok {
 				out.governors = append(out.governors, served[Governor]{name: element.name, impl: impl})
+				servedAny = true
+			}
+		case PortDeliveryRuling:
+			if impl, ok := element.impl.(DeliveryRuler); ok {
+				out.deliveryRulers = append(out.deliveryRulers, served[DeliveryRuler]{name: element.name, impl: impl})
 				servedAny = true
 			}
 		case PortRequestEnvironment:
@@ -352,6 +358,69 @@ func (p Pipeline) Before(ctx context.Context, call trpcmodel.ToolCall) (CallPass
 	return CallPass{Final: final, Risk: risk}, nil
 }
 
+// JudgeCall runs the pre-execution call rulings across the registered governors
+// in declared order over one Before pass. An empty governor slice allows the call.
+// Any error fails closed with the plugin name; a refusal or non-proceeding
+// disposition short-circuits immediately; otherwise any recorded duty is preserved
+// across the remaining governors.
+func (p Pipeline) JudgeCall(ctx context.Context, pass CallPass) (Decision, error) {
+	if len(p.governors) == 0 {
+		return Decision{Disposition: DispositionAllow, Risk: pass.Risk}, nil
+	}
+	var recorded *Decision
+	var last Decision
+	for _, face := range p.governors {
+		started := time.Now()
+		decision, err := face.impl.Judge(pass)
+		observeFace(PortCallRuling, faceGovernor, face.name, faceDecision(decision, err), "call="+pass.Final.ID, started)
+		if err != nil {
+			return Decision{}, fmt.Errorf("plugin: governor %s: %w", face.name, err)
+		}
+		if decision.Refused() || (decision.Disposition != DispositionAllow && decision.Disposition != DispositionRecord) {
+			return decision, nil
+		}
+		if decision.Disposition == DispositionRecord && recorded == nil {
+			d := decision
+			recorded = &d
+		}
+		last = decision
+	}
+	if recorded != nil {
+		return *recorded, nil
+	}
+	return last, nil
+}
+
+// JudgeDelivery runs the pre-send rulings across the registered delivery rulers
+// in declared order over one outbound delivery. An empty ruler slice allows the
+// delivery. Any error fails closed with the plugin name; a hold or any unknown
+// disposition short-circuits immediately; otherwise a recorded duty is preserved.
+func (p Pipeline) JudgeDelivery(ctx context.Context, delivery Delivery) (Disposition, error) {
+	if len(p.deliveryRulers) == 0 {
+		return DispositionAllow, nil
+	}
+	recorded := false
+	for _, face := range p.deliveryRulers {
+		started := time.Now()
+		disp, err := face.impl.Rule(ctx, delivery)
+		observeFace(PortDeliveryRuling, faceDeliveryRuling, face.name, faceDisposition(disp, err), "session="+string(delivery.Target.SessionID), started)
+		if err != nil {
+			return "", fmt.Errorf("plugin: delivery ruler %s: %w", face.name, err)
+		}
+		switch disp {
+		case DispositionAllow:
+		case DispositionRecord:
+			recorded = true
+		default:
+			return disp, nil
+		}
+	}
+	if recorded {
+		return DispositionRecord, nil
+	}
+	return DispositionAllow, nil
+}
+
 // TriggerCompress runs the consuming pass of one filed compress request: every
 // fact->compression face is started with the request in pipeline order, so the
 // compression a producer judged due is the one the wired faces deliver. The pass
@@ -432,12 +501,14 @@ func copyCall(in trpcmodel.ToolCall) trpcmodel.ToolCall {
 // name the one face of their own port the same way. The face is the narrow
 // interface the dispatched element was held to, not the port it declared.
 const (
-	faceTransform = "transform"
-	faceRisk      = "risk"
-	faceObserve   = "observe"
-	facePresent   = "present"
-	faceTrigger   = "trigger"
-	faceInject    = "inject"
+	faceTransform      = "transform"
+	faceRisk           = "risk"
+	faceGovernor       = "governor"
+	faceDeliveryRuling = "rule"
+	faceObserve        = "observe"
+	facePresent        = "present"
+	faceTrigger        = "trigger"
+	faceInject         = "inject"
 )
 
 // observeFace renders one line of one executed pipeline face at DEBUG: the port
@@ -476,4 +547,26 @@ func faceGrade(graded RiskLevel) string {
 		return "unstated"
 	}
 	return string(graded)
+}
+
+// faceDecision spells the outcome one governor face answered.
+func faceDecision(decision Decision, err error) string {
+	if err != nil || decision.Refused() {
+		return "refused"
+	}
+	if decision.Disposition == "" {
+		return "unstated"
+	}
+	return string(decision.Disposition)
+}
+
+// faceDisposition spells the disposition one delivery ruler answered.
+func faceDisposition(disp Disposition, err error) string {
+	if err != nil {
+		return "refused"
+	}
+	if disp == "" {
+		return "unstated"
+	}
+	return string(disp)
 }

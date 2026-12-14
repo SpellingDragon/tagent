@@ -19,7 +19,7 @@ The package speaks the fact vocabulary of the event package and nothing above
 it, so the durable side cannot be reversed into the intelligent or governing
 side. Its files sit under the ledger unit by the mechanism-subpackage rule of
 CONTRIBUTING.md: the fact vocabulary (OriginalRef, Integrity), the read face
-(the stores, RecallResult) and the per-tier strategies (localfile, rustviking).
+(the stores, RecallResult) and the durable local strategy (localfile).
 
 The journal is the localfile tier's persistent unit: one append-only file of
 frames, each carrying the length of its payload and a CRC32C of that payload.
@@ -221,14 +221,6 @@ var ErrRootWriteLocked = errors.New("memory: another process holds write rights 
     process already holds write rights on: one root carries one writer,
     so the second open is refused by name instead of committing over the slots
     the first one's index points at.
-
-var ErrRustViking = errors.New("memory: rustviking CLI call failed")
-    ErrRustViking reports a rustviking CLI call that did not succeed, carrying
-    the report the CLI made of it.
-
-var ErrRustVikingMissing = errors.New("memory: rustviking CLI is not executable")
-    ErrRustVikingMissing reports a file tier whose rustviking CLI is not
-    executable on this machine.
 
 var ErrScopeRequired = errors.New("memory: read scope names no owner, format or retention policy")
     ErrScopeRequired reports a read scope that names no owner, format or
@@ -694,6 +686,38 @@ func (s *FileSegmentStore) NewestOfType(ctx context.Context, typ string) (event.
       - A type the store holds no entry of answers found=false, partition 0 and
         no error.
 
+func (s *FileSegmentStore) QuerySummaryEvents(
+	ctx context.Context,
+	partitions []int,
+	eventTypes []string,
+	session event.SessionID,
+	startTime, endTime int64,
+	keyPrefix string,
+	descending bool,
+	offset int,
+	admitLegacy func(StoredEvent) (bool, error),
+	visit func(StoredEvent) (bool, error),
+) error
+    QuerySummaryEvents streams committed events matching the pushed-down summary
+    predicates from the in-memory summary index and decodes only live matched
+    entries.
+      - partitions names the admitted partitions; an empty slice yields zero
+        events without reading any partition.
+      - eventTypes narrows to those frozen types when non-empty, leaving untyped
+        entries as candidates for body verification.
+      - session narrows to that session when non-empty, leaving entries without
+        a summary session as candidates for body verification.
+      - startTime and endTime bound EventTime inclusively in Unix milliseconds,
+        with zero leaving that bound open.
+      - keyPrefix restricts candidates to event keys carrying that prefix when
+        non-empty.
+      - descending visits entries newest first by (EventTime, EventKey) when
+        true and oldest first when false.
+      - offset skips the first offset matching events without reading bodies
+        for entries carrying complete exact summary fields; admitLegacy verifies
+        skipped entries lacking complete summary fields when non-nil.
+      - visit stops streaming as soon as it returns false or a non-nil error.
+
 func (s *FileSegmentStore) StoreEvent(ctx context.Context, rec SegmentRecord) error
     StoreEvent commits one event behind the segment commit barrier: the event
     body, its index entry and the window meta the window needs are one batch
@@ -1014,9 +1038,8 @@ type SegmentResult struct {
 type StorageConfig struct {
 	// Type names the tier to open.
 	Type StorageType
-	// Root is the directory the localfile and file tiers persist under.
+	// Root is the directory the durable tiers persist under.
 	Root string
-
 	// Engine, when set, is the engine the tier opens over instead of the one Type
 	// names. It is the seam a caller wraps to observe, delay or fail commits: the
 	// wrapper implements the same AtomicStore, so the injection works over any
@@ -1035,11 +1058,9 @@ type StorageConfig struct {
 	// registered window keeps its references readable indefinitely, and a window
 	// of zero or less reports every read of that policy as expired.
 	RetentionWindows map[string]time.Duration
-	// Has unexported fields.
 }
-    StorageConfig locates one storage tier: the tier name, the root directory
-    the persistent tiers persist under, and the rustviking executable and config
-    the file tier drives.
+    StorageConfig locates one storage tier: the tier name and the root directory
+    the persistent tiers persist under.
 
 type StorageType string
     StorageType names one storage tier of the original and segment stores.
@@ -1059,9 +1080,6 @@ const (
 	// append-only journal under a root directory. A commit is one frame, and the
 	// log's sync is its only barrier.
 	StorageJournal StorageType = "journal"
-	// StorageFile is the tier whose key values live in a rustviking store reached
-	// through the rustviking CLI.
-	StorageFile StorageType = "file"
 )
 type StoreCapabilities struct {
 	// Tier is the tier the capabilities describe.
@@ -1117,9 +1135,7 @@ type Tier struct {
 func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error)
     OpenTier opens one storage tier over its backend.
       - The memory tier holds only what the process holds; the durable local
-        tier appends to the journal under Root; the file tier drives the
-        rustviking CLI and reports ErrRustVikingMissing when no such executable
-        is found
+        tier appends to the journal under Root
       - Each call opens its own store over the same backend, so a caller reads
         exactly what an earlier process committed
       - A config that carries an engine opens the tier over that engine instead,

@@ -1,16 +1,16 @@
 // 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 //
 // assemble resolves one sub-agent declaration against its parent into the plain
-// data a trpc agent builder takes.
+// data the subagent builder binds.
 package subagent
 
 import "context"
 
-// Assembly is the resolved sub-agent definition the trpc agent builder consumes.
+// Assembly is the resolved sub-agent definition the subagent builder binds.
 //
-// Name, Description and Instruction feed the builder's name, description and
-// instruction inputs; Model, Skills, Tools and MCP are the reference names it
-// resolves into a model, a skill repository and tool values.
+// Name, Description and Instruction describe the bound sub-agent; Model,
+// Skills, Tools and MCP are the reference names it resolves into a model, a
+// skill repository and tool values.
 type Assembly struct {
 	// Definition is the declaration every field was resolved from.
 	Definition

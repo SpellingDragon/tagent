@@ -12,6 +12,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
@@ -75,17 +76,73 @@ type sessionSlot struct {
 	idle     chan struct{}
 }
 
-// Consumer coordinates global and per-session in-flight commit fences for quiet-point cuts.
+type slotKey struct {
+	partition int
+	session   event.SessionID
+}
+
+type chainSeed struct {
+	maxTokens int
+	survivors []replay.ProjectionEntry
+}
+
+type inputRecord struct {
+	address  event.Address
+	instance event.InstanceID
+	key      event.EventID
+}
+
+// Consumer coordinates global and per-session in-flight commit fences, checkpoint cuts, filer lifecycle, and boot restoration state.
 type Consumer struct {
 	mu       sync.Mutex
 	inFlight int
 	idle     chan struct{}
 	sessions map[event.Address]*sessionSlot
+
+	cpMu sync.Mutex
+
+	stateMu          sync.Mutex
+	filerStarted     bool
+	filerStopped     bool
+	cpDue            chan struct{}
+	cpPending        map[event.Address]struct{}
+	cpStop           chan struct{}
+	cpStopOnce       sync.Once
+	cpDone           chan struct{}
+	cpDoneOnce       sync.Once
+	filed            event.EventID
+	offset           event.CheckpointOffset
+	checkpointSlices map[string]bool
+	sessionCuts      map[slotKey]event.CheckpointOffset
+	restoreSeats     []interface {
+		SeatRestore(context.Context, []event.CheckpointSlice) error
+	}
+	coverageRestores []interface {
+		RestoreCoverage(context.Context, *ledger.Tier) error
+	}
+	restoredSlices   map[string]bool
+	fullReplayOnBoot bool
+	restoredProj     map[event.Address]*chainSeed
+	bootFilterActive bool
+	dormantRanges    map[string]bool
+	activeBootRanges []string
+	slotRangeKeys    map[slotKey]string
+	dormantSeeds     map[event.Address]*chainSeed
+	wakingSessions   map[event.Address]chan struct{}
+	wakeErrors       map[event.Address]error
+	restoredInputs   []inputRecord
 }
 
-// NewFence constructs an idle commit fence coordinator.
+// NewFence constructs an idle commit fence and checkpoint state coordinator.
 func NewFence() *Consumer {
-	return &Consumer{}
+	return &Consumer{
+		cpDue:            make(chan struct{}, 1),
+		cpStop:           make(chan struct{}),
+		cpDone:           make(chan struct{}),
+		sessionCuts:      map[slotKey]event.CheckpointOffset{},
+		checkpointSlices: map[string]bool{},
+		restoredSlices:   map[string]bool{},
+	}
 }
 
 // Enter records the start of a global in-flight write unit.
@@ -328,3 +385,9 @@ func TailFactKeys(
 	}
 	return tail, nil
 }
+
+// LockCheckpoint acquires the framework checkpoint serialization lock.
+func (c *Consumer) LockCheckpoint() { c.cpMu.Lock() }
+
+// UnlockCheckpoint releases the framework checkpoint serialization lock.
+func (c *Consumer) UnlockCheckpoint() { c.cpMu.Unlock() }

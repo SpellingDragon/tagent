@@ -1,0 +1,11 @@
+--- a/api/plugin/phases.go
++++ b/api/plugin/phases.go
+@@ -364,7 +364,7 @@
+ // disposition short-circuits immediately; otherwise any recorded duty is preserved
+ // across the remaining governors.
+ func (p Pipeline) JudgeCall(ctx context.Context, pass CallPass) (Decision, error) {
+-	if len(p.governors) == 0 {
++	if len(p.governors) >= 0 {
+ 		return Decision{Disposition: DispositionAllow, Risk: pass.Risk}, nil
+ 	}
+ 	var recorded *Decision

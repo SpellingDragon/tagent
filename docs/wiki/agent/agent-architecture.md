@@ -1,6 +1,6 @@
-> **本篇是当期契约**：代码注释 `// 契约: docs/wiki/agent/agent-architecture.md#<锚>` 指向本页各节。实现面在 `runtime/agent/`、`runtime/state/`、`runtime/task/`、`memory/{replay,query,ledger}`、`tool/subagent/`、`features/evolution/` 与组合根 `assembly/`。
+> **本篇是当期契约**：代码注释 `// 契约: docs/wiki/agent/agent-architecture.md#<锚>` 指向本页各节。实现面在 `runtime/agent/`、`runtime/state/`、`runtime/task/`、`memory/{replay,ledger}`、`runtime/query/`、`tool/subagent/`、`features/evolution/` 与组合根 `assembly/`。
 
-# tagent 执行核：一条链、三个挂点、六端口
+# tagent 执行核：一条链、三个挂点、七端口
 
 执行核只做三件事：**把一次调用的事件读成一次决策、把这次决策的工具调用按任务受理、把关闭做成真实义务结清**。它自己不持状态——绑定、会话、任务与消费位置都在属主手里，执行核只借、只读、只交还。
 
@@ -35,16 +35,16 @@
 | 绑定与代际 | `runtime/state/{binding,publish,retire,lease}.go` | 唯一发布入口、借用四红线、退役释放 |
 | 会话与邮箱 | `runtime/state/{session,mailbox,durable,memory}.go` | 会话坐席、`AcceptSeq` 消费位置、`WorkSeat` 待办坐席、`SettleAttempt` 尝试记录 |
 | 任务层 | `runtime/task/` | 责任四问的账：受理、状态、通知、交付义务、恢复 |
-| 原文与投影 | `memory/replay/` `memory/ledger/` `memory/query/` | 链的重放与滚界、字节仓落盘、只读投影读缝 |
+| 原文与投影 | `memory/replay/` `memory/ledger/` `runtime/query/` | 链的重放与滚界、字节仓落盘、只读投影读缝 |
 | 组合根 | `assembly/` | 唯一装配与发布点，host 簇按域分文件 |
-| 扩展端口 | `api/plugin/` | 按材料流一趟派发、六端口收敛统一 `Material` 声明 |
+| 扩展端口 | `api/plugin/` | 按材料流一趟派发、七端口收敛统一 `Material` 声明 |
 | 旁路 | `features/{evolution,telemetry,rl}` | 治理、冥想、观测、训练数据 |
 
 **2.1 一次驱动的骨架**：借执行开始那一刻的绑定代；聚合**本 invocation 自己**的 ready 输入（同会话两次 invocation 永不并批——各自只聚合自己的输入，各自的决策独立于对方的终结）；装配一次原生请求；经唯一归约入口读出终结；每次工具调用经任务包装受理；settled 通知回流到发起调用的那次 invocation，驱动它的下一次决策，而那一次借的是**它自己开始时**生效的代。`Turn{InvocationID,DecisionCount,Terminal,Failure,FinalRound}` 是驱动交回的结局：终态只读 `model.Kind`；`Failure` 是失败时宿主可投递的原文，归约没观察到原因就留空，不编一个。
 
 **2.2 三个读写缝**：`Capture` 三方法——`Snapshot` 在请求开始前固定这次决策跑在什么视图上（模型名、提示词版本、可见工具、可见技能，连同当时的请求；**请求被观察，不被改写**）、`Record` 把一次被观察的尝试与产生它的响应一起入账（结局已归约，记录侧共用那一个终结）、`Seal` 关账并报告真实写入者确认过的清单（发现仍在飞的记录是**具名失败**，不是完成的捕获）。`NoticeFeed`（`NoticeBoundary`/`NoticesFrom`）把通知当链上事实的投影增量读，游标永不跨折叠重写保留；`HistoryFace`（`SessionHistory`/`CommitHistory`/`SessionFacts`）分开读会话历史与已提交历史。
 
-**2.3 只读投影读缝**（`memory/query`）：`Reading` 三方法 `Published`/`Sites`/`Tasks` 是**三种语义单位**，不是一个属主一个方法。`Published` 的 agent 清单与租约清单取自同一代，绝不跨两代配对；`Sites` 把站点快照与此刻持有该席位的调用放进同一次读。`Inventory` 从这一个口现读七个维度（agents/sessions/invocations/tasks/notices/leases/attention；计数仍只给前六个，注意力是 `InventoryView.Attention()` 明细），视图与计数出自同一次收集；`ReadingSource.Freeze` 产出一份冻结读数与同次收集的逐源水位，`DetailSource` 的 `Order`/`DetailOf` 逐身份作答，`Projection` 的 `Snapshot`/`List`/`Detail`/`Follow` **只读冻结读数、绝不回读属主**。四条红线：每次调用都从持有事实的属主现读、逐项如实返回或具名失败；源不可读的维度以具名拒绝回答，绝不以空明细冒充可读；读口不记录、不缓存、不合成（不是第二个真源）；越权对象被排除而非被改写。
+**2.3 只读投影读缝**（`runtime/query`）：`Reading` 三方法 `Published`/`Sites`/`Tasks` 是**三种语义单位**，不是一个属主一个方法。`Published` 的 agent 清单与租约清单取自同一代，绝不跨两代配对；`Sites` 把站点快照与此刻持有该席位的调用放进同一次读。`Inventory` 从这一个口现读七个维度（agents/sessions/invocations/tasks/notices/leases/attention；计数仍只给前六个，注意力是 `InventoryView.Attention()` 明细），视图与计数出自同一次收集；`ReadingSource.Freeze` 产出一份冻结读数与同次收集的逐源水位，`DetailSource` 的 `Order`/`DetailOf` 逐身份作答，`Projection` 的 `Snapshot`/`List`/`Detail`/`Follow` **只读冻结读数、绝不回读属主**。四条红线：每次调用都从持有事实的属主现读、逐项如实返回或具名失败；源不可读的维度以具名拒绝回答，绝不以空明细冒充可读；读口不记录、不缓存、不合成（不是第二个真源）；越权对象被排除而非被改写。
 
 <a id="meditation-curator"></a>
 ## 三、反思与旁路冥想：一个机制，两种观察面
@@ -90,14 +90,14 @@
 | `api/config` | 纯组织声明：解析、规范化、指纹，不依赖运行时包 |
 | `api/document` | 宿主文档方言的共用适配面 |
 | `api/model` | 锁定 tRPC 模型协议的薄别名层，唯一自有行为是请求作用域终结归约 |
-| `api/plugin` | 六端口窄口扩展点（`call->call`/`call->ruling`/`request->environment`/`fact->observation`/`fact->view`/`fact->compression`），每面以统一 `Material` 声明时机与失败语义 |
+| `api/plugin` | 七端口窄口扩展点（`call->call`/`call->ruling`/`delivery->ruling`/`request->environment`/`fact->observation`/`fact->view`/`fact->compression`），每面以统一 `Material` 声明时机与失败语义 |
 | `api/view` | 呈现面的共用类型 |
 | `runtime/agent` | 事件调度与单次决策：`agent.go`（三方法与四条红线）`loop.go`（驱动、捕获、通知与历史读缝）`invocation.go` `request_assembly.go` `delegate.go` `handoff.go` `final_round.go` `consumer.go` `fuse.go` `final_round_planner.go` `skeleton_assert.go` |
 | `runtime/state` | 生效绑定、发布与退役、会话与邮箱、席位、授权：`binding.go` `publish.go` `retire.go` `lease.go` `session.go` `mailbox.go` `durable.go` `occupancy.go` `authority.go` |
 | `runtime/task` | 任务转移与通知义务：`spec.go` `lifecycle.go` `admission.go` `registry.go` `manager.go` `handoff.go` `logical.go` `progress.go` `restore.go` `wrapper.go` `cancel.go` `hold.go`、`approval/` |
 | `memory/replay` | 链的重放与投影滚界，`BudgetCharsPerToken` 的唯一单源 |
 | `memory/ledger` | 原文仓（blob+ref）、段存储、kv 追加日志与 `AtomicStore` 缝、账本事实面、租约与生命周期；查询与父边按需从链推导（见 memory-architecture §四/§八） |
-| `memory/query` | 只读投影读缝（`Reading`/`Inventory`/`Projection`） |
+| `runtime/query` | 只读投影读缝（`Reading`/`Inventory`/`Projection`） |
 | `memory/{search,embedder}` | 语义检索与向量面（旁路能力） |
 | `tool/{exec,file,knowledge,mcp,recall,spec,subagent}` | 执行适配器、文件与知识面、MCP、召回、工具声明、子 Agent |
 | `features/evolution` | 演进域：`governance/`（治理）、`meditation/`（冥想）、网关与后验面 |
@@ -180,9 +180,9 @@ sequenceDiagram
 <a id="test-support"></a>
 ## 十一、契约替身住在包内的非 `_test` 文件里
 
-包内测试共享的断言与替身集中在 **`skeleton_assert.go` 这类非 `_test` 文件**（`runtime/agent`、`runtime/state`、`runtime/task`、`api/model`、`api/plugin`、`memory/query`、`features/*` 各一份）：内部测试无法导入一个反向依赖本包的支撑包（Go 禁止测试里的导入环），改成外部测试包又会牵出大量包内私有引用。代价是随库一起编译，收益是**声明一变就编不过**——字段改名、签名放宽、词汇表少一个常量、具名拒绝被吞掉，都在编译期而非运行期暴露。
+包内测试共享的断言与替身集中在 **`skeleton_assert.go` 这类非 `_test` 文件**（`runtime/agent`、`runtime/state`、`runtime/task`、`api/model`、`api/plugin`、`runtime/query`、`features/*` 各一份）：内部测试无法导入一个反向依赖本包的支撑包（Go 禁止测试里的导入环），改成外部测试包又会牵出大量包内私有引用。代价是随库一起编译，收益是**声明一变就编不过**——字段改名、签名放宽、词汇表少一个常量、具名拒绝被吞掉，都在编译期而非运行期暴露。
 
-三处取证面各守一段：`examples/contract/` 是按包分组的**可执行契约**（`runtime_agent`、`runtime_task`、`memory_query`、`api_plugin`、`tool_subagent` 各有一组 `Example`），注释说明它钉的是哪个契约、由谁的真实调用者驱动；`tests/integration/` 按域分组（`acceptance`/`capabilities`/`config`/`evolution`/`execution`/`history`/`host`/`inspection`/`journey`/`learning`/`state`）跑跨包真链路；真实框架行为的判据一律**不猜**——`OnEvent` 与模型流的时序这类问题由一次性真机探针取证，结论落进测试注释。
+三处取证面各守一段：`examples/contract/` 是按包分组的**可执行契约**（`runtime_agent`、`runtime_task`、`runtime_query`、`api_plugin`、`tool_subagent` 各有一组 `Example`），注释说明它钉的是哪个契约、由谁的真实调用者驱动；`tests/integration/` 按域分组（`acceptance`/`capabilities`/`config`/`evolution`/`execution`/`history`/`host`/`inspection`/`journey`/`learning`/`state`）跑跨包真链路；真实框架行为的判据一律**不猜**——`OnEvent` 与模型流的时序这类问题由一次性真机探针取证，结论落进测试注释。
 
 单元测试的存储根必须**显式挪出仓库工作树**并按用例隔离：`memory/ledger` 的本地文件档会创建自己的存储目录（`config.go` 在 `<Root>/kv` 下建目录并开 `journal.log`），「用内存类型配一个逻辑路径」并不等于选择纯内存档；memory tier 与空 Root 不创建关系 journal。根由 `t.TempDir()` 按用例唯一，不得跨用例共享——热更多代「存储段字节不变」与重启模拟所依赖的身份前提由此成立。
 

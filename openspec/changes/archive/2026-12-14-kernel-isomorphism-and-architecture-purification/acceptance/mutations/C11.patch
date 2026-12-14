@@ -1,0 +1,11 @@
+--- a/memory/ledger/config.go
++++ b/memory/ledger/config.go
+@@ -283,7 +283,7 @@
+ 		Originals:    originals,
+ 		Segments:     segments,
+ 		Store:        store,
+-		Capabilities: StoreCapabilities{Tier: cfg.Type, Durable: cfg.Type != StorageMemory, AtomicBatch: true},
++		Capabilities: StoreCapabilities{Tier: cfg.Type, Durable: cfg.Type != StorageMemory, AtomicBatch: false},
+ 	}, nil
+ }
+ 

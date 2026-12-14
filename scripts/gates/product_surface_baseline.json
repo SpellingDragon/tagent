@@ -31,7 +31,6 @@
     "WithClock",
     "WithConcurrencyLimit",
     "WithDefaultTTL",
-    "WithDeliveryRuler",
     "WithFinalOutputCaptureWindow",
     "WithMessageRole",
     "WithOTelDisabled",

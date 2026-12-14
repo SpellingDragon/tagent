@@ -1,0 +1,52 @@
+=== RUN   TestPurifiedArchitectureInvariantsHoldThroughPublicBoot
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:389	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestPurifiedArchitectureInvariantsHoldThroughPublicBoot1659101290/001/storage
+2026-12-14T03:42:02+08:00	[34mINFO[0m	checkpoint/slices.go:82	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=40µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=29µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=28µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=29µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=310µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:841	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=15µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:1792	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+2026-12-14T03:42:02+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn start fact=1-9ce6f430dfcef9c6101f9068b597b328 agent=user session=session-c13-pos invocation=inv-c13-pos payload=role=user content=15B calls=0
+2026-12-14T03:42:02+08:00	[34mINFO[0m	model/observe.go:80	tagent: model response model=model-a@local/model-a terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=1
+2026-12-14T03:42:02+08:00	[34mINFO[0m	telemetry/log_observer.go:74	tagent: turn end fact=2-11928f1449925612b5b553384897ac84 agent=user session=session-c13-pos invocation=session-c13-pos#c1 task= payload=role=assistant content=12B calls=0
+    purification_coherence_anchor_test.go:263: Run struct field count = 95, want <= 35
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/attention.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/task"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/inventory.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/state"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/inventory.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/task"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/reading.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/state"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/reading.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/task"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/skeleton_assert.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/state"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/skeleton_assert.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/task"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/snapshot.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/state"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/snapshot.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/task"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/types.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/state"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/memory/query/types.go imports forbidden layer "github.com/SpellingDragon/tagent/runtime/task"
+    purification_coherence_anchor_test.go:108: /Users/pengweiye/Documents/codes/tagent-recovery-archive/runtime/checkpoint/slices.go imports forbidden layer "github.com/SpellingDragon/tagent/features/evolution/governance"
+    purification_coherence_anchor_test.go:285: tool/subagent/builder.go still imports trpc-agent-go/runner
+    purification_coherence_anchor_test.go:299: examples/cli-host/go.mod does not pin v1.11.2-tagent.3
+    purification_coherence_anchor_test.go:299: examples/wechat-bot/go.mod does not pin v1.11.2-tagent.3
+    purification_coherence_anchor_test.go:317: memory/ledger/journal.go lacks directory Sync() barrier
+    purification_coherence_anchor_test.go:321: memory/ledger/rustviking_kv.go still exists (stat err=<nil>)
+--- FAIL: TestPurifiedArchitectureInvariantsHoldThroughPublicBoot (0.29s)
+=== RUN   TestPurifiedBootRefusesRemovedBypassesAndRustVikingBackend
+    purification_coherence_anchor_test.go:340: OpenTier("file") error = memory: rustviking CLI is not executable: rustviking, want ErrUnknownTier
+    purification_coherence_anchor_test.go:346: memory/ledger/rustviking_kv.go still exists (stat err=<nil>)
+    purification_coherence_anchor_test.go:370: assembly/host.go still exposes retired func "WithDeliveryRuler"
+    purification_coherence_anchor_test.go:370: assembly/run.go still exposes retired func "WithPolicy"
+    purification_coherence_anchor_test.go:399: api/plugin/observe.go still exposes retired type "ObservationSource"
+    purification_coherence_anchor_test.go:399: api/plugin/observe.go still exposes retired type "ObservationSink"
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:389	tagent: storage tier opened tier=localfile durable=true root=/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestPurifiedBootRefusesRemovedBypassesAndRustVikingBackend2016740228/003/storage
+2026-12-14T03:42:02+08:00	[34mINFO[0m	checkpoint/slices.go:82	tagent: boot seated the task account tasks=0 tail=none reads=5 keys=0
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/spec: keys=0 bytes=0 elapsed=29µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/consume: keys=0 bytes=0 elapsed=16µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/attempt: keys=0 bytes=0 elapsed=21µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/reject: keys=0 bytes=0 elapsed=15µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:465	tagent: durable load scan prefix=tagent/task/v1/fact: keys=0 bytes=0 elapsed=43µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:841	tagent: restore folded chains=0 links=0 covered=0 recovered=0 dropped=0 elapsed=2µs
+2026-12-14T03:42:02+08:00	[34mINFO[0m	assembly/run.go:1792	tagent: the rebuild folded the state slices of the chains it replayed and drove none of the observation drivers [compress]
+--- FAIL: TestPurifiedBootRefusesRemovedBypassesAndRustVikingBackend (0.08s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.731s
+FAIL

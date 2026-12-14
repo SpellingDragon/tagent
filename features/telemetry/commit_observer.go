@@ -24,13 +24,19 @@ import (
 // a reading rather than an obligation somebody must retry.
 type CommitObserver struct {
 	facts plugin.FactLookup
-	sink  plugin.ObservationSink
+	sink  factObserver
+}
+
+// factObserver is the narrow outbound face CommitObserver hands one committed
+// fact to.
+type factObserver interface {
+	Observe(ctx context.Context, evt event.Event) error
 }
 
 // NewCommitObserver wires one fact lookup and one observation sink behind the
 // post-commit face. Both are required: an unwired observer refuses by name
 // instead of reporting an observation it never made.
-func NewCommitObserver(facts plugin.FactLookup, sink plugin.ObservationSink) *CommitObserver {
+func NewCommitObserver(facts plugin.FactLookup, sink factObserver) *CommitObserver {
 	return &CommitObserver{facts: facts, sink: sink}
 }
 

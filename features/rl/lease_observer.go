@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
@@ -122,4 +124,169 @@ func (o *LeaseObserver) ObserveCommit(ctx context.Context, id event.EventID) err
 		return o.rebuild(to)
 	}, o.publish)
 	return err
+}
+
+type agentLeaseEntry struct {
+	lease    *ModelLease
+	rebuild  func(string) (model.Model, error)
+	publish  func(ModelIdentity, model.Model) error
+	observer *LeaseObserver
+}
+
+type leaseRuntime struct {
+	mu           sync.RWMutex
+	recorder     Recorder
+	capture      Capture
+	captureScope CaptureScope
+	leases       map[event.AgentID]*agentLeaseEntry
+	publications []ModelIdentity
+	losses       []error
+}
+
+// NewLeaseRuntime returns the RL runtime state holder of one assembly for
+// trajectory sampling, per-agent model leases, publications and commit losses.
+func NewLeaseRuntime(recorder Recorder, capture Capture) *leaseRuntime {
+	return &leaseRuntime{
+		recorder: recorder,
+		capture:  capture,
+		leases:   map[event.AgentID]*agentLeaseEntry{},
+	}
+}
+
+func (h *leaseRuntime) recorderWiredLocked() bool {
+	return h != nil && h.recorder != nil
+}
+
+// CaptureScope reports the active request-view capture scope of this runtime.
+func (h *leaseRuntime) CaptureScope() CaptureScope {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.captureScope
+}
+
+// BindLease registers or updates the model lease, callbacks and observer of one
+// agent; when onlyIfAbsent is true an existing registration is left untouched.
+func (h *leaseRuntime) BindLease(agentID event.AgentID, lease *ModelLease, rebuild func(string) (model.Model, error), publish func(ModelIdentity, model.Model) error, observer *LeaseObserver, onlyIfAbsent bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.leases == nil {
+		h.leases = map[event.AgentID]*agentLeaseEntry{}
+	}
+	if entry, ok := h.leases[agentID]; ok && entry != nil {
+		if onlyIfAbsent {
+			return
+		}
+		entry.lease = lease
+		entry.rebuild = rebuild
+		entry.publish = publish
+		if observer != nil {
+			entry.observer = observer
+		}
+		return
+	}
+	h.leases[agentID] = &agentLeaseEntry{
+		lease:    lease,
+		rebuild:  rebuild,
+		publish:  publish,
+		observer: observer,
+	}
+}
+
+// LeaseEntry reports the model lease and callbacks registered for one agent.
+func (h *leaseRuntime) LeaseEntry(agentID event.AgentID) (*ModelLease, func(string) (model.Model, error), func(ModelIdentity, model.Model) error, bool) {
+	if h == nil {
+		return nil, nil, nil, false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, ok := h.leases[agentID]
+	if !ok || entry == nil {
+		return nil, nil, nil, false
+	}
+	return entry.lease, entry.rebuild, entry.publish, true
+}
+
+// LeaseAgentIDs reports the agent identifiers carrying a registered model lease
+// in sorted order.
+func (h *leaseRuntime) LeaseAgentIDs() []event.AgentID {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	ids := make([]event.AgentID, 0, len(h.leases))
+	for id := range h.leases {
+		ids = append(ids, id)
+	}
+	h.mu.RUnlock()
+	slices.Sort(ids)
+	return ids
+}
+
+// SetObserver attaches the replacement observer of one agent's model lease.
+func (h *leaseRuntime) SetObserver(agentID event.AgentID, observer *LeaseObserver) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.leases == nil {
+		h.leases = map[event.AgentID]*agentLeaseEntry{}
+	}
+	if entry, ok := h.leases[agentID]; ok && entry != nil {
+		entry.observer = observer
+		return
+	}
+	h.leases[agentID] = &agentLeaseEntry{observer: observer}
+}
+
+// ObserverOf reports the replacement observer mounted for one agent, or nil.
+func (h *leaseRuntime) ObserverOf(agentID event.AgentID) *LeaseObserver {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, ok := h.leases[agentID]
+	if !ok || entry == nil {
+		return nil
+	}
+	return entry.observer
+}
+
+// RecordPublication appends one model version installed through the default
+// publication entry.
+func (h *leaseRuntime) RecordPublication(identity ModelIdentity) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.publications = append(h.publications, identity)
+	h.mu.Unlock()
+}
+
+// RecordLoss appends one model configuration change commit failure.
+func (h *leaseRuntime) RecordLoss(err error) {
+	if h == nil || err == nil {
+		return
+	}
+	h.mu.Lock()
+	h.losses = append(h.losses, err)
+	h.mu.Unlock()
+}
+
+// LeaseRecords reports owned copies of the installed model versions and model
+// configuration change commit failures recorded on this runtime.
+func (h *leaseRuntime) LeaseRecords() ([]ModelIdentity, []error) {
+	if h == nil {
+		return nil, nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return append([]ModelIdentity(nil), h.publications...), append([]error(nil), h.losses...)
 }

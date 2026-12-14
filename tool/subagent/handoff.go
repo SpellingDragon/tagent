@@ -17,7 +17,6 @@ import (
 	"sort"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
@@ -145,39 +144,3 @@ func handoffSchema() *trpctool.Schema {
 // renders the fact as it committed and never a reconstruction of it; a read that
 // refuses the identity renders as the missing reference it is.
 type FactReader func(ctx context.Context, id event.EventID) (event.Event, error)
-
-// externalMaterial renders the input one external agent face reads: the face
-// has no consumption loop of its own, so the framework performs the same
-// mechanical assembly a resident loop performs — the sources a handoff names
-// render in front of the task, each under its own heading, and the task
-// statement follows as it stands. A face beside no handoff reads the task
-// alone.
-func externalMaterial(ctx context.Context, turn Turn, read FactReader) string {
-	if turn.Handoff == nil {
-		return turn.Input
-	}
-	block := turn.Handoff.ExternalContext()
-	if read != nil {
-		for _, ref := range turn.Handoff.Refs {
-			named, err := read(ctx, ref)
-			if err != nil || named.Key == "" {
-				continue
-			}
-			body := named.Message.Content
-			if body == "" {
-				body = named.Type
-			}
-			if runes := []rune(body); len(runes) > 128 {
-				body = string(runes[:128]) + "…"
-				if ticket := replay.TicketOf(named.Key, named.Type); ticket != "" {
-					body += "\n" + ticket
-				}
-			}
-			block += fmt.Sprintf("refs:\n- %s\n  %s\n", named.Key, body)
-		}
-	}
-	if turn.Input == "" {
-		return block
-	}
-	return block + "\n" + turn.Input
-}

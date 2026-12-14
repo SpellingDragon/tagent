@@ -127,3 +127,83 @@ func TestSummarizeBandAndReplayWindow(t *testing.T) {
 		t.Fatalf("ObserveReplayWindowCommit = (%q, %v), want agent-a", refreshed, err)
 	}
 }
+
+type stubExecutePorts struct {
+	projection *replay.ReplayProjection
+	window     compress.FoldWindow
+	held       map[event.EventID]bool
+	filed      []event.CompressProduct
+	struck     []event.EventID
+}
+
+func (p *stubExecutePorts) WindowFor(event.EventID) (compress.FoldWindow, bool) {
+	return p.window, p.window.ContextWindow > 0
+}
+
+func (p *stubExecutePorts) ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, compress.FoldWindow, bool) {
+	return p.projection, p.window, p.projection != nil
+}
+
+func (p *stubExecutePorts) HoldsProduct(_ context.Context, _ event.Address, req, _ event.EventID) (bool, error) {
+	return p.held[req], nil
+}
+
+func (p *stubExecutePorts) FileProduct(_ context.Context, _ event.Address, product event.CompressProduct) error {
+	p.filed = append(p.filed, product)
+	return nil
+}
+
+func (p *stubExecutePorts) Strike(id event.EventID) {
+	p.struck = append(p.struck, id)
+}
+
+func (p *stubExecutePorts) HasGist() bool { return false }
+
+func (p *stubExecutePorts) Gist(context.Context, event.Address, string) (string, error) {
+	return "", nil
+}
+
+func (p *stubExecutePorts) Warnf(string, ...any) {}
+
+// TestConsumerHostLifecycle verifies host-owned pending judgment queueing, slice persistence, and strike accounting.
+func TestConsumerHostLifecycle(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-host"}
+	h := compress.NewConsumer()
+	req1 := event.CompressRequest{ID: "req-1", Reason: "age", At: time.UnixMilli(1000)}
+	req2 := event.CompressRequest{ID: "req-2", Reason: "age", At: time.UnixMilli(2000)}
+
+	h.RecordRestored(addr, req1)
+	h.Record(addr, req1, compress.FoldWindow{ContextWindow: 1024})
+	h.Record(addr, req2, compress.FoldWindow{ContextWindow: 2048})
+
+	var got []event.EventID
+	h.Pending(addr, func(r event.CompressRequest, w compress.FoldWindow, windowed bool) {
+		got = append(got, r.ID)
+		if r.ID == "req-1" && (!windowed || w.ContextWindow != 1024) {
+			t.Fatalf("req-1 did not upgrade window: (%+v, %v)", w, windowed)
+		}
+	})
+	if len(got) != 2 || got[0] != "req-1" || got[1] != "req-2" {
+		t.Fatalf("Pending = %v, want [req-1 req-2]", got)
+	}
+
+	raw, err := h.MarshalSlice()
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("MarshalSlice = (%d, %v)", len(raw), err)
+	}
+	h2 := compress.NewConsumer()
+	if err := h2.RestoreSlice(raw, errors.New("unreadable")); err != nil {
+		t.Fatalf("RestoreSlice: %v", err)
+	}
+	if !h2.Strike("req-1") || h2.StruckNotes() != 1 {
+		t.Fatalf("Strike/StruckNotes = %d, want 1", h2.StruckNotes())
+	}
+
+	ports := &stubExecutePorts{
+		held: map[event.EventID]bool{"req-missing": true},
+	}
+	if err := compress.ExecutePending(ctx, addr, []event.CompressRequest{req1}, ports); err != nil {
+		t.Fatalf("ExecutePending nil projection: %v", err)
+	}
+}

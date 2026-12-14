@@ -1354,26 +1354,36 @@ func pipelineRuledInvoke(t *testing.T, ctx context.Context, run *Run, invocation
 	}
 }
 
+// toolReceiptOf returns the last non-environment message content in messages.
+func toolReceiptOf(messages []model.Message) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if !strings.HasPrefix(messages[i].Content, "## Environment\n") {
+			return messages[i].Content
+		}
+	}
+	return ""
+}
+
 // TestGovernorDeclaredInThePipelineRulesTheCall pins the ruling face a declared pipeline carries.
-//   - the Governor a WithPlugins contribution publishes is asked to rule the real call, once, over the final call of the Before pass
-//   - the call it allows executes once, and the policy WithPolicy attached is never asked beside the declaration
-//   - the same Governor refusing refuses the call before execution: the tool runs zero times, the model reads the reason and rule
+//   - the Governor instances a WithPlugins contribution publishes are asked to rule the real call in declared order over the final call of the Before pass
+//   - the call they allow executes once
+//   - a refusing Governor refuses the call before execution and short-circuits later governors: the tool runs zero times, the model reads the reason and rule
 //   - consumer: the public Assemble entry, the Run.Invoke turn it serves, the admission wrapper every registered tool goes through
 //
 // 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestGovernorDeclaredInThePipelineRulesTheCall(t *testing.T) {
-	t.Run("the declared governor rules the call and the assembly policy is not consulted", func(t *testing.T) {
+	t.Run("the declared governors rule the call in pipeline order", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		ruler := &pipelineRuler{name: "pipeline-ruler"}
-		poison := &pipelineRuler{name: "assembly-policy", decision: func(plugin.CallPass) plugin.Decision {
-			return plugin.Decision{Disposition: plugin.DispositionAllow, Reason: "the assembly policy ruled a call beside a declared governor"}
-		}}
+		second := &pipelineRuler{name: "second-pipeline-ruler"}
 		run, tool, provider := pipelineRuledRun(t, ctx,
 			WithPlugins(func(*Run) ([]plugin.Instance, error) {
 				return []plugin.Instance{ruler}, nil
 			}),
-			WithPolicy(poison),
+			WithPlugins(func(*Run) ([]plugin.Instance, error) {
+				return []plugin.Instance{second}, nil
+			}),
 		)
 		pipelineRuledInvoke(t, ctx, run, "inv-governor-declared-allow")
 
@@ -1384,16 +1394,16 @@ func TestGovernorDeclaredInThePipelineRulesTheCall(t *testing.T) {
 		if got := asked[0].Final.Function.Name; got != tool.name {
 			t.Fatalf("the declared governor ruled the call of %q, want the final call of %q", got, tool.name)
 		}
+		if got := len(second.ruled()); got != 1 {
+			t.Fatalf("the second declared governor was asked %d time(s), want the one ruling of the call", got)
+		}
 		if got := tool.executions(); got != 1 {
 			t.Fatalf("the allowed call executed %d time(s), want the one execution of the ruling that allowed it", got)
-		}
-		if got := len(poison.ruled()); got != 0 {
-			t.Fatalf("the assembly policy was asked %d time(s), want none beside the governor the pipeline declared", got)
 		}
 		if len(provider.requests) < 2 {
 			t.Fatalf("the turn was driven %d time(s), want the decision that called the tool beside the one that settled it", len(provider.requests))
 		}
-		receipt := provider.requests[1].Messages[len(provider.requests[1].Messages)-1].Content
+		receipt := toolReceiptOf(provider.requests[1].Messages)
 		if !strings.Contains(receipt, "ruled-output") {
 			t.Fatalf("the receipt the model read = %q, want the output of the call the declared ruling allowed", receipt)
 		}
@@ -1410,9 +1420,10 @@ func TestGovernorDeclaredInThePipelineRulesTheCall(t *testing.T) {
 				Denial:      &plugin.Denial{CallID: pass.Final.ID, Tool: pass.Final.Function.Name},
 			}
 		}}
+		later := &pipelineRuler{name: "later-pipeline-ruler"}
 		run, tool, provider := pipelineRuledRun(t, ctx,
 			WithPlugins(func(*Run) ([]plugin.Instance, error) {
-				return []plugin.Instance{ruler}, nil
+				return []plugin.Instance{ruler, later}, nil
 			}),
 		)
 		pipelineRuledInvoke(t, ctx, run, "inv-governor-declared-refuse")
@@ -1420,13 +1431,16 @@ func TestGovernorDeclaredInThePipelineRulesTheCall(t *testing.T) {
 		if got := len(ruler.ruled()); got != 1 {
 			t.Fatalf("the declared governor was asked %d time(s), want the one ruling of the refused call", got)
 		}
+		if got := len(later.ruled()); got != 0 {
+			t.Fatalf("the later governor was asked %d time(s) after a refusal, want short-circuit before later governors", got)
+		}
 		if got := tool.executions(); got != 0 {
 			t.Fatalf("the refused call executed %d time(s), want no execution of a call the declared governor refused", got)
 		}
 		if len(provider.requests) < 2 {
 			t.Fatalf("the turn was driven %d time(s), want the refusal read back to the model", len(provider.requests))
 		}
-		receipt := provider.requests[1].Messages[len(provider.requests[1].Messages)-1].Content
+		receipt := toolReceiptOf(provider.requests[1].Messages)
 		if !strings.Contains(receipt, "the declared ruler refuses this call") || !strings.Contains(receipt, "declared-no-call") {
 			t.Fatalf("the receipt the model read = %q, want the reason and the rule of the declared refusal", receipt)
 		}
@@ -1482,7 +1496,7 @@ func (g *observationPortRuler) ruled() []plugin.CallPass {
 
 // TestGovernorDeclaredOnAnotherPortDoesNotRule pins the declaration a ruling face is read by.
 //   - negative: a WithPlugins instance implementing Judge while declaring the fact->observation port is published in the pipeline and asked to rule zero calls
-//   - positive: the policy WithPolicy attached rules that same call instead, once, and the call executes once
+//   - positive: the governor declaring call->ruling in the same pipeline rules that call instead, once, and the call executes once
 //   - the instance is published in the agent's pipeline, so the zero rulings are the port's and not a contribution that never landed
 //   - consumer: the public Assemble entry, the Run.Invoke turn it serves, the admission wrapper every registered tool goes through
 //
@@ -1491,12 +1505,11 @@ func TestGovernorDeclaredOnAnotherPortDoesNotRule(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	misdeclared := &observationPortRuler{name: "observation-port-ruler"}
-	policy := &pipelineRuler{name: "assembly-policy"}
+	policy := &pipelineRuler{name: "pipeline-policy"}
 	run, tool, provider := pipelineRuledRun(t, ctx,
 		WithPlugins(func(*Run) ([]plugin.Instance, error) {
-			return []plugin.Instance{misdeclared}, nil
+			return []plugin.Instance{misdeclared, policy}, nil
 		}),
-		WithPolicy(policy),
 	)
 	pipelineRuledInvoke(t, ctx, run, "inv-governor-other-port")
 
@@ -1510,23 +1523,23 @@ func TestGovernorDeclaredOnAnotherPortDoesNotRule(t *testing.T) {
 		}
 	}
 	if !mounted {
-		t.Fatalf("the pipeline publishes the instances %v, want the contributed %s among them: the check must rule out a contribution that never landed", namesOfInstances(published), misdeclared.name)
+		t.Fatalf("the pipeline publishes the instances %v, want the contributed %s among them: the check rules out a contribution that never landed", namesOfInstances(published), misdeclared.name)
 	}
 	if got := len(misdeclared.ruled()); got != 0 {
 		t.Fatalf("the face declaring fact->observation was asked to rule %d call(s), want none beside the port it declares", got)
 	}
 	if got := len(policy.ruled()); got != 1 {
-		t.Fatalf("the policy WithPolicy attached was asked %d time(s), want the one ruling of a pipeline declaring no governor", got)
+		t.Fatalf("the call->ruling governor was asked %d time(s), want the one ruling of the call", got)
 	}
 	if got := tool.executions(); got != 1 {
-		t.Fatalf("the call executed %d time(s), want the one execution of the call the attached policy allowed", got)
+		t.Fatalf("the call executed %d time(s), want the one execution of the call the governor allowed", got)
 	}
 	if len(provider.requests) < 2 {
 		t.Fatalf("the turn was driven %d time(s), want the decision that called the tool beside the one that settled it", len(provider.requests))
 	}
-	receipt := provider.requests[1].Messages[len(provider.requests[1].Messages)-1].Content
+	receipt := toolReceiptOf(provider.requests[1].Messages)
 	if !strings.Contains(receipt, "ruled-output") {
-		t.Fatalf("the receipt the model read = %q, want the output of the call the attached policy allowed", receipt)
+		t.Fatalf("the receipt the model read = %q, want the output of the call the governor allowed", receipt)
 	}
 }
 

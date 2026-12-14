@@ -836,6 +836,10 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
     added no obligation: only this admission's pre-registration is withdrawn,
     and the obligations of the first admission stay untouched.
 
+func (d *Delegator) IssuerOf(site event.Address) (event.AgentID, bool)
+    IssuerOf reports the issuing agent of an open delegation running at site,
+    or false when no active delegation targets that site.
+
 func (d *Delegator) Observe(_ context.Context, notice task.Notice) error
     Observe records one notification of an admitted delegation into the progress
     of the call it belongs to. A repeated delivery under the same stable

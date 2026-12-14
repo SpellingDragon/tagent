@@ -214,3 +214,43 @@ func ComputeSessionRetention(
 	}
 	return SessionRetention{stated: true, kept: kept}, nil
 }
+
+// AddRestoredInputs decodes an inputs slice payload, verifies referenced events, and merges unique records.
+func (c *Consumer) AddRestoredInputs(ctx context.Context, payload []byte, verify func(context.Context, event.EventID) error) error {
+	var batch []inputRecord
+	err := UnmarshalInputsPayload(ctx, payload, verify, func(addr event.Address, instance event.InstanceID, key event.EventID) {
+		batch = append(batch, inputRecord{address: addr, instance: instance, key: key})
+	})
+	if err != nil || c == nil {
+		return err
+	}
+	c.stateMu.Lock()
+	seen := make(map[inputRecord]bool, len(c.restoredInputs)+len(batch))
+	for _, in := range c.restoredInputs {
+		seen[in] = true
+	}
+	for _, in := range batch {
+		if !seen[in] {
+			seen[in] = true
+			c.restoredInputs = append(c.restoredInputs, in)
+		}
+	}
+	c.stateMu.Unlock()
+	return nil
+}
+
+// RestoredInputKeys returns recorded input event keys restored for addr.
+func (c *Consumer) RestoredInputKeys(addr event.Address) []event.EventID {
+	if c == nil {
+		return nil
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	var keys []event.EventID
+	for _, in := range c.restoredInputs {
+		if in.address == addr && in.key != "" {
+			keys = append(keys, in.key)
+		}
+	}
+	return keys
+}

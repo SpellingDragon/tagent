@@ -606,3 +606,54 @@ func ValidateRequestEvidence(record RequestEvidenceRecord) error {
 	}
 	return nil
 }
+
+type snapshotReadSource interface {
+	Snapshots() []DecisionSnapshot
+}
+
+// OpenSampling wires the trajectory capture scope and recorder adapters of this
+// runtime and reports the underlying capture face.
+func (h *leaseRuntime) OpenSampling() (*CaptureAdapter, *RecorderAdapter, Capture, error) {
+	if h == nil {
+		return nil, nil, nil, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var capAdapter *CaptureAdapter
+	if h.capture != nil {
+		scope, ok := h.capture.(CaptureScope)
+		if !ok {
+			return nil, nil, h.capture, ErrCaptureUnscoped
+		}
+		adapter, err := NewCaptureAdapter(scope)
+		if err != nil {
+			return nil, nil, h.capture, err
+		}
+		h.captureScope = scope
+		capAdapter = adapter
+	}
+	var recAdapter *RecorderAdapter
+	if h.recorderWiredLocked() {
+		built := NewRecorderAdapter(h.recorder)
+		recAdapter = &built
+	}
+	return capAdapter, recAdapter, h.capture, nil
+}
+
+// SamplingState reports whether a recorder is wired, the active capture scope,
+// and the fixed decision snapshots read back from the capture face.
+func (h *leaseRuntime) SamplingState() (bool, CaptureScope, []DecisionSnapshot) {
+	if h == nil {
+		return false, nil, nil
+	}
+	h.mu.RLock()
+	hasRecorder := h.recorderWiredLocked()
+	scope := h.captureScope
+	capture := h.capture
+	h.mu.RUnlock()
+	var snapshots []DecisionSnapshot
+	if reader, ok := capture.(snapshotReadSource); ok {
+		snapshots = reader.Snapshots()
+	}
+	return hasRecorder, scope, snapshots
+}

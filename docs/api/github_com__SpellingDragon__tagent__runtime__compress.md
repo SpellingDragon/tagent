@@ -79,13 +79,16 @@ func ExecutePending(
 	ctx context.Context,
 	addr event.Address,
 	requests []event.CompressRequest,
-	windowFor func(event.EventID) (FoldWindow, bool),
-	projectionOf func(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool),
-	holdsProduct func(context.Context, event.Address, event.EventID, event.EventID) (bool, error),
-	fileProduct func(context.Context, event.Address, event.CompressProduct) error,
-	strike func(event.EventID),
-	gist func(context.Context, event.Address, string) (string, error),
-	warnf func(string, ...any),
+	ports interface {
+		WindowFor(event.EventID) (FoldWindow, bool)
+		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
+		FileProduct(context.Context, event.Address, event.CompressProduct) error
+		Strike(event.EventID)
+		HasGist() bool
+		Gist(context.Context, event.Address, string) (string, error)
+		Warnf(string, ...any)
+	},
 ) error
     ExecutePending folds material for unanswered requests of addr and commits
     the resulting products.
@@ -105,6 +108,31 @@ func MarshalSessionSlice(addr event.Address, filed []event.CompressRequest) ([]b
 func MarshalSlice(owed map[event.Address][]event.CompressRequest) ([]byte, error)
     MarshalSlice encodes all unanswered judgments across session chains in
     deterministic address order.
+
+func NewConsumer() interface {
+	Record(addr event.Address, request event.CompressRequest, window FoldWindow)
+	RecordRestored(addr event.Address, request event.CompressRequest)
+	NoteProduct(product event.CompressProduct)
+	Strike(requestID event.EventID) bool
+	StruckNotes() int
+	Pending(addr event.Address, yield func(request event.CompressRequest, window FoldWindow, windowed bool))
+	Snapshot(yield func(addr event.Address, request event.CompressRequest, window FoldWindow, windowed bool)) (uint64, int)
+	MarshalSlice() ([]byte, error)
+	MarshalSessionSlice(addr event.Address) ([]byte, error)
+	RestoreSlice(payload []byte, unreadableErr error) error
+	RestoreCoverage(ctx context.Context, tier *ledger.Tier) (int, int, error)
+	Reduce(ctx context.Context, evt event.Event) error
+	Execute(ctx context.Context, addr event.Address, ports interface {
+		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
+		FileProduct(context.Context, event.Address, event.CompressProduct) error
+		HasGist() bool
+		Gist(context.Context, event.Address, string) (string, error)
+		Warnf(string, ...any)
+	}) error
+}
+    NewConsumer constructs a compression judgment host owning pending session
+    fold queues and strike accounting.
 
 func ObserveAgeFold(
 	ctx context.Context,

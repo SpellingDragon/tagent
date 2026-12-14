@@ -119,11 +119,11 @@ func (o QueryOptions) Validate() error {
 	return nil
 }
 
-// resolvePartitions returns the partition set this query may scan, deduplicated
+// ResolvePartitions returns the partition set this query may scan, deduplicated
 // in the order the query names them. Both fields empty resolves to no
 // partition at all — the default-nothing scope of the read path, which is an
 // empty result and never a blind scan of every partition.
-func (o QueryOptions) resolvePartitions() []int {
+func (o QueryOptions) ResolvePartitions() []int {
 	seen := make(map[int]bool, len(o.PartitionIDs)+1)
 	partitions := make([]int, 0, len(o.PartitionIDs)+1)
 	add := func(partition int) {
@@ -143,6 +143,56 @@ func (o QueryOptions) resolvePartitions() []int {
 		add(o.PartitionID)
 	}
 	return partitions
+}
+
+// MatchesReference reports whether ref satisfies the key prefix, millisecond
+// time bounds, and event type filters stated by these options.
+func (o QueryOptions) MatchesReference(ref EventReference) bool {
+	if o.keyPrefix != "" && !strings.HasPrefix(string(ref.Key), o.keyPrefix) {
+		return false
+	}
+	if o.StartTime > 0 && ref.Timestamp < o.StartTime {
+		return false
+	}
+	if o.EndTime > 0 && ref.Timestamp > o.EndTime {
+		return false
+	}
+	if len(o.EventTypes) > 0 && !typeAdmitted(o.EventTypes, ref.Type) {
+		return false
+	}
+	return true
+}
+
+// OrderAndPage sorts matched references under the total order (Timestamp, Key)
+// in the direction named by OrderBy and slices the requested Offset/Limit page.
+func (o QueryOptions) OrderAndPage(matched []EventReference) []EventReference {
+	descending := o.OrderBy == QueryOrderByDesc
+	sort.Slice(matched, func(i, j int) bool {
+		a, b := matched[i], matched[j]
+		if a.Timestamp != b.Timestamp {
+			if descending {
+				return a.Timestamp > b.Timestamp
+			}
+			return a.Timestamp < b.Timestamp
+		}
+		if descending {
+			return a.Key > b.Key
+		}
+		return a.Key < b.Key
+	})
+	if o.Offset > 0 {
+		if o.Offset >= len(matched) {
+			return []EventReference{}
+		}
+		matched = matched[o.Offset:]
+	}
+	if o.Limit > 0 && o.Limit < len(matched) {
+		matched = matched[:o.Limit]
+	}
+	if matched == nil {
+		return []EventReference{}
+	}
+	return matched
 }
 
 // EventReference is the light reference one query answers with: the canonical
@@ -271,56 +321,24 @@ func queryEventRecords(byKey map[event.EventID]EventRecord, opts QueryOptions) (
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	partitions := opts.resolvePartitions()
+	partitions := opts.ResolvePartitions()
 	keyword := strings.ToLower(opts.Keyword)
 
-	prefix := opts.keyPrefix
 	matched := make([]EventReference, 0, len(byKey))
 	for _, rec := range byKey {
 		if !partitionAdmitted(partitions, rec.PartitionID) {
 			continue
 		}
-		if prefix != "" && !strings.HasPrefix(string(rec.Key), prefix) {
-			continue
-		}
-		if opts.StartTime > 0 && rec.Timestamp < opts.StartTime {
-			continue
-		}
-		if opts.EndTime > 0 && rec.Timestamp > opts.EndTime {
-			continue
-		}
-		if len(opts.EventTypes) > 0 && !typeAdmitted(opts.EventTypes, rec.Type) {
+		ref := rec.Reference()
+		if !opts.MatchesReference(ref) {
 			continue
 		}
 		if keyword != "" && !keywordMatches(keyword, rec) {
 			continue
 		}
-		matched = append(matched, rec.Reference())
+		matched = append(matched, ref)
 	}
-	descending := opts.OrderBy == QueryOrderByDesc
-	sort.Slice(matched, func(i, j int) bool {
-		a, b := matched[i], matched[j]
-		if a.Timestamp != b.Timestamp {
-			if descending {
-				return a.Timestamp > b.Timestamp
-			}
-			return a.Timestamp < b.Timestamp
-		}
-		if descending {
-			return a.Key > b.Key
-		}
-		return a.Key < b.Key
-	})
-	if opts.Offset > 0 {
-		if opts.Offset >= len(matched) {
-			return []EventReference{}, nil
-		}
-		matched = matched[opts.Offset:]
-	}
-	if opts.Limit > 0 && opts.Limit < len(matched) {
-		matched = matched[:opts.Limit]
-	}
-	return matched, nil
+	return opts.OrderAndPage(matched), nil
 }
 
 // partitionAdmitted reports whether a partition is inside the resolved scope.

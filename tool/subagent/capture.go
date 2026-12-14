@@ -1,12 +1,12 @@
 // 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 //
-// The delegated turn runs on the model its builder assembles, so the model calls
-// of that turn happen below the assembly and never pass the run's execution
-// loop. A builder carrying the run's trajectory capture hands every one of those
-// calls to the same account the entry turns are captured on: the request view is
-// fixed before the call starts, the response the call produced is admitted as one
-// attempt beside it, and the delegated turn seals what it captured when it ends.
-// A builder beside no capture hands the model on as it stands.
+// The delegated turn runs on the runtime/agent loop using the model binding
+// Builder.Bind resolves. A builder carrying the run's trajectory capture hands
+// every model call of that turn to the same account the entry turns are captured
+// on: the request view is fixed before the call starts, the response the call
+// produced is admitted as one attempt beside it, and the delegated turn seals
+// what it captured when it ends. A builder beside no capture hands the model on
+// as it stands.
 package subagent
 
 import (

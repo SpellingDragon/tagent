@@ -4,20 +4,18 @@ agentsfile reads the markdown form one sub-agent declaration is written in:
 a fenced YAML frontmatter block over a prompt body.
 
 assemble resolves one sub-agent declaration against its parent into the plain
-data a trpc agent builder takes.
+data the subagent builder binds.
 
-builder maps one resolved assembly onto the tRPC agent builder and runs one
-turn of the agent that builder returns. The provider, the stream and the tool
-protocol stay the tRPC agent's own: this file resolves the reference names an
-assembly carries and drains the events of one turn.
+builder resolves one sub-agent assembly into the live binding that the
+runtime/agent loop executes delegated turns on.
 
-The delegated turn runs on the model its builder assembles, so the model calls
-of that turn happen below the assembly and never pass the run's execution loop.
-A builder carrying the run's trajectory capture hands every one of those calls
-to the same account the entry turns are captured on: the request view is fixed
-before the call starts, the response the call produced is admitted as one
-attempt beside it, and the delegated turn seals what it captured when it ends.
-A builder beside no capture hands the model on as it stands.
+The delegated turn runs on the runtime/agent loop using the model binding
+Builder.Bind resolves. A builder carrying the run's trajectory capture hands
+every model call of that turn to the same account the entry turns are captured
+on: the request view is fixed before the call starts, the response the call
+produced is admitted as one attempt beside it, and the delegated turn seals what
+it captured when it ends. A builder beside no capture hands the model on as it
+stands.
 
 The structured handoff one call_subagent call declares beside its
 natural-language request: the fields the call names, the grants the assembled
@@ -126,7 +124,7 @@ var ErrArguments = errors.New("call_subagent: the arguments do not match the dec
     ErrArguments reports arguments the declaration does not name.
 
 var ErrAssemblyMissing = errors.New("subagent: no assembly was given")
-    ErrAssemblyMissing reports a build or a turn asked for without an assembly.
+    ErrAssemblyMissing reports a bind asked for without an assembly.
 
 var ErrBindingsMissing = errors.New("call_subagent: no borrowing face is attached")
     ErrBindingsMissing reports a tool constructed with no borrowing face.
@@ -214,9 +212,6 @@ var ErrTargetArguments = errors.New("subagent: the call names no declared argume
 var ErrTargetNameMissing = errors.New("subagent: the target tool names no declared agent")
     ErrTargetNameMissing reports a target tool constructed with no name.
 
-var ErrTurnFailed = errors.New("subagent: the delegated turn failed")
-    ErrTurnFailed reports a turn whose stream reached a terminal error.
-
 var ErrUnknownField = errors.New("unknown field")
     ErrUnknownField reports a declared key the definition form does not name.
 
@@ -258,12 +253,11 @@ type Assembly struct {
 	// Instruction is the prompt text the sub-agent runs on.
 	Instruction string
 }
-    Assembly is the resolved sub-agent definition the trpc agent builder
-    consumes.
+    Assembly is the resolved sub-agent definition the subagent builder binds.
 
-    Name, Description and Instruction feed the builder's name, description and
-    instruction inputs; Model, Skills, Tools and MCP are the reference names it
-    resolves into a model, a skill repository and tool values.
+    Name, Description and Instruction describe the bound sub-agent; Model,
+    Skills, Tools and MCP are the reference names it resolves into a model,
+    a skill repository and tool values.
 
 func Assemble(ctx context.Context, parent *Assembly, src Source) (*Assembly, error)
     Assemble resolves one declaration against its parent: a declared field
@@ -283,27 +277,19 @@ type Builder struct {
 	Tools ToolResolver
 	// MCP resolves the MCP server references into the tool sets they name.
 	MCP ToolSetResolver
-	// Sessions is the session service a delegated turn runs on; nil gives every turn
-	// an in-memory session service of its own.
-	Sessions session.Service
 	// Facts reads the committed fact one handoff reference names: the delegated
-	// round resolves the references of its call into the materials it commits, and
-	// the external face renders the content of each ref under the projection budget
-	// instead of its bare identity. A builder beside no reader resolves no material
-	// and renders the identities alone, exactly as it did before the reader existed.
+	// round resolves the references of its call into the materials it commits. A
+	// builder beside no reader resolves no material and keeps the round runnable.
 	Facts FactReader
-	// RefBudget is the token budget the handoff refs render under; zero keeps the
-	// package default, the budget unit the request assembly packs under.
-	RefBudget int
 	// Capture is the trajectory capture the delegated turn records its model
 	// calls through: every call of the turn is fixed and admitted under one scope
 	// of the request view it runs on, and the turn seals the capture when it ends.
 	// Nil keeps every call of the delegated path uncaptured.
 	Capture rl.CaptureScope
 }
-    Builder resolves one assembly and hands it to the tRPC agent builder.
-    Every resolver is injected: this package holds no model registry, no skill
-    repository and no tool store of its own.
+    Builder resolves one assembly into the live binding the runtime/agent loop
+    runs on. Every resolver is injected: this package holds no model registry,
+    no skill repository and no tool store of its own.
 
 func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, error)
     Bind resolves the live material one assembly binds a delegated turn to:
@@ -320,18 +306,6 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
     request assembly publishes, and the tools of a resolved MCP server are
     registered beside them. A declared face the builder holds no resolver for is
     refused by name.
-
-func (b Builder) Build(ctx context.Context, a *Assembly) (trpcagent.Agent, error)
-    Build returns the live agent one assembly describes: the model, the skill
-    repository, the tools and the MCP tool sets the assembly names are resolved
-    through the injected resolvers and handed to the tRPC builder, and a
-    reference that cannot be resolved refuses the build with no agent beside it.
-
-func (b Builder) Serve(ctx context.Context, a *Assembly, turn Turn) (TurnResult, error)
-    Serve builds the agent of one assembly and runs one turn of it through the
-    tRPC runner, reporting the assistant text the turn ended on. The runner
-    owns the session append of the turn, so a turn that ends never waits on a
-    completion no one signals.
 
 type Definition struct {
 	// Name identifies the sub-agent; a definition without one is refused.
@@ -491,7 +465,7 @@ type TargetOptions struct {
 	// Assembly is the resolved declaration of the target agent: its identity,
 	// model, tool names and instruction.
 	Assembly *Assembly
-	// Builder runs the assembly into the live agent and one turn of it.
+	// Builder binds the assembly into the live material a delegated turn runs on.
 	Builder Builder
 	// Delegation is the task face the call is admitted through.
 	Delegation Delegation
@@ -553,23 +527,3 @@ type ToolResolver func(ctx context.Context, names []string) ([]trpctool.Tool, er
 type ToolSetResolver func(ctx context.Context, names []string) ([]trpctool.ToolSet, error)
     ToolSetResolver resolves one MCP server reference list into the tool sets
     they name.
-
-type Turn struct {
-	// UserID is the user the selected session belongs to.
-	UserID string
-	// SessionID is the session the delegated turn runs in.
-	SessionID string
-	// Input is the request the turn starts from; empty runs on the instruction alone.
-	Input string
-	// Handoff is the structured handoff the turn receives beside that request; nil
-	// when the call declared none.
-	Handoff *agent.HandoffEnvelope
-}
-    Turn names one delegated turn: the session the application selected for it,
-    the request it starts from and the structured handoff that request carries.
-
-type TurnResult struct {
-	// Content is the assistant text of the turn; empty when the turn produced none.
-	Content string
-}
-    TurnResult is the outcome of one turn: the assistant text the turn ended on.

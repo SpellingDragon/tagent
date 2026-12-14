@@ -1,0 +1,9 @@
+=== RUN   TestSublinearQueryEventsDecodesOnlyMatchedWindowAndType
+    sublinear_query_anchor_test.go:146: QueryEvents read/decoded 120 payload keys for Limit=3, want sublinear <= 10
+--- FAIL: TestSublinearQueryEventsDecodesOnlyMatchedWindowAndType (0.64s)
+=== RUN   TestQueryEventsIndexDropsWithdrawnAndRejectsUnauthorizedPartition
+    sublinear_query_anchor_test.go:220: QueryEvents after withdrawal read/decoded 42 payload keys, want sublinear <= 10
+--- FAIL: TestQueryEventsIndexDropsWithdrawnAndRejectsUnauthorizedPartition (0.26s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	1.278s
+FAIL

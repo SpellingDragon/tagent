@@ -213,12 +213,15 @@ func integrityContent(raw json.RawMessage) string {
 	return strings.Join(texts, "\n")
 }
 
-// integrityTail reports the content of the request's last message.
+// integrityTail reports the content of the request's last message before the
+// trailing dynamic system context.
 func integrityTail(request integrityRequest) string {
-	if len(request.Messages) == 0 {
-		return ""
+	for i := len(request.Messages) - 1; i >= 0; i-- {
+		if request.Messages[i].Role != string(model.RoleSystem) {
+			return request.Messages[i].Content
+		}
 	}
-	return request.Messages[len(request.Messages)-1].Content
+	return ""
 }
 
 // integrityTruncate bounds one diagnostic string.

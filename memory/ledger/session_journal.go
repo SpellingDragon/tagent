@@ -1827,20 +1827,17 @@ func (s *sessionWALSwitchSeam) syncDirectory(dir string) error {
 	if s != nil && s.syncDir != nil {
 		return s.syncDir(dir)
 	}
-	file, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("tagent: open the directory %s: %w", dir, err)
+	if err := syncParentDir(dir); err != nil {
+		return fmt.Errorf("tagent: complete the directory barrier of %s: %w", dir, err)
 	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return fmt.Errorf("tagent: complete the barrier of %s: %w", dir, err)
-	}
-	return file.Close()
+	return nil
 }
 
 // appendSessionHistoryFile appends whole records to one history log and completes
 // their barrier, creating the file the first move out writes.
 func appendSessionHistoryFile(path string, data []byte) error {
+	_, statErr := os.Stat(path)
+	created := errors.Is(statErr, os.ErrNotExist)
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("tagent: open the history log %s: %w", path, err)
@@ -1852,6 +1849,13 @@ func appendSessionHistoryFile(path string, data []byte) error {
 	if err := file.Sync(); err != nil {
 		file.Close()
 		return fmt.Errorf("tagent: complete the barrier of %s: %w", path, err)
+	}
+	if created {
+		if err := syncParentDir(filepath.Dir(path)); err != nil {
+			file.Close()
+			_ = os.Remove(path)
+			return fmt.Errorf("%w: tagent: complete the directory barrier of %s: %w", ErrJournalBarrier, path, err)
+		}
 	}
 	return file.Close()
 }

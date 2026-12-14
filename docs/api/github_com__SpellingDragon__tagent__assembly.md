@@ -472,7 +472,7 @@ func (c *CompressionConsumer) ObserveCommit(ctx context.Context, id event.EventI
 func (c *CompressionConsumer) Record(addr event.Address, request event.CompressRequest, window FoldWindow)
     Record notes one judgment filed under window in filing order.
 
-func (c *CompressionConsumer) Reduce(_ context.Context, evt event.Event) error
+func (c *CompressionConsumer) Reduce(ctx context.Context, evt event.Event) error
     Reduce folds one committed compression request or product fact into the
     consumer account.
 
@@ -749,19 +749,13 @@ type GenHostSpec struct {
     the spec of the generation they build here, so one builder never answers for
     another document.
 
-type GenerationConsumer struct {
-	Name       string
-	Exclusive  string
-	Registered bool
-}
+type GenerationConsumer = state.GenerationConsumer
     GenerationConsumer is one consumer of the generation-scoped registry as the
     run reports it: the name its registration is keyed by, the frozen key its
     exclusive registration takes in one generation, and whether the generation
     the run serves carries that registration.
 
-type GenerationFaces interface {
-	Face(gen state.Generation) (map[event.AgentID]NativeAgent, bool)
-}
+type GenerationFaces = state.GenerationFaces[NativeAgent]
     GenerationFaces reports the per-generation native face of every declared
     agent of one generation.
 
@@ -868,10 +862,6 @@ func (h *Host) Run() *Run
 
 type HostOption func(*assemblyConfig)
     HostOption configures one Boot call.
-
-func WithDeliveryRuler(ruler plugin.DeliveryRuler) HostOption
-    WithDeliveryRuler attaches the review plugin's delivery face: the host rules
-    every outbound body through it before the sender is called.
 
 func WithSender(sender MessageSender) HostOption
     WithSender attaches the outbound message face every turn output of the host
@@ -1020,13 +1010,6 @@ func WithPlugins(build func(*Run) ([]plugin.Instance, error)) Option
     every commit of the run, whichever agent session committed it, exactly as a
     contributed instance observes the commits of its own agent.
 
-func WithPolicy(policy plugin.Governor) Option
-    WithPolicy attaches the governance policy the calls admitted through the
-    registration wrapper of this assembly are ruled by when the published
-    pipeline declares no Governor of its own: the ruling consumes the one Before
-    pass the call carries — the final call beside the risk grade its risk faces
-    rendered — exactly once per call, before any execution.
-
 func WithRecorder(recorder rl.Recorder) Option
     WithRecorder attaches the training record pipeline this assembly derives
     its attempt records through: the run admits a decision's request view and an
@@ -1050,7 +1033,7 @@ func WithStorage(cfg ledger.StorageConfig) Option
     task facts through it: every fact the run commits lands on the tier's own
     fact log, and the chains that log already holds are folded back at assembly.
 
-func WithTelemetry(observer plugin.Observer) Option
+func WithTelemetry(observer telemetryObserver) Option
     WithTelemetry attaches the post-commit observation face this assembly
     observes every committed fact through: the fact is read back from the
     committed ledger unchanged and handed to the observer, so the observation

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
@@ -512,6 +513,7 @@ func (d *Delegator) Submit(ctx context.Context, in DelegatedInput) (DelegatedAns
 	if resident == nil {
 		return DelegatedAnswer{}, ErrDelegationUnwired
 	}
+	in = d.withBindingPlugins(ctx, in)
 	return resident.SubmitDelegated(ctx, in)
 }
 
@@ -529,7 +531,87 @@ func (d *Delegator) SubmitBeside(ctx context.Context, in DelegatedInput, started
 		}
 		return DelegatedAnswer{}, ErrDelegationUnwired
 	}
+	in = d.withBindingPlugins(ctx, in)
 	return resident.SubmitDelegatedBeside(ctx, in, started)
+}
+
+// IssuerOf reports the issuing agent of an open delegation running at site, or
+// false when no active delegation targets that site.
+func (d *Delegator) IssuerOf(site event.Address) (event.AgentID, bool) {
+	if d == nil || !site.IsComplete() {
+		return "", false
+	}
+	_, issuer, ok := d.bindingLookup(site)
+	return issuer, ok && issuer != ""
+}
+
+// withBindingPlugins fills empty binding plugins from the held generation of
+// the delegated target agent, or of the issuing agent when the target is an
+// ad-hoc assembly not published in the holder.
+func (d *Delegator) withBindingPlugins(ctx context.Context, in DelegatedInput) DelegatedInput {
+	if len(in.Binding.Plugins) > 0 || d.holder == nil || !in.Site.IsComplete() {
+		return in
+	}
+	ref, issuer, _ := d.bindingLookup(in.Site)
+	handle := d.borrowBindingForSite(ctx, in.Site.AgentID, issuer, ref)
+	if handle == nil {
+		return in
+	}
+	if len(handle.Binding.Plugins) > 0 {
+		in.Binding.Plugins = append([]plugin.Instance(nil), handle.Binding.Plugins...)
+	}
+	_ = handle.Release(ctx)
+	return in
+}
+
+// bindingLookup finds the open delegation matching site and returns its pinned
+// generation reference and issuing agent.
+func (d *Delegator) bindingLookup(site event.Address) (state.BindingRef, event.AgentID, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, entry := range d.entries {
+		if isTerminalStatus(entry.record.Status) {
+			continue
+		}
+		if entry.record.Sites.Target == site {
+			return entry.record.Ref, entry.record.Sites.Issuer.AgentID, true
+		}
+		if entry.record.CallID != "" && entry.record.Sites.Issuer.SessionID != "" &&
+			site.SessionID == event.SessionID(string(entry.record.Sites.Issuer.SessionID)+"#sub:"+entry.record.CallID) {
+			return entry.record.Ref, entry.record.Sites.Issuer.AgentID, true
+		}
+	}
+	return state.BindingRef{}, "", false
+}
+
+// borrowBindingForSite borrows the target agent binding at ref when pinned or
+// from the current generation otherwise, falling back to issuer when target is
+// not a published agent.
+func (d *Delegator) borrowBindingForSite(ctx context.Context, target, issuer event.AgentID, ref state.BindingRef) *state.BindingHandle {
+	borrowAgent := func(agentID event.AgentID) (*state.BindingHandle, error) {
+		if agentID == "" {
+			return nil, state.ErrAgentUnknown
+		}
+		if ref.Generation != 0 {
+			return d.holder.BorrowDerived(ctx, state.BindingRef{
+				AgentID:    agentID,
+				InstanceID: ref.InstanceID,
+				Generation: ref.Generation,
+			})
+		}
+		return d.holder.Borrow(ctx, agentID)
+	}
+	handle, err := borrowAgent(target)
+	if err == nil {
+		return handle
+	}
+	if errors.Is(err, state.ErrAgentUnknown) && issuer != "" && issuer != target {
+		handle, err = borrowAgent(issuer)
+		if err == nil {
+			return handle
+		}
+	}
+	return nil
 }
 
 // Observe records one notification of an admitted delegation into the progress

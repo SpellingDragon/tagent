@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/features/evolution/governance"
 )
@@ -33,14 +34,16 @@ func TestJourneyBootForwardsGovernance(t *testing.T) {
 		provider.scriptAnswers(journeyEntryModel, refusal)
 		host := bootJourney(t, provider,
 			journeySpec{EntryTools: []string{"send"}, ContextWindow: 4096},
-			assembly.WithPolicy(governance.Open(
-				governance.WithStrict(),
-				governance.WithRules(governance.RiskRule{
-					ID:     "journey-refuse-send",
-					Match:  func(in governance.RiskContext) bool { return in.ToolName == "send" },
-					Reason: "the journey policy refuses every send call",
-				}),
-			)),
+			assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+				return []plugin.Instance{governance.Open(
+					governance.WithStrict(),
+					governance.WithRules(governance.RiskRule{
+						ID:     "journey-refuse-send",
+						Match:  func(in governance.RiskContext) bool { return in.ToolName == "send" },
+						Reason: "the journey policy refuses every send call",
+					}),
+				)}, nil
+			}),
 		)
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()

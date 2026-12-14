@@ -5,8 +5,6 @@ package assembly
 import (
 	"context"
 	"fmt"
-	"sort"
-	"strconv"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/durable"
@@ -171,31 +169,12 @@ func (h *Host) deliveryAccountLocked(session event.SessionID, create bool) *deli
 	return account
 }
 
-func (h *Host) takeHeldLocked(identity string) (*heldDelivery, bool) {
-	for _, account := range h.deliveryAccounts {
-		if held, stated := account.held[identity]; stated {
-			delete(account.held, identity)
-			return held, true
-		}
-	}
-	return nil, false
-}
-
 // HeldDeliveries returns all currently parked obligations ordered by identity.
 func (h *Host) HeldDeliveries() []HeldDelivery {
 	if h == nil {
 		return nil
 	}
-	h.mu.Lock()
-	held := make([]HeldDelivery, 0)
-	for _, account := range h.deliveryAccounts {
-		for _, entry := range account.held {
-			held = append(held, HeldDelivery{ID: entry.id, Delivery: entry.delivery, HeldAt: entry.heldAt})
-		}
-	}
-	h.mu.Unlock()
-	sort.Slice(held, func(i, j int) bool { return held[i].ID < held[j].ID })
-	return held
+	return h.deliveryHost().HeldDeliveries()
 }
 
 // ApproveDelivery dispatches one held obligation through the outbound sender and records its sent settlement.
@@ -208,18 +187,15 @@ func (h *Host) ApproveDelivery(ctx context.Context, id string) error {
 		h.mu.Unlock()
 		return ErrHostClosed
 	}
-	held, ok := h.takeHeldLocked(id)
-	if !ok {
-		h.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrDeliveryNotFound, id)
-	}
 	sender := h.sender
 	h.mu.Unlock()
-	var sendFn func(context.Context, event.Address, string) error
-	if sender != nil {
-		sendFn = sender.Send
+	var sendPort interface {
+		Send(context.Context, event.Address, string) error
 	}
-	return pkgdelivery.ApproveHeld(ctx, id, held.delivery, held.heldAt, sender != nil, ErrHostSenderMissing, sendFn, h.scheduleRedrive, h.settleDelivery, h.restoreHeldRecord, assemblyInfo)
+	if sender != nil {
+		sendPort = sender
+	}
+	return h.deliveryHost().Approve(ctx, id, sendPort)
 }
 
 // RefuseDelivery settles one held obligation as refused and records a refusal feedback fact.
@@ -232,28 +208,8 @@ func (h *Host) RefuseDelivery(ctx context.Context, id string) error {
 		h.mu.Unlock()
 		return ErrHostClosed
 	}
-	held, ok := h.takeHeldLocked(id)
-	if !ok {
-		h.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrDeliveryNotFound, id)
-	}
 	h.mu.Unlock()
-	return pkgdelivery.RefuseHeld(ctx, id, held.delivery, held.heldAt, h.writeDeliveryState, h.cancelRedrive, h.noteRefusalRecord, h.restoreHeldRecord, assemblyInfo)
-}
-
-func (h *Host) restoreHeldRecord(ctx context.Context, id string, d plugin.Delivery, heldAt time.Time, state string) error {
-	h.parkHeld(id, d, heldAt)
-	return h.writeDeliveryState(ctx, id, d, state, heldAt)
-}
-
-func (h *Host) noteRefusalRecord(ctx context.Context, id string, d plugin.Delivery) error {
-	if h == nil || h.run == nil {
-		return nil
-	}
-	if _, err := h.run.CommitToSession(ctx, d.Target, pkgdelivery.BuildRefusalFeedbackEvent(id, d, time.Now())); err != nil {
-		return fmt.Errorf("tagent: the refusal of the held delivery %s left no fact: %w", id, err)
-	}
-	return nil
+	return h.deliveryHost().Refuse(ctx, id)
 }
 
 func (h *Host) deliveryDurable() durable.FactLog {
@@ -273,18 +229,14 @@ func (h *Host) settlementFactOf(ctx context.Context, key event.EventID) (event.E
 	if h == nil || h.run == nil || key == "" {
 		return event.Event{}, false, nil
 	}
-	var committed func(context.Context, event.EventID) (event.Event, error)
-	if h.run.tier != nil {
-		committed = h.run.CommittedEvent
-	}
-	return pkgdelivery.LookupSettlementFact(ctx, key, ErrCommittedFactMissing, h.run.factOf, committed)
+	return h.deliveryHost().SettlementFactOf(ctx, key)
 }
 
 func (h *Host) settlementStateOf(ctx context.Context, identity string) (deliverySettlement, bool, error) {
 	if h == nil || identity == "" {
 		return deliverySettlement{}, false, nil
 	}
-	evt, st, d, heldAt, found, err := pkgdelivery.NewestSettlement(ctx, identity, h.settlementFactOf)
+	evt, st, d, heldAt, found, err := h.deliveryHost().SettlementStateOf(ctx, identity)
 	if err != nil || !found {
 		return deliverySettlement{}, false, err
 	}
@@ -295,50 +247,28 @@ func (h *Host) deliverySettledOnChain(ctx context.Context, identity string) (str
 	if h == nil || identity == "" {
 		return "", false, nil
 	}
-	return pkgdelivery.SettledOnChain(ctx, identity, h.settlementFactOf)
+	return h.deliveryHost().SettledOnChain(ctx, identity)
 }
 
 func (h *Host) deliveryKnown(ctx context.Context, session event.SessionID, identity string) (bool, error) {
-	if _, known := h.deliveryStateOf(session, identity); known {
-		return true, nil
+	if h == nil {
+		return false, nil
 	}
-	_, known, err := h.settlementStateOf(ctx, identity)
-	return known, err
+	return h.deliveryHost().DeliveryKnown(ctx, session, identity)
 }
 
 func (h *Host) deliveryPending(addr event.Address) bool {
 	if h == nil {
 		return false
 	}
-	for _, ob := range h.deliveryObligations() {
-		if ob.delivery.Target.SessionID != "" && pkgdelivery.OwnedBy(ob.delivery.Target, addr) {
-			return true
-		}
-	}
-	return false
+	return h.deliveryHost().PendingAt(addr)
 }
 
 func (h *Host) writeDeliverySettlement(ctx context.Context, target event.Address, identity, state string, d plugin.Delivery, heldAt time.Time, extra map[string]string) error {
 	if h == nil || h.run == nil {
 		return nil
 	}
-	evt, err := pkgdelivery.BuildSettlementEvent(target, identity, state, d, heldAt, extra, time.Now())
-	if err != nil {
-		return err
-	}
-	h.run.flight.enterSession(target)
-	defer h.run.flight.leaveSession(target)
-	if _, held, err := h.settlementFactOf(ctx, evt.Key); err != nil {
-		return err
-	} else if held {
-		h.noteDeliveryState(target.SessionID, identity, state)
-		return nil
-	}
-	if _, err := h.run.CommitToSession(ctx, target, evt); err != nil {
-		return fmt.Errorf("tagent: the delivery settlement of %s (%s) did not commit: %w", identity, state, err)
-	}
-	h.noteDeliveryState(target.SessionID, identity, state)
-	return nil
+	return h.deliveryHost().WriteDeliverySettlement(ctx, target, identity, state, d, heldAt, extra)
 }
 
 func (h *Host) writeDeliveryState(ctx context.Context, identity string, d plugin.Delivery, state string, heldAt time.Time) error {
@@ -349,16 +279,7 @@ func (h *Host) holdObligation(ctx context.Context, identity string, d plugin.Del
 	if h == nil {
 		return "", ErrHostClosed
 	}
-	heldAt := time.Now()
-	id := identity
-	if id == "" {
-		id = h.mintHeldIdentity()
-	}
-	if err := h.writeDeliveryState(ctx, id, d, state, heldAt); err != nil {
-		return id, err
-	}
-	h.parkHeld(id, d, heldAt)
-	return id, nil
+	return h.deliveryHost().HoldObligation(ctx, identity, d, state)
 }
 
 func (h *Host) holdDelivery(ctx context.Context, obligation string, d plugin.Delivery, reason, state string) (string, error) {
@@ -380,41 +301,65 @@ func (h *Host) holdDelivery(ctx context.Context, obligation string, d plugin.Del
 	return id, nil
 }
 
-func (h *Host) retireHeadlessDelivery(ctx context.Context, addr event.Address, identity string, d plugin.Delivery) {
-	if err := h.writeDeliverySettlement(ctx, addr, identity, deliveryStateHeadlessRetired, d, time.Time{}, nil); err != nil {
-		assemblyWarn("tagent: the owed delivery of %s at the headless address %s was not retired: %v", identity, addr.AgentID, err)
-		return
-	}
-	assemblyInfo("tagent: the owed delivery of %s at the headless address %s was retired without a send", identity, addr.AgentID)
-}
-
-func (h *Host) settleDelivery(ctx context.Context, identity string, d plugin.Delivery) error {
-	if err := h.writeDeliveryState(ctx, identity, d, deliveryStateSent, time.Time{}); err != nil {
-		return err
-	}
-	h.dropHeld(d.Target.SessionID, identity)
-	h.cancelRedrive(identity)
-	return nil
-}
-
 func (h *Host) mintHeldIdentity() string {
-	h.mu.Lock()
-	h.heldSeq++
-	seq := h.heldSeq
-	h.mu.Unlock()
-	return "delivery-" + strconv.FormatUint(seq, 10)
+	return h.deliveryHost().MintHeldIdentity()
 }
 
 func (h *Host) deliverOne(ctx context.Context, sender MessageSender, d plugin.Delivery) (deliveryOutcome, string) {
 	return h.deliverObligation(ctx, "", sender, d)
 }
 
-func (h *Host) deliverObligation(ctx context.Context, obligation string, sender MessageSender, d plugin.Delivery) (deliveryOutcome, string) {
-	var sendFn func(context.Context, event.Address, string) error
-	if sender != nil {
-		sendFn = sender.Send
+type hostDeliveryJudger struct {
+	host *Host
+}
+
+func (j hostDeliveryJudger) Rule(ctx context.Context, d plugin.Delivery) (plugin.Disposition, error) {
+	recorded := false
+	if j.host != nil && j.host.run != nil {
+		agentID := d.Target.AgentID
+		if agentID == "" {
+			agentID = j.host.entry
+		}
+		pipeline, err := j.host.run.factPipeline(agentID)
+		if err != nil && agentID != j.host.entry && j.host.entry != "" {
+			pipeline, err = j.host.run.factPipeline(j.host.entry)
+		}
+		if err == nil {
+			disp, ruleErr := pipeline.JudgeDelivery(ctx, d)
+			if ruleErr != nil || (disp != plugin.DispositionAllow && disp != plugin.DispositionRecord) {
+				return disp, ruleErr
+			}
+			if disp == plugin.DispositionRecord {
+				recorded = true
+			}
+		}
 	}
-	code, cause := pkgdelivery.ExecuteObligation(ctx, obligation, d, h.deliveryRuler, sender != nil, sendFn, h.holdDelivery, h.scheduleRedrive, h.settleDelivery, assemblyWarn)
+	if j.host != nil && j.host.deliveryRuler != nil {
+		disp, err := j.host.deliveryRuler.Rule(ctx, d)
+		if err != nil || (disp != plugin.DispositionAllow && disp != plugin.DispositionRecord) {
+			return disp, err
+		}
+		if disp == plugin.DispositionRecord {
+			recorded = true
+		}
+	}
+	if recorded {
+		return plugin.DispositionRecord, nil
+	}
+	return plugin.DispositionAllow, nil
+}
+
+func (h *Host) deliverObligation(ctx context.Context, obligation string, sender MessageSender, d plugin.Delivery) (deliveryOutcome, string) {
+	if h == nil {
+		return deliveryHeld, ""
+	}
+	var sendPort interface {
+		Send(context.Context, event.Address, string) error
+	}
+	if sender != nil {
+		sendPort = sender
+	}
+	code, cause := h.deliveryHost().DeliverObligation(ctx, obligation, sendPort, d)
 	return deliveryOutcome(code), cause
 }
 
@@ -422,24 +367,18 @@ func (h *Host) deliverFresh(ctx context.Context, addr event.Address, sender Mess
 	if h == nil || h.run == nil {
 		return
 	}
-	deliver := func(callCtx context.Context, id string, d plugin.Delivery) (int, string) {
-		out, cause := h.deliverObligation(callCtx, id, sender, d)
-		return int(out), cause
+	var sendPort interface {
+		Send(context.Context, event.Address, string) error
 	}
-	one := func(callCtx context.Context, d plugin.Delivery) { h.deliverOne(callCtx, sender, d) }
-	pkgdelivery.DeliverFreshTurn(ctx, addr, lineage, turn, h.run.SessionFacts(addr), h.deliversAt(addr), sender != nil, h.deliveryKnown, h.retireHeadlessDelivery, h.noteFailureNotice, one, h.heldReasonAt, h.claimDelivery, h.releaseDelivery, deliver, assemblyInfo, assemblyWarn, assemblyDebug)
+	if sender != nil {
+		sendPort = sender
+	}
+	h.deliveryHost().DeliverFresh(ctx, addr, lineage, turn, sendPort)
 }
 
 func (h *Host) handoffSettledBodies(ctx context.Context, addr event.Address, notice task.Notice) error {
 	if h == nil || h.run == nil {
 		return nil
 	}
-	h.mu.Lock()
-	restored := h.restoredDelivery
-	h.mu.Unlock()
-	deliver := func(callCtx context.Context, id string, d plugin.Delivery) (int, string) {
-		out, cause := h.deliverObligation(callCtx, id, h.sender, d)
-		return int(out), cause
-	}
-	return pkgdelivery.HandoffSettled(ctx, addr, noticeInvocation(notice), h.run.SessionFacts(addr), h.deliversAt(addr), restored, h.deliveryKnown, h.deliveryStateOf, h.deliverySettledOnChain, h.retireHeadlessDelivery, h.claimDelivery, h.releaseDelivery, deliver, assemblyWarn, assemblyDebug)
+	return h.deliveryHost().HandoffSettled(ctx, addr, noticeInvocation(notice))
 }

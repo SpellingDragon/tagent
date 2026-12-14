@@ -13,12 +13,6 @@ import (
 // SessionRetention describes the hot-log fact retention set bounded by a session's newest checkpoint cut.
 type SessionRetention = pkgcheckpoint.SessionRetention
 
-type restoredInput struct {
-	address  event.Address
-	instance event.InstanceID
-	key      event.EventID
-}
-
 type inputsStateSlice struct{ run *Run }
 
 type inputsSliceWire struct {
@@ -70,40 +64,14 @@ func (r *Run) pendingInputsSliceWhere(ctx context.Context, keep func(event.Addre
 }
 
 func (r *Run) restoreInputsSlice(ctx context.Context, payload []byte) error {
-	var restored []restoredInput
-	err := pkgcheckpoint.UnmarshalInputsPayload(ctx, payload, func(callCtx context.Context, key event.EventID) error {
+	return r.flight.fence().AddRestoredInputs(ctx, payload, func(callCtx context.Context, key event.EventID) error {
 		_, err := r.CommittedEvent(callCtx, key)
 		return err
-	}, func(addr event.Address, instance event.InstanceID, key event.EventID) {
-		restored = append(restored, restoredInput{address: addr, instance: instance, key: key})
 	})
-	if err != nil {
-		return err
-	}
-	r.mu.Lock()
-	seen := make(map[restoredInput]bool, len(r.restoredInputs)+len(restored))
-	for _, in := range r.restoredInputs {
-		seen[in] = true
-	}
-	for _, in := range restored {
-		if !seen[in] {
-			seen[in] = true
-			r.restoredInputs = append(r.restoredInputs, in)
-		}
-	}
-	r.mu.Unlock()
-	return nil
 }
 
 func (r *Run) restoredInputFacts(ctx context.Context, addr event.Address) []event.Event {
-	r.mu.Lock()
-	var keys []event.EventID
-	for _, in := range r.restoredInputs {
-		if in.address == addr && in.key != "" {
-			keys = append(keys, in.key)
-		}
-	}
-	r.mu.Unlock()
+	keys := r.flight.fence().RestoredInputKeys(addr)
 	facts := make([]event.Event, 0, len(keys))
 	for _, key := range keys {
 		evt, err := r.CommittedEvent(ctx, key)
@@ -129,8 +97,4 @@ func (r *Run) SessionRetention(ctx context.Context, addr event.Address) (Session
 	tier := r.tier
 	r.mu.Unlock()
 	return pkgcheckpoint.ComputeSessionRetention(ctx, tier, addr, required)
-}
-
-func sortAddresses(addresses []event.Address) {
-	pkgcheckpoint.SortAddresses(addresses)
 }

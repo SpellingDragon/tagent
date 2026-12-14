@@ -17,7 +17,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/features/evolution/governance"
-	"github.com/SpellingDragon/tagent/memory/query"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 
@@ -513,7 +513,9 @@ func TestEventIntegrityApproval(t *testing.T) {
 		}}
 		run, err := assembly.Assemble(ctx, declarationOf(root), map[event.AgentID]assembly.NativeAgent{
 			"agent-a": {Model: provider, Tools: []trpctool.CallableTool{probe}},
-		}, assembly.WithGovernance(passPolicy{}), assembly.WithPolicy(recorder))
+		}, assembly.WithGovernance(passPolicy{}), assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{recorder}, nil
+		}))
 		if err != nil {
 			t.Fatalf("assemble the approval runtime: %v", err)
 		}

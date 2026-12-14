@@ -169,16 +169,17 @@ func TestPipelineRegistrationInvariants(t *testing.T) {
 		transform := &invariantTransform{invariantPlugin: invariantPlugin{name: "transform", port: PortCallTransform}}
 		risk := invariantRisk{invariantPlugin: invariantPlugin{name: "risk", port: PortCallRuling}, grade: RiskLow}
 		dual := invariantRiskBoth{invariantPlugin: invariantPlugin{name: "dual", port: PortCallRuling}, grade: RiskHigh}
+		ruler := invariantDeliveryRuler{invariantPlugin: invariantPlugin{name: "delivery-ruler", port: PortDeliveryRuling}, order: &order, disp: DispositionAllow}
 		observer := invariantObserver{invariantPlugin: invariantPlugin{name: "observer", port: PortFactObservation}, order: &order}
 		presenter := invariantPresenter{invariantPlugin: invariantPlugin{name: "presenter", port: PortFactView}, order: &order}
 
-		pipeline, err := NewFlow([]Instance{transform, risk, dual, observer, presenter})
+		pipeline, err := NewFlow([]Instance{transform, risk, dual, ruler, observer, presenter})
 		if err != nil {
 			t.Fatalf("register one element per port: %v", err)
 		}
-		if len(pipeline.transforms) != 1 || len(pipeline.risks) != 2 || len(pipeline.governors) != 1 {
-			t.Fatalf("pre-execution faces = (transforms %d, risks %d, governors %d), want (1, 2, 1)",
-				len(pipeline.transforms), len(pipeline.risks), len(pipeline.governors))
+		if len(pipeline.transforms) != 1 || len(pipeline.risks) != 2 || len(pipeline.governors) != 1 || len(pipeline.deliveryRulers) != 1 {
+			t.Fatalf("pre-execution faces = (transforms %d, risks %d, governors %d, deliveryRulers %d), want (1, 2, 1, 1)",
+				len(pipeline.transforms), len(pipeline.risks), len(pipeline.governors), len(pipeline.deliveryRulers))
 		}
 		if len(pipeline.observers) != 1 || len(pipeline.presenters) != 1 {
 			t.Fatalf("post-commit faces = (observers %d, presenters %d), want (1, 1)",
@@ -189,6 +190,9 @@ func TestPipelineRegistrationInvariants(t *testing.T) {
 		}
 		if pipeline.governors[0].name != "dual" {
 			t.Fatalf("governor registration = %q, want the element carrying the second face", pipeline.governors[0].name)
+		}
+		if pipeline.deliveryRulers[0].name != "delivery-ruler" {
+			t.Fatalf("delivery ruler registration = %q, want delivery-ruler", pipeline.deliveryRulers[0].name)
 		}
 	})
 
@@ -1082,3 +1086,303 @@ func TestFaceObservation(t *testing.T) {
 
 // errRefused is the refusal one transform answers in these checks.
 var errRefused = errors.New("the transform refused the call")
+
+type invariantGovernor struct {
+	invariantPlugin
+	order    *[]string
+	seen     *[]CallPass
+	decision Decision
+	err      error
+}
+
+func (g invariantGovernor) Judge(pass CallPass) (Decision, error) {
+	if g.order != nil {
+		*g.order = append(*g.order, "governor:"+g.name)
+	}
+	if g.seen != nil {
+		*g.seen = append(*g.seen, pass)
+	}
+	return g.decision, g.err
+}
+
+type invariantDeliveryRuler struct {
+	invariantPlugin
+	order *[]string
+	seen  *[]Delivery
+	disp  Disposition
+	err   error
+}
+
+func (r invariantDeliveryRuler) Rule(_ context.Context, delivery Delivery) (Disposition, error) {
+	if r.order != nil {
+		*r.order = append(*r.order, "delivery:"+r.name)
+	}
+	if r.seen != nil {
+		*r.seen = append(*r.seen, delivery)
+	}
+	return r.disp, r.err
+}
+
+// TestJudgeCallPassInvariants pins Pipeline.JudgeCall consumption of registered governors.
+func TestJudgeCallPassInvariants(t *testing.T) {
+	ctx := context.Background()
+	pass := CallPass{
+		Final:         invariantCall("call-g1", "write", `{"path":"a"}`),
+		Risk:          RiskHigh,
+		TriggerSource: "model",
+	}
+
+	t.Run("empty governors allow the call and preserve pass risk", func(t *testing.T) {
+		pipeline, err := NewFlow(nil)
+		if err != nil {
+			t.Fatalf("NewFlow(nil): %v", err)
+		}
+		decision, err := pipeline.JudgeCall(ctx, pass)
+		if err != nil {
+			t.Fatalf("JudgeCall: %v", err)
+		}
+		if decision.Refused() || decision.Disposition != DispositionAllow || decision.Risk != RiskHigh {
+			t.Fatalf("decision = %+v, want allow at %s", decision, RiskHigh)
+		}
+	})
+
+	t.Run("governors run in declared order and keep record duty over trailing allow", func(t *testing.T) {
+		var order []string
+		var seenFirst, seenSecond []CallPass
+		first := invariantGovernor{
+			invariantPlugin: invariantPlugin{name: "first-gov", port: PortCallRuling},
+			order:           &order,
+			seen:            &seenFirst,
+			decision:        Decision{Disposition: DispositionRecord, Risk: RiskHigh, Rule: "audit-write"},
+		}
+		second := invariantGovernor{
+			invariantPlugin: invariantPlugin{name: "second-gov", port: PortCallRuling},
+			order:           &order,
+			seen:            &seenSecond,
+			decision:        Decision{Disposition: DispositionAllow, Risk: RiskHigh},
+		}
+		pipeline, err := NewFlow([]Instance{first, second})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		decision, err := pipeline.JudgeCall(ctx, pass)
+		if err != nil {
+			t.Fatalf("JudgeCall: %v", err)
+		}
+		if decision.Refused() || decision.Disposition != DispositionRecord || decision.Rule != "audit-write" {
+			t.Fatalf("decision = %+v, want DispositionRecord from first-gov", decision)
+		}
+		if strings.Join(order, ",") != "governor:first-gov,governor:second-gov" {
+			t.Fatalf("order = %v, want declared order", order)
+		}
+		if len(seenFirst) != 1 || len(seenSecond) != 1 {
+			t.Fatalf("seen counts = (%d, %d), want (1, 1)", len(seenFirst), len(seenSecond))
+		}
+	})
+
+	t.Run("refusal and hold short-circuit subsequent governors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			decision Decision
+			refused  bool
+		}{
+			{
+				name:     "terminal refusal even with allow disposition",
+				decision: Decision{Disposition: DispositionAllow, Risk: RiskHigh, Rule: "deny-rule", Denial: &Denial{CallID: "call-g1", Tool: "write", Rule: "deny-rule"}},
+				refused:  true,
+			},
+			{
+				name:     "hold waits and stops later governors",
+				decision: Decision{Disposition: DispositionHold, Risk: RiskCritical, Rule: "need-approval"},
+				refused:  false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var order []string
+				first := invariantGovernor{
+					invariantPlugin: invariantPlugin{name: "blocker", port: PortCallRuling},
+					order:           &order,
+					decision:        tc.decision,
+				}
+				second := invariantGovernor{
+					invariantPlugin: invariantPlugin{name: "unreachable", port: PortCallRuling},
+					order:           &order,
+					decision:        Decision{Disposition: DispositionAllow},
+				}
+				pipeline, err := NewFlow([]Instance{first, second})
+				if err != nil {
+					t.Fatalf("NewFlow: %v", err)
+				}
+				got, err := pipeline.JudgeCall(ctx, pass)
+				if err != nil {
+					t.Fatalf("JudgeCall: %v", err)
+				}
+				if got.Refused() != tc.refused || got.Rule != tc.decision.Rule || got.Disposition != tc.decision.Disposition {
+					t.Fatalf("got = %+v, want %+v", got, tc.decision)
+				}
+				if len(order) != 1 || order[0] != "governor:blocker" {
+					t.Fatalf("order = %v, want short-circuit after blocker", order)
+				}
+			})
+		}
+	})
+
+	t.Run("error fails closed with plugin name and stops subsequent governors", func(t *testing.T) {
+		var order []string
+		boom := errors.New("policy store unavailable")
+		first := invariantGovernor{
+			invariantPlugin: invariantPlugin{name: "broken-gov", port: PortCallRuling},
+			order:           &order,
+			err:             boom,
+		}
+		second := invariantGovernor{
+			invariantPlugin: invariantPlugin{name: "later-gov", port: PortCallRuling},
+			order:           &order,
+			decision:        Decision{Disposition: DispositionAllow},
+		}
+		pipeline, err := NewFlow([]Instance{first, second})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		_, err = pipeline.JudgeCall(ctx, pass)
+		if !errors.Is(err, boom) || !strings.Contains(err.Error(), "broken-gov") {
+			t.Fatalf("err = %v, want %v naming broken-gov", err, boom)
+		}
+		if len(order) != 1 || order[0] != "governor:broken-gov" {
+			t.Fatalf("order = %v, want short-circuit on error", order)
+		}
+	})
+}
+
+// TestJudgeDeliveryPassInvariants pins Pipeline.JudgeDelivery consumption of delivery rulers.
+func TestJudgeDeliveryPassInvariants(t *testing.T) {
+	ctx := context.Background()
+	delivery := Delivery{
+		Content: "secret outbound payload",
+		Lineage: "task",
+		Target:  event.Address{AgentID: "user", SessionID: "s-deliv"},
+	}
+
+	t.Run("empty delivery rulers allow the delivery", func(t *testing.T) {
+		pipeline, err := NewFlow(nil)
+		if err != nil {
+			t.Fatalf("NewFlow(nil): %v", err)
+		}
+		disp, err := pipeline.JudgeDelivery(ctx, delivery)
+		if err != nil || disp != DispositionAllow {
+			t.Fatalf("JudgeDelivery = (%q, %v), want (%q, nil)", disp, err, DispositionAllow)
+		}
+	})
+
+	t.Run("rulers run in declared order and keep record over trailing allow", func(t *testing.T) {
+		var order []string
+		first := invariantDeliveryRuler{
+			invariantPlugin: invariantPlugin{name: "audit-ruler", port: PortDeliveryRuling},
+			order:           &order,
+			disp:            DispositionRecord,
+		}
+		second := invariantDeliveryRuler{
+			invariantPlugin: invariantPlugin{name: "allow-ruler", port: PortDeliveryRuling},
+			order:           &order,
+			disp:            DispositionAllow,
+		}
+		pipeline, err := NewFlow([]Instance{first, second})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		disp, err := pipeline.JudgeDelivery(ctx, delivery)
+		if err != nil || disp != DispositionRecord {
+			t.Fatalf("JudgeDelivery = (%q, %v), want (%q, nil)", disp, err, DispositionRecord)
+		}
+		if strings.Join(order, ",") != "delivery:audit-ruler,delivery:allow-ruler" {
+			t.Fatalf("order = %v, want declared order", order)
+		}
+	})
+
+	t.Run("hold or non-proceeding disposition short-circuits subsequent rulers", func(t *testing.T) {
+		for _, wantDisp := range []Disposition{DispositionHold, Disposition("deny"), Disposition("")} {
+			var order []string
+			first := invariantDeliveryRuler{
+				invariantPlugin: invariantPlugin{name: "gate-ruler", port: PortDeliveryRuling},
+				order:           &order,
+				disp:            wantDisp,
+			}
+			second := invariantDeliveryRuler{
+				invariantPlugin: invariantPlugin{name: "skipped-ruler", port: PortDeliveryRuling},
+				order:           &order,
+				disp:            DispositionAllow,
+			}
+			pipeline, err := NewFlow([]Instance{first, second})
+			if err != nil {
+				t.Fatalf("NewFlow: %v", err)
+			}
+			disp, err := pipeline.JudgeDelivery(ctx, delivery)
+			if err != nil || disp != wantDisp {
+				t.Fatalf("JudgeDelivery = (%q, %v), want (%q, nil)", disp, err, wantDisp)
+			}
+			if len(order) != 1 || order[0] != "delivery:gate-ruler" {
+				t.Fatalf("order = %v, want short-circuit on %q", order, wantDisp)
+			}
+		}
+	})
+
+	t.Run("error fails closed with ruler name and stops subsequent rulers", func(t *testing.T) {
+		var order []string
+		boom := errors.New("delivery policy refused")
+		first := invariantDeliveryRuler{
+			invariantPlugin: invariantPlugin{name: "broken-ruler", port: PortDeliveryRuling},
+			order:           &order,
+			err:             boom,
+		}
+		second := invariantDeliveryRuler{
+			invariantPlugin: invariantPlugin{name: "later-ruler", port: PortDeliveryRuling},
+			order:           &order,
+			disp:            DispositionAllow,
+		}
+		pipeline, err := NewFlow([]Instance{first, second})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		_, err = pipeline.JudgeDelivery(ctx, delivery)
+		if !errors.Is(err, boom) || !strings.Contains(err.Error(), "broken-ruler") {
+			t.Fatalf("err = %v, want %v naming broken-ruler", err, boom)
+		}
+		if len(order) != 1 || order[0] != "delivery:broken-ruler" {
+			t.Fatalf("order = %v, want short-circuit on error", order)
+		}
+	})
+
+	t.Run("ruling observation logs identity without content or args", func(t *testing.T) {
+		logger := &faceLog{}
+		watchFaceLog(t, logger)
+		gov := invariantGovernor{
+			invariantPlugin: invariantPlugin{name: "gov-obs", port: PortCallRuling},
+			decision:        Decision{Disposition: DispositionAllow, Risk: RiskLow},
+		}
+		ruler := invariantDeliveryRuler{
+			invariantPlugin: invariantPlugin{name: "ruler-obs", port: PortDeliveryRuling},
+			disp:            DispositionHold,
+		}
+		pipeline, err := NewFlow([]Instance{gov, ruler})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		if _, err := pipeline.JudgeCall(ctx, CallPass{Final: invariantCall("call-obs", "write", `{"secret":"arg"}`)}); err != nil {
+			t.Fatalf("JudgeCall: %v", err)
+		}
+		if _, err := pipeline.JudgeDelivery(ctx, delivery); err != nil {
+			t.Fatalf("JudgeDelivery: %v", err)
+		}
+		if !logger.mentions("debug", "plugin face", "port=call->ruling", "face=governor", "plugin=gov-obs", "result=allow", "call=call-obs") {
+			t.Fatalf("debug lines = %v, want governor observation", logger.at("debug"))
+		}
+		if !logger.mentions("debug", "plugin face", "port=delivery->ruling", "face=rule", "plugin=ruler-obs", "result=hold", "session=s-deliv") {
+			t.Fatalf("debug lines = %v, want delivery ruler observation", logger.at("debug"))
+		}
+		for _, line := range logger.at("debug") {
+			if strings.Contains(line, "secret") {
+				t.Fatalf("observation line leaked payload/args: %q", line)
+			}
+		}
+	})
+}

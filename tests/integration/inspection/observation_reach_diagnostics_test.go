@@ -22,11 +22,16 @@ import (
 	"github.com/SpellingDragon/tagent/api/view"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/features/telemetry"
-	"github.com/SpellingDragon/tagent/memory/query"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
+
+// obsFactSink is the narrow post-commit observation target wrapped by obsObserver.
+type obsFactSink interface {
+	Observe(ctx context.Context, evt event.Event) error
+}
 
 // obsObserver captures the facts the observation face receives and forwards
 // them to the observer it wraps, so a delivered fact and a failed observation
@@ -34,7 +39,7 @@ import (
 // of the wire and never a second ledger.
 type obsObserver struct {
 	mu     sync.Mutex
-	inner  plugin.Observer
+	inner  obsFactSink
 	events []event.Event
 	err    error
 }
@@ -63,7 +68,7 @@ func (o *obsObserver) observed() []event.Event {
 	return append([]event.Event(nil), o.events...)
 }
 
-var _ plugin.Observer = (*obsObserver)(nil)
+var _ obsFactSink = (*obsObserver)(nil)
 
 // obsModel is the scripted native model stand-in of these tests: it answers
 // the opening input with one native tool call and everything else with a final
@@ -75,7 +80,14 @@ type obsModel struct {
 // GenerateContent streams the scripted answer of one request.
 func (m *obsModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
 	ch := make(chan *model.Response, 1)
-	if last := req.Messages[len(req.Messages)-1]; last.Content == "hello" {
+	lastContent := ""
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role != model.RoleSystem {
+			lastContent = req.Messages[i].Content
+			break
+		}
+	}
+	if lastContent == "hello" {
 		ch <- obsToolTurn(obsCall("call-1", "echo", `{"x":1}`))
 	} else {
 		ch <- obsFinalTurn("settled")
@@ -158,15 +170,19 @@ const obsToolOutput = "out-a"
 // newObservedRun assembles one runtime through the sole assembly entry beside
 // the telemetry observer under test, over a declaration naming the single
 // agent and the scripted model and echo tool.
-func newObservedRun(t *testing.T, ctx context.Context, observer plugin.Observer) *assembly.Run {
+func newObservedRun(t *testing.T, ctx context.Context, observer *obsObserver) *assembly.Run {
 	t.Helper()
 	decl := &config.Declaration{
 		Entry:  "agent-a",
 		Agents: []config.AgentSpec{{ID: "agent-a", Model: "model-a"}},
 	}
+	options := []assembly.Option{assembly.WithGovernance(obsPassPolicy{})}
+	if observer != nil {
+		options = append(options, assembly.WithTelemetry(observer))
+	}
 	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
 		"agent-a": {Model: &obsModel{name: "model-a"}, Tools: []trpctool.CallableTool{&obsTool{name: "echo"}}},
-	}, assembly.WithGovernance(obsPassPolicy{}), assembly.WithTelemetry(observer))
+	}, options...)
 	if err != nil {
 		t.Fatalf("assemble the observed runtime: %v", err)
 	}

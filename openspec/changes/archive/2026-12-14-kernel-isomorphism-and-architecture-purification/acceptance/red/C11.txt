@@ -1,0 +1,16 @@
+=== RUN   TestRegisteredPersistentBackendsGuaranteeAtomicBatchAndDirSync
+    honest_durability_anchor_test.go:88: docs/storage-durability-positioning.md still contains "rustviking"
+    honest_durability_anchor_test.go:88: docs/storage-durability-positioning.md still contains "不承诺 fsync"
+    honest_durability_anchor_test.go:88: docs/storage-durability-positioning.md still contains "不宣称抗掉电"
+    honest_durability_anchor_test.go:88: docs/storage-durability-positioning.md still contains "不是掉电安全"
+    honest_durability_anchor_test.go:88: docs/storage-durability-positioning.md still contains "无 fsync 旋钮"
+    honest_durability_anchor_test.go:99: examples/wechat-bot/wizard.sh still contains "rustviking"
+    honest_durability_anchor_test.go:99: examples/wechat-bot/wizard.sh still contains "memory.type: file"
+--- FAIL: TestRegisteredPersistentBackendsGuaranteeAtomicBatchAndDirSync (0.92s)
+=== RUN   TestStorageCapabilitiesExcludeRemovedSingleKeyCLIBridge
+    honest_durability_anchor_test.go:109: memory/ledger/rustviking_kv.go still exists
+    honest_durability_anchor_test.go:118: OpenTier("file") = memory: rustviking CLI is not executable: rustviking, want ErrUnknownTier
+--- FAIL: TestStorageCapabilitiesExcludeRemovedSingleKeyCLIBridge (0.61s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/tests/integration/history	2.127s
+FAIL

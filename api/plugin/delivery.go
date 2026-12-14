@@ -24,7 +24,7 @@ type Delivery struct {
 	Target event.Address
 }
 
-// DeliveryRuler is the delivery->disposition port: it renders the one ruling
+// DeliveryRuler is the delivery->ruling port: it renders the one ruling
 // for one outbound delivery before the sending plugin sends it. A hold parks
 // the delivery as a wait: the channel receives nothing until the host approves
 // it, and a refusal discards it with an audit fact.

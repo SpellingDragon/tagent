@@ -3,17 +3,14 @@ package delivery
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -342,51 +339,138 @@ func RecordedRetryAttempt(
 	return highest, nil
 }
 
-// MigrateRetiredRecords scans prior KV delivery records and commits equivalent settlement facts.
-func MigrateRetiredRecords(
-	ctx context.Context,
-	log durable.FactLog,
-	observeSeq func(uint64),
-	writeSettlement func(context.Context, event.Address, string, string, plugin.Delivery, time.Time, map[string]string) error,
-	infof func(string, ...any),
-) error {
-	if log == nil || writeSettlement == nil {
+// SettlementFactOf looks up a delivery settlement fact in live memory or committed storage.
+func (h *host) SettlementFactOf(ctx context.Context, key event.EventID) (event.Event, bool, error) {
+	if h == nil || h.ports == nil || key == "" {
+		return event.Event{}, false, nil
+	}
+	return LookupSettlementFact(ctx, key, h.ports.MissingFactErr(), h.ports.LookupLiveFact, h.ports.LookupCommitted)
+}
+
+func (h *host) settlementFactInSession(ctx context.Context, target event.Address, key event.EventID) (event.Event, bool, error) {
+	if h == nil || h.ports == nil || key == "" {
+		return event.Event{}, false, nil
+	}
+	if !target.IsComplete() {
+		return h.SettlementFactOf(ctx, key)
+	}
+	if evt, held := h.ports.LookupLiveFact(key); held {
+		return evt, true, nil
+	}
+	evt, found, err := h.ports.LookupInSession(ctx, target, key)
+	if err != nil {
+		return event.Event{}, false, err
+	}
+	if found {
+		return evt, true, nil
+	}
+	return h.SettlementFactOf(ctx, key)
+}
+
+// SettlementStateOf resolves the newest committed settlement state for identity.
+func (h *host) SettlementStateOf(ctx context.Context, identity string) (event.Event, string, plugin.Delivery, time.Time, bool, error) {
+	if h == nil || identity == "" {
+		return event.Event{}, "", plugin.Delivery{}, time.Time{}, false, nil
+	}
+	return NewestSettlement(ctx, identity, h.SettlementFactOf)
+}
+
+// SettledOnChain reports whether identity holds a terminal settlement fact on the ledger.
+func (h *host) SettledOnChain(ctx context.Context, identity string) (string, bool, error) {
+	if h == nil || identity == "" {
+		return "", false, nil
+	}
+	return SettledOnChain(ctx, identity, h.SettlementFactOf)
+}
+
+// DeliveryKnown reports whether identity is known in memory or committed settlement storage.
+func (h *host) DeliveryKnown(ctx context.Context, session event.SessionID, identity string) (bool, error) {
+	if _, known := h.StateOf(session, identity); known {
+		return true, nil
+	}
+	_, _, _, _, known, err := h.SettlementStateOf(ctx, identity)
+	return known, err
+}
+
+// WriteDeliverySettlement commits a settlement event unless that exact transition key already exists.
+func (h *host) WriteDeliverySettlement(ctx context.Context, target event.Address, identity, state string, d plugin.Delivery, heldAt time.Time, extra map[string]string) error {
+	if h == nil || h.ports == nil {
 		return nil
 	}
-	records, err := log.Scan(ctx, hostDeliveryPrefix)
+	evt, err := BuildSettlementEvent(target, identity, state, d, heldAt, extra, time.Now())
 	if err != nil {
-		return fmt.Errorf("tagent: read the retired delivery records: %w", err)
+		return err
 	}
-	keys := make([]string, 0, len(records))
-	for key := range records {
-		keys = append(keys, key)
+	h.ports.EnterSessionFence(target)
+	defer h.ports.LeaveSessionFence(target)
+	if _, held, err := h.SettlementFactOf(ctx, evt.Key); err != nil {
+		return err
+	} else if held {
+		h.NoteDeliveryState(target.SessionID, identity, state)
+		return nil
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		var record retiredRecord
-		if err := json.Unmarshal(records[key], &record); err != nil {
-			return fmt.Errorf("tagent: the delivery record %s does not unmarshal: %w", key, err)
-		}
-		state, known := SettlementStateOfRetired(record.Status)
-		if !known {
-			continue
-		}
-		if record.ID == "" {
-			return fmt.Errorf("tagent: the delivery record %s names no identity", key)
-		}
-		if observeSeq != nil {
-			if seq := HeldSeqOf(record.ID); seq > 0 {
-				observeSeq(seq)
-			}
-		}
-		d := plugin.Delivery{Content: record.Content, Lineage: record.Lineage, Target: record.Target}
-		extra := map[string]string{MetaMigrated: key}
-		if err := writeSettlement(ctx, record.Target, record.ID, state, d, record.HeldAt, extra); err != nil {
-			return fmt.Errorf("tagent: the delivery record %s did not migrate: %w", key, err)
-		}
-		if infof != nil {
-			infof("tagent: the retired delivery record %s migrated as %s", record.ID, state)
-		}
+	if _, err := h.ports.CommitToSession(ctx, target, evt); err != nil {
+		return fmt.Errorf("tagent: the delivery settlement of %s (%s) did not commit: %w", identity, state, err)
 	}
+	h.NoteDeliveryState(target.SessionID, identity, state)
 	return nil
+}
+
+func (h *host) writeDeliveryState(ctx context.Context, identity string, d plugin.Delivery, state string, heldAt time.Time) error {
+	return h.WriteDeliverySettlement(ctx, d.Target, identity, state, d, heldAt, nil)
+}
+
+// HoldObligation mints an identity when empty, writes a held settlement record, and parks the delivery.
+func (h *host) HoldObligation(ctx context.Context, obligation string, d plugin.Delivery, state string) (string, error) {
+	if h == nil || h.ports == nil {
+		return "", nil
+	}
+	heldAt := time.Now()
+	id := obligation
+	if id == "" {
+		id = h.MintHeldIdentity()
+	}
+	if err := h.writeDeliveryState(ctx, id, d, state, heldAt); err != nil {
+		return id, err
+	}
+	h.ParkHeld(id, d, heldAt)
+	return id, nil
+}
+
+func (h *host) holdDelivery(ctx context.Context, obligation string, d plugin.Delivery, reason, state string) (string, error) {
+	if h == nil || h.ports == nil {
+		return "", nil
+	}
+	if h.ports.Closed() {
+		h.ports.Warnf("tagent: the held delivery to %s was dropped beside a closed host", d.Target.SessionID)
+		return "", fmt.Errorf("%w: the held delivery to %s", h.ports.ClosedErr(), d.Target.SessionID)
+	}
+	id, err := h.HoldObligation(ctx, obligation, d, state)
+	h.ports.Infof("tagent: the delivery to %s was held as %s: %s", d.Target.SessionID, state, reason)
+	if err != nil {
+		return id, fmt.Errorf("tagent: the hold of %s left no record: %w", id, err)
+	}
+	return id, nil
+}
+
+func (h *host) retireHeadlessDelivery(ctx context.Context, addr event.Address, identity string, d plugin.Delivery) {
+	if err := h.WriteDeliverySettlement(ctx, addr, identity, StateHeadlessRetired, d, time.Time{}, nil); err != nil {
+		h.ports.Warnf("tagent: the owed delivery of %s at the headless address %s was not retired: %v", identity, addr.AgentID, err)
+		return
+	}
+	h.ports.Infof("tagent: the owed delivery of %s at the headless address %s was retired without a send", identity, addr.AgentID)
+}
+
+func (h *host) settleDelivery(ctx context.Context, identity string, d plugin.Delivery) error {
+	if err := h.writeDeliveryState(ctx, identity, d, StateSent, time.Time{}); err != nil {
+		return err
+	}
+	h.DropHeld(d.Target.SessionID, identity)
+	h.CancelRetry(identity)
+	return nil
+}
+
+func (h *host) restoreHeldRecord(ctx context.Context, id string, d plugin.Delivery, heldAt time.Time, state string) error {
+	h.ParkHeld(id, d, heldAt)
+	return h.writeDeliveryState(ctx, id, d, state, heldAt)
 }

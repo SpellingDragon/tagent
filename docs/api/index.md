@@ -30,10 +30,10 @@
 | `github.com/SpellingDragon/tagent/examples/contract/features_telemetry` | [github_com__SpellingDragon__tagent__examples__contract__features_telemetry.md](github_com__SpellingDragon__tagent__examples__contract__features_telemetry.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/memory` | [github_com__SpellingDragon__tagent__examples__contract__memory.md](github_com__SpellingDragon__tagent__examples__contract__memory.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/memory_ledger` | [github_com__SpellingDragon__tagent__examples__contract__memory_ledger.md](github_com__SpellingDragon__tagent__examples__contract__memory_ledger.md) |
-| `github.com/SpellingDragon/tagent/examples/contract/memory_query` | [github_com__SpellingDragon__tagent__examples__contract__memory_query.md](github_com__SpellingDragon__tagent__examples__contract__memory_query.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/memory_replay` | [github_com__SpellingDragon__tagent__examples__contract__memory_replay.md](github_com__SpellingDragon__tagent__examples__contract__memory_replay.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/memory_search` | [github_com__SpellingDragon__tagent__examples__contract__memory_search.md](github_com__SpellingDragon__tagent__examples__contract__memory_search.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/runtime_agent` | [github_com__SpellingDragon__tagent__examples__contract__runtime_agent.md](github_com__SpellingDragon__tagent__examples__contract__runtime_agent.md) |
+| `github.com/SpellingDragon/tagent/examples/contract/runtime_query` | [github_com__SpellingDragon__tagent__examples__contract__runtime_query.md](github_com__SpellingDragon__tagent__examples__contract__runtime_query.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/runtime_state` | [github_com__SpellingDragon__tagent__examples__contract__runtime_state.md](github_com__SpellingDragon__tagent__examples__contract__runtime_state.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/runtime_task` | [github_com__SpellingDragon__tagent__examples__contract__runtime_task.md](github_com__SpellingDragon__tagent__examples__contract__runtime_task.md) |
 | `github.com/SpellingDragon/tagent/examples/contract/runtime_task_approval` | [github_com__SpellingDragon__tagent__examples__contract__runtime_task_approval.md](github_com__SpellingDragon__tagent__examples__contract__runtime_task_approval.md) |
@@ -52,13 +52,13 @@
 | `github.com/SpellingDragon/tagent/memory` | [github_com__SpellingDragon__tagent__memory.md](github_com__SpellingDragon__tagent__memory.md) |
 | `github.com/SpellingDragon/tagent/memory/embedder` | [github_com__SpellingDragon__tagent__memory__embedder.md](github_com__SpellingDragon__tagent__memory__embedder.md) |
 | `github.com/SpellingDragon/tagent/memory/ledger` | [github_com__SpellingDragon__tagent__memory__ledger.md](github_com__SpellingDragon__tagent__memory__ledger.md) |
-| `github.com/SpellingDragon/tagent/memory/query` | [github_com__SpellingDragon__tagent__memory__query.md](github_com__SpellingDragon__tagent__memory__query.md) |
 | `github.com/SpellingDragon/tagent/memory/replay` | [github_com__SpellingDragon__tagent__memory__replay.md](github_com__SpellingDragon__tagent__memory__replay.md) |
 | `github.com/SpellingDragon/tagent/memory/search` | [github_com__SpellingDragon__tagent__memory__search.md](github_com__SpellingDragon__tagent__memory__search.md) |
 | `github.com/SpellingDragon/tagent/runtime/agent` | [github_com__SpellingDragon__tagent__runtime__agent.md](github_com__SpellingDragon__tagent__runtime__agent.md) |
 | `github.com/SpellingDragon/tagent/runtime/checkpoint` | [github_com__SpellingDragon__tagent__runtime__checkpoint.md](github_com__SpellingDragon__tagent__runtime__checkpoint.md) |
 | `github.com/SpellingDragon/tagent/runtime/compress` | [github_com__SpellingDragon__tagent__runtime__compress.md](github_com__SpellingDragon__tagent__runtime__compress.md) |
 | `github.com/SpellingDragon/tagent/runtime/delivery` | [github_com__SpellingDragon__tagent__runtime__delivery.md](github_com__SpellingDragon__tagent__runtime__delivery.md) |
+| `github.com/SpellingDragon/tagent/runtime/query` | [github_com__SpellingDragon__tagent__runtime__query.md](github_com__SpellingDragon__tagent__runtime__query.md) |
 | `github.com/SpellingDragon/tagent/runtime/state` | [github_com__SpellingDragon__tagent__runtime__state.md](github_com__SpellingDragon__tagent__runtime__state.md) |
 | `github.com/SpellingDragon/tagent/runtime/task` | [github_com__SpellingDragon__tagent__runtime__task.md](github_com__SpellingDragon__tagent__runtime__task.md) |
 | `github.com/SpellingDragon/tagent/runtime/task/approval` | [github_com__SpellingDragon__tagent__runtime__task__approval.md](github_com__SpellingDragon__tagent__runtime__task__approval.md) |

@@ -24,13 +24,12 @@ import (
 	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
-	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/cli"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/features/rl"
-	"github.com/SpellingDragon/tagent/memory/query"
 	"github.com/SpellingDragon/tagent/runtime/agent"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
@@ -62,9 +61,6 @@ type visibilityObserver struct {
 	seen int
 }
 
-// The observation face plugs into the assembly through the runtime's own port.
-var _ plugin.Observer = (*visibilityObserver)(nil)
-
 // Observe counts one committed fact handed over unchanged.
 func (o *visibilityObserver) Observe(context.Context, event.Event) error {
 	o.mu.Lock()
@@ -88,7 +84,14 @@ func (o *visibilityObserver) observed() int {
 func visibilityRun(t *testing.T, ctx context.Context, opts ...assembly.Option) (*assembly.Run, *entryTool) {
 	t.Helper()
 	provider := &entryModel{name: "model-a", answer: func(req *model.Request) *model.Response {
-		if last := req.Messages[len(req.Messages)-1]; last.Content == "hello" {
+		lastContent := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role != model.RoleSystem {
+				lastContent = req.Messages[i].Content
+				break
+			}
+		}
+		if lastContent == "hello" {
 			return visibilityNamed(entryToolTurn(entryCall("call-1", "echo", `{"x":1}`)))
 		}
 		return visibilityNamed(entryFinalTurn("settled"))

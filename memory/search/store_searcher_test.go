@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
@@ -20,10 +21,12 @@ type tuningSource struct {
 	refs     []memory.EventReference
 	keyword  *int
 	partless *int
+	calls    int
 	texts    map[event.EventID]string
 }
 
 func (s *tuningSource) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
+	s.calls++
 	limit := opts.Limit
 	if opts.Keyword == "" {
 		if s.partless != nil {
@@ -117,14 +120,27 @@ func TestRetrievalTuningDerived(t *testing.T) {
 		t.Fatalf("fusion = %#v, want the reciprocal rank fusion under the canonical constant %d", searcher.fusion, RRFRankConstant)
 	}
 
-	if _, err := searcher.Search(ctx, Query{Text: "x", Partitions: []string{"p"}, Limit: 5}); err != nil {
+	keywordLimit = -1
+	vectorLimit = -1
+	hybridRes, err := searcher.Search(ctx, Query{Text: "x", Partitions: []string{"p"}, Limit: 25})
+	if err != nil {
 		t.Fatalf("search under the derived bounds: %v", err)
 	}
-	if keywordLimit != DefaultLimit {
-		t.Fatalf("keyword leg read under limit %d, want the mechanism bound %d", keywordLimit, DefaultLimit)
+	if source.calls != 1 {
+		t.Fatalf("hybrid QueryEvents call count = %d, want 1 single-pass scan", source.calls)
 	}
-	if vectorLimit != 0 {
-		t.Fatalf("vector leg pre-truncated the candidates at %d, want the whole candidate set read and cut after the scoring", vectorLimit)
+	if vectorLimit != 0 || keywordLimit != -1 {
+		t.Fatalf("hybrid single-pass limits = (partless=%d, keyword=%d), want partless=0 without duplicate keyword QueryEvents", vectorLimit, keywordLimit)
+	}
+	if len(hybridRes.Refs) != DefaultLimit {
+		t.Fatalf("hybrid result count = %d, want vectorTopK cap %d", len(hybridRes.Refs), DefaultLimit)
+	}
+
+	if _, err := searcher.Search(ctx, Query{Text: "x", Partitions: []string{"p"}, Strategy: StrategyKeywordOnly, Limit: 5}); err != nil {
+		t.Fatalf("keyword-only search under derived bounds: %v", err)
+	}
+	if keywordLimit != DefaultLimit {
+		t.Fatalf("keyword-only leg read under limit %d, want the mechanism bound %d", keywordLimit, DefaultLimit)
 	}
 }
 
@@ -275,4 +291,122 @@ func rankOf(refs []ledger.OriginalRef, ref ledger.OriginalRef) int {
 		}
 	}
 	return len(refs)
+}
+
+type failingOnTextEmbedder struct {
+	failText string
+	calls    map[string]int
+}
+
+func (e *failingOnTextEmbedder) Embed(_ context.Context, text string) ([]float32, error) {
+	e.calls[text]++
+	if text == e.failText {
+		return nil, errors.New("candidate embed unavailable")
+	}
+	return []float32{1, float32(len(text)%7) * 0.1}, nil
+}
+
+// TestStoreSearcherBoundedLRUConfigurableCapacityAndReloadParity checks configurable LRU bounds, eviction, reload ranking parity and failure isolation.
+// 契约: docs/wiki/memory/memory-architecture.md#read-paths
+func TestStoreSearcherBoundedLRUConfigurableCapacityAndReloadParity(t *testing.T) {
+	ctx := context.Background()
+	src := newCountingQuerySource()
+	src.add("e1", "p1", 100, "topic alpha")
+	src.add("e2", "p1", 200, "topic beta")
+	src.add("e3", "p1", 300, "topic gamma")
+
+	emb := &deterministicEmbedder{calls: map[string]int{}}
+	searcher := NewStoreSearcher(src, emb)
+	searcher.setMaxCachedVectors(2)
+
+	baselineEmb := &deterministicEmbedder{calls: map[string]int{}}
+	baseline := NewStoreSearcher(src, baselineEmb)
+	wantOrder, err := baseline.Search(ctx, Query{Text: "topic", Partitions: []string{"p1"}, Strategy: StrategyHybrid, Limit: 10})
+	if err != nil {
+		t.Fatalf("baseline Search error: %v", err)
+	}
+
+	for _, ts := range []int64{100, 200} {
+		if _, err := searcher.Search(ctx, Query{
+			Text:       "topic",
+			Partitions: []string{"p1"},
+			Since:      time.UnixMilli(ts),
+			Until:      time.UnixMilli(ts),
+			Strategy:   StrategyHybrid,
+			Limit:      5,
+		}); err != nil {
+			t.Fatalf("seed Search(%d): %v", ts, err)
+		}
+	}
+	if _, err := searcher.Search(ctx, Query{
+		Text:       "topic",
+		Partitions: []string{"p1"},
+		Since:      time.UnixMilli(100),
+		Until:      time.UnixMilli(100),
+		Strategy:   StrategyHybrid,
+		Limit:      5,
+	}); err != nil {
+		t.Fatalf("refresh e1: %v", err)
+	}
+	if _, err := searcher.Search(ctx, Query{
+		Text:       "topic",
+		Partitions: []string{"p1"},
+		Since:      time.UnixMilli(300),
+		Until:      time.UnixMilli(300),
+		Strategy:   StrategyHybrid,
+		Limit:      5,
+	}); err != nil {
+		t.Fatalf("insert e3: %v", err)
+	}
+	if got := cachedVectorCount(t, searcher); got != 2 {
+		t.Fatalf("cachedVectorCount after overflow = %d, want 2", got)
+	}
+	if got := emb.count("topic alpha"); got != 1 {
+		t.Fatalf("e1 embed count = %d, want 1 (kept hot)", got)
+	}
+	if _, err := searcher.Search(ctx, Query{
+		Text:       "topic",
+		Partitions: []string{"p1"},
+		Since:      time.UnixMilli(200),
+		Until:      time.UnixMilli(200),
+		Strategy:   StrategyHybrid,
+		Limit:      5,
+	}); err != nil {
+		t.Fatalf("recheck evicted e2: %v", err)
+	}
+	if got := emb.count("topic beta"); got != 2 {
+		t.Fatalf("e2 embed count = %d, want 2 (evicted then recomputed)", got)
+	}
+
+	searcher.setMaxCachedVectors(1)
+	if got := cachedVectorCount(t, searcher); got != 1 {
+		t.Fatalf("cachedVectorCount after shrink to 1 = %d, want 1", got)
+	}
+	searcher.setMaxCachedVectors(0)
+	if searcher.vectors.maxEntries != defaultMaxCachedVectors {
+		t.Fatalf("maxEntries after non-positive reset = %d, want %d", searcher.vectors.maxEntries, defaultMaxCachedVectors)
+	}
+	gotOrder, err := searcher.Search(ctx, Query{Text: "topic", Partitions: []string{"p1"}, Strategy: StrategyHybrid, Limit: 10})
+	if err != nil {
+		t.Fatalf("reloaded Search error: %v", err)
+	}
+	if !reflect.DeepEqual(keysOf(gotOrder.Refs), keysOf(wantOrder.Refs)) {
+		t.Fatalf("eviction-reloaded order = %v, want %v", keysOf(gotOrder.Refs), keysOf(wantOrder.Refs))
+	}
+
+	failSrc := newCountingQuerySource()
+	failSrc.add("e-ok", "p1", 10, "needle keep")
+	failSrc.add("e-fail", "p1", 20, "needle bad")
+	failEmb := &failingOnTextEmbedder{failText: "needle bad", calls: map[string]int{}}
+	failSearcher := NewStoreSearcher(failSrc, failEmb)
+	failRes, err := failSearcher.Search(ctx, Query{Text: "needle", Partitions: []string{"p1"}, Strategy: StrategyHybrid, Limit: 10})
+	if err != nil {
+		t.Fatalf("Search with partial candidate embed failure: %v", err)
+	}
+	if !carriesKey(failRes.Refs, "e-fail") || !carriesKey(failRes.Refs, "e-ok") {
+		t.Fatalf("partial embed failure refs = %v, want both keyword hit e-fail and e-ok", keysOf(failRes.Refs))
+	}
+	if got := cachedVectorCount(t, failSearcher); got != 1 {
+		t.Fatalf("cachedVectorCount after one candidate failure = %d, want 1", got)
+	}
 }

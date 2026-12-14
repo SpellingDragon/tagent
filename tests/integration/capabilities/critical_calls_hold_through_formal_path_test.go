@@ -12,7 +12,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/features/evolution/governance"
-	"github.com/SpellingDragon/tagent/memory/query"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 
@@ -72,7 +72,9 @@ func TestCriticalCallsHoldThroughFormalPath(t *testing.T) {
 					"critical_plain": plugin.RiskCritical,
 				}}},
 			},
-		}, assembly.WithGovernance(passPolicy{}), assembly.WithPolicy(recorder))
+		}, assembly.WithGovernance(passPolicy{}), assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{recorder}, nil
+		}))
 		if err != nil {
 			t.Fatalf("assemble the approval runtime: %v", err)
 		}
@@ -204,7 +206,9 @@ func TestCriticalCallsHoldThroughFormalPath(t *testing.T) {
 					"danger_tool": plugin.RiskHigh,
 				}}},
 			},
-		}, assembly.WithGovernance(passPolicy{}), assembly.WithPolicy(recorder))
+		}, assembly.WithGovernance(passPolicy{}), assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{recorder}, nil
+		}))
 		if err != nil {
 			t.Fatalf("assemble the refusal runtime: %v", err)
 		}
@@ -310,7 +314,9 @@ func TestCriticalCallsHoldThroughFormalPath(t *testing.T) {
 					"critical_tool": plugin.RiskCritical,
 				}}},
 			},
-		}, assembly.WithGovernance(passPolicy{}), assembly.WithPolicy(recorder))
+		}, assembly.WithGovernance(passPolicy{}), assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{recorder}, nil
+		}))
 		if err != nil {
 			t.Fatalf("assemble the approved runtime: %v", err)
 		}
@@ -436,6 +442,14 @@ type rulingRecorder struct {
 
 	mu    sync.Mutex
 	drawn []recordedRuling
+}
+
+// Name returns the stable plugin name of the ruling recorder.
+func (r *rulingRecorder) Name() string { return "ruling-recorder" }
+
+// Material declares the call->ruling port the ruling recorder serves.
+func (r *rulingRecorder) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
 }
 
 // Judge keeps the ruling and delegates to the wrapped policy.

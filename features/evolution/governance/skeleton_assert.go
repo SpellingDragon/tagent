@@ -19,6 +19,8 @@ var (
 
 	_ func(*Policy) string = (*Policy).Name
 
+	_ func(*Policy) plugin.Material = (*Policy).Material
+
 	_ func(*Policy, plugin.CallPass) (plugin.Decision, error) = (*Policy).Judge
 
 	_ func(*Policy) bool = (*Policy).Active

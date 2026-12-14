@@ -30,7 +30,7 @@ func TestChainExporterProducesSamples(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	run := formalRun(t, ctx, &collector{}, func(req *model.Request) *model.Response {
-		last := req.Messages[len(req.Messages)-1]
+		last := lastConversationMessage(req.Messages)
 		return learnFinalTurn("answer to " + last.Content)
 	})
 	var _ rl.FactReader = run.DurableFactReader()

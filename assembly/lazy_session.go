@@ -27,18 +27,7 @@ func (r *Run) discoverBootCuts(ctx context.Context, tier *ledger.Tier) ([]sessio
 		ctx,
 		tier,
 		func(dormant map[string]bool, active []string, byPart map[int]map[event.SessionID]string) {
-			slotRanges := map[anchorSlot]string{}
-			for partition, sessions := range byPart {
-				for session, rangeKey := range sessions {
-					slotRanges[anchorSlot{partition: partition, session: session}] = rangeKey
-				}
-			}
-			r.mu.Lock()
-			r.bootFilterActive = true
-			r.dormantRanges = dormant
-			r.activeBootRanges = active
-			r.slotRangeKeys = slotRanges
-			r.mu.Unlock()
+			r.flight.fence().ActivateBootFilter(dormant, active, byPart)
 		},
 		func(partition int, session event.SessionID, key event.EventID, seq int64, rangeKey string) {
 			slot := anchorSlot{partition: partition, session: session}
@@ -59,15 +48,7 @@ func (r *Run) hasBootFilter() bool {
 	if r == nil {
 		return false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.bootFilterActive
-}
-
-// isDormantRangeLocked reports whether rangeKey is currently an unopened dormant
-// session range under r.mu.
-func (r *Run) isDormantRangeLocked(rangeKey string) bool {
-	return r != nil && r.dormantRanges != nil && r.dormantRanges[rangeKey]
+	return r.flight.fence().HasBootFilter()
 }
 
 // isDormantSession reports whether addr still stands in the unopened dormant set.
@@ -75,34 +56,24 @@ func (r *Run) isDormantSession(addr event.Address) bool {
 	if r == nil || !addr.IsComplete() {
 		return false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.dormantSeeds != nil {
-		if _, ok := r.dormantSeeds[addr]; ok {
-			return true
-		}
-	}
-	return r.isDormantRangeLocked(ledger.SessionRangeKey(addr))
+	return r.flight.fence().IsDormantSession(addr, ledger.SessionRangeKey(addr))
 }
 
 // bootActiveRangesSnapshot copies the active non-dormant session range list.
 func (r *Run) bootActiveRangesSnapshot() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]string(nil), r.activeBootRanges...)
+	if r == nil {
+		return nil
+	}
+	return r.flight.fence().BootActiveRanges()
 }
 
 // dormantAddressesSnapshot returns all currently dormant session addresses in
 // canonical address order.
 func (r *Run) dormantAddressesSnapshot() []event.Address {
-	r.mu.Lock()
-	var addrs []event.Address
-	for addr := range r.dormantSeeds {
-		addrs = append(addrs, addr)
+	if r == nil {
+		return nil
 	}
-	r.mu.Unlock()
-	sortAddresses(addrs)
-	return addrs
+	return r.flight.fence().DormantAddresses()
 }
 
 // noteSlotRange records the storage range key backing one partition+session slot.
@@ -110,12 +81,7 @@ func (r *Run) noteSlotRange(slot anchorSlot, rangeKey string) {
 	if r == nil || rangeKey == "" || slot.session == "" {
 		return
 	}
-	r.mu.Lock()
-	if r.slotRangeKeys == nil {
-		r.slotRangeKeys = map[anchorSlot]string{}
-	}
-	r.slotRangeKeys[slot] = rangeKey
-	r.mu.Unlock()
+	r.flight.fence().NoteSlotRange(slot.partition, slot.session, rangeKey)
 }
 
 // rangeKeyOfSlot resolves the known storage range key of one partition+session slot.
@@ -123,10 +89,7 @@ func (r *Run) rangeKeyOfSlot(slot anchorSlot) (string, bool) {
 	if r == nil || slot.session == "" {
 		return "", false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	key, ok := r.slotRangeKeys[slot]
-	return key, ok && key != ""
+	return r.flight.fence().RangeKeyOfSlot(slot.partition, slot.session)
 }
 
 // getBootSlotEvent reads one committed event inside the known range of slot without
@@ -184,16 +147,7 @@ func (r *Run) ensureSessionAddressRestored(ctx context.Context, addr event.Addre
 	if addr.AgentID != "" {
 		return r.ensureSessionRestored(ctx, addr)
 	}
-	r.mu.Lock()
-	var targets []event.Address
-	for candidate := range r.dormantSeeds {
-		if candidate.SessionID == addr.SessionID {
-			targets = append(targets, candidate)
-		}
-	}
-	r.mu.Unlock()
-	sortAddresses(targets)
-	for _, target := range targets {
+	for _, target := range r.flight.fence().MatchingDormantAddresses(addr.SessionID) {
 		if err := r.ensureSessionRestored(ctx, target); err != nil {
 			return err
 		}
@@ -208,50 +162,32 @@ func (r *Run) ensureSessionRestored(ctx context.Context, addr event.Address) err
 		return nil
 	}
 	rangeKey := ledger.SessionRangeKey(addr)
-	r.mu.Lock()
-	if wait, inflight := r.wakingSessions[addr]; inflight {
-		r.mu.Unlock()
+	inflight, wait, needWake, maxTokens, hasSeed, entries := r.flight.fence().BeginWake(addr, rangeKey)
+	if inflight {
 		select {
 		case <-wait:
-			r.mu.Lock()
-			err := r.wakeErrors[addr]
-			r.mu.Unlock()
-			return err
+			return r.flight.fence().WakeError(addr)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	seedChain, hasSeed := r.dormantSeeds[addr]
-	isDormant := r.isDormantRangeLocked(rangeKey)
-	tier := r.tier
-	if !hasSeed && !isDormant {
-		r.mu.Unlock()
+	if !needWake {
 		return nil
 	}
-	if r.wakingSessions == nil {
-		r.wakingSessions = map[event.Address]chan struct{}{}
+	var seedChain *restoredChain
+	if hasSeed {
+		surv := make([]anchorEntry, len(entries))
+		for i, e := range entries {
+			surv[i] = anchorEntry{Key: e.Key, Type: e.Type, Summary: e.Summary, Content: e.Content, Time: e.Time.UnixMilli()}
+		}
+		seedChain = &restoredChain{maxTokens: maxTokens, survivors: surv}
 	}
-	if r.wakeErrors == nil {
-		r.wakeErrors = map[event.Address]error{}
-	}
-	done := make(chan struct{})
-	r.wakingSessions[addr] = done
-	delete(r.wakeErrors, addr)
+	r.mu.Lock()
+	tier := r.tier
 	r.mu.Unlock()
 
 	wakeErr := r.hydrateDormantSession(ctx, tier, addr, rangeKey, seedChain)
-
-	r.mu.Lock()
-	if wakeErr == nil {
-		delete(r.dormantSeeds, addr)
-		delete(r.dormantRanges, rangeKey)
-		delete(r.wakeErrors, addr)
-	} else {
-		r.wakeErrors[addr] = wakeErr
-	}
-	delete(r.wakingSessions, addr)
-	close(done)
-	r.mu.Unlock()
+	r.flight.fence().EndWake(addr, rangeKey, wakeErr)
 	return wakeErr
 }
 

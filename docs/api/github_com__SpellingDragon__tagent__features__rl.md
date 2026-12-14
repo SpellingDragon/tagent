@@ -460,6 +460,10 @@ func WriteSamples(w io.Writer, samples []SFTSample) error
     in the order they were assembled. An empty sample set writes nothing,
     and a write that fails is reported by name rather than counted as written.
 
+func NewLeaseRuntime(recorder Recorder, capture Capture) *leaseRuntime
+    NewLeaseRuntime returns the RL runtime state holder of one assembly for
+    trajectory sampling, per-agent model leases, publications and commit losses.
+
 TYPES
 
 type AnnexRecord struct {

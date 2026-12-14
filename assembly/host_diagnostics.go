@@ -22,7 +22,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/features/rl"
-	"github.com/SpellingDragon/tagent/memory/query"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
@@ -300,9 +300,10 @@ func (r *Run) reflectionFace(ctx context.Context, open bool) DiagnosticReflectio
 // counted and the attribution of a mounted feedback face.
 func (r *Run) trainingFace(open bool) DiagnosticTraining {
 	losses := r.RecordingLosses()
+	recorderWired := r.hasRecorder()
 	reading := DiagnosticTraining{
-		Face:      diagnosticFace(SubsystemTraining, open, r.recorder != nil, reasonNoRecorder),
-		Recorder:  r.recorder != nil,
+		Face:      diagnosticFace(SubsystemTraining, open, recorderWired, reasonNoRecorder),
+		Recorder:  recorderWired,
 		Snapshots: len(r.RequestSnapshots()),
 		Losses:    make([]DiagnosticRecordingLoss, 0, len(losses)),
 	}

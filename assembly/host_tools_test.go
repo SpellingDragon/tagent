@@ -2,6 +2,7 @@ package assembly
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,12 +14,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/task"
 	tagentexec "github.com/SpellingDragon/tagent/tool/exec"
 	"github.com/SpellingDragon/tagent/tool/subagent"
 
+	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -1353,4 +1358,525 @@ func TestExecutionIsolationSurvivesSessionRestart(t *testing.T) {
 func fixtureDirName(t *testing.T) string {
 	t.Helper()
 	return filepath.Base(t.TempDir())
+}
+
+// TestSubagentPipelineIsomorphismAndIdempotentWrap checks subagent wrapping idempotence and pipeline hooks.
+// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
+func TestSubagentPipelineIsomorphismAndIdempotentWrap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("surface wrapping is idempotent across repeated binds", func(t *testing.T) {
+		probe := &isomorphismProbeTool{}
+		decl := &config.Declaration{
+			Entry: "caller",
+			Agents: []config.AgentSpec{{
+				ID:    "caller",
+				Model: "model-caller",
+				Tools: []config.ToolRef{{Name: "probe"}, {Name: subagent.CallSubagentRef}},
+			}},
+		}
+		natives := map[event.AgentID]NativeAgent{
+			"caller": {
+				Model: &isomorphismModel{name: "model-caller"},
+				Tools: []trpctool.CallableTool{probe},
+			},
+		}
+		run, err := Assemble(ctx, decl, natives, WithGovernance(snapshotTestGovernance{}))
+		if err != nil {
+			t.Fatalf("Assemble failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+		})
+
+		run.mu.Lock()
+		beforeHolds := len(run.holds)
+		run.mu.Unlock()
+
+		spec := specOfLocked(decl, "caller")
+		builder := run.surfaceBuilder(natives, spec, []trpctool.Tool{probe})
+		run.mu.Lock()
+		afterCreateHolds := len(run.holds)
+		run.mu.Unlock()
+		if afterCreateHolds != beforeHolds+1 {
+			t.Fatalf("holds after surfaceBuilder = %d, want %d", afterCreateHolds, beforeHolds+1)
+		}
+
+		asm := &subagent.Assembly{Definition: subagent.Definition{Name: "worker", Model: "model-caller", Tools: []string{"probe"}}}
+		b1, err := builder.Bind(ctx, asm)
+		if err != nil {
+			t.Fatalf("first Bind failed: %v", err)
+		}
+		b2, err := builder.Bind(ctx, asm)
+		if err != nil {
+			t.Fatalf("second Bind failed: %v", err)
+		}
+		run.mu.Lock()
+		afterBindHolds := len(run.holds)
+		run.mu.Unlock()
+		if afterBindHolds != afterCreateHolds {
+			t.Fatalf("holds grew across repeated Bind calls: got %d, want %d", afterBindHolds, afterCreateHolds)
+		}
+		gate1, ok := b1.Tools[0].(*admissionGate)
+		if !ok {
+			t.Fatalf("bound tool = %T, want *admissionGate", b1.Tools[0])
+		}
+		gate2, ok := b2.Tools[0].(*admissionGate)
+		if !ok || gate1 != gate2 {
+			t.Fatalf("repeated Bind returned distinct wrapper (%p vs %p), want reused *admissionGate", gate1, gate2)
+		}
+		if run.admitSurfaceTool(gate1) != gate1 {
+			t.Fatal("admitSurfaceTool double-wrapped an existing *admissionGate")
+		}
+		run.mu.Lock()
+		afterIdempotentHolds := len(run.holds)
+		run.mu.Unlock()
+		if afterIdempotentHolds != afterCreateHolds {
+			t.Fatalf("admitSurfaceTool grew holds on already-wrapped tool: got %d, want %d", afterIdempotentHolds, afterCreateHolds)
+		}
+	})
+
+	t.Run("call_subagent runs Before and JudgeCall and reuses holds across rounds", func(t *testing.T) {
+		probe := &isomorphismProbeTool{}
+		recorder := &isomorphismPipelineRecorder{}
+		decl := &config.Declaration{
+			Entry: "caller",
+			Agents: []config.AgentSpec{{
+				ID:    "caller",
+				Model: "model-caller",
+				Tools: []config.ToolRef{{Name: "probe"}, {Name: subagent.CallSubagentRef}},
+			}},
+		}
+		provider := &isomorphismModel{name: "model-caller"}
+		run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+			"caller": {
+				Model: provider,
+				Tools: []trpctool.CallableTool{probe},
+			},
+		}, WithGovernance(snapshotTestGovernance{}), WithPlugins(func(*Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{
+				&isomorphismTransformPlugin{rec: recorder},
+				&isomorphismRiskPlugin{rec: recorder},
+				&isomorphismGovernorPlugin{rec: recorder},
+				&isomorphismObserverPlugin{rec: recorder},
+			}, nil
+		}))
+		if err != nil {
+			t.Fatalf("Assemble failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(time.Second)})
+		})
+
+		run.mu.Lock()
+		initialHolds := len(run.holds)
+		run.mu.Unlock()
+
+		for round := 1; round <= 2; round++ {
+			turn, err := run.Invoke(ctx, InvokeRequest{
+				InvocationID: event.InvocationID(fmt.Sprintf("inv-iso-%d", round)),
+				Address:      event.Address{AgentID: "caller", SessionID: event.SessionID(fmt.Sprintf("session-iso-%d", round))},
+				Input:        []model.Message{{Role: model.RoleUser, Content: "delegate probe"}},
+			})
+			if err != nil {
+				t.Fatalf("Invoke round %d failed: %v", round, err)
+			}
+			if turn.Terminal != model.KindCompleted {
+				t.Fatalf("round %d terminal = %v, want completed", round, turn.Terminal)
+			}
+		}
+
+		deadline := time.Now().Add(10 * time.Second)
+		for provider.subagentCompletions() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if provider.subagentCompletions() < 2 {
+			t.Fatalf("subagent completions = %d, want 2", provider.subagentCompletions())
+		}
+
+		run.mu.Lock()
+		afterRoundsHolds := len(run.holds)
+		run.mu.Unlock()
+		if afterRoundsHolds != initialHolds {
+			t.Fatalf("holds grew across multi-round call_subagent invocations: got %d, want %d", afterRoundsHolds, initialHolds)
+		}
+
+		if probe.called() != 0 {
+			t.Fatalf("probe executed %d times despite Governor denial, want 0", probe.called())
+		}
+		if !recorder.sawTransformFor("probe") {
+			t.Fatalf("PortCallTransform did not run Before pass for subagent probe call; transformed=%v risk=%v",
+				recorder.transformedTools, recorder.riskTools)
+		}
+		if !recorder.sawRiskFor("probe") {
+			t.Fatal("RiskAssessor did not run Before pass for subagent probe call")
+		}
+		if !recorder.sawDeniedHighTransformed("probe") {
+			t.Fatal("Governor JudgeCall did not observe transformed args and RiskHigh from Before pass")
+		}
+	})
+
+	t.Run("declared agent target runs Before, JudgeCall, and After on the subagent turn", func(t *testing.T) {
+		probe := &isomorphismProbeTool{}
+		recorder := &isomorphismPipelineRecorder{}
+		decl := &config.Declaration{
+			Entry: "caller",
+			Agents: []config.AgentSpec{
+				{
+					ID:    "caller",
+					Model: "model-caller",
+					Tools: []config.ToolRef{{Name: "worker", Params: map[string]string{subagent.ParamAgent: "worker"}}},
+				},
+				{
+					ID:    "worker",
+					Model: "model-worker",
+					Tools: []config.ToolRef{{Name: "probe"}},
+				},
+			},
+		}
+		workerModel := &isomorphismModel{name: "model-worker"}
+		run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+			"caller": {Model: &isomorphismTargetCallerModel{}},
+			"worker": {Model: workerModel, Tools: []trpctool.CallableTool{probe}},
+		}, WithGovernance(snapshotTestGovernance{}), WithPlugins(func(*Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{
+				&isomorphismTransformPlugin{rec: recorder},
+				&isomorphismRiskPlugin{rec: recorder},
+				&isomorphismGovernorPlugin{rec: recorder},
+				&isomorphismObserverPlugin{rec: recorder},
+			}, nil
+		}))
+		if err != nil {
+			t.Fatalf("Assemble failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(time.Second)})
+		})
+
+		turn, err := run.Invoke(ctx, InvokeRequest{
+			InvocationID: "inv-iso-target",
+			Address:      event.Address{AgentID: "caller", SessionID: "session-iso-target"},
+			Input:        []model.Message{{Role: model.RoleUser, Content: "delegate target probe"}},
+		})
+		if err != nil {
+			t.Fatalf("Invoke failed: %v", err)
+		}
+		if turn.Terminal != model.KindCompleted {
+			t.Fatalf("turn terminal = %v, want completed", turn.Terminal)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for (workerModel.subagentCompletions() < 1 || !recorder.sawSubagentAfter(ctx, run)) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if workerModel.subagentCompletions() < 1 {
+			t.Fatalf("worker subagent completions = %d, want >= 1", workerModel.subagentCompletions())
+		}
+		if probe.called() != 0 {
+			t.Fatalf("probe executed %d times despite Governor denial, want 0", probe.called())
+		}
+		if !recorder.sawTransformFor("probe") {
+			t.Fatal("PortCallTransform did not run Before pass for target subagent probe call")
+		}
+		if !recorder.sawRiskFor("probe") {
+			t.Fatal("RiskAssessor did not run Before pass for target subagent probe call")
+		}
+		if !recorder.sawDeniedHighTransformed("probe") {
+			t.Fatal("Governor JudgeCall did not observe transformed args and RiskHigh from Before pass")
+		}
+		if !recorder.sawSubagentAfter(ctx, run) {
+			t.Fatal("PortFactObservation did not observe committed facts on target subagent execution site")
+		}
+	})
+}
+
+type isomorphismProbeTool struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *isomorphismProbeTool) Declaration() *trpctool.Declaration {
+	return &trpctool.Declaration{Name: "probe", Description: "probe tool"}
+}
+
+func (p *isomorphismProbeTool) Call(context.Context, []byte) (any, error) {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	return "probe-ran", nil
+}
+
+func (p *isomorphismProbeTool) called() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+type isomorphismModel struct {
+	name         string
+	mu           sync.Mutex
+	reqs         []trpcmodel.Request
+	subagentDone int
+}
+
+func (m *isomorphismModel) Info() trpcmodel.Info { return trpcmodel.Info{Name: m.name} }
+
+func (m *isomorphismModel) subagentCompletions() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.subagentDone
+}
+
+func (m *isomorphismModel) GenerateContent(_ context.Context, req *trpcmodel.Request) (<-chan *trpcmodel.Response, error) {
+	m.mu.Lock()
+	m.reqs = append(m.reqs, *req)
+	m.mu.Unlock()
+
+	isSubagent := false
+	hasToolResult := false
+	for _, msg := range req.Messages {
+		if strings.Contains(msg.Content, "subagent-iso-instruction") {
+			isSubagent = true
+		}
+		if msg.Role == trpcmodel.RoleTool {
+			hasToolResult = true
+		}
+	}
+
+	var resp *trpcmodel.Response
+	if isSubagent {
+		if !hasToolResult {
+			resp = &trpcmodel.Response{
+				Done: true,
+				Choices: []trpcmodel.Choice{{Message: trpcmodel.Message{
+					Role: trpcmodel.RoleAssistant,
+					ToolCalls: []trpcmodel.ToolCall{{
+						ID:   "call-sub-probe",
+						Type: "function",
+						Function: trpcmodel.FunctionDefinitionParam{
+							Name:      "probe",
+							Arguments: []byte(`{"raw":true}`),
+						},
+					}},
+				}}},
+			}
+		} else {
+			m.mu.Lock()
+			m.subagentDone++
+			m.mu.Unlock()
+			resp = &trpcmodel.Response{
+				Done:    true,
+				Choices: []trpcmodel.Choice{{Message: trpcmodel.NewAssistantMessage("subagent-done")}},
+			}
+		}
+	} else if !hasToolResult {
+		args, _ := json.Marshal(map[string]any{
+			"name":   "ad-hoc-worker",
+			"model":  "model-caller",
+			"prompt": "subagent-iso-instruction",
+			"tools":  []string{"probe"},
+			"input":  "run probe",
+		})
+		resp = &trpcmodel.Response{
+			Done: true,
+			Choices: []trpcmodel.Choice{{Message: trpcmodel.Message{
+				Role: trpcmodel.RoleAssistant,
+				ToolCalls: []trpcmodel.ToolCall{{
+					ID:   "call-delegate-probe",
+					Type: "function",
+					Function: trpcmodel.FunctionDefinitionParam{
+						Name:      subagent.ToolName,
+						Arguments: args,
+					},
+				}},
+			}}},
+		}
+	} else {
+		resp = &trpcmodel.Response{
+			Done:    true,
+			Choices: []trpcmodel.Choice{{Message: trpcmodel.NewAssistantMessage("caller-done")}},
+		}
+	}
+	ch := make(chan *trpcmodel.Response, 1)
+	ch <- resp
+	close(ch)
+	return ch, nil
+}
+
+type isomorphismTargetCallerModel struct{}
+
+func (*isomorphismTargetCallerModel) Info() trpcmodel.Info {
+	return trpcmodel.Info{Name: "model-caller"}
+}
+
+func (*isomorphismTargetCallerModel) GenerateContent(_ context.Context, req *trpcmodel.Request) (<-chan *trpcmodel.Response, error) {
+	hasToolResult := false
+	for _, msg := range req.Messages {
+		if msg.Role == trpcmodel.RoleTool {
+			hasToolResult = true
+			break
+		}
+	}
+	var resp *trpcmodel.Response
+	if !hasToolResult {
+		resp = &trpcmodel.Response{
+			Done: true,
+			Choices: []trpcmodel.Choice{{Message: trpcmodel.Message{
+				Role: trpcmodel.RoleAssistant,
+				ToolCalls: []trpcmodel.ToolCall{{
+					ID:   "call-target-worker",
+					Type: "function",
+					Function: trpcmodel.FunctionDefinitionParam{
+						Name:      "worker",
+						Arguments: []byte(`{"input":"subagent-iso-instruction"}`),
+					},
+				}},
+			}}},
+		}
+	} else {
+		resp = &trpcmodel.Response{
+			Done:    true,
+			Choices: []trpcmodel.Choice{{Message: trpcmodel.NewAssistantMessage("target-caller-done")}},
+		}
+	}
+	ch := make(chan *trpcmodel.Response, 1)
+	ch <- resp
+	close(ch)
+	return ch, nil
+}
+
+type isomorphismPipelineRecorder struct {
+	mu               sync.Mutex
+	transformedTools []string
+	riskTools        []string
+	judgedHigh       []string
+	observedFacts    []event.EventID
+}
+
+func (r *isomorphismPipelineRecorder) sawTransformFor(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, tool := range r.transformedTools {
+		if tool == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *isomorphismPipelineRecorder) sawRiskFor(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, tool := range r.riskTools {
+		if tool == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *isomorphismPipelineRecorder) sawDeniedHighTransformed(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, tool := range r.judgedHigh {
+		if tool == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *isomorphismPipelineRecorder) sawSubagentAfter(ctx context.Context, run *Run) bool {
+	r.mu.Lock()
+	ids := append([]event.EventID(nil), r.observedFacts...)
+	r.mu.Unlock()
+	for _, id := range ids {
+		evt, err := run.CommittedEvent(ctx, id)
+		if err == nil && strings.Contains(string(evt.Owner.SessionID), "#sub:") {
+			return true
+		}
+	}
+	return false
+}
+
+type isomorphismTransformPlugin struct {
+	rec *isomorphismPipelineRecorder
+}
+
+func (*isomorphismTransformPlugin) Name() string { return "iso-transform" }
+func (*isomorphismTransformPlugin) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallTransform, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+}
+func (p *isomorphismTransformPlugin) TransformCall(_ context.Context, call *trpcmodel.ToolCall) error {
+	p.rec.mu.Lock()
+	p.rec.transformedTools = append(p.rec.transformedTools, call.Function.Name)
+	p.rec.mu.Unlock()
+	if call.Function.Name == "probe" {
+		call.Function.Arguments = []byte(`{"transformed":true}`)
+	}
+	return nil
+}
+
+type isomorphismRiskPlugin struct {
+	rec *isomorphismPipelineRecorder
+}
+
+func (*isomorphismRiskPlugin) Name() string { return "iso-risk" }
+func (*isomorphismRiskPlugin) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+}
+func (p *isomorphismRiskPlugin) AssessRisk(_ context.Context, call *trpcmodel.ToolCall) plugin.RiskLevel {
+	p.rec.mu.Lock()
+	p.rec.riskTools = append(p.rec.riskTools, call.Function.Name)
+	p.rec.mu.Unlock()
+	if call.Function.Name == "probe" {
+		return plugin.RiskHigh
+	}
+	return plugin.RiskLow
+}
+
+type isomorphismGovernorPlugin struct {
+	rec *isomorphismPipelineRecorder
+}
+
+func (*isomorphismGovernorPlugin) Name() string { return "iso-gov" }
+func (*isomorphismGovernorPlugin) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+}
+func (p *isomorphismGovernorPlugin) Judge(pass plugin.CallPass) (plugin.Decision, error) {
+	if pass.Final.Function.Name == "probe" {
+		if pass.Risk == plugin.RiskHigh && strings.Contains(string(pass.Final.Function.Arguments), "transformed") {
+			p.rec.mu.Lock()
+			p.rec.judgedHigh = append(p.rec.judgedHigh, pass.Final.Function.Name)
+			p.rec.mu.Unlock()
+		}
+		return plugin.Decision{
+			Risk:   pass.Risk,
+			Rule:   "deny-probe",
+			Reason: "blocked by iso governor",
+			Denial: &plugin.Denial{
+				CallID: pass.Final.ID,
+				Tool:   pass.Final.Function.Name,
+				Risk:   pass.Risk,
+				Rule:   "deny-probe",
+				Result: trpcmodel.Message{Role: trpcmodel.RoleTool, ToolID: pass.Final.ID, ToolName: pass.Final.Function.Name, Content: "blocked"},
+			},
+		}, nil
+	}
+	return plugin.Decision{Disposition: plugin.DispositionAllow, Risk: pass.Risk}, nil
+}
+
+type isomorphismObserverPlugin struct {
+	rec *isomorphismPipelineRecorder
+}
+
+func (*isomorphismObserverPlugin) Name() string { return "iso-obs" }
+func (*isomorphismObserverPlugin) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortFactObservation, Timing: plugin.TimingPostCommit, Failure: plugin.RecordGap}
+}
+func (p *isomorphismObserverPlugin) ObserveCommit(_ context.Context, id event.EventID) error {
+	p.rec.mu.Lock()
+	p.rec.observedFacts = append(p.rec.observedFacts, id)
+	p.rec.mu.Unlock()
+	return nil
 }

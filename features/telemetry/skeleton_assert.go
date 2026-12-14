@@ -25,14 +25,13 @@ var (
 // observation entry, the post-commit face and the audit side each stay the
 // interface the plugin package declares, never a local copy of it.
 var (
-	_ plugin.Observer           = (plugin.Observer)(nil)
+	_ factObserver              = (factObserver)(nil)
 	_ plugin.PostCommitObserver = (plugin.PostCommitObserver)(nil)
 	_ plugin.AuditSink          = (plugin.AuditSink)(nil)
 
-	_ plugin.Observer           = (*SDKObserver)(nil)
+	_ factObserver              = (*SDKObserver)(nil)
 	_ plugin.PostCommitObserver = (*CommitObserver)(nil)
-	_ plugin.Observer           = (*LogObserver)(nil)
-	_ plugin.ObservationSink    = (*LogObserver)(nil)
+	_ factObserver              = (*LogObserver)(nil)
 )
 
 // The unwired observers refuse by name rather than reporting a delivered

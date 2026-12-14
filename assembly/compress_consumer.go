@@ -9,6 +9,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/compress"
 )
@@ -30,14 +31,39 @@ const metaKeyCompressText = compress.MetaKeyText
 
 const metaKeyCompressSurvivors = compress.MetaKeySurvivors
 
+type compressHost = interface {
+	Record(addr event.Address, request event.CompressRequest, window FoldWindow)
+	RecordRestored(addr event.Address, request event.CompressRequest)
+	NoteProduct(product event.CompressProduct)
+	Strike(requestID event.EventID) bool
+	StruckNotes() int
+	Pending(addr event.Address, yield func(request event.CompressRequest, window FoldWindow, windowed bool))
+	Snapshot(yield func(addr event.Address, request event.CompressRequest, window FoldWindow, windowed bool)) (uint64, int)
+	MarshalSlice() ([]byte, error)
+	MarshalSessionSlice(addr event.Address) ([]byte, error)
+	RestoreSlice(payload []byte, unreadableErr error) error
+	RestoreCoverage(ctx context.Context, tier *ledger.Tier) (int, int, error)
+	Reduce(ctx context.Context, evt event.Event) error
+	Execute(ctx context.Context, addr event.Address, ports interface {
+		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
+		FileProduct(context.Context, event.Address, event.CompressProduct) error
+		HasGist() bool
+		Gist(context.Context, event.Address, string) (string, error)
+		Warnf(string, ...any)
+	}) error
+}
+
 // CompressionConsumer holds unanswered session judgments and delegates fold execution to runtime/compress.
 type CompressionConsumer struct {
 	sessions  compressSessionSource
 	products  compressProductStore
 	gists     summaryGists
+	host      compressHost
 	mu        sync.Mutex
 	judgments map[event.Address][]pendingJudgment
 	struck    int
+	mirrorRev uint64
 }
 
 type pendingJudgment struct {
@@ -71,8 +97,71 @@ func NewCompressionConsumer(sessions compressSessionSource, products compressPro
 	return &CompressionConsumer{
 		sessions:  sessions,
 		products:  products,
+		host:      compress.NewConsumer(),
 		judgments: map[event.Address][]pendingJudgment{},
 	}
+}
+
+func (c *CompressionConsumer) ensureHost() compressHost {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	h := c.host
+	if h == nil {
+		h = compress.NewConsumer()
+		c.host = h
+	}
+	c.mu.Unlock()
+	return h
+}
+
+func (c *CompressionConsumer) syncMirror() {
+	if c == nil {
+		return
+	}
+	h := c.ensureHost()
+	if h == nil {
+		return
+	}
+	snap := map[event.Address][]pendingJudgment{}
+	rev, struck := h.Snapshot(func(addr event.Address, request event.CompressRequest, window FoldWindow, windowed bool) {
+		snap[addr] = append(snap[addr], pendingJudgment{request: request, window: window, windowed: windowed})
+	})
+	c.mu.Lock()
+	if rev > c.mirrorRev {
+		c.mirrorRev = rev
+		c.judgments = snap
+		c.struck = struck
+	}
+	c.mu.Unlock()
+}
+
+func (c *CompressionConsumer) importDirectJudgments() {
+	h := c.ensureHost()
+	if h == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.mirrorRev != 0 || len(c.judgments) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	snap := make(map[event.Address][]pendingJudgment, len(c.judgments))
+	for addr, list := range c.judgments {
+		snap[addr] = append([]pendingJudgment(nil), list...)
+	}
+	c.mu.Unlock()
+	for addr, list := range snap {
+		for _, item := range list {
+			if item.windowed {
+				h.Record(addr, item.request, item.window)
+			} else {
+				h.RecordRestored(addr, item.request)
+			}
+		}
+	}
+	c.syncMirror()
 }
 
 // Name reports the stable name of this plugin instance.
@@ -106,80 +195,83 @@ func (c *CompressionConsumer) ObserveCommit(ctx context.Context, id event.EventI
 
 // Record notes one judgment filed under window in filing order.
 func (c *CompressionConsumer) Record(addr event.Address, request event.CompressRequest, window FoldWindow) {
-	c.note(addr, pendingJudgment{request: request, window: window, windowed: true})
-}
-
-func (c *CompressionConsumer) recordRestored(addr event.Address, request event.CompressRequest) {
-	c.note(addr, pendingJudgment{request: request})
-}
-
-func (c *CompressionConsumer) note(addr event.Address, judgment pendingJudgment) {
-	if c == nil || addr.SessionID == "" || judgment.request.ID == "" {
-		return
+	if h := c.ensureHost(); h != nil {
+		h.Record(addr, request, window)
+		c.syncMirror()
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for at, held := range c.judgments[addr] {
-		if held.request.ID != judgment.request.ID {
-			continue
-		}
-		if !held.windowed && judgment.windowed {
-			c.judgments[addr][at] = judgment
-		}
-		return
-	}
-	c.judgments[addr] = append(c.judgments[addr], judgment)
 }
 
 // NoteProduct strikes the pending judgment answered by product.
 func (c *CompressionConsumer) NoteProduct(product event.CompressProduct) {
-	if c == nil || product.Answers.Request == "" {
-		return
+	if h := c.ensureHost(); h != nil && product.Answers.Request != "" {
+		h.NoteProduct(product)
+		c.syncMirror()
 	}
-	c.strike(product.Answers.Request)
 }
 
 func (c *CompressionConsumer) strike(request event.EventID) bool {
-	if c == nil || request == "" {
+	h := c.ensureHost()
+	if h == nil || request == "" {
 		return false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for addr, filed := range c.judgments {
-		for at, held := range filed {
-			if held.request.ID != request {
-				continue
-			}
-			rest := append(filed[:at], filed[at+1:]...)
-			if len(rest) == 0 {
-				delete(c.judgments, addr)
-			} else {
-				c.judgments[addr] = rest
-			}
-			c.struck++
-			return true
-		}
+	struck := h.Strike(request)
+	if struck {
+		c.syncMirror()
 	}
-	return false
+	return struck
 }
 
 func (c *CompressionConsumer) struckNotes() int {
-	if c == nil {
+	h := c.ensureHost()
+	if h == nil {
 		return 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.struck
+	return h.StruckNotes()
 }
 
 func (c *CompressionConsumer) pending(addr event.Address) []pendingJudgment {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	filed := c.judgments[addr]
-	if len(filed) == 0 {
+	h := c.ensureHost()
+	if h == nil {
 		return nil
 	}
-	return append([]pendingJudgment(nil), filed...)
+	var out []pendingJudgment
+	h.Pending(addr, func(request event.CompressRequest, window FoldWindow, windowed bool) {
+		out = append(out, pendingJudgment{request: request, window: window, windowed: windowed})
+	})
+	return out
+}
+
+type compressRunPorts struct {
+	sessions compressSessionSource
+	products compressProductStore
+	gists    summaryGists
+}
+
+func (p compressRunPorts) ProjectionOf(ctx context.Context, addr event.Address) (*replay.ReplayProjection, FoldWindow, bool) {
+	return p.sessions.ProjectionOf(ctx, addr)
+}
+
+func (p compressRunPorts) HoldsProduct(ctx context.Context, addr event.Address, request, key event.EventID) (bool, error) {
+	return p.products.HoldsCompressProduct(ctx, addr, request, key)
+}
+
+func (p compressRunPorts) FileProduct(ctx context.Context, addr event.Address, product event.CompressProduct) error {
+	return p.products.FileCompressProduct(ctx, addr, product)
+}
+
+func (p compressRunPorts) HasGist() bool {
+	return p.gists != nil
+}
+
+func (p compressRunPorts) Gist(ctx context.Context, addr event.Address, material string) (string, error) {
+	if p.gists == nil {
+		return "", nil
+	}
+	return p.gists.SummaryGist(ctx, addr, material)
+}
+
+func (p compressRunPorts) Warnf(format string, args ...any) {
+	assemblyWarn(format, args...)
 }
 
 // Execute delegates batch planning, gist upgrades, and product filing for addr to runtime/compress.
@@ -187,40 +279,17 @@ func (c *CompressionConsumer) Execute(ctx context.Context, addr event.Address) e
 	if c == nil || c.sessions == nil || c.products == nil || addr.SessionID == "" {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	held := c.pending(addr)
-	if len(held) == 0 {
+	h := c.ensureHost()
+	if h == nil {
 		return nil
 	}
-	requests := make([]event.CompressRequest, 0, len(held))
-	windows := make(map[event.EventID]FoldWindow, len(held))
-	for _, item := range held {
-		requests = append(requests, item.request)
-		if item.windowed {
-			windows[item.request.ID] = item.window
-		}
-	}
-	var gistFn func(context.Context, event.Address, string) (string, error)
-	if c.gists != nil {
-		gistFn = c.gists.SummaryGist
-	}
-	return compress.ExecutePending(
-		ctx,
-		addr,
-		requests,
-		func(id event.EventID) (FoldWindow, bool) {
-			w, ok := windows[id]
-			return w, ok
-		},
-		c.sessions.ProjectionOf,
-		c.products.HoldsCompressProduct,
-		c.products.FileCompressProduct,
-		func(id event.EventID) { c.strike(id) },
-		gistFn,
-		assemblyWarn,
-	)
+	err := h.Execute(ctx, addr, compressRunPorts{
+		sessions: c.sessions,
+		products: c.products,
+		gists:    c.gists,
+	})
+	c.syncMirror()
+	return err
 }
 
 func (c *CompressionConsumer) planProducts(ctx context.Context, folded *replay.ReplayProjection, window FoldWindow) map[event.EventID]replay.FoldProduct {
@@ -255,22 +324,16 @@ func coverSettlementFacts(product replay.FoldProduct, projection *replay.ReplayP
 	return replay.CoverEntriesOfType(product, projection, compress.SettlementEntryType)
 }
 
-func judgmentOf(evt event.Event) (event.Address, event.CompressRequest, bool) {
-	return compress.JudgmentOf(evt)
-}
-
 // Reduce folds one committed compression request or product fact into the consumer account.
-func (c *CompressionConsumer) Reduce(_ context.Context, evt event.Event) error {
-	if c == nil {
+func (c *CompressionConsumer) Reduce(ctx context.Context, evt event.Event) error {
+	h := c.ensureHost()
+	if h == nil {
 		return nil
 	}
-	if addr, request, judgment := judgmentOf(evt); judgment {
-		c.recordRestored(addr, request)
-		return nil
+	if err := h.Reduce(ctx, evt); err != nil {
+		return err
 	}
-	if product, stated := compressProductOf(evt); stated {
-		c.NoteProduct(product)
-	}
+	c.syncMirror()
 	return nil
 }
 

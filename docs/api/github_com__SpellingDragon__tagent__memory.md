@@ -412,9 +412,24 @@ type QueryOptions struct {
     Limit is the page bound where zero means unbounded, and Offset skips that
     many events of the ordered result.
 
+func (o QueryOptions) MatchesReference(ref EventReference) bool
+    MatchesReference reports whether ref satisfies the key prefix, millisecond
+    time bounds, and event type filters stated by these options.
+
+func (o QueryOptions) OrderAndPage(matched []EventReference) []EventReference
+    OrderAndPage sorts matched references under the total order (Timestamp,
+    Key) in the direction named by OrderBy and slices the requested Offset/Limit
+    page.
+
 func (o QueryOptions) Prefix() string
     Prefix reports the key prefix these options narrow their returned set to,
     and the empty string beside no narrowing.
+
+func (o QueryOptions) ResolvePartitions() []int
+    ResolvePartitions returns the partition set this query may scan,
+    deduplicated in the order the query names them. Both fields empty resolves
+    to no partition at all — the default-nothing scope of the read path,
+    which is an empty result and never a blind scan of every partition.
 
 func (o QueryOptions) Validate() error
     Validate returns the named refusal that rejects this query before it runs,

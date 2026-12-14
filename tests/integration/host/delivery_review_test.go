@@ -383,7 +383,8 @@ func bootDeliveryReviewSendHost(t *testing.T, provider *scriptedProvider, sender
 		"      - { kind: tool, id: send }\n"
 	configPath := filepath.Join(root, "tagent.yaml")
 	writeHostDocumentFile(t, configPath, scriptedHostDocumentWithAgent(root, provider.endpoint(), "model-entry", agentBlock))
-	host, err := assembly.Boot(configPath, assembly.WithSender(sender), assembly.WithDeliveryRuler(ruler))
+	options := append([]assembly.HostOption{assembly.WithSender(sender)}, withDeliveryRulerPlugin(ruler)...)
+	host, err := assembly.Boot(configPath, options...)
 	if err != nil {
 		t.Fatalf("boot the send review host: %v", err)
 	}
@@ -431,11 +432,50 @@ func bootDeliveryReviewEndpointHost(t *testing.T, endpoint string, sender assemb
 	t.Setenv("TAGENT_RL_AUTH_TOKEN", "")
 	root := t.TempDir()
 	configPath := writeScriptedHostDocument(t, root, endpoint, "model-entry")
-	host, err := assembly.Boot(configPath, assembly.WithSender(sender), assembly.WithDeliveryRuler(ruler))
+	options := append([]assembly.HostOption{assembly.WithSender(sender)}, withDeliveryRulerPlugin(ruler)...)
+	host, err := assembly.Boot(configPath, options...)
 	if err != nil {
 		t.Fatalf("boot the delivery review host: %v", err)
 	}
 	return host
+}
+
+// hostDeliveryRulerPlugin adapts a plugin.DeliveryRuler onto the single-track
+// delivery->ruling Material port for host delivery checks.
+type hostDeliveryRulerPlugin struct {
+	ruler plugin.DeliveryRuler
+}
+
+// Name returns the stable plugin name of the host delivery ruler.
+func (p hostDeliveryRulerPlugin) Name() string { return "host-delivery-ruler" }
+
+// Material declares the delivery->ruling port this ruler serves.
+func (p hostDeliveryRulerPlugin) Material() plugin.Material {
+	return plugin.Material{
+		Reads:   plugin.PortDeliveryRuling,
+		Timing:  plugin.TimingPreSideEffect,
+		Failure: plugin.FailClosed,
+	}
+}
+
+// Rule delegates one outbound delivery ruling to the wrapped DeliveryRuler.
+func (p hostDeliveryRulerPlugin) Rule(ctx context.Context, delivery plugin.Delivery) (plugin.Disposition, error) {
+	return p.ruler.Rule(ctx, delivery)
+}
+
+// withDeliveryRulerPlugin wraps a non-nil DeliveryRuler into an assembly.WithPlugins
+// host option so host delivery checks route solely through Material.
+func withDeliveryRulerPlugin(ruler plugin.DeliveryRuler) []assembly.HostOption {
+	if ruler == nil {
+		return nil
+	}
+	instance, ok := ruler.(plugin.Instance)
+	if !ok {
+		instance = hostDeliveryRulerPlugin{ruler: ruler}
+	}
+	return []assembly.HostOption{assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+		return []plugin.Instance{instance}, nil
+	})}
 }
 
 // closeDeliveryReviewHost closes the host beside the check and reports a

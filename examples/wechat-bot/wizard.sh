@@ -3,7 +3,7 @@
 # tagent WeChat Bot — 本地部署初始化向导
 #
 # 一条命令完成「拉取代码后的本地化快速部署」前置：
-#   ① 检查依赖（go≥1.24 硬性；node / openspec / rustviking / curl 软性可选）
+#   ① 检查依赖（go≥1.24 硬性；node / openspec / curl 软性可选）
 #   ② 交互式引导填写 API 密钥（不回显、不入 shell history）
 #   ③ 生成 .env（chmod 600，已被 .gitignore 白名单模式忽略）
 #   ④ 建齐配置点名的运行目录
@@ -95,12 +95,8 @@ check_deps() {
     warn "未找到 node —— plan 子 agent（openspec）与 skills（url-fetcher 等）将降级"
     info "如需用到 plan/skills：安装 node 22 后 npm install -g @fission-ai/openspec"
   fi
-  # rustviking（可选，file 型记忆的向量 KV）
-  if command -v rustviking >/dev/null 2>&1; then
-    ok "rustviking（file 型记忆的向量 KV 后端）"
-  else
-    info "未找到 rustviking（可选）—— 默认 localfile 记忆后端无需它；仅 memory.type: file 才需要"
-  fi
+  # 存储层（内置 journal / localfile 持久引擎与 memory 内存引擎，无需外部存储 CLI）
+  ok "内置存储引擎（支持 journal / localfile 持久后端与 memory 内存后端）"
   # curl（连通验证用，非硬性）
   command -v curl >/dev/null 2>&1 && ok "curl（连通性验证）" || warn "未找到 curl —— 将跳过连通性验证"
 

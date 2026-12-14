@@ -23,7 +23,7 @@ tagent 组合根的**真实宿主示例**：常驻微信机器人，把 `assembl
 | 环节 | 码面 |
 |---|---|
 | 读配置 | `loadHostDocument(TAGENT_CONFIG)` → `api/config.DecodeStrict`：schema 之外的键**拒绝启动**，错误点名 `文件:行:字段路径`（`config.ErrUnknownConfigKey`）；schema 即 `assembly/host_document.go` 的 `hostDocument` 结构标签 |
-| 装配 | `assembly.Assemble(ctx, decl, natives, opts...)` → `*assembly.Run`（宿主入口 `assembly.Boot`）（恒挂 `WithGovernance`，配了审批网关再加 `WithPolicy`）；`decl` 由 `hostDocument.Declaration` 派生（entry agent、各 agent 的 `system_prompt.files`、声明了的 `send` 工具），模型按 `providers` 的 `api_endpoint` + `api_key_env` 现场构造 |
+| 装配 | `assembly.Assemble(ctx, decl, natives, opts...)` → `*assembly.Run`（宿主入口 `assembly.Boot`）（恒挂 `WithGovernance`，通过单轨 `WithPlugins` Material 管线挂载 `host-governance` 与插件实例，配了审批网关再加 `WithApprover`）；`decl` 由 `hostDocument.Declaration` 派生（entry agent、各 agent 的 `system_prompt.files`、声明了的 `send` 工具），模型按 `providers` 的 `api_endpoint` + `api_key_env` 现场构造 |
 | 驱动 | `host.Drive` → 按会址加锁 → `run.Invoke(ctx, tagent.InvokeRequest{InvocationID, Address, TriggerSource: "user", Input})`；收尾走 `run.Close(ctx, agent.CloseRequest{...})` |
 | HTTP 面 | `assembly` 的 `hostFace` 由 `Boot` 装配、绑 `127.0.0.1:<TAGENT_HTTP_PORT>`，端点为 `GET /healthz`、`GET /metrics`、`GET /debug/pprof/{heap,goroutine,allocs}`、`POST /task`、`POST /reload`；`GET /healthz` 与 `POST /task` 走同一鉴权门（`TAGENT_RL_AUTH_TOKEN` 非空时回环也必须带 Bearer，否则 401+WWW-Authenticate） |
 

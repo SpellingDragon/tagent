@@ -17,7 +17,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
-	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -736,10 +735,6 @@ func (l *reflectionLedger) SessionFacts(addr event.Address) []event.Event {
 
 var _ meditation.ObservedFacts = (*reflectionLedger)(nil)
 var _ agent.HistoryFace = (*reflectionLedger)(nil)
-
-// The reflection loop satisfies the declared observation-source face of the plugin
-// layer, which is the face a consumer of the loop holds it by.
-var _ plugin.ObservationSource = (*meditation.Reflection)(nil)
 
 // reflectionModel is the native model stand-in of the rig: it records every
 // request the loop assembles and answers it with a completed turn, so a decision

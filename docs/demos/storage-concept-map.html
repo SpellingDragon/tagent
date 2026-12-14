@@ -79,7 +79,7 @@
 /* ── 受众分层 ── */
 const AUD=[
  {k:'L1 使用者（接 bot 的开发者）',n:5,items:['<b>Boot(config)</b>：一条路装配','<b>Invoke(request)</b>：驱动一轮','<b>NativeAgent.Tools</b>：注册工具（适配器只需执行/取消/恢复证据）','<b>Sender</b>：往渠道发消息','<b>Approver</b>：审批回调'],say:'存储内部对这一层<b>完全不可见</b>。12 个概念一个都不需要知道。'},
- {k:'L2 扩展者（写插件）',n:7,items:['以上 5 个','<b>事实链</b>：一切状态的唯一来源（插件观察/呈现它）','<b>六端口</b>：call→call / call→ruling / request→environment / fact→observation / fact→view / fact→compression'],say:'需要理解「链 + 端口」两个概念——正好是 EXTENSIONS.md 的全部。'},
+ {k:'L2 扩展者（写插件）',n:7,items:['以上 5 个','<b>事实链</b>：一切状态的唯一来源（插件观察/呈现它）','<b>七端口</b>：call→call / call→ruling / delivery→ruling / request→environment / fact→observation / fact→view / fact→compression'],say:'需要理解「链 + 端口」两个概念——正好是 EXTENSIONS.md 的全部。'},
  {k:'L3 维护者（改存储/runtime）',n:12,items:['以上 7 个','原文仓（blob+ref）','父边（链上推导）','通知消费账（席位/回执/attempt）','交付账本（owed→sent 七态）','分片与快照（性能设施）'],say:'全部 12 个——但按下方一张图 + 反事实卡片各就各位，约 20 分钟建立全局。'}
 ];
 const audEl=document.getElementById('aud'),audBody=document.getElementById('audBody');

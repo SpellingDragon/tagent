@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"context"
-	"time"
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 
@@ -38,13 +37,7 @@ var (
 
 	_ func(Governor, CallPass) (Decision, error) = Governor.Judge
 
-	_ func(ObservationSource) []string = ObservationSource.ObservedNamespaces
-
-	_ func(ObservationSource, context.Context, time.Time) (bool, error) = ObservationSource.FreshSince
-
-	_ func(ObservationSink, context.Context, event.Event) error = ObservationSink.Observe
-
-	_ func(Observer, context.Context, event.Event) error = Observer.Observe
+	_ func(DeliveryRuler, context.Context, Delivery) (Disposition, error) = DeliveryRuler.Rule
 
 	_ func(FactLookup, context.Context, event.EventID) (event.Event, error) = FactLookup.CommittedFact
 
@@ -73,9 +66,7 @@ var (
 	_ EnvironmentInject  = (EnvironmentInject)(nil)
 	_ CompressTrigger    = (CompressTrigger)(nil)
 	_ Governor           = (Governor)(nil)
-	_ ObservationSource  = (ObservationSource)(nil)
-	_ ObservationSink    = (ObservationSink)(nil)
-	_ Observer           = (Observer)(nil)
+	_ DeliveryRuler      = (DeliveryRuler)(nil)
 	_ FactLookup         = (FactLookup)(nil)
 	_ AuditSink          = (AuditSink)(nil)
 )
@@ -97,6 +88,12 @@ var (
 		Rule:   "",
 		Result: trpcmodel.Message{},
 	}
+
+	_ = Delivery{
+		Content: "",
+		Lineage: "",
+		Target:  event.Address{},
+	}
 )
 
 // Ports, dispositions and risk grades must stay compile-time constants of their
@@ -104,6 +101,7 @@ var (
 const (
 	_ Port = PortCallTransform
 	_ Port = PortCallRuling
+	_ Port = PortDeliveryRuling
 	_ Port = PortRequestEnvironment
 	_ Port = PortFactObservation
 	_ Port = PortFactView
@@ -135,6 +133,10 @@ const (
 // entries, the one Before pass of a call and the After pass of a committed fact.
 var (
 	_ func(Pipeline, context.Context, trpcmodel.ToolCall) (CallPass, error) = Pipeline.Before
+
+	_ func(Pipeline, context.Context, CallPass) (Decision, error) = Pipeline.JudgeCall
+
+	_ func(Pipeline, context.Context, Delivery) (Disposition, error) = Pipeline.JudgeDelivery
 
 	_ func(Pipeline, context.Context, event.EventID) view.Presentation = Pipeline.After
 

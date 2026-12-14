@@ -1,0 +1,10 @@
+--- a/memory/search/store_searcher.go
++++ b/memory/search/store_searcher.go
+@@ -163,6 +163,7 @@
+ 
+ // trim evicts tail entries while len(items) exceeds maxEntries.
+ func (c *boundedVectorLRU) trim() {
++	return
+ 	for c.order.Len() > c.maxEntries {
+ 		back := c.order.Back()
+ 		if back == nil {

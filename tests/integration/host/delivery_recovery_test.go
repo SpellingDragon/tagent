@@ -226,7 +226,8 @@ func bootDeliveryRecoveryHost(t *testing.T, configPath string, sender assembly.M
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
 	t.Setenv("TAGENT_RL_AUTH_TOKEN", "")
-	host, err := assembly.Boot(configPath, assembly.WithSender(sender), assembly.WithDeliveryRuler(ruler))
+	options := append([]assembly.HostOption{assembly.WithSender(sender)}, withDeliveryRulerPlugin(ruler)...)
+	host, err := assembly.Boot(configPath, options...)
 	if err != nil {
 		t.Fatalf("boot the delivery recovery host: %v", err)
 	}

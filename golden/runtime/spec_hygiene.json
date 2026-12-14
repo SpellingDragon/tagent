@@ -616,22 +616,6 @@
     },
     {
       "file": "openspec/specs/event-segment-store/spec.md",
-      "requirement": "恢复能力经过包装层真实透传",
-      "rule": "function-call",
-      "text_sha256": "aeaca3aed06880c0da6210966bcb5f2ecd69418841dd29bed14d8aa783ca6e71",
-      "preview": "内置后端及 engine／error-tracking 包装链 SHALL **递归**核验并透传**恢复/保留/登记屏障**所需能力；能力 SHALL 按**真实消费者**所需端口表达（具体端口名称/签名**不在此冻结**，DESIGN-GATE(G1) 依真实 consumer 收敛——不复述旧 5 方法清单）。包",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/event-segment-store/spec.md",
-      "requirement": "恢复能力经过包装层真实透传",
-      "rule": "numeric-constant",
-      "text_sha256": "aeaca3aed06880c0da6210966bcb5f2ecd69418841dd29bed14d8aa783ca6e71",
-      "preview": "内置后端及 engine／error-tracking 包装链 SHALL **递归**核验并透传**恢复/保留/登记屏障**所需能力；能力 SHALL 按**真实消费者**所需端口表达（具体端口名称/签名**不在此冻结**，DESIGN-GATE(G1) 依真实 consumer 收敛——不复述旧 5 方法清单）。包",
-      "count": 1
-    },
-    {
-      "file": "openspec/specs/event-segment-store/spec.md",
       "requirement": "窗口剪枝跨度按段层级取值",
       "rule": "numeric-constant",
       "text_sha256": "c239d928b8399a524ed02fbc00f196b6f69d07b47b4a8daf09f1c1fcf87d5534",

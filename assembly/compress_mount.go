@@ -24,7 +24,7 @@ func compressConsumerPlugin() builtinPlugin {
 			face := ageFoldSessions{run: r}
 			r.compress = NewCompressionConsumer(face, face).withSummaryGist(bandSummaries{run: r})
 			r.ageFold.setExecutor(r.compress)
-			r.coverageRestores = append(r.coverageRestores, compressStateSlice{run: r})
+			r.flight.fence().RegisterCoverageRestore(compressStateSlice{run: r})
 			return []plugin.Instance{r.compress}, nil
 		},
 	}

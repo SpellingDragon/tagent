@@ -431,15 +431,39 @@ func TestPolicyDeclaresTheRulingPort(t *testing.T) {
 	if got, want := policy.Name(), "governance-policy"; got != want {
 		t.Fatalf("policy name = %q, want %q", got, want)
 	}
-	want := plugin.PortCallRuling
-	if got := policy.Material().Reads; got != want {
-		t.Fatalf("policy port = %s, want %s", got, want)
+	mat := policy.Material()
+	if want := plugin.PortCallRuling; mat.Reads != want {
+		t.Fatalf("policy port = %s, want %s", mat.Reads, want)
 	}
-	if got, want := policy.Material().Reads.String(), "call->ruling"; got != want {
+	if got, want := mat.Reads.String(), "call->ruling"; got != want {
 		t.Fatalf("policy port reads = %q, want %q", got, want)
 	}
-	if _, err := plugin.NewFlow([]plugin.Instance{policy}); err != nil {
+	if mat.Timing != plugin.TimingPreSideEffect || mat.Failure != plugin.FailClosed {
+		t.Fatalf("policy material = %+v, want pre-side-effect / fail-closed", mat)
+	}
+	flow, err := plugin.NewFlow([]plugin.Instance{policy})
+	if err != nil {
 		t.Fatalf("assemble the policy into the flow: %v", err)
+	}
+	allowed, err := flow.JudgeCall(context.Background(), plugin.CallPass{
+		Final: invariantRulingCall("call-allow", "read"),
+		Risk:  plugin.RiskLow,
+	})
+	if err != nil || allowed.Refused() || allowed.Disposition != plugin.DispositionAllow {
+		t.Fatalf("JudgeCall(allow) = (%+v, %v), want allow", allowed, err)
+	}
+
+	strict := Open(WithStrict(), WithRules(invariantMatchingRule("blocked via pipeline")))
+	strictFlow, err := plugin.NewFlow([]plugin.Instance{strict})
+	if err != nil {
+		t.Fatalf("assemble strict policy into the flow: %v", err)
+	}
+	refused, err := strictFlow.JudgeCall(context.Background(), plugin.CallPass{
+		Final: invariantRulingCall("call-deny", "shell"),
+		Risk:  plugin.RiskMedium,
+	})
+	if err != nil || !refused.Refused() || refused.Rule != "no-shell" {
+		t.Fatalf("JudgeCall(strict) = (%+v, %v), want refusal under rule no-shell", refused, err)
 	}
 }
 

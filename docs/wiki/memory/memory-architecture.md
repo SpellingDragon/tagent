@@ -29,7 +29,6 @@
 | `memory/search/` | 检索端口 `Searcher`、融合 `Fusion`、真实 store 上的检索实现 |
 | `memory/embedder/` | 嵌入器装配期校验与向量生成 |
 | `memory/ledger/` | 原文仓（ref；旧根 blob）、段存储、kv 追加日志与 `AtomicStore` 缝、账本事实面、租约与生命周期 |
-| `memory/query/` | 只读诊断投影（装配面诊断读，非存储面） |
 
 <a id="hard-contracts"></a>
 ## 二、硬契约
@@ -162,13 +161,12 @@
 <a id="store-instance-sharing"></a>
 ## 七、打开与实例共享
 
-`OpenTier(ctx, StorageConfig)`（`memory/ledger/config.go`）是唯一的打开入口，返回**同一后端的原文仓与段存储**：
+`OpenTier(ctx, StorageConfig)`（`memory/ledger/config.go`）是唯一的打开入口，返回**同一后端的原文仓与段存储**（表外档名返回 `ErrUnknownTier`）：
 
 | 档 | 后端 | 得到的两个 store | 能力声明 |
 |---|---|---|---|
 | `memory` | 进程内 `memKV`（同样是 `AtomicStore`） | `newKVOriginalStore(store, nil)` + `newFileSegmentStore(store)` | `Durable=false`（装配期告警明确说"不跨进程"） |
 | `localfile`／`journal` | `openSessionRoot(<Root>)`（根自己的日志在 `<Root>/journal`，会话范围在 `<Root>/sessions/<agent>/<session>`，框架范围在 `<Root>/framework`） | `newKVOriginalStore(store, nil)` + `newFileSegmentStore(store)` | `Durable=true` |
-| `file` | rustviking CLI（默认 `rustviking`，配置默认 `<Root>/config.toml`） | `newRustVikingKV` 之上的同一对 store | `Durable=true` |
 
 **共享语义（与旧页相反，按当前码面）**：`OpenTier` **没有单例注册表**，共享的是**后端里的那份事实**而不是 Go 对象；两次开档只重放**上次索引所陈述水位以来的窗口**（不读值），值在真正读到时才从帧里取回。**一根一写者由引擎自己保证**：`StorageConfig.WriteRights` 持有 root 的 flock，第二次写权开档以 `ErrRootWriteLocked` 拒绝；只读视图不开写锁、不维护派生索引；热路径的两个 store 只是**同一个 `AtomicStore` 上的两个视图**，谁提交谁就带上自己那一次屏障。
 
@@ -222,24 +220,12 @@
 
 候选嵌入只在**查询时**进行：`StoreSearcher.vectorLeg` 先读取授权候选，再逐条调用 `Embedder.Embed`，没有嵌入器时只走关键词腿。启动和提交事件不生成、不缓存向量，因此不存在慢嵌入阻塞事实提交或启动预热的问题。
 
-<a id="rv-cli"></a>
-## 十一、rustviking CLI 后端
-
-`file` 档把 KV 交给外部 CLI（`memory/ledger/rustviking_kv.go`）：
-
-- **一条命令一份 JSON 信封** `{success, data, error}`；`success=false` 或非信封响应都包成 `ErrRustViking`（带 CLI 的 stderr 原文），**不猜**。
-- 读：单 key `kv get -k <key>`；前缀 `kv scan -p <prefix> -l 1000000`（按 key 序）。
-- 值一律 base64 跨进程；**取不存在的键返回 `null` value 而不是报错**——包装层把它翻译成"缺键"，与"CLI 起不来"严格区分（`cliEntry.Value *string`）。
-- 写：`kv del` 全部先跑，再 `kv put` 逐个跑；一次调用一个键。因此"提交成功"意味着 CLI 已接受，**没有暂存态跨过调用**；代价是批量提交没有跨键原子性，正确性回到[§二](#hard-contracts) 第 8 条的顺序不变量。
-- 结束前回 `ctx.Err()`：取消即失败，不把半批当成功。
-
 <a id="gaps"></a>
-## 十二、已知缺口与演进方向
+## 十一、已知缺口与演进方向
 
 | 缺口 | 现状与防线 | 候选方向 |
 |---|---|---|
 | **历史日志只增不减，保留量按会话计费** | 会话 WAL 的保留量按该会话的有效事件、消费者状态与增量计量（口径见[§六](#local-file-kv)，`TestSessionWALCostFollowsActiveWork`）；MUST NOT 把两类增长合成一个有界承诺——活动 WAL 只收不再有效的记录，历史日志只追加、没有回收或重写，所以**总字节随历史增长**，只有「固定答案下的读数不随无关历史增长」是可证的。**索引回放只读上次索引所陈述水位以来的窗口**（停稳根该窗口实测 0 字节）；开档校验随该范围日志增长（`TestOpenIntegrityScanIsTheWholeLogAndGrowsWithIt`），`JournalBytesOpen` 只报索引窗口那个量；常驻导航只按本进程问过的键收敛，不建全键表（`TestSessionNavigationResidentIsBounded`）；WAL 替换失败的观察点是具名 `ErrCommitUncertain` 与 `ErrJournalMaintenanceFailed`，没有独立告警行 | 历史日志的保留策略与回收（当前无）；压实（把仍持有的键重写成新日志再原子换入，当前无） |
 | **原文仓无回收面：过期只判不删，孤儿无清扫** | 召回窗口经 `StorageConfig.RetentionWindows` 由 `OpenTier` 注册进原文仓，窗口外的读取具名 `RecallExpired`／`ErrOriginalExpired`，`retention_policy` 提交值只有 `keep`，原文随链存续；事实经 `ledger.CommitFact` 一次批同写 ref 与事件族，正文只在事件体里，「正文已落而段未落」的中间态不存在（`segment_store.go`），但**无事件可承载的 `Originals.Put`** 失败即留无人引用的 ref/blob | 无 TTL 与回收执行器（三器零调用且销毁路径违「已提交事实不销毁」，留/删已裁为删），不再引入过期执行器；孤儿清扫的候选是「其余原文写入点收进同批」或「以链为真源的清扫器」（当前无）；接线前不得声称"按策略过期" |
-| **`file` 档批次无原子性** | 一次 CLI 调用一个键；中途失败留半批 | 依赖顺序不变量与重试幂等；或在 CLI 侧提供批量原子命令 |
 | **检索向量腿按需计算** | 装配面传 `nil` 嵌入器即纯关键词；有嵌入器时查询候选项现算；`vector_only` 无消费者 | 不保留运行期向量表或持久索引 |
 | **旧格式与旧布局都只拒不留** | `DecodeEventBody` 按名字拒绝上一版 body（判据见[§二](#hard-contracts) 第 7 条）；日志记录只认 `journalFormatVersion = 2`，其他版本 `ErrJournalFormat` 拒开；根下有 `kv/` 或 `journal/segments/` 等旧布局时 `ErrJournalLegacyLayout` 具名拒开，不读也不改写 | 只服务新会话布局，不做就地迁移；旧共享根由运维自行清空（本构建没有迁移或折回工具） |

@@ -37,9 +37,9 @@ HTTP 面是宿主自己装配的最小面(不依赖 `cli.NewCLI`):`/healthz` 答
 | **go ≥ 1.24** | 硬性 | 构建二进制 | 官方 tarball（https://go.dev/dl/，推荐）或发行版 backports；`apt install golang-go` 在多数稳定版源中版本偏低，装后务必 `go version` 核对 ≥1.24 |
 | **curl** | 软性 | 健康探针 `/healthz` 与 `restart-*.sh` 的健康门 | `apt install curl` |
 | **node 22 + openspec** | 软性 | plan 子 agent 的 spec 工具后端(工具面未接线,保留供重接) | `apt install nodejs` + `npm i -g @fission-ai/openspec` |
-| **rustviking** | 可选 | 仅 `memory.type: file` 需要(本配置用 `localfile`,无需) | 见 rustviking 仓库 |
 
 > `./wizard.sh` 会自动检查以上依赖(硬缺失则中止,软缺失则降级告警)。
+> 持久化存储由内置日志引擎承载（`memory.type` 支持 `journal` / `localfile` 持久后端与 `memory` 内存后端，数据文件及建卷/Rename 后自动执行父目录 fsync 屏障，无需外部存储进程）。
 
 ---
 
@@ -99,7 +99,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 
 | 路径 | 内容 | 备份优先级 |
 |------|------|-----------|
-| `.wechat-config/` | 登录态 cursor 与消息去重 seen.json(localfile) | ★★★ 核心 |
+| `.wechat-config/` | 登录态 cursor、消息去重 `seen.json` 与记忆存储根 `.wechat-config/data/`（`journal` / `localfile`） | ★★★ 核心 |
 | `data/governance/` | 待批文件与审批状态(配置项 `governance.dir`) | ★★ |
 | `data/trajectories/` | LLM 调用轨迹 JSONL | ★ 可选 |
 | `.home/` | HOME(进程内配置文件) | ★ |

@@ -157,3 +157,88 @@ func ObserveReplayWindowCommit(
 	refresh(evt.Owner.AgentID)
 	return nil
 }
+
+type executeHostPorts struct {
+	windows map[event.EventID]FoldWindow
+	strike  func(event.EventID) bool
+	ports   interface {
+		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
+		FileProduct(context.Context, event.Address, event.CompressProduct) error
+		HasGist() bool
+		Gist(context.Context, event.Address, string) (string, error)
+		Warnf(string, ...any)
+	}
+}
+
+func (p executeHostPorts) WindowFor(id event.EventID) (FoldWindow, bool) {
+	w, ok := p.windows[id]
+	return w, ok
+}
+
+func (p executeHostPorts) ProjectionOf(ctx context.Context, addr event.Address) (*replay.ReplayProjection, FoldWindow, bool) {
+	return p.ports.ProjectionOf(ctx, addr)
+}
+
+func (p executeHostPorts) HoldsProduct(ctx context.Context, addr event.Address, request, key event.EventID) (bool, error) {
+	return p.ports.HoldsProduct(ctx, addr, request, key)
+}
+
+func (p executeHostPorts) FileProduct(ctx context.Context, addr event.Address, product event.CompressProduct) error {
+	return p.ports.FileProduct(ctx, addr, product)
+}
+
+func (p executeHostPorts) Strike(id event.EventID) {
+	if p.strike != nil {
+		p.strike(id)
+	}
+}
+
+func (p executeHostPorts) HasGist() bool {
+	return p.ports.HasGist()
+}
+
+func (p executeHostPorts) Gist(ctx context.Context, addr event.Address, material string) (string, error) {
+	return p.ports.Gist(ctx, addr, material)
+}
+
+func (p executeHostPorts) Warnf(format string, args ...any) {
+	p.ports.Warnf(format, args...)
+}
+
+// Execute plans and commits pending fold products for addr through ports.
+func (h *consumerHost) Execute(ctx context.Context, addr event.Address, ports interface {
+	ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+	HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
+	FileProduct(context.Context, event.Address, event.CompressProduct) error
+	HasGist() bool
+	Gist(context.Context, event.Address, string) (string, error)
+	Warnf(string, ...any)
+}) error {
+	if h == nil || ports == nil || addr.SessionID == "" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	filed := h.judgments[addr]
+	if len(filed) == 0 {
+		h.mu.Unlock()
+		return nil
+	}
+	requests := make([]event.CompressRequest, 0, len(filed))
+	windows := make(map[event.EventID]FoldWindow, len(filed))
+	for _, item := range filed {
+		requests = append(requests, item.request)
+		if item.windowed {
+			windows[item.request.ID] = item.window
+		}
+	}
+	h.mu.Unlock()
+	return ExecutePending(ctx, addr, requests, executeHostPorts{
+		windows: windows,
+		strike:  h.Strike,
+		ports:   ports,
+	})
+}

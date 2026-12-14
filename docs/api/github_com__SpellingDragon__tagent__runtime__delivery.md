@@ -170,13 +170,15 @@ func ApproveHeld(
 	id string,
 	d plugin.Delivery,
 	heldAt time.Time,
-	hasSender bool,
 	missingSenderErr error,
-	send func(context.Context, event.Address, string) error,
-	scheduleRedrive func(context.Context, string, plugin.Delivery),
-	settle func(context.Context, string, plugin.Delivery) error,
-	restoreHeld func(context.Context, string, plugin.Delivery, time.Time, string) error,
-	infof func(string, ...any),
+	ports interface {
+		HasSender() bool
+		Send(context.Context, event.Address, string) error
+		ScheduleRedrive(context.Context, string, plugin.Delivery)
+		Settle(context.Context, string, plugin.Delivery) error
+		RestoreHeld(context.Context, string, plugin.Delivery, time.Time, string) error
+		Infof(string, ...any)
+	},
 ) error
     ApproveHeld sends one operator-approved held obligation and settles it or
     restores its held record on failure.
@@ -219,52 +221,40 @@ func DeliverFreshTurn(
 	turn agent.Turn,
 	facts []event.Event,
 	deliversAt bool,
-	hasSender bool,
-	known func(context.Context, event.SessionID, string) (bool, error),
-	retireHeadless func(context.Context, event.Address, string, plugin.Delivery),
-	noteFailure func(context.Context, event.Address, agent.Turn),
-	deliverOne func(context.Context, plugin.Delivery),
-	heldReasonAt func(event.Address) (string, bool),
-	claim func(string) bool,
-	release func(string),
-	deliverObligation func(context.Context, string, plugin.Delivery) (int, string),
-	infof func(string, ...any),
-	warnf func(string, ...any),
-	debugf func(string, ...any),
+	ports interface {
+		HasSender() bool
+		Known(context.Context, event.SessionID, string) (bool, error)
+		RetireHeadless(context.Context, event.Address, string, plugin.Delivery)
+		NoteFailure(context.Context, event.Address, agent.Turn)
+		DeliverOne(context.Context, plugin.Delivery)
+		HeldReasonAt(event.Address) (string, bool)
+		Claim(string) bool
+		Release(string)
+		DeliverObligation(context.Context, string, plugin.Delivery) (int, string)
+		Infof(string, ...any)
+		Warnf(string, ...any)
+		Debugf(string, ...any)
+	},
 )
     DeliverFreshTurn dispatches newly generated assistant bodies, headless
     retirements, failure notices, or delayed notices.
-
-func DriveRestoredObligations(
-	ctx context.Context,
-	attempts map[string]int,
-	collect func(func(identity, state string, d plugin.Delivery, heldAt, factTime time.Time)),
-	exactState func(context.Context, event.Address, string) (event.Event, string, plugin.Delivery, time.Time, bool, error),
-	restoreOne func(context.Context, string, string, plugin.Delivery, time.Time, time.Time) error,
-	stateOf func(event.SessionID, string) (string, bool),
-	parkedOf func(string) (plugin.Delivery, bool),
-	writeState func(context.Context, string, plugin.Delivery, string, time.Time) error,
-	enqueueRetry func(string, plugin.Delivery, int),
-	infof func(string, ...any),
-	warnf func(string, ...any),
-) error
-    DriveRestoredObligations resolves each recovered obligation and resumes or
-    exhausts retrying entries.
 
 func ExecuteObligation(
 	ctx context.Context,
 	obligation string,
 	d plugin.Delivery,
 	ruler plugin.DeliveryRuler,
-	hasSender bool,
-	send func(context.Context, event.Address, string) error,
-	hold func(context.Context, string, plugin.Delivery, string, string) (string, error),
-	scheduleRedrive func(context.Context, string, plugin.Delivery),
-	settle func(context.Context, string, plugin.Delivery) error,
-	warnf func(string, ...any),
+	ports interface {
+		HasSender() bool
+		Send(context.Context, event.Address, string) error
+		Hold(context.Context, string, plugin.Delivery, string, string) (string, error)
+		ScheduleRedrive(context.Context, string, plugin.Delivery)
+		Settle(context.Context, string, plugin.Delivery) error
+		Warnf(string, ...any)
+	},
 ) (int, string)
-    ExecuteObligation evaluates policy review, sends d through send, and records
-    hold/retry/settlement receipts.
+    ExecuteObligation evaluates policy review, sends d through ports, and
+    records hold/retry/settlement receipts.
 
 func FailureNoticeSummaryOf(cause string, maxRunes int) string
     FailureNoticeSummaryOf formats a single-line bounded event summary for a
@@ -278,24 +268,22 @@ func FailureStateOf(err error) (string, bool)
     FailureStateOf classifies an outbound send error into its held state token
     and whether automatic retry applies.
 
-func FilterSessionPayload(payload []byte) ([]byte, error)
-    FilterSessionPayload returns nil when payload encodes zero owed entries for
-    a session checkpoint.
-
 func FireRedrive(
 	ctx context.Context,
 	identity string,
 	d plugin.Delivery,
 	attempt int,
-	stateOf func(event.SessionID, string) (string, bool),
-	send func(context.Context, event.Address, string) error,
-	settle func(context.Context, string, plugin.Delivery) error,
-	writeState func(context.Context, string, plugin.Delivery, string, time.Time) error,
-	parkHeld func(string, plugin.Delivery, time.Time),
-	writeAttempt func(context.Context, event.Address, string, int, plugin.Delivery) error,
-	enqueue func(string, plugin.Delivery, int),
-	warnf func(string, ...any),
-	infof func(string, ...any),
+	ports interface {
+		StateOf(event.SessionID, string) (string, bool)
+		Send(context.Context, event.Address, string) error
+		Settle(context.Context, string, plugin.Delivery) error
+		WriteState(context.Context, string, plugin.Delivery, string, time.Time) error
+		ParkHeld(string, plugin.Delivery, time.Time)
+		WriteAttempt(context.Context, event.Address, string, int, plugin.Delivery) error
+		Enqueue(string, plugin.Delivery, int)
+		Warnf(string, ...any)
+		Infof(string, ...any)
+	},
 )
     FireRedrive executes one due retry attempt, settling on success or
     advancing/exhausting the retry state on failure.
@@ -315,15 +303,17 @@ func HandoffSettled(
 	facts []event.Event,
 	deliversAt bool,
 	restoredAccount bool,
-	known func(context.Context, event.SessionID, string) (bool, error),
-	stateOf func(event.SessionID, string) (string, bool),
-	settledOnChain func(context.Context, string) (string, bool, error),
-	retireHeadless func(context.Context, event.Address, string, plugin.Delivery),
-	claim func(string) bool,
-	release func(string),
-	deliverObligation func(context.Context, string, plugin.Delivery) (int, string),
-	warnf func(string, ...any),
-	debugf func(string, ...any),
+	ports interface {
+		Known(context.Context, event.SessionID, string) (bool, error)
+		StateOf(event.SessionID, string) (string, bool)
+		SettledOnChain(context.Context, string) (string, bool, error)
+		RetireHeadless(context.Context, event.Address, string, plugin.Delivery)
+		Claim(string) bool
+		Release(string)
+		DeliverObligation(context.Context, string, plugin.Delivery) (int, string)
+		Warnf(string, ...any)
+		Debugf(string, ...any)
+	},
 ) error
     HandoffSettled dispatches or retires settled background task bodies for
     invocation.
@@ -355,25 +345,51 @@ func LookupSettlementFact(
     LookupSettlementFact resolves key from live memory first and falls back to
     committed storage.
 
-func MarshalSlicePayload(
-	heldSeq uint64,
-	addr event.Address,
-	sessions []event.SessionID,
-	collectSession func(event.SessionID, func(id, state string, d plugin.Delivery, heldAt time.Time)),
-	collectRetries func(func(id string, d plugin.Delivery, attempt int)),
-) ([]byte, error)
-    MarshalSlicePayload serializes held/declared obligations and pending retry
-    attempts optionally filtered by addr.
-
-func MigrateRetiredRecords(
-	ctx context.Context,
-	log durable.FactLog,
-	observeSeq func(uint64),
-	writeSettlement func(context.Context, event.Address, string, string, plugin.Delivery, time.Time, map[string]string) error,
-	infof func(string, ...any),
-) error
-    MigrateRetiredRecords scans prior KV delivery records and commits equivalent
-    settlement facts.
+func NewHost(ports deliveryPorts) interface {
+	HeldDeliveries() []HeldDelivery
+	Approve(context.Context, string, interface {
+		Send(context.Context, event.Address, string) error
+	}) error
+	Refuse(context.Context, string) error
+	DeliverObligation(context.Context, string, interface {
+		Send(context.Context, event.Address, string) error
+	}, plugin.Delivery) (int, string)
+	DeliverFresh(context.Context, event.Address, string, agent.Turn, interface {
+		Send(context.Context, event.Address, string) error
+	})
+	HandoffSettled(context.Context, event.Address, event.InvocationID) error
+	PendingAt(event.Address) bool
+	DeliveryKnown(context.Context, event.SessionID, string) (bool, error)
+	StateOf(event.SessionID, string) (string, bool)
+	Parked(string) (plugin.Delivery, time.Time, bool)
+	SettlementStateOf(context.Context, string) (event.Event, string, plugin.Delivery, time.Time, bool, error)
+	SettlementFactOf(context.Context, event.EventID) (event.Event, bool, error)
+	SettledOnChain(context.Context, string) (string, bool, error)
+	WriteDeliverySettlement(context.Context, event.Address, string, string, plugin.Delivery, time.Time, map[string]string) error
+	WriteDeliveryRetryAttempt(context.Context, event.Address, string, int, plugin.Delivery) error
+	HoldObligation(context.Context, string, plugin.Delivery, string) (string, error)
+	MintHeldIdentity() string
+	NoteDeliveryState(event.SessionID, string, string)
+	ParkHeld(string, plugin.Delivery, time.Time)
+	DropHeld(event.SessionID, string)
+	Reduce(context.Context, event.Event) error
+	DeclareObligation(event.Event)
+	RestoreUnconsumed(context.Context) error
+	RestorePending(context.Context) error
+	RestoreEventified(context.Context) error
+	ReplayFacts(context.Context) (map[string]int, error)
+	MarshalSlice(event.Address) ([]byte, error)
+	RestoreSlice([]byte) error
+	ScheduleRetry(string, plugin.Delivery, int)
+	CancelRetry(string)
+	StopRetries()
+	VisitAccounts(func(session event.SessionID, kind, id, state string, d plugin.Delivery, heldAt time.Time)) uint64
+	VisitRetries(func(id string, d plugin.Delivery, attempt int, due time.Time)) uint64
+	MetaSnapshot() (uint64, bool)
+	Obligations(func(identity, state string, d plugin.Delivery, heldAt time.Time))
+}
+    NewHost constructs the delivery domain host owning obligation accounts,
+    retry state, and slice serialization.
 
 func NewestSettlement(
 	ctx context.Context,
@@ -404,12 +420,14 @@ func RecordRetryFailure(
 	d plugin.Delivery,
 	attempt int,
 	sendErr error,
-	writeState func(context.Context, string, plugin.Delivery, string, time.Time) error,
-	parkHeld func(string, plugin.Delivery, time.Time),
-	writeAttempt func(context.Context, event.Address, string, int, plugin.Delivery) error,
-	enqueue func(string, plugin.Delivery, int),
-	warnf func(string, ...any),
-	infof func(string, ...any),
+	ports interface {
+		WriteState(context.Context, string, plugin.Delivery, string, time.Time) error
+		ParkHeld(string, plugin.Delivery, time.Time)
+		WriteAttempt(context.Context, event.Address, string, int, plugin.Delivery) error
+		Enqueue(string, plugin.Delivery, int)
+		Warnf(string, ...any)
+		Infof(string, ...any)
+	},
 )
     RecordRetryFailure records a failed redrive attempt and either schedules
     attempt+1 or parks the obligation terminally.
@@ -422,61 +440,21 @@ func RecordedRetryAttempt(
     RecordedRetryAttempt finds the highest recorded retry attempt index for
     identity below RetryLimit.
 
-func ReduceFact(
-	evt event.Event,
-	observeSeq func(string),
-	parkHeld func(string, plugin.Delivery, time.Time),
-	dropHeld func(event.SessionID, string),
-	noteState func(event.SessionID, string, string),
-	withFence func(event.Address, func()),
-	declare func(event.Event),
-) error
-    ReduceFact folds one committed settlement or declared obligation fact into
-    the delivery account callbacks.
-
 func RefuseHeld(
 	ctx context.Context,
 	id string,
 	d plugin.Delivery,
 	heldAt time.Time,
-	writeState func(context.Context, string, plugin.Delivery, string, time.Time) error,
-	cancelRedrive func(string),
-	noteRefusal func(context.Context, string, plugin.Delivery) error,
-	restoreHeld func(context.Context, string, plugin.Delivery, time.Time, string) error,
-	infof func(string, ...any),
+	ports interface {
+		WriteState(context.Context, string, plugin.Delivery, string, time.Time) error
+		CancelRedrive(string)
+		NoteRefusal(context.Context, string, plugin.Delivery) error
+		RestoreHeld(context.Context, string, plugin.Delivery, time.Time, string) error
+		Infof(string, ...any)
+	},
 ) error
     RefuseHeld commits a refused settlement and feedback fact for one
     operator-refused held obligation.
-
-func ReplayPastCut(
-	ctx context.Context,
-	seedAttempts map[string]int,
-	partitions []int,
-	walk func(context.Context, string, func(ledger.StoredEvent) error) error,
-	reduce func(context.Context, event.Event) error,
-) (map[string]int, error)
-    ReplayPastCut folds committed delivery facts past each chain's cut and
-    returns observed retry attempt high-water marks.
-
-func RestoreSingleObligation(
-	ctx context.Context,
-	identity, state string,
-	d plugin.Delivery,
-	heldAt, factTime time.Time,
-	entryAgent event.AgentID,
-	hasSender bool,
-	dropHeld func(event.SessionID, string),
-	noteState func(event.SessionID, string, string),
-	parkHeld func(string, plugin.Delivery, time.Time),
-	retireHeadless func(context.Context, event.Address, string, plugin.Delivery),
-	claim func(string) bool,
-	release func(string),
-	deliverObligation func(context.Context, string, plugin.Delivery) (int, string),
-	infof func(string, ...any),
-	warnf func(string, ...any),
-) error
-    RestoreSingleObligation reconciles one unsettled obligation recovered during
-    restart.
 
 func RetryAttemptOf(evt event.Event) (string, int, bool)
     RetryAttemptOf decodes the obligation identity and attempt index from a
@@ -499,18 +477,16 @@ func ScheduleRedrive(
 	ctx context.Context,
 	identity string,
 	d plugin.Delivery,
-	recordedAttempt func(context.Context, string) (int, error),
-	writeAttempt func(context.Context, event.Address, string, int, plugin.Delivery) error,
-	enqueue func(string, plugin.Delivery, int),
-	warnf func(string, ...any),
-	infof func(string, ...any),
+	ports interface {
+		RecordedAttempt(context.Context, string) (int, error)
+		WriteAttempt(context.Context, event.Address, string, int, plugin.Delivery) error
+		Enqueue(string, plugin.Delivery, int)
+		Warnf(string, ...any)
+		Infof(string, ...any)
+	},
 )
     ScheduleRedrive records the next retry attempt fact when below RetryLimit
     and enqueues the timer entry.
-
-func SelectHeldReason(visit func(func(target event.Address, state string))) (string, bool)
-    SelectHeldReason chooses manual hold precedence over retrying hold among
-    parked obligations for addr.
 
 func SessionMaterialFromPayload(payload []byte) (state.SessionMaterial, error)
     SessionMaterialFromPayload wraps a non-empty session delivery slice payload
@@ -549,15 +525,6 @@ func StateSettled(state string) bool
 func StateUnsettled(state string) bool
     StateUnsettled reports whether state represents an obligation not yet
     terminally settled.
-
-func UnmarshalSlicePayload(
-	payload []byte,
-	applySeq func(uint64),
-	applyOwed func(id, state string, d plugin.Delivery, heldAt time.Time),
-	applyRetry func(id string, d plugin.Delivery, attempt int),
-) error
-    UnmarshalSlicePayload decodes a delivery slice payload and applies sequence,
-    owed obligations, and retry attempts.
 
 TYPES
 

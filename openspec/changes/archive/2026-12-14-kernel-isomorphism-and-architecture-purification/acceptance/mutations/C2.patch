@@ -1,0 +1,11 @@
+--- a/runtime/compress/window.go
++++ b/runtime/compress/window.go
+@@ -18,6 +18,8 @@
+ 
+ // SettlementEntryType names delivery settlement entries excluded from fold volume accounting.
+ const SettlementEntryType = "delivery.settlement"
++
++func MutatedClosureBag(a, b, c, d func()) {}
+ 
+ // FoldWindow is the context window and fold policy one session chain registered under.
+ type FoldWindow struct {

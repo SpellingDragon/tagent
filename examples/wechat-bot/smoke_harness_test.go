@@ -1403,7 +1403,7 @@ func bootSmokeRigWithPort(t *testing.T, cfg *smokeConfig, provider *smokeProvide
 	}
 	options := append(app.options(), assembly.WithApprovals(gateway.Manager()))
 	if cfg.DeliveryRuler != nil {
-		options = append(options, assembly.WithDeliveryRuler(cfg.DeliveryRuler))
+		options = append(options, smokeDeliveryRulerOption(cfg.DeliveryRuler))
 	}
 	host, err := assembly.Boot(cfg.ConfigPath, options...)
 	if err != nil {
@@ -1461,7 +1461,7 @@ func (r *smokeRig) reboot() {
 	}
 	options := append(app.options(), assembly.WithApprovals(gateway.Manager()))
 	if r.cfg.DeliveryRuler != nil {
-		options = append(options, assembly.WithDeliveryRuler(r.cfg.DeliveryRuler))
+		options = append(options, smokeDeliveryRulerOption(r.cfg.DeliveryRuler))
 	}
 	host, err := assembly.Boot(r.cfg.ConfigPath, options...)
 	if err != nil {
@@ -1483,6 +1483,41 @@ func (r *smokeRig) reboot() {
 	}
 	r.app, r.gateway, r.host = app, gateway, host
 	r.closed, r.closeErr, r.lastChat = false, nil, ""
+}
+
+// smokeDeliveryRulerPlugin adapts a plugin.DeliveryRuler onto the single-track
+// delivery->ruling Material port for smoke harness hosts.
+type smokeDeliveryRulerPlugin struct {
+	ruler plugin.DeliveryRuler
+}
+
+// Name returns the stable plugin name of the smoke delivery ruler.
+func (p smokeDeliveryRulerPlugin) Name() string { return "smoke-delivery-ruler" }
+
+// Material declares the delivery->ruling port this smoke ruler serves.
+func (p smokeDeliveryRulerPlugin) Material() plugin.Material {
+	return plugin.Material{
+		Reads:   plugin.PortDeliveryRuling,
+		Timing:  plugin.TimingPreSideEffect,
+		Failure: plugin.FailClosed,
+	}
+}
+
+// Rule delegates one outbound delivery ruling to the wrapped DeliveryRuler.
+func (p smokeDeliveryRulerPlugin) Rule(ctx context.Context, delivery plugin.Delivery) (plugin.Disposition, error) {
+	return p.ruler.Rule(ctx, delivery)
+}
+
+// smokeDeliveryRulerOption wraps one DeliveryRuler as a single-track WithPlugins
+// host option, preserving an existing plugin.Instance when already implemented.
+func smokeDeliveryRulerOption(ruler plugin.DeliveryRuler) assembly.HostOption {
+	instance, ok := ruler.(plugin.Instance)
+	if !ok {
+		instance = smokeDeliveryRulerPlugin{ruler: ruler}
+	}
+	return assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+		return []plugin.Instance{instance}, nil
+	})
 }
 
 // face 报告注入面的监听地址。

@@ -86,8 +86,8 @@ func (r *Run) Checkpoint(ctx context.Context) (event.EventID, bool, error) {
 	if r == nil {
 		return "", false, nil
 	}
-	r.checkpointMu.Lock()
-	defer r.checkpointMu.Unlock()
+	r.flight.fence().LockCheckpoint()
+	defer r.flight.fence().UnlockCheckpoint()
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
@@ -119,10 +119,7 @@ func (r *Run) Checkpoint(ctx context.Context) (event.EventID, bool, error) {
 	if _, err := r.commitFrameworkFactChecked(ctx, checkpointEventOf(cp, owner)); err != nil {
 		return "", false, fmt.Errorf("tagent: file the framework checkpoint %s: %w", key, err)
 	}
-	r.mu.Lock()
-	r.checkpointFiled = key
-	r.checkpointOffset = offset
-	r.mu.Unlock()
+	r.flight.fence().NoteFiled(key, offset, nil)
 	return key, true, nil
 }
 
@@ -134,8 +131,8 @@ func (r *Run) CheckpointSession(ctx context.Context, addr event.Address) (event.
 	if err := r.ensureSessionRestored(ctx, addr); err != nil {
 		return "", false, err
 	}
-	r.checkpointMu.Lock()
-	defer r.checkpointMu.Unlock()
+	r.flight.fence().LockCheckpoint()
+	defer r.flight.fence().UnlockCheckpoint()
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
@@ -177,85 +174,33 @@ func (r *Run) checkpointOwnerLocked() event.Address {
 	for addr := range r.replays {
 		active = append(active, addr)
 	}
-	dormant := make([]event.Address, 0, len(r.dormantSeeds))
-	for addr := range r.dormantSeeds {
-		dormant = append(dormant, addr)
-	}
-	return pkgcheckpoint.SelectOwner(active, dormant)
+	return r.flight.fence().SelectCheckpointOwner(active)
 }
 
 func (r *Run) requestSessionCheckpoint(addr event.Address) {
-	if r == nil || r.checkpointDue == nil || !addr.IsComplete() {
+	if r == nil || !addr.IsComplete() {
 		return
 	}
-	r.mu.Lock()
-	if r.checkpointSessionPending == nil {
-		r.checkpointSessionPending = map[event.Address]struct{}{}
-	}
-	r.checkpointSessionPending[addr] = struct{}{}
-	r.mu.Unlock()
-	select {
-	case r.checkpointDue <- struct{}{}:
-	default:
-	}
-}
-
-func (r *Run) takeSessionDue() []event.Address {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.checkpointSessionPending) == 0 {
-		return nil
-	}
-	pending := make([]event.Address, 0, len(r.checkpointSessionPending))
-	for addr := range r.checkpointSessionPending {
-		pending = append(pending, addr)
-	}
-	r.checkpointSessionPending = nil
-	sortAddresses(pending)
-	return pending
+	r.flight.fence().RequestSessionCheckpoint(addr)
 }
 
 func (r *Run) startCheckpointFiler(ctx context.Context) {
-	finish := func() {
-		if r != nil && r.checkpointDone != nil {
-			r.checkpointDoneOnce.Do(func() { close(r.checkpointDone) })
-		}
-	}
-	if r == nil || r.checkpointDue == nil || r.checkpointStop == nil {
-		finish()
+	if r == nil {
 		return
 	}
-	go func() {
-		defer finish()
-		bg := context.WithoutCancel(ctx)
-		for {
-			select {
-			case <-r.checkpointStop:
-				return
-			default:
-			}
-			select {
-			case <-r.checkpointStop:
-				return
-			case <-r.checkpointDue:
-			}
-			for _, addr := range r.takeSessionDue() {
-				if _, _, err := r.CheckpointSession(bg, addr); err != nil {
-					assemblyError("tagent: the session checkpoint of %v was not filed: %v", addr, err)
-				}
-			}
-		}
-	}()
+	r.flight.fence().StartFiler(ctx, func(bg context.Context, addr event.Address) error {
+		_, _, err := r.CheckpointSession(bg, addr)
+		return err
+	}, func(addr event.Address, err error) {
+		assemblyError("tagent: the session checkpoint of %v was not filed: %v", addr, err)
+	})
 }
 
 func (r *Run) stopCheckpointFiler() {
-	if r == nil || r.checkpointStop == nil {
+	if r == nil {
 		return
 	}
-	r.checkpointStopOnce.Do(func() { close(r.checkpointStop) })
-	if r.checkpointDone != nil {
-		<-r.checkpointDone
-	}
+	r.flight.fence().StopFiler()
 }
 
 func (r *Run) fileClosingCheckpoint(ctx context.Context, budget time.Time) error {
@@ -270,9 +215,7 @@ func (r *Run) CheckpointFiled() (event.EventID, event.CheckpointOffset) {
 	if r == nil {
 		return "", nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.checkpointFiled, r.checkpointOffset
+	return r.flight.fence().Filed()
 }
 
 func (r *Run) attachRestoreStore(tier *ledger.Tier) {
@@ -286,30 +229,18 @@ func (r *Run) attachRestoreStore(tier *ledger.Tier) {
 	r.mu.Unlock()
 }
 
-type restoreSeat interface {
-	SeatRestore(ctx context.Context, slices []event.CheckpointSlice) error
-}
-
-type coverageRestore interface {
-	RestoreCoverage(ctx context.Context, tier *ledger.Tier) error
-}
-
 func (r *Run) seatRestoreState(ctx context.Context, slices []event.CheckpointSlice) error {
-	for _, seat := range r.restoreSeats {
-		if err := seat.SeatRestore(ctx, slices); err != nil {
-			return err
-		}
+	if r == nil {
+		return nil
 	}
-	return nil
+	return r.flight.fence().SeatRestoreState(ctx, slices)
 }
 
 func (r *Run) restoreCoverageState(ctx context.Context, tier *ledger.Tier) error {
-	for _, owner := range r.coverageRestores {
-		if err := owner.RestoreCoverage(ctx, tier); err != nil {
-			return err
-		}
+	if r == nil {
+		return nil
 	}
-	return nil
+	return r.flight.fence().RestoreCoverageState(ctx, tier)
 }
 
 func (r *Run) durableAccount() *state.DurableCommit {
@@ -321,36 +252,24 @@ func (r *Run) durableAccount() *state.DurableCommit {
 }
 
 func (r *Run) noteRestoredSlices(slices []event.CheckpointSlice) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.restoredSlices == nil {
-		r.restoredSlices = make(map[string]bool, len(slices))
+	if r == nil {
+		return
 	}
-	for _, slice := range slices {
-		r.restoredSlices[slice.Name] = true
-	}
+	r.flight.fence().NoteRestoredSlices(slices)
 }
 
 func (r *Run) judgeContributedSliceCoverage() {
-	r.mu.Lock()
-	stated := make(map[string]bool, len(r.restoredSlices))
-	for name := range r.restoredSlices {
-		stated[name] = true
+	if r == nil {
+		return
 	}
+	r.mu.Lock()
 	states := r.states
 	r.mu.Unlock()
-	if len(stated) == 0 || states == nil {
+	if states == nil {
 		return
 	}
-	for _, name := range states.Names() {
-		if pkgcheckpoint.IsFallbackSlice(name) || stated[name] {
-			continue
-		}
-		r.mu.Lock()
-		r.fullReplayOnBoot = true
-		r.mu.Unlock()
+	if miss, name := r.flight.fence().JudgeCoverage(states.Names()); miss {
 		assemblyInfo("tagent: the restored cut states no slice of %q, so this boot replays every chain from its beginning", name)
-		return
 	}
 }
 
@@ -424,12 +343,13 @@ func (r *Run) restoreNewestCheckpoint(ctx context.Context, tier *ledger.Tier, fr
 		return nil, false, fmt.Errorf("tagent: restore the framework checkpoint %s: %w", framework.key, err)
 	}
 	present := make(map[string]bool, len(cp.Slices))
+	presentNames := make([]string, 0, len(cp.Slices))
 	for _, slice := range cp.Slices {
 		present[slice.Name] = true
+		presentNames = append(presentNames, slice.Name)
 	}
+	r.flight.fence().NoteFiled(event.EventID(cp.Key), cp.Offset, presentNames)
 	r.mu.Lock()
-	r.checkpointFiled = event.EventID(cp.Key)
-	r.checkpointOffset = cp.Offset
 	r.checkpointSlices = present
 	r.mu.Unlock()
 	r.noteRestoredSlices(cp.Slices)
@@ -454,6 +374,7 @@ func (r *Run) restoreSessionCheckpoints(ctx context.Context, tier *ledger.Tier, 
 			return err
 		}
 		if len(cp.Offset) > 0 {
+			r.flight.fence().RecordSessionCut(chain.ref.partition, chain.ref.session, cp.Offset)
 			r.mu.Lock()
 			if r.sessionCuts == nil {
 				r.sessionCuts = map[anchorSlot]event.CheckpointOffset{}
@@ -472,6 +393,9 @@ func pastCut(offset event.CheckpointOffset, ref anchorRef) bool {
 
 func (r *Run) pastReplayCut(ref anchorRef, framework event.CheckpointOffset) bool {
 	if ref.session != "" {
+		if own, held := r.flight.fence().SessionCut(ref.partition, ref.session); held {
+			return pastCut(own, ref)
+		}
 		r.mu.Lock()
 		own, held := r.sessionCuts[anchorSlot{partition: ref.partition, session: ref.session}]
 		r.mu.Unlock()
@@ -483,12 +407,10 @@ func (r *Run) pastReplayCut(ref anchorRef, framework event.CheckpointOffset) boo
 }
 
 func (r *Run) checkpointCut(slice string) event.CheckpointOffset {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.checkpointOffset) == 0 || !r.checkpointSlices[slice] {
+	if r == nil {
 		return nil
 	}
-	return pkgcheckpoint.CopyOffset(r.checkpointOffset)
+	return r.flight.fence().CheckpointCut(slice)
 }
 
 func (r *Run) eachFactPastItsChainsCut(ctx context.Context, tier *ledger.Tier, slice string, visit func(ledger.StoredEvent) error) error {
@@ -568,22 +490,29 @@ func (r *Run) projectionSliceWhere(keep func(event.Address) bool) ([]byte, error
 	tier := r.tier
 	var addrs []event.Address
 	entries := make(map[event.Address]replayEntry, len(r.replays))
-	dormant := make(map[event.Address]*restoredChain, len(r.dormantSeeds))
+	live := make(map[event.Address]bool, len(r.replays))
 	for addr, held := range r.replays {
 		if held.projection != nil && (keep == nil || keep(addr)) {
 			addrs = append(addrs, addr)
 			entries[addr] = held
 		}
-	}
-	for addr, seed := range r.dormantSeeds {
-		if seed != nil && (keep == nil || keep(addr)) {
-			if _, loaded := entries[addr]; !loaded {
-				addrs = append(addrs, addr)
-				dormant[addr] = seed
-			}
+		if held.projection != nil {
+			live[addr] = true
 		}
 	}
 	r.mu.Unlock()
+	dormant := map[event.Address]*restoredChain{}
+	r.flight.fence().VisitDormantProjectionSeeds(live, func(addr event.Address, maxTokens int, survivors []replay.ProjectionEntry) {
+		if keep != nil && !keep(addr) {
+			return
+		}
+		addrs = append(addrs, addr)
+		surv := make([]anchorEntry, len(survivors))
+		for i, e := range survivors {
+			surv[i] = anchorEntry{Key: e.Key, Type: e.Type, Summary: e.Summary, Content: e.Content, Time: e.Time.UnixMilli()}
+		}
+		dormant[addr] = &restoredChain{maxTokens: maxTokens, survivors: surv}
+	})
 	return pkgcheckpoint.MarshalProjectionPayload(tier, keep == nil, addrs, func(addr event.Address) (int, []replay.ProjectionEntry, bool) {
 		if held, ok := entries[addr]; ok {
 			src := held.projection.Entries()
@@ -606,40 +535,20 @@ func (r *Run) projectionSliceWhere(keep func(event.Address) bool) ([]byte, error
 }
 
 func (r *Run) restoreProjectionSlice(payload []byte) error {
+	return pkgcheckpoint.UnmarshalProjectionPayload(payload, func(addr event.Address, maxTokens int, entries []replay.ProjectionEntry) {
+		r.flight.fence().StoreRestoredSeed(addr, maxTokens, entries, ledger.SessionRangeKey(addr))
+	})
+}
+
+func (r *Run) takeRestoredProjection() map[event.Address]*restoredChain {
 	seeds := map[event.Address]*restoredChain{}
-	err := pkgcheckpoint.UnmarshalProjectionPayload(payload, func(addr event.Address, maxTokens int, entries []replay.ProjectionEntry) {
+	r.flight.fence().TakeRestoredProjection(func(addr event.Address, maxTokens int, entries []replay.ProjectionEntry) {
 		surv := make([]anchorEntry, len(entries))
 		for i, e := range entries {
 			surv[i] = anchorEntry{Key: e.Key, Type: e.Type, Summary: e.Summary, Content: e.Content, Time: e.Time.UnixMilli()}
 		}
 		seeds[addr] = &restoredChain{maxTokens: maxTokens, survivors: surv}
 	})
-	if err != nil {
-		return err
-	}
-	r.mu.Lock()
-	if r.restoredProjection == nil {
-		r.restoredProjection = map[event.Address]*restoredChain{}
-	}
-	if r.dormantSeeds == nil {
-		r.dormantSeeds = map[event.Address]*restoredChain{}
-	}
-	for addr, seed := range seeds {
-		if r.isDormantRangeLocked(ledger.SessionRangeKey(addr)) {
-			r.dormantSeeds[addr] = seed
-		} else {
-			r.restoredProjection[addr] = seed
-		}
-	}
-	r.mu.Unlock()
-	return nil
-}
-
-func (r *Run) takeRestoredProjection() map[event.Address]*restoredChain {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	seeds := r.restoredProjection
-	r.restoredProjection = nil
 	return seeds
 }
 

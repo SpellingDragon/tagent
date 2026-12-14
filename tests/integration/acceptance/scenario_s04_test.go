@@ -165,9 +165,11 @@ func TestScenario04PluginPhaseAndGovernance(t *testing.T) {
 		"agent-a": {
 			Model:   provider,
 			Tools:   []trpctool.CallableTool{allowed, refused},
-			Plugins: []plugin.Instance{transform, policy, presenter},
+			Plugins: []plugin.Instance{transform, presenter},
 		},
-	}, assembly.WithGovernance(governance), assembly.WithPolicy(policy))
+	}, assembly.WithGovernance(governance), assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+		return []plugin.Instance{policy}, nil
+	}))
 	if err != nil {
 		t.Fatalf("assemble the runtime: %v", err)
 	}

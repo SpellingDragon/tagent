@@ -4,8 +4,6 @@ package assembly
 
 import (
 	"context"
-	"fmt"
-	"sort"
 	"sync"
 	"time"
 
@@ -50,42 +48,66 @@ type deliveryRetry struct {
 	due      time.Time
 }
 
+type deliveryHost = interface {
+	HeldDeliveries() []pkgdelivery.HeldDelivery
+	Approve(context.Context, string, interface {
+		Send(context.Context, event.Address, string) error
+	}) error
+	Refuse(context.Context, string) error
+	DeliverObligation(context.Context, string, interface {
+		Send(context.Context, event.Address, string) error
+	}, plugin.Delivery) (int, string)
+	DeliverFresh(context.Context, event.Address, string, agent.Turn, interface {
+		Send(context.Context, event.Address, string) error
+	})
+	HandoffSettled(context.Context, event.Address, event.InvocationID) error
+	PendingAt(event.Address) bool
+	DeliveryKnown(context.Context, event.SessionID, string) (bool, error)
+	StateOf(event.SessionID, string) (string, bool)
+	Parked(string) (plugin.Delivery, time.Time, bool)
+	SettlementStateOf(context.Context, string) (event.Event, string, plugin.Delivery, time.Time, bool, error)
+	SettlementFactOf(context.Context, event.EventID) (event.Event, bool, error)
+	SettledOnChain(context.Context, string) (string, bool, error)
+	WriteDeliverySettlement(context.Context, event.Address, string, string, plugin.Delivery, time.Time, map[string]string) error
+	WriteDeliveryRetryAttempt(context.Context, event.Address, string, int, plugin.Delivery) error
+	HoldObligation(context.Context, string, plugin.Delivery, string) (string, error)
+	MintHeldIdentity() string
+	NoteDeliveryState(event.SessionID, string, string)
+	ParkHeld(string, plugin.Delivery, time.Time)
+	DropHeld(event.SessionID, string)
+	Reduce(context.Context, event.Event) error
+	DeclareObligation(event.Event)
+	RestoreUnconsumed(context.Context) error
+	RestorePending(context.Context) error
+	RestoreEventified(context.Context) error
+	ReplayFacts(context.Context) (map[string]int, error)
+	MarshalSlice(event.Address) ([]byte, error)
+	RestoreSlice([]byte) error
+	ScheduleRetry(string, plugin.Delivery, int)
+	CancelRetry(string)
+	StopRetries()
+	VisitAccounts(func(session event.SessionID, kind, id, state string, d plugin.Delivery, heldAt time.Time)) uint64
+	VisitRetries(func(id string, d plugin.Delivery, attempt int, due time.Time)) uint64
+	MetaSnapshot() (uint64, bool)
+	Obligations(func(identity, state string, d plugin.Delivery, heldAt time.Time))
+}
+
 type deliveryConsumer struct {
-	host    *Host
-	mu      sync.Mutex
-	queue   map[string]*deliveryRetry
-	started bool
-	stopped bool
-	wake    chan struct{}
-	stop    chan struct{}
-	done    chan struct{}
+	host       *Host
+	domain     deliveryHost
+	mu         sync.Mutex
+	queue      map[string]*deliveryRetry
+	stopped    bool
+	accountRev uint64
+	retryRev   uint64
 }
 
 func newDeliveryConsumer(host *Host) *deliveryConsumer {
 	return &deliveryConsumer{
-		host:  host,
-		queue: map[string]*deliveryRetry{},
-		wake:  make(chan struct{}, 1),
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
+		host:   host,
+		domain: pkgdelivery.NewHost(hostDeliveryPorts{host: host}),
+		queue:  map[string]*deliveryRetry{},
 	}
-}
-
-func (c *deliveryConsumer) start() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.started || c.stopped {
-		c.mu.Unlock()
-		return
-	}
-	c.started = true
-	c.mu.Unlock()
-	go func() {
-		defer close(c.done)
-		pkgdelivery.RunRetryLoop(c.wake, c.stop, c.hostDone, c.nextWait, c.deliverDue)
-	}()
 }
 
 func (c *deliveryConsumer) stopAll() {
@@ -93,146 +115,187 @@ func (c *deliveryConsumer) stopAll() {
 		return
 	}
 	c.mu.Lock()
-	if c.stopped {
-		c.mu.Unlock()
-		return
-	}
-	started := c.started
 	c.stopped = true
+	domain := c.domain
 	c.mu.Unlock()
-	close(c.stop)
-	if started {
-		<-c.done
+	if domain != nil {
+		domain.StopRetries()
 	}
 }
 
 func (c *deliveryConsumer) schedule(identity string, d plugin.Delivery, attempt int) {
-	if c == nil || identity == "" || attempt >= deliveryRetryLimit {
+	if c == nil || c.domain == nil {
 		return
 	}
-	wait := c.host.deliveryBackoffWait(attempt)
-	c.mu.Lock()
-	if c.queue == nil {
-		c.queue = map[string]*deliveryRetry{}
-	}
-	c.queue[identity] = &deliveryRetry{delivery: d, attempt: attempt, due: time.Now().Add(wait)}
-	c.mu.Unlock()
-	c.start()
-	select {
-	case c.wake <- struct{}{}:
-	default:
-	}
+	c.domain.ScheduleRetry(identity, d, attempt)
 }
 
 func (c *deliveryConsumer) cancel(identity string) {
-	if c != nil && identity != "" {
-		c.mu.Lock()
-		delete(c.queue, identity)
-		c.mu.Unlock()
-	}
-}
-
-func (c *deliveryConsumer) nextWait() (time.Duration, bool) {
-	c.mu.Lock()
-	dues := make([]time.Time, 0, len(c.queue))
-	for _, entry := range c.queue {
-		dues = append(dues, entry.due)
-	}
-	c.mu.Unlock()
-	return pkgdelivery.NextDueWait(dues, time.Now())
-}
-
-func (c *deliveryConsumer) hostDone() <-chan struct{} {
-	if c == nil || c.host == nil {
-		return nil
-	}
-	c.host.mu.Lock()
-	ctx := c.host.ctx
-	c.host.mu.Unlock()
-	if ctx == nil {
-		return nil
-	}
-	return ctx.Done()
-}
-
-func (c *deliveryConsumer) deliverDue() {
-	now := time.Now()
-	c.mu.Lock()
-	var due []*deliveryRetry
-	var ids []string
-	for id, entry := range c.queue {
-		if !entry.due.After(now) {
-			ids = append(ids, id)
-			due = append(due, entry)
-		}
-	}
-	for _, id := range ids {
-		delete(c.queue, id)
-	}
-	c.mu.Unlock()
-	for i, id := range ids {
-		c.fire(id, due[i])
-	}
-}
-
-func (c *deliveryConsumer) fire(identity string, entry *deliveryRetry) {
-	host := c.host
-	if host == nil || entry == nil {
+	if c == nil || c.domain == nil {
 		return
 	}
-	host.mu.Lock()
-	halted := host.closed || host.halted
-	sender := host.sender
-	ctx := host.ctx
-	host.mu.Unlock()
-	if halted || sender == nil {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	pkgdelivery.FireRedrive(
-		ctx, identity, entry.delivery, entry.attempt,
-		host.deliveryStateOf, sender.Send, host.settleDelivery,
-		host.writeDeliveryState, host.parkHeld, host.writeDeliveryRetryAttempt,
-		func(id string, d plugin.Delivery, next int) { host.retryConsumer().schedule(id, d, next) },
-		assemblyWarn, assemblyInfo,
-	)
+	c.domain.CancelRetry(identity)
 }
 
-func (h *Host) retryConsumer() *deliveryConsumer {
+func (h *Host) deliveryConsumer() *deliveryConsumer {
 	if h == nil {
 		return nil
 	}
 	h.mu.Lock()
 	if h.retries == nil {
 		h.retries = newDeliveryConsumer(h)
+	} else if h.retries.domain == nil {
+		h.retries.domain = pkgdelivery.NewHost(hostDeliveryPorts{host: h})
 	}
 	consumer := h.retries
 	h.mu.Unlock()
-	consumer.start()
 	return consumer
 }
 
-func (h *Host) deliveryBackoffWait(attempt int) time.Duration {
-	var unit time.Duration
-	if h != nil {
-		unit = h.deliveryBackoff
+func (h *Host) deliveryHost() deliveryHost {
+	c := h.deliveryConsumer()
+	if c == nil {
+		return nil
 	}
-	return pkgdelivery.BackoffWait(unit, attempt)
+	return c.domain
 }
 
-func (h *Host) settlementFactInSession(ctx context.Context, target event.Address, key event.EventID) (event.Event, bool, error) {
-	if h == nil || h.run == nil || key == "" {
+func (h *Host) retryConsumer() *deliveryConsumer {
+	return h.deliveryConsumer()
+}
+
+type hostDeliveryPorts struct {
+	host *Host
+}
+
+func (p hostDeliveryPorts) HostCtx() context.Context {
+	if p.host == nil {
+		return nil
+	}
+	p.host.mu.Lock()
+	ctx := p.host.ctx
+	p.host.mu.Unlock()
+	return ctx
+}
+
+func (p hostDeliveryPorts) HaltedOrClosed() bool {
+	if p.host == nil {
+		return true
+	}
+	p.host.mu.Lock()
+	halted := p.host.closed || p.host.halted
+	p.host.mu.Unlock()
+	return halted
+}
+
+func (p hostDeliveryPorts) Closed() bool {
+	if p.host == nil {
+		return true
+	}
+	p.host.mu.Lock()
+	closed := p.host.closed
+	p.host.mu.Unlock()
+	return closed
+}
+
+func (p hostDeliveryPorts) ClosedErr() error        { return ErrHostClosed }
+func (p hostDeliveryPorts) MissingSenderErr() error { return ErrHostSenderMissing }
+func (p hostDeliveryPorts) MissingFactErr() error   { return ErrCommittedFactMissing }
+func (p hostDeliveryPorts) EntryAgent() event.AgentID {
+	return p.host.entryAgent()
+}
+
+func (p hostDeliveryPorts) HasSender() bool {
+	if p.host == nil {
+		return false
+	}
+	p.host.mu.Lock()
+	has := p.host.sender != nil
+	p.host.mu.Unlock()
+	return has
+}
+
+func (p hostDeliveryPorts) Send(ctx context.Context, addr event.Address, content string) error {
+	if p.host == nil {
+		return ErrHostClosed
+	}
+	p.host.mu.Lock()
+	sender := p.host.sender
+	p.host.mu.Unlock()
+	if sender == nil {
+		return ErrHostSenderMissing
+	}
+	return sender.Send(ctx, addr, content)
+}
+
+func (p hostDeliveryPorts) Ruler() plugin.DeliveryRuler {
+	if p.host == nil {
+		return nil
+	}
+	p.host.mu.Lock()
+	has := p.host.run != nil || p.host.deliveryRuler != nil
+	p.host.mu.Unlock()
+	if !has {
+		return nil
+	}
+	return hostDeliveryJudger{host: p.host}
+}
+
+func (p hostDeliveryPorts) DeliversAt(addr event.Address) bool {
+	return p.host.deliversAt(addr)
+}
+
+func (p hostDeliveryPorts) ActiveBindings(session event.SessionID) []event.Address {
+	if p.host == nil || p.host.run == nil || session == "" {
+		return nil
+	}
+	var bindings []event.Address
+	for _, addr := range p.host.run.ActiveSessions("") {
+		if addr.SessionID == session {
+			bindings = append(bindings, addr)
+		}
+	}
+	return bindings
+}
+
+func (p hostDeliveryPorts) SessionFacts(addr event.Address) []event.Event {
+	if p.host == nil || p.host.run == nil {
+		return nil
+	}
+	return p.host.run.SessionFacts(addr)
+}
+
+func (p hostDeliveryPorts) EnterSessionFence(target event.Address) {
+	if p.host != nil && p.host.run != nil {
+		p.host.run.flight.enterSession(target)
+	}
+}
+
+func (p hostDeliveryPorts) LeaveSessionFence(target event.Address) {
+	if p.host != nil && p.host.run != nil {
+		p.host.run.flight.leaveSession(target)
+	}
+}
+
+func (p hostDeliveryPorts) LookupLiveFact(key event.EventID) (event.Event, bool) {
+	if p.host == nil || p.host.run == nil {
+		return event.Event{}, false
+	}
+	return p.host.run.factOf(key)
+}
+
+func (p hostDeliveryPorts) LookupCommitted(ctx context.Context, key event.EventID) (event.Event, error) {
+	if p.host == nil || p.host.run == nil || p.host.run.tier == nil {
+		return event.Event{}, ErrCommittedFactMissing
+	}
+	return p.host.run.CommittedEvent(ctx, key)
+}
+
+func (p hostDeliveryPorts) LookupInSession(ctx context.Context, target event.Address, key event.EventID) (event.Event, bool, error) {
+	if p.host == nil || p.host.run == nil || p.host.run.tier == nil || p.host.run.tier.Segments == nil {
 		return event.Event{}, false, nil
 	}
-	if !target.IsComplete() || h.run.tier == nil || h.run.tier.Segments == nil {
-		return h.settlementFactOf(ctx, key)
-	}
-	if evt, held := h.run.factOf(key); held {
-		return evt, true, nil
-	}
-	stored, held, err := h.run.tier.Segments.GetEventInScope(ctx, durable.Session(target), key, memory.PartitionIDFromName(string(target.AgentID)))
+	stored, held, err := p.host.run.tier.Segments.GetEventInScope(ctx, durable.Session(target), key, memory.PartitionIDFromName(string(target.AgentID)))
 	if err != nil || !held {
 		return event.Event{}, false, err
 	}
@@ -245,401 +308,239 @@ func (h *Host) settlementFactInSession(ctx context.Context, target event.Address
 	return evt, true, nil
 }
 
-func (h *Host) scheduleRedrive(ctx context.Context, identity string, d plugin.Delivery) {
-	if h == nil || identity == "" {
+func (p hostDeliveryPorts) CommitToSession(ctx context.Context, target event.Address, evt event.Event) (event.EventID, error) {
+	if p.host == nil || p.host.run == nil {
+		return "", nil
+	}
+	return p.host.run.CommitToSession(ctx, target, evt)
+}
+
+func (p hostDeliveryPorts) DurableLog() durable.FactLog {
+	return p.host.deliveryDurable()
+}
+
+func (p hostDeliveryPorts) BackoffUnit() time.Duration {
+	if p.host == nil {
+		return 0
+	}
+	p.host.mu.Lock()
+	unit := p.host.deliveryBackoff
+	p.host.mu.Unlock()
+	return unit
+}
+
+func (p hostDeliveryPorts) RegisteredPartitions() []int {
+	if p.host == nil || p.host.run == nil {
+		return nil
+	}
+	return p.host.run.registeredPartitions()
+}
+
+func (p hostDeliveryPorts) HasTier() bool {
+	if p.host == nil || p.host.run == nil {
+		return false
+	}
+	p.host.run.mu.Lock()
+	has := p.host.run.tier != nil
+	p.host.run.mu.Unlock()
+	return has
+}
+
+func (p hostDeliveryPorts) EachPastCut(ctx context.Context, slice string, fn func(ledger.StoredEvent) error) error {
+	if p.host == nil || p.host.run == nil {
+		return nil
+	}
+	p.host.run.mu.Lock()
+	tier := p.host.run.tier
+	p.host.run.mu.Unlock()
+	if tier == nil {
+		return nil
+	}
+	return p.host.run.eachFactPastItsChainsCut(ctx, tier, slice, fn)
+}
+
+func (p hostDeliveryPorts) SummaryMaxRunes() int      { return mappedSummaryRunes }
+func (p hostDeliveryPorts) Infof(f string, a ...any)  { assemblyInfo(f, a...) }
+func (p hostDeliveryPorts) Warnf(f string, a ...any)  { assemblyWarn(f, a...) }
+func (p hostDeliveryPorts) Debugf(f string, a ...any) { assemblyDebug(f, a...) }
+func (p hostDeliveryPorts) SyncMirror()               { p.host.syncDeliveryMirror() }
+
+func (h *Host) syncDeliveryMirror() {
+	if h == nil {
 		return
 	}
-	pkgdelivery.ScheduleRedrive(
-		ctx, identity, d,
-		func(callCtx context.Context, id string) (int, error) {
-			return pkgdelivery.RecordedRetryAttempt(callCtx, id, func(c context.Context, k event.EventID) (event.Event, bool, error) {
-				return h.settlementFactInSession(c, d.Target, k)
-			})
-		},
-		h.writeDeliveryRetryAttempt,
-		func(id string, body plugin.Delivery, attempt int) { h.retryConsumer().schedule(id, body, attempt) },
-		assemblyWarn, assemblyInfo,
-	)
+	h.mu.Lock()
+	c := h.retries
+	h.mu.Unlock()
+	if c == nil || c.domain == nil {
+		return
+	}
+	type accountSnap struct {
+		session      event.SessionID
+		kind, id, st string
+		d            plugin.Delivery
+		heldAt       time.Time
+	}
+	var accItems []accountSnap
+	accRev := c.domain.VisitAccounts(func(session event.SessionID, kind, id, st string, d plugin.Delivery, heldAt time.Time) {
+		accItems = append(accItems, accountSnap{session: session, kind: kind, id: id, st: st, d: d, heldAt: heldAt})
+	})
+	heldSeq, restored := c.domain.MetaSnapshot()
+
+	type retrySnap struct {
+		id      string
+		d       plugin.Delivery
+		attempt int
+		due     time.Time
+	}
+	var retryItems []retrySnap
+	retryRev := c.domain.VisitRetries(func(id string, d plugin.Delivery, attempt int, due time.Time) {
+		retryItems = append(retryItems, retrySnap{id: id, d: d, attempt: attempt, due: due})
+	})
+
+	h.mu.Lock()
+	if accRev > c.accountRev {
+		accounts := map[event.SessionID]*deliveryAccount{}
+		for _, item := range accItems {
+			acc := accounts[item.session]
+			if acc == nil {
+				acc = &deliveryAccount{}
+				accounts[item.session] = acc
+			}
+			switch item.kind {
+			case "state":
+				if acc.states == nil {
+					acc.states = map[string]string{}
+				}
+				acc.states[item.id] = item.st
+			case "held":
+				if acc.held == nil {
+					acc.held = map[string]*heldDelivery{}
+				}
+				acc.held[item.id] = &heldDelivery{id: item.id, delivery: item.d, heldAt: item.heldAt}
+			case "declared":
+				if acc.declared == nil {
+					acc.declared = map[string]*heldDelivery{}
+				}
+				acc.declared[item.id] = &heldDelivery{id: item.id, delivery: item.d, heldAt: item.heldAt}
+			}
+		}
+		h.deliveryAccounts = accounts
+		h.heldSeq = heldSeq
+		h.restoredDelivery = restored
+		c.accountRev = accRev
+	}
+	h.mu.Unlock()
+
+	c.mu.Lock()
+	if retryRev > c.retryRev {
+		q := make(map[string]*deliveryRetry, len(retryItems))
+		for _, r := range retryItems {
+			q[r.id] = &deliveryRetry{delivery: r.d, attempt: r.attempt, due: r.due}
+		}
+		c.queue = q
+		c.retryRev = retryRev
+	}
+	c.mu.Unlock()
 }
 
 func (h *Host) writeDeliveryRetryAttempt(ctx context.Context, target event.Address, identity string, attempt int, d plugin.Delivery) error {
 	if h == nil || h.run == nil {
 		return nil
 	}
-	evt := pkgdelivery.BuildRetryAttemptEvent(target, identity, attempt, d, time.Now())
-	if _, held, err := h.settlementFactInSession(ctx, target, evt.Key); err != nil {
-		return err
-	} else if held {
-		return nil
-	}
-	if _, err := h.run.CommitToSession(ctx, target, evt); err != nil {
-		return fmt.Errorf("tagent: the delivery retry attempt %d of %s did not commit: %w", attempt, identity, err)
-	}
-	return nil
-}
-
-func (h *Host) cancelRedrive(identity string) {
-	if h == nil || identity == "" {
-		return
-	}
-	h.mu.Lock()
-	consumer := h.retries
-	h.mu.Unlock()
-	if consumer != nil {
-		consumer.cancel(identity)
-	}
-}
-
-func (h *Host) claimDelivery(identity string) bool {
-	if h == nil || identity == "" {
-		return true
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.deliveryClaims == nil {
-		h.deliveryClaims = map[string]bool{}
-	}
-	if h.deliveryClaims[identity] {
-		return false
-	}
-	h.deliveryClaims[identity] = true
-	return true
-}
-
-func (h *Host) releaseDelivery(identity string) {
-	if h == nil || identity == "" {
-		return
-	}
-	h.mu.Lock()
-	delete(h.deliveryClaims, identity)
-	h.mu.Unlock()
+	return h.deliveryHost().WriteDeliveryRetryAttempt(ctx, target, identity, attempt, d)
 }
 
 func (h *Host) parkedDelivery(identity string) (*heldDelivery, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, account := range h.deliveryAccounts {
-		if held, parked := account.held[identity]; parked {
-			return held, true
-		}
+	if h == nil || identity == "" {
+		return nil, false
 	}
-	return nil, false
+	d, heldAt, ok := h.deliveryHost().Parked(identity)
+	if !ok {
+		return nil, false
+	}
+	return &heldDelivery{id: identity, delivery: d, heldAt: heldAt}, true
 }
 
 func (h *Host) deliveryStateOf(session event.SessionID, identity string) (string, bool) {
 	if h == nil || identity == "" {
 		return "", false
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	account := h.deliveryAccountLocked(session, false)
-	if account == nil {
-		return "", false
-	}
-	state, held := account.states[identity]
-	return state, held
+	return h.deliveryHost().StateOf(session, identity)
 }
 
 func (h *Host) noteDeliveryState(session event.SessionID, identity, state string) {
 	if h == nil || identity == "" {
 		return
 	}
-	h.mu.Lock()
-	account := h.deliveryAccountLocked(session, true)
-	if account.states == nil {
-		account.states = map[string]string{}
-	}
-	account.states[identity] = state
-	delete(account.declared, identity)
-	h.mu.Unlock()
+	h.deliveryHost().NoteDeliveryState(session, identity, state)
 }
 
 func (h *Host) parkHeld(identity string, d plugin.Delivery, heldAt time.Time) {
 	if h == nil || identity == "" {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	account := h.deliveryAccountLocked(d.Target.SessionID, true)
-	if account.held == nil {
-		account.held = map[string]*heldDelivery{}
-	}
-	if _, held := account.held[identity]; held {
-		return
-	}
-	if heldAt.IsZero() {
-		heldAt = time.Now()
-	}
-	account.held[identity] = &heldDelivery{id: identity, delivery: d, heldAt: heldAt}
+	h.deliveryHost().ParkHeld(identity, d, heldAt)
 }
 
 func (h *Host) dropHeld(session event.SessionID, identity string) {
 	if h == nil || identity == "" {
 		return
 	}
-	h.mu.Lock()
-	if account := h.deliveryAccountLocked(session, false); account != nil {
-		delete(account.held, identity)
-	}
-	h.mu.Unlock()
+	h.deliveryHost().DropHeld(session, identity)
 }
 
-func (h *Host) heldReasonAt(addr event.Address) (string, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	account := h.deliveryAccountLocked(addr.SessionID, false)
-	if account == nil {
-		return "", false
+func (h *Host) reduceDeliveryFact(ctx context.Context, evt event.Event) error {
+	if h == nil {
+		return nil
 	}
-	return pkgdelivery.SelectHeldReason(func(yield func(event.Address, string)) {
-		for id, held := range account.held {
-			if held.delivery.Target == addr {
-				yield(addr, account.states[id])
-			}
-		}
-	})
-}
-
-func (h *Host) noteFailureNotice(ctx context.Context, addr event.Address, turn agent.Turn) {
-	if h == nil || h.run == nil {
-		return
-	}
-	if _, err := h.run.CommitToSession(ctx, addr, pkgdelivery.BuildFailureFeedbackEvent(turn, mappedSummaryRunes, time.Now())); err != nil {
-		assemblyWarn("tagent: the failure notice of %s left no fact: %v", addr.SessionID, err)
-	}
-}
-
-func (h *Host) noteHeldSeq(identity string) {
-	if h == nil || identity == "" {
-		return
-	}
-	if seq := pkgdelivery.HeldSeqOf(identity); seq > 0 {
-		h.mu.Lock()
-		if seq > h.heldSeq {
-			h.heldSeq = seq
-		}
-		h.mu.Unlock()
-	}
-}
-
-func (h *Host) reduceDeliveryFact(_ context.Context, evt event.Event) error {
-	return pkgdelivery.ReduceFact(evt, h.noteHeldSeq, h.parkHeld, h.dropHeld, h.noteDeliveryState, func(target event.Address, fn func()) {
-		if h != nil && h.run != nil {
-			h.run.flight.enterSession(target)
-			defer h.run.flight.leaveSession(target)
-		}
-		fn()
-	}, h.declareObligation)
+	return h.deliveryHost().Reduce(ctx, evt)
 }
 
 func (h *Host) declareObligation(evt event.Event) {
 	if h == nil {
 		return
 	}
-	declaration, ok := declaredObligationOf(evt)
-	if !ok {
-		return
-	}
-	heldAt := evt.Timestamp
-	if heldAt.IsZero() {
-		heldAt = time.Now()
-	}
-	session := declaration.delivery.Target.SessionID
-	if h.deliveryStated(session, declaration.identity) {
-		return
-	}
-	var bindings []event.Address
-	if h.run != nil && session != "" {
-		for _, addr := range h.run.ActiveSessions("") {
-			if addr.SessionID == session {
-				bindings = append(bindings, addr)
-			}
-		}
-	}
-	target, refusal := pkgdelivery.AcceptTarget(declaration.delivery.Target, bindings)
-	if refusal != "" {
-		h.noteDeliveryState(session, declaration.identity, deliveryStateRefused)
-		assemblyWarn("tagent: the delivery of %s against %s was refused at its acceptance: %s", declaration.identity, session, refusal)
-		return
-	}
-	declaration.delivery.Target = target
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	account := h.deliveryAccountLocked(session, true)
-	if account.declared == nil {
-		account.declared = map[string]*heldDelivery{}
-	}
-	if _, stated := account.declared[declaration.identity]; !stated {
-		account.declared[declaration.identity] = &heldDelivery{id: declaration.identity, delivery: declaration.delivery, heldAt: heldAt}
-	}
-}
-
-func (h *Host) deliveryStated(session event.SessionID, identity string) bool {
-	if h == nil || identity == "" {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	account := h.deliveryAccountLocked(session, false)
-	if account == nil {
-		return false
-	}
-	_, stated := account.declared[identity]
-	_, parked := account.held[identity]
-	_, settled := account.states[identity]
-	return stated || parked || settled
+	h.deliveryHost().DeclareObligation(evt)
 }
 
 func (h *Host) deliveryObligations() []deliverySettlement {
 	if h == nil {
 		return nil
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	var out []deliverySettlement
-	seen := map[string]bool{}
-	at := func(id, state string, held *heldDelivery) {
-		if id == "" || seen[id] || deliveryStateSettled(state) {
-			return
-		}
-		seen[id] = true
-		s := deliverySettlement{identity: id, state: state}
-		if held != nil {
-			s.delivery = held.delivery
-			s.heldAt = held.heldAt
-		}
-		out = append(out, s)
-	}
-	for _, account := range h.deliveryAccounts {
-		for id, held := range account.held {
-			at(id, account.states[id], held)
-		}
-		for id, dec := range account.declared {
-			at(id, account.states[id], dec)
-		}
-		for id, state := range account.states {
-			at(id, state, nil)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].identity < out[j].identity })
+	h.deliveryHost().Obligations(func(identity, state string, d plugin.Delivery, heldAt time.Time) {
+		out = append(out, deliverySettlement{identity: identity, state: state, delivery: d, heldAt: heldAt})
+	})
 	return out
 }
 
 func (h *Host) restoreUnconsumedEvents(ctx context.Context, _ interface{ Wake() }) error {
-	if err := h.restorePendingDeliveries(ctx); err != nil {
-		return err
+	if h == nil || h.run == nil {
+		return nil
 	}
-	h.mu.Lock()
-	redrives := h.restoredRedrives
-	h.restoredRedrives = nil
-	h.mu.Unlock()
-	ids := make([]string, 0, len(redrives))
-	for id := range redrives {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		r := redrives[id]
-		if st, ok := h.deliveryStateOf(event.SessionID(r.Session), id); ok && deliveryStateSettled(st) {
-			continue
-		}
-		h.retryConsumer().schedule(id, plugin.Delivery{
-			Content: r.Content, Lineage: r.Lineage,
-			Target: event.Address{AgentID: event.AgentID(r.Agent), SessionID: event.SessionID(r.Session)},
-		}, r.Attempt)
-	}
-	return nil
+	return h.deliveryHost().RestoreUnconsumed(ctx)
 }
 
 func (h *Host) restorePendingDeliveries(ctx context.Context) error {
 	if h == nil || h.run == nil {
 		return nil
 	}
-	if err := pkgdelivery.MigrateRetiredRecords(ctx, h.deliveryDurable(), func(seq uint64) {
-		h.mu.Lock()
-		if seq > h.heldSeq {
-			h.heldSeq = seq
-		}
-		h.mu.Unlock()
-	}, h.writeDeliverySettlement, assemblyInfo); err != nil {
-		return err
-	}
-	return h.restoreEventifiedDeliveries(ctx)
+	return h.deliveryHost().RestorePending(ctx)
 }
 
 func (h *Host) replayDeliveryFacts(ctx context.Context) (map[string]int, error) {
-	seed := map[string]int{}
-	h.mu.Lock()
-	for id, r := range h.restoredRedrives {
-		if id != "" && r.Attempt > seed[id] {
-			seed[id] = r.Attempt
-		}
+	if h == nil || h.run == nil {
+		return map[string]int{}, nil
 	}
-	h.mu.Unlock()
-	consumer := h.retryConsumer()
-	consumer.mu.Lock()
-	for id, r := range consumer.queue {
-		if r != nil && id != "" && r.attempt > seed[id] {
-			seed[id] = r.attempt
-		}
-	}
-	consumer.mu.Unlock()
-	h.run.mu.Lock()
-	tier := h.run.tier
-	h.run.mu.Unlock()
-	if tier == nil {
-		return seed, nil
-	}
-	return pkgdelivery.ReplayPastCut(ctx, seed, h.run.registeredPartitions(), func(callCtx context.Context, slice string, fn func(ledger.StoredEvent) error) error {
-		return h.run.eachFactPastItsChainsCut(callCtx, tier, slice, fn)
-	}, h.reduceDeliveryFact)
+	return h.deliveryHost().ReplayFacts(ctx)
 }
 
 func (h *Host) restoreEventifiedDeliveries(ctx context.Context) error {
-	attempts, err := h.replayDeliveryFacts(ctx)
-	if err != nil {
-		return err
+	if h == nil || h.run == nil {
+		return nil
 	}
-	return pkgdelivery.DriveRestoredObligations(
-		ctx, attempts,
-		func(yield func(string, string, plugin.Delivery, time.Time, time.Time)) {
-			for _, ob := range h.deliveryObligations() {
-				yield(ob.identity, ob.state, ob.delivery, ob.heldAt, ob.fact.Timestamp)
-			}
-		},
-		func(callCtx context.Context, target event.Address, id string) (event.Event, string, plugin.Delivery, time.Time, bool, error) {
-			return pkgdelivery.NewestSettlement(callCtx, id, func(c context.Context, k event.EventID) (event.Event, bool, error) {
-				return h.settlementFactInSession(c, target, k)
-			})
-		},
-		func(callCtx context.Context, id, st string, d plugin.Delivery, heldAt, factTime time.Time) error {
-			return h.restoreObligation(callCtx, deliverySettlement{identity: id, state: st, delivery: d, heldAt: heldAt, fact: event.Event{Timestamp: factTime}})
-		},
-		h.deliveryStateOf,
-		func(id string) (plugin.Delivery, bool) {
-			held, ok := h.parkedDelivery(id)
-			if !ok {
-				return plugin.Delivery{}, false
-			}
-			return held.delivery, true
-		},
-		h.writeDeliveryState,
-		func(id string, d plugin.Delivery, attempt int) { h.retryConsumer().schedule(id, d, attempt) },
-		assemblyInfo, assemblyWarn,
-	)
-}
-
-func (h *Host) restoreObligation(ctx context.Context, s deliverySettlement) error {
-	return pkgdelivery.RestoreSingleObligation(
-		ctx, s.identity, s.state, s.delivery, s.heldAt, s.fact.Timestamp, h.entryAgent(), h.sender != nil,
-		h.dropHeld, h.noteDeliveryState, h.parkHeld, h.retireHeadlessDelivery,
-		h.claimDelivery, h.releaseDelivery,
-		func(callCtx context.Context, id string, d plugin.Delivery) (int, string) {
-			out, cause := h.deliverObligation(callCtx, id, h.sender, d)
-			return int(out), cause
-		},
-		assemblyInfo, assemblyWarn,
-	)
+	return h.deliveryHost().RestoreEventified(ctx)
 }
 
 type deliveryStateSlice struct{ host *Host }
@@ -675,116 +576,23 @@ func (h *Host) registerDeliverySlice() error {
 	return err
 }
 
-func (h *Host) deliverySlice() ([]byte, error) { return h.deliverySliceWhere(event.Address{}) }
+func (h *Host) deliverySlice() ([]byte, error) {
+	if h == nil {
+		return []byte("null"), nil
+	}
+	return h.deliveryHost().MarshalSlice(event.Address{})
+}
 
 func (h *Host) deliverySliceOf(addr event.Address) ([]byte, error) {
 	if h == nil || addr.SessionID == "" {
 		return nil, nil
 	}
-	payload, err := h.deliverySliceWhere(addr)
-	if err != nil {
-		return nil, err
-	}
-	return pkgdelivery.FilterSessionPayload(payload)
-}
-
-func (h *Host) deliverySliceWhere(addr event.Address) ([]byte, error) {
-	if h == nil {
-		return []byte("null"), nil
-	}
-	h.mu.Lock()
-	heldSeq := h.heldSeq
-	retries := h.retries
-	var sessions []event.SessionID
-	if addr.SessionID == "" {
-		for name := range h.deliveryAccounts {
-			sessions = append(sessions, name)
-		}
-	} else if h.deliveryAccounts[addr.SessionID] != nil {
-		sessions = []event.SessionID{addr.SessionID}
-	}
-	payload, err := pkgdelivery.MarshalSlicePayload(heldSeq, addr, sessions, func(session event.SessionID, yield func(string, string, plugin.Delivery, time.Time)) {
-		acc := h.deliveryAccounts[session]
-		if acc == nil {
-			return
-		}
-		for id, held := range acc.held {
-			if held != nil {
-				yield(id, acc.states[id], held.delivery, held.heldAt)
-			}
-		}
-		for id, dec := range acc.declared {
-			if dec != nil {
-				if _, parked := acc.held[id]; !parked {
-					yield(id, acc.states[id], dec.delivery, dec.heldAt)
-				}
-			}
-		}
-	}, func(yield func(string, plugin.Delivery, int)) {
-		if retries == nil {
-			return
-		}
-		retries.mu.Lock()
-		defer retries.mu.Unlock()
-		for id, r := range retries.queue {
-			if r != nil {
-				yield(id, r.delivery, r.attempt)
-			}
-		}
-	})
-	h.mu.Unlock()
-	return payload, err
+	return h.deliveryHost().MarshalSlice(addr)
 }
 
 func (h *Host) restoreDeliverySlice(payload []byte) error {
 	if h == nil {
 		return nil
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	err := pkgdelivery.UnmarshalSlicePayload(payload, func(seq uint64) {
-		if seq > h.heldSeq {
-			h.heldSeq = seq
-		}
-	}, func(id, st string, d plugin.Delivery, heldAt time.Time) {
-		acc := h.deliveryAccountLocked(d.Target.SessionID, true)
-		if st != "" {
-			if acc.states == nil {
-				acc.states = map[string]string{}
-			}
-			acc.states[id] = st
-		}
-		if deliveryStateSettled(st) {
-			return
-		}
-		item := &heldDelivery{id: id, delivery: d, heldAt: heldAt}
-		if st == "" {
-			if acc.declared == nil {
-				acc.declared = map[string]*heldDelivery{}
-			}
-			if _, ok := acc.declared[id]; !ok {
-				acc.declared[id] = item
-			}
-			return
-		}
-		if acc.held == nil {
-			acc.held = map[string]*heldDelivery{}
-		}
-		if _, ok := acc.held[id]; !ok {
-			acc.held[id] = item
-		}
-	}, func(id string, d plugin.Delivery, attempt int) {
-		if h.restoredRedrives == nil {
-			h.restoredRedrives = map[string]deliverySliceRetry{}
-		}
-		h.restoredRedrives[id] = deliverySliceRetry{
-			Identity: id, Content: d.Content, Lineage: d.Lineage,
-			Agent: string(d.Target.AgentID), Session: string(d.Target.SessionID), Attempt: attempt,
-		}
-	})
-	if err != nil {
-		return err
-	}
-	h.restoredDelivery = true
-	return nil
+	return h.deliveryHost().RestoreSlice(payload)
 }

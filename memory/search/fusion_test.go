@@ -4,8 +4,10 @@ package search
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
@@ -241,5 +243,78 @@ func TestVectorLegRespectsPartitionAuthorizationOnCachedVectors(t *testing.T) {
 		if r.Key == "evt-p2" {
 			t.Fatal("unauthorized partition 2 event leaked through vector cache")
 		}
+	}
+}
+
+// TestStoreSearcherSinglePassFusesSummaryAndContentWithoutLockViolation checks single-pass summary/text matching, strategy refusal and concurrent search safety.
+func TestStoreSearcherSinglePassFusesSummaryAndContentWithoutLockViolation(t *testing.T) {
+	ctx := context.Background()
+	src := newCountingQuerySource()
+	src.add("evt-summary-hit", "p1", 100, "body without needle")
+	src.refs[0].Summary = "Alpha Topic Summary"
+	src.add("evt-content-hit", "p1", 200, "contains ALPHA topic in content")
+	src.refs[1].Summary = "plain summary"
+	src.add("evt-vector-only", "p1", 50, "semantic match")
+	src.refs[2].Summary = "no keyword"
+
+	var searcher *StoreSearcher
+	emb := &deterministicEmbedder{searcher: &searcher, calls: map[string]int{}}
+	searcher = NewStoreSearcher(src, emb)
+
+	if _, err := searcher.Search(ctx, Query{Text: "alpha", Partitions: []string{"p1"}, Strategy: StrategyVectorOnly}); !errors.Is(err, ErrStrategyUnwired) {
+		t.Fatalf("Search(vector_only) = %v, want ErrStrategyUnwired", err)
+	}
+	if _, err := searcher.Search(ctx, Query{Text: "alpha", Partitions: []string{"p1"}, Strategy: Strategy("custom")}); !errors.Is(err, ErrStrategyUnknown) {
+		t.Fatalf("Search(unknown) = %v, want ErrStrategyUnknown", err)
+	}
+	if src.queryCalls != 0 {
+		t.Fatalf("rejected strategies triggered %d QueryEvents calls, want 0", src.queryCalls)
+	}
+
+	res, err := searcher.Search(ctx, Query{Text: "alpha", Partitions: []string{"p1"}, Strategy: StrategyHybrid, Limit: 10})
+	if err != nil {
+		t.Fatalf("single-pass hybrid Search: %v", err)
+	}
+	if src.queryCalls != 1 {
+		t.Fatalf("QueryEvents calls = %d, want 1", src.queryCalls)
+	}
+	if emb.lockViolation {
+		t.Fatal("Embedder.Embed invoked while holding StoreSearcher.mu")
+	}
+	if !carriesKey(res.Refs, "evt-summary-hit") || !carriesKey(res.Refs, "evt-content-hit") {
+		t.Fatalf("hybrid refs = %v, want both summary-matched and content-matched keys", keysOf(res.Refs))
+	}
+
+	searcher.setMaxCachedVectors(4)
+	for i := 0; i < 8; i++ {
+		src.add(event.EventID(fmt.Sprintf("conc-%02d", i)), "p1", int64(300+i), fmt.Sprintf("alpha concurrent %d", i))
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for step := 0; step < 5; step++ {
+				if id%2 == 0 && step == 2 {
+					src.withdraw(event.EventID(fmt.Sprintf("conc-%02d", id)))
+				}
+				if _, searchErr := searcher.Search(ctx, Query{
+					Text:       "alpha",
+					Partitions: []string{"p1"},
+					Since:      time.UnixMilli(100),
+					Until:      time.UnixMilli(400),
+					Strategy:   StrategyHybrid,
+					Limit:      5,
+				}); searchErr != nil {
+					t.Errorf("concurrent Search(%d,%d): %v", id, step, searchErr)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if got := cachedVectorCount(t, searcher); got > 4 {
+		t.Fatalf("cachedVectorCount after concurrent bounded searches = %d, want <= 4", got)
 	}
 }

@@ -1324,7 +1324,7 @@ func generationReplacement(ctx context.Context, consumer string, gen state.Gener
 // started.
 type telemetryFace struct {
 	section  config.TelemetrySpec
-	observer plugin.Observer
+	observer telemetryObserver
 	stop     func(context.Context) error
 }
 
@@ -1339,7 +1339,7 @@ type telemetryFace struct {
 //   - The section is compared before anything is built, so a generation that moves nothing reuses the observer in effect instead of opening a second pipeline beside it.
 type hostTelemetryFaces struct {
 	specs *genHostSpecs
-	build func(ctx context.Context, section config.TelemetrySpec) (plugin.Observer, func(context.Context) error, error)
+	build func(ctx context.Context, section config.TelemetrySpec) (telemetryObserver, func(context.Context) error, error)
 	run   *Run
 
 	mu   sync.Mutex
@@ -1349,7 +1349,7 @@ type hostTelemetryFaces struct {
 
 // newHostTelemetryFaces returns the observation consumer of one host over the
 // construction its document declares.
-func newHostTelemetryFaces(specs *genHostSpecs, build func(ctx context.Context, section config.TelemetrySpec) (plugin.Observer, func(context.Context) error, error)) *hostTelemetryFaces {
+func newHostTelemetryFaces(specs *genHostSpecs, build func(ctx context.Context, section config.TelemetrySpec) (telemetryObserver, func(context.Context) error, error)) *hostTelemetryFaces {
 	return &hostTelemetryFaces{specs: specs, build: build}
 }
 
@@ -1358,7 +1358,7 @@ func (f *hostTelemetryFaces) bind(run *Run) { f.run = run }
 
 // boot installs the observation face the boot document declares and answers the
 // observer of that face.
-func (f *hostTelemetryFaces) boot(ctx context.Context, section config.TelemetrySpec) (plugin.Observer, error) {
+func (f *hostTelemetryFaces) boot(ctx context.Context, section config.TelemetrySpec) (telemetryObserver, error) {
 	observer, stop, err := f.build(ctx, section)
 	if err != nil {
 		return nil, err
@@ -1481,7 +1481,15 @@ func newHostGovernanceFaces(specs *genHostSpecs, open func(rules []governance.To
 }
 
 // bind attaches the run whose governance face every generation installs into.
-func (f *hostGovernanceFaces) bind(run *Run) { f.run = run }
+func (f *hostGovernanceFaces) bind(run *Run) {
+	f.mu.Lock()
+	f.run = run
+	policy, held := f.face.policy, f.held
+	f.mu.Unlock()
+	if held && run != nil {
+		run.installGovernor(policy)
+	}
+}
 
 // boot installs the governance rules the boot document declares.
 func (f *hostGovernanceFaces) boot(rules []governance.ToolRiskRule) {
@@ -1514,16 +1522,6 @@ func (f *hostGovernanceFaces) restore(face governanceFace) {
 	if run != nil {
 		run.installGovernor(face.policy)
 	}
-}
-
-// policyInEffect reports the governance policy of the face in effect.
-func (f *hostGovernanceFaces) policyInEffect() plugin.Governor {
-	if f == nil {
-		return nil
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.face.policy
 }
 
 // registration reports the mount of the governance consumer on the

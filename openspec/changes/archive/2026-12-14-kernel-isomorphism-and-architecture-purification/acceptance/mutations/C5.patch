@@ -1,0 +1,11 @@
+--- a/assembly/run.go
++++ b/assembly/run.go
+@@ -248,6 +248,8 @@
+ 	runHostSeams
+ }
+ 
++func WithPolicy() Option { return nil }
++
+ // Assemble builds the minimal public assembly of the runtime and publishes the
+ // first binding generation of the declaration before it returns: the shared
+ // faces are established in order, the tools of every agent are registered

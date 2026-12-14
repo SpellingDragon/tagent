@@ -1,6 +1,8 @@
 package pluginexample
 
 import (
+	"context"
+
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -43,14 +45,18 @@ var (
 //
 // 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 func ExampleGovernor() {
-	reads := trpcmodel.ToolCall{ID: "call-1", Function: trpcmodel.FunctionDefinitionParam{Name: "read"}}
-	writes := trpcmodel.ToolCall{ID: "call-2", Function: trpcmodel.FunctionDefinitionParam{Name: "write"}}
-	face := allowReads{}
-	allowed, err := face.Judge(plugin.CallPass{Final: reads, Risk: plugin.RiskLow})
+	ctx := context.Background()
+	pipeline, err := plugin.NewFlow([]plugin.Instance{allowReads{}})
 	if err != nil {
 		return
 	}
-	recorded, err := face.Judge(plugin.CallPass{Final: writes, Risk: plugin.RiskMedium, TriggerSource: "model"})
+	reads := trpcmodel.ToolCall{ID: "call-1", Function: trpcmodel.FunctionDefinitionParam{Name: "read"}}
+	writes := trpcmodel.ToolCall{ID: "call-2", Function: trpcmodel.FunctionDefinitionParam{Name: "write"}}
+	allowed, err := pipeline.JudgeCall(ctx, plugin.CallPass{Final: reads, Risk: plugin.RiskLow})
+	if err != nil {
+		return
+	}
+	recorded, err := pipeline.JudgeCall(ctx, plugin.CallPass{Final: writes, Risk: plugin.RiskMedium, TriggerSource: "model"})
 	if err != nil {
 		return
 	}

@@ -54,45 +54,25 @@ func (r *Run) compressSlice() ([]byte, error) {
 	r.mu.Lock()
 	consumer := r.compress
 	r.mu.Unlock()
-	consumer.mu.Lock()
-	owed := make(map[event.Address][]event.CompressRequest, len(consumer.judgments))
-	for addr, filed := range consumer.judgments {
-		if len(filed) == 0 {
-			continue
-		}
-		reqs := make([]event.CompressRequest, 0, len(filed))
-		for _, item := range filed {
-			reqs = append(reqs, item.request)
-		}
-		owed[addr] = reqs
+	if h := consumer.ensureHost(); h != nil {
+		consumer.importDirectJudgments()
+		return h.MarshalSlice()
 	}
-	consumer.mu.Unlock()
-	return compress.MarshalSlice(owed)
+	return nil, nil
 }
 
 func (r *Run) restoreCompressSlice(payload []byte) error {
-	decoded, err := compress.UnmarshalSlice(payload, ErrCheckpointUnreadable)
-	if err != nil {
-		return err
-	}
 	r.mu.Lock()
 	consumer := r.compress
 	r.mu.Unlock()
-	consumer.mu.Lock()
-	defer consumer.mu.Unlock()
-	if consumer.judgments == nil {
-		consumer.judgments = map[event.Address][]pendingJudgment{}
+	h := consumer.ensureHost()
+	if h == nil {
+		return nil
 	}
-	for addr, reqs := range decoded {
-		if len(reqs) == 0 {
-			continue
-		}
-		filed := make([]pendingJudgment, 0, len(reqs))
-		for _, req := range reqs {
-			filed = append(filed, pendingJudgment{request: req})
-		}
-		consumer.judgments[addr] = filed
+	if err := h.RestoreSlice(payload, ErrCheckpointUnreadable); err != nil {
+		return err
 	}
+	consumer.syncMirror()
 	return nil
 }
 
@@ -103,17 +83,11 @@ func (r *Run) compressSliceOf(addr event.Address) ([]byte, error) {
 	r.mu.Lock()
 	consumer := r.compress
 	r.mu.Unlock()
-	consumer.mu.Lock()
-	held := consumer.judgments[addr]
-	var reqs []event.CompressRequest
-	if len(held) > 0 {
-		reqs = make([]event.CompressRequest, 0, len(held))
-		for _, item := range held {
-			reqs = append(reqs, item.request)
-		}
+	if h := consumer.ensureHost(); h != nil {
+		consumer.importDirectJudgments()
+		return h.MarshalSessionSlice(addr)
 	}
-	consumer.mu.Unlock()
-	return compress.MarshalSessionSlice(addr, reqs)
+	return nil, nil
 }
 
 func inheritCompressSliceAgents(slices []event.CheckpointSlice, owner event.Address) ([]event.CheckpointSlice, error) {
@@ -146,29 +120,18 @@ func (s compressStateSlice) RestoreCoverage(ctx context.Context, tier *ledger.Ti
 }
 
 func (r *Run) readCompressionHistory(ctx context.Context, tier *ledger.Tier) (int, int, error) {
-	read, err := compress.ReadHistoryCoverage(ctx, tier, func(callCtx context.Context, evt event.Event) error {
-		r.mu.Lock()
-		consumer := r.compress
-		r.mu.Unlock()
-		if consumer == nil {
-			return nil
-		}
-		return consumer.Reduce(callCtx, evt)
-	})
-	if err != nil {
-		return 0, 0, err
-	}
 	r.mu.Lock()
 	consumer := r.compress
 	r.mu.Unlock()
-	if consumer == nil {
-		return read, 0, nil
+	h := consumer.ensureHost()
+	if h == nil {
+		read, err := compress.ReadHistoryCoverage(ctx, tier, nil)
+		return read, 0, err
 	}
-	consumer.mu.Lock()
-	owed := 0
-	for _, filed := range consumer.judgments {
-		owed += len(filed)
+	read, owed, err := h.RestoreCoverage(ctx, tier)
+	if err != nil {
+		return 0, 0, err
 	}
-	consumer.mu.Unlock()
+	consumer.syncMirror()
 	return read, owed, nil
 }

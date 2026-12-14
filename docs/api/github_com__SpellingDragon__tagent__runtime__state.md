@@ -58,6 +58,10 @@ are the behaviour behind the ports.
 
 CONSTANTS
 
+const GenLeaseKind = "gen"
+    GenLeaseKind names the resource kind of a generation-scoped consumer's
+    exclusive registration.
+
 const StateSliceMailbox = "mailbox"
     StateSliceMailbox is the name the mailbox slice is keyed by in a checkpoint.
 
@@ -892,10 +896,20 @@ func (g *GenRegistry) Build(ctx context.Context, decl *config.Declaration, gen G
     restored, and the failure is the returned cause. The faces of a returned set
     stay installed until the publication path restores them.
 
+func (g *GenRegistry) Consumers(gen Generation, leases []LeaseRef) []GenerationConsumer
+    Consumers reports the registered consumers in build order beside whether the
+    served generation's leases carry each consumer's exclusive registration.
+
+func (g *GenRegistry) LockPublish()
+    LockPublish acquires the publication entry lock of this registry.
+
 func (g *GenRegistry) Register(reg GenRegistration) error
     Register mounts one consumer's builder. An empty name, a missing builder or
     a name already mounted refuses the registration by name, so a wiring mistake
     stops the assembly instead of silently dropping a consumer.
+
+func (g *GenRegistry) UnlockPublish()
+    UnlockPublish releases the publication entry lock of this registry.
 
 type GenResources struct {
 	// Resources carries the exclusive resources the construction acquired. Its
@@ -921,6 +935,22 @@ type Generation uint64
     names the publication: a byte-identical reload assigns no number and builds
     no new resource, and a rollback re-issues the previous full configuration as
     one more number beside freshly constructed live objects.
+
+type GenerationConsumer struct {
+	Name       string
+	Exclusive  string
+	Registered bool
+}
+    GenerationConsumer is one consumer of the generation-scoped registry: the
+    name its registration is keyed by, the frozen key its exclusive registration
+    takes in one generation, and whether the served generation carries that
+    registration.
+
+type GenerationFaces[F any] interface {
+	Face(gen Generation) (map[event.AgentID]F, bool)
+}
+    GenerationFaces reports the per-generation native face of every declared
+    agent of one generation.
 
 type Governance interface {
 	// Check evaluates one candidate plan and answers each check under the name

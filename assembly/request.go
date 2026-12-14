@@ -42,24 +42,16 @@ type RequestSnapshotRecord struct {
 	Snapshot rl.RequestSnapshot
 }
 
-// snapshotReader reads back the safe request snapshots a capture fixed: every
-// snapshot it keeps, in fix order, each beside the decision whose request it was
-// fixed for. A run holds no snapshot copy of its own, so the read face is the
-// capture's own account and never a second one beside it.
-type snapshotReader interface {
-	Snapshots() []rl.DecisionSnapshot
-}
-
 // requestSnapshots reports the safe request snapshots the capture of this run
 // fixed, in fix order, or none while the assembly carries no capture: a run
 // beside no capture fixes no request view and answers an empty read face rather
 // than a copy kept beside the capture.
 func (r *Run) requestSnapshots() []rl.DecisionSnapshot {
-	reader, ok := r.capture.(snapshotReader)
-	if !ok {
+	if r == nil || r.rlSampling == nil {
 		return nil
 	}
-	return reader.Snapshots()
+	_, _, snapshots := r.rlSampling.SamplingState()
+	return snapshots
 }
 
 // RequestSnapshots reports the safe request snapshots this assembly fixed

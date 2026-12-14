@@ -8,9 +8,9 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
-	"github.com/SpellingDragon/tagent/memory/query"
 	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/memory/search"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/tool/recall"
 )
@@ -98,11 +98,10 @@ func recordOfTierEvent(stored ledger.StoredEvent) (memory.EventRecord, ledger.Or
 	return body.Record(stored.PartitionID, stored.WindowTS), body.Ref(), true, nil
 }
 
-// QueryEvents answers through the existing query kernel over a temporary read. The
-// read names the authorized partitions the caller already holds, so an enumeration
-// pays the index of those partitions and reads the body of every event it admits:
-// the scope is applied before any body is read, and a fact of a partition outside
-// the scope is never decoded.
+// QueryEvents answers through the pushed-down segment summary index and decodes
+// only the matched page when Keyword is empty. When Keyword is non-empty, the
+// summary index filters by partition, type, prefix, and millisecond time window
+// before decoding bodies for keyword matching, total ordering, and paging.
 func (s *tierQuerySource) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -110,43 +109,62 @@ func (s *tierQuerySource) QueryEvents(ctx context.Context, opts memory.QueryOpti
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	partitions := queryPartitionsOf(opts)
-	if len(partitions) == 0 {
+	scoped := opts.ResolvePartitions()
+	if len(scoped) == 0 {
 		return []memory.EventReference{}, nil
 	}
-	scoped := make([]int, 0, len(partitions))
-	for partition := range partitions {
-		scoped = append(scoped, partition)
+	descending := opts.OrderBy == memory.QueryOrderByDesc
+	if opts.Keyword != "" {
+		query := memory.NewMemoryEventQuery()
+		if err := s.segments.QuerySummaryEvents(ctx, scoped, opts.EventTypes, "", opts.StartTime, opts.EndTime, opts.Prefix(), descending, 0, nil, func(stored ledger.StoredEvent) (bool, error) {
+			record, _, admitted, err := recordOfTierEvent(stored)
+			if err != nil {
+				return false, err
+			}
+			if !admitted {
+				return true, nil
+			}
+			if err := query.Store(ctx, record); err != nil {
+				return false, err
+			}
+			return true, nil
+		}); err != nil {
+			return nil, err
+		}
+		return query.QueryEvents(ctx, opts)
 	}
-	query := memory.NewMemoryEventQuery()
-	if err := s.segments.EachEventOfPartitions(ctx, scoped, func(stored ledger.StoredEvent) error {
+	admitTierRef := func(stored ledger.StoredEvent) (memory.EventReference, bool, error) {
 		record, _, admitted, err := recordOfTierEvent(stored)
+		if err != nil || !admitted {
+			return memory.EventReference{}, false, err
+		}
+		ref := record.Reference()
+		if !opts.MatchesReference(ref) {
+			return memory.EventReference{}, false, nil
+		}
+		return ref, true, nil
+	}
+	matched := make([]memory.EventReference, 0)
+	if err := s.segments.QuerySummaryEvents(ctx, scoped, opts.EventTypes, "", opts.StartTime, opts.EndTime, opts.Prefix(), descending, opts.Offset, func(stored ledger.StoredEvent) (bool, error) {
+		_, admitted, err := admitTierRef(stored)
+		return admitted, err
+	}, func(stored ledger.StoredEvent) (bool, error) {
+		ref, admitted, err := admitTierRef(stored)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !admitted {
-			return nil
+			return true, nil
 		}
-		return query.Store(ctx, record)
+		matched = append(matched, ref)
+		if opts.Limit > 0 && len(matched) >= opts.Limit {
+			return false, nil
+		}
+		return true, nil
 	}); err != nil {
 		return nil, err
 	}
-	return query.QueryEvents(ctx, opts)
-}
-
-// queryPartitionsOf resolves the authorized partition set before any body read.
-func queryPartitionsOf(opts memory.QueryOptions) map[int]bool {
-	partitions := map[int]bool{}
-	if len(opts.PartitionIDs) > 0 {
-		for _, partition := range opts.PartitionIDs {
-			partitions[partition] = true
-		}
-		return partitions
-	}
-	if opts.PartitionID != 0 {
-		partitions[opts.PartitionID] = true
-	}
-	return partitions
+	return matched, nil
 }
 
 // ChainFailure names why the chain answers no readable event for one key: the

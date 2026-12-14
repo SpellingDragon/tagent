@@ -251,11 +251,11 @@ class PolicyTest(unittest.TestCase):
 
     def test_real_golden_query_projection_is_optional_registered_edge(self):
         by_pattern = {entry["pattern"]: entry for entry in self.policy["packages"]}
-        self.assertIn("memory/query", by_pattern)
-        self.assertFalse(by_pattern["memory/query"]["required"])
+        self.assertIn("runtime/query", by_pattern)
+        self.assertFalse(by_pattern["runtime/query"]["required"])
         edges = {edge["from"]: edge for edge in self.policy["edges"]}
-        self.assertIn("memory/query", edges)
-        self.assertNotIn("runtime/agent", edges["memory/query"]["allow"])
+        self.assertIn("runtime/query", edges)
+        self.assertNotIn("runtime/agent", edges["runtime/query"]["allow"])
 
     def test_real_golden_root_lists_every_package_without_wildcard(self):
         by_pattern = {entry["pattern"] for entry in self.policy["packages"]}

@@ -13,7 +13,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/features/evolution/governance"
-	"github.com/SpellingDragon/tagent/memory/query"
+	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
@@ -54,17 +54,20 @@ func TestFormalLoopEnforcesPolicy(t *testing.T) {
 					ntCall("call-danger-2", "danger_tool", `{"x":2}`),
 				)
 			}
-			if msg := req.Messages[0]; msg.Role != model.RoleSystem || !strings.Contains(msg.Content, "system prompt") {
-				t.Errorf("second request prompt body = %+v, want the prompt file fixed at the request boundary", msg)
+			checkPolicyRequestBoundary(t, req)
+			if call1, ok := findRequestMessage(req, "call-danger-1", true); !ok {
+				t.Errorf("second request missing paired tool message for call-danger-1")
+			} else {
+				checkPair(t, call1, "call-danger-1", "danger_tool", task.ErrDenied.Error())
+				checkPair(t, call1, "call-danger-1", "danger_tool", "rule: no-danger")
+				checkPair(t, call1, "call-danger-1", "danger_tool", "danger_tool is refused at the high grade")
 			}
-			if msg := req.Messages[1]; msg.Role != model.RoleSystem || !strings.Contains(msg.Content, "body v1") {
-				t.Errorf("second request skill body = %+v, want the skill file fixed at the request boundary", msg)
+			if call2, ok := findRequestMessage(req, "call-danger-2", true); !ok {
+				t.Errorf("second request missing paired tool message for call-danger-2")
+			} else {
+				checkPair(t, call2, "call-danger-2", "danger_tool", task.ErrDenied.Error())
+				checkPair(t, call2, "call-danger-2", "danger_tool", "rule: no-danger")
 			}
-			checkPair(t, req.Messages[4], "call-danger-1", "danger_tool", task.ErrDenied.Error())
-			checkPair(t, req.Messages[4], "call-danger-1", "danger_tool", "rule: no-danger")
-			checkPair(t, req.Messages[4], "call-danger-1", "danger_tool", "danger_tool is refused at the high grade")
-			checkPair(t, req.Messages[5], "call-danger-2", "danger_tool", task.ErrDenied.Error())
-			checkPair(t, req.Messages[5], "call-danger-2", "danger_tool", "rule: no-danger")
 			return ntFinalTurn("settled")
 		}}
 		run, err := assembly.Assemble(ctx, declarationOf(root), map[event.AgentID]assembly.NativeAgent{
@@ -73,7 +76,9 @@ func TestFormalLoopEnforcesPolicy(t *testing.T) {
 				Tools:   []trpctool.CallableTool{probe},
 				Plugins: []plugin.Instance{&policyGrader{high: map[string]bool{"danger_tool": true}}},
 			},
-		}, assembly.WithGovernance(passPolicy{}), assembly.WithPolicy(governor))
+		}, assembly.WithGovernance(passPolicy{}), assembly.WithPlugins(func(*assembly.Run) ([]plugin.Instance, error) {
+			return []plugin.Instance{governor}, nil
+		}))
 		if err != nil {
 			t.Fatalf("assemble the policy runtime: %v", err)
 		}
@@ -123,13 +128,12 @@ func TestFormalLoopEnforcesPolicy(t *testing.T) {
 			if round == 1 {
 				return ntToolTurn(ntCall("call-echo", "echo_tool", `{"x":1}`))
 			}
-			if msg := req.Messages[0]; msg.Role != model.RoleSystem || !strings.Contains(msg.Content, "system prompt") {
-				t.Errorf("second request prompt body = %+v, want the prompt file fixed at the request boundary", msg)
+			checkPolicyRequestBoundary(t, req)
+			if obs, ok := findRequestMessage(req, "call-echo", false); !ok {
+				t.Errorf("second request missing settled observation for call-echo")
+			} else {
+				checkObservation(t, obs, "call-echo", "echo_tool", "probe-out:echo_tool")
 			}
-			if msg := req.Messages[1]; msg.Role != model.RoleSystem || !strings.Contains(msg.Content, "body v1") {
-				t.Errorf("second request skill body = %+v, want the skill file fixed at the request boundary", msg)
-			}
-			checkObservation(t, req.Messages[5], "call-echo", "echo_tool", "probe-out:echo_tool")
 			return ntFinalTurn("settled")
 		}}
 		run, err := assembly.Assemble(ctx, declarationOf(root), map[event.AgentID]assembly.NativeAgent{
@@ -254,6 +258,14 @@ type countingGovernor struct {
 	judged int
 }
 
+// Name returns the stable plugin name of the counting governor.
+func (g *countingGovernor) Name() string { return "counting-governor" }
+
+// Material declares the call->ruling port the counting governor serves.
+func (g *countingGovernor) Material() plugin.Material {
+	return plugin.Material{Reads: plugin.PortCallRuling, Timing: plugin.TimingPreSideEffect, Failure: plugin.FailClosed}
+}
+
 // Judge counts the ruling and delegates to the wrapped policy.
 func (g *countingGovernor) Judge(pass plugin.CallPass) (plugin.Decision, error) {
 	g.mu.Lock()
@@ -305,4 +317,32 @@ func (p *policyPresenter) Material() plugin.Material {
 // Present renders the presentation text of one committed fact.
 func (p *policyPresenter) Present(_ context.Context, id event.EventID) (string, bool) {
 	return "presented:" + string(id), false
+}
+
+// checkPolicyRequestBoundary verifies the tail-resident RoleSystem block carries
+// both the fixed prompt file and skill body on follow-up model requests.
+func checkPolicyRequestBoundary(t *testing.T, req *model.Request) {
+	t.Helper()
+	if len(req.Messages) == 0 {
+		t.Errorf("follow-up request carried no messages")
+		return
+	}
+	block := req.Messages[len(req.Messages)-1]
+	if block.Role != model.RoleSystem || !strings.Contains(block.Content, "system prompt") || !strings.Contains(block.Content, "body v1") {
+		t.Errorf("follow-up trailing system block = %+v, want the prompt and skill bodies fixed at the request boundary", block)
+	}
+}
+
+// findRequestMessage locates the request message belonging to callID as either
+// a paired tool reply (toolRole=true) or a non-tool observation (toolRole=false).
+func findRequestMessage(req *model.Request, callID string, toolRole bool) (model.Message, bool) {
+	for _, msg := range req.Messages {
+		if msg.ToolID != callID {
+			continue
+		}
+		if (msg.Role == model.RoleTool) == toolRole {
+			return msg, true
+		}
+	}
+	return model.Message{}, false
 }

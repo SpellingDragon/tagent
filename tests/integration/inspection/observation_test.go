@@ -28,7 +28,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/telemetry"
-	"github.com/SpellingDragon/tagent/memory/query"
+	"github.com/SpellingDragon/tagent/runtime/query"
 )
 
 // commitSet is the committed-fact face of these tests: it records the facts
@@ -82,8 +82,6 @@ func (s *eventSpy) Observe(ctx context.Context, evt event.Event) error {
 	s.events = append(s.events, evt)
 	return s.err
 }
-
-var _ plugin.ObservationSink = (*eventSpy)(nil)
 
 // auditLog is the in-memory audit sink of these tests: it keeps the layered
 // records as received and can fail on demand.
@@ -357,7 +355,7 @@ func TestObservationDoesNotOwnState(t *testing.T) {
 	})
 
 	t.Run("S5 query 读面零遥测依赖: the query package never imports the observation face", func(t *testing.T) {
-		dir := filepath.Join("..", "..", "..", "memory", "query")
+		dir := filepath.Join("..", "..", "..", "runtime", "query")
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatalf("read query dir: %v", err)

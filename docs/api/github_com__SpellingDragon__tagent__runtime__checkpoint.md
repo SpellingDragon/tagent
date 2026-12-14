@@ -131,14 +131,16 @@ func FinalRoundSegmentOf(
 func FullReplay(
 	ctx context.Context,
 	tier *ledger.Tier,
-	seedFact func(context.Context, event.Event) error,
-	addressOf func(event.Event) event.Address,
-	agentOf func(event.Event) event.AgentID,
-	decodeProduct func(event.Event) (event.CompressProduct, bool),
-	noteProduct func(event.CompressProduct),
-	mapEntry func(event.Event) (replay.ProjectionEntry, bool),
-	foldEntry func(context.Context, event.Address, event.AgentID, replay.ProjectionEntry),
-	warnf func(string, ...any),
+	ports interface {
+		SeedFact(context.Context, event.Event) error
+		AddressOf(event.Event) event.Address
+		AgentOf(event.Event) event.AgentID
+		DecodeProduct(event.Event) (event.CompressProduct, bool)
+		NoteProduct(event.CompressProduct)
+		MapEntry(event.Event) (replay.ProjectionEntry, bool)
+		FoldEntry(context.Context, event.Address, event.AgentID, replay.ProjectionEntry)
+		Warnf(string, ...any)
+	},
 ) (map[event.Address][]event.CompressProduct, map[int]int64, int, error)
     FullReplay scans every committed event in tier in commit order, seeding
     facts and rebuilding per-session projections.
@@ -248,7 +250,10 @@ func SeatGovernanceSlice(
 	tier *ledger.Tier,
 	registry *state.StateRegistry,
 	register func(state.Stateful) (func() error, error),
-	seat *governance.StateSeat,
+	seat interface {
+		state.Stateful
+		Bind(context.Context, durable.FactLog) error
+	},
 ) error
     SeatGovernanceSlice registers the governance state seat, triggers empty
     restore when unstated, and binds framework durable facts.
@@ -366,11 +371,19 @@ TYPES
 type Consumer struct {
 	// Has unexported fields.
 }
-    Consumer coordinates global and per-session in-flight commit fences for
-    quiet-point cuts.
+    Consumer coordinates global and per-session in-flight commit fences,
+    checkpoint cuts, filer lifecycle, and boot restoration state.
 
 func NewFence() *Consumer
-    NewFence constructs an idle commit fence coordinator.
+    NewFence constructs an idle commit fence and checkpoint state coordinator.
+
+func (c *Consumer) ActivateBootFilter(dormant map[string]bool, active []string, byPart map[int]map[event.SessionID]string)
+    ActivateBootFilter records cold-boot dormant range sets, active ranges,
+    and known partition+session slots.
+
+func (c *Consumer) AddRestoredInputs(ctx context.Context, payload []byte, verify func(context.Context, event.EventID) error) error
+    AddRestoredInputs decodes an inputs slice payload, verifies referenced
+    events, and merges unique records.
 
 func (f *Consumer) Await(ctx context.Context) error
     Await blocks until all global in-flight write units drain or ctx cancels.
@@ -378,11 +391,53 @@ func (f *Consumer) Await(ctx context.Context) error
 func (f *Consumer) AwaitSession(ctx context.Context, addr event.Address) error
     AwaitSession blocks until all in-flight writes on addr drain or ctx cancels.
 
+func (c *Consumer) BeginWake(addr event.Address, rangeKey string) (inflight bool, wait <-chan struct{}, needWake bool, maxTokens int, hasSeed bool, seedEntries []replay.ProjectionEntry)
+    BeginWake claims or joins in-flight hydration for a dormant session address.
+
+func (c *Consumer) BootActiveRanges() []string
+    BootActiveRanges returns a copy of non-dormant session ranges discovered on
+    boot.
+
+func (c *Consumer) CheckpointCut(slice string) event.CheckpointOffset
+    CheckpointCut returns a copy of the framework checkpoint watermark when
+    slice participated.
+
+func (c *Consumer) CopyLandedOffsets(dst map[int]int64)
+    CopyLandedOffsets raises each partition entry in dst to at least the
+    restored framework offset.
+
+func (c *Consumer) DormantAddresses() []event.Address
+    DormantAddresses returns all currently dormant session addresses in
+    canonical order.
+
+func (c *Consumer) EndWake(addr event.Address, rangeKey string, wakeErr error)
+    EndWake completes an in-flight wake attempt, releasing waiters and clearing
+    or recording wakeErr.
+
 func (f *Consumer) Enter()
     Enter records the start of a global in-flight write unit.
 
 func (f *Consumer) EnterSession(addr event.Address)
     EnterSession records the start of an in-flight write unit scoped to addr.
+
+func (c *Consumer) Filed() (event.EventID, event.CheckpointOffset)
+    Filed returns the latest recorded framework checkpoint key and watermark
+    offset.
+
+func (c *Consumer) FullReplayOnBoot() bool
+    FullReplayOnBoot reports whether coverage judgment forced a full chain
+    replay at boot.
+
+func (c *Consumer) HasBootFilter() bool
+    HasBootFilter reports whether cold-boot dormant range filtering is active.
+
+func (c *Consumer) IsDormantSession(addr event.Address, rangeKey string) bool
+    IsDormantSession reports whether addr is registered as a dormant seed or
+    belongs to a dormant range.
+
+func (c *Consumer) JudgeCoverage(registeredNames []string) (bool, string)
+    JudgeCoverage marks full boot replay when any non-fallback registered slice
+    is absent from restored slices.
 
 func (f *Consumer) Leave()
     Leave records the completion of a global in-flight write unit and wakes idle
@@ -391,6 +446,99 @@ func (f *Consumer) Leave()
 func (f *Consumer) LeaveSession(addr event.Address)
     LeaveSession records completion of a session-scoped write unit and releases
     idle waiters.
+
+func (c *Consumer) LockCheckpoint()
+    LockCheckpoint acquires the framework checkpoint serialization lock.
+
+func (c *Consumer) MatchingDormantAddresses(session event.SessionID) []event.Address
+    MatchingDormantAddresses returns dormant addresses targeting sessionID in
+    canonical order.
+
+func (c *Consumer) NoteFiled(key event.EventID, offset event.CheckpointOffset, presentSlices []string)
+    NoteFiled records the latest framework checkpoint key, watermark offset,
+    and slice set.
+
+func (c *Consumer) NoteRestoredSlices(slices []event.CheckpointSlice)
+    NoteRestoredSlices records which slice names participated in restored
+    checkpoints.
+
+func (c *Consumer) NoteSlotRange(partition int, session event.SessionID, rangeKey string)
+    NoteSlotRange records the storage range key backing one partition+session
+    slot.
+
+func (c *Consumer) RangeKeyOfSlot(partition int, session event.SessionID) (string, bool)
+    RangeKeyOfSlot resolves the recorded storage range key of one
+    partition+session slot.
+
+func (c *Consumer) RecordSessionCut(partition int, session event.SessionID, offset event.CheckpointOffset)
+    RecordSessionCut records a restored per-session checkpoint offset for a
+    partition+session slot.
+
+func (c *Consumer) RegisterCoverageRestore(owner interface {
+	RestoreCoverage(context.Context, *ledger.Tier) error
+})
+    RegisterCoverageRestore appends a slice coverage verification callback.
+
+func (c *Consumer) RegisterRestoreSeat(seat interface {
+	SeatRestore(context.Context, []event.CheckpointSlice) error
+})
+    RegisterRestoreSeat appends a restore seat run ahead of framework slice
+    restoration.
+
+func (c *Consumer) RequestSessionCheckpoint(addr event.Address)
+    RequestSessionCheckpoint enqueues addr for asynchronous session checkpoint
+    filing.
+
+func (c *Consumer) ResetBootReplay()
+    ResetBootReplay clears lazy dormant filtering and restored projection seeds
+    before a full replay.
+
+func (c *Consumer) RestoreCoverageState(ctx context.Context, tier *ledger.Tier) error
+    RestoreCoverageState executes registered coverage restore handlers in
+    registration order.
+
+func (c *Consumer) RestoredInputKeys(addr event.Address) []event.EventID
+    RestoredInputKeys returns recorded input event keys restored for addr.
+
+func (c *Consumer) SeatRestoreState(ctx context.Context, slices []event.CheckpointSlice) error
+    SeatRestoreState executes registered restore seats in registration order.
+
+func (c *Consumer) SelectCheckpointOwner(active []event.Address) event.Address
+    SelectCheckpointOwner chooses the checkpoint owner address across active and
+    dormant addresses.
+
+func (c *Consumer) SessionCut(partition int, session event.SessionID) (event.CheckpointOffset, bool)
+    SessionCut looks up a recorded per-session checkpoint offset for a
+    partition+session slot.
+
+func (c *Consumer) StartFiler(ctx context.Context, file func(context.Context, event.Address) error, onErr func(event.Address, error))
+    StartFiler launches the asynchronous session checkpoint filer loop once.
+
+func (c *Consumer) StopFiler()
+    StopFiler halts any running session checkpoint filer loop and awaits exit.
+
+func (c *Consumer) StoreRestoredSeed(addr event.Address, maxTokens int, entries []replay.ProjectionEntry, rangeKey string)
+    StoreRestoredSeed records a decoded session projection seed as either
+    dormant or eagerly restored.
+
+func (c *Consumer) TakeRestoredProjection(visit func(addr event.Address, maxTokens int, entries []replay.ProjectionEntry))
+    TakeRestoredProjection drains eagerly restored projection seeds and yields
+    each one.
+
+func (c *Consumer) UnlockCheckpoint()
+    UnlockCheckpoint releases the framework checkpoint serialization lock.
+
+func (c *Consumer) VisitDormantAddresses(visit func(event.Address))
+    VisitDormantAddresses invokes visit for each currently dormant address
+    snapshot.
+
+func (c *Consumer) VisitDormantProjectionSeeds(live map[event.Address]bool, visit func(addr event.Address, maxTokens int, entries []replay.ProjectionEntry))
+    VisitDormantProjectionSeeds yields dormant seeds not shadowed by keys in
+    live.
+
+func (c *Consumer) WakeError(addr event.Address) error
+    WakeError returns the error recorded for the latest failed wake of addr,
+    if any.
 
 type SessionRetention struct {
 	// Has unexported fields.

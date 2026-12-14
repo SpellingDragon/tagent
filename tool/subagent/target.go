@@ -61,7 +61,7 @@ type TargetOptions struct {
 	// Assembly is the resolved declaration of the target agent: its identity,
 	// model, tool names and instruction.
 	Assembly *Assembly
-	// Builder runs the assembly into the live agent and one turn of it.
+	// Builder binds the assembly into the live material a delegated turn runs on.
 	Builder Builder
 	// Delegation is the task face the call is admitted through.
 	Delegation Delegation

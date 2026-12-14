@@ -1,0 +1,11 @@
+=== RUN   TestStoreSearcherSinglePassLockFreeEmbedAndBoundedLRU
+    bounded_lru_anchor_test.go:286: QueryEvents call count = 2, want 1 single-pass scan
+    bounded_lru_anchor_test.go:289: StoreSearcher still uses unbounded unordered map without bounded/LRU structure
+    bounded_lru_anchor_test.go:292: cached vector count after 5000 events = 5000, want 1..4096
+--- FAIL: TestStoreSearcherSinglePassLockFreeEmbedAndBoundedLRU (0.00s)
+=== RUN   TestStoreSearcherLRUEvictsOldestAndWithdrawnWithoutCrossPartitionLeak
+    bounded_lru_anchor_test.go:309: StoreSearcher default cache size after 5000 inserts = 5000, want 3..4096
+--- FAIL: TestStoreSearcherLRUEvictsOldestAndWithdrawnWithoutCrossPartitionLeak (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/memory/search	0.440s
+FAIL

@@ -2,30 +2,32 @@
 
 **这份文档面向扩展者**：读完之后应当知道三件事——每个扩展点上自己**只**需要实现什么、实现的东西**与什么有关系**、以及什么会被**具名拒绝**。它是长期事实文档，每一条都与源码注释同在：这里的名字、序列与拒绝原文都能在对应包内逐字核到。
 
-**姿态一句话**：tagent 的扩展面是**窄口**——一个扩展点只承认一件事，越界的写法不是"没生效"，而是启动或调用时的具名拒绝。四处扩展点互不重叠：plugin 只管一次调用的 Before 趟与一次提交的 After 趟，event 只管词汇与投递身份，event-loop 只管消费与回填，`call_subagent` 只管把一个子 agent 装配成任务。
+**姿态一句话**：tagent 的扩展面是**窄口**——一个扩展点只承认一件事，越界的写法不是"没生效"，而是启动或调用时的具名拒绝。四处扩展点互不重叠：plugin 经 `Material` 闭表只管调用前、交付前、请求装配与提交后的插件趟，event 只管词汇与投递身份，event-loop 只管消费与回填，`call_subagent` 只管把一个子 agent 装配成任务。
 
 ---
 <a id="pipeline-phases"></a>
-## 一、plugin：六个端口，每个端口一个窄接口
+## 一、plugin：七个端口，每个端口一个窄接口
 
-扩展者只需做两件事：实现 `plugin.Instance`（`Name() string` 与 `Material() plugin.Material`，报一个稳定名字与完整的 `Material{Reads, Timing, Failure}`），再实现 `Material.Reads` 所指端口的那一个窄接口。端口是一个**具名常量**（`plugin.PortCallTransform` 到 `plugin.PortFactCompression` 六个之一）：常量名直接拼出它代表的转向——读的那一面材料挨着答的那一面产物——它决定实例被派发进哪个窄接口集，流程按实例声明的 `Material{Reads, Timing, Failure}` 单轨核验时机、失败落点并派发；`plugin.NewFlow` 按声明序逐个核对，闭集外的端口或非法时机／失败组合一律具名拒绝。名字是产物的溯源标签：f 的产物（presenter 的视图、环境块——每块各自一个产物）可回查来源，g 的产物（新事实）自己就是源头——两类义务的差别正在这里，而一个名字只标识写它的那一个元素，重复即按破坏溯源拒绝。
+扩展者只需做两件事：实现 `plugin.Instance`（`Name() string` 与 `Material() plugin.Material`，报一个稳定名字与完整的 `Material{Reads, Timing, Failure}`），再实现 `Material.Reads` 所指端口的那一个窄接口。端口是一个**具名常量**（`plugin.PortCallTransform` 到 `plugin.PortFactCompression` 七个之一）：常量名直接拼出它代表的转向——读的那一面材料挨着答的那一面产物——它决定实例被派发进哪个窄接口集，流程按实例声明的 `Material{Reads, Timing, Failure}` 单轨核验时机、失败落点并派发；`plugin.NewFlow` 按声明序逐个核对，闭集外的端口或非法时机／失败组合一律具名拒绝。名字是产物的溯源标签：f 的产物（presenter 的视图、环境块——每块各自一个产物）可回查来源，g 的产物（新事实）自己就是源头——两类义务的差别正在这里，而一个名字只标识写它的那一个元素，重复即按破坏溯源拒绝。
 
 | 端口（具名 `plugin.Port` 常量） | 扩展者实现的接口 | 出现在哪一趟 | 与什么有关系 | 拒绝语义 |
 |---|---|---|---|---|
 | `call->call`（`plugin.PortCallTransform`） | `TransformCall(ctx, *model.ToolCall) error` | Before 趟，admission 之前、副作用之前 | 这一次工具调用本身：可改工具名与参数，不改 `CallID` 与已解析的可信作用域 | 返回 error 即拒绝**整趟**：该调用不执行、不记录，也不产生 `CallPass`；移动 `CallID` 报 `plugin.ErrCallIdentityChanged` |
 | `call->ruling`（`plugin.PortCallRuling`） | `RiskAssessor.AssessRisk(ctx, *model.ToolCall) RiskLevel` 与 `Governor` | Before 趟，全部 transform 之后 | 同一个调用的风险等级与执行前裁决：等级只评级一次，裁决读它而不重算 | 端口内两个面可只实现其一或都实现，一个都不实现按"端口无实现"拒绝 |
+| `delivery->ruling`（`plugin.PortDeliveryRuling`） | `DeliveryRuler.Rule(ctx, plugin.Delivery) (plugin.Disposition, error)` | 投递前趟（`Pipeline.JudgeDelivery`），出站正文发送前 | 一条即将发往渠道的出站正文：正文、产生它的回合血统与显式目标地址；裁决 `allow` 放行、`record` 记账放行或 `hold` 挂起等待宿主批准（批准前渠道不接收） | 任一面返回 error 按 fail-closed 以插件名拒绝整条交付；`hold` 或未知处置立即短路；空裁决器列表放行 |
 | `request->environment`（`plugin.PortRequestEnvironment`） | `EnvironmentInject.InjectEnvironment(ctx, plugin.EnvironmentRequest) ([]string, error)` | 请求装配的 InjectEnvironment 趟 | 一次请求装配持有的动态环境材料：每块是一个产物，回查发起它的请求；不写运行时、不改请求 | 返回 error 拒绝**这次装配**：不在失败的块之上构建请求；空面必须如实报空，不得以"无块"藏起 |
 | `fact->observation`（`plugin.PortFactObservation`） | `ObserveCommit(ctx, event.EventID) error` | After 趟，先于全部 presenter | 一个**已提交**事实的只读观察 | 失败不返回错误、不回滚事实：观察者落成 `view.ObservationGap`（插件名+事实+错误），驱动者保留义务（`ErrObservationObligationRetained`） |
 | `fact->view`（`plugin.PortFactView`） | `Present(ctx, event.EventID) (string, bool)` | After 趟，最后 | 一个已提交事实的呈现文本：每个 presenter 各产一视图，视图带源事实与写它的插件名，可回查 | 丢弃只丢呈现（`view.RenderedView.Dropped`），不撤回事实；丢弃必须如实报出 |
 | `fact->compression`（`plugin.PortFactCompression`） | `TriggerCompress(ctx, event.CompressRequest) error` | 已归档压缩请求的 TriggerCompress 趟 | 一个已归档压缩请求驱动的可溯源映射链的启动：请求身份与 subject 保持原样，本面不压缩、不退役请求 | 返回 error 拒绝该请求：材料不压缩，请求保持待处理 |
 
-三趟的边界是这段接口的全部意义：
+各趟的边界是这段接口的全部意义：
 
 - **Before 一趟**：每个调用恰好一次，先跑全部 transforms（各自在私有副本上改），再跑全部 risk faces，产出 `plugin.CallPass{Final, Risk}`。改后的 `Final` 是**被执行、也被记录**的那一个，且仍要过核心的受理路径（身份、权限、审批、去重都在核心，plugin 不自己执行调用）。没有风险面时 `Risk` 为空，裁决读作 `RiskMedium`——空等级不是一张免检通行证。
 - **After 一趟**：提交之后才跑，先 observers 再 presenters，每个 presenter 各产一视图、按声明序追加（视图数即注册 presenter 数，可为 0），返回 `view.Presentation{Fact, Views, Gaps}` 且**没有 error 返回值**——这个趟的任何失败都不能成为动已提交事实的理由。被拒绝的调用与提交失败的调用不产生呈现。
 - **Request 一趟**：每次请求装配尾部动态上下文跑一次，只跑 `request->environment` 端口的面（`InjectEnvironment`），按声明序追加每个动态环境块（块数即各面回答的块数和，可为 0；单面返回 error 即拒绝当次请求装配）。
+- **Delivery 一趟**：每次出站交付发送前跑一次 `JudgeDelivery`，按声明序执行全部 `delivery->ruling` 面（空列表放行）。任一面返回 error 按 fail-closed 以插件名拒绝，`hold` 或未知处置立即短路（挂起等待宿主批准，渠道不接收），`record` 记账后放行，全部 `allow` 时返回放行。
 
-装配上的五条拒绝（`plugin.NewFlow` 与 `assemble` 的原文）：nil 实例报 `plugin: the flow holds a nil instance`；`Material.Reads` 不在闭合端口表内报 `plugin: %q declares ...`，内层原文是 `plugin: %q is not one of the declared ports of the flow`；声明的 `Timing`／`Failure` 不是该端口趟能跑能落的报 `plugin: %q declares ...`（内层 `%s runs at the %s timing, not %s` 或 `%s lands %v, not %s`）；端口合法但没实现该端口的窄接口报 `plugin: %q declares the port %s but implements no narrow interface of that port`；同一个名字声明两次报 `plugin: %q is declared twice: a product's name must trace back to the one element that wrote it`。实例也不得服务两个端口：一个注册实例一个 `Material.Reads` 端口，ruling 端口的两个面可以同时带。
+装配上的五条拒绝（`plugin.NewFlow` 与 `assemble` 的原文）：nil 实例报 `plugin: the flow holds a nil instance`；`Material.Reads` 不在闭合端口表内报 `plugin: %q declares ...`，内层原文是 `plugin: %q is not one of the declared ports of the flow`；声明的 `Timing`／`Failure` 不是该端口趟能跑能落的报 `plugin: %q declares ...`（内层 `%s runs at the %s timing, not %s` 或 `%s lands %v, not %s`）；端口合法但没实现该端口的窄接口报 `plugin: %q declares the port %s but implements no narrow interface of that port`；同一个名字声明两次报 `plugin: %q is declared twice: a product's name must trace back to the one element that wrote it`。实例也不得服务两个端口：一个注册实例一个 `Material.Reads` 端口，`call->ruling` 端口的两个面可以同时带。
 
 **与什么有关系**：`Pipeline` 每次派发从借用代（borrowed generation）的实例装配一次，请求中途不重组；所以扩展者看到的次序就是宿主贡献实例的次序，pipeline 不改写它。契约在 `api/plugin/phases.go` 与 `api/plugin/present.go`，呈现词汇（`Presentation`/`RenderedView`/`ObservationGap`）在 `api/view/presentation.go`，只引用 `event` 的事实身份。观测面复用框架面、不自造第二套：已提交事实由 `telemetry.LogObserver` 写进 `trpc-agent-go/log.Logger`，端口派发与消费器执行两面直接写 `log.Default`，模型响应只写 `log.Default` 的一行 INFO（generation span 归驱动模型的一方，本仓不再开），四类的观察点与 Langfuse 装配见 OPERATION §七·E。
 
@@ -204,10 +206,10 @@ agents:
 | 6 | `features/evolution/governance` | 否：`Decision` 是裁决读数，不产事实 | 执行器读裁决；审批通道读 hold；审计面读事件日志 | 观测 | 消费 |
 | 7 | `memory` | 是：引用票据族（原文 `Key` 身份） | 组装与检索面读；策展消费读压缩请求 | 存续 | 时态 |
 | 8 | `api/model` | 否：锁定 tRPC 原生模型协议 | `runtime/agent` 的单次决策调用 | 无（边界） | 边界 |
-| 9 | `api/plugin` | 否：三拓展点的窄口抽象（端口、Observer/AuditSink、Governor），实现分派到各领域 | pipeline 按端口派发；组合根注入各领域实现 | 观测 | 消费 |
-| 10 | `memory/query` | 否：只读投影（快照/游标/订阅） | 模型/SDK/CLI/诊断/看板/训练 | 回放 | 时态 |
+| 9 | `api/plugin` | 否：三拓展点的窄口抽象（端口、PostCommitObserver/AuditSink、Governor），实现分派到各领域 | pipeline 按端口派发；组合根注入各领域实现 | 观测 | 消费 |
+| 10 | `runtime/query` | 否：只读投影（快照/游标/订阅） | 模型/SDK/CLI/诊断/看板/训练 | 回放 | 时态 |
 | 11 | `rl` | 是：训练记录一族（`rl.attempt`） | 录制器在产生点写记录；宿主读反馈归因计数 | 在途（记录） | 事实 |
-| 12 | `runtime/state` | 否：绑定、邮箱、发布台账的唯一持有者 | `runtime/agent`/`runtime/task`/`memory/query` 读绑定与发布代 | 存续 | 时态 |
+| 12 | `runtime/state` | 否：绑定、邮箱、发布台账的唯一持有者 | `runtime/agent`/`runtime/task`/`runtime/query` 读绑定与发布代 | 存续 | 时态 |
 | 13 | `runtime/task` | 是：通知族（四元组身份） | `Deliverer`、`Loop` 回填、关停收尾 | 在途（义务） | 事实 |
 | 14 | `telemetry` | 否：观测旁路，只读消费 | audit sink 与 OTel 后端读记录 | 观测 | 消费 |
 | 15 | `tool`（exec/file/knowledge/mcp/recall/spec/subagent） | 否：执行适配；调用记录落 `api/event` | `runtime/agent` 经工具面执行调用 | 无（执行边界） | 执行器 |

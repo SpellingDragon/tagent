@@ -176,10 +176,11 @@ var errAgentReferenceCycle = errors.New("tagent: the agent reference closes a cy
 // interface: the pipeline would otherwise carry a face that observes nothing
 // under a name the run never mounted.
 func (r *Run) leaseObserverOf(agentID event.AgentID) plugin.Instance {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	observer, mounted := r.leaseObservers[agentID]
-	if !mounted || observer == nil {
+	if r == nil || r.rlWatchers == nil {
+		return nil
+	}
+	observer := r.rlWatchers.ObserverOf(agentID)
+	if observer == nil {
 		return nil
 	}
 	return observer
@@ -421,13 +422,19 @@ func (r *Run) agentSurface(ctx context.Context, decl *config.Declaration, agents
 func (r *Run) surfaceBuilder(agents map[event.AgentID]NativeAgent, spec config.AgentSpec, surface []trpctool.Tool) subagent.Builder {
 	byName := make(map[string]trpctool.Tool, len(surface))
 	for _, tool := range surface {
+		if tool == nil {
+			continue
+		}
 		if declaration := tool.Declaration(); declaration != nil && declaration.Name != "" {
-			byName[declaration.Name] = tool
+			if _, exists := byName[declaration.Name]; exists {
+				continue
+			}
+			byName[declaration.Name] = r.admitSurfaceTool(tool)
 		}
 	}
 	builder := subagent.Builder{
 		Facts:   r.CommittedEvent,
-		Capture: r.captureScope,
+		Capture: r.captureScopeOf(),
 		Model: func(_ context.Context, name string) (model.Model, error) {
 			if name == "" {
 				return nil, subagent.ErrModelMissing
@@ -552,9 +559,21 @@ func (r *Run) presetSubagent(ctx context.Context, agents map[event.AgentID]Nativ
 	if err != nil {
 		return nil, err
 	}
+	byName := make(map[string]trpctool.Tool, len(assembled))
+	for _, tool := range assembled {
+		if tool == nil {
+			continue
+		}
+		if declaration := tool.Declaration(); declaration != nil && declaration.Name != "" {
+			if _, exists := byName[declaration.Name]; exists {
+				continue
+			}
+			byName[declaration.Name] = r.admitSurfaceTool(tool)
+		}
+	}
 	builder := subagent.Builder{
 		Facts:   r.CommittedEvent,
-		Capture: r.captureScope,
+		Capture: r.captureScopeOf(),
 		Model: func(_ context.Context, name string) (model.Model, error) {
 			if name == "" {
 				return nil, subagent.ErrModelMissing
@@ -567,12 +586,6 @@ func (r *Run) presetSubagent(ctx context.Context, agents map[event.AgentID]Nativ
 			return nil, fmt.Errorf("%w: %q", subagent.ErrModelUnresolved, name)
 		},
 		Tools: func(_ context.Context, names []string) ([]trpctool.Tool, error) {
-			byName := make(map[string]trpctool.Tool, len(assembled))
-			for _, tool := range assembled {
-				if declaration := tool.Declaration(); declaration != nil && declaration.Name != "" {
-					byName[declaration.Name] = tool
-				}
-			}
 			out := make([]trpctool.Tool, 0, len(names))
 			for _, name := range names {
 				tool, found := byName[name]
@@ -661,6 +674,25 @@ func (r *Run) presetPrompt(ctx context.Context, id event.AgentID, spec config.Ag
 		}
 	}
 	return strings.Join(parts, "\n\n"), nil
+}
+
+// admitSurfaceTool admits one subagent surface tool through the run's admission
+// wrapper at most once, keeping already-wrapped tools idempotent.
+func (r *Run) admitSurfaceTool(tool trpctool.Tool) trpctool.Tool {
+	if tool == nil || r == nil || r.manager == nil {
+		return tool
+	}
+	if _, wrapped := tool.(*admissionGate); wrapped {
+		return tool
+	}
+	if _, wrapped := tool.(*task.Wrapper); wrapped {
+		return tool
+	}
+	callable, ok := tool.(trpctool.CallableTool)
+	if !ok {
+		return tool
+	}
+	return r.wrap(callable)
 }
 
 // wrap is the admission wrap every native callable tool of this run is
@@ -772,37 +804,20 @@ func toolWriterName(ctx context.Context) string {
 	return "call"
 }
 
-// policyRuling adapts one governance policy onto the approval face the task
-// wrapper admits a call under: the ruling consumes the one Before pass the
-// context carries — the final call beside the risk grade its risk faces
-// rendered — and reports the class the wrapper admits the call under. The
-// refusal is read first: a refused call is terminal and names its rule and
-// reason in the paired result, a held call is a wait and never a denial, and a
-// call driven without its Before pass is refused closed rather than ruled at a
-// guess. The ruling happens at admission, exactly once per call, before any
-// execution.
-func policyRuling(governor plugin.Governor) task.Approver {
-	return func(ctx context.Context, _ string, _ []byte) (task.Ruling, error) {
-		pass, ok := plugin.CallPassFrom(ctx)
-		if !ok {
-			return task.Ruling{}, errors.New("tagent: the call carries no Before pass to rule over")
-		}
-		decision, err := governor.Judge(pass)
-		if err != nil {
-			return task.Ruling{}, err
-		}
-		reason := decision.Reason
-		if decision.Rule != "" {
-			reason = fmt.Sprintf("%s (rule: %s)", decision.Reason, decision.Rule)
-		}
-		switch {
-		case decision.Refused():
-			return task.Ruling{Kind: task.RulingDeny, Reason: reason}, nil
-		case decision.Disposition == plugin.DispositionHold:
-			return task.Ruling{Kind: task.RulingHold, Reason: reason}, nil
-		default:
-			return task.Ruling{Kind: task.RulingRun, Reason: reason}, nil
-		}
+// decisionToRuling maps one pipeline call ruling decision onto the approval
+// class the task wrapper admits a call under.
+func decisionToRuling(decision plugin.Decision) task.Ruling {
+	reason := decision.Reason
+	if decision.Rule != "" {
+		reason = fmt.Sprintf("%s (rule: %s)", decision.Reason, decision.Rule)
+	}
+	switch {
+	case decision.Refused():
+		return task.Ruling{Kind: task.RulingDeny, Reason: reason}
+	case decision.Disposition == plugin.DispositionHold:
+		return task.Ruling{Kind: task.RulingHold, Reason: reason}
+	default:
+		return task.Ruling{Kind: task.RulingRun, Reason: reason}
 	}
 }
 

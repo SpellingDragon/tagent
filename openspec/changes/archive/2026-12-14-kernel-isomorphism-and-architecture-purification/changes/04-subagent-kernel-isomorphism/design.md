@@ -1,0 +1,6 @@
+# Design: 04-subagent-kernel-isomorphism
+
+04.401 先在独立子模块完成 go.mod/go.sum 版本对齐；04.402 在 02.202 单轨管线就位后删除 tool/subagent 的 runner/llmagent/session 双轨代码，将首次委派与 Continuations 统一投递至 runtime/agent 常驻回合引擎。
+
+- `04.401` 触碰集：`examples/cli-host/go.mod`, `examples/cli-host/go.sum`, `examples/wechat-bot/go.mod`, `examples/wechat-bot/go.sum`, `assembly/gomod_alignment_anchor_test.go`
+- `04.402` 触碰集：`tool/subagent/builder.go`, `tool/subagent/builder_test.go`, `tool/subagent/continuation.go`, `tool/subagent/continuation_test.go`, `tool/subagent/skeleton_assert.go`, `tool/subagent/tool.go`, `tool/subagent/tool_test.go`, `runtime/agent/delegate.go`, `assembly/host_tools.go`, `assembly/host_tools_test.go`, `assembly/tools.go`, `assembly/subagent_isomorphism_anchor_test.go`, `assembly/run.go`, `examples/contract/tool_subagent/Delegation_example.go`, `tests/integration/acceptance/scenario_s12_test.go`, `tests/integration/capabilities/delegation_face_binding_test.go`, `tests/integration/execution/subagent_call_test.go`, `tests/integration/execution/subagent_handoff_test.go`, `tests/integration/host/projection_assembly_test.go`, `tool/subagent/assemble.go`, `tool/subagent/assemble_test.go`, `tool/subagent/capture.go`, `tool/subagent/capture_test.go`, `tool/subagent/handoff.go`, `tool/subagent/handoff_test.go`, `tool/subagent/target.go`

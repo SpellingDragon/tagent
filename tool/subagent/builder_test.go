@@ -8,20 +8,22 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/SpellingDragon/tagent/runtime/agent"
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/runtime/state"
+	"github.com/SpellingDragon/tagent/runtime/task"
+	"github.com/SpellingDragon/tagent/tool/knowledge"
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// TestAssembledAgentServes runs one turn of the agent an assembly describes:
-// - every declared reference is resolved through its injected resolver and handed to the tRPC builder
-// - the instruction the assembly carries reaches the model request of the turn
-// - the turn reports the assistant text the model answered with
-// - a turn carrying a handoff hands its external-context block to the model in front of the natural-language request
-// - a turn carrying no handoff hands the model the request alone
-// - an assembly naming no model, an unresolved model and a declared reference list with no resolver are refused by name
+// TestAssembledAgentServes holds Builder.Bind resolution and isomorphic delegated turns:
+// - Builder.Bind resolves the declared model, skills, tools and MCP tool sets through injected resolvers
+// - an assembled subagent turn runs through NewTool and the resident runtime/agent loop with its instruction and input
+// - a turn carrying a handoff admits its task beside the request without building a private envelope block
+// - a turn carrying no handoff hands the request alone
+// - a missing assembly, missing model, unresolved model and missing resolver are refused by name
 // 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestAssembledAgentServes(t *testing.T) {
 	ctx := context.Background()
@@ -60,17 +62,59 @@ func TestAssembledAgentServes(t *testing.T) {
 			},
 			Instruction: "Review the change and report findings.",
 		}
-		result, err := builder.Serve(ctx, assembly, Turn{
-			UserID:    "tenant-review",
-			SessionID: "session-review",
-			Input:     "the change under review",
+		bound, err := builder.Bind(ctx, assembly)
+		if err != nil {
+			t.Fatalf("bind one assembly = %v, want resolved binding", err)
+		}
+		if bound.Model == nil || bound.Model.Info().Name != "model-reviewer" {
+			t.Fatalf("bound model = %+v, want model-reviewer", bound.Model)
+		}
+		face, _ := state.ToolFace(bound)
+		if face["exec_run"] == nil {
+			t.Fatalf("bound tool face carries no exec_run: %+v", face)
+		}
+		if face[knowledge.SkillLoadToolName] == nil {
+			t.Fatalf("bound tool face carries no %q: %+v", knowledge.SkillLoadToolName, face)
+		}
+		if bound.Set != nil {
+			_ = bound.Set.Close()
+		}
+		requireNames(t, "skills", skills, []string{"go-service-ops"})
+		requireNames(t, "tools", tools, []string{"exec_run"})
+		requireNames(t, "mcp", mcp, []string{"mcp-lsp"})
+
+		delegation := &stubDelegation{receipt: task.AdmissionReceipt{
+			CallID:   "call-review",
+			TaskID:   "task-review",
+			Accepted: true,
+			Kind:     task.AdmissionFresh,
+		}}
+		attachResidentWorker(t, delegation)
+		bindings := state.NewBindings()
+		holdBinding(t, bindings, event.Address{AgentID: "agent-caller", SessionID: "session-caller"})
+		tool, _, err := NewTool(ToolOptions{
+			Parent:     &Assembly{Definition: Definition{Description: "the caller", Model: "model-caller"}},
+			Builder:    builder,
+			Delegation: delegation,
+			Bindings:   bindings,
 		})
 		if err != nil {
-			t.Fatalf("serve one turn = %v, want the assembled agent to answer", err)
+			t.Fatalf("construct call_subagent tool: %v", err)
 		}
-		if result.Content != "review recorded" {
-			t.Fatalf("turn content = %q, want the assistant text the model answered with", result.Content)
+		out := callTool(t, tool, map[string]any{
+			"name":        "reviewer",
+			"description": "reviews one change",
+			"model":       "model-reviewer",
+			"prompt":      "Review the change and report findings.",
+			"skills":      []string{"go-service-ops"},
+			"tools":       []string{"exec_run"},
+			"mcp":         []string{"mcp-lsp"},
+			"input":       "the change under review",
+		})
+		if _, ok := out.(task.AdmissionReceipt); !ok {
+			t.Fatalf("call result = %#v, want admission receipt", out)
 		}
+		waitCompletions(t, delegation, 1)
 		requests := provider.recorded()
 		if len(requests) != 1 {
 			t.Fatalf("model requests = %d, want exactly one turn", len(requests))
@@ -81,63 +125,91 @@ func TestAssembledAgentServes(t *testing.T) {
 		if !carriesContent(requests[0], "the change under review") {
 			t.Fatalf("model request carries no input: %+v", requests[0].Messages)
 		}
-		requireNames(t, "skills", skills, []string{"go-service-ops"})
-		requireNames(t, "tools", tools, []string{"exec_run"})
-		requireNames(t, "mcp", mcp, []string{"mcp-lsp"})
+		if got := delegation.terminals(); len(got) != 1 || got[0] != task.StatusSettled {
+			t.Fatalf("delegated terminals = %v, want settled", got)
+		}
 	})
 
-	t.Run("a turn carrying a handoff hands its block in front of the request", func(t *testing.T) {
+	t.Run("a turn carrying a handoff admits its task beside the request", func(t *testing.T) {
 		provider := &serveModel{name: "model-reviewer", answer: "review recorded"}
-		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
-			return provider, nil
+		delegation := &stubDelegation{receipt: task.AdmissionReceipt{
+			CallID:   "call-review",
+			TaskID:   "task-handoff",
+			Accepted: true,
+			Kind:     task.AdmissionFresh,
 		}}
-		assembly := &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}}
-		handoff := &agent.HandoffEnvelope{
-			Intent:      "review the change",
-			Constraints: []string{"every finding names a file"},
-			Grants:      []string{"tool:exec_run"},
+		attachResidentWorker(t, delegation)
+		bindings := state.NewBindings()
+		holdBinding(t, bindings, event.Address{AgentID: "agent-caller", SessionID: "session-caller"})
+		tool, _, err := NewTool(ToolOptions{
+			Parent: &Assembly{Definition: Definition{Description: "the caller", Model: "model-caller"}},
+			Builder: Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
+				return provider, nil
+			}},
+			Delegation: delegation,
+			Bindings:   bindings,
+		})
+		if err != nil {
+			t.Fatalf("construct call_subagent tool: %v", err)
 		}
-		if _, err := builder.Serve(ctx, assembly, Turn{
-			UserID:    "tenant-review",
-			SessionID: "session-review",
-			Input:     "the change under review",
-			Handoff:   handoff,
-		}); err != nil {
-			t.Fatalf("serve one turn carrying a handoff = %v, want the assembled agent to answer", err)
+		out := callTool(t, tool, map[string]any{
+			"name":   "reviewer",
+			"model":  "model-reviewer",
+			"prompt": "Review the change.",
+			"input":  "the change under review",
+			"handoff": map[string]any{
+				"intent":      "review the change",
+				"constraints": []string{"every finding names a file"},
+			},
+		})
+		if _, ok := out.(task.AdmissionReceipt); !ok {
+			t.Fatalf("call result = %#v, want admission receipt", out)
 		}
+		waitCompletions(t, delegation, 1)
 		requests := provider.recorded()
 		if len(requests) != 1 {
 			t.Fatalf("model requests = %d, want exactly one turn", len(requests))
 		}
-		content := requestContent(requests[0])
-		block := strings.Index(content, "[handoff envelope]")
-		request := strings.Index(content, "the change under review")
-		if block < 0 {
-			t.Fatalf("model request carries no handoff block: %q", content)
+		if !carriesContent(requests[0], "the change under review") {
+			t.Fatalf("model request carries no input: %+v", requests[0].Messages)
 		}
-		if request < 0 || block > request {
-			t.Fatalf("handoff block sits at %d and the request at %d, want the block in front of the request: %q", block, request, content)
-		}
-		for _, want := range []string{"intent: review the change", "- every finding names a file", "- tool:exec_run"} {
-			if !strings.Contains(content, want) {
-				t.Fatalf("model request carries no %q of the handoff: %q", want, content)
-			}
+		if content := requestContent(requests[0]); strings.Contains(content, "[handoff envelope]") {
+			t.Fatalf("model request carries retired handoff block: %q", content)
 		}
 	})
 
 	t.Run("a turn carrying no handoff hands the request alone", func(t *testing.T) {
 		provider := &serveModel{name: "model-reviewer", answer: "review recorded"}
-		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
-			return provider, nil
+		delegation := &stubDelegation{receipt: task.AdmissionReceipt{
+			CallID:   "call-review",
+			TaskID:   "task-plain",
+			Accepted: true,
+			Kind:     task.AdmissionFresh,
 		}}
-		assembly := &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}}
-		if _, err := builder.Serve(ctx, assembly, Turn{
-			UserID:    "tenant-review",
-			SessionID: "session-review",
-			Input:     "the change under review",
-		}); err != nil {
-			t.Fatalf("serve one turn carrying no handoff = %v, want the assembled agent to answer", err)
+		attachResidentWorker(t, delegation)
+		bindings := state.NewBindings()
+		holdBinding(t, bindings, event.Address{AgentID: "agent-caller", SessionID: "session-caller"})
+		tool, _, err := NewTool(ToolOptions{
+			Parent: &Assembly{Definition: Definition{Description: "the caller", Model: "model-caller"}},
+			Builder: Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
+				return provider, nil
+			}},
+			Delegation: delegation,
+			Bindings:   bindings,
+		})
+		if err != nil {
+			t.Fatalf("construct call_subagent tool: %v", err)
 		}
+		out := callTool(t, tool, map[string]any{
+			"name":   "reviewer",
+			"model":  "model-reviewer",
+			"prompt": "Review the change.",
+			"input":  "the change under review",
+		})
+		if _, ok := out.(task.AdmissionReceipt); !ok {
+			t.Fatalf("call result = %#v, want admission receipt", out)
+		}
+		waitCompletions(t, delegation, 1)
 		requests := provider.recorded()
 		if len(requests) != 1 {
 			t.Fatalf("model requests = %d, want exactly one turn", len(requests))
@@ -145,19 +217,22 @@ func TestAssembledAgentServes(t *testing.T) {
 		if content := requestContent(requests[0]); strings.Contains(content, "[handoff envelope]") {
 			t.Fatalf("model request carries a handoff block the turn did not declare: %q", content)
 		}
+		if !carriesContent(requests[0], "the change under review") {
+			t.Fatalf("model request carries no input: %+v", requests[0].Messages)
+		}
 	})
 
 	t.Run("an assembly naming no model is refused", func(t *testing.T) {
 		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
 			return &serveModel{}, nil
 		}}
-		_, err := builder.Build(ctx, &Assembly{Definition: Definition{Name: "reviewer"}})
+		_, err := builder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer"}})
 		requireRefusal(t, err, ErrModelMissing)
 	})
 
 	t.Run("a model reference resolving to no model is refused", func(t *testing.T) {
 		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) { return nil, nil }}
-		_, err := builder.Build(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}})
+		_, err := builder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}})
 		requireRefusal(t, err, ErrModelUnresolved)
 	})
 
@@ -165,20 +240,19 @@ func TestAssembledAgentServes(t *testing.T) {
 		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
 			return &serveModel{}, nil
 		}}
-		assembly := &Assembly{Definition: Definition{
-			Name:   "reviewer",
-			Model:  "model-reviewer",
-			Skills: []string{"go-service-ops"},
-		}}
-		_, err := builder.Build(ctx, assembly)
-		requireRefusal(t, err, ErrResolverMissing)
+		for _, assembly := range []*Assembly{
+			{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Skills: []string{"go-service-ops"}}},
+			{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Tools: []string{"exec_run"}}},
+			{Definition: Definition{Name: "reviewer", Model: "model-reviewer", MCP: []string{"mcp-lsp"}}},
+		} {
+			_, err := builder.Bind(ctx, assembly)
+			requireRefusal(t, err, ErrResolverMissing)
+		}
 	})
 
-	t.Run("a turn with no assembly is refused", func(t *testing.T) {
-		_, err := Builder{}.Serve(ctx, nil, Turn{Input: "review"})
-		if !errors.Is(err, ErrAssemblyMissing) {
-			t.Fatalf("serve without an assembly = %v, want the named refusal", err)
-		}
+	t.Run("a bind with no assembly is refused", func(t *testing.T) {
+		_, err := Builder{}.Bind(ctx, nil)
+		requireRefusal(t, err, ErrAssemblyMissing)
 	})
 }
 

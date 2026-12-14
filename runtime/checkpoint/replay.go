@@ -16,18 +16,23 @@ import (
 func FullReplay(
 	ctx context.Context,
 	tier *ledger.Tier,
-	seedFact func(context.Context, event.Event) error,
-	addressOf func(event.Event) event.Address,
-	agentOf func(event.Event) event.AgentID,
-	decodeProduct func(event.Event) (event.CompressProduct, bool),
-	noteProduct func(event.CompressProduct),
-	mapEntry func(event.Event) (replay.ProjectionEntry, bool),
-	foldEntry func(context.Context, event.Address, event.AgentID, replay.ProjectionEntry),
-	warnf func(string, ...any),
+	ports interface {
+		SeedFact(context.Context, event.Event) error
+		AddressOf(event.Event) event.Address
+		AgentOf(event.Event) event.AgentID
+		DecodeProduct(event.Event) (event.CompressProduct, bool)
+		NoteProduct(event.CompressProduct)
+		MapEntry(event.Event) (replay.ProjectionEntry, bool)
+		FoldEntry(context.Context, event.Address, event.AgentID, replay.ProjectionEntry)
+		Warnf(string, ...any)
+	},
 ) (map[event.Address][]event.CompressProduct, map[int]int64, int, error) {
 	products := map[event.Address][]event.CompressProduct{}
 	landed := map[int]int64{}
 	decoded := 0
+	if ports == nil {
+		return products, landed, 0, nil
+	}
 	err := EachCommittedEvent(ctx, tier, func(stored ledger.StoredEvent) error {
 		decoded++
 		if stored.Seq > landed[stored.PartitionID] {
@@ -39,37 +44,28 @@ func FullReplay(
 		}
 		evt := body.Event()
 		evt.Key = stored.Key
-		if seedFact != nil {
-			if err := seedFact(ctx, evt); err != nil {
-				return err
-			}
+		if err := ports.SeedFact(ctx, evt); err != nil {
+			return err
 		}
-		addr := addressOf(evt)
+		addr := ports.AddressOf(evt)
 		if addr.SessionID == "" {
 			return nil
 		}
 		if evt.Type == event.CompressProductType {
-			product, stated := decodeProduct(evt)
+			product, stated := ports.DecodeProduct(evt)
 			if !stated {
-				if warnf != nil {
-					warnf("tagent: the compression product %s states no readable product and is not restored", evt.Key)
-				}
+				ports.Warnf("tagent: the compression product %s states no readable product and is not restored", evt.Key)
 				return nil
 			}
 			products[addr] = append(products[addr], product)
-			if noteProduct != nil {
-				noteProduct(product)
-			}
+			ports.NoteProduct(product)
 			return nil
 		}
-		if mapEntry == nil || foldEntry == nil {
-			return nil
-		}
-		entry, ok := mapEntry(evt)
+		entry, ok := ports.MapEntry(evt)
 		if !ok {
 			return nil
 		}
-		foldEntry(ctx, addr, agentOf(evt), entry)
+		ports.FoldEntry(ctx, addr, ports.AgentOf(evt), entry)
 		return nil
 	})
 	if err != nil {
@@ -264,4 +260,122 @@ func SeedSlotAnchor(
 		folded[item.key] = evt
 	}
 	return HydrateSurvivorEntries(ctx, projection, survivors, folded, mapEntry)
+}
+
+// RegisterRestoreSeat appends a restore seat run ahead of framework slice restoration.
+func (c *Consumer) RegisterRestoreSeat(seat interface {
+	SeatRestore(context.Context, []event.CheckpointSlice) error
+}) {
+	if c == nil || seat == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.restoreSeats = append(c.restoreSeats, seat)
+	c.stateMu.Unlock()
+}
+
+// SeatRestoreState executes registered restore seats in registration order.
+func (c *Consumer) SeatRestoreState(ctx context.Context, slices []event.CheckpointSlice) error {
+	if c == nil {
+		return nil
+	}
+	c.stateMu.Lock()
+	seats := append([]interface {
+		SeatRestore(context.Context, []event.CheckpointSlice) error
+	}(nil), c.restoreSeats...)
+	c.stateMu.Unlock()
+	for _, seat := range seats {
+		if err := seat.SeatRestore(ctx, slices); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RegisterCoverageRestore appends a slice coverage verification callback.
+func (c *Consumer) RegisterCoverageRestore(owner interface {
+	RestoreCoverage(context.Context, *ledger.Tier) error
+}) {
+	if c == nil || owner == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.coverageRestores = append(c.coverageRestores, owner)
+	c.stateMu.Unlock()
+}
+
+// RestoreCoverageState executes registered coverage restore handlers in registration order.
+func (c *Consumer) RestoreCoverageState(ctx context.Context, tier *ledger.Tier) error {
+	if c == nil {
+		return nil
+	}
+	c.stateMu.Lock()
+	owners := append([]interface {
+		RestoreCoverage(context.Context, *ledger.Tier) error
+	}(nil), c.coverageRestores...)
+	c.stateMu.Unlock()
+	for _, owner := range owners {
+		if err := owner.RestoreCoverage(ctx, tier); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// NoteRestoredSlices records which slice names participated in restored checkpoints.
+func (c *Consumer) NoteRestoredSlices(slices []event.CheckpointSlice) {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	if c.restoredSlices == nil {
+		c.restoredSlices = make(map[string]bool, len(slices))
+	}
+	for _, s := range slices {
+		c.restoredSlices[s.Name] = true
+	}
+	c.stateMu.Unlock()
+}
+
+// JudgeCoverage marks full boot replay when any non-fallback registered slice is absent from restored slices.
+func (c *Consumer) JudgeCoverage(registeredNames []string) (bool, string) {
+	if c == nil {
+		return false, ""
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if len(c.restoredSlices) == 0 {
+		return false, ""
+	}
+	for _, name := range registeredNames {
+		if IsFallbackSlice(name) || c.restoredSlices[name] {
+			continue
+		}
+		c.fullReplayOnBoot = true
+		return true, name
+	}
+	return false, ""
+}
+
+// FullReplayOnBoot reports whether coverage judgment forced a full chain replay at boot.
+func (c *Consumer) FullReplayOnBoot() bool {
+	if c == nil {
+		return false
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.fullReplayOnBoot
+}
+
+// ResetBootReplay clears lazy dormant filtering and restored projection seeds before a full replay.
+func (c *Consumer) ResetBootReplay() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.bootFilterActive = false
+	c.dormantRanges = nil
+	c.dormantSeeds = nil
+	c.restoredProj = nil
+	c.stateMu.Unlock()
 }

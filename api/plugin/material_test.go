@@ -49,6 +49,22 @@ type flowRisk struct {
 // AssessRisk answers the grade the instance was built with.
 func (i flowRisk) AssessRisk(context.Context, *trpcmodel.ToolCall) RiskLevel { return i.grade }
 
+// flowDeliveryRuler is one delivery->ruling instance answering a fixed disposition.
+type flowDeliveryRuler struct {
+	flowInstance
+	order *[]string
+	disp  Disposition
+	err   error
+}
+
+// Rule records the instance and answers the configured disposition.
+func (i flowDeliveryRuler) Rule(_ context.Context, _ Delivery) (Disposition, error) {
+	if i.order != nil {
+		*i.order = append(*i.order, "delivery->ruling:"+i.name)
+	}
+	return i.disp, i.err
+}
+
 // flowObserver is one fact->observation instance recording each fact it reads.
 type flowObserver struct {
 	flowInstance
@@ -105,13 +121,14 @@ func (i flowInject) InjectEnvironment(_ context.Context, _ EnvironmentRequest) (
 
 // faceShape spells the registered names of every face set in one assembled flow.
 type faceShape struct {
-	Transforms []string
-	Risks      []string
-	Governors  []string
-	Injects    []string
-	Observers  []string
-	Presenters []string
-	Triggers   []string
+	Transforms     []string
+	Risks          []string
+	Governors      []string
+	DeliveryRulers []string
+	Injects        []string
+	Observers      []string
+	Presenters     []string
+	Triggers       []string
 }
 
 // servedNames spells the registered names of one face set in declared order.
@@ -143,24 +160,26 @@ func observedNames(faces []observedFace) []string {
 // shapeOf spells the face sets one assembled flow carries.
 func shapeOf(p Pipeline) faceShape {
 	return faceShape{
-		Transforms: servedNames(p.transforms),
-		Risks:      servedNames(p.risks),
-		Governors:  servedNames(p.governors),
-		Injects:    servedNames(p.injects),
-		Observers:  observedNames(p.observers),
-		Presenters: servedNames(p.presenters),
-		Triggers:   servedNames(p.triggers),
+		Transforms:     servedNames(p.transforms),
+		Risks:          servedNames(p.risks),
+		Governors:      servedNames(p.governors),
+		DeliveryRulers: servedNames(p.deliveryRulers),
+		Injects:        servedNames(p.injects),
+		Observers:      observedNames(p.observers),
+		Presenters:     servedNames(p.presenters),
+		Triggers:       servedNames(p.triggers),
 	}
 }
 
 // TestPortClosedTable pins the closed port table the flow dispatches by.
-// - each of the six declared ports is accepted as one port of the flow
-// - a name outside the six is refused by name, so a routing nobody declared never reaches a face
+// - each of the seven declared ports is accepted as one port of the flow
+// - a name outside the table is refused by name, so a routing nobody declared never reaches a face
 // 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestPortClosedTable(t *testing.T) {
 	declared := []Port{
 		PortCallTransform,
 		PortCallRuling,
+		PortDeliveryRuling,
 		PortRequestEnvironment,
 		PortFactObservation,
 		PortFactView,
@@ -224,18 +243,24 @@ func TestFlowDispatchesByMaterial(t *testing.T) {
 		order:        &order,
 		blocks:       []string{"env:one", "", "env:two"},
 	}
+	deliveryRuler := flowDeliveryRuler{
+		flowInstance: flowInstance{name: "delivery-ruler", port: PortDeliveryRuling},
+		order:        &order,
+		disp:         DispositionHold,
+	}
 
-	pipeline, err := NewFlow([]Instance{presenter, inject, risk, trigger, transform, observer})
+	pipeline, err := NewFlow([]Instance{presenter, inject, risk, deliveryRuler, trigger, transform, observer})
 	if err != nil {
 		t.Fatalf("assemble one instance per port: %v", err)
 	}
 	want := faceShape{
-		Transforms: []string{"transformer"},
-		Risks:      []string{"risk-assessor"},
-		Injects:    []string{"injector"},
-		Observers:  []string{"observer"},
-		Presenters: []string{"presenter"},
-		Triggers:   []string{"trigger"},
+		Transforms:     []string{"transformer"},
+		Risks:          []string{"risk-assessor"},
+		DeliveryRulers: []string{"delivery-ruler"},
+		Injects:        []string{"injector"},
+		Observers:      []string{"observer"},
+		Presenters:     []string{"presenter"},
+		Triggers:       []string{"trigger"},
 	}
 	if got := shapeOf(pipeline); !reflect.DeepEqual(got, want) {
 		t.Fatalf("assembled faces = %+v, want every instance in its own port's set %+v", got, want)
@@ -282,6 +307,18 @@ func TestFlowDispatchesByMaterial(t *testing.T) {
 	}
 	if !reflect.DeepEqual(blocks, []string{"env:one", "env:two"}) {
 		t.Fatalf("environment blocks = %v, want every non-empty block in declared order", blocks)
+	}
+
+	order = nil
+	disp, err := pipeline.JudgeDelivery(ctx, Delivery{Content: "hello", Lineage: "task", Target: event.Address{AgentID: "user", SessionID: "s1"}})
+	if err != nil {
+		t.Fatalf("run the delivery ruling pass: %v", err)
+	}
+	if disp != DispositionHold {
+		t.Fatalf("delivery disposition = %q, want %q", disp, DispositionHold)
+	}
+	if !reflect.DeepEqual(order, []string{"delivery->ruling:delivery-ruler"}) {
+		t.Fatalf("faces run for delivery material = %v, want only the delivery->ruling face", order)
 	}
 }
 
@@ -404,6 +441,14 @@ type migratedInject struct {
 	invariantInject
 	statesMaterial
 }
+
+// migratedDeliveryRuler is a delivery->ruling face declaring its material.
+type migratedDeliveryRuler struct {
+	flowDeliveryRuler
+	statesMaterial
+}
+
+func (m migratedDeliveryRuler) Material() Material { return m.statesMaterial.Material() }
 
 // markerObserver is an observation face carrying the driver duty marker beside the material it declares.
 type markerObserver struct {
@@ -596,6 +641,15 @@ func TestSixPortFailureBehaviorUnchangedAfterMigration(t *testing.T) {
 			migrated: migratedRisk{invariantRisk: invariantRisk{invariantPlugin: invariantPlugin{name: "face", port: PortCallRuling}, grade: RiskHigh}, statesMaterial: statesMaterial{material: Material{Reads: PortCallRuling, Timing: TimingPreSideEffect, Failure: FailClosed}}},
 		},
 		{
+			name:   "delivery->ruling",
+			reads:  PortDeliveryRuling,
+			legacy: flowDeliveryRuler{flowInstance: flowInstance{name: "face", port: PortDeliveryRuling}, err: failure},
+			migrated: migratedDeliveryRuler{
+				flowDeliveryRuler: flowDeliveryRuler{flowInstance: flowInstance{name: "face", port: PortDeliveryRuling}, err: failure},
+				statesMaterial:    statesMaterial{material: Material{Reads: PortDeliveryRuling, Timing: TimingPreSideEffect, Failure: FailClosed}},
+			},
+		},
+		{
 			name:   "request->environment",
 			reads:  PortRequestEnvironment,
 			legacy: invariantInject{invariantPlugin: invariantPlugin{name: "face", port: PortRequestEnvironment}, blocks: []string{"env"}, err: failure},
@@ -729,6 +783,8 @@ func TestMigrationSilentlyRejudgesNothing(t *testing.T) {
 		}{
 			{name: "a pre-side-effect face declaring a gap", material: Material{Reads: PortCallTransform, Timing: TimingPreSideEffect, Failure: RecordGap}, want: "call->call lands [fail-closed], not record-gap"},
 			{name: "a pre-side-effect face declared post-commit", material: Material{Reads: PortCallRuling, Timing: TimingPostCommit, Failure: FailClosed}, want: "call->ruling runs at the pre-side-effect timing, not post-commit"},
+			{name: "a delivery ruling face declared post-commit", material: Material{Reads: PortDeliveryRuling, Timing: TimingPostCommit, Failure: FailClosed}, want: "delivery->ruling runs at the pre-side-effect timing, not post-commit"},
+			{name: "a delivery ruling face declaring a gap", material: Material{Reads: PortDeliveryRuling, Timing: TimingPreSideEffect, Failure: RecordGap}, want: "delivery->ruling lands [fail-closed], not record-gap"},
 			{name: "a read-time face declared post-commit", material: Material{Reads: PortRequestEnvironment, Timing: TimingPostCommit, Failure: FailClosed}, want: "request->environment runs at the read timing, not post-commit"},
 			{name: "an observation face declared pre-side-effect", material: Material{Reads: PortFactObservation, Timing: TimingPreSideEffect, Failure: RecordGap}, want: "fact->observation runs at the post-commit timing, not pre-side-effect"},
 			{name: "a view face declaring a gap", material: Material{Reads: PortFactView, Timing: TimingPostCommit, Failure: RecordGap}, want: "fact->view lands [report-loss], not record-gap"},
@@ -831,6 +887,11 @@ func TestCompatMaterialKeepsPortBehavior(t *testing.T) {
 			name:     "call->ruling",
 			instance: invariantRisk{invariantPlugin: invariantPlugin{name: "face", port: PortCallRuling}},
 			want:     Material{Reads: PortCallRuling, Timing: TimingPreSideEffect, Failure: FailClosed},
+		},
+		{
+			name:     "delivery->ruling",
+			instance: flowDeliveryRuler{flowInstance: flowInstance{name: "face", port: PortDeliveryRuling}},
+			want:     Material{Reads: PortDeliveryRuling, Timing: TimingPreSideEffect, Failure: FailClosed},
 		},
 		{
 			name:     "request->environment",
@@ -942,6 +1003,16 @@ func TestMaterialContradictingItsPassIsRefused(t *testing.T) {
 			want:     "call->ruling runs at the pre-side-effect timing, not post-commit",
 		},
 		{
+			name:     "a delivery ruling face declared post-commit",
+			instance: migratedObserver{invariantObserver: invariantObserver{invariantPlugin: invariantPlugin{name: "timed-delivery", port: PortDeliveryRuling}, order: newOrder()}, statesMaterial: statesMaterial{material: Material{Reads: PortDeliveryRuling, Timing: TimingPostCommit, Failure: FailClosed}}},
+			want:     "delivery->ruling runs at the pre-side-effect timing, not post-commit",
+		},
+		{
+			name:     "a delivery ruling face declaring wrong narrow interface",
+			instance: migratedObserver{invariantObserver: invariantObserver{invariantPlugin: invariantPlugin{name: "wrong-delivery", port: PortDeliveryRuling}, order: newOrder()}, statesMaterial: statesMaterial{material: Material{Reads: PortDeliveryRuling, Timing: TimingPreSideEffect, Failure: FailClosed}}},
+			want:     "declares the port delivery->ruling but implements no narrow interface of that port",
+		},
+		{
 			name:     "a committing face declared closed",
 			instance: migratedObserver{invariantObserver: invariantObserver{invariantPlugin: invariantPlugin{name: "closed", port: PortFactCompression}, order: newOrder()}, statesMaterial: statesMaterial{material: Material{Reads: PortFactCompression, Timing: TimingPostCommit, Failure: FailClosed}}},
 			want:     "fact->compression lands [preserve-obligation], not fail-closed",
@@ -956,7 +1027,7 @@ func TestMaterialContradictingItsPassIsRefused(t *testing.T) {
 			if !strings.Contains(err.Error(), `"`+row.instance.Name()+`"`) {
 				t.Fatalf("refusal = %q, want the declaring face named", err)
 			}
-			faces := len(pipeline.transforms) + len(pipeline.risks) + len(pipeline.governors) + len(pipeline.injects) +
+			faces := len(pipeline.transforms) + len(pipeline.risks) + len(pipeline.governors) + len(pipeline.deliveryRulers) + len(pipeline.injects) +
 				len(pipeline.observers) + len(pipeline.presenters) + len(pipeline.triggers)
 			if faces != 0 {
 				t.Fatalf("refused flow carries %d face(s), want no partially assembled face set", faces)
@@ -1002,6 +1073,12 @@ func passOutcome(t *testing.T, pipeline Pipeline, reads Port, ctx context.Contex
 			return "refused: " + namedRefusal(t, err)
 		}
 		return "grade: " + string(pass.Risk)
+	case PortDeliveryRuling:
+		disp, err := pipeline.JudgeDelivery(ctx, Delivery{Content: "hello", Lineage: "user", Target: event.Address{AgentID: "user", SessionID: "s1"}})
+		if err != nil {
+			return "refused: " + namedRefusal(t, err)
+		}
+		return "delivery: " + string(disp)
 	case PortRequestEnvironment:
 		blocks, err := pipeline.InjectEnvironment(ctx, EnvironmentRequest{Agent: "agent-1"})
 		if err != nil {
@@ -1029,7 +1106,7 @@ func passOutcome(t *testing.T, pipeline Pipeline, reads Port, ctx context.Contex
 		}
 		return "started"
 	default:
-		t.Fatalf("reads = %s, want one of the six declared ports", reads)
+		t.Fatalf("reads = %s, want one of the seven declared ports", reads)
 		return ""
 	}
 }
@@ -1040,6 +1117,8 @@ func namedRefusal(t *testing.T, err error) string {
 	switch {
 	case strings.Contains(err.Error(), "transform "):
 		return "transform"
+	case strings.Contains(err.Error(), "delivery ruler "):
+		return "delivery ruler"
 	case strings.Contains(err.Error(), "environment inject "):
 		return "environment inject"
 	case strings.Contains(err.Error(), "compress trigger "):

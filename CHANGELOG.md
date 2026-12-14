@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Changed（kernel-isomorphism-and-architecture-purification：五大纯化域收口）
+
+- **内容**：切断 `memory/* -> runtime/*` 与 `runtime/* -> features/*` 反向依赖，组合根 `assembly.Run` 字段压降至 27 并下沉压缩、交付、检查点、代际发布与 RL 租约状态；插件扩展单轨收敛为 `api/plugin.Instance.Material()` 七端口闭表（新增 `delivery->ruling`，移除 `ObservationSource`／`ObservationSink`／`Observer` 与 `WithPolicy`／`WithDeliveryRuler`／`WithObserver` 旁路）；`StoreSearcher` 改为单遍候选扫描、锁外嵌入与有界向量 LRU，`FileSegmentStore` 以内存派生摘要索引下推亚线性 `QuerySummaryEvents`；`tool/subagent` 拔除 `trpc-agent-go/runner` 双轨，主子 Agent 同构运行于 `runtime/agent` 内核并对齐三份 `go.mod` 至 `v1.11.2-tagent.3`；持久日志新建与原子替换补齐父目录 `Sync` 屏障并移除 `rustviking` 单键 CLI 后端，概念棘轮 `exported_interfaces_max` 由 85 收紧至 76。
+- **影响范围**：`api/plugin`、`assembly`、`runtime/{agent,checkpoint,compress,delivery,query,state}`、`memory/{ledger,search}`、`features/{evolution/governance,rl,telemetry}`、`tool/subagent`、`examples/{cli-host,wechat-bot}/go.mod`、`golden/runtime/architecture.json`、`docs/**`（含生成面 `docs/api/`）与 `openspec/specs/` 主规格。
+- **触发条件**：仍导入已移除的 `memory/query`（迁至 `runtime/query`）或使用已下线旁路选项/接口的调用方；声明 `rustviking` 或 `file` 存储档；`trpc-agent-go` 版本在根模块与示例宿主间漂移；依赖目录项持久化的新建、原子替换或崩溃恢复路径。
+- **自查方法**：`bash scripts/lint.sh` 与 `go test ./assembly -run '^(TestPurifiedArchitectureInvariantsHoldThroughPublicBoot|TestPurifiedBootRefusesRemovedBypassesAndRustVikingBackend)$' -count=1` exit 0；`grep -rnE "ObservationSource|WithDeliveryRuler|WithPolicy|memory/query" --include='*.go' .` 零命中；三份 `go.mod` 的 `trpc-agent-go` 均锁 `v1.11.2-tagent.3`；验收凭据见 `openspec/changes/archive/2026-12-14-kernel-isomorphism-and-architecture-purification/acceptance/ledger.tsv`。
+
 ### Changed（recovery-coverage-and-archive-costs：每会话 WAL、消费者检查点与历史日志）
 
 - **内容**：持久层从「一份共享 journal 按 checkpoint 间隔整段搬迁」改为「每会话一份活动 WAL ＋ 一份只追加的历史日志 ＋ 一份框架范围 WAL」——`sessions/<agent>/<session>/journal.log` 是该会话唯一活动日志，`history.log` 承载它移出的记录，`framework/framework.log` 承载全局消费者事实；提交与读取都显式携带类型化范围（`durable.Session(addr)`／`durable.Framework()`，零值以 `ErrScopeMissing` 拒），代码不看 `EventID`、键前缀或入口会话猜归属。**零兼容删除了整套共享封段/归档机制**：`segments/seg-*.log` 封段、`manifest.a`／`manifest.b` 搬迁权威、热索引收缩、`archive_root` 配置键（声明即 `ErrUnknownConfigKey` 拒启动）、`ResolveArchiveRoot`／`ErrArchiveConfig`／`ErrArchiveMaintenancePending` 全部下线，journal 帧只认 v2（v1 宽容删除）。会话 checkpoint 改以**内容身份**为键（`checkpoint:session:<内容指纹>`，不再复用分区槽位作跨会话提交序），切片携带 `RequiredFacts`；恢复以完整 `(agent, session)` 为单位，无本会话切点时按该会话完整 WAL 重建，其他会话或框架切点不再约束它；定位读三态（`ErrOriginalMissing`／`ErrArchiveMissing`／`ErrArchiveCorrupt`）不折叠，导航损坏按帧重建而不答缺席。删除交付 pin 登记（`deliveryPins`／`pinFact`），空闲回收谓词由交付账户的未结义务回答；任务/委派按 `Spec.Source` 归会话切片，缺 tasks 切片时按整条日志折叠。

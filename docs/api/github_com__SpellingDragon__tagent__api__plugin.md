@@ -6,8 +6,8 @@ RecordGap; a driver face declares PreserveObligation because the work its
 observation starts stays owed in its own durable account.
 
 Package plugin declares the material flow through which tagent injects its
-differentiated capabilities into the framework event flow: the six ports the
-flow serves, each dispatched by the material its port reads.
+differentiated capabilities into the framework event flow: the declared ports
+the flow serves, each dispatched by the material its port reads.
 
 An instance is a registration unit: it reports the stable name of one flow
 instance and the port it serves — the material it reads and the product
@@ -210,10 +210,10 @@ type DeliveryRuler interface {
 	// Rule may be called concurrently for deliveries of different sessions.
 	Rule(ctx context.Context, delivery Delivery) (Disposition, error)
 }
-    DeliveryRuler is the delivery->disposition port: it renders the one ruling
-    for one outbound delivery before the sending plugin sends it. A hold parks
-    the delivery as a wait: the channel receives nothing until the host approves
-    it, and a refusal discards it with an audit fact.
+    DeliveryRuler is the delivery->ruling port: it renders the one ruling for
+    one outbound delivery before the sending plugin sends it. A hold parks the
+    delivery as a wait: the channel receives nothing until the host approves it,
+    and a refusal discards it with an audit fact.
 
     The redline list (3 rules): MUST render one ruling per delivery, over the
     delivery semantic alone. MUST NOT deliver the body itself, and MUST NOT
@@ -412,75 +412,6 @@ type Material struct {
     so a face states its own semantics and the flow dispatches it by that
     statement.
 
-type ObservationSink interface {
-	// Observe reports one committed fact to the observation side. The fact is
-	// passed unchanged and is never rewritten here. A returned error records a
-	// missing observation, not an undone fact.
-	Observe(ctx context.Context, evt event.Event) error
-}
-    ObservationSink is the outbound port the post-commit observation wiring
-    hands one committed fact to. It keeps the exact shape of the runtime's
-    observation port, so the OTel/audit observer plugs in at the composition
-    root without this package depending on it: the pipeline stays on its single
-    leaf edge to event, and the sink is a choice the composition root makes
-    rather than a fact the plugin layer records.
-
-    The redline list (3 rules): MUST pass the fact it was handed unchanged.
-    MUST NOT rewrite the committed fact or hold it back from any reader.
-    MUST NOT report a failed observation as a delivered one.
-
-type ObservationSource interface {
-	// ObservedNamespaces returns the partitions this source is authorized to
-	// observe. An empty result means the face was not declared, and the agent's
-	// own partition is the face.
-	ObservedNamespaces() []string
-
-	// FreshSince reports whether the observed face holds a fact recorded after
-	// since whose lineage is not managed by the observing agent itself, so a
-	// notification the agent produces about its own work never makes it reflect
-	// on itself again.
-	//
-	// The judgment reads the fact chain by identity, so a chain that cannot be
-	// read keeps the gate closed: a face with nothing fresh and a failed read
-	// both leave reflection off, and no fallback criterion is substituted for an
-	// unreachable chain.
-	FreshSince(ctx context.Context, since time.Time) (bool, error)
-}
-
-    ObservationSource declares the observation face a reflection may read
-    and judges whether that face holds activity fresh enough to reflect on.
-    The face is an application authorization rather than a capability the source
-    grants itself: the declared namespaces must stay within the namespaces the
-    application already authorized for reading plus the agent's own partition,
-    an undeclared face is the agent's own partition, and a declared face that
-    reaches past that boundary is refused by name when the source is assembled
-    instead of being trimmed in silence.
-
-    The redline list (3 rules): MUST keep the observed face within the
-    authorized namespaces plus the agent's own partition. MUST NOT treat a
-    fact of the observing agent's own lineage as fresh. MUST NOT substitute a
-    fallback criterion when the chain cannot be read.
-
-type Observer interface {
-	// Observe reports one committed fact to the observation side.
-	//
-	// The fact is passed unchanged and is never rewritten here. A returned
-	// error records a missing observation, not an undone fact.
-	Observe(ctx context.Context, evt event.Event) error
-}
-    Observer is the post-commit observation entry: the single callback a
-    runtime invokes for each fact that has committed successfully. It is one
-    outbound port of the observation bypass: it consumes committed facts,
-    never blocks the caller that produced one, and never withholds a fact from a
-    reader because an observer is slow or broken; with observation switched off,
-    the committed facts stay available to every reader.
-
-    The redline list (4 rules): MUST run after the fact is durable. MUST record
-    a failure as a gap in the observation record and report it to the caller.
-    MUST NOT hold back or reorder a committed fact for a slow or failing
-    observer. MUST NOT roll back the committed fact or re-run the observed work
-    to satisfy an observer.
-
 type Pipeline struct {
 	// Has unexported fields.
 }
@@ -568,6 +499,20 @@ func (p Pipeline) InjectEnvironment(ctx context.Context, request EnvironmentRequ
     face runs and the assembly answers with the refusal instead of carrying a
     block it could not render.
 
+func (p Pipeline) JudgeCall(ctx context.Context, pass CallPass) (Decision, error)
+    JudgeCall runs the pre-execution call rulings across the registered
+    governors in declared order over one Before pass. An empty governor slice
+    allows the call. Any error fails closed with the plugin name; a refusal
+    or non-proceeding disposition short-circuits immediately; otherwise any
+    recorded duty is preserved across the remaining governors.
+
+func (p Pipeline) JudgeDelivery(ctx context.Context, delivery Delivery) (Disposition, error)
+    JudgeDelivery runs the pre-send rulings across the registered delivery
+    rulers in declared order over one outbound delivery. An empty ruler slice
+    allows the delivery. Any error fails closed with the plugin name; a hold or
+    any unknown disposition short-circuits immediately; otherwise a recorded
+    duty is preserved.
+
 func (p Pipeline) TriggerCompress(ctx context.Context, request event.CompressRequest) error
     TriggerCompress runs the consuming pass of one filed compress request:
     every fact->compression face is started with the request in pipeline order,
@@ -585,21 +530,21 @@ func (p Pipeline) TriggerCompress(ctx context.Context, request event.CompressReq
 
 type Port string
 
-    Port names one declared port of the material flow. Exactly six exist,
-    each spelling the routing it stands for — the material the face reads
-    beside the product it answers — and a face serves one of them by name.
+    Port names one declared port of the material flow. Seven declared ports
+    exist, each spelling the routing it stands for — the material the face
+    reads beside the product it answers — and a face serves one of them by name.
     Nothing routes by a material or a product read on its own, because no pass
     ever walks the materials as a set: a port constant is the whole declaration.
 
-    The redline list (2 rules) and the one candidate note: MUST serve one
-    of the six declared ports; a name outside the set is refused rather than
+    The redline list (2 rules) and the one candidate note: MUST serve one of
+    the seven declared ports; a name outside the set is refused rather than
     matched to a port. MUST implement the narrow interface of the declared port.
     - `route` (event->ownership: one committed event read as the decision over
-    whom it belongs to) is the candidate for a seventh port, recorded as a note
+    whom it belongs to) is the candidate for an eighth port, recorded as a note
     and holding no slot: no constant, no narrow interface and no dispatch beside
-    the six, so a face declaring it is refused by name like any undeclared name.
-    It opens only when the work-relation core it would decide on exists and a
-    real consumer declares it; until then the table stays closed at six.
+    the seven, so a face declaring it is refused by name like any undeclared
+    name. It opens only when the work-relation core it would decide on exists
+    and a real consumer declares it; until then the table stays closed at seven.
 
 const (
 	// PortCallTransform is the port a call transform serves: it reads the call a
@@ -609,6 +554,10 @@ const (
 	// PortCallRuling is the port the pre-execution ruling serves: it reads the
 	// call and answers the ruling over it, the risk grade beside the decision.
 	PortCallRuling Port = "call->ruling"
+
+	// PortDeliveryRuling is the port an outbound delivery ruling serves: it reads
+	// one outbound delivery before it reaches a channel and answers its disposition.
+	PortDeliveryRuling Port = "delivery->ruling"
 
 	// PortRequestEnvironment is the port environment injection serves: it reads
 	// one request assembly and answers the environment blocks of it.

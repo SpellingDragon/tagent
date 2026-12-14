@@ -10,7 +10,7 @@
 | 重启恢复（restart recovery） | 「重启」是一个事件，消费逻辑就两步：①装载未消费的事件（`restoreUnconsumedEvents`）②装载或重放内存状态（`restoreInMemoryState`：上次快照在就装、不在就全量重放）；两步完成才开放服务；恢复不另写快照，状态由各会话自己的 checkpoint 切片与切点后增量承载（`restoreCheckpointState` 先还框架切点、再逐链还会话切点）。 | 换班：先把没处理完的单子拿回桌上，再按交接册恢复现场；两件事没做完不开门营业，做完撕掉旧册写新册。 | `examples/wechat-bot/wechat_notice.go`（`injectRestartNotice`）；冻结契约拼写见 01-vocabulary 契约表 |
 | 结算（settle） | 任务进入终态时在通知义务上盖的回执：一次结算一份回执，重启后凭账本恢复未消费的结算义务。回放呈现不再落账——视图属于那一次装配。 | 值班交接：交完班签一次字，签过的不签第二遍。 | `assembly/settle_turn.go`；`runtime/state` mailbox |
 | 血统（lineage） | 一轮对话的触发来源戳（用户、冥想、http、回执…），按回合盖一次、回合进行中不改；投递侧据此决定这轮产出能不能直接送到用户。 | 快递面单上的寄件人：收件规则看寄件人，不看包裹里装了什么。 | `api/event/meta.go`（`trigger_source`）；`features/evolution/meditation/judgment.go`（`DeliverableLineage` 白名单）；`cli/host_face.go`（`DeliveryReceipt`） |
-| 义务（obligation） | 任务尚未兑现的承诺，按"在等什么"分类（等工具、等投递、已移交），带归属方与推进方；队列空不等于义务已清。 | 欠条：写下才算数，划掉要有回执。 | `runtime/task/registry.go`（`Obligations`）；`memory/query/reading.go`（`TaskReading.Obligations`） |
+| 义务（obligation） | 任务尚未兑现的承诺，按"在等什么"分类（等工具、等投递、已移交），带归属方与推进方；队列空不等于义务已清。 | 欠条：写下才算数，划掉要有回执。 | `runtime/task/registry.go`（`Obligations`）；`runtime/query/reading.go`（`TaskReading.Obligations`） |
 | 退位（retire） | 一个部件或条目不再担任主职责，但记录保留、不删除也不改写：观测记录退位为只读读数（`SummaryPlugin` 已不存在）、压缩请求被消费时 retire 一次、模型版本被换下后标记 retired 但仍服务已持有的流。 | 退居二线：岗位交出去，档案留在册。 | [memory-curation 契约](../openspec/specs/memory-curation/spec.md)；`api/event/compress_request.go`；`features/rl/replacement.go` |
 | 事件门（event integrity gate） | 每 MR 必跑的事件消费完整性三档：short 十次独立进程、long 六个 (seed,window) 组合各一次、变异门按冻结清单逐个具名杀死（未杀死的算 not_killed 直接红）；required 只汇总三档，不替代旧检查。 | 出厂全检：三道不同工位都过才放行，少一道不许出厂。 | `scripts/preflight.sh`；[OPERATION](OPERATION.md#event-gates) |
 | 委派（delegation） | 父代理调用委托工具这一个动作：框架原子地投一条任务事件（正文=任务、属性=岗位说明与血统）和一批带着源键血统的材料事实进子代理的库，点名唤醒。失败即委派整体失败；子代理的消费循环零特殊逻辑，材料先到先消费。父子只是两段链视图间的引用关系——代理同构，无子角色。 | 把一件事连同它的背景档案一起移交：交接单一张，背景各自归档，收件人照常开工。 | `runtime/agent/loop.go`（`delegatedInputOf`）；`tool/subagent/tool.go` |
@@ -30,7 +30,7 @@
 | 症状直译锚（symptom anchor） | 把用户原话直接变成的第一行验收测试：修复前必失败、修复后必通过；工程指标全绿替代不了它。 | 病情自述本身就是复查项目：化验单全部正常，不能替病人说"没事"。 | `openspec/specs/symptom-anchors/spec.md`；`TestSymptomAnchor*` 测试家族（assembly／tool/exec／memory/replay） |
 | 会话容量（session capacity） | 一个 agent 声明的会话上下文大小 `context_window`，同时是两个量的分母：折叠在投影填到 `context_window × compress_threshold` 时触发，投影装配到 `context_window` 为止（超出的条目降为带事件键的票据）。固定提示与工具声明在容量之外，所以整包请求是否落在模型窗口内由部署者保证，框架不再对整包做预算裁决、也不因估算 token 数拒发；声明 memory tier 的 agent 必须声明正数容量。 | 一张书桌的桌面：摊开的材料超过桌面就先把旧的收成一页摘要，桌面本身不另设张数限额。 | `api/config/config.go`（`AgentSpec.ContextWindow`）；`assembly/request.go`（`projectionBudget`）；`openspec/specs/request-budget-accounting/spec.md` |
 | 世代（generation） | 此词只指两件事，别处不用：**记录世代**＝一条事实由哪个进程实例写下（跨重启回放时分辨"这是前任写的"，不是陈年化石）；**会话世代**＝一条命令回执属于终端会话第几任（只有本任的输出与退出码算数，前任旧屏绝不当本次结果）。 | 交接班记录上的值班员工号；客房号不变、每换一任住客就换房卡。 | 事件信封 `instance_id`；`memory/replay/age_segments.go`（折叠行 `gen:` 前缀）；`tool/exec`（世代令牌） |
-| 材料声明面（`Material`） | 一个插件面对框架声明的读材料契约：它消费哪条路由（`Reads`）、什么时候消费（`Timing`：副作用前/提交后/读取时）、失败留下什么（`Failure`：拒整趟/记缺口/保义务/报丢弃），框架据此装配与判定，插件不各自开读口；六端口收敛为兼容读法。 | 点菜时交的不是菜，是「我吃哪几样、什么时候上、上不来怎么办」的单子。 | `api/plugin/material.go`（`Material` 声明面）；`openspec/specs/session-checkpoint-material/spec.md` |
+| 材料声明面（`Material`） | 一个插件面对框架声明的读材料契约：它消费哪条路由（`Reads`）、什么时候消费（`Timing`：副作用前/提交后/读取时）、失败留下什么（`Failure`：拒整趟/记缺口/保义务/报丢弃），框架据此装配与判定，插件不各自开读口；端口闭表七个（`call->call`／`call->ruling`／`delivery->ruling`／`request->environment`／`fact->observation`／`fact->view`／`fact->compression`），不再保留只报端口的兼容读法。 | 点菜时交的不是菜，是「我吃哪几样、什么时候上、上不来怎么办」的单子。 | `api/plugin/material.go`（`Material` 声明面）；`openspec/specs/session-checkpoint-material/spec.md` |
 | 独立验收（independent acceptance） | 训练样本的合格判定只看任务产物本身（文件在不在、内容对不对），不采信执行者自述"我做完了"。 | 阅卷只看答卷，不听考生自我感觉。 | `openspec/changes/archive/2026-11-05-07-training-sample-loop/`；`openspec/specs/offline-training-export/spec.md`（不自动映射奖励的边界） |
 
 ## 二、事实族登记表（编号 6、12 退役留空；身份/类型/锁定以 [FACT-VOCABULARY](FACT-VOCABULARY.md) 第二节为准）
@@ -54,7 +54,7 @@
 |---|---|---|
 | 事件 | agent 收到或产出的每条记录（消息、工具调用、告警），带类型进总线。 | `api/event/` |
 | 事实 | 有身份、可被引用的产出：产出即锁定，之后只追加。 | `api/event/fact.go` |
-| 投影 | 由事实链装配出的有界读视图：只读，不写回事实链。 | `memory/query/` |
+| 投影 | 由事实链装配出的有界读视图：只读，不写回事实链。 | `runtime/query/` |
 | 装配根 | 把组织声明变成活动运行时的唯一入口。 | `assembly/run.go`（`Assemble`） |
 
 ## 四、新增词的判据（一句话说不清、且不含本页未出现的词，就不加词而写成既有能力的字段；完整判据见 [CONTRIBUTING](../CONTRIBUTING.md)「七、文档要求」）

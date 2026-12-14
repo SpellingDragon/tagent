@@ -4,10 +4,12 @@ package compress
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/memory/replay"
 )
 
@@ -102,20 +104,178 @@ func SummarizeProduct(
 	return product
 }
 
+type pendingItem struct {
+	request  event.CompressRequest
+	window   FoldWindow
+	windowed bool
+}
+
+type consumerHost struct {
+	mu        sync.Mutex
+	judgments map[event.Address][]pendingItem
+	struck    int
+	rev       uint64
+}
+
+// NewConsumer constructs a compression judgment host owning pending session fold queues and strike accounting.
+func NewConsumer() interface {
+	Record(addr event.Address, request event.CompressRequest, window FoldWindow)
+	RecordRestored(addr event.Address, request event.CompressRequest)
+	NoteProduct(product event.CompressProduct)
+	Strike(requestID event.EventID) bool
+	StruckNotes() int
+	Pending(addr event.Address, yield func(request event.CompressRequest, window FoldWindow, windowed bool))
+	Snapshot(yield func(addr event.Address, request event.CompressRequest, window FoldWindow, windowed bool)) (uint64, int)
+	MarshalSlice() ([]byte, error)
+	MarshalSessionSlice(addr event.Address) ([]byte, error)
+	RestoreSlice(payload []byte, unreadableErr error) error
+	RestoreCoverage(ctx context.Context, tier *ledger.Tier) (int, int, error)
+	Reduce(ctx context.Context, evt event.Event) error
+	Execute(ctx context.Context, addr event.Address, ports interface {
+		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
+		FileProduct(context.Context, event.Address, event.CompressProduct) error
+		HasGist() bool
+		Gist(context.Context, event.Address, string) (string, error)
+		Warnf(string, ...any)
+	}) error
+} {
+	return &consumerHost{judgments: map[event.Address][]pendingItem{}}
+}
+
+// Record stores one compression judgment under its filing fold window.
+func (h *consumerHost) Record(addr event.Address, request event.CompressRequest, window FoldWindow) {
+	h.note(addr, pendingItem{request: request, window: window, windowed: true})
+}
+
+// RecordRestored stores one restored compression judgment without a pinned fold window.
+func (h *consumerHost) RecordRestored(addr event.Address, request event.CompressRequest) {
+	h.note(addr, pendingItem{request: request})
+}
+
+func (h *consumerHost) note(addr event.Address, item pendingItem) {
+	if h == nil || addr.SessionID == "" || item.request.ID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.judgments == nil {
+		h.judgments = map[event.Address][]pendingItem{}
+	}
+	for at, held := range h.judgments[addr] {
+		if held.request.ID != item.request.ID {
+			continue
+		}
+		if !held.windowed && item.windowed {
+			h.judgments[addr][at] = item
+			h.rev++
+		}
+		return
+	}
+	h.judgments[addr] = append(h.judgments[addr], item)
+	h.rev++
+}
+
+// NoteProduct strikes the pending judgment answered by product.
+func (h *consumerHost) NoteProduct(product event.CompressProduct) {
+	if h == nil || product.Answers.Request == "" {
+		return
+	}
+	h.Strike(product.Answers.Request)
+}
+
+// Strike removes requestID from pending session judgments and increments the strike count when found.
+func (h *consumerHost) Strike(requestID event.EventID) bool {
+	if h == nil || requestID == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for addr, filed := range h.judgments {
+		for at, held := range filed {
+			if held.request.ID != requestID {
+				continue
+			}
+			rest := append(filed[:at], filed[at+1:]...)
+			if len(rest) == 0 {
+				delete(h.judgments, addr)
+			} else {
+				h.judgments[addr] = rest
+			}
+			h.struck++
+			h.rev++
+			return true
+		}
+	}
+	return false
+}
+
+// StruckNotes reports how many pending judgments have been struck by settled products.
+func (h *consumerHost) StruckNotes() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.struck
+}
+
+// Pending yields queued judgments for addr in filing order.
+func (h *consumerHost) Pending(addr event.Address, yield func(request event.CompressRequest, window FoldWindow, windowed bool)) {
+	if h == nil || yield == nil {
+		return
+	}
+	h.mu.Lock()
+	filed := append([]pendingItem(nil), h.judgments[addr]...)
+	h.mu.Unlock()
+	for _, item := range filed {
+		yield(item.request, item.window, item.windowed)
+	}
+}
+
+// Snapshot yields every queued judgment across sessions along with the monotonic state revision and strike count.
+func (h *consumerHost) Snapshot(yield func(addr event.Address, request event.CompressRequest, window FoldWindow, windowed bool)) (uint64, int) {
+	if h == nil {
+		return 0, 0
+	}
+	h.mu.Lock()
+	rev := h.rev
+	struck := h.struck
+	var copyMap map[event.Address][]pendingItem
+	if yield != nil && len(h.judgments) > 0 {
+		copyMap = make(map[event.Address][]pendingItem, len(h.judgments))
+		for addr, filed := range h.judgments {
+			copyMap[addr] = append([]pendingItem(nil), filed...)
+		}
+	}
+	h.mu.Unlock()
+	if yield != nil {
+		for addr, filed := range copyMap {
+			for _, item := range filed {
+				yield(addr, item.request, item.window, item.windowed)
+			}
+		}
+	}
+	return rev, struck
+}
+
 // ExecutePending folds material for unanswered requests of addr and commits the resulting products.
 func ExecutePending(
 	ctx context.Context,
 	addr event.Address,
 	requests []event.CompressRequest,
-	windowFor func(event.EventID) (FoldWindow, bool),
-	projectionOf func(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool),
-	holdsProduct func(context.Context, event.Address, event.EventID, event.EventID) (bool, error),
-	fileProduct func(context.Context, event.Address, event.CompressProduct) error,
-	strike func(event.EventID),
-	gist func(context.Context, event.Address, string) (string, error),
-	warnf func(string, ...any),
+	ports interface {
+		WindowFor(event.EventID) (FoldWindow, bool)
+		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
+		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
+		FileProduct(context.Context, event.Address, event.CompressProduct) error
+		Strike(event.EventID)
+		HasGist() bool
+		Gist(context.Context, event.Address, string) (string, error)
+		Warnf(string, ...any)
+	},
 ) error {
-	if projectionOf == nil || holdsProduct == nil || fileProduct == nil || addr.SessionID == "" {
+	if ports == nil || addr.SessionID == "" {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -124,7 +284,7 @@ func ExecutePending(
 	if len(requests) == 0 {
 		return nil
 	}
-	projection, current, carried := projectionOf(ctx, addr)
+	projection, current, carried := ports.ProjectionOf(ctx, addr)
 	if !carried || projection == nil {
 		return nil
 	}
@@ -133,10 +293,8 @@ func ExecutePending(
 		return nil
 	}
 	resolveWindow := func(id event.EventID) FoldWindow {
-		if windowFor != nil {
-			if w, ok := windowFor(id); ok {
-				return w
-			}
+		if w, ok := ports.WindowFor(id); ok {
+			return w
 		}
 		return current
 	}
@@ -154,20 +312,22 @@ func ExecutePending(
 		if !stands {
 			continue
 		}
-		executed, err := holdsProduct(ctx, addr, req.ID, product.Entry.Key)
+		executed, err := ports.HoldsProduct(ctx, addr, req.ID, product.Entry.Key)
 		if err != nil {
 			return err
 		}
 		if executed {
-			if strike != nil {
-				strike(req.ID)
-			}
+			ports.Strike(req.ID)
 			continue
 		}
 		batch = append(batch, replay.CoverEntriesOfType(product, projection, SettlementEntryType))
 	}
+	var gistFn func(context.Context, event.Address, string) (string, error)
+	if ports.HasGist() {
+		gistFn = ports.Gist
+	}
 	for at := range batch {
-		batch[at] = SummarizeProduct(ctx, addr, batch[at], gist, warnf)
+		batch[at] = SummarizeProduct(ctx, addr, batch[at], gistFn, ports.Warnf)
 	}
 	var checkpoint []byte
 	if len(batch) > 0 {
@@ -178,7 +338,7 @@ func ExecutePending(
 		if at == len(batch)-1 {
 			minted = minted.WithCheckpoint(checkpoint)
 		}
-		if err := fileProduct(ctx, addr, minted); err != nil {
+		if err := ports.FileProduct(ctx, addr, minted); err != nil {
 			return err
 		}
 		projection.ApplyProducts([]replay.FoldProduct{product})

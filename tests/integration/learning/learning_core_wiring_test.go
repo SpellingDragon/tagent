@@ -189,7 +189,7 @@ func TestCaptureSealsAttemptsFile(t *testing.T) {
 	if snapshot.Model != "model-a" {
 		t.Fatalf("snapshot model = %q, want the model the request was declared against", snapshot.Model)
 	}
-	if len(snapshot.Messages) == 0 || snapshot.Messages[len(snapshot.Messages)-1].Content != "learn me" {
+	if lastConversationMessage(snapshot.Messages).Content != "learn me" {
 		t.Fatalf("snapshot messages = %+v, want the request the model actually saw", snapshot.Messages)
 	}
 	attempts := replacementAttemptsOf(t, dir)
