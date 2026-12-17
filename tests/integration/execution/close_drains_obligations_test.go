@@ -40,7 +40,6 @@ func (closeCriterion) Unanswered(context.Context) ([]task.UnsettledInput, error)
 // - a successful admission keeps its obligation open until real settlement and the close reports one only then
 // - a writer answering no stop is never taken for an end: the close stands while no stop is confirmed and converges only once the real stop arrives
 // - a spent budget reports the criterion as it stands, keeping the work where the request found it
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestCloseDrainsObligations(t *testing.T) {
 	t.Run("a successful admission keeps its obligation until real settlement and the close reports one only then", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

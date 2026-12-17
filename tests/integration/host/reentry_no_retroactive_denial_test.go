@@ -6,8 +6,6 @@
 // keeps the terminal this round really reached, the body the receipt accepted
 // stays owed to the next round, and only a failure from before the input
 // committed may still answer a denial and compensate.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 package host
 
 import (
@@ -116,8 +114,6 @@ var (
 //   - the ok it already answered stands beside it
 //   - negative (pre_commit_failure_stays_denied): a body sent before its own input can commit is still answered as a named denial
 //   - the task stays re-enterable for a fresh identity that serves the later body exactly once after the round in flight settles
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestCommittedReentryIsNotRetroactivelyDenied(t *testing.T) {
 	t.Run("committed_input_survives_unrecorded_terminal", retroLegUnrecordedTerminal)
 	t.Run("committed_round_failure_keeps_real_terminal", retroLegRoundFailure)

@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#event-pipeline-atomic
 package assembly
 
 import (
@@ -424,8 +423,6 @@ func TestSessionMaterialNamesRequiredFacts(t *testing.T) {
 //   - the delivery material of a chain that still owes a body names the settlement fact that obligation stands at as its required fact
 //   - the retention of the chain keeps that fact, so the account reads back the state it owes instead of the chain keeping a registry beside it
 //   - negative: an obligation settled before the cut names no required fact, because the cut states its settlement
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestDeliveryMaterialNamesTheSettlementDependency(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -490,8 +487,6 @@ func TestDeliveryMaterialNamesTheSettlementDependency(t *testing.T) {
 //   - the retention of the chain keeps it beside the checkpoint that states it and the fact committed past that checkpoint
 //   - negative: the leg the chain folded out of its presentation stands outside the retention
 //   - the effective event set is what the consumers read back and not the whole causal history
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionRetentionKeepsRequiredFacts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -587,8 +582,6 @@ func TestTaskCheckpointDoesNotPinWholeHistory(t *testing.T) {
 //   - a settlement before the cut is in the snapshot and one after it is covered by the replay, so a restart states each obligation once
 //   - a settled obligation is never declared owed again, and an owed one is never dropped
 //   - the account the source process answered is the account the restart answers, whatever order the settles and the cuts took
-//
-// 契约: docs/wiki/agent/event-flow.md#event-pipeline-atomic
 func TestDeliverySettlementAndCheckpointConcurrent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -691,8 +684,6 @@ func TestDeliverySettlementAndCheckpointConcurrent(t *testing.T) {
 //   - The boundary is resolved per (partition, session) chain, so one chain's cut bounds no other chain and two sessions of one partition follow their own cuts
 //   - A chain beside a cut replays through that cut, and a sibling chain of the same partition stating no cut replays whole
 //   - The boundary of a boot is therefore a set of per-chain cuts, never one across-chain watermark
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut(t *testing.T) {
 	addr := deliveryTestAddress("session-cut-delivery")
 	partition := memory.PartitionIDFromName(string(addr.AgentID))
@@ -719,8 +710,6 @@ func TestSessionCutBoundsDeliveryReplayWithoutFrameworkCut(t *testing.T) {
 
 // TestDeliverySliceStatesTheAccountUnderTheDeclarationLock pins the lock a cut and a declaration share.
 //   - a chain the account has never seen enters it while the whole account is stated, and under -race an unlocked read of the count is reported
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestDeliverySliceStatesTheAccountUnderTheDeclarationLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -772,8 +761,6 @@ func TestDeliverySliceStatesTheAccountUnderTheDeclarationLock(t *testing.T) {
 //   - the obligation still open when the chain folds is stated in the checkpoint with its body, target, lineage, hold and attempt
 //   - a restart discovers it and processes it exactly once, and a second restart finds it settled instead of owing it again
 //   - the cut of a still chain is held still, so the product the fold files is read from the active WAL and not from the history log
-//
-// 契约: docs/wiki/agent/event-flow.md#event-pipeline-atomic
 func TestCheckpointCarriesOpenObligationAcrossFold(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -948,8 +935,6 @@ func checkpointDeliveryPayload(t *testing.T, ctx context.Context, run *Run) []by
 //   - the delivery slice a checkpoint states is the open account alone: a settled obligation the cut covers states no token
 //   - the payload is the same bytes beside one settled obligation and beside hundreds of them: the checkpoint bounds open work, never history
 //   - an obligation still owed is still carried with its body, so the bound is the open account and never an emptied account
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCheckpointBodyBoundedByTheOpenAccount(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1034,8 +1019,6 @@ func owedOfIdentity(wire deliverySliceWire, identity string) (deliverySliceOwed,
 //   - positive: a declared body no send settled when the cut was filed is stated by the checkpoint and delivered exactly once by the restart
 //   - negative: a declaration the account settled before the cut is stated nowhere, so the checkpoint never re-owes a body the chain already delivered
 //   - consumer: the obligation reaches the sender through restorePendingDeliveries and restoreObligation, the boot path the host runs
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCheckpointKeepsDeclaredObligationAcrossCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -1139,8 +1122,6 @@ func TestCheckpointKeepsDeclaredObligationAcrossCut(t *testing.T) {
 // TestDeliveryAccountStatesTheLiveSend pins the declaration account against the live path that settles it.
 //   - the body a segment delivers enters the account inside the commit that declared it, and the send that settles it leaves no entry behind
 //   - a cut beside a delivered turn states nothing, so a restart never sends a body the chain already delivered
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestDeliveryAccountStatesTheLiveSend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1228,8 +1209,6 @@ func mustCheckpoint(t *testing.T, ctx context.Context, run *Run) event.EventID {
 //   - the whole account states both obligations, so the exclusion above is the shard and never an emptied account
 //   - the two chains interleave their rounds, so a checkpoint reading the whole account states work a chain beside it was writing at the same time
 //   - consumer: Run.CheckpointSession files the checkpoint, and StateRegistry.RestoreState hands each payload to Host.restoreDeliverySlice on the boot path
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestCrossSessionObligationsStayInTheirTargetSlice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()

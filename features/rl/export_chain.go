@@ -102,8 +102,6 @@ type SFTInput struct {
 	Text string `json:"text"`
 }
 
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
-//
 // ChainExporter assembles SFT sample rows from the fact chain of sessions:
 // one row per turn — the input the request presented (projection entry texts)
 // and the label the assistant produced. It reads the chain, derives nothing,

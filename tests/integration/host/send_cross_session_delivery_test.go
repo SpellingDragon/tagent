@@ -58,7 +58,6 @@ const hostDriveWindow = 20 * time.Second
 // - one scripted decision emits two send calls with the same identity, so the replay crosses the formal tool path twice
 // - negative: a busy target answers the sender beside its own in-flight decision, so the one-slot gate never deadlocks the sender
 // - the body a busy target accepts beside its in-flight decision is read at the target's next boundary, so the turn driven after the parked one carries it
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestSendDrivesTargetTurn(t *testing.T) {
 	t.Run("delivery_drives_target_turn", func(t *testing.T) {
 		scene := newHostDriveScene(t)

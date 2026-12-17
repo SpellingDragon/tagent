@@ -52,8 +52,6 @@ func (p rejectPolicy) Check(context.Context, state.StatePlan) (map[state.CheckNa
 //   - beside no governance the assembly is refused by name before any publication and constructs no run
 //   - beside a governance whose disposition refuses the candidate the publication is refused through the injected policy, never a fixed pass
 //   - beside a governance that answers the required checks the very same path assembles one live run
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestFormalAssemblyRequiresGovernance(t *testing.T) {
 	assemble := func(t *testing.T, ctx context.Context, opts ...assembly.Option) (*assembly.Run, error) {
 		t.Helper()

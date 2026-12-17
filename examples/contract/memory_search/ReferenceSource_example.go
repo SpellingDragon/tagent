@@ -60,8 +60,6 @@ var _ search.ReferenceSource = (*observedSource)(nil)
 
 // ExampleReferenceSource reads one page of matching references in (Timestamp, Key) order
 // and hydrates the recall reference of the key the page names.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func ExampleReferenceSource() {
 	ctx := context.Background()
 	source := &observedSource{

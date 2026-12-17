@@ -22,8 +22,6 @@ import (
 // - an agent that declares no environment block moves it never
 // - each generation writes one DEBUG line naming the trigger, the agent and the task count
 // - the INFO stream carries no generation line, so the rewrite face never inflates it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestEnvironmentBlockGenerationIsObserved(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

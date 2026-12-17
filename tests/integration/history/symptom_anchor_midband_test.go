@@ -137,8 +137,6 @@ func ticketOf(key event.EventID, evtType string) string {
 //   - failure report: the bound names the key, the ticket it wanted, the folded set and the messages the request carried
 //   - consumer: the request is the one Run.Invoke drives, and the read is recall_get over Run.RecallReads called with the ticket the request carried
 //   - comparison: the recall body is compared to the committed text character for character
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestSymptomAnchorMidbandProcessRecalledByTicket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -232,8 +230,6 @@ var earlyFactTicket = regexp.MustCompile(`\[evt_([^\]|]+)\|([^\]]*)\]`)
 //   - no hand-given key: the identities this anchor recalls are read out of the request, never out of a key the check kept
 //   - premise: the early body is on the chain and long, so a request carrying none of it is a fold that worked and not a lost fact
 //   - failure report: the bound names the early read it wanted, the folded set, the tickets and the messages presented
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestEarlyFactRemainsDiscoverableAfterRepeatedCompression(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

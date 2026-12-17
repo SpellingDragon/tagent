@@ -1,6 +1,4 @@
 // Package assemblyexample shows how a host satisfies the MessageSender port.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 package assemblyexample
 
 import (

@@ -6,8 +6,6 @@ import (
 	"time"
 )
 
-// 契约: docs/wiki/evolution/evolution-architecture.md#evidence-window
-//
 // ErrActivationUnusable reports an activation record that cannot prove a real
 // consumption: one of its version, moment or evidence is missing. Such a record
 // is refused instead of being folded into the consumption ledger, because an

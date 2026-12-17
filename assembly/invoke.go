@@ -15,8 +15,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // Invoke drives one invocation through the persistent event loop: the input is
 // aggregated into the range's own transcript, every decision borrows the
 // binding generation effective at its own start, and the settled tool

@@ -122,8 +122,6 @@ func finalAnswerModel(name, content string) *entryModel {
 // - 框架侧: one framework model step opens exactly one generation span, named after the chat operation and the model
 // - 去重: driving a model request through the runtime's reduction adds no second span beside the framework's
 // - 日志面: the reduction still renders its one bounded INFO line, so the dedup removes the span and never the line
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestModelRequestIsOneGeneration(t *testing.T) {
 	ctx := context.Background()
 

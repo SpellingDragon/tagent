@@ -11,7 +11,6 @@ import (
 // - the subscription reads one object identity at its revision and receives the increment that names the same object
 // - the delivered increment carries the object as a detail read at its revision carries it, and advances the position only to that revision
 // - a second subscription at the same revision receives the same increment: the consumer wrote nothing back into the source
-// 契约: docs/EXTENSIONS.md#consumer-protocol
 func TestSecondWaveConsumersShareTheProtocol(t *testing.T) {
 	f := newRuntimeFixture(t)
 	proj := newTestProjection(f.inventory, 8)

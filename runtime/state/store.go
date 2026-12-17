@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
-//
 // Package state is the runtime's state owner: it establishes the agent and
 // session sites an explicit address names, admits a prepared plan as the next
 // effective binding generation, closes a session's own side, and accepts the

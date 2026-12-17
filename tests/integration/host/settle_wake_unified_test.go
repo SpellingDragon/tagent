@@ -22,8 +22,6 @@ import (
 //   - an unconsumed notice is resumed by the next boot without a user input
 //   - a stop keeps the unconsumed notices of the mailbox instead of clearing them
 //   - a consumed notice never replays across a further restart (guard)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestSettleWakeUnified(t *testing.T) {
 	t.Run("a repeated fire starts one follow-up turn", runWakeDuplicateFire)
 	t.Run("an unconsumed notice resumes across a restart", runWakeRestartResume)

@@ -20,8 +20,6 @@ import (
 // - the durable tier reads back byte for byte across an independent reopen
 // - damaged record content refuses the open
 // - a failed barrier reports no durable success and publishes no part of the record
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestStorageCapabilities(t *testing.T) {
 	ctx := context.Background()
 	original := []byte("第一行：中文与 English 混排\nsecond line\n\n末行不换行")

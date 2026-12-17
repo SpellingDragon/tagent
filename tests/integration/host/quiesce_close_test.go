@@ -27,8 +27,6 @@ import (
 // - the intake closes first, so an external turn is refused by name
 // - the derived turn the host already owes is admitted inside that close and reaches its provider
 // - the close reaches rest instead of spending its budget beside its own refused derivative
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestQuiesceDerivedNotSelfLocked(t *testing.T) {
 	t.Run("intake_refused_derived_admitted", runQuiesceDerivedNotSelfLocked)
 }
@@ -149,8 +147,6 @@ func runQuiesceDerivedNotSelfLocked(t *testing.T) {
 // - a close that names two disagreeing timeouts is refused by name
 // - a close beside an unreachable model settles the failed follow-up with its receipt
 // - the report names the failure and lets the failure observation reach a real model request
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestQuiesceOfflineCutReport(t *testing.T) {
 	t.Run("zero_timeout_refused", runQuiesceZeroTimeoutRefused)
 	t.Run("offline_cut_names_each_address", runQuiesceOfflineCutReport)
@@ -331,8 +327,6 @@ func runQuiesceOfflineCutReport(t *testing.T) {
 //   - the close of a run beside a model still in flight answers Cut as a normal return
 //   - the notification the released worker owes lands as a refusal the account keeps, not as an owed delivery
 //   - a restart over the same log reads that refusal back and counts the notification as answered
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestQuiesceRejectedCutAllowed(t *testing.T) {
 	t.Run("rejected_notice_cuts_and_lands", runQuiesceRejectedCutAllowed)
 	t.Run("rejection_visible_after_restart", runQuiesceRejectionVisibleAfterRestart)
@@ -548,8 +542,6 @@ func runQuiesceRejectionVisibleAfterRestart(t *testing.T) {
 //   - the report of a close names exactly the settled failures the chain records, and the criterion owes no notification
 //   - every failure the report names stands on the chain beside the observation of its cause
 //   - a restart over the same log reads the same settled failure back and names it again
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestQuiesceUnsettledSingleSource(t *testing.T) {
 	runQuiesceReportReadsOneCriterion(t)
 	runQuiesceRestartReadsSameCriterion(t)

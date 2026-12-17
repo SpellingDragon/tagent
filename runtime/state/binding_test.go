@@ -18,8 +18,6 @@ func (t toolFaceTool) Declaration() *trpctool.Declaration {
 }
 
 // TestToolFaceReportsOneFaceForListAndRequest checks the published tools lead in name order and later-registered tools follow.
-//
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 func TestToolFaceReportsOneFaceForListAndRequest(t *testing.T) {
 	t.Run("later-registered tools trail the published ones", func(t *testing.T) {
 		resources := NewToolResources("native-tools")

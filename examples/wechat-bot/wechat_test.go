@@ -4,8 +4,6 @@
 //
 // 装配（声明→agents→models→工具面→storage→meditation→注入面）已由 assembly.Boot 承担，
 // 其核心测试在根包；这里只驱动应用侧运行时，模型回答以脚本替身给出。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (

@@ -4,8 +4,6 @@
 // beside a range already past its last read is material no decision of that range
 // will ever speak from; landing it there and answering "accepted" leaves it
 // dangling — on the chain, read by nobody, answered by nobody.
-//
-// 契约: docs/wiki/agent/event-flow.md
 package host
 
 import (
@@ -39,8 +37,6 @@ const microWindowProbe = 2 * time.Second
 //   - negative: the message commits once, under the turn that followed — never under the range that already read its last boundary
 //   - negative: no request carries the message twice, so the ended turn's chain holds no second copy of it
 //   - consumer: the formal assembly booted from a real document, driven through Host.Invoke beside a real sender
-//
-// 契约: docs/wiki/agent/event-flow.md
 func TestTheMicroWindowMessageIsConsumedByTheNextTurn(t *testing.T) {
 	reproductionEnv(t)
 	provider := newScriptedProvider(t)

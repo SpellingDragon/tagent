@@ -47,8 +47,6 @@ var _ rl.Capture = (*boundedCapture)(nil)
 
 // ExampleCapture fixes one request view, admits an attempt up to the bound and reports that
 // the attempt past the bound is refused by name rather than dropped silently.
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func ExampleCapture() {
 	ctx := context.Background()
 	capture := &boundedCapture{bound: 1}

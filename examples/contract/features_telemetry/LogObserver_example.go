@@ -65,8 +65,6 @@ func (s *lineSink) at(level string) []string {
 // ExampleLogObserver renders one turn's facts through the framework logger: the
 // turn boundary is an INFO line, the tool call of that turn is a DEBUG line
 // carrying the tool and the task, and neither line renders the payload content.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleLogObserver() {
 	sink := &lineSink{}
 	observer := telemetry.NewLogObserver(sink)

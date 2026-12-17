@@ -30,8 +30,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/skill"
 )
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // RequestSnapshotRecord is one safe request snapshot kept beside the decision
 // whose request it was fixed for: the decision identity of that request and
 // the snapshot itself.

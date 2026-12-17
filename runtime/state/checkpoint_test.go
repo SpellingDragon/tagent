@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 package state
 
 import (
@@ -32,8 +31,6 @@ func (h *recordingHolder) RestoreState(_ context.Context, payload []byte) error 
 // TestPendingRestoreAccumulatesEveryCheckpointOfAName pins the per-session checkpoint restore.
 // - two checkpoints state a slice of the same name before the holder mounts; the holder restores both in order, not only the last
 // - revert pending to one payload per name and the first session's slice is lost (the kept payload never restored)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestPendingRestoreAccumulatesEveryCheckpointOfAName(t *testing.T) {
 	ctx := context.Background()
 	registry := NewStateRegistry()
@@ -123,8 +120,6 @@ func stateFact(key event.EventID, addr event.Address) event.Event {
 // TestReduceRefusesTheCutUntilTheSameFactLands pins the one identity a cut may not cover.
 // - a fact one holder refused refuses the whole cut, by name of the fact and of the slice
 // - another fact landing beside it says nothing about the refused one, and the same identity landing clears it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestReduceRefusesTheCutUntilTheSameFactLands(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
@@ -166,8 +161,6 @@ func TestReduceRefusesTheCutUntilTheSameFactLands(t *testing.T) {
 // TestSnapshotRefusalNamesEveryUnappliedFactInIdentityOrder pins the determinism of a refusal with several facts.
 // - two refused identities are named in identity order, however often the cut is asked
 // - settling one identity leaves the other refusing, so one landing does not clear the account
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSnapshotRefusalNamesEveryUnappliedFactInIdentityOrder(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
@@ -216,8 +209,6 @@ func TestSnapshotRefusalNamesEveryUnappliedFactInIdentityOrder(t *testing.T) {
 // TestSessionCutRefusesOnAnUnappliedFactWhateverChainItNames pins that no session scopes a refusal.
 // - a refused fact holds the cut of every session and of the whole account, whatever chain its addresses name
 // - the same identity landing again files the session cut
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionCutRefusesOnAnUnappliedFactWhateverChainItNames(t *testing.T) {
 	ctx := context.Background()
 	registry := NewStateRegistry()
@@ -264,8 +255,6 @@ func TestSessionCutRefusesOnAnUnappliedFactWhateverChainItNames(t *testing.T) {
 // TestSessionCutStatesTheMaterialRequiredFacts pins the read dependencies one consumer states beside its payload.
 //   - the cut states the facts the holder's material names, in identity order, and one identity stated twice is one fact
 //   - the payload stays the holder's own bytes: the seam carries the list and reads neither it nor the payload
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionCutStatesTheMaterialRequiredFacts(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-material"}
@@ -323,8 +312,6 @@ func (h *interleavedHolder) Reduce(context.Context, event.Event) error {
 }
 
 // TestConcurrentRetryDoesNotClearANewerFailure preserves a refusal made after the successful pass began.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestConcurrentRetryDoesNotClearANewerFailure(t *testing.T) {
 	ctx := context.Background()
 	registry := NewStateRegistry()
@@ -363,8 +350,6 @@ func TestConcurrentRetryDoesNotClearANewerFailure(t *testing.T) {
 // TestConcurrentFoldsKeepTheUnappliedFact reads and writes the record under the race detector.
 // - folds and cuts of one identity run together without one waiting on the other's lock
 // - the record ends refused while the holder refuses and settled once it applies
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestConcurrentFoldsKeepTheUnappliedFact(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
@@ -464,8 +449,6 @@ func (s *unfinishedSlice) settle() {
 // - the disposer refuses by name with the count of unfinished obligations, and the registry keeps that very holder
 // - the cut filed after the refusal still states the obligations the holder holds, including one it recorded after the refusal
 // - a disposer that deletes the holder, or that reports only after deleting it, fails the count, the identity or the payload
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestUnregisterRefusesASliceWithUnfinishedWork(t *testing.T) {
 	ctx := context.Background()
 	registry := NewStateRegistry()
@@ -509,8 +492,6 @@ func TestUnregisterRefusesASliceWithUnfinishedWork(t *testing.T) {
 // - a holder that declares no unfinished work unmounts without an error and leaves no slice behind
 // - the cut of the registry after the unmount states no slice of that name
 // - a registry that refuses every unmount answers an error here
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestUnregisterAllowsASettledSlice(t *testing.T) {
 	ctx := context.Background()
 	registry := NewStateRegistry()
@@ -540,8 +521,6 @@ func TestUnregisterAllowsASettledSlice(t *testing.T) {
 // TestSliceHandoverKeepsTheUnfinishedObligations pins who holds the obligations after a refused unmount.
 // - the refused unmount keeps the name with the holder that owes, and a second holder of that name is refused beside it
 // - the name passes to a successor only once the holder settled, so no successor silently receives an account it was never handed
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSliceHandoverKeepsTheUnfinishedObligations(t *testing.T) {
 	ctx := context.Background()
 	registry := NewStateRegistry()

@@ -4,8 +4,6 @@
 //
 // - the arrival is issued beside a caller that never reads its answer, so the round is read back from the chain of the address rather than from a returned turn
 // - the round a resident instance drives lands under the segment identity that instance minted for its address, never under the identity the arriving call names
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 package execution
 
 import (
@@ -52,8 +50,6 @@ const instanceWindow = 20 * time.Second
 // - positive: the round lands under the segment identity the resident instance of the address minted, so the instance is the driver of its own address
 // - negative: the round does not land under the identity the arriving call names, because a caller's own drive is no drive of the address
 // - consumer: the arrival is one Host.Invoke over a host booted from a real document, and the round is read back from the committed chain of the address
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestInstancesSymptomEveryAgentResident(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

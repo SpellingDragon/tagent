@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/task-lifecycle.md#ttl-reclaim
-//
 // The state face of the execution resource manager: the responsibility range a
 // resource is tracked for, the lifecycle events the manager observes after a
 // call returned, and the optional observer that hands those events to the

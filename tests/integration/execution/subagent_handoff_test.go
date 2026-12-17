@@ -22,7 +22,6 @@ import (
 // - the grants of that block are the tool references the assembled sub-agent declares
 // - the natural-language request and the assembled instruction still reach the delegated turn beside the block
 // - a handoff naming no intent refuses the call beside no task and runs no delegated turn
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestSubagentHandoffEnvelope(t *testing.T) {
 	t.Run("the declared handoff reaches the delegated turn as structured context", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

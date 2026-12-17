@@ -1,4 +1,3 @@
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
 package assembly
 
 import (
@@ -172,8 +171,6 @@ func TestPluginDeclarationRefusesARunLevelPluginName(t *testing.T) {
 //   - the slice carrying the obligation keeps its name, its payload and its refusal, so nothing is handed to a successor the declaration never named
 //   - a declaration that dropped the run-level set, an unmount that deleted the holder, or a cut that stopped stating its payload fails one of the three checks
 //   - consumer: Run.agentPlugins — the resolution Publish mounts — Run.RegisterStateSlice's disposer and Run.Checkpoint
-//
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
 func TestDisabledBuiltinHandsOverItsObligations(t *testing.T) {
 	ctx := context.Background()
 	const sliceName = "assembly.disabled-consumer"
@@ -272,8 +269,6 @@ func TestPluginDeclarationCarriesAContributedInstance(t *testing.T) {
 //   - the run-level set stays mounted across either choice, so a disabling declaration narrows one agent and not the assembly
 //   - a name the run or the host carries is refused by name beside its scope, so a deployment never believes it turned one off
 //   - the second process over the root the first one left answers both the same way: the choice belongs to the declaration
-//
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
 func TestDeclaredPluginChoiceSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -322,8 +317,6 @@ func assertDeclaredPluginChoice(t *testing.T, run *Run) {
 //   - the catalog mounts the driver beside the run's own commit entry, so a boot supplies the fact a refused delivery write left owed
 //   - that boot is the assembly the host builds: the check wires no commit face and drives no delivery seam of its own
 //   - the turn stays owed, because the drive belongs to the host and a seam beside none records no receipt for an unrun turn
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSettleFactRepairRunsOnTheCatalogAssembly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

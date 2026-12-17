@@ -7,8 +7,6 @@
 // that settles beside its observation without replaying across a restart, and
 // the backflow that must keep the notice owed once the current consumer set
 // stopped.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 package host
 
 import (

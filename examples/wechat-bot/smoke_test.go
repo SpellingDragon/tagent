@@ -4,8 +4,6 @@
 // 驱动 300 轮机械泵，逐轮断言投递、资源与各过程，并把可观测面的判定打进报告。
 //
 // 运行: go test -tags smoke ./... -run TestLocalSmoke -count=1 -timeout 30m
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (
@@ -206,7 +204,6 @@ func TestLocalSmoke(t *testing.T) {
 // - blank user text: 400 with zero model requests
 // - unknown digest and non-approver rulings leave the request pending
 // - the injection face carries no address: it drives the most recently admitted session only
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 func TestLocalSmokeGuards(t *testing.T) {
 	cfg := newSmokeConfig(t, "http://127.0.0.1:1/v1")
 	provider := newSmokeProvider(t, filepath.Join(cfg.WorkspaceDir, smokeFileMarker))
@@ -715,8 +712,6 @@ func smokeLeastSquaresSlope(samples []smokeSample, value func(smokeSample) float
 // - the deciding number is the post-GC heap slope over the stable window
 // - the virtual component is recorded separately against its own observation cap
 // - the samples before the stable window never move the gate
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 func TestSmokeGateTrueResidency(t *testing.T) {
 	t.Run("the gate reads the post-GC heap slope", func(t *testing.T) {
 		samples := smokeResidencySeries(0, 100<<10, 0, true)
@@ -819,8 +814,6 @@ func smokeResidencySeries(warmupHeap, heapPerRound, virtualPerRound int64, reada
 //   - the summary may fold more than once, so the earliest turn's own entry is what is asserted gone: the
 //     product's text is bounded, and the original stays on the chain by its ticket (spec: a folded original is still recallable)
 //   - the summary body stays inside its declared budget: the newest reading is kept and earlier material is summarized by existing product references, so the earliest turn's marker need not remain in the text
-//
-// 契约: docs/wiki/memory/memory-architecture.md#hard-contracts
 func runSmokeFoldChecks(t *testing.T, rig *smokeRig, provider *smokeProvider, obs *smokeObservation) {
 	t.Helper()
 	if planned := smokePlannedRounds(); planned < smokeFoldMinRounds {
@@ -3993,7 +3986,6 @@ func smokeLongDurableChainTexts(t *testing.T, root, chat string) (map[string]boo
 }
 
 // TestLocalSmokeInjectedSession 验证可选 session 字段的注入驱动独立会话。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 func TestLocalSmokeInjectedSession(t *testing.T) {
 	cfg := newSmokeConfig(t, "http://127.0.0.1:1/v1")
 	provider := newSmokeProvider(t, filepath.Join(cfg.WorkspaceDir, smokeFileMarker))
@@ -4183,7 +4175,6 @@ func symptomStableTexts(rig *smokeRig, chat string, timeout time.Duration) []str
 // - 叠加锚 silent_until_settled：受理后、结算前本会话 outbound=0；脚本模型安静时它先于修复即绿，不替代模型世界判据。
 // - 桩的安静面：结算通知可能单独或与回执合批到达，桩对未脚本化的请求一律安静返回，防停机应答落进结算窗口冒充产品失败。
 // - 负锚 legitimate_answer_still_delivered：正常提问的回答仍必须投递，防静默吞正常输出。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestLocalSmokeSymptomAcceptedSilent(t *testing.T) {
 	t.Run("silent_until_settled", func(t *testing.T) {
 		const marker = "SMOKE-R9601"
@@ -4249,7 +4240,6 @@ func TestLocalSmokeSymptomAcceptedSilent(t *testing.T) {
 // - settled_exactly_once：结算之前的模型请求不含内部受理材料，结算通知回合的请求也不含受理/进度材料；用户世界本轮恰好一条、非确认类、等于结算正文。
 // - no_duplicate_settle_text：同一正文至多投递一次，结算正文不被第二条重复。
 // - 脚本仿真（诚实边界）：脚本模型只在读到内部状态素材（回执/进度里的 accepted/running 等字样）时复述确认，读到结算通知则转述结算正文；裸 "ok" 没有可复述的素材，它保持沉默。这是行为仿真，不是产品缺陷本身——修复前回执携带状态字样，同一脚本因此多发一条确认（红证形态 2 条）。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestLocalSmokeSymptomSettledOnce(t *testing.T) {
 	const marker = "SMOKE-R9611"
 
@@ -4340,7 +4330,6 @@ func TestLocalSmokeSymptomSettledOnce(t *testing.T) {
 // - success_turn_no_failure_text：成功回合里没有任何失败话术。
 // - 会话绑定：走 rig.drive 的生产入站路径，降级文案只在 Drive 上出现，/task 注入面会漏掉它。
 // - 500 注入沿用台架先例：请求先被 recorded 记下再回 500，只有带本轮标记的入口请求命中。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestLocalSmokeSymptomFailureNotice(t *testing.T) {
 	t.Run("raw_error_reaches_the_user", func(t *testing.T) {
 		const marker = "SMOKE-R9621"
@@ -4389,7 +4378,6 @@ func TestLocalSmokeSymptomFailureNotice(t *testing.T) {
 // - 负锚 state_still_recorded：三态都必须落无载荷审计事实（资源、相位、退出码可查），防"静默=什么都没记"。
 // - 消费者锚 production_drive：走 rig.drive 的真实宿主入站路径，事实链由 rig.sessionFacts 读取。
 // - 观测帧：exec_run 的结果折成用户角色 "executed tmux/<resource>: ..."，按帧正文判本轮已有交代。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestLocalSmokeSymptomExecStateSilent(t *testing.T) {
 	if !tagentexec.IsTmuxAvailable() {
 		t.Skip("tmux is not available on this runner")
@@ -4596,7 +4584,6 @@ func symptomAssertExecAuditFact(t *testing.T, fact event.Event, resource string,
 // - 正锚 reflection_face_has_send：宿主自察的反思会话由插件授予 send，组装后的反思会话工具面确有 send。
 // - 负锚 face_is_readable：同一请求的工具面确实被读到（委派工具在列），防"空列表"式假通过。
 // - 消费者锚 production_drive：走 rig.drive 的真实宿主入站路径，消息由替身通道记录。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestLocalSmokeSymptomNoSendTool(t *testing.T) {
 	const marker = "SMOKE-R9701"
 	deployment, err := os.ReadFile("tagent.yaml")
@@ -4716,7 +4703,6 @@ func deployedSessionFaces(t *testing.T) (entry, reflection []string) {
 // TestLocalSmokeSymptomBootDeployed 是部署文档的 Boot 冒烟锚。
 // - 正锚 boot_succeeds：deployedSessionFaces 到达返回即 assembly.Boot 成功。
 // - 正锚 face_split：反思面有 send、入口面无 send。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestLocalSmokeSymptomBootDeployed(t *testing.T) {
 	entry, reflection := deployedSessionFaces(t)
 	if !smokeToolsContain(reflection, sendToolID) {
@@ -4782,7 +4768,6 @@ func smokeToolsContain(tools []string, want string) bool {
 // - 正锚 hold_waits_then_approves_once：hold 后 outbound=0，批准后恰好一条原正文。
 // - 负锚 refuse_delivers_nothing_and_audits：拒绝后仍为 0 条，且会话留下投递身份/血统/字节数可查的 feedback 事实。
 // - 消费者锚 production_outlet：正文来自真实宿主回合的自动投递出口，ruler 收到了同一条投递语义。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestLocalSmokeSymptomDeliveryHold(t *testing.T) {
 	t.Run("hold_waits_then_approves_once", func(t *testing.T) {
 		const marker = "SMOKE-R9702"
@@ -4894,8 +4879,6 @@ func symptomDeliveryRefusalFact(t *testing.T, rig *smokeRig, chat string) event.
 // 请求装配给携带已提交事实键的条目加的地址则是正文前的票据
 // （memory/replay/replay_budget.go:334 TicketOf）。识别按事实本身判——通知头（task 与终态）
 // 加本次调用的结果正文——不按整条正文的前缀判，也不把别次调用的材料认成本次结算。
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 const smokeSettleNoticeKey = "notice\x0057\x00notice:task-58eed042f932181630c80df4aa2ec913:1:settled:0\x00task-58eed042f932181630c80df4aa2ec913"
 
 // smokeSettleNoticeText 渲染一条结算通知的正文，与生产渲染同形

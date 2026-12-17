@@ -377,7 +377,6 @@ func awaitSessionFactsOf(t *testing.T, host *assembly.Host, agent, session strin
 }
 
 // TestMeditatorToolFaceWired pins the migrated tool face: the agent that declares meditation gets the same file, exec, recall and send tools.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditatorToolFaceWired(t *testing.T) {
 	requireTmux(t)
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
@@ -411,7 +410,6 @@ func TestMeditatorToolFaceWired(t *testing.T) {
 }
 
 // TestMeditatorToolFaceStillGated pins the negative anchor: a send outside the declared deliver_to white list is refused by name.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditatorToolFaceStillGated(t *testing.T) {
 	requireTmux(t)
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
@@ -442,7 +440,6 @@ func TestMeditatorToolFaceStillGated(t *testing.T) {
 }
 
 // TestDigestIncludesNegativeFeedback pins the negative-feedback priority: a feedback fact renders before ordinary facts and carries its event key.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestDigestIncludesNegativeFeedback(t *testing.T) {
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
 		if req.reflection() {
@@ -488,7 +485,6 @@ func TestDigestIncludesNegativeFeedback(t *testing.T) {
 }
 
 // TestSelfMeditationFullContext pins the full-context rule: the reflection reads the real committed bodies of its own partition, not only digest summaries.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestSelfMeditationFullContext(t *testing.T) {
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
 		if req.reflection() {
@@ -516,7 +512,6 @@ func TestSelfMeditationFullContext(t *testing.T) {
 }
 
 // TestReflectionSessionIsolated pins the dedicated reflection session and the business chain that carries no reflection fact.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestReflectionSessionIsolated(t *testing.T) {
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
 		if req.reflection() {
@@ -559,7 +554,6 @@ func TestReflectionSessionIsolated(t *testing.T) {
 }
 
 // TestLessonsLandInOwnMemory pins where a reflection's product lands: an ordinary agent_output fact of the reflection session.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestLessonsLandInOwnMemory(t *testing.T) {
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
 		if req.reflection() {
@@ -602,7 +596,6 @@ func TestLessonsLandInOwnMemory(t *testing.T) {
 }
 
 // TestLessonsReachableByBusinessTurns pins the delivery side: a reflection sends its lesson through the existing send gate.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestLessonsReachableByBusinessTurns(t *testing.T) {
 	var lessonKey string
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
@@ -658,7 +651,6 @@ func TestLessonsReachableByBusinessTurns(t *testing.T) {
 }
 
 // TestMeditationAutonomousTidyRun pins the autonomous tidy turn: the state machine fires and the reflection uses the ordinary file, exec and recall faces.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditationAutonomousTidyRun(t *testing.T) {
 	requireTmux(t)
 	root := t.TempDir()
@@ -741,7 +733,6 @@ func TestMeditationAutonomousTidyRun(t *testing.T) {
 }
 
 // TestMeditationMountingBehaviorEquivalent pins the mounting shape: both the self-observation and the curation declaration keep their meaning.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditationMountingBehaviorEquivalent(t *testing.T) {
 	t.Run("the host self-observation keeps the section and reflects in its own session", func(t *testing.T) {
 		provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
@@ -803,7 +794,6 @@ func TestMeditationMountingBehaviorEquivalent(t *testing.T) {
 }
 
 // TestMeditationProductsLandAsNormalActivity pins the product path: the reflection writes through the ordinary file face and ordinary frozen fact types.
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditationProductsLandAsNormalActivity(t *testing.T) {
 	provider, server := newAutonomyProvider(t, func(req autonomyRequest) string {
 		if !req.reflection() {

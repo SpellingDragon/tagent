@@ -21,8 +21,6 @@ import (
 //   - the site chain holds one material fact carrying the resolved source content
 //   - a second assembly over the same storage holds the same material fact, key for key, with its source lineage intact
 //   - a request driven at the site after the restart presents that content without the source chain or the delegating tool
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedMaterialSurvivesRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

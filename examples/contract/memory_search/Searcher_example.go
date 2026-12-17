@@ -33,8 +33,6 @@ var _ search.Searcher = (*authorizedSearcher)(nil)
 // ExampleSearcher answers one query inside the authorized partitions, bounded by the
 // requested page, and reports an unauthorized partition as no hit rather than a widened
 // read.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func ExampleSearcher() {
 	ctx := context.Background()
 	searcher := &authorizedSearcher{authorized: map[string][]ledger.OriginalRef{

@@ -1,4 +1,3 @@
-// 契约: docs/EXTENSIONS.md#consumer-protocol
 package assembly
 
 import (

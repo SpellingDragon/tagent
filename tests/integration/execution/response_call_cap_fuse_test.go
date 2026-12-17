@@ -41,7 +41,6 @@ const batchApprovalToolName = "tagent:tool-call-batch"
 // - uncapped_response_admits_every_call：上限为 0（关闭态）时同一响应全部受理且不登记任何审批。
 // - call_ids_stay_out_of_the_digest：同样调用换一套 call ID 重发 → 同一个 request digest、不同 request 身份（人读清单各自保留）。
 // - consumer_path_holds_the_batch_for_approval：消费路径同一道闸——批准后 200 条全部执行、200 条受理回执 + 批次回执。
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestResponseCallCapFuse(t *testing.T) {
 	t.Run("approval_admits_the_whole_batch", func(t *testing.T) {
 		fuseLimits(t, agent.FuseLimits{CallCap: 64})

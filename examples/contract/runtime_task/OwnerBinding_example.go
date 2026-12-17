@@ -29,8 +29,6 @@ var _ task.OwnerBinding = (*bindingOwners)(nil)
 
 // ExampleOwnerBinding resolves the owner of one restored target from the tool set the current
 // binding holds, and reports a target that set does not hold by name.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func ExampleOwnerBinding() {
 	ctx := context.Background()
 	owners := &bindingOwners{tools: map[event.AgentID][]event.AgentID{

@@ -21,8 +21,6 @@ const (
 	CheckApplyGate state.CheckName = state.CheckName(SegmentApplyGate)
 )
 
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
-//
 // Policy is the governance adapter of the structural gate: it dispositions the
 // checks of one publication candidate by running the gate's segments over the
 // same declaration plan and the same generation of the execution binding the

@@ -11,8 +11,6 @@ import (
 // ExampleDetail_refusal drives both named refusals of a detail read through the real
 // projection: an object the caller is not authorized to read and an object the bounded
 // snapshot does not hold each refuse by name instead of answering an empty detail.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func ExampleDetail_refusal() {
 	ctx := context.Background()
 	projection := assembledProjection()

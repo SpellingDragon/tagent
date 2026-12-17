@@ -1,5 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
-//
 // Package rl is the training observation surface of the runtime: it declares the
 // versioned records a model request is remembered by, the episode and dependency
 // grouping those records are split on, and the capture port that fixes a request

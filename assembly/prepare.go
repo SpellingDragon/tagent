@@ -48,8 +48,6 @@ type supplier struct {
 	reflectionOnly    []string
 }
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // prepare assembles the candidate live binding of every declared agent and
 // hands the whole candidate to the state owner as one Candidate: the prepared
 // StatePlan beside the resource ledger of what its construction acquired, so

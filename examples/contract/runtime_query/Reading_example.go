@@ -41,8 +41,6 @@ var _ query.Reading = (*ownerReads)(nil)
 
 // ExampleReading gathers one reading of the three semantic units: the generation in
 // effect, the session sites it serves and the tasks the task owner holds.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func ExampleReading() {
 	ctx := context.Background()
 	reads := &ownerReads{

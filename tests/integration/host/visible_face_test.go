@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 package host
 
 import (

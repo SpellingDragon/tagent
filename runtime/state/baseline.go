@@ -5,8 +5,6 @@ import (
 	"fmt"
 )
 
-// 契约: docs/wiki/platform/org-hot-reload.md#candidate-refusal
-//
 // ErrBaselineAdvanced reports a candidate discarded at the commit point: the
 // baseline it recorded at construction was advanced by a newer publication, so
 // the candidate is stale and never overwrites the newer publication.

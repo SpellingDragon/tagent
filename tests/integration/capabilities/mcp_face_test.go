@@ -18,8 +18,6 @@ import (
 // - the server the declaration names is bound onto the live registry the gateway reads
 // - the call gateway reaches the real wire of the declared server and returns its result untouched
 // - a server no generation declared is refused by name instead of reaching anything
-//
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
 func TestMCPFaceBindsTheDeclaredServers(t *testing.T) {
 	t.Run("the declared server answers through the call gateway", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

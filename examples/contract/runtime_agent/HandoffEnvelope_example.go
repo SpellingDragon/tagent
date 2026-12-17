@@ -11,8 +11,6 @@ import (
 // delegated turn reads in front of its natural-language request. The remote channel
 // carries the same record as one data part, so a data part read back names the same
 // fields and is held to the same validation.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func ExampleHandoffEnvelope() {
 	envelope := agent.HandoffEnvelope{
 		Intent:           "review the change",

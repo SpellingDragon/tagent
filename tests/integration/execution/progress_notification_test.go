@@ -22,7 +22,6 @@ const progressNoteFragment = "reports progress in round"
 // - the notification lands as the fact of its range under the identity production commits it with, so the report is recorded rather than dropped
 // - the notification answers no call: the decision holds no tool message under the task
 // - a notification that is not progress carries nothing into the decision
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestProgressNotificationStaysOutOfTheDecision(t *testing.T) {
 	owner := event.Address{AgentID: "agent-host", SessionID: "session-progress"}
 

@@ -2,8 +2,6 @@ package query
 
 import "context"
 
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // Subscription is one independent consumer's read position in the projection: the
 // bounded snapshot revision it follows together with the filter it was opened
 // under.

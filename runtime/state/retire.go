@@ -9,8 +9,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/platform/org-hot-reload.md#owner-retirement
-//
 // retirement is the resource retirement ledger of the published generations:
 // every published generation registers the candidate-exclusive resources its
 // construction acquired beside the release that frees them, and a generation's

@@ -3,8 +3,6 @@
 //   - one event delivered to three sessions is accounted for per target: each target carries its own delivery identity and receipt
 //   - a body an agent sends and a task settle the framework delivers to one target land in one account under the same four entries
 //   - the fact type of each stays what it is, so "who is speaking" is read from the fact and "which delivery is this" from the account
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#lineage-visibility
 package execution
 
 import (
@@ -86,8 +84,6 @@ const deliveryWindow = 20 * time.Second
 // - negative (each_target_exactly_once): no target of one source event is listed twice, and each peer chain holds exactly one delivered fact
 // - negative (ledger_queryable_without_parsing_body): the account answers by source event although no message body carries that identity
 // - consumer: the calls reach the runtime as one Host.Invoke over a host booted from a real document
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#lineage-visibility
 func TestInstancesSymptomMultiTargetLedger(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -190,8 +186,6 @@ func TestInstancesSymptomMultiTargetLedger(t *testing.T) {
 // - positive (admission_beside_the_round): the review turn settles two tasks at that target
 // - the round the delegation carried beside the admission of the call that carried it, and each keeps its own identity, so neither stands for the other
 // - consumer: the send call is one Host.Invoke over a booted host, and the settle fact is the one the framework commits for a settled delegated task
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#lineage-visibility
 func TestInstancesSymptomTwoEntriesOneAccount(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -809,8 +803,6 @@ func deliveryBoot(t *testing.T, provider *deliveryProvider) *assembly.Host {
 // - positive: the peer turn reads both bodies, whether the second arrived inside the round the first opened or at its own boundary
 // - negative: the account lists the two deliveries under one target, each with its own identity, and none twice
 // - consumer: the calls reach the runtime as one Host.Invoke over a host booted from a real document
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#lineage-visibility
 func TestSendSymptomDoubleDeliveryToOneSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

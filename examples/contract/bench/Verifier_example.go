@@ -1,7 +1,5 @@
 // Package benchexample holds the canonical example of the live-benchmark
 // acceptance port.
-//
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 package benchexample
 
 import (

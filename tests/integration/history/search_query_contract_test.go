@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
-//
 // The retrieval request contract of the history side: what a query must carry
 // to be a retrieval at all, how a page continuation travels from one page to
 // the query of the next, and the page bound a query resolves to when it names

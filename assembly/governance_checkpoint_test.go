@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 package assembly
 
 import (
@@ -155,8 +154,6 @@ func governanceRulingsOf(t *testing.T, ctx context.Context, cut []byte, log dura
 //   - negative: a restarted host reads that cut instead of scanning the stream, so its streams continue past the keys already written and no key is re-keyed
 //   - the restart reads the cut the first process stated: the tail past the two denial events, and the rulings that stream keeps in the order the gate recorded
 //   - consumer: the boot entry seats the ledger and the goal registry the governance gate rules through, and one restart restores them
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceSliceWiredInProduction(t *testing.T) {
 	configPath, root, document := governanceDoc(t)
 
@@ -231,8 +228,6 @@ func TestGovernanceSliceWiredInProduction(t *testing.T) {
 //   - negative: the boot reads the stated book, so a process whose request files are gone still reports them
 //   - the request files are the per-request durable write beside the stated book, so the files are gone by the time the boot reads
 //   - consumer: the approval channel a real boot wires answers its presence from the restored state
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGovernanceApprovalBootReadsStateSlice(t *testing.T) {
 	configPath, root, document := governanceDoc(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -270,8 +265,6 @@ func TestGovernanceApprovalBootReadsStateSlice(t *testing.T) {
 //   - positive: the cut a boot restored before the governance state was mounted lands on the mount, and the state seam names the slice it could not restore
 //   - negative: an unreadable cut stops the boot instead of restoring an empty state the streams would then re-key over
 //   - consumer: the production seating entry answers that refusal, so no runtime starts beside a governance state it could not read
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceBootRefusesUnreadableStateCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -299,8 +292,6 @@ func TestGovernanceBootRefusesUnreadableStateCut(t *testing.T) {
 //   - positive: the identity a person ruled resolves it after two boots over one durable root, with the request files gone
 //   - negative: the book really left the ruled request behind, so the ruling read back is the chain's and not a copy the boot kept
 //   - consumer: Boot seats the governance state, StateSeat.Bind hands the book the tier's fact log, and Lookup is the gate's read
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGovernanceBootReadsSettledAnswerByIdentity(t *testing.T) {
 	configPath, root, document := governanceDoc(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -411,8 +402,6 @@ func judgeGradedArguments(t *testing.T, run *Run, tool string, args []byte) plug
 //   - the settled work is not carried into the cut, and the boot's work tracks the obligations still owed rather than the history behind them
 //   - consumer: Boot seats the governance state, and StateSeat.Bind hands the book the tier's fact log
 //   - consumer: the gate's Lookup and the approver's Decide are the two reads the obligations and the history are answered through
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGovernanceBootWorkTracksOpenItemsAndTail(t *testing.T) {
 	configPath, root, document := governanceCriticalDoc(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)

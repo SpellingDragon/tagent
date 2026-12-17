@@ -1,5 +1,3 @@
-// 契约: docs/FACT-VOCABULARY.md#families
-//
 // The framework checkpoint family: one fact carrying every recoverable state
 // slice of the runtime, stated at one partition-sequence cut. A checkpoint is
 // the framework's own fact and never material of a session chain, so it names
@@ -204,8 +202,6 @@ func CheckpointOf(evt Event) (Checkpoint, bool) {
 
 // FactKey returns the checkpoint's identity as a fact key: the partition and the
 // sequence slot the checkpoint commits under.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func (c Checkpoint) FactKey() string { return c.Key }
 
 // FactType returns the frozen type a checkpoint is read as.

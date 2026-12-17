@@ -4,8 +4,6 @@
 // decides whether the chain's history exists, so two chains of one session that
 // committed the same turns restore the same messages in the same order, before
 // and after a restart alike.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package host
 
 import (
@@ -42,8 +40,6 @@ type singleHistoryChain struct {
 //   - positive: both chains restore the turn-one and turn-two material of the session, message for message
 //   - negative: the budget arm restores exactly what the no-budget arm restores, before and after the restart
 //   - consumer: both arms boot the formal assembly over their own storage root and drive real Host.Invoke turns, restarting over the same document
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestSingleHistoryPath(t *testing.T) {
 	reproductionEnv(t)
 	t.Run("restored_history_is_one_path_for_both_windows", runSingleHistoryPath)

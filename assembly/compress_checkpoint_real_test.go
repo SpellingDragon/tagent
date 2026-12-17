@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package assembly
 
 import (
@@ -139,8 +138,6 @@ func compressChainsOf(t *testing.T, payload []byte) map[string]string {
 //   - The restored account uses the cut owner's full address.
 //   - The fixture files a session cut and no framework cut, so the index answers that cut for the chain's slot.
 //   - The next snapshot writes the inherited agent.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -219,8 +216,6 @@ func TestCompressCheckpointRestoresLegacyAgentFromCheckpointOwner(t *testing.T) 
 // TestCompressCheckpointRestoresLegacyAgentFromProjection pins projection attribution for an agentless framework-cut payload.
 //   - The restored account uses the projection slice's unique session-to-agent mapping.
 //   - The cut owner and smallest agent do not attribute the judgment.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressCheckpointRestoresLegacyAgentFromProjection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -298,8 +293,6 @@ func TestCompressCheckpointRestoresLegacyAgentFromProjection(t *testing.T) {
 //   - Missing, mismatched and multi-agent projection mappings refuse boot.
 //   - A session cut owned by another session refuses boot.
 //   - The error names the checkpoint and returns no run.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressCheckpointRejectsAmbiguousLegacyAgent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

@@ -1,6 +1,4 @@
 // Package agentexample shows the notice feed the loop reads.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 package agentexample
 
 import (

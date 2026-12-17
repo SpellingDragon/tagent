@@ -17,8 +17,6 @@ import (
 // - one fact answers the same key every time it is asked
 // - facts that differ in identity never share a key
 // - a notice pointing at another fact keeps the identity its four-tuple states
-//
-// 契约: docs/FACT-VOCABULARY.md#fact-category
 func TestFactCategoryContract(t *testing.T) {
 	notice := task.Notice{TaskID: "task-1", Round: 1, Kind: task.NoticeSettled, Seq: 2}
 	facts := []event.Fact{
@@ -56,8 +54,6 @@ func TestFactCategoryContract(t *testing.T) {
 // - a fact restated on a non-identity field answers the same key and type
 // - a fact re-identified answers a different key
 // - every registered family answers the type word the vocabulary registers
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestFactCategorySeals(t *testing.T) {
 	stamp := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
 	judged := event.CompressRequestFor("memory.curation", "seq-1", "the card sequence exceeds the curation bound")

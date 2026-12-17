@@ -20,7 +20,6 @@ import (
 // - a publication that refuses releases the rebuilt model once and leaves the version in effect untouched
 // - a closed lease installs no further version, however the replacement is built
 // - every refusal is recorded as refused, naming the version asked for under the model name in effect
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestReplacementRefusalMatrix(t *testing.T) {
 	ctx := context.Background()
 
@@ -182,7 +181,6 @@ func TestReplacementRefusalMatrix(t *testing.T) {
 // - the published handle serves the new version and the lease reports it as current
 // - a request on the retired handle is refused by name once the version is closed
 // - the retired model is closed exactly once, after its last stream ended
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestReplacementPinsTheServingGeneration(t *testing.T) {
 	ctx := context.Background()
 	release := make(chan struct{})
@@ -270,7 +268,6 @@ func TestReplacementPinsTheServingGeneration(t *testing.T) {
 // - a record naming no version is refused by name
 // - a history ending at the held version is accepted and its records stamped with the schema
 // - a refusal recorded after the applied version is an account, not a switch
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestReplacementRestoreKeepsOneGeneration(t *testing.T) {
 	lease, err := NewModelLease(&leaseModel{name: "m"}, "v2")
 	if err != nil {

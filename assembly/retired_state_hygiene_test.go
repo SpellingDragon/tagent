@@ -2,8 +2,6 @@
 // committed as one chain fact and encoded once, the trajectory capture runs
 // under the mechanism's own budget, and the hot-window pins a restart keeps are
 // re-seeded from the chain before the boot trim.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 package assembly
 
 import (
@@ -29,8 +27,6 @@ import (
 // TestPublicationNoShadowCopy pins the recorder's one copy of a publication.
 //   - the recorder keeps the mutex and the chain alone, no slice beside them
 //   - the record a restarted process reads is the chain fact it committed
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestPublicationNoShadowCopy(t *testing.T) {
 	recorder := reflect.TypeOf(publicationRecords{})
 	for index := 0; index < recorder.NumField(); index++ {
@@ -87,8 +83,6 @@ func TestPublicationNoShadowCopy(t *testing.T) {
 //   - a record fact carries the record in its publication wire alone
 //   - the fact-level record fields stay empty, so no data is written twice
 //   - the record reads back whole: identity, window, models and dimensions
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestConfigFactSingleEncoding(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -146,8 +140,6 @@ func TestConfigFactSingleEncoding(t *testing.T) {
 // TestConfigFactLegacyReadable pins the record a fact written before the convergence answers.
 //   - the build that wrote both encodings is readable, so the single wire changes what is written
 //   - the single wire never changes what an old chain means
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestConfigFactLegacyReadable(t *testing.T) {
 	legacy := map[string]any{
 		"seq":                  1,
@@ -208,8 +200,6 @@ func TestConfigFactLegacyReadable(t *testing.T) {
 // TestCaptureNoBudgetParam pins the capture opened from the sink's own budget.
 //   - the opener takes the storage root alone: no deployment override travels beside it
 //   - the capture lands under <root>/trajectories, clears a stale swap store and seals
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestCaptureNoBudgetParam(t *testing.T) {
 	var _ func(string) (*rl.TrajectoryCapture, error) = openHostCapture
 	root := t.TempDir()
@@ -256,8 +246,6 @@ func sealHostCaptureErr(capture *rl.TrajectoryCapture) error {
 //   - the settlement fact is read back by its identity, so a fact the window released is not a fact lost
 //   - the account states the held token the chain recorded
 //   - the filler is material the projection presents, so the same chain releases the settlement fact in a run that restores no account
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestUnsettledDeliverySurvivesRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

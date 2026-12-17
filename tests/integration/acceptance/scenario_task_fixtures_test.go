@@ -13,7 +13,6 @@ import (
 
 // scenarioRecorder records the tool results committed through the task wrapper
 // and reports one fact identity per recorded result.
-// 契约: docs/wiki/agent/agent-architecture.md#test-support
 type scenarioRecorder struct {
 	mu       sync.Mutex
 	recorded []task.Result

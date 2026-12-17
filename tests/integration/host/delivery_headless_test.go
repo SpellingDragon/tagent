@@ -58,8 +58,6 @@ const headlessAgentSections = "  user: {}\n" +
 //   - negative: the restart over the same storage pushes none of its bodies to the sender, and a planted owed record is retired instead of sent
 //   - consumer: the boot restore reads the obligation through the host's own table and sender, not a test seam
 //   - the settle commits its obligation and consumption receipt right after the terminal fact, so the check waits one beat past the answer
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestOwedDeliveryStaysHeadlessForNonEntryAddresses(t *testing.T) {
 	t.Run("a settle at a headless address takes no delivery obligation", runHeadlessSettleTakesNoObligation)
 	t.Run("an owed record at a headless address is retired without a send", runHeadlessOwedRetiredOnBoot)

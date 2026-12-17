@@ -19,7 +19,6 @@ import (
 // scenarioModel is the native provider of the scenario drives: it records every
 // request it is driven with and answers each through the scripted answer, so the
 // observations read the requests the runtime actually assembled.
-// 契约: docs/wiki/agent/agent-architecture.md#test-support
 type scenarioModel struct {
 	mu       sync.Mutex
 	name     string

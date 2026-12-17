@@ -11,7 +11,6 @@ import (
 // TestQuiesceCancelledCallerAnswersCut pins that a close whose caller cancelled is answered Cut where the run stands, never Broken.
 // - the criterion is a read of the account, so a cancelled caller spends the budget of the close
 // - work that stands on the chain is answered as work a restart resumes
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestQuiesceCancelledCallerAnswersCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

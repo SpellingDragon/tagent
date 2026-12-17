@@ -132,8 +132,6 @@ func (e *recordingEmbedder) recorded() []string {
 // TestCandidateEmbeddingNeverSeesMechanismWording pins query-time embedding.
 // - supply construction performs no embedding; only a real query embeds candidates
 // - candidate text comes from the original body and never from mechanism wording
-//
-// 契约: docs/wiki/memory/memory-architecture.md#embedder-contract
 func TestCandidateEmbeddingNeverSeesMechanismWording(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
@@ -211,8 +209,6 @@ func TestCandidateEmbeddingNeverSeesMechanismWording(t *testing.T) {
 // - four closed turns put a band older than the recent window beside the newest one, which the fold mints a product for
 // - a shorter walk leaves every band new, so the fold judges nothing and the fixture files no mechanism fact
 // - the checkpoint filer ends before the baseline is read, so the tier the two reads compare stands still
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestTierQueryMatchesObservedRead(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -297,8 +293,6 @@ func TestTierQueryMatchesObservedRead(t *testing.T) {
 }
 
 // TestRetrievalConstructionReadsNoEventBodies pins lazy query consumption.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestRetrievalConstructionReadsNoEventBodies(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
@@ -319,8 +313,6 @@ func TestRetrievalConstructionReadsNoEventBodies(t *testing.T) {
 }
 
 // TestObservedEventsReadsBeyondHotWindow pins durable history over runtime state.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestObservedEventsReadsBeyondHotWindow(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -349,8 +341,6 @@ func TestObservedEventsReadsBeyondHotWindow(t *testing.T) {
 }
 
 // TestTierParentFollowsCommitOrder pins parent derivation without a relation journal.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestTierParentFollowsCommitOrder(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -399,8 +389,6 @@ func TestTierParentFollowsCommitOrder(t *testing.T) {
 }
 
 // TestRecallPortLateBindsParentReader pins construction before Run binding.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestRecallPortLateBindsParentReader(t *testing.T) {
 	ctx := context.Background()
 	port := NewRecallPort(nil)
@@ -425,8 +413,6 @@ func TestRecallPortLateBindsParentReader(t *testing.T) {
 }
 
 // TestTierQueryHonorsScopeBeforeDecoding pins authorization ahead of body reads.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestTierQueryHonorsScopeBeforeDecoding(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
@@ -484,8 +470,6 @@ func TestTierQueryHonorsScopeBeforeDecoding(t *testing.T) {
 }
 
 // TestTierParentSurvivesDurableReopen pins parent derivation across a real restart.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestTierParentSurvivesDurableReopen(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -524,8 +508,6 @@ func TestTierParentSurvivesDurableReopen(t *testing.T) {
 }
 
 // TestTierParentFallsBackToBodiesForMissingSession pins the index-empty fallback.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestTierParentFallsBackToBodiesForMissingSession(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
@@ -580,8 +562,6 @@ func TestTierParentFallsBackToBodiesForMissingSession(t *testing.T) {
 //   - a body that cannot be decoded is named by ChainFailure, while a readable or absent key names no failure at all
 //   - the declared Event face keeps answering held-or-not, so no consumer of it changes behavior
 //   - the recall port forwards the naming to the tools it binds
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestReadCorruptionNamedError(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -709,8 +689,6 @@ func parentOldTargetTierAt(t *testing.T, ctx context.Context, root string, after
 // TestParentLookupCostsItsOwnChainNotTheHistory pins what one parent lookup pays.
 //   - the same chain shape stands past 400, 1600 and 6400 background facts, so a lookup that grew with the history answers four times the smallest at the largest
 //   - the chain's root answers no parent, and that lookup names every background entry: the fixture states a lookup the bound cannot answer
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestParentLookupCostsItsOwnChainNotTheHistory(t *testing.T) {
 	ctx := context.Background()
 	depths := []int{400, 1600, 6400}
@@ -761,8 +739,6 @@ func TestParentLookupCostsItsOwnChainNotTheHistory(t *testing.T) {
 //   - the three-step walk of the old target names five entries: two for each fact with a predecessor and one for the root
 //   - (negative) the same lookup over a root whose order-line index is gone names one entry per fact committed after the target, which is the walk the seek replaces
 //   - the control reads the same root through a view that states no index, and the fixture answers the growing prefix when the seek is absent
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestPredecessorQueryBoundsTheWalkToTheChain(t *testing.T) {
 	ctx := context.Background()
 	depths := []int{16, 64, 256}
@@ -836,8 +812,6 @@ func TestPredecessorQueryBoundsTheWalkToTheChain(t *testing.T) {
 //   - one of those reads answers as the missing a refused scope returns
 //   - a root whose order-line index is gone states it again when the writer opens it, and the same lookup answers the same parent at the same cost
 //   - the derived index is the accelerator of the order file and never a second truth
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestHistoricalReadsAvoidUnrelatedHistory(t *testing.T) {
 	ctx := context.Background()
 	const (
@@ -944,8 +918,6 @@ func TestHistoricalReadsAvoidUnrelatedHistory(t *testing.T) {
 //   - the walk names those skipped entries, so the cost of the isolation is counted beside the answer it keeps
 //   - an index entry carrying no session falls back to the bodies, which separate the chains as the index does
 //   - negative: a body the fallback cannot decode is named as corruption, never answered as a parent
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestParentLookupKeepsSessionIsolation(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir(), WriteRights: true})
@@ -1037,8 +1009,6 @@ func TestParentLookupKeepsSessionIsolation(t *testing.T) {
 //   - the framework cut filed between the facts moves none of them out of the session's WAL, so the selection reads the same chain it read before the cut
 //   - the chain commits in sequence order, because the sequence is the slot the chain's own order states
 //   - a store that appended a greater sequence after a smaller one would state a chain whose two orders disagree
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestParentChainTakesTheGreatestOlderSequenceOfItsChain(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1112,8 +1082,6 @@ func TestParentChainTakesTheGreatestOlderSequenceOfItsChain(t *testing.T) {
 
 // TestAPointQueryThatWalksTheWholeHistoryIsRed pins the bound the parent lookup rests on.
 //   - the entries the newest lookup names are the chain's, and a lookup naming the history instead answers a count the chain cannot explain
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestAPointQueryThatWalksTheWholeHistoryIsRed(t *testing.T) {
 	ctx := context.Background()
 	const history = 512
@@ -1142,8 +1110,6 @@ func TestAPointQueryThatWalksTheWholeHistoryIsRed(t *testing.T) {
 //   - every step enters the commit order at the commit that stated the key it asks about, so the walk names the chain's own entries and never a fact of that history
 //   - the newest chain of the same store names its own two, so the counted cost follows the chain and not a constant the store adds
 //   - negative: a parent reader answering a constant would leave the walk paying nothing
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestRecallTraceThroughTierCountsOldTargetLookup(t *testing.T) {
 	ctx := context.Background()
 	const history = 128

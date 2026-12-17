@@ -12,7 +12,6 @@ import (
 // - an unknown key inside a sequence item is refused by index
 // - the refusal wraps ErrUnknownConfigKey, so a caller separates it from a value of the wrong shape
 // - the same policy reads a json source
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestDecodeStrictRefusesKeysOutsideTheCallerSchema(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -84,7 +83,6 @@ func TestDecodeStrictRefusesKeysOutsideTheCallerSchema(t *testing.T) {
 // - the zero document decodes into the zero value
 // - a value of the wrong shape is refused by source without the key sentinel
 // - a target that states no schema is refused by its own shape
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestDecodeStrictReadsTheSchemaItNames(t *testing.T) {
 	body := `entry: bot
 provider: zhipu

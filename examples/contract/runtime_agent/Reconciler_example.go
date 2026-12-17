@@ -40,8 +40,6 @@ var _ agent.Reconciler = newLandedCalls()
 
 // ExampleReconciler books one admitted call, lands its terminal and reports that no
 // booking stays open once the landing ran.
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func ExampleReconciler() {
 	ctx := context.Background()
 	ledger := newLandedCalls()

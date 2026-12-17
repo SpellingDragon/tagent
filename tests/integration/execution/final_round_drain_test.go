@@ -32,7 +32,6 @@ const (
 // - the decision the spent budget leaves is the closing round, marked on its request boundary beside the closing instruction it carries
 // - the tool call that round issues is admitted nowhere and never executes, while the call of the round before it still runs to real settlement
 // - the closing round ends the drive, and the close that follows drains to real termination beside no obligation it opened
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestFinalRoundClosesBesideRealDrain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

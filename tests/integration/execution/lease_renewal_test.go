@@ -23,7 +23,6 @@ import (
 // - the lease is renewed while the execution runs, so a sweep over the whole window of the run reaps nothing
 // - the sweep window outlasts the declared lease, so a lease nobody renews reaches its deadline inside it
 // - the resource stays held after the run settled, beside the renewals counted on it
-// 契约: docs/wiki/tool/tmux-action.md#quiet-vs-dead
 func TestLongExecutionRenewsLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -118,7 +117,6 @@ func TestLongExecutionRenewsLease(t *testing.T) {
 // - a renewal inside the lease extends it and is counted once
 // - a renewal after the deadline is refused beside ErrLeaseExpired and leaves the lease where it stood
 // - an expired lease is settled by the explicit stop handling of a sweep, and a key nothing is held under keeps its own refusal
-// 契约: docs/wiki/tool/tmux-action.md#quiet-vs-dead
 func TestRenewRefusesExpiredLease(t *testing.T) {
 	ctx := context.Background()
 	executor := newLeaseExecutor()

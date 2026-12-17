@@ -37,8 +37,6 @@ var (
 // ExamplePostCommitObserver observes one committed fact through the After pass: the fact
 // is read after its canonical commit, and a failed observation returns as a named gap
 // that never rolls the committed fact back.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func ExamplePostCommitObserver() {
 	pipeline, err := plugin.NewFlow([]plugin.Instance{auditObserver{}})
 	if err != nil {

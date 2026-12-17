@@ -1,5 +1,3 @@
-// 契约: docs/wiki/plugin/plugin-architecture.md
-//
 // The run-level plugin set one assembly publishes: the sequence of factories a
 // caller contributes beside the host's own, what a factory that fails leaves
 // behind, and the set a reload keeps.
@@ -346,8 +344,6 @@ func contributedRuledRun(t *testing.T, ctx context.Context, ruler *contributedRu
 //   - the slice the contribution held keeps its name, its payload and its refusal, so nothing is handed to an unnamed successor
 //   - negative: a kept instance, a deleted holder or a cut that stopped stating its payload fails one of the five checks
 //   - consumer: the public Assemble entry, the Run.Invoke turn it serves, the public Run.Publish entry, RegisterStateSlice and Checkpoint
-//
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
 func TestDisabledContributionKeepsItsObligations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -437,8 +433,6 @@ func TestDisabledContributionKeepsItsObligations(t *testing.T) {
 //   - the slice the contribution held keeps its name, its payload and its refusal, so no obligation leaves its holder
 //   - negative: a declaration answered as a new generation, a cut without the obligation or a deleted holder fails
 //   - consumer: the public Assemble entry, the public Run.Publish entry, RegisterStateSlice's disposer and Checkpoint
-//
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
 func TestRunLevelContributionDisableIsRefusedByName(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -515,8 +509,6 @@ func TestRunLevelContributionDisableIsRefusedByName(t *testing.T) {
 //   - the restarted boot adopts the recorded generation and carries no instance of that contribution
 //   - the adoption is what the restart serves, so the missing instance is the scope, not a publication that dropped it
 //   - consumer: the public Boot entry over one configuration source, twice
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 func TestRestartedBootCarriesNoContributionItWasNotGiven(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

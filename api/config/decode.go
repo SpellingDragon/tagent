@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
-//
 // The strict mapping face of the declaration layer: it maps a decoded source
 // tree onto the declaration vocabulary in config.go, rejecting every key the
 // surface does not name, every repeated key and every value of the wrong shape,

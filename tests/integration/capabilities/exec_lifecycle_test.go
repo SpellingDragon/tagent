@@ -28,7 +28,6 @@ import (
 // - an expired lease goes through explicit stop handling and a renewal extends the lease
 // - the public entry reuses one resource and releases it after its run settled
 // - the monitor rhythm rides its call and a missing capability degrades observably
-// 契约: docs/wiki/tool/tmux-action.md#quiet-vs-dead
 func TestExecutionResourceLifecycle(t *testing.T) {
 	t.Run("one admitted run starts, settles and frees its resource at the settlement backflow", func(t *testing.T) {
 		ctx := context.Background()

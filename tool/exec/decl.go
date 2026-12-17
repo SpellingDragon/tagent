@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
-//
 // Package exec declares the external-execution face of the runtime: the
 // declaration one external command runs under, the identity of the resource it
 // occupies, and the executor that owns that resource for the whole of its life.

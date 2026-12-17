@@ -8,8 +8,6 @@ import (
 	"strings"
 )
 
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
-//
 // Fingerprint returns the canonical organization fingerprint of d: a stable
 // string derived solely from the declaration surface, namely the entry agent,
 // the declared agent graph with its model selection, prompt sources and tool

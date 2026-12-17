@@ -4,7 +4,6 @@
 // 耗时与内存峰值、字节数与 md5 校验、反向回传验证出站。
 //
 // - 复用 .weixin-token.json 登录态；本脚本经 go:build ignore 排除在常规构建与 CI 之外。
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#large-file-acceptance
 package main
 
 import (

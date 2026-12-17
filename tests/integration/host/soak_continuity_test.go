@@ -102,8 +102,6 @@ type soakEvent struct {
 // - a process killed without a close is read back by a second process that names what it recovered, while a reader over a root nothing wrote recovers nothing
 // - a live runtime serves the generation a publication admitted and serves the previous content again after the return
 // - the store stays owned by the invoking user with no world-writable entry, and the resident holds a bounded descriptor and goroutine budget
-//
-// 契约: docs/wiki/agent/execution-generations.md#reentry-resolution
 func TestSoakContinuity(t *testing.T) {
 	if mode := os.Getenv(soakChildModeEnv); mode != "" {
 		soakChild(t, mode)

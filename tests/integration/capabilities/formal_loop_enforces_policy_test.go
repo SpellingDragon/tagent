@@ -23,8 +23,6 @@ import (
 //   - a strict policy ruling refuses a violating call before any execution: the probe runs zero times and the paired result names the refusal and its rule
 //   - the ruling is rendered exactly once per call from the risk grade the one Before pass carried, so the refusal proves that grade reached the ruling
 //   - the After presentation reaches the run read face: a failed observation is a named gap beside the rendered view and the committed fact stays readable
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestFormalLoopEnforcesPolicy(t *testing.T) {
 	t.Run("a strict policy ruling refuses a violating call before any execution", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

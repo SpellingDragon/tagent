@@ -29,8 +29,6 @@ import (
 //   - a chain carrying no admission material is counted among the chains dropped
 //   - a tier keeping no record across process exit is warned beside the tier it opened
 //   - a failing logger changes no recovery: the bypass drops the line and keeps the report
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestRestoreObservationThroughTheFormalEntry(t *testing.T) {
 	if mode := os.Getenv(restoreFoldChildModeEnv); mode != "" {
 		runRestoreFoldChild(t, mode)

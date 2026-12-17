@@ -5,6 +5,4 @@
 // The observation bypass faces sit in the same directory because they are the same
 // package surface: the post-commit observer, the bounded recorder that carries its records
 // to a writer, and the audit sink those records land in, one file per interface.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 package pluginexample

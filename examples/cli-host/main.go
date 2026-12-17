@@ -3,8 +3,6 @@
 // reading a line from stdin (or one-shot input from -c) and writing the
 // assistant reply to stdout. Its default model is the built-in mock, so the
 // example starts with no credentials at all.
-//
-// 契约: docs/OPERATION.md#cli-host-build
 package main
 
 import (

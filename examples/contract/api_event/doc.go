@@ -3,6 +3,4 @@
 // that speaks only the vocabulary reads them.
 //
 // The file is the minimal implementation beside the Example function that drives it.
-//
-// 契约: docs/FACT-VOCABULARY.md#fact-category
 package eventexample

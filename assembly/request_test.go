@@ -29,8 +29,6 @@ import (
 //   - the content read back is the captured snapshot's own content, byte for byte
 //   - call arguments come from the same captured transcript; a call it never carried answers the empty object
 //   - a second read answers the same snapshots, and a run beside no capture answers none
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestRequestSnapshotsSingleSource(t *testing.T) {
 	t.Run("the read face answers the capture's own snapshots", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -126,8 +124,6 @@ func TestRequestSnapshotsSingleSource(t *testing.T) {
 }
 
 // TestProjectionRendersTheStatedMessageRole pins the one message-role rendering rule both assembly paths share.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestProjectionRendersTheStatedMessageRole(t *testing.T) {
 	projection := replay.NewReplayProjection()
 	projection.Append(context.Background(), replay.WithMessageRole(replay.ProjectionEntry{
@@ -156,8 +152,6 @@ func TestProjectionRendersTheStatedMessageRole(t *testing.T) {
 }
 
 // TestDelegatedAssemblyReadsItsInstructionThroughTheFileFact pins the preset read of a delegated assembly through the file change fact.
-//
-// 契约: docs/wiki/agent/event-flow.md#event-pipeline-atomic
 func TestDelegatedAssemblyReadsItsInstructionThroughTheFileFact(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -543,8 +537,6 @@ func budgetTestPromptBody(marker string, size int) string {
 // TestSymptomAnchorOutputLimitServed pins the output limit a declaration serves.
 //   - a declared max_tokens reaches the provider as the output limit
 //   - a declaration that names none leaves the served limit absent, so no undeclared reserve stands in for it
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestSymptomAnchorOutputLimitServed(t *testing.T) {
 	ctx := context.Background()
 	t.Run("a declared output limit reaches the provider", func(t *testing.T) {
@@ -567,8 +559,6 @@ func TestSymptomAnchorOutputLimitServed(t *testing.T) {
 // TestFoldWindowSemanticsUnchanged pins the fold window and its defaults.
 // - ContextWindow is the fold denominator and projection assembly bound
 // - unset fold settings use declaration defaults without inventing a window
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestFoldWindowSemanticsUnchanged(t *testing.T) {
 	ctx := context.Background()
 	window := normalizeFoldWindow(FoldWindow{ContextWindow: 100})
@@ -717,8 +707,6 @@ func (g snapshotTestGeneration) next(t *testing.T, ctx context.Context) {
 //   - the assembly began on a generation that declares the environment block
 //   - the generation published while it assembled declares none
 //   - the block the request carries is still the one the assembly began on
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestRequestSingleGenerationSnapshot(t *testing.T) {
 	ctx := context.Background()
 	generation := snapshotTestGenerations(t, ctx)
@@ -744,8 +732,6 @@ func TestRequestSingleGenerationSnapshot(t *testing.T) {
 //   - the generation published while it assembled declares "beta" beside "tool-b"
 //   - the block the request carries still names alpha and tool-a, and the visible skill face it answers is the starting generation's alone
 //   - the capture of a driven generation reports the tool face the block names, so a captured request reads the generation that served it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestRequestToolAndSkillFacesStayOnTheStartingGeneration(t *testing.T) {
 	facesAgent := event.AgentID("agent-snapshot-faces")
 	prompt := budgetTestFileRef(t, "system.md", "snapshot face prompt", config.FileKindPrompt)
@@ -859,8 +845,6 @@ func TestRequestToolAndSkillFacesStayOnTheStartingGeneration(t *testing.T) {
 //   - the first request carries the environment block its generation declares
 //   - after a publication the same boundary assembles a second request
 //   - the second carries no block, because the new generation declares none
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestRequestSnapshotNotCachedAcrossRequests(t *testing.T) {
 	ctx := context.Background()
 	generation := snapshotTestGenerations(t, ctx)
@@ -887,8 +871,6 @@ func TestRequestSnapshotNotCachedAcrossRequests(t *testing.T) {
 //   - the key and the type are the entry's own, so the ticket addresses the fact the material came from
 //   - the material behind the ticket is the presentation the entry already had, unchanged
 //   - an entry presenting no material states no ticket: the address is owed to material the request carries
-//
-// 契约: docs/wiki/agent/agent-architecture.md#context-management
 func TestPresentedEntriesCarryTheirEventKeyTicket(t *testing.T) {
 	input := replay.ProjectionEntry{Key: "e-1", Type: event.TypeExternalInput, Content: "the committed input"}
 	if got, want := presentedProjectionContent(input), "[evt_e-1|external_input] the committed input"; got != want {
@@ -956,8 +938,6 @@ func TestAProductEntryGetsNoSyntheticTicket(t *testing.T) {
 // - both turns run over the declared provider, so the second request's projection is the history the first turn committed
 // - the age fold is disabled for the agent, so the oversized entry reaches the presentation unfinished
 // - an entry the fold already ate would leave the bound nothing to trim, and the anchor nothing to prove
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestProjectionBudgetStillTruncates(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1031,8 +1011,6 @@ func TestProjectionBudgetStillTruncates(t *testing.T) {
 // - the second turn is served rather than refused: no total token estimate gates a request
 // - the served request carries the whole fixed prompt, byte for byte
 // - the folded projection of the first turn travels beside it, so the history reaches the model under the one bound the window places on it
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestRequestSendsWholeAfterFold(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

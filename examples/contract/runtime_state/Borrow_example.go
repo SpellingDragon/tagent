@@ -52,8 +52,6 @@ var _ state.Borrow = (*generationHolder)(nil)
 
 // ExampleBorrow borrows the generation in effect for one agent, serves a delegated request
 // that same generation and reports a reference minted by another holder as unknown.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func ExampleBorrow() {
 	ctx := context.Background()
 	holder := &generationHolder{

@@ -1,6 +1,5 @@
 // One reload attempt files one outcome: a step that fails after the generation entered service reaches the caller beside the receipt instead of being filed as a second, refusing outcome of the same attempt.
 // - a result the attempt did not take into service never carries the generation this attempt published
-// 契约: docs/wiki/reliability/durable-delivery.md#lineage-visibility
 package assembly
 
 import (
@@ -15,8 +14,6 @@ import (
 //   - the attempt states the published generation it took into service, and the bind failure reaches the caller beside that receipt
 //   - the chain holds exactly one result fact for the attempt, and no result of the published generation contradicts it
 //   - the document in effect moved with the generation: the same file is carried by the next attempt instead of published again
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestReloadAttemptSingleOutcome(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)

@@ -88,7 +88,6 @@ func mentionsRef(refs []EvidenceRef, want string) bool {
 // - once both segments recorded the pair, the apply gate passes on their evidence
 // - the applied report cites the lease references and both checks' criteria
 // - a plan carrying no change is exempt from the apply gate, never passing with empty evidence
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestApplyGateAdoptsOnlyRecordedSegments(t *testing.T) {
 	ctx := context.Background()
 	probe := &gateProbe{answer: "yes"}
@@ -170,7 +169,6 @@ func TestApplyGateAdoptsOnlyRecordedSegments(t *testing.T) {
 // - the same content behind another declaration pointer is another pair
 // - another fingerprint and another baseline each name another pair
 // - evaluating that generation records it, so the eval check alone still leaves the benchmark check missing
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestEvidenceNeverCrossesGenerations(t *testing.T) {
 	ctx := context.Background()
 	declaration := gateDeclaration("yes", "yes")
@@ -233,7 +231,6 @@ func TestEvidenceNeverCrossesGenerations(t *testing.T) {
 // - a binding whose plan diverged from the judged plan is refused by name for that segment
 // - the diverged pair returns no report and probes no candidate
 // - a plan carrying no declaration is refused by name at the apply gate too
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestSegmentRefusesADivergedPair(t *testing.T) {
 	ctx := context.Background()
 	probe := &gateProbe{answer: "yes"}
@@ -280,7 +277,6 @@ func TestSegmentRefusesADivergedPair(t *testing.T) {
 // - an undeclared expect value is missing evidence and probes nothing
 // - an undeclared baseline value is missing evidence under the benchmark check
 // - the apply gate refuses the missing required checks, keeping both causes reachable
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestContradictedCriterionIsNeverAPass(t *testing.T) {
 	ctx := context.Background()
 	plan, binding := gatePair(gateDeclaration("yes", "yes"), "f1", "b1", &gateProbe{answer: "no"})
@@ -347,7 +343,6 @@ func TestContradictedCriterionIsNeverAPass(t *testing.T) {
 // - the adapter drives one probe per evidence class and none for the apply gate
 // - missing evidence is filed unanswered for both checks and a refusal for the apply gate
 // - the returned error keeps both the missing criterion and the missing check reachable
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestPolicyFilesEachCheckUnderItsName(t *testing.T) {
 	ctx := context.Background()
 	probe := &gateProbe{answer: "yes"}

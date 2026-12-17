@@ -15,8 +15,6 @@ import (
 	"github.com/SpellingDragon/tagent/tool/recall"
 )
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // Query serves one bounded, immutable reading of the live scene through the
 // read-only projection, filtered by the authorization scope the caller already
 // holds.

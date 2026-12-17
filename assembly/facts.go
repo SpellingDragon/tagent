@@ -44,8 +44,6 @@ const (
 	factCommitRetention = "keep"
 )
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // commitFactChecked is the one commit entry of this run's facts: an event that
 // arrives without an identity is minted one here, and the whole event is kept
 // exactly as it stands, so the observer restores the fact as it committed
@@ -976,8 +974,6 @@ func agentOf(evt event.Event) event.AgentID {
 // accounting, not a settlement state: the fact records how many redrives the
 // chain already scheduled, so it maps onto no entry and never reaches the model
 // as a line of dialogue.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func mappedEntryOf(evt event.Event) (replay.ProjectionEntry, bool) {
 	if evt.Type == event.TypeConfigChange || evt.Type == event.TypeCheckpoint || event.CompressionMechanism(evt.Type) {
 		return replay.ProjectionEntry{}, false

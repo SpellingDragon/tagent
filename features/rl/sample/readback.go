@@ -1,5 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
-//
 // Package sample is the training sample loop of one rl capture: it reads a
 // fixed request back through its snapshot reference, judges the task's
 // artifacts independently of the execution path's self-report, and evaluates

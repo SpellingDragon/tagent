@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
-//
 // The anchors of the consumer-loop convergence: one resident loop per address
 // drives every input of that address, and no decision waits for a dispatched
 // call.
@@ -26,8 +24,6 @@ import (
 // - a second message arrives at the same session while that call is blocked
 // - positive: the model serves a request that reads the second message before the parked call is released
 // - the parked call is released at the end, so the task it admitted settles before the harness closes the host
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestSlowToolDoesNotBlockNewInput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -88,8 +84,6 @@ func TestSlowToolDoesNotBlockNewInput(t *testing.T) {
 // - whichever input the loop of the address pulls first opens the segment, and the other joins the next request that segment serves
 // - positive: one request reads both inputs together, never one request per invocation
 // - the slow call of the first decision is released at the end, so the task it admitted settles before the harness closes the host
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestCrossSourceBatching(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

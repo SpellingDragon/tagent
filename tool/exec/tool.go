@@ -15,8 +15,6 @@ import (
 // hold it, so the call is refused by name instead of starting anything.
 var ErrUnwired = errors.New("exec: the deployment wires no execution resource manager")
 
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
-//
 // RunTool is the callable tool face of one execution run: it acquires the
 // execution resource its arguments declare — reusing the one already held under
 // that key — and answers with what the execution recorded. The monitor rhythm

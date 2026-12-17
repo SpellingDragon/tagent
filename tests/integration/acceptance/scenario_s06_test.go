@@ -104,7 +104,6 @@ func scenarioTargetOwners(t *testing.T) *state.BindingOwners {
 // - the admission and its settle never conflict, and a repeated submission returns the stored fact
 // - a repeated submission never reports the owed notification as delivered
 // - the delivery the restart found unconfirmed replays, and the rebuilt registry reads the same task back
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestScenario06DurableCommitAndReplay(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S06")

@@ -18,7 +18,6 @@
 // - the approved call runs exactly once: the one body the retry carried lands in the session it named, and the receipts of that session read no second one
 // - the delivery owes the peer session exactly one round, and that round reads the approved body
 // - the user still receives the turn's own answer and nothing the send carried: the outbound channel serves the turn body alone
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package journey
 
 import (
@@ -58,8 +57,6 @@ const (
 // - the waiting answer reaches the user, and the held arguments wait under the critical rule
 // - approving and retrying runs the same call exactly once into the session it names
 // - the approved body drives that peer session through one round, beside the user's own answer
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestJourneyApprovalHoldThenRun(t *testing.T) {
 	userAddr := event.Address{AgentID: journeyEntryAgent, SessionID: event.SessionID(session)}
 	peerAddr := event.Address{AgentID: peerAgent, SessionID: event.SessionID(peerSession)}

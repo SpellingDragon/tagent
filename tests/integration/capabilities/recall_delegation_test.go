@@ -24,8 +24,6 @@ import (
 //   - the rule stage runs for real: the retrieval tool answers the landed hits of the corpus
 //   - the model stage consumes that answer: the second request of the turn carries the retrieved keys
 //   - the declared event params travel as the input refs the delegated input fact commits, and an unbacked reference renders nothing (Q2)
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestRecallDelegationConsumesBothStages(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

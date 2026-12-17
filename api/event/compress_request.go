@@ -1,5 +1,3 @@
-// 契约: docs/FACT-VOCABULARY.md#families
-//
 // The compress request family: the judgment that material is due for
 // compression, stated as the fact it is — who judged, why, what was judged and
 // the identity the judgment is quoted by — and never as the instruction that
@@ -62,8 +60,6 @@ func CompressRequestFor(producer, subject, reason string) CompressRequest {
 // FactKey returns the compress request's identity as a fact key: the
 // content-addressed key one judgment is quoted by, unchanged by every re-filing
 // of that judgment.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func (r CompressRequest) FactKey() string { return string(r.ID) }
 
 // FactType returns the frozen type a compress request is read as.

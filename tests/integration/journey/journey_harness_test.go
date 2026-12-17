@@ -3,8 +3,6 @@
 // sender receives — with only the model HTTP endpoint scripted. Nothing below
 // the endpoint is replaced: the host, the loop, the task wrapper, the mailbox,
 // the delivery face and the sender are the ones a deployment runs.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package journey
 
 import (

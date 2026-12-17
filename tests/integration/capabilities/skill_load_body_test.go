@@ -43,8 +43,6 @@ const (
 // - skill_load answers its immediate receipt with the framework "loaded: <name>" text and nothing else
 // - the request after the load carries the loaded body as its own system segment
 // - the body of a skill nobody loaded never enters the request
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestSkillLoadBodyEntersNextRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -106,8 +104,6 @@ func TestSkillLoadBodyEntersNextRequest(t *testing.T) {
 // TestUnknownSkillStillRefused drives the load of a name the repository does not hold through the public assembly.
 // - the load is refused by name in the framework's own words
 // - the next request carries no skill body, so a refused load publishes none
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestUnknownSkillStillRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

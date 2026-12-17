@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#context-management
 package config
 
 import (

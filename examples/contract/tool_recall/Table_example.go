@@ -28,8 +28,6 @@ func storeContractEvent(tier *ledger.Tier, key event.EventID, partition int, at 
 
 // ExampleTable demonstrates the durable read face's partition scope, total
 // order and exact original reference, with no observation table or landing pass.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
 func ExampleTable() {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})

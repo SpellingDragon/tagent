@@ -53,8 +53,6 @@ var (
 // multi-block face answers each block as its own product in the declared order, the text
 // it renders empty contributes no block, the empty face beside it refuses nothing, and
 // every block traces back to the one request the pass was dispatched with.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleEnvironmentInject() {
 	pipeline, err := plugin.NewFlow([]plugin.Instance{environmentBlocks{}, silentEnvironment{}})
 	if err != nil {

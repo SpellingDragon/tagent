@@ -376,8 +376,6 @@ func writeEvalReport(t *testing.T, report evalReport) string {
 //   - 负锚: a run beside no storage refuses recall by name and an assembly beside no embedding answers through the keyword leg alone with zero embedding calls
 //   - 评测语义保留零增益与失败: the report keeps its zero-gain and failed conclusion rows as they were earned, never upgraded or dropped
 //   - 真实检索资源与启用门: the real embedding endpoint is resource-gated — absent is skipped, half-configured is refused, provisioned carries the same evaluation
-//
-// 契约: docs/wiki/memory/memory-architecture.md#inmemory-retrieval
 func TestRecallEvaluation(t *testing.T) {
 	ctx := context.Background()
 

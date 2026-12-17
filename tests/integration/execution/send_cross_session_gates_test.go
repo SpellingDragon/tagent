@@ -60,7 +60,6 @@ const gateWindow = 20 * time.Second
 // - negative denies_not_running: a destination aimed at a host whose close already began is refused by name, and no one-shot fallback opens a run for it
 // - the turn is parked in its model production before the close, so the call the drive issues behind it is the one the gate turns away
 // - the admission gate fronting every native tool answers that call first: the receipt names its refusal, and the body is delivered nowhere
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestSendCrossSessionGates(t *testing.T) {
 	t.Run("denies_out_of_whitelist", func(t *testing.T) {
 		scene := newGateScene(t, gateSendCall("call-gate-outsider",
@@ -136,7 +135,6 @@ func TestSendCrossSessionGates(t *testing.T) {
 // - positive: the declaring agent's call to a bound and idle session answers the bare ok, and the body lands in that chain
 // - negative (non_meditation_sender_denied): an ordinary agent's call to the same destination is refused by name, and the body reaches nothing
 // - the refusal names the agent the white list belongs to, so the model reads who may deliver
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestSendCrossSessionSenderFace(t *testing.T) {
 	t.Run("delivers_beside_the_declaring_sender", func(t *testing.T) {
 		scene := newGateScene(t, gateSendCall("call-gate-declared-sender",

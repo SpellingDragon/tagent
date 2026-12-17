@@ -20,7 +20,6 @@ import (
 // - a publication record that cannot be committed leaves the effective binding untouched
 // - a superseded generation's resources are freed exactly once, and only after its last hold ends
 // - a rollback re-issues the previous full configuration as one more generation
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestGenerationBookkeepingInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -287,8 +286,6 @@ func TestGenerationBookkeepingInvariants(t *testing.T) {
 }
 
 // TestPublicationWindowIsolatedFromTheCaller pins that a published record copies the caller's maps once, so a later mutation reaches neither.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestPublicationWindowIsolatedFromTheCaller(t *testing.T) {
 	ctx := context.Background()
 	_, publisher, records := invariantPublisher(t)

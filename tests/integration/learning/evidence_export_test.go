@@ -157,8 +157,6 @@ func refusalCounts(refused []rl.DatasetRefusal) map[rl.RefusalName]int {
 //   - missing_evidence_rejected: evidence whose snapshot cannot be read back is refused by name
 //   - redacted_not_exact: a read-back request carrying a projected credential value is refused by name
 //   - digest_mismatch_rejected: read-back content that does not recheck against its digest is refused by name
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestExportReadsDurableEvidence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -297,8 +295,6 @@ func TestExportReadsDurableEvidence(t *testing.T) {
 //   - tool_only_target_preserved: a completion carrying only a tool call is a target and is never dropped
 //   - unsupported_media_rejected: a prompt carrying a media part is refused by name
 //   - an unknown terminal is refused rather than exported as a target
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestSFTDatasetShape(t *testing.T) {
 	ctx := context.Background()
 
@@ -413,8 +409,6 @@ func TestSFTDatasetShape(t *testing.T) {
 //   - two attempts of one bench task on one prompt pair the passing completion with the failing one, carrying the preference source and its version
 //   - different_prefix_not_paired: attempts of one task whose prompts differ are never paired
 //   - missing_preference_rejected: an attempt no annex judged carries no preference
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestDPODatasetShape(t *testing.T) {
 	ctx := context.Background()
 

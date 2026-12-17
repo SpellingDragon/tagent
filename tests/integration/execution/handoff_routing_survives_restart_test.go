@@ -42,8 +42,6 @@ func restartMailbox(t *testing.T, ctx context.Context, store *state.MemoryStore,
 // - a future notification freezes the new target and target instance the stored handoff names
 // - the attribution comes from the persisted admission material beside a foreign call frame or no frame at all
 // - a repeated transport records no second fact and no second mailbox entry
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestHandoffRoutingSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	cfg := ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir(), WriteRights: true}

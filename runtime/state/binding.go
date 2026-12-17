@@ -50,8 +50,6 @@ var (
 	ErrBindingGenerationReleased = fmt.Errorf("%w: the generation it names is already released", ErrBindingRefUnknown)
 )
 
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
-//
 // OrgPlan is the pure declaration plan one configuration change compiles to: the
 // declaration it comes from, the baseline and fingerprint that identify it, the
 // declaration-level change entries, and the next effective prompt.

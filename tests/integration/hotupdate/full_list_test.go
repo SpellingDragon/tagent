@@ -181,8 +181,6 @@ func retirementOf(ctx context.Context, run *assembly.Run, generation uint64) (ev
 //   - the retired generation is not released while that turn holds it: no retirement record exists yet
 //   - the drain releases it once the turn ends, recording exactly one retirement of exactly that generation
 //   - the new generation serves the moved tool face, and the host closes clean
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestHotReloadFullList(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

@@ -19,8 +19,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
-//
 // decodeSource decodes data as the declaration document named by the extension of
 // source: .yaml and .yml decode as YAML, .json decodes as JSON, and every other
 // extension is rejected by name. An empty document decodes to a nil tree, which the

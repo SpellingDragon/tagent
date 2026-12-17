@@ -35,8 +35,6 @@ import (
 //   - the cut is the partition sequence, so a second partition's commits never move the first partition's offset although they move the identity counter
 //   - a restart over the same store continues the partition sequence, so its checkpoint covers more than the first although identities restart at zero
 //   - a second cut files a checkpoint of its own whose cut stands behind its own fact, the watermark following the landing slots
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCheckpointOffsetNotFactSeq(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -129,8 +127,6 @@ func seqOfFact(t *testing.T, run *Run, key event.EventID) (int, int64) {
 //   - the two partitions stand at the same watermark, so a key naming the watermark alone names one fact twice and the second cut is refused as a key conflict
 //   - both cuts stay readable by their own identity, each in the partition of the owner that filed it
 //   - a restart over the same store restores the newest cut of the frozen type and files a cut past it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCheckpointKeySurvivesTheOwnerMovingToASmallerAgent(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -236,8 +232,6 @@ func TestCheckpointKeySurvivesTheOwnerMovingToASmallerAgent(t *testing.T) {
 //   - a range whose seat omits a partition takes no body of another range away
 //   - the identity read answers the cut, and the cut's own range states the partition it landed in
 //   - the restore reads the cut back by naming the partition its index entry landed in, and answers the cut it states
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRestoreReadsTheCutPastASeatThatOmitsItsPartition(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -342,8 +336,6 @@ func restateSeat(t *testing.T, ctx context.Context, root string, seat []byte) {
 //   - a stale seat of one range hides no body of the chain's own range
 //   - the identity read answers the survivor, and the chain's range states the partition it landed in
 //   - the boot hydrates the survivors from the partition its chain slot names, so the chain is rebuilt rather than refused
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRestoreHydratesSurvivorsPastASeatThatOmitsTheirPartition(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -438,8 +430,6 @@ func TestRestoreHydratesSurvivorsPastASeatThatOmitsTheirPartition(t *testing.T) 
 //   - a session cut is keyed by its content identity (owner, offset, slices), never by the owner partition beside a slot
 //   - the owner moving to a smaller agent standing at the same watermark files a session cut beside the one already filed, each stating its own content
 //   - successive framework cuts of one owner still name later slots of that partition, so no two framework cuts of one partition share a key
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionCheckpointKeysCarryContentIdentity(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -544,8 +534,6 @@ func checkpointBase() time.Time {
 //   - the refusal is the named one and names the checkpoint fact it refused
 //   - the unreadable checkpoint is the newest fact of the store: the close files a checkpoint of its own before it, so the fixture appends the corrupted one last
 //   - the boot answers no run beside the refusal (negative: a reader that skipped the unreadable checkpoint would start onto an empty state)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestBootRefusesAnUnreadableCheckpoint(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a"}
 	offset := event.CheckpointOffset{memory.PartitionIDFromName(string(addr.AgentID)): 1}
@@ -701,8 +689,6 @@ func TestCheckpointWaitsForTheQuietPointOfThePipeline(t *testing.T) {
 // TestRestoredOwedRoundIsTheFactTheChainKeeps pins the owed-input slice.
 //   - the checkpoint names the identity of each round nobody drove
 //   - the boot reads that fact back, so the rest criterion judges the driving fact it is instead of a placeholder no criterion recognises
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRestoredOwedRoundIsTheFactTheChainKeeps(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -778,8 +764,6 @@ func countingBoot(restores *int) Option {
 //   - a boot over a store holding a checkpoint hands the cut to each holder once
 //   - a boot over a store holding no checkpoint states the empty cut and hands that to each holder once as well
 //   - the run that files the checkpoint restores the empty cut it booted beside, and the run that reads it restores the very slice the checkpoint states
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestBootRestoresTheCheckpointOnce(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -932,8 +916,6 @@ func newestFoldProductKey(t *testing.T, ctx context.Context, run *Run) event.Eve
 //   - a run files no checkpoint while it only commits
 //   - the close files one behind the facts it settled
 //   - the checkpoint the close filed is the one the next boot restores
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCloseFilesTheCheckpointTheNextBootReads(t *testing.T) {
 	ctx := context.Background()
 	storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageJournal, Root: t.TempDir()})
@@ -1075,8 +1057,6 @@ func closeBarrierRun(t *testing.T, ctx context.Context, root string, probe *clos
 //   - the checkpoint the close files before its last barrier stands filed, so the error comes from that barrier and not an earlier layer
 //   - the failed close still releases the storage root and leaves the facts the commits landed under it, so the error is not a state it broke
 //   - a close beside no armed barrier answers nil and takes that same barrier, so the failure above is the armed barrier (negative)
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestCloseReportsTheActualBarrierFailure(t *testing.T) {
 	ctx := context.Background()
 
@@ -1187,8 +1167,6 @@ func (s refusingSlice) SnapshotSessionState(context.Context, event.Address) (sta
 //   - a holder that refuses to state itself fails every cut it is part of, and the filer reports the session cut it could not file at ERROR
 //   - the close answers the failure to its caller instead of reporting a close beside a checkpoint no process can read
 //   - a run whose holders state themselves closes beside no such failure (negative: the failure is the refused account, not the close)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestAFailedCheckpointSurfaces(t *testing.T) {
 	ctx := context.Background()
 	observer := &checkpointLog{}
@@ -1274,8 +1252,6 @@ func checkpointSizes(t *testing.T, ctx context.Context, run *Run) (framework, pr
 //   - a longer history states a checkpoint of the same size, so the checkpoint follows the entries a fold leaves and never the history behind them
 //   - the boot still serves the projection the full walk rebuilds, so the text left on the chain is read back
 //   - the cut of a still chain is held still, so the product a fold files is read from the active WAL and not from the history log
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTheCheckpointStaysBoundedByItsEntries(t *testing.T) {
 	staged := map[string]struct {
 		framework int
@@ -1441,8 +1417,6 @@ func checkpointOfIdentity(t *testing.T, ctx context.Context, run *Run, key event
 //   - negative: the boot reads a small fraction of the indexed chain, which a recovery that fell back to a per-site full-history scan could not
 //   - contrast: the full walk of the same chain is the measured denominator the boot is held against
 //   - consumer: the real boot entry (restoreCheckpointState → seedAnchoredReplay), never a hand-driven rebuild
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSymptomAnchorSessionBootCostFlatAcrossGenerations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1499,8 +1473,6 @@ func TestSymptomAnchorSessionBootCostFlatAcrossGenerations(t *testing.T) {
 //   - negative: the boot answers judgments no judgment fact of its ledger holds, which is the checkpoint's account rather than a replayed one
 //   - negative: a boot whose checkpoint stated no compression account answers the batch past the cut alone and never the whole one
 //   - consumer: the real boot entry over the durable root, beside TestCompressionJudgmentsSurviveTheBootCut's checkpoint-reading check of the same parity
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestSymptomAnchorCompressionJudgmentParityAfterRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1549,8 +1521,6 @@ func TestSymptomAnchorCompressionJudgmentParityAfterRestart(t *testing.T) {
 //   - positive: the checkpoint of session A states A's projection, owed inputs, compression account and delivery obligations, and names A
 //   - negative: no slice of A's checkpoint names session B or any fact of B's chain, so a cut of one session reads no state of another
 //   - consumer: Run.CheckpointSession, the entry a session context requests a cut through
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionCutStatesOnlyTheTriggeringSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1590,8 +1560,6 @@ func TestSessionCutStatesOnlyTheTriggeringSession(t *testing.T) {
 //   - consumer: Run.EachSessionFact, the cold-start read face a rebuild replays, over a run whose session cut filed a checkpoint
 //   - the cut moves the material it supersedes to the chain's history log, so a rebuild replays the tail the cut left
 //   - every fact the chain commits after the cut stands in that tail
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionCheckpointNamesTheChainWithoutEnteringIt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1650,8 +1618,6 @@ func TestSessionCheckpointNamesTheChainWithoutEnteringIt(t *testing.T) {
 //   - positive: the checkpoint of a quiet chain states the same bytes whether a chain beside it is young or long
 //   - negative: the long chain's material reaches no slice of the quiet chain's checkpoint, which a cut that read the whole account could not say
 //   - consumer: Run.CheckpointSession over a run holding two chains, one of them folded many times
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionCutReadsNoOtherSessionResidue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1716,8 +1682,6 @@ func declareObligationTargeting(t *testing.T, ctx context.Context, run *Run, own
 //   - positive: the checkpoint a target session files states the obligation declared against it, with the delivery it owes
 //   - negative: the source chain's checkpoint states no obligation of the target chain, because the account of a chain is what that chain is owed
 //   - consumer: declareObligation seats it at its landing and a boot over the checkpoint hands it back through the delivery slice restore
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestCrossSessionDeliveryObligationSurvivesTheTargetSessionCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1784,8 +1748,6 @@ func TestCrossSessionDeliveryObligationSurvivesTheTargetSessionCut(t *testing.T)
 //   - positive: the source chain's checkpoint states no obligation of the target chain, so the source cut pays nothing for it
 //   - negative: the obligation still stands owed after the source cut, so the quiet point of the chain that declared it neither states nor drops it
 //   - consumer: the account applyObligation seats at the landing, read after Run.CheckpointSession
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSourceSessionCutMissesNoTargetingObligation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1868,8 +1830,6 @@ func sessionRecoveryFixture(t *testing.T, ctx context.Context) (storage Option, 
 //   - positive: a boot over the checkpoints answers the projection the live process held for the kept chain, entry for entry
 //   - negative: the boot reads far fewer bodies than the chain holds, so the rebuild completes the state the checkpoint states instead of folding the history again
 //   - consumer: the real boot entry (restoreCheckpointState → seedAnchoredReplay) over the durable root
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSessionRecoveryReplaysOnlyItsTail(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1914,8 +1874,6 @@ func TestSessionRecoveryReplaysOnlyItsTail(t *testing.T) {
 //   - positive: the boot commits no settlement fact and sends no delivery
 //   - negative: the count of settlement facts in the store is the one the process before it left, so a rebuild that fired one settle is red
 //   - consumer: the boot entry over the durable root, beside the delivery face the account is restored through
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestReplayFiresNoSettleDuringRebuild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2095,8 +2053,6 @@ func obligationLinesOf(obligations []deliverySettlement) []string {
 //   - negative: a consumer that rebuilds its state through a reader of its own answers a different account, which the entry comparison of each of the three rejects
 //   - consumer: the real boot entry (restoreCheckpointState → seedAnchoredReplay → seedFact → StateRegistry.Reduce)
 //   - consumer: the live commit entry (commitFactChecked → StateRegistry.Reduce)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestReducerDerivesEqualAtRuntimeAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -2155,8 +2111,6 @@ func TestReducerDerivesEqualAtRuntimeAndRecovery(t *testing.T) {
 //   - positive: the cut leaves the ledger as it found it, so the checkpoint it files is the only write
 //   - negative: a cut that read its holders under a lock of the run fails the holder's proof, and one that flushed state grows the ledger
 //   - consumer: Run.Checkpoint, the cut the cadence and the close file through
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSnapshotFlushesNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2213,8 +2167,6 @@ func (s *pureReadSlice) RestoreState(context.Context, []byte) error { return nil
 //   - positive: every fact the boot folds is a fact the live process folded, and it derives the same state from it
 //   - negative: a fact the rebuild reaches that the live process never folded, and one whose derived state differs from the live state, both fail
 //   - consumer: seedFact (assembly/run.go) over StateRegistry.Reduce, driven by the real boot entry
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSeedFactReusesTheReducer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2258,8 +2210,6 @@ func TestSeedFactReusesTheReducer(t *testing.T) {
 //   - negative: a second derivation of the same fact beside the rebuild fails the count, which is what a bespoke recovery reader produces
 //   - negative: the fold of the delivery account sends nothing, so the observation duty is not driven inside the recovery
 //   - consumer: seedFact over StateRegistry.Reduce, and the delivery fold replayDeliveryFacts
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRecoveryDerivesNoSecondTime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -2317,8 +2267,6 @@ func TestRecoveryDerivesNoSecondTime(t *testing.T) {
 //   - positive: the state it reads after the boot is the state the checkpoint and the tail derive
 //   - negative: a consumer the framework named a hook for would need wiring beside the registration, which this consumer has none of
 //   - consumer: Run.RegisterStateSlice at boot, then the real boot entry that restores the checkpoint and replays the tail into it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestNewConsumerRegistersSliceOnly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2364,8 +2312,6 @@ func TestNewConsumerRegistersSliceOnly(t *testing.T) {
 //   - positive: two consumers registered under different names, one of them a name the framework itself uses, fold exactly the same facts
 //   - negative: a dispatch that routed a fact by the consumer's name would answer different sets for the two names
 //   - consumer: StateRegistry.Reduce over the live commit entry and the rebuild entry, which name no consumer
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestNoPerConsumerDispatchPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2501,8 +2447,6 @@ func seatTailNames(tail map[string]struct{}, ids []event.TaskID) map[event.TaskI
 //   - the fixture files a session checkpoint after those tasks, so a walk ending at the checkpoint type names none of them
 //   - a tail of the empty set is still non-nil, because nil is the answer of a boot that reads the whole log
 //   - consumer: tailFactKeys, the source of the tail Run.seatDurableAccount hands to DurableCommit.Seat
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestSeatTailNamesEveryTaskYoungerThanTheNewestFrameworkCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2532,8 +2476,6 @@ func TestSeatTailNamesEveryTaskYoungerThanTheNewestFrameworkCheckpoint(t *testin
 //   - the fixture files a session checkpoint after the tasks that landed past the framework checkpoint
 //   - a walk ending at that session checkpoint names none of them, and the boot seats the account as if they never committed
 //   - positive: the tail names every task behind that session checkpoint, so the stop is the framework checkpoint and not the type
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestASpellingBasedStopDropsTasksBehindASessionCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2558,8 +2500,6 @@ func TestASpellingBasedStopDropsTasksBehindASessionCheckpoint(t *testing.T) {
 //   - a root holding tasks past its checkpoint answers a tail naming them, so a tail naming none never stands beside a younger chain
 //   - a nil answer costs the boot every durable prefix key, which is the red this walk removes
 //   - the set a cut leaves also carries the keys its own commit landed, so the anchors judge the task face and never the length
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestAnEmptyNonNilTailMustNotSeatZeroYoungTasks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2668,8 +2608,6 @@ func markerValue(t *testing.T, ctx context.Context, tier *ledger.Tier, marker st
 //   - a quiet point that names no filed cut answers nil, so a cut that refused after taking its position bounds no account
 //   - the fixture drops the quiet point of a filed cut whose slices stay in the root, so the whole log is the only place the account stands
 //   - each cut states a quiet point of its own and no later cut rewrites the one an earlier cut stated
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestQuietMarkerBoundsTheTailToTheWindow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -2810,8 +2748,6 @@ func TestQuietMarkerBoundsTheTailToTheWindow(t *testing.T) {
 //   - that record is the increment a boot reads by identity: the run that wrote it stopped before any later checkpoint could cover it
 //   - positive: the booted mailbox seats that notification, routed to the address the record froze, and the durable load reached it by the identity of its task
 //   - negative of the order: an account seated after the mailbox restore seats nothing there, which is the work item a restart silently loses
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestBootSeatsTheMailboxAfterTheDurableAccount(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2950,8 +2886,6 @@ func tailWalkTier(t *testing.T, ctx context.Context, covered, tail, beside int) 
 //   - the checkpoint the tail region holds stays out as a fact to fold
 //   - a chain without a cut of its own answers its whole chain: a fact of another partition's chain answers the same walk however far the covered chain's cut stands
 //   - consumer: Host.replayDeliveryFacts folds the delivery account through this walk, so a boot of a long-lived store costs the obligations in flight
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestTailWalkAnswersEachChainPastItsOwnCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -3097,8 +3031,6 @@ func retryFoldedOutputLeavesTheRangeAlone(t *testing.T, ctx context.Context, run
 }
 
 // TestRetryLeavesPresentedRangeAtTheLatestRound keeps successful consumers unchanged when an older fact is retried.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRetryLeavesPresentedRangeAtTheLatestRound(t *testing.T) {
 	t.Run("folded", func(t *testing.T) {
 		ctx := context.Background()
@@ -3151,8 +3083,6 @@ func TestRetryLeavesPresentedRangeAtTheLatestRound(t *testing.T) {
 //   - negative: a judgment resting on what the projection retains answers the retried identity as newly carried
 //   - negative: that reopens the closed round and mints the same fold twice
 //   - consumer: the live commit entry (CommitToSession → commitFactChecked → StateRegistry.Reduce → projectionStateSlice.Reduce)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRetryOfFoldedOutputDoesNotReopenTheRound(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "retry-folded-range"}
@@ -3168,8 +3098,6 @@ func TestRetryOfFoldedOutputDoesNotReopenTheRound(t *testing.T) {
 //   - positive: the retry leaves the presented range, the sequence and the filed products as the boot rebuilt them
 //   - negative: a retry the tier answers as already present and the fold answers as newly carried states the material the chain folded away a second time
 //   - consumer: the real boot entry (Assemble → seedAnchoredReplay → StateRegistry.Reduce) beside the live commit entry, over one durable root
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRestartRetryOfFoldedOutputKeepsThePresentedRange(t *testing.T) {
 	ctx := context.Background()
 	storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()})
@@ -3283,8 +3211,6 @@ func retryFactOf(identity string, addr event.Address) event.Event {
 //   - positive: a restart resumes from the cut that landed
 //   - negative: a cut that covers a fact no consumer applied leaves that fact with no replay path, which the boot's derived set rejects
 //   - consumer: the real boot entry (restoreCheckpointState → seedAnchoredReplay → StateRegistry.Reduce) and the live commit entry
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestConsumerBehindTheChainSurvivesARestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -3375,8 +3301,6 @@ func TestConsumerBehindTheChainSurvivesARestart(t *testing.T) {
 // - two consumers refusing two facts refuse the whole cut, by the identity of both and the name of both slices
 // - a fact landing beside the refused ones changes nothing, and settling one identity leaves the other refusing
 // - the same identity committed again folds the fact it names, files no second record, and lets the cut be filed
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCutRefusesToCoverAnUnappliedFact(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -3466,8 +3390,6 @@ func TestCutRefusesToCoverAnUnappliedFact(t *testing.T) {
 // - the cut of a chain the fact is not of is refused too: the framework guesses no chain a refusal belongs to
 //   - the same identity committed again clears the refusal, and every session cut files
 //   - the slice of the chain beside it states that chain's facts and never the refused one
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCutNeverCoversAnUnappliedFact(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -3524,8 +3446,6 @@ func TestCutNeverCoversAnUnappliedFact(t *testing.T) {
 // TestAnchorRebuildFoldsTheRangeNoCheckpointVouches pins the seam read an anchor may bound.
 // - a covered fact no checkpoint vouches still folds into the state seam, while the projection keeps the anchor's fold
 // - a consumer refusing that covered fact refuses the rebuild by name, so the obligation survives the restart
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestAnchorRebuildFoldsTheRangeNoCheckpointVouches(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-anchor-seam"}
@@ -3675,8 +3595,6 @@ func anchorOrderChain(t *testing.T, ctx context.Context, addr event.Address, tag
 // - negative: a consumer whose obligation states any order but the commit order refuses the rebuild by name (TestAnchoredRecoveryRefusesAnOutOfOrderObligation)
 // - consumer: the real boot entry (Assemble → restoreCheckpointState → seedAnchoredReplay → seedFact → StateRegistry.Reduce)
 // - consumer: the live commit entry (commitFactChecked → StateRegistry.Reduce)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestAnchoredRecoveryPreservesCommitOrderAcrossSurvivors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -3764,8 +3682,6 @@ func TestAnchoredRecoveryPreservesCommitOrderAcrossSurvivors(t *testing.T) {
 // TestAnchoredRecoveryRefusesAnOutOfOrderObligation pins that a rebuild refuses a reordered chain by name.
 // - negative: a consumer whose obligation states the covered range before the survivors it states refuses the boot, naming the fact and the fact it stands before
 // - consumer: the real boot entry (Assemble → restoreCheckpointState → seedAnchoredReplay → seedFact → StateRegistry.Reduce)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestAnchoredRecoveryRefusesAnOutOfOrderObligation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -3819,8 +3735,6 @@ func TestAnchoredRecoveryRefusesAnOutOfOrderObligation(t *testing.T) {
 // - the cut attempted beside the refusal is refused by name, so no cut states a position past the fact
 // - the same identity committed again folds it into the consumer that refused it and files no second record
 // - the restart that reads the cut holds what that consumer derived, through the same reducer the live commit runs
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRestartResumesTheObligationTheConsumerFailed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -3948,8 +3862,6 @@ func (s *owedSlice) settle() {
 //   - positive: the disposer refuses by name with the count, the registry keeps that very holder, the restart hands both obligations back to that name
 //   - negative: a disposer that deletes the holder answers no refusal and states the obligations nowhere, which the count, the kept name and the payload each reject
 //   - consumer: Run.RegisterStateSlice's disposer, Run.Checkpoint and the real boot entry
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestUnmountKeepsTheOwedItemsOfItsSlice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -4078,8 +3990,6 @@ func sliceContainsName(names []string, name string) bool {
 //   - positive: the boot is refused by name, naming the slice the checkpoint states and no holder mounts
 //   - negative: a boot that starts beside the unmounted slice reads work it does not hold, and reports the missing holder as nothing
 //   - consumer: the Host boot entry and Run.RegisterStateSlice
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestPendingSliceIsRefusedByName(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -4368,8 +4278,6 @@ func seatOfTask(seats []state.WorkSeat, taskID event.TaskID) (state.WorkSeat, bo
 //   - cut_before_the_receipt: the boot writes the one receipt the stopped process never wrote
 //   - redelivery_after_the_receipt: the receipt the cut states nowhere answers the redelivery, so the boot owes the notification nothing
 //   - consumer: the real settle pump over the mailbox account the boot restored, reading the settle fact through Run.CommittedEvent
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 func TestRedeliveredNoticeAfterRestartSettlesOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -4673,8 +4581,6 @@ func bootRefusalCost(t *testing.T, ctx context.Context, storage Option, recorder
 //   - the boundary read costs one point read per survivor the restore path names, paid before the caller knows whether the range above the boundary is empty
 //   - the steady boot folds nothing past the cut and still pays those point reads
 //   - the survivors the chain never held answer no read, so the cost follows the survivors a payload names and no phantom key pays for them
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCheckpointRefusalCostAcrossSessions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
@@ -4985,8 +4891,6 @@ func (s *cutHoldSlice) release() {
 //   - the boot of a root holding that cut restores the account the same slice and tail name, so the task whose record landed inside the window is not lost
 //   - a covered task is seated beside it, one it does not cover is read back from the chain it committed, and the boot seats the notification that account owes
 //   - the control settles one more task past the cut, so its record lands after the checkpoint fact and the boot that seats it reads what landed past the cut
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestTaskSnapshotReplaysInterleavedCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -5558,8 +5462,6 @@ func assertRecoveryRestored(t *testing.T, ctx context.Context, boot *Run, slot r
 //   - every case reads the same five state families: the facts and their own texts, the task account and its owed notification
 //   - the receipt one delivered notification left, the obligations still owed, and the routing they froze
 //   - consumer: the real Assemble entry over a durable root, never a hand-driven seed (TestAnchoredBootMatchesFullBoot is the algorithm contrast alone)
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestRecoveryEntriesPreserveStateAndObligations(t *testing.T) {
 	base := time.Date(2026, 11, 22, 9, 0, 0, 0, time.UTC)
 

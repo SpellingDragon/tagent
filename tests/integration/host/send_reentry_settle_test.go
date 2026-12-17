@@ -17,7 +17,6 @@ import (
 // - positive: the new round settles into a notice of its own, carried under the four-part identity of that round beside the material it produced
 // - negative (old_round_notice_not_merged): the notice of the new round is a fact of its own, so the notice of the round before keeps its own identity and body
 // - consumer: the follow-up turn of the new round is driven once, so the initiator's later turns read the notification one time
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestReactivatedSettleFiresOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

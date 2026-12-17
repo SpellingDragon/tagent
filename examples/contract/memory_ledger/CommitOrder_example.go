@@ -49,8 +49,6 @@ var _ ledger.CommitOrder = (*committedLog)(nil)
 // ExampleCommitOrder walks the records five commits landed: it names each key once at
 // its newest commit from the newest record to the oldest, skips the key whose newest
 // commit deleted it, and ends a second walk where the visit answers false.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func ExampleCommitOrder() {
 	ctx := context.Background()
 	log := &committedLog{records: []commitRecord{

@@ -31,7 +31,6 @@ import (
 // - the digest renders deterministically and bounded out of the one pass the tick read, spending no model call
 // - the fired input is a source=meditation external input consumed by the agent's own loop session and observable on the fact chain
 // - every anchor here ticks outside the min gap of the fact it reads, so the activity gate leaves the scope and watermark faces their subject
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestReflectionScopeAndWatermark(t *testing.T) {
 	t.Run("an observation face outside the read scope is refused by name", func(t *testing.T) {
 		scope, err := meditation.ResolveObservationScope("agent-a", []string{"agent-b", "agent-z", "agent-y"}, []string{"agent-a", "agent-b"})

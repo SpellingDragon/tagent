@@ -7,8 +7,6 @@
 // - three kinds, one dimension: one question per kind enters the same reading and the same count
 // - a question its owner dropped leaves the snapshot and enters Follow as the delete of its identity
 // - a port beside no attention face refuses the dimension by name and keeps answering the six dimensions beside it
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 package inspection
 
 import (
@@ -65,8 +63,6 @@ func (plainPort) Sites(context.Context) ([]query.SiteReading, error) { return ni
 func (plainPort) Tasks(context.Context) ([]query.TaskReading, error) { return nil, nil }
 
 // TestAttentionInventoryDimension proves the ObjectAttention dimension answers the three kinds of question, follows one out, and refuses itself by name.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestAttentionInventoryDimension(t *testing.T) {
 	ctx := context.Background()
 	scope := query.AuthorizationScope{Agents: []event.AgentID{"assistant"}}

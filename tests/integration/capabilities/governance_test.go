@@ -33,7 +33,6 @@ import (
 // - a failed channel delivery never blocks the gate: the request stays answerable through the other entry
 // - the ruling runs exactly once per call and consumes the risk grade without a second risk face
 // - the refusal facts are the native call's own: same CallID, same tool, same arguments
-// 契约: docs/wiki/agent/governance-enforcement.md#enforcement-modes
 func TestGovernanceBeforeExecution(t *testing.T) {
 	t.Run("warn records and exposes a rule violation without blocking the execution", func(t *testing.T) {
 		rig := newGovRig(t, govConfig{mode: governance.EnforcementWarn, grade: plugin.RiskMedium, tool: "delete_file", rules: []governance.RiskRule{govDeleteRule()}})

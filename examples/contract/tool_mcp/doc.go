@@ -4,6 +4,4 @@
 //
 // One file per interface, each a minimal implementation beside the Example function that
 // drives it.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
 package mcpexample

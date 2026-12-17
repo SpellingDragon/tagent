@@ -18,7 +18,6 @@ import (
 // - The durable write point of one capture: the single writer the queue drains into, the seal that writer confirms and the capture state a restarted reader reads back.
 // - The writer reports what reached storage and never what was merely handed to it: a file digest covers the bytes on disk, a sync result is the writer's own, and an existing file is never deleted or rotated to make room for new data.
 // - A capture without a writer seal is read back partial with its reason, and the counts of such a capture are unknown rather than zero: missing evidence is never reported as an intact account.
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 const SealFileName = "seal.json"
 
 // MaxOpenFilesCap is the hard cap on the files one writer holds open: a bound

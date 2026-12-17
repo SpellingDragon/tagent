@@ -19,8 +19,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
-//
 // factPrefix, specPrefix, consumePrefix, attemptPrefix and rejectPrefix locate
 // the five durable record kinds the commit keeps on one log: the commit facts,
 // the admission material of their tasks, the receipt of each logical

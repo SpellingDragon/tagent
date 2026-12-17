@@ -5,8 +5,6 @@
 // folding the material again. The first anchor is the producer alone: a host
 // that mounts no consumer reads every judgment and gets no product, and no
 // error either.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package host
 
 import (
@@ -308,8 +306,6 @@ func (f *foldFace) FileCompressRequest(_ context.Context, _ event.Address, reque
 //   - the producer files one compress request per product the fold would mint
 //   - the producer folds nothing itself: the projection stands exactly as it stood
 //   - no consumer is mounted, so no product is filed and the observation answers no error
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressRequestIsFiledWithoutExecution(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -355,8 +351,6 @@ func TestCompressRequestIsFiledWithoutExecution(t *testing.T) {
 //   - every synthetic entry of the projection is answered by a product fact, so no stage mints a product of its own
 //   - one request answers exactly one product, and a later commit files no second one
 //   - the window after the later commits is what this anchor judges: a fold that re-summarizes earlier products releases the facts behind it
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressPipelineJudgesThenExecutes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -475,8 +469,6 @@ func TestCompressPipelineJudgesThenExecutes(t *testing.T) {
 //   - the restart files no judgment and no product: the fold form is read, never re-derived
 //   - both claims are read from the chain, not the window: the resident ledger holds only the band the projection presents
 //   - the next real request names the restored product by key, which stands for the first turn, and carries none of the raw detail the product consumed
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressProductRestoresAfterRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

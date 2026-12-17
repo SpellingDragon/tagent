@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-//
 // The presented-ticket reading of the history anchors: a projected entry reaches
 // the model with the ticket of the fact it was minted from in front of its
 // material, so a check that reads the material peels the ticket off and a check

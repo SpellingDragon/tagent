@@ -25,8 +25,6 @@ import (
 //   - the turn that began under the entry before the move still delivers through the outbound face: it keeps the view it was admitted under
 //   - the next turn at the entry the generation now declares is the user turn and delivers through the outbound face
 //   - a turn at the entry before the move is headless: it runs and delivers nothing, so the user port follows the entry the generation declares
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestReloadMovesTheEntryAgent(t *testing.T) {
 	viewAnchorEnv(t)
 	provider := newScriptedProvider(t)
@@ -168,8 +166,6 @@ func TestReloadMovesTheEntryAgent(t *testing.T) {
 //   - the reload publishes the added agent as a new generation and files the one organization agents change, owned by the added agent
 //   - the address the generation added answers a real turn on the model the document names for it, so the consumer mounts it on first use
 //   - the lease the publication mounted for the added agent serves a later model move: the next turn at that address runs on the installed version
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestReloadAddsAnAgentThatServesItsFirstTurn(t *testing.T) {
 	viewAnchorEnv(t)
 	provider := newScriptedProvider(t)

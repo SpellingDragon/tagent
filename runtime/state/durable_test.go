@@ -60,8 +60,6 @@ func TestTasksRestoreFromTheirSourceSession(t *testing.T) {
 //   - an agent-only, a session-only and an absent source are each refused by name
 //   - no key is staged for a refused declaration, so the log holds no material a boot could slice into a guessed session
 //   - consumer: DurableCommit.Declare, the write the registry admission runs before it commits an admission
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestDeclareRefusesADeclarationWithoutASource(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -167,8 +165,6 @@ func steadyTaskRead(t *testing.T, ctx context.Context, cfg ledger.StorageConfig,
 //   - mutation: guessing the source by walking every session WAL binds the read to every session and pays a value of each
 //   - the 20-session root then costs five times the 4-session one
 //   - consumer: DurableCommit.Records, the read the registry lookup and the boot fold name a task by
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestTaskLookupDoesNotScanEverySession(t *testing.T) {
 	ctx := context.Background()
 	const wide, narrow = 20, 4
@@ -332,8 +328,6 @@ func (b *boundReadLog) Get(ctx context.Context, key string) ([]byte, bool, error
 //   - positive: an index entry naming a session that states nothing of the task is stale, and the read repairs it from the declaration the scan finds
 //   - mutation: a repair that writes no entry, or a second read that scans anyway, makes the second read pay the scan the index exists to spare
 //   - consumer: DurableCommit.Records, the read the registry lookup and the boot fold name a task by
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestTaskSourceIndexSurvivesHalfFailure(t *testing.T) {
 	ctx := context.Background()
 	taskID := event.TaskID("task-half-failure")
@@ -451,7 +445,6 @@ func (l *refusingIndexLog) refusedIndex() bool {
 // - a second commit over the same log revives the facts and every delivery as pending again
 // - the admission material is declared once and never replaced by other content
 // - an acceptance of a notification the commit owes nothing for is refused by name
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDurableFactChainInvariants(t *testing.T) {
 	ctx := context.Background()
 	taskID := event.TaskID("task-1")
@@ -657,7 +650,6 @@ func TestDurableFactChainInvariants(t *testing.T) {
 // - an instance another instance replaced keeps refusing input while its accepted entries stay readable
 // - the consumption position stops before the first unfinished entry and absorbs nothing behind it
 // - claim, settlement and acceptance each move only from their own predecessor state
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestMailboxSnapshotInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -799,7 +791,6 @@ func TestMailboxSnapshotInvariants(t *testing.T) {
 // TestMovementCoversTheMailbox pins the mailbox account's own sequence beside the store it writes.
 // - an accepted entry, a completed consumption and the refusal a closed target answers each advance it
 // - a judgment reads that account's own sequence instead of a mechanism kept beside it
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestMovementCoversTheMailbox(t *testing.T) {
 	ctx := context.Background()
 
@@ -850,7 +841,6 @@ func TestMovementCoversTheMailbox(t *testing.T) {
 // TestRoutingIsNotARefusal pins that a route the mailbox cannot open names routing and never an answer its target gave.
 // - an unestablished address and a retired instance answer as themselves, and no rejection is recorded for a notification nobody refused
 // - a routing failure wrapped as a refusal writes a feedback fact the target never authored
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRoutingIsNotARefusal(t *testing.T) {
 	ctx := context.Background()
 	store := invariantStore(t)
@@ -1205,8 +1195,6 @@ func (l *invariantFactLog) refuseGet(err error) {
 // - a refused declaration reports the undeclared outcome at ERROR
 // - an unreadable log reports the failed load at ERROR and answers no commit
 // - a failing logger changes no outcome: the bypass drops the line and keeps the refusal
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDurableCommitFailureObservation(t *testing.T) {
 	ctx := context.Background()
 	taskID := event.TaskID("task-1")
@@ -1428,7 +1416,6 @@ func (l *countingFactLog) writes() int {
 // - a repeated record of the same content stages no second pair
 // - a refused write confirms no attempt and reports the failure of the log
 // - a mailbox beside no durable account answers from its own bookkeeping alone, and refuses a notice without identity
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSettleAttemptRecordInvariants(t *testing.T) {
 	ctx := context.Background()
 	notice := task.Notice{TaskID: "task-1", Round: 1, Kind: task.NoticeSettled, Seq: 0,
@@ -1538,8 +1525,6 @@ func TestSettleAttemptRecordInvariants(t *testing.T) {
 //   - positive: an attempt record the log holds decodes back as the terminal the turn landed, read by the notification identity a seated task never touched
 //   - negative: bytes the reader cannot decode are reported by name beside no answer, so the pump never reads "no attempt" where the record exists
 //   - negative: a read the log refused is reported by name beside no answer
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestUnreadableAttemptRefusesTheDriveByIdentity(t *testing.T) {
 	ctx := context.Background()
 	notice := task.Notice{TaskID: "task-unreadable", Round: 1, Kind: task.NoticeSettled, Seq: 0,
@@ -1622,8 +1607,6 @@ func TestUnreadableAttemptRefusesTheDriveByIdentity(t *testing.T) {
 //   - positive: a notification the account holds no receipt for is seated by the restore beside its frozen routing
 //   - negative: a scan the log refused fails the restore by name and seats nothing
 //   - so a receipt the reader could not reach is never folded into "not settled" and handed to the follow-up turn the account already closed
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestUnreadableReceiptFailsTheRestoreByName(t *testing.T) {
 	ctx := context.Background()
 	notice := task.Notice{TaskID: "task-restored-receipt", Round: 1, Kind: task.NoticeSettled, Seq: 0,
@@ -1720,8 +1703,6 @@ func (l *receiptReadLog) readsSince(mark readMark) ([]string, []string) {
 //   - negative: no read of the receipt families is a scan, so the read never costs the pairs beside the key
 //   - positive: the receipt read stays outside the load's prefix measurement, which states what a whole-family read costs
 //   - consumer: the mailbox restore folds a payload through the commit the boot opened (MailboxState.RestoreState)
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestReceiptReadIsTheOneKeyItNames(t *testing.T) {
 	ctx := context.Background()
 	notice := task.Notice{TaskID: "task-one-key", Round: 1, Kind: task.NoticeSettled, Seq: 0,
@@ -1761,7 +1742,6 @@ func TestReceiptReadIsTheOneKeyItNames(t *testing.T) {
 // - a terminal the log already consumed re-enters at the round after it reached
 // - a terminal notice still owed re-enters at the same round, never rewound
 // - a reactivation whose round never settled consumes the round it opened
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestRestoredTaskRoundHighWater(t *testing.T) {
 	ctx := context.Background()
 	const taskID = event.TaskID("task-round-water")
@@ -1906,7 +1886,6 @@ func (roundOwners) OwnerOf(_ context.Context, _ event.AgentID, target event.Agen
 // TestLoadScanCounts pins the five per-prefix read measurements of one load.
 // - a load that reaches the end reports exactly five entries in scan order
 // - each entry carries its own key count and byte total from the real writes
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestLoadScanCounts(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2082,8 +2061,6 @@ func seedCommit(t *testing.T, ctx context.Context, log durable.FactLog, taskID e
 // TestSeedCarriesEverySpecField pins the seed against task.Spec itself.
 // - every exported field holds a non-zero value, so a 0 == 0 comparison cannot hide one
 // - a field added to task.Spec later fails here until it is seeded
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestSeedCarriesEverySpecField(t *testing.T) {
 	spec := seededSpec("every")
 	value := reflect.ValueOf(spec)
@@ -2115,8 +2092,6 @@ var ErrBarrierRefused = errors.New("state: the injected barrier did not complete
 // TestDurableCommitBarrier pins the commit barrier on the journal tier.
 // - a commit behind a completed barrier survives a reopen of the same tier: the task fact, its spec and its owed notification all read back
 // - a barrier that did not complete reports CommitUncertain and stores nothing the next commit reads
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestDurableCommitBarrier(t *testing.T) {
 	ctx := context.Background()
 
@@ -2211,8 +2186,6 @@ func statedPayloadOf(t *testing.T, ctx context.Context, account task.SettleAccou
 // TestDurableLoadReadsTheTaskSlice pins the read a boot pays for a task its checkpoint covers.
 //   - positive: the seated account equals the loaded one in the tables a recovery reads — revisions, facts, owed notices, receipts — with no prefix read
 //   - negative of the read: the same commit seated from no entry reads the five prefixes whole, so a zero read is the slice and never an empty log
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestDurableLoadReadsTheTaskSlice(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2262,8 +2235,6 @@ func TestDurableLoadReadsTheTaskSlice(t *testing.T) {
 }
 
 // TestDurableLoadRefusesAMismatchedReceiptIdentity pins the checkpoint a boot refuses to seat: a receipt stated under another task.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestDurableLoadRefusesAMismatchedReceiptIdentity(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2363,8 +2334,6 @@ func seedThreeNoticeTask(t *testing.T, ctx context.Context, log durable.FactLog,
 //   - positive: the account owes the unfinished notice by identity while the mailbox position stops before the hole
 //   - negative: a maximum settled sequence number drops the hole, so a prefix watermark is not an owed set
 //   - consumer: AcceptNotice/Claim/Consume on the mailbox beside the checkpoint seat of the same account
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestOwedSetKeepsTheHoleWhenLaterNoticesComplete(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2439,8 +2408,6 @@ func TestOwedSetKeepsTheHoleWhenLaterNoticesComplete(t *testing.T) {
 //   - positive: the whole-log load, the checkpoint seat and the read of one task by its identity answer the same four faces
 //   - negative: the covered seat reads no prefix while the identity read reads the five, so a zero read is the slice
 //   - consumer: DurableCommit.ReceiptsOf/Outbox/Facts/Revision as a boot and the mailbox read them
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestSeatedAccountAgreesWithIdentityRead(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2492,8 +2459,6 @@ func TestSeatedAccountAgreesWithIdentityRead(t *testing.T) {
 //   - positive: the slice names a covered task and the tail names a young one, and the account holds both
 //   - negative: a task neither source names is absent from TaskIDs while its receipts stay readable by identity
 //   - consumer: DurableCommit.TaskIDs as the boot and the chain restore read the effective set
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestEffectiveTaskSetIsTheStatedAccountPlusTheTail(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2682,8 +2647,6 @@ func staleMailboxPayload(t *testing.T, owed ...task.Envelope) []byte {
 //   - positive: the terminal a follow-up turn landed reads back the same way, so a restart closes the entry beside it instead of driving a second turn
 //   - negative: a notification the log holds neither a receipt nor an attempt for stays owed
 //   - consumer: the mailbox restore folds a stale payload through settled, and MemoryStore.Attempt reads the turn through attemptOf
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestUnloadedSettledReceiptStaysSettled(t *testing.T) {
 	ctx := context.Background()
 	fixture := finishOneUnloadedTask(t, ctx)
@@ -2729,8 +2692,6 @@ func TestUnloadedSettledReceiptStaysSettled(t *testing.T) {
 // TestUnloadedOwedReceiptRemainsOwed pins the negative of the identity read: a notification nobody consumed stays owed.
 //   - positive: the notification no receipt and no attempt answers reads as owed, and the restored mailbox seats it beside its frozen routing
 //   - negative: the identity read is not a second account, so the task it answers for stays out of the seated receipts
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestUnloadedOwedReceiptRemainsOwed(t *testing.T) {
 	ctx := context.Background()
 	fixture := finishOneUnloadedTask(t, ctx)
@@ -2766,8 +2727,6 @@ func TestUnloadedOwedReceiptRemainsOwed(t *testing.T) {
 //   - positive: the stored fact is answered, no second fact lands and no delivery state advances
 //   - negative: other content under the same identity is refused by name
 //   - consumer: DurableCommit.Commit as the stable instruction key of a delegated round reaches it
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestRepeatCommitOfAStoredMutationReowsNothing(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2802,8 +2761,6 @@ func TestRepeatCommitOfAStoredMutationReowsNothing(t *testing.T) {
 //   - positive: a mutation naming a notice the account already consumed opens no second obligation
 //   - negative: the recovery seat of the same records owes the smaller set, so the two paths must agree
 //   - consumer: DurableCommit.Commit on the live path and DurableCommit.Seat on the recovery path
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestRuntimeCommitMustNotReoweAConsumedNotice(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -2949,8 +2906,6 @@ func settledAccountPair(t *testing.T, ctx context.Context, log durable.FactLog) 
 //   - positive: every task of the runtime account, the whole-log load, the checkpoint seat and the identity read answers its own three receipt families
 //   - negative: a task the account never seated answers no receipt, so an indexed answer is the task's receipts and never a neighbour's
 //   - consumer: ReceiptsOf as StateSettleAccount states the account of every task a checkpoint covers
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestReceiptsOfAnswersTheReceiptsOfOneTask(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()
@@ -3065,8 +3020,6 @@ func bestReceiptsOfCost(commit *DurableCommit, taskID event.TaskID) time.Duratio
 //   - positive: one task's answer costs the same whether the account holds two tasks or 128 times as many
 //   - negative: the whole-table read grows with the account, so the bound fails on the answer it replaced
 //   - consumer: ReceiptsOf inside StateSettleAccount, once per task a checkpoint covers
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestReceiptsOfCostsOnlyItsOwnTask(t *testing.T) {
 	const perTask = 64
 	small := seatedManyTaskAccount(t, 2, perTask)
@@ -3116,8 +3069,6 @@ func bestReceiptsOfNaiveCost(commit *DurableCommit, taskID event.TaskID) time.Du
 //   - the read it pays is that one task's families, so the record stays on the chain instead of being carried by every checkpoint
 //   - the history enumeration names the task the account does not hold, which is the read a caller asking for the whole history pays
 //   - negative: an entry stating a settle account the task never held is refused by name, so the seat states no receipt it cannot answer
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestSeatStatesTheOpenWorkAndReadsAFinishedTaskBackByIdentity(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()

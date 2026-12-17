@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
-//
 // The model dimension vocabulary of a configuration change: the metadata keys a
 // config_change fact of the model dimension carries — the version the move
 // starts from, the version it asks for and the result the producer states — and

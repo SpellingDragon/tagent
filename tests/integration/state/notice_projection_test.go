@@ -44,7 +44,6 @@ func noticeFactOf(invocationID event.InvocationID, notice task.Notice, at time.T
 // - a notice fact committed under the stable identity of its notification enters the projection exactly once, with its text intact
 // - a retried commit of one notification appends no second fact, and another content under that identity is refused by name
 // - the identity prefix of one range selects its own notices alone, so a nested range name joins no neighbour's report
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestNoticeFactsSurviveTheChainRebuild(t *testing.T) {
 	ctx := context.Background()
 	first := task.Notice{TaskID: "task-notice-1", Round: 2, Kind: task.NoticeProgress, Seq: 0, Event: "fact-notice-1"}

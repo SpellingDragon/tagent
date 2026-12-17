@@ -27,8 +27,6 @@ var _ query.ReadingSource = oneShotSource{}
 
 // ExampleReadingSource freezes one reading and reports that the pages of that revision
 // describe the same content beside the position of the source they were read from.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func ExampleReadingSource() {
 	ctx := context.Background()
 	source := oneShotSource{order: []query.ObjectRef{

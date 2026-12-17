@@ -38,8 +38,6 @@ var _ meditation.WatermarkGate = (*heldWatermark)(nil)
 
 // ExampleWatermarkGate reads the watermark, advances it past a consumed turn and reports
 // that a gate without an established watermark stays closed.
-//
-// 契约: docs/wiki/evolution/evolution-architecture.md#evidence-window
 func ExampleWatermarkGate() {
 	ctx := context.Background()
 	gate := &heldWatermark{known: true, moment: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}

@@ -10,8 +10,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // ErrAttentionUnwired and the attention dimension beside it: the dimension is
 // projected from an attention read face the port may wire beside its three
 // readings, and a port that wires none answers the dimension by name instead of

@@ -22,7 +22,6 @@ import (
 // - a dedup or a refused admission withdraws only its own pre-registration and leaves existing obligations untouched
 // - the terminal is reported only after the obligations clear
 // - a multi-level notification locates the owner that issued its own call, and a repeated transport records no second fact
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegationCompletion(t *testing.T) {
 	t.Run("a delegated chain binds the initiating generation and keeps each owner's view apart", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

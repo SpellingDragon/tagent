@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
-//
 // config_watch.go 是宿主进程的配置监视器：源文件是编辑面，链是账本，所以监视器
 // 只回答“内容变了吗”，不回答“mtime 变了吗”。它以内容哈希轮询（默认 500ms），
 // 变化在防抖窗口（默认 1s）内只触发一次 Host.Reload；Reload 是唯一发布入口的

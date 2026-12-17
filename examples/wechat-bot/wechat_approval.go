@@ -1,8 +1,6 @@
 // wechat_approval.go 是微信审批面：审批请求经微信下发、审批裁决按白名单解析，
 // 以及把治理策略适配到宿主每一次调用的准入席位。审批的传输是微信语义，裁决语义
 // 仍由核心的治理策略决定，应用侧只做接线。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (

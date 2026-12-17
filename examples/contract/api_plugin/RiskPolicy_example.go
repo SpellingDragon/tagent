@@ -44,8 +44,6 @@ var (
 // ExamplePort_riskPolicy drives the two faces of the risk port beside each other: one
 // element grades a call and renders the ruling over that grade, and a pass that carries
 // no grade is ruled as an ordinary mutating call instead of passing ungraded.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 func ExamplePort_riskPolicy() {
 	element := sizeAndRuling{}
 	pipeline, err := plugin.NewFlow([]plugin.Instance{element})

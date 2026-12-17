@@ -47,8 +47,6 @@ var _ spec.Backend = (*filedPlan)(nil)
 // on: a refused archive is a Result carrying its hint, an operation outside the closed
 // set is a named error that reaches no backend work, and the workspace root is the
 // backend's own storage fact rather than a deployment setting.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func ExampleBackend() {
 	ctx := context.Background()
 	backend := &filedPlan{root: "plans"}

@@ -54,8 +54,6 @@ var _ cli.HostBridge = (*convertingBridge)(nil)
 // ExampleHostBridge hands one inbound message in, reports the receipt of one outbound
 // delivery and resolves one held call; a decision that names no approval identity is
 // refused by name.
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#inbound-intake
 func ExampleHostBridge() {
 	ctx := context.Background()
 	bridge := &convertingBridge{}

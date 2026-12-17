@@ -108,8 +108,6 @@ func timeStampKey(base time.Time, addr event.Address, turn, position int) string
 // TestLandedSeqRidesTheWalk pins the restart landing sequence.
 // - the single rebuild walk answers the last slot every partition committed
 // - the map equals an independent newest-first read of the store
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestLandedSeqRidesTheWalk(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -150,8 +148,6 @@ func TestLandedSeqRidesTheWalk(t *testing.T) {
 // - the saving anchors: TestDefaultBootRebuildsFromTheAnchor, TestSymptomAnchorSessionBootCostFlatAcrossGenerations
 // - the index answers the same landed slots as the full walk
 // - the checkpoint filer ends before the walk that arms it, so the chain the two reads compare stands still
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAnchoredRebuildEqualsFullWalk(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -209,8 +205,6 @@ func TestAnchoredRebuildEqualsFullWalk(t *testing.T) {
 // - an index reporting no frozen event type finds no anchor by key spelling
 // - the rebuild falls back to the full walk of every chain
 // - a chain the framework checkpoint states is rebuilt from it, so the recovered chains sit beside the ones the checkpoint covered
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAnchorRefusesBlankType(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -242,8 +236,6 @@ func TestAnchorRefusesBlankType(t *testing.T) {
 // TestAnchorUnreadablePayloadFallsBack pins the corrupt-anchor rule.
 // - a product whose survivor payload cannot be decoded is refused by name
 // - the chain is rebuilt from every committed fact, not invented material
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAnchorUnreadablePayloadFallsBack(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -350,8 +342,6 @@ func corruptAnchorEvent(addr event.Address) event.Event {
 // - a compression mechanism fact carries an internal summary as recovery metadata
 // - the query face refuses it by frozen type, so it never reaches the model view
 // - a business fact still lands with its own text and type
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestMechanismFactsStayOutOfTheQueryFace(t *testing.T) {
 	for _, typ := range []string{event.CompressProductType, event.CompressRequestType} {
 		evt := event.Event{
@@ -384,8 +374,6 @@ func TestMechanismFactsStayOutOfTheQueryFace(t *testing.T) {
 // TestNeverFoldedSessionFallsBack pins the no-anchor rule.
 // - a chain whose window never folds mints no product and finds no anchor
 // - the rebuild replays every committed fact and equals the full walk
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestNeverFoldedSessionFallsBack(t *testing.T) {
 	ctx := context.Background()
 	provider := &snapshotTestModel{answer: func(*model.Request) *model.Response {
@@ -440,8 +428,6 @@ func TestNeverFoldedSessionFallsBack(t *testing.T) {
 // - facts committed after the newest anchor are replayed in commit order
 // - the anchored projection still equals the full walk field by field
 // - facts land through commitOnly, which skips the fold observer
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAnchoredRebuildReplaysTheTail(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -503,8 +489,6 @@ func TestAnchoredRebuildReplaysTheTail(t *testing.T) {
 // TestAnchoredRebuildKeepsAgentChainsApart pins the ChainKey isolation rule.
 // - two agents that share one session id are rebuilt as two chains
 // - the anchored seeds match the full walk key for key
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAnchoredRebuildKeepsAgentChainsApart(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -549,8 +533,6 @@ func TestAnchoredRebuildKeepsAgentChainsApart(t *testing.T) {
 // - a fresh run seeded from the same tier answers the same projection
 // - the anchored ledger holds only the survivors and the tail, not the full chain
 // - two fresh runs share one in-process tier: one full walk, one anchored
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAnchoredRebuildOnAFreshRun(t *testing.T) {
 	ctx := context.Background()
 	provider := &snapshotTestModel{answer: func(*model.Request) *model.Response {
@@ -615,8 +597,6 @@ func TestAnchoredRebuildOnAFreshRun(t *testing.T) {
 }
 
 // TestFullReplayUsesCommitOrder pins partition sequence over event timestamps.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestFullReplayUsesCommitOrder(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -649,8 +629,6 @@ func TestFullReplayUsesCommitOrder(t *testing.T) {
 //   - interleaved partitions commit in an order partition/window/sequence cannot express
 //   - the bodies remain readable through the identity locator
 //   - reversing EachIndexNewestFirst gives the exact stream order, and the session read answers the same
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestEachSessionFactUsesIndexCommitOrder(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -758,8 +736,6 @@ func TestEachSessionFactUsesIndexCommitOrder(t *testing.T) {
 //   - the seat states partition 10 alone beside committed entries the index files under partition 20, so the seat-wide identity read answers absence
 //   - the full walk reads each body at the partition its index entry named, and answers the true commit order rather than a missing body
 //   - every body it answers is the one its own commit landed
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestEachSessionFactReadsAPartitionTheSeatUnderstates(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -860,8 +836,6 @@ func TestEachSessionFactReadsAPartitionTheSeatUnderstates(t *testing.T) {
 // TestAnchoredRebuildKeepsTheInterleavedFact pins the snapshot rule.
 // - an interleaved event lands between the snapshot and the product commit
 // - the rebuild replays it instead of silently losing it
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAnchoredRebuildKeepsTheInterleavedFact(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -954,8 +928,6 @@ func TestAnchoredRebuildKeepsTheInterleavedFact(t *testing.T) {
 // TestMechanismFactNeverMapsToARequest pins the projection seam rule.
 // - a compress.product fact carrying message content is refused by frozen type
 // - a business fact carrying the same content still maps
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestMechanismFactNeverMapsToARequest(t *testing.T) {
 	for _, typ := range []string{event.CompressProductType, event.CompressRequestType} {
 		evt := event.Event{
@@ -1054,8 +1026,6 @@ func engineOverRoot(t *testing.T, root string) (*faultyEngine, ledger.StorageCon
 }
 
 // TestBootDoesNotReadOriginalShards pins boot isolation from original bodies.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestBootDoesNotReadOriginalShards(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1084,8 +1054,6 @@ func TestBootDoesNotReadOriginalShards(t *testing.T) {
 //   - a second assembly over the same root reads the chain back
 //   - The projection the reopened run serves is the projection a full walk of the same chain rebuilds, entry for entry
 //   - nothing the fold summarised is dropped by the replay the boot runs
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestBootOverJournalTier(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1140,8 +1108,6 @@ func TestBootOverJournalTier(t *testing.T) {
 // - positive: the notification a stopped process left owed in the durable account is seated in the mailbox of the assembled run
 // - the boot read no checkpoint, so the restore is the empty cut rather than a filed one
 // - negative: skipping the framework restore of the empty cut leaves the owed obligation unseated
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestYoungLogBootRestoresTheOwedMailboxThroughTheSlice(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1199,8 +1165,6 @@ func TestYoungLogBootRestoresTheOwedMailboxThroughTheSlice(t *testing.T) {
 //   - so the two paths of one store cannot disagree about one missing body
 //   - the branch the walk takes is the one a derived index publishes fewer entries than the commit order names
 //   - today the load publishes every entry, so the walk reaches it only through a store that answers no body for the named fact, which is what this test drives
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestReplayRefNamesAMissingBody(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1369,8 +1333,6 @@ func toolReceiptOf(messages []model.Message) string {
 //   - the call they allow executes once
 //   - a refusing Governor refuses the call before execution and short-circuits later governors: the tool runs zero times, the model reads the reason and rule
 //   - consumer: the public Assemble entry, the Run.Invoke turn it serves, the admission wrapper every registered tool goes through
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestGovernorDeclaredInThePipelineRulesTheCall(t *testing.T) {
 	t.Run("the declared governors rule the call in pipeline order", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -1499,8 +1461,6 @@ func (g *observationPortRuler) ruled() []plugin.CallPass {
 //   - positive: the governor declaring call->ruling in the same pipeline rules that call instead, once, and the call executes once
 //   - the instance is published in the agent's pipeline, so the zero rulings are the port's and not a contribution that never landed
 //   - consumer: the public Assemble entry, the Run.Invoke turn it serves, the admission wrapper every registered tool goes through
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestGovernorDeclaredOnAnotherPortDoesNotRule(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1554,8 +1514,6 @@ func namesOfInstances(instances []plugin.Instance) []string {
 }
 
 // TestMemoryTierWithoutContextWindowIsRefused pins the positive window declaration.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
 func TestMemoryTierWithoutContextWindowIsRefused(t *testing.T) {
 	decl := &config.Declaration{Agents: []config.AgentSpec{{ID: "user", Memory: config.MemorySpec{Type: "localfile", Path: t.TempDir()}}}}
 	if _, err := MemoryPlanOf(decl, "", ""); !errors.Is(err, ErrMemoryDeclaration) {

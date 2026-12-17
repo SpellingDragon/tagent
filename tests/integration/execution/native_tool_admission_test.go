@@ -19,7 +19,6 @@ import (
 // - an approval response resolves the hold it was issued for, and a mismatched identity or digest is refused by name
 // - a refusal executes nothing and carries its named paired result beside one native tool error
 // - a background result travels back through its own notification and never as a second response of the call
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
 func TestNativeToolAdmission(t *testing.T) {
 	t.Run("a fast tool keeps its obligation until the target answers", func(t *testing.T) {
 		rig := newTestRig()

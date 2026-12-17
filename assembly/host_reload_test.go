@@ -16,8 +16,6 @@ import (
 )
 
 // TestConfigChangesOfJudgesTheDeclarationDimensions pins the configuration dimension of each declaration move.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestConfigChangesOfJudgesTheDeclarationDimensions(t *testing.T) {
 	entryMove := configChangesOf(
 		diffDeclaration("user", diffAgent("user"), diffAgent("worker")),

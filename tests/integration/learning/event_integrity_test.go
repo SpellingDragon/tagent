@@ -45,7 +45,6 @@ const (
 // - a turn that never happened writes no record
 // - the offline export correlates samples with the seeded facts and attempts without inventing a reward or dropping an unrated turn
 // - Boot's capture is read by the public export API after a real turn, and the sealed manifest accounts every attempt the export consumed
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestEventIntegrityCapture(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "integrity-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

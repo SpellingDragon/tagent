@@ -36,8 +36,6 @@ var _ task.Commit = (*commitLog)(nil)
 
 // ExampleCommit stores one transition with its notification, reports a repeated mutation
 // identity with the same content as committed and refuses one that carries other content.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func ExampleCommit() {
 	ctx := context.Background()
 	log := &commitLog{}

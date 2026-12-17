@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // The diagnostic visibility face of the host: the unified runtime reading beside
 // the reflection, training and observation faces, each opened by the switch the
 // host was started with. Every section reads the owner that already holds the

@@ -19,8 +19,6 @@ type effectiveConfigReporter interface {
 //   - the provider receives exactly those filled parameters
 //   - a parameter the request names keeps its value while the rest is filled
 //   - a parameter neither side declares stays absent, and a spec that declares none adds no wrapper at all
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestEffectiveGenerationConfig(t *testing.T) {
 	temperature, thinking, effort, outputLimit := 0.3, true, "high", 8000
 	wrapped := withHostModelParams(&snapshotTestModel{}, config.AgentSpec{

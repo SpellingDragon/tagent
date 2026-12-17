@@ -28,8 +28,6 @@ import (
 // - one settled result therefore never leaves two copies of the follow-up answer
 // - either shape delivers the follow-up answer exactly once: the settlement answer, never the request count, is the measure
 // - a receipt round the user turn answers beside the follow-up is delivered beside, not instead of, the follow-up
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestSettledNoticeDrivesFollowUpTurn(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -236,8 +234,6 @@ func TestSettledNoticeDrivesFollowUpTurn(t *testing.T) {
 // - an ordinary user fact fires no follow-up turn
 // - a terminal settle with no settle lineage, the loop's own backflow shape, fires nothing
 // - the provider and the sender see no second request and no second body
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestSettleDriverIgnoresNonTerminalFacts(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

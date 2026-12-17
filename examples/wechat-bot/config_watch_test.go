@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
-//
 // 监视器的三个判据：内容变化（而非 mtime）防抖后只触发一次 Reload；坏配置的
 // Reload 被拒后进程与运行中绑定都继续服务，修好后的内容还能再触发一次。
 package main
@@ -79,8 +77,6 @@ func waitWatch(t *testing.T, what string, condition func() bool) {
 // TestWatcherFileChangeReloads pins the poll-by-content reload: a changed file reloads once after the debounce window.
 // - the settled content is reloaded once, not once per poll
 // - a touch alone reloads nothing
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 func TestWatcherFileChangeReloads(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "tagent.yaml")
@@ -116,8 +112,6 @@ func TestWatcherFileChangeReloads(t *testing.T) {
 }
 
 // TestWatcherIgnoresMtimeOnlyTouch pins the read surface: a touch that keeps the content reloads nothing.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 func TestWatcherIgnoresMtimeOnlyTouch(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "tagent.yaml")
@@ -148,8 +142,6 @@ func TestWatcherIgnoresMtimeOnlyTouch(t *testing.T) {
 // TestWatcherBadYamlKeepsRunningBinding pins the failure boundary of a broken source.
 // - the running binding stays at its generation
 // - the watcher keeps watching and the repaired content publishes the next generation
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 func TestWatcherBadYamlKeepsRunningBinding(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

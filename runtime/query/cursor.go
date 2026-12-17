@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // Cursor minting and binding: the opaque continuation token is minted beside
 // the bounded read that produced it and checked against every read it is later
 // presented with. The token carries its binding inside itself and exposes

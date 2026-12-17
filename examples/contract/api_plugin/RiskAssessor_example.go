@@ -36,8 +36,6 @@ var (
 // ExampleRiskAssessor grades one call through the Before pass: the pass reports the
 // strongest grade its risk faces rendered, and the pre-execution ruling reads that grade
 // instead of running a second risk face.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 func ExampleRiskAssessor() {
 	pipeline, err := plugin.NewFlow([]plugin.Instance{argumentSize{}})
 	if err != nil {

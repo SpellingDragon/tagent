@@ -1,7 +1,5 @@
 // Package agentexample shows the final round chain the budget planner reads and
 // files through.
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 package agentexample
 
 import (

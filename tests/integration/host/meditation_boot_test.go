@@ -17,7 +17,6 @@ import (
 // TestHostBootWiresTheMeditationDriver boots a host whose meditation session carries the one cross-session communication tool, then closes it.
 // - the boot accepts the document and the run serves an empty active-session set
 // - Close stops the driver and returns no error
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestHostBootWiresTheMeditationDriver(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -46,7 +45,6 @@ func TestHostBootWiresTheMeditationDriver(t *testing.T) {
 // TestHostBootRefusesMeditationWhiteListWithoutSend checks the refusal of a reflection declaring a deliver_to white list beside no communication tool.
 // - a white list beside no tool at all is refused by name
 // - a white list beside a tool that is not the communication tool is refused the same way
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestHostBootRefusesMeditationWhiteListWithoutSend(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

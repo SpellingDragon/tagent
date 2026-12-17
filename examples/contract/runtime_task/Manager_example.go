@@ -76,8 +76,6 @@ var _ task.Manager = (*taskManager)(nil)
 // ExampleManager admits one task, reports the obligation the admission opened, hands the
 // task's future notifications to another instance and flushes them while the obligation is
 // still open.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#detach-suppression
 func ExampleManager() {
 	ctx := context.Background()
 	manager := &taskManager{}

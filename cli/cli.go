@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // Package cli is the host shell beside the composition root: the thin command
 // shell (invoke/query/start) over one assembled run, and the host face a host
 // process drives that run through. The shell sits above package tagent and never

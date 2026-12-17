@@ -62,8 +62,6 @@ var _ durable.FactLog = (*stagedLog)(nil)
 // them all in full and completes the barrier before anything is reported durable. The
 // range each write belongs to is the caller's statement, so a fact of the framework's
 // global fold is staged under durable.Framework() instead.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func ExampleFactLog() {
 	ctx := context.Background()
 	log := &stagedLog{}

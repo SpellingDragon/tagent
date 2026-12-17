@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
-//
 // The storm-propagation anchor: one injection, two shapes, the same verdict on
 // the baseline that fell over. The victim's storm propagated because a single
 // model response could issue six thousand calls and because every input (and
@@ -67,8 +65,6 @@ const (
 //   - a_response_over_the_cap_waits_as_one_batch：K=64 下 500 调用整批挂审批，短窗零执行、审批簿恰 1 项、请求文件 1 份；批准后 500 次派发恰一次。
 //   - an_approved_storm_leaves_a_bounded_chain_increment：批准路径链增量 = 1 决策 + 500 结果（受理数），无 500×2 降级回灌。
 //   - a_twenty_input_storm_rides_one_segment：一段在飞请求期间 20 条输入一起落地 → 模型请求 ≤8，且至少一条请求读到两条风暴输入。
-//
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestStormPropagationFuse(t *testing.T) {
 	t.Run("a_response_over_the_cap_waits_as_one_batch", func(t *testing.T) {
 		fuseLimits(t, agent.FuseLimits{CallCap: stormFuseCap})

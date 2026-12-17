@@ -42,8 +42,6 @@ var (
 // ExampleGovernor renders the ruling of two calls: the allow ruling runs with no trace
 // duty, and the recorded ruling runs beside its audit record. A hold rendered here stays
 // a wait, never a denial.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 func ExampleGovernor() {
 	ctx := context.Background()
 	pipeline, err := plugin.NewFlow([]plugin.Instance{allowReads{}})

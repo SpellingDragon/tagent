@@ -49,8 +49,6 @@ func (a *unsettledAccount) at(context.Context) uint64 { return a.seq }
 // ExampleUnsettledSource reads one rest criterion at the commit sequence the
 // account stands at: the account answers at rest while it holds nothing open and
 // names the one task it still holds once the work is admitted.
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func ExampleUnsettledSource() {
 	ctx := context.Background()
 	account := &unsettledAccount{seq: 1}

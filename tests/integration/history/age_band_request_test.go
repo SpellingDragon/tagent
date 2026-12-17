@@ -115,8 +115,6 @@ func ageBandRequest(t *testing.T, run *assembly.Run, provider *replayModel, inpu
 //   - the fold settles once no segment outside the recent window carries process detail
 //   - the settled projection reads as one history summary leading the request, stated by the one-line reads and the keys of the folded products
 //   - the raw text of the folded bands never reaches the request, and the newest turn stays whole in front of the input
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestAgeBandsReachTheRequest(t *testing.T) {
 	ctx := context.Background()
 	var facts []replay.ChainFact
@@ -225,8 +223,6 @@ func TestAgeBandsReachTheRequest(t *testing.T) {
 // TestAgeFoldUnderThresholdLeavesTheRequestAsItStands pins the negative side of the consumer.
 //   - a projection inside the volume threshold reaches the request as it stood
 //   - the raw process detail of the newest turn stays in place
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestAgeFoldUnderThresholdLeavesTheRequestAsItStands(t *testing.T) {
 	ctx := context.Background()
 	var facts []replay.ChainFact

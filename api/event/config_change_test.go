@@ -9,8 +9,6 @@ import (
 )
 
 // TestConfigChangeIsAFact pins the configuration change family's identity and the event it commits as.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestConfigChangeIsAFact(t *testing.T) {
 	t.Run("a change answers its identity and its frozen type", func(t *testing.T) {
 		change := event.ConfigChangeFor("user", event.ConfigChangeDimensionPrompt, 7, "agent user prompt source changed: [boot.md] -> [next.md]")
@@ -75,8 +73,6 @@ func TestConfigChangeIsAFact(t *testing.T) {
 }
 
 // TestConfigChangeKeepsItsFiveFieldShape pins the five exported fields and the unexported model payload of the fact.
-//
-// 契约: docs/FACT-VOCABULARY.md#fact-category
 func TestConfigChangeKeepsItsFiveFieldShape(t *testing.T) {
 	typ := reflect.TypeOf(event.ConfigChange{})
 	exported := make([]string, 0, 5)
@@ -102,8 +98,6 @@ func TestConfigChangeKeepsItsFiveFieldShape(t *testing.T) {
 }
 
 // TestConfigChangeModelCarriesTheMove pins the model dimension payload and the model replacement metadata.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestConfigChangeModelCarriesTheMove(t *testing.T) {
 	base := event.ConfigChangeModelFor("user", 4, "model-a", "model-b", event.ModelReplacementResultRequested)
 	if base.Dimension != event.ConfigChangeDimensionModel || base.Generation != 4 {

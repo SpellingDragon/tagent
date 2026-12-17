@@ -15,7 +15,6 @@ import (
 // - a credential that does not match answers the same refusal, the class an ops probe reports as AUTH_FAIL rather than healthy
 // - a face beside no configured credential admits the loopback peer only, so the tokenless deployment keeps the probe it polls
 // - the refused class turns healthy beside the credential, so the refusal names a credential failure rather than a dead face
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestHealthzContract(t *testing.T) {
 	const credential = "healthz-contract-credential"
 

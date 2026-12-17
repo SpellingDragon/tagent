@@ -24,8 +24,6 @@ import (
 // - skill_search answers the deployment's skill repository for real
 // - read_file answers the file inside the declared read root for real
 // - the model stage consumes both results in its second decision
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestKnowledgeDelegationRunsTheKnowledgeSurface(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

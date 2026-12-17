@@ -19,8 +19,6 @@ import (
 // TestMeditationDeliversNothingWithoutModelCall fires a reflection pass whose model never calls the communication tool and finds the target chain unchanged:
 // - the fired pass reaches a terminal beside no cross-session call
 // - the target session keeps exactly the facts its user turn committed
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditationDeliversNothingWithoutModelCall(t *testing.T) {
 	rig := newMeditationRig(t, 0, func(*model.Request) *model.Response {
 		return entryFinalTurn("noted")
@@ -47,8 +45,6 @@ func TestMeditationDeliversNothingWithoutModelCall(t *testing.T) {
 }
 
 // TestSummaryStampNoNovelty pins the loop-prevention rule: a summary the meditation lineage delivered never reads as novel material.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestSummaryStampNoNovelty(t *testing.T) {
 	var policy meditation.NoveltyPolicy
 	summary := event.Event{

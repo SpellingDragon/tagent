@@ -6,8 +6,6 @@
 // The journey asserts on what the user received, in order: the first turn
 // answers beside the admission, and the settled result arrives after the
 // delegated turn settles, with no second user input.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 package journey
 
 import (
@@ -25,8 +23,6 @@ import (
 // - the delegated turn is held open, and no settled result is delivered while it still runs
 // - releasing the delegated turn lets it settle, and the user receives the follow-up answer
 // - the follow-up request reads the terminal notice, and that material carries the worker body
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 func TestJourneySettledResultReachesUser(t *testing.T) {
 	const (
 		firstAnswer  = "accepted: the worker is on it"

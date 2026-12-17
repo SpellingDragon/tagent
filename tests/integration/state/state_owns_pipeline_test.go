@@ -84,7 +84,6 @@ func (p *stubPlugin) Material() plugin.Material {
 // - a prepared plan borrows exactly the binding the state owner holds, with the model, tools and plugin pipeline of one generation in the published order
 // - a candidate that stops midway releases its acquired leases in reverse order and once each, leaving the shared faces and the live bindings untouched
 // - a request keeps the generation it borrowed until it releases the handle while a later borrow takes the newer generation
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestStateOwnsPipeline(t *testing.T) {
 	t.Run("a prepared plan borrows the binding the state owner holds", func(t *testing.T) {
 		ctx := context.Background()

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // The host document dialect one Boot call decodes and the assembly it spells: the
 // declared agents, their prompts, tools and providers, and the model each agent
 // samples through. The document is the host's own reading of the shared declaration
@@ -455,8 +453,6 @@ func (d *hostDocument) face(ctx context.Context, id string, recallPort *RecallPo
 // declaration the core reads. The generation-scoped consumers of the host read
 // the spec of the generation they build here, so one builder never answers for
 // another document.
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 type GenHostSpec struct {
 	// Document is the host document the generation was read from: the tool
 	// declarations, skill roots, read roots and file faces the generation's
@@ -653,8 +649,6 @@ const hostFaceConsumerName = "host-face"
 // It rebuilds that face from the document the candidate generation was loaded
 // from, composes it over the shared models, and answers the composed natives of
 // the generation to the publication path.
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 type hostFaces struct {
 	specs      *genHostSpecs
 	models     *hostModels
@@ -1044,8 +1038,6 @@ const hostAPIEndpointEnv = "TAGENT_API_ENDPOINT"
 //
 // - The host dialect of this process is the one its source file states: the sections the shared declaration does not carry — the skill roots, the read root, the tool declarations, the request timeout, the risk table and the observation face — are read from the file beside whichever declaration the chain takes into service, so a restart that adopts the chain still serves the deployment's own dialect.
 // - An adopted generation rebuilds every generation-scoped consumer of its declaration: the adoption drives the same registry the publication path drives, so a restart beside an agreeing chain serves the consumers the document names — the tool face, the execution instance, the memory read namespaces, the reflection loop, the governance rules and the observation face — instead of the models alone, and the exclusive resources those consumers acquired retire with that generation.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func reconcileBootConfig(ctx context.Context, run *Run, configPath string, doc *hostDocument, decl *config.Declaration, agents map[event.AgentID]NativeAgent, specs *genHostSpecs, faces *hostFaces) error {
 	if run == nil || decl == nil {
 		return fmt.Errorf("tagent: the startup reconciliation carries no run or declaration")
@@ -1144,8 +1136,6 @@ func reconcileBootConfig(ctx context.Context, run *Run, configPath string, doc *
 // put their faces back and release what they acquired. A boot assembled beside no
 // face source composes the adopted generation over the natives it was handed, the
 // same construction its first publication reads.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func adoptBootGeneration(ctx context.Context, run *Run, decl *config.Declaration, agents map[event.AgentID]NativeAgent, faces GenerationFaces, record state.PublicationRecord, dialectKey string) error {
 	gen := state.Generation(record.Generation)
 	built, err := run.genRegistry.Build(ctx, decl, gen)
@@ -1268,7 +1258,6 @@ func derefInt(p *int) int {
 
 // telemetryFaceConsumerName and its siblings are the registration names the host's own consumers take on the generation-scoped registry: the observation face, the governance rules, the merged memory declaration and the reflection loop.
 // - Each answers the builder of its per-generation instance and mounts through the one registry the assembly drives, so a reload that moves one of them takes effect as a new generation instead of waiting for a restart.
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 const (
 	telemetryFaceConsumerName  = "telemetry"
 	governanceFaceConsumerName = "governance"
@@ -1332,8 +1321,6 @@ type telemetryFace struct {
 // face: the log observer a document declares, or the layered SDK observer its
 // OTel switch starts. It rebuilds that face for every candidate generation from
 // the observation section that generation is published under.
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 //
 //   - The observer beside the pipelines it started is process-private and dies with the generation: the face a candidate installed is closed when the generation that superseded it retires, and a refused candidate closes the face it built and puts the one in effect back.
 //   - The section is compared before anything is built, so a generation that moves nothing reuses the observer in effect instead of opening a second pipeline beside it.
@@ -1458,8 +1445,6 @@ type governanceFace struct {
 // this host. It reopens that table for every candidate generation, so a reload
 // that moves the rules takes effect without a restart.
 //
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
-//
 // - The risk table is compared before anything is opened, so a generation that moves nothing keeps the policy in effect instead of opening a second one beside it.
 // - A candidate that moves the table opens the policy of its own generation before its bindings are prepared, so every call of the new generation is ruled by the rules that generation declared.
 type hostGovernanceFaces struct {
@@ -1555,8 +1540,6 @@ func (f *hostGovernanceFaces) buildGeneration(_ context.Context, decl *config.De
 // for every candidate generation, so the memory section a generation declares is
 // judged against the declarations beside it instead of the ones the process
 // booted at.
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 //
 //   - The store itself is the durable chain this process opened: a candidate naming another tier is refused by the field an operator searches for, because no generation reopens a chain under a second root (design Q3). The generations a boot takes into service are judged the same way, so a restart that adopts the recorded generation serves the store it opened.
 //   - The engine binding is opened from the source document of this process and no generation rebuilds it, so a candidate offered once the process serves is refused by the field an operator searches for when it names another engine. The generations the boot itself takes into service run over that binding instead of being judged by it: the recorded generation a restart adopts carries the ledger's own declaration, and the source declaration published beside it is the one the binding was opened from.
@@ -1662,8 +1645,6 @@ func sameMemoryTier(opened, next *MemoryPlan, judgeEngine bool) bool {
 // hostMeditationFaces is the generation-scoped consumer of the host's reflection
 // loop: it resolves the meditation section of every candidate generation and
 // mounts the reflection beside its driver over the run faces the port bound.
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 //
 //   - The loop is process-private and dies with the generation: the driver a candidate installed is stopped when the generation that superseded it retires, and a refused candidate puts the loop in effect back and stops the driver it built.
 //   - The rhythm is a floor and the watermark the loop consumed stands in the anchor record under the storage root, so a rebuilt loop starts from the watermark the chain holds and a generation switch never re-fires a reflection already consumed.

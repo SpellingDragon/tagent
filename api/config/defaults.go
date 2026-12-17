@@ -1,7 +1,5 @@
 package config
 
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-//
 // applyDefaults fills in the fields the declaration surface gives a default
 // semantics to. It runs after decoding and before fingerprinting, so equivalent
 // documents that spell a default out and documents that omit it normalize onto

@@ -32,7 +32,6 @@ func scenarioReduce(t *testing.T, responses ...*model.Response) model.Outcome {
 // - a closed capture refuses further admission beside a drain that wrote what it admitted
 // - a capture without a seal never claims to be complete
 // - no tokenizer capability is claimed where none was verified
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestScenario09CaptureFidelityAndSeal(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S09")

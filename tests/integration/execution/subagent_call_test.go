@@ -25,7 +25,6 @@ import (
 // - the call answers with the admission receipt while the delegated turn is still held
 // - the terminal notification lands on the address that issued the call, under the task identity of the receipt
 // - the invocation that issued the call reads its receipt, then the settlement, and only then decides again
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestSubagentCallAdmitsTask(t *testing.T) {
 	t.Run("the receipt returns while the delegated turn is still held", func(t *testing.T) {
 		issuer := event.Address{AgentID: "agent-caller", SessionID: "session-caller"}

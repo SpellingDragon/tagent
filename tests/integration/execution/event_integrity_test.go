@@ -36,7 +36,6 @@ import (
 // - both shapes read the notice once, so the follow-up step of the script is optional
 // - the decision that read the notice answers it, and the consumer delivers that segment's answer to the address the notice was accepted on
 // - both shapes are one reply delivered once, so the check reads the body the endpoint served to that very request instead of naming which one
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestEventIntegrityNoticeIdentity(t *testing.T) {
 	t.Run("tool_and_subagent_notice_reaches_original_invocation", runNoticeReachesOriginalInvocation)
 	t.Run("duplicate_delivery", runDuplicateNoticeDelivery)
@@ -1711,7 +1710,6 @@ func eventIntegrityAwaitEnvelope(t *testing.T, delivered <-chan task.Envelope) t
 // - a restarted host takes a running session over instead of opening it twice
 // - the final output of an exited run stays readable through the model's own tool call
 // - two subtests keep frozen names from the old follow-up path while asserting silence; renaming needs the archived graph updated with it
-// 契约: docs/wiki/agent/task-lifecycle.md#ttl-reclaim
 func TestEventIntegrityExecStateEvents(t *testing.T) {
 	if !tagentexec.IsTmuxAvailable() {
 		t.Skip("tmux is not available on this runner")

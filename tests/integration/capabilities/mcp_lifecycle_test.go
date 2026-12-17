@@ -36,7 +36,6 @@ import (
 // - an inner call failure names the server and tool and carries the target input schema
 // - one broken server does not block the others and the refresh failure is named
 // - an in-flight call keeps its connection across a removal and the shutdown releases everything exactly once
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
 func TestMCPProtocolLifecycle(t *testing.T) {
 	t.Run("the connector brings one native tool set up and runtime registration is visible without a rebuild", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

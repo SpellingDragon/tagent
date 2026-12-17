@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
-//
 // The mailbox state slice: the notifications the mailbox still owes a delivery
 // for, as the framework checkpoint carries them. The slice is the size of the
 // work still owed, never of the work the process already delivered, so a boot

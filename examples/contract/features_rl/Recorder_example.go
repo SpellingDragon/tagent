@@ -46,8 +46,6 @@ var _ rl.Recorder = (*versionedRecorder)(nil)
 // ExampleRecorder writes one episode, one decision and one attempt at the points they
 // originate, and reports an attempt that names no decision as an error rather than dropping
 // it.
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 func ExampleRecorder() {
 	ctx := context.Background()
 	recorder := &versionedRecorder{}

@@ -1,8 +1,6 @@
 // J4 is the hot-reload journey: the supervisor rewrites the declared model and
 // posts the reload endpoint the host face serves on loopback, and the next turn
 // is served by the model the rewrite named.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 package journey
 
 import (
@@ -31,8 +29,6 @@ type journeyReloadAnswer struct {
 // - the first turn is served by the model the boot document named
 // - the endpoint answers the judged move from the boot version to the rewritten one
 // - the next turn's request carries the new model name the provider saw
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 func TestJourneyReloadSwapsModel(t *testing.T) {
 	const (
 		session      = "session-journey-reload"

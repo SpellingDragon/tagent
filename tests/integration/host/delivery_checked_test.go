@@ -20,8 +20,6 @@ import (
 //   - positive: the commit under a cancelled context answers the refusal by name
 //   - negative: the hold stays in the review table, no refusal fact lands, and the same decision resolves beside a live context
 //   - consumer: the review entry point answers the caller, instead of a log line beside a success
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliveryStateCommitFailure(t *testing.T) {
 	provider := newScriptedProvider(t)
 	provider.answer = func(int) string { return scriptedAnswerOf(heldReviewBody) }
@@ -75,8 +73,6 @@ func TestDeliveryStateCommitFailure(t *testing.T) {
 //   - positive: the receipt failure answers the landed delivery by name
 //   - negative: the obligation stays owed, and the tolerated single extra copy is the only redelivery
 //   - consumer: an approval driven through the host face, not a sender called directly
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestApproveDeliveryReceiptFailure(t *testing.T) {
 	provider := newScriptedProvider(t)
 	provider.answer = func(int) string { return scriptedAnswerOf(heldReviewBody) }

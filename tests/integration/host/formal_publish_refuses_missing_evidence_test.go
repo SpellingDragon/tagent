@@ -73,8 +73,6 @@ func (p *evidencePolicy) restore() {
 //   - beside a check that answers no disposition the formal publish is refused the same way, since silence is missing evidence and never a passing disposition
 //   - every refusal keeps the publication in effect and the configured account exactly as they were
 //   - the candidate every refusal stopped takes the next generation as one fresh change once the required checks carry dispositions
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestFormalPublishRefusesMissingEvidence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

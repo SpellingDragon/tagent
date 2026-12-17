@@ -15,7 +15,6 @@ import (
 // - the close reads the obligations of the task it admitted and offers the notice beside the envelope that was committed for it
 // - the delivered envelope keeps the notice key and the fact identity the committed outbox froze, and the acceptance settles the obligation
 // - the close records no second task fact: the committed chain and the task status stay exactly as the close read them
-// 契约: docs/EXTENSIONS.md#consumer-protocol
 func TestSecondWaveConsumersShareTheProtocol(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

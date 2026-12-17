@@ -10,8 +10,6 @@ import (
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
-//
 // ErrSkillReadMissing and ErrToolSetClosed are the named failures of the tool-resource face of the
 // effective binding: the registration records of the native tools the composition root registered —
 // which tool, of which native family, read from which source — beside the skill load state those

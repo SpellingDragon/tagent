@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
-//
 // The strength anchor of the cross-source batch: the existing cross-source anchor
 // reads a request that carries both inputs, which one decision reading the material
 // of one source and the history of the other can satisfy. This anchor measures the
@@ -134,8 +132,6 @@ func batchStrengthDrive(t *testing.T) *batchStrengthScene {
 // - negative batch_never_mixes_responsibility: the batched decision answers under the segment's own range
 // - negative batch_never_mixes_responsibility: its answer leaves once, to the session the two sources share
 // - consumer: Host.Invoke over a host booted from a real document, read back from the requests served and the run's own chain
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestCrossSourceBatchStrength(t *testing.T) {
 	scene := batchStrengthDrive(t)
 	sources := batchStrengthSources()

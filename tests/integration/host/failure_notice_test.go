@@ -4,7 +4,6 @@
 // leaves one payload-free fact behind. The reverse boundaries are pinned beside
 // it: a success delivers its answer and no failure text, a host/protocol error
 // is never read as a model failure, and a cancelled turn stays silent.
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package host
 
 import (
@@ -185,8 +184,6 @@ func failureActionsOf(sender *deliverySender, marker string) []deliveryAction {
 // - the raw cause reaches the user exactly once, bounded, beside no fixed wording
 // - the fact carries no model payload and drives no turn
 // - a success, a cancelled turn and a host error all stay silent
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestFailureNotice(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

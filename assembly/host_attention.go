@@ -13,8 +13,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // hostReading is the run's read port beside the attention read face: the three
 // readings of the diagnostic read together with the attention questions the
 // owners still hold as questions, so the projection gathers its ObjectAttention
@@ -31,8 +29,6 @@ import (
 // MUST 只对链上真实存在的问题读链；notice 与 summary 的在场是读时推导，不得补造 question 或 clearance 事实
 // MUST 在排空未完成时保留全部在场：work-end 清除以排空后的状态为唯一判据
 // MUST NOT 改写任何 owner 的事实、相位或开关：本题面只读
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 type hostReading struct {
 	runReading
 	approvals *approval.ApprovalManager

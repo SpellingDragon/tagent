@@ -25,8 +25,6 @@ import (
 //   - a prompt file rewritten between two invocations enters the next request's messages at once
 //   - the rewrite takes effect with no reload and no structural generation in between
 //   - a declaration that names no file face carries no file tool: the authorization is the declaration
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestFileChangesReachNextRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -349,8 +347,6 @@ func TestNativeToolFamiliesAdmitted(t *testing.T) {
 //   - the folded projection follows the prefix in its replay order, each entry under the frozen event-type role table
 //   - the invocation's own input closes the request, so no fifth part sits between them
 //   - every callable face the binding carries sits on the request's tool field, not among the messages
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestProjectedContextKeepsItsFixedLayout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

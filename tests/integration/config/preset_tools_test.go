@@ -42,7 +42,6 @@ const (
 // - the knowledge, recall and call_subagent references assemble into the three tool instances the model sees
 // - the knowledge search answers the declared source through the tRPC knowledge tool
 // - the recall answers through the run's own memory retrieval face over the committed store
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestPresetToolsAssemble(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

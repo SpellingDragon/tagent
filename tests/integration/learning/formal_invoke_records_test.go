@@ -97,8 +97,6 @@ func formalInvoke(t *testing.T, ctx context.Context, run *assembly.Run, invocati
 //   - the episode identity a drive was handed rides the attempt and is never written as a record of its own
 //   - an invocation whose input names no episode admits no episode onto its attempt and never guesses one
 //   - a record write the pipeline refused is counted in the explicit recording-loss account of the run
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 func TestFormalInvokeProducesTrainingRecords(t *testing.T) {
 	t.Run("the formal invoke produces one replayable attempt per decision", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

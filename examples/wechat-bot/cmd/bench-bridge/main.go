@@ -1,4 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 package main
 
 import (

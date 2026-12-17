@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
-//
 // The failure cause chain of the two reload paths: a structural change that is
 // refused or fails keeps the chain of the causes it rests on — the source file,
 // the normalized line within it and the named reason beside it — so the

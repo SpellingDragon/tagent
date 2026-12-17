@@ -16,8 +16,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 )
 
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
-//
 // Capture is the request-boundary observation port through which one model
 // request is remembered: it fixes the view a request actually runs on, admits the
 // attempts observed for it under a bound, and seals what it holds with a manifest.

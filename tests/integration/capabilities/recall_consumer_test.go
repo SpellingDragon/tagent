@@ -20,7 +20,6 @@ import (
 // - failure: hybrid without a vector leg answers byte-identical to keyword_only and the vector-only strategy is refused by name
 // - failure: one event key keeps its higher-window version
 // - restart: the read face replays an identical sequence on a fresh instance over the same records
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestRecallConsumer(t *testing.T) {
 	ctx := context.Background()
 

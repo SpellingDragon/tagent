@@ -17,7 +17,6 @@ var postAt = time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 // - two judgments over the same evidence render byte-identical reports
 // - neither run moves the evidence window the consumption opened
 // - each run records one evaluation event carrying the same verdict and summary
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestPosteriorJudgmentIsDeterministic(t *testing.T) {
 	ctx := context.Background()
 	feedback := func(context.Context, string) ([]Feedback, error) {
@@ -66,7 +65,6 @@ func TestPosteriorJudgmentIsDeterministic(t *testing.T) {
 // - a breached deterministic criterion reports degraded before the judge is consulted
 // - a rate exactly at the ceiling is not a breach
 // - disabled governance criteria are named unavailable, and huge counts never breach through them
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestPosteriorRefusesBeforeItJudges(t *testing.T) {
 	ctx := context.Background()
 

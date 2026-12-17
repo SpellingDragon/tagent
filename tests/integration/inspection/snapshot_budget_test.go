@@ -111,7 +111,6 @@ func countingDetail(ref query.ObjectRef, payload int) query.Detail {
 // - 超预算具名截断: a truncated snapshot names what the budget left out, never a silent drop
 // - 超预算具名拒绝: a page larger than the object budget is refused by name, never silently shortened
 // - 分页语义不破: the pages of one revision concatenate into exactly its snapshot details, no duplication and no omission
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestSnapshotPagesWithinByteBudget(t *testing.T) {
 	ctx := context.Background()
 	filter := query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"agent-a"}}}

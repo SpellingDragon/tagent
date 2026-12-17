@@ -140,8 +140,6 @@ func bootApprovalHost(t *testing.T, provider *scriptedProvider) (*assembly.Host,
 // - the delegated task settles and its notification stands in the presence beside a validity
 // - a clock past that validity drops the notification from the presence
 // - the ObjectNotice dimension reports the same phases as before the clock moved
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestNoticeExpiryLeavesAttention(t *testing.T) {
 	arrived := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -255,8 +253,6 @@ func TestNoticeExpiryLeavesAttention(t *testing.T) {
 //
 // - the critical send call is held and stands in the presence as one approval question
 // - the answer lands and the presence lists no question of that kind
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalAttentionLeavesProjectionOnAnswer(t *testing.T) {
 	provider := newScriptedProvider(t)
 	provider.answer = func(index int) string {
@@ -304,8 +300,6 @@ func TestApprovalAttentionLeavesProjectionOnAnswer(t *testing.T) {
 // - the critical send call is held and stands in the presence beside the model production that parks the drain
 // - the close reports the unsettled drain it could not finish
 // - the approval question still stands in the presence after that failed drain
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestWorkEndClearsNothingOnFailedDrain(t *testing.T) {
 	arrived := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -388,8 +382,6 @@ func TestWorkEndClearsNothingOnFailedDrain(t *testing.T) {
 // - the delivery fact lands in the target chain and stands in the presence as one summary
 // - the target session's next output drops it from the presence while the delivery fact stays on the chain
 // - a second summary nobody read still stands past a close that owes the in-flight turn an answer, beside no task at all
-//
-// 契约: docs/wiki/mechanism-tour.md#冥想
 func TestSummaryAttentionClearsWhenRead(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -505,8 +497,6 @@ func TestSummaryAttentionClearsWhenRead(t *testing.T) {
 //
 // - the held turn parks a critical call, so the close counts an obligation of that task as open
 // - the delivery nobody read still stands in the presence after that close
-//
-// 契约: docs/wiki/mechanism-tour.md#冥想
 func TestSummaryAttentionStandsOnUnsettledTaskObligation(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

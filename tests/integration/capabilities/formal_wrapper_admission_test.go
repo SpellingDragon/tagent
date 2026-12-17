@@ -48,8 +48,6 @@ func passingCheck(name state.CheckName) state.CheckAnswer {
 // TestFormalWrapperAdmission drives the unified admission wrap of the formal assembly and checks the pre-execution contract of one call.
 //   - beside no approver the strict grade refuses a call before any execution and registers no task (the deny path is shared across every family)
 //   - beside an approver every family registers a real task, answers its call with the real admission receipt and settles its result as its own observation
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#enforcement-modes
 func TestFormalWrapperAdmission(t *testing.T) {
 	t.Run("the strict grade beside no approver refuses a call before any execution", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

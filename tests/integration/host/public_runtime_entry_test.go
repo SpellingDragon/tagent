@@ -34,7 +34,6 @@ import (
 // - the close refuses new input first and reports an honest drain of everything it settled
 // - the thin CLI shell drives the same assembled run and builds no second runtime
 // - each request ends on the material of its own drive while the session history already committed sits in front of that input
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestPublicRuntimeEntry(t *testing.T) {
 	t.Run("the public SDK constructs the runtime from the sole assembly entry and starts one real turn", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

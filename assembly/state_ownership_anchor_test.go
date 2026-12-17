@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/resource-ownership.md#overview
 package assembly
 
 import (

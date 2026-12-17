@@ -1,7 +1,5 @@
 package config
 
-// 契约: docs/wiki/platform/org-hot-reload.md#config-clone
-//
 // Clone returns a deep copy of the declaration. Mutating the copy never changes
 // the original, and the copy owns its own raw document.
 func (d *Declaration) Clone() *Declaration {

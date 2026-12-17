@@ -7,8 +7,6 @@ package config
 // one. The raw source document and every live binding stay outside it, and a
 // declaration the canonical encoding cannot represent answers no key: the empty
 // string, which names no fact.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func (d Declaration) FactKey() string {
 	fingerprint, err := Fingerprint(d)
 	if err != nil {

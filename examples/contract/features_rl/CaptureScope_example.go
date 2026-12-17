@@ -1,6 +1,4 @@
 // Package rlexample shows how the capture scope binds one decision view.
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 package rlexample
 
 import (

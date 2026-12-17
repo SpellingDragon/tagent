@@ -1,8 +1,6 @@
 // This file is the policy journey of the package: Boot attaches the governance
 // policy and the enforcement grade its caller configured, and a call the policy
 // refuses never runs.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#enforcement-modes
 package journey
 
 import (
@@ -20,8 +18,6 @@ import (
 // - a configured policy denies the send call, so its body never reaches the user
 // - the model's next request reads the refusal and its rule, the seat the policy named
 // - a strict enforcement grade beside no approver denies the same call the same way
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#enforcement-modes
 func TestJourneyBootForwardsGovernance(t *testing.T) {
 	const (
 		toolBody = "the governed tool ran and reached the user"

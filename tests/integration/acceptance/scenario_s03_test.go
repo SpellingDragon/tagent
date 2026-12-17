@@ -20,7 +20,6 @@ import (
 // - one admission receipt per call under its own native call identity, before the terminal
 // - the settled background body arrives in the next model view under its call identity
 // - the call, task and decision identities pair one to one
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestScenario03ToolReceiptAndBackground(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S03")

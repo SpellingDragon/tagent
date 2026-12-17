@@ -7,8 +7,6 @@
 // fold compressed the chain, and the turn after a cold boot re-read it. The
 // protocol gate is the strict double of the check: a request that violates the
 // pairing is refused with a 400 exactly as an OpenAI-compatible endpoint would.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package host
 
 import (
@@ -240,8 +238,6 @@ const fidelityElsewhereInput = "fidelity elsewhere session opens the delivery ta
 //   - positive: each scenario's request stream carries complete call-result pairs (tool_call_id / ToolCalls / function name and arguments)
 //   - negative: TestRequestFidelityProtocolGate refuses a request whose tool_call_id was stripped, so a green is never a vacuous pass
 //   - consumer: every scenario boots the formal assembly and drives real Host.Invoke turns over an OpenAI-compatible endpoint
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestRequestFidelity(t *testing.T) {
 	reproductionEnv(t)
 	t.Run("tool_call_then_next_turn", runFidelityNextTurnAfterToolCall)
@@ -433,8 +429,6 @@ func runFidelityRequestAfterCompression(t *testing.T) {
 // restart re-reads: the seeded ledger resolves both sides of the pair, so the
 // request after the cold boot carries the call identity, function name and the
 // arguments as the model issued them instead of a minted stand-in.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func runFidelityRequestAfterColdBoot(t *testing.T) {
 	const (
 		inputOne  = "fidelity cold boot turn issues the call"
@@ -504,8 +498,6 @@ func runFidelityRequestAfterColdBoot(t *testing.T) {
 
 // TestRequestFidelityProtocolGate requires a request whose call-result pairing was broken to be refused with a 400.
 //   - a stripped tool_call_id and an orphan role=tool answer name the violation, so a green fidelity run is never a vacuous pass
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestRequestFidelityProtocolGate(t *testing.T) {
 	t.Run("stripped_tool_call_id_is_refused", func(t *testing.T) {
 		const broken = `{"model":"model-entry","messages":[` +

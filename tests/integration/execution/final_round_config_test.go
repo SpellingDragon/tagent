@@ -33,7 +33,6 @@ const (
 // - a declaration naming no budget leaves the drive unbounded, so it ends on its own terminal
 // - a budget named as a count of seconds reaches the drive as the time budget it declares
 // - two agents close on the round budgets their own declarations name, each with its own instruction
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestDeclarationDrivesTheClosingRound(t *testing.T) {
 	t.Run("a declared round budget closes the next decision", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

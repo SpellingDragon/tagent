@@ -1,6 +1,4 @@
 // Package assemblyexample shows how a host satisfies the SessionFolds port.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package assemblyexample
 
 import (

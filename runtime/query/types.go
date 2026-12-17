@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // Package query is the runtime's read-only inspection projection: it carries the
 // bounded, immutable view through which an already committed runtime state is
 // listed, described and followed across agents, sessions, invocations, tasks,

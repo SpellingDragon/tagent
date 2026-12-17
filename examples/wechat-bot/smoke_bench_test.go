@@ -2,8 +2,6 @@
 
 // smoke_bench_test.go 度量全 mock 装配后的微信宿主吞吐：脚本模型零延迟，模型端点、
 // 微信出站与审批面都是进程内替身，每条 benchmark 都走生产 Drive 入口。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (

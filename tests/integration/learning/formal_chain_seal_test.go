@@ -51,8 +51,6 @@ func sealAnswer(req *model.Request) *model.Response {
 //   - the attempt record of every model decision reaches the capture writer and seals under its real identity
 //   - a record write the capture refused is counted in the run's explicit recording-loss account beside the turn it never touched
 //   - a seal accounts only the records that reached storage, so refused and unwritten events seal as loss and never as records
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestFormalChainSealsCapture(t *testing.T) {
 	t.Run("the formal chain's records are sealed by the writer and read back under their real identities", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

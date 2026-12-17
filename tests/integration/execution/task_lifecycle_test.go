@@ -17,7 +17,6 @@ import (
 // - the obligations a manager holds stay classified and queryable by kind
 // - a committed notification freezes its delivery routing and a handoff moves only the notifications created after it
 // - resume feeds one declared input under the same task identity and refuses a round already in flight
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestTaskLifecycle(t *testing.T) {
 	ctx := context.Background()
 	commit := task.NewMemoryCommit(nil)

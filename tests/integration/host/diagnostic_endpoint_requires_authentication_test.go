@@ -116,7 +116,6 @@ func newDiagService(t *testing.T, ctx context.Context, credential string) (*asse
 // - 带认证可达: an authenticated request reads the same counts the SDK reading carries
 // - 未配认证不开诊断口: a shell beside no configured credential refuses every diagnostic request by name
 // - 无端点旁路: the liveness probe answers through the same single authentication point
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestDiagnosticEndpointRequiresAuthentication(t *testing.T) {
 	t.Run("无认证具名拒而非裸奔: a request without a credential gets the 401 named refusal", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -92,8 +92,6 @@ var _ mcp.Registry = (*liveRegistry)(nil)
 // ExampleRegistry registers one live server and then removes it: the names come back in
 // ascending order, the removed registration is gone, and a name nobody registered is
 // refused instead of answered with an empty set.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
 func ExampleRegistry() {
 	ctx := context.Background()
 	registry := &liveRegistry{}

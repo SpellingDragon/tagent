@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/execution-generations.md#reentry-resolution
 package assembly
 
 import (
@@ -96,8 +95,6 @@ func requireOneProductPerStep(t *testing.T, stride map[event.EventID]int, walk s
 // - the walk hands every product once (control)
 // - every judgment answers exactly one product identity
 // - a restart over the same root reads one product per judgment back (negative: the second answer was a reading of the chain, never a fact on it)
-//
-// 契约: docs/wiki/agent/execution-generations.md#reentry-resolution
 func TestCompressionJudgmentDoesNotExecuteTwiceAcrossCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -160,8 +157,6 @@ func TestCompressionJudgmentDoesNotExecuteTwiceAcrossCheckpoint(t *testing.T) {
 // - each judgment answers at most one product however many commits follow
 // - a restart over a chain whose judgments are answered offers none (negative)
 // - the cut of a still chain is held still, so the products this test files are read from the active WAL and not from the history log
-//
-// 契约: docs/wiki/agent/execution-generations.md#reentry-resolution
 func TestRestartExecutesTheChainJudgmentOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

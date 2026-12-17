@@ -19,8 +19,6 @@ import (
 // probe that cannot decide reports unknown, an unconfirmed stop keeps the lease
 // and the open obligations of the resource, and every retained state answers an
 // Explain with the facts it is held on.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#ttl-reclaim
 type Manager struct {
 	mu      sync.Mutex
 	backend Executor

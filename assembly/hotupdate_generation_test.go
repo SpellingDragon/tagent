@@ -128,8 +128,6 @@ func carriesTool(names []string, want string) bool {
 //   - the reload publishes a new generation instead of refusing the move
 //   - the served tool face of the new generation carries the tool the new document declares and carries none of the ones it dropped
 //   - the boot generation's face is the one the boot document declared
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestHotReloadHostToolsNoRestart(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -180,8 +178,6 @@ func TestHotReloadHostToolsNoRestart(t *testing.T) {
 // TestHotReloadMemoryNoRestart moves the memory section of a declared agent through the public reload entry.
 //   - the read namespaces a generation recalls through are rebuilt by the face of that generation, so the reload publishes instead of refusing
 //   - the memory tier the process opened once is still refused by name, because a moved tier would answer success for a storage no consumer reopens
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestHotReloadMemoryNoRestart(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -214,8 +210,6 @@ func TestHotReloadMemoryNoRestart(t *testing.T) {
 // TestHotReloadTimeoutNoRestart moves request_timeout_seconds of a running host.
 //   - the reload publishes the new value instead of refusing it
 //   - the dialect in effect answers the timeout the published document names, so the request path reads the value of the generation in effect
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestHotReloadTimeoutNoRestart(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -243,8 +237,6 @@ func TestHotReloadTimeoutNoRestart(t *testing.T) {
 // TestStorageRootStaysRestartTier keeps the root state named.
 //   - the storage tier one process opened is never reopened by a generation
 //   - a document that moves it is refused by the path an operator searches for
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestStorageRootStaysRestartTier(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -268,8 +260,6 @@ func TestStorageRootStaysRestartTier(t *testing.T) {
 // TestReloadNonRootNoRestartLeft pins the restart-only list of a reload to the root state.
 //   - every non-root section a generation rebuilds answers no name here
 //   - the storage tier one process opened stays named
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestReloadNonRootNoRestartLeft(t *testing.T) {
 	root := t.TempDir()
 	write := func(name, agentBlock string, extra ...string) *hostDocument {
@@ -325,8 +315,6 @@ func TestReloadNonRootNoRestartLeft(t *testing.T) {
 //   - the governance face the run rules calls under is the policy the published generation's risk table opened, so a call the table grades is graded by it
 //   - a call the table does not name keeps the default grade
 //   - the observation face the run observes commits through is the observer the published section names
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestHotReloadGovernanceNoRestart(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -381,8 +369,6 @@ func TestHotReloadGovernanceNoRestart(t *testing.T) {
 //   - the face of that generation grants the cross-session send tool to the dedicated reflection session the plan names
 //   - the boot generation's face carries that grant nowhere
 //   - a section naming an undeclared delivery target refuses the candidate and keeps the loop in effect
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestHotReloadMeditationNoRestart(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -468,8 +454,6 @@ func TestRefusedMeditationOverNoMeditationBootClearsWatermark(t *testing.T) {
 //   - the reload that enables meditation points the run's watermark at the record its plan names instead of the store the boot wired beside no meditation
 //   - the watermark that loop consumed is written to that record
 //   - a restart over the same document and root reads that watermark back, so the reflection already consumed is not replayed
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestHotReloadMeditationAnchorSurvivesRestart(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -537,8 +521,6 @@ func servedToolNamesAt(t *testing.T, run *Run, agent event.AgentID, session even
 //   - a reload that adds an agent carrying either face therefore takes effect without a restart
 //   - the registry reports them in mount order beside the exclusive registration the generation in effect carries
 //   - no consumer is named by a feature path of the assembly root: the mount is the option the consumer's own package answers
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 func TestConsumersSelfRegister(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -588,8 +570,6 @@ func TestConsumersSelfRegister(t *testing.T) {
 // TestHotReloadHostFaceFailClosed is the negative anchor of the host face: a candidate whose face cannot be constructed leaves the generation in service.
 //   - a file face naming a base directory the checkout does not carry refuses the candidate before anything is published
 //   - the publication stays at the generation in service and its tool face keeps serving the tools the document in effect declares
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 func TestHotReloadHostFaceFailClosed(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -619,8 +599,6 @@ func TestHotReloadHostFaceFailClosed(t *testing.T) {
 // TestBootAdoptNewConsumers restarts one host over the chain its first process published.
 //   - the restarted process adopts the recorded generation instead of publishing a second one
 //   - the adopted generation serves the tool face its document declares, because the adoption composes the per-generation face as well
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestBootAdoptNewConsumers(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -693,10 +671,6 @@ func TestBootAdoptNewConsumers(t *testing.T) {
 //   - the reload that supersedes a generation releases it at once and files the retirement under the frozen key beside the generation stamp
 //   - the generation in effect carries no retirement record
 //   - a later reload records only the generation it retired instead of filing the earlier one again
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestReloadRecordsGenerationRetirement(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -758,8 +732,6 @@ func TestReloadRecordsGenerationRetirement(t *testing.T) {
 //   - a request holds the first generation across the reload, so the superseded generation cannot retire and the process ends without its record
 //   - the restart adopts the published generation and records the retirement of the generation it left behind, with the frozen key and generation stamp
 //   - a further restart re-reads that record instead of filing a second one, and the generation in effect carries no retirement record at all
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestBootConvergesGenerationRetirement(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -855,8 +827,6 @@ func TestBootConvergesGenerationRetirement(t *testing.T) {
 //   - the holder keeps the obligations across switches: the item it records after a switch is stated by that switch's cut, and the disposer refuses with the count
 //   - a switch that rebuilt the slice, bound a successor of the same name, or dropped the obligations fails the kept name, the payload or the count
 //   - consumer: Host.Reload, Run.RegisterStateSlice's disposer and Run.Checkpoint
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 func TestGenerationSwitchKeepsTheSameStateAuthority(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -979,8 +949,6 @@ func windowTurnBody(at int) string {
 // - a booted host declaring context_window 4000 carries four turns inside its fold threshold
 // - the reload of context_window 100 files one binding configuration change on the agent's chain
 // - the next turn of the session that was already attached folds under the published window, with no restart and no re-registration
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestContextWindowHotChangeAppliesToLiveSession(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()
@@ -1024,8 +992,6 @@ func TestContextWindowHotChangeAppliesToLiveSession(t *testing.T) {
 // - a prompt-source reload publishes a new generation and files the prompt dimension
 // - it files no binding change, so the window dimension never moved
 // - the window the live session registered is byte for byte the one it held before the reload
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestNonBindingConfigChangeLeavesWindows(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()

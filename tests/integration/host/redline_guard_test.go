@@ -2,8 +2,6 @@
 // instance refactor must not move through the production faces that own them,
 // so a change that moves one of them turns this guard red before it reaches the
 // driver work.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 package host
 
 import (

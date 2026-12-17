@@ -31,7 +31,6 @@ import (
 // - boots_beside_no_sender: a document that grants it beside no outbound sender boots, because a send reaches no channel and demands no sender (design DEL-6)
 // - refuses_white_list_beside_no_send: a reflection declaring a deliver_to white list carries that very tool, the delivery being its own call
 // - a reflection declaring targets beside no send tool is refused by name, and no host comes back from it
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
 func TestHostSendAssemblyRules(t *testing.T) {
 	t.Run("boots_beside_no_sender", runBootsBesideNoSender)
 	t.Run("refuses_white_list_beside_no_send", runRefusesWhiteListBesideNoSend)
@@ -136,7 +135,6 @@ func sendRulesDocument(t *testing.T, root string, userTools, meditationTools []s
 // - the five argument keys carry the frozen spelling, and so do the three receipts
 // - the argument structs declare exactly those keys as their JSON tags
 // - a dialect that drifts on either side of the constant is named, so the check is sensitive to the rename it exists to refuse
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestSendTargetConstants(t *testing.T) {
 	declared := map[string]string{
 		"target":  "target",
@@ -252,7 +250,6 @@ func scanHeldWordAbsent(t *testing.T) {
 // - a session destination is refused by name beside no face carrying it, with no fallback to an outbound delivery
 // - both destinations at once, one of the agent and session pair alone, an absent target and an outside field are each refused
 // - an empty and an oversized body are refused, and the three dispatch outcomes answer their own receipt
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestSendTargetResolution(t *testing.T) {
 	t.Run("resolves a task destination", func(t *testing.T) {
 		reentry := &sendReentryStub{outcome: deliverySent}
@@ -410,7 +407,6 @@ func sendTagKeys(shape any) map[string]string {
 // - a text still carrying that promise is reported, so the check is sensitive to the wording it exists to refuse
 // - the input schema requires the target object beside the body, and the target object declares the three destination keys as strings
 // - the argument surface carries the two declared keys and nothing else
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 func TestSendDeclarationRewrite(t *testing.T) {
 	declaration := (&hostSendTool{}).Declaration()
 	if declaration.Name != hostSendToolID {
@@ -788,7 +784,6 @@ func ledgerKeysOf(held map[string]bool) []string {
 // TestReentrantSendOrdersItsCommits pins the two failure faces of a re-entrant send.
 // - negative (reopen_failure_rolls_back_reactivation): a refused reopen leaves the task settled and re-entrant, so the next send reaches the round it opens
 // - negative (reenter_occupied_round_not_reported_sent): an occupied round answers a refusal naming it, never the ok receipt of a body no round carries
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestReentrantSendOrdersItsCommits(t *testing.T) {
 	t.Run("reopen_failure_rolls_back_reactivation", func(t *testing.T) {
 		ctx := context.Background()
@@ -866,7 +861,6 @@ func TestReentrantSendOrdersItsCommits(t *testing.T) {
 // - the broken attempt is filed beside the stage that could not put it back, under the identity the call and the task share
 // - negative (reenter_rollback_answered_files_no_broken_fact): a round that was put back files no broken record
 // - a refused attempt is no delivery: the broken record leaves the per-target account of the deliveries alone
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestReentrantSendFilesARoundItCouldNotPutBack(t *testing.T) {
 	addr := event.Address{AgentID: "sender", SessionID: "session-send-rollback"}
 	frame := task.CallFrame{
@@ -1305,8 +1299,6 @@ func (b *recordingExecBackend) starts() int {
 //   - the second process over the same executor re-attaches the live resource instead of opening a second one
 //   - that process reads back the directory the first one declared, so the working directory survives the restart unchanged
 //   - an execution user and an execution environment are not fields of the declaration, so nothing here fabricates them
-//
-// 契约: docs/wiki/tool/tmux-action.md#quiet-vs-dead
 func TestExecutionIsolationSurvivesSessionRestart(t *testing.T) {
 	ctx := context.Background()
 	backend := newRecordingExecBackend()
@@ -1361,7 +1353,6 @@ func fixtureDirName(t *testing.T) string {
 }
 
 // TestSubagentPipelineIsomorphismAndIdempotentWrap checks subagent wrapping idempotence and pipeline hooks.
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestSubagentPipelineIsomorphismAndIdempotentWrap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

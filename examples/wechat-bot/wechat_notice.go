@@ -1,8 +1,6 @@
 // wechat_notice.go 是两条一次性启动通知：保险链换装的重启恢复通报与上一世重启失败的系统告警。
 // 两者都把一条内部消息塞进宿主的收件箱，让第一回合读到；传输是微信宿主的启动语义，
 // 与装配无关。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (

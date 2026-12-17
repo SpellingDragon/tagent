@@ -24,8 +24,6 @@ type chainExportTurn struct {
 //   - the export is non-empty and pairs each input with the assistant output of its own invocation
 //   - episodes group the rows even when one episode spans two sessions, and turn numbers restart per episode
 //   - a session the export does not name contributes no row
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestChainExporterProducesSamples(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

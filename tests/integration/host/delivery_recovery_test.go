@@ -30,8 +30,6 @@ var errRecoveryChannelRefusal = errors.New("tagent test: the channel refuses the
 // - a held delivery waits through the restart and one approval delivers its body exactly once
 // - a body the channel refused owes a redelivery that waits through the restart
 // - a refusal delivers nothing, records the audit fact and stays refused beside a further restart
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestDeliveryRecovery(t *testing.T) {
 	t.Run("a held delivery survives the restart", testDeliveryRecoveryHeld)
 	t.Run("a failed send owes a redelivery across the restart", testDeliveryRecoveryRetry)

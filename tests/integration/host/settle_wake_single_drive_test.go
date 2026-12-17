@@ -79,8 +79,6 @@ const (
 //   - a kill between the landed terminal fact and the held delivery closes the entry beside its receipt, so one follow-up turn answers the provider
 //   - a landed attempt is closed with its receipt and drives no turn, while an in-flight attempt drives the one turn it owes
 //   - a stopped attempt resumes with one instruction in the transcript and the entry consumed once
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 func TestSettleWakeSingleDrive(t *testing.T) {
 	if mode := os.Getenv(settleDriveModeEnv); mode != "" {
 		settleDriveChild(t, mode)

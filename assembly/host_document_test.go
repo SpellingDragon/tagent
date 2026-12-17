@@ -1,4 +1,3 @@
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
 package assembly
 
 import (
@@ -93,8 +92,6 @@ func TestHostDocumentRefusesARetiredBudgetKey(t *testing.T) {
 //   - the plan states the archive directory beside the tier's path: a deployment naming no archive key keeps its archive at <path>.archive
 //   - the storage the plan carries is a config the ledger opens, so the tier the plan names is consumed and not only stated
 //   - none of the removed budget keys is required for either step
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
 func TestHostDocumentDecodesDeployedYamlWithoutRemovedKeys(t *testing.T) {
 	const declaredWindow = 64000
 	root := t.TempDir()

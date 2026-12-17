@@ -10,8 +10,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
 )
 
-// 契约: docs/wiki/evolution/evolution-architecture.md#evidence-window
-//
 // TestRealLLMJudgeArtifact is the gated real-artifact check of the LLM judge over a real model endpoint:
 // - it runs ModelJudge against the real endpoint and demands a decidable artifact, so a zero output is refused
 // - the gate is the environment: without the three TAGENT_REAL_JUDGE variables the case skips as unprovisioned

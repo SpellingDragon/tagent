@@ -1,5 +1,3 @@
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
-//
 // The generation-scoped consumer registry of one assembly: a Boot-once
 // consumer registers the builder of its per-generation instance here, and the
 // publication path drives the registry without naming any consumer. The

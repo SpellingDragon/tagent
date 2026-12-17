@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // The loopback endpoints of the host: the liveness probe a supervisor polls, the
 // task endpoint an inbound channel posts to, and the reload endpoint a supervisor
 // posts to after it rewrites the configuration source. Every endpoint but the

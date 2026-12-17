@@ -27,8 +27,6 @@ var _ plugin.FactLookup = tableFacts{}
 // ExampleFactLookup resolves one committed fact: the fact comes back as it committed, and
 // an identity with no committed fact behind it is refused instead of answered with an
 // empty fact.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func ExampleFactLookup() {
 	facts := tableFacts{event.EventID("fact-1"): {Key: "fact-1"}}
 	evt, err := facts.CommittedFact(context.Background(), event.EventID("fact-1"))

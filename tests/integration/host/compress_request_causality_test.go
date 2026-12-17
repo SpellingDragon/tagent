@@ -5,8 +5,6 @@
 // product may answer it, no synthetic entry may present it, and the
 // observation that filed it must answer the refusal by name — while the
 // business facts that triggered the fold stand exactly as they committed.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package host
 
 import (
@@ -35,8 +33,6 @@ const causalityTurns = 4
 //   - the observation answers that refusal as a visible gap
 //   - negative: no product answers the refused judgment and no synthetic entry presents one
 //   - consumer: the scene runs over the public commit entry of a formally assembled run, from armed identities to published pipeline
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionRequestCommitFailureKeepsFactChainConsistent(t *testing.T) {
 	reproductionEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

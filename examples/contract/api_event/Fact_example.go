@@ -41,8 +41,6 @@ func (c *factCatalog) Kind(key string) (string, bool) {
 // ExampleFact files one event family fact and one compress request family fact, reports
 // that a restatement on a non-identity field keeps the identity and type it was filed
 // under, and reports that a second fact quoting the same identity is refused.
-//
-// 契约: docs/FACT-VOCABULARY.md#fact-category
 func ExampleFact() {
 	catalog := newFactCatalog()
 	stamp := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
-//
 // Cold-boot dormant session filtering and on-demand single-session hydration.
 // When a clean framework checkpoint records session WAL and history byte
 // watermarks, cold boot opens only the framework range and dirty or active

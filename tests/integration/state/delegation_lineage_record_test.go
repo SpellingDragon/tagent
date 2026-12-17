@@ -19,7 +19,6 @@ import (
 // - a reopened commit reads the stamp back from the stored material instead of deriving one again
 // - a user-path admission keeps an empty stamp, so the InvokeRequest lineage is unchanged
 // - the meditation domain reads the delegation stamp as self-managed and never delivers it
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegationLineageLandsOnTheAdmissionRecord(t *testing.T) {
 	ctx := context.Background()
 	log := newLineageFactLog()

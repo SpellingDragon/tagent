@@ -1,8 +1,6 @@
 // wechat_files.go 是微信文件面：入站媒体的分类、落盘与注入文本，出站回复命名的
 // 本地文件投递，以及两条路径共用的命名与大小规则。全部是微信协议语义的一部分，
 // 与宿主装配无关。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (

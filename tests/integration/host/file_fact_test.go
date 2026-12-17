@@ -30,8 +30,6 @@ var fileFactAddress = event.Address{AgentID: "agent-a", SessionID: "session-file
 //   - the rewritten file files one config_change fact of the file dimension on the chain, and its body carries the rewritten content
 //   - the next request carries the rewritten content, so the file change takes effect at the boundary with no reload in between
 //   - the file change files no structural publication: the generation stays
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestFileChangeLandsAFileFactOnTheChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -157,8 +155,6 @@ func TestFileChangeLandsAFileFactOnTheChain(t *testing.T) {
 //   - the fact the boundary would file is already occupied by content it does not name
 //   - the request is still served with the content read at its boundary: a filing that cannot land never stands in front of the business
 //   - the refused filing is warned about, and the planted fact stays as it stood
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestFileFactFilingFailureDoesNotRefuseTheRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

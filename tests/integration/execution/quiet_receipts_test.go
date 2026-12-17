@@ -18,7 +18,6 @@ import (
 // TestQuietReceipts 钉住一次受理只回最小确认，业务需注意的等待仍带自己的措辞。
 // - admission_receipt_is_minimal_ok：正式派发路径的下一轮请求里，与本调用配对的 tool 消息恰为 "ok"，结算正文只作自身观察、不充当第二份 tool 答案。
 // - hold_receipt_keeps_business_wording：扣留的调用仍回 "tagent: the call is parked awaiting approval"，静默不波及审批等待。
-// 契约: docs/wiki/agent/execution-generations.md#turn-local-execution-face
 func TestQuietReceipts(t *testing.T) {
 	t.Run("admission_receipt_is_minimal_ok", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

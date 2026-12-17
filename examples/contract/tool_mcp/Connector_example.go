@@ -37,8 +37,6 @@ var _ mcp.Connector = nativeConnector{}
 // ExampleConnector builds one native tool set from its declaration: a declaration naming no
 // known transport is refused before anything is dialled, so the registry is never handed a
 // set whose session was never up.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
 func ExampleConnector() {
 	connector := nativeConnector{}
 	toolset, err := connector.Connect(context.Background(), trpcmcp.ConnectionConfig{})

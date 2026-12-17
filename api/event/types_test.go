@@ -11,7 +11,6 @@ import (
 // - a complete address names both an agent and a session, and the zero address names neither
 // - a half-filled address is neither zero nor complete, so a target is never defaulted into place
 // - the two predicates never hold together, and neither half alone is normalized into a complete address
-// 契约: docs/wiki/event/event-architecture.md#overview
 func TestEventAddressInvariants(t *testing.T) {
 	complete := Address{AgentID: "agent-a", SessionID: "session-a"}
 	zero := Address{}
@@ -62,7 +61,6 @@ func TestEventAddressInvariants(t *testing.T) {
 // - a different key quotes a different event even when every other field is equal
 // - the recorded time is carried as stated and never derived from the key or the type
 // - an unset event carries no key, no type and no recorded time to mistake for a stored fact
-// 契约: docs/wiki/event/event-architecture.md#overview
 func TestEventIdentityBlockInvariants(t *testing.T) {
 	recorded := time.Unix(1_700_000_000, 123_000_000)
 	stored := Event{
@@ -122,7 +120,6 @@ func TestEventIdentityBlockInvariants(t *testing.T) {
 // - every metadata key is non-empty, distinct and unprefixed, so a frozen key is never read as business metadata
 // - parsed metadata partitions every entry exactly once and never mutates the map it read
 // - a prefixed key is never read as a frozen field, and a frozen key never lands in the pass-through set
-// 契约: docs/wiki/event/event-architecture.md#const-list
 func TestEventVocabularyInvariants(t *testing.T) {
 	types := []struct{ name, value string }{
 		{"TypeExternalInput", TypeExternalInput},

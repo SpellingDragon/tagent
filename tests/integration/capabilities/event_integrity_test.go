@@ -34,8 +34,6 @@ import (
 //   - a response naming another hold, another digest or no hold is refused and never resolves another call
 //   - a failed channel delivery is recorded as a visible gap and never blocks the gate or the task side
 //   - the formal assembly (governance policy -> registration wrapper -> execution) runs an approved call once
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestEventIntegrityApproval(t *testing.T) {
 	const tool = "shell_exec"
 

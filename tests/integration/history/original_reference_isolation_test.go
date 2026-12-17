@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
-//
 // Package history holds the integration contract tests of the runtime history
 // side: the originals a reference names, the references that scope them, and the
 // reads that must name what they cannot serve.

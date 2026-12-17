@@ -28,8 +28,6 @@ var _ task.SettleAccount = settledAccount{}
 // names: the task that consumed a notification and refused another is stated with
 // both families beside its record, and the task beside no receipt is stated with
 // the three families as empty lists rather than left out.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func ExampleSettleAccount() {
 	ctx := context.Background()
 	payload, err := json.Marshal(task.RegistryCheckpoint{Tasks: []task.StatedTask{

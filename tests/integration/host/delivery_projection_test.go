@@ -20,8 +20,6 @@ import (
 //   - the entry agent declares the model window that maps the session chain onto a projection
 //   - the projection carries the assistant answer while the session transcript stays empty
 //   - the user-address turn delivers that answer through the message sender
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestUserTurnDeliversThroughProjectionSession(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -72,8 +70,6 @@ func TestUserTurnDeliversThroughProjectionSession(t *testing.T) {
 // TestUserTurnDeliversOnlyThisInvocation pins the baseline each delivery reads:
 //   - the first turn delivers the first answer alone
 //   - the second turn delivers the second answer alone, never the first again
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestUserTurnDeliversOnlyThisInvocation(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -116,8 +112,6 @@ func TestUserTurnDeliversOnlyThisInvocation(t *testing.T) {
 // TestHeadlessAddressDeliversNothing pins the address gate every delivery reads:
 //   - a turn at a declared agent that is not the entry still answers a body
 //   - the sender sees no delivery at all
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestHeadlessAddressDeliversNothing(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

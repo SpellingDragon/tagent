@@ -45,8 +45,6 @@ var (
 // ExampleInstance shows both outcomes of one instance: an instance that declares a port
 // without the narrow face of that port is refused by name, while an instance that carries
 // the face is dispatched into that port's set and runs in the one Before pass.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleInstance() {
 	if _, err := plugin.NewFlow([]plugin.Instance{registrationOnly{}}); err == nil {
 		return

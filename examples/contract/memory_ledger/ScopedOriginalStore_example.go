@@ -62,8 +62,6 @@ var _ ledger.ScopedOriginalStore = (*scopedStore)(nil)
 // ExampleScopedOriginalStore reads one original inside the scope it was registered under,
 // cuts one byte-bounded segment at a byte boundary and reports the same key as missing
 // under another scope.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func ExampleScopedOriginalStore() {
 	ctx := context.Background()
 	scope := ledger.ReadScope{

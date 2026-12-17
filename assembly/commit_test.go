@@ -4,8 +4,6 @@
 // ledger records: one declaration per load, one publication record per
 // generation, one result per attempt, and a receipt that names what actually
 // took effect instead of what was attempted.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 package assembly
 
 import (
@@ -148,8 +146,6 @@ func countFacts(facts []configFact, kind string) int {
 }
 
 // TestDeclarationFactCarriesPayload pins the declaration fact one load commits.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestDeclarationFactCarriesPayload(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -199,8 +195,6 @@ func TestDeclarationFactCarriesPayload(t *testing.T) {
 // TestPublishConsumesDeclarationFact pins the publication entry that consumes the declaration.
 // - the entry consumes the declaration the chain carries
 // - an unchanged load commits no second declaration and no new generation
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestPublishConsumesDeclarationFact(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -259,8 +253,6 @@ func TestPublishConsumesDeclarationFact(t *testing.T) {
 // TestRevertedReloadAnswersTheChainDeclaration pins the effective-declaration order of a reverted reload.
 // - the newest declaration fact answers the declaration the load produced
 // - a reversion files its own entry naming the declaration it moves from
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestRevertedReloadAnswersTheChainDeclaration(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -315,8 +307,6 @@ func TestRevertedReloadAnswersTheChainDeclaration(t *testing.T) {
 // TestRevertedDeclarationSurvivesRestart pins the restart beside a reverted declaration.
 // - the restarted run serves the declaration the revert published, at its recorded generation
 // - the restart files no second declaration and no second publication
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestRevertedDeclarationSurvivesRestart(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -373,8 +363,6 @@ func TestRevertedDeclarationSurvivesRestart(t *testing.T) {
 // TestFailedInstallReceiptIsHonest pins the install-failed receipt of a refused model rebuild.
 // - the generation published while the version in effect did not move
 // - the chain fact and the receipt name the refusal instead of claiming the switch
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#candidate-refusal
 func TestFailedInstallReceiptIsHonest(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -424,8 +412,6 @@ func TestFailedInstallReceiptIsHonest(t *testing.T) {
 // TestLoadFailureFactAuditable pins the load-failed fact of a broken source.
 // - the running binding stays at the generation still served
 // - a repaired file publishes the next generation
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestLoadFailureFactAuditable(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -469,8 +455,6 @@ func TestLoadFailureFactAuditable(t *testing.T) {
 // TestGovernanceRejectionReceiptIsHonest pins the governance-rejected receipt.
 // - a restart-required move leaves the generation in effect
 // - the receipt names the refusal instead of reporting success
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestGovernanceRejectionReceiptIsHonest(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -505,8 +489,6 @@ func TestGovernanceRejectionReceiptIsHonest(t *testing.T) {
 // - a restart that agrees with its chain publishes nothing
 // - a newer file publishes once
 // - a file older than the chain never overwrites it
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestRestartReconcilesFileWithChain(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -594,8 +576,6 @@ func TestRestartReconcilesFileWithChain(t *testing.T) {
 // TestPublishRecordLandsOnChain pins the durable publication record and its decision window.
 // - one generation switch is read back from the chain by a fresh process
 // - the record survives the restart with the same window
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestPublishRecordLandsOnChain(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -651,8 +631,6 @@ func TestPublishRecordLandsOnChain(t *testing.T) {
 // TestCrossDimWindowAuditable pins the decision window of one cross-dimension generation switch.
 // - a reader reconstructs both moves from one result fact
 // - applied and skipped dimensions are named per agent
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func TestCrossDimWindowAuditable(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -706,8 +684,6 @@ func TestCrossDimWindowAuditable(t *testing.T) {
 // TestCarriedGenerationAddsNoRecord pins the unchanged result beside the record.
 // - a reload of equivalent content writes a result fact and no second record
 // - the ledger keeps one record per actual generation
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestCarriedGenerationAddsNoRecord(t *testing.T) {
 	doc := newLivenessDoc(t)
 	path := doc.write(t)
@@ -739,8 +715,6 @@ func TestCarriedGenerationAddsNoRecord(t *testing.T) {
 // TestConfigChainFindsItsNewestFactByKeyAlone pins the discovery the chain's keys bound.
 //   - the newest fact of the chain is found through the commit order's keys, so the statements of other families the walk passes cost no value
 //   - the values the load reads are the facts of the chain alone, and the chain it answers is every fact it holds
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestConfigChainFindsItsNewestFactByKeyAlone(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -795,8 +769,6 @@ func TestConfigChainFindsItsNewestFactByKeyAlone(t *testing.T) {
 // TestConfigChainRefusesAHoleInItsSequence pins the refusal of a chain missing a fact.
 //   - a chain whose newest fact states a sequence the log holds no fact of is refused by name
 //   - the refusal is the load's, so a boot never serves a chain shorter than the one the ledger states
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestConfigChainRefusesAHoleInItsSequence(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir(), WriteRights: true})
@@ -1059,8 +1031,6 @@ func measureChainDiscovery(t *testing.T, ctx context.Context, facts, unrelated i
 //   - The bound is the chain's own values plus two probes per binary digit of its length
 //   - So the discovery follows the chain and not the history
 //   - Neither boot answers a shorter chain: both hold the same single fact and serve the same publication record
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestConfigChainDiscoveryCostsTheChainNotTheHistory(t *testing.T) {
 	ctx := context.Background()
 	short := measureChainDiscovery(t, ctx, 1, 16)

@@ -19,7 +19,6 @@ import (
 // - a response observed after the terminal stood never revives the terminal and never dispatches tools
 // - a nil response item reduces to failed and alerts, a nil stream reduces to failed and alerts
 // - a cancelled context closes the reduction as cancelled without waiting for the producer to stop
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestModelTerminalProtocol(t *testing.T) {
 	doneBody := func(content string) *model.Response {
 		return &model.Response{

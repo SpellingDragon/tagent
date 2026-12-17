@@ -2,8 +2,6 @@ package exec
 
 import "context"
 
-// 契约: docs/wiki/tool/tmux-action.md#quiet-vs-dead
-//
 // Executor is the port through which the runtime starts, probes, captures from
 // and stops one external execution, and through which it reports what was
 // observed rather than what was requested.

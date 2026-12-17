@@ -83,7 +83,6 @@ func passing(name orgstate.CheckName) orgstate.CheckAnswer {
 // - a candidate whose baseline advanced is discarded, and byte-identical content publishes no new generation and builds no new resource
 // - a publication keeps the resources of the generation a request still holds and retires them once the last hold is gone
 // - a rollback rebuilds the previous full configuration as one more generation, and a refused candidate frees only the resources it acquired
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestGenerationPublication(t *testing.T) {
 	t.Run("a missing required check refuses the publication", func(t *testing.T) {
 		ctx := context.Background()

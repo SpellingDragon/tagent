@@ -55,7 +55,6 @@ func settleRecordsOf(taskID event.TaskID, spec task.Spec) (task.Notice, task.Com
 // - 未确认投递重放并定位 owner: an unconfirmed delivery replays and locates its owner
 // - 目标不存在明确拒绝: a target that is gone is refused by name with its obligation kept
 // - 无需更换数据库: events and task facts round trip on one database
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestDurableTaskRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	owner := event.AgentID("agent-b")

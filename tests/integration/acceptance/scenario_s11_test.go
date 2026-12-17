@@ -27,8 +27,6 @@ import (
 //   - the parent pipeline runs its Before and After passes in the declared plugin order
 //   - the parent's sub-agent call is admitted as a task: the model reads the minimal admission confirmation and the task is read from the chain
 //   - the child result settles back to the parent address as a fact of its own
-//
-// 契约: docs/EXTENSIONS.md#pipeline-phases
 func TestScenario11ConfigDrivenSubagentAndPipeline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*scenarioTimeout)
 	defer cancel()

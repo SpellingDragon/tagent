@@ -16,7 +16,6 @@ import (
 // TestUnratedWithoutAcceptance pins that a sample without an independent verdict is recorded as unrated and marked incomplete.
 // - the unrated annex is followed by an append-only incomplete marker before the seal
 // - the sample never counts as complete
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestUnratedWithoutAcceptance(t *testing.T) {
 	sink, dir := gateCapture(t)
 	ctx := context.Background()
@@ -58,7 +57,6 @@ func TestUnratedWithoutAcceptance(t *testing.T) {
 // TestSampleGateRequiresAllThreeElements pins that a sample counts as complete only when read-back, independent verdict, and annex write are all present.
 // - incomplete samples get an append-only marker and stay in the readiness denominator
 // - the sealed manifest accounts every annex line and drops none
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestSampleGateRequiresAllThreeElements(t *testing.T) {
 	sink, dir := gateCapture(t)
 	ctx := context.Background()

@@ -1,6 +1,4 @@
 // Package assemblyexample shows how a host satisfies the SettleWake port.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 package assemblyexample
 
 import (

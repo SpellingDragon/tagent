@@ -68,8 +68,6 @@ var _ agent.DelegationTasks = newDelegationLedger()
 
 // ExampleDelegationTasks admits one delegated call, settles it beside its notification
 // and reports that the obligation cleared only once it was delivered.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func ExampleDelegationTasks() {
 	ctx := context.Background()
 	target := event.Address{AgentID: "worker", SessionID: "session-2"}

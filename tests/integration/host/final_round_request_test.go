@@ -4,8 +4,6 @@
 // whose budget is spent; the drive still runs the closing round it would have
 // run, so the judgment is filed beside the behavior it names and never in place
 // of it.
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 package host
 
 import (
@@ -142,8 +140,6 @@ func budgetedPolicy(policy agent.FinalRoundPolicy) func(event.AgentID) agent.Fin
 //   - a time budget the segment has spent files it as "budget"
 //   - an agent that declares no budget, a segment within both budgets and a chain beside no segment each file nothing
 //   - a re-evaluation of the same range answers the same judgment identity, so no second request can land
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestFinalRoundPlannerJudgesTheSpentBudget(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	cases := []struct {
@@ -232,8 +228,6 @@ func TestFinalRoundPlannerJudgesTheSpentBudget(t *testing.T) {
 //   - a further commit of the same segment files no second request, whatever the measured inputs
 //   - the segment the agent_output closes carries the next range's judgment, not the closed one's
 //   - no projection entry carries a request, because a judgment about material is not material of its own
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestFinalRoundRequestLandsOnTheChainOfASpentBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -315,8 +309,6 @@ func TestFinalRoundRequestLandsOnTheChainOfASpentBudget(t *testing.T) {
 //   - the answer of the drive names the segment the consumer minted, while its input fact keeps the caller's invocation
 //   - the chain of its session carries one final_round.request naming the driven segment, whose answer states it consumed that input
 //   - the call of the closing round executes nowhere, so the fact names a round that admitted nothing
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestFinalRoundRequestLandsOnTheDrivenRange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -396,8 +388,6 @@ func TestFinalRoundRequestLandsOnTheDrivenRange(t *testing.T) {
 
 // TestFinalRoundRequestStaysUnfiledWithoutADeclaredBudget is the negative anchor of the producer beside no declared budget.
 //   - the very chain that files a judgment under a declared budget files none here, and the producer reports no gap for it
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestFinalRoundRequestStaysUnfiledWithoutADeclaredBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

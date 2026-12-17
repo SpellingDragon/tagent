@@ -6,8 +6,6 @@
 // Every round runs on an injected clock and a compressed cadence, so the loop costs the
 // wall clock of the scripted model calls and nothing else. No assertion below reads the
 // wall clock (R5): the reads are event counts and state readings.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 package evolution
 
 import (

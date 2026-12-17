@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
-//
 // EvidenceWindow is the one-shot evidence window of one improvement version.
 //
 // Its origin is the activation moment, the moment a real request first consumed

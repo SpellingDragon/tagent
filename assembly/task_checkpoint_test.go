@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 package assembly
 
 import (
@@ -191,8 +190,6 @@ func accountStates(t *testing.T, ctx context.Context, run *Run, taskID event.Tas
 //   - the account the boot seats carries the open work past the cut and no task the source finished before it
 //   - the query face names every task the source process held, and each one reads its settled state back from its own chain
 //   - the same store beside no checkpoint folds every chain (negative: the bounded read is the checkpoint's, not a dropped chain)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTaskRestoreBoundedByCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -283,8 +280,6 @@ func TestTaskRestoreBoundedByCheckpoint(t *testing.T) {
 // TestTaskRestoreFoldsTheTailOfACoveredChain pins the coverage judgement at its boundary.
 //   - the chain of a task the checkpoint states is folded from the link at the stated revision alone, so the links the entry covers are never read again
 //   - the booted task stands at the state the tail states, not the one the checkpoint states (negative: a boot that dropped the tail answers the admitted state)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTaskRestoreFoldsTheTailOfACoveredChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -338,8 +333,6 @@ func TestTaskRestoreFoldsTheTailOfACoveredChain(t *testing.T) {
 
 // TestTaskRestoreWithoutCheckpointFoldsEveryChain pins the fallback the bootstrap keeps.
 //   - a store whose process filed no checkpoint folds every chain it holds, so the two paths answer the same account
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTaskRestoreWithoutCheckpointFoldsEveryChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -385,8 +378,6 @@ func TestTaskRestoreWithoutCheckpointFoldsEveryChain(t *testing.T) {
 //   - a task the checkpoint states beside a settling link past the cut stands at the state the tail states, read back from its chain
 //   - the record the tail moved carries no movement stamp, so the terminal sweep keeps it, and a record carrying the stamp it settled at is dropped
 //   - the sweep is the face that observes the stamp: the account states no finished task to read one from
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTaskTailFoldLeavesNoSweepStamp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -523,8 +514,6 @@ func closeTaskRecoveryHost(t *testing.T, host *Host) {
 //   - negative: a boot that read the cut's mailbox payload as the whole owed set drives a notification the receipt already answered
 //   - the recovery drives nothing of its own: the boot serves no model request and lands no second receipt
 //   - consumer: the public Boot entry, the mailbox restore and the tail fold behind it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTaskRecoveryNormalizesCheckpointAndTail(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -684,8 +673,6 @@ func TestTaskRecoveryNormalizesCheckpointAndTail(t *testing.T) {
 //   - positive: the boot seats the account from the whole log, so the tasks the newest cut states nowhere read back settled
 //   - negative: a boot that read the missing tasks slice as an empty account answers no task and folds no chain
 //   - consumer: the assemble restore, tasksStateSlice.SeatRestore and the registry lookup behind it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestMissingTaskSliceReadsTheWholeLogInsteadOfEmpty(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -742,8 +729,6 @@ func TestMissingTaskSliceReadsTheWholeLogInsteadOfEmpty(t *testing.T) {
 //   - positive: the boot refuses by name, and the refusal names the task account it could not hold
 //   - negative: a boot that skipped the unreadable slice starts beside an account the cut does not state
 //   - consumer: the assemble restore, tasksStateSlice.SeatRestore and DurableCommit.Seat behind it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCorruptTaskSliceRefusesBoot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

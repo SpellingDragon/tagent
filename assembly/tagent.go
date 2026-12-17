@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // Package assembly is the composition root of the runtime: the single point where
 // a pure organization declaration becomes a live runtime, and the only
 // dependency-injection site of the process. Assemble is the sole assembly entry

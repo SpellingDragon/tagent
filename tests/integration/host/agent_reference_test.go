@@ -22,8 +22,6 @@ import (
 // - the delegated turn runs on the target's own tool surface, never on the caller's assembled set
 // - the values of the declared event params travel as the handoff refs of that turn
 // - a rewritten description file reaches the next request without a reload
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestAgentReferenceDelegatesToTheDeclaredTarget(t *testing.T) {
 	t.Run("the target runs its own surface beside the caller's", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -188,7 +186,6 @@ func TestAgentReferenceDelegatesToTheDeclaredTarget(t *testing.T) {
 
 // TestAgentReferenceRefusesAnUndeclaredTarget refuses a reference to an agent the declaration never names:
 // - the declaration is the authorization, so the assembly stops
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestAgentReferenceRefusesAnUndeclaredTarget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

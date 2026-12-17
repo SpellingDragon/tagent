@@ -55,8 +55,6 @@ var _ ledger.OriginalStore = (*byteStore)(nil)
 
 // ExampleOriginalStore commits one original, reads it back byte for byte, reads its first
 // line as a segment and reports an uncommitted key as missing by name.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#hard-contracts
 func ExampleOriginalStore() {
 	ctx := context.Background()
 	store := &byteStore{}

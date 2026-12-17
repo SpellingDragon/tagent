@@ -91,7 +91,6 @@ const driveOverlap = 2 * time.Millisecond
 // - four sessions drive two rounds each, all of them concurrently on one assembled runtime
 // - every request a decision assembled carries its own session's material only, never another session's input, call or settled result
 // - each later round reads its own session's earlier round and nothing else
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestConcurrentRunsStayScoped(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -238,7 +237,6 @@ func TestConcurrentRunsStayScoped(t *testing.T) {
 // - a replay chain that names no session is refused by name instead of joining every user of the partition
 // - a session without a registered chain assembles none of another session's projected facts
 // - the session that registered the chain does assemble it, so the exclusion above is a boundary and not an empty assembly
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCrossSessionContentIsRefused(t *testing.T) {
 	ctx := context.Background()
 	const alphaContent = "alpha-only fact: the private material of session alpha"

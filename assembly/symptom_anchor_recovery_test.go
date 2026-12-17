@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#overview
 package assembly
 
 import (
@@ -652,8 +651,6 @@ func medianDuration(samples []time.Duration) time.Duration {
 //   - the durable load face is measured at all: a boot that scanned no durable prefix key fails by name
 //   - the chain index grows across the generations, the denominator the boot quantities are held against
 //   - an anchor that reads flat therefore never reads flat because the fixture did nothing
-//
-// 契约: docs/wiki/memory/memory-architecture.md#overview
 func TestBootFixtureGrowsTasksAcrossGenerations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -715,8 +712,6 @@ func commitsOfShape(t *testing.T, ctx context.Context, root string, keys, commit
 //   - the order-line table states one word per slot: the same held keys under one commit and under fifty state the same bytes
 //   - a wider held-key set states more of them, so the table grows along the slots a chain holds and not along its commits
 //   - the generations are the real boot entry over a durable root, read through the same probes the symptom anchors read
-//
-// 契约: docs/wiki/memory/memory-architecture.md#overview
 func TestBootIndexEntriesBoundedAcrossGenerations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -802,8 +797,6 @@ func TestBootIndexEntriesBoundedAcrossGenerations(t *testing.T) {
 //   - the negatives: every probe that cannot read its face answers the failure by name, so a zero is never mistaken for a boot that paid nothing
 //   - the tier of a memory run holds an engine that keeps no journal and a commit that answers no load stats, which is exactly the pair these failures name
 //   - a durable root nothing was seated on is the third, and the seated judgement refuses it by name
-//
-// 契约: docs/wiki/memory/memory-architecture.md#overview
 func TestBootQuantityProbesReadTheRealBoot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

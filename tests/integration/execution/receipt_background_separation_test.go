@@ -27,7 +27,6 @@ import (
 // - the next invocation of the session reads the shared history the drives already ended committed
 // - the settled notification is booked acceptance, claim and consumption in the state mailbox
 // - R23 迁移：requests[2] 断言随 RoleOf 契约（request_assembly.go "a replayed settled fact renders under the tool role"），意图保留于 requests[1]
-// 契约: docs/wiki/agent/execution-generations.md#turn-local-execution-face
 func TestReceiptAndBackgroundStaySeparate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

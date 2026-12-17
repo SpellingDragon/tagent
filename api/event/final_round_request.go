@@ -1,5 +1,3 @@
-// 契约: docs/FACT-VOCABULARY.md#families
-//
 // The final round request family: the judgment that one range's budget is spent
 // and its next decision is the closing round, stated as the fact it is — which
 // range, why, and the inputs the judgment read. A producer files the judgment,
@@ -50,8 +48,6 @@ func FinalRoundRequestFor(rangeID InvocationID, reason string, rounds int, elaps
 
 // FactKey returns the request's identity as a fact key: the identity one range
 // is quoted by, unchanged by every re-evaluation of the same budget.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func (r FinalRoundRequest) FactKey() string { return string(r.ID) }
 
 // FactType returns the frozen type a final round request is read as.

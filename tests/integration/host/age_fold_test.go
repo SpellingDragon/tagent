@@ -66,8 +66,6 @@ func ageFoldFacts(run *assembly.Run, session event.SessionID, factType string) i
 //   - the fold runs off the commits of a session whose agent declares a model window
 //   - the projection the request boundary presents carries the fold products
 //   - every product the fold minted is filed on the chain as a compress request
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAgeFoldFiresFromCommits(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -112,8 +110,6 @@ func TestAgeFoldFiresFromCommits(t *testing.T) {
 //   - a projection inside the window's threshold keeps every entry it committed
 //   - no synthetic product enters the projection
 //   - no compress request is filed on the chain
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestUnderThresholdUntouched(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -160,8 +156,6 @@ func TestUnderThresholdUntouched(t *testing.T) {
 // TestRebuildRefoldsIdempotent anchors the fold's content-addressed keys.
 //   - the fold a commit triggers mints its products under content-addressed keys
 //   - a fresh projection replayed from the same chain folds to the same keys
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestRebuildRefoldsIdempotent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

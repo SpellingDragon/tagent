@@ -21,7 +21,6 @@ var scenarioOriginalBody = []byte("first line\nsecond line\n")
 // - the readback returns the committed bytes
 // - a projection entry carries the full original exactly when its recorded decision is a full-text one
 // - the tier opens through OpenTier with the retention window registered by the storage config
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestScenario07OwnerIsolation(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S07")

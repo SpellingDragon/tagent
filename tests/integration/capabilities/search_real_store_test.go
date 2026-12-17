@@ -215,8 +215,6 @@ func scopedReadBack(t *testing.T, scoped ledger.ScopedOriginalStore, scope ledge
 //   - an event under an unauthorized partition takes no part, and a reader outside the scope is refused by name
 //   - the pages of one retrieval union to its full result, with no hit counted twice
 //   - a real embedding endpoint is resource-gated: absent it is skipped, half-configured it is refused
-//
-// 契约: docs/wiki/memory/memory-architecture.md#inmemory-retrieval
 func TestSearchRecallsFromRealStore(t *testing.T) {
 	ctx := context.Background()
 

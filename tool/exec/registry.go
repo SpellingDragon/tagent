@@ -1,5 +1,3 @@
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
-//
 // The generation-scoped lifecycle of the execution consumer: the boot manager
 // serves as the template every generation's instance is built from and as the
 // stable face the host closes, while each generation's tools bind the instance

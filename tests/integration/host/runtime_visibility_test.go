@@ -170,8 +170,6 @@ func visibilityTaskFilter(scope query.AuthorizationScope) query.ListFilter {
 //   - the reading is taken from the owners of the state, so a later admission shows up and no copy is kept
 //   - the host serves its reading behind the request gate and closes through the drain on a termination signal
 //   - a restarted host states no outcome for the task settled before the cut and reads it and the watermark back by identity, inventing no record
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestRuntimeVisibility(t *testing.T) {
 	t.Run("开关驱动可见面: a switch opens its face over the wired subsystem", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

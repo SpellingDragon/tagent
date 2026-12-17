@@ -1,6 +1,4 @@
 // Package agentexample shows the loop-side capture port.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 package agentexample
 
 import (

@@ -30,7 +30,6 @@ import (
 // - a failing adapter ends its task failed through the same faces, beside no second notice
 // - progress and stop evidence travel between the executor and the task face, and a late settlement compensates nothing
 // - the lifecycle vocabulary stays the closed set the core declares, so a new tool introduces no status
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
 func TestNewToolAdapterNeedsNoHostCompensation(t *testing.T) {
 	t.Run("a tool placed in NativeAgent.Tools runs admission, execution, settlement and delivery", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

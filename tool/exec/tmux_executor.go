@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
-//
 // The executor face of the tmux mechanism: the TmuxExecutor type, the tmux
 // client call, the first-frame observation, and the four Executor methods.
 // The session reads live in tmux_session.go, and the command line beside the

@@ -22,8 +22,6 @@ import (
 //   - the reload answers one new generation and the judged model change names the move
 //   - the next request is served by the installed model and carries the second body
 //   - the body of the generation before is gone, so the request reads the published prompt source
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestReloadPublishesTheHotFieldsAsOneGeneration(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -90,8 +88,6 @@ func TestReloadPublishesTheHotFieldsAsOneGeneration(t *testing.T) {
 //   - the tool declarations, skill roots, read root, file face and execution face are rebuilt by the generation-scoped consumers rather than refused here
 //   - the memory read namespaces, the request timeout, the meditation loop, the governance table and the observation face follow the same rule
 //   - TestReloadPublishesTheRebuiltFaces below reads that rebuild through the served tool face
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestReloadRefusesTheFieldsOnlyBootReads(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -171,8 +167,6 @@ func TestReloadRefusesTheFieldsOnlyBootReads(t *testing.T) {
 //   - both unchanged reloads answer no new generation and leave the boot generation where it was
 //   - no lease publishes a version beside the carried document
 //   - the moved model answers one new generation, exactly one past that number
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestReloadCarriesNoGenerationForAnUnchangedDocument(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

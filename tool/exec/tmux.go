@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// 契约: docs/wiki/tool/tool-architecture.md#tmux-monitor
-//
 // KindTmux names the tmux session family of execution resources: the one family
 // whose availability rests on the real tmux binary being reachable on PATH.
 const KindTmux = "tmux"

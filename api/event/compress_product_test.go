@@ -10,8 +10,6 @@ import (
 // - a product answers its content-addressed identity as its fact key and the frozen compress.product type
 // - the identity is derived from the request and the key, so one request answers one product
 // - the covered entries and the text travel with the fact
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestCompressProductIsAFact(t *testing.T) {
 	t.Run("a product answers its identity and its frozen type", func(t *testing.T) {
 		covered := []event.EventID{"evt-a", "evt-b"}

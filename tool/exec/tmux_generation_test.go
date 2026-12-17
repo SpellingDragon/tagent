@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tmux-action.md#quiet-vs-dead
-//
 // Package-internal proof for the exec integrity domain: a held resource is
 // probed before it is reused, a dead pane is released and the command rebuilt,
 // a stale generation is never answered as this run's result, and the generation
@@ -790,8 +788,6 @@ func waitForPath(path string, window time.Duration) bool {
 // - 命令 B 的回执不得携带/回放上一世代的 stale-output 作为本次结果（世代一致）。
 // - 场景在真实 tmux 上重放；tmux 缺席=具名 skip 且视为未交付，域门禁判红。
 // - 磁盘事实在有界 settle 后读取：exec_run 已返回，真正跑过的命令立刻留下锚点，窗口只防慢宿主把真实写入读成缺失。
-//
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestSymptomAnchorExecDeadPaneIntegrity(t *testing.T) {
 	if !IsTmuxAvailable() {
 		t.Skip("tmux is not available on this system")

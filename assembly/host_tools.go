@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // The host-owned tools and ports: the send tool the model calls across tasks and
 // sessions, the scheduled reflection plan and the port that commits its body to a
 // session, and the request shape an inbound channel posts to the task endpoint. Each

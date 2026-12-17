@@ -13,8 +13,6 @@ package event
 // 红线清单（2 条）：
 // MUST answer the same identity and the same frozen type every time one fact is asked
 // MUST NOT re-derive an identity from a non-identity field or rewrite a quoted identity
-//
-// 契约: docs/FACT-VOCABULARY.md#fact-category
 type Fact interface {
 	// FactKey is the identity the fact is quoted by: one fact answers the same
 	// key every time it is asked, and a retry keeps the original identity.

@@ -2,7 +2,6 @@
 // declaration travels on the delegated input fact, the delegation ledger rebuilds its
 // entry from the task chain, and the re-entry after the restart serves the next round
 // on the same assembly.
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 package host
 
 import (
@@ -32,7 +31,6 @@ const sendRigRestartedSendCall = "call-send-rig-send-after-restart"
 // - high-water: a task already re-entered once continues at the round after the one it reached, so the restarted round is the third and never a reused identity
 // - declaration: the re-entered round runs under the instruction and model the delegated input fact recorded, not a second-process declaration
 // - round identity: the re-entered round settles under its own notification identity, so the rounds are read apart
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestReenteredTaskServesAfterRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -121,8 +119,6 @@ func TestReenteredTaskServesAfterRestart(t *testing.T) {
 // TestReentryOfNoTaskServesNoRound pins the negative half of the continuation's rebuild.
 //   - a body naming a task the table holds no record of is refused by name
 //   - no round, and therefore no continuation slot, is built for it
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestReentryOfNoTaskServesNoRound(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

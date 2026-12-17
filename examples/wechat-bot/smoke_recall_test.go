@@ -1,8 +1,6 @@
 //go:build smoke
 
 // Local smoke on the four recall subtools: retrieval, exact read, recent page and causal walk.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 package main
 
 import (

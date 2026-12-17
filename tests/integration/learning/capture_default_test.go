@@ -19,8 +19,6 @@ import (
 //   - the turn still completes, so nothing in the execution path depends on a capture
 //   - the capture is opened by the host only when the document names a storage root (assembly/host.go)
 //   - the retired trajectory-dump switch stays a rejected declaration field (api/config strict check), so a run not configured for recording writes nothing
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestRecorderDefaultOff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

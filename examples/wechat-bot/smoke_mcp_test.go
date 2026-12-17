@@ -4,8 +4,6 @@
 // mcp_servers 绑定、trpc-mcp-go 的 streamable HTTP 客户端与进程内 MCP 服务
 // 通信，模型据此收尾。
 //
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
-//
 // 选型：走真实握手路径，不降级到 404 端点。进程内服务由 trpc-mcp-go 的
 // NewServer/Handler 提供——它正是网关客户端所连的同一套锁定协议栈；客户端依次
 // POST initialize（Accept: application/json, text/event-stream）→

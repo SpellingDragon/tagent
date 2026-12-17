@@ -26,8 +26,6 @@ import (
 //   - the committed fact names the assembly move, the publication generation and the configuration source
 //   - the next request carries the tool of the new target, described by the new description file, never the target of the generation before
 //   - the call the new request issues runs on the new target, so the delegated turn is served by the target the declaration now names
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestReloadJudgesTheDeclaredDelegationAssembly(t *testing.T) {
 	viewAnchorEnv(t)
 	const (
@@ -202,8 +200,6 @@ func TestReloadJudgesTheDeclaredDelegationAssembly(t *testing.T) {
 //   - the facts the removed agent already committed stay on the chain and no cancellation is invented for the address
 //   - the reload judges the declaration move alone
 //   - new input at the removed address is refused by name, while the entry still serves its turns
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestReloadJudgesTheRemovedAgent(t *testing.T) {
 	viewAnchorEnv(t)
 	provider := newScriptedProvider(t)

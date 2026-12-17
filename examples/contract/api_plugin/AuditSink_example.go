@@ -39,8 +39,6 @@ var _ plugin.AuditSink = (*ledgerSink)(nil)
 // ExampleAuditSink hands one layered record to the audit side: the record lands and the
 // fact keeps its identity, while a record that does not land comes back as an error
 // instead of being dropped quietly.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleAuditSink() {
 	sink := &ledgerSink{}
 	record := plugin.AuditRecord{

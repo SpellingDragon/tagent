@@ -1,5 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // The delivery consumer anchor, read from the public boot entry rather than an assembly helper: a body the outbound channel definitively refused stands owed on the chain, and a restart through assembly.Boot redelivers it exactly once through the new process's sender.
 package integration
 

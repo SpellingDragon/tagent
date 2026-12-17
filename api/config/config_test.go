@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-//
 // The four domain sections the agent declaration spells out decode from one
 // document, fingerprint as one stable surface, and leave no trace when absent.
 package config
@@ -24,7 +22,6 @@ func loadSections(t *testing.T, name, content string) *Declaration {
 // TestRegisteredSectionsLoadOneDocument pins the end-to-end section surface.
 // - every domain section reads its own declaration field out of one document
 // - the full declaration fingerprints as one stable canonical entry
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
 func TestRegisteredSectionsLoadOneDocument(t *testing.T) {
 	declaration := loadSections(t, "sections.yaml", sectionsCanonical)
 	agent := declaration.Agents[0]
@@ -65,7 +62,6 @@ func TestRegisteredSectionsLoadOneDocument(t *testing.T) {
 
 // TestRegisteredSectionsLeaveNoTraceWhenAbsent pins the zero declaration.
 // - an agent spelling no section keeps the bare agent's fingerprint
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestRegisteredSectionsLeaveNoTraceWhenAbsent(t *testing.T) {
 	bare := loadSections(t, "bare.yaml", "entry: main\nagents:\n  - id: main\n    model: m1\n")
 	empty := loadSections(t, "empty.yaml", `entry: main
@@ -84,7 +80,6 @@ agents:
 
 // TestRegisteredSectionsRefuseAnUnknownSectionKey pins the strict boundary.
 // - a key no agent section names is refused by full field path
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestRegisteredSectionsRefuseAnUnknownSectionKey(t *testing.T) {
 	_, err := decodeConfigFile(context.Background(), writeConfigSource(t, "unknown.yaml", "entry: main\nagents:\n  - id: main\n    memori: {}\n"))
 	if err == nil {
@@ -142,7 +137,6 @@ const sectionsFingerprint = "3a1232e65efc75960cd95d93a2ac7bd712245585a7a00767df9
 // - both decode from an agent mapping by their declared keys
 // - a declaration naming them fingerprints differently from one that does not
 // - a negative value is refused by its full field path
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestRequestBudgetFieldsDecodeAndFingerprint(t *testing.T) {
 	declaration := loadSections(t, "request-budget.yaml", "entry: main\n"+
 		"agents:\n"+

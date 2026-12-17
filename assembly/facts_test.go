@@ -38,8 +38,6 @@ var factWindowAddr = event.Address{AgentID: "agent-a", SessionID: "session-fact-
 // - a chain beside no turn-end fact is one segment in flight and is kept whole
 // - a chain replayed from the durable log converges to the same window
 // - each session keeps its own window, so one chain never drops a neighbour's material
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestFactsStayInTheirSessionWindow(t *testing.T) {
 	ctx := context.Background()
 	t.Run("a closed chain keeps the most recent window", func(t *testing.T) {
@@ -157,8 +155,6 @@ func TestFactsStayInTheirSessionWindow(t *testing.T) {
 // - the answer of that turn reaches the outbound face although the chain is trimmed as it commits
 // - the body the sender takes is the fact the turn committed under its own invocation
 // - the chain stays within the window beside the segment the turn flew
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliveryAfterRestartKeepsTheTurnAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -210,8 +206,6 @@ func TestDeliveryAfterRestartKeepsTheTurnAnswer(t *testing.T) {
 }
 
 // TestConfigChangeMapsNoProjectionEntry pins the explicit type skip of a configuration change at the projection boundary.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#overview
 func TestConfigChangeMapsNoProjectionEntry(t *testing.T) {
 	at := time.Date(2026, time.November, 3, 12, 0, 0, 0, time.UTC)
 	change := event.ConfigChangeFor("user", event.ConfigChangeDimensionPrompt, 3, "agent user prompt source changed: [boot.md] -> [next.md]")
@@ -247,8 +241,6 @@ func TestConfigChangeMapsNoProjectionEntry(t *testing.T) {
 //   - the check never calls the mapping itself
 //   - the mapping is checked fact by fact: every public entry read back through the replay read face names exactly the generation its fact's envelope carried
 //   - both recorder generations are present in the one mapped sequence
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestMappedEntryCarriesInstanceID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -757,8 +749,6 @@ func TestFoldCriterionJudgesTheConversationNotTheReceipts(t *testing.T) {
 // TestFoldJudgmentRequestsSessionCheckpoint pins the order of the two requests a due fold drives.
 //   - Below the window's budget the fold drives neither: no session checkpoint request and no compression judgment.
 //   - Over it the fold asks for the checkpoint of the full address it judged before it submits any compression judgment.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestFoldJudgmentRequestsSessionCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 11, 5, 16, 0, 0, 0, time.UTC)
@@ -997,8 +987,6 @@ func commitResidencyChain(t *testing.T, ctx context.Context, run *Run, addr even
 
 // TestAssemblyReplayFactsBounded pins live bounds beside complete durable reads.
 // - the live fact ledger and replay sequence stay bounded while the durable query returns every committed fact
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAssemblyReplayFactsBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1036,8 +1024,6 @@ func TestAssemblyReplayFactsBounded(t *testing.T) {
 // TestAssemblyColdWindowReadback pins the read-back equivalence of a fact that left the window.
 // - the durable query still answers it
 // - the identity read returns the committed fact byte for byte
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestAssemblyColdWindowReadback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1081,8 +1067,6 @@ func TestAssemblyColdWindowReadback(t *testing.T) {
 // - a held settlement fact of an unsettled obligation names the address its delivery still owes
 // - the obligation of one address answers nothing for another address
 // - the receipt of the obligation clears the answer
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliveryPendingPredicate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1113,8 +1097,6 @@ func TestDeliveryPendingPredicate(t *testing.T) {
 // - every fact before the oldest original the projection still presents is released
 // - the facts from that entry onward stay resident
 // - a chain carrying no window keeps the fallback count beside its segment in flight
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestWindowedFactsFollowTheProjection(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-windowed-residency"}
@@ -1180,8 +1162,6 @@ func TestWindowedFactsFollowTheProjection(t *testing.T) {
 //   - the input an output did not name rolls into the next segment
 //   - a process restarted over the same durable root rebuilds the same division, segment by segment
 //   - the rebuilt division spans every entry of the chain, so the restart neither loses nor mints a segment
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestRestartSameSegmentAfterReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -1291,8 +1271,6 @@ func TestRestartSameSegmentAfterReplay(t *testing.T) {
 // - the registered window follows the declaration this boot published, not the one the chain was written under
 // - a chain the previous process left beside an unclosed input presents that input as ended material
 // - the restart resumes no range, so nothing carries an ended boundary across processes
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestRestartColdStartRecomputesTheWindow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -1349,8 +1327,6 @@ func TestRestartColdStartRecomputesTheWindow(t *testing.T) {
 // TestTrimKeepsTheControlCountConsistent pins the control-plane scan cursor across a trim.
 // - dropping facts shrinks the commit order; the cursor and count are recomputed over the kept prefix so a later count reads a valid slice
 // - revert the cursor recompute in compactFactOrderLocked and the second count panics on factOrder[controlScanned:] past the shorter order
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestTrimKeepsTheControlCountConsistent(t *testing.T) {
 	run := &Run{facts: map[event.EventID]event.Event{}}
 	for i := 0; i < 10; i++ {
@@ -1521,8 +1497,6 @@ func persistOneFact(t *testing.T, ctx context.Context, run *Run, evt event.Event
 // TestFactCommitLandsOriginalAndRecordInOneCommit pins the commit unit of one fact through the entry that commits a run's facts.
 //   - the one commit carries the event body, its index entry, the window meta, the original body and its reference
 //   - the reopened root answers the record by identity and the original by reference, and the commit took one sequence slot
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactCommitLandsOriginalAndRecordInOneCommit(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1591,8 +1565,6 @@ func TestFactCommitLandsOriginalAndRecordInOneCommit(t *testing.T) {
 // TestRefusedFactCommitPublishesNoKey pins the refusal of one fact the engine cannot carry whole: no key family of it stays published.
 //   - a commit refused on its record family leaves no original body behind, so the fact never stands half committed
 //   - the refusal reaches the caller by the name the engine answered it with
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestRefusedFactCommitPublishesNoKey(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1644,8 +1616,6 @@ func TestRefusedFactCommitPublishesNoKey(t *testing.T) {
 //   - two bodies naming one fact by this layer's judgment encode different bytes, so the fixture exercises two different judgments
 //   - the engine refuses the second body under the one identity while the fact entry answers the duplicate it is
 //   - the committed bytes do not move, in the committing view and in the reopened root
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactCommitJudgesTheDomainBeforeTheEngineBytes(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1733,8 +1703,6 @@ func TestFactCommitJudgesTheDomainBeforeTheEngineBytes(t *testing.T) {
 //   - the frozen type is the checkpoint the live ledger keeps no window of, so the second commit meets the durable record
 //   - the payload states an empty cut, because a checkpoint-typed fact states the retention of its session
 //   - a body this build cannot read is refused before the conflict below is reached
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactCommitRefusesOneIdentityInTwoPartitions(t *testing.T) {
 	ctx := context.Background()
 	mine := event.Address{AgentID: "agent-a", SessionID: "session-two-partitions-mine"}
@@ -1892,8 +1860,6 @@ func landedWatermark(run *Run, partition int) int64 {
 // - the chain answers the repeat as the fact it already holds: no key of it lands a second time and the landed sequence stays where the first commit left it
 // - the next new fact takes the slot after that sequence, so a repeat never spends one
 // - the identity keeps the bytes and the slot the first commit gave it, in this view and in a root reopened after it
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestRepeatedFactDoesNotAdvanceLandedSequence(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2156,8 +2122,6 @@ func factLandedSeq(t *testing.T, ctx context.Context, run *Run, key event.EventI
 // - the retry meets a fact the chain holds whole and a process that never registered it, so it states that landing: one registration, one fold
 // - the control is the state of the seam: a retry answered as a plain repeat of a fact this process never registered folds nothing
 // - a seam state so left is the state no replay of the same chain derives
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactLandedBesideAnUncertainBarrierIsStatedByItsRetry(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2214,8 +2178,6 @@ func TestFactLandedBesideAnUncertainBarrierIsStatedByItsRetry(t *testing.T) {
 // - the watermark advances to the slot that write took, so the slot it may already hold leaves the pool
 // - the next fact of the partition lands a slot past it, beside a watermark that states both
 // - the control is the watermark the uncertain write did not move: the next fact would name a slot the write may hold
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestUncertainFactSpendsTheSequenceSlotItMayHold(t *testing.T) {
 	ctx := context.Background()
 	probe := &factCommitEngine{}
@@ -2256,8 +2218,6 @@ func TestUncertainFactSpendsTheSequenceSlotItMayHold(t *testing.T) {
 //   - the count of those reads is what tells this check the second commit is in flight and waiting on the fence
 //   - once the first fold is released both commits land and the seam states them in the order the storage committed them
 //   - the same facts stated in another order are another state, and a replay of this chain folds them by the durable order
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestConcurrentCommitPreservesApplicationOrder(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2328,8 +2288,6 @@ func TestConcurrentCommitPreservesApplicationOrder(t *testing.T) {
 //   - the landing lock the check holds keeps both commits between those reads and the commit that lands
 //   - the released landing slot wakes the two commits in no stated order, so the outcomes are read as a set
 //   - one identity landed, and the content it never named is refused beside the key conflict
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestConcurrentSameFactKeepsOneApplication(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2454,8 +2412,6 @@ func noTierChainRun(t *testing.T, ctx context.Context) *Run {
 //   - the fold of one commit parks inside the ordered unit, so the landing fence is held beside it: a fold outside that unit leaves the fence free
 //   - the seam derives the two facts in the order the run filed their positions, which is the order the commits reached that unit
 //   - negative: an application outside the unit folds the second fact beside the parked one, which the order assertion reads as a divergence
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestNoTierCommitPreservesApplicationOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2516,8 +2472,6 @@ func TestNoTierCommitPreservesApplicationOrder(t *testing.T) {
 // - the session registers the projection the turn committed, so the observation the plugin runs on every commit has material to judge
 // - the projection renders inside the threshold of the window the session registered, so no compress request is filed
 // - no session checkpoint is due either: the root the run committed to carries the session's facts and no cut of that session
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestFoldBelowThresholdRequestsNoCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

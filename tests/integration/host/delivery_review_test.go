@@ -36,8 +36,6 @@ const (
 // - a hold ruling keeps the turn body off the user channel and records one held entry with content, lineage and target
 // - an approval re-delivers that body exactly once, and a repeated approval names no held delivery and sends nothing
 // - a refusal delivers nothing and leaves one feedback fact without a model payload
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestDeliveryReviewHold(t *testing.T) {
 	t.Run("hold approves exactly one delivery", func(t *testing.T) {
 		provider := newScriptedProvider(t)
@@ -159,7 +157,6 @@ func TestDeliveryReviewHold(t *testing.T) {
 // - negative: a held turn body stays off the channel and only an approval delivers it
 // - negative: the send face is not a delivery outlet, so a send call is answered by name
 // - negative: its body reaches neither the review nor the channel
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestDeliveryReviewSend(t *testing.T) {
 	t.Run("a send is not a delivery the review rules", func(t *testing.T) {
 		provider := newScriptedProvider(t)
@@ -264,7 +261,6 @@ func TestDeliveryReviewSend(t *testing.T) {
 // TestDeliveryReviewDefaultAllow pins a host with no ruler attached.
 // - the turn body is an ordinary delivery and nothing is held
 // - the send face delivers nothing outbound either way
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestDeliveryReviewDefaultAllow(t *testing.T) {
 	provider := newScriptedProvider(t)
 	provider.decide = func(request scriptedRequest) (string, error) {
@@ -301,8 +297,6 @@ func TestDeliveryReviewDefaultAllow(t *testing.T) {
 // TestDeliveryReviewFailureNotice pins the failure notice on the one delivery outlet.
 // - positive: the notice is ruled with the turn's lineage and the failed turn's target, and nothing reaches the channel while it is held
 // - negative: only an approval delivers the notice, and the delivered body still carries the raw cause
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestDeliveryReviewFailureNotice(t *testing.T) {
 	provider := newFailureProvider(t, failureModeFails)
 	sender := &deliveryRecorder{}

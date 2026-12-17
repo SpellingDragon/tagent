@@ -46,7 +46,6 @@ func (s *protocolFactStore) Audit(_ context.Context, record plugin.AuditRecord) 
 // - the observer reads one committed fact by identity and hands it unchanged to the layered audit face
 // - the audit record carries the fact identity and the skipped layers of a disabled OTel
 // - the observer is read-only: it commits no fact, keeps the source fact unchanged, and refuses an identity that never committed
-// 契约: docs/EXTENSIONS.md#consumer-protocol
 func TestSecondWaveConsumersShareTheProtocol(t *testing.T) {
 	ctx := context.Background()
 	committed := event.Event{

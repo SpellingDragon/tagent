@@ -21,7 +21,6 @@ import (
 
 // scenarioChainKey is the session the context-layout scenarios replay their turns
 // on.
-// 契约: docs/wiki/agent/agent-architecture.md#test-support
 var scenarioChainKey = replay.ChainKey{PartitionID: 1, SessionID: event.SessionID("scenario-context")}
 
 // scenarioBase is the pass time the replayed turns are laid out from.

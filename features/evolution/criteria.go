@@ -9,8 +9,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
-//
 // EvaluationCriterionRef names the declaration reference that carries the
 // evaluation fixtures of one agent: one reference per fixture, with the case
 // parameters beside it. The reference is declaration data the composition root

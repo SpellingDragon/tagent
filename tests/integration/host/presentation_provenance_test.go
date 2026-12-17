@@ -37,8 +37,6 @@ func (p *provenancePresenter) Present(_ context.Context, fact event.EventID) (st
 // TestMultiplePresentersEachAnswerATraceableView drives the formal assembly with two final presenters on the one agent.
 // - every committed fact answers one view per presenter, in the declared order
 // - each view names the presenter that wrote it beside the fact it was rendered from
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestMultiplePresentersEachAnswerATraceableView(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

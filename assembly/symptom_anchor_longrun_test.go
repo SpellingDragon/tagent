@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#gaps
 package assembly
 
 import (
@@ -772,8 +771,6 @@ func repeatedWorkRan(t *testing.T, ctx context.Context, root string) (int, *repe
 //   - a call that files two facts from its own clock keeps windows that follow the machine's speed, so this pair holds the faces it compares
 //   - the judgement that accepts the control pair refuses the held pair by name, so identical work is held to a bound a paying boot breaks
 //   - the refusal is physical: the held boot pays more beside the control's boot at one depth, with no count and no byte moved
-//
-// 契约: docs/wiki/memory/memory-architecture.md#gaps
 func TestBootWallClockRejectsUnattributedGrowth(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
@@ -1026,8 +1023,6 @@ func longRunCostSeries(run []longRunGeneration) string {
 //   - the boot stage states its index walks beside its wall clock: the entries they named and the value bytes they read
 //   - the counted faces are judged first and on their own windows: a walk that followed the history is refused by the count it named
 //   - the values a boot reads are held to the entries it named, which is the face a walk that reads a value per held key breaks
-//
-// 契约: docs/wiki/memory/memory-architecture.md#gaps
 func TestSymptomAnchorPerGenerationCostFlatOverALongRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
@@ -1515,8 +1510,6 @@ func withoutStage(walk []unmeteredGeneration, at int, stage string) []unmeteredG
 //   - the counts the process asked for are the face a switched-off measure leaves
 //   - a reading that drops a stage is refused by name rather than read as a stage the process skipped, so no walked stage is folded into "took no time"
 //   - the guarantee the switch does not touch: an engine stating its measures still verifies the whole log it opens, and the log it opened is the one on disk
-//
-// 契约: docs/wiki/memory/memory-architecture.md#gaps
 func TestRecoveryCostDetectsGrowthWithInstrumentationDisabled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()

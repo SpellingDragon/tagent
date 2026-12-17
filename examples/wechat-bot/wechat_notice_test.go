@@ -5,8 +5,6 @@
 //
 // - 运行: go test -tags crash -run '^TestNoticeSymptomCrashNoLoss$' -count=1 -v
 // - 四个窗口: admitted / drained / marker-renamed / submit-failed，各起一个子进程并 kill -9
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (
@@ -67,8 +65,6 @@ const (
 //   - a further restart reads nothing back, so the recovery is not a second effective processing
 //   - marker-renamed stops after the consumption marker moved and before the record retired
 //   - submit-failed stops at a host that refused the material; a refused outbound send is settled by delivery.settlement instead
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestNoticeSymptomCrashNoLoss(t *testing.T) {
 	if mode := os.Getenv(noticeCrashModeEnv); mode != "" {
 		noticeCrashChild(t, mode)

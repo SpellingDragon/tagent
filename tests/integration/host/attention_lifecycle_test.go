@@ -27,8 +27,6 @@ import (
 // - the critical send call is held and answered as approved
 // - the pending face lists the answered request nowhere after the answer
 // - the request file stays a channel record that no presence face reads
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestAttentionClearsApprovalOnAnswer(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -92,8 +90,6 @@ func TestAttentionClearsApprovalOnAnswer(t *testing.T) {
 // - the delegated task settles and its notification stands on the chain
 // - the close drains the work to its end without the notification pending
 // - the notice dimension lists the notification nowhere after the drain
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionClearsNoticeOnWorkEnd(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -175,8 +171,6 @@ func TestAttentionClearsNoticeOnWorkEnd(t *testing.T) {
 // - the close drains the held follow-up and ends the storage view, so the closed run refuses a projection read by name
 // - the reopened read of the same root reports no notice question, which is the durable consumption leg
 // - the assertion reads the ObjectAttention dimension, not the ObjectNotice phase the merge line drains
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionNoticeQuestionClearsOnWorkEnd(t *testing.T) {
 	host, configPath, addr, followUp, releaseFollowUp := bootUnconsumedNoticeScene(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)

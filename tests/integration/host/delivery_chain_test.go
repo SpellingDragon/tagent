@@ -3,8 +3,6 @@
 // facts the host appends beside it. The read-only KV records stay on the tier as
 // the audit of the migration; the assertions of this package read the live chain
 // instead.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 package host
 
 import (

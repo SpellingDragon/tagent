@@ -1,8 +1,6 @@
 // wechat.go 是微信宿主的适配文件：SDK 生命周期、收发、路由、去重、send 端口、审批与启动通知
 // 都是微信协议语义的一部分。装配（声明→agents→models→工具面→storage→meditation→注入面）
 // 一律走 assembly.Boot；应用侧只填 Boot 留出的两个端口：出站消息面与审批面。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#module-layout
 package main
 
 import (

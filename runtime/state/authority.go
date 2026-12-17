@@ -24,8 +24,6 @@ type grantKey struct {
 	target  event.Address
 }
 
-// 契约: docs/wiki/agent/event-flow.md#multi-user-isolation
-//
 // Authority holds the read grants recorded for subjects: which target each
 // subject may read. A check only reads the recorded grants and never records
 // one, so asking about a target grants nothing.

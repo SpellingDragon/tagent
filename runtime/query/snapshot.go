@@ -11,8 +11,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // Revision is the bounded snapshot revision one read is anchored to. Every list,
 // detail and cursor of that read shares it, so paging stays on one stable
 // sequence instead of drifting as the underlying sources advance.

@@ -15,8 +15,6 @@ import (
 // - several judgments execute in one batch after earlier products were applied
 // - checkpoint survivors equal the final projection and bound anchored decoding
 // - a checkpointed chain hydrates its survivors by key and replays only the tail past them, so the anchored boot decodes fewer bodies than the full walk
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestBatchCheckpointMatchesPostBatchProjection(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -124,8 +122,6 @@ func countFoldProducts(t *testing.T, ctx context.Context, run *Run) int {
 // TestCompressionSummaryRecordsTheWholeAnswer pins the text the consumer records from one model answer.
 //   - the answer is recorded whole, cut to no byte bound of its own
 //   - the recorded text is non-empty and reaches the product's compress_text unchanged
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionSummaryRecordsTheWholeAnswer(t *testing.T) {
 	ctx := context.Background()
 	answer := strings.Repeat("[11-06 12:00|gen:?] one settled decision\n", 200)

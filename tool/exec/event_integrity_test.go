@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/execution-generations.md#turn-local-execution-face
-//
 // Package-internal proof for leaf 01.10a: the query faces of one execution
 // resource tell a returned call, a running process, a real exit with its code,
 // a confirmed release and a named unknown apart. Every observation runs through

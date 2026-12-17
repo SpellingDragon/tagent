@@ -15,7 +15,6 @@ import (
 // - acceptance, claim and consumption stay separately readable and never overwrite one another
 // - a new input is accepted and a queued input is withdrawn while a slow decision is in flight, and neither path waits for that decision
 // - a claim left unfinished is claimed again and finished beside the same entry, and a settled entry refuses the repeat by name
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestMailboxConsumption(t *testing.T) {
 	t.Run("acceptance, claim and consumption stay apart", func(t *testing.T) {
 		ctx := context.Background()

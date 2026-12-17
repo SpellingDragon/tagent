@@ -24,8 +24,6 @@ var _ approval.ApprovalChannel = stdoutChannel{}
 // ExampleApprovalChannel delivers one approval request: a delivered request stays
 // answerable through the approver's other entries, and a failed delivery is a visible gap
 // that never blocks the gate.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func ExampleApprovalChannel() {
 	face := stdoutChannel{}
 	err := face.Deliver(context.Background(), approval.ApprovalRequest{

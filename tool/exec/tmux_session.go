@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
-//
 // The session face of the tmux executor: the session name one resource key
 // names, and the reads of the tmux session list that Start, Probe and Stop
 // base their verdicts on.

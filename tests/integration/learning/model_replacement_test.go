@@ -26,8 +26,6 @@ import (
 //   - a failed rebuild publishes no binding at all, records the attempt as refused beside its reason and leaves the version untouched
 //   - a request already in flight keeps its version until its stream ends, and that version is closed only once the stream ended
 //   - a restarted lease reads the persisted version back and refuses a history that ends on another version
-//
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestModelReplacementLifecycle(t *testing.T) {
 	t.Run("替换后新请求绑新版本且旧记录不改: a replacement binds later requests to the new version and leaves the earlier records as they were", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

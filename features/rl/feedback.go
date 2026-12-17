@@ -1,7 +1,5 @@
 package rl
 
-// 契约: docs/wiki/rl/rl-architecture.md#http-api
-//
 // FeedbackAttribution is the running account of how the submissions of the
 // training observation face were attributed: the host reads it beside the
 // training face so an operator can tell bound evidence from unbound traffic.

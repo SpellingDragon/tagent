@@ -26,7 +26,6 @@ import (
 // - the skill load state flows back into the state the effective binding carries: the fixed body and content version of a loaded skill
 // - a refused skill load reports the named reason it refused by
 // - a file change is read at the next request boundary while the request under way keeps its fixed view and the structural generation stays where it is
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestNativeToolsAndSkillState(t *testing.T) {
 	t.Run("the registered native file, skill and function tools enter Request.Tools and execute for real", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

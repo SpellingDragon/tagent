@@ -27,8 +27,6 @@ func execGenDeclaration(id string, grants bool, interval time.Duration) *config.
 //   - the boot manager is the template and the stable face, and every generation builds its own instance off it
 //   - the instance holds the process-private ledger that dies with the generation, while the external executor is shared across generations
 //   - a candidate that leaves without taking effect puts the previous face back
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 func TestHotReloadExecGen(t *testing.T) {
 	ctx := context.Background()
 

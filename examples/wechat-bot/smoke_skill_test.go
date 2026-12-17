@@ -6,8 +6,6 @@
 // 留在本文件。
 //
 // 运行: go test -tags smoke ./... -run TestLocalSmokeWave2Skill -count=1 -timeout 10m -v
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 package main
 
 import (

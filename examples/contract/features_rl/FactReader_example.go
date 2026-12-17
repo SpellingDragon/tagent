@@ -1,6 +1,4 @@
 // Package rlexample shows the read face the chain export consumes.
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 package rlexample
 
 import (

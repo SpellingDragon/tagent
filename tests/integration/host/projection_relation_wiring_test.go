@@ -30,8 +30,6 @@ func (quietModel) Info() model.Info { return model.Info{Name: "model-quiet"} }
 //   - the entry assembly hands each fact's input_events to the projection
 //   - an output that names only part of the inputs it arrived beside closes its segment with the named ones and the unnamed one rolls to the next segment
 //   - without the wiring line every entry reads position only, the late input folds into the answered segment, and this anchor goes red by name
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestProjectionFoldsByTheWiredConsumptionRelation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

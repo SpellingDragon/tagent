@@ -38,8 +38,6 @@ var factFidelityAddress = event.Address{AgentID: "agent-a", SessionID: "session-
 //   - a re-sent identity leaving the declared source and task unstated answers the original identity and keeps the declared stamps
 //   - a re-sent identity overwriting a declared source or task is refused by name and changes nothing
 //   - a turn whose output fact cannot commit reports the failure and no completed terminal
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactFidelity(t *testing.T) {
 	t.Run("reassembly reads every field of a committed fact back", factFidelityRestoreKeepsFields)
 	t.Run("a re-sent identity with the same content commits once", factFidelityRepeatIsIdempotent)

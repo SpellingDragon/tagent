@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
-//
 // The FILE lazy-read face of the effective binding: the state owner holds the structural binding of a
 // prompt — which files, in which order — while the file content is read here at the request boundary
 // and fixed as the version that one request uses.

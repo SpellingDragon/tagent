@@ -159,8 +159,6 @@ func (l *observationLogger) mentions(level string, fragments ...string) bool {
 // - the turn boundaries are INFO lines: the entry input opens the turn and the assistant output closes it
 // - no line renders the payload content the turn carried
 // - a logger that fails does not block the turn and still leaves its facts presented
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestLogObservationThroughTheFormalEntry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -288,8 +286,6 @@ func watchObservationFaces(tb testing.TB, logger trpclog.Logger, tracer trace.Tr
 // - 事件消费: the segment the drive opens closes beside the segment identity the resident Consumer minted for the session
 // - 模型响应: each model request writes one INFO line and leaves the generation span to the framework that drives the model
 // - the INFO stream stays bounded by the turn boundaries and the model responses, and no line renders payload content
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestFourFacesObservationThroughTheFormalEntry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

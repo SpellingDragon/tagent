@@ -2,8 +2,6 @@
 // document declares for the send tool holds the call before the delivery face runs,
 // the model reads the wait instead of a delivery receipt, and the ruling the approver
 // records is what lets the same body land exactly once.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package host
 
 import (
@@ -40,7 +38,6 @@ func sendApproveDocument(root, endpoint string) string {
 // - negative held_body_never_reported_delivered: while the call waits, the body is in no target chain
 // - negative held_body_never_reported_delivered: no target round read it, and the receipt the model read claims no delivery
 // - the retry names the same arguments under a fresh call identity, the shape a model issues when it retries a call it was told to wait for
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestSendCrossSessionApproval(t *testing.T) {
 	t.Run("held_body_never_reported_delivered", func(t *testing.T) {
 		scene, approvals := newSendApproveScene(t)

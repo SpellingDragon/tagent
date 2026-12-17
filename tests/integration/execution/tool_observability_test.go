@@ -65,8 +65,6 @@ func installCaptureLog(t *testing.T) *captureLogf {
 //   - the admitted call names the invocation, call, tool and task identity; a refused call names the refusing face
 //   - the After pass names the fact it dispatched and the gaps it recorded
 //   - the trail carries identities and outcomes only — never arguments, prompts or model output
-//
-// 契约: docs/OPERATION.md#event-gates
 func TestToolRoundLeavesADebugTrail(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

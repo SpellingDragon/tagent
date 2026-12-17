@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package assembly
 
 import (
@@ -265,7 +264,6 @@ type bootSeam struct {
 	set    func(*assemblyConfig) bool
 }
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 var bootUnhonoredSeams = []bootSeam{
 	{"WithCapture", func(c *assemblyConfig) bool { return c.capture != nil }},
 	{"WithEmbedder", func(c *assemblyConfig) bool { return c.embedder != nil }},
@@ -281,7 +279,6 @@ var bootUnhonoredSeams = []bootSeam{
 	{"withTaskTerminalTTL", func(c *assemblyConfig) bool { return c.taskTerminalTTL != 0 }},
 }
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func refuseUnhonoredBootOptions(cfg *assemblyConfig) error {
 	if cfg == nil {
 		return nil

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
-//
 // The trajectory capture of a booted host: one account per assembled run. Boot
 // opens the file writer under the storage tier's trajectory directory and one
 // bounded sink over it, and the run fixes, admits and seals every turn through

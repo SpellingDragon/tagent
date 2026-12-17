@@ -134,7 +134,6 @@ func scenarioBlockedTask(t *testing.T, durable *state.DurableCommit, registry *t
 // - an unbridgeable backlog is a named gap beside a reset, never a silently truncated batch
 // - the authorization filter keeps unauthorized objects out
 // - the blockers are explained one row at a time beside their next advancer
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestScenario08QueryWithoutOtel(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S08")

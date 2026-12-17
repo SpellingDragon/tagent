@@ -58,8 +58,6 @@ var _ agent.HistoryFace = chainPrefix{}
 // input the fold replaced with a summary is not reported and therefore stays the
 // material of the segment that reads it. The loop derives this read from the
 // chain face it already has; no presentation face is attached beside it.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func ExampleChainPresentation() {
 	addr := event.Address{AgentID: "assistant", SessionID: "session-1"}
 	chain := chainPrefix{

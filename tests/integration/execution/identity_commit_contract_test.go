@@ -24,7 +24,6 @@ import (
 // - an admission receipt stands beside the commit result and the delivery state
 // - an idempotent repeat commit leaves the delivery obligation open
 // - a committed record carries the frozen delivery routing of each notification and never re-resolves a target
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestIdentityAndCommitContract(t *testing.T) {
 	t.Run("native payload round trip", func(t *testing.T) {
 		text := "look at this"

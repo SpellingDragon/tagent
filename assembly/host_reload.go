@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
-//
 // The configuration reload of a booted host: the document is read again, the
 // declaration it carries is published through the one publication entry, and
 // every agent whose lease holds a version other than the one the document names
@@ -196,8 +194,6 @@ func (b *hostModelBuilder) rebuild(agentID event.AgentID) func(string) (trpcmode
 // refused reload attaches nothing.
 //
 // - A candidate is published under the host dialect of its own document: the skill roots, the read root, the tool declarations, the request timeout, the risk table and the observation face are the sections the shared declaration does not carry, so the attempt claims them beside the declaration the chain is about to publish and the generation-scoped consumers read that claim.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 func (h *Host) Reload(ctx context.Context) (hostReloadReport, error) {
 	report := hostReloadReport{
 		Reloaded:      false,

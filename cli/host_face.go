@@ -24,8 +24,6 @@ import (
 // MUST address every entry by the explicit event.Address it is handed.
 // MUST refuse a decision that does not match the approval identity and the argument digest the hold was issued under.
 // MUST NOT substitute a most-recent session for an address, nor apply a decision to another call.
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#outbound-delivery
 type HostBridge interface {
 	// AdmitInbound converts one inbound host message into an explicit-address
 	// delivery at addr and returns the invocation that owns the admitted input.

@@ -53,8 +53,6 @@ func scopedFilter() query.ListFilter {
 // one state.Session the site holds, the agent asked for beside a session answers with the
 // canonical reference of that agent identity, and the entries answer in the stable
 // identity order of the reading.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func ExampleReading_assembly() {
 	ctx := context.Background()
 	projection := assembledProjection()

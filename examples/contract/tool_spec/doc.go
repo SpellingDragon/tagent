@@ -3,6 +3,4 @@
 // and output beside the hint that names the next step.
 //
 // The file is the minimal implementation beside the Example function that drives it.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 package specexample

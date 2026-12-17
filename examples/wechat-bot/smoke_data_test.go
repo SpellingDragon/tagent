@@ -5,8 +5,6 @@
 // 被授予后如何走完运行时装配：受理、worker 回合、结算通知带结果正文、投递。
 //
 // 运行: go test -tags smoke ./... -run TestLocalSmokeWave2Data -count=1
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 package main
 
 import (

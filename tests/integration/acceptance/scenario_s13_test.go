@@ -18,7 +18,6 @@ const scenarioS13Input = "闭合集场景的输入。"
 // - the invocation's own transcript stands directly behind the replayed projection
 // - the unified trailing dynamic system block closes the request with prompt, skill and environment sections in structural order
 // - every message of the request belongs to exactly one part of the closed three-part set, and the set is whole
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 func TestScenario13ContextClosedSet(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S13")

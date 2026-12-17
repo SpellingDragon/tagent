@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 package assembly
 
 import (

@@ -34,8 +34,6 @@ import (
 //   - a body whose owed declaration landed and whose send never happened is redriven by the next hand-off that meets it, and its obligation closes as sent
 //   - a body the account already discharged is not sent a second time
 //   - the turn commits its body under the notification's own invocation, and a host beside no outbound sender leaves the obligation owed without a settlement fact
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestHandoffRedrivesStalledOwedRecords(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -91,8 +89,6 @@ func TestHandoffRedrivesStalledOwedRecords(t *testing.T) {
 //   - positive: a send the channel accepted answers delivered beside a cause naming the missing receipt
 //   - negative: the same send over a live account answers no cause at all
 //   - the account is closed right behind the send, which is the window a stop between the two leaves
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliveredBodyNamesAnUnconfirmedReceipt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -213,8 +209,6 @@ func (a *closeResidentsAdmit) Call(ctx context.Context, _ []byte) (any, error) {
 // - the run is cut, not drained: the round the stop left without an answer stays owed beside the chain it was committed on
 // - the criterion reads that round off the chain, so the next process drives it again after the close answered
 // - a restart reading that chain reads the input it still owes and no turn the close wrote behind its own answer
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestCloseStopsTheResidentsTheRunMounted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -405,8 +399,6 @@ func hostHistorySummaries(run *Run, addr event.Address) []string {
 //   - declaration: the boot document declares its context window alone, so the fold applies no summary budget it does not state
 //   - product: the history summary the fold files on the chain carries the model answer, not the mechanical form the fold minted
 //   - whole: the filed text is the answer as the model wrote it, line breaks and length alike, so a bound the host would cut it to is read off the fact
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestHostBootCompressionRecordsTheModelAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -448,8 +440,6 @@ const deliveryFactObligationAnswer = "the held result arrived"
 //   - the process after the restart restores the owed notification from the storage root the first left and hands it over once: one delivery fact and one receipt
 //   - a second hand-over of that notification meets the settled seat, so the redelivery writes no second receipt
 //   - the entry keeps the claim the hand-over took; it stood pending while the refusal handed the claim back, which let a pump here drive the notice twice
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliveryFactFailurePreservesTheNoticeObligation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -735,8 +725,6 @@ func corruptTheLandedAttempt(t *testing.T, ctx context.Context, root string) int
 //   - a boot either refuses the unreadable account by name or closes the entry beside the terminal it already states; it never drives the turn twice
 //   - the settle fact is readable beside the boot, so a turn that fired here would be the re-drive under test and not a missing fact
 //   - a boot that refuses the account by name drives no turn, and the refusal still stands owed: the root holds no consumption receipt
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestUnreadableReceiptDoesNotDriveAgain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
@@ -807,8 +795,6 @@ func assembleTheRoot(ctx context.Context, root string) (*Run, error) {
 //   - the refused hand-over keeps its claim with the process that took it, so the owed entry is no pending work that process reads again
 //   - the product's own recovery runs here beside the commit face and the fire face the catalog hands the pump, and no driver of this check
 //   - the declared scope is the document's own, and the gate waits for the loop of the owed address to rest, so the driver stops between drives
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestBackflowFailureRecoversWithoutManualSettle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1002,8 +988,6 @@ func (s *contributedStateSlice) stated() (string, map[event.EventID]string, int,
 //   - positive: the restart hands that payload back before any fact of the tail folds, and the holder states every fact the live process derived
 //   - negative: a boot that dropped the contribution answers none of the above, and refuses the cut by name instead
 //   - consumer: the public Boot entry with Run.Checkpoint, never Assemble direct
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestBootMountsAContributedStateSliceAndRestoresIt(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -1092,8 +1076,6 @@ func TestBootMountsAContributedStateSliceAndRestoresIt(t *testing.T) {
 //   - negative: a bounded replay alone would leave the holder the 8 facts past the cut and nothing of the 24 below it
 //   - positive: the restarted holder derives all 32 facts of the chain and every line it states is the one that fact derives
 //   - consumer: Assemble beside the public WithStateSlice option, the entry a caller contributes through, never a hand-driven rebuild
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestUncoveredContributedSliceReplaysTheWholeChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1133,8 +1115,6 @@ func TestUncoveredContributedSliceReplaysTheWholeChain(t *testing.T) {
 //   - positive: the seam hands the payload back and the holder states every chain fact, the 24 below the cut from the payload and the 8 past it from the fold
 //   - negative: the derivation count is the holder's own, so a boot that replayed the whole chain instead would derive all 32 and fail here
 //   - consumer: Assemble beside the public WithStateSlice option, never a hand-driven rebuild
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCoveredContributedSliceKeepsTheBoundedBoot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -1218,8 +1198,6 @@ func derivationOf(t *testing.T, ctx context.Context, run *Run, key event.EventID
 
 // TestBootRefusesTwoStateSlicesOfOneName pins the named refusal of a repeated contribution: the assembly stops instead of overwriting the owned slice.
 //   - negative: the boot answers an error naming the slice and the already-mounted state
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestBootRefusesTwoStateSlicesOfOneName(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -1250,8 +1228,6 @@ func TestBootRefusesTwoStateSlicesOfOneName(t *testing.T) {
 //   - negative: the refusal names the option and the Assemble entry that seats it, answers no host and leaves the storage the boot would have opened unopened
 //   - positive: the same document boots beside a supported contribution, so the refusal is the option's and never the document's
 //   - consumer: the public Boot entry beside the public options a caller holds, never Assemble direct
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestBootRefusesAnOptionItCannotHonor(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -1306,8 +1282,6 @@ func TestBootRefusesAnOptionItCannotHonor(t *testing.T) {
 // TestContributedSliceNamedLikeAFrameworkFaceIsRefused pins the framework's reserved slice names.
 //   - a contributed holder naming a framework slice is refused by name before any holder mounts
 //   - the refusal covers a name only the framework reserves beside one the host mounts itself
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestContributedSliceNamedLikeAFrameworkFaceIsRefused(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{"delivery", "governance"} {

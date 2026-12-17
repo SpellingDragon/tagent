@@ -6,8 +6,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 )
 
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
-//
 // LeaseModel is the model handle a binding installs for one leased model
 // reference: every call borrows the version in effect when the call begins and
 // delegates the whole stream to it. The handle is stable across replacements,

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
-//
 // The generation face of the tmux executor: the token one session generation is
 // minted under, the dedicated marker line its wrapper writes into the pane, and
 // the reads that verify a captured frame belongs to that generation. The session

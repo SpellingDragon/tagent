@@ -37,8 +37,6 @@ var (
 // identity is the event.EventID of the canonical commit, the rendered views sit beside
 // the visible gaps the failed observers left, and the fact itself is never withheld or
 // retracted by either outcome.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExamplePresentation() {
 	pipeline, err := plugin.NewFlow([]plugin.Instance{brokenAudit{}, presentText{}})
 	if err != nil {

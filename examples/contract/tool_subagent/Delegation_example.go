@@ -58,8 +58,6 @@ var _ subagent.Delegation = (*delegationLog)(nil)
 // ExampleDelegation admits one sub-agent call, reports the receipt that answers its
 // caller, reports the terminal notice of that same task and reports that a task never
 // admitted is refused rather than answered with a terminal.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func ExampleDelegation() {
 	ctx := context.Background()
 	delegation := newDelegationLog()

@@ -2,8 +2,6 @@
 // document declares is held as an attention question of the approval manager, and
 // the ruling the retry reads is the answer that question carries — through the
 // public boot entry, the declared risk table and the wired approvals manager.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package host
 
 import (
@@ -64,8 +62,6 @@ const gateCriticalTopBlock = "governance:\n" +
 // - the approval closes that question, and the retry of the same arguments runs
 // - a refusal closes it too and no retry of the refused arguments runs
 // - a manager rebuilt over the same directory reads the same ruling back
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGateReadsAttentionRuling(t *testing.T) {
 	t.Run("an approved ruling lets the held call run", func(t *testing.T) {
 		t.Setenv("TAGENT_TEST_API_KEY", "test-key")
@@ -194,8 +190,6 @@ func TestGateReadsAttentionRuling(t *testing.T) {
 // TestGateFailsClosedWithoutAttention pins the gate refusing or holding rather than running.
 // - a document beside no wired approval channel refuses the critical call and delivers nothing
 // - a request directory that cannot be written leaves the wait standing beside the named failure, and delivers nothing
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGateFailsClosedWithoutAttention(t *testing.T) {
 	t.Run("no approval channel refuses the critical call", func(t *testing.T) {
 		t.Setenv("TAGENT_TEST_API_KEY", "test-key")

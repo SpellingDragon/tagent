@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package assembly
 
 import (
@@ -149,8 +148,6 @@ func statedCompressAccount(t *testing.T, checkpoint event.Checkpoint) compressAc
 //   - the booted, the anchored and the full walk owe one batch
 //   - negative: a boot beside a checkpoint stating no compression account restores no slice, so the batch is the checkpoint's
 //   - the cut of a still chain is held still, so the products this fixture counts and the judgment it files are read from the active WAL
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionJudgmentsSurviveTheBootCut(t *testing.T) {
 	ctx := context.Background()
 	storage := WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: t.TempDir()})
@@ -386,8 +383,6 @@ func statedSurvivorBoundary(t *testing.T, ctx context.Context, run *Run, checkpo
 //   - the compression account reads the facts its own slice does not state, so the boot owes the batch the stopped process owed
 //   - the boot restores the stripped cut and reads no compression slice of it, so the account is that read's answer and no slice's
 //   - consumer: the real boot restore over a stripped cut, from the checkpoint restore to the coverage read its mount declared
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestProjectionCoverageDoesNotStandForOtherConsumers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -418,8 +413,6 @@ func TestProjectionCoverageDoesNotStandForOtherConsumers(t *testing.T) {
 //   - so the boot owes no judgment the chain answers: an execution over that account plans no model call and files no second product
 //   - negative: a read that folded the products first would owe every answered judgment, which the count of strikes and the products answer
 //   - consumer: the real boot restore and CompressionConsumer.Execute behind it
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestMissingCompressionSliceDoesNotReplayExecutedJudgments(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -468,8 +461,6 @@ func TestMissingCompressionSliceDoesNotReplayExecutedJudgments(t *testing.T) {
 //   - one more owed judgment costs the same bytes at four, eight and sixteen of them, so no depth grows an entry either
 //   - negative: an owed judgment costs the reason and the moment it was filed with beside the nothing an answered one costs, so the owed batch is what the bound is
 //   - consumer: compressStateSlice.SnapshotState, the slice the framework checkpoint files
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionSliceBodyIsBoundedByTheBatchItOwes(t *testing.T) {
 	ctx := context.Background()
 	const session = event.SessionID("session-compress-body")
@@ -535,8 +526,6 @@ func TestCompressionSliceBodyIsBoundedByTheBatchItOwes(t *testing.T) {
 //   - a new judgment grows the batch by one entry and the body by the one entry it states, so the pending work is what both faces track
 //   - the settled judgments are struck exactly once each and held nowhere, so the account of a settled history is no key at all
 //   - consumer: compressStateSlice.SnapshotState, the slice the framework checkpoint files
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionCheckpointTracksPendingWork(t *testing.T) {
 	ctx := context.Background()
 	const session = event.SessionID("session-compress-pending-work")
@@ -635,8 +624,6 @@ const allocNoise = 512.0
 //   - the answers of the newest judgments leave the oldest owed, so the batch is not read as a suffix either
 //   - a repeated answer removes nothing more, so the charge is one strike per judgment
 //   - the slice states the judgment still owed alone: the answered judgments of the same session are stated nowhere
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionCheckpointPreservesOutOfOrderPendingRequest(t *testing.T) {
 	ctx := context.Background()
 	const session = event.SessionID("session-compress-out-of-order")
@@ -692,8 +679,6 @@ func TestCompressionCheckpointPreservesOutOfOrderPendingRequest(t *testing.T) {
 //   - the answer is read at the identity the judgment and the fold product key mint
 //   - so the execution reaches the chain rather than an account of the answers it read
 //   - negative: the material still stands as foldable, so an execution that judged the projection instead of the answer would file the product again
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionCheckpointDoesNotRepeatSettledRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -849,8 +834,6 @@ func locatingChainRun(t *testing.T, ctx context.Context, opts ...Option) (*Run, 
 //   - negative: a fact missing the key or the request, and a fact stating an identity another fact is keyed under, restore no product instead of inventing one
 //   - negative: a checkpoint naming a survivor the chain holds no entry for and carrying no text refuses the restore by name
 //   - the cut of a still chain is held still, so the products this anchor locates are read from the active WAL
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionAnchorLocatesEveryProducerWithoutRerunningModel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

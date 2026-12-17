@@ -18,8 +18,6 @@ import (
 // - the restarted host over an answered chain serves no model request and delivers no body for the whole quiet window
 // - a fresh input still drives: the answer for it arrives after the restart, so the seed hides the answered head and nothing else
 // - the body the first host delivered is not sent again: its obligation carries a settled receipt, so the restart adds only the fresh answer
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestBootOverAnsweredChainAnswersNothing(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

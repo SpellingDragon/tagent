@@ -30,8 +30,6 @@ var _ meditation.ReflectionInput = (*ownLoopSession)(nil)
 
 // ExampleReflectionInput injects one fired reflection and reports that only a consumed
 // turn advances the watermark: a deferred turn leaves the input to the next tick.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func ExampleReflectionInput() {
 	ctx := context.Background()
 	session := &ownLoopSession{outcome: meditation.ReflectionDeferred}

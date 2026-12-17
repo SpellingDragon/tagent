@@ -30,8 +30,6 @@ import (
 //   - the reflection's own product never re-enters the judgment that produced it
 //   - the formal assembly drives a real reflection turn, and the material is not recorded as consumed before that turn completes
 //   - the anchors that must fire tick outside the min gap of the material they read, so the activity side of the rhythm floor leaves the fired pass its subject
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestEventIntegrityMeditationSchedule(t *testing.T) {
 	t.Run("new_material_on_cadence", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

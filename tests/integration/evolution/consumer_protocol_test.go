@@ -22,7 +22,6 @@ import (
 // - the time-driven consumer reads the observed fact and fires one reflection input fact beside it
 // - both cite the identity they read on what they produce, and neither rewrites the fact it read
 // - the time-driven anchor ticks outside the min gap of the fact it read, so the activity gate leaves the consume-produce protocol its subject
-// 契约: docs/EXTENSIONS.md#consumer-protocol
 func TestConsumersShareTheProtocol(t *testing.T) {
 	t.Run("the turn-driven consumer reads one fact and produces new facts beside it", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -3,8 +3,6 @@
 // and the material the fold consumed stays reachable — the newest band verbatim,
 // the middle band as one product, and the oldest band as one bounded summary
 // whose covered keys the chain still answers.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 package journey
 
 import (
@@ -32,8 +30,6 @@ const (
 // - every key the new summary covers answers on the chain
 // - the fourth turn's request presents that summary, so the compressed early context reaches the model
 // - the provider window is wider than the 64-token replay window, so the gate admits every turn
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestJourneyFoldKeepsContextReadable(t *testing.T) {
 	const (
 		session = "session-journey-fold"

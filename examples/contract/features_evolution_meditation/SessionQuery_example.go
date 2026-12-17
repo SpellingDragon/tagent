@@ -20,8 +20,6 @@ var _ meditation.SessionQuery = (*liveBindings)(nil)
 
 // ExampleSessionQuery resolves one declared target into its live sessions and reports
 // that an agent with no binding answers none.
-//
-// 契约: docs/wiki/evolution/evolution-architecture.md#evidence-window
 func ExampleSessionQuery() {
 	targets := &liveBindings{bound: map[event.AgentID][]event.Address{
 		"user-agent": {{AgentID: "user-agent", SessionID: "session-user"}},

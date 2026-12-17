@@ -21,8 +21,6 @@ import (
 // - list, search_file and search_content answer the real directory they were rooted at
 // - a path that climbs out of the base directory is refused instead of served
 // - a write that climbs out of the base directory leaves the outside file untouched
-//
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestFileFaceServesTheDeclaredTools(t *testing.T) {
 	t.Run("the declared file ids answer the real base directory", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

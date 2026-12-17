@@ -6,8 +6,6 @@
 // session id under distinct model identities, so every request the provider
 // served is attributed to the agent that asked it, and the markers of one
 // agent's committed history are read back from the requests themselves.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package host
 
 import (
@@ -93,8 +91,6 @@ func isolationForeignMarkers(request scriptedRequest) []string {
 //   - positive: every request of an agent carries its own chain's history markers and none of the other agent's
 //   - negative: TestAgentSessionIsolation/detector_flags_foreign_marker refuses a request carrying the other agent's marker by name
 //   - consumer: the scenario boots the formal assembly and drives real Host.Invoke turns over an OpenAI-compatible endpoint
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAgentSessionIsolation(t *testing.T) {
 	reproductionEnv(t)
 	t.Run("requests_stay_scoped", runAgentSessionIsolation)

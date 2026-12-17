@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-//
 // Package config defines the pure declaration layer of the runtime: the
 // organization declaration read from a configuration source, together with the
 // agent, tool and file references that declaration names.

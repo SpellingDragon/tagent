@@ -42,8 +42,6 @@ var assemblyPreview = strings.Repeat("a", 128) + "…"
 //   - the main context degrades to a ticket under the registration budget
 //   - the environment segment stays whole beside a budget that skips the projection
 //   - the delegated refs degrade to the ticket of the same preview under the same budget
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestProjectionAssemblyServesTheThreeUses(t *testing.T) {
 	t.Run("main context degrades under the assembly budget", func(t *testing.T) {
 		provider := &entryModel{name: "model-a", answer: func(*model.Request) *model.Response {
@@ -222,8 +220,6 @@ func TestProjectionAssemblyServesTheThreeUses(t *testing.T) {
 // TestUndeclaredEnvironmentBlockKeepsTheAssemblyUnchanged is the negative anchor of the assembly segment.
 //   - an agent declaring no environment block carries no block and grows no message
 //   - the generation counter stays still, so no segment ran unseen
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestUndeclaredEnvironmentBlockKeepsTheAssemblyUnchanged(t *testing.T) {
 	before := assembly.EnvironmentBlockGenerations()
 	provider := &entryModel{name: "model-a", answer: func(*model.Request) *model.Response {

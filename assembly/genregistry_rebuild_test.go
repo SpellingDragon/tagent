@@ -1,5 +1,3 @@
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
-//
 // The generation-scoped registry the publication path drives: every candidate
 // generation rebuilds the instances of the consumers mounted on it, in the order
 // their wiring mounted them, and the resources a consumer acquires split three

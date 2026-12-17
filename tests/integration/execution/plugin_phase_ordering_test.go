@@ -26,7 +26,6 @@ import (
 // - a denied call executes nothing and produces only its named paired result, with no task registered
 // - the After pass never runs before the canonical commit: not on a refused call and not on a call whose commit failed
 // - a failed observation is a visible named gap and never rolls the committed fact back
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestPluginPhaseOrdering(t *testing.T) {
 	t.Run("the Before pass runs once per call and executes the transformed final call", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

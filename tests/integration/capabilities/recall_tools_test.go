@@ -122,8 +122,6 @@ func answeredField[T any](t *testing.T, answer map[string]any, field string) T {
 // - normal: the causal walk follows the parent links to a root, stops at the step bound, and refuses a start nothing holds
 // - failure: without an embedding capability the retrieval tool is refused by name while the page tool still answers
 // - failure: a surface wiring nothing refuses all four tools by name instead of answering an empty page
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestRecallToolSurface(t *testing.T) {
 	alphaPartition := memory.PartitionIDFromName(realAlphaPartition)
 

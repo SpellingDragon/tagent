@@ -1,4 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 package assembly
 
 import (
@@ -59,8 +58,6 @@ func noTrimNoWindowRun(t *testing.T, ctx context.Context, opts ...Option) *Run {
 // TestAnchoredSurvivorsFollowTheResidentBound pins the survivor trim.
 // - a checkpoint naming more survivors than the resident bound rebuilds the bound, not the payload
 // - the rebuilt projection holds the newest survivors in payload order, with their text read back from the chain (negative: the oldest are gone)
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestAnchoredSurvivorsFollowTheResidentBound(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-survivor-bound"}
@@ -142,8 +139,6 @@ func counterlessProductOf(product event.CompressProduct) event.Event {
 //   - beside no restored checkpoint the anchor bounds the projection read alone, so the seam decodes the covered range too
 //   - negative: TestAnchorRebuildFoldsTheRangeNoCheckpointVouches
 //   - the decode saving rides a checkpoint a real boot restores: TestDefaultBootRebuildsFromTheAnchor, TestSymptomAnchorSessionBootCostFlatAcrossGenerations
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestAnchoredBootMatchesFullBoot(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-anchored-boot"}
@@ -305,8 +300,6 @@ func noTrimChainRun(t *testing.T, ctx context.Context, opts ...Option) *Run {
 //   - the same measure answers every indexed fact on a full walk (negative: the reduction is the anchor's, not a dropped chain)
 //   - a chain that never folded still boots every fact of it
 //   - an unfolded chain reads back the checkpoint the source filed, so the boot decodes that and the facts past its cut, never more
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestDefaultBootRebuildsFromTheAnchor(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -380,8 +373,6 @@ func TestDefaultBootRebuildsFromTheAnchor(t *testing.T) {
 //   - the covered history grows without growing one read of the boot
 //   - the covered filler states no content, so the projection the run presents never holds it and the restart has no reason to read it
 //   - the projection the boot serves is the projection the full walk rebuilds
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTheRestoredProjectionReadsOnlyPastItsSurvivors(t *testing.T) {
 	reads := map[int]int{}
 	indexed := map[int]int{}

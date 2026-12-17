@@ -132,7 +132,6 @@ func (p *scenarioPresenter) Present(ctx context.Context, id event.EventID) (stri
 // - one pre-execution ruling per call, and the transformed final arguments are what executes
 // - a refused call leaves no side effect behind
 // - the post-commit presentation carries the committed fact it was rendered from
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 func TestScenario04PluginPhaseAndGovernance(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S04")

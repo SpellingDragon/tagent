@@ -32,8 +32,6 @@ import (
 //   - a freshly booted host reads no admitted turn
 //   - the invoked turn moves tagent_turns_total beside the facts and delivery it committed
 //   - a method the counter face does not serve is refused instead of read as a scrape
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestMetricsEndpointServesCounters(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -90,8 +88,6 @@ func TestMetricsEndpointServesCounters(t *testing.T) {
 //   - the document declaring {kind: tool, id: call_subagent} boots instead of being refused
 //   - the declaration surface the model reads carries the call_subagent tool
 //   - a document naming a tool the host does not contribute is still refused by name
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestCallSubagentGrantableByHostDocument(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -140,8 +136,6 @@ func TestCallSubagentGrantableByHostDocument(t *testing.T) {
 //   - the hold registers the approval request the declared grade was rendered at
 //   - the model reads the approval wait in its next request
 //   - the held call delivers nothing, so the counter face commits no side effect
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestRiskRulesFlowFromDocument(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -218,8 +212,6 @@ func TestRiskRulesFlowFromDocument(t *testing.T) {
 //   - the declared send tool answers its call by name instead of reaching a hold, so the default grade holds no call
 //   - the body the call carried never reaches the outbound channel
 //   - a send hands its body to a destination it names, and a call naming none delivers nothing
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestRiskRulesAbsentKeepsTheSendFace(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -278,8 +270,6 @@ func TestRiskRulesAbsentKeepsTheSendFace(t *testing.T) {
 //   - the release tool stops the very resource the run started
 //   - the declared command outlives the round trip, so the release stops a held key instead of the one the tracker settled once the pane's drain window ran out
 //   - no request answers ErrUnwired, so the boot wired the shared resource ledger
-//
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestExecFaceWiredFromDocument(t *testing.T) {
 	if !tagentexec.IsTmuxAvailable() {
 		t.Skip("tmux is not available on this runner")
@@ -369,8 +359,6 @@ func TestExecFaceWiredFromDocument(t *testing.T) {
 //   - a document declaring the exec id boots on a host without tmux: mounting the consumer costs nothing until a call needs the sessions
 //   - the first exec_run call of that boot is refused by name beside the resource it was asked for, so a system without tmux is named at the call that needs it
 //   - the run acquires no resource, so the refused call started nothing
-//
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestExecFaceDeclaredBesideNoTmuxRefusesTheCall(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -428,8 +416,6 @@ func TestExecFaceDeclaredBesideNoTmuxRefusesTheCall(t *testing.T) {
 //   - otel_enabled boots the host beside the SDK observer and the turn completes
 //   - a key the telemetry section does not name refuses the boot by name
 //   - an endpoint beside the disabled switch refuses the boot instead of being read past
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestTelemetrySwitchFromDocument(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

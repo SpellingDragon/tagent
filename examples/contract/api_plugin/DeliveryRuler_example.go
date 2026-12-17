@@ -34,8 +34,6 @@ var (
 
 // ExampleDeliveryRuler rules one turn body through the pipeline before sending
 // it: the allowed body is sent, and a held body waits for the host's decision.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 func ExampleDeliveryRuler() {
 	ctx := context.Background()
 	pipeline, err := plugin.NewFlow([]plugin.Instance{reviewUserBodies{}})

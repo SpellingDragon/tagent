@@ -24,7 +24,6 @@ import (
 // - each artifact is judged independently of the execution's self-report
 // - the verdict is in the annex before the seal and the rate counts all five samples
 // - the positive fixture examples supply the artifacts, so no real model quota is spent
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestSampleLoopEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	tasks := scriptedTasks(t)

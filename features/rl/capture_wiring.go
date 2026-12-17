@@ -75,8 +75,6 @@ type CaptureBudget struct {
 	SwapDir string
 }
 
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
-//
 // CaptureScope scopes one capture to the request view of one decision: the
 // scope carries the view the request was declared against, fixes the snapshot
 // of that request and hands back the reference the decision records, while

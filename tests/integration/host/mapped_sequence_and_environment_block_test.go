@@ -37,8 +37,6 @@ func invokeTurn(t *testing.T, run *assembly.Run, id string, addr event.Address, 
 //   - the request after the first range presents that range's input and output from the sequence
 //   - the session transcript carries none of them, so no fact reaches the model from two faces
 //   - the sequence maps the frozen event types onto the user and assistant roles
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestProjectionCarriesTheCommittedSequence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -98,8 +96,6 @@ func TestProjectionCarriesTheCommittedSequence(t *testing.T) {
 //   - the no-budget window registers its mapped sequence like a budgeted one: the window is the budget and the fold measure, never the registration gate
 //   - the ended range rides the mapped sequence and the transcript keeps none of it, so a fact reaches the model from one face
 //   - the request carries each fact once and no environment block
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestProjectionAbsentKeepsTheTranscript(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -174,8 +170,6 @@ func TestProjectionAbsentKeepsTheTranscript(t *testing.T) {
 }
 
 // TestFixedPromptFilesMergeIntoOneSystemMessage checks the declared prompt files enter the request as one system message.
-//
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 func TestFixedPromptFilesMergeIntoOneSystemMessage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -225,8 +219,6 @@ func TestFixedPromptFilesMergeIntoOneSystemMessage(t *testing.T) {
 //   - the block is the last part of the boundary assembly, after the mapped sequence
 //   - the invocation's own input still closes the request behind it
 //   - the block names the agent, the empty tool, skill and MCP faces and the empty task table
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestEnvironmentBlockClosesTheRequestAssembly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -292,8 +284,6 @@ func TestEnvironmentBlockClosesTheRequestAssembly(t *testing.T) {
 // TestEnvironmentBlockNamesTheAvailableFaces checks the dynamic faces the block reports.
 //   - every callable tool the binding carries is named, in name order
 //   - the MCP faces the declaration names are reported beside them
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestEnvironmentBlockNamesTheAvailableFaces(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -405,8 +395,6 @@ func TestEnvironmentBlockNamesTheAvailableFaces(t *testing.T) {
 
 // TestEnvironmentBlockCarriesNoTaskTable checks that the block reports the faces a call can use and no account of the run's work.
 //   - a call another range left in flight adds no task line and no task row to the block
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestEnvironmentBlockCarriesNoTaskTable(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

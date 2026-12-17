@@ -5,8 +5,6 @@
 // - duplicate_notice_material: one notice identity must generate exactly one new user-input fact
 // - busy_notice_loss: a notice arriving while a follow-up is in flight must be queued, not dropped
 // - request_and_send_identity_correlation: every Boot request and sender action maps back to the notice identity
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 package host
 
 import (
@@ -2718,7 +2716,6 @@ func bootReflectionDeliveryHost(t *testing.T, provider *scriptedProvider, delive
 // - unknown_target_named_refusal: a deliver_to naming an undeclared agent refuses the boot by name
 // - whitelist_grants_send_and_target_reads_it: a live target reaches the reflection request as the send grant it opens
 // - whitelist_grants_send_and_target_reads_it: one call lands exactly one delivery fact, which the target reads next turn
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestEventIntegrityReflectionWhiteList(t *testing.T) {
 	reproductionEnv(t)
 	t.Run("empty_whitelist_fail_closed", runEmptyWhitelistFailClosed)
@@ -2836,8 +2833,6 @@ func runWhitelistGrantsSendAndTargetReadsIt(t *testing.T) {
 // - the next real request is served by the new version
 // - failed_install_retried_by_next_reload: a model install the reload could not complete is judged again by the next carried reload
 // - the install lands then, under the same fact identity
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestEventIntegrityReplacement(t *testing.T) {
 	reproductionEnv(t)
 	t.Run("new_request_gets_new_version", runNewRequestGetsNewVersion)
@@ -3376,8 +3371,6 @@ func runFailedInstallRetriedByNextReload(t *testing.T) {
 // - negative: deduplicating by body, consuming a re-sent identity twice and crossing identities between sessions each fail by name
 // - negative: addressing an action to the wrong session also fails by name
 // - consumer: Boot, Host.Invoke and Run.CommitToSession drive the load; every request the checks read is the request the provider actually served
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestEventIntegrityIdentityMatrix(t *testing.T) {
 	reproductionEnv(t)
 	scene := driveIdentityMatrix(t)
@@ -4046,8 +4039,6 @@ func runIdentityMatrixConsumer(t *testing.T, scene identityMatrixScene) {
 // - negative: a dropped busy notice, a continuation opening a new invocation and a notice generating a second input each fail by name
 // - negative: a lost subagent result, a repeated action and the three script departures each fail by name
 // - consumer: Boot and Host.Invoke drive the real requests and actions, and the drain point reports every formal obligation settled
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 func TestEventIntegrityDecisionFlowMatrix(t *testing.T) {
 	reproductionEnv(t)
 	scene := driveDecisionFlowMatrix(t)
@@ -4993,8 +4984,6 @@ func requestTailOf(request scriptedRequest) string {
 // - One user turn over that assembly delivers its final answer through the assembled face exactly once, leaving no obligation open.
 // - negative: a document granting no send tool boots and the user turn is refused at Host.Invoke.
 // - negative: a document granting send is refused by Boot under the same named error, so the Boot gate cannot stand in for the invocation gate.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestEventIntegrityFormalAssembly(t *testing.T) {
 	t.Run("formal_boot_delivers_turn", runFormalBootDeliversTurn)
 	t.Run("boots_beside_no_sender", runBootsBesideNoSender)

@@ -78,8 +78,6 @@ type noticeKey struct {
 	seq   int64
 }
 
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // AcceptNotice implements Store.AcceptNotice: one notification enters the
 // mailbox of the site its delivery registration names beside a monotonic
 // acceptance sequence. The entry records the association to its source facts —
@@ -179,8 +177,6 @@ func (m *MemoryStore) AcceptNoticeClaimed(ctx context.Context, notice task.Notic
 // reports the write failure instead, so a caller never reads a notification as
 // answered on an unconfirmed write and keeps it owed for the next flush.
 // - The refusal is the consumption result of its notification, so it advances the movement sequence a judgment is fenced by.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func (m *MemoryStore) refuse(ctx context.Context, notice task.Notice, target siteKey, cause error) error {
 	rejection := Rejection{
 		Notice:   notice,

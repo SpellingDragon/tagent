@@ -39,7 +39,6 @@ var errCustomEventNoResult = errors.New("execution: the consumed custom event an
 // - a custom type admitted into an invocation's ready input is consumed as its own message, beside no type whitelist
 // - the consumption calls the model and a tool, and its settled result backflows through the delivery face
 // - a consumption producing nothing is refused by name instead of delivered silently
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestCustomEventConsumedByLoop(t *testing.T) {
 	owner := event.Address{AgentID: "agent-host", SessionID: "session-custom-event"}
 

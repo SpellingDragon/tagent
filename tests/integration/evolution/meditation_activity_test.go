@@ -17,8 +17,6 @@ import (
 //   - the next host-facing commit fires once that request has ended
 //   - a self-managed round beside an older host-facing fact still fires on the rhythm
 //   - a held tick leaves the watermark and the pending input untouched, so the reflection is postponed, never dropped
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditationYieldsBesideAnActiveSession(t *testing.T) {
 	t.Run("fresh_host_fact_holds_the_tick", func(t *testing.T) {
 		ctx := context.Background()
@@ -182,8 +180,6 @@ func TestMeditationYieldsBesideAnActiveSession(t *testing.T) {
 // - the same episode re-evaluates on its standing wait without a second commit, and fires once the window is past
 // - the held episode reported the rhythm once, so the wait is the window's remainder and never a spin
 // - the fired pass reads the very material the held pass read, so the observation was postponed, never dropped
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestTheGateReevaluatesAfterTheWindow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

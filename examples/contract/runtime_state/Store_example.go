@@ -150,8 +150,6 @@ var _ state.Store = (*sharedFace)(nil)
 
 // ExampleStore establishes one site, publishes two generations of which the repeated content
 // yields no new one, accepts the same notification twice as one fact, claims it once and closes the site.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#overview
 func ExampleStore() {
 	ctx := context.Background()
 	store := &sharedFace{

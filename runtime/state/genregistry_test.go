@@ -1,4 +1,3 @@
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 package state
 
 import (

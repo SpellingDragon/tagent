@@ -31,7 +31,6 @@ import (
 // - every record line carries its schema version and never the v2 capture shape
 // - a record round-trips through its versioned line without losing fields
 // - two concurrent drives keep their attempts independent under the race
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 func TestCausalTrainingRecords(t *testing.T) {
 	t.Run("the production points write episode, decision and attempt records over a real loop", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

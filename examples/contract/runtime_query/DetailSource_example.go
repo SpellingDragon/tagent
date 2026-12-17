@@ -66,8 +66,6 @@ var _ query.DetailSource = frozenDetails{}
 // ExampleDetailSource materializes one page of a frozen reading and reports an identity
 // outside that reading as not held instead of serving an empty detail; a reference
 // carrying content fields beside its identity answers with the same entry.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func ExampleDetailSource() {
 	held := query.ObjectRef{Kind: query.ObjectTask, TaskID: "task-1"}
 	missing := query.ObjectRef{Kind: query.ObjectTask, TaskID: "task-2"}

@@ -36,8 +36,6 @@ var (
 // ExampleFinalPresenter renders one committed fact through the After pass: the rendered
 // view reaches the presentation read-out beside the drop flag, and the committed fact the
 // view was rendered from stays.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleFinalPresenter() {
 	pipeline, err := plugin.NewFlow([]plugin.Instance{presentText{}})
 	if err != nil {

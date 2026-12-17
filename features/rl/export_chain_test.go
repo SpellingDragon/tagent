@@ -58,7 +58,6 @@ func chainOutput(invocation event.InvocationID, episode event.EpisodeID, content
 // - a turn that produced no assistant output is skipped, not filled
 // - the output that follows the late input answers both, each input kept beside its source
 // - a repeated session is read once, and the limit bounds the rows emitted
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestChainExporterPairsTurns(t *testing.T) {
 	const (
 		episodeA = event.EpisodeID("episode-a")
@@ -121,7 +120,6 @@ func TestChainExporterPairsTurns(t *testing.T) {
 }
 
 // TestChainExporterRefusals pins the export refusals and the empty chain.
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestChainExporterRefusals(t *testing.T) {
 	ctx := context.Background()
 	if _, err := (&ChainExporter{}).Export(ctx, ExportOptions{}); !errors.Is(err, ErrExportReaderMissing) {
@@ -170,7 +168,6 @@ func TestChainExporterPassesContextAndReaderError(t *testing.T) {
 }
 
 // TestWriteSamplesWritesJSONL pins the JSONL write helper: one sample per line, an empty set writing nothing.
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestWriteSamplesWritesJSONL(t *testing.T) {
 	samples := []SFTSample{
 		{SessionID: "session-1", Turn: 1, Input: "q1", Label: "a1", EpisodeID: "episode-a"},
@@ -243,8 +240,6 @@ func consumedChainOutput(key event.EventID, invocation event.InvocationID, episo
 //   - two inputs of different sources and invocations enter one row, each keeping its source
 //   - the row follows the relation's order, not the commit order of the inputs
 //   - the answering output of a third invocation shows the row crossing invocations
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestExportPairsByConsumptionKeys(t *testing.T) {
 	ctx := context.Background()
 	const episode = event.EpisodeID("episode-consumption")
@@ -282,8 +277,6 @@ func TestExportPairsByConsumptionKeys(t *testing.T) {
 //   - the answer names only the input it consumed, so the row holds that input alone
 //   - the input that follows is carried by no relation, so no row is invented for it
 //   - an answer naming no pending input produces no row either
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestExportUnconsumedInputNoSample(t *testing.T) {
 	ctx := context.Background()
 	const episode = event.EpisodeID("episode-unconsumed")

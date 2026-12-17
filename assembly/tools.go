@@ -28,8 +28,6 @@ import (
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // deliver accepts one notification of an admitted task into the mailbox of the
 // site its frozen routing names and reports the delivery-layer outcome. The
 // route is registered with the state owner first, so the acceptance lands in

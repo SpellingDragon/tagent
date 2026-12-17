@@ -1,5 +1,3 @@
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
-//
 // The compression consumer's own mount: the one place its concrete type is
 // constructed. The consumer executes the judgments the age fold files, so its
 // mount also installs it as that plugin's executor; the age fold finds it
@@ -8,8 +6,6 @@
 // The mount is also where the account declares the read a restored cut leaves it:
 // the slice states its own coverage, so the boot reads the compression facts a cut
 // carrying no such slice leaves unstated without the coordinator naming a consumer.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package assembly
 
 import (

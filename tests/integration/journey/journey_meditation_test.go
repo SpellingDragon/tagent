@@ -2,8 +2,6 @@
 // into the user session through send, the chain records it under the send lineage
 // the cross-session delivery stamps, and the next user turn's request presents that
 // summary to the model.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 package journey
 
 import (
@@ -42,7 +40,6 @@ func journeyMappedSummary(run *assembly.Run, session string, key event.EventID) 
 // - the user session chain carries a send-stamped summary event with the delivered body
 // - the next turn's request carries that body, so the delivery is visible to the assembly
 // - the one-line read of the delivery is the summary the chain serves beside the body, so a reader that never opens the full text still reaches it
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestJourneyMeditationSummaryVisible(t *testing.T) {
 	const (
 		session      = "session-journey-meditation"

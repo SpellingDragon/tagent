@@ -8,8 +8,6 @@
 // - claim_does_not_confirm_early: a claim is not a completion, before or after the interruption
 // - no_skip_over_gap: the consumption position never crosses an unconfirmed sequence
 // - consumed_entry_not_reprocessed: a consumed notification is not offered to consumption again after the restart
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 package history
 
 import (
@@ -3887,7 +3885,6 @@ func runRangeHeadSurvivesFoldRewrite(t *testing.T) {
 // - a storage failure is reported by name instead of answered as success
 // - a refused candidate embedding degrades one query to the keyword-only answer, and a later query embeds the candidate fresh
 // - a new fact never makes an older reachable record unreachable
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestEventIntegrityPersistence(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

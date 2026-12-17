@@ -42,8 +42,6 @@ type reloadAnswer struct {
 //   - the model configuration change is committed under the configuration source and the versions
 //   - the lease installs and publishes exactly the version the move asked for
 //   - the next turn is served by the new model name the provider actually saw
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestReloadEndpointSwapsModel(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -139,8 +137,6 @@ func TestReloadEndpointSwapsModel(t *testing.T) {
 //   - the receipt names the one organization agents change, owned by the agent the document added, and no replacement version is installed
 //   - the next turn of the entry is still served by the model the boot document named
 //   - the added address serves a real turn on the model it declares
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestReloadEndpointPublishesTheAddedAgent(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

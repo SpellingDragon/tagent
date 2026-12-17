@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
-//
 // The strict face for caller-owned document schemas: decode.go names one schema,
 // the declaration vocabulary, while a host composes its own document (connection
 // registry, governance section, application section) and owes its reader the same

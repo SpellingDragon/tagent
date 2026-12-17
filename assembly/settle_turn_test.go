@@ -32,8 +32,6 @@ const (
 // - denies_out_of_scope: a target the declaration does not name starts no turn, is refused by name, and leaves the entry owed
 // - fail_closed_beside_empty_list: a declaration naming no target starts no turn either
 // - undeclared_refuses_every_dispatch: a driver that declares no table at all refuses every dispatch
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 func TestPluginPathScopeGate(t *testing.T) {
 	t.Run("declared_target_dispatches", func(t *testing.T) {
 		wake := newScopeGateWake(scopeGateDeclaring)
@@ -234,8 +232,6 @@ func waitScopeGate(t *testing.T, what string, landed func() bool) {
 //   - the pump of the same process reads the account the hand-over left and drives no second turn
 //   - the entry keeps the claim the hand-over took; it stood pending while the refusal handed the claim back, which let a pump here drive the notice twice
 //   - the notification stays owed to the next process: the entry is unconsumed under that claim, the chain holds no delivery fact and the root holds no receipt
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestInProcessSettleFailureDrivesNoSecondTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

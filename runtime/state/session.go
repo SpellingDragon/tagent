@@ -5,8 +5,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// 契约: docs/wiki/platform/org-hot-reload.md#close-drain
-//
 // Session is the state owner's site for one explicit (agent, session) address:
 // the mailbox bookkeeping of the site.
 type Session struct {

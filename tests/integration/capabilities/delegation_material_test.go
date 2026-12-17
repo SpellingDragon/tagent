@@ -19,8 +19,6 @@ import (
 //   - the site's chain holds one material fact per resolved source, under the site's projection key and with the source key as lineage
 //   - the delegated request carries the source content as material beside the task, on the real assembly surface
 //   - a reference the run holds nothing under lands no material fact and reaches no request: hallucinated references are silent (Q2)
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedMaterialReachesTheRequest(t *testing.T) {
 	const brief = "the brief the reviewer must read"
 	const task = "the change under review"

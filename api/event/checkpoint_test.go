@@ -10,8 +10,6 @@ import (
 // TestCheckpointOffsetReadsBackItsRendering pins the two directions of the rendered watermark.
 // - the pairs the offset renders read back as the offset they were rendered from, in sorted order
 // - a rendering without its separator or without a number is refused rather than defaulted
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestCheckpointOffsetReadsBackItsRendering(t *testing.T) {
 	offset := CheckpointOffset{2: 7, 1: 3}
 	rendered := offset.String()
@@ -38,8 +36,6 @@ func TestCheckpointOffsetReadsBackItsRendering(t *testing.T) {
 // - the key names the partition beside the sequence slot, so two partitions standing at one slot name two facts
 // - two slots of one partition name two keys
 // - the key never equals the slot-only spelling a cut filed before the partition was named carries
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestCheckpointKeyNamesThePartition(t *testing.T) {
 	if got := CheckpointKey(7, 9); got != "checkpoint:7:9" {
 		t.Fatalf("CheckpointKey(7, 9) = %q, want the partition beside the slot it names", got)
@@ -58,8 +54,6 @@ func TestCheckpointKeyNamesThePartition(t *testing.T) {
 // TestCheckpointOfReadsBackTheKeyItWasFiledUnder pins the family read against the spelling of the key it was filed under.
 //   - the frozen type answers the checkpoint, and the key it was filed under is the key it reads back as
 //   - a cut filed under the slot-only spelling is still readable beside the partition-scoped ones
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestCheckpointOfReadsBackTheKeyItWasFiledUnder(t *testing.T) {
 	offset := CheckpointOffset{7: 9}
 	slices := []CheckpointSlice{{Name: "projection", Payload: json.RawMessage(`{"sessions":[]}`)}}

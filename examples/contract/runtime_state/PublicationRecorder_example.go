@@ -22,8 +22,6 @@ var _ state.PublicationRecorder = (*publicationLog)(nil)
 
 // ExamplePublicationRecorder commits one publication record carrying every check disposition
 // the publication recorded.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func ExamplePublicationRecorder() {
 	ctx := context.Background()
 	log := &publicationLog{}

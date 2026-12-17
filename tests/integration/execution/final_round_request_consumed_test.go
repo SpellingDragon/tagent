@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
-//
 // The red anchors of the budget fact on the consumption side: the consumption
 // loop runs the closing round the final_round.request standing on the chain of
 // its segment names, so the judgment the producer files is the judgment the loop
@@ -155,8 +153,6 @@ func finalRoundBoot(t *testing.T, provider *intakeProvider, sender assembly.Mess
 //   - positive: the closing round reads the declared instruction as the last user message of its request
 //   - negative: the call the closing round issues executes nowhere, because the closing round admits none
 //   - negative: the loop files no judgment of its own, so the chain carries the one request it read
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestConsumptionLoopRunsTheClosingRoundTheChainNames(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -216,8 +212,6 @@ func TestConsumptionLoopRunsTheClosingRoundTheChainNames(t *testing.T) {
 //   - positive: the round that runs is the ordinary one, so the call it issues is dispatched and executes once
 //   - negative: no decision of the turn is a closing round, whatever request the chain carries
 //   - negative: no request reads the declared instruction, so the fact of another range never spoke
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestConsumptionLoopIgnoresARequestOfAnotherRange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -270,8 +264,6 @@ func TestConsumptionLoopIgnoresARequestOfAnotherRange(t *testing.T) {
 //   - positive: the closing round reads the declared instruction as the last user message of the second decision
 //   - positive: the chain carries exactly one request, and it names that range, that reason and the rounds it read
 //   - negative: the call the closing round issued executes nowhere, while the round before it executed its own
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestConsumptionLoopReadsTheFiledBudgetRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

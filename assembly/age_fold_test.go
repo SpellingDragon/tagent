@@ -1,8 +1,6 @@
 // The address anchors of the fold: two agents that share one session id fold,
 // judge, summarize, checkpoint and read notices over the chain their own agent
 // address names, and one agent's binding change moves no other agent's chain.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package assembly
 
 import (
@@ -196,8 +194,6 @@ func addressFoldCutChains(t *testing.T, cut event.Event) []projectionSliceSessio
 // - the products of agent-b are owned by agent-b, and its history summary is the text its own model answered
 // - the session checkpoint agent-b's fold asked for is owned by agent-b and states agent-b's chain alone
 // - negative: agent-a files no product, carries no fold product, owes no judgment and its model is never asked
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestSharedSessionAgentsFoldTheirOwnChains(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
@@ -300,8 +296,6 @@ func TestSharedSessionAgentsFoldTheirOwnChains(t *testing.T) {
 // - a binding change publishes a wide window before any judgment executes
 // - the judgments execute under the window they were judged under
 // - negative: the window in effect names no product over that material, so an execution reading it would file nothing
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestBindingChangeDuringFoldUsesOneWindowGeneration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
@@ -388,8 +382,6 @@ func TestBindingChangeDuringFoldUsesOneWindowGeneration(t *testing.T) {
 // - each chain reads its own ended-material boundary, and the two positions differ
 // - the notice of agent-b is read from agent-b's chain under agent-b's range prefix
 // - negative: agent-b's read under agent-a's prefix answers nothing, so the read never falls back to the session's first agent
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestNoticeBoundaryUsesTheFullAddress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -481,8 +473,6 @@ func addressFoldNotice(addr event.Address, inv event.InvocationID, notice task.N
 // - a recovery whose declaration still folds the material answers each judgment with the one product it names
 // - negative: a recovery whose declaration names no product over that material leaves every judgment owed
 // - the cut of a still chain is held still, so the products this fixture files are read from the active WAL and not from the history log
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRecoveredJudgmentUsesCurrentWindowOrIsSkipped(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()

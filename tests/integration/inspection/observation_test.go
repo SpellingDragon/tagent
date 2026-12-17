@@ -153,7 +153,6 @@ func observationFact(key event.EventID) event.Event {
 // - 审计记录分层: every observed fact leaves one layered audit record naming each SDK layer attempt
 // - 关闭 OTel 不影响 Query: with the observation switched off every query face reads exactly as before
 // - query 读面零遥测依赖: the query package never imports the observation face
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestObservationDoesNotOwnState(t *testing.T) {
 	t.Run("S1 提交后才观察: the observer sees one fact only after its commit", func(t *testing.T) {
 		ctx := context.Background()
@@ -556,7 +555,6 @@ func newRealMetricExporter(ctx context.Context) (sdkmetric.Exporter, error) {
 // - 启用门: the test runs only with OTEL_EXPORTER_OTLP_ENDPOINT set, and is a legal Skip without it
 // - 非空接收: the collector accepts a non-empty span batch and a non-empty metric batch
 // - 零产出拒收: an observation run that forwards nothing fails instead of passing
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestRealCollectorDelivery(t *testing.T) {
 	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 	if endpoint == "" {

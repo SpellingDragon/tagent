@@ -5,8 +5,6 @@
 // final_round 在轮数耗尽后把第 3 个决策转 closing round——收尾轮拒绝工具调用，
 // 而收尾正文的投递仍经投递审核出口（hold→批准补投或放行）。台架复用
 // smoke_harness_test.go 的真实装配，脚本日程与断言留在本文件。
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 package main
 
 import (

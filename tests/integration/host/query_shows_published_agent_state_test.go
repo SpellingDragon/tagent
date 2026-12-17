@@ -249,7 +249,6 @@ func equalSet(a, b map[string]bool) bool {
 // - ②Detail 保留真实状态维度: agent configured/resident/busy、task 状态、notice 阶段各自可辨
 // - ③统计仍从明细派生: every number a host page reports is counted off the detail entries it received
 // - D-M1 核验: the configuration and lease dimensions read the account the publication just admitted
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestQueryShowsPublishedAgentState(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

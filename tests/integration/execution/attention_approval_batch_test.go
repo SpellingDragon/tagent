@@ -1,8 +1,6 @@
 // The storm fuse parked on the attention channel: the batch one over-limit model
 // response raises is one attention question on the approval manager, and the
 // ruling the wait reads is the answer that question carries.
-//
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 package execution
 
 import (
@@ -21,8 +19,6 @@ import (
 // - an over-limit response parks as one waiting request, and nothing of it runs while it waits
 // - the ruling closes that question on the waiting face, so the parked wait is gone the moment it is answered and the whole batch runs
 // - a manager rebuilt over the same directory reads the ruling back, so the answer the question carries is the truth the fuse waited on
-//
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestFuseBatchParksOnAttention(t *testing.T) {
 	fuseLimits(t, agent.FuseLimits{CallCap: 64})
 	book, dir := approvalBook(t, time.Hour)

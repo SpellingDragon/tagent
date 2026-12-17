@@ -25,7 +25,6 @@ import (
 // - a record offered to a sealed capture is counted closed and refuses by name
 // - a writer that reports no sync leaves the capture partial with its reason
 // - a seal the writer did not confirm in the deadline is abandoned, keeping the in-flight count
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestCaptureSinkAccountsEveryBound(t *testing.T) {
 	ctx := context.Background()
 
@@ -215,8 +214,6 @@ const (
 //   - fifty decisions fix a snapshot of about 100KB each beside one capture
 //   - the resident growth after a full collection stays within the 1MB budget
 //   - every fixed snapshot still reads back through its reference, digest-checked
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestTrajectoryCaptureStaysBounded(t *testing.T) {
 	ctx := context.Background()
 	sink, err := NewCaptureSink("cap:bounded", SinkConfig{}, &recordingWriter{synced: true})
@@ -295,8 +292,6 @@ func requestEvidenceOf(t *testing.T, decision event.DecisionID, content []byte) 
 //   - request evidence naming no decision or carrying no readable reference is refused where it is written
 //   - full_queue_counted: request evidence refused under the in-flight bound is counted in the loss ledger and reported by name
 //   - the landed evidence is what the writer received, and the seal accounts it
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestRecordKinds(t *testing.T) {
 	ctx := context.Background()
 

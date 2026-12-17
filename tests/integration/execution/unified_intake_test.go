@@ -98,8 +98,6 @@ const (
 // - no request may carry the text more times than the two facts hold it: a third copy in one request would be a fact read twice as fresh material
 // - the identity each fact commits under keeps the two apart, so the text is never collapsed into one read
 // - consumer: every invocation is one Host.Invoke over a host booted from a real document, read back from the requests served
-//
-// 契约: docs/wiki/agent/event-flow.md
 func TestMessageReachesTheNextDecisionOfAInFlightTurn(t *testing.T) {
 	t.Run("the message lands in the next decision of the in-flight turn", func(t *testing.T) {
 		scene := intakeDrive(t, intakeSecondBody)
@@ -221,8 +219,6 @@ func TestMessageReachesTheNextDecisionOfAInFlightTurn(t *testing.T) {
 // - positive: the fact commits under the identity of the entry that submitted it, which is the source association the segment reads
 // - negative: the in-flight turn reads the message once and drives no segment of its own for it, so nothing is queued beside the gate
 // - consumer: Host.Invoke over a host booted from a real document, read back from the requests served and the run's own chain
-//
-// 契约: docs/wiki/agent/event-flow.md
 func TestInflightUserMessageIsAcceptedNotQueued(t *testing.T) {
 	scene := intakeDrive(t, intakeSecondBody)
 
@@ -269,8 +265,6 @@ func TestInflightUserMessageIsAcceptedNotQueued(t *testing.T) {
 // - positive: the message committed under the range in flight stands in the decision that reads the parked call's result, exactly once
 // - negative: no second copy stands there, so the projection lane and the boundary read are one read of one chain and never two
 // - consumer: the message commits through the run's own cross-session write face, over a host booted from a real document
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestTheChainIsReadAgainAtTheDecisionBoundary(t *testing.T) {
 	scene := intakeLandingDrive(t, intakeInFlightBody)
 	at, ok := intakeDecisionAfterCall(scene.requests)
@@ -295,8 +289,6 @@ func TestTheChainIsReadAgainAtTheDecisionBoundary(t *testing.T) {
 // - positive: both messages stand in the decision that reads the parked call's result, two copies of one text
 // - negative: the boundary de-duplicates by the identity a fact committed under, never by the content it reads as
 // - consumer: both messages commit through the run's own cross-session write face, over a host booted from a real document
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestTheChainKeepsTheSameTextTwice(t *testing.T) {
 	scene := intakeLandingDrive(t, intakeRepeatBody, intakeRepeatBody)
 	at, ok := intakeDecisionAfterCall(scene.requests)
@@ -321,8 +313,6 @@ func TestTheChainKeepsTheSameTextTwice(t *testing.T) {
 // - positive: the tool face travels the native Tools field — the request carries no tool schema as text
 // - negative: an agent declaring no environment block carries no environment section at all
 // - consumer: assembly.Assemble + Run.Invoke, read back from the native requests the model entry was driven with
-//
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 func TestTheEnvironmentBlockClosesTheSystemMaterial(t *testing.T) {
 	t.Run("the block closes the system material of every request", func(t *testing.T) {
 		requests := intakeEnvironmentDrive(t, true)

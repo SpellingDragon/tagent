@@ -22,8 +22,6 @@ import (
 // - the round of a delegated call flies a segment of its own execution site, never a segment of the caller
 // - negative: the terminal of the one admitted task arrives exactly once, however long the round ran
 //   - the body the round produced is the one the notification carries, so the result returned as an event of the site's chain
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedTurnRunsOnItsOwnInstance(t *testing.T) {
 	t.Run("the issuing decision answers while the delegated round is held", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

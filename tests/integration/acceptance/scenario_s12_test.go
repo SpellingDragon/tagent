@@ -25,7 +25,6 @@ import (
 // - the agents file source and the explicit source each answer with a receipt before the delegated turn ends
 // - each terminal notification lands on the address that issued the call under the receipt's task identity
 // - a call naming both sources is refused by name beside no task at all
-// 契约: docs/EXTENSIONS.md#event-consumption
 func TestScenario12SubagentSourcesAndNotice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*scenarioTimeout)
 	defer cancel()

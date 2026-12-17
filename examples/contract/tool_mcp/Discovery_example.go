@@ -52,8 +52,6 @@ var _ mcp.Discovery = registryDiscovery{}
 // ExampleDiscovery resolves the tools reachable through one registry: the call is handed the
 // registry and reads the tools from it, while a refresh of no live set is refused instead of
 // answered from a listing taken earlier.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
 func ExampleDiscovery() {
 	ctx := context.Background()
 	registry := &liveRegistry{}

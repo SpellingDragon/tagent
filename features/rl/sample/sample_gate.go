@@ -1,4 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#sample-gate
 package sample
 
 import (
@@ -65,7 +64,6 @@ var (
 // - a missing element appends an incomplete marker under the same identity; the earlier verdict is never rewritten
 // - the rate counts every sample in its denominator, incomplete ones included
 // - the gate runs before the seal; the sink's post-seal refusal is unchanged
-// 契约: docs/wiki/rl/rl-architecture.md#sample-gate
 func Evaluate(ctx context.Context, sink *rl.CaptureSink, samples []rl.AnnexRecord, readback []bool) (total int, complete int, err error) {
 	if sink == nil {
 		return 0, 0, ErrSampleSinkMissing

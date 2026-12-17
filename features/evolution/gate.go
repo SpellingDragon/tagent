@@ -1,5 +1,3 @@
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
-//
 // Package evolution owns the self-improvement channel: it records an improvement
 // a real agent already landed, evaluates that improvement after real requests
 // consumed it, and proposes a rollback without ever performing one.

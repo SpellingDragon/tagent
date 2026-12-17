@@ -15,7 +15,6 @@ import (
 // - source key order and map entry order do not move the fingerprint
 // - a changed declared field moves the fingerprint
 // - computing the fingerprint leaves the declaration, including its raw document, unmodified
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestFingerprintIsStableUnderDefaultsAndRepeatedLoads(t *testing.T) {
 	const base = `entry: main
 baseline: v1
@@ -133,7 +132,6 @@ agents:
 // TestFingerprintNamesTheWatchdogBudgetOnlyWhenDeclared pins that the budget moves the fingerprint only where a declaration names one.
 // - a declaration naming no budget fingerprints exactly as the same declaration carrying the zero budget
 // - naming any one entry of the budget moves the fingerprint
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestFingerprintNamesTheWatchdogBudgetOnlyWhenDeclared(t *testing.T) {
 	decl := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n")
 	bare := fingerprintOf(t, *decl)
@@ -172,7 +170,6 @@ func TestFingerprintNamesTheWatchdogBudgetOnlyWhenDeclared(t *testing.T) {
 // - a declaration carrying the zero section of each kind fingerprints exactly as the same declaration naming none
 // - naming any entry of a section moves the fingerprint
 // - two spellings of one duration normalize onto the same fingerprint
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 	decl := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n")
 	bare := fingerprintOf(t, *decl)
@@ -214,7 +211,6 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 
 // TestCloneOwnsTheSectionSlices pins that a copied declaration shares no section slice with its source.
 // - mutating the read namespaces, the delivery target or the read roots of a copy reaches none of the original
-// 契约: docs/wiki/platform/org-hot-reload.md#config-clone
 func TestCloneOwnsTheSectionSlices(t *testing.T) {
 	decl := loadConfigDeclaration(t, `entry: main
 agents:
@@ -245,7 +241,6 @@ agents:
 // TestCloneOwnsEveryNestedValue pins that a copied declaration shares no map or slice with its source.
 // - mutating a copy's agent, tool, plugin, file, parameter and raw values reaches none of the original
 // - the accessor forms hand out copies with the same isolation
-// 契约: docs/wiki/platform/org-hot-reload.md#config-clone
 func TestCloneOwnsEveryNestedValue(t *testing.T) {
 	const source = `entry: main
 refs:
@@ -309,8 +304,6 @@ agents:
 //   - an omitted key keeps no value, so a declared zero stays distinct
 //   - naming any one sampling field moves the fingerprint
 //   - a clone owns its pointers, so mutating it moves neither original nor values
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestAgentSamplingDecodesFingerprintsAndClones(t *testing.T) {
 	decl := loadConfigDeclaration(t, `entry: main
 agents:

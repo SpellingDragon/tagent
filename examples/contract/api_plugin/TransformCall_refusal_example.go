@@ -55,8 +55,6 @@ var (
 // the Before pass: a transform error refuses the whole pass and answers no CallPass, so
 // the call neither runs nor is recorded, and a moved CallID is refused as
 // ErrCallIdentityChanged while the call the model issued stays as it was issued.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleTransformCall_refusal() {
 	call := trpcmodel.ToolCall{ID: "call-1", Function: trpcmodel.FunctionDefinitionParam{Name: "write"}}
 

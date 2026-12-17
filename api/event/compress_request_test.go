@@ -10,8 +10,6 @@ import (
 // - a request answers its content-addressed identity as its fact key and the frozen compress.request type
 // - the identity is derived from producer, subject and reason, so a different judgment answers a different key
 // - one judgment answers one key however often it is re-judged
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestCompressRequestIsAFact(t *testing.T) {
 	t.Run("a request answers its identity and its frozen type", func(t *testing.T) {
 		request := event.CompressRequestFor("memory.curation", "seq-1", "the card sequence exceeds the curation bound")

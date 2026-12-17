@@ -30,8 +30,6 @@ var (
 // read face: the questions the owners still hold as questions are read from that
 // face, and a port that wires none refuses the dimension by name instead of
 // answering an empty presence.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func ExampleAttentionReading() {
 	ctx := context.Background()
 	reads := &attentionReads{

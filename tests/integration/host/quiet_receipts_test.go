@@ -12,7 +12,6 @@ import (
 // TestQuietSendReceipt 钉住投递成功只回最小凭据，具名拒绝仍带自己的原因。
 // - success_receipt_is_minimal_ok：正式 Host.Invoke 下重入一轮真实任务的 send 回执恰为 "ok"，目标会话 id 与送达字样都不进模型材料（重入体只到被重入的那一轮，永不出网）。
 // - denied_receipt_keeps_named_reason：空正文的拒绝仍是 "[send_denied] content is empty"，拒因绝不降为 ok。
-// 契约: docs/wiki/platform/platform-subsystems.md#governance-gate
 func TestQuietSendReceipt(t *testing.T) {
 	t.Run("success_receipt_is_minimal_ok", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)

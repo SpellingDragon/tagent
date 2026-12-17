@@ -37,8 +37,6 @@ var (
 // ExampleTransformCall drives one transform through the Before pass: every transform
 // corrects its own copy, and the final call the pass reports is the one the core
 // re-checks, executes and records.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleTransformCall() {
 	pipeline, err := plugin.NewFlow([]plugin.Instance{argumentDefaults{}})
 	if err != nil {

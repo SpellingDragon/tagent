@@ -14,8 +14,6 @@ import (
 var criterionAddress = event.Address{AgentID: "agent-a", SessionID: "session-a"}
 
 // TestRunFenceReadsTheRunSequence pins the close fence as the sum of the private sequences of the run's accounts.
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestRunFenceReadsTheRunSequence(t *testing.T) {
 	ctx := context.Background()
 	registry := task.NewMemoryRegistry(task.NewMemoryCommit(nil), task.NewMemoryAdmission())
@@ -64,7 +62,6 @@ func TestRunFenceReadsTheRunSequence(t *testing.T) {
 // - the task lands cancelled with a fact, so the criterion stops listing it
 // - a hold is memory of this process alone, so a wait left standing is work no later process can finish
 // - a wait one of this process's holds still carries is left standing, because a ruling here resumes it
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestCutApprovalWaitsLandsTheCancel(t *testing.T) {
 	ctx := context.Background()
 	registry := task.NewMemoryRegistry(task.NewMemoryCommit(nil), task.NewMemoryAdmission())
@@ -128,7 +125,6 @@ func parkedApprovalTask(t *testing.T, ctx context.Context, registry *task.Memory
 // - a refusal is the consumption result of its notification and answers rejected
 // - an unestablished address is work still owed and answers pending with its reason recorded
 // - a routing failure reported as a rejection withdraws a notification nobody answered
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliverAnswersRejectionAndRoutingApart(t *testing.T) {
 	ctx := context.Background()
 	store := state.NewMemoryStore(state.NewAuthority())

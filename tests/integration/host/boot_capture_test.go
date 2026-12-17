@@ -22,8 +22,6 @@ import (
 //   - a request evidence line names the reference that decision's request is read back through
 //   - the sealed manifest accounts both kinds the writer confirmed: the attempts together with the evidence beside them
 //   - the sealed trajectory reads back complete under the boot capture identity
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestBootMountsCapture(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

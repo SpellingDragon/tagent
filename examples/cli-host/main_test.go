@@ -8,7 +8,6 @@ import (
 )
 
 // TestCLISingleShotMockModel drives one zero-credential -c input through the assembly entry to a mock reply on stdout.
-// 契约: docs/OPERATION.md#cli-host-test
 func TestCLISingleShotMockModel(t *testing.T) {
 	t.Setenv("TAGENT_MODEL", "")
 	t.Setenv("OPENAI_API_KEY", "")
@@ -25,7 +24,6 @@ func TestCLISingleShotMockModel(t *testing.T) {
 }
 
 // TestEventIntegrityCLIAdapter pins two CLI-host guarantees: a credential-free stdin turn reaches stdout, and a model without its key fails closed.
-// 契约: docs/OPERATION.md#cli-host-test
 func TestEventIntegrityCLIAdapter(t *testing.T) {
 	t.Run("formal_cli_turn", func(t *testing.T) {
 		t.Setenv("TAGENT_MODEL", "")

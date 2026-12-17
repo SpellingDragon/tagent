@@ -2,8 +2,6 @@
 // delivery owes: a reflecting session that hands a body to a peer session drives that
 // peer through one round, and the tool face of the reflecting agent carries exactly one
 // communication tool.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 package execution
 
 import (
@@ -61,7 +59,6 @@ const crossSymptomWindow = 20 * time.Second
 // - positive: the body lands in the peer chain as an external input under the send lineage, addressed to the peer session
 // - positive: the peer session is driven through exactly one round that reads the body
 // - negative: the body never leaves through the outbound channel, because the call names a session and not a channel
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestSendSymptomCrossSessionDrivesTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -120,7 +117,6 @@ func TestSendSymptomCrossSessionDrivesTurn(t *testing.T) {
 // TestSendSymptomOnlyOneCommunicationTool reads the tool face the reflecting agent is offered.
 // - the one communication tool the face declares is send, so a body reaches a peer session by one route only
 // - the face carries no second delivery tool: a document declaring one is refused at boot by name
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestSendSymptomOnlyOneCommunicationTool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

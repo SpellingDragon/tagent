@@ -232,7 +232,6 @@ func mustNotPass(t *testing.T, label string, verdict evo.GateVerdict) {
 // - a gate failure keeps its named root cause reachable through errors.Is and errors.As over the Unwrap chain rather than rendered text
 // - the gate reads the pair it is handed, holds no second configuration and refuses a diverged pair outright
 // - the governance answers file each disposition under its check name, and a publication the gate refuses keeps the state it had
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestStructuralEvaluation(t *testing.T) {
 	t.Run("one declaration plan and one generation of the binding reach every segment", func(t *testing.T) {
 		ctx := context.Background()
@@ -731,8 +730,6 @@ func TestStructuralEvaluation(t *testing.T) {
 // - the apply gate consumes the recorded evaluation evidence and drives the binding no more
 // - a pair holding no recorded evidence refuses as the missing evidence it is
 // - a publication of wrong content is refused through the publisher and takes no effect on the state
-//
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func TestEvalRejectsWrongContentCompletion(t *testing.T) {
 	t.Run("a completed answer of wrong content never carries either judged face", func(t *testing.T) {
 		ctx := context.Background()

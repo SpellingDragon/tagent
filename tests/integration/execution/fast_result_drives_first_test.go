@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
-//
 // The red anchor of the fast result: a decision that admits two calls is driven
 // by the first result that arrives, never by the last one. The opening decision
 // issues one MCP call whose tool answers at once and one whose execution parks on
@@ -46,8 +44,6 @@ const (
 // - negative: no request reads two settled observations, so the fast result was never batched with a result that had not arrived
 // - consumer: every invocation is one Host.Invoke over a host booted from a real document, read back from the requests served and the run's own chain
 // - the parked call is released at the end so the task it admitted settles before the host close, which demands a real termination
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestFastResultDrivesBeforeSlowSettles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

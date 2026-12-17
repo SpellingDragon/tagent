@@ -2,8 +2,6 @@ package event
 
 import "strings"
 
-// 契约: docs/wiki/event/event-architecture.md#const-list
-//
 // TypeExternalInput, TypeAgentOutput, TypeActionCommand, TypeThinkingPlan,
 // TypeContextCompress, TypeTaskSettled, TypeFeedback, TypeGovernance and the
 // three TypeAttention roles are the frozen skeleton event type strings.

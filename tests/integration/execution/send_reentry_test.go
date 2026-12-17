@@ -72,7 +72,6 @@ const reentryWindow = 20 * time.Second
 // - negative: the body never leaves through the outbound channel, because the call names a task
 // - negative (denies_failed_task): a failed task is refused by name and keeps the one terminal it holds
 // - negative (denies_unknown_task): an identity the task table holds no record of is refused by name
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestSendReentersAgentTask(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

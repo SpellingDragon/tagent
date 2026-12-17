@@ -1,6 +1,3 @@
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
-// 契约: docs/FACT-VOCABULARY.md#fact-category
-//
 // The configuration change family: the judgment that one dimension of one
 // agent's configuration moved onto a published generation, stated as the fact it
 // is — which agent, which dimension, the generation it landed in and what
@@ -207,8 +204,6 @@ func (c ConfigChange) Event(at time.Time) Event {
 
 // FactKey returns the change's identity as a fact key: the content-addressed key
 // one judgment is quoted by, unchanged by every re-filing of that judgment.
-//
-// 契约: docs/FACT-VOCABULARY.md#fact-category
 func (c ConfigChange) FactKey() string { return string(c.ID) }
 
 // FactType returns the frozen type a configuration change is read as.

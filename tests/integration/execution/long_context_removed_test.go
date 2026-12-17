@@ -31,8 +31,6 @@ const retiredLongContextThreshold = 50_000
 // - a 240,000-byte ready input answered with three calls dispatches every call, under the declared call cap and no length rule
 // - no approval batch is registered for it and none is left pending: the size of the prompt is no ruling of its own
 // - the same over-threshold response under a declared call cap of one is parked under that cap, so the check never passes vacuously
-//
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestLongContextFuseRemoved(t *testing.T) {
 	t.Run("a long prompt admits every call", func(t *testing.T) {
 		fuseLimits(t, agent.FuseLimits{CallCap: agent.DefaultResponseCallCap})

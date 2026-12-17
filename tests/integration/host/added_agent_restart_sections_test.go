@@ -18,8 +18,6 @@ import (
 //   - the memory tier is opened once for the process: a generation naming a different tier is refused by name in the restart family
 //   - carrying such a section on an added agent would answer success for a value nothing reads, so the reload refuses it by name
 //   - the endpoint answers 409 and no configuration fact lands
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#restart-required-dimensions
 func TestReloadRefusesRestartOnlySectionsOfAnAddedAgent(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -89,8 +87,6 @@ func addedAgentSectionDocument(root, endpoint, block string) string {
 // TestReloadAddedAgentMeditationFailsClosedByValidation pins that meditation is generation-scoped.
 //   - an added agent's invalid meditation section refuses the candidate fail-closed by its own validation, not by the restart family
 //   - no publication lands
-//
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 func TestReloadAddedAgentMeditationFailsClosedByValidation(t *testing.T) {
 	viewAnchorEnv(t)
 	provider := newScriptedProvider(t)

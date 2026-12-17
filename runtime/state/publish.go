@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
-//
 // Generation is the publication identity of one effective binding generation:
 // the monotonically increasing number the sole publication entry assigns at
 // each actual publication. The number, never the content fingerprint, names the
@@ -362,8 +360,6 @@ func (p *Publisher) Publish(ctx context.Context, cand Candidate) (PublishOutcome
 // sole entry, never a second publication path, and it refuses a candidate whose
 // fingerprint the record does not name, a recorded generation of zero and a
 // holder that already published a generation of its own.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func (p *Publisher) Adopt(ctx context.Context, cand Candidate, record PublicationRecord) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -404,8 +400,6 @@ func (p *Publisher) Adopt(ctx context.Context, cand Candidate, record Publicatio
 // still in service keeps them. Nothing is published here — the adoption already
 // records the generation on the chain — and the drain runs at once so a
 // generation that never entered service releases what it acquired.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func (p *Publisher) TrackGeneration(ctx context.Context, gen Generation, resources *Leases) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

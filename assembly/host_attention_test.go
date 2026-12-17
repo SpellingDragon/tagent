@@ -19,8 +19,6 @@ import (
 //
 // - a run whose close stored a drained verdict reads as ended and drained
 // - a run whose close stored no verdict yet reads as ended and not drained
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestAttentionWorkEndReadsTheCloseVerdict(t *testing.T) {
 	settled := hostReading{runReading: runReading{run: &Run{closing: true, closeDrained: true}}}
 	if ended, drained := settled.attentionWorkEnd(); !ended || !drained {
@@ -39,8 +37,6 @@ func TestAttentionWorkEndReadsTheCloseVerdict(t *testing.T) {
 //
 // - one critical call parked through the approval channel still stands in the presence after the drained close of its run
 // - the attention read face beside that close answers no question at all, so the drained work end clears the presence
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestAttentionQuestionsClearsApprovalOnDrainedClose(t *testing.T) {
 	host, book := bootParkedApprovalHost(t, "approval-clearance-1")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -67,8 +63,6 @@ func TestAttentionQuestionsClearsApprovalOnDrainedClose(t *testing.T) {
 //
 // - the task read of the closed run refuses by name, and so does the projection read over it
 // - the attention read face beside the same run answers its own dimension with no error at all
-//
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestAttentionQuestionsAnswersBesideClosedViewRefusal(t *testing.T) {
 	host, book := bootParkedApprovalHost(t, "approval-closed-view-1")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

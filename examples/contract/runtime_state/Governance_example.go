@@ -26,8 +26,6 @@ var _ state.Governance = (*namedChecks)(nil)
 
 // ExampleGovernance answers one publication candidate check by check, so a required check
 // that reports a reject and an exempt check that passed nothing both read as what they are.
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func ExampleGovernance() {
 	ctx := context.Background()
 	plan := state.StatePlan{Plan: state.OrgPlan{Fingerprint: "fingerprint-1"}}

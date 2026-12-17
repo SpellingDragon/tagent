@@ -25,8 +25,6 @@ import (
 //   - a strict violation is refused before any execution and the refusal facts are the native call's own
 //   - the paired result, the denial and the governance record each name the call identity and the argument digest
 //   - a call the formal approval face granted runs on its retry and settles beside the ruling that admitted it
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestCriticalCallsHoldThroughFormalPath(t *testing.T) {
 	t.Run("a critical call parks in the approval wait through the formal path and executes nothing", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

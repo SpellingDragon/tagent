@@ -26,8 +26,6 @@ import (
 //   - the snapshot is fixed before each model request starts and holds a fixed copy of what the model actually saw
 //   - no URL credential of the request reaches the kept snapshot while the request keeps its own credentials
 //   - the fixed snapshot belongs to its decision request and never to a tool result recorded beside it
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestFormalRequestSnapshotHasNoSecrets(t *testing.T) {
 	t.Run("the snapshot is fixed before each model request and holds what the model saw", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

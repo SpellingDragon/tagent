@@ -35,8 +35,6 @@ var _ mcp.DeclarationReloader = gatewayDeclarations{}
 // ExampleDeclarationReloader re-issues the gateway declarations: the two built-in tool names
 // come back in request order and each carries its input schema, so a request is handed the
 // same declarations whether or not a server connection changed.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
 func ExampleDeclarationReloader() {
 	declarations := gatewayDeclarations{}.ReloadDeclarations(context.Background())
 	if len(declarations) != 2 {

@@ -21,8 +21,6 @@ var recallNamesInOrder = []string{
 // TestRecallPromptNamesMatchTheToolSurface checks that the recall prompt spells exactly the tools the surface declares:
 // - normal: every declared name appears in the prompt and in the deployment's tool declaration
 // - failure: a name no tool of the surface answers is absent from the prompt
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-agent
 func TestRecallPromptNamesMatchTheToolSurface(t *testing.T) {
 	prompt := readWechatDeploymentFile(t, filepath.Join("resources", "prompts", "recall_agent.md"))
 	declared := readWechatDeploymentFile(t, "tagent.yaml")

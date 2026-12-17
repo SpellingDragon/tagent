@@ -14,7 +14,6 @@ import (
 // - positive: a send naming the settled task of a delegation is answered with the bare ok, and the body it carried reaches the reviewing round the re-entry opened
 // - negative: no body the send carried reaches the outbound sender, so the channel is never used in its place
 // - consumer: the turn body of the same run still leaves through that very sender, so the outbound chain of a turn carries the turn body alone
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestSendDeliversNoChannelBody(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

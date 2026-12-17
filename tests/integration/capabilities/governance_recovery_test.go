@@ -30,7 +30,6 @@ import (
 // - a restart replays the governance events back and keeps the denial records with their goal permeation
 // - concurrent declarations and records keep every counter exact
 // - a declaration the stream refused leaves the effective state where the stream stands, and a bad snapshot degrades instead of failing the gate
-// 契约: docs/wiki/agent/governance-enforcement.md#goal-registry
 func TestGovernanceRecovery(t *testing.T) {
 	t.Run("a declared goal activates the goal gate and a refusal permeates the goal context", func(t *testing.T) {
 		logFace, _ := recOpenLog(t, "")

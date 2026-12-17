@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 package config
 
 import (
@@ -10,8 +9,6 @@ import (
 //
 //   - an agent naming no fold setting reads the declaration share and the declared recent count
 //   - an agent naming no window takes neither: no fold is due under a window it never declared
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestFoldDefaultsFollowTheContextWindow(t *testing.T) {
 	body := "entry: main\nagents:\n  - id: main\n    context_window: 4096\n  - id: bare\n"
 	decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))

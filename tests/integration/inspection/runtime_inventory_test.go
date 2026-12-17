@@ -375,7 +375,6 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 // - 源不可读具名: an unreadable source refuses by name beside the dimension it affects
 // - 读面不可变: a write through a returned slice reaches neither the view nor a later read
 // - 公开投影保真: the projected detail carries every real reading of its kind instead of one compressed label
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestRuntimeInventory(t *testing.T) {
 	f := newRuntimeFixture(t)
 

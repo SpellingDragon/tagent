@@ -81,8 +81,6 @@ func (e *GateError) Unwrap() error {
 	return e.Cause
 }
 
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
-//
 // NewStructuralGate returns the structural gate over the declaration plan and
 // the prepared execution binding each call carries in. Every segment consumes
 // that one pair through the same admission and the same evidence evaluation, so

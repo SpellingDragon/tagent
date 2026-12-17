@@ -1,6 +1,3 @@
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
-//
 // The builtin plugin catalog: one entry per feature the framework mounts out of
 // the box, beside the resolution the default boot flow, the host assembly and a
 // plugins: declaration drive. The assembly root names no feature: it forwards the

@@ -25,8 +25,6 @@ const scriptedToolCallAnswer = `{"id":"scripted-tool","object":"chat.completion"
 //   - a declared temperature, thinking switch and reasoning effort reach the request
 //   - a declared zero is written as the zero the document named
 //   - an undeclared sampling stays absent from the request
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestBootPassesModelParameters(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -102,8 +100,6 @@ func TestBootPassesModelParameters(t *testing.T) {
 //   - the declared bound becomes the round budget of the drive
 //   - the drive spends it, runs the closing round and ends on two decisions
 //   - the closing round admits no tool call of its own
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestBootAppliesMaxToolIterations(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -157,7 +153,6 @@ var declaredSampling = map[string]string{
 // - the declared agent's own turn reaches the provider with its three declared parameters
 // - the entry agent's turn beside them carries none of the three
 // - a delegated turn of the declared agent carries them too, though that turn runs through the sub-agent builder
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestSubAgentDeclaredParametersReachRequest(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

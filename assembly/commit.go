@@ -19,8 +19,6 @@ import (
 	mcpgw "github.com/SpellingDragon/tagent/tool/mcp"
 )
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // publicationRecords is the publication recorder of one assembled run: it
 // commits every record as one fact of the configuration chain, so a restart
 // reads the publications the previous process made instead of starting beside an
@@ -755,8 +753,6 @@ func (r *Run) latestDeclaration(ctx context.Context) (configFact, *config.Declar
 // serves.
 //   - The publication record names the configuration it published, so a boot whose own declaration answers that fingerprint serves the generation already in effect
 //   - A record of another configuration, or a chain holding no record, leaves the boot to publish through the one entry
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func (r *Run) adoptRecordedPublication(ctx context.Context, decl *config.Declaration, agents map[event.AgentID]NativeAgent) (bool, error) {
 	if decl == nil {
 		return false, fmt.Errorf("tagent: the boot carries no declaration")

@@ -10,7 +10,6 @@ import (
 //
 // - The versioned record line: one JSONL line carries its schema version and exactly one record kind, and a reader selects its parse path from the version the line declares.
 // - The wire shape is this schema's own: it evolves on its own version and is never bound to the shape of a legacy capture dump, so a line carrying legacy capture fields is refused here and routed to the legacy import instead.
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 type RecordKind string
 
 const (

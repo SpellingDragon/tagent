@@ -8,8 +8,6 @@
 // keeps: the budget still shapes presentation when the window names one, and
 // the age fold still folds under it — restoration is decoupled from the budget
 // without dissolving the budget itself.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package host
 
 import (
@@ -63,8 +61,6 @@ func requireRequestHistory(t *testing.T, request scriptedRequest, role model.Rol
 //   - negative A: context_window: 32000 still folds the chain into synthetic products and still shapes presentation
 //   - negative B: the budgeted probe request degrades to a ticket and cuts the huge tail; context_window: 0 never does
 //   - consumer: the scenario boots the formal assembly over a context_window: 0 document and drives real Host.Invoke turns
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestHistoryRestoresWithoutBudget(t *testing.T) {
 	reproductionEnv(t)
 	t.Run("history_restores_without_budget", runHistoryRestoresWithoutBudget)

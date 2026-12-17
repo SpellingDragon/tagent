@@ -58,8 +58,6 @@ var _ rl.CaptureWriter = (*digestWriter)(nil)
 
 // ExampleCaptureWriter persists two record lines, seals the files it wrote and commits the
 // confirmed manifest.
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func ExampleCaptureWriter() {
 	writer := &digestWriter{}
 	if err := writer.Append("attempts.jsonl", []byte("{}\n")); err != nil {

@@ -3,8 +3,6 @@
 // journal memory tier and no archive key — drives it through Invoke, and reads
 // the result the way an operator does: the directories beside the data path, and
 // the facts a tier reopened over the root answers by identity.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package retention
 
 import (
@@ -81,8 +79,6 @@ var bandReadAnchor = regexp.MustCompile(`\[\d\d-\d\d \d\d:\d\d\|gen:[^\]]*\]`)
 // - the document declares a journal memory tier and a window the session never folds under
 // - the session takes one real turn every three seconds for thirty-six seconds, and neither folds nor closes
 // - the chain carries no checkpoint fact beyond the ones it held when the turns began
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestSymptomAnchorNoFoldNoCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()

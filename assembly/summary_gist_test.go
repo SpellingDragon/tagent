@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-//
 // The tests of the semantic band summary: the gist one session's model answers
 // for the oldest band, the mechanical form a session without a model keeps, and
 // the fact a restart reads the summary back from.
@@ -478,8 +476,6 @@ func TestCompressionSummaryReplaysTheRecordedGist(t *testing.T) {
 // TestBandSummaryGistReadsTheLease pins the model face a band summary asks.
 //   - an agent holding a model lease is served by the lease's version in effect
 //   - the model the host contributed beside that lease is asked nothing
-//
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestBandSummaryGistReadsTheLease(t *testing.T) {
 	ctx := context.Background()
 	leased := &snapshotTestModel{answer: func(*model.Request) *model.Response {
@@ -513,8 +509,6 @@ func TestBandSummaryGistReadsTheLease(t *testing.T) {
 
 // TestBandSummaryGistCarriesTheDeclaredSampling pins the sampling a band summary request carries.
 //   - the temperature and the output limit the agent declares reach the provider although the request itself names none
-//
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestBandSummaryGistCarriesTheDeclaredSampling(t *testing.T) {
 	ctx := context.Background()
 	temperature := 0.25

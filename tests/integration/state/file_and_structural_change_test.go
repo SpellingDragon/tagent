@@ -145,8 +145,6 @@ func newFileRig(t *testing.T) *fileRig {
 // - a replayed historical snapshot never pins the content a later request reads by source
 // - a structural change commits only through the publish precondition gate; a refused one leaves the effective binding as it was
 // - a request under way keeps one generation of model, tools and plugins while the file content it reads keeps updating
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestFileAndStructuralChange(t *testing.T) {
 	t.Run("a file change is read at the next request boundary while the structural generation stays", func(t *testing.T) {
 		ctx := context.Background()

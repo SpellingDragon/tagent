@@ -54,8 +54,6 @@ func blockedProjection() *query.Projection {
 // settled.
 //
 // - It prints reason and state per blocked obligation: "the named executor has not confirmed its stop not-settled" and "the storage action is running not-settled".
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func ExampleDetail_blockedObligations() {
 	ctx := context.Background()
 	projection := blockedProjection()

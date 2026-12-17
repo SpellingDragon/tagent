@@ -54,8 +54,6 @@ var _ evolution.StructuralGate = evidenceGate{}
 // ExampleStructuralGate passes one candidate through the three ordered segments: a
 // candidate with recorded evidence passes, and one without it is reported as
 // insufficient evidence rather than as a pass.
-//
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
 func ExampleStructuralGate() {
 	ctx := context.Background()
 	plan := state.OrgPlan{Fingerprint: "fingerprint-1"}

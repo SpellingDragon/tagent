@@ -21,8 +21,6 @@ import (
 //
 //   - 大结果仅票据不复发全文: a large result is presented as a ticket only
 //   - 投影进入实际请求: the replayed projection is assembled into the actual request
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestProjectionReplayAndBudget(t *testing.T) {
 	ctx := context.Background()
 	session := replay.ChainKey{PartitionID: 1, SessionID: event.SessionID("s1")}

@@ -29,8 +29,6 @@ type occupant struct {
 	decision   event.DecisionID
 }
 
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
-//
 // Occupancy holds the execution occupancy of the session sites: the one model
 // decision each site may have in flight, and the queued inputs a caller
 // withdrew from execution before any decision started on them.

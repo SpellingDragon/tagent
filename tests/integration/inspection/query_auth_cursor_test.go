@@ -126,7 +126,6 @@ var (
 // - 详情读面: a detail read names a scope refusal apart from an absent object
 // - 订阅 gap/reset: an unbridgeable range is a named gap beside a named reset, never a silent skip
 // - 游标绑定: a cursor follows one revision under one scope and one filter, and every divergence is named
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestQueryAuthorizationAndCursor(t *testing.T) {
 	t.Run("S1 授权过滤: unauthorized entries never enter the snapshot", func(t *testing.T) {
 		f := newRuntimeFixture(t)

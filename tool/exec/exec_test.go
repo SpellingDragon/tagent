@@ -26,7 +26,6 @@ import (
 // - releasing a freed key is refused by name, and so are observe, capture, renew and explain over it
 // - a negative ttl is refused by name on acquisition and on renewal
 // - a declaration naming no key is refused by name before any execution starts
-// 契约: docs/wiki/agent/task-lifecycle.md#ttl-reclaim
 func TestLeaseLifecycleKeepsOneHolderFromAcquireToSweep(t *testing.T) {
 	ctx := context.Background()
 
@@ -261,7 +260,6 @@ func TestLeaseLifecycleKeepsOneHolderFromAcquireToSweep(t *testing.T) {
 // - an unavailable capability refuses acquisition beside the degrade error and starts nothing
 // - the monitor rhythm of a refused or an accepted call travels with it
 // - concurrent acquisitions of one key start one execution and both answer the same key
-// 契约: docs/wiki/agent/task-lifecycle.md#ttl-reclaim
 func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 	ctx := context.Background()
 
@@ -644,7 +642,6 @@ var _ Executor = (*scriptedExecutor)(nil)
 // - no abstract family or key phrase stands where the legal values belong
 // - no description offers a prefixed key such as tmux:local
 // - the run declaration the production preset hands the model carries the same entries
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestExecRunDeclarationPinsTheResourceShape(t *testing.T) {
 	declaration := NewRunTool(nil).Declaration()
 
@@ -678,7 +675,6 @@ func TestExecRunDeclarationPinsTheResourceShape(t *testing.T) {
 // - no description offers a prefixed key such as tmux:local
 // - run and release carry one pattern, one enum and one description vocabulary
 // - the release declaration the production preset hands the model carries the same entries
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestExecReleaseDeclarationPinsTheResourceShape(t *testing.T) {
 	declaration := NewReleaseTool(nil).Declaration()
 
@@ -991,7 +987,6 @@ func finalOutputRelease(t *testing.T, tool *ReleaseTool, kind, resource string) 
 // - the final output stays readable beside the query faces after the exit
 // - a read of the freed resource stays the named unknown, never a silent empty
 // - every check runs through the formal tool entry or the manager query faces
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestExecFinalOutputSurvivesTheExit(t *testing.T) {
 	t.Run("the_exit_saves_the_final_output", func(t *testing.T) {
 		backend := &exitFrameExecutor{}
@@ -1113,7 +1108,6 @@ func TestExecFinalOutputSurvivesTheExit(t *testing.T) {
 // - a settled key reports the saved final output instead of rerunning over it
 // - a dead key with nothing recorded is a new execution
 // - every check runs through the formal tool entry or the manager query faces
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestExecTakeoverOrNamedReport(t *testing.T) {
 	t.Run("takes_over_the_running_session", func(t *testing.T) {
 		backend := &exitFrameExecutor{}
@@ -1242,7 +1236,6 @@ var _ Executor = (*exitFrameExecutor)(nil)
 // - the face granted to a model is the run tool and the release tool alone
 // - every declared parameter of that face is one the frozen set names, so no declaration grows an input-carrying parameter
 // - the tmux session of a resource is reached for its state and never written into: live input travels the one round re-entry the task registry keeps
-// 契约: docs/wiki/tool/tmux-action.md#quiet-vs-dead
 func TestExecutionFaceCarriesNoInjectionPath(t *testing.T) {
 	port := reflect.TypeOf((*Executor)(nil)).Elem()
 	var methods []string

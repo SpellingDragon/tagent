@@ -51,8 +51,6 @@ var _ agent.HistoryFace = newSessionTranscript()
 // ExampleHistoryFace commits the transcript of one ended drive and reads it back beside
 // the input the next drive aggregates, and it reads the fact chain of the session back
 // as the input a decision boundary of a drive in flight reads again.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func ExampleHistoryFace() {
 	addr := event.Address{AgentID: "assistant", SessionID: "session-1"}
 	history := newSessionTranscript()

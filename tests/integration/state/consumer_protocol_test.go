@@ -16,7 +16,6 @@ import (
 // - a repeated flush of an accepted notice delivers no second time, and the committed fact chain keeps the identity it had
 // - the apply consumer governs the very candidate plan it is handed and records the same fingerprint the plan carries
 // - a candidate carrying the fingerprint already in effect publishes no new generation and commits no second record
-// 契约: docs/EXTENSIONS.md#consumer-protocol
 func TestSecondWaveConsumersShareTheProtocol(t *testing.T) {
 	t.Run("the deliverer consumes the frozen envelope and records no second fact", func(t *testing.T) {
 		ctx := context.Background()

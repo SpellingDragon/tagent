@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package history_test
 
 import (

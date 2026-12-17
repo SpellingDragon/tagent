@@ -16,7 +16,6 @@ import (
 // - a candidate whose baseline advanced is discarded beside the resources it freed
 // - a candidate the governance refuses frees exactly what it acquired
 // - a request under way keeps the generation it borrowed while the newer one takes effect
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestScenario01OrganizationPublication(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S01")

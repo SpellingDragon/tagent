@@ -61,8 +61,6 @@ var (
 // ExampleCompressTrigger drives both outcomes of the compress-trigger face through the
 // pass: a face that answers starts the chain for the request as filed, while a face that
 // refuses refuses the pass by name, no later face runs, and the request stays pending.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func ExampleCompressTrigger() {
 	ctx := context.Background()
 	request := event.CompressRequestFor("memory.meditation", "sequence-1", "over-bound")

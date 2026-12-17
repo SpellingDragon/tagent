@@ -3,8 +3,6 @@
 // round-level trigger source is left as the caller declared it. The source is
 // therefore readable from the durable fact of the message it came from, without
 // reading the body and without a second registry beside the facts.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 package host
 
 import (

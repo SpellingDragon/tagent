@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // The read-only diagnostic projection of the runtime: what the owners already
 // hold, read through one port in three semantic units — what the binding
 // generation names, the session sites the state owner holds, and the tasks the
@@ -66,8 +64,6 @@ type Reading interface {
 // MUST 以提问时的 kind、target、lineage 作为身份原样返回，不合成第二个身份
 // MUST NOT 在本题面补造 question 或 clearance 事实：notice 与 summary 的在场是读时推导
 // MUST NOT 记录、缓存或自行过期任何问题：过期与清除由持有该事实的读面判定
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 type AttentionReading interface {
 	// AttentionQuestions reads every attention question still present at read
 	// time: the questions no answer and no clearance closed and whose validity

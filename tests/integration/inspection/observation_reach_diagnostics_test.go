@@ -334,7 +334,6 @@ func (c obsKindCoverage) want(t *testing.T) {
 // - 答案身份属消费段: the turn's own facts name the segment the resident Consumer minted and prove it from the caller input fact the segment consumed
 // - 缺口可从诊断读到: a failed observation lands as a named gap on the read face of the run and drops nothing
 // - 观察不建第二真源: the observation hangs off the committed ledger read-only and moves no query reading
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestObservationReachDiagnostics(t *testing.T) {
 	t.Run("正式装配消费: the observer wired at the assembly entry consumes each committed fact of a real turn", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

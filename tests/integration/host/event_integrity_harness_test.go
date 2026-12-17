@@ -3,7 +3,6 @@
 // actually served beside the actions the sender actually answered. A request
 // outside the script, a declared step never reached and a step reached twice
 // are recorded as named violations, never swallowed by a default answer.
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package host
 
 import (

@@ -41,8 +41,6 @@ var _ search.Fusion = rankFusion{}
 
 // ExampleFusion fuses one vector leg and one keyword leg into a single reference set that
 // carries each hit once and no continuation.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#inmemory-retrieval
 func ExampleFusion() {
 	ctx := context.Background()
 	var fusion search.Fusion = rankFusion{}

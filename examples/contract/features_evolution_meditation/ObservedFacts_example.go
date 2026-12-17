@@ -43,8 +43,6 @@ var _ meditation.ObservedFacts = (*chainRead)(nil)
 
 // ExampleObservedFacts runs the conditional retrieval a reflection judgment runs: the
 // newest references are hydrated one by one and the read stops at its first hit.
-//
-// 契约: docs/wiki/evolution/evolution-architecture.md#evidence-window
 func ExampleObservedFacts() {
 	ctx := context.Background()
 	chain := &chainRead{

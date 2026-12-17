@@ -56,7 +56,6 @@ func scenarioS15Spec() task.Spec {
 // - the decision after the notification is the one that must stay clear of it
 // - a progress notification stays a fact of the range and reaches no decision of the invocation that issued the call, and answers no call
 // - the lane is a witness, not a recorder: the observation reads false only while the assertions on the request and the committed fact hold
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestScenario15TaskLogicalStatus(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S15")

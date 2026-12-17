@@ -5,8 +5,6 @@
 // fact landed and no follow-up turn run — and once the refusal is lifted, the
 // offer a close makes re-writes the fact exactly once and the notification
 // drives the one follow-up turn it owes.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 package host
 
 import (
@@ -54,8 +52,6 @@ const settlePendingQuiet = time.Second
 //   - the follow-up turn the notification owes answers exactly once
 //   - consumer: the settle rides the formal host assembly: the delegated round of an ended admission and the unattended settle delivery
 //   - the refusal is injected through the storage engine the run commits its facts into, never by calling the delivery internals
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSettleDeliveryCommitFailureStaysPending(t *testing.T) {
 	wakeEnv(t)
 

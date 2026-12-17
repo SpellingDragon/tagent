@@ -51,8 +51,6 @@ func (o *symptomAnchorObserver) observed() []event.EventID {
 //   - the contribution is built exactly once, so a boot that mounts it neither skips the factory nor runs it twice
 //   - the booted run commits the facts of that turn regardless, so an empty observation is the dropped contribution and not a turn that never ran
 //   - consumer: Boot is the public host entry and Run.Invoke the run entry it publishes, never Assemble direct nor a pipeline the check wires itself
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestSymptomAnchorHostBootMountsContributedPlugin(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

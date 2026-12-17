@@ -25,7 +25,6 @@ func (removedOwners) OwnerOf(ctx context.Context, owner, target event.AgentID) (
 // - an instance that closes keeps what it still owes, recoverable and undropped
 // - a retry repeats the frozen routing and never re-resolves a current target
 // - progress notifications carry stable ordered seqs and repeat transport records no second fact
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestHandoffFutureNotifications(t *testing.T) {
 	ctx := context.Background()
 	commit := task.NewMemoryCommit(nil)

@@ -48,8 +48,6 @@ var _ agent.Agent = singleDecision{}
 // decision entry, the delegation it admits and the close that ends it. The close names
 // the instant its budget fires, because a request naming none is refused by name before
 // the close takes any step.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#module-position
 func ExampleAgent() {
 	ctx := context.Background()
 	face := singleDecision{}

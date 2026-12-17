@@ -163,8 +163,6 @@ func (e *SourceError) Is(target error) bool {
 	return target == ErrSourceUnreadable
 }
 
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
-//
 // Inventory is the read-only runtime inventory: the detail of the six runtime
 // dimensions — agents, sessions, invocations, tasks, notifications and resource
 // leases — gathered through the read faces of the owners that already hold

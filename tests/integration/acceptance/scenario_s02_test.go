@@ -19,7 +19,6 @@ import (
 // - each invocation decides on its own input beside the committed session history
 // - cancelling one invocation leaves its neighbour's terminal untouched
 // - each admitted call's task and settled feedback belong to the invocation that issued it
-// 契约: docs/wiki/agent/event-flow.md#multi-user-isolation
 func TestScenario02DualInvocationIsolation(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S02")
@@ -170,7 +169,6 @@ func TestScenario02DualInvocationIsolation(t *testing.T) {
 // committed fact key opens with `[evt_<KEY>|<type>] ` and keeps its own content
 // unchanged behind that ticket. Content opening with no well-formed ticket is
 // reported as it stands, never truncated.
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func scenarioPresentedContent(content string) string {
 	const ticket = "[evt_"
 	if !strings.HasPrefix(content, ticket) {

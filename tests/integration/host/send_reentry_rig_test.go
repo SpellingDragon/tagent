@@ -5,7 +5,6 @@
 // The rig exists because a send naming a task is answered by a round this host really
 // serves: a document that delegates nothing carries no task to re-enter, so a successful
 // send can only be observed beside a delegation the run itself opened.
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 package host
 
 import (

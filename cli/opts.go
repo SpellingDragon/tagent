@@ -1,7 +1,5 @@
 package cli
 
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // CLIOption configures the host shell at construction.
 type CLIOption func(*CLI)
 

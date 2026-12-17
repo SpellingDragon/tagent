@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
-//
 // SettleDriver is the event-driven face of one unattended settle: it observes
 // the delivery facts this run commits for a terminal task notification and
 // drives one follow-up turn at the address the notification froze its routing

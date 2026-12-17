@@ -16,8 +16,6 @@ import (
 // - negative: the terminal notification returns to the address that issued the call, once
 //   - the execution site names the assembled sub-agent inside the caller's session, keyed by the call that minted it
 //   - the settle envelope carries the issuing address beside the settled identity of that one task
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegationAddressSeparation(t *testing.T) {
 	t.Run("delegation_target_is_not_the_caller_address", func(t *testing.T) {
 		issuer := event.Address{AgentID: "agent-caller", SessionID: "session-caller"}

@@ -16,7 +16,6 @@ import (
 // - Admission never waits on the writer, and the ledger is read from counters rather than from the data queue, so a full queue never hides its own loss account.
 // - Sending and closing share one protocol: the seal barrier enters the same queue every record line enters, so a seal accounts exactly what was admitted before it.
 // - The terminal of an attempt record is the Kind the model reduction derived, shared through the single observation face and never re-derived here; a capture that ends without a writer seal is accounted partial with its reason.
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 const SinkRecordsFile = "attempts.jsonl"
 
 // DefaultMaxRecordBytes and the other default admission bounds of one capture sink: a config that names no

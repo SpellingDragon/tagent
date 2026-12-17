@@ -13,7 +13,6 @@ import (
 // TestIndependentAcceptanceIgnoresSelfReport pins that the verdict is read from task artifacts, not from the run's self-report.
 // - a contradictory failure claim still passes when the artifact is present
 // - a success claim still fails when the artifact is missing
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestIndependentAcceptanceIgnoresSelfReport(t *testing.T) {
 	task := benchTask(t, "file-01")
 	passWorkspace := t.TempDir()

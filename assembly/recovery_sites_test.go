@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/execution-generations.md#lease-holds-reference
 package assembly
 
 import (
@@ -62,8 +61,6 @@ func unansweredKeys(t *testing.T, ctx context.Context, run *Run) []event.EventID
 // - the active addresses a restart answers are the addresses the chain holds
 // - the rounds owed a drive are the same before and after the restart
 // - a round a committed answer closed is never reported as owed (negative)
-//
-// 契约: docs/wiki/agent/execution-generations.md#lease-holds-reference
 func TestRestartRebuildsActiveSitesAndUnansweredRounds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -118,8 +115,6 @@ func TestRestartRebuildsActiveSitesAndUnansweredRounds(t *testing.T) {
 // - each session chain answers only its own owed round
 // - a chain whose last fact is an answer answers none (negative)
 // - the chain read and the resident window agree on an untrimmed chain (parity)
-//
-// 契约: docs/wiki/agent/execution-generations.md#lease-holds-reference
 func TestUnansweredRoundsStayInsideTheirChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

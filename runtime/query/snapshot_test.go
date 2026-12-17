@@ -159,7 +159,6 @@ func invariantFilter(agents []event.AgentID, kinds ...ObjectKind) ListFilter {
 // - a cursor replayed at another revision, scope or filter is refused by name
 // - a reordered authorization scope or filter is the same read and never a refusal
 // - the watermarks of one reading stay per source and a returned list never rewrites the frozen one
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestProjectionRevisionInvariants(t *testing.T) {
 	ctx := context.Background()
 	agent := event.AgentID("agent-a")
@@ -300,7 +299,6 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 // - a detail outside the scope is refused as outside, never disguised as absent
 // - a detail inside the scope but outside the filter is refused as absent
 // - a frozen reading keeps answering its own content after the owners advance
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestProjectionScopeInvariants(t *testing.T) {
 	ctx := context.Background()
 	allowed := event.AgentID("agent-a")
@@ -437,7 +435,6 @@ func TestProjectionScopeInvariants(t *testing.T) {
 // - an object budget holds its bound and counts every identity it left out
 // - a byte boundary stops at the entry that would overflow and counts it beside the later ones
 // - a page larger than the object budget is refused instead of silently shortened
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 	ctx := context.Background()
 	allowed := event.AgentID("agent-a")

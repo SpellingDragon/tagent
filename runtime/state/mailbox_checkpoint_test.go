@@ -13,8 +13,6 @@ import (
 // - positive: an obligation committed past the cut comes back from the account behind the mailbox
 // - parity: the restored seats are the account's owed set, neither short nor doubled
 // - negative: dropping the account from the restore leaves the past-cut obligation unseated
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestMailboxSliceRestoresEveryObligationTheCutAndTheAccountState(t *testing.T) {
 	ctx := context.Background()
 	taskID := eventTaskID()
@@ -63,8 +61,6 @@ func TestMailboxSliceRestoresEveryObligationTheCutAndTheAccountState(t *testing.
 
 // TestMailboxSliceRestoreSeatsThePayloadBesideNoAccount pins the stated payload as a restore source of its own.
 // - positive: a mailbox opened beside no durable account restores the obligations the cut stated from the payload alone
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestMailboxSliceRestoreSeatsThePayloadBesideNoAccount(t *testing.T) {
 	ctx := context.Background()
 	taskID := eventTaskID()
@@ -94,8 +90,6 @@ func TestMailboxSliceRestoreSeatsThePayloadBesideNoAccount(t *testing.T) {
 //   - positive: the framework restore of the empty cut seats every obligation the account owes
 //   - parity: the seated set is the account's owed set, neither short nor doubled
 //   - negative: the mailbox a boot mounts owes nothing until the framework restores it, so skipping the restore leaves the work unseated
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestMailboxSliceRestoresTheOwedSetBesideACutThatStatesNothing(t *testing.T) {
 	ctx := context.Background()
 	taskID := eventTaskID()
@@ -133,8 +127,6 @@ func TestMailboxSliceRestoresTheOwedSetBesideACutThatStatesNothing(t *testing.T)
 //   - positive: the obligation the account still owes comes back from the payload
 //   - negative: a notice the account consumed and one it refused past the cut open no seat, because the payload naming them predates both answers
 //   - consumer: StateRegistry.RestoreState hands the slice to the mailbox holder the way assembly restores a boot
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestMailboxSliceRestoreSkipsANoticeTheAccountSettledPastTheCut(t *testing.T) {
 	ctx := context.Background()
 	log := newInvariantFactLog()

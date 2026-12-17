@@ -15,8 +15,6 @@ import (
 //   - model change: the decision under way keeps the model it began on, and the next decision runs the installed model its capture records
 //   - same request fixed view: further changes while one request is in flight leave that request on its boundary view
 //   - the next request reads only the latest published generation
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#generations
 func TestConfigChangeReachesRequestBoundary(t *testing.T) {
 	t.Run("prompt change reaches the next request while the in-flight one keeps its view", runPromptViewAnchor)
 	t.Run("model change reaches the next decision while the in-flight one keeps its model", runModelViewAnchor)

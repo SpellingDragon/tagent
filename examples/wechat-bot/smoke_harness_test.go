@@ -4,8 +4,6 @@
 // （hostRuntime / SessionRouter / SeenStore / internalInbox / approvalGateway /
 // hostSender / registerHandlers 全是生产实例），模型换成本地 scripted HTTP，
 // 微信出站换成记录全部外发的替身通道，宿主只经本地 HTTP 面驱动。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#delivery-receipts
 package main
 
 import (

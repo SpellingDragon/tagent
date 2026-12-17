@@ -28,7 +28,6 @@ import (
 // - sending and closing share one protocol, and the seal accounts exactly what was admitted before it
 // - the writer seal is real storage evidence, and a capture without one reads back partial with its reason
 // - the attempt record shares the one terminal the model reduction derived and never re-derives one
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestCaptureAdmissionAndSeal(t *testing.T) {
 	normal := attemptRecordOf("attempt-normal", "the answer")
 	oversized := attemptRecordOf("attempt-oversized", strings.Repeat("x", 4096))

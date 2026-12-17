@@ -22,8 +22,6 @@ import (
 //   - the binding a sub-agent declaring skills binds with carries a tool-set face
 //   - that face offers the skill load tool the request assembly publishes
 //   - a load fixes the body on the binding's resources, which the next decision reads
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestDelegatedBindingCarriesTheDeclaredSkills(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -68,8 +66,6 @@ func TestDelegatedBindingCarriesTheDeclaredSkills(t *testing.T) {
 }
 
 // TestDelegatedBindingRefusesADeclaredSkillBesideNoResolver keeps the refusal of a declared skill face named.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestDelegatedBindingRefusesADeclaredSkillBesideNoResolver(t *testing.T) {
 	ctx := context.Background()
 	builder := subagent.Builder{Model: func(context.Context, string) (model.Model, error) {

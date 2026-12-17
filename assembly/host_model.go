@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-//
 // The model sampling of one declared agent: the temperature, thinking switch,
 // reasoning effort and output limit a host document declares flow onto every
 // request of that agent's model. The wrapper sits between the published binding

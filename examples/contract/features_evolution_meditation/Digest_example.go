@@ -43,8 +43,6 @@ var _ meditation.Digest = (*boundedDigest)(nil)
 
 // ExampleDigest renders the summary of a face that holds more facts than the bound
 // renders, so the count left out travels with the body.
-//
-// 契约: docs/wiki/evolution/evolution-architecture.md#evidence-window
 func ExampleDigest() {
 	ctx := context.Background()
 	since := meditation.Watermark{Moment: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}

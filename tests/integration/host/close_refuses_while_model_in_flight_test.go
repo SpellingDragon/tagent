@@ -25,7 +25,6 @@ import (
 // - the close refuses new input before the drain empties and keeps refusing it afterwards
 // - a close naming no budget or two that disagree is refused by name beside a broken report that read nothing
 // - the run a refused close stood beside keeps its production flying, admits new input and still takes a work-ending close
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestCloseRefusesWhileModelInFlight(t *testing.T) {
 	t.Run("a model in flight holds no task at all and is still named beside its unconfirmed stop", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

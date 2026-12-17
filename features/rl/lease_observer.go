@@ -22,8 +22,6 @@ var ErrLeaseStaleReplacement = errors.New("rl: the model configuration change st
 // unreachable chain is refused rather than read as no move.
 var ErrLeaseObserverLookupMissing = errors.New("rl: the model lease observer was built beside no fact lookup")
 
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
-//
 // LeaseObserver is the event-driven replacement consumer of one agent's model
 // lease. It observes the facts the agent's own pipeline commits, reads back the
 // one a commit identity names, and applies the model dimension of a

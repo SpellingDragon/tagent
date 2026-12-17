@@ -19,8 +19,6 @@ import (
 // - a booted host declaring context_window 4000 registers the attached session under that window
 // - the reload of context_window 100 files one binding configuration change on the agent's chain
 // - the window that same registration carries afterwards is the one the new declaration names, with no re-registration and no restart
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#fingerprint
 func TestBindingChangeRefreshesHeldSessionWindows(t *testing.T) {
 	provider := newGenerationTestProvider(t)
 	root := t.TempDir()

@@ -33,8 +33,6 @@ func (r taskRefusalReading) Tasks(context.Context) ([]TaskReading, error) {
 //   - the task, invocation and notice dimensions refuse with a SourceError carrying the source cause, since the task reading feeds all three
 //   - the agent, session and lease dimensions answer their own readings untouched by the task refusal
 //   - the total view refuses by name instead of freezing a partial reading as a normal one
-//
-// 契约: docs/wiki/agent/agent-architecture.md#core-components
 func TestInventoryTaskSourceRefusalNamesTheDimensionsItFeeds(t *testing.T) {
 	inv := NewInventory(taskRefusalReading{cause: task.ErrSpecMissing})
 	ctx := context.Background()

@@ -128,7 +128,6 @@ func scenarioIssueProgress(t *testing.T, face *scenarioTaskFace, taskID event.Ta
 // - the notification issued after the handoff freezes the new target and instance, and no old notification reaches the new instance
 // - the drain reports no termination while a producer still runs and reports it once every producer stopped
 // - every notification carries its task, round, category and sequence identity
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestScenario05CloseHandoffReincarnation(t *testing.T) {
 	ctx := context.Background()
 	scenario, err := ScenarioOf("S05")

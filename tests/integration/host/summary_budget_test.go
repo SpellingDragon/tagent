@@ -34,8 +34,6 @@ func historySummaryProducts(t *testing.T, run *assembly.Run, session event.Sessi
 // TestCompressionSummaryRecordsTheModelAnswer anchors the assembled summary path.
 //   - the model answer is recorded whole rather than cut to a retired byte budget
 //   - the product still carries the model answer rather than the mechanical form
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestCompressionSummaryRecordsTheModelAnswer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -86,8 +84,6 @@ func TestCompressionSummaryRecordsTheModelAnswer(t *testing.T) {
 //   - contributed model: the model the host contributed beside the lease is asked nothing
 //   - later folds: a session folded after the replacement asks the version the replacement installed
 //   - version in effect: the lease is the agent's, so every summary it serves follows the version in effect when the fold begins
-//
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestCompressionSummaryAsksTheLeaseModel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

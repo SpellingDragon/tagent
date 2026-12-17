@@ -71,8 +71,6 @@ const (
 //   - positive: the body is a durable owed record before its sender ran, and the restart delivers it exactly once
 //   - negative: the restart drives no second follow-up turn, the generation obligation keeps its one consumption, and no obligation stands owed afterwards
 //   - consumer: the boot restore reads the obligation through the host's own delivery table and sender, not a test seam
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSettleDeliversAcrossKilledSender(t *testing.T) {
 	if mode := os.Getenv(owedKillModeEnv); mode != "" {
 		owedKillResident(t, mode)

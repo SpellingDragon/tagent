@@ -50,7 +50,6 @@ func passingCheck(name state.CheckName) state.CheckAnswer {
 // - each settled result enters the next decision as its own observation under the preserved call identifier, never a second tool response
 // - a settlement that lands after the segment that issued its call closed drives the next segment of the address, and that segment reads its body
 // - the late-settlement case holds its call open by the gate until the turn is over, so it is deterministic rather than a race on which result lands first
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestNativeConversationRoundTrip(t *testing.T) {
 	t.Run("a native multi-turn tool-call roundtrip keeps the messages and the pairings", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

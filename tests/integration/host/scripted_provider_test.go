@@ -32,8 +32,6 @@ const scriptedTerminalAnswer = `{"id":"scripted","object":"chat.completion","cre
 // messages and tools it carried - so a multi-decision script selects the next
 // step from what the drive actually asked for. A decision that reports an
 // error refuses the request instead of answering a default terminal.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 type scriptedProvider struct {
 	server *httptest.Server
 	mu     sync.Mutex
@@ -388,8 +386,6 @@ func writeHostDocumentFile(t *testing.T, configPath, document string) {
 // - positive: a declared multi-decision script runs the whole chain and every model step maps to the action it caused
 // - negative: a request outside the script, a declared step never reached and a step reached twice each fail by name
 // - consumer: the boot assembly consumes the real requests Host.Invoke drives, identity by identity, beside a tool parked on the outbound face
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestEventIntegrityHarness(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

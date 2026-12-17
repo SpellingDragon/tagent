@@ -9,8 +9,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 )
 
-// 契约: docs/wiki/evolution/evolution-architecture.md#verdict-states
-//
 // DefaultJudgeScoreMax is the score ceiling of the LLM judge: only an explicit
 // low score — strictly below the threshold — proposes a rollback. A judge that
 // cannot produce such an explicit score decides nothing.

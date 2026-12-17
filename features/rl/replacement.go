@@ -17,8 +17,6 @@ import (
 // between the model name and its version.
 const identitySeparator = "@"
 
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
-//
 // ModelIdentity is one model beside the version of that model that served a
 // request: the model name a declaration references and the generation of that
 // name the request actually ran.

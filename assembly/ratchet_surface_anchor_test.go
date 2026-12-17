@@ -1,4 +1,3 @@
-// 契约: docs/EXTENSIONS.md#reduction-map
 package assembly
 
 import (

@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package assembly
 
 import (
@@ -1101,7 +1100,6 @@ func WithStateSlice(holder state.Stateful) Option {
 	return func(c *assemblyConfig) { c.stateSlices = append(c.stateSlices, holder) }
 }
 
-// 契约: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md
 // WithGenerationConsumer mounts one consumer on the generation-scoped registry of this assembly: the consumer answers the builder of its per-generation instance, the publication path rebuilds it for every candidate generation without naming the consumer, and the order the options are applied in is the order the registry builds.
 func WithGenerationConsumer(reg state.GenRegistration) Option {
 	return func(c *assemblyConfig) { c.genRegistrations = append(c.genRegistrations, reg) }
@@ -1164,7 +1162,6 @@ func generationRetirementRecord(evt event.Event) bool {
 	return strings.HasPrefix(string(evt.Key), generationRetirePrefix)
 }
 
-// 契约: docs/wiki/platform/org-hot-reload.md#apply-record
 func (r *Run) recordGenerationRetirement(ctx context.Context, gen state.Generation) error {
 	if r == nil || gen == 0 {
 		return nil

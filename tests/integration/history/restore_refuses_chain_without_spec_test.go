@@ -46,8 +46,6 @@ func passingCheck(name state.CheckName) state.CheckAnswer {
 // TestRestoreRefusesChainWithoutSpec drives the durable chain only through the formal public entries and checks the admission-material contract of the chain.
 //   - the chain the formal register lands is self-contained: a restart reads the settled task back by identity, and the recovery report states nothing of it
 //   - a chain whose links carry no admission material is refused by name: recovery reports no rebuild and the diagnostic read refuses the scene by name
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestRestoreRefusesChainWithoutSpec(t *testing.T) {
 	t.Run("the formal register lands a self-contained chain a restart restores", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

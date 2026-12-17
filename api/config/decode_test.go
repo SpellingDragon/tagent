@@ -44,7 +44,6 @@ func decodeConfigFile(ctx context.Context, path string) (*Declaration, error) {
 // - a source whose extension is not yaml, yml or json is refused by extension
 // - a key that is not a string is refused before any declaration field is read
 // - a second yaml or json document after the first is refused instead of silently ignored
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -315,7 +314,6 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 // - every entry a declaration names reaches the spec of its own agent with its own value
 // - an agent naming no budget carries the zero budget, which places no bound on its invocations
 // - a budget naming one entry leaves every entry it does not name unbounded
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
 func TestStrictDecodeReadsTheWatchdogBudget(t *testing.T) {
 	body := "entry: main\nagents:\n  - id: main\n    final_round:\n      max_rounds: 24\n" +
 		"      budget_seconds: 3300\n      timeout_seconds: 120\n      prompt: deliver\n" +
@@ -342,7 +340,6 @@ func TestStrictDecodeReadsTheWatchdogBudget(t *testing.T) {
 // - every declared section lands in the plain field of its agent with its own value
 // - an agent naming no section carries the zero section of each kind
 // - a section naming one entry leaves the entries it does not name at their zero
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
 func TestStrictDecodeReadsTheSectionDeclarations(t *testing.T) {
 	const body = `entry: main
 agents:
@@ -429,7 +426,6 @@ agents:
 // TestStrictDecodeRefusesUndeclaredSectionKeys pins the strict boundary inside every section.
 // - a key a section does not name is refused by full field path and source line
 // - a section value that is not a mapping is refused by type
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestStrictDecodeRefusesUndeclaredSectionKeys(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -543,7 +539,6 @@ func TestStrictDecodeRefusesUndeclaredSectionKeys(t *testing.T) {
 // TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration pins that absence of content is not a shape error.
 // - an empty yaml source decodes to the zero declaration with no raw document
 // - an explicit null document decodes to the same zero declaration
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration(t *testing.T) {
 	cases := []struct {
 		name string
@@ -569,8 +564,6 @@ func TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration(t *testing.T) {
 }
 
 // TestFoldKeysReadTheDeclaration pins that a declared context window and its two fold settings are read as declared.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestFoldKeysReadTheDeclaration(t *testing.T) {
 	body := "entry: main\nagents:\n  - id: main\n    context_window: 4096\n    compress_threshold: 0.5\n    keep_recent_tasks: 3\n"
 	decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))
@@ -596,8 +589,6 @@ func writeConfigSource(t *testing.T, name, body string) string {
 //
 // - every retired key is refused as a key outside the schema, at the field path it was declared at
 // - the refusal is the unknown-key family rather than a value of the wrong shape: the key itself is gone
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestRemovedBudgetKeysAreUnknown(t *testing.T) {
 	cases := []struct {
 		name string

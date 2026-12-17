@@ -1,7 +1,5 @@
 // Package agentexample shows the approval book the response fuse parks a whole
 // oversized batch on and reads the ruling back through.
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 package agentexample
 
 import (

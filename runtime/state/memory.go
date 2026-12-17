@@ -69,8 +69,6 @@ type movement struct {
 // newMovement returns the sequence of one account at its first position.
 func newMovement() *movement { return &movement{} }
 
-// 契约: docs/wiki/platform/org-hot-reload.md#owner-retirement
-//
 // MemoryStore is the in-memory implementation behind the Store face: it establishes
 // one site per explicit address and instance, keeps the instance currently
 // serving each address, and routes a notification to the site its delivery

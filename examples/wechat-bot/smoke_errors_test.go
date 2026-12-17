@@ -3,8 +3,6 @@
 // smoke_errors_test.go 是第二波冒烟的失败路径：模型回合失败后的原始错误告知、热换
 // 被租约拒绝后 lease 持有的版本继续服务、审批过期后重试的调用仍被扣留。台架复用
 // smoke_harness_test.go 的真实装配，故障注入与断言留在本文件。
-//
-// 契约: docs/wiki/examples/wechat-bot-runtime.md#startup-and-routing
 package main
 
 import (

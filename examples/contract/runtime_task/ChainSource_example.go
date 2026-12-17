@@ -27,8 +27,6 @@ var _ task.ChainSource = (*chainLinks)(nil)
 // reads its chain once, rebuilds the declaration and the status the links carry, and answers
 // the next read of the same identity from the record it now holds. An identity the source
 // holds no link for reads as unknown.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func ExampleChainSource() {
 	ctx := context.Background()
 	taskID := event.TaskID("task-1")

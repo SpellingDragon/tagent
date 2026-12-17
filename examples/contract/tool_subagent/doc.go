@@ -3,6 +3,4 @@
 // terminal report of that same task.
 //
 // The file is the minimal implementation beside the Example function that drives it.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 package subagentexample

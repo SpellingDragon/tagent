@@ -1,4 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 package main
 
 // request is one task envelope read from stdin.

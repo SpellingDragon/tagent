@@ -18,8 +18,6 @@ import (
 // TestDelegationObservationThroughTheSubagentTool checks the lines one real call_subagent call writes.
 //   - the admission of the call writes one line carrying the task, the agent and the call
 //   - the landed settle writes one line carrying the terminal and the elapsed time of the call
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegationObservationThroughTheSubagentTool(t *testing.T) {
 	t.Run("the admission and the settle of one call write their lines", func(t *testing.T) {
 		observer := &delegationLinesObserver{}

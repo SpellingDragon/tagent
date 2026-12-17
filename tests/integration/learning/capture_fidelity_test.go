@@ -32,7 +32,6 @@ import (
 // - concurrent request boundaries fix their own snapshots without crossing
 // - a snapshot reads back after a restart and rechecks against its reference, and tampered content or an empty reference is refused by name
 // - the three logprobs states survive a marshal-parse round trip unchanged
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestCaptureFidelityAndRedaction(t *testing.T) {
 	t.Run("a snapshot is fixed before the request starts and a later request change never moves it", func(t *testing.T) {
 		temp := 0.5

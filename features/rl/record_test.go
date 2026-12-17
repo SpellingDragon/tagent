@@ -18,7 +18,6 @@ import (
 // - both identities are written on every annex line, not just the first
 // - two annex lines of one sample stay two lines after the seal (append-only)
 // - the sealed manifest and loss ledger account the annex lines like every other record kind
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 func TestSampleIdentityAnnex(t *testing.T) {
 	sink, dir := annexTestSink(t, SinkConfig{})
 	ctx := context.Background()
@@ -79,7 +78,6 @@ func TestSampleIdentityAnnex(t *testing.T) {
 // - the verdict, rule version and artifact references survive into the stored line
 // - both sample identities are written on the line
 // - a refused annex is counted in the ledger and the sealed manifest
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 func TestAcceptanceVerdictInAnnex(t *testing.T) {
 	ctx := context.Background()
 	sink, dir := annexTestSink(t, SinkConfig{})
@@ -134,7 +132,6 @@ func TestAcceptanceVerdictInAnnex(t *testing.T) {
 // TestAnnexRoundtrip pins the annex payload through MarshalLine and ParseLine, including the unexported field on the line.
 // - the stored line keeps the payload in the unexported annex field, read through Annex()
 // - the parsed annex matches the record's verdict, rule version and artifact references
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-recorder
 func TestAnnexRoundtrip(t *testing.T) {
 	record := AnnexRecord{
 		AttemptID:   event.AttemptID("attempt:roundtrip"),

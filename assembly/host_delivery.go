@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
-// 契约: docs/FACT-VOCABULARY.md#families
 package assembly
 
 import (

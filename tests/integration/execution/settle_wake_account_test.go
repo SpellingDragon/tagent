@@ -206,8 +206,6 @@ func wakeAccountDriver(
 //   - one notification starts one turn however often the pump is woken
 //   - a stop keeps the unconsumed notice and the next process over the same durable account resumes the turn it owes
 //   - a consumed notice never replays and the repeated consumption is refused by name
-//
-// 契约: docs/wiki/agent/agent-architecture.md#settle-driver
 func TestSettleWakeAccount(t *testing.T) {
 	t.Run("one notification starts one turn however often the pump is woken", func(t *testing.T) {
 		durable, _ := wakeAccountLog(t, t.TempDir())

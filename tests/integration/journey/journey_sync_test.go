@@ -1,8 +1,6 @@
 // TestJourneySyncReplyDelivers is J1, the synchronous journey: one user message
 // enters through Host.Invoke, the model answers, and the recorded sender receives
 // exactly that body at the user address.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package journey
 
 import (
@@ -12,8 +10,6 @@ import (
 )
 
 // TestJourneySyncReplyDelivers is J1, the synchronous journey: one message enters through Host.Invoke and the sender receives the answer.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestJourneySyncReplyDelivers(t *testing.T) {
 	const answer = "the synchronous journey replied"
 	provider := newJourneyProvider(t)

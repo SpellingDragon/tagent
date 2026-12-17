@@ -45,8 +45,6 @@ var _ replay.EventChain = (*chainRead)(nil)
 
 // ExampleEventChain replays one page of the chain after a given key, then hydrates the
 // fact a compaction ref names.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func ExampleEventChain() {
 	ctx := context.Background()
 	chain := &chainRead{facts: []replay.ChainFact{

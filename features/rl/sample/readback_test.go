@@ -18,7 +18,6 @@ import (
 // - the snapshot leaves the heap for the swap store before the seal
 // - the reconstructed messages and generation parameters match the original
 // - redacted fields stay redacted through the read-back
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestSnapshotReadbackReconstructsRequest(t *testing.T) {
 	capture, swapDir := readbackCapture(t)
 	ctx := context.Background()
@@ -97,7 +96,6 @@ func TestSnapshotReadbackReconstructsRequest(t *testing.T) {
 
 // TestReadbackMismatchFailsClosed pins that content drifting from the recorded digest is refused and returns no reconstructed request.
 // - the read-back returns ErrSnapshotMismatch and no request beside it
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestReadbackMismatchFailsClosed(t *testing.T) {
 	capture, swapDir := readbackCapture(t)
 	ctx := context.Background()

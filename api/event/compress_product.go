@@ -1,5 +1,3 @@
-// 契约: docs/FACT-VOCABULARY.md#families
-//
 // The compress product family: the product a consumer minted for one compress
 // request, stated as the fact it is — which request it answers, which producer
 // executed it, the product key the projection carries, the entries the product
@@ -84,8 +82,6 @@ func CompressProductFor(request EventID, producer string, key EventID, covered [
 
 // FactKey returns the product's identity as a fact key: the identity one
 // execution is quoted by, unchanged by every retry of that execution.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func (p CompressProduct) FactKey() string { return string(p.ID) }
 
 // FactType returns the frozen type a compress product is read as.

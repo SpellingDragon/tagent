@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 package assembly
 
 import (
@@ -214,8 +213,6 @@ func checkpointSliceOfCompress(t *testing.T, checkpoint event.Checkpoint) (compr
 //   - the cut is filed under the address's own agent partition and states that chain's projection alone
 //   - negative: the run-level cut lands under an owner naming no session, so a cut of the run beside the one request is answered here
 //   - consumer: the real filer goroutine behind requestSessionCheckpoint, CheckpointSession and the index the cut lands in
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCheckpointFilerFilesOnlyOnRequest(t *testing.T) {
 	ctx := context.Background()
 	run := recoveryChainRun(t, ctx)
@@ -265,8 +262,6 @@ func TestCheckpointFilerFilesOnlyOnRequest(t *testing.T) {
 //   - the cut that answers the fold is a session cut, so no run-level cut is filed beside it
 //   - negative: a run-level cut names no session in its owner, so one filed beside the product's cut is answered here
 //   - consumer: the commit that files the product, the request it makes and the filer that takes the cut
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestFoldProductFilesOnlyTheSessionCut(t *testing.T) {
 	ctx := context.Background()
 	run := windowChainRun(t, ctx)
@@ -313,8 +308,6 @@ func TestFoldProductFilesOnlyTheSessionCut(t *testing.T) {
 //   - the run-level walk answers both cuts: the framework cut of the run beside the chain's own cut past it
 //   - negative: a lookup taking a chain's newest cut as the run's account answers the session cut (the fixture states one newer than the framework's)
 //   - consumer: the boot's own restoreNewestCheckpoint and the cut it hands the index walk
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestFrameworkCheckpointDoesNotUseSessionCut(t *testing.T) {
 	ctx := context.Background()
 
@@ -448,8 +441,6 @@ func TestFrameworkCheckpointDoesNotUseSessionCut(t *testing.T) {
 //   - negative: a boot bounding the index walk at the kept cut drops the material the other chain committed past it
 //   - negative: the store holds no run-level cut, so the bound above cannot be the framework's own (fixture guard)
 //   - consumer: the real boot entry (Assemble → restoreCheckpointState → restoreSessionCheckpoints → seedAnchoredReplay)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTwoSessionsRecoverAcrossSessionCheckpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -810,8 +801,6 @@ func TestFrameworkWritesStayOutOfSessionWALs(t *testing.T) {
 //   - positive: the boot restores both chains from their own cuts, so each projection, owed round and compression batch comes back whole
 //   - negative: a restore deduping the cuts by session id alone answers one chain's state for both, which the per-agent reads of the three slices reject
 //   - consumer: the real boot entry (Assemble → restoreSessionCheckpoints → restoreProjectionSlice/restoreInputsSlice/restoreCompressSlice)
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSharedSessionAgentsRestoreTheirOwnCheckpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

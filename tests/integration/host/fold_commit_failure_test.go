@@ -4,8 +4,6 @@
 // success over a fact the storage tier never took: the fact a refused commit
 // names is absent from the live ledger and from the durable record, and the
 // named cause of the refusal reaches the caller that asked for it.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package host
 
 import (
@@ -27,8 +25,6 @@ import (
 //   - positive: a commit the storage path refuses answers its named cause and lands in no ledger at all
 //   - negative: a second content under one identity is refused by name, and the first fact stands unchanged
 //   - consumer: both refusals run through the public commit entries of a formally assembled run over a real localfile tier
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestFoldCommitFailureSurfaces(t *testing.T) {
 	reproductionEnv(t)
 	t.Run("refused_commit_lands_in_no_ledger", runRefusedCommitLandsInNoLedger)

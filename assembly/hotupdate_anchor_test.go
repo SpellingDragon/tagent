@@ -2,8 +2,6 @@
 
 // 症状锚：运行中 Host.Reload 移动某 agent 的 exec 段且不重启。本文件只在显式带
 // hotupdate_anchor 标签时编译，默认 go test ./assembly/ 不受影响。
-//
-// 契约: docs/wiki/agent/execution-generations.md#turn-local-execution-face
 package assembly
 
 import (
@@ -185,8 +183,6 @@ func anchorInvoke(t *testing.T, ctx context.Context, host *Host, session string)
 //   - a request already under way keeps the generation it borrowed, and the old generation's exec ledger keeps its resource until that hold releases
 //   - the retired generation's exclusive exec resource releases exactly once after the drain, while the external tmux session survives
 //   - the new generation re-probes the surviving session instead of rebuilding it
-//
-// 契约: docs/wiki/agent/execution-generations.md#turn-local-execution-face
 func TestHotReloadExecNoRestart(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")
@@ -291,8 +287,6 @@ func TestHotReloadExecNoRestart(t *testing.T) {
 //   - the refused candidate releases its exclusive resource
 //   - a preparation that fails after the consumers were built keeps the serving generation and puts back the faces it installed
 //   - the restored face still serves: a new call re-probes the surviving session under the serving generation's own rhythm
-//
-// 契约: docs/wiki/platform/org-hot-reload.md#candidate-refusal
 func TestHotReloadExecFailClosed(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_HTTP_PORT", "0")

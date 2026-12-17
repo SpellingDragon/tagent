@@ -19,7 +19,6 @@ import (
 // - a read without a recorded grant is refused, and a check records no grant of its own
 // - acceptance, claim and consumption stay separately readable and never overwrite one another
 // - one notification identity records exactly one fact however often it is delivered
-// 契约: docs/wiki/agent/event-flow.md#multi-user-isolation
 func TestSessionAuthority(t *testing.T) {
 	t.Run("explicit target refuses what it does not name", func(t *testing.T) {
 		ctx := context.Background()

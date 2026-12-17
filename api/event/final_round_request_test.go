@@ -11,8 +11,6 @@ import (
 // - a request answers its content-addressed identity as its fact key and the frozen final_round.request type
 // - the identity is derived from the range and the reason, so one range answers one request
 // - the measured inputs travel beside the identity without changing it
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestFinalRoundRequestIsAFact(t *testing.T) {
 	t.Run("a request answers its identity and its frozen type", func(t *testing.T) {
 		request := event.FinalRoundRequestFor("session-a#7", "rounds", 8, 90*time.Second)

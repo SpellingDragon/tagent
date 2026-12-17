@@ -1,10 +1,6 @@
 // 交付闭合（事件化）域检查：结算事实族、同笔原子、重试分类、恢复、迁移、
 // 感知/表达/兜底。每条检查只从链上事实、Host 公共入口与收件方
 // （MessageSender）取数，不读私有实现细节。
-//
-// 契约: docs/FACT-VOCABULARY.md#families
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-// 契约: docs/FACT-VOCABULARY.md#families
 package assembly
 
 import (
@@ -1818,8 +1814,6 @@ const boundaryAnchorWindow = 32
 // - 场景：经 Host 正式入口驱动一轮真实 turn（提交边界被注入拒绝），终态必须为 failed，链上不得出现该 invocation 的 agent_output 正文。
 // - 注入点在提交边界：写链拒绝 agent_output 这一笔，即义务无法登记且正文不落链。
 // - 场景形成检查：该 invocation 的 agent_output 正文不在链上，所以“未发送”不是因为没有正文。
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSymptomAnchorDeliveryRegistrationStopsSend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1875,8 +1869,6 @@ func TestSymptomAnchorDeliveryRegistrationStopsSend(t *testing.T) {
 // - 正文已落链而交付义务未登记时，同一存储根上的重启恢复必须补送，且只送一次（补建幂等，不双发）。
 // - 场景：一个真实 run 驱动出正文并落盘后退出（从未经过宿主交付面）；用同一存储根重建 run 与 Host，恢复入口跑完后收件方读到该正文。
 // - 重启场景在同一存储根上重建 run 与 Host；恢复入口是 Boot 也调用的 host.restorePendingDeliveries。
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSymptomAnchorDeliveryWindowSurvivesRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1932,8 +1924,6 @@ func TestSymptomAnchorDeliveryWindowSurvivesRestart(t *testing.T) {
 //
 // - 场景：首次 Send 返回明确的暂时性错误（一个可判定的 net.Error 形状），随后通道恢复；系统必须在退避窗口内自动重发。
 // - 不调用 ApproveDelivery，收件方最终必须收到正文恰一次。
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSymptomAnchorRetryAutoRedrive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1973,8 +1963,6 @@ func TestSymptomAnchorRetryAutoRedrive(t *testing.T) {
 // - 场景：经真实 AgentSpec 与正式装配链驱动一轮，会话窗口 context_window 声明 32 token（远小于固定提示），固定提示约 10KB。
 // - 请求整包发出：固定提示与投影整块进入请求，既不因总估算 token 拒发，也不被降级裁掉任何一个输入面。
 // - 窗口只约束投影的装配上限（同文件外的 TestProjectionBudgetStillTruncates 钉住这一面），不裁固定提示，也不是请求闸门。
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestSymptomAnchorUnifiedRequestBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -2368,8 +2356,6 @@ func (o *foldObserver) mentions(fragments ...string) bool {
 // - the second boot states nothing of the settled task: its recovery report is empty and its task load scanned no durable key
 // - the settled chain reads back by identity with the exact state the first run committed, hydrated when a reader first names it
 // - negative: a detached chain source answers the same identity with ErrTaskNotFound, and re-attaching the source restores the read
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRestoreFoldCounts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -2473,8 +2459,6 @@ func (t *staticProbeTool) Call(context.Context, []byte) (any, error) {
 //   - the boot rebuilds the delivery account from the committed chain, so the obligation survives the trim that releases its settlement fact
 //   - the released fact is read back by its identity, so the account's answer rests on the chain and not on the window
 //   - the early-trim control drops the same fact, so the trim the boot runs is the one the check exercises
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRestartRecoveryAnswersPastTheBootTrim(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2529,8 +2513,6 @@ func TestRestartRecoveryAnswersPastTheBootTrim(t *testing.T) {
 // TestSymptomAnchorDeliveryOutsideWindowSurvivesRestart pins durable discovery.
 //   - the filler is material the projection presents, so the checkpoint names it and the boot trims the declaration out of the window
 //   - the restarted host delivers the committed body exactly once beside a fact its own window does not hold
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSymptomAnchorDeliveryOutsideWindowSurvivesRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -2577,8 +2559,6 @@ func TestSymptomAnchorDeliveryOutsideWindowSurvivesRestart(t *testing.T) {
 }
 
 // TestRestartRestoresHeldSequence pins delivery identity recovery.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRestartRestoresHeldSequence(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2888,8 +2868,6 @@ func TestDeliveryDurableReadErrorSurfaced(t *testing.T) {
 //   - positive: a cut of the chain a settlement is landing on parks until that unit leaves, so the cut never reads the account beside a settlement the chain carries
 //   - negative: a cut of the chain beside answers at once, so one chain's delivery work never widens another chain's quiet point
 //   - consumer: writeDeliverySettlement enters the target session's bucket and Run.CheckpointSession drains it
-//
-// 契约: docs/wiki/agent/event-flow.md#event-pipeline-atomic
 func TestSessionCutDrainsTheSettlementOfItsChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
-//
 // The command face of the tmux executor: how one declaration is rendered as
 // the shell line a pane runs, and how the exit record kept beside a session is
 // prepared, read and cleared.

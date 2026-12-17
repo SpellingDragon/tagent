@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package execution
 
 import (
@@ -44,7 +43,6 @@ var debugPprofNames = []string{"heap", "goroutine", "allocs"}
 // - the listener is the loopback address, and each of the three profile endpoints answers a pprof payload
 // - a face beside a configured credential refuses the same three requests until the bearer token arrives
 // - the resident cost one fixed snapshot adds is logged beside the budget the capture holds
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestDebugPprofServesHeap(t *testing.T) {
 	host := debugPprofBoot(t, newIntakeProvider(t), "")
 	if addr := host.FaceAddr(); !strings.HasPrefix(addr, "127.0.0.1:") {
@@ -73,7 +71,6 @@ func TestDebugPprofServesHeap(t *testing.T) {
 // TestGCTraceSwitchStatesItsBoundary pins the GC trace switch a boot carries:
 // - TAGENT_GCTRACE=1 beside a GODEBUG that declares no gctrace merges the setting into GODEBUG
 // - TAGENT_GCTRACE=1 beside a GODEBUG that already declares gctrace leaves that declaration standing
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 func TestGCTraceSwitchStatesItsBoundary(t *testing.T) {
 	t.Run("the switch merges into a GODEBUG that declares none", func(t *testing.T) {
 		t.Setenv("TAGENT_GCTRACE", "1")

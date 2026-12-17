@@ -18,8 +18,6 @@ import (
 // - the monitor rhythm the declaration fixed rides the acquisition the run opened
 // - the release tool stops the very resource the run started and frees it
 // - a declaration that grants the exec face beside no ledger refuses both calls by name and starts nothing
-//
-// 契约: docs/wiki/tool/tool-architecture.md#action-tool
 func TestExecFaceRunsTheDeclaredRhythm(t *testing.T) {
 	t.Run("the declared exec id runs and releases the resource under the declared rhythm", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

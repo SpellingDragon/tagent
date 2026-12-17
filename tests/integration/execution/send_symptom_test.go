@@ -57,7 +57,6 @@ const (
 // - positive: the body it carried reaches the reviewing agent as the input of its second round
 // - negative: the body never leaves through the outbound channel, because the call names a task
 // - negative: the turn that issues the call keeps deciding after the receipt, so the re-entry never ends it
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestSendSymptomReentersAgentTask(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

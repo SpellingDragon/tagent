@@ -101,8 +101,6 @@ var _ task.Registry = (*taskTable)(nil)
 
 // ExampleRegistry registers one task, reports a repeated admission as a dedup of the same
 // task, resumes it under the same identity and cancels it without touching any other task.
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
 func ExampleRegistry() {
 	ctx := context.Background()
 	table := &taskTable{commit: &commitLog{}}

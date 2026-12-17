@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
-//
 // The state seam of a runtime: a consumer that holds recoverable state delegates
 // the state to the framework here, and the framework aggregates every registered
 // slice into one checkpoint cut and restores them from one. The consumer never

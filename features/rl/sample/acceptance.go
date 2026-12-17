@@ -13,8 +13,6 @@ import (
 	"github.com/SpellingDragon/tagent/features/rl"
 )
 
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
-//
 // Accept is the independent acceptance of one training sample: the verdict is
 // reached by running the bench task's verifier over the task's artifacts, never
 // from the execution path's self-report. The acceptance annex it returns carries

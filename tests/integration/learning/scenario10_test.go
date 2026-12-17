@@ -40,8 +40,6 @@ const (
 //   - the capture seals the attempt file its production points wrote, and the seal account matches the bytes on disk
 //   - a successful replacement installs the new version, and the request in flight keeps the version it began on
 //   - a failed rebuild publishes nothing and leaves the version in effect untouched
-//
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
 func TestScenario10EpisodeObservationAndReplacement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

@@ -7,8 +7,6 @@
 // moment it happens at, so a 30–50 round loop costs the wall clock of a few model
 // stand-in calls and no wait at all. Nothing here asserts on the wall clock; both the
 // cadence and the rounds are event counts and state readings.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 package evolution
 
 import (

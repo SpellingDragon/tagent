@@ -2,8 +2,6 @@ package rl
 
 import "github.com/SpellingDragon/tagent/api/event"
 
-// 契约: docs/wiki/rl/rl-architecture.md#training-export
-//
 // DependencyKind classifies why one episode's records depend on another's: a
 // sub-call inside a parent episode, a handoff to another receiver, or a stored
 // history that two episodes both read.

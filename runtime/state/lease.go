@@ -13,8 +13,6 @@ type leaseEntry struct {
 	done    bool
 }
 
-// 契约: docs/wiki/platform/org-hot-reload.md#candidate-refusal
-//
 // Leases is the resource ledger one candidate preparation accumulates: every
 // candidate-exclusive resource is registered beside the release that frees it
 // at the moment it is acquired, and a preparation that fails frees what it

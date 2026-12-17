@@ -21,8 +21,6 @@ import (
 //   - a model configuration change of the configuration change family commits on the agent's own chain under the model dimension
 //   - the change is consumed through the agent's production pipeline by the mounted lease observer
 //   - the lease rebuilds, publishes and installs the requested version, so later requests borrow it while earlier records keep theirs
-//
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestReplacementFactInstallsNewVersion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -114,8 +112,6 @@ func TestReplacementFactInstallsNewVersion(t *testing.T) {
 //   - the request view is fixed before the request starts and the fixed snapshot reads back through its reference
 //   - every observed attempt is admitted through the bounded sink beside the response that produced it
 //   - the turn seals the capture, so the attempt records land in the capture's record file and the writer-confirmed manifest reads back complete
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestCaptureSealsAttemptsFile(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -202,8 +198,6 @@ func TestCaptureSealsAttemptsFile(t *testing.T) {
 //   - a model configuration change whose rebuild fails installs no version: the lease keeps the version in effect
 //   - the refused attempt is recorded beside its named reason, and the version in effect is never closed
 //   - the committed fact still reads back, the refusal presents as a gap on the agent's pipeline, and later requests keep borrowing the old version
-//
-// 契约: docs/wiki/rl/rl-architecture.md#swappable-model
 func TestFailedReplacementKeepsOldVersion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
