@@ -11,8 +11,6 @@ import (
 	"github.com/SpellingDragon/tagent/memory"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // LineageReflection is the trigger-source stamp a reflection input carries: the
 // reflection turn's own lineage, which is self-managed traffic, so an agent's own
 // reflection never makes it reflect on itself again.

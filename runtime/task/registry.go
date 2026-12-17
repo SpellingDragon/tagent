@@ -6,8 +6,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // Notice is the stable identity of one notification a task intends to deliver. A
 // repeated delivery of the same identity does not record a second fact, and a
 // retry keeps the original identity.

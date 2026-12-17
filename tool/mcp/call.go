@@ -10,8 +10,6 @@ import (
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
-//
 // mustParseSchema turns one gateway schema constant into the shared schema
 // value every declaration hands out. Parsed once: the declared schema is a
 // constant of the package, never a function of what the registry holds.
@@ -90,8 +88,6 @@ func parseCallArgs(jsonArgs []byte) (callArgs, error) {
 	return args, err
 }
 
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
-//
 // CallTool is the fixed mcp_call gateway: one plain tool with the constant
 // server/tool/args declaration whose calls reach whatever the injected live
 // registry holds at call time. The declaration never reads the registry, so
@@ -237,8 +233,6 @@ func (t *CallTool) registryNames(ctx context.Context) []string {
 	return t.registry.Names(ctx)
 }
 
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
-//
 // Gateways carries the two built-in gateway tools of one injected live
 // registry beside the fixed declarations they hand to a request. The
 // declarations are constants of the tools, so re-issuing them always answers

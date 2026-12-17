@@ -1,4 +1,3 @@
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 package plugin
 
 import (

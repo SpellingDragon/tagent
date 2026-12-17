@@ -28,8 +28,6 @@ func riskRulePolicy(rules ...ToolRiskRule) *Policy {
 // - the longest matching prefix rule grades a prefixed tool
 // - an unnamed tool falls back to the declared default grade, then to the ordinary mutating grade
 // - a grade a wired face rendered is never overridden by the table
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 func TestRiskRulesGradeTools(t *testing.T) {
 	t.Run("an exact rule grades its tool critical", func(t *testing.T) {
 		ruling, err := riskRulePolicy(ToolRiskRule{Tool: "send", Level: plugin.RiskCritical}).

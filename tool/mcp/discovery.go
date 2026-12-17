@@ -137,8 +137,6 @@ func matchesQuery(query string, decl *trpctool.Declaration) bool {
 	return true
 }
 
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
-//
 // DiscoverTool is the fixed mcp_discover gateway: one plain tool whose calls
 // read the injected live registry at call time, so a server registered at
 // runtime is immediately discoverable and a removed one immediately gone. Its
@@ -219,8 +217,6 @@ func (t *DiscoverTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	return resultJSON(result)
 }
 
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
-//
 // RegistryDiscovery resolves the tools reachable through the live registry:
 // one read per registered server through the native tool set the registry
 // hands out, with a named failure per server that cannot be read. Nothing here

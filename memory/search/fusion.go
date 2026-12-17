@@ -8,8 +8,6 @@ import (
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
-// 契约: docs/wiki/memory/memory-architecture.md#inmemory-retrieval
-//
 // Fusion is the hybrid recall port: it merges the vector leg and the keyword
 // leg one query raised into the single ordered reference set the caller
 // receives.

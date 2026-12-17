@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // builder resolves one sub-agent assembly into the live binding that the
 // runtime/agent loop executes delegated turns on.
 package subagent

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
-//
 // The retrieval over a real store: both legs of one query read through the
 // durable QueryEvents face, the keyword leg matches the query
 // text and the vector leg recalls the text an embedding places near it, and the

@@ -22,8 +22,6 @@ import (
 //   - a repeated mutation of a restored task is recognized as the one already stored
 //   - a restore never overwrites a task the registry already rebuilt from its chain
 //   - a payload naming no identity, an undeterminable status or a mutation of another task is refused by name
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRegistryCheckpointRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
@@ -177,8 +175,6 @@ func (r *MemoryRegistry) checkpointOf(t *testing.T, taskID event.TaskID) StatedT
 //   - a task the run settled states no entry, so the snapshot names the open work alone
 //   - the sweep that drops the settled records changes the body by nothing, so what the checkpoint carries is never the chains it settled
 //   - negative: the task still holding open work is stated, so the body is the open account rather than a slice that states nothing
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRegistryCheckpointStatesTheOpenAccountNotTheSettledHistory(t *testing.T) {
 	ctx := context.Background()
 	clock := &invariantClock{at: time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)}
@@ -238,8 +234,6 @@ func (c *invariantClock) now() time.Time { return c.at }
 // TestRestoredTaskKeepsTheRevisionTheTailExpects pins the fold boundary.
 // - the restored revision is the one the next link expects, so the tail a boot folds follows the account
 // - a link the account already covers is not part of the tail
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestRestoredTaskKeepsTheRevisionTheTailExpects(t *testing.T) {
 	ctx := context.Background()
 	source, _ := invariantRegistry(t)
@@ -281,8 +275,6 @@ func (a statedSettleAccount) ReceiptsOf(taskID event.TaskID) Receipts { return a
 //   - the three receipt families of a task the checkpoint names are stated entry for entry, and a payload round trip restores the same account
 //   - a task beside no receipt states the three families as empty lists, never as missing keys, so a quiet account cannot be told from an older checkpoint
 //   - the tasks the payload states are unchanged in every other field, so the receipts cost the checkpoint no part of the account it already carried
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTaskSliceStatesTheSettleAccount(t *testing.T) {
 	ctx := context.Background()
 	source, _ := invariantRegistry(t)
@@ -375,8 +367,6 @@ func TestTaskSliceStatesTheSettleAccount(t *testing.T) {
 // TestTaskSliceRefusesAReceiptOfAnotherTask pins the identity check of a stated receipt.
 //   - a receipt filed under a task it does not answer refuses the restore by name, naming both identities
 //   - the same receipt filed under the task it answers is accepted, so the refusal is the mismatch and not the family
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestTaskSliceRefusesAReceiptOfAnotherTask(t *testing.T) {
 	ctx := context.Background()
 	source, _ := invariantRegistry(t)
@@ -420,8 +410,6 @@ func TestTaskSliceRefusesAReceiptOfAnotherTask(t *testing.T) {
 //   - positive: the covered path issues the next identity past every envelope the account settled, as the chain fold does
 //   - negative: the fold answers a higher sequence for the same account, so the two paths must agree
 //   - consumer: RestoreCheckpoint on the covered path and Registry.Restore on the chain-fold path
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCoveredTaskMustNotReissueASettledNoticeIdentity(t *testing.T) {
 	ctx := context.Background()
 	commit := NewMemoryCommit(nil)
@@ -503,8 +491,6 @@ func TestCoveredTaskMustNotReissueASettledNoticeIdentity(t *testing.T) {
 //   - positive: the covered path continues past the identity of an undelivered notice it still owes, as the chain fold does
 //   - negative: a covered restore that observed no envelope re-issues that identity, so the accounts settled and still owed share one source
 //   - consumer: RestoreCheckpoint on the covered path and Registry.Restore on the chain-fold path
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCoveredTaskKeepsTheIdentityOfANoticeItStillOwes(t *testing.T) {
 	ctx := context.Background()
 	commit := NewMemoryCommit(nil)
@@ -586,8 +572,6 @@ func (c chainOf) Records(ctx context.Context, taskID event.TaskID) ([]TaskRecord
 //   - negative one: a task still under way is stated whole, so the open work is what the body is made of
 //   - negative two: a task that reached its terminal still owing a delivery is stated whole, because that obligation is open work
 //   - a restored registry answers the declaration and status of a finished task from its chain the first time a reader names it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestCheckpointStatesNoSettledTaskAtAll(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)
@@ -674,8 +658,6 @@ func TestCheckpointStatesNoSettledTaskAtAll(t *testing.T) {
 //   - positive: the cancelled task answers Resume with the cancellation refusal, and the settled task re-enters the lifecycle
 //   - negative: a task no checkpoint stated answers ErrTaskNotFound from all three faces
 //   - consumer: Registry.Advance, Registry.Cancel and Registry.Resume over the account a checkpoint restored
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestRestartEntryPointsReadASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)
@@ -749,8 +731,6 @@ func TestRestartEntryPointsReadASettledTaskFromItsChain(t *testing.T) {
 //   - the sweep that drops every finished record changes the body by nothing, so the size of the account a registry holds is not the size of the body
 //   - negative: the open work is stated whole beside that history, so the equality stands beside an account stating entries rather than beside an empty one
 //   - consumer: SnapshotCheckpoint, the task slice the framework checkpoint files
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestSettledTasksAddNoCheckpointByte(t *testing.T) {
 	ctx := context.Background()
 	registry := NewMemoryRegistry(NewMemoryCommit(nil), NewMemoryAdmission(), WithTerminalTTL(time.Hour))

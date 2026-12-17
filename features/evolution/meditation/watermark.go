@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // Watermark is the execution watermark of the reflection loop: the moment the
 // last reflection turn advanced it to, which heads the freshness window and
 // bounds how soon the next reflection may run.

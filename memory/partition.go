@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#partitionidfromname
-//
 // The identity to partition mapping of the memory side: one name resolves to
 // one stable partition ID, so every writer and every authorized read scope
 // that names it meets the same partition and no two runs disagree.

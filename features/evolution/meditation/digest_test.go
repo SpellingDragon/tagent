@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // TestDigestRendersTheSamePassIdentically pins the digest: one pass at one watermark renders identically, and every reference a bound leaves out is counted.
 // - two renders of the same pass at the same watermark are byte-identical
 // - the partition lines stop at the partition bound

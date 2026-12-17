@@ -23,7 +23,6 @@ import (
 // - a task this tool serves no round of is refused by name
 // - a tool given no shared table serves one round and settles once, keeping the private table it builds
 // - a tool built beside the account another tool minted parks its rounds in that account, so a re-entry through it serves the task the second tool admitted
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestSubagentServesSecondRound(t *testing.T) {
 	t.Run("the re-entered task serves its next round", func(t *testing.T) {
 		delegation := &stubDelegation{receipt: task.AdmissionReceipt{
@@ -268,7 +267,6 @@ func (m *gatedModel) release() { m.free.Do(func() { close(m.gate) }) }
 // - a served round no caller claimed is refused, so no body reaches a round a second caller believes it owns
 // - a claim a caller does not serve gives the slot back, so the task stays re-entrant
 // - a round that ends without recording its terminal keeps the whole input owed, and the next round carries it ahead of the body it was handed
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestSubagentClaimsOneRoundBeforeServing(t *testing.T) {
 	t.Run("refuses_a_claim_of_a_task_served_here_by_no_round", func(t *testing.T) {
 		if err := newContinuations().Claim("task-nowhere"); !errors.Is(err, ErrContinuationMissing) {
@@ -378,7 +376,6 @@ func continuationServedTask(t *testing.T) (*stubDelegation, *serveModel, *contin
 // - positive: the receipt is answered once that input landed, while the round it opened is still running
 // - negative (receipt_of_a_round_that_never_landed): a round that never landed its input answers its cause, records no terminal, and keeps the body owed
 // - negative (panic_gives_the_round_back): a round that dies beside a panic reports the cause, gives the slot back and keeps the whole input owed
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestSubagentAnswersTheReceiptOfItsRound(t *testing.T) {
 	t.Run("receipt_waits_for_the_rounds_input", func(t *testing.T) {
 		delegation := &besideDelegation{
@@ -586,7 +583,6 @@ func continuationIdle(t *testing.T, continuations *continuations, taskID event.T
 // - the seeded round is served on the builder the run resolves, carrying the recorded instruction and the body the re-entry handed over
 // - a repeated seed leaves the live entry, and its settled round, exactly as they are
 // - a declaration that names no agent is refused by name beside no entry
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestContinuationSeedServesTheRecordedDeclaration(t *testing.T) {
 	ctx := context.Background()
 	delegation := &stubDelegation{}

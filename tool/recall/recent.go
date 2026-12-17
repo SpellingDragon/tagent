@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
-//
 // The recent page tool of the recall surface: the newest events of the granted
 // partitions, on the same declarative query semantics the memory read face
 // states, newest first and cut to one page.

@@ -1,4 +1,4 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
+// Package compress runs the context compression consumer and window accounting.
 package compress
 
 import (

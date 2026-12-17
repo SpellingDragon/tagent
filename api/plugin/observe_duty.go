@@ -1,5 +1,3 @@
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
-//
 // This file names the two failure outcomes one fact->observation face may land
 // and the sentinel error a retained obligation wraps. An observer-only face
 // declares RecordGap; a driver face declares PreserveObligation because the work

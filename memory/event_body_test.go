@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 package memory
 
 import (
@@ -13,7 +12,6 @@ import (
 )
 
 // TestDecodeEventBodyRefusesBodiesWithoutIdentity refuses a body whose bytes name no canonical identity by name.
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestDecodeEventBodyRefusesBodiesWithoutIdentity(t *testing.T) {
 	cases := []struct {
 		name string
@@ -44,8 +42,6 @@ func TestDecodeEventBodyRefusesBodiesWithoutIdentity(t *testing.T) {
 // TestDecodeEventBodyLegacyRefused refuses the bytes the earlier event_key writer committed: one body format exists.
 //   - the decimal and the string spellings of that key are both refused by name
 //   - the refusal wraps ErrEventBody and invents no key out of the fields beside it
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestDecodeEventBodyLegacyRefused(t *testing.T) {
 	cases := []struct {
 		name string
@@ -84,8 +80,6 @@ func TestDecodeEventBodyLegacyRefused(t *testing.T) {
 // TestDecodeEventBodyRefusesKeyContentSummaryShape refuses the other shape the earlier writer committed: key, content and summary with no message.
 //   - the bytes carry an identity of their own and are still refused, because the schema is named by the keys the bytes carry
 //   - the refusal wraps ErrEventBody, names the missing message key and returns no half decoded body
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestDecodeEventBodyRefusesKeyContentSummaryShape(t *testing.T) {
 	legacy := `{"key":"e-1","content":"正文","summary":"摘要"}`
 	decoded, err := DecodeEventBody([]byte(legacy))
@@ -106,8 +100,6 @@ func TestDecodeEventBodyRefusesKeyContentSummaryShape(t *testing.T) {
 // TestDecodeEventBodyAcceptsDeclaredEmptyMessage holds the other end of the same rule: presence of the key is what the schema asks.
 //   - a body that declares an empty message decodes, because an audit fact with an empty message is a legal body
 //   - the zero value a decode leaves behind decides nothing, so only bytes carrying no message key are refused
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestDecodeEventBodyAcceptsDeclaredEmptyMessage(t *testing.T) {
 	declared := `{"key":"fact-empty-message","type":"agent_output",` +
 		`"message":{"role":"assistant","content":""},` +
@@ -129,8 +121,6 @@ func TestDecodeEventBodyAcceptsDeclaredEmptyMessage(t *testing.T) {
 
 // TestEventBodyKeepsEveryFieldAcrossTheRoundTrip pins one committed body restored field for field.
 //   - the restored event equals the committed one in meta, payload and every lineage identity
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestEventBodyKeepsEveryFieldAcrossTheRoundTrip(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-body"}
 	original := event.Event{
@@ -189,8 +179,6 @@ func TestEventBodyKeepsEveryFieldAcrossTheRoundTrip(t *testing.T) {
 // TestEventBodyStoresNoLightFieldBesideTheEvent pins the derived index of one committed body.
 //   - the encoded body carries no summary and no content of its own
 //   - the query record derives both out of the metadata projection and the native payload
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestEventBodyStoresNoLightFieldBesideTheEvent(t *testing.T) {
 	original := event.Event{
 		Key:       event.EventID("fact-derived-index"),
@@ -230,8 +218,6 @@ func TestEventBodyStoresNoLightFieldBesideTheEvent(t *testing.T) {
 // TestSameFactJudgesTheFactAndNotTheCommit pins the key semantics judgment over one identity.
 //   - the stamps a commit path adds beside the fact decide nothing
 //   - any field of the fact itself does
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestSameFactJudgesTheFactAndNotTheCommit(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-body"}
 	fact := event.Event{

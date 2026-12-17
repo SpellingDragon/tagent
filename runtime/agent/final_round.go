@@ -51,8 +51,6 @@ const (
 // MUST read the budget at a round boundary and never cut a decision already in flight.
 // MUST run one closing round at most, and end the drive when it returns.
 // MUST NOT admit a tool call the closing round issues: delivering opens no new obligation.
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 type FinalRoundPolicy struct {
 	// MaxRounds bounds the tool rounds one drive may run; 0 removes the bound.
 	MaxRounds int

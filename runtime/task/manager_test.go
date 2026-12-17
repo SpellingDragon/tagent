@@ -64,7 +64,6 @@ func restartUnheld(t *testing.T, restored *MemoryRegistry, taskID event.TaskID) 
 // - positive: Obligations answers a finished task by identity alone, with no lookup materializing the record first
 // - the report equals the one the live registry gave before the cut
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRestartObligationsReadASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)
@@ -94,7 +93,6 @@ func TestRestartObligationsReadASettledTaskFromItsChain(t *testing.T) {
 // - positive: Handoff records the move beside a finished task the checkpoint never stated, and the chain stores the link
 // - a repeat of the handoff already recorded applies nothing a second time
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRestartHandoffMovesASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)
@@ -128,7 +126,6 @@ func TestRestartHandoffMovesASettledTaskFromItsChain(t *testing.T) {
 // TestRestartFlushServesASettledTaskFromItsChain pins the flush against the account a restart keeps.
 // - positive: Flush answers a finished task the checkpoint never stated, and offers nothing: the record owes no delivery
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRestartFlushServesASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)

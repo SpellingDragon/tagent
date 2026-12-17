@@ -1,4 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 package task_test
 
 import (
@@ -195,8 +194,6 @@ func owesNotice(commit *state.DurableCommit, notice task.Notice) bool {
 //   - positive: the seat re-owes the settled notice none and answers the receipt it reads back from that task's own chain
 //   - negative: the same payload over a chain holding no receipt re-owes the notice, so the receipt is the chain's and not the payload's
 //   - consumer: StateSettleAccount as the producer and DurableCommit.Seat as the restore of the stated payload
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestTaskSliceReadsBackTheReceiptItDoesNotState(t *testing.T) {
 	seed := seedSettleChain(t)
 	settled := seed.consumeFirst(t)
@@ -234,8 +231,6 @@ func TestTaskSliceReadsBackTheReceiptItDoesNotState(t *testing.T) {
 //   - positive: the seat reads no durable prefix and answers no receipt, so the notice the statement denies is owed again
 //   - negative: the same payload with the family omitted answers that receipt, so a stated empty set and an omission never interchange
 //   - consumer: DurableCommit.Seat as the restore of the stated payload a reduction that states an empty family would write
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 func TestTaskSliceTrustsAStatedEmptyReceiptSet(t *testing.T) {
 	seed := seedSettleChain(t)
 	settled := seed.consumeFirst(t)

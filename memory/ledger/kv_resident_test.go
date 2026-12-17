@@ -3,8 +3,6 @@
 // journal record that carries it. The memory assertions are process-level (force
 // GC, then ReadMemStats), not the engine's own accounting: what a bounded process
 // holds is the claim.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package ledger
 
 import (
@@ -81,8 +79,6 @@ func dropJournalResident(kv *journalKV) {
 // TestJournalKVEntryResidencyBounded pins the entry-level residency of the durable key-value engine.
 // - a store far larger than the resident budget keeps the process bounded after a forced collection
 // - the resident set holds none of the evicted values
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalKVEntryResidencyBounded(t *testing.T) {
 	dir := t.TempDir()
 	kv, err := openJournalKV(dir)
@@ -107,8 +103,6 @@ func TestJournalKVEntryResidencyBounded(t *testing.T) {
 // - every key still reads its exact value
 // - a prefix read merges cold entries with resident ones
 // - a later process reads the same values
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalKVColdEntryReadback(t *testing.T) {
 	dir := t.TempDir()
 	kv, err := openJournalKV(dir)
@@ -166,8 +160,6 @@ func mustAtoi(t *testing.T, text string) int {
 // TestJournalKVColdEntryMiss pins the absent-read behavior.
 // - a key never held, a deleted key and an empty prefix all answer no pair
 // - the deletion survives a reopen
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalKVColdEntryMiss(t *testing.T) {
 	dir := t.TempDir()
 	kv, err := openJournalKV(dir)

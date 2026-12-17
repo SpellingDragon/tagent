@@ -1,4 +1,4 @@
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
+// Package metrics validates and summarizes live-benchmark metrics documents.
 package metrics
 
 import (

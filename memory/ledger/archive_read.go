@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // The file facts the read paths beside the active WALs share: the file one path held
 // at an instant, and the two failures a file read names. A session's history log is
 // read through them, so a statement this build cannot read is answered as damage and

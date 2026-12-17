@@ -29,8 +29,6 @@ type ToolRiskRule struct {
 // only when the one Before pass carries none — and the selection prefers an
 // exact tool name over the longest matching prefix, then the policy's default
 // grade.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 type RiskRules []ToolRiskRule
 
 // WithRiskRules attaches the declared risk table the policy grades with when the

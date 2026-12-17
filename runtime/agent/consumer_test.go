@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 package agent
 
 import (
@@ -46,8 +45,6 @@ const (
 // - the segment identity the answer carries is the one its own instance minted, and the answer reaches the delivery face of the address
 // - one address carries exactly one instance, however often it is asked for: two instances would drive one input twice
 // - the instance ends beside the run: a stopped set answers no instance and the addresses it mounted report their end
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestConsumersResidentEveryAddress(t *testing.T) {
 	t.Run("one instance mounts for every agent address its material names", func(t *testing.T) {
 		rig := newResidentInstanceRig(t)
@@ -140,8 +137,6 @@ func TestConsumersResidentEveryAddress(t *testing.T) {
 // - positive: a stop returns only once every loop it cancelled returned, so the segment a loop still unwinds is closed by that loop and not beside the stop
 // - negative: a stop never reports itself beside a loop that still runs, because the write a cancelled decision still owes would land after the close returned
 // - the write is behind the stop: the turn-end fact a cancelled decision still owes is landed by the loop before the set answers its stop, never after it
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestConsumersStopJoinsTheWriter(t *testing.T) {
 	t.Run("a stop returns only beside the loops it cancelled", func(t *testing.T) {
 		behaviour := newParkingLoopModel()
@@ -225,8 +220,6 @@ func (m *parkingLoopModel) release() { m.once.Do(func() { close(m.parked) }) }
 // - negative: a boot that opens a chain where the notice stands behind the answer the dead attempt closed on drives no segment by itself
 // - positive: the face that fires the attempt names the notification, and the next pull of the address drives a segment on it
 // - one name drives one segment, however often the loop is woken beside it, so one notification never answers twice
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestConsumersResumeTheOwedNotice(t *testing.T) {
 	t.Run("the boot alone drives no notice a closed segment already carried", func(t *testing.T) {
 		rig := newResidentInstanceRig(t)
@@ -611,8 +604,6 @@ const (
 // - negative: the delivery face reads the task awaited at the moment it is handed the answer, so the receipt never precedes the delivery that closes it
 // - positive: the consumption is written beside that delivery, and the entry the notice drove is closed on a turn that really delivered
 // - the paired result is the observation of its call in the next decision, so the pairing the check holds is the one the segment really took
-//
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 func TestConsumerWritesConsumptionBesideDelivery(t *testing.T) {
 	t.Run("notice_receipt_waits_for_segment_delivery", func(t *testing.T) {
 		behaviour := newReceiptScript(
@@ -668,8 +659,6 @@ func TestConsumerWritesConsumptionBesideDelivery(t *testing.T) {
 // - positive: the delivery fact of the closed round is the notice the pull receives, and receiving it releases the round's entry
 // - negative: a kept consumed entry reads the next round of the same task as one already answered
 // - negative: the delivery fact of the closed round drives no second segment, however often a wake names it
-//
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 func TestAwaitedBookReleasesClosedRound(t *testing.T) {
 	behaviour := newReceiptScript(
 		receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}},
@@ -710,8 +699,6 @@ func TestAwaitedBookReleasesClosedRound(t *testing.T) {
 // TestAwaitedBookDoesNotSuppressNextRoundNotice pins that a released round's book does not drop the next round's terminal notice.
 // - positive: the next round lands its own delivery fact, and the pull drives a segment on it because the round before it was released
 // - negative: a book that keeps the consumed state reads the next round's fact as material already read, so the result never reaches the model
-//
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
 func TestAwaitedBookDoesNotSuppressNextRoundNotice(t *testing.T) {
 	behaviour := newReceiptScript(
 		receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}},
@@ -1112,8 +1099,6 @@ func receiptAddress() event.Address {
 // - positive: the segment the loop left flying is closed by that loop, so the input it consumed answers the named cancellation
 // - the calls the abandoned segment admitted read orphaned, because no delivery closes a turn that never committed
 // - the abandoned segment writes nothing: no output fact lands and the delivery face is handed nothing, so a restart still owes the input it read
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestWaitAnswerEscapesTheLoopThatEnded(t *testing.T) {
 	behaviour := newReceiptScript(receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}})
 	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1)}
@@ -1192,8 +1177,6 @@ func receiptOutputFacts(history *invariantLoopHistory, addr event.Address) int {
 // - a second set mounted over the same loop answers the instance the loop already drives instead of starting a second driver of the same decisions
 // - one address carries exactly one instance however many sets ask for it, and one input drives exactly one decision
 // - a set beside the driving set of the loop mounts nothing of its own, so the attach never stands between two drivers of one address
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestOneInstancePerAddressAcrossSets(t *testing.T) {
 	t.Run("a second set answers the instance the loop already drives", func(t *testing.T) {
 		rig := newResidentInstanceRig(t)
@@ -1251,8 +1234,6 @@ func TestOneInstancePerAddressAcrossSets(t *testing.T) {
 // - positive: an entry that starts waiting long after its segment closed still reads the answer of the segment that consumed its input
 // - the count of segments that closed between the two is past the sixteen a recent-segment window kept, so the answer survives the segments beside it
 // - the body the answer carries is the one its own segment produced, not the text the chain ends at
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestLateWaitReadsAnAnswerPastTheSegmentWindow(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()
@@ -1296,8 +1277,6 @@ func TestLateWaitReadsAnAnswerPastTheSegmentWindow(t *testing.T) {
 // - positive: the late wait reads the same invocation identity and body from the agent_output fact
 // - the rebuild reads and never drives: no second model request and no second output fact stand beside it
 // - negative: an output fact that records no input relation answers no key, so the wait keeps waiting
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestWaitAnswerSurvivesAnswerCacheEviction(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()
@@ -1372,8 +1351,6 @@ func TestWaitAnswerSurvivesAnswerCacheEviction(t *testing.T) {
 // - the answer index is dropped whole, so each wait below starts with no entry in memory
 // - positive: the late wait rebuilds the invocation, decisions, terminal, failure, closing round, lineage, keys and body field by field
 // - the rebuild reads the fact and never derives a field from the wait: neither turn loses the metadata the chain carries
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestChainRebuildCarriesFullTurnMetadata(t *testing.T) {
 	t.Run("a completed segment rebuilds its turn", func(t *testing.T) {
 		rig := newResidentInstanceRig(t)
@@ -1477,8 +1454,6 @@ func expectRebuiltTurnMetadata(t *testing.T, rig *residentInstanceRig, addr even
 // - the answer index is dropped, so every wait below reads the chain alone
 // - positive: each key reads the turn of the segment that consumed it, with its own invocation identity
 // - negative: the wait on the earlier key never answers the later neighbour's turn
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestWaitAnswerNeverReturnsNeighbourAnswer(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()
@@ -1538,8 +1513,6 @@ func TestWaitAnswerNeverReturnsNeighbourAnswer(t *testing.T) {
 // - the only copy of the result stays indexed after the read, because no output fact can rebuild it
 // - the window judges the same way: after answerWindow further answers close, the rebuildable oldest is evicted
 // - positive: the evicted recoverable answer is rebuilt from its output fact, so keeping the only copy narrows the window
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestEvictionKeepsUnrecoverableAnswers(t *testing.T) {
 	const probeBudget = 5 * time.Second
 
@@ -1727,8 +1700,6 @@ func evictAnswers(consumer *Consumer) {
 // - positive: the stop answers only once the loop returned, so the segment it flew is closed and joined before the stop returns
 // - the address mounts nothing after the stop, and the wait on the input the segment consumed answers the named cancellation
 // - the resident set a loop mounted for itself is the set the close of a run stops before it reads that criterion
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestStopResidentsClosesWhatTheLoopMounted(t *testing.T) {
 	behaviour := newReceiptScript(receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}})
 	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1)}
@@ -1786,8 +1757,6 @@ func TestStopResidentsClosesWhatTheLoopMounted(t *testing.T) {
 // - a close therefore reads a run that still consumes as a writer that has not stopped
 // - negative: the registration closes only when that work really ended: a loop the ledger does not name returned to its wait
 // - the name the ledger reports is the address the loop consumes, so the clause a close leaves open names the writer that left it open
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestTheConsumersTurnIsAWriterOfTheRun(t *testing.T) {
 	behaviour := newParkingLoopModel()
 	defer behaviour.release()
@@ -1844,7 +1813,6 @@ func TestTheConsumersTurnIsAWriterOfTheRun(t *testing.T) {
 // TestPendingInputsReadsTheChainBack pins that the input rounds a chain still owes a drive are read off the chain itself.
 // - every driving fact past the last agent_output the chain committed is a round with no answer
 // - a consumption position kept in memory alone answers no round for a restarted process
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
 func TestPendingInputsReadsTheChainBack(t *testing.T) {
 	t.Run("a chain beside no answer drives every input round it holds", func(t *testing.T) {
 		facts := []event.Event{drivingInput("input-1"), drivingNotice("notice-1")}
@@ -1895,8 +1863,6 @@ func TestRestingCoversThePassBeforeTheSegment(t *testing.T) {
 // - positive: a wake the channel accepted is a pass the loop will enter, so the wait before it is a writer at work
 // - negative: the token leaving the channel is not the pass ending; only entering the pass rests the loop
 // - the merged wake of a full channel queues no second pass: the one token already owes a pass
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestRestingCoversTheWakeTakenBeforeThePass(t *testing.T) {
 	consumer := &Consumer{wake: make(chan struct{}, 1)}
 	if !consumer.Resting() {
@@ -1969,8 +1935,6 @@ func keysOf(events []event.Event) []string {
 // - a settlement fact lands after that segment closed, and nothing else lands
 // - the fact alone wakes the consumer and opens the next segment
 // - the delivery fact states the settle line alone, so the observation of that segment is read back from the result fact the notification names
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestOrphanSettlementDrivesNewSegment(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()
@@ -2036,8 +2000,6 @@ func TestOrphanSettlementDrivesNewSegment(t *testing.T) {
 // - the event lands on an idle address, before any consumer exists for it
 // - the first mount of that address reads the chain and drives the event
 // - no wake and no second event stands beside the one request the event drives
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestIdleMountConsumesFirstEvent(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()
@@ -2063,8 +2025,6 @@ func TestIdleMountConsumesFirstEvent(t *testing.T) {
 // - a chain that already closed its segment carries no driving fact
 // - a wake of that address opens no segment and sends no request
 // - the output the chain already held stays the only one
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestNoOrphanNoSpin(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()
@@ -2186,8 +2146,6 @@ func TestDecisionResourcesReleaseBesideAnAbnormalExit(t *testing.T) {
 // TestDeliveryFactRenderMatchesSettledBodyMarker pins the marker the reader shares with the writer of delivery facts.
 // - with body: task.DeliveryFactOf renders a fact carrying the result section, and carriesSettledBody answers true
 // - bare: a notice whose body is blank renders no section, and the answer is false
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestDeliveryFactRenderMatchesSettledBodyMarker(t *testing.T) {
 	addr := event.Address{AgentID: "agent-a", SessionID: "session"}
 	withBody := task.DeliveryFactOf(

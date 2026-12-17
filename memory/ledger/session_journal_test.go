@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package ledger_test
 
 import (
@@ -263,8 +262,6 @@ func TestSessionWALSwitchKeepsOneActiveFile(t *testing.T) {
 //   - positive: the next checkpoint of the same session retries the switch and every moved fact reads back
 //   - positive: the history log ends at a whole frame and a write-rights reopen reads every committed fact
 //   - negative: the switch stopped at the partial history step answers the uncertain outcome and keeps the last good WAL
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestSessionWALSwitchPartialHistoryAppendKeepsFacts(t *testing.T) {
 	ctx := context.Background()
 	a := event.Address{AgentID: "agent-a", SessionID: "session-a"}

@@ -15,8 +15,6 @@ import (
 
 // Enforcement is the enforcement grade of the governance gate: it alone decides
 // whether a violation is really refused.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#enforcement-modes
 type Enforcement string
 
 const (
@@ -71,8 +69,6 @@ type RiskRule struct {
 // pre-execution ruling of one call — exactly once per call, over the one Before
 // pass that call carries — and that one ruling is used both for the execution
 // and for the record.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#enforcement-modes
 type Policy struct {
 	enabled     bool
 	enforcement Enforcement

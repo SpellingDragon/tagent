@@ -1,5 +1,3 @@
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
-//
 // The log face of the observation bypass: the observer that renders each
 // committed fact into one framework log line after the fact is durable. The
 // level follows the fact type — a turn boundary is INFO and every per-fact

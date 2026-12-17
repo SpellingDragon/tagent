@@ -14,7 +14,6 @@ import (
 // - a terminal task reads as no progress beside the progress its chain carries
 // - a chain written while progress was a status replays as running and still reads as progress
 // - the stored ordinal of every other status stayed where it was
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestProgressReadsFromTheCommittedChain(t *testing.T) {
 	ctx := context.Background()
 
@@ -174,7 +173,6 @@ func TestProgressReadsFromTheCommittedChain(t *testing.T) {
 // - positive: ProgressReported answers a finished task the checkpoint never stated, deriving the read from its chain
 // - a terminal task reads as no progress beside the progress notification its chain really carries
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestRestartProgressReportedReadsASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)

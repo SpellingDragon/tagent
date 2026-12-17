@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-//
 // The attention face's own tests: the round trip of one question through the
 // chain, the refusals that keep an orphan answer and an orphan clearance off it,
 // the presence a ruling or a clearance removes, the presence a restarted face
@@ -111,7 +109,6 @@ func attentionAnswer(target, lineage string) AttentionFact {
 // - a committed question is read back with the kind, target, lineage and validity it was filed under
 // - a repeated filing of that question, a second later, answers the same key and leaves one fact on the chain
 // - a filter naming another target lists nothing
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionFactRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	nowMs := attentionNowMs
@@ -160,7 +157,6 @@ func TestAttentionFactRoundTrip(t *testing.T) {
 // TestAttentionAnswerWithoutQuestionRefused pins the refusal of a fact naming no question.
 // - an answer naming a question the chain does not hold is refused by name and files nothing
 // - a clearance naming no question is refused by name and files nothing
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionAnswerWithoutQuestionRefused(t *testing.T) {
 	ctx := context.Background()
 	nowMs := attentionNowMs
@@ -193,7 +189,6 @@ func TestAttentionAnswerWithoutQuestionRefused(t *testing.T) {
 // - a question stands in the presence until its answer lands
 // - the question fact carries its text as a user message, and the answer fact carries the ruling, the ruler and both identities
 // - the answer removes the question from the presence and leaves both facts on the chain
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionClearsOnAnswer(t *testing.T) {
 	ctx := context.Background()
 	nowMs := attentionNowMs
@@ -239,7 +234,6 @@ func TestAttentionClearsOnAnswer(t *testing.T) {
 // TestAttentionSurvivesRestart pins the presence a restarted face answers.
 // - two questions are filed and one of them answered, and the presence lists the other
 // - a face built over a chain rebuilt from those facts answers the same presence
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	nowMs := attentionNowMs
@@ -276,7 +270,6 @@ func TestAttentionSurvivesRestart(t *testing.T) {
 // - a question inside its validity is read as one awaiting an answer
 // - the same question past its validity is reported expired, never as awaiting an answer
 // - a clearance removes it from the presence and leaves the question and the clearance on the chain
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionExpiresOnRead(t *testing.T) {
 	ctx := context.Background()
 	nowMs := attentionNowMs
@@ -318,7 +311,6 @@ func TestAttentionExpiresOnRead(t *testing.T) {
 // - a fact naming no frozen role, no known kind or no question identity is refused by name
 // - a clearance word outside the three frozen words is refused by name
 // - a face attached to no chain refuses both faces by name
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestAttentionRefusalsAreNamed(t *testing.T) {
 	ctx := context.Background()
 	nowMs := attentionNowMs

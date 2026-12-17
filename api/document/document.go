@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
-//
 // Package document is the host document dialect adaptation every host shares:
 // a host document carries the providers, governance and application sections
 // its own deployment needs over the core declaration, and the host maps that

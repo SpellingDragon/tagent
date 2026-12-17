@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // assemble resolves one sub-agent declaration against its parent into the plain
 // data the subagent builder binds.
 package subagent

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
-//
 // This file holds the progress read of a task. Progress is a fact a running task
 // reports, not a state it is moved to: the report travels as a NoticeProgress in
 // the outbox of the fact that carries it, so the committed chain already answers

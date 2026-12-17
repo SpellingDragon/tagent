@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
-//
 // The resident consumption loop of one (agent, session) address: pull the
 // events that arrived → dispatch them by what they are → call the model once
 // when they drive → return to the pull. The loop never waits for a dispatched

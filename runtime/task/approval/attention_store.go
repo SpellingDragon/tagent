@@ -15,8 +15,6 @@
 // MUST derive every presence and every ruling from the facts the chain holds, never from the request file.
 // MUST compare one question, its answer and its clearance by fact key, never by splitting the lineage back into fields.
 // MUST NOT keep a presence or a ruling beside the chain: the evidence block and the request file only mirror what the facts state.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package approval
 
 import (

@@ -8,7 +8,6 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -18,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -75,13 +73,6 @@ var rationale = regexp.MustCompile(`(?i)(之所以|理由[:：]|因为.{0,80}(�
 // mechanismStep matches implementation narration that the code already expresses.
 var mechanismStep = regexp.MustCompile(`(?i)(先.{0,30}(再|然后|之后)|在 [A-Za-z0-9_]+ 锁内|按序执行|流程[:：]|步骤[:：]|第[一二三四五六七八九十]步)`)
 
-// docPathRef finds a citation of the documentation tree, which must use the index
-// form. Naming a deciding source file (e.g. "see event_bus.go") is legal prose per
-// the wiki/code sync contract and is deliberately not matched here.
-// A bare `name.md` in prose is usually a runtime asset (a prompt file, a data doc),
-// not a documentation citation; only slash-containing paths need the index form.
-var docPathRef = regexp.MustCompile(`(openspec/[A-Za-z0-9_./-]+|docs/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]*\.md)`)
-
 // changeArtifactRef marks references to change-process artifacts, which are not
 // long-lived documentation.
 var changeArtifactRef = regexp.MustCompile(`openspec/changes/`)
@@ -114,13 +105,6 @@ func countBriefProseParagraphs(text string) int {
 	return n
 }
 
-// indexTargetRoots are the roots a documentation index may point at. The requirement
-// tree is not a legal target: a code comment indexes the mechanism documentation that
-// explains the code, and that single source is the wiki tree. A module README outside
-// these roots is not a target either — an index must resolve inside the mechanism tree,
-// or the proposition it names has no durable home.
-var indexTargetRoots = []string{"docs/"}
-
 // directivePrefixes and todoLine are the mechanically exempt comment shapes.
 var (
 	directivePrefixes = []string{"//go:", "//line ", "//export ", "//cgo ", "/*go:", "/*line ", "//nolint:"}
@@ -128,33 +112,10 @@ var (
 	exportedName      = regexp.MustCompile(`^[A-Z]`)
 )
 
-// defaultBaseline is where the ratchet lives, so a plain `comment_policy` run in
-// CI enforces "no new violations" without any extra flags.
-const defaultBaseline = "scripts/comment_policy/baseline.json"
-
-// baseline stores per-rule violation totals and the scan set they were generated
-// over: the ratchet a batch may only lower, never raise. A blocking gate over a
-// large pre-existing backlog would be switched off within a day; a ratchet bites on the
-// first new violation and stays on.
-type baseline struct {
-	Counts map[string]int `json:"counts"`
-	// Dirs is the scan set the counts were generated over. collectGoFiles does not
-	// descend into a nested module, so a run over a smaller set reports a smaller
-	// total for every rule — indistinguishable from a batch that lowered the ratchet.
-	Dirs []string `json:"dirs"`
-}
-
 func main() {
-	var (
-		baselinePath = flag.String("baseline", "", "ratchet baseline file (default: "+defaultBaseline+" when present)")
-		update       = flag.Bool("update-baseline", false, "write the current counts as the baseline and exit")
-		strict       = flag.Bool("strict", false, "require an empty baseline (the converged end state)")
-		verbose      = flag.Bool("v", false, "print every finding, not only regressions")
-		forceRaise   = flag.Bool("force-raise", false, "deliberately re-scope the ratchet upward, naming the slots it raises")
-		noRatchet    = flag.Bool("no-baseline", false, "measure a scope only: never read or write the ratchet, so a partial scan cannot lower it by accident")
-	)
+	verbose := flag.Bool("v", false, "print every finding")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: comment_policy [-baseline F] [-update-baseline] [-strict] [-no-baseline] [-v] [dir...]")
+		fmt.Fprintln(os.Stderr, "usage: comment_policy [-v] [dir...]")
 	}
 	flag.Parse()
 	dirs := flag.Args()
@@ -163,7 +124,6 @@ func main() {
 	}
 
 	var all []finding
-	var facts []*fileFact
 	announceScanBlindSpots()
 	ignored := ignoredGoFiles(".")
 	if n := len(ignored); n > 0 {
@@ -172,7 +132,7 @@ func main() {
 			names = append(names, f)
 		}
 		sort.Strings(names)
-		fmt.Fprintf(os.Stderr, "comment_policy: %d git-ignored Go file(s) are outside the ratchet, absent from any checkout: %s\n", n, strings.Join(names, " "))
+		fmt.Fprintf(os.Stderr, "comment_policy: %d git-ignored Go file(s) are outside the scan: %s\n", n, strings.Join(names, " "))
 	}
 	seenFile := map[string]bool{}
 	for _, d := range dirs {
@@ -192,17 +152,8 @@ func main() {
 				os.Exit(1)
 			}
 			all = append(all, fs2...)
-			fact, err := collectTestFact(f)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%s: %v\n", f, err)
-				os.Exit(1)
-			}
-			if fact != nil {
-				facts = append(facts, fact)
-			}
 		}
 	}
-	all = append(all, checkResponsibilityCoLocation(facts)...)
 	all = dropRedundantPackageDocs(all)
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].Path != all[j].Path {
@@ -210,271 +161,15 @@ func main() {
 		}
 		return all[i].Line < all[j].Line
 	})
-	counts := map[string]int{}
-	for _, f := range all {
-		counts[f.Key()]++
-	}
-
-	total := 0
-	for _, n := range counts {
-		total += n
-	}
-	if *noRatchet {
-		if *verbose {
-			for _, f := range all {
-				fmt.Println(f.String())
-			}
-		}
-		fmt.Printf("comment_policy: %d finding(s) over %v (measured only, ratchet not consulted)\n", total, canonicalDirs(dirs))
-		return
-	}
-
-	path := *baselinePath
-	if path == "" {
-		if _, err := os.Stat(defaultBaseline); err == nil {
-			path = defaultBaseline
-		}
-	}
-	if *update {
-		if path == "" {
-			path = defaultBaseline
-		}
-		if err := checkScanCoverage(".", dirs); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
-		}
-		if err := writeBaseline(path, counts, dirs, *forceRaise); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("comment_policy: baseline written to %s over %v (%d entries, %d findings)\n", path, canonicalDirs(dirs), len(counts), len(all))
-		return
-	}
-
 	if *verbose {
 		for _, f := range all {
 			fmt.Println(f.String())
 		}
 	}
-	if path == "" {
-		fmt.Printf("comment_policy: %d violation(s) (no baseline given)\n", len(all))
-		if len(all) > 0 {
-			os.Exit(1)
-		}
-		return
-	}
-	base, err := readBaseline(path)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
+	fmt.Printf("comment_policy: %d finding(s) over %v\n", len(all), dirs)
+	if len(all) > 0 {
 		os.Exit(1)
 	}
-	if err := checkScanSet(".", base.Dirs, dirs); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
-		os.Exit(1)
-	}
-	regressions, improvements := compareRatchet(counts, base.Counts)
-	// Name every regressed rule with its delta, and show one example finding so a
-	// CI log is actionable: a bare count would hide which rule and where.
-	type sample struct{ text string }
-	one := map[string]sample{}
-	for _, f := range all {
-		if _, ok := one[f.Key()]; !ok {
-			one[f.Key()] = sample{f.String()}
-		}
-	}
-	keys := make([]string, 0, len(counts))
-	for k := range counts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if counts[k] > base.Counts[k] {
-			fmt.Printf("REGRESSION %s: baseline %d -> %d (+%d)\n   e.g. %s\n", k, base.Counts[k], counts[k], counts[k]-base.Counts[k], one[k].text)
-		}
-	}
-	fmt.Printf("comment_policy: %d finding(s); %d beyond baseline; %d ratchet slot(s) can be lowered\n",
-		total, regressions, improvements)
-	if *strict && total > 0 {
-		fmt.Println("comment_policy: -strict requires zero findings (converged end state)")
-		os.Exit(1)
-	}
-	if regressions > 0 {
-		fmt.Println("comment_policy: new violations relative to the baseline are not allowed")
-		os.Exit(1)
-	}
-}
-
-// Key identifies a ratchet slot: the rule alone, not (file, rule). Keying by file
-// path would turn a consolidation batch — which moves comment text verbatim — into
-// hundreds of apparent "new" violations, and would force a re-baseline on every
-// rename. Per-rule totals are invariant under moves and still rise the moment new
-// narrative text is written, which is what the gate exists to stop.
-func (f finding) Key() string { return f.Rule }
-
-// readBaseline loads per-slot counts and the scan set they belong to; a missing file
-// means "expect zero".
-func readBaseline(path string) (baseline, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return baseline{}, err
-	}
-	var parsed baseline
-	if err := json.Unmarshal(b, &parsed); err != nil {
-		return baseline{}, err
-	}
-	if parsed.Counts == nil {
-		parsed.Counts = map[string]int{}
-	}
-	return parsed, nil
-}
-
-// canonicalDirs cleans, deduplicates and sorts a scan set so that a spelling or
-// ordering difference cannot be mistaken for a different scope.
-func canonicalDirs(dirs []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, d := range dirs {
-		c := filepath.Clean(d)
-		if c == "" || seen[c] {
-			continue
-		}
-		seen[c] = true
-		out = append(out, c)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// allGoFiles collects every Go file under root, descending into nested modules. It is
-// the counterpart of collectGoFiles, whose skip rule is what the coverage half of the
-// guard exists to catch.
-func allGoFiles(root string) (map[string]bool, error) {
-	out := map[string]bool{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if name := d.Name(); name != root && (name == "vendor" || name == ".git" || name == "node_modules" || name == "testdata") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(path, ".go") {
-			rel, e := filepath.Rel(root, path)
-			if e != nil {
-				return e
-			}
-			out[filepath.Clean(rel)] = true
-		}
-		return nil
-	})
-	return out, err
-}
-
-// checkScanCoverage verifies the scan set against the tree: every nested module must be
-// named (its files are otherwise skipped in silence), and no two scan dirs may cover
-// the same file (that would inflate a rule's total).
-//
-// The write path checks this alone: rewriting restamps the scan set deliberately, so a
-// changed set is allowed while a set that leaves part of the tree ungated is not — that
-// is exactly how a module would drop out of the ratchet with every total still falling.
-func checkScanCoverage(root string, effective []string) error {
-	all, err := allGoFiles(root)
-	if err != nil {
-		return err
-	}
-	count := map[string]int{}
-	for _, d := range effective {
-		files, err := collectGoFiles(filepath.Join(root, d))
-		if err != nil {
-			return err
-		}
-		for _, f := range files {
-			rel, e := filepath.Rel(root, f)
-			if e != nil {
-				return e
-			}
-			count[filepath.Clean(rel)]++
-		}
-	}
-	var doubled []string
-	for f, n := range count {
-		if n > 1 {
-			doubled = append(doubled, f)
-		}
-	}
-	if len(doubled) > 0 {
-		sort.Strings(doubled)
-		return fmt.Errorf("scan set %v counts %d Go file(s) twice (e.g. %s) — a nested directory inside the same module inflates every rule it touches", effective, len(doubled), doubled[0])
-	}
-	var missing []string
-	for f := range all {
-		if count[f] == 0 {
-			missing = append(missing, f)
-		}
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		return fmt.Errorf("scan set %v leaves %d Go file(s) ungated (e.g. %s): a directory with its own go.mod is skipped, so it must be listed explicitly", effective, len(missing), missing[0])
-	}
-	return nil
-}
-
-// checkScanSet is the guard a ratchet run must pass before any count is read as a
-// verdict: counts are comparable only when the same tree was scanned, so the set in use
-// must equal the one the baseline was generated over, and that set must cover the tree.
-// The failure shape being prevented is a partial scan reporting "N slots can be lowered"
-// and a following -update-baseline deleting the budget of whatever it skipped.
-func checkScanSet(root string, recorded, effective []string) error {
-	eff := canonicalDirs(effective)
-	rec := canonicalDirs(recorded)
-	if len(rec) > 0 && !reflect.DeepEqual(eff, rec) {
-		return fmt.Errorf("scan set %v differs from the set the baseline was generated over %v — read or rewrite it through `bash scripts/lint.sh`, or regenerate deliberately with --update-baseline", eff, rec)
-	}
-	return checkScanCoverage(root, eff)
-}
-
-// writeBaseline records the current counts and their scan set, sorted for a stable diff.
-func writeBaseline(path string, counts map[string]int, dirs []string, allowRaise bool) error {
-	if prior, err := readBaseline(path); err == nil {
-		var raised []string
-		for rule, now := range counts {
-			if was, seen := prior.Counts[rule]; seen && now > was {
-				raised = append(raised, fmt.Sprintf("%s %d→%d", rule, was, now))
-			}
-		}
-		if len(raised) > 0 && !allowRaise {
-			sort.Strings(raised)
-			return fmt.Errorf("baseline may only lower counts; refusing to raise %s (pass -force-raise to re-scope deliberately)", strings.Join(raised, ", "))
-		}
-	}
-	keys := make([]string, 0, len(counts))
-	for k := range counts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	b.WriteString("{\n  \"_comment\": \"Per-rule violation counts over the dirs listed in \\\"dirs\\\". A batch may only LOWER these numbers\",\n")
-	b.WriteString("  \"_regenerate\": \"bash scripts/lint.sh --update-baseline\",\n")
-	buf, err := json.Marshal(canonicalDirs(dirs))
-	if err != nil {
-		return err
-	}
-	b.WriteString("  \"dirs\": " + string(buf) + ",\n")
-	b.WriteString("  \"counts\": {\n")
-	for i, k := range keys {
-		sep := ","
-		if i == len(keys)-1 {
-			sep = ""
-		}
-		b.WriteString(fmt.Sprintf("    %q: %d%s\n", k, counts[k], sep))
-	}
-	b.WriteString("  }\n}\n")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(b.String()), 0o644)
 }
 
 // collectGoFiles walks dir for Go files, not descending into nested modules.
@@ -535,252 +230,7 @@ func checkFile(path string) ([]finding, error) {
 	}
 	out = append(out, checkCoverage(fset, file, path, isTest)...)
 	out = append(out, checkDocForm(fset, file, path, isTest)...)
-	out = append(out, checkFileResponsibility(fset, file, path)...)
 	return out, nil
-}
-
-// exemptFromResponsibility reports whether a path is outside the file-level
-// responsibility index duty: test files belong to the test-side declaration rule,
-// and the gate's own tooling under scripts/ has no wiki home of its own — the same
-// exemption check_test_merge.sh grants it. Real scans always pass repository-relative
-// paths, so the prefix test runs on the cleaned relative form.
-func exemptFromResponsibility(path string) bool {
-	slash := filepath.ToSlash(filepath.Clean(path))
-	return strings.HasSuffix(slash, "_test.go") || strings.HasPrefix(slash, "scripts/")
-}
-
-// checkFileResponsibility requires every production file to declare the documentation
-// section it implements. The index may sit in any documentation slot of the file — the
-// detection mirrors the test-side declaration — because the natural host differs by file
-// shape (package doc for a family file, primary type doc for a single-concept file).
-// A missing index is the opening of the forcing loop: the section must be found or
-// written first, since index-target and anchor gates reject a pointer to thin air.
-func checkFileResponsibility(fset *token.FileSet, file *ast.File, path string) []finding {
-	if exemptFromResponsibility(path) {
-		return nil
-	}
-	for _, g := range file.Comments {
-		if strings.TrimSpace(indexLineText(g)) != "" {
-			return nil
-		}
-	}
-	return []finding{{Path: path, Line: fset.Position(file.Package).Line, Rule: "missing-file-responsibility", Note: "production file declares no 契约:/规格: index; find or write the docs/wiki section first, then add one index line", Text: "package " + file.Name.Name}}
-}
-
-// fileFact is one test file's participation in the responsibility co-location rule:
-// which compilation unit it belongs to, which build universe inside that unit, which
-// responsibility it declares, how many top-level tests it holds, and whether it
-// mirrors a production file. Facts feed checkResponsibilityCoLocation, the gate's one
-// cross-file rule.
-type fileFact struct {
-	path       string
-	dir        string
-	pkg        string
-	tag        string
-	anchor     string
-	anchorLine int
-	tests      int
-	mirrors    bool
-}
-
-// stem is the test file's base name without the .go and _test extensions — the
-// spelling a production mirror must match.
-func (f *fileFact) stem() string {
-	base := strings.TrimSuffix(filepath.Base(f.path), ".go")
-	return strings.TrimSuffix(base, "_test")
-}
-
-// collectTestFact parses a test file into its co-location fact. Non-test files
-// yield nil, and are silently skipped because their shape is not the rule's subject.
-func collectTestFact(path string) (*fileFact, error) {
-	if !strings.HasSuffix(path, "_test.go") {
-		return nil, nil
-	}
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
-	if err != nil {
-		return nil, err
-	}
-	anchor, anchorLine := responsibilityAnchor(fset, file)
-	return &fileFact{
-		path:       path,
-		dir:        filepath.Dir(path),
-		pkg:        file.Name.Name,
-		tag:        buildConstraints(file),
-		anchor:     anchor,
-		anchorLine: anchorLine,
-		tests:      testFuncCount(file),
-		mirrors:    mirrorsProduction(path),
-	}, nil
-}
-
-// buildConstraints joins the file's //go:build expressions in source order; the
-// result is the file's build universe, and "" is the default one. Files in different
-// universes cannot merge (a soak-tagged test may not live in a default-tagged file),
-// so the tag is part of the group key rather than an exemption table.
-func buildConstraints(file *ast.File) string {
-	var exprs []string
-	for _, g := range file.Comments {
-		for _, c := range g.List {
-			t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(c.Text), "//"))
-			t = strings.TrimSpace(t)
-			if rest, ok := strings.CutPrefix(t, "go:build "); ok {
-				exprs = append(exprs, strings.TrimSpace(rest))
-			}
-		}
-	}
-	return strings.Join(exprs, " && ")
-}
-
-// responsibilityAnchor returns the file's first index-line target and its line.
-// An undeclared file returns "" and is left to missing-test-responsibility, which
-// owns the declaration half of the same contract.
-func responsibilityAnchor(fset *token.FileSet, file *ast.File) (string, int) {
-	for _, g := range file.Comments {
-		line := indexLineText(g)
-		if line == "" {
-			continue
-		}
-		return strings.TrimSpace(line[strings.Index(line, ":")+1:]), fset.Position(g.Pos()).Line
-	}
-	return "", 0
-}
-
-// testFuncCount counts receiver-less top-level functions whose name starts with
-// Test. A file holding none is test-support (a stub, a base, a pure benchmark): it
-// declares the anchor to name what it supports, not to duplicate a test surface, so
-// it never participates in the co-location count.
-func testFuncCount(file *ast.File) int {
-	n := 0
-	for _, d := range file.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if ok && fd.Recv == nil && strings.HasPrefix(fd.Name.Name, "Test") {
-			n++
-		}
-	}
-	return n
-}
-
-// variantSuffixes is the frozen mirror-tolerance list: only the repository's existing
-// real-API variant suffix may mirror through a suffix. A new spelling would launder a
-// missing mirror, so growth here is a deliberate review, not a convenience.
-var variantSuffixes = []string{"_real"}
-
-// mirrorsProduction reports whether the test file mirrors a production file: the
-// exact <dir>/<stem>.go, or, for a frozen variant suffix, <dir>/<stem-minus-suffix>.go.
-// Prefix or containment matching is deliberately absent — exact spelling also aligns
-// the name, which is exit (2), and a fuzzy match would dissolve that pressure.
-func mirrorsProduction(path string) bool {
-	base := strings.TrimSuffix(filepath.Base(path), ".go")
-	stem := strings.TrimSuffix(base, "_test")
-	candidates := []string{stem}
-	for _, v := range variantSuffixes {
-		if s := strings.TrimSuffix(stem, v); s != stem {
-			candidates = append(candidates, s)
-		}
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(filepath.Join(filepath.Dir(path), c+".go")); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
-// checkResponsibilityCoLocation is the co-location gate: when two or more test files
-// in the same (directory, package, build universe, anchor) key declare the same
-// responsibility, each file without a production mirror is fragmented. The package
-// sits in the key because one directory may hold both the internal and the external
-// test package: they are separate compilation units, so a body cannot move between
-// them without requalifying identifiers — which the lossless contract forbids. Mirrored
-// files keep the test-family-to-production-family correspondence the same contract
-// demands, so the finding's exits are merge, rename, or docs-side anchor convergence —
-// never a forced merge of mirrors.
-//
-// A directory holding no production file is out of the rule's scope: an integration test
-// tree mirrors no production family, so the rename exit names nothing there, and the
-// docs-side exit lost its object when the wiki tree was frozen as a historical snapshot
-// (adding sections to a snapshot is not an edit the repository allows). The rule exists to
-// keep a test family beside the production family it guards; where no family exists, the
-// only reportable exit is none, so reporting would be a debt no edit could clear.
-func checkResponsibilityCoLocation(facts []*fileFact) []finding {
-	type groupKey struct{ dir, pkg, tag, anchor string }
-	groups := map[groupKey][]*fileFact{}
-	for _, f := range facts {
-		if f.tests == 0 || f.anchor == "" {
-			continue
-		}
-		k := groupKey{f.dir, f.pkg, f.tag, f.anchor}
-		groups[k] = append(groups[k], f)
-	}
-	var out []finding
-	for k, members := range groups {
-		if len(members) < 2 {
-			continue
-		}
-		if !dirHasProduction(k.dir) {
-			continue
-		}
-		var mirrors []string
-		for _, m := range members {
-			if m.mirrors {
-				mirrors = append(mirrors, m.stem()+"_test.go")
-			}
-		}
-		sort.Strings(mirrors)
-		for _, m := range members {
-			if m.mirrors {
-				continue
-			}
-			out = append(out, finding{
-				Path: m.path,
-				Line: m.anchorLine,
-				Rule: "responsibility-fragmentation",
-				Note: coLocationNote(m.stem(), mirrors),
-				Text: firstLine(k.anchor),
-			})
-		}
-	}
-	return out
-}
-
-// productionDirs caches the per-directory verdict of dirHasProduction: a scan visits
-// every file of a directory once, so the listing is paid once.
-var productionDirs = map[string]bool{}
-
-// dirHasProduction reports whether a directory holds a Go file that is not a test file:
-// the production family a co-located test family would mirror. An unreadable directory
-// counts as production-bearing, so a broken listing keeps the stricter verdict instead of
-// excusing the group.
-func dirHasProduction(dir string) bool {
-	if has, ok := productionDirs[dir]; ok {
-		return has
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return true
-	}
-	has := false
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
-			continue
-		}
-		has = true
-		break
-	}
-	productionDirs[dir] = has
-	return has
-}
-
-// coLocationNote states the three exits with their concrete targets: the mirrored
-// file to merge into, the rename that would create a mirror, and the docs-side
-// convergence. Naming targets keeps the gate a triage aid rather than a bare count.
-func coLocationNote(stem string, mirrors []string) string {
-	landing := "no mirrored file in this group"
-	if len(mirrors) > 0 {
-		landing = strings.Join(mirrors, ", ")
-	}
-	return fmt.Sprintf("responsibility split across files without a production mirror; exits: (1) merge into %s, (2) rename %s_test.go to mirror its production file, (3) converge the anchor on the docs side", landing, stem)
 }
 
 // collectDocSlots records every comment group that sits in a documentation slot.
@@ -1056,56 +506,21 @@ func checkDocGroup(path string, fset *token.FileSet, g *ast.CommentGroup, text s
 	case auditMarker.MatchString(prose):
 		add("audit-marker", fmt.Sprintf("doc comment carries change/iteration residue: %q", auditMarker.FindString(prose)))
 	case rationale.MatchString(prose):
-		add("rationale", "doc comment carries design reasoning; move it to docs/wiki or specs")
+		add("rationale", "doc comment carries design reasoning; state only the contract")
 	}
 	if mechanismStep.MatchString(prose) && !isTest {
 		add("mechanism-narrative", "doc comment narrates implementation steps the code already shows")
 	}
 	if changeArtifactRef.MatchString(text) {
-		add("process-artifact-ref", "documentation index may not point at change artifacts")
+		add("process-artifact-ref", "documentation may not point at change artifacts")
 	}
 	if coord := externalCoordRef(nonIndexProse(text)); coord != "" {
 		add("external-coord-ref", fmt.Sprintf("comment cites a planning coordinate or a change name: %q", coord))
 	}
 	if n := countBriefProseParagraphs(nonIndexProse(text)); n > briefProseParagraphs {
-		add("doc-not-brief", fmt.Sprintf("doc carries %d prose paragraphs beyond the %d-paragraph responsibility statement; move the detail into the docs/wiki section and keep bullets and the index", n, briefProseParagraphs))
-	}
-	for _, raw := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if indexLine.MatchString(trimmed) {
-			target := strings.TrimSpace(trimmed[strings.Index(trimmed, ":")+1:])
-			if !hasAllowedRoot(target) {
-				out = append(out, finding{Path: path, Line: fset.Position(g.Pos()).Line, Rule: "index-root", Note: "index target must live under " + strings.Join(indexTargetRoots, " or ") + ": " + target, Text: trimmed})
-			} else if _, err := os.Stat(resolveIndexTarget(strings.SplitN(target, "#", 2)[0])); err != nil {
-				out = append(out, finding{Path: path, Line: fset.Position(g.Pos()).Line, Rule: "index-target-missing", Note: "index target does not exist: " + target, Text: trimmed})
-			} else if rule := indexAnchor(target); rule != "" {
-				note := "anchor resolves to no section in the target document"
-				if rule == "index-anchor-required" {
-					note = "target document is long; the index must name the section (#anchor)"
-				}
-				out = append(out, finding{Path: path, Line: fset.Position(g.Pos()).Line, Rule: rule, Note: note + ": " + target, Text: trimmed})
-			}
-			continue
-		}
-		if m := docPathRef.FindString(raw); m != "" {
-			out = append(out, finding{Path: path, Line: fset.Position(g.Pos()).Line, Rule: "unindexed-path-ref", Note: "documentation path must be cited with the index form (契约:/规格:)", Text: trimmed})
-		}
+		add("doc-not-brief", fmt.Sprintf("doc carries %d prose paragraphs beyond the %d-paragraph responsibility statement; keep bullets and a brief contract statement", n, briefProseParagraphs))
 	}
 	return out
-}
-
-// hasAllowedRoot reports an index target pointing into the long-lived docs.
-func hasAllowedRoot(target string) bool {
-	clean := strings.TrimPrefix(strings.SplitN(target, "#", 2)[0], "./")
-	for _, root := range indexTargetRoots {
-		if strings.HasPrefix(clean, root) {
-			return true
-		}
-	}
-	return false
 }
 
 // dropRedundantPackageDocs removes missing-package-doc findings from files in a
@@ -1154,15 +569,6 @@ func checkCoverage(fset *token.FileSet, file *ast.File, path string, isTest bool
 		out = append(out, finding{Path: path, Line: fset.Position(file.Package).Line, Rule: "missing-package-doc", Note: "package has no doc comment", Text: "package " + file.Name.Name})
 	}
 	if isTest {
-		has := false
-		for _, g := range file.Comments {
-			if strings.TrimSpace(indexLineText(g)) != "" {
-				has = true
-			}
-		}
-		if !has {
-			out = append(out, finding{Path: path, Line: fset.Position(file.Package).Line, Rule: "missing-test-responsibility", Note: "test file must declare one 契约: index naming its responsibility", Text: "package " + file.Name.Name})
-		}
 		return out
 	}
 	for _, d := range file.Decls {
@@ -1211,88 +617,6 @@ func checkCoverage(fset *token.FileSet, file *ast.File, path string, isTest bool
 	return out
 }
 
-// anchorRequiredAbove is the document size beyond which a bare file path is not
-// an actionable index: the reader cannot find the passage, so the index must
-// name the section.
-const anchorRequiredAbove = 200
-
-// repoRoot is the directory index targets are relative to: a target names a path from
-// the repository root, so a run started inside a package directory must resolve it the
-// same way. The walk looks for the openspec tree, then for the git directory.
-func repoRoot() string {
-	dir := "."
-	for i := 0; i < 8; i++ {
-		if _, err := os.Stat(filepath.Join(dir, "openspec", "changes")); err == nil {
-			return dir
-		}
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-			return dir
-		}
-		parent := filepath.Join(dir, "..")
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return "."
-}
-
-// resolveIndexTarget maps an index target to a path the ratchet can test on disk. The
-// working directory is tried first so a run from the repository root behaves unchanged;
-// a target that exists nowhere stays as given and is still reported missing.
-func resolveIndexTarget(file string) string {
-	if _, err := os.Stat(file); err == nil {
-		return file
-	}
-	cand := filepath.Join(repoRoot(), file)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return file
-}
-
-// indexAnchor checks that an index either carries no anchor or carries one that
-// resolves (explicit <a id="x"> or a heading containing the anchor text), and
-// that a large target document is referenced with an anchor at all.
-func indexAnchor(target string) string {
-	file, frag := target, ""
-	if i := strings.Index(target, "#"); i >= 0 {
-		file, frag = target[:i], target[i+1:]
-	}
-	raw, err := os.ReadFile(resolveIndexTarget(file))
-	if err != nil {
-		return ""
-	}
-	lines := strings.Split(string(raw), "\n")
-	if frag == "" {
-		if len(lines) > anchorRequiredAbove {
-			return "index-anchor-required"
-		}
-		return ""
-	}
-	slug := strings.ToLower(strings.ReplaceAll(frag, "-", " "))
-	for _, l := range lines {
-		t := strings.TrimSpace(l)
-		if strings.Contains(t, `<a id="`+frag+`"`) || strings.Contains(t, `<a id='`+frag+`'`) {
-			return ""
-		}
-		if strings.HasPrefix(t, "#") && strings.Contains(strings.ToLower(t), slug) {
-			return ""
-		}
-	}
-	return "index-anchor-unknown"
-}
-
-// indexLineText returns the group's index line when it has one.
-func indexLineText(g *ast.CommentGroup) string {
-	for _, l := range strings.Split(strings.TrimSpace(g.Text()), "\n") {
-		if indexLine.MatchString(strings.TrimSpace(l)) {
-			return strings.TrimSpace(l)
-		}
-	}
-	return ""
-}
-
 // firstLine shortens a finding's text for display. The cut is taken by rune: the
 // comment corpus is Chinese, and a byte cut lands inside a rune, yielding text no
 // terminal can decode.
@@ -1317,23 +641,6 @@ func recvName(fd *ast.FuncDecl) string {
 		return id.Name
 	}
 	return "?"
-}
-
-// compareRatchet counts findings above the recorded level and slots that have
-// fallen below it. A slot absent from the baseline counts from zero, so a new
-// file or a new rule cannot slip in unrecorded.
-func compareRatchet(counts, base map[string]int) (regressions, improvements int) {
-	for k, n := range counts {
-		if n > base[k] {
-			regressions += n - base[k]
-		}
-	}
-	for k, want := range base {
-		if counts[k] < want {
-			improvements++
-		}
-	}
-	return regressions, improvements
 }
 
 // testDocMaxLineRunes caps how much a single test-doc line may carry, so the

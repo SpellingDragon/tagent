@@ -12,8 +12,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
-//
 // ErrTaskNotFound reports a task identity the registry holds no record of.
 var ErrTaskNotFound = errors.New("task: no task with that identity")
 

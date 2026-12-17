@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
-//
 // The execution-side storm fuse of the loop: one model response that issues
 // more tool calls than the loop's declaration admits is parked as one approval
 // batch instead of being dispatched, and the direct drive and a consumption

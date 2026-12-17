@@ -5,8 +5,6 @@ import (
 	"fmt"
 )
 
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
-//
 // Port names one declared port of the material flow. Seven declared ports exist, each
 // spelling the routing it stands for — the material the face reads beside the
 // product it answers — and a face serves one of them by name. Nothing routes by

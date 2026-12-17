@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
-//
 // Cold-start replay: the projection is the pure replay of one fact chain.
 //
 // The projection holds no state outside the fact chain: a cold start replays the

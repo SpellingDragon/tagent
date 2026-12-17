@@ -82,8 +82,6 @@ func (c *requestEvidenceCapture) fixedParameters() [][]byte {
 // TestLoopRequestEvidenceCarriesEffectiveConfig pins the request evidence to the configuration the provider receives.
 //   - a model that reports declared parameters fixes evidence carrying them, and the provider receives the same values
 //   - a model that reports none leaves the evidence naming no parameter instead of an invented default
-//
-// 契约: docs/wiki/agent/agent-architecture.md#request-budget
 func TestLoopRequestEvidenceCarriesEffectiveConfig(t *testing.T) {
 	temperature, effort, outputLimit := 0.3, "high", 8000
 	declared := tagentmodel.GenerationConfig{Temperature: &temperature, ReasoningEffort: &effort, MaxTokens: &outputLimit}

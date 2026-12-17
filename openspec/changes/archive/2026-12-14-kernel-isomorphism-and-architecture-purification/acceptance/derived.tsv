@@ -1,4 +1,0 @@
-structure	authority	invalidated_by	rebuilt_by	evidence_file
-boundedVectorLRU	存活不可变事件的原文引用与文本 SHA-256 摘要及容量上限预算	Search	Search	memory/search/store_searcher.go
-eventSummaryIndex	KV/journal 持久存储中各分区已提交未撤回事件的原文记录	CommitFact	Load	memory/ledger/segment_store.go
-runtime_diagnostic_projection	runtime/state 会话代际状态与 runtime/task 任务审批通知账本	AttentionReading	AttentionReading	runtime/query/reading.go

@@ -18,8 +18,6 @@ import (
 // - a declaration naming an unknown id is refused by name
 // - a declaration naming the same id twice is refused by name
 // - a base directory that does not exist refuses the assembly by name
-//
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestSurfaceGrantsDeclaredTools(t *testing.T) {
 	dir := t.TempDir()
 
@@ -63,8 +61,6 @@ func TestSurfaceGrantsDeclaredTools(t *testing.T) {
 // - read_multiple_files answers every globbed file
 // - list_file and search_file answer the directory and the glob
 // - search_content answers the line that carries the pattern
-//
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestSurfaceAnswersTheDeclaredTools(t *testing.T) {
 	dir := t.TempDir()
 	surface := newSurface(t, Options{BaseDir: dir})
@@ -126,8 +122,6 @@ func TestSurfaceAnswersTheDeclaredTools(t *testing.T) {
 // - a relative read climbing out with .. is refused by name
 // - a relative write climbing out with .. is refused by name and writes nothing
 // - an absolute read outside every root is refused by name
-//
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestSurfaceRefusesPathsOutsideTheBaseDirectory(t *testing.T) {
 	root := t.TempDir()
 	base := filepath.Join(root, "inside")

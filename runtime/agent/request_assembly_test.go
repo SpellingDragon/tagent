@@ -13,8 +13,6 @@ import (
 // - every frozen event type of a native turn names exactly one role, and the settled fact keeps the tool role its result answered with
 // - the product entries the replay layer mints render as user input material
 // - a type the table does not declare is refused by name, never rendered under a fallback role
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestRoleTableIsClosedAndSingleValued(t *testing.T) {
 	t.Run("every declared type names exactly one role", func(t *testing.T) {
 		var table = []struct {
@@ -93,8 +91,6 @@ func TestRoleTableIsClosedAndSingleValued(t *testing.T) {
 // - The frozen type is spelled here exactly as the family is, and it maps to the user role the settlement line is read under.
 // - A type outside the table is refused by name.
 // - The same check runs from the assembly side, where the family const is defined, so a drift in either spelling fails there.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestSettlementRoleMapped(t *testing.T) {
 	if projectionTypeDeliverySettlement != "delivery.settlement" {
 		t.Fatalf("the local settlement type reads %q, want the frozen family word delivery.settlement", projectionTypeDeliverySettlement)

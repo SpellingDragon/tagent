@@ -2,8 +2,6 @@
 // entry for is located through the typed navigation of the session's history log, and the
 // three failures of that read — no statement, an absent file, damaged bytes — stay
 // distinct.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package ledger
 
 import (
@@ -86,8 +84,6 @@ func TestBatchRejectsCrossSessionOwner(t *testing.T) {
 // TestSessionNavigationDamageIsNotAbsence requires a damaged or withdrawn navigation entry to rebuild from the committed fact.
 //   - an index entry the store cannot decode, a withdrawn index entry and a withdrawn window statement each name no absent fact
 //   - the read answers the committed fact after each damage
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestSessionNavigationDamageIsNotAbsence(t *testing.T) {
 	ctx := context.Background()
 	tier := factProbeRoot(t, ctx, t.TempDir(), &factProbeEngine{})

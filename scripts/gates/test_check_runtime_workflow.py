@@ -77,11 +77,9 @@ GATE_STEPS = [
     ("gofmt (product packages)",
      ["gofmt -l $PRODUCT_PACKAGES", "exit 1"]),
     ("Comment policy (product packages, measurement mode)",
-     ["comment_policy -no-baseline $PRODUCT_PACKAGES", '"$count" != "0"']),
+     ["comment_policy $PRODUCT_PACKAGES", '"$count" != "0"']),
     ("Tracked hygiene",
      ["codetools tracked-hygiene"]),
-    ("OpenSpec strict (main specs)",
-     ["openspec validate --specs --strict", "--no-interactive"]),
 ]
 
 # 05/5.5: root build/vet/short now live in ci.yml's test job. The old pin
@@ -374,7 +372,7 @@ EVENT_PRODUCER_JOBS = ("event-integrity-short",
                        "event-integrity-long",
                        "event-integrity-mutations")
 EVENT_JOBS = EVENT_PRODUCER_JOBS + ("event-integrity-required",)
-LEGACY_JOBS = ("test", "race", "validators", "openspec", "soak")
+LEGACY_JOBS = ("test", "race", "validators", "soak")
 
 # The symptom anchors (event-semantics-boundary 04.3) sit in the wechat-bot
 # module behind the smoke build tag and stay outside the v2 event contract: they

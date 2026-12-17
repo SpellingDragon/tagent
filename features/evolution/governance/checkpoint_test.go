@@ -1,4 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 package governance
 
 import (
@@ -202,8 +201,6 @@ func (f *sliceFixture) recordDenial(t *testing.T, tool string) {
 //   - positive: the cut states the tail of both streams, the index they folded and the approval book
 //   - negative: the read states the state the holder already derived and never waits on a commit of its own
 //   - consumer: the framework state seam mounts the slice under its own name and states it in a cut
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceSliceSnapshot(t *testing.T) {
 	t.Run("the cut states both tails, the derived index and the book", func(t *testing.T) {
 		ctx := context.Background()
@@ -353,8 +350,6 @@ func TestGovernanceSliceSnapshot(t *testing.T) {
 //   - positive: a cut plus the events past it rebuilds the same state the whole stream folds
 //   - negative: the read pays for the tail past the cut alone, and a cut this code cannot read is refused by name instead of resetting the streams to zero
 //   - consumer: the ledger and the registry read the cut through the state seam, never the whole stream behind it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceRecoveryFromStateSlice(t *testing.T) {
 	ctx := context.Background()
 	log := newSliceLog()
@@ -501,8 +496,6 @@ func goalOnRecord(t *testing.T, goals *GoalRegistry, id string) *Goal {
 //   - positive: the cut a boot restored keeps its watermark, so a refused read is not a zero state
 //   - negative: a store whose read fails answers an error instead of folding nothing, so no writer re-keys over the events already stored
 //   - consumer: the state seam's bind answers that error to the boot that seats it
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceBindReportsAReadFailure(t *testing.T) {
 	ctx := context.Background()
 	seat := NewStateSeat(NewDenialLedger(), nil, nil)
@@ -528,8 +521,6 @@ func TestGovernanceBindReportsAReadFailure(t *testing.T) {
 //   - positive: a stated book is seated with the questions and rulings the process filed
 //   - negative: the restore opens no request file, so a book whose directory is gone still reports the hold it stated
 //   - consumer: the approval channel reads the same presence and the same ruling after the restore
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGovernanceApprovalRestoredFromStateSlice(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -614,8 +605,6 @@ func restatedWire(t *testing.T, wire stateSliceWire) []byte {
 //   - positive: the records and bytes of a cut follow the live work, so five generations of history state one budget
 //   - negative: the same live work over five generations must not state five times the index
 //   - consumer: StateSeat.SnapshotState as the framework state seam states the governance payload
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceSliceStatesTheValidStateNotTheHistory(t *testing.T) {
 	ctx := context.Background()
 	log := newSliceLog()
@@ -731,8 +720,6 @@ func withdrawApprovalFiles(t *testing.T, dir string) {
 //   - positive: the original identity still resolves a ruling and the gate parks naming it, never a freshly minted hold
 //   - negative: the untampered cut resolves the same identity, and the tampered restore seated nothing before the chain bound
 //   - consumer: Policy.Judge rules the call and ApprovalManager.Decide answers the identity the approver was handed
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGovernanceSliceRefusesToDropAnOpenApproval(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -827,8 +814,6 @@ func TestGovernanceSliceRefusesToDropAnOpenApproval(t *testing.T) {
 //   - positive: the identity the first process named still resolves a ruling after the restore
 //   - negative: the untampered cut resolves the same identity, so the refusal is the mutation's doing
 //   - consumer: ApprovalManager.Decide as an external approver answers by that identity
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestOpenApprovalIdentityMustSurviveTheCut(t *testing.T) {
 	ctx := context.Background()
 	clock := newObservationClock()
@@ -884,8 +869,6 @@ func TestOpenApprovalIdentityMustSurviveTheCut(t *testing.T) {
 //   - positive: arguments a human refused are not freshly approvable after a restart past the request validity
 //   - negative: the same instant in the same process mints no new request, so the two paths must agree
 //   - consumer: the production gate rules the call, and the approver answers the request the gate names
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestDeniedRulingMustSurviveItsValidityAcrossRestart(t *testing.T) {
 	ctx := context.Background()
 	clock := newObservationClock()
@@ -973,8 +956,6 @@ func TestDeniedRulingMustSurviveItsValidityAcrossRestart(t *testing.T) {
 //   - positive: an approval past its validity never lets the call run after a restart
 //   - negative: the same call inside its validity does run, so the assertion can fail
 //   - consumer: the production gate rules the call over the restored book
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestExpiredApprovalNeverRunsAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	clock := newObservationClock()
@@ -1030,8 +1011,6 @@ func TestExpiredApprovalNeverRunsAfterRestart(t *testing.T) {
 //   - positive: a seated book answers from the cut it restored, so a request the cut omits stays unstated
 //   - negative: the restore really dropped the hold and the file really survives, so the resurrection has a named source
 //   - consumer: ApprovalManager.Lookup is the read the production gate rules a critical call through
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestSeatedApprovalBookStillReadsTheRequestDirectory(t *testing.T) {
 	ctx := context.Background()
 	clock := newObservationClock()
@@ -1081,8 +1060,6 @@ func TestSeatedApprovalBookStillReadsTheRequestDirectory(t *testing.T) {
 //   - positive: every identity the book answered before the cut still resolves a ruling after it
 //   - negative: the cut states one entry per map key, so the alias is visible in the payload
 //   - consumer: Request aliases a second caller identity, and a ruling answered under it must survive a restart
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalAliasCollapsesAcrossTheCut(t *testing.T) {
 	ctx := context.Background()
 	clock := newObservationClock()
@@ -1130,8 +1107,6 @@ func TestApprovalAliasCollapsesAcrossTheCut(t *testing.T) {
 //   - positive: a cut carries the goals in force, so its bytes and the memory state follow the live work while the settled history grows
 //   - negative: the same live work over five generations must not state a longer goal list, and a goal past its validity must not stay in the memory state either
 //   - consumer: StateSeat.SnapshotState states the goal slice a boot restores, and the restored registry continues both numberings
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceGoalSliceTracksOnlyActiveWork(t *testing.T) {
 	ctx := context.Background()
 	log := newSliceLog()
@@ -1235,8 +1210,6 @@ func TestGovernanceGoalSliceTracksOnlyActiveWork(t *testing.T) {
 //   - positive: every settled goal answers its own identity, statement and resolution after a restart, so a shorter list in the cut is not a shorter history
 //   - negative: a history read that cannot reach the stream answers the work in force and invents no goal
 //   - consumer: GoalRegistry.List answers the goals a process asks about, over the stream its cut numbers
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#goal-registry
 func TestGovernanceHistoryStaysReadableByIdentity(t *testing.T) {
 	ctx := context.Background()
 
@@ -1328,8 +1301,6 @@ func TestGovernanceHistoryStaysReadableByIdentity(t *testing.T) {
 //   - positive: both streams are read whole past the zero cut, so the record and the goal committed before the restart are answered
 //   - negative: the hold is seated from the whole attention stream and its request record, so the cut that states nothing is not the record it is read from
 //   - consumer: a composition that finds no governance slice restores no cut and binds the durable face
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceMissingSliceReadsTheWholeChain(t *testing.T) {
 	ctx := context.Background()
 	log := newSliceLog()
@@ -1447,8 +1418,6 @@ func approvalChainKeys(t *testing.T, log *sliceLog) (recordKey, answerKey string
 //   - negative: a chain read that fails answers the read failure by name instead of the identity having never been asked
 //   - negative: no second request is minted over the identity a person was handed, and the stored record stays as it landed
 //   - consumer: StateSeat.Bind hands the approval book the durable face, and Decide answers an approver by identity
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestGovernanceHistoryReadFailureIsNamedNotAbsent(t *testing.T) {
 	ctx := context.Background()
 	const identity = "approval-history-1"
@@ -1555,8 +1524,6 @@ func TestGovernanceHistoryReadFailureIsNamedNotAbsent(t *testing.T) {
 //   - positive: the queries answer the history behind the stated tails, so a restored cut never answers an empty history
 //   - negative: no query answers its stream's tail as a count, and a stream that numbers resolutions beside declarations answers the goals, not the events
 //   - consumer: DenialLedger.Query/Count and GoalRegistry.List are the faces a reader of the recovered process asks
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGovernanceCountAndQueryStateTheirBoundary(t *testing.T) {
 	ctx := context.Background()
 	log := newSliceLog()
@@ -1702,8 +1669,6 @@ func goalIDs(goals []*Goal) []string {
 //   - a declaration whose event or barrier the store refused leaves the effective state on the work that landed: the goal gate rules on what the stream keeps
 //   - a resolution whose event or barrier the store refused leaves the goal it was ruled over in force, so a restart does not read another effective state
 //   - the registry opened over the same store answers the same goals, so the retry and the stream agree on the work the gate rules on
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
 func TestGoalWriteFailureDoesNotChangeEffectiveState(t *testing.T) {
 	ctx := context.Background()
 	for _, held := range []struct {

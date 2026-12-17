@@ -20,9 +20,6 @@ func Steps() {}
 // Points at a change artifact: openspec/changes/foo/design.md
 func Artifact() {}
 
-// Cites docs path without index form: see docs/wiki/agent/agent-architecture.md
-func BareCitation() {}
-
 func Undocumented() {}
 
 type UndocumentedType struct{}

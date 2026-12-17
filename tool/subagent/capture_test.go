@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 package subagent
 
 import (
@@ -27,7 +26,6 @@ import (
 // - the turn seals the capture, so the attempts and their request evidence land in the record file and the writer-confirmed manifest reads back complete
 // - the attempt and snapshot accounts reconcile with the calls the worker model actually served
 // - both provider shapes enter the same account: an iterating model and a channel-only model
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestWorkerCallsEnterTrajectory(t *testing.T) {
 	t.Run("an iterating worker model", func(t *testing.T) {
 		requireWorkerCallsEnterTrajectory(t, &scriptedWorker{name: "model-worker"})
@@ -120,7 +118,6 @@ func requireWorkerCallsEnterTrajectory(t *testing.T, provider workerProvider) {
 // TestNoCaptureZeroRecords pins the uncaptured worker path:
 // - a builder beside no capture runs the delegated turn as it stands and reports its settled terminal
 // - the capture present beside the run fixes no snapshot, admits no record and leaves no seal
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestNoCaptureZeroRecords(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

@@ -24,8 +24,6 @@ import (
 // - the context summary is Refs beside the natural-language request;
 // - the deliverable stays the natural-language request's own outcome;
 // - the acceptance criteria are Constraints.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 type HandoffEnvelope struct {
 	// Intent is the task the delegated turn exists to serve.
 	Intent string `json:"intent"`

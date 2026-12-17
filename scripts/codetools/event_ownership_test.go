@@ -15,7 +15,6 @@ import (
 const fixtureModule = "fixture.local/gate"
 
 // TestEventOwnership pins the frozen ownership gate against the mirrored fixture.
-// 契约: docs/OPERATION.md#event-gates
 func TestEventOwnership(t *testing.T) {
 	t.Run("positive_legal_assembly_passes", func(t *testing.T) {
 		fixture := newOwnershipFixture(t, baseFixtureFiles(), nil)

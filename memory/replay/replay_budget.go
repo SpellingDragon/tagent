@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-//
 // Budget assembly of one projection.
 //
 // A projection keeps the canonical text of every fact it holds and nothing about
@@ -60,8 +58,6 @@ var (
 	ErrBudgetInvalid = errors.New("memory: budget assembly needs a positive token budget")
 )
 
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
-//
 // ReplayProjection is the replayable projection: the ordered model view of one
 // fact chain. A cold start replays a chain into it and an assembly reads a
 // request from it.

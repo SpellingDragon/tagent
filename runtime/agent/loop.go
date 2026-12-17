@@ -59,8 +59,6 @@ type FactCommit func(evt event.Event) (event.EventID, error)
 // The redline list (2 rules):
 // MUST land the fact under the range the caller states, deriving none from the address it carries.
 // MUST report a refused commit beside no identity, so the caller decides what a fact that never landed means.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
 type FactCommitScoped func(evt event.Event, scope durable.Scope) (event.EventID, error)
 
 // FactPipelines assembles the ordered plugin pipeline of one agent, so the
@@ -190,7 +188,6 @@ type Turn struct {
 // - A decision borrows the binding generation effective when it starts executing and keeps that handle until the work it set in motion has ended, while a publication during the decision never changes the generation it runs with.
 // - A settled task notification backflows to the invocation that issued the call and drives that invocation's next decision, which borrows the generation effective at its own start — never one chosen in advance.
 // - The watchdog budget of a drive is read at the boundary between its rounds: the round that boundary finds the budget spent is the closing round, and the drive ends when that round returns. The budget is the one the drive's own agent declares, and the loop's default while that agent declares none.
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 type Loop struct {
 	borrow   state.Borrow
 	slots    *state.Occupancy

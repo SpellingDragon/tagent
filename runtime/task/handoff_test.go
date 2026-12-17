@@ -13,7 +13,6 @@ import (
 // - positive: HandoffOf answers the link a finished task committed before the cut, equal to the live registry's answer
 // - a finished task no handoff moved answers ErrNoHandoff rather than an unknown task
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRestartHandoffOfReadsASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)
@@ -60,7 +59,6 @@ func TestRestartHandoffOfReadsASettledTaskFromItsChain(t *testing.T) {
 // - positive: IssueNotice answers a finished task the checkpoint never stated, continuing the sequence its chain carries
 // - the envelope freezes the routing the declaration named, resolved from the record read back
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestRestartIssueNoticeServesASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)

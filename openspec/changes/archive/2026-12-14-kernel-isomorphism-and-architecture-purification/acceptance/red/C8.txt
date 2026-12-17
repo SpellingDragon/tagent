@@ -1,9 +1,0 @@
-=== RUN   TestAllHostGoModsAlignOnIdenticalTrpcForkVersion
-    gomod_alignment_anchor_test.go:119: host go.mod alignment failed: examples/cli-host/go.mod effective trpc.group/trpc-go/trpc-agent-go version = "v1.11.2-tagent.2", want root "v1.11.2-tagent.3"
---- FAIL: TestAllHostGoModsAlignOnIdenticalTrpcForkVersion (0.00s)
-=== RUN   TestGoModAlignmentRejectsVersionDriftAcrossHostModules
-    gomod_alignment_anchor_test.go:134: repository host go.mod files exhibit version drift: examples/cli-host/go.mod effective trpc.group/trpc-go/trpc-agent-go version = "v1.11.2-tagent.2", want root "v1.11.2-tagent.3"
---- FAIL: TestGoModAlignmentRejectsVersionDriftAcrossHostModules (0.00s)
-FAIL
-FAIL	github.com/SpellingDragon/tagent/assembly	0.371s
-FAIL

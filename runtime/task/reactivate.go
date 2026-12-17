@@ -9,8 +9,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
-//
 // ErrReactivationFailed reports a reactivation refused for a failed task. A
 // failed task is re-entered by relaunching it under a fresh identity: its
 // terminal fact is kept, and re-entering the same task in place would overwrite

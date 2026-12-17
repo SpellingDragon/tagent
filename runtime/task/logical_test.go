@@ -42,7 +42,6 @@ const logicalMargin = 10 * time.Second
 // - a task holding a terminal fact carries no logical status, and a record carrying no movement stamp is read as moving
 // - reading the logical status of a task moves no status of it and stores no fact
 // - a suspected or timed out task is marked only: its status, facts and obligations stay as they stand, and no termination is requested
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestLogicalStatusRecognition(t *testing.T) {
 	ctx := context.Background()
 
@@ -214,7 +213,6 @@ func TestLogicalStatusRecognition(t *testing.T) {
 // - a task read under a logical status it already reported is not reported again
 // - a task whose logical status moves is reported once more, carrying the statuses either side of the change
 // - a task holding a terminal fact is never reported, and the report is ordered by task identity
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestWatchReportsEachLogicalChangeOnce(t *testing.T) {
 	ctx := context.Background()
 	registry := logicalRegistry(logicalThresholds).registry
@@ -247,7 +245,6 @@ func TestWatchReportsEachLogicalChangeOnce(t *testing.T) {
 // - the empty name and the default name both select the default policy
 // - every declared name selects a threshold set whose silences are read in the declared order
 // - a name outside the table is reported as unknown rather than read as the default
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestPolicyNamed(t *testing.T) {
 	for _, name := range []string{"", PolicyDefault} {
 		got, ok := PolicyNamed(name)
@@ -274,7 +271,6 @@ func TestPolicyNamed(t *testing.T) {
 // TestObligationsReportTheLogicalStatus pins the report face the silence of a task is read through.
 // - the obligation report carries the logical status the task is read under at the instant of the report
 // - a task that just moved is reported as unclassified
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestObligationsReportTheLogicalStatus(t *testing.T) {
 	ctx := context.Background()
 	registry := logicalRegistry(Policy{WatchAfter: time.Nanosecond}).registry
@@ -298,7 +294,6 @@ func TestObligationsReportTheLogicalStatus(t *testing.T) {
 // - positive: Logical answers a finished task the checkpoint never stated, classified by the terminal outcome it holds
 // - the terminal outcome carries no silence even at an instant past every threshold of the policy
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestRestartLogicalReadsASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)

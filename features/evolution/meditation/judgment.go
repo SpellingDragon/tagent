@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // The meditation domain's own judgments over the facts it consumes: the
 // freshness judgment that reads one observed fact and the delivery judgment
 // that reads one fired reflection's input. A fact carries its trigger-source

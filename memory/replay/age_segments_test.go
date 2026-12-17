@@ -87,8 +87,6 @@ func processDetail(entries []ProjectionEntry) int {
 //   - the recent window reads L0, the next window L1, the window after it L2 and everything older L3
 //   - a plan naming no window reads the two-segment default
 //   - the levels map onto the three bands: L0 new, L1 and L2 mid, L3 old
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestAgeLevelReadsTheSharedRule(t *testing.T) {
 	cases := []struct {
 		age      int
@@ -168,8 +166,6 @@ func testSegmentsCloseAtAgentOutput(t *testing.T) {
 }
 
 // TestSegmentsCloseByConsumptionRelation pins the relation a segment closes on.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestSegmentsCloseByConsumptionRelation(t *testing.T) {
 	input := func(key string) ProjectionEntry {
 		return ProjectionEntry{
@@ -1275,8 +1271,6 @@ func foldOnce(t *testing.T, projection *ReplayProjection, plan AgeFoldPlan) []Fo
 // - 钉住底线：任意回合数之后，投影里恰好一条 history summary，其行数不超过该次折叠吃掉的条目数；被摘要吃掉的原条目身份全部出现在产品的 Covered 里，原文按 key 仍可从链上读回。
 // - 收敛形态：站在投影里的摘要再参与一次折叠时只贡献一条按键引用行，摘要不随折叠次数增行。
 // - 取数面：PlanByAge（生产判据）＋ ApplyProducts（生产执行）之后的投影本身。
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestSymptomAnchorCompressionStaysBounded(t *testing.T) {
 	plan := AgeFoldPlan{KeepRecent: DefaultAgeKeepRecent, VolumeThreshold: 600}
 	projection := NewReplayProjection()
@@ -1403,8 +1397,6 @@ func summaryGrown(projection *ReplayProjection, products []FoldProduct) string {
 // - that turn's input and output stay whole around the product, so the newest material keeps its own text
 // - the standing summary keeps the text it holds: it is neither re-carried nor widened by the turn beside it
 // - 症状：摘要滚入首个 turn 段，该段因持有折叠产物被判最老带，turn 自有过程细节未经中段骨架折叠即进摘要
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestGlobalSummaryStandsApartFromTheRecentTurn(t *testing.T) {
 	ctx := context.Background()
 	standing := ProjectionEntry{
@@ -1501,8 +1493,6 @@ func TestGlobalSummaryStandsApartFromTheRecentTurn(t *testing.T) {
 // - 晋升节奏：摘要自成一后才折它后面离开窗口的 turn（中段骨架），最老带把该摘要连同那些骨架折进下一份摘要的那一轮才诞生新摘要。
 // - 收敛（r49 裁定）：世代递推下第一次折叠把材料晋一级、第二次再晋一级，故 fold² 不必等于 fold¹；不变量是迭代终有稳定不动点——某轮起产出零产品、投影逐字不变，且摘要行数全程不超它覆盖的条目数。
 // - 取数面：PlanByAge ＋ ApplyProducts 之后的投影本身。
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestSymptomAnchorCompressionConverges(t *testing.T) {
 	const standingText = "旧回合的一行摘要。"
 	plan := AgeFoldPlan{KeepRecent: 1, VolumeThreshold: 600}

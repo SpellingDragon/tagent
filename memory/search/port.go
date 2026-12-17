@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
-//
 // Package search is the retrieval port of the memory side: it names the
 // authorized scope a recall query may read in, returns the reference set a
 // query hit, and fuses the vector leg and the keyword leg into that one set.

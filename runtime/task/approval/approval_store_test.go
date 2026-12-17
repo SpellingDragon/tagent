@@ -28,8 +28,6 @@ const approvalRaceRounds = 64
 // - a ruling filed beside a registration never fails the registration it races
 // - the request file a registration names still stands after the ruling landed
 // - the file carries the ruling the manager answers for that identity
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalRulingBesideItsRequestKeepsTheFile(t *testing.T) {
 	ctx := context.Background()
 	for round := 0; round < approvalRaceRounds; round++ {
@@ -133,8 +131,6 @@ func requestRecordOf(t *testing.T, store *factStore, asked string) (approvalRequ
 //   - positive: a book that opened a request file at construction binds the durable face the same registration wrote, and answers the one hold both name
 //   - negative: the bind arms the request-record write leg, so the identity a registration answers with lands in the store beside its facts
 //   - consumer: NewApprovalManager over a directory is the book a composition wires, and BindAttention is the boot seam that hands it the tier's fact log
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestUnseatedBookBindsAfterItsDirectoryFold(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -193,8 +189,6 @@ func TestUnseatedBookBindsAfterItsDirectoryFold(t *testing.T) {
 //   - positive: a ruled request file restored at construction binds the durable face the same ruling wrote, and reads the same ruling back
 //   - negative: the ruling stands before the bind, so the agreement the bind needs is the one the file and the fact share, not an empty chain
 //   - consumer: NewApprovalManager over a directory beside BindAttention is the book a mounted composition boots, and Lookup reads its ruling
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestUnseatedBookBindsARuledRequestFromItsFile(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -235,8 +229,6 @@ func TestUnseatedBookBindsARuledRequestFromItsFile(t *testing.T) {
 //   - positive: a seated book answers no hold before its bind, though the request file stands on disk
 //   - negative: the same book answers that hold once the bind folds the fact its registration wrote, so the empty read is the seat and not a missing file
 //   - consumer: WithApprovalSeat is the option the host passes for the book the governance state holds, and BindAttention is the only fold it runs
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestSeatedBookBindsBeforeItReadsTheDirectory(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -268,8 +260,6 @@ func TestSeatedBookBindsBeforeItReadsTheDirectory(t *testing.T) {
 //   - positive: a bound book states and keeps the obligations still open however many requests it settled
 //   - negative: the fixture grows the history it measures, so the constant resident set is a bounded book and not an empty store
 //   - consumer: ApprovalManager.Lookup is the read the production gate rules a critical call through, and Decide the approver's answers
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestSettledApprovalsStayReadableWithoutResidentEvidence(t *testing.T) {
 	ctx := context.Background()
 	nowMs := time.Now().UnixMilli()
@@ -500,8 +490,6 @@ func (s *approvalWriteSeam) armUnconfirmedBarrier(sync int) {
 //   - a question write or barrier the store refused leaves the pair unruled, so the gate that reads it approves nothing
 //   - an answer write or barrier the store refused leaves the chain holding no answer, so the pair the gate reads stands unruled until the ruling lands
 //   - a ruling that landed afterwards is read back by a book opened over the same store, so the retry and the chain answer one status for one pair
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalWriteFailureDoesNotGrantPermission(t *testing.T) {
 	ctx := context.Background()
 	args := []byte(`{"cmd":"deploy"}`)
@@ -570,8 +558,6 @@ func TestApprovalWriteFailureDoesNotGrantPermission(t *testing.T) {
 //   - the restarted book, restored from that cut, answers the parked call as a hold rather than as no request at all
 //   - the armed leg is the next write of the ruling, so the fixture refuses the answer and never the two writes the registration already made
 //   - consumer: Request, Decide, SnapshotEvidence, RestoreEvidence, Pending and Lookup, driven by the gate and the boot seat, never a helper
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestSymptomAnchorFailedRulingKeepsTheHold(t *testing.T) {
 	ctx := context.Background()
 	const identity = "symptom-anchor-hold"
@@ -626,8 +612,6 @@ func TestSymptomAnchorFailedRulingKeepsTheHold(t *testing.T) {
 //   - a barrier that completed the write and answered no acknowledgement is the ruling the person stated, read back by identity
 //   - so an uncertain write answers the fact the chain holds, never no request at all and never the failing call's guess
 //   - consumer: Request, Decide, Pending, SnapshotEvidence and Lookup, the gate and the cut the boot runs, never a helper
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalUncertainRulingIsNotReportedAsAbsent(t *testing.T) {
 	const identity = "uncertain-ruling"
 	args := []byte(`{"cmd":"deploy"}`)
@@ -693,8 +677,6 @@ func TestApprovalUncertainRulingIsNotReportedAsAbsent(t *testing.T) {
 // TestPendingAndLookupOrderTiesByIdentity pins the order of one millisecond's holds.
 //   - two holds registered inside one millisecond answer Pending in identity order, whatever order they were registered in
 //   - a cut stating two requests of one pair inside one millisecond answers the pair lookup by the smaller identity, the rule the chain lookup states
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestPendingAndLookupOrderTiesByIdentity(t *testing.T) {
 	ctx := context.Background()
 	frozen := time.UnixMilli(1_700_000_000_000)

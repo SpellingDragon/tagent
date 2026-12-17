@@ -22,8 +22,6 @@ var ErrToolMisplaced = errors.New("tagent: a meditation tool is granted to the w
 // DefaultInterval is the tick cadence of a declaration that names none.
 const DefaultInterval = 30 * time.Minute
 
-// 契约: docs/adr/0004-feature-mounting-is-a-plugin-registry.md
-//
 // Plan is the one reflection section a document enables: the observing agent,
 // the loop session, the cadence and floor, the static prompt, the observed and
 // read namespaces, the declared delivery targets and the anchor record the

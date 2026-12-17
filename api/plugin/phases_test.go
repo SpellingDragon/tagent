@@ -162,7 +162,6 @@ func invariantIndex(index int) *int { return &index }
 // - an element reporting a port outside the closed table is refused by name
 // - an element reporting a port it does not implement is refused by name
 // - the order inside one port is the order the elements were declared in
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestPipelineRegistrationInvariants(t *testing.T) {
 	t.Run("every element is dispatched into the face set of the port it reports", func(t *testing.T) {
 		var order []string
@@ -261,7 +260,6 @@ func TestPipelineRegistrationInvariants(t *testing.T) {
 // - a transform that answers an error refuses the whole pass before any later face runs
 // - a transform that moves the call identity is refused by name
 // - the pass reports the strongest grade its risk faces rendered and leaves an empty grade empty
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestBeforePassInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -407,7 +405,6 @@ func TestBeforePassInvariants(t *testing.T) {
 // - the pass still presents the fact after an earlier observation failed
 // - several presenters answer the one fact with a view each, in declared order
 // - every view names its producer beside the fact it was rendered from, so the products stay traceable
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestAfterPassInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -549,7 +546,6 @@ func TestAfterPassInvariants(t *testing.T) {
 // - a name declared twice is refused by name, because a product's name must trace back to the one element that wrote it
 // - a multi-plugin chain answers one Presentation per fact, and that Presentation carries one view per presenter
 // - every view names its producer beside the fact it was rendered from, so each product stays traceable
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestPipelineCompositionContracts(t *testing.T) {
 	ctx := context.Background()
 
@@ -649,7 +645,6 @@ func TestPipelineCompositionContracts(t *testing.T) {
 // - a pipeline carrying no compress face answers nil and refuses nothing
 // - an element reporting the compress port without its face is refused by name
 // - a port past the declared table is refused by name, so the two further ports open no boundary
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestCompressTriggerPassInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -741,7 +736,6 @@ func TestCompressTriggerPassInvariants(t *testing.T) {
 // - a face that refuses refuses the assembly by name instead of carrying a block it could not render
 // - a pipeline carrying no environment face answers no block
 // - an element reporting the environment port without its face is refused by name
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestEnvironmentInjectPassInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -938,7 +932,6 @@ func watchFaceLog(tb testing.TB, logger trpclog.Logger) {
 // - the two dispatch passes render one line per executed face, carrying the request and the agent they were dispatched for
 // - the face lines write nothing at INFO, so the bounded stream stays with turn boundaries and model requests
 // - a logger that fails does not refuse a pass or drop a presentation
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestFaceObservation(t *testing.T) {
 	ctx := context.Background()
 

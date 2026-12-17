@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
-//
 // Original references and the read scope that authorizes them: one reference
 // names one stored original together with the metadata that scopes it, and the
 // scoped read face serves only the references registered inside the scope the

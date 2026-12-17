@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package approval
 
 import (
@@ -95,8 +94,6 @@ func (s *factStore) Sync(context.Context) error { return nil }
 //   - positive: a question and the answer it was ruled with are stored, and a book opened beside the same store answers the same presence and the same ruling
 //   - negative: an unwritable store reports the refusal to the caller that filed the fact instead of reporting it as durable
 //   - consumer: BindAttention is the seam the composition hands the durable face through
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestAttentionChainOutlivesTheProcess(t *testing.T) {
 	ctx := context.Background()
 	store := newFactStore()
@@ -157,8 +154,6 @@ func TestAttentionChainOutlivesTheProcess(t *testing.T) {
 //   - positive: the stored question is folded when its body states the fact its key names
 //   - negative: a body naming another fact is refused by name instead of landing as that key
 //   - consumer: foldAttentionFacts is the read BindAttention runs
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestAttentionChainRefusesAStoredBodyOfAnotherFact(t *testing.T) {
 	ctx := context.Background()
 	store := newFactStore()
@@ -202,8 +197,6 @@ func TestAttentionChainRefusesAStoredBodyOfAnotherFact(t *testing.T) {
 //   - positive: the identity a registration answered with is seated from the store alone, beside no stated cut
 //   - negative: a record storing another identity than its key names is refused by name instead of seated under that key
 //   - consumer: BindAttention folds the records through the same durable face the facts use
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestRequestRecordKeepsTheIdentityItsKeyNames(t *testing.T) {
 	ctx := context.Background()
 	store := newFactStore()
@@ -259,8 +252,6 @@ func TestRequestRecordKeepsTheIdentityItsKeyNames(t *testing.T) {
 //   - negative: a face refusing the hold's own answer key is refused by name, and the hold still stands after the refusal
 //   - negative: the same gate reading no request would mint one the approver never saw, so the store must keep its two records
 //   - consumer: BindAttention is the read the production boot runs after the restore, and Lookup the read the gate takes before it mints
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalHistoryReadFailureDoesNotMintANewRequest(t *testing.T) {
 	ctx := context.Background()
 	store := newFactStore()
@@ -328,8 +319,6 @@ func TestApprovalHistoryReadFailureDoesNotMintANewRequest(t *testing.T) {
 //   - negative: the same bind over a history twice as long costs the same reads, decodes and residents
 //   - negative: a book beside no stated cut decodes the whole stream, so the flat read is the cut's and not a store this test cannot see
 //   - consumer: BindAttention is the boot read the governance seat runs, and Lookup the gate read the settled history answers by identity
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestAttentionBindReadsTheObligationsNotTheHistory(t *testing.T) {
 	ctx := context.Background()
 	store := newFactStore()

@@ -16,8 +16,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // Delegation is the record of one sub-agent call the agent admitted: the
 // invocation and native call it is associated with, the address the delegated
 // turn runs in, and the progress and terminal the admitted task reports under.
@@ -316,8 +314,6 @@ type delegationEntry struct {
 // The ledger never holds its own lock while it calls the task face or the
 // state owner, and the Observe entry touches neither: a delivery runs while the
 // manager holds its registry, so an observation may only record the fact.
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 type Delegator struct {
 	mu       sync.Mutex
 	tasks    DelegationTasks

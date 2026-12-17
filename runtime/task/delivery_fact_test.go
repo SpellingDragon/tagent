@@ -12,8 +12,6 @@ import (
 //   - the identity is the notification's own, so a retried delivery and a second write face meet the fact the first one landed
 //   - two faces rendering one notification render one fact: the stamps the commit protocol generates beside it move, the fact itself does not
 //   - the rendering states the settle line the notification carries, so a reader that opens a segment on the fact reads what settled
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestDeliveryFactOfIsOneFactForBothWriteFaces(t *testing.T) {
 	notice := Notice{
 		TaskID: "task-delivery-fact", Round: 2, Kind: NoticeSettled, Seq: 0,

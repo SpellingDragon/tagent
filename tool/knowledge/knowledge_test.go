@@ -20,8 +20,6 @@ import (
 // - a deployment wiring both faces gets the three tools in the fixed order
 // - a deployment wiring no skill repository gets no skill tool
 // - a deployment wiring no read root gets no read tool
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestNewSurface(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -82,8 +80,6 @@ func TestNewSurface(t *testing.T) {
 // - an empty query lists the repository in its own order
 // - the page bound defaults and clamps
 // - a surface assembled beside no repository refuses by name
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestSkillSearch(t *testing.T) {
 	ctx := context.Background()
 	surface := knowledgeSurface(t, ctx)
@@ -128,8 +124,6 @@ func TestSkillSearch(t *testing.T) {
 // TestSkillLoad puts one skill's body in context:
 // - the load answers the body of the skill the name selects
 // - a name the repository does not hold is refused
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestSkillLoad(t *testing.T) {
 	ctx := context.Background()
 	load := knowledgeSurface(t, ctx)[SkillLoadToolName]
@@ -150,8 +144,6 @@ func TestSkillLoad(t *testing.T) {
 // TestReadFile reads inside the declared root:
 // - a relative path inside the root answers the file's text
 // - a surface assembled beside no root refuses by name
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestReadFile(t *testing.T) {
 	ctx := context.Background()
 	read := knowledgeSurface(t, ctx)[ReadFileToolName]

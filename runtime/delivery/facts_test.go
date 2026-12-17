@@ -1,4 +1,3 @@
-// 契约: docs/FACT-VOCABULARY.md#families
 package delivery_test
 
 import (

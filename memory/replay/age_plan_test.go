@@ -19,8 +19,6 @@ import (
 // - a plan leaves the entries exactly where they stood
 // - applying the planned products answers the entries one direct fold answers
 // - applying the same products twice changes nothing
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func TestPlanAndApplyAnswerTheFold(t *testing.T) {
 	plan := AgeFoldPlan{KeepRecent: 2, VolumeThreshold: 2048}
 	build := func() []ProjectionEntry {
@@ -158,8 +156,6 @@ func (s capacityState) assertUnchanged(t *testing.T, projection *ReplayProjectio
 // TestFoldCapacityAndCandidateRules pins the two gates of an age fold: the rendered volume and a candidate.
 //
 // - 不动点：折叠每轮把窗口外的材料晋一级，故窗口丢弃的回合摘要完之后投影到达不动点，此后一次判定产出零产品、投影逐字不变。
-//
-// 契约: docs/wiki/memory/memory-architecture.md#overview
 func TestFoldCapacityAndCandidateRules(t *testing.T) {
 	ctx := context.Background()
 
@@ -435,8 +431,6 @@ func (s earlyExitState) assertUnchanged(t *testing.T, projection *ReplayProjecti
 // - inside its threshold a judgment answers from the volume the projection keeps and never reads the material
 // - past the threshold the judgment scans the material and mints the candidates it finds
 // - a judgment inside its threshold writes nothing and mints no product
-//
-// 契约: docs/wiki/agent/event-flow.md#unified-compression
 func TestFoldCapacityEarlyExitDecision(t *testing.T) {
 	ctx := context.Background()
 	entries := append(earlyExitTurn("early-1", 48, 2), earlyExitTurn("early-2", 48, 2)...)
@@ -616,8 +610,6 @@ func foldGoldenJudgment(t *testing.T, projection *ReplayProjection) foldGoldenRe
 // TestFoldPlanGolden pins the segment-age judgment against the recorded plan.
 // - the ladder each segment reads and every product the plan mints are recorded
 // - a change to the rule drifts the golden and fails here
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFoldPlanGolden(t *testing.T) {
 	projection := foldGoldenProjection(t)
 	got := foldGoldenJudgment(t, projection)

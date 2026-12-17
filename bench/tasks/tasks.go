@@ -5,8 +5,6 @@
 // positive/negative example pair per task. Keeping the assets in their own
 // package lets a runner or a training-sample consumer read the set without
 // importing a decode implementation.
-//
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 package tasks
 
 import (

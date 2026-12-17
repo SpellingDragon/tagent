@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#hard-contracts
 package ledger
 
 import (

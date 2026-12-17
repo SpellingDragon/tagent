@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
-//
 // agentsfile reads the markdown form one sub-agent declaration is written in: a
 // fenced YAML frontmatter block over a prompt body.
 package subagent

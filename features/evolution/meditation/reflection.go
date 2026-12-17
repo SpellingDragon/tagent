@@ -12,8 +12,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // ErrReflectionAgentUnnamed reports a reflection assembled without the observing
 // agent's own identity: an observation face cannot be resolved and no loop
 // session can be addressed without it.

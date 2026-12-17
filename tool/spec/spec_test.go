@@ -30,7 +30,6 @@ func (b *recordingBackend) WorkspaceRoot() string { return "recorded-plans" }
 // - the declared name is the name the prompt and the declaration share
 // - the op field is enumerated over every operation of the dispatch set
 // - op alone is required; name, artifact and json are optional
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestToolDeclaresTheClosedSet(t *testing.T) {
 	decl := NewTool(&recordingBackend{}).Declaration()
 	if decl.Name != ToolName {
@@ -76,7 +75,6 @@ const modelFaceDescription = "manage work plans without a shell: one typed opera
 
 // TestDeclarationSpeaksThePlanLanguage pins the frozen model-visible description.
 // - the description is the plan-language text, so an implementation name cannot slip in unnoticed
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestDeclarationSpeaksThePlanLanguage(t *testing.T) {
 	got := NewTool(&recordingBackend{}).Declaration().Description
 	if got != modelFaceDescription {
@@ -85,7 +83,6 @@ func TestDeclarationSpeaksThePlanLanguage(t *testing.T) {
 }
 
 // TestToolDispatchesATypedRequest pins that one call reaches the backend as the typed request its arguments describe.
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestToolDispatchesATypedRequest(t *testing.T) {
 	backend := &recordingBackend{result: Result{Op: OpStatus, ExitCode: 0, OK: true, Output: "ok"}}
 	tool := NewTool(backend)
@@ -106,7 +103,6 @@ func TestToolDispatchesATypedRequest(t *testing.T) {
 // - an operation outside the set is refused by name, and the backend sees nothing
 // - arguments of no declared shape are refused as bad arguments
 // - a tool beside no backend refuses the call as such, and no operation runs
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestToolRefusesTheClosedSetExteriorByName(t *testing.T) {
 	backend := &recordingBackend{}
 	if _, err := NewTool(backend).Call(context.Background(), []byte(`{"op":"rm -rf /"}`)); !errors.Is(err, ErrUnknownOp) {
@@ -124,7 +120,6 @@ func TestToolRefusesTheClosedSetExteriorByName(t *testing.T) {
 }
 
 // TestValidPinsTheDispatchSet pins the dispatch predicate: every declared operation is valid and the empty operation is not.
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestValidPinsTheDispatchSet(t *testing.T) {
 	for _, op := range []Op{OpInit, OpNew, OpStatus, OpValidate, OpArchive, OpInstructions, OpList} {
 		if !Valid(op) {

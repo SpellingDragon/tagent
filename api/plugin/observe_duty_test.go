@@ -50,7 +50,6 @@ func (p *layeredDriver) ObserveCommit(ctx context.Context, id event.EventID) err
 // - one pass answers both duties by their own semantics, in declared order
 // - a driver failure is never a log line alone: the pass answers the gap it leaves
 // - the pass retries nothing and clears nothing a driver owes
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestObserverLayering(t *testing.T) {
 	ctx := context.Background()
 

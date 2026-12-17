@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // The journal is the localfile tier's persistent unit: one append-only file of
 // frames, each carrying the length of its payload and a CRC32C of that payload.
 // A frame that is fully present and matches its checksum is a committed record.

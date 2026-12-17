@@ -7,8 +7,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
-//
 // CancelReceipt is the control receipt of one cancellation request. It reports the
 // request and nothing more: the task ends when the executor reports an actual stop
 // through StopEvidence, so the receipt is never read as termination.

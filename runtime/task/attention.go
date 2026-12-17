@@ -1,5 +1,3 @@
-// 契约: docs/wiki/event/event-architecture.md#fact-identity
-//
 // The attention face: one question put to a target thread or person, the answer
 // it is ruled with, and the clearance that removes it, each kept as a fact on
 // the chain instead of in a store of its own. The face offers two methods — a
@@ -145,8 +143,6 @@ type AttentionFact struct {
 // FactKey returns the fact's stable identity: the role it plays hashed beside
 // the question identity it names, so a repeated filing of one role answers the
 // key already on the chain.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func (f AttentionFact) FactKey() string {
 	sum := sha256.Sum256([]byte(f.Type + "\x00" + f.identity()))
 	return attentionKeyPrefix + hex.EncodeToString(sum[:8])

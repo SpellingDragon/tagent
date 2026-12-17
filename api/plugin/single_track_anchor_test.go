@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 package plugin
 
 import (

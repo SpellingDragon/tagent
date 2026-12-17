@@ -280,8 +280,6 @@ type segmentIndexCarried struct {
 // entries. No window meta is held:
 // the {pid}:meta:{window} key a window is filed under is the record, and the one
 // commit that reads it reads that key.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 type FileSegmentStore struct {
 	mu sync.Mutex
 	kv AtomicStore
@@ -1057,8 +1055,6 @@ func planBatch(owner durable.Scope, plans ...*segmentEventPlan) (Batch, error) {
 //   - A fact the store already holds stays the fact it is: no key moves, no sequence slot is taken and the window meta is not refreshed
 //   - A refusal the engine decides before writing is reported as the refusal it is, never as an uncertain outcome the caller would re-read: the seam states that a commit returning an error published no part of its batch, so only ErrCommitUncertain leaves the caller a read to make, and every other failure names a fact that landed no key
 //   - An uncertain outcome publishes nothing to either store's in-process state, because that view answers absence beside a batch that landed whole
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func CommitFact(ctx context.Context, tier *Tier, fact FactCommit) (FactCommitOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return FactRefused, err
@@ -1819,8 +1815,6 @@ func (s *FileSegmentStore) Close() error {
 // meta the window was last committed under is the record of the chain under
 // {pid}:meta:{window}, read here and nowhere else, so the store holds no window
 // table that a window count could grow.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func (s *FileSegmentStore) nextWindowMetaInScope(ctx context.Context, scope durable.Scope, rec SegmentRecord) (*storedWindowMeta, error) {
 	meta := &storedWindowMeta{PartitionID: rec.PartitionID, WindowTS: rec.WindowTS, MinTime: rec.EventTime, MaxTime: rec.EventTime}
 	key := windowMetaKey(rec.PartitionID, rec.WindowTS)

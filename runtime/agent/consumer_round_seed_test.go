@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#trace-anchor
 package agent
 
 import (
@@ -12,8 +11,6 @@ import (
 //   - the chain carries a closed segment under #c1 beside the final_round.request of that range
 //   - positive: the first segment of the restarted process mints #c2, so the range the chain already used is never reused
 //   - negative: the judgment of #c1 closes nothing of the new segment, so the round the restart runs is the ordinary one
-//
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestRestartContinuesTheRoundCounter(t *testing.T) {
 	before := newResidentInstanceRig(t)
 	addr := before.otherAddress()

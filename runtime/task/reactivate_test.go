@@ -18,7 +18,6 @@ import (
 // - each settlement of one task may be re-entered, and every round keeps its own fact
 // - a failed task, a cancelled task and a task whose round is still in flight are each refused by name
 // - two reactivations racing on one settled task commit one round: the first wins and the second is refused by name
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestTaskReactivation(t *testing.T) {
 	ctx := context.Background()
 
@@ -229,7 +228,6 @@ var reentryStart = time.Date(2026, time.March, 1, 9, 0, 0, 0, time.UTC)
 // - the deadline moves with the round rather than being dropped: the re-entered task expires again a time to live after the re-entry
 // - a read-only peek of the task refreshes nothing: peeks past the deadline read the expiry and extend no deadline
 // - a peek writes no anchor, so the instant just inside the deadline still reads the round as live
-// 契约: docs/wiki/agent/task-lifecycle.md#ttl-reclaim
 func TestInteractiveReentryTTL(t *testing.T) {
 	ctx := context.Background()
 
@@ -284,7 +282,6 @@ func TestInteractiveReentryTTL(t *testing.T) {
 // - the obligation the reactivation opened is withdrawn with it, so a task put back owes nothing of the round it never ran
 // - the task is re-entrant afterwards: the next reactivation opens a round of its own, so no round is left hanging
 // - a rollback naming another round, and one naming a task that holds no round at all, are each refused by name and move nothing
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestTaskReactivationRollback(t *testing.T) {
 	ctx := context.Background()
 
@@ -394,8 +391,6 @@ func reactivationRollbackFact(commit *MemoryCommit, taskID event.TaskID, round i
 //   - positive: Reentrant reads the settled task back from its chain and admits the re-entry
 //   - positive: Reactivate opens the next round of that same identity from the chain
 //   - negative: an identity no chain holds answers ErrTaskNotFound from both faces
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestRestartReentryReadASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)

@@ -1,8 +1,6 @@
-// 契约: docs/comment-gate-tooling.md#ratchet-scope
 package main
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,107 +46,10 @@ func TestEachRuleFires(t *testing.T) {
 	got := rulesIn(t, "scripts/comment_policy/testdata/violations.go")
 	for _, rule := range []string{
 		"audit-marker", "rationale", "mechanism-narrative",
-		"process-artifact-ref", "unindexed-path-ref", "missing-symbol-doc", "free-standing",
+		"process-artifact-ref", "missing-symbol-doc", "free-standing",
 	} {
 		require.GreaterOrEqualf(t, got[rule], 1, "rule %s did not fire: %v", rule, got)
 	}
-}
-
-// TestIndexRulesAcceptLiveTargetAndRejectDeadOrProcessPaths pins both directions of the documentation-index rule.
-func TestIndexRulesAcceptLiveTargetAndRejectDeadOrProcessPaths(t *testing.T) {
-	chdirToRepoRoot(t)
-	dir := t.TempDir()
-	for name, body := range map[string]string{
-		"live.go":      "// Package p holds one index.\npackage p\n\n// P is documented.\n//\n// 契约: docs/wiki/README.md\nfunc P() {}\n",
-		"dead.go":      "// Package p holds one dead index.\npackage p\n\n// P is documented.\n//\n// 契约: docs/wiki/nope-missing.md\nfunc P() {}\n",
-		"process.go":   "// Package p points at process artifacts.\npackage p\n\n// P refers to openspec/changes/foo/tasks.md.\nfunc P() {}\n",
-		"outside.go":   "// Package p indexes outside the allowed roots.\npackage p\n\n// P is documented.\n//\n// 契约: README.md\nfunc P() {}\n",
-		"specdir.go":   "// Package p indexes a requirements file, which is not a legal index target.\npackage p\n\n// P is documented.\n//\n// 契约: openspec/specs/code-documentation/spec.md\nfunc P() {}\n",
-		"directive.go": "// Package p is exempt.\npackage p\n\n//go:build ignore\n\n// P is documented.\nfunc P() {}\n",
-		"todo.go":      "// Package p carries a todo.\npackage p\n\n// P is documented.\n//\n// TODO(maintainer): widen the unit test for negative size.\nfunc P() {}\n",
-		"testfile.go":  "// Package p is a test-like file.\npackage p\n\n// P is documented.\nfunc P() {}\n",
-	} {
-		path := dir + "/" + name
-		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
-	}
-	cases := []struct {
-		file     string
-		wantRule string
-		wantNone string
-	}{
-		{file: "live.go", wantNone: "index-target-missing"},
-		{file: "dead.go", wantRule: "index-target-missing"},
-		{file: "process.go", wantRule: "process-artifact-ref"},
-		{file: "outside.go", wantRule: "index-root"},
-		{file: "specdir.go", wantRule: "index-root"},
-		{file: "directive.go", wantNone: "free-standing"},
-		{file: "todo.go", wantNone: "free-standing"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.file, func(t *testing.T) {
-			got := rulesIn(t, dir+"/"+tc.file)
-			if tc.wantRule != "" {
-				require.GreaterOrEqualf(t, got[tc.wantRule], 1, "expected %s in %v", tc.wantRule, got)
-			}
-			if tc.wantNone != "" {
-				require.Zerof(t, got[tc.wantNone], "unexpected %s in %v", tc.wantNone, got)
-			}
-		})
-	}
-}
-
-// TestTestFileMustDeclareResponsibility pins the layout rule a consolidation batch relies on: a test file names the production responsibility it covers.
-func TestTestFileMustDeclareResponsibility(t *testing.T) {
-	chdirToRepoRoot(t)
-	dir := t.TempDir()
-	bare := dir + "/bare_test.go"
-	require.NoError(t, os.WriteFile(bare, []byte("// Package p tests things.\npackage p\n\nimport \"testing\"\n\n// TestA verifies one contract.\nfunc TestA(t *testing.T) {}\n"), 0o644))
-	require.GreaterOrEqual(t, rulesIn(t, bare)["missing-test-responsibility"], 1)
-
-	indexed := dir + "/declared_test.go"
-	require.NoError(t, os.WriteFile(indexed, []byte("// Package p tests things.\npackage p\n\nimport \"testing\"\n\n// TestA verifies one contract.\n//\n// 契约: docs/wiki/README.md\nfunc TestA(t *testing.T) {}\n"), 0o644))
-	require.Equal(t, 0, rulesIn(t, indexed)["missing-test-responsibility"])
-}
-
-// TestRatchetBlocksIncreasesAndAllowsKnownCounts pins the direction of the ratchet.
-// - An increase is always a failure, a known level passes, and a decrease is reported so the baseline can be lowered rather than silently drifting.
-func TestRatchetBlocksIncreasesAndAllowsKnownCounts(t *testing.T) {
-	base := map[string]int{"free-standing": 2}
-
-	reg, imp := compareRatchet(map[string]int{"free-standing": 2}, base)
-	require.Zero(t, reg, "matching the recorded level must pass")
-	require.Zero(t, imp)
-
-	reg, imp = compareRatchet(map[string]int{"free-standing": 3}, base)
-	require.Equal(t, 1, reg, "one new violation must be a regression")
-	require.Zero(t, imp)
-
-	reg, imp = compareRatchet(map[string]int{"free-standing": 1}, base)
-	require.Zero(t, reg)
-	require.Equal(t, 1, imp, "a lowered slot must be visible so the baseline can follow")
-
-	reg, _ = compareRatchet(map[string]int{"rationale": 1}, base)
-	require.Equal(t, 1, reg, "an unrecorded rule must count from zero")
-}
-
-// TestBaselineRoundTrip guards the hand-rolled writer: unreadable JSON would turn every CI run into a hard error or, worse, an empty baseline.
-func TestBaselineRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "baseline.json")
-	counts := map[string]int{
-		"free-standing":      7,
-		"missing-symbol-doc": 1,
-		"unindexed-path-ref": 12,
-	}
-	dirs := []string{".", "examples/wechat-bot"}
-	require.NoError(t, writeBaseline(path, counts, dirs, false))
-	got, err := readBaseline(path)
-	require.NoError(t, err)
-	require.Equal(t, counts, got.Counts)
-	require.Equal(t, dirs, got.Dirs)
-
-	raw, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Contains(t, string(raw), "A batch may only LOWER")
 }
 
 func TestPackageDocIsPerPackageNotPerFile(t *testing.T) {
@@ -184,15 +85,6 @@ func countRule(fs2 []finding, rule string) int {
 	return n
 }
 
-// TestDocPathRefIgnoresRuntimeAssetNames pins the boundary of the path-reference rule: a prompt asset file named in prose is data, not a citation.
-// - Only path-shaped documentation references must use the index form; runtime asset names inside a sentence stay free.
-func TestDocPathRefIgnoresRuntimeAssetNames(t *testing.T) {
-	require.False(t, docPathRef.MatchString(`// Prompt loading: overrides PromptDir + "recall_agent.md" if set`),
-		"runtime asset names must not be treated as doc citations")
-	require.True(t, docPathRef.MatchString(`// see docs/wiki/tool/tool-architecture.md for details`),
-		"path-shaped documentation references must still be caught")
-}
-
 // TestDeclaredNameIsNotItselfResidue pins the precision of the content rules: a declared identifier may legitimately contain a residue word.
 // - Quoting that identifier at the head of its own doc comment must not be reported.
 // - Residue narration in the prose around it still is: the rule targets narration, not which characters appear inside a Go identifier.
@@ -203,9 +95,7 @@ func TestDeclaredNameIsNotItselfResidue(t *testing.T) {
 	named := dir + "/named_test.go"
 	require.NoError(t, os.WriteFile(named, []byte(
 		"package p\n\nimport \"testing\"\n\n"+
-			"// TestQueryEvents_LegacyWideSegmentNeverPruned 钉住 压实后的宽窗口段不被剪枝。\n//\n"+
-			"// 契约: docs/wiki/README.md\n"+
-			"func TestQueryEvents_LegacyWideSegmentNeverPruned(t *testing.T) {}\n"), 0o644))
+			"// TestQueryEvents_LegacyWideSegmentNeverPruned 钉住 压实后的宽窗口段不被剪枝。\nfunc TestQueryEvents_LegacyWideSegmentNeverPruned(t *testing.T) {}\n"), 0o644))
 	require.Equal(t, 0, rulesIn(t, named)["audit-marker"],
 		"the declared identifier's own name must not count as change residue")
 
@@ -354,8 +244,8 @@ func TestDocMustStartWithDeclaredName(t *testing.T) {
 // TestTestFileDocIsOneIntentLinePlusIndex pins that a test doc slot holds exactly one intent line plus the index.
 // - Argument and pitfall narration belongs in assertion messages or in the wiki, not in the doc slot.
 func TestTestFileDocIsOneIntentLinePlusIndex(t *testing.T) {
-	ok := "package p\n\nimport \"testing\"\n\n// TestX 验证契约甲。\n//\n// 契约: docs/wiki/a.md\nfunc TestX(t *testing.T) {}\n"
-	bad := "package p\n\nimport \"testing\"\n\n// TestX 验证契约甲：\n// 没有这条就会形同虚设，因为某机制如何如何。\n//\n// 契约: docs/wiki/a.md\nfunc TestX(t *testing.T) {}\n"
+	ok := "package p\n\nimport \"testing\"\n\n// TestX 验证契约甲。\nfunc TestX(t *testing.T) {}\n"
+	bad := "package p\n\nimport \"testing\"\n\n// TestX 验证契约甲：\n// 没有这条就会形同虚设，因为某机制如何如何。\nfunc TestX(t *testing.T) {}\n"
 	require.Empty(t, ruleHits(scanSource(t, "ok_test.go", ok), "test-doc-not-one-sentence"))
 	require.Contains(t, ruleHits(scanSource(t, "bad_test.go", bad), "test-doc-not-one-sentence"), "TestX",
 		"a multi-line test doc must be flagged")
@@ -364,7 +254,7 @@ func TestTestFileDocIsOneIntentLinePlusIndex(t *testing.T) {
 // TestTestDocAllowsWrappedBulletList pins that the intent line may wrap as a bullet list of parallel points.
 // - Only prose continuation is a shape violation, and index lines never count toward the shape.
 func TestTestDocAllowsWrappedBulletList(t *testing.T) {
-	src := "package p\n\nimport \"testing\"\n\n// TestX 钉住 契约甲。\n// 契约: docs/wiki/a.md#x\n// - 要点一\n// - 要点二\nfunc TestX(t *testing.T) {}\n"
+	src := "package p\n\nimport \"testing\"\n\n// TestX 钉住 契约甲。\n// - 要点一\n// - 要点二\nfunc TestX(t *testing.T) {}\n"
 	require.Empty(t, ruleHits(scanSource(t, "a_test.go", src), "test-doc-not-one-sentence"),
 		"a wrapped bullet list must be an acceptable multi-line test doc shape")
 }
@@ -382,18 +272,12 @@ func TestTestDocLineLengthIsCapped(t *testing.T) {
 		"an over-long intent line must be flagged rather than crammed into one physical line")
 }
 
-func TestTestDocIndexLineIsExemptFromLengthCap(t *testing.T) {
-	src := "package p\n\nimport \"testing\"\n\n// TestX 钉住 契约甲。\n// 契约: docs/wiki/agent/" + strings.Repeat("very-long-anchor-", 20) + "#x\nfunc TestX(t *testing.T) {}\n"
-	require.Empty(t, ruleHits(scanSource(t, "a_test.go", src), "test-doc-line-too-long"),
-		"index lines carry paths and are exempt from the length cap")
-}
-
 // TestExternalCoordReferenceIsFlagged pins that a comment must not cite a change name or a planning coordinate.
 // - Those references only make sense inside a change artifact, where the plan they point at actually lives.
 func TestExternalCoordReferenceIsFlagged(t *testing.T) {
 	for _, src := range []string{
 		"package p\n\n// Foo 钉住 design line 169 的判定。\nfunc Foo() {}\n",
-		"package p\n\n// Foo 见 restrict-comments-to-godoc-and-index 的处理。\nfunc Foo() {}\n",
+		"package p\n\n// Foo 钉住 验收标准 3 的判定。\nfunc Foo() {}\n",
 		"package p\n\n// Foo 覆盖 7.2\u2461 场景。\nfunc Foo() {}\n",
 	} {
 		hits := ruleHits(scanSource(t, "a.go", src), "external-coord-ref")
@@ -401,8 +285,8 @@ func TestExternalCoordReferenceIsFlagged(t *testing.T) {
 	}
 }
 
-func TestExternalCoordExemptsIndexLinesAndPlainProse(t *testing.T) {
-	src := "package p\n\n// Foo 钉住 契约甲，判定见注册表。\n// 契约: docs/wiki/agent/task-lifecycle.md#status-machine\nfunc Foo() {}\n"
+func TestExternalCoordExemptsPlainProse(t *testing.T) {
+	src := "package p\n\n// Foo 钉住 契约甲，判定见注册表。\nfunc Foo() {}\n"
 	require.Empty(t, ruleHits(scanSource(t, "a.go", src), "external-coord-ref"),
 		"index lines carry paths and plain prose must not trip the coordinate check")
 }
@@ -415,76 +299,6 @@ func writeTree(t *testing.T, root string, files map[string]string) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
 		require.NoError(t, os.WriteFile(full, []byte(body), 0o644))
 	}
-}
-
-// TestBaselineRoundTripStampsItsScanSet pins that a baseline carries the directory set it was generated over.
-// - the set must survive the round trip, otherwise a changed scope cannot be detected at all;
-// - the regenerate hint must name `bash scripts/lint.sh --update-baseline`: a bare scope is how a nested module drops out of the gate.
-func TestBaselineRoundTripStampsItsScanSet(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "baseline.json")
-	counts := map[string]int{"free-standing": 3, "audit-marker": 2}
-	require.NoError(t, writeBaseline(path, counts, []string{".", "examples/wechat-bot"}, false))
-
-	got, err := readBaseline(path)
-	require.NoError(t, err)
-	require.Equal(t, counts, got.Counts)
-	require.Equal(t, []string{".", "examples/wechat-bot"}, got.Dirs,
-		"the scan set must survive the round trip, otherwise a mismatch cannot be detected")
-
-	raw, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Contains(t, string(raw), "bash scripts/lint.sh --update-baseline",
-		"the regenerate hint must not teach the partial invocation")
-}
-
-// TestScopeGuardRefusesMismatchedScanSet pins that a run may neither read nor write the ratchet over another scope.
-// - scanning less tree lowers every rule's total, which looks exactly like a batch that cleaned findings;
-// - the error must name the recorded set so the caller knows where to retarget.
-func TestScopeGuardRefusesMismatchedScanSet(t *testing.T) {
-	root := t.TempDir()
-	writeTree(t, root, map[string]string{
-		"a.go":     "package p\n",
-		"m/go.mod": "module m\n",
-		"m/b.go":   "package m\n",
-	})
-	err := checkScanSet(root, []string{".", "m"}, []string{"."})
-	require.Error(t, err, "a run that scans a subset must not get to read or write the ratchet")
-	require.Contains(t, err.Error(), "generated over [. m]",
-		"the error must name the recorded set so the caller can retarget")
-}
-
-// TestScopeGuardRefusesUncoveredNestedModule pins that agreeing with the recorded set is not sufficient.
-// - a recorded set that itself omits a module in the tree stays a hole and must still be refused;
-// - the error must name the uncovered module directory.
-func TestScopeGuardRefusesUncoveredNestedModule(t *testing.T) {
-	root := t.TempDir()
-	writeTree(t, root, map[string]string{
-		"a.go":     "package p\n",
-		"m/go.mod": "module m\n",
-		"m/b.go":   "package m\n",
-	})
-	err := checkScanSet(root, []string{"."}, []string{"."})
-	require.Error(t, err, "a nested module left out of the scan set must be an error, not a smaller baseline")
-	require.Contains(t, err.Error(), "m", "the error must name the uncovered module")
-}
-
-// TestScopeGuardAcceptsCompleteSetAndIgnoresOrder pins both directions of the scope comparison.
-// - ordering and spelling noise must not look like a different scan set, or the canonical entry point gets refused;
-// - listing a directory together with its own module parent counts those files twice and inflates every rule they touch.
-func TestScopeGuardAcceptsCompleteSetAndIgnoresOrder(t *testing.T) {
-	root := t.TempDir()
-	writeTree(t, root, map[string]string{
-		"a.go":     "package p\n",
-		"m/go.mod": "module m\n",
-		"m/b.go":   "package m\n",
-	})
-	require.NoError(t, checkScanSet(root, []string{".", "m"}, []string{"m", "."}),
-		"ordering and spelling noise must not look like a different scope")
-
-	writeTree(t, root, map[string]string{"sub/c.go": "package sub\n"})
-	err := checkScanSet(root, []string{".", "sub"}, []string{".", "sub"})
-	require.Error(t, err, "sub lives in the root module, so listing both counts sub/c.go twice")
-	require.Contains(t, strings.ToLower(err.Error()), "twice")
 }
 
 // TestIgnoredGoFilesOutsideGitRepoIsEmpty pins the fallback that keeps a scan outside a work tree behaving as it did before.
@@ -573,66 +387,6 @@ func TestFindingTextTruncationKeepsValidUTF8(t *testing.T) {
 	require.LessOrEqual(t, utf8.RuneCountInString(got), 121)
 }
 
-// TestIndexRootNoteNamesOnlyLegalRoots pins that the note cannot advertise an illegal root.
-// - The note once advertised a root the whitelist rejects, so following it loops back to the same rejection.
-func TestIndexRootNoteNamesOnlyLegalRoots(t *testing.T) {
-	chdirToRepoRoot(t)
-	p := filepath.Join(t.TempDir(), "idx.go")
-	require.NoError(t, os.WriteFile(p, []byte(
-		"package p\n\n"+
-			"// Foo does things.\n"+
-			"// 契约: openspec/specs/x.md\n"+
-			"func Foo() {}\n"), 0o644))
-	fs, err := checkFile(p)
-	require.NoError(t, err)
-	var hit []string
-	for _, f := range fs {
-		if f.Rule == "index-root" {
-			hit = append(hit, f.Note)
-		}
-	}
-	require.NotEmpty(t, hit, "an index outside the allowed roots must still be reported")
-	for _, n := range hit {
-		roots := strings.SplitN(strings.TrimPrefix(n, "index target must live under "), ": ", 2)[0]
-		require.NotContains(t, roots, "openspec", "the roots clause may not advertise a root the whitelist rejects")
-		require.Contains(t, roots, "docs/", "the roots clause must name the real whitelist")
-	}
-}
-
-// TestIndexTargetResolvesAgainstRepoRootNotCWD pins that index checks are location-independent.
-// - A target is repo-root relative by convention, so running from a package directory may not invent missing-file findings.
-func TestIndexTargetResolvesAgainstRepoRootNotCWD(t *testing.T) {
-	root := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "openspec", "changes"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "docs"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "pkg"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(root, "docs", "x.md"), []byte("# X\n\nsome text\n"), 0o644))
-	p := filepath.Join(root, "pkg", "a.go")
-	require.NoError(t, os.WriteFile(p, []byte(
-		"package pkg\n\n"+
-			"// A does things.\n"+
-			"// 契约: docs/x.md\n"+
-			"func A() {}\n"), 0o644))
-	wd, err := os.Getwd()
-	require.NoError(t, err)
-	require.NoError(t, os.Chdir(filepath.Join(root, "pkg")))
-	defer func() { require.NoError(t, os.Chdir(wd)) }()
-	require.Zero(t, rulesIn(t, p)["index-target-missing"], "a target that exists at the repo root must not read as missing")
-}
-
-// TestWriteBaselineRefusesToRaiseCounts pins that the ratchet may only be lowered.
-// - A raise must be named and refused unless the caller passes an explicit allow-raise.
-func TestWriteBaselineRefusesToRaiseCounts(t *testing.T) {
-	chdirToRepoRoot(t)
-	p := filepath.Join(t.TempDir(), "baseline.json")
-	require.NoError(t, writeBaseline(p, map[string]int{"free-standing": 1}, []string{"."}, false))
-	err := writeBaseline(p, map[string]int{"free-standing": 2}, []string{"."}, false)
-	require.Error(t, err, "raising a slot may not pass silently")
-	require.Contains(t, err.Error(), "free-standing")
-	require.NoError(t, writeBaseline(p, map[string]int{"free-standing": 2}, []string{"."}, true))
-	require.NoError(t, writeBaseline(p, map[string]int{"free-standing": 0}, []string{"."}, false), "lowering stays allowed")
-}
-
 // TestDirectiveLineDoesNotExemptProseInSameGroup pins that a directive cannot shield its neighbours.
 // - One //nolint line once exempted the whole group, turning any content rule off with a single comment.
 func TestDirectiveLineDoesNotExemptProseInSameGroup(t *testing.T) {
@@ -703,213 +457,6 @@ func TestBlindSpotIsAnnouncedBeforeTheWalk(t *testing.T) {
 	require.NotContains(t, out, "change-name axis", "a run that located the tree must not warn")
 }
 
-// colocWrite writes one file into dir and returns its path.
-func colocWrite(t *testing.T, dir, name, body string) string {
-	t.Helper()
-	path := filepath.Join(dir, name)
-	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
-	return path
-}
-
-// colocBody renders a test file with the given anchor and test count, optionally tagged.
-func colocBody(anchor, tag string, tests int) string {
-	var b strings.Builder
-	if tag != "" {
-		b.WriteString("//go:build " + tag + "\n\n")
-	}
-	b.WriteString("// Package p.\n// 契约: " + anchor + "\npackage p\n\nimport \"testing\"\n\n")
-	for i := 0; i < tests; i++ {
-		b.WriteString(fmt.Sprintf("func Test%d(t *testing.T) {}\n", i))
-	}
-	return b.String()
-}
-
-// colocFacts collects the co-location facts of every test file in dir.
-func colocFacts(t *testing.T, dir string) []*fileFact {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	require.NoError(t, err)
-	var facts []*fileFact
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
-			continue
-		}
-		fact, err := collectTestFact(filepath.Join(dir, e.Name()))
-		require.NoError(t, err)
-		if fact != nil {
-			facts = append(facts, fact)
-		}
-	}
-	return facts
-}
-
-// TestCollectTestFactCapturesTheFourTuple pins the fact collector: build universe, first index target, test count and mirror verdict.
-func TestCollectTestFactCapturesTheFourTuple(t *testing.T) {
-	dir := t.TempDir()
-	betaPath := colocWrite(t, dir, "beta_test.go", "// Package p.\n// 契约: docs/wiki/a.md#first\n// 契约: docs/wiki/b.md#second\npackage p\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {}\nfunc TestTwo(t *testing.T) {}\n")
-	soakPath := colocWrite(t, dir, "soak_test.go", colocBody("docs/wiki/a.md#first", "soak", 1))
-	otherPath := colocWrite(t, dir, "other_test.go", "// Package p.\npackage p\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {}\n")
-
-	beta, err := collectTestFact(betaPath)
-	require.NoError(t, err)
-	require.NotNil(t, beta)
-	require.Equal(t, "", beta.tag)
-	require.Equal(t, "docs/wiki/a.md#first", beta.anchor)
-	require.Equal(t, 2, beta.tests)
-	require.False(t, beta.mirrors)
-
-	soak, err := collectTestFact(soakPath)
-	require.NoError(t, err)
-	require.Equal(t, "soak", soak.tag)
-
-	other, err := collectTestFact(otherPath)
-	require.NoError(t, err)
-	require.Equal(t, "", other.anchor)
-}
-
-// TestCollectTestFactMirrorVerdict pins exact mirroring, the frozen _real tolerance and the deliberate non-tolerance of prefix similarity.
-func TestCollectTestFactMirrorVerdict(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "alpha.go", "package p\n")
-	colocWrite(t, dir, "zhipu.go", "package p\n")
-	colocWrite(t, dir, "action_tool.go", "package p\n")
-	exact := colocWrite(t, dir, "alpha_test.go", colocBody("docs/wiki/a.md#x", "", 1))
-	variant := colocWrite(t, dir, "zhipu_real_test.go", colocBody("docs/wiki/a.md#x", "", 1))
-	prefix := colocWrite(t, dir, "action_test.go", colocBody("docs/wiki/a.md#x", "", 1))
-
-	facts := map[string]bool{}
-	for _, p := range []string{exact, variant, prefix} {
-		f, err := collectTestFact(p)
-		require.NoError(t, err)
-		facts[f.stem()] = f.mirrors
-	}
-	require.True(t, facts["alpha"])
-	require.True(t, facts["zhipu_real"])
-	require.False(t, facts["action"], "prefix similarity must not launder a missing mirror")
-}
-
-// TestCoLocationSparesMirroredGroups pins the zero false-positive side: files that each mirror a production file share an anchor legally.
-func TestCoLocationSparesMirroredGroups(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "a.go", "package p\n")
-	colocWrite(t, dir, "b.go", "package p\n")
-	colocWrite(t, dir, "a_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	colocWrite(t, dir, "b_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	require.Empty(t, checkResponsibilityCoLocation(colocFacts(t, dir)))
-}
-
-// TestCoLocationSeparatesBuildUniverses pins that a tagged file and a default file never share a group key.
-func TestCoLocationSeparatesBuildUniverses(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "p_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	colocWrite(t, dir, "q_test.go", colocBody("docs/wiki/x.md#y", "soak", 1))
-	require.Empty(t, checkResponsibilityCoLocation(colocFacts(t, dir)))
-}
-
-// TestCoLocationDropsTestSupportFiles pins that a file holding no top-level Test function never participates and never reports.
-func TestCoLocationDropsTestSupportFiles(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "p.go", "package p\n")
-	colocWrite(t, dir, "p_test.go", "// Package p.\n// 契约: docs/wiki/x.md#y\npackage p\n\nfunc Helper() {}\n")
-	colocWrite(t, dir, "a_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	colocWrite(t, dir, "b_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	got := checkResponsibilityCoLocation(colocFacts(t, dir))
-	require.Len(t, got, 2)
-	for _, f := range got {
-		require.NotContains(t, f.Path, "p_test.go")
-	}
-}
-
-// TestCoLocationSkipsDirectoryWithoutProductionFamily pins the rule's scope: a tree mirroring no production family is out of it.
-// - An integration test directory (every file a test) reports nothing: no edit could clear the finding.
-// - The same anchor in a directory that does hold production files is still fragmentation (see TestCoLocationFlagsFragmentedPair).
-func TestCoLocationSkipsDirectoryWithoutProductionFamily(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "a_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	colocWrite(t, dir, "b_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	require.Empty(t, checkResponsibilityCoLocation(colocFacts(t, dir)),
-		"a directory holding no production file is outside the co-location rule")
-}
-
-// TestCoLocationFlagsFragmentedPair pins the core catch: the unmirrored member of a same-anchor pair is reported and the mirror is named as the merge target.
-func TestCoLocationFlagsFragmentedPair(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "a.go", "package p\n")
-	colocWrite(t, dir, "a_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	frag := colocWrite(t, dir, "frag_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	got := checkResponsibilityCoLocation(colocFacts(t, dir))
-	require.Len(t, got, 1)
-	require.Equal(t, frag, got[0].Path)
-	require.Equal(t, "responsibility-fragmentation", got[0].Rule)
-	require.Equal(t, "docs/wiki/x.md#y", got[0].Text)
-}
-
-// TestCoLocationNoteNamesThreeExits pins that every finding states the merge target, the rename exit and the docs-side exit.
-func TestCoLocationNoteNamesThreeExits(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "a.go", "package p\n")
-	colocWrite(t, dir, "a_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	colocWrite(t, dir, "frag_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	got := checkResponsibilityCoLocation(colocFacts(t, dir))
-	require.Len(t, got, 1)
-	require.Contains(t, got[0].Note, "(1) merge into a_test.go")
-	require.Contains(t, got[0].Note, "(2) rename frag_test.go")
-	require.Contains(t, got[0].Note, "(3) converge the anchor on the docs side")
-
-	colocWrite(t, dir, "lonely_test.go", colocBody("docs/wiki/x.md#y", "", 1))
-	got = checkResponsibilityCoLocation(colocFacts(t, dir))
-	require.Len(t, got, 2)
-	for _, f := range got {
-		require.Contains(t, f.Note, "(1) merge into")
-	}
-}
-
-// TestCoLocationIgnoresUndeclaredAnchors pins that declaration duty stays with missing-test-responsibility, not with this rule.
-func TestCoLocationIgnoresUndeclaredAnchors(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "p_test.go", "// Package p.\npackage p\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {}\n")
-	colocWrite(t, dir, "q_test.go", "// Package p.\npackage p\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {}\n")
-	require.Empty(t, checkResponsibilityCoLocation(colocFacts(t, dir)))
-}
-
-// TestCoLocationSeparatesCompilationUnits pins that the internal and external test package of one directory never share a group.
-func TestCoLocationSeparatesCompilationUnits(t *testing.T) {
-	dir := t.TempDir()
-	colocWrite(t, dir, "internal_test.go", "// Package p.\n// 契约: docs/wiki/x.md#y\npackage p\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {}\n")
-	colocWrite(t, dir, "external_test.go", "// Package p.\n// 契约: docs/wiki/x.md#y\npackage p_test\n\nimport (\n\t\"testing\"\n\n\t\"x.example/mod/p\"\n)\n\nfunc TestTwo(t *testing.T) { _ = p.Q }\n")
-	require.Empty(t, checkResponsibilityCoLocation(colocFacts(t, dir)))
-}
-
-// TestMissingFileResponsibility pins the production file-level index duty.
-// - A production file without any 契约:/规格: index fires the rule exactly once.
-// - An index in any documentation slot satisfies it, mirroring the test-side detection.
-func TestMissingFileResponsibility(t *testing.T) {
-	chdirToRepoRoot(t)
-	dir := t.TempDir()
-	bare := filepath.Join(dir, "bare.go")
-	require.NoError(t, os.WriteFile(bare, []byte("package p\n\n// Foo does things.\nfunc Foo() {}\n"), 0o644))
-	require.Equal(t, 1, rulesIn(t, bare)["missing-file-responsibility"])
-	indexed := filepath.Join(dir, "indexed.go")
-	require.NoError(t, os.WriteFile(indexed, []byte("package p\n\n// Foo does things.\n//\n// 契约: docs/wiki/x.md\nfunc Foo() {}\n"), 0o644))
-	require.Zero(t, rulesIn(t, indexed)["missing-file-responsibility"])
-}
-
-// TestResponsibilityExemptions pins who stays outside the file-level duty.
-// - Test files belong to the test-side declaration rule, never to this one.
-// - The gate's own tooling under scripts/ has no wiki home, on relative paths only.
-func TestResponsibilityExemptions(t *testing.T) {
-	chdirToRepoRoot(t)
-	dir := t.TempDir()
-	tf := filepath.Join(dir, "p_test.go")
-	require.NoError(t, os.WriteFile(tf, []byte("package p\n\nimport \"testing\"\n\n// TestFoo verifies one contract.\nfunc TestFoo(t *testing.T) {}\n"), 0o644))
-	require.Zero(t, rulesIn(t, tf)["missing-file-responsibility"])
-	require.True(t, exemptFromResponsibility("scripts/tool/main.go"))
-	require.True(t, exemptFromResponsibility("./scripts/tool/main.go"))
-	require.True(t, exemptFromResponsibility("agent/x_test.go"))
-	require.False(t, exemptFromResponsibility("agent/x.go"))
-	require.False(t, exemptFromResponsibility("examples/wechat-bot/main.go"))
-}
-
 // TestDocNotBriefBudget pins the doc-shape rule for declaration documentation.
 // - A wrapped two-line sentence and a second short paragraph stay within budget.
 // - A third prose paragraph is narrative depth; bullets and index lines never count.
@@ -926,6 +473,6 @@ func TestDocNotBriefBudget(t *testing.T) {
 	require.NoError(t, os.WriteFile(thick, []byte("package p\n\n// Foo does things.\n//\n// It also refuses nil input.\n//\n// And it retries once on transport errors.\nfunc Foo() {}\n"), 0o644))
 	require.Equal(t, 1, rulesIn(t, thick)["doc-not-brief"])
 	bulleted := filepath.Join(dir, "bullets.go")
-	require.NoError(t, os.WriteFile(bulleted, []byte("package p\n\n// Foo does things.\n// - first point\n// - second point\n// - third point\n//\n// 契约: docs/wiki/x.md\nfunc Foo() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(bulleted, []byte("package p\n\n// Foo does things.\n// - first point\n// - second point\n// - third point\nfunc Foo() {}\n"), 0o644))
 	require.Zero(t, rulesIn(t, bulleted)["doc-not-brief"])
 }

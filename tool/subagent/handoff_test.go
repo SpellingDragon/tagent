@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 package subagent
 
 import (
@@ -27,7 +26,6 @@ import (
 // - a handoff naming no intent or no acceptance constraint is refused at admission by name
 // - a handoff object naming a key the declaration does not name is refused by name
 // - the declaration the model reads names the four declared handoff keys
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDeclaredHandoffEnvelope(t *testing.T) {
 	assembly := &Assembly{
 		Definition: Definition{
@@ -140,7 +138,6 @@ var _ *trpctool.Schema = handoffSchema()
 // TestDelegatedTurnReadsTheRefsContent holds the request one NewTool delegated turn carrying refs reads:
 // - the delegated request carries the fact behind each ref and the admission material keeps its ref identity
 // - a turn carrying no reader resolves no unbacked fact and still completes
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedTurnReadsTheRefsContent(t *testing.T) {
 	const content = "the migration decision is recorded under 0a01"
 	addr := event.Address{AgentID: "caller", SessionID: "session-handoff-refs"}
@@ -229,7 +226,6 @@ func TestDelegatedTurnReadsTheRefsContent(t *testing.T) {
 // TestTargetDelegationReadsTheRefsContent holds the refs content a recall-shaped delegation hands its turn:
 // - the delegated request carries the content of the event the call named, not its bare key
 // - a key the run does not hold is admitted as a missing reference and the turn still runs
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestTargetDelegationReadsTheRefsContent(t *testing.T) {
 	const content = "the migration decision is recorded under 0a01"
 	addr := event.Address{AgentID: "caller", SessionID: "session-recall-delegation"}

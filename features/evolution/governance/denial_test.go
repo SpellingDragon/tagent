@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 package governance
 
 import (
@@ -64,8 +63,6 @@ func (l *refusingLog) Scan(ctx context.Context, prefix string) (map[string][]byt
 //   - positive: a durable write the store refused is named to the caller or to the log, or the index does not count it
 //   - negative: the same store's read refusal reaches the boot, so the two legs must not differ in silence
 //   - consumer: DenialLedger.Record is the live leg and StateSeat.Bind the recovery leg of one governance double
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 func TestRefusedDurableWriteIsNamedNeitherToCallerNorLog(t *testing.T) {
 	ctx := context.Background()
 	observer := &approvalObserver{}
@@ -121,8 +118,6 @@ func TestRefusedDurableWriteIsNamedNeitherToCallerNorLog(t *testing.T) {
 //   - positive: the folded count and the tail name one set of events, so a stream the fold read whole answers the same number both ways
 //   - negative: a body the fold cannot parse is reported by key instead of skipped, so no key numbers an event the index never folded
 //   - consumer: DenialLedger.Count answers the index and the seated DenialSeq the tail, and a cut that states no history must not answer its sequence as the count
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 func TestDenialTailSeqIsNotTheRecordCount(t *testing.T) {
 	ctx := context.Background()
 
@@ -246,8 +241,6 @@ func holedDenialStore(t *testing.T) *sliceLog {
 //   - positive: a stream with a hole answers its index beside an ERROR naming every key the window leaves out
 //   - negative: the same four events read whole answer Count()=4 with no gap named, so the naming is the hole's doing
 //   - consumer: DenialLedger.Query and Count fold the history a seated cut numbers through foldHistory
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 func TestGovernanceHistoryQueryNamesItsBoundary(t *testing.T) {
 	ctx := context.Background()
 
@@ -419,8 +412,6 @@ func holedTailStore(t *testing.T) *refusingLog {
 //   - positive: a cut below a hole continues from the highest committed sequence, names the hole, and leaves every stored body byte-identical
 //   - negative: the continuation never re-keys over the events stored behind the hole and never fills the empty number with a later fact
 //   - consumer: DenialLedger.Record resolves the continuation tail on the first write past a seated cut (resolveContinuationTail)
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 func TestGovernanceTailHoleContinuesPastTheHighestCommitted(t *testing.T) {
 	ctx := context.Background()
 	observer := &approvalObserver{}
@@ -495,8 +486,6 @@ func (l *tailReadFailureLog) Get(ctx context.Context, key string) ([]byte, bool,
 //   - positive: the tail is the one key each next sequence names, read as a point read of that key
 //   - negative: a point read the store refused fails the recovery by name instead of ending the tail like a hole
 //   - consumer: StateSeat.Bind folds the denial stream past the cut a restored slice states
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 func TestGovernanceTailReadFailureIsNamed(t *testing.T) {
 	ctx := context.Background()
 	key := func(seq int) string { return fmt.Sprintf("%s%019d", denialEventPrefix, seq) }
@@ -540,8 +529,6 @@ func TestGovernanceTailReadFailureIsNamed(t *testing.T) {
 //   - positive: a write whose key already names other bytes is refused by name and leaves the stored body byte-identical
 //   - negative: the refused record is not indexed beside the fact the identity already names, so the index never diverges from the chain
 //   - consumer: DenialLedger.Record meets the store under its key before it lands (errGovernanceEventConflict)
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 func TestGovernanceEventKeyRefusesOtherContent(t *testing.T) {
 	ctx := context.Background()
 	observer := &approvalObserver{}
@@ -577,8 +564,6 @@ func TestGovernanceEventKeyRefusesOtherContent(t *testing.T) {
 //   - positive: a replay of the event already held under its key lands no second write and indexes no second record
 //   - negative: the numbering tail still advances past the replayed commitment, so the next fresh fact takes the next number
 //   - consumer: DenialLedger.Record reads the held bytes under its key and answers a replay as the commitment it is
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 func TestGovernanceEventReplayIndexesNothingTwice(t *testing.T) {
 	ctx := context.Background()
 	key1 := denialEventPrefix + "0000000000000000001"

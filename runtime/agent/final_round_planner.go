@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
-//
 // The producing half of the final round judgment: the watchdog budget of one
 // (agent, session) range is judged off the chain the range committed, and a
 // spent budget is filed as the final_round.request fact of that range. The fact

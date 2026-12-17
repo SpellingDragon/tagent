@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
-//
 // The declaration face of the MCP axis: one generation of named servers as the
 // deployment declares them, bound onto the live registry the gateways read.
 // The binding moves connections only — no agent's declared tool set changes

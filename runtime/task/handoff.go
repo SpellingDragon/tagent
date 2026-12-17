@@ -12,8 +12,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // HandoffRecord is the recorded link of one explicit handoff: the previous
 // target the task's notifications moved from beside the new target they move
 // to, with the source instance and the target instance kept apart. The
@@ -219,8 +217,6 @@ func (m *MemoryManager) RecoveryMaterial(ctx context.Context, instance event.Ins
 	return chain, nil
 }
 
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // NoticeSequencer hands out the stable sequence numbers that complete a
 // notification's identity within one category of one execution round. The
 // first notification of a category takes sequence 0 and each later one takes
@@ -291,8 +287,6 @@ func (r *MemoryRegistry) IssueNotice(ctx context.Context, taskID event.TaskID, k
 	return entry.envelope(notice), nil
 }
 
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // EnvelopeDeliverer reports the delivery-layer outcome of one notification
 // delivered beside the routing its envelope froze. A manager attached to one
 // offers every notification by its own envelope, so a retry repeats the frozen

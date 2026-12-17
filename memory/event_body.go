@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
-//
 // The body schema one committed event carries through the segment store: the
 // canonical identity and every field the event itself carries — the metadata
 // projection, the native payload and the lineage identifiers — and the owner,

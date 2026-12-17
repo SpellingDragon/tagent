@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 package subagent
 
 import (
@@ -26,7 +25,6 @@ import (
 // - both sources at once, a failed assembly, an unreadable file, an undeclared argument and a refused delegation answer a named denial beside no task
 // - a declared handoff is admitted beside its request, while a handoff naming no intent or an undeclared key answers a named denial beside no task
 // - a call carrying no admission identity and a second admission of the same call are answered without a second turn
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestSubagentToolDeclaration(t *testing.T) {
 	tool := newToolForDeclarationTest(t, &stubDelegation{})
 
@@ -218,7 +216,6 @@ func TestSubagentToolDeclaration(t *testing.T) {
 // TestCallSubagentSamplingOverride drives the sampling a call names onto the delegated turn:
 // - the temperature, thinking switch and reasoning effort an explicit source names reach the request of the sub-agent's turn
 // - a call naming no sampling injects none of the three, so the model default stands
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestCallSubagentSamplingOverride(t *testing.T) {
 	t.Run("the sampling an explicit source names reaches the delegated request", func(t *testing.T) {
 		provider := &serveModel{name: "model-caller", answer: "review recorded"}
@@ -269,7 +266,6 @@ func TestCallSubagentSamplingOverride(t *testing.T) {
 // - the description states the bare ok receipt
 // - it promises no task identity and no progress delivery
 // - it names the terminal notification as the follow-up material
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestTargetDeclarationPromisesTheBareReceipt(t *testing.T) {
 	target, err := NewTarget(TargetOptions{
 		Name:        "recall",

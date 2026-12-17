@@ -76,10 +76,7 @@ DEFAULT_ROOT = SCRIPTS.parents[1]
 PROFILE = "event-integrity"
 SCHEMA_VERSION = 2
 DEFAULT_TIMEOUT_SECONDS = 900
-DEFAULT_FROZEN_CONTRACT = (
-    "openspec/changes/archive/2026-10-25-event-consumption-integrity/changes/"
-    "00-contract-evidence/evidence/00.3-frozen-contract.json"
-)
+DEFAULT_FROZEN_CONTRACT = "golden/runtime/event_integrity_frozen_contract.json"
 # The schema v2 event contract is the file the runner digests into every
 # evidence envelope and the bundle gate re-digests; the mutation report names
 # the same digest so the two can be tied to one baseline.
@@ -1088,32 +1085,6 @@ MUTATIONS: Tuple[Mutation, ...] = (
         test_selector="^TestSymptomAnchorMidbandProcessRecalledByTicket$",
         expect_assertion="the request carries no ticket",
         expect_assertion_site="tests/integration/history/symptom_anchor_midband_test.go#TestSymptomAnchorMidbandProcessRecalledByTicket",
-    ),
-    Mutation(
-        id="MUT-DOD-P5-legacy-clause",
-        basis="DOD-P5-legacy-clause",
-        evidence_kind="named_assertion",
-        evidence_ref=(
-            "anchor scripts/gates/check_spec_hygiene.py#main"
-        ),
-        description=(
-            "State an implementation detail in a main spec's requirement prose: "
-            "append a sentence naming a .go file to the live requirement that retired "
-            "the lifecycle scanner, so the retired mechanism returns as a legacy clause "
-            "the hygiene rule refuses."
-        ),
-        replacement=Replacement(
-            file="openspec/specs/storage-lifecycle-completion/spec.md",
-            old="只拒销毁，不得以「先标墓碑、压实再删」的形态复活。",
-            new=(
-                "只拒销毁，不得以「先标墓碑、压实再删」的形态复活。"
-                "TTL 扫描由 ttl_scanner.go 内的周期性全量扫描实现。"
-            ),
-        ),
-        gate_path="scripts/gates/check_spec_hygiene.py",
-        gate_selftest="scripts/gates/test_check_spec_hygiene.py",
-        expect_assertion="R4 go-file in requirement '保留保护与回收协调'",
-        expect_assertion_site="scripts/gates/check_spec_hygiene.py#main",
     ),
     Mutation(
         id="MUT-DOD-P6-dead-producer",

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
-//
 // Package recall is the model-facing recall surface of the memory axis: the
 // four tools a recall agent calls — a retrieval query, an exact read of one
 // event, the recent page and the causal chain — each answering what the memory

@@ -26,8 +26,6 @@ import (
 // by the registry. The resolution face takes the two writable words and the
 // tool layer's two-value enumeration guards the rest; the registry itself
 // guards no terminal state.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#goal-registry
 type GoalStatus string
 
 const (
@@ -108,8 +106,6 @@ type goalEventPayload struct {
 //
 //   - a registry with a durable face holds the work in force alone: a goal whose resolution landed, or whose validity passed, belongs to the stream from then on, so the memory state and the cut stated from it follow the in-flight work instead of the history it accumulates (see List for the read that answers the history).
 //   - a registry beside no store holds every goal it declared, because the memory state is the only place they live.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#goal-registry
 type GoalRegistry struct {
 	mu    sync.RWMutex
 	goals map[string]*Goal

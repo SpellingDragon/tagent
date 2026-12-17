@@ -23,7 +23,6 @@ const taskToolFaceName = "resume" + "_task"
 // - the wrapped face is the inner tool's own declaration, so the task layer adds no member of its own and no resume tool can come from here
 // - the retained resume channel is identity-bearing: an input carrying no event identity is refused by name, so no free-text call opens a round
 // - no file of this package declares the resume tool, and the scan reports one that does, so the check is sensitive to the member it exists to refuse
-// 契约: docs/wiki/agent/task-lifecycle.md#resume-states
 func TestTaskToolFaceWithoutResume(t *testing.T) {
 	ctx := context.Background()
 

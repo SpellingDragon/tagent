@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
-//
 // The durable query port of the recall surface: the references a time, type
 // and keyword query matches, the reference of one event and the original
 // reference the chain states for it.

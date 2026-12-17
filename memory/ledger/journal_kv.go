@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // journalKV is the key-value seam of the localfile tier over its append-only
 // journal. A commit appends one record, completes the log's barrier over it and
 // only then publishes its values to the resident set, so a successful return

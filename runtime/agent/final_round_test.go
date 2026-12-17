@@ -18,7 +18,6 @@ import (
 // - a spent time budget turns the next decision into the closing round for the same reason of its own
 // - the closing round runs under its own short timeout and never holds the drive past it
 // - a drive under no budget runs no closing round and keeps ending on its own terminal
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestFinalRoundClosingSemantics(t *testing.T) {
 	t.Run("a spent round budget turns the next decision into the closing round that ends the drive", func(t *testing.T) {
 		script := newClosingRoundScript(
@@ -165,7 +164,6 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 // - a drive of an agent declaring a round budget of two runs two tool rounds beside its closing round
 // - a drive of an agent declaring no budget reads the loop's default
 // - every drive carries the closing instruction of the policy it ran under
-// 契约: docs/wiki/agent/event-flow.md#watchdog-final-round
 func TestSubAgentFinalRoundBounds(t *testing.T) {
 	script := newClosingRoundScript(
 		closingRoundStep{calls: []model.ToolCall{closingRoundCall("call-a1", "echo-a")}},

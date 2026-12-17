@@ -2,8 +2,6 @@
 // formal assembly, one invocation turn and one durable restore, each driven by a
 // mock model that reaches no endpoint. The numbers are baselines of this module
 // on one machine, not service-level objectives.
-//
-// 契约: docs/wiki/platform/platform-subsystems.md#composition-root
 package bench
 
 import (

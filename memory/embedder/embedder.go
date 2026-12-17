@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#embedder-contract
-//
 // Package embedder assembles the provider-backed embedding connection of the
 // memory side from its declaration: the provider, the model, the environment
 // variable holding the key, the vector width and the optional endpoint. The

@@ -1,32 +1,16 @@
 #!/usr/bin/env bash
-# pre-commit hook — enforce OpenSpec main-spec hygiene.
+# pre-commit hook — enforce the retained gates before commit.
 #
 # Opt-in (not auto-installed; hooks under .git/ are not version-controlled):
 #   git config core.hooksPath scripts/hooks
 #
-# It enforces the same gates CI runs: OpenSpec spec hygiene, the lossless
-# verifier for test-family consolidations (staged rename table), the doc-budget
-# zero-delta lockstep when markdown is staged, and — when Go sources are staged
-# — the comment-policy ratchet via scripts/lint.sh.
-#
-# Only runs when the commit touches openspec/specs/ or openspec/changes/,
-# so it stays out of the way for unrelated commits.
+# It enforces the lossless verifier for test-family consolidations (staged
+# rename table) and — when Go sources are staged — the lint chain via
+# scripts/lint.sh.
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 staged="$(git diff --cached --name-only --diff-filter=ACMR || true)"
-
-if printf '%s\n' "$staged" | grep -qE '^openspec/(specs|changes)/'; then
-  echo "[pre-commit] openspec change detected — running spec-hygiene gate..."
-  "$repo_root/scripts/gates/check-openspec.sh"
-fi
-
-# Doc-budget lockstep: any staged markdown crosses the counting boundary, so
-# the tree-level zero-delta assertion runs in the same commit that moves it.
-if printf '%s\n' "$staged" | grep -qE '\.(md|markdown)$'; then
-  echo "[pre-commit] markdown staged — running doc-budget lockstep (zero delta)..."
-  python3 "$repo_root/scripts/gates/check_doc_budget.py" --repo-root "$repo_root"
-fi
 
 # Test-family consolidation gate: when a commit moves or renames test files, a
 # rename table (*.map, co-located with the package it governs — one table per
@@ -50,9 +34,9 @@ if [ -n "$maps" ] && [ -n "$tests" ]; then
   done <<< "$maps"
 fi
 
-# Code-lint gate: the same ratchet CI enforces. Runs only when the commit stages
+# Code-lint gate: the same chain CI enforces. Runs only when the commit stages
 # Go sources, so it stays out of the way of documentation-only commits.
 if printf '%s\n' "$staged" | grep -qE '\.go$'; then
-  echo "[pre-commit] Go sources staged — running code lint (gofmt/build/vet/policy ratchet)..."
+  echo "[pre-commit] Go sources staged — running code lint (gofmt/build/vet/comment policy)..."
   "$repo_root/scripts/lint.sh"
 fi

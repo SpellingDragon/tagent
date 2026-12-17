@@ -86,8 +86,6 @@ type DenialRecord struct {
 // The redline list (2 rules):
 // MUST key every governance event under the stream key its family numbers.
 // MUST NOT rewrite or drop a governance event already stored.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 type DenialLedger struct {
 	mu      sync.RWMutex
 	records []DenialRecord

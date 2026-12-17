@@ -26,7 +26,6 @@ var invariantHandoffTarget = HandoffTarget{Target: invariantHandoffAddress, Targ
 // - a chain carrying no admission material is refused by name and rebuilds nothing
 // - a link whose revision does not follow the one before it is refused by name
 // - a settled link closes the execution obligation and keeps the delivery obligation open
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestHandoffRestoreInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -376,8 +375,6 @@ func derivationOf(t *testing.T, payload []byte, taskID event.TaskID) taskDerivat
 //   - positive: they derive one mutation set and one obligation set, reactivation included
 //   - positive: the round a re-entry opened states one status, revision, round, mutation set and obligation set on both sides
 //   - consumer: MemoryRegistry.Advance, MemoryRegistry.Reactivate and MemoryRegistry.Resume on the live side, MemoryRegistry.Restore on the recovery side
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestTaskOnlineAndRestoreApplyOneRule(t *testing.T) {
 	t.Run("the two settled rounds of one task", twoSettledRoundsState)
 	t.Run("the round a re-entry opened", reentryParity)
@@ -590,8 +587,6 @@ func executionObligations(held []checkpointObligation) int {
 //   - negative: the chain folded into a fresh registry states that obligation too; a fold that dropped it rebuilds the task in flight owing nothing
 //   - positive: the execution obligation points at the task itself and carries no delivery of its own, on both sides alike
 //   - consumer: MemoryRegistry.Reactivate and MemoryRegistry.Resume on the live side, MemoryRegistry.Restore on the recovery side
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestReactivatedTaskKeepsItsExecutionObligationAcrossRestore(t *testing.T) {
 	for _, leg := range reentryLegs() {
 		t.Run(leg.name, func(t *testing.T) {
@@ -623,8 +618,6 @@ func TestReactivatedTaskKeepsItsExecutionObligationAcrossRestore(t *testing.T) {
 //   - negative: a link whose expected revision does not follow the entry is refused by name
 //   - positive: the refused link applies nothing, so the task keeps the status, revision and round the links before it landed
 //   - consumer: MemoryRegistry.Restore folds the chain
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestTaskApplyRefusesABrokenRevision(t *testing.T) {
 	ctx := context.Background()
 	const taskID = event.TaskID("task-broken-revision")
@@ -652,8 +645,6 @@ func TestTaskApplyRefusesABrokenRevision(t *testing.T) {
 //   - negative: a second link under a mutation identity the task already stores with other content is refused by name
 //   - positive: the refused link applies nothing, so the task keeps the fact that identity already names and no second mutation
 //   - consumer: MemoryRegistry.Restore folds the chain
-//
-// 契约: docs/wiki/agent/task-lifecycle.md#restore-rebuild
 func TestTaskApplyRefusesAConflictingMutation(t *testing.T) {
 	ctx := context.Background()
 	const taskID = event.TaskID("task-conflicting-mutation")

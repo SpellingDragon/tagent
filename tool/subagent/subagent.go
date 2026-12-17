@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // Package subagent turns one sub-agent declaration - an agents file or explicit
 // parameters - into the resolved assembly the trpc agent builder consumes. The
 // package holds no live object: a refused declaration yields no assembly.

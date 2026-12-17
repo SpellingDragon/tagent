@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
-//
 // The QueryEvents read face: the time, type and keyword legs one conditional
 // retrieval runs on, under the query semantics the event-segment-store read
 // port states. A query is declarative: its result is the whole matching set

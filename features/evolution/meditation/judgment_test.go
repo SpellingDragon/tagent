@@ -1,6 +1,5 @@
 // judgment_test 钉住 冥想域自己的判断：新鲜度策略只把宿主可见的来源戳读成新素材，
 // 投递策略只放行宿主可见的输出，记录性血统在两个判断之外保持恒等派生。
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 package meditation
 
 import (

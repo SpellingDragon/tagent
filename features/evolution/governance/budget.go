@@ -3,8 +3,6 @@
 // and the denial ledger a refusal leaves behind. The abstract faces stay in
 // plugin; this package is their implementation domain and owns no runtime
 // state.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
 package governance
 
 import (
@@ -21,8 +19,6 @@ import (
 // manager counts over. The defaults are the ones the governance semantics fix:
 // a one hour window cut into six buckets, admitting twenty high-grade and two
 // hundred medium-grade operations per window.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#budget-epoch
 type BudgetConfig struct {
 	// Window is the width of the sliding window the budget is counted over.
 	Window time.Duration
@@ -84,8 +80,6 @@ func WithBudgetClock(now func() time.Time) BudgetOption {
 // epoch, because letting a missing value zero the epoch would read accumulated
 // consumption as a fresh start and leave the gate worthless. A manager built
 // with an empty dir holds its state in memory only and never touches disk.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#budget-epoch
 type BudgetManager struct {
 	cfg  BudgetConfig
 	path string

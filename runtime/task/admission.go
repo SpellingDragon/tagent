@@ -6,8 +6,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
-//
 // CallIdentity is the identity one native call admission is resolved against:
 // the instance, the invocation, the decision and the native call identifier. A
 // native CallID is not globally unique, so the same CallID in another instance

@@ -157,7 +157,6 @@ func invariantAttr(attrs []attribute.KeyValue, key attribute.Key) (attribute.Val
 // - an open observer runs trace then metric once per observed fact and counts each fact once
 // - the span and the counter carry the fact identity and frozen type and no content
 // - a failed audit record is a wrapped missing observation while the SDK layers still ran
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestOTelSwitchInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -371,8 +370,6 @@ func (p invariantTracerProvider) Tracer(string, ...trace.TracerOption) trace.Tra
 // TestObserverInjection pins the injection rule of the observation face.
 // - an observer assembled without injected handles records nowhere and leaves the process-level handles untouched
 // - the trace and metric layers carry the frozen event type alone, never the fact identity
-//
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
 func TestObserverInjection(t *testing.T) {
 	ctx := context.Background()
 

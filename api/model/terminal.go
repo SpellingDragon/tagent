@@ -14,8 +14,6 @@ import (
 	"fmt"
 )
 
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
-//
 // Kind identifies the unique terminal outcome that the single terminal reduction
 // entry point derives for a model request.
 //

@@ -19,8 +19,6 @@ import (
 // - a notification that stands in both authoritative accounts is one entry, beside the routing it froze
 // - the read is fenced by the commit sequence: a sequence that moved is re-read, and one that never holds answers unjudged
 // - no second criterion is consulted: a shadow account reporting open obligations leaves a rested run rested
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestUnsettledSingleSource(t *testing.T) {
 	ctx := context.Background()
 
@@ -287,8 +285,6 @@ func (l *consumeFailureLog) lines() []string {
 //   - positive: the failure is reported by name, naming the task and the refusal it could not deliver
 //   - negative: a bare return leaves a committed settlement beside an undelivered notice and no report at all
 //   - consumer: Wrapper.execute, the background path every wrapped tool result travels
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestConsumptionFailureIsReportedByName(t *testing.T) {
 	ctx := context.Background()
 	observer := &consumeFailureLog{}
@@ -365,8 +361,6 @@ func TestConsumptionFailureIsReportedByName(t *testing.T) {
 }
 
 // TestSettlementFailureIsReportedBeforeDelivery pins an uncertain settlement beside its unaccepted notification.
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestSettlementFailureIsReportedBeforeDelivery(t *testing.T) {
 	ctx := context.Background()
 	observer := &consumeFailureLog{}
@@ -421,8 +415,6 @@ func TestSettlementFailureIsReportedBeforeDelivery(t *testing.T) {
 //   - negative: the same fixture answers the next flush with the target's acceptance and the obligation closes
 //   - negative: so the identity the two unanswered handoffs carried is the notice itself and not an entry a second attempt opened
 //   - consumer: Wrapper.execute for the failed write and MemoryManager.Flush for the retry, the two faces a committed result travels
-//
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 func TestConsumptionFailureKeepsTheNoticeOwed(t *testing.T) {
 	ctx := context.Background()
 	observer := &consumeFailureLog{}

@@ -31,8 +31,6 @@ var (
 	ErrRegistryClosed = errors.New("mcp: the registry is shut down")
 )
 
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
-//
 // ServerRegistry is the concurrent-safe table from server name to the live
 // native tool set registered under it — the one table the call gateway and the
 // discovery read at call time. Registration moves live connections only: no
@@ -259,8 +257,6 @@ func borrowServer(ctx context.Context, registry Registry, name string) (trpctool
 	return toolset, func() {}, true
 }
 
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
-//
 // NativeConnector builds one native MCP tool set from its connection
 // declaration and brings its session up before the tool set is handed out: the
 // handshake and the tool listing run through the locked framework types the

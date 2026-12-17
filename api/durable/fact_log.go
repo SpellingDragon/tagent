@@ -1,5 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
-//
 // Package durable holds the durable fact surface every fact ledger is written
 // through and replayed from: one key stages one fact under the range that fact
 // belongs to, a prefix scan replays the facts a log already holds, and the sync

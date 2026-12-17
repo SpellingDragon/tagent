@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // The one atomic storage seam a tier opens: engines implement it, the segment
 // and original stores read and commit through it, and a caller injects failures
 // by wrapping it. No caller names an engine's file layout, so switching engines

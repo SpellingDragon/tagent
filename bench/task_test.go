@@ -11,7 +11,6 @@ import (
 // TestBenchTasksAllVerifiable verifies every fixture's positive example passes and its negative example is rejected by the declared verifier.
 // - all twelve fixtures load and each category holds three tasks
 // - every verifier kind (response, file, command) is exercised
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 func TestBenchTasksAllVerifiable(t *testing.T) {
 	tasks, err := All()
 	if err != nil {

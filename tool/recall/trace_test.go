@@ -59,8 +59,6 @@ func (t traceErrorParents) GetParent(event.EventID) (event.EventID, error) {
 }
 
 // TestTraceKeepsEventChainFailuresNamed pins failures from an unreadable starting or parent event reaching the caller by name.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestTraceKeepsEventChainFailuresNamed(t *testing.T) {
 	items := map[event.EventID]memory.EventReference{
 		"chain-2": {Key: "chain-2", PartitionID: memory.PartitionIDFromName("agent-a")},
@@ -95,8 +93,6 @@ func TestTraceKeepsEventChainFailuresNamed(t *testing.T) {
 }
 
 // TestTraceKeepsArchiveFailuresNamed pins archive faults staying named and ordinary chain stops keeping their reasons.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestTraceKeepsArchiveFailuresNamed(t *testing.T) {
 	items := map[event.EventID]memory.EventReference{
 		"chain-2": {Key: "chain-2", PartitionID: memory.PartitionIDFromName("agent-a")},
@@ -143,8 +139,6 @@ func TestTraceKeepsArchiveFailuresNamed(t *testing.T) {
 //   - a chain of twelve facts answers twelve table lookups and twelve parent lookups, one of each per fact the answer carries
 //   - negative: a step that read the chain instead of its own fact answers more lookups than the depth, and the count names both beside the depth
 //   - the keys either face was asked for are the chain's alone, so no step enumerates the history the chain stands in
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
 func TestTraceOfDepthDPaysDLocalLookupsNotDHistoryWalks(t *testing.T) {
 	const depth = 12
 	chain := make([]event.EventID, 0, depth)

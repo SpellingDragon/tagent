@@ -1,8 +1,6 @@
 // One storage root carries one writer at the storage seam: a write-rights open
 // admits one writer per root, so a second such open never lands a body over the
 // slot the first one's index points at.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 package ledger
 
 import (
@@ -32,8 +30,6 @@ const secondWriterAdmitted = "admitted"
 // TestSecondProcessOnOneRootIsRefusedWriteRights pins the one-writer admission of one storage root across two processes.
 //   - the second process is refused the root by name, so it never lands a body over the slot the first writer's index points at
 //   - the first writer's identity answers its own bytes after a reopen
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestSecondProcessOnOneRootIsRefusedWriteRights(t *testing.T) {
 	if root := os.Getenv(secondWriterRootEnv); root != "" {
 		writeAsSecondProcess(root)
@@ -121,8 +117,6 @@ func runSecondWriter(t *testing.T, root string) string {
 // TestWriteRightsAdmissionReportsTheRootByItsPath pins what the refusal states and what it leaves alone.
 //   - a second write-rights open of one root answers ErrRootWriteLocked and names the root it could not take
 //   - a view that declares no write rights still opens and reads that root
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestWriteRightsAdmissionReportsTheRootByItsPath(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

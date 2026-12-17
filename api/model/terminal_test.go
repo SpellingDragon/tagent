@@ -73,7 +73,6 @@ func invariantBodyText(outcome Outcome) string {
 // - a cancelled context closes the reduction as cancelled without waiting for the producer to end
 // - a response observed after the terminal never moves it and is kept beside its late mark
 // - a usage-only tail deposits usage without replacing the body or the standing terminal
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestTerminalReductionInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -320,7 +319,6 @@ func TestTerminalReductionInvariants(t *testing.T) {
 // - a usage-only tail deposits usage while the body slot keeps the last valid content
 // - returned totals copy the timing record, so a caller cannot write back into the reduction
 // - an absent response or an absent usage record deposits nothing and never panics
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestUsageAccumulationInvariants(t *testing.T) {
 	answer := invariantAnswer("final", 10, 5)
 	answer.Usage.PromptTokensDetails.CachedTokens = 2

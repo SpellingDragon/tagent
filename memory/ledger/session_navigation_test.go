@@ -1,4 +1,3 @@
-// 契约: docs/OPERATION.md#storage-root-prerequisite
 package ledger_test
 
 import (

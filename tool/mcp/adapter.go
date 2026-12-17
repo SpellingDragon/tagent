@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
-//
 // Package mcp adapts the locked tRPC-Agent-Go MCP tool set to the runtime: it
 // registers live server connections, reads discovery from the generation a
 // request borrowed, and declares the fixed gateway tools the model sees.

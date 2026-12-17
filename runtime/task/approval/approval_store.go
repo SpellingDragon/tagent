@@ -16,8 +16,6 @@
 // MUST bind every ruling to the argument digest through the question identity, so changed arguments never ride an old approval.
 // MUST keep the request file at the path external approvers already write, its three blocks flat.
 // MUST NOT run an unapproved call: a store that cannot record the request leaves the gate waiting, never executing.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package approval
 
 import (
@@ -83,8 +81,6 @@ const approvalArgsPreview = 500
 // argument bytes at registration and every ruling it honours is matched against
 // that digest through the question lineage, so an approval of other arguments
 // never runs.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 type ApprovalManager struct {
 	dir            string
 	ttl            time.Duration

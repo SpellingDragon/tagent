@@ -1,5 +1,3 @@
-// 契约: docs/EXTENSIONS.md#pipeline-phases
-//
 // Package view holds the presentation vocabulary of one committed fact: the
 // After pass outcome a run reads out, the rendered views its final presenters
 // produced and the visible gaps its failed observers left. The vocabulary is a
@@ -19,8 +17,6 @@ import (
 // the error it failed with. The gap is the record of the failure; the committed
 // fact is untouched by it, and the gap's provenance is the plugin beside the
 // fact it names.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 type ObservationGap struct {
 	// Plugin is the stable name of the plugin whose observation failed:
 	// provenance, tracing back to the one element that left this gap.

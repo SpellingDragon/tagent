@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
-//
 // The retrieval tool of the recall surface: one query runs through the
 // retrieval port inside the granted partitions, and every hit is answered as
 // the reference the chain states for that event, never as a copy of its text.

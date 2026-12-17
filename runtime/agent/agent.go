@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#module-position
-//
 // Package agent is the runtime's event scheduling and single model decision
 // layer: it drives the events of one invocation with the binding generation that
 // state lent it, admits a sub-agent call as a task, and closes an agent by real

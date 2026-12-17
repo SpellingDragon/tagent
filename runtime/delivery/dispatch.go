@@ -1,4 +1,4 @@
-// 契约: docs/FACT-VOCABULARY.md#families
+// Package delivery dispatches outbound deliveries and records their receipts.
 package delivery
 
 import (

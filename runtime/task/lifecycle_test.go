@@ -21,7 +21,6 @@ var invariantTaskAddress = event.Address{AgentID: "agent-a", SessionID: "session
 // - a running round and a cancelled task each refuse a resumed input by name
 // - a repeated resume declaration opens no second round and adds no obligation
 // - a dedup admission adds no obligation, and a settled task keeps its delivery obligation alone
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestLifecycleStateMachineInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -285,7 +284,6 @@ func invariantObligationCount(t *testing.T, manager *MemoryManager, taskID event
 // - the named refusals guide the caller to the way out (wait for the terminal, relaunch or re-spawn)
 // - the verdict the detector read over the round before is not carried into the new round
 // - the new round is classified by its own silence, so its suspicion is its own and arrives only when its own threshold passes
-// 契约: docs/wiki/agent/task-lifecycle.md#detach-suppression
 func TestReentryRefusalAndStaleSignals(t *testing.T) {
 	ctx := context.Background()
 
@@ -401,7 +399,6 @@ func TestReentryRefusalAndStaleSignals(t *testing.T) {
 // - an admission sweeps beside the record it adds, so an account that keeps admitting stays bounded
 // - a task whose record was pruned is admitted fresh again instead of answering the record that left
 // - a registry built beside no bound keeps every record it ever admitted
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
 func TestTerminalTTLPrunesTheAccount(t *testing.T) {
 	ctx := context.Background()
 	const ttl = time.Hour

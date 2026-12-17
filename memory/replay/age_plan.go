@@ -1,5 +1,3 @@
-// 契约: docs/FACT-VOCABULARY.md#families
-//
 // The fold plan: the judgment one producer files and one consumer executes. A
 // plan reads a projection and answers the products a fold would mint without
 // touching it; applying the products answers the entries one direct fold

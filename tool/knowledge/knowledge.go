@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
-//
 // Package knowledge is the model-facing tool surface of a knowledge agent: the
 // skill search over the deployment's skill repository, the skill load that puts
 // one skill's body in context, and the bounded file read inside one root. The

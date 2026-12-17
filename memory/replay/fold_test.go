@@ -1,4 +1,3 @@
-// 契约: docs/FACT-VOCABULARY.md#reduction-criteria
 package replay
 
 import (
@@ -20,8 +19,6 @@ func readFoldMeasurementFile(t *testing.T, path string) string {
 // TestFoldDepthMeasurementExists pins the independent measurements the fold-cost decision reads.
 // - the fold-depth benchmark stays a smoke build measuring exactly the two approved windows
 // - the recovery anchors the same decision cites stay named test functions
-//
-// 契约: docs/FACT-VOCABULARY.md#reduction-criteria
 func TestFoldDepthMeasurementExists(t *testing.T) {
 	benchmark := readFoldMeasurementFile(t, "../../examples/wechat-bot/smoke_bench_test.go")
 	if !strings.HasPrefix(benchmark, "//go:build smoke\n") {

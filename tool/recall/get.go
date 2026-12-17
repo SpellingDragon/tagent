@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-subtools
-//
 // The exact read tool of the recall surface: one event key is read back as the
 // original bytes the scoped path serves, one bounded segment at a time.
 package recall

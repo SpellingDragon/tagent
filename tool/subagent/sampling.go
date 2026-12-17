@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // The sampling one sub-agent call names for the requests of its delegated turn:
 // the temperature, thinking switch and reasoning effort the call declares flow
 // onto every request that turn runs. The wrapper sits between the trpc agent

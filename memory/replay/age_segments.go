@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
-//
 // The segment-age axis of the mapped sequence: a projection is partitioned into
 // task-turn segments that an agent output closes — the inputs its fact records
 // as consumed beside the process detail, with the inputs it did not name rolling

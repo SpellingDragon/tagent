@@ -1,4 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
 package ledger
 
 import (

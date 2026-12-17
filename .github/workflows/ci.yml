@@ -124,7 +124,7 @@ jobs:
       # can neither look clean nor look dirty. The same script runs locally, so CI and
       # the batch author cannot mean different things by "lint passed".
 
-      - name: Lint (gofmt · build · vet · comment ratchet · docs/api freshness · name/doc/proc refs)
+      - name: Lint (gofmt · build · vet · comment policy · retained gates)
         run: bash scripts/lint.sh
 
   race:
@@ -223,28 +223,6 @@ jobs:
         run: python3 scripts/scenarios/test_verify_restart_prefix.py
       - name: race_check classifier self-test (no masking)
         run: bash scripts/gates/test_race_check.sh
-
-  openspec:
-    # resident-remaining-hardening 3.5: main specs (openspec/specs/) are the
-    # source of truth and MUST stay strict-valid. In-flight changes are
-    # reported but do not fail the gate (check-openspec.sh encodes that split).
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - name: Install openspec
-        # The CLI that validates these specs is @fission-ai/openspec (provides
-        # the `openspec` bin); the bare `openspec` npm package is a different
-        # tool that installs no command. Pinned to the version this repo's main
-        # specs are authored/validated against (1.2.0, same as local). Newer
-        # openspec enforces extra hygiene the broader spec corpus has not yet
-        # adopted — bump deliberately in a dedicated spec-hygiene change, not
-        # implicitly via @latest, or the gate fails on unrelated pre-existing specs.
-        run: npm install -g @fission-ai/openspec@1.2.0
-      - name: OpenSpec spec-hygiene gate
-        run: ./scripts/gates/check-openspec.sh
 
   soak:
     # Long-run continuity evidence (implementation-hardening 8.3): manual only.

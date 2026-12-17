@@ -1,6 +1,4 @@
 // The checks of the original store every durable engine holds: a shared-body record written by an earlier format is refused by name, and the stored state loads on first access rather than at open.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 package ledger
 
 import (
@@ -19,8 +17,6 @@ import (
 )
 
 // TestOriginalStoreRefusesLegacySharedBodies pins a clean format boundary.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestOriginalStoreRefusesLegacySharedBodies(t *testing.T) {
 	ctx := context.Background()
 	backing := newMemKV()
@@ -63,8 +59,6 @@ func (k *countingKV) Commit(ctx context.Context, batch Batch) error {
 }
 
 // TestKVOriginalStoreDefersLoadUntilFirstRead pins zero original reads at open.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestKVOriginalStoreDefersLoadUntilFirstRead(t *testing.T) {
 	ctx := context.Background()
 	backing := newMemKV()
@@ -94,8 +88,6 @@ func TestKVOriginalStoreDefersLoadUntilFirstRead(t *testing.T) {
 }
 
 // TestKVOriginalStoreLazyLoadRetriesAfterRepair pins retryable first-read failure.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestKVOriginalStoreLazyLoadRetriesAfterRepair(t *testing.T) {
 	ctx := context.Background()
 	backing := newMemKV()
@@ -267,8 +259,6 @@ func carriesOne(keys []string, prefix string) bool {
 //   - one Put commits the body and the reference that names it in the same batch, so no reader ever reaches a reference whose body is not stored beside it
 //   - a commit that fails leaves neither behind: no body no reference names, and no reference naming a missing body
 //   - the original reads back after the process reopens the store
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestOriginalStoreCommitsBodyAndReferenceInOneBatch(t *testing.T) {
 	ctx := context.Background()
 	for _, engine := range contractEngines() {
@@ -579,8 +569,6 @@ func assembleSegments(read func(from SegmentPosition) (SegmentResult, error)) ([
 //   - each class of fixture is seeded into a state of its own, because the scoped faces load the whole original family
 //   - the damaged fixture is committed state: the body is replaced behind the reference record that still names the integrity of the bytes it was committed with
 //   - the tier hands its originals out as a value satisfying ScopedOriginalStore, the port the assembled run binds the recall read face through
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestOriginalReadEntrypointsPreserveBytesAndScope(t *testing.T) {
 	ctx := context.Background()
 	// The body carries a multi-byte character inside a line and no trailing
@@ -778,8 +766,6 @@ func TestOriginalReadEntrypointsPreserveBytesAndScope(t *testing.T) {
 }
 
 // TestScopedReadChecksReferenceBeforeResolvingBody pins that scope and expiry precede the body, so only an authorized read reports a missing body as corruption.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestScopedReadChecksReferenceBeforeResolvingBody(t *testing.T) {
 	ctx := context.Background()
 	const key event.EventID = "metadata-before-body"
@@ -856,8 +842,6 @@ func (k *bodyRefusingKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) 
 //   - an out-of-scope or expired read reads the reference key alone, so a body the engine cannot read never becomes a failed read
 //   - an authorized read reaches the body, so the same failure is the read's own failure
 //   - a refused read publishes no entry, so the read that may see the identity still answers its bytes
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestScopedReadDecidesScopeBeforeTheBody(t *testing.T) {
 	ctx := context.Background()
 	scope := ReadScope{Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text", RetentionPolicy: "durable"}
@@ -970,8 +954,6 @@ func TestScopedReadDecidesScopeBeforeTheBody(t *testing.T) {
 //   - a hot read of the same identity reads no key again, so the two reads are the first read of one identity and not a constant the read adds every time
 //   - a key whose references all stand outside the scope reads as missing beside its one point reference read, so a refused scope leaks nothing and reads no body
 //   - the whole-set load stays reachable and measured, so the zero above is a zero this check drives instead of a counter nothing runs
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestScopedReadResolvesTheNamedIdentity(t *testing.T) {
 	ctx := context.Background()
 	const generations = 24
@@ -1088,8 +1070,6 @@ func TestScopedReadResolvesTheNamedIdentity(t *testing.T) {
 //   - fixture: one memory tier opened without an engine, one fact committed through CommitFact
 //   - the scoped read runs before the bare recall, so the whole-set load publishes the stored family the recall answers from
 //   - the bare recall serves the committed text byte for byte, and the scoped read serves it inside the reference's own scope
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestCommitFactMemoryTierRecallsTheOriginalByBareKey(t *testing.T) {
 	ctx := context.Background()
 	tier, err := OpenTier(ctx, StorageConfig{Type: StorageMemory})
@@ -1142,8 +1122,6 @@ func oneCopyFact(key event.EventID, content []byte) FactCommit {
 //   - the commit lands the reference that names the text and no copy of the text beside the event that carries it
 //   - the reference states the completeness of those bytes, so other content under the key is refused although the store keeps no body of its own there
 //   - a second scope on the same bytes joins the references and stages no copy either, in the committing view and in the reopened one
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFreshRootStagesNoBlobCopy(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1208,8 +1186,6 @@ func TestFreshRootStagesNoBlobCopy(t *testing.T) {
 //   - the cold read, the scoped read and the byte-bounded segments answer the committed text byte for byte
 //   - the line-bounded face cuts the same text, so the two segment faces read one body
 //   - a key no reference names stays the named missing result, so the failure states are not folded into one
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestRecallReadsTheEventBodyWhenNoBlobIsStaged(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1268,8 +1244,6 @@ func TestRecallReadsTheEventBodyWhenNoBlobIsStaged(t *testing.T) {
 //   - the whole read and the scoped reads answer the stored bytes
 //   - the read opens no chain view, so a reference carrying its own body is served without one
 //   - other bytes under that key stay refused, which is the judgment the stored body states
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestOldBlobRootReadsUnchanged(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1329,8 +1303,6 @@ func TestOldBlobRootReadsUnchanged(t *testing.T) {
 // TestOriginalsOfRefusesDivergentReferenceIntegrity pins one body filed under one recorded completeness.
 //   - references of one key that state different digests or lengths are corrupt metadata, refused by name instead of answered from the last record reached
 //   - every read of such a store answers the same named refusal, so no read serves the stored bytes or a digest and length the reader cannot expect
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestOriginalsOfRefusesDivergentReferenceIntegrity(t *testing.T) {
 	ctx := context.Background()
 	body := []byte("the bytes the body key carries")

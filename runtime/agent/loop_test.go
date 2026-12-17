@@ -37,7 +37,6 @@ func TestLoopDriveNotExported(t *testing.T) {
 // - a model entry error reaches the same single reduction every stream does, and no second decision is minted
 // - a production registered for a drive confirms its stop only after that drive really ended
 // - one session's history and ready input never enter another session's request, and no drive writes into another session
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestLoopTurnInvariants(t *testing.T) {
 	ctx := context.Background()
 
@@ -571,7 +570,6 @@ func watchConsumerLog(tb testing.TB, logger trpclog.Logger) {
 // - every decision the drive consumes renders one line carrying its terminal and the number of calls the decision admitted
 // - the consumer face writes nothing at INFO, so the bounded stream stays with turn boundaries and model requests
 // - a logger that fails does not end the drive
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestConsumerObservation(t *testing.T) {
 	ctx := context.Background()
 
@@ -762,7 +760,6 @@ func (c *invariantCommitFace) list() []event.Event {
 // - a range beside no chain commits nothing for a report it cannot address, and settles nothing
 // - a settled notification still pairs its result with the call
 // - a notification that is neither progress nor terminal leaves the range exactly as it stands
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestBackflowNotificationLanes(t *testing.T) {
 	ctx := context.Background()
 
@@ -932,7 +929,6 @@ func TestBackflowNotificationLanes(t *testing.T) {
 // - progress_absent_from_next_request: the drive commits the fact, parks nothing, and its request carries the ready input alone
 // - zero_round_progress_is_material: a zero-round notice under the progress category is execution-resource material and reaches the next request
 // - terminal_notification_reaches_the_next_request: the terminal notification of the same range stays at the read face and enters the next request
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 func TestQuietProgressNotice(t *testing.T) {
 	ctx := context.Background()
 
@@ -1638,8 +1634,6 @@ func backflowNestedOutputs(history *invariantLoopHistory, addr event.Address) []
 // - a completed segment records its terminal, the empty failure and closing round, its trigger lineage and its decision count
 // - a failed segment records the failed terminal beside the trimmed cause
 // - the input relation the fact commits stays beside the new entries
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestOutputFactCarriesStableTurnMetadata(t *testing.T) {
 	t.Run("a completed segment commits its turn fields", func(t *testing.T) {
 		rig := newResidentInstanceRig(t)

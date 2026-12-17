@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // The structured handoff one call_subagent call declares beside its
 // natural-language request: the fields the call names, the grants the assembled
 // sub-agent actually holds, and the envelope the boundary renders from those flat

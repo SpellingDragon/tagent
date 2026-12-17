@@ -1,4 +1,3 @@
-// 契约: docs/EXTENSIONS.md#pipeline-phases
 package plugin_test
 
 import (

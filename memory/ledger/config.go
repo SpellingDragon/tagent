@@ -128,8 +128,6 @@ var ErrJournalLegacyLayout = errors.New("memory: data directory holds a layout t
 // segments directory beside a log this build never sealed. The refused directory is
 // left exactly as it was — nothing is migrated, cleaned or overwritten, so the build
 // that wrote that layout still reads it.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func rejectLegacyShardLayout(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -260,8 +258,6 @@ func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error
 //   - This open hands the declaration through unchanged, so a caller that commits to the root declares the rights and every other caller holds none: a component view opens beside the live writer, a commit carrying keys through it is refused as ErrCommitWithoutWriteRights, and Close gives the root up to the next writer
 //   - The kernel holds the lock, so it drops when the holding process exits; no recovery pass clears a stale lock, and durability never depended on the lock, because the barrier is the log's own sync
 //   - The config's RetentionWindows register the original-recall window of each retention policy on the tier's original store, so a read of a reference outside its registered window is named expired; a policy the config leaves unregistered keeps its references readable indefinitely
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
 	store := cfg.Engine
 	if store == nil {
@@ -294,8 +290,6 @@ func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
 //   - The release happens however the barrier ended, because the engine closes the journal handle and the write lock together, so a failed barrier never leaves the root locked
 //   - A repeated Close ends nothing twice and answers nil, so a caller that closes a run twice does not see an error the first close did not report
 //   - The engine closes once, through the segment store, because both stores of a tier read and commit through that one engine
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func (t *Tier) Close() error {
 	if t == nil {
 		return nil

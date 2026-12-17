@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
-//
 // Package spec is the model-facing face of work-plan management: one typed
 // operation set over a plan backend, so plan management reaches the model
 // without handing it a general shell.

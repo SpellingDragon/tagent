@@ -15,7 +15,6 @@ import (
 // - positive: an explicit reflection request discharges under its own rule
 // - positive: accumulated novelty past the quiet floor discharges under the window rule
 // - positive: every activation is the existing external_input type with no new fact family
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestActivationEventCarriesCausality(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	cases := []struct {
@@ -119,7 +118,6 @@ func modelMessage(content string) model.Message {
 // - negative: a held pass that re-reads the same scan charges nothing twice
 // - positive: activation resets the charge and the reset persists across a restart
 // - positive: accumulated external facts survive an assembly restart
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestEnergyConservationSelfLineageNotCharged(t *testing.T) {
 	store, err := NewAnchorStore(filepath.Join(t.TempDir(), "anchors.json"))
 	if err != nil {

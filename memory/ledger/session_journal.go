@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // One storage root holds one WAL per range: one for every complete (agent, session)
 // address that committed a fact, and one for the framework range the global consumers
 // fold. The view a storage root opens is that set: a commit lands in the range its

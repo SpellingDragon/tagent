@@ -22,8 +22,6 @@ import (
 // - a settle that lands writes one INFO line carrying the task, the agent, the terminal and the elapsed time
 // - a settle the open obligations withhold, and every named refusal, write their own DEBUG line
 // - a logger that fails blocks neither the admission nor the settle: the bypass drops the line and keeps the ledger
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegationObservation(t *testing.T) {
 	ctx := context.Background()
 
@@ -116,7 +114,6 @@ func observationDelegation(callID string) Delegation {
 // - an unknown delegation and a delegation that has not settled are each refused by name, and the precheck answers the same two cases without moving the entry
 // - a reopened round nothing served is withdrawn back to the terminal it reopened from, so the ledger reads the outcome it stood at
 // - a withdrawal of a round the ledger is not holding moves nothing
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegationRoundReopen(t *testing.T) {
 	t.Run("a_settled_delegation_reopens_onto_the_next_round", func(t *testing.T) {
 		ledger := delegationSettled(t)
@@ -398,7 +395,6 @@ func watchDelegationLog(t *testing.T, observer trpclog.Logger) func() {
 // - a running task restores into an entry the reopen still refuses by name
 // - a task the ledger already holds is left exactly as it is
 // - a task of another family, and an unnamed one, are refused by name
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegationEntryRestored(t *testing.T) {
 	restoredSpec := func(taskID event.TaskID) task.Spec {
 		return task.Spec{
@@ -492,8 +488,6 @@ func TestDelegationEntryRestored(t *testing.T) {
 // - the chain holds the instruction and the material facts and no task fact
 // - no segment of the site was driven: no model request and the resident instance rests
 // - a restarted loop over the same chain drives nothing either: the batch is read only through its task fact
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedTaskCommitFailureLeavesNoSegment(t *testing.T) {
 	refused := errors.New("agent: the ledger refused the task fact")
 	site := event.Address{AgentID: "agent-reviewer", SessionID: "session-caller#sub:call-review"}
@@ -611,8 +605,6 @@ func (f *batchCommitFace) commit(evt event.Event) (event.EventID, error) {
 // - the site's chain holds exactly one system-message fact under the stable site key, carrying the instruction, its part and the delegation lineage
 // - the fact carries no stamp of the round it was committed beside
 // - a second round of the same site re-commits that identity and lands no second fact, while both rounds read it as a system message
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedInstructionLandsOncePerSite(t *testing.T) {
 	const instruction = "record every finding beside the file it names"
 	site := event.Address{AgentID: "agent-reviewer", SessionID: "session-caller#sub:call-review"}
@@ -781,8 +773,6 @@ func (l *delegatedBatchLedger) landed(part string) int {
 // - the chain holds no input fact of the site: the refused fact was never landed
 // - exactly one commit was attempted, and it is the instruction as a system message under the stable site key, stamped with its part and lineage
 // - no segment of the site was driven: no model request and the resident instance rests
-//
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestDelegatedInputRefusalLandsNothing(t *testing.T) {
 	refused := errors.New("agent: the ledger refused the delegated input")
 	site := event.Address{AgentID: "agent-refused", SessionID: "session-refused"}

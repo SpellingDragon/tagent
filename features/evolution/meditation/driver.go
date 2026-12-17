@@ -10,8 +10,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // Driver is the event-driven face of one reflection loop: it observes the facts
 // the agent's own pipeline commits and runs a reflection pass only when one of
 // them names an interaction someone awaits and the rhythm has elapsed.

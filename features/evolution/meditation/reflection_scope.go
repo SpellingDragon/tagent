@@ -8,8 +8,6 @@ import (
 	"github.com/SpellingDragon/tagent/memory"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // ReflectionScope is the resolved observation face of one reflecting agent: the
 // namespaces it observes and the storage partitions those namespaces resolve to.
 //

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#trajectory-capture
-//
 // The OTel/audit face of the observation bypass: the layered SDK observation
 // attempted for one committed fact, beside the audit record that layering
 // leaves behind. The tracer and meter handles are injected by the assembly that

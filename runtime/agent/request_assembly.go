@@ -107,8 +107,6 @@ func (v BoundaryView) WithEnvironmentBlock(body string) BoundaryView {
 // MUST assemble the prefix in the fixed layout from contents read fresh at this boundary.
 // MUST refuse a chain that names no session by name.
 // MUST NOT cross any package edge into the projection layer.
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 type RequestFace func(ctx context.Context, boundary RequestBoundary) (BoundaryView, error)
 
 // ErrProjectionTypeUnmapped reports a projection entry whose frozen type the

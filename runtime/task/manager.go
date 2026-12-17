@@ -8,8 +8,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // Deliverer reports the delivery-layer outcome of one notification against its target.
 // Only an acceptance the target states explicitly advances a delivery.
 type Deliverer func(ctx context.Context, notice Notice) (DeliveryAcceptance, error)

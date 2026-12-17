@@ -24,7 +24,6 @@ import (
 // - a release performed after close keeps its error readable through the next close
 // - concurrent borrows and releases close the connection exactly once
 // - a registry without a borrow face is read through get and pins nothing of its own
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
 func TestServerRegistryKeepsOneReleasePerRegistration(t *testing.T) {
 	ctx := context.Background()
 

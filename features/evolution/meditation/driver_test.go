@@ -16,7 +16,6 @@ import (
 // TestMeditationDriverAnswersEveryHostFacingCommit pins the one promise the event-driven face makes: a commit somebody awaits is answered.
 // - positive: a commit outside the rhythm floor runs its pass at once
 // - negative: a commit inside the rhythm floor is evaluated once the window opens instead of being dropped
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
 func TestMeditationDriverAnswersEveryHostFacingCommit(t *testing.T) {
 	t.Run("a_commit_outside_the_floor_runs_its_pass_at_once", func(t *testing.T) {
 		anchor := newDriverAnchor(t, 0)

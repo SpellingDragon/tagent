@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
-//
 // The original-text model: the named refusals of commit and recall, and the
 // blob and reference records one event key holds.
 package ledger

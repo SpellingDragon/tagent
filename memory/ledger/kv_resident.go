@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // The resident entry set every durable engine keeps beside its persisted record:
 // an LRU over key-value pairs with a byte budget, so what the process holds is
 // bounded whatever the store persists.

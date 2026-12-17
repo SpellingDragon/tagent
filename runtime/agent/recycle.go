@@ -4,8 +4,6 @@
 // and the reclamation is observable as a log line carrying the address and the
 // reason. The sweep runs at the input boundary of the set (see Consumers.Ensure),
 // so no ticker of its own decides when an address is read as idle.
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 package agent
 
 import (

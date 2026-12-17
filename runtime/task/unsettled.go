@@ -1,5 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // This file holds the one criterion that answers whether a run is at rest: the
 // work it accepted and has not finished, beside the notifications no consumption
 // confirmed. The close, the restart and the report read this criterion and no

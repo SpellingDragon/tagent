@@ -1,4 +1,3 @@
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 package metrics
 
 import (
@@ -54,7 +53,6 @@ func decodeLatency(t *testing.T, out []byte) latencyDoc {
 
 // TestAggregateLatencyIsMedian pins that cold latency aggregates to the median, not the mean.
 // - 3 repeats 10/20/300 -> 20 (mean 110); complete 100/200/300 -> 200
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 func TestAggregateLatencyIsMedian(t *testing.T) {
 	const runner = "tagent"
 	attempts := [][]byte{
@@ -80,7 +78,6 @@ func TestAggregateLatencyIsMedian(t *testing.T) {
 
 // TestAggregateHotLatencyIsMedian pins that hot latency aggregates to the median across all hot samples.
 // - 100/20/3000 -> 100 (mean 1040); complete -> 1000
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 func TestAggregateHotLatencyIsMedian(t *testing.T) {
 	const runner = "dsh"
 	attempts := [][]byte{
@@ -105,7 +102,6 @@ func TestAggregateHotLatencyIsMedian(t *testing.T) {
 }
 
 // TestMedian pins the helper directly: empty, single, odd outlier, even averaging and unordered input.
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
 func TestMedian(t *testing.T) {
 	cases := []struct {
 		name string

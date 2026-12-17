@@ -1,8 +1,6 @@
 // The approval channel read from its attention side: one test per truth the
 // manager derives from the chain instead of from an index of its own, so a
 // restart, a ruling and a wait all read back what landed.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package approval
 
 import (
@@ -28,8 +26,6 @@ const testApprovalApprover = "the-test-approver"
 // - the waiting face reports exactly the questions the attention face still holds, and none once one is answered
 // - a repeated registration widens the alias of one request, never the waiting set: presence is a set of questions, so one approval identity is one entry
 // - the status a lookup reports is the answer its question carries, never a state kept beside the chain
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalManagerReadsAttention(t *testing.T) {
 	ctx := context.Background()
 	manager := NewApprovalManager("", time.Hour, WithApprovalRescanInterval(0))
@@ -91,8 +87,6 @@ func TestApprovalManagerReadsAttention(t *testing.T) {
 // - an approval over one digest is not read by a call carrying other arguments
 // - the changed arguments raise their own question, and the approved answer of the held arguments never closes it
 // - a ruling that arrives after the validity ran out is refused by name, so an expired request never turns runnable
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalDigestChangeStartsNewQuestion(t *testing.T) {
 	ctx := context.Background()
 	nowMs := time.Now().UnixMilli()
@@ -153,8 +147,6 @@ func TestApprovalDigestChangeStartsNewQuestion(t *testing.T) {
 // - a ruling written into the request file lands as the attention answer its question waits for
 // - the file is withdrawn once the ruling landed, so a settled approval leaves no residue behind
 // - the file is never read as presence: a pending body does not resurrect an answered question
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestExternalFileRulingLandsAsAnswer(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

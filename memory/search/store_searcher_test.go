@@ -1,4 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 package search
 
 import (
@@ -100,8 +99,6 @@ func tuningRefs(n int) []memory.EventReference {
 //   - the constructor derives both leg bounds from DefaultLimit
 //   - the fusion runs under the canonical RRFRankConstant
 //   - the searcher carries no independent write of either bound
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestRetrievalTuningDerived(t *testing.T) {
 	ctx := context.Background()
 	var keywordLimit, vectorLimit int
@@ -145,7 +142,6 @@ func TestRetrievalTuningDerived(t *testing.T) {
 }
 
 // TestReciprocalRankUsesTheDeclaredConstant pins the rank constant as an argument of the fusion rule.
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestReciprocalRankUsesTheDeclaredConstant(t *testing.T) {
 	vector := make([]ledger.OriginalRef, 0, 10)
 	for i := 0; i < 10; i++ {
@@ -214,8 +210,6 @@ func (s *completenessSource) Text(key event.EventID) (string, bool) {
 // TestVectorCandidateCompleteness pins whole-candidate scoring: the mechanism bound cuts the best hits after the scoring.
 //   - the vector leg scores every candidate, so the old relevant record a synonym query shares no word with is recalled
 //   - a query with no retrieval text keeps its named refusal and the keyword leg reads under the mechanism bound
-//
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestVectorCandidateCompleteness(t *testing.T) {
 	ctx := context.Background()
 	source := &completenessSource{
@@ -307,7 +301,6 @@ func (e *failingOnTextEmbedder) Embed(_ context.Context, text string) ([]float32
 }
 
 // TestStoreSearcherBoundedLRUConfigurableCapacityAndReloadParity checks configurable LRU bounds, eviction, reload ranking parity and failure isolation.
-// 契约: docs/wiki/memory/memory-architecture.md#read-paths
 func TestStoreSearcherBoundedLRUConfigurableCapacityAndReloadParity(t *testing.T) {
 	ctx := context.Background()
 	src := newCountingQuerySource()

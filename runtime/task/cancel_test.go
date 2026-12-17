@@ -12,7 +12,6 @@ import (
 // - positive: RecordStop records the report beside a finished task the checkpoint never stated, and moves no status
 // - a confirmed stop with no cancellation request open answers ErrCancelNotRequested rather than an unknown task
 // - negative: an identity no chain holds answers ErrTaskNotFound
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
 func TestRestartRecordStopServesASettledTaskFromItsChain(t *testing.T) {
 	ctx := context.Background()
 	source, commit := invariantRegistry(t)

@@ -10,8 +10,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
-//
 // MutationID identifies one task state mutation for idempotent commit. A repeated
 // commit of the same mutation does not record a second fact, and a commit that
 // reuses an identity with different content is rejected.

@@ -267,8 +267,6 @@ func (s *FileSegmentStore) ensureSummaryIndexLocked() *eventSummaryIndex {
 //   - descending visits entries newest first by (EventTime, EventKey) when true and oldest first when false.
 //   - offset skips the first offset matching events without reading bodies for entries carrying complete exact summary fields; admitLegacy verifies skipped entries lacking complete summary fields when non-nil.
 //   - visit stops streaming as soon as it returns false or a non-nil error.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func (s *FileSegmentStore) QuerySummaryEvents(
 	ctx context.Context,
 	partitions []int,

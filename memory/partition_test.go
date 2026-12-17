@@ -14,7 +14,6 @@ import (
 // - a derived partition always lands inside the ten-bit range
 // - dropping a name's cache entry never changes the value that name derives
 // - a batch of names re-derives to exactly the values the cached path served
-// 契约: docs/wiki/memory/memory-architecture.md#partitionidfromname
 func TestPartitionIdentityIsOneStableMapping(t *testing.T) {
 	const name = "partition:invariant:one"
 	first := PartitionIDFromName(name)
@@ -53,7 +52,6 @@ func TestPartitionIdentityIsOneStableMapping(t *testing.T) {
 // - the same key under another window or sequence slot is refused by name
 // - the same key with other bytes is refused by name
 // - the published position stays the one the first commit took
-// 契约: docs/wiki/memory/memory-architecture.md#hard-contracts
 func TestOneKeyFilesUnderOnePartition(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
@@ -100,7 +98,6 @@ func TestOneKeyFilesUnderOnePartition(t *testing.T) {
 // - the agent's own namespace leads the set
 // - declared reads follow in declaration order
 // - repeated reads, the own namespace repeated and blank reads are dropped
-// 契约: docs/wiki/platform/platform-subsystems.md#config-surface
 func TestPartitionsOfLeadsWithTheAgentPartition(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

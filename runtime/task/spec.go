@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
-//
 // Package task is the runtime's task admission and settlement layer. It declares
 // the declaration a tool, sub-agent or result-delivery call is admitted under,
 // the status a task moves through, and the ports through which a transition is

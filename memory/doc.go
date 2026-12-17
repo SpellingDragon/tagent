@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
-//
 // Package memory is the runtime's durable original-text layer: it names one
 // stored original and the reference metadata that scopes it, commits those bytes
 // and returns them byte for byte, and carries the ordered projection and the

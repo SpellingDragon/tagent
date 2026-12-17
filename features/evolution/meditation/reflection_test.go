@@ -24,7 +24,6 @@ func (q reflectionSessionQuery) ActiveSessions(agentID event.AgentID) []event.Ad
 // - positive: the reflection input names every live session of every declared deliver_to target as the exact agent and session pair a send call carries
 // - positive: a declared target binding no live session is reported as such, so the turn never delivers to a session it invented
 // - negative: the tool face the reflection holds carries no summary tool, and the package names no deliver_summary symbol at all
-// 契约: docs/wiki/reliability/durable-delivery.md#lineage-visibility
 func TestMeditationSendsViaSendTool(t *testing.T) {
 	t.Run("delivery_targets_name_live_sessions", func(t *testing.T) {
 		text := reflectionMaterialOf(t, ReflectionDelivery{

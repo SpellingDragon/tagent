@@ -2,8 +2,6 @@
 // bounded read cache, and reads an evicted event body back from its persisted
 // entry. The memory assertions are process-level (force GC, then ReadMemStats),
 // not the store's own accounting: what a bounded process holds is the claim.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 package ledger
 
 import (
@@ -106,8 +104,6 @@ func segmentRecordWithBody(rec SegmentRecord, size int) SegmentRecord {
 // TestSegmentCacheRespectsByteBudget pins the segment read cache.
 // - a store far larger than the cache budget keeps the process bounded after a forced collection
 // - every event still reads back exactly
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentCacheRespectsByteBudget(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -137,8 +133,6 @@ func TestSegmentCacheRespectsByteBudget(t *testing.T) {
 
 // TestSegmentGetEventColdMiss pins the read of an evicted event.
 // - GetEvent answers the committed body and index position from the persisted entry
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentGetEventColdMiss(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -164,8 +158,6 @@ func TestSegmentGetEventColdMiss(t *testing.T) {
 //   - the body of an event whose records a cut moved into the session's history log reads back its committed bytes
 //   - that read enters neither the resident set nor the segment cache
 //   - the body of an event the active WAL still states reads back its committed bytes and stands in both
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestArchiveReadsBypassResidentAndSegmentCaches(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -386,8 +378,6 @@ func TestCheckpointSliceReadsArchivedBodyByIdentity(t *testing.T) {
 // - after the read cache and the resident set are dropped, one full pass reads the index prefix once and each event body once
 // - every event keeps its body and its index order
 // - the engine stated as the key-value seam alone reaches the enumeration, so the pass is measured on an engine that states no commit order
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestColdEnumerationReadsEachEventOnce(t *testing.T) {
 	root := t.TempDir()
 	kv, err := openJournalKV(root)
@@ -427,8 +417,6 @@ func TestColdEnumerationReadsEachEventOnce(t *testing.T) {
 // TestSegmentCacheBoundedAndEquivalent pins both halves of the cache contract.
 // - committing far more than the budget leaves every event readable
 // - a read served cold carries exactly the bytes the commit carried
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentCacheBoundedAndEquivalent(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -451,8 +439,6 @@ func TestSegmentCacheBoundedAndEquivalent(t *testing.T) {
 // TestSegmentLoadLazyPeak pins the lazy startup of a reopened store.
 // - the index and count publish without materializing a body
 // - the reading is process-level, after a forced collection
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentLoadLazyPeak(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -480,8 +466,6 @@ func TestSegmentLoadLazyPeak(t *testing.T) {
 // TestColdReadAfterRestart pins the exact read after a restart.
 // - the reopened store answers every committed body and position from the persisted entries
 // - the new process holds no body at startup
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestColdReadAfterRestart(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -505,8 +489,6 @@ func TestColdReadAfterRestart(t *testing.T) {
 // TestSegmentLazyLoadPreservesEventCount pins the count a lazy load publishes.
 // - the window meta count covers every event whose index and meta arrived
 // - a repeat commit adds no second count
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentLazyLoadPreservesEventCount(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -530,8 +512,6 @@ func TestSegmentLazyLoadPreservesEventCount(t *testing.T) {
 // TestSegmentDedupViaIndex pins the deduplication the resident index answers after the body left the cache.
 // - a repeat of the same event is a no-op
 // - different bytes under the same key are refused
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentDedupViaIndex(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -563,8 +543,6 @@ func TestSegmentDedupViaIndex(t *testing.T) {
 // TestSegmentColdReadFailureSurfaces pins the failure shape of a read whose body is gone.
 // - the store names the missing body instead of answering an absent event
 // - corruption is never mistaken for a key that was never there
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentColdReadFailureSurfaces(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -586,8 +564,6 @@ func TestSegmentColdReadFailureSurfaces(t *testing.T) {
 
 // TestSegmentLazyLoadPreservesConsumerContract pins the consumer-facing read across a lazy load.
 // - the body, the index position, the enumeration order and the count all read the same as before the restart
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentLazyLoadPreservesConsumerContract(t *testing.T) {
 	root := t.TempDir()
 	store, kv := openJournalSegmentStore(t, root)
@@ -671,8 +647,6 @@ func BenchmarkSegmentWindowRead(b *testing.B) {
 //   - the lookup reads the commits filed since the checkpoint, not the history behind it
 //   - the lookup allocates the one order chunk it walks and never a copy of the index behind it
 //   - control: the same read beside an engine that states no commit order enumerates the whole index and allocates with the history
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestNewestOfTypeReadsTheCommitOrderAndCopiesNoIndex(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -768,8 +742,6 @@ func newestOfTypeCostOver(t *testing.T, behind int, wrap func(AtomicStore) Atomi
 // TestEachIndexNewestFirstStreamsTheCommitOrder pins the order the index enumeration states.
 //   - the first entry is the newest commit across partitions, so the walk is commit order
 //   - a walk that stops early never ranks the entries it did not reach
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestEachIndexNewestFirstStreamsTheCommitOrder(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -820,8 +792,6 @@ func TestEachIndexNewestFirstStreamsTheCommitOrder(t *testing.T) {
 //   - the words the last commit stated are then set to zero, which the index accepts as legal bytes: no record is unplaceable and no repair path runs
 //   - the walk entered there names what the walk from the newest entry names, because a seek is answered only once the walk names the key it was read for
 //   - the reading view that discarded it states no word beside the log, so the fallback is the walk such a root takes and never a repair of the index
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestZeroedOrderWordNeverChangesTheLedgerWalk(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -946,8 +916,6 @@ func TestZeroedOrderWordNeverChangesTheLedgerWalk(t *testing.T) {
 //   - a visit that answers an error ends the walk where it stands and answers that error
 //   - the newest-of-type answer is the newest commit, whatever window and partition it took
 //   - a key the engine does not hold is never named
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestEachIndexNewestFirstRanksCarriedCommitsWithoutEngineOrder(t *testing.T) {
 	ctx := context.Background()
 	kv := newMemKV()
@@ -1013,8 +981,6 @@ func TestEachIndexNewestFirstRanksCarriedCommitsWithoutEngineOrder(t *testing.T)
 //   - the read volume grows linearly with the depth: ten times the commits answer ten times the reads, the intrinsic O(history) of the key layout
 //   - the first visit names the newest commit, so the measured walk answers the order it declares
 //   - control: an engine answering a bounded prefix reads fewer entries than the depth, so the full-materialization assertion can fail
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestEachIndexNewestFirstFallbackMaterializesTheWholeIndex(t *testing.T) {
 	ctx := context.Background()
 	stop := errors.New("stop the walk")
@@ -1202,8 +1168,6 @@ func dropRawSeat(t *testing.T, root string) {
 //   - the open reads no index entry at either depth, because the seat and the partition set it reads are one key each
 //   - control: an open that derives the count instead of reading the seat pays the entries, so its wall clock grows with the chain
 //   - control: a store whose seat states nothing answers the count its entries state, so the seated answer above is a decision the chain can fail
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestStoreSeatIsReadWithOnePointReadAtOpen(t *testing.T) {
 	depths := []int{40, 160, 640}
 	seatKeysRead := make([]int, 0, len(depths))
@@ -1370,8 +1334,6 @@ func TestStoreSeatIsReadWithOnePointReadAtOpen(t *testing.T) {
 //   - a reader beside the unreadable seat states the seat it found, because a view holding no write rights states no key of the chain it reads
 //   - control: the entries the rederivation reads grow with the chain, so the count it answers is not a flat reading beside a chain it skipped
 //   - the next commit states a seat in the frame it lands, and a fresh open of the chain answers the count that commit published
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestACorruptStoreSeatRederivesFromTheChain(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1461,8 +1423,6 @@ func TestACorruptStoreSeatRederivesFromTheChain(t *testing.T) {
 // TestASeatBelowItsCountRederivesTheRank states the rule a seat whose commit sequence is below its count takes.
 //   - a seat stating a commit sequence below its count is refused, and the count the entries state is the count the store answers
 //   - the rank the next commit takes is past every rank the entries state, which is the collision the refused seat would have caused
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestASeatBelowItsCountRederivesTheRank(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1537,8 +1497,6 @@ func mustFinishWithin(t *testing.T, within time.Duration, what string, run func(
 // TestIndexWalkReadsABodyBesideAConcurrentPointRead pins what one index walk does to the store it walks.
 //   - a visit that reads one event body answers it beside the walk that names every entry
 //   - the walk completes beside a filer reading and committing through the same store
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestIndexWalkReadsABodyBesideAConcurrentPointRead(t *testing.T) {
 	ctx := context.Background()
 	store, _ := openJournalSegmentStore(t, t.TempDir())
@@ -1598,7 +1556,6 @@ func TestIndexWalkReadsABodyBesideAConcurrentPointRead(t *testing.T) {
 	}
 }
 
-// 契约: docs/wiki/memory/memory-architecture.md#overview
 // factProbeEngine is the atomic store seam a fixture wraps: it records the key
 // set of every batch, refuses the batches the fixture names before the engine
 // sees them, and reports the ones it names after the engine committed them.
@@ -1739,8 +1696,6 @@ func factProbeEventKey() string {
 // TestOneBatchCarriesAWholeFact pins the commit unit of one fact: every key family lands in one commit and the reopened store answers all of them.
 //   - the batch carries the event body, its index entry, the window meta and the reference that names the original the same event carries
 //   - a successful commit takes one sequence slot and one event count, in the committing view and in the reopened one
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestOneBatchCarriesAWholeFact(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1805,8 +1760,6 @@ func TestOneBatchCarriesAWholeFact(t *testing.T) {
 //   - a first commit lands the fact, a repeat moves no key and takes no slot, and other content under the identity moves no key
 //   - a commit whose barrier could not name its outcome leaves the committing view at absence beside a batch that landed whole
 //   - only an open that took no part in that commit names what the root holds
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactCommitAnswersNewExistingConflictUncertain(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1881,8 +1834,6 @@ func TestFactCommitAnswersNewExistingConflictUncertain(t *testing.T) {
 // TestSegmentReadByPartitionAnswersWhatTheStoreNeverPublished pins the read that names its partition.
 //   - the commit landed and its barrier named no outcome, so the store counts no event of it and states no partition for it
 //   - the read names the partition the caller placed the fact in, so it addresses that index entry and answers the body the log holds
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentReadByPartitionAnswersWhatTheStoreNeverPublished(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1915,8 +1866,6 @@ func TestSegmentReadByPartitionAnswersWhatTheStoreNeverPublished(t *testing.T) {
 //   - the first commit landed and its barrier named no outcome, so the next frame states a seat from a store that published nothing for it
 //   - the written seat carries the union of the partitions the seat states and the record's own, and one past the greater of the two counts
 //   - a fresh open reads the fact of the first partition, so the partition survives the frame that would have dropped it
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestSegmentSeatStatesThePartitionALandedCommitCouldNotPublish(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1963,8 +1912,6 @@ func TestSegmentSeatStatesThePartitionALandedCommitCouldNotPublish(t *testing.T)
 // TestOneBatchRefusesWhatItCannotCarryWhole pins the refusal of a fact the engine cannot carry: a named refusal that lands no key.
 //   - the refusal names the frame bound the record passed, and it is never the uncertain outcome a caller re-reads
 //   - no key family of the fact lands in the committing view or in an independent open of the root
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestOneBatchRefusesWhatItCannotCarryWhole(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2051,8 +1998,6 @@ func assertNoFactKey(t *testing.T, ctx context.Context, view *Tier, fact FactCom
 //   - an engine refusing a batch as non-atomic, a view holding no write rights, a view Close ended and a record over the frame bound all answer the refused outcome
 //   - each of them answers its own name beside that outcome, and none of them answers the uncertain outcome
 //   - no key family of the refused fact lands, in the view that committed or in an open of the root that took no part in it
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestFactCommitClassifiesEveryPrewriteRefusal(t *testing.T) {
 	ctx := context.Background()
 	fact := factProbeFact([]byte("the fact every refusal leaves unlanded"))
@@ -2136,8 +2081,6 @@ func TestFactCommitClassifiesEveryPrewriteRefusal(t *testing.T) {
 //   - the commit answers the uncertain outcome, and the view that committed publishes nothing of it: its own read answers absence beside a batch the log holds
 //   - an open that took no part in the commit answers the fact by identity, with the very bytes and the very slot the commit carried
 //   - the repeat the decision allows lands no key and takes no second sequence slot
-//
-// 契约: docs/wiki/memory/memory-architecture.md#event-shape
 func TestUncertainFactCommitRequiresAuthoritativeRead(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2206,8 +2149,6 @@ func TestUncertainFactCommitRequiresAuthoritativeRead(t *testing.T) {
 // TestEventSummaryIndexSynchronizesCommitFailureAndReopen verifies summary index updates across commits, failures, and reopens.
 // - loaded partitions absorb successful commits, reject refused commits, and skip compression mechanism types
 // - reopening with a seat keeps IndexEntriesRead at zero while rederive populates the index without reading event bodies
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestEventSummaryIndexSynchronizesCommitFailureAndReopen(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2333,8 +2274,6 @@ func TestEventSummaryIndexSynchronizesCommitFailureAndReopen(t *testing.T) {
 // TestEventSummaryIndexDropsWithdrawnAndReportsMissingBody verifies withdrawal eviction from loaded index and cache while preserving corruption reporting.
 // - direct KV Deletes evict cached summary and body entries on the next query without returning withdrawn events
 // - missing body bytes with a live index entry report ErrSegmentBodyMissing
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestEventSummaryIndexDropsWithdrawnAndReportsMissingBody(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2451,8 +2390,6 @@ func (c *evtReadCountingKV) Close() error {
 // TestQuerySummaryEventsSublinearOffsetSkipsWithoutReadingBodies verifies offset skipping reads zero bodies for skipped entries.
 // - cold load with offset=25 and limit=5 returns ev-25..ev-29 and reads 5 event bodies
 // - cached load after withdrawing ev-05 returns ev-26..ev-30 and reads 5 event bodies
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestQuerySummaryEventsSublinearOffsetSkipsWithoutReadingBodies(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2536,8 +2473,6 @@ func TestQuerySummaryEventsSublinearOffsetSkipsWithoutReadingBodies(t *testing.T
 
 // TestQuerySummaryEventsFiltersBySessionWithoutReadingOtherBodies verifies session pushdown skips reading other sessions.
 // - querying session-a returns only its 3 events in timestamp order and reads 3 event bodies
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestQuerySummaryEventsFiltersBySessionWithoutReadingOtherBodies(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -2626,8 +2561,6 @@ func TestQuerySummaryEventsFiltersBySessionWithoutReadingOtherBodies(t *testing.
 
 // TestQuerySummaryEventsIncompleteSummaryUsesAdmitPredicate verifies incomplete summary entries use admitLegacy while skipping offset.
 // - entries lacking explicit EventTime fall back to admitLegacy both in memory and after reopen
-//
-// 契约: docs/wiki/memory/memory-architecture.md#file-segment-store
 func TestQuerySummaryEventsIncompleteSummaryUsesAdmitPredicate(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

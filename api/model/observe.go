@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#framework-boundary
-//
 // The model-response face of the observation bypass: one bounded line on the
 // framework logger per model request, rendered from the Outcome the single
 // reduction already derived. The generation span of that request belongs to

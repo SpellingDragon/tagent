@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 package agent
 
 import (
@@ -18,7 +17,6 @@ import (
 // - a data part decoded from the message JSON restores every field of the envelope
 // - a decoded envelope naming no intent or no acceptance constraint is still refused by Validate
 // - a part of another kind, a data part carrying nothing and a payload that does not decode are refused by name
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestHandoffEnvelopeDataPartCarriesTheSameSchema(t *testing.T) {
 	complete := HandoffEnvelope{
 		Intent:           "review the change",
@@ -134,7 +132,6 @@ func TestHandoffEnvelopeDataPartCarriesTheSameSchema(t *testing.T) {
 // - an envelope naming no intent or no non-empty constraint is refused by name
 // - the external-context block renders every field under its own heading in fixed order
 // - a list with no entry keeps its heading and states that it carries none
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestHandoffEnvelopeContract(t *testing.T) {
 	complete := HandoffEnvelope{
 		Intent:           "review the change",

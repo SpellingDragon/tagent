@@ -1,8 +1,6 @@
 // The checks of the append-only journal: one writer appends whole frames, the
 // key index follows a successful write, a torn tail is cut off, and a complete
 // frame that fails its checksum refuses the open instead of vanishing.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package ledger
 
 import (
@@ -68,8 +66,6 @@ func journalTestWriteLogWithoutAnIndex(t *testing.T, dir string, puts ...journal
 // - a complete frame whose checksum fails refuses the open
 // - a half-written last frame is cut off, keeping every complete record
 // - a record whose write failed enters no readable state
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalFraming(t *testing.T) {
 	t.Run("round_trips_frames_in_commit_order", func(t *testing.T) {
 		dir := t.TempDir()
@@ -215,8 +211,6 @@ func TestJournalFraming(t *testing.T) {
 // TestOversizedFrameRefusesJournalOpen pins an over-bound declared length as corruption rather than a torn tail.
 //   - both writing and reading opens answer ErrJournalCorrupt
 //   - neither open cuts bytes from the refused journal
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestOversizedFrameRefusesJournalOpen(t *testing.T) {
 	raw := make([]byte, journalFrameHeaderBytes+4)
 	binary.BigEndian.PutUint32(raw[0:4], uint32(journalMaxFrameBytes+1))
@@ -255,8 +249,6 @@ func TestOversizedFrameRefusesJournalOpen(t *testing.T) {
 // - a committed batch reads back, survives a reopen, and a delete stops answering
 // - a barrier that did not complete reports the named failure, over a writer that accepts the record and refuses the sync
 // - a later commit appends beside the earlier records instead of rewriting them
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalKVCommit(t *testing.T) {
 	t.Run("commits_read_back_after_barrier", func(t *testing.T) {
 		dir := t.TempDir()
@@ -416,8 +408,6 @@ func TestJournalKVCommit(t *testing.T) {
 // TestJournalRejectsLegacyLayout pins the format boundary of one data directory.
 // - a directory holding the retired shard layout is refused by name
 // - the refused directory is left exactly as it was, with no journal created
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalRejectsLegacyLayout(t *testing.T) {
 	t.Run("refuses_shard_directories", func(t *testing.T) {
 		dir := t.TempDir()
@@ -604,8 +594,6 @@ const overCeilingValueBytes = 25 << 20
 //   - a frame near the ceiling commits and replays byte for byte, so the ceiling bounds a payload the framing reads rather than a checkpoint
 //   - a frame declaring a payload past the ceiling is refused by name, so the bound still bounds the reader
 //   - a record whose payload stands past the ceiling is refused by name before any frame is written
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalCarriesTheFrameworkCheckpointFrame(t *testing.T) {
 	t.Run("a_frame_near_the_ceiling_round_trips", func(t *testing.T) {
 		dir := t.TempDir()
@@ -785,8 +773,6 @@ func addressableTestTrue(string, journalAddressSpan) (bool, error) { return true
 // - a clean open reads the header alone, so the bytes it reads stay flat as the log grows
 // - an open beside no header rebuilds the index files from the log, so its bytes grow with the history
 // - the control is constructible: dropping the header is what makes the same open read every frame
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexOpenReadsTheHeaderAndTheTail(t *testing.T) {
 	depths := []int{10, 40, 160}
 	clean := make([]int64, 0, len(depths))
@@ -829,8 +815,6 @@ func TestAddressableIndexOpenReadsTheHeaderAndTheTail(t *testing.T) {
 // - a key committed many commits ago answers its bytes through the address alone
 // - a key the log never held and a key a later commit deleted answer absence
 // - the read reads one value: the value it answers, never the frame beside it
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexPointReadAnswersTheValueAtItsAddress(t *testing.T) {
 	dir := t.TempDir()
 	log := addressableTestOpen(t, dir)
@@ -880,8 +864,6 @@ func TestAddressableIndexPointReadAnswersTheValueAtItsAddress(t *testing.T) {
 // - the keys of a commit whose frame is in the log are all readable, never a prefix of them
 // - a barrier changes no byte, so the points that differ are the index files a stop left behind
 // - a record written without the watermark behind it states no commit
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexStatesOneCommitOrNoneAcrossAStop(t *testing.T) {
 	base := t.TempDir()
 	addressableTestPopulate(t, base, 4)
@@ -988,8 +970,6 @@ func addressableTestStale(after, before map[string][]byte) []byte {
 // - a torn frame is cut at the watermark the root states, so the key it names is absent
 // - a complete order statement naming that frame is discarded instead of answered
 // - the root and the order file both return to the watermark the commit before it reached
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexDiscardsAStatementItsFrameNeverCarried(t *testing.T) {
 	base := t.TempDir()
 	addressableTestPopulate(t, base, 4)
@@ -1078,8 +1058,6 @@ func TestAddressableIndexDiscardsAStatementItsFrameNeverCarried(t *testing.T) {
 //   - a write view answers the log's values for a statement whose two offsets were swapped, once per key and in commit order
 //   - the write view states the order file again from the log, so the bytes it reads are the bytes its commits wrote
 //   - a read view answers the same values and writes no byte, so the walk and the point read answer one value
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexStatesADamagedStatementAgainFromTheLog(t *testing.T) {
 	ctx := context.Background()
 	seed := journalTestSeedStatedRoot(t, ctx)
@@ -1147,8 +1125,6 @@ func TestAddressableIndexStatesADamagedStatementAgainFromTheLog(t *testing.T) {
 //   - the key the table cannot place is answered from the order file the table is stated again from, never as absence and never as corruption
 //   - the records disagree with no commit, so the key is missing from a table that was rewritten rather than from the log
 //   - the key no commit wrote answers absence after that repair, which is the answer the walked table owed it all along
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexRefusesATableWithNoEmptySlot(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -1196,8 +1172,6 @@ func TestAddressableIndexRefusesATableWithNoEmptySlot(t *testing.T) {
 //   - a key committed before that growth and a key committed after it both seek to the order line that states their newest commit
 //   - so the walk entered there names that key first
 //   - a reopen answers the same seeks, so the words are stated by the watermark the table states and not by a state the process kept
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestOrderLineIndexFollowsTheTableItParallels(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -1348,8 +1322,6 @@ func journalTestOffsetDigits(t *testing.T, line []byte) [][2]int {
 // TestAddressableIndexRefusesALogThatLostTheBytesItsHeaderStates pins that a log cut behind its watermark refuses the open.
 // - a header stating bytes the log does not hold refuses the open by name
 // - the refusal is the journal corruption, so a caller reads it as a fact lost rather than a layout it does not know
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexRefusesALogThatLostTheBytesItsHeaderStates(t *testing.T) {
 	dir := t.TempDir()
 	addressableTestPopulate(t, dir, 4)
@@ -1373,8 +1345,6 @@ func TestAddressableIndexRefusesALogThatLostTheBytesItsHeaderStates(t *testing.T
 // - the walk answers the newest statement of each key, so a rewritten key is named once
 // - a key a commit deleted is not held, and its older statement does not bring it back
 // - the enumeration reads zero values, and the key and namespace listings read none either
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexEnumeratesFromTheOrderFileAlone(t *testing.T) {
 	dir := t.TempDir()
 	log := addressableTestOpen(t, dir)
@@ -1433,8 +1403,6 @@ func TestAddressableIndexEnumeratesFromTheOrderFileAlone(t *testing.T) {
 // - a view that declares the index states the order file, the key directory and the watermark
 // - a view that declares none keeps the read face of that index, which states no index of its own
 // - the commits a writer stated read back through the address after the writer closes
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestAddressableIndexIsKeptOnlyByTheViewThatDeclaresIt(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -1522,8 +1490,6 @@ func slotTestRecordOffset(t *testing.T, dir, key string) (int64, int64) {
 // - a record cut by a stop is met, and the table is stated again from the order file
 // - the key the record held answers its value after the repair, so a cut record loses no fact
 // - a listing reads the same held keys, so the repair is not a point-read path alone
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexStatesTheTableAgainBesideARecordItCannotPlace(t *testing.T) {
 	dir := t.TempDir()
 	addressableTestPopulate(t, dir, 4)
@@ -1573,8 +1539,6 @@ func TestAddressableIndexStatesTheTableAgainBesideARecordItCannotPlace(t *testin
 // - a valid record naming a span past the watermark answers absence
 // - the listing does not name that key and the namespaces do not name its namespace
 // - the record is a whole one, so only the watermark rule rejects it and not the checksum
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexDiscardsARecordItsFrameNeverCarried(t *testing.T) {
 	dir := t.TempDir()
 	addressableTestPopulate(t, dir, 4)
@@ -1638,8 +1602,6 @@ func TestAddressableIndexDiscardsARecordItsFrameNeverCarried(t *testing.T) {
 // TestAddressableIndexKeepsItsAddressIndependentOfTheKeyFamily pins that the address spreads a key family.
 // - the keys of one family spread over the slots the table states
 // - the longest chain stays far inside the slots the table states, so the spread is the address and not one chain
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexKeepsItsAddressIndependentOfTheKeyFamily(t *testing.T) {
 	const keys = 20000
 	capacity := int64(65536)
@@ -1672,8 +1634,6 @@ func TestAddressableIndexKeepsItsAddressIndependentOfTheKeyFamily(t *testing.T) 
 //   - every held key of the cluster reads back the bytes it committed, and the table holds them far under the load rule that grows it
 //   - the tombstoned key of the cluster and the key of the cluster no commit wrote both read as absence, never as corruption
 //   - a reopen of the closed root answers the same keys, so the cluster survives a restart instead of stating a table no commit wrote
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestLegalClusteredKeysSurviveCommitAndReopen(t *testing.T) {
 	ctx := context.Background()
 	// The cluster states 129 keys of one slot: a chain far longer than any probe bound a
@@ -1763,8 +1723,6 @@ func TestLegalClusteredKeysSurviveCommitAndReopen(t *testing.T) {
 // - a namespace whose last held key a commit deleted answers nothing, while the namespace of the keys still held keeps answering
 // - the key listing beside it names the surviving key, so the fixture tombstoned a key instead of losing an uncommitted one
 // - a fresh open of the same log answers the same namespaces, so the answer follows the log instead of a set the view accumulates
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalNamespacesAnswerOnlyTheHeldKeys(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1826,8 +1784,6 @@ func TestJournalNamespacesAnswerOnlyTheHeldKeys(t *testing.T) {
 // - the sessions beside it file fewer keys than the bound of the table they meet, so the slots they fill are load no count of their own reaches
 // - the commits that fill those slots and the one after them answer their keys instead of a table that states no free slot
 // - the shape the last close states is wider than the one the first session closed, so the filled slots asked for the room
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexKeepsTheLoadOfATableItReopens(t *testing.T) {
 	dir := t.TempDir()
 	body := bytes.Repeat([]byte("v"), addressableTestValueBytes)
@@ -1880,8 +1836,6 @@ func TestAddressableIndexKeepsTheLoadOfATableItReopens(t *testing.T) {
 // - a header stating more used slots than the table holds, and one stating a negative count, are both refused
 // - the open counts the load from the log instead of reading the count that header stated
 // - the header the repair writes states that load, and the keys the table held answer their bytes
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressableIndexStatesTheTableAgainBesideALoadNoTableHolds(t *testing.T) {
 	body := bytes.Repeat([]byte("v"), addressableTestValueBytes)
 	holds := journalSlotCapacity*journalSlotLoadPercent/100 + 38
@@ -1988,8 +1942,6 @@ func journalTestRequireSameFiles(t *testing.T, before, after map[string]string) 
 //   - a settled root, a root whose writer stands between barriers and a root stating no index all keep every file as it stood
 //   - the root stating no index answers the whole log and gains no index file
 //   - a read view answers the commits of its window, at spans the stated watermark alone would reject
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestJournalReadViewWritesNothingBesideTheWriter(t *testing.T) {
 	ctx := context.Background()
 
@@ -2228,8 +2180,6 @@ func assertWholeLogNotice(t *testing.T, read *journalKV, cause string) {
 //   - a slot table of another version and an order file shorter than its header states both open read only, and the view states that fallback by name
 //   - the view answers every committed key, the keys a commit deleted and the namespace of the keys it holds, all from the log it replayed whole
 //   - a header stating bytes the log does not hold still refuses the open as corruption, because that is the log losing bytes rather than an index stating none
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalReadViewAnswersTheLogBesideNoStatedIndex(t *testing.T) {
 	ctx := context.Background()
 	held := map[string]string{
@@ -2454,8 +2404,6 @@ func assertReadViewAnswersTheLog(t *testing.T, ctx context.Context, root string,
 //   - the bytes past the last complete frame stay in the log, at the size the file held before the open
 //   - the open serves the complete frames and states the byte the torn tail starts at
 //   - a record the file holds whole still reads through the index of the reading view
-//
-// 契约: docs/wiki/memory/memory-architecture.md#store-instance-sharing
 func TestJournalReadViewLeavesTheTornTailOfTheWriter(t *testing.T) {
 	dir := t.TempDir()
 	log := addressableTestOpen(t, dir)
@@ -2514,8 +2462,6 @@ func TestJournalReadViewLeavesTheTornTailOfTheWriter(t *testing.T) {
 //   - a log of whole frames states no torn tail, so the zero byte it stops at is no tail
 //   - a log whose only frame is torn states a torn tail at zero, through both faces
 //   - a log of whole frames followed by a torn one states the byte the last whole frame ends at, and the writing view cuts the log there
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalTornTailStatesZeroBytesThatAreNotWholeLog(t *testing.T) {
 	frames := journalFrameOf(journalTestPayload(t, journalPut{Key: "0:evt:00001", Value: []byte("first")}))
 	torn := make([]byte, journalFrameHeaderBytes+20)
@@ -2565,8 +2511,6 @@ func TestJournalTornTailStatesZeroBytesThatAreNotWholeLog(t *testing.T) {
 //   - both faces open a fill spanning a header or a page as the torn tail, and the writing view cuts it
 //   - the index rebuilds over that prefix and reads the last whole frame, so no consumer meets a frame with no object
 //   - a fill resumed by a committed frame is refused through both faces, and neither face cuts the bytes behind it
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalReplayStatesAZeroFillTailAsTornAndRefusesAFillItResumesPast(t *testing.T) {
 	frames := journalFrameOf(journalTestPayload(t, journalPut{Key: "0:evt:00001", Value: []byte("first")}))
 	for _, fill := range []struct {
@@ -2843,8 +2787,6 @@ func journalTestRequireAddressParity(t *testing.T, log *journalLog) {
 //   - a tombstoned key is not held, and a commit after the tombstone holds it again
 //   - a value the commit wrote as JSON null is held and empty
 //   - a key committed past the stated watermark is held at a span the watermark rejects
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalReadPathsAnswerFromTheAddress(t *testing.T) {
 	t.Run("settled_root", func(t *testing.T) {
 		dir := t.TempDir()
@@ -2979,8 +2921,6 @@ func TestJournalReadPathsAnswerFromTheAddress(t *testing.T) {
 //   - a point read pays a probe chain beside its value, a read view the header and the window
 //   - the commits name the framework scope, so the bytes the read view opens are the framework range's WAL
 //   - a root that committed no unscoped key files no log of its own, and a read of that range is the open this case measures
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAddressReadCostByKeyCount(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -3129,8 +3069,6 @@ func journalTestKey(at int) string {
 
 // TestOpenReadsNoByteBesideAStatedWatermarkAtTheLogEnd pins the open beside a watermark the index files state at the log's end.
 //   - a key past the last commit answers from the log alone, and the open replays no byte beside a watermark that reaches the log's end
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestOpenReadsNoByteBesideAStatedWatermarkAtTheLogEnd(t *testing.T) {
 	dir := t.TempDir()
 	kv, err := openJournalKV(dir)
@@ -3169,8 +3107,6 @@ func TestOpenReadsNoByteBesideAStatedWatermarkAtTheLogEnd(t *testing.T) {
 // TestJournalOpenRefusesCorruptionBehindAStatedWatermark pins that a damaged frame is refused even when the index files state a watermark at the log's end.
 //   - a settled root states a watermark covering every committed frame, so the index replay reads no window
 //   - the open verifies the checksum of the whole log, so a frame damaged behind that watermark refuses both faces by name
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalOpenRefusesCorruptionBehindAStatedWatermark(t *testing.T) {
 	dir := t.TempDir()
 	log := addressableTestOpen(t, dir)
@@ -3201,8 +3137,6 @@ func TestJournalOpenRefusesCorruptionBehindAStatedWatermark(t *testing.T) {
 //   - the integrity measure answers the log's own length at both depths, so a probe that answered the replay window instead fails the length assertion
 //   - ten times the commits answer ten times the verified bytes within the linear band: the intrinsic O(history) of the open, declared and measured
 //   - the reading face answers the same span as the writing face, because the open verifies the log whatever rights the view holds
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestOpenIntegrityScanIsTheWholeLogAndGrowsWithIt(t *testing.T) {
 	measure := func(commits int) (integrity, window, logBytes int64) {
 		t.Helper()
@@ -3260,8 +3194,6 @@ func TestOpenIntegrityScanIsTheWholeLogAndGrowsWithIt(t *testing.T) {
 //   - two tables of different capacity answering the same zero hits report their own capacities: the cost shape a boot pays when it enumerates instead of addressing
 //   - a second enumeration adds the table again, so the count states what the view read since its open
 //   - the baseline is read after the build, because a commit that doubles the table states it again through one enumeration of the table it replaces
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestSlotScanBytesFollowsTheTableNotTheAnswer(t *testing.T) {
 	build := func(keys int) *journalKV {
 		t.Helper()
@@ -3397,8 +3329,6 @@ func journalFailingBarrier(t *testing.T) *os.File {
 //   - a commit whose appended bytes cross the log budget pays the log's barrier and the index files' barrier in one call, so neither is owed behind it
 //   - a commit whose log barrier fails is named the log's: its bytes stand unsynced, the index files stated no commit for it, the failure is the barrier's own
 //   - a commit whose index barrier fails is named the index's: the log's barrier returned under it and the statement it wrote was rolled back to the watermark
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestCommitBarrierMeasurementNamesItsPhase(t *testing.T) {
 	ctx := context.Background()
 

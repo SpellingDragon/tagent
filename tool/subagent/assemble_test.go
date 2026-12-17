@@ -13,7 +13,6 @@ import (
 // - an explicitly empty list clears the parent's list instead of inheriting it
 // - a prompt file is read into the instruction and an unreadable one is refused by name
 // - both sources, no source and a missing name are refused by name
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestExplicitParamsAssembly(t *testing.T) {
 	ctx := context.Background()
 

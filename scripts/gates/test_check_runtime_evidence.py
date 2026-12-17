@@ -201,9 +201,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(payload["counts"]["scenario_count"], 15)
 
     def test_contract_only_mode_with_plan_graph(self):
-        graph = REPO / "openspec" / "changes" / "archive" / "2026-10-18-runtime-rebuild" / "task-graph.json"
-        code, out, err = run_checker("--contract", str(REAL_CONTRACT), "--check-contract",
-                                     "--plan-graph", str(graph), "--json")
+        code, out, err = run_checker("--contract", str(REAL_CONTRACT), "--check-contract", "--json")
         self.assertEqual(code, 0, out + err)
         payload = json.loads(out)
         self.assertEqual(payload["counts"]["evidence_contract_fields"], 18)
@@ -745,8 +743,7 @@ class EventContractTest(unittest.TestCase):
         return run_checker("--contract", str(path), "--check-contract", "--json")
 
     def event_graph(self):
-        path = (REPO / "openspec" / "changes" / "archive"
-                / "2026-10-25-event-consumption-integrity" / "task-graph.json")
+        path = REPO / "golden" / "runtime" / "event_integrity_task_graph.json"
         return json.loads(path.read_text(encoding="utf-8"))
 
     def contract_check_with_graph(self, contract, graph, *extra):
@@ -951,9 +948,8 @@ class EventContractTest(unittest.TestCase):
             self.assertIn(parent, discovered)
         self.assertIsNone(payload["productVerified"])
         # The contract mirrors the graph registry; the graph is the only source.
-        graph = json.loads((REPO / "openspec" / "changes" / "archive"
-                            / "2026-10-25-event-consumption-integrity"
-                            / "task-graph.json").read_text(encoding="utf-8"))
+        graph = json.loads((REPO / "golden" / "runtime"
+                            / "event_integrity_task_graph.json").read_text(encoding="utf-8"))
         registry_ids = {entry["contract_id"] for entry in graph["test_registry"]}
         contract_ids = {test["id"] for test in load_event_contract()["tests"]}
         self.assertEqual(contract_ids, registry_ids)

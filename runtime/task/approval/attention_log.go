@@ -15,8 +15,6 @@
 // The redline list (2 rules):
 // MUST refuse a stored pair whose body states another fact than its key names.
 // MUST fold the stored facts into the chain beside presence and ruling it already holds, so a read answers both alike.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 package approval
 
 import (

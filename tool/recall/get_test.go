@@ -50,8 +50,6 @@ func (s tableStub) Reference(key event.EventID) (ledger.OriginalRef, bool) {
 func (s tableStub) ChainFailure(key event.EventID) error { return s.failures[key] }
 
 // TestParentOfNamesRelationError pins parent failures apart from no parent.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
 func TestParentOfNamesRelationError(t *testing.T) {
 	tool := &getTool{base: base{reads: Reads{Trace: traceStub{err: errors.New("parent read failed")}}}}
 	item, err := tool.parentOf("child")
@@ -75,8 +73,6 @@ func TestParentOfNamesRelationError(t *testing.T) {
 }
 
 // TestRecallReasonFoundConsistent pins the answer vocabulary: an answer that served text carries no reason, whatever else the read had to report.
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
 func TestRecallReasonFoundConsistent(t *testing.T) {
 	ctx := context.Background()
 	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})

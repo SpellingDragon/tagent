@@ -12,7 +12,6 @@ import (
 // - a full frontmatter yields every field, with the prompt file read into text
 // - the markdown body supplies the prompt when the frontmatter declares none
 // - both sources, an unreadable file, a missing name, a wrong type and an unknown key are refused
-// 契约: docs/wiki/platform/platform-subsystems.md#strict-decode
 func TestAgentsFileParseMatrix(t *testing.T) {
 	ctx := context.Background()
 

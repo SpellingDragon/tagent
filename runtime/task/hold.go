@@ -12,8 +12,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
-//
 // Hold is the waiting state one approval decision leaves behind: the call is
 // registered as a task that executed nothing and the caller receives a waiting
 // receipt. The state is a wait, so a query observes it as waiting and reads it as

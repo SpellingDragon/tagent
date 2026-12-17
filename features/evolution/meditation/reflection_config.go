@@ -6,8 +6,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // SessionQuery is the live-binding face of the runtime: the sessions currently bound
 // to one agent.
 //

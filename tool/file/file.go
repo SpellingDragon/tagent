@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
-//
 // Package file is the model-facing file surface of an action agent: the file
 // tools one declaration grants, confined to the base directory and the read
 // roots the same declaration fixes. The package owns no file system of its

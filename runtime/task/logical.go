@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/task-lifecycle.md#status-machine
-//
 // This file holds the logical status of a task: the classification of how long
 // the task's recorded state has stood unchanged. It is a second read-out beside
 // the status machine, never a value the machine stores: the status a task holds

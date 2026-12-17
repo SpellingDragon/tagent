@@ -4,8 +4,6 @@ import (
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
-//
 // Disposition is the ruling a tool call receives before its side effect runs:
 // the call is allowed, allowed with an audit record, or held for approval. A
 // hold is a wait, not a denial.

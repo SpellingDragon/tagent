@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // The navigation of one session's history log. A key the active WAL states no entry
 // for is located in the frames the history log carries: the walk enters at the newest
 // frame and stops at the first frame that states the key, so one read costs the

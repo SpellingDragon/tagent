@@ -1,5 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // TierFacts is the durable fact surface of one opened tier: put, prefix scan,
 // the point read of one key and the sync barrier a commit reports its success
 // behind. It commits through the same atomic

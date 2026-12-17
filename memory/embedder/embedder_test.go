@@ -1,6 +1,5 @@
 // embedder_test 钉住 语义嵌入装配的红线：声明面的 provider/model/宽度/端点就是装配出的连接，
 // 缺 key 与半声明在装配期具名拒绝，向量宽度不符或空向量不被当作可存储的向量。
-// 契约: docs/wiki/memory/memory-architecture.md#embedder-contract
 package embedder
 
 import (

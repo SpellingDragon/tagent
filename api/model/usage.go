@@ -3,8 +3,6 @@ package model
 // usageFold is the single usage and body ledger of one terminal reduction. Every
 // observed response deposits its usage here, while only a response carrying valid
 // content may retain the body slot.
-//
-// 契约: docs/wiki/agent/execution-generations.md#turn-outcome
 type usageFold struct {
 	usage Usage
 	body  *Response

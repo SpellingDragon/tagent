@@ -1,4 +1,4 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
+// Package checkpoint folds event chains into recoverable checkpoint state.
 package checkpoint
 
 import (

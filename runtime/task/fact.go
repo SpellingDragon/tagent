@@ -13,8 +13,6 @@ import (
 // runtime mints task identities as "task-<random hex>" and every kind is one of the closed
 // NoticeKind words, so the colon join stays injective over the notices this
 // package produces.
-//
-// 契约: docs/FACT-VOCABULARY.md#families
 func (n Notice) FactKey() string {
 	return fmt.Sprintf("%s:%d:%s:%d", n.TaskID, n.Round, n.Kind, n.Seq)
 }

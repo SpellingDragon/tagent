@@ -2,8 +2,6 @@
 // same body runs over every tier that opens it, so a caller and these checks
 // never name a file layout, and a failure injected at the seam fails the same way
 // over each.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package ledger
 
 import (
@@ -146,8 +144,6 @@ func readOne(t *testing.T, store AtomicStore, key string) ([]byte, bool) {
 //   - a deleted key answers nothing, and a reopened view answers neither the deleted key nor anything the failed commit carried
 //   - a commit the seam refused publishes no part of its batch, and no later commit carries it into a read
 //   - an empty commit completes the barrier alone
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestAtomicStoreContract(t *testing.T) {
 	ctx := context.Background()
 	for _, engine := range contractEngines() {
@@ -319,8 +315,6 @@ func capabilityEngines() []capabilityEngine {
 // TestEveryEngineCommitsABatchWholeOrNamesTheCapabilityItLacks holds every opened tier to its AtomicBatch declaration.
 //   - a tier declaring AtomicBatch lands every key of a three-key batch, and a durable one reads them back after a reopen
 //   - a tier declaring no AtomicBatch answers ErrBatchNotAtomic and lands no key of the batch, in this view and in a reopened one
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestEveryEngineCommitsABatchWholeOrNamesTheCapabilityItLacks(t *testing.T) {
 	ctx := context.Background()
 	pairs := []Pair{

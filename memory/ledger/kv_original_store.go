@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
-//
 // The original store every durable engine keeps: the reference and independent
 // body model of the in-memory tier, committed through the atomic store seam so it
 // runs over any engine. Nothing here names a file layout.

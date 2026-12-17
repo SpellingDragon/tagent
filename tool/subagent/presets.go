@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // The preset tools of the configuration face live beside the sub-agent tool
 // because they share one composition-root seam: a declared `knowledge`
 // reference resolves onto the trpc knowledge tool over a loaded source, a

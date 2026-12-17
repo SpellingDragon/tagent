@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#framework-boundary
-//
 // The model-response observation checks: the one bounded line the framework
 // logger takes for one model request's terminal, read from a real reduction
 // instead of a hand-built outcome, beside the span the reduction never opens —

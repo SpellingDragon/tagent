@@ -1,5 +1,3 @@
-// 契约: docs/wiki/reliability/durable-delivery.md#envelope-states
-//
 // The unconfirmed-delivery replay engine: the obligations a committed record
 // still owes, re-delivered at the owner the current orchestration binding
 // resolves. The durable fact surface beside it lives with the storage tiers in

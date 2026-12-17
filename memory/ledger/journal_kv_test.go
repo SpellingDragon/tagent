@@ -1,8 +1,6 @@
 // The barrier one commit reports its success behind: the record it appended is
 // durable when the commit returns, so a fact a settled task committed is still
 // there for the next process instead of being lost to the next power cut.
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 package ledger
 
 import (
@@ -24,8 +22,6 @@ const journalFactKey = "tagent/task/v1/fact:settled"
 // TestJournalCommitCarriesItsOwnBarrier pins the barrier one commit completes.
 //   - a commit leaves nothing unsynced, so its success names a durable record rather than bytes the next process may lose
 //   - the fact a commit returned success for reads back after the log is reopened, with no separate barrier in between
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalCommitCarriesItsOwnBarrier(t *testing.T) {
 	ctx := context.Background()
 
@@ -74,8 +70,6 @@ func TestJournalCommitCarriesItsOwnBarrier(t *testing.T) {
 //   - the walk names every committed record from the newest commit to the oldest
 //   - a visit that answers false ends the walk, so a lookup reads the commits filed after it
 //   - a key a later commit deleted is not held and is skipped
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalStatesItsCommitOrderNewestFirst(t *testing.T) {
 	ctx := context.Background()
 	kv, err := openJournalKV(t.TempDir())
@@ -124,8 +118,6 @@ func TestJournalStatesItsCommitOrderNewestFirst(t *testing.T) {
 // TestJournalReadThroughAClosedViewStatesTheClosedView pins the answer a view gives after Close ended it.
 //   - a read of a value the resident set does not hold is refused as ErrReadAfterClose and never as a body the log cannot answer
 //   - the key enumeration and the namespace enumeration of that view answer the same named refusal, never an empty store
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalReadThroughAClosedViewStatesTheClosedView(t *testing.T) {
 	ctx := context.Background()
 	kv, err := openJournalKV(t.TempDir())
@@ -161,8 +153,6 @@ func TestJournalReadThroughAClosedViewStatesTheClosedView(t *testing.T) {
 //   - beside a live writer, a second write-rights open answers ErrRootWriteLocked and the read view's commit stays refused: the lock admits one writer
 //   - the read view answers the fact the writer committed, and the writer commits again after the refusal
 //   - a writing open of the fresh root lands and reads back the fact the refused commits never wrote
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalCommitThroughAReadFaceIsRefusedByName(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -237,8 +227,6 @@ func TestJournalCommitThroughAReadFaceIsRefusedByName(t *testing.T) {
 //   - the key walk names the keys the value walk names, newest first, once per key, and skips a key its newest commit deleted
 //   - the key walk reads no value, and the value walk reads one per key it names, so the measure tells the two faces apart
 //   - a visit that answers false ends the key walk where it stands
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestJournalStatesItsKeyOrderWithoutReadingValues(t *testing.T) {
 	ctx := context.Background()
 	kv, err := openJournalKV(t.TempDir())
@@ -300,8 +288,6 @@ func TestJournalStatesItsKeyOrderWithoutReadingValues(t *testing.T) {
 //   - the store's close reports a barrier that failed over the slot table the same way, so both index files' barriers reach the caller
 //   - a close over nothing staged takes no barrier and answers nil, and it states that it owed none, so the nil is a reading and not a swallow
 //   - the facts the commits landed read back from the root after the failed close, so the failure is the barrier over the derived files
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestCloseBarrierFailureStaysVisible(t *testing.T) {
 	ctx := context.Background()
 
@@ -470,8 +456,6 @@ func rangeHandlesOwner() event.Address {
 //   - the framework range and the root's own log keep theirs for their life, because each states one log
 //   - a read of a range whose descriptors were given back answers the committed value, and the descriptors are given back again once that read ends
 //   - a range whose file another process changed states the file again instead of answering its keys as ones no record carries
-//
-// 契约: docs/wiki/memory/memory-architecture.md#local-file-kv
 func TestSessionRangeGivesItsDescriptorsBack(t *testing.T) {
 	ctx := context.Background()
 	owner := durable.Session(rangeHandlesOwner())

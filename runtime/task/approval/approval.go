@@ -15,8 +15,6 @@ import (
 // terminal refusal of it, and expired means the request outlived its validity
 // without a ruling and is treated as not approved — a later response never
 // makes an expired request runnable again.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 type ApprovalStatus string
 
 const (

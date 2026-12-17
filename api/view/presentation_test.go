@@ -12,8 +12,6 @@ import (
 // - a dropped view keeps its rendered text and plugin name: the drop drops the presentation only
 // - a failed observation is a named gap beside the fact, never a retraction of it
 // - views and gaps stay in creation order and the fact identity is carried untouched
-//
-// 契约: docs/EXTENSIONS.md#pipeline-phases
 func TestPresentationIsOneView(t *testing.T) {
 	fact := event.EventID("event-1")
 	failure := errors.New("the observation failed")

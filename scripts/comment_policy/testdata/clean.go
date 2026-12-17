@@ -1,13 +1,11 @@
 // Package clean is the compliance fixture for the comment policy: every
-// comment below states a contract, and the index points at a live document.
+// comment below states a contract.
 package clean
 
 // Widget renders one widget.
 //
 // - The zero value is not usable; call New before Use.
 // - Use is safe for concurrent callers and returns ErrClosed after Close has been called.
-//
-// 契约: docs/wiki/README.md
 type Widget struct {
 	// size is measured in bytes; 0 means unbounded.
 	size int

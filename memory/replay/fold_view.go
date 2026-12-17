@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 package replay
 
 import (

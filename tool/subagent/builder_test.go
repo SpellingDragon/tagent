@@ -1,4 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 package subagent
 
 import (
@@ -24,7 +23,6 @@ import (
 // - a turn carrying a handoff admits its task beside the request without building a private envelope block
 // - a turn carrying no handoff hands the request alone
 // - a missing assembly, missing model, unresolved model and missing resolver are refused by name
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
 func TestAssembledAgentServes(t *testing.T) {
 	ctx := context.Background()
 

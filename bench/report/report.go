@@ -1,4 +1,4 @@
-// 契约: docs/wiki/rl/rl-architecture.md#live-benchmark
+// Package report renders benchmark run reports from metrics documents.
 package report
 
 import (

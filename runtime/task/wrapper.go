@@ -10,8 +10,6 @@ import (
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// 契约: docs/wiki/agent/task-lifecycle.md#spawn-dedup-origin
-//
 // CallFrame is the admission identity one wrapped call carries: the call identity
 // a duplicate resolves against, the address the task belongs to, and the
 // serialized execution the task runs under. The frame travels on the context, so

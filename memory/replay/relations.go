@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#hard-contracts
-//
 // The in-memory parent map used by a canonical replay. The zero value is ready
 // to use; durable recall reads parents from the event chain instead of a journal.
 package replay

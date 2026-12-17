@@ -34,7 +34,6 @@ func runOne(t *testing.T, dir string, req Request) Result {
 // - every operation maps onto one fixed subcommand with the documented flags
 // - a name or artifact carrying shell syntax remains exactly one entry
 // - operations that require a name or an artifact refuse the empty form before dispatch
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestBuildArgvKeepsEveryValueOneDiscreteEntry(t *testing.T) {
 	b := &openspecBackend{bin: defaultBin}
 	cases := []struct {
@@ -71,7 +70,6 @@ func TestBuildArgvKeepsEveryValueOneDiscreteEntry(t *testing.T) {
 }
 
 // TestRunRefusesAnOperationOutsideTheSet pins that the dispatch whitelist answers before any process starts.
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestRunRefusesAnOperationOutsideTheSet(t *testing.T) {
 	_, err := NewOpenSpecBackend().Run(context.Background(), Request{Op: Op("rm -rf /")})
 	if err == nil || !strings.Contains(err.Error(), "unknown operation") {
@@ -82,7 +80,6 @@ func TestRunRefusesAnOperationOutsideTheSet(t *testing.T) {
 // TestRunMissingBinaryIsActionable pins that a deployment beside no CLI fails with guidance instead of a panic.
 // - the refusal is the named backend-unavailable error
 // - the guidance names the provisioning step and masks the program, so the model reads no implementation name
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestRunMissingBinaryIsActionable(t *testing.T) {
 	const missing = "definitely-not-a-real-binary-xyz"
 	_, err := NewOpenSpecBackend(WithOpenSpecBin(missing)).Run(
@@ -101,7 +98,6 @@ func TestRunMissingBinaryIsActionable(t *testing.T) {
 // TestBackendAnswersToItsPlanIdentity pins the semantic identity the port exposes.
 // - the name says what the backend does, not what implements it
 // - the workspace root is the storage root under the directory the CLI runs in
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestBackendAnswersToItsPlanIdentity(t *testing.T) {
 	dir := t.TempDir()
 	backend := NewOpenSpecBackend(WithWorkDir(dir))
@@ -118,7 +114,6 @@ func TestBackendAnswersToItsPlanIdentity(t *testing.T) {
 
 // TestBackendKeepsTheModelFaceInvariant pins that wiring this backend adds nothing to the declaration.
 // - the declaration equals the one a bare port stub yields: no backend identity reaches the model face
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestBackendKeepsTheModelFaceInvariant(t *testing.T) {
 	stub := NewTool(&recordingBackend{}).Declaration()
 	wired := NewTool(NewOpenSpecBackend()).Declaration()
@@ -128,7 +123,6 @@ func TestBackendKeepsTheModelFaceInvariant(t *testing.T) {
 }
 
 // TestHintsSpeakThePlanVocabulary pins every hint the backend hands a failed call, so a correction steers the model inside the closed set.
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestHintsSpeakThePlanVocabulary(t *testing.T) {
 	cases := []struct {
 		op     Op
@@ -154,7 +148,6 @@ func TestHintsSpeakThePlanVocabulary(t *testing.T) {
 // - init, new, status, instructions and list each report the CLI's own success
 // - archive refuses a plan with an unchecked task and carries the completion hint
 // - archive closes the plan once every task is checked, and the plan leaves the active set
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestOpenSpecBackendRunsTheWholePlanLifecycle(t *testing.T) {
 	realOpenSpec(t)
 	dir := t.TempDir()
@@ -202,7 +195,6 @@ func TestOpenSpecBackendRunsTheWholePlanLifecycle(t *testing.T) {
 }
 
 // TestOpenSpecBackendValidateReportsTheStrictRule pins the strict refusal of a plan without deltas and its hint.
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 func TestOpenSpecBackendValidateReportsTheStrictRule(t *testing.T) {
 	realOpenSpec(t)
 	dir := t.TempDir()

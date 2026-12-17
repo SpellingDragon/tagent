@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // The target tool of one declared agent reference: the declaration names the
 // target agent, so the model sees a tool of that agent's own name instead of a
 // generic call it could point anywhere. The tool surface behind it is the

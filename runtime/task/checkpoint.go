@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
-//
 // The task registry's recoverable state as the framework checkpoint carries it:
 // the work the registry is still driving — every task it admitted that holds no
 // terminal fact, or that reached one still owing a delivery — stated whole

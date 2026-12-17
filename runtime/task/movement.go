@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/execution-generations.md#lifecycle-convergence
-//
 // This file holds the private sequence a run's accounts are judged at: every
 // account advances its own sequence whenever it is written, the judgment reads
 // the accounts' sequences together, and the sequence belongs to the account

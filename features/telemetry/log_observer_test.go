@@ -155,8 +155,6 @@ func logTurnFacts() []event.Event {
 // - a fact without an identity is a WARNING that still reports no failure
 // - a logger that fails is recovered and the gap is retried at DEBUG, never returned
 // - an observer without a logger refuses by name instead of reporting a silent line
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestLogObservation(t *testing.T) {
 	ctx := context.Background()
 

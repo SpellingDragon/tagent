@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // call_subagent is the model-visible face of one sub-agent call: the declaration names
 // the two assembly sources, and a call resolves one of them into an assembly, admits the
 // assembled call as a task through the delegation face and answers with that admission's

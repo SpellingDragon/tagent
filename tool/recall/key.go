@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
-//
 // Ticket parsing of the recall surface: the three ways a caller spells one
 // event key all resolve to the same canonical identity.
 package recall

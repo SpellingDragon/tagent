@@ -1,5 +1,3 @@
-// 契约: docs/wiki/platform/platform-subsystems.md#framework-checkpoint
-//
 // The governance state slice: the ledger's and the goal registry's derived state,
 // the two event streams' tails and the approval book as one framework checkpoint
 // slice. The governance events stay the truth of the governance history and the
@@ -87,8 +85,6 @@ type stateSliceWire struct {
 //   - what a missing slice reads: no cut is the zero cut. Both streams continue from their first key and the events past it are the whole stream; the approval book seats nothing from the cut and takes its boot restore, then reads the whole attention stream with the request records on it, so the holds and rulings of a process that took no cut are answered by the face.
 //   - what corruption refuses: a body that is no governance state, a layout this code does not read, a negative watermark, and a tail this process cannot read are refused by name. None of them restores an empty state over a committed cut, because an empty state beside a committed cut hands the stream keys to a writer that re-keys over events already stored.
 //   - what Bind folds: the events that landed past the restored cut, read from each stream's own tail. A read the bind cannot answer fails the bind by name instead of leaving the state short of its stream.
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#denial-ledger
 type StateSeat struct {
 	ledger    *DenialLedger
 	goals     *GoalRegistry

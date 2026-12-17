@@ -10,8 +10,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // Digest is the reflection loop's self-state summary: a deterministic, bounded
 // rendering of the observed face since a watermark that a reflection turn
 // reads without spending a model call.

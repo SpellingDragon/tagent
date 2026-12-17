@@ -23,7 +23,6 @@ import (
 // - an inner call failure carries the server, the tool, the cause and the target input schema
 // - a successful call returns the native result untouched
 // - the declaration is the same value whatever the registry holds
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-gateway-injection
 func TestCallGatewayAnswersFailuresAsNamedResults(t *testing.T) {
 	ctx := context.Background()
 
@@ -208,7 +207,6 @@ func TestCallGatewayAnswersFailuresAsNamedResults(t *testing.T) {
 // - a server listing no tools contributes no failure
 // - every discovered entry carries the exact call guidance and the input schema
 // - reload answers the call declaration before the discovery declaration
-// 契约: docs/wiki/tool/tool-architecture.md#mcp-live-registry
 func TestDiscoverGatewayReadsTheLiveRegistry(t *testing.T) {
 	ctx := context.Background()
 

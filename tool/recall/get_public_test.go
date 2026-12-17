@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
-//
 // The read-failure honesty checks of the exact read: they call the shipped tool
 // entry over the production durable read face, so what they pin is the answer a
 // deployment gives, not the answer of a stand-in table. Corruption reaches the
@@ -107,8 +105,6 @@ func corruptSurface(t *testing.T) map[string]trpctool.CallableTool {
 
 // TestRecallCorruptionNotMissing pins the symptom the read face has to answer for: an event the chain holds with a body it cannot decode is corruption.
 //   - a read of it never comes back as a key the memory does not hold
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
 func TestRecallCorruptionNotMissing(t *testing.T) {
 	get := corruptSurface(t)[recall.GetToolName]
 	answered, err := get.Call(context.Background(), []byte(`{"key":"`+string(corruptKey)+`"}`))
@@ -128,8 +124,6 @@ func TestRecallCorruptionNotMissing(t *testing.T) {
 // TestRecallGetPublicCorruption pins corruption apart from absence through the shipped tool entry.
 //   - a body that cannot be decoded refuses the call with its cause
 //   - a key the chain holds no event for still answers missing
-//
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
 func TestRecallGetPublicCorruption(t *testing.T) {
 	tools := corruptSurface(t)
 	get := tools[recall.GetToolName]

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#recall-contract
-//
 // The two shapes parseKey must refuse to turn into a recallable key: the ticket
 // form the fold wrote before the event key became the address, and a whole
 // presented line carrying a provenance anchor but no ticket. Both answer missing

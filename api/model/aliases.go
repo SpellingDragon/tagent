@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#framework-boundary
-//
 // Package model is the runtime's single entry point to the locked tRPC model
 // protocol.
 //

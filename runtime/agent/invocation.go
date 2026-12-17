@@ -6,8 +6,6 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
-// 契约: docs/wiki/agent/event-flow.md#e2e-turn-sequence
-//
 // Invocation is the scheduling record of one responsibility range: the identity
 // and address of the range and the input that is ready for its next decision.
 //

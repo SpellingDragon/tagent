@@ -22,8 +22,6 @@ import (
 // MUST answer an observer-only failure as a named gap and dispatch the later faces.
 // MUST report a driver failure beside ErrObservationObligationRetained, and never as a delivered observation or a log line alone.
 // MUST NOT retry, absorb or clear a driver's obligation here: the obligation stays in the driver's own account.
-//
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func (p Pipeline) After(ctx context.Context, fact event.EventID) view.Presentation {
 	out := view.Presentation{Fact: fact}
 	for _, face := range p.observers {

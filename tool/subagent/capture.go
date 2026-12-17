@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#subagent-loop
-//
 // The delegated turn runs on the runtime/agent loop using the model binding
 // Builder.Bind resolves. A builder carrying the run's trajectory capture hands
 // every model call of that turn to the same account the entry turns are captured

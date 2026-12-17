@@ -6,8 +6,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/agent/governance-enforcement.md#disposition-and-risk
-//
 // Delivery is one outbound body the sending plugin is about to hand to a
 // channel: the body, the lineage of the turn that produced it and the explicit
 // address it is addressed to. The review plugin rules this semantic before the

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
-//
 // Package plugin declares the material flow through which tagent injects its
 // differentiated capabilities into the framework event flow: the declared ports the
 // flow serves, each dispatched by the material its port reads.

@@ -1,4 +1,3 @@
-// 契约: docs/wiki/tool/tool-architecture.md#tool-registry
 package spec
 
 import (

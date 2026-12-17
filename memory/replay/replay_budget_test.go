@@ -19,8 +19,6 @@ var budgetNow = time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
 //   - a fact changed under a recorded decision recomputes the presentation over the changed fact instead of replaying a stale preview
 //   - the whole assembled request stays under the budget, the notice card and the recovery hint included
 //   - a non-positive budget is refused by name
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestRequestBudgetEnforced(t *testing.T) {
 	ctx := context.Background()
 
@@ -140,8 +138,6 @@ func contentBytes(entries []ProjectionEntry) int {
 // TestPresentationRecomputedOnBudgetShrink pins that a presentation belongs to the assembly that carries it, never to an earlier one.
 //   - a 200-byte entry a roomy assembly carries whole is not carried whole under a 4-byte budget
 //   - widening after a shrink presents the whole text again, so a shortened view never outlives the budget that shaped it
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestPresentationRecomputedOnBudgetShrink(t *testing.T) {
 	ctx := context.Background()
 	original := strings.Repeat("x", 200)
@@ -197,8 +193,6 @@ func TestPresentationRecomputedOnBudgetShrink(t *testing.T) {
 // TestNoRecordedPresentationReuse pins that the projection keeps no presentation decision: every assembly computes its own view.
 //   - two assemblies of one entry under different budgets present differently, each shaped by its own budget
 //   - the projection holds no decision or settle state and exposes no way to record or read a decision
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestNoRecordedPresentationReuse(t *testing.T) {
 	ctx := context.Background()
 	original := strings.Repeat("y", 200)
@@ -242,8 +236,6 @@ func TestNoRecordedPresentationReuse(t *testing.T) {
 //   - a card with room for its status states the status and the ticket, inside the room it was given
 //   - a room with no space left for the status still presents the whole ticket, so the identity survives
 //   - a room too tight even for the ticket cuts the ticket itself, never a card built past its bound
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestNoticeCardKeepsItsBound(t *testing.T) {
 	ctx := context.Background()
 	notice := func(key event.EventID) ProjectionEntry {
@@ -324,8 +316,6 @@ func TestNoticeCardKeepsItsBound(t *testing.T) {
 //   - every covered process-detail key leaves the kept originals, the dedup keys and the consumed marks
 //   - the entries no product covers keep their originals, so a later assembly still presents them whole
 //   - every key the three maps speak for is a key the entries carry, and applying the same products twice drops nothing more
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestApplyProductsDropsTheMaterialOfTheCoveredEntries(t *testing.T) {
 	ctx := context.Background()
 	plan := AgeFoldPlan{KeepRecent: 1, VolumeThreshold: 1}
@@ -384,8 +374,6 @@ func TestApplyProductsDropsTheMaterialOfTheCoveredEntries(t *testing.T) {
 //   - the process detail a segment product consumes leaves the three maps with the entries
 //   - the input and output entries the fold keeps still answer their original text
 //   - every key the three maps speak for is a key the entries carry
-//
-// 契约: docs/wiki/agent/event-flow.md#projection-lifecycle
 func TestFoldByAgeDropsTheMaterialOfTheCoveredEntries(t *testing.T) {
 	ctx := context.Background()
 	entries := append(ageTurn("t1", 0, 2), ageTurn("t2", 1, 2)...)
@@ -459,8 +447,6 @@ func assertMapsSpeakForEntries(t *testing.T, projection *ReplayProjection) {
 //   - the ticket of a fact key is [evt_<key>|<type>], the form the recall surface parses
 //   - the empty key and the synthetic key of a fold product answer no ticket: the address would answer missing
 //   - the presented view the budget degrades to a shortened entry ends with the same ticket the fold writes
-//
-// 契约: docs/GLOSSARY.md
 func TestTicketTextIsTheRecallTicketOfTheEntry(t *testing.T) {
 	if got, want := TicketOf("02-1-plan", event.TypeActionCommand), "[evt_02-1-plan|action_command]"; got != want {
 		t.Fatalf("TicketOf = %q, want %q: one form, written by one producer", got, want)

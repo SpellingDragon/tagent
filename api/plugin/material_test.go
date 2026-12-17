@@ -174,7 +174,6 @@ func shapeOf(p Pipeline) faceShape {
 // TestPortClosedTable pins the closed port table the flow dispatches by.
 // - each of the seven declared ports is accepted as one port of the flow
 // - a name outside the table is refused by name, so a routing nobody declared never reaches a face
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestPortClosedTable(t *testing.T) {
 	declared := []Port{
 		PortCallTransform,
@@ -207,7 +206,6 @@ func TestPortClosedTable(t *testing.T) {
 // - the call material runs the call->call and call->ruling faces, never a fact or request face
 // - the fact material runs the observation faces before the view and compression faces, in declared order inside one port
 // - the request material runs only the request->environment face
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestFlowDispatchesByMaterial(t *testing.T) {
 	ctx := context.Background()
 	request := invariantRequest()
@@ -327,7 +325,6 @@ func TestFlowDispatchesByMaterial(t *testing.T) {
 // - an undeclared material, product or port pair is refused beside the instance that declared it
 // - a declared port without its narrow face is refused by name
 // - a name declared twice is refused, so a product keeps the one element that wrote it
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestNewFlowRefusals(t *testing.T) {
 	t.Run("a nil instance refuses the flow", func(t *testing.T) {
 		var unset Instance
@@ -469,7 +466,6 @@ func observationMaterial(failure Failure) Material {
 // - the face declaring the gap semantics leaves a reading gap the pass carries on past
 // - the face declaring the obligation semantics reports the work it still owes beside the cause
 // - the later faces of the pass still run, because neither declaration refuses a committed fact
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestMaterialDispatchesByFailureStrategy(t *testing.T) {
 	ctx := context.Background()
 	var order []string
@@ -540,7 +536,6 @@ func TestMaterialDispatchesByFailureStrategy(t *testing.T) {
 // - a face carrying the driver duty marker is answered by the gap semantics its declaration names
 // - a face carrying no marker is answered by the obligation semantics its declaration names
 // - a face whose port contradicts the material it declares is refused by name, never filed by one of the two
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestPortNameInfersNoStrategy(t *testing.T) {
 	ctx := context.Background()
 
@@ -614,7 +609,6 @@ func TestPortNameInfersNoStrategy(t *testing.T) {
 // TestSixPortFailureBehaviorUnchangedAfterMigration pins that every face of the six declared ports answers what it answered before.
 // - for each port, the material a port-only face reads is the material a migrated face of that port declares
 // - for each port, the pass answers the same outcome for the port-only face and for the migrated face
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestSixPortFailureBehaviorUnchangedAfterMigration(t *testing.T) {
 	ctx := context.Background()
 	failure := errors.New("the face failed")
@@ -713,7 +707,6 @@ func TestSixPortFailureBehaviorUnchangedAfterMigration(t *testing.T) {
 // - a failed call-side face refuses the pass instead of degrading to a gap
 // - a failed environment face refuses the assembly instead of carrying a block it could not render
 // - a declaration its port's pass cannot run or land is refused at load, by name
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestMigrationSilentlyRejudgesNothing(t *testing.T) {
 	ctx := context.Background()
 	failure := errors.New("the face failed")
@@ -810,7 +803,6 @@ func TestMigrationSilentlyRejudgesNothing(t *testing.T) {
 // - swapping the two declarations swaps the answers, so one answer follows the declaration it was handed
 // - the driver marker never outranks a declared gap, and its absence never hides a declared obligation
 // - the assembled flow carries each face's own declaration instead of one material per port
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestDeclaredMaterialDrivesItsPass(t *testing.T) {
 	ctx := context.Background()
 	failure := errors.New("the reading did not land")
@@ -869,7 +861,6 @@ func TestDeclaredMaterialDrivesItsPass(t *testing.T) {
 // - the observation port's duty decides which of its two admitted failures the read answers
 // - the driver duty reads the obligation while an observer-only face reads the gap
 // - the two duties read one material at one timing, so the pass answers them by what each face carries
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestCompatMaterialKeepsPortBehavior(t *testing.T) {
 	ctx := context.Background()
 
@@ -960,7 +951,6 @@ func TestCompatMaterialKeepsPortBehavior(t *testing.T) {
 // - a timing its port's pass does not run at is refused, naming the timing that pass runs at
 // - a failure its port's pass cannot land is refused, naming the failures that pass can land
 // - a refused declaration leaves no partially assembled face set behind
-// 契约: docs/wiki/plugin/plugin-architecture.md#overview
 func TestMaterialContradictingItsPassIsRefused(t *testing.T) {
 	refusals := []struct {
 		name     string

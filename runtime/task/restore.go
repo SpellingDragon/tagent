@@ -13,8 +13,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// 契约: docs/wiki/reliability/durable-delivery.md#canonical-fact-resolution
-//
 // TaskRecord is one link of the durable fact chain a cold start rebuilds a task
 // registry from: the commit fact beside the admission material of the task it
 // belongs to. The admission link — the task_spawned material — carries the Spec;

@@ -1,5 +1,3 @@
-// 契约: docs/wiki/agent/agent-architecture.md#meditation-curator
-//
 // The meditation trigger is a self-sustaining state machine, not a projected
 // virtual event: external facts charge it, one activation rule discharges it, and
 // the discharge is a real external_input fact whose metadata carries the complete

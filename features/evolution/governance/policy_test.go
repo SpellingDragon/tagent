@@ -38,7 +38,6 @@ func invariantMatchingRule(reason string) RiskRule {
 // - an exhausted budget refuses the call whatever the enforcement degree says
 // - a pass carrying no grade is ruled at the ordinary mutating grade and never passes ungraded
 // - a warn rule records the call while the same rule under strict refuses it
-// 契约: docs/wiki/agent/governance-enforcement.md#enforcement-modes
 func TestGovernanceRulingInvariants(t *testing.T) {
 	call := invariantRulingCall("call-1", "shell")
 
@@ -167,8 +166,6 @@ func TestGovernanceRulingInvariants(t *testing.T) {
 // - a call beside no approval channel writes its unapprovable ruling at INFO
 // - a pending wait writes one DEBUG line and keeps the INFO stream free of it
 // - a logger that fails changes no ruling: the bypass drops the line and keeps the decision
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestApprovalRulingObservation(t *testing.T) {
 	ctx := context.Background()
 	call := invariantRulingCall("call-1", "shell")
@@ -491,8 +488,6 @@ func (misdeclaredPolicy) Material() plugin.Material {
 // - a critical call the declared table grades registers exactly one pending request under its tool and argument digest
 // - the hold receipt names the registered request, and the request file is written under that identity
 // - a repeated judgment keeps the one request, and the approved request releases the held call
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestHoldRegistersApprovalRequest(t *testing.T) {
 	dir := t.TempDir()
 	manager := approval.NewApprovalManager(dir, time.Hour)
@@ -556,8 +551,6 @@ func TestHoldRegistersApprovalRequest(t *testing.T) {
 // TestNoChannelStillRefuses pins the negative anchor of the declared risk face.
 // - a critical rule beside no approval channel is refused by name and told apart from a hold
 // - the existing no-channel semantics never regress
-//
-// 契约: docs/wiki/agent/governance-enforcement.md#approval-channel
 func TestNoChannelStillRefuses(t *testing.T) {
 	policy := Open(WithRiskRules(ToolRiskRule{Tool: "send", Level: plugin.RiskCritical}))
 	ruling, err := policy.Judge(plugin.CallPass{Final: invariantRulingCall("call-hold", "send")})

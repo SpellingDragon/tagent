@@ -2,8 +2,6 @@
 // when it rests, owes no delivery and passed the idle TTL, the sweep runs at the
 // input boundary of the set, and the reclamation is observable as the log line
 // carrying the address and the reason.
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 package agent
 
 import (
@@ -67,8 +65,6 @@ func awaitResting(t *testing.T, consumer *Consumer) {
 // TestIdleAddressReclaimed pins the positive reclamation of a resting address.
 // - a resting address past the TTL is reclaimed and its loop ends
 // - a later Ensure mounts a fresh instance from the chain
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestIdleAddressReclaimed(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()
@@ -108,8 +104,6 @@ func TestIdleAddressReclaimed(t *testing.T) {
 // TestActiveAddressNotReclaimed pins the two negatives.
 // - an address whose segment flies or whose pass is owed is never reclaimed
 // - an address whose delivery account still owes a target is never reclaimed, however long it rests
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestActiveAddressNotReclaimed(t *testing.T) {
 	behaviour := newParkingLoopModel()
 	flying := newResidentInstanceRigWithModel(t, behaviour)
@@ -161,8 +155,6 @@ func TestActiveAddressNotReclaimed(t *testing.T) {
 // TestRecycleObservable pins the observation face of one reclamation.
 // - one reclamation renders one WARN line with the address and the reason
 // - a second sweep never reclaims the same instance twice
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestRecycleObservable(t *testing.T) {
 	logger := &recycleLog{Logger: trpclog.Default}
 	watchConsumerLog(t, logger)
@@ -190,8 +182,6 @@ func TestRecycleObservable(t *testing.T) {
 // TestIdleReclaimRunsOnTheInputBoundary pins the boundary the sweep runs at.
 //   - the set keeps no ticker of its own, so the address that rested a full idle window is reclaimed by the next Ensure
 //   - that call answers a fresh mount
-//
-// 契约: docs/wiki/agent/event-flow.md#runner-flow
 func TestIdleReclaimRunsOnTheInputBoundary(t *testing.T) {
 	rig := newResidentInstanceRig(t)
 	addr := rig.otherAddress()

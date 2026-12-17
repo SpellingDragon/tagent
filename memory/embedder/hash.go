@@ -1,5 +1,3 @@
-// 契约: docs/wiki/memory/memory-architecture.md#embedder-contract
-//
 // The deterministic embedding stand-in of the memory side: it maps text to a
 // fixed-dimension unit vector with no endpoint behind it, so the vector leg of
 // a retrieval runs to completion offline and a runtime without an embedding

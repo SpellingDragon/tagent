@@ -1,9 +1,0 @@
-=== RUN   TestLayerUnidirectionalityZeroReverseImports
-    unidirectional_layers_anchor_test.go:88: reverse layer imports found: memory->runtime=[memory/query/attention.go -> github.com/SpellingDragon/tagent/runtime/task memory/query/inventory.go -> github.com/SpellingDragon/tagent/runtime/state memory/query/inventory.go -> github.com/SpellingDragon/tagent/runtime/task memory/query/reading.go -> github.com/SpellingDragon/tagent/runtime/state memory/query/reading.go -> github.com/SpellingDragon/tagent/runtime/task memory/query/skeleton_assert.go -> github.com/SpellingDragon/tagent/runtime/state memory/query/skeleton_assert.go -> github.com/SpellingDragon/tagent/runtime/task memory/query/snapshot.go -> github.com/SpellingDragon/tagent/runtime/state memory/query/snapshot.go -> github.com/SpellingDragon/tagent/runtime/task memory/query/types.go -> github.com/SpellingDragon/tagent/runtime/state memory/query/types.go -> github.com/SpellingDragon/tagent/runtime/task] runtime->features=[runtime/checkpoint/slices.go -> github.com/SpellingDragon/tagent/features/evolution/governance]
---- FAIL: TestLayerUnidirectionalityZeroReverseImports (10.91s)
-=== RUN   TestSeatGovernanceSliceRefusesBindFailureCleanly
-    unidirectional_layers_anchor_test.go:120: SeatGovernanceSlice param 4 kind = ptr (*governance.StateSeat), want interface
---- FAIL: TestSeatGovernanceSliceRefusesBindFailureCleanly (0.00s)
-FAIL
-FAIL	github.com/SpellingDragon/tagent/runtime/checkpoint	11.436s
-FAIL
