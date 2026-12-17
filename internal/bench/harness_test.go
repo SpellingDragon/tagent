@@ -13,7 +13,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
-	"github.com/SpellingDragon/tagent/runtime/state"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -84,27 +83,6 @@ func (t *echoTool) Call(context.Context, []byte) (any, error) {
 	return t.output, nil
 }
 
-// passGovernance answers one passing disposition per required publication check.
-type passGovernance struct{}
-
-// Check reports the passing dispositions the formal publication requires.
-func (passGovernance) Check(context.Context, state.StatePlan) (map[state.CheckName]state.CheckAnswer, error) {
-	answer := func(name state.CheckName) state.CheckAnswer {
-		return state.CheckAnswer{
-			Name:     name,
-			Verdict:  state.CheckPass,
-			Reason:   "benchmark stand-in",
-			Scope:    "assembly",
-			Evidence: []string{"deterministic stand-in"},
-		}
-	}
-	return map[state.CheckName]state.CheckAnswer{
-		"eval":       answer("eval"),
-		"benchmark":  answer("benchmark"),
-		"apply-gate": answer("apply-gate"),
-	}, nil
-}
-
 // benchDeclaration is the one-agent declaration every benchmark publishes.
 func benchDeclaration() *config.Declaration {
 	return &config.Declaration{
@@ -126,7 +104,6 @@ func benchAgents() map[event.AgentID]assembly.NativeAgent {
 // assemble builds one formal assembly over the benchmark declaration.
 func assemble(b *testing.B, opts ...assembly.Option) *assembly.Run {
 	b.Helper()
-	opts = append([]assembly.Option{assembly.WithGovernance(passGovernance{})}, opts...)
 	run, err := assembly.Assemble(context.Background(), benchDeclaration(), benchAgents(), opts...)
 	if err != nil {
 		b.Fatalf("assemble the benchmark runtime: %v", err)

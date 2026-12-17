@@ -1,0 +1,657 @@
+package meditation_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/SpellingDragon/tagent/api/durable"
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/features/evolution/governance"
+	"github.com/SpellingDragon/tagent/features/evolution/meditation"
+	"github.com/SpellingDragon/tagent/features/telemetry"
+	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/checkpoint"
+)
+
+type anchorTelemetrySink struct {
+	mu       sync.Mutex
+	observed []plugin.FactObservation
+}
+
+func (s *anchorTelemetrySink) Observe(_ context.Context, fact plugin.FactObservation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.observed = append(s.observed, fact)
+	return nil
+}
+
+func (s *anchorTelemetrySink) snapshot() []plugin.FactObservation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]plugin.FactObservation(nil), s.observed...)
+}
+
+type anchorObservedFacts struct {
+	mu        sync.Mutex
+	partition int
+	held      []event.Event
+}
+
+func newAnchorObservedFacts(agent string) *anchorObservedFacts {
+	return &anchorObservedFacts{partition: memory.PartitionIDFromName(agent)}
+}
+
+func (f *anchorObservedFacts) add(evt event.Event) {
+	f.mu.Lock()
+	f.held = append(f.held, evt)
+	f.mu.Unlock()
+}
+
+func (f *anchorObservedFacts) QueryEvents(_ context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	refs := make([]memory.EventReference, 0, len(f.held))
+	for i := len(f.held) - 1; i >= 0; i-- {
+		fact := f.held[i]
+		if fact.Timestamp.UnixMilli() < opts.StartTime {
+			continue
+		}
+		refs = append(refs, memory.EventReference{
+			Key:         fact.Key,
+			PartitionID: f.partition,
+			Type:        fact.Type,
+			Summary:     fact.Meta[event.MetaKeyEventSummary],
+			Timestamp:   fact.Timestamp.UnixMilli(),
+		})
+		if opts.Limit > 0 && len(refs) >= opts.Limit {
+			break
+		}
+	}
+	return refs, nil
+}
+
+func (f *anchorObservedFacts) CommittedFact(_ context.Context, id event.EventID) (event.Event, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, fact := range f.held {
+		if fact.Key == id {
+			return fact, nil
+		}
+	}
+	return event.Event{}, errors.New("anchor: no committed fact behind reference")
+}
+
+type anchorReflectionInput struct {
+	mu       sync.Mutex
+	injected []event.Event
+}
+
+func (i *anchorReflectionInput) InjectReflection(_ context.Context, evt event.Event) (meditation.ReflectionReceipt, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.injected = append(i.injected, evt)
+	return meditation.ReflectionReceipt{
+		Key:     event.EventID("reflection-" + string(rune('0'+len(i.injected)))),
+		At:      evt.Timestamp,
+		Outcome: meditation.ReflectionConsumed,
+	}, nil
+}
+
+func (i *anchorReflectionInput) count() int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return len(i.injected)
+}
+
+func findMeditationConsumer(consumers []plugin.StatefulConsumer) *meditation.Consumer {
+	for _, consumer := range consumers {
+		if typed, ok := consumer.(*meditation.Consumer); ok {
+			return typed
+		}
+	}
+	return nil
+}
+
+// TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile mounts governance, telemetry and meditation modules through one parameterized registry.
+func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	promptDir := filepath.Join(root, "prompts")
+	if err := os.MkdirAll(promptDir, 0o755); err != nil {
+		t.Fatalf("create prompt dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(promptDir, "med.md"), []byte("reflect carefully\n"), 0o644); err != nil {
+		t.Fatalf("write prompt file: %v", err)
+	}
+	storageRoot := filepath.Join(root, "storage")
+	if err := os.MkdirAll(storageRoot, 0o755); err != nil {
+		t.Fatalf("create storage root: %v", err)
+	}
+
+	sink := &anchorTelemetrySink{}
+	closed := 0
+	registry := plugin.NewRegistry()
+	if err := registry.Register(governance.NewModule()); err != nil {
+		t.Fatalf("register governance: %v", err)
+	}
+	if err := registry.Register(telemetry.NewModule(
+		telemetry.WithSink(sink),
+		telemetry.WithCloser(func(context.Context) error { closed++; return nil }),
+	)); err != nil {
+		t.Fatalf("register telemetry: %v", err)
+	}
+	if err := registry.Register(meditation.NewModule()); err != nil {
+		t.Fatalf("register meditation: %v", err)
+	}
+
+	env := plugin.ModuleEnv{AgentID: "worker", WorkDir: root, PromptDir: promptDir}
+	mounts := []plugin.MountSpec{
+		{Name: "governance", With: map[string]any{
+			"risk_rules": []any{map[string]any{"tool": "skill_load", "level": "critical"}},
+		}},
+		{Name: "telemetry", With: map[string]any{"otel_enabled": false}},
+		{Name: "meditation", With: map[string]any{
+			"interval":    "10m",
+			"min_gap":     "30m",
+			"prompt_file": "med.md",
+			"deliver_to":  []any{"user"},
+		}},
+	}
+	flow, err := registry.BuildAll(ctx, env, mounts)
+	if err != nil {
+		t.Fatalf("BuildAll feature modules = %v, want nil", err)
+	}
+
+	addr := event.Address{AgentID: "worker", SessionID: "sess-1"}
+	_, blocked, err := flow.Call(ctx, plugin.CallPayload{
+		Address: addr, AgentID: "worker", CallID: "call-skill", ToolName: "skill_load",
+	})
+	if err != nil {
+		t.Fatalf("governance CallHook on skill_load = %v", err)
+	}
+	if !blocked.IsBlocking() || (blocked.Kind != plugin.VerdictDeny && blocked.Kind != plugin.VerdictHold) {
+		t.Fatalf("governance CallHook on skill_load = %+v, want a blocking deny or hold", blocked)
+	}
+	passed, verdict, err := flow.Call(ctx, plugin.CallPayload{
+		Address: addr, AgentID: "worker", CallID: "call-read", ToolName: "read_file",
+	})
+	if err != nil || !verdict.IsAllow() || passed.ToolName != "read_file" {
+		t.Fatalf("governance CallHook on read_file = (%+v, %+v, %v), want allow", passed, verdict, err)
+	}
+	govBundle, err := registry.Build(ctx, env, mounts[0])
+	if err != nil {
+		t.Fatalf("build governance bundle for short-circuit probe: %v", err)
+	}
+	trackerCalls := 0
+	shortFlow, err := plugin.NewFlow(
+		plugin.Bundle{Name: "governance-first", CallHooks: govBundle.CallHooks},
+		plugin.Bundle{Name: "after-probe", CallHooks: []plugin.CallHook{func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			trackerCalls++
+			return in, plugin.Allow(), nil
+		}}},
+	)
+	if err != nil {
+		t.Fatalf("NewFlow short-circuit probe = %v", err)
+	}
+	if _, probeVerdict, err := shortFlow.Call(ctx, plugin.CallPayload{Address: addr, ToolName: "skill_load", CallID: "probe-1"}); err != nil || !probeVerdict.IsBlocking() {
+		t.Fatalf("short-circuit probe blocked verdict = (%+v, %v)", probeVerdict, err)
+	}
+	if trackerCalls != 0 {
+		t.Fatalf("chain after governance ran %d times on blocked skill_load, want 0", trackerCalls)
+	}
+	if _, probeVerdict, err := shortFlow.Call(ctx, plugin.CallPayload{Address: addr, ToolName: "read_file", CallID: "probe-2"}); err != nil || !probeVerdict.IsAllow() {
+		t.Fatalf("short-circuit probe allow verdict = (%+v, %v)", probeVerdict, err)
+	}
+	if trackerCalls != 1 {
+		t.Fatalf("chain after governance ran %d times on allowed tool, want 1", trackerCalls)
+	}
+
+	observation := plugin.FactObservation{
+		Scope: addr,
+		Record: plugin.CommittedFact{
+			ID:        "fact-observed",
+			Seq:       1,
+			Timestamp: time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC),
+			Type:      event.TypeAgentOutput,
+			Summary:   "turn finished",
+		},
+		AgentID:   "worker",
+		SessionID: "sess-1",
+	}
+	if err := flow.Observe(ctx, observation); err != nil {
+		t.Fatalf("telemetry FactObserver Observe = %v", err)
+	}
+	if got := sink.snapshot(); len(got) != 1 || got[0].Record.ID != "fact-observed" {
+		t.Fatalf("telemetry observed facts = %+v, want the committed observation", got)
+	}
+
+	medConsumer := findMeditationConsumer(flow.Consumers)
+	if medConsumer == nil {
+		t.Fatal("meditation module bundle carries no *meditation.Consumer")
+	}
+
+	storeCfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: storageRoot, WriteRights: true}
+	store, err := ledger.OpenFactStore(ctx, storeCfg)
+	if err != nil {
+		t.Fatalf("open fact store: %v", err)
+	}
+	coordinator := checkpoint.NewConsumer(store)
+	for _, consumer := range flow.Consumers {
+		if err := coordinator.Register(consumer); err != nil {
+			t.Fatalf("register consumer %q: %v", consumer.Name(), err)
+		}
+	}
+	scope, err := checkpoint.ScopeOfAddress(addr)
+	if err != nil {
+		t.Fatalf("ScopeOfAddress = %v", err)
+	}
+
+	tickNow := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	bodyA := []byte(`{"role":"user","content":"please reflect"}`)
+	recA := durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:        "med-fact-a",
+			Scope:     scope,
+			Timestamp: tickNow.Add(-5 * time.Minute),
+			Type:      event.TypeExternalInput,
+			BodyLen:   int64(len(bodyA)),
+			Meta:      map[string]string{event.MetaKeyTriggerSource: "user", event.MetaKeyEventSummary: "please reflect"},
+		},
+		Body: bodyA,
+	}
+	if err := store.Append(ctx, recA); err != nil {
+		t.Fatalf("append fact A: %v", err)
+	}
+	storedA, found, err := store.Get(ctx, scope, "med-fact-a")
+	if err != nil || !found {
+		t.Fatalf("read fact A = (%+v, %v, %v)", storedA, found, err)
+	}
+	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedA)); err != nil {
+		t.Fatalf("apply fact A: %v", err)
+	}
+	charged, err := medConsumer.State(addr)
+	if err != nil {
+		t.Fatalf("read meditation state after fact A: %v", err)
+	}
+	if charged.Energy.Charges != 1 || !charged.Watermark.IsZero() {
+		t.Fatalf("meditation state after fact A = %+v, want charge 1 and zero watermark", charged)
+	}
+
+	facts := newAnchorObservedFacts("worker")
+	facts.add(event.Event{
+		Key:       storedA.Header.ID,
+		Type:      storedA.Header.Type,
+		Timestamp: storedA.Header.Timestamp,
+		Meta:      storedA.Header.Meta,
+	})
+	input := &anchorReflectionInput{}
+	reflection, err := meditation.NewReflection(meditation.ReflectionConfig{
+		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: "sess-1"},
+		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"worker"}, ReadNamespaces: []string{"worker"}},
+		Cadence: meditation.ReflectionCadence{Interval: 10 * time.Minute, MinGap: 0},
+		Prompt:  "reflect carefully",
+	}, medConsumer.Gate(addr), facts, input)
+	if err != nil {
+		t.Fatalf("NewReflection = %v", err)
+	}
+	outcome := reflection.Tick(ctx, tickNow)
+	if outcome.Decision.Disposition != meditation.TickFired || outcome.Injection == nil {
+		t.Fatalf("reflection tick = %+v, want a fired activation", outcome.Decision)
+	}
+	if input.count() != 1 {
+		t.Fatalf("reflection injected %d inputs, want 1", input.count())
+	}
+	afterFire, err := medConsumer.State(addr)
+	if err != nil {
+		t.Fatalf("read meditation state after fire: %v", err)
+	}
+	if afterFire.Energy.Charges != 0 || !afterFire.Watermark.Equal(tickNow) {
+		t.Fatalf("meditation state after fire = %+v, want reset charge 0 and watermark %s", afterFire, tickNow)
+	}
+
+	bodyB := []byte(`{"role":"assistant","content":"task complete"}`)
+	recB := durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:        "med-fact-b",
+			Scope:     scope,
+			Timestamp: tickNow.Add(time.Minute),
+			Type:      event.TypeExternalInput,
+			BodyLen:   int64(len(bodyB)),
+			Meta:      map[string]string{event.MetaKeyTriggerSource: "task", event.MetaKeyEventSummary: "task complete"},
+		},
+		Body: bodyB,
+	}
+	if err := store.Append(ctx, recB); err != nil {
+		t.Fatalf("append fact B: %v", err)
+	}
+	storedB, found, err := store.Get(ctx, scope, "med-fact-b")
+	if err != nil || !found {
+		t.Fatalf("read fact B = (%+v, %v, %v)", storedB, found, err)
+	}
+	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedB)); err != nil {
+		t.Fatalf("apply fact B: %v", err)
+	}
+	before, err := medConsumer.State(addr)
+	if err != nil {
+		t.Fatalf("read meditation state before checkpoint: %v", err)
+	}
+	if before.Energy.Charges != 1 || !before.Watermark.Equal(tickNow) {
+		t.Fatalf("meditation state before checkpoint = %+v, want charge 1 and watermark %s", before, tickNow)
+	}
+	beforeSnapshot, err := medConsumer.Snapshot(ctx, addr)
+	if err != nil {
+		t.Fatalf("Snapshot before checkpoint: %v", err)
+	}
+	if len(bytes.TrimSpace(beforeSnapshot)) == 0 || !json.Valid(beforeSnapshot) || bytes.Equal(bytes.TrimSpace(beforeSnapshot), []byte("null")) {
+		t.Fatalf("Snapshot before checkpoint = %q, want explicit JSON", beforeSnapshot)
+	}
+	checkpointRecord, err := coordinator.CheckpointScope(ctx, scope)
+	if err != nil {
+		t.Fatalf("CheckpointScope = %v", err)
+	}
+	if checkpointRecord.Header.Type != event.TypeCheckpoint {
+		t.Fatalf("checkpoint record type = %q, want %q", checkpointRecord.Header.Type, event.TypeCheckpoint)
+	}
+	var governanceConsumer plugin.StatefulConsumer
+	for _, consumer := range flow.Consumers {
+		if consumer.Name() == governance.ModuleName {
+			governanceConsumer = consumer
+		}
+	}
+	if governanceConsumer == nil {
+		t.Fatal("governance module bundle carries no governance consumer")
+	}
+	governanceSnapshot, err := governanceConsumer.Snapshot(ctx, addr)
+	if err != nil || !json.Valid(governanceSnapshot) || bytes.Equal(bytes.TrimSpace(governanceSnapshot), []byte("null")) {
+		t.Fatalf("governance consumer snapshot = (%q, %v), want explicit JSON", governanceSnapshot, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := ledger.OpenFactStore(ctx, storeCfg)
+	if err != nil {
+		t.Fatalf("reopen fact store: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	flow2, err := registry.BuildAll(ctx, env, mounts)
+	if err != nil {
+		t.Fatalf("second BuildAll feature modules = %v", err)
+	}
+	coordinator2 := checkpoint.NewConsumer(reopened)
+	for _, consumer := range flow2.Consumers {
+		if err := coordinator2.Register(consumer); err != nil {
+			t.Fatalf("register restarted consumer %q: %v", consumer.Name(), err)
+		}
+	}
+	if err := coordinator2.RestoreAll(ctx); err != nil {
+		t.Fatalf("RestoreAll = %v", err)
+	}
+	medConsumer2 := findMeditationConsumer(flow2.Consumers)
+	if medConsumer2 == nil {
+		t.Fatal("restarted meditation bundle carries no *meditation.Consumer")
+	}
+	restored, err := medConsumer2.State(addr)
+	if err != nil {
+		t.Fatalf("read restored meditation state: %v", err)
+	}
+	if !restored.Watermark.Equal(before.Watermark) {
+		t.Fatalf("restored watermark = %s, want %s", restored.Watermark, before.Watermark)
+	}
+	if restored.Energy.Charges != before.Energy.Charges ||
+		!restored.Energy.WindowStart.Equal(before.Energy.WindowStart) ||
+		!restored.Energy.LastChargeAt.Equal(before.Energy.LastChargeAt) ||
+		restored.Energy.LastSource != before.Energy.LastSource ||
+		restored.Energy.LastLineage != before.Energy.LastLineage ||
+		restored.Energy.LastRule != before.Energy.LastRule ||
+		!restored.Energy.LastActiveAt.Equal(before.Energy.LastActiveAt) ||
+		restored.Energy.LastRequest != before.Energy.LastRequest ||
+		!slices.Equal(restored.Energy.Charged, before.Energy.Charged) {
+		t.Fatalf("restored energy = %+v, want %+v", restored.Energy, before.Energy)
+	}
+
+	if err := flow2.Close(ctx); err != nil {
+		t.Fatalf("close restarted flow: %v", err)
+	}
+	if err := flow.Close(ctx); err != nil {
+		t.Fatalf("close flow: %v", err)
+	}
+	if err := flow.Close(ctx); err != nil {
+		t.Fatalf("second close flow: %v", err)
+	}
+	if closed != 2 {
+		t.Fatalf("telemetry Close ran %d times, want one per built bundle (2)", closed)
+	}
+
+	walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() && entry.Name() == "reflection-anchors" {
+			t.Errorf("legacy sidecar directory reflection-anchors created at %s", path)
+		}
+		if !entry.IsDir() && entry.Name() == "anchors.json" {
+			t.Errorf("legacy sidecar file anchors.json created at %s", path)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("walk work directory: %v", walkErr)
+	}
+}
+
+// TestFeatureModulesRefuseInvalidParamsAndCorruptState refuses invalid module parameters and corrupt state while the meditation gate stays closed.
+func TestFeatureModulesRefuseInvalidParamsAndCorruptState(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	promptDir := filepath.Join(workDir, "prompts")
+	if err := os.MkdirAll(promptDir, 0o755); err != nil {
+		t.Fatalf("create prompt dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(promptDir, "med.md"), []byte("reflect\n"), 0o644); err != nil {
+		t.Fatalf("write prompt file: %v", err)
+	}
+	env := plugin.ModuleEnv{AgentID: "worker", WorkDir: workDir, PromptDir: promptDir}
+
+	beforeFiles := map[string]bool{}
+	_ = filepath.WalkDir(workDir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			rel, relErr := filepath.Rel(workDir, path)
+			if relErr == nil {
+				beforeFiles[rel] = true
+			}
+		}
+		return nil
+	})
+
+	govModule := governance.NewModule()
+	govInvalid := []map[string]any{
+		{"bogus": true},
+		{"risk_rules": "not-a-list"},
+		{"risk_rules": []any{map[string]any{"tool": "skill_load"}}},
+		{"risk_rules": []any{map[string]any{"tool": "skill_load", "level": "urgent"}}},
+		{"risk_rules": []any{map[string]any{"tool": "skill_load", "level": 3}}},
+		{"risk_rules": []any{map[string]any{"tool": "skill_load", "level": "critical", "extra": 1}}},
+		{"risk_rules": []any{map[string]any{"tool": "skill_load", "level": "critical", "action": "allow"}}},
+		{"risk_rules": []any{map[string]any{"tool": "", "level": "high"}}},
+		{"budget": []any{1}},
+		{"budget": map[string]any{"unknown": 1}},
+		{"budget": map[string]any{"window": "soon"}},
+		{"budget": map[string]any{"window": "-5m"}},
+		{"budget": map[string]any{"max_high_risk": "many"}},
+		{"budget": map[string]any{"max_medium_risk": -1}},
+	}
+	for i, params := range govInvalid {
+		if _, err := govModule.Build(ctx, env, params); err == nil || !errors.Is(err, governance.ErrInvalidParams) {
+			t.Fatalf("governance Build invalid case %d = %v, want ErrInvalidParams", i, err)
+		}
+	}
+
+	telModule := telemetry.NewModule()
+	telInvalid := []map[string]any{
+		{"bogus": 1},
+		{"otel_enabled": "yes"},
+		{"endpoint": 42},
+		{"otel_enabled": false, "endpoint": "collector:4317"},
+	}
+	for i, params := range telInvalid {
+		if _, err := telModule.Build(ctx, env, params); err == nil || !errors.Is(err, telemetry.ErrInvalidParams) {
+			t.Fatalf("telemetry Build invalid case %d = %v, want ErrInvalidParams", i, err)
+		}
+	}
+
+	medModule := meditation.NewModule()
+	medInvalid := []map[string]any{
+		{"bogus": 1},
+		{"interval": "-5m"},
+		{"interval": "forever"},
+		{"interval": true},
+		{"min_gap": "-1s"},
+		{"deliver_to": "user"},
+		{"deliver_to": []any{7}},
+		{"prompt_file": 42},
+		{"prompt_file": "missing.md"},
+		{"page_limit": -1},
+		{"observed_namespaces": "worker"},
+	}
+	for i, params := range medInvalid {
+		if _, err := medModule.Build(ctx, env, params); err == nil || !errors.Is(err, meditation.ErrInvalidParams) {
+			t.Fatalf("meditation Build invalid case %d = %v, want ErrInvalidParams", i, err)
+		}
+	}
+
+	afterFiles := map[string]bool{}
+	_ = filepath.WalkDir(workDir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			rel, relErr := filepath.Rel(workDir, path)
+			if relErr == nil {
+				afterFiles[rel] = true
+			}
+		}
+		return nil
+	})
+	if len(afterFiles) != len(beforeFiles) {
+		t.Fatalf("invalid module builds wrote files: before=%v after=%v", beforeFiles, afterFiles)
+	}
+	for rel := range afterFiles {
+		if !beforeFiles[rel] {
+			t.Fatalf("invalid module builds wrote dirty file %q", rel)
+		}
+	}
+
+	govBuilt, err := govModule.Build(ctx, env, map[string]any{
+		"risk_rules": []any{map[string]any{"tool": "tool-a", "level": "high"}},
+		"budget":     map[string]any{"max_high_risk": 2},
+	})
+	if err != nil {
+		t.Fatalf("governance Build with valid params = %v", err)
+	}
+	if len(govBuilt.Consumers) != 1 || len(govBuilt.CallHooks) != 1 {
+		t.Fatalf("governance bundle = %+v, want one call hook and one consumer", govBuilt)
+	}
+	govConsumer := govBuilt.Consumers[0]
+	addr := event.Address{AgentID: "worker", SessionID: "sess-corrupt"}
+	if _, verdict, err := govBuilt.CallHooks[0](ctx, plugin.CallPayload{Address: addr, AgentID: "worker", ToolName: "tool-a", CallID: "call-1"}); err != nil || !verdict.IsAllow() {
+		t.Fatalf("governance CallHook high call = (%+v, %v), want allow with audit", verdict, err)
+	}
+	govGood, err := govConsumer.Snapshot(ctx, addr)
+	if err != nil {
+		t.Fatalf("governance Snapshot = %v", err)
+	}
+	if err := govConsumer.Restore(ctx, addr, []byte("{broken")); err == nil || !errors.Is(err, governance.ErrCorruptState) {
+		t.Fatalf("governance corrupt Restore = %v, want ErrCorruptState", err)
+	}
+	govAfter, err := govConsumer.Snapshot(ctx, addr)
+	if err != nil {
+		t.Fatalf("governance Snapshot after corrupt Restore = %v", err)
+	}
+	if !bytes.Equal(govAfter, govGood) {
+		t.Fatalf("governance state changed after corrupt Restore:\nbefore %s\nafter  %s", govGood, govAfter)
+	}
+	if err := govConsumer.Restore(ctx, addr, []byte(`{"version":999,"budget":{"epoch":0,"buckets":{"high":[],"medium":[]}},"audits":[]}`)); err == nil || !errors.Is(err, governance.ErrCorruptState) {
+		t.Fatalf("governance wrong-version Restore = %v, want ErrCorruptState", err)
+	}
+	if err := govConsumer.Restore(ctx, addr, govGood); err != nil {
+		t.Fatalf("governance valid Restore = %v", err)
+	}
+
+	medBuilt, err := medModule.Build(ctx, env, map[string]any{
+		"interval":    "5m",
+		"min_gap":     "10m",
+		"prompt_file": "med.md",
+	})
+	if err != nil {
+		t.Fatalf("meditation Build with valid params = %v", err)
+	}
+	if len(medBuilt.Consumers) != 1 {
+		t.Fatalf("meditation bundle = %+v, want one consumer", medBuilt)
+	}
+	medConsumer, ok := medBuilt.Consumers[0].(*meditation.Consumer)
+	if !ok {
+		t.Fatalf("meditation consumer type = %T, want *meditation.Consumer", medBuilt.Consumers[0])
+	}
+	medScope := event.Address{AgentID: "worker", SessionID: "sess-1"}
+	factAt := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	if err := medConsumer.Apply(ctx, medScope, plugin.CommittedFact{
+		ID:        "med-fact-one",
+		Timestamp: factAt,
+		Type:      event.TypeExternalInput,
+		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+	}); err != nil {
+		t.Fatalf("meditation Apply = %v", err)
+	}
+	medGood, err := medConsumer.Snapshot(ctx, medScope)
+	if err != nil {
+		t.Fatalf("meditation Snapshot = %v", err)
+	}
+	if len(bytes.TrimSpace(medGood)) == 0 || !json.Valid(medGood) || bytes.Equal(bytes.TrimSpace(medGood), []byte("null")) {
+		t.Fatalf("meditation Snapshot = %q, want explicit JSON", medGood)
+	}
+	if err := medConsumer.Restore(ctx, medScope, []byte(`{"version":1,"watermark":`)); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
+		t.Fatalf("meditation corrupt Restore = %v, want ErrCorruptState", err)
+	}
+	gate := medConsumer.Gate(medScope)
+	if _, err := gate.Current(ctx); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
+		t.Fatalf("meditation gate after corrupt Restore = %v, want ErrCorruptState", err)
+	}
+	reflection, err := meditation.NewReflection(meditation.ReflectionConfig{
+		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: "sess-1"},
+		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"worker"}, ReadNamespaces: []string{"worker"}},
+		Cadence: meditation.ReflectionCadence{Interval: 5 * time.Minute, MinGap: 10 * time.Minute},
+		Prompt:  "reflect",
+	}, gate, nil, nil)
+	if err != nil {
+		t.Fatalf("NewReflection over corrupt gate = %v", err)
+	}
+	closedOutcome := reflection.Tick(ctx, factAt.Add(time.Hour))
+	if closedOutcome.Decision.Disposition != meditation.TickClosed || closedOutcome.Injection != nil {
+		t.Fatalf("reflection tick after corrupt Restore = %+v, want closed gate and no injection", closedOutcome.Decision)
+	}
+	if _, err := medConsumer.Snapshot(ctx, medScope); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
+		t.Fatalf("meditation Snapshot after corrupt Restore = %v, want ErrCorruptState", err)
+	}
+	if err := medConsumer.Restore(ctx, medScope, medGood); err != nil {
+		t.Fatalf("meditation valid Restore = %v", err)
+	}
+	if _, err := gate.Current(ctx); err != nil {
+		t.Fatalf("meditation gate after valid Restore = %v, want open", err)
+	}
+	medRestored, err := medConsumer.Snapshot(ctx, medScope)
+	if err != nil {
+		t.Fatalf("meditation Snapshot after valid Restore = %v", err)
+	}
+	if !bytes.Equal(medRestored, medGood) {
+		t.Fatalf("meditation restored snapshot = %s, want %s", medRestored, medGood)
+	}
+}

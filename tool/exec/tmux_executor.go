@@ -7,6 +7,8 @@ package exec
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	osexec "os/exec"
@@ -487,4 +489,138 @@ func sleepContext(ctx context.Context, cadence time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+// generationMarkerPrefix and generationMarkerSuffix frame the one dedicated
+// marker line a session generation's wrapper writes around its command,
+// generationTokenBytes is the entropy of one generation token, and the reads
+// verify a captured frame belongs to that generation.
+const (
+	// generationMarkerPrefix and generationMarkerSuffix frame the one dedicated
+	// line a generation's wrapper writes before and after its command, so the
+	// marker is told apart from command output by shape alone and stripped whole.
+	generationMarkerPrefix = "<<<exec-generation:"
+	generationMarkerSuffix = ">>>"
+	// generationTokenBytes is the entropy of one generation token.
+	generationTokenBytes = 8
+)
+
+var (
+	// errStaleGeneration reports a captured frame that does not carry the token
+	// of the generation this executor started.
+	errStaleGeneration = errors.New("exec: the captured frame does not carry the current generation marker")
+	// errGenerationToken reports a generation token the system could not mint.
+	errGenerationToken = errors.New("exec: the generation token cannot be minted")
+)
+
+// tmuxGeneration is the generation one started session runs under: the token its
+// marker lines carry and whether a captured frame has already proven the token
+// present.
+type tmuxGeneration struct {
+	token  string
+	proven bool
+}
+
+// generationTracker is the optional executor face that keeps one generation per
+// held resource.
+type generationTracker interface {
+	proofOf(ResourceKey) (string, bool)
+}
+
+// setGeneration records the generation a key now runs under, replacing whatever
+// generation the key carried before.
+func (e *TmuxExecutor) setGeneration(key ResourceKey, generation tmuxGeneration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.gens == nil {
+		e.gens = map[ResourceKey]tmuxGeneration{}
+	}
+	e.gens[key] = generation
+}
+
+// generationOf reports the generation a key runs under.
+func (e *TmuxExecutor) generationOf(key ResourceKey) (tmuxGeneration, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	generation, ok := e.gens[key]
+	return generation, ok
+}
+
+// forgetGeneration drops the generation a key ran under.
+func (e *TmuxExecutor) forgetGeneration(key ResourceKey) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.gens, key)
+}
+
+// noteGenerationProof marks the generation of key proven when frame carries its
+// token, and reports whether the generation stands proven afterwards.
+func (e *TmuxExecutor) noteGenerationProof(key ResourceKey, frame []byte) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	generation, ok := e.gens[key]
+	if !ok || generation.proven {
+		return true
+	}
+	if !frameCarriesGeneration(frame, generation.token) {
+		return false
+	}
+	generation.proven = true
+	e.gens[key] = generation
+	return true
+}
+
+// proofOf reports the execution proof one key's receipt may carry: the
+// generation token was verified in a captured frame.
+func (e *TmuxExecutor) proofOf(key ResourceKey) (string, bool) {
+	generation, ok := e.generationOf(key)
+	if !ok || !generation.proven {
+		return "", false
+	}
+	return "generation verified", true
+}
+
+// mintGenerationToken mints the random token one session generation is bound to.
+func mintGenerationToken() (string, error) {
+	raw := make([]byte, generationTokenBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("%w: %v", errGenerationToken, err)
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+// generationMarker renders the dedicated line one generation's wrapper writes.
+func generationMarker(token string) string {
+	return generationMarkerPrefix + token + generationMarkerSuffix
+}
+
+// frameCarriesGeneration reports whether frame carries one complete marker line
+// of the given token.
+func frameCarriesGeneration(frame []byte, token string) bool {
+	if token == "" {
+		return false
+	}
+	want := generationMarker(token)
+	for _, line := range strings.Split(strings.ReplaceAll(string(frame), "\r\n", "\n"), "\n") {
+		if strings.TrimSuffix(line, "\r") == want {
+			return true
+		}
+	}
+	return false
+}
+
+// stripGenerationMarkers removes every generation marker line from a frame.
+func stripGenerationMarkers(frame []byte) []byte {
+	lines := strings.SplitAfter(string(frame), "\n")
+	var clean strings.Builder
+	clean.Grow(len(frame))
+	for _, line := range lines {
+		body := strings.TrimSuffix(line, "\n")
+		body = strings.TrimSuffix(body, "\r")
+		if strings.HasPrefix(body, generationMarkerPrefix) && strings.HasSuffix(body, generationMarkerSuffix) {
+			continue
+		}
+		clean.WriteString(line)
+	}
+	return []byte(clean.String())
 }

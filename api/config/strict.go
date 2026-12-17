@@ -42,7 +42,7 @@ func DecodeStrict(source string, data []byte, v any) error {
 		return err
 	}
 	if err := yaml.Unmarshal(data, v); err != nil {
-		return &decodeError{source: source, reason: "yaml: " + err.Error()}
+		return &decodeError{source: source, reason: "yaml: " + err.Error(), cause: err}
 	}
 	return nil
 }

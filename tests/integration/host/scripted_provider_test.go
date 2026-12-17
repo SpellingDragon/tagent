@@ -381,16 +381,3 @@ func writeHostDocumentFile(t *testing.T, configPath, document string) {
 		t.Fatalf("write the host document: %v", err)
 	}
 }
-
-// TestEventIntegrityHarness drives the scripted multi-decision fixture over the formal assembly and checks the three anchors of the integrity harness:
-// - positive: a declared multi-decision script runs the whole chain and every model step maps to the action it caused
-// - negative: a request outside the script, a declared step never reached and a step reached twice each fail by name
-// - consumer: the boot assembly consumes the real requests Host.Invoke drives, identity by identity, beside a tool parked on the outbound face
-func TestEventIntegrityHarness(t *testing.T) {
-	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
-	t.Setenv("TAGENT_HTTP_PORT", "0")
-	t.Setenv("TAGENT_RL_AUTH_TOKEN", "")
-	t.Run("positive", runIntegrityPositive)
-	t.Run("negative", runIntegrityNegative)
-	t.Run("consumer", runIntegrityConsumer)
-}

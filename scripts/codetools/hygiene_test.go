@@ -1,5 +1,4 @@
 // 本文件负责追踪卫生门的判定形状：四条具名拒绝各自可达，干净索引不误报。
-// 规格: docs/comment-gate-tooling.md#tracked-hygiene
 package main
 
 import (

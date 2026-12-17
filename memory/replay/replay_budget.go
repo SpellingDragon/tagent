@@ -406,13 +406,6 @@ func (p *ReplayProjection) Original(key event.EventID) (string, bool) {
 	return original, kept
 }
 
-// Compaction returns the compaction payload the last fold left, nil before any.
-func (p *ReplayProjection) Compaction() *CompactionFact {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.fold
-}
-
 // ConsumedKeys returns the reseeded consumed keys in order.
 func (p *ReplayProjection) ConsumedKeys() []event.EventID {
 	p.mu.Lock()
@@ -431,11 +424,4 @@ func (p *ReplayProjection) consumedKeysLocked() []event.EventID {
 		out = append(out, event.EventID(key))
 	}
 	return out
-}
-
-// RecoveryHint returns the recovery hint entry a rebuild left, nil before one.
-func (p *ReplayProjection) RecoveryHint() *ProjectionEntry {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.recovery
 }

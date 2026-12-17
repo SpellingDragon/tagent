@@ -1,8 +1,8 @@
 // The read-only diagnostic projection of the runtime: what the owners already
-// hold, read through one port in three semantic units — what the binding
-// generation names, the session sites the state owner holds, and the tasks the
-// task owner holds — so an assembly supplies one reading instead of one face per
-// dimension.
+// hold, read through one port in semantic units — the agents the static binding
+// table configures, the session sites the state owner holds, and the tasks the
+// task owner holds — so an assembly supplies one reading instead of one face
+// per dimension.
 package query
 
 import (
@@ -14,14 +14,15 @@ import (
 )
 
 // Reading is the single read port the runtime inventory gathers through: one
-// reading of what the binding generation in effect names, of the session sites
-// the state owner holds and of the tasks the task owner holds. Every method is a
-// read of an owner that already holds the facts, and the three methods are the
-// three semantic units of that reading rather than one method per owner type.
+// reading of the agents the static binding table configures, of the session
+// sites the state owner holds and of the tasks the task owner holds. Every
+// method is a read of an owner that already holds the facts, and the three
+// methods are the three semantic units of that reading rather than one method
+// per owner type.
 //
 //   - the read path one assembly wires, each element a type of this package:
 //   - Reading is the owner read port the assembly supplies once
-//   - NewInventory(reads) is the inventory that gathers six dimensions from that port at read time
+//   - NewInventory(reads) is the inventory that gathers the runtime dimensions from that port at read time
 //   - NewInventorySource(inventory) is the production ReadingSource over that inventory
 //   - ReadingSource.Freeze answers one DetailSource beside the per-source watermarks of the same gathering
 //   - DetailSource is the frozen view a reading serves from: Order and DetailOf answer one identity at a time
@@ -35,11 +36,8 @@ import (
 // MUST NOT 记录、缓存或合成任何事实：读口自身不是第二个真源
 // MUST NOT 放宽授权：越权对象被排除而非被改写
 type Reading interface {
-	// Published reads the binding generation currently in effect: the agent
-	// identities it configures and the resource registrations it holds. Both
-	// readings come from the one generation, so an agent listing and a lease
-	// listing of one reading are never paired across two generations.
-	Published(ctx context.Context) (Generation, error)
+	// Agents reads the agent identities the static binding table configures.
+	Agents(ctx context.Context) ([]event.AgentID, error)
 	// Sites reads every session site the state owner holds, each beside the
 	// call currently holding the site's execution slot. A site the reader is
 	// not granted is refused by the owner that holds it.
@@ -54,7 +52,7 @@ type Reading interface {
 // three readings of the port: the attention questions the owners still hold as
 // questions at read time, each in the typed form the attention chain answers it
 // in — the kind it was asked under, the target it was put to, the lineage it came
-// from and the validity it was filed under. It is optional on purpose: the six
+// from and the validity it was filed under. It is optional on purpose: the
 // dimensions of the inventory keep answering from the three readings alone, and a
 // port that wires no attention face refuses the attention dimension by name
 // instead of answering an empty presence.
@@ -69,18 +67,6 @@ type AttentionReading interface {
 	// time: the questions no answer and no clearance closed and whose validity
 	// has not run out, in whatever order the owners answer them.
 	AttentionQuestions(ctx context.Context) ([]task.AttentionQuestion, error)
-}
-
-// Generation is what one published binding generation names: the agents it
-// configures and the resources it registers. The two readings are taken from
-// the same generation, so a lease is never reported beside an agent set that a
-// later reload already replaced.
-type Generation struct {
-	// Agents lists the agent identities the generation configures.
-	Agents []event.AgentID
-	// Leases lists the resource registrations of the generation, in the order
-	// the generation acquired them.
-	Leases []state.LeaseRef
 }
 
 // SiteReading is one session site as its owner holds it, beside the call

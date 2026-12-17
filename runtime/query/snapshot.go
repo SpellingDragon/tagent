@@ -110,9 +110,8 @@ type Advancer string
 // independent readings one agent may carry all at once — a session reads as
 // its mailbox readings, an invocation reads as the decision currently holding
 // its execution slot, a task reads as its own task status, a notice reads as
-// its delivery phase, a lease reads as the registration its holder signed and an
-// attention reads as the phase the question stands in.
-// Only the fields belonging to the kind of the object carry a reading; every
+// its delivery phase and an attention reads as the phase the question stands
+// in. Only the fields belonging to the kind of the object carry a reading; every
 // other field stays zero and is never read as a second vocabulary for that
 // kind. The states are kept apart and never collapse into one aggregate
 // "running" reading.
@@ -132,9 +131,6 @@ type DetailState struct {
 	TaskStatus task.Status
 	// NoticePhase carries the delivery phase of a notice object.
 	NoticePhase NoticePhase
-	// Holder carries the registration of a lease object as its holder signed
-	// it, the release reference included.
-	Holder state.LeaseRef
 	// attention carries the phase an attention object stands in: the question
 	// phase while nobody answered or cleared it and its validity has not run
 	// out, the expired phase beside a validity that ran out. It is read through
@@ -237,7 +233,7 @@ const AdvancerNoticeTransport Advancer = "notice-transport"
 type DetailSource interface {
 	// Order returns the stable identity order of every object the frozen
 	// reading holds, a copy of its own: kinds in their declared sequence —
-	// agent, session, invocation, task, notice, lease — and inside one kind by
+	// agent, session, invocation, task, notice — and inside one kind by
 	// the identity fields of that kind. No content field takes part, so a changed
 	// state never moves an object, and the pages of one reading concatenate into
 	// exactly this sequence.
@@ -309,7 +305,6 @@ type Projection struct {
 	budget   Budget
 	readings []*reading
 	next     Revision
-	minted   chan struct{}
 }
 
 // NewProjection returns the bounded snapshot service over one inventory: how
@@ -336,14 +331,13 @@ func NewBoundedProjection(src ReadingSource, window int, budget Budget) *Project
 		window: window,
 		budget: budget,
 		next:   1,
-		minted: make(chan struct{}),
 	}
 }
 
 // read takes one fresh bounded reading of the owners and freezes it as the
-// next snapshot revision. Every snapshot and every subscription advance goes
-// through here, so the list, the detail and the increments of one revision
-// share one reading and no revision is read twice into different content.
+// next snapshot revision. Every snapshot read goes through here, so the list,
+// the detail and the pages of one revision share one reading and no revision is
+// read twice into different content.
 func (p *Projection) read(ctx context.Context) (*reading, error) {
 	frozen, watermarks, err := p.src.Freeze(ctx)
 	if err != nil {
@@ -364,8 +358,6 @@ func (p *Projection) read(ctx context.Context) (*reading, error) {
 		copy(kept, p.readings[len(p.readings)-p.window:])
 		p.readings = kept
 	}
-	close(p.minted)
-	p.minted = make(chan struct{})
 	return r, nil
 }
 
@@ -382,26 +374,6 @@ func (p *Projection) retained(at Revision) (*reading, error) {
 		}
 	}
 	return nil, ErrCursorWindowExpired
-}
-
-// bounds reports the oldest and the newest revision the bounded window still
-// serves. Both are zero while no reading has been taken yet.
-func (p *Projection) bounds() (floor, current Revision) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.readings) == 0 {
-		return 0, 0
-	}
-	return p.readings[0].revision, p.readings[len(p.readings)-1].revision
-}
-
-// mintedChan returns the channel that closes when the next reading is taken. A
-// waiter takes it before it reads the window bounds, so a reading taken in
-// between still wakes it instead of leaving it asleep over one increment.
-func (p *Projection) mintedChan() <-chan struct{} {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.minted
 }
 
 // Snapshot takes one fresh bounded reading and answers with its immutable,
@@ -503,11 +475,11 @@ func (p *Projection) Detail(at Revision, cursor Cursor, filter ListFilter, ref O
 // owners that record it. The identity fields match the kind of the object: an
 // agent by its agent identity, a session by its site address and instance, an
 // invocation by its invocation identity, a task by its task identity, a
-// notification by the stable notification identity and a resource lease by the
-// resource it names. Everything else a reference or a detail carries is
-// content beside that identity: a re-registered lease, a changed state field or
-// a changed reason keeps its identity and is explained as one named upsert
-// rather than as a new object and a vanished one.
+// notification by the stable notification identity and an attention question by
+// its kind, target and lineage. Everything else a reference or a detail carries
+// is content beside that identity: a changed state field or a changed reason
+// keeps its identity and is explained as one named upsert rather than as a new
+// object and a vanished one.
 type refID struct {
 	kind          ObjectKind
 	addr          event.Address
@@ -515,8 +487,6 @@ type refID struct {
 	invocation    event.InvocationID
 	task          event.TaskID
 	notice        noticeID
-	leaseKind     string
-	leaseKey      string
 	attentionKind string
 	target        string
 	lineage       string
@@ -537,9 +507,6 @@ func refIDOf(ref ObjectRef) refID {
 		id.task = ref.TaskID
 	case ObjectNotice:
 		id.notice = noticeIDOf(ref.Notice)
-	case ObjectLease:
-		id.leaseKind = ref.Lease.Kind
-		id.leaseKey = ref.Lease.Key
 	case ObjectAttention:
 		id.attentionKind, id.target, id.lineage = attentionKeyOf(ref.attention)
 	}
@@ -559,12 +526,10 @@ func kindRank(kind ObjectKind) int {
 		return 3
 	case ObjectNotice:
 		return 4
-	case ObjectLease:
-		return 5
 	case ObjectAttention:
-		return 6
+		return 5
 	}
-	return 7
+	return 6
 }
 
 // refIDLess orders two identities into one total order: object kinds first,
@@ -595,11 +560,6 @@ func refIDLess(a, b refID) bool {
 			return a.notice.kind < b.notice.kind
 		}
 		return a.notice.seq < b.notice.seq
-	case ObjectLease:
-		if a.leaseKind != b.leaseKind {
-			return a.leaseKind < b.leaseKind
-		}
-		return a.leaseKey < b.leaseKey
 	case ObjectAttention:
 		return attentionRefLess(a, b)
 	}
@@ -669,19 +629,6 @@ func noticeDetailOf(entry NoticeEntry) Detail {
 	}
 }
 
-// leaseDetailOf projects one lease entry into its snapshot object: the
-// registration its holder signed, the release reference included. Repeated
-// registrations of one resource lease collapse to the newest registration
-// before the entry is frozen — the resource is one object and its release
-// reference is content — so a re-registered lease is one changed entry and
-// never two objects.
-func leaseDetailOf(entry LeaseEntry) Detail {
-	return Detail{
-		Ref:   ObjectRef{Kind: ObjectLease, Lease: entry.Lease},
-		State: DetailState{Holder: entry.Lease},
-	}
-}
-
 // blockedOf projects the blocked records of one object into its per-obligation
 // advancement entries, one entry per obligation with its own advancer and its
 // own advance state. The delivery obligations the task owners record wait on
@@ -709,105 +656,17 @@ func blockedOf(records []task.BlockedObligation) []ObligationProgress {
 	return out
 }
 
-// materializeOf materializes every snapshot object of one frozen reading in its
-// stable identity order beside an index of them by identity. It serves the
-// delta derivation, which compares two readings complete; every bounded read
-// walks its own view through walkBounded instead.
-func materializeOf(r *reading) ([]Detail, map[refID]Detail) {
-	details := make([]Detail, 0, len(r.order))
-	index := make(map[refID]Detail, len(r.order))
-	for _, ref := range r.order {
-		d, ok := r.source.DetailOf(ref)
-		if !ok {
-			continue
-		}
-		details = append(details, d)
-		index[refIDOf(d.Ref)] = d
-	}
-	return details, index
-}
-
-// deltaOf projects one reading as the increments that changed against the
-// previous reading, restricted to the detail entries the presented predicate
-// keeps: one named upsert per kept entry that appeared or changed and one named
-// delete per kept entry that left the kept view, in the same stable identity
-// order. A change of a state field beside a stable identity — a re-registered
-// lease, a changed reason, a changed state — is one upsert and is never
-// reported as a new object beside a vanished one; a removed object and an
-// object that passes out of a narrowed view are ordinary named deletes and are
-// never defaulted to a gap. Each upsert carries a copy of its detail, so no
-// write through a delivered increment reaches the frozen reading. The delta is
-// the comparison path between two readings and reads both of them complete, so
-// the single-snapshot budget — which bounds what one snapshot read holds — is
-// not applied to it.
-func deltaOf(prev, cur *reading, keep func(Detail) bool) []Update {
-	curDetails, curIndex := materializeOf(cur)
-	var prevDetails []Detail
-	var prevIndex map[refID]Detail
-	if prev != nil {
-		prevDetails, prevIndex = materializeOf(prev)
-	}
-	var out []Update
-	for _, d := range curDetails {
-		if !keep(d) {
-			continue
-		}
-		if prev != nil {
-			if before, ok := prevIndex[refIDOf(d.Ref)]; ok && detailEqual(before, d) {
-				continue
-			}
-		}
-		out = append(out, Update{Op: UpdateUpsert, Revision: cur.revision, Ref: d.Ref, Detail: cloneDetail(d)})
-	}
-	if prev != nil {
-		for _, d := range prevDetails {
-			if !keep(d) {
-				continue
-			}
-			if curd, ok := curIndex[refIDOf(d.Ref)]; ok && keep(curd) {
-				continue
-			}
-			out = append(out, Update{Op: UpdateDelete, Revision: cur.revision, Ref: d.Ref})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return refLess(out[i].Ref, out[j].Ref) })
-	return out
-}
-
-// detailEqual reports whether two detail entries read the same: the same
-// reference content, the same state and the same blocked records. The
-// comparison is written out field by field on purpose: the frozen Detail values
-// carry a slice beside comparable fields and the equality an increment is
-// decided on must stay exact and explicit.
-func detailEqual(a, b Detail) bool {
-	if a.Ref != b.Ref || a.State != b.State || len(a.Blocked) != len(b.Blocked) {
-		return false
-	}
-	for i := range a.Blocked {
-		if a.Blocked[i] != b.Blocked[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // scopeCovers reports whether the authorization scope covers the object the
 // reference names. The scope is applied before every dimension filter and is
 // never widened by a read: an empty scope covers nothing, an agent-level entry
 // covers that agent and the sessions it runs, and a session-level entry covers
-// that exact session. A resource lease names no session of its own and is
-// covered by any non-empty scope: it is visible to an authorized reader and
-// named by the resource it holds rather than by an address it does not have. An
-// attention question that names the session it was put to is scoped to that
-// session exactly as every other object is, so a session-scoped read keeps the
-// questions of its own session and drops the ones another session holds; a
-// question whose target names no session is covered by any non-empty scope the
-// way a lease is, and an agent or session narrowing of the filter drops such an
-// addressless question beside every addressless object.
+// that exact session. An attention question that names the session it was put
+// to is scoped to that session exactly as every other object is, so a
+// session-scoped read keeps the questions of its own session and drops the ones
+// another session holds; a question whose target names no session is covered by
+// any non-empty scope, and an agent or session narrowing of the filter drops
+// such an addressless question beside every addressless object.
 func scopeCovers(scope AuthorizationScope, ref ObjectRef) bool {
-	if ref.Kind == ObjectLease {
-		return len(scope.Agents) > 0 || len(scope.Sessions) > 0
-	}
 	if ref.Address.IsZero() {
 		return ref.Kind == ObjectAttention && (len(scope.Agents) > 0 || len(scope.Sessions) > 0)
 	}
@@ -827,9 +686,8 @@ func scopeCovers(scope AuthorizationScope, ref ObjectRef) bool {
 // refAllowed reports whether the authorization scope and the reference
 // dimensions of the filter keep the object the reference names. The scope is
 // applied first, and each active dimension list only ever narrows the view
-// further; a resource lease carries no address and drops out of an agent or
-// session narrowing the same way an addressless object must, and so does an
-// attention question whose target names no session.
+// further; an addressless attention question drops out of an agent or session
+// narrowing the same way every addressless object does.
 func refAllowed(filter ListFilter, ref ObjectRef) bool {
 	if !scopeCovers(filter.Scope, ref) {
 		return false
@@ -994,12 +852,11 @@ func DetailBytes(d Detail) int {
 	total += len(d.Ref.Address.AgentID) + len(d.Ref.Address.SessionID)
 	total += len(d.Ref.InstanceID) + len(d.Ref.InvocationID) + len(d.Ref.TaskID)
 	total += len(d.Ref.Notice.TaskID) + len(d.Ref.Notice.Kind) + len(d.Ref.Notice.Event)
-	total += len(d.Ref.Lease.Kind) + len(d.Ref.Lease.Key) + len(d.Ref.Lease.Ref)
 	total += len(d.Ref.attention.Kind) + len(d.Ref.attention.Target) + len(d.Ref.attention.Lineage)
 	total += 3 * wordBytes
 	total += 4 * wordBytes
 	total += len(d.State.Decision) + wordBytes + len(d.State.NoticePhase)
-	total += len(d.State.attention) + len(d.State.Holder.Kind) + len(d.State.Holder.Key) + len(d.State.Holder.Ref)
+	total += len(d.State.attention)
 	for _, b := range d.Blocked {
 		total += blockedEntryBytes
 		total += len(b.Obligation.Notice.TaskID) + len(b.Obligation.Notice.Kind) + len(b.Obligation.Notice.Event)

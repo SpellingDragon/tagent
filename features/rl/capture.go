@@ -20,11 +20,11 @@ import (
 // request is remembered: it fixes the view a request actually runs on, admits the
 // attempts observed for it under a bound, and seals what it holds with a manifest.
 //
-// The redline list (4 rules):
-// MUST fix the model, the generation parameters and the visible prompt, skill and tool set before the request starts.
-// MUST keep a header, cookie or URL credential out of every persisted record.
-// MUST NOT let admission wait on the caller or cross its bound.
-// MUST NOT report a capture as complete while a record is in flight or no writer confirmed the seal.
+// The capture boundary holds four rules: the model, the generation parameters and
+// the visible prompt, skill and tool set are fixed before the request starts; a
+// header, cookie or URL credential stays out of every persisted record; admission
+// does not wait on the caller or cross its bound; and a capture is reported
+// complete only after a real writer confirmed the seal with no record in flight.
 type Capture interface {
 	// Snapshot fixes the model, the generation parameters and the visible prompt,
 	// skill and tool set of req before the request starts, and returns the
@@ -148,13 +148,10 @@ type CaptureManifest struct {
 // - A finished call's options never rebuild a request snapshot, so the snapshot records what the request boundary carried and replays nothing.
 const RedactedValue = "[redacted]"
 
-// ErrRebuildRefused and the other named errors of the snapshot production face: each names the way a safe
-// snapshot or its reference was refused, so a caller can route it by name.
+// ErrSnapshotUnreadable and the other named errors of the snapshot production
+// face: each names the way a safe snapshot or its reference was refused, so a
+// caller can route it by name.
 var (
-	// ErrRebuildRefused reports an attempt to rebuild a request snapshot by
-	// replaying the options of a finished call. The snapshot is fixed before the
-	// request starts and is never reconstructed afterwards.
-	ErrRebuildRefused = errors.New("rl: a request snapshot is never rebuilt from the options of a finished call")
 	// ErrSnapshotUnreadable reports a snapshot reference that cannot read its
 	// content back: an empty reference is not a snapshot reference.
 	ErrSnapshotUnreadable = errors.New("rl: the snapshot reference cannot read its content back")
@@ -281,14 +278,6 @@ func SnapshotRequest(view ModelViewRef, req model.Request, policy SnapshotPolicy
 		snapshot.StructuredOutput = structured
 	}
 	return snapshot, nil
-}
-
-// SnapshotFromOptions is the refused rebuild path: a request snapshot is fixed
-// before the request starts and is never rebuilt by replaying the options of a
-// finished call. The call is refused before any option runs and before any
-// message is read, so the options of a finished call are never re-run here.
-func SnapshotFromOptions(messages []model.Message, opts ...func(*model.Request)) (RequestSnapshot, error) {
-	return RequestSnapshot{}, fmt.Errorf("%w: %d request options over %d messages would reconstruct a finished call", ErrRebuildRefused, len(opts), len(messages))
 }
 
 // SanitizeURL projects one URL to its safe form: a URL that carries no
@@ -605,53 +594,8 @@ func ValidateRequestEvidence(record RequestEvidenceRecord) error {
 	return nil
 }
 
+// snapshotReadSource is the optional capture face that answers the decision
+// snapshots it fixed, in fix order.
 type snapshotReadSource interface {
 	Snapshots() []DecisionSnapshot
-}
-
-// OpenSampling wires the trajectory capture scope and recorder adapters of this
-// runtime and reports the underlying capture face.
-func (h *leaseRuntime) OpenSampling() (*CaptureAdapter, *RecorderAdapter, Capture, error) {
-	if h == nil {
-		return nil, nil, nil, nil
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	var capAdapter *CaptureAdapter
-	if h.capture != nil {
-		scope, ok := h.capture.(CaptureScope)
-		if !ok {
-			return nil, nil, h.capture, ErrCaptureUnscoped
-		}
-		adapter, err := NewCaptureAdapter(scope)
-		if err != nil {
-			return nil, nil, h.capture, err
-		}
-		h.captureScope = scope
-		capAdapter = adapter
-	}
-	var recAdapter *RecorderAdapter
-	if h.recorderWiredLocked() {
-		built := NewRecorderAdapter(h.recorder)
-		recAdapter = &built
-	}
-	return capAdapter, recAdapter, h.capture, nil
-}
-
-// SamplingState reports whether a recorder is wired, the active capture scope,
-// and the fixed decision snapshots read back from the capture face.
-func (h *leaseRuntime) SamplingState() (bool, CaptureScope, []DecisionSnapshot) {
-	if h == nil {
-		return false, nil, nil
-	}
-	h.mu.RLock()
-	hasRecorder := h.recorderWiredLocked()
-	scope := h.captureScope
-	capture := h.capture
-	h.mu.RUnlock()
-	var snapshots []DecisionSnapshot
-	if reader, ok := capture.(snapshotReadSource); ok {
-		snapshots = reader.Snapshots()
-	}
-	return hasRecorder, scope, snapshots
 }

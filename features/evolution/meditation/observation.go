@@ -41,10 +41,7 @@ var ErrWatermarkSourceUnwired = errors.New("evolution: the execution watermark s
 // A query answers references only, which carry no trigger source, so the judgment
 // hydrates the newest references one by one and stops at its first hit. Both
 // calls are reads: a pass never writes the chain it observes.
-// The redline list (3 rules):
-// MUST answer references through the authorization-scoped query and hydrate each one through its committed fact.
-// MUST NOT write the chain it observes.
-// MUST NOT answer an identity that never committed as an empty fact.
+// A query answers references only and hydrates each through its committed fact read.
 type ObservedFacts interface {
 	// QueryEvents returns the references matching opts.
 	QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error)
@@ -192,17 +189,6 @@ func windowStart(since time.Time) int64 {
 		return 0
 	}
 	return since.UnixMilli() + 1
-}
-
-// indexOf locates a partition's tally line by name, reporting whether the
-// partition is on the observed face at all.
-func (s *ObservationScan) indexOf(name string) (int, bool) {
-	for i := range s.Partitions {
-		if s.Partitions[i].Name == name {
-			return i, true
-		}
-	}
-	return 0, false
 }
 
 // partitionOf reads the partition a hydrated fact was filed under, falling back

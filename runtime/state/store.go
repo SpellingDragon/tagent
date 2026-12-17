@@ -1,12 +1,11 @@
 // Package state is the runtime's state owner: it establishes the agent and
-// session sites an explicit address names, admits a prepared plan as the next
-// effective binding generation, closes a session's own side, and accepts the
-// notifications a task intends to deliver.
+// session sites an explicit address names, closes a session's own side, and
+// accepts the notifications a task intends to deliver.
 //
-// The package holds the effective bindings and the session sites, and an
-// executor borrows a binding for one request rather than keeping a second
-// writable source of its own. The store, the borrowing face, the send seam and
-// the durable commit are the behaviour behind the ports.
+// The package holds the static read-only binding table and the session sites,
+// and an executor reads a binding for one request rather than keeping a second
+// writable source of its own. The store, the send seam and the durable commit
+// are the behaviour behind the ports.
 package state
 
 import (
@@ -17,14 +16,11 @@ import (
 )
 
 // Store is the state owner's shared face: the composition root establishes the
-// agent and session sites here, admits one prepared plan as the next effective
-// binding generation, closes a session's own side, and forwards the
+// agent and session sites here, closes a session's own side, and forwards the
 // notifications a task intends to deliver.
 //
-// The redline list (4 rules):
-// MUST establish the shared face before any candidate binding is prepared.
-// MUST discard a candidate whose baseline was advanced during its preparation.
-// MUST NOT overwrite a newer publication with an expired candidate, or derive a new generation from byte-identical content.
+// The redline list (2 rules):
+// MUST establish the shared face before any request reads a binding.
 // MUST NOT default an address to a most-recent session or drop the accepted obligations of a closed site.
 type Store interface {
 	// Establish creates the session site for one explicit (agent, session)
@@ -32,13 +28,6 @@ type Store interface {
 	// defaulted to a most-recent session, and rebuilding an agent under the same
 	// name yields a different instance.
 	Establish(ctx context.Context, addr event.Address, instance event.InstanceID) (*Session, error)
-
-	// Publish admits a fully prepared plan as the next effective binding
-	// generation and returns the publication record. A plan whose baseline was
-	// already advanced is discarded instead of overwriting the newer
-	// publication, and reloading byte-identical content yields no new
-	// generation.
-	Publish(ctx context.Context, plan StatePlan) (Publication, error)
 
 	// CloseSession closes the session's own side: new input is refused while the
 	// accepted obligations of the site are kept for a recoverable path.

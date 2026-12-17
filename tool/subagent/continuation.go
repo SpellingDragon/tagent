@@ -43,8 +43,8 @@ type continuations struct {
 	mu     sync.Mutex
 	served map[event.TaskID]*continuation
 	// faces is the run face every seeded entry is served through: the delegation
-	// and borrowing faces a tool of this run hands the account, beside the account
-	// itself. It is adopted by NewTool, so a table minted by the first delegated
+	// face a tool of this run hands the account, beside the account itself. It is
+	// adopted by NewTool and NewTarget, so a table minted by the first delegated
 	// tool of a run can rebuild a round after a restart through the very faces the
 	// run holds now instead of the ones a stopped process left.
 	faces delegationFaces
@@ -77,10 +77,10 @@ func newContinuations() *continuations {
 }
 
 // adopt keeps the run faces this account serves its delegated rounds through:
-// the delegation face a round settles through, the borrowing face it is served
-// on and the account itself. NewTool adopts them beside the table it mints or
-// shares, so a table rebuilt after a restart still settles through the run that
-// holds it now rather than through a process that ended.
+// the delegation face a round settles through and the account itself. NewTool
+// and NewTarget adopt them beside the table they mint or share, so a table
+// rebuilt after a restart still settles through the run that holds it now
+// rather than through a process that ended.
 func (c *continuations) adopt(faces delegationFaces) {
 	if c == nil {
 		return
@@ -124,7 +124,7 @@ func (c *continuations) Seed(taskID event.TaskID, declaration []byte, siteSessio
 		return nil
 	}
 	faces := c.faces
-	if faces.delegation == nil || faces.bindings == nil {
+	if faces.delegation == nil {
 		return fmt.Errorf("%w: %s", errContinuationUnbacked, taskID)
 	}
 	if faces.continuations == nil {
@@ -423,7 +423,7 @@ func (c *continuations) fly(ctx context.Context, entry *continuation, taskID eve
 		report(err)
 		announce(after, err)
 	}()
-	status, body := entry.faces.runRound(ctx, entry.builder, entry.assembly, entry.addr, joinOwed(owed, input), nil, report)
+	status, body := entry.faces.runRound(ctx, entry.builder, entry.assembly, entry.addr, nil, joinOwed(owed, input), nil, report)
 	if !continuationLanded(landed) {
 		return
 	}

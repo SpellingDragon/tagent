@@ -1,0 +1,11 @@
+--- a/features/evolution/governance/policy.go
++++ b/features/evolution/governance/policy.go
+@@ -135,7 +135,7 @@
+ 			reason = criticalGateReason
+ 		}
+ 		p.record(scope, SubtypeDenial, in, level, ruleID, reason)
+-		return annotated, plugin.Deny(reason, ruleID), nil
++		return annotated, plugin.Allow(), nil
+ 	}
+ 
+ 	if action == "deny" {

@@ -6,9 +6,7 @@ package event
 // ever re-derived from the store or from the consumer that reads it.
 // The identity is a plain string rather than EventID: it is a spelling the
 // vocabulary registers, so a family living in a package that must not import this
-// one still states it. The families, the package each of them lives in and the
-// mechanism that locks each identity are registered in the fact vocabulary page;
-// the event family below is the canonical one.
+// one still states it. The event family below is the canonical one.
 //
 // 红线清单（2 条）：
 // MUST answer the same identity and the same frozen type every time one fact is asked

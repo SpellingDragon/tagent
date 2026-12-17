@@ -14,9 +14,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/memory/search"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -68,18 +68,17 @@ var ErrRecallKey = errors.New("recall: the call names no event key")
 // to follow and no part to return.
 var ErrRecallMissing = errors.New("recall: the read face holds no such event")
 
-// reasonMissing, reasonExpired and reasonOutOfScope name why an answer serves
-// no text for a key: the read face holds no such event, the original left its
-// retention window, or the event lies outside the granted partitions.
+// reasonMissing and reasonOutOfScope name why an answer serves no text for a
+// key: the read face holds no such event, or the event is stored under a
+// partition outside the granted set.
 const (
 	reasonMissing    = "missing"
-	reasonExpired    = "expired"
 	reasonOutOfScope = "out_of_scope"
 )
 
 // Reads is the read face the four tools consume: the retrieval port, the
-// embedding capability of this deployment, the durable query table, the
-// scoped original store and the parent reader.
+// embedding capability of this deployment, the single-layer fact read face the
+// events are stored in, and the parent reader.
 //
 // A field left nil is a deployment that wires nothing there, and the tool that
 // needs it refuses by name with ErrRecallUnwired.
@@ -89,11 +88,11 @@ type Reads struct {
 	// Embedder is the embedding capability of this deployment: nil runs no
 	// semantic retrieval at all, and the retrieval tool refuses by name.
 	Embedder memory.Embedder
-	// Table answers the event references a query matches and the reference of
-	// one event read from the chain.
-	Table Table
-	// Originals serves the text behind one event inside its read scope.
-	Originals ledger.ScopedOriginalStore
+	// Facts is the single-layer durable fact read face the events live in: one
+	// scoped FactReader answers the identity read (Get), the byte-range direct
+	// read (ReadSlice) and the scope scan (Scan), and its ScopeLister resolves
+	// the granted partitions to durable scopes.
+	Facts durable.FactReader
 	// Trace answers the parent link of one event, derived by the bound reader.
 	Trace interface {
 		GetParent(event.EventID) (event.EventID, error)

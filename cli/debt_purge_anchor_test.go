@@ -77,7 +77,6 @@ func TestNonADRDocsAndShapeRatchetsPurgedWithADR0008Present(t *testing.T) {
 		"docs/SMOKE-RESULTS.md",
 		"docs/comment-gate-tooling.md",
 		"openspec/specs",
-		"openspec/changes/archive",
 		"GLOSSARY.md",
 		"CHANGELOG.md",
 		"CONTRIBUTING.md",
@@ -86,6 +85,17 @@ func TestNonADRDocsAndShapeRatchetsPurgedWithADR0008Present(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(retiredRel))); err == nil {
 			t.Errorf("retired non-ADR debt path %s still exists", retiredRel)
 		}
+	}
+
+	archiveDir := filepath.Join(repoRoot, "openspec", "changes", "archive")
+	if archiveEntries, err := os.ReadDir(archiveDir); err == nil {
+		for _, entry := range archiveEntries {
+			if entry.Name() < "2026-12-17-kernel-nirvana-and-uniform-contracts" {
+				t.Errorf("retired pre-nirvana archive %s still exists under openspec/changes/archive", entry.Name())
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read %s: %v", archiveDir, err)
 	}
 
 	for _, retiredRel := range []string{

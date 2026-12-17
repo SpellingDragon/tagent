@@ -1,47 +1,26 @@
-// The log face of the observation bypass: the observer that renders each
-// committed fact into one framework log line after the fact is durable. The
-// level follows the fact type — a turn boundary is INFO and every per-fact
-// detail is DEBUG — so the INFO stream stays bounded by the number of turns
-// while a tool call, a delivery and a payload shape stay one line away.
-//
-// A line carries the fact identity, the address it belongs to, the tool name and
-// a bounded payload shape; content is never rendered. A logger that fails is a
-// missing line, never a blocked fact: the failure is recovered, the gap is
-// retried at DEBUG, and the committed fact stays readable exactly as before.
 package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
 	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
 
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// LogObserver is the post-commit observer over the framework log.Logger: one
-// line per committed fact at the level that fact belongs to, so a turn boundary
-// is visible at INFO while every per-fact detail stays at DEBUG. It reuses the
-// framework logger instead of declaring a second logging face beside it.
-//
-// The redline list (4 rules):
-// MUST run after the fact is durable, and never before it.
-// MUST NOT render fact content: identity, address, tool name and a bounded payload shape only.
-// MUST NOT hold back or reorder a committed fact for a slow or failing logger.
-// MUST NOT roll back the committed fact or re-run the observed work to satisfy the log.
+// LogObserver renders each committed fact observation into one framework log line.
 type LogObserver struct {
 	logger trpclog.Logger
 }
 
-// ErrLogObserverUnwired reports a post-commit observation attempt on a log
-// observer that carries no logger: a gap by name, not a silent no-op that would
-// read as a delivered line.
+// ErrLogObserverUnwired reports a log observer that carries no logger.
 var ErrLogObserverUnwired = errors.New("telemetry: the log observer is not wired")
 
-// NewLogObserver wires one framework logger behind the post-commit log face. A
-// nil logger lands on the framework default, so an assembly that names no logger
-// observes through the same zap sink the framework logs to.
+// NewLogObserver wires one framework logger behind the log observer.
 func NewLogObserver(logger trpclog.Logger) *LogObserver {
 	if logger == nil {
 		logger = trpclog.Default
@@ -49,17 +28,31 @@ func NewLogObserver(logger trpclog.Logger) *LogObserver {
 	return &LogObserver{logger: logger}
 }
 
-// Observe renders one committed fact into its line. The level is chosen by the
-// fact's frozen type: a turn boundary is INFO and every per-fact detail is
-// DEBUG, so the INFO stream stays bounded by the number of turns. A fact that
-// carries no identity is a WARNING and is still not a refusal: it is a gap in
-// the observation record, and the fact behind it stays as committed.
-//
-// A logger that fails is a missing line: the failure is recovered, the gap is
-// retried at DEBUG, and no error reaches the caller. The observation bypass has
-// no second channel for a log that cannot be written, and a formatting failure
-// is never a reason to touch the committed fact or re-run the observed work.
-func (o *LogObserver) Observe(_ context.Context, evt event.Event) (err error) {
+type payloadShape struct {
+	Role      string            `json:"role"`
+	Content   string            `json:"content"`
+	ToolCalls []json.RawMessage `json:"tool_calls"`
+}
+
+func factShape(fact plugin.FactObservation) string {
+	var shape payloadShape
+	if len(fact.Record.Body) > 0 {
+		_ = json.Unmarshal(fact.Record.Body, &shape)
+	}
+	size := "empty"
+	if shape.Content != "" {
+		size = fmt.Sprintf("%dB", len(shape.Content))
+	}
+	role := shape.Role
+	if role == "" {
+		role = "unknown"
+	}
+	return fmt.Sprintf("role=%s content=%s calls=%d", role, size, len(shape.ToolCalls))
+}
+
+// Observe renders one committed fact observation into its line. A failing logger
+// is recovered as a missing line and never reaches the caller.
+func (o *LogObserver) Observe(_ context.Context, fact plugin.FactObservation) (err error) {
 	if o == nil || o.logger == nil {
 		return ErrLogObserverUnwired
 	}
@@ -69,52 +62,58 @@ func (o *LogObserver) Observe(_ context.Context, evt event.Event) (err error) {
 			err = nil
 		}
 	}()
-	o.render(evt)
+	o.render(fact)
 	return nil
 }
 
-// render writes the one line of one committed fact.
-func (o *LogObserver) render(evt event.Event) {
-	if evt.Key == "" || evt.Type == "" {
-		o.logger.Warnf("tagent: fact without an identity key=%q type=%q payload=%s", evt.Key, evt.Type, factShape(evt))
+func (o *LogObserver) render(fact plugin.FactObservation) {
+	record := fact.Record
+	if record.ID == "" || record.Type == "" {
+		o.logger.Warnf("tagent: fact without an identity fact=%q type=%q payload=%s", record.ID, record.Type, factShape(fact))
 		return
 	}
-	switch evt.Type {
+	agent := fact.AgentID
+	session := fact.SessionID
+	if agent == "" && fact.Scope.AgentID != "" {
+		agent = fact.Scope.AgentID
+	}
+	if session == "" && fact.Scope.SessionID != "" {
+		session = fact.Scope.SessionID
+	}
+	switch record.Type {
 	case event.TypeExternalInput:
-		o.logger.Infof("tagent: turn start fact=%s agent=%s session=%s invocation=%s payload=%s",
-			evt.Key, evt.Owner.AgentID, evt.Owner.SessionID, evt.InvocationID, factShape(evt))
+		o.logger.Infof("tagent: turn start fact=%s agent=%s session=%s payload=%s",
+			record.ID, agent, session, factShape(fact))
 	case event.TypeAgentOutput:
-		o.logger.Infof("tagent: turn end fact=%s agent=%s session=%s invocation=%s task=%s payload=%s",
-			evt.Key, evt.Owner.AgentID, evt.Owner.SessionID, evt.InvocationID, evt.TaskID, factShape(evt))
+		o.logger.Infof("tagent: turn end fact=%s agent=%s session=%s payload=%s",
+			record.ID, agent, session, factShape(fact))
 	case event.TypeActionCommand:
-		o.logger.Debugf("tagent: tool call fact=%s tool=%s task=%s call=%s payload=%s",
-			evt.Key, evt.Message.ToolName, evt.TaskID, evt.CallID, factShape(evt))
+		tool := record.Meta["tool"]
+		if tool == "" {
+			tool = record.Meta["governance.tool"]
+		}
+		o.logger.Debugf("tagent: tool call fact=%s tool=%s payload=%s",
+			record.ID, tool, factShape(fact))
 	case event.TypeTaskSettled:
-		o.logger.Debugf("tagent: delivery fact=%s task=%s target=%s/%s payload=%s",
-			evt.Key, evt.TaskID, evt.Target.AgentID, evt.Target.SessionID, factShape(evt))
+		o.logger.Debugf("tagent: delivery fact=%s target=%s/%s payload=%s",
+			record.ID, agent, session, factShape(fact))
 	default:
-		o.logger.Debugf("tagent: fact fact=%s type=%s task=%s payload=%s",
-			evt.Key, evt.Type, evt.TaskID, factShape(evt))
+		o.logger.Debugf("tagent: fact fact=%s type=%s payload=%s",
+			record.ID, record.Type, factShape(fact))
 	}
 }
 
-// factShape reports the bounded form of one fact's payload: the message role,
-// the size of its content beside the calls it pairs with. The content itself is
-// never rendered, so one line stays bounded whatever the payload holds.
-func factShape(evt event.Event) string {
-	size := "empty"
-	if evt.Message.Content != "" {
-		size = fmt.Sprintf("%dB", len(evt.Message.Content))
-	}
-	return fmt.Sprintf("role=%s content=%s calls=%d", evt.Message.Role, size, len(evt.Message.ToolCalls))
-}
-
-// quietDebug writes one line at DEBUG and swallows a logger that fails there
-// too: a gap reported through a log that cannot be written is not a reason to
-// surface a failure to the caller of the committed fact.
 func (o *LogObserver) quietDebug(format string, args ...any) {
 	defer func() { _ = recover() }()
 	if o.logger != nil {
 		o.logger.Debugf(format, args...)
+	}
+}
+
+// FactObserver returns the plugin fact observer that observes through this log
+// observer.
+func (o *LogObserver) FactObserver() plugin.FactObserver {
+	return func(ctx context.Context, fact plugin.FactObservation) error {
+		return o.Observe(ctx, fact)
 	}
 }

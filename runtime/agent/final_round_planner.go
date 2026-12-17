@@ -68,11 +68,18 @@ type FinalRoundPlanner struct {
 	policy func(event.AgentID) FinalRoundPolicy
 }
 
-// The planner serves the fact→observation port and observes every commit.
-var (
-	_ plugin.Instance           = (*FinalRoundPlanner)(nil)
-	_ plugin.PostCommitObserver = (*FinalRoundPlanner)(nil)
-)
+// Observer answers the standard FactObserver face of the planner.
+func (p *FinalRoundPlanner) Observer() plugin.FactObserver {
+	return func(ctx context.Context, fact plugin.FactObservation) error {
+		return p.ObserveCommit(ctx, fact.Record.ID)
+	}
+}
+
+// Observe serves the FactObserver method form for callers that adapt the
+// planner through a method value.
+func (p *FinalRoundPlanner) Observe(ctx context.Context, fact plugin.FactObservation) error {
+	return p.ObserveCommit(ctx, fact.Record.ID)
+}
 
 // NewFinalRoundPlanner assembles the planner over the chain face of one run and
 // the budget table of the declaration it published last. A nil face or a nil
@@ -84,17 +91,6 @@ func NewFinalRoundPlanner(chain FinalRoundChain, policy func(event.AgentID) Fina
 
 // Name reports the stable name of this planner instance.
 func (p *FinalRoundPlanner) Name() string { return FinalRoundPlannerName }
-
-// Material declares what this planner reads, when it reads it and what a failed
-// reading leaves behind: one committed fact read after its commit, where a failed
-// judgment is a named gap and the fact keeps standing.
-func (p *FinalRoundPlanner) Material() plugin.Material {
-	return plugin.Material{
-		Reads:   plugin.PortFactObservation,
-		Timing:  plugin.TimingPostCommit,
-		Failure: plugin.RecordGap,
-	}
-}
 
 // ObserveCommit judges the budget of the segment one committed fact belongs to
 // and files the closing round of the range whose budget is spent.

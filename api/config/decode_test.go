@@ -556,7 +556,7 @@ func TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("decodeConfigFile(%q) = %v, want the zero declaration", tc.body, err)
 			}
-			if decl.Entry != "" || decl.Baseline != "" || decl.Agents != nil || decl.Refs != nil || decl.Raw != nil {
+			if decl.Entry != "" || decl.Agents != nil || decl.Refs != nil || decl.Raw != nil {
 				t.Fatalf("decodeConfigFile(%q) = %+v, want the zero declaration with no raw document", tc.body, decl)
 			}
 		})

@@ -18,7 +18,6 @@ const ContractEnvVar = "TAGENT_SCENARIO_CONTRACT"
 
 // ScenarioContract is the golden contract document: the scope registration plus
 // the scenario entries every acceptance observation is reported against.
-// 规格: docs/wiki/platform/evaluation-suites.md#design-notes
 type ScenarioContract struct {
 	SchemaVersion int        `json:"schema_version"`
 	Scopes        ScopeBlock `json:"scopes"`

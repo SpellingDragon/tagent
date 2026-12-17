@@ -84,7 +84,7 @@ func (t *recentTool) Declaration() *trpctool.Declaration {
 // one event beyond its bound, so a full page reports whether more events stand
 // behind it instead of guessing from a page it cannot see past.
 func (t *recentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
-	if t.reads.Table == nil {
+	if t.reads.Facts == nil {
 		return nil, unwired(RecentToolName)
 	}
 	var args recentArgs
@@ -92,7 +92,7 @@ func (t *recentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		return nil, fmt.Errorf("%s: malformed arguments: %w", RecentToolName, err)
 	}
 	limit := clampPage(args.Limit)
-	refs, err := t.reads.Table.QueryEvents(ctx, memory.QueryOptions{
+	refs, err := t.queryEvents(ctx, memory.QueryOptions{
 		PartitionIDs: t.ids,
 		EventTypes:   args.Types,
 		StartTime:    args.Since,

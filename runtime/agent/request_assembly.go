@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
@@ -70,19 +72,6 @@ func (v BoundaryView) WithDynamicPrompt(body string) BoundaryView {
 	return v
 }
 
-// WithDynamicSkills appends the skill bodies a load published to the dynamic
-// section.
-func (v BoundaryView) WithDynamicSkills(body string) BoundaryView {
-	v.DynamicSystem += body
-	return v
-}
-
-// WithEnvironmentBlock appends the environment block to the dynamic section.
-func (v BoundaryView) WithEnvironmentBlock(body string) BoundaryView {
-	v.DynamicSystem += body
-	return v
-}
-
 // RequestFace assembles the request-boundary material of one decision: the
 // fixed file contents read fresh at this boundary, the skill bodies already
 // loaded on the binding beside them and the replayed projection of the named
@@ -138,22 +127,6 @@ const (
 	projectionTypeDeliverySettlement = "delivery.settlement"
 )
 
-// finalRequestMessages renders the wire request one assembly sends: the
-// prefix, the transcript, the closing prompt of a final round and the dynamic
-// section as the one trailing system message the boundary documents.
-func finalRequestMessages(prefix []model.Message, transcript []model.Message, round decisionRound, dynamicSystem string) []model.Message {
-	messages := make([]model.Message, 0, len(prefix)+len(transcript)+2)
-	messages = append(messages, prefix...)
-	messages = append(messages, transcript...)
-	if round.final {
-		messages = append(messages, model.Message{Role: model.RoleUser, Content: round.prompt})
-	}
-	if body := strings.TrimSuffix(dynamicSystem, "\n"); body != "" {
-		messages = append(messages, model.Message{Role: model.RoleSystem, Content: body})
-	}
-	return messages
-}
-
 // RoleOf reports the native message role one presented projection entry renders
 // as on the replay path, keeping the transcript shape the event loop speaks. The
 // table is the whole of the routing and it is deterministic: every declared entry
@@ -183,4 +156,126 @@ func RoleOf(eventType string) (model.Role, error) {
 	default:
 		return "", fmt.Errorf("%w: %q", ErrProjectionTypeUnmapped, eventType)
 	}
+}
+
+// ErrRequestRefused reports a PreHook[plugin.RequestPayload] verdict that
+// refused the request before the model call was built.
+var ErrRequestRefused = errors.New("agent: the request hook refused the request")
+
+// AssembleRequest is the value the kernel request assembly consumes: the
+// address and binding of the round, the base messages before the dynamic tail,
+// the dynamic system segments, the visible tool order and auxiliary metadata.
+type AssembleRequest struct {
+	// Address is the session address the request runs for.
+	Address event.Address
+	// Binding is the agent binding the round executes on.
+	Binding state.AgentBinding
+	// Messages is the base message list before the trailing dynamic system
+	// message is appended.
+	Messages []model.Message
+	// DynamicSystem lists the trailing dynamic system segments the request
+	// carries before PreRequest runs.
+	DynamicSystem []string
+	// Tools lists the visible tool names in request order.
+	Tools []string
+	// Meta carries auxiliary request metadata the hooks may read or extend.
+	Meta map[string]string
+}
+
+// AssembleRequest runs the binding's PreRequest chain over one request payload.
+// A nil flow answers the payload unchanged with an allow verdict; a flow with
+// no hooks does the same through ComposePre.
+func (l *Loop) AssembleRequest(ctx context.Context, in AssembleRequest) (plugin.RequestPayload, plugin.Verdict, error) {
+	meta := make(map[string]string, len(in.Meta))
+	for key, value := range in.Meta {
+		meta[key] = value
+	}
+	payload := plugin.RequestPayload{
+		Address:       in.Address,
+		AgentID:       in.Address.AgentID,
+		Messages:      append([]model.Message(nil), in.Messages...),
+		DynamicSystem: append([]string(nil), in.DynamicSystem...),
+		Tools:         append([]string(nil), in.Tools...),
+		Meta:          meta,
+	}
+	if in.Binding.Flow == nil {
+		return payload, plugin.Allow(), nil
+	}
+	return in.Binding.Flow.Request(ctx, payload)
+}
+
+// dynamicRequestMaterial builds the kernel trailing dynamic segments of one
+// round: the PromptSource files read fresh at this boundary first, then the
+// loaded skills of the current instance skill ledger for this exact address in
+// skill-name order.
+func (l *Loop) dynamicRequestMaterial(ctx context.Context, addr event.Address, binding state.AgentBinding) ([]string, string, []string, error) {
+	var segments []string
+	version := ""
+	fs := binding.FileSource
+	if fs == nil && binding.PromptSource.Root != "" && len(binding.PromptSource.Files) > 0 {
+		fs = state.NewFileSource(binding.PromptSource.Root, nil)
+	}
+	if fs != nil && len(binding.PromptSource.Files) > 0 {
+		snapshot, err := fs.Fixate(ctx, binding.PromptSource)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		for _, fixed := range snapshot.Files {
+			if content := strings.TrimSpace(fixed.Content); content != "" {
+				segments = append(segments, content)
+			}
+		}
+		version = snapshot.Version
+	}
+	if version == "" {
+		version = binding.PromptSource.Version
+	}
+	var skillNames []string
+	if l != nil && l.bindings != nil {
+		if ledger := l.bindings.SkillLedger(); ledger != nil {
+			for _, skill := range ledger.SkillsFor(addr) {
+				body := strings.TrimSpace(skill.Body)
+				if body == "" {
+					continue
+				}
+				segments = append(segments, fmt.Sprintf("## Skill: %s\n%s", skill.Name, body))
+				skillNames = append(skillNames, skill.Name)
+			}
+		}
+	}
+	sort.Strings(skillNames)
+	return segments, version, skillNames, nil
+}
+
+// joinDynamicSystem renders the trailing dynamic segments as the one RoleSystem
+// message body.
+func joinDynamicSystem(segments []string) string {
+	parts := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		if trimmed := strings.TrimSpace(segment); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// mergeSkillNames merges two skill-name lists into one sorted deduplicated list.
+func mergeSkillNames(left, right []string) []string {
+	seen := map[string]bool{}
+	for _, name := range left {
+		if name != "" {
+			seen[name] = true
+		}
+	}
+	for _, name := range right {
+		if name != "" {
+			seen[name] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }

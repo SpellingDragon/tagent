@@ -27,9 +27,6 @@ var (
 	// ErrInstanceRetired reports input aimed at the site of an instance another
 	// instance has replaced under the same address.
 	ErrInstanceRetired = errors.New("state: the named instance is retired")
-	// ErrPublishNotCarried reports a publication the memory store holds no
-	// effective binding generation for.
-	ErrPublishNotCarried = errors.New("state: publication is not carried by this store")
 )
 
 // siteKey is one site's identity: the explicit address it serves and the
@@ -131,17 +128,6 @@ func (m *MemoryStore) moved() {
 	m.movement.Add(1)
 }
 
-// InstanceOf reports the runtime instance that currently serves one address, and
-// the empty identity beside an address this store never established. A report of
-// a site reads it to name the reader's own instance beside the address, so the
-// instance a judgment names is the one that owns the site now rather than the one
-// a caller remembered.
-func (m *MemoryStore) InstanceOf(addr event.Address) event.InstanceID {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.current[addr]
-}
-
 // Establish implements Store.Establish. One explicit address and instance names
 // one site: establishing the address on another instance retires the instance
 // that held it, so input aimed at the retired instance is refused while the
@@ -181,12 +167,6 @@ func (m *MemoryStore) Establish(ctx context.Context, addr event.Address, instanc
 	m.sites[key] = opened
 	m.current[addr] = instance
 	return snapshot(&opened.session), nil
-}
-
-// Publish implements Store.Publish and reports that the memory store carries no
-// effective binding publication.
-func (m *MemoryStore) Publish(ctx context.Context, plan StatePlan) (Publication, error) {
-	return Publication{}, ErrPublishNotCarried
 }
 
 // CloseSession implements Store.CloseSession. It closes the own side of the
@@ -260,46 +240,6 @@ type WorkSeat struct {
 	Notice task.Notice
 	// Claim is the claim state the entry stands at.
 	Claim ClaimState
-}
-
-// Rejections reports the feedback fact of every notification a target refused,
-// across the durable account this store was opened over and the refusals of this
-// process, ordered by task, round, kind and sequence so the same account always
-// answers in the same order. A refusal names the notification it answered, so a
-// reader decides which notification is answered and which one is still owed.
-func (m *MemoryStore) Rejections() []Rejection {
-	if m == nil {
-		return nil
-	}
-	m.mu.Lock()
-	held := make(map[noticeKey]Rejection, len(m.refusals))
-	for key, rejection := range m.refusals {
-		held[key] = rejection
-	}
-	m.mu.Unlock()
-	if m.rejections != nil {
-		for _, rejection := range m.rejections.refusals() {
-			held[noticeKeyOf(rejection.Notice)] = rejection
-		}
-	}
-	refusals := make([]Rejection, 0, len(held))
-	for _, rejection := range held {
-		refusals = append(refusals, rejection)
-	}
-	sort.Slice(refusals, func(i, j int) bool {
-		left, right := refusals[i].Notice, refusals[j].Notice
-		if left.TaskID != right.TaskID {
-			return left.TaskID < right.TaskID
-		}
-		if left.Round != right.Round {
-			return left.Round < right.Round
-		}
-		if left.Kind != right.Kind {
-			return left.Kind < right.Kind
-		}
-		return left.Seq < right.Seq
-	})
-	return refusals
 }
 
 // Refused reports whether one notification already carries a refusal: the
@@ -380,7 +320,7 @@ func (m *MemoryStore) Attempt(ctx context.Context, notice task.Notice) (SettleAt
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.attemptsLog != nil {
-		attempt, held, err := m.attemptsLog.attemptOf(notice)
+		attempt, held, err := m.attemptsLog.attemptOf(ctx, notice)
 		return attempt, held, err
 	}
 	attempt, held := m.attempts[noticeKeyOf(notice)]

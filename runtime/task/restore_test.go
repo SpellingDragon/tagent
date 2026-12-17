@@ -148,7 +148,7 @@ func TestHandoffRestoreInvariants(t *testing.T) {
 			t.Fatal("the recovery material carries no chain for a task the instance still owes")
 		}
 		restored, _ := invariantRegistry(t)
-		report, err := restored.Restore(ctx, chain, invariantOwners{})
+		report, err := restored.RestoreChain(ctx, chain, invariantOwners{})
 		if err != nil {
 			t.Fatalf("fold the chain back: %v", err)
 		}
@@ -202,7 +202,7 @@ func TestHandoffRestoreInvariants(t *testing.T) {
 			Spec: invariantTaskSpec("call-1", "dedup-1"),
 			Fact: CommitRecord{MutationID: "admit:task-1", TaskID: "task-1", Status: StatusUnknown},
 		}}
-		if _, err := registry.Restore(ctx, chain, invariantOwners{}); !errors.Is(err, ErrStatusUnknown) {
+		if _, err := registry.RestoreChain(ctx, chain, invariantOwners{}); !errors.Is(err, ErrStatusUnknown) {
 			t.Fatalf("folding a link of an undeterminable status = %v, want %v", err, ErrStatusUnknown)
 		}
 		if _, _, err := registry.Lookup(ctx, "task-1"); !errors.Is(err, ErrTaskNotFound) {
@@ -213,10 +213,10 @@ func TestHandoffRestoreInvariants(t *testing.T) {
 	t.Run("a chain carrying no admission material is refused by name", func(t *testing.T) {
 		registry, _ := invariantRegistry(t)
 		chain := []TaskRecord{{Fact: CommitRecord{MutationID: "admit:task-1", TaskID: "task-1", Status: StatusAccepted}}}
-		if _, err := registry.Restore(ctx, chain, nil); !errors.Is(err, ErrNoOwnerBinding) {
+		if _, err := registry.RestoreChain(ctx, chain, nil); !errors.Is(err, ErrNoOwnerBinding) {
 			t.Fatalf("a restore beside no owner binding = %v, want %v", err, ErrNoOwnerBinding)
 		}
-		report, err := registry.Restore(ctx, chain, invariantOwners{})
+		report, err := registry.RestoreChain(ctx, chain, invariantOwners{})
 		if err != nil {
 			t.Fatalf("fold a chain carrying no admission material: %v", err)
 		}
@@ -245,7 +245,7 @@ func TestHandoffRestoreInvariants(t *testing.T) {
 				Fact: CommitRecord{MutationID: "running", TaskID: "task-1", ExpectedRevision: 5, Status: StatusRunning},
 			},
 		}
-		if _, err := registry.Restore(ctx, chain, invariantOwners{}); !errors.Is(err, ErrChainBroken) {
+		if _, err := registry.RestoreChain(ctx, chain, invariantOwners{}); !errors.Is(err, ErrChainBroken) {
 			t.Fatalf("folding a link that does not follow = %v, want %v", err, ErrChainBroken)
 		}
 	})
@@ -266,12 +266,12 @@ func TestHandoffRestoreInvariants(t *testing.T) {
 			t.Fatalf("read the recovery material: %v", err)
 		}
 		restored, _ := invariantRegistry(t)
-		if _, err := restored.Restore(ctx, chain, invariantOwners{}); err != nil {
+		if _, err := restored.RestoreChain(ctx, chain, invariantOwners{}); err != nil {
 			t.Fatalf("fold the chain: %v", err)
 		}
 		restoredManager := NewMemoryManager(restored, nil)
 		opened := invariantObligationCount(t, restoredManager, taskID)
-		report, err := restored.Restore(ctx, chain, invariantOwners{})
+		report, err := restored.RestoreChain(ctx, chain, invariantOwners{})
 		if err != nil {
 			t.Fatalf("fold the same chain again: %v", err)
 		}
@@ -304,7 +304,7 @@ func TestHandoffRestoreInvariants(t *testing.T) {
 				Fact: CommitRecord{MutationID: "settled", TaskID: "task-1", ExpectedRevision: 1, Status: StatusSettled, Outbox: []Envelope{envelope}},
 			},
 		}
-		report, err := registry.Restore(ctx, chain, invariantOwners{})
+		report, err := registry.RestoreChain(ctx, chain, invariantOwners{})
 		if err != nil {
 			t.Fatalf("fold the settled chain: %v", err)
 		}
@@ -423,7 +423,7 @@ func twoSettledRoundsState(t *testing.T) {
 		chain = append(chain, link)
 	}
 	recovered, _ := invariantRegistry(t)
-	report, err := recovered.Restore(ctx, chain, invariantOwners{})
+	report, err := recovered.RestoreChain(ctx, chain, invariantOwners{})
 	if err != nil {
 		t.Fatalf("fold the chain the live path committed: %v", err)
 	}
@@ -556,7 +556,7 @@ func foldedAccountOf(t *testing.T, commit *MemoryCommit, taskID event.TaskID, sp
 		chain = append(chain, link)
 	}
 	folded, _ := invariantRegistry(t)
-	report, err := folded.Restore(context.Background(), chain, invariantOwners{})
+	report, err := folded.RestoreChain(context.Background(), chain, invariantOwners{})
 	if err != nil {
 		t.Fatalf("fold the chain the live path committed: %v", err)
 	}
@@ -628,7 +628,7 @@ func TestTaskApplyRefusesABrokenRevision(t *testing.T) {
 		{Fact: CommitRecord{
 			MutationID: MutationID("run:" + string(taskID)), TaskID: taskID, ExpectedRevision: 5, Status: StatusRunning}},
 	}
-	if _, err := registry.Restore(ctx, chain, invariantOwners{}); !errors.Is(err, ErrChainBroken) {
+	if _, err := registry.RestoreChain(ctx, chain, invariantOwners{}); !errors.Is(err, ErrChainBroken) {
 		t.Fatalf("a link that does not follow its chain = %v, want %v", err, ErrChainBroken)
 	}
 	payload, err := registry.SnapshotCheckpoint(ctx)
@@ -657,7 +657,7 @@ func TestTaskApplyRefusesAConflictingMutation(t *testing.T) {
 		{Fact: CommitRecord{
 			MutationID: MutationID("run:" + string(taskID)), TaskID: taskID, ExpectedRevision: 2, Status: StatusSettled}},
 	}
-	if _, err := registry.Restore(ctx, chain, invariantOwners{}); !errors.Is(err, ErrMutationConflict) {
+	if _, err := registry.RestoreChain(ctx, chain, invariantOwners{}); !errors.Is(err, ErrMutationConflict) {
 		t.Fatalf("a mutation identity carrying other content = %v, want %v", err, ErrMutationConflict)
 	}
 	payload, err := registry.SnapshotCheckpoint(ctx)

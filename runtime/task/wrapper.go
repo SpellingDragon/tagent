@@ -146,11 +146,6 @@ func Wrap(mgr *MemoryManager, inner trpctool.CallableTool, opts ...WrapOption) *
 	return w
 }
 
-// Holds returns the waiting table the wrapper parks approval holds in.
-func (w *Wrapper) Holds() *HoldBook {
-	return w.holds
-}
-
 // Declaration returns the declaration of the wrapped tool unchanged.
 func (w *Wrapper) Declaration() *trpctool.Declaration {
 	return w.inner.Declaration()

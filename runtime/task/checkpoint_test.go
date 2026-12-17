@@ -117,7 +117,7 @@ func TestRegistryCheckpointRoundTrip(t *testing.T) {
 			chain = append(chain, link)
 		}
 		folded, _ := invariantRegistry(t)
-		if _, err := folded.Restore(ctx, chain, invariantOwners{}); err != nil {
+		if _, err := folded.RestoreChain(ctx, chain, invariantOwners{}); err != nil {
 			t.Fatalf("fold the chain into a second registry: %v", err)
 		}
 		if err := folded.RestoreCheckpoint(ctx, payload); err != nil {
@@ -252,7 +252,7 @@ func TestRestoredTaskKeepsTheRevisionTheTailExpects(t *testing.T) {
 	chain := []TaskRecord{
 		{Spec: invariantTaskSpec("call-tail", "dedup-tail"), Fact: CommitRecord{TaskID: taskID, MutationID: "settle-tail", ExpectedRevision: 2, Status: StatusSettled}},
 	}
-	report, err := restored.Restore(ctx, chain, invariantOwners{})
+	report, err := restored.RestoreChain(ctx, chain, invariantOwners{})
 	if err != nil {
 		t.Fatalf("fold the tail onto the restored account: %v", err)
 	}
@@ -464,7 +464,7 @@ func TestCoveredTaskMustNotReissueASettledNoticeIdentity(t *testing.T) {
 		}
 		chain = append(chain, link)
 	}
-	if _, err := folded.Restore(ctx, chain, invariantOwners{}); err != nil {
+	if _, err := folded.RestoreChain(ctx, chain, invariantOwners{}); err != nil {
 		t.Fatalf("fold the chain: %v", err)
 	}
 	foldedIssue, err := folded.IssueNotice(ctx, taskID, NoticeProgress, "fact-seq-2")
@@ -532,7 +532,7 @@ func TestCoveredTaskKeepsTheIdentityOfANoticeItStillOwes(t *testing.T) {
 		}
 		chain = append(chain, link)
 	}
-	if _, err := folded.Restore(ctx, chain, invariantOwners{}); err != nil {
+	if _, err := folded.RestoreChain(ctx, chain, invariantOwners{}); err != nil {
 		t.Fatalf("fold the chain: %v", err)
 	}
 	foldedIssue, err := folded.IssueNotice(ctx, taskID, NoticeProgress, "fact-owed-2")

@@ -11,7 +11,6 @@
 //   - capture: the pre-request snapshot port, its redaction policy and the sealed sink (capture, sink, writer)
 //   - production face: the recording port the execution loop attaches (produce)
 //   - feedback attribution: the counters the host reads beside the training face (feedback)
-//   - replacement lease: the swappable model handle and its replacement history (replacement)
 //   - record vocabulary versus event identity: a record's identity is the event package's EpisodeID, DecisionID or AttemptID, no second identity is declared here, and a record type is never read as an event type
 //   - shape pins: the compile-time assertions pin every declared shape and carry no logic of their own
 package rl
@@ -318,6 +317,38 @@ type AttemptRecord struct {
 	// rests on; it is required for that state and empty otherwise.
 	LogprobsSource string `json:"logprobs_source,omitempty"`
 	// Timestamp is the time the record was written.
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// ChainObservationRecord is one committed chain fact remembered through the
+// standard post-commit FactObserver: the fact identity and type it observed,
+// the agent and session the fact belonged to, and the decision provenance the
+// observation carried (the real chain decision identity, prompt version and
+// tool execution order).
+type ChainObservationRecord struct {
+	// Schema is the record schema version the line was written with.
+	Schema SchemaVersion `json:"schema"`
+	// FactID is the canonical identity of the observed committed fact.
+	FactID event.EventID `json:"fact_id,omitempty"`
+	// FactType is the frozen type of the observed committed fact.
+	FactType string `json:"fact_type,omitempty"`
+	// AgentID is the agent whose chain carried the committed fact.
+	AgentID event.AgentID `json:"agent_id,omitempty"`
+	// SessionID is the session whose chain carried the committed fact.
+	SessionID event.SessionID `json:"session_id,omitempty"`
+	// DecisionID is the decision identity the committed fact carried.
+	DecisionID event.DecisionID `json:"decision_id"`
+	// PromptVersion is the prompt content version the observation carried.
+	PromptVersion string `json:"prompt_version,omitempty"`
+	// ToolOrder is the one-based order of the tool invocation observed in the
+	// chain, incrementing for every tool-result or governance fact; a fact that
+	// names no tool carries the order of tools observed before it.
+	ToolOrder int `json:"tool_order"`
+	// CallID is the native tool call identity of a tool action fact.
+	CallID string `json:"call_id,omitempty"`
+	// ToolName is the tool name of a tool action fact.
+	ToolName string `json:"tool_name,omitempty"`
+	// Timestamp is the time the observed fact was recorded.
 	Timestamp time.Time `json:"timestamp"`
 }
 

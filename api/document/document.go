@@ -38,6 +38,9 @@ type Document struct {
 	Agents map[string]config.AgentSpec
 	// Servers declares the MCP servers the organization binds by name.
 	Servers map[string]config.MCPServerSpec
+	// Plugins lists the plugin mounts the organization declares at the top
+	// level beside the per-agent mounts.
+	Plugins []config.PluginMount
 }
 
 // Order returns the declared agent identities in assembly order: the entry
@@ -68,7 +71,7 @@ func (d Document) Declaration() (*config.Declaration, error) {
 	if _, ok := d.Agents[entry]; !ok {
 		return nil, fmt.Errorf("%w: %q", ErrDeclarationEntry, entry)
 	}
-	decl := &config.Declaration{Entry: entry, Servers: d.Servers}
+	decl := &config.Declaration{Entry: entry, Servers: d.Servers, Plugins: append([]config.PluginMount(nil), d.Plugins...)}
 	for _, id := range d.Order() {
 		spec := d.Agents[id]
 		spec.ID = id

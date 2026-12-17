@@ -1,15 +1,3 @@
-// The OTel/audit face of the observation bypass: the layered SDK observation
-// attempted for one committed fact, beside the audit record that layering
-// leaves behind. The tracer and meter handles are injected by the assembly that
-// owns the export pipeline, so this package reads no process-level default and
-// rewrites none; every layer is attempted after the fact committed and never
-// before it.
-//
-// Nothing here owns runtime state. The observation is switched off by
-// configuration and never by data: with OTel closed the trace and metric
-// layers are recorded as skipped attempts, the audit record still lands, and
-// every committed fact stays readable exactly as before, so closing OTel
-// changes neither a committed fact nor any query read.
 package telemetry
 
 import (
@@ -27,70 +15,86 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// SDKObserver is the post-commit observer over the framework OTel SDK. It
-// attempts the trace and metric layers in the fixed layer order, records each
-// attempt into the layered audit record, and hands that record to the audit
-// sink: SDK attempts at observation are observed layer by layer instead of
-// collapsing into one opaque success.
-//
-// With OTel closed the layers are recorded as skipped and no SDK call is
-// made; with OTel open the layers run against the tracer and meter handles,
-// which stay the framework's noop handles until the framework configures an
-// exporter. Every failure here is a missing observation: it is returned to the
-// caller, recorded as a gap beside the plugin that failed, and never rolls the
-// committed fact back or re-runs the observed work.
+// Layer names one SDK observation layer attempted for a committed fact.
+type Layer string
+
+const (
+	// LayerTrace is the trace span layer.
+	LayerTrace Layer = "trace"
+	// LayerMetric is the metric counter layer.
+	LayerMetric Layer = "metric"
+)
+
+// Attempt is one SDK layer attempt for a committed fact.
+type Attempt struct {
+	Layer   Layer
+	Skipped bool
+}
+
+// AuditRecord carries the layered attempts made for one committed fact.
+type AuditRecord struct {
+	Fact     event.EventID
+	Attempts []Attempt
+}
+
+// AuditSink receives the layered audit record of one observed fact.
+type AuditSink interface {
+	Audit(ctx context.Context, record AuditRecord) error
+}
+
+// AuditSinkFunc adapts one function into an AuditSink.
+type AuditSinkFunc func(ctx context.Context, record AuditRecord) error
+
+// Audit runs the adapted sink function.
+func (f AuditSinkFunc) Audit(ctx context.Context, record AuditRecord) error {
+	return f(ctx, record)
+}
+
+// SDKObserver records the layered OTel observation of each committed fact.
 type SDKObserver struct {
 	tracer  trace.Tracer
 	meter   metric.Meter
 	counter metric.Int64Counter
-	audit   plugin.AuditSink
+	audit   AuditSink
 	enabled bool
 }
 
-// spanName is the span the trace layer records for one committed fact.
-const spanName = "tagent.commit"
+const (
+	spanName    = "tagent.commit"
+	meterName   = "tagent/telemetry"
+	counterName = "tagent.committed.facts"
+)
 
-// meterName is the instrumentation scope the metric layer records under.
-const meterName = "tagent/telemetry"
-
-// counterName is the counter the metric layer adds to for one committed fact.
-const counterName = "tagent.committed.facts"
-
-// attrEventType is the only attribute the trace and metric layers carry: the
-// committed fact's frozen type. The fact identity and the event content stay
-// out of every span and metric, because a per-fact label multiplies the series
-// count by the number of facts the runtime commits.
 var attrEventType = attribute.Key("tagent.event.type")
 
-// Option configures one SDKObserver at assembly time.
-type Option func(*SDKObserver)
+// SDKOption configures one SDKObserver at construction.
+type SDKOption func(*SDKObserver)
 
-// WithTracer injects the tracer handle the trace layer records through, so the
-// assembly that owns the export pipeline decides where the span goes.
-func WithTracer(tracer trace.Tracer) Option {
-	return func(o *SDKObserver) { o.tracer = tracer }
+// WithSDKTracer injects the tracer handle the trace layer records through.
+func WithSDKTracer(tracer trace.Tracer) SDKOption {
+	return func(o *SDKObserver) {
+		if tracer != nil {
+			o.tracer = tracer
+		}
+	}
 }
 
-// WithMeter injects the meter handle the metric layer records through, so the
-// assembly that owns the export pipeline decides where the counter goes.
-func WithMeter(meter metric.Meter) Option {
-	return func(o *SDKObserver) { o.meter = meter }
+// WithSDKMeter injects the meter handle the metric layer records through.
+func WithSDKMeter(meter metric.Meter) SDKOption {
+	return func(o *SDKObserver) {
+		if meter != nil {
+			o.meter = meter
+		}
+	}
 }
 
-// WithOTelDisabled switches the OTel layers off by configuration: the trace
-// and metric layers are recorded as skipped attempts, no SDK call is made, and
-// the audit record still lands. Closing OTel is a legitimate state and never a
-// reason to withhold any committed fact from any reader.
-func WithOTelDisabled() Option {
+// WithOTelDisabled switches the trace and metric layers off by configuration.
+func WithOTelDisabled() SDKOption {
 	return func(o *SDKObserver) { o.enabled = false }
 }
 
-// NewSDKObserver assembles one post-commit observer: the audit sink the
-// layered records land in, beside the handles and switches the assembly
-// injects. Without an injected handle the layers record into the OpenTelemetry
-// noop SDK, so an unconfigured runtime pays nothing for observation without
-// this package reading a process-level default or installing one.
-func NewSDKObserver(audit plugin.AuditSink, opts ...Option) (*SDKObserver, error) {
+// NewSDKObserver assembles one layered observer over the audit sink and handles.
+func NewSDKObserver(audit AuditSink, opts ...SDKOption) (*SDKObserver, error) {
 	o := &SDKObserver{
 		tracer:  tracenoop.NewTracerProvider().Tracer(meterName),
 		meter:   metricnoop.NewMeterProvider().Meter(meterName),
@@ -98,7 +102,9 @@ func NewSDKObserver(audit plugin.AuditSink, opts ...Option) (*SDKObserver, error
 		enabled: true,
 	}
 	for _, opt := range opts {
-		opt(o)
+		if opt != nil {
+			opt(o)
+		}
 	}
 	if !o.enabled {
 		return o, nil
@@ -114,36 +120,29 @@ func NewSDKObserver(audit plugin.AuditSink, opts ...Option) (*SDKObserver, error
 	return o, nil
 }
 
-// Observe observes one committed fact through the layered SDK attempt and
-// leaves the layered audit record behind. It runs after the fact is durable,
-// so a slow or failing observation can never hold that fact back, reorder it,
-// or withhold it from any reader.
-//
-// A returned error records a missing observation: a failed layer attempt or an
-// audit record that did not land. It never records an undone fact, and the
-// observed work is never re-run to satisfy an observer.
-func (o *SDKObserver) Observe(ctx context.Context, evt event.Event) error {
+// Observe records one committed fact through the layered attempt and audit sink.
+func (o *SDKObserver) Observe(ctx context.Context, fact plugin.FactObservation) error {
 	if o == nil {
 		return errors.New("telemetry: observe on a nil SDK observer")
 	}
-	record := plugin.AuditRecord{Fact: evt.Key, Attempts: make([]plugin.Attempt, 0, 2)}
+	record := AuditRecord{Fact: fact.Record.ID, Attempts: make([]Attempt, 0, 2)}
 	var failures []error
 
-	traceAttempt := plugin.Attempt{Layer: plugin.LayerTrace}
+	traceAttempt := Attempt{Layer: LayerTrace}
 	if !o.enabled {
 		traceAttempt.Skipped = true
 	} else {
 		_, span := o.tracer.Start(ctx, spanName)
-		span.SetAttributes(attrEventType.String(evt.Type))
+		span.SetAttributes(attrEventType.String(fact.Record.Type))
 		span.End()
 	}
 	record.Attempts = append(record.Attempts, traceAttempt)
 
-	metricAttempt := plugin.Attempt{Layer: plugin.LayerMetric}
+	metricAttempt := Attempt{Layer: LayerMetric}
 	if !o.enabled {
 		metricAttempt.Skipped = true
 	} else {
-		o.counter.Add(ctx, 1, metric.WithAttributes(attrEventType.String(evt.Type)))
+		o.counter.Add(ctx, 1, metric.WithAttributes(attrEventType.String(fact.Record.Type)))
 	}
 	record.Attempts = append(record.Attempts, metricAttempt)
 
@@ -153,4 +152,11 @@ func (o *SDKObserver) Observe(ctx context.Context, evt event.Event) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// FactObserver answers the standard PostHook[FactObservation] face of the observer.
+func (o *SDKObserver) FactObserver() plugin.FactObserver {
+	return func(ctx context.Context, fact plugin.FactObservation) error {
+		return o.Observe(ctx, fact)
+	}
 }

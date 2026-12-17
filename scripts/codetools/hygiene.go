@@ -1,5 +1,4 @@
 // 本文件负责追踪卫生门：索引内容必须非空、不是运行期产物、顶层目录已登记。
-// 规格: docs/comment-gate-tooling.md#tracked-hygiene
 package main
 
 import (

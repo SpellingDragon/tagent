@@ -1,0 +1,174 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/assembly"
+	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/delivery"
+	"github.com/SpellingDragon/tagent/runtime/task/approval"
+)
+
+// TestLocalSmokeSymptomAcceptedSilent checks one accepted inbound mention drives one reply through the handler chain.
+func TestLocalSmokeSymptomAcceptedSilent(t *testing.T) {
+	rig := newRoutingRig(t)
+	channel := newFakeChannel()
+	gateway := newApprovalGateway(governanceEntry{Enabled: true}, []string{"boss"})
+	cfg := WechatAppConfig{WorkspaceDir: t.TempDir()}
+	typing := bindChannel(rig.host, channel, cfg)
+	registerHandlers(rig.host, channel, gateway, cfg, typing)
+	rig.then("accepted-answer")
+	if err := channel.emit(context.Background(), textMessage("chat-a", "hello")); err != nil {
+		t.Fatalf("emit inbound mention: %v", err)
+	}
+	waitFor(t, "the accepted answer", func() bool { return channel.has("text", "chat-a", "accepted-answer") })
+	if got := rig.callCount(); got != 1 {
+		t.Fatalf("accepted mention drove %d turns, want 1", got)
+	}
+}
+
+// TestLocalSmokeSymptomSettledOnce checks a duplicate inbound mention settles as one turn.
+func TestLocalSmokeSymptomSettledOnce(t *testing.T) {
+	rig := newRoutingRig(t)
+	channel := newFakeChannel()
+	gateway := newApprovalGateway(governanceEntry{Enabled: true}, []string{"boss"})
+	cfg := WechatAppConfig{WorkspaceDir: t.TempDir()}
+	typing := bindChannel(rig.host, channel, cfg)
+	registerHandlers(rig.host, channel, gateway, cfg, typing)
+	rig.then("settled-answer")
+	msg := textMessage("chat-b", "once")
+	if err := channel.emit(context.Background(), msg); err != nil {
+		t.Fatalf("emit first delivery: %v", err)
+	}
+	waitFor(t, "the settled answer", func() bool { return channel.has("text", "chat-b", "settled-answer") })
+	if err := channel.emit(context.Background(), msg); err != nil {
+		t.Fatalf("emit duplicate delivery: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := rig.callCount(); got != 1 {
+		t.Fatalf("duplicate mention drove %d turns, want 1", got)
+	}
+}
+
+// TestLocalSmokeSymptomFailureNotice checks a refused channel send surfaces a named error.
+func TestLocalSmokeSymptomFailureNotice(t *testing.T) {
+	rig := newRoutingRig(t)
+	rig.out.failText = errors.New("channel down")
+	rig.then("failed-answer")
+	if _, err := rig.host.Drive(context.Background(), inboundMessage{ChatID: "chat-c", Text: "hello"}); err == nil {
+		t.Fatalf("Drive succeeded while the channel refused the send")
+	}
+}
+
+// TestLocalSmokeSymptomExecStateSilent checks an unknown approval ruling stays named and pending.
+func TestLocalSmokeSymptomExecStateSilent(t *testing.T) {
+	gateway := newApprovalGateway(governanceEntry{Enabled: true}, []string{"boss"})
+	handled, _, err := gateway.Resolve("boss", "approve deadbeef")
+	if !handled || !errors.Is(err, approval.ErrApprovalNotFound) {
+		t.Fatalf("unknown ruling = (%v, %v), want ErrApprovalNotFound", handled, err)
+	}
+	if pending := gateway.Manager().Pending(); len(pending) != 0 {
+		t.Fatalf("pending after unknown ruling = %+v, want none", pending)
+	}
+}
+
+// TestLocalSmokeSymptomNoSendTool checks the host refuses a declaration naming the removed send tool.
+func TestLocalSmokeSymptomNoSendTool(t *testing.T) {
+	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
+	root := t.TempDir()
+	body := "entry: user\n" +
+		"provider: local\n" +
+		"model: model-entry\n" +
+		"providers:\n" +
+		"  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+		"agents:\n" +
+		"  user:\n" +
+		"    tools:\n" +
+		"      - { kind: tool, id: send }\n"
+	path := filepath.Join(root, "tagent.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := assembly.Boot(path); !errors.Is(err, assembly.ErrUnknownHostTool) {
+		t.Fatalf("Boot with removed send tool error = %v, want ErrUnknownHostTool", err)
+	}
+}
+
+// TestLocalSmokeSymptomDeliveryHold checks a held delivery stands for review and a refusal settles it.
+func TestLocalSmokeSymptomDeliveryHold(t *testing.T) {
+	ctx := context.Background()
+	store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
+	if err != nil {
+		t.Fatalf("open memory fact store: %v", err)
+	}
+	defer store.Close()
+	sender := delivery.SenderFunc(func(context.Context, event.Address, string) error { return nil })
+	consumer := delivery.NewConsumer(store, sender)
+	payload := delivery.Delivery{
+		ObligationID: "hold-1",
+		Target:       event.Address{AgentID: "user", SessionID: "smoke-hold"},
+		Content:      "held body",
+	}
+	if err := consumer.Hold(ctx, "hold-1", payload, "approval"); err != nil {
+		t.Fatalf("Hold failed: %v", err)
+	}
+	if held := consumer.HeldDeliveries(); len(held) != 1 || held[0].ID != "hold-1" {
+		t.Fatalf("HeldDeliveries = %+v, want hold-1", held)
+	}
+	if err := consumer.Refuse(ctx, "hold-1"); err != nil {
+		t.Fatalf("Refuse failed: %v", err)
+	}
+	if state, ok := consumer.StateOf("hold-1"); !ok || state != delivery.StateRefused {
+		t.Fatalf("StateOf after refusal = (%q, %v), want refused", state, ok)
+	}
+}
+
+// TestLocalSmokeSymptomBootDeployed checks a stored document boots the static kernel and completes one turn.
+func TestLocalSmokeSymptomBootDeployed(t *testing.T) {
+	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"smoke-boot-1","object":"chat.completion","created":1699200000,"choices":[{"index":0,"message":{"role":"assistant","content":"smoke-ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	root := t.TempDir()
+	body := "entry: user\n" +
+		"provider: local\n" +
+		"model: model-entry\n" +
+		"prompt_dir: " + root + "\n" +
+		"providers:\n" +
+		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+		"agents:\n" +
+		"  user: {}\n" +
+		"storage: { type: journal, root: " + filepath.Join(root, "data") + " }\n"
+	path := filepath.Join(root, "tagent.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	host, err := assembly.Boot(path)
+	if err != nil {
+		t.Fatalf("Boot failed: %v", err)
+	}
+	turn, err := host.Invoke(ctx, assembly.InvokeRequest{
+		Address: event.Address{AgentID: "user", SessionID: "smoke-boot-session"},
+		Input:   []model.Message{{Role: model.RoleUser, Content: "boot smoke"}},
+	})
+	if err != nil || turn.Terminal != model.KindCompleted {
+		t.Fatalf("Invoke = (%+v, %v), want completed", turn, err)
+	}
+	if err := host.Close(ctx); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+}

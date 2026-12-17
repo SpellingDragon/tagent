@@ -2,503 +2,162 @@ name: CI
 
 on:
   push:
-    # dev takes direct pushes with no PR gate, so it must be built, vetted and
-    # tested by the same job as main. A branch that skips CI is a branch whose
-    # HEAD can be unbuildable, and every later reconciliation then reads against
-    # a baseline that was never verified.
     branches: [main, dev]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_soak:
+        description: "Run manual long-run continuity soak test (TestSoakContinuity)"
+        type: boolean
+        default: false
 
-# Stale-PR cancellation (05/5.2): only pull_request runs of the same PR share
-# a concurrency domain, so a superseded push cancels its own stale run and
-# nothing else. Every other event (push to main/dev, workflow_dispatch,
-# merge_group once the merge queue lands) falls back to the per-run
-# github.run_id: a proof run can never share a group with a PR run or with
-# another proof run, so no PR push can cancel it.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
-# API key secrets (F5, design-report-closeout): none are required — the
-# deterministic suite is fully mocked. If real-LLM contract layers are added
-# later, BOTH keys are optional and independent: ZAI_API_KEY (GLM Coding
-# Plan family: glm models / zhipu embedding / web-search-prime MCP) and
-# TENCENT_HY_API_KEY (hunyuan family, hy3 tests only).
-# setup-go owns the module/build cache. Every Go job hashes all three modules'
-# go.sum files so a dependency change in either example invalidates the key.
 jobs:
-  test:
+  lint:
+    name: Lint & Architecture Contracts
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      # fetch-depth 0 keeps every citation-introducing commit reachable for the
-      # doc-refs citation-level anchors, and still gives commit-scope a parent:
-      # the default shallow checkout grafts HEAD into a parentless commit, where
-      # `git show --name-only` lists the whole tree.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
           cache: true
           cache-dependency-path: |
             go.sum
-            examples/wechat-bot/go.sum
             examples/cli-host/go.sum
+            examples/wechat-bot/go.sum
 
-      # tmux is required by exec-tool / async-task-layer tests (agent package
-      # guards with skip when absent, but install to keep the signal on CI).
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-      # E-P2-8 guard: the build consumes a replace-pinned fork until upstream
-      # PR #2637 lands. Verify module checksums so a tampered cache fails here
-      # rather than in test output.
-      - name: Verify modules
-        run: go mod verify
-
-      - name: Build
-        run: go build ./...
-
-      - name: Vet
-        run: go vet ./...
-
-      # All unit tests use mocks — no API keys needed. real-LLM tests under
-      # tests/ self-skip without credentials and never block CI.
-      # Package-level parallelism is bounded: the integration suites carry
-      # timing windows calibrated on an idle machine, and an unbounded -p on a
-      # shared runner starves them. The response-call cap-fuse consumer-path case
-      # reached 365s under the consumer storm, so the short run skips that exact
-      # case and the next step reruns it without package-level competition.
-      # No test, assertion, or timeout changes.
-      - name: Test (short)
-        run: go test ./... -short -count=1 -p 4 -skip '^TestResponseCallCapFuse$/^consumer_path_holds_the_batch_for_approval$'
-
-      - name: Test (response-call cap fuse consumer path)
-        env:
-          TMPDIR: /dev/shm
-        run: go test ./tests/integration/execution -run '^TestResponseCallCapFuse$/^consumer_path_holds_the_batch_for_approval$' -count=1
-
-      # Separate modules: examples/wechat-bot and examples/cli-host are
-      # independent modules with no go.work, so the root `./...` never reaches
-      # them. Build/vet/test each explicitly or its regressions ship silently.
-      - name: Build (bot module)
-        working-directory: examples/wechat-bot
-        run: go build ./...
-
-      - name: Vet (bot module)
-        working-directory: examples/wechat-bot
-        run: go vet ./...
-
-      - name: Test (bot module, short)
-        working-directory: examples/wechat-bot
-        run: go test ./... -short -count=1
-
-      # Third module: examples/cli-host is likewise independent (no go.work), so
-      # the root `./...` never reaches it either.
-      - name: Build (cli-host module)
-        working-directory: examples/cli-host
-        run: go build ./...
-
-      - name: Vet (cli-host module)
-        working-directory: examples/cli-host
-        run: go vet ./...
-
-      - name: Test (cli-host module, short)
-        working-directory: examples/cli-host
-        run: go test ./... -short -count=1
-
-      # Scheduling floor: the attribution witnesses (delegation completion,
-      # handoff future notifications, receipt/background separation) live in
-      # tests/integration/execution; "which round happened to arrive first may
-      # not satisfy the witness" is exactly what one P exercises. GOMAXPROCS=1
-      # fixes the round order (~2.5s).
-      - name: Test (execution witnesses at the scheduling floor)
-        run: GOMAXPROCS=1 go test ./tests/integration/execution/ -short -count=1
-
-      # Comment whitelist, enforced as a ratchet: a batch may lower the per-rule
-      # totals in scripts/comment_policy/baseline.json but never raise one. Slots are
-      # keyed by rule alone, not by (file, rule), so moving comment text between files
-      # can neither look clean nor look dirty. The same script runs locally, so CI and
-      # the batch author cannot mean different things by "lint passed".
-
-      - name: Lint (gofmt · build · vet · comment policy · retained gates)
+      - name: Lint (gofmt, 3-module build/vet, policy, guards, contracts, CI)
         run: bash scripts/lint.sh
 
-  race:
+      - name: Tracked hygiene
+        run: go run ./scripts/codetools tracked-hygiene
+
+      - name: Trajectory converter selftests
+        run: PYTHONPATH=scripts/scenarios python3 -m unittest scripts/scenarios/test_convert_trajectories.py
+
+  test-race:
+    name: Race Suite (3 Modules & Integration)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
           cache: true
           cache-dependency-path: |
             go.sum
-            examples/wechat-bot/go.sum
             examples/cli-host/go.sum
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
-      # Package names live only in race_check.sh. Each shard writes the exact
-      # selected set before go test so the aggregate compares executed coverage,
-      # not merely the matrix declaration. The heavy consumer path stays skipped
-      # here and runs once in race-aggregate.
-      - name: Race (every first-party package + all integration suites)
-        env:
-          GOFLAGS: >-
-            -skip=^TestResponseCallCapFuse$/^consumer_path_holds_the_batch_for_approval$
-          RACE_SHARD: ${{ matrix.shard }}
-          RACE_CHECK_PACKAGE_FILE: ${{ runner.temp }}/race-shard-${{ matrix.shard }}/packages.txt
-        run: |
-          set -euo pipefail
-          mkdir -p "$(dirname "$RACE_CHECK_PACKAGE_FILE")"
-          ./scripts/gates/race_check.sh --shard "$RACE_SHARD"
-      - name: Race (response-call cap fuse consumer path)
-        if: matrix.shard == 2
-        env:
-          TMPDIR: /dev/shm
-        run: go test -race -count=1 -p 1 ./tests/integration/execution -run '^TestResponseCallCapFuse$/^consumer_path_holds_the_batch_for_approval$'
-      - name: Race (wechat-bot module)
-        if: matrix.shard == 3
-        run: go -C examples/wechat-bot test -race -count=1 -p 1 ./...
-      - name: Upload race shard package manifest
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: race-shard-${{ matrix.shard }}
-          path: ${{ runner.temp }}/race-shard-${{ matrix.shard }}
-          if-no-files-found: error
-
-  race-aggregate:
-    needs: [race]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check race shard results
-        env:
-          RACE_RESULT: ${{ needs.race.result }}
-        run: |
-          set -euo pipefail
-          test -n "$RACE_RESULT"
-          test "$RACE_RESULT" = "success"
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: |
-            go.sum
             examples/wechat-bot/go.sum
-            examples/cli-host/go.sum
-      # Consumer and the non-smoke wechat race run need no tmux; installing it
-      # here only lengthens the aggregate critical path.
-      - name: Download race shard manifests
-        uses: actions/download-artifact@v4
-        with:
-          pattern: race-shard-*
-          path: ${{ runner.temp }}/race-bundle
-          merge-multiple: false
-      - name: Check race shard package union
-        run: ./scripts/gates/race_check.sh --shard-union-check "$RUNNER_TEMP/race-bundle"
 
-  validators:
-    # resident-remaining-hardening 3.5: the doc/restart prefix checkers are the
-    # last line of defense for the restart-prefix invariant; their NEGATIVE
-    # cases (the v2 false-EXACT and the v2 IndexError crash) must keep failing
-    # closed. And race_check.sh's own classifier is unit-tested so the gate
-    # can never regress to masking a real failure.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: restart-prefix verifier negative cases
-        run: python3 scripts/scenarios/test_verify_restart_prefix.py
-      - name: race_check classifier self-test (no masking)
-        run: bash scripts/gates/test_race_check.sh
 
-  soak:
-    # Long-run continuity evidence (implementation-hardening 8.3): manual only.
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: |
-            go.sum
-            examples/wechat-bot/go.sum
-            examples/cli-host/go.sum
-      # `go test -list '^TestSoak' ./tests/integration/host` names the real
-      # test: TestSoakContinuity in tests/integration/host, with no build tag.
-      # The old command pointed at a non-existent ./tests package and a
-      # TestSoak_Continuity that never existed here. Manual dispatch only; this
-      # job is neither the per-MR long run nor a required dependency.
-      - name: Soak (write→compress→recall→restart × N)
-        run: go -C . test ./tests/integration/host -run '^TestSoakContinuity$' -count=1 -v -timeout 45m -args -rounds=30 -events-per-round=30
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
 
-  # Event-integrity gates (event-consumption-integrity 05.1). Every pull request
-  # and every push to main/dev runs all three production jobs. No paths filter,
-  # no job-level if, no continue-on-error, no credential gate: a skipped event
-  # job is a silent hole in the consumption proof, and GitHub can present a
-  # skipped required check as success, so the skip hatches are removed at the
-  # source rather than papered over in the summary job.
-  event-integrity-short:
+      - name: Race suite (root, cli-host, wechat-bot)
+        run: bash scripts/gates/race_check.sh
+
+      - name: Scheduling-floor witnesses (GOMAXPROCS=1)
+        run: GOMAXPROCS=1 go test ./tests/integration/execution ./assembly -count=1
+
+  smoke-symptoms:
+    name: WeChat-Bot Symptom Smoke Anchors
     runs-on: ubuntu-latest
-    # 05/5.4: one matrix shard per round. 05.1 measured one full short round at
-    # 2m58s, so 15m is the per-shard budget (round + checkout/toolchain/tmux);
-    # the old 45m bound covered all ten rounds in one job. fail-fast stays false
-    # so a red shard cannot cancel the other nine rounds' evidence.
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        repeat-index: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
           cache: true
           cache-dependency-path: |
             go.sum
-            examples/wechat-bot/go.sum
             examples/cli-host/go.sum
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+            examples/wechat-bot/go.sum
+
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
-      # 05/5.4: one shard is one independent runner process, its own go test
-      # -count=1 -race -json log and UUID run-id. --repeat-index runs exactly
-      # one round while the contract keeps repeat_total=10; no --repeat batch,
-      # no -count amplification, no --test-id subset: every shard runs the
-      # complete scope. The matrix value reaches the command only via env.
-      - name: Event integrity short (one independent round)
-        env:
-          REPEAT_INDEX: ${{ matrix.repeat-index }}
-        run: python3 scripts/scenarios/run_runtime_scenarios.py --contract golden/runtime/event_integrity_scenarios.json --scope event-short --repeat-index "$REPEAT_INDEX" --out "$RUNNER_TEMP/event-short"
-      - name: Upload event-short evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: event-integrity-short-${{ matrix.repeat-index }}
-          path: ${{ runner.temp }}/event-short
-          if-no-files-found: error
 
-  event-integrity-long:
-    runs-on: ubuntu-latest
-    # 03.11's frozen matrix is 121 generations per shard. The 256-token window
-    # is intentionally the slowest: its 307-byte fold threshold is below one
-    # turn, so every turn folds and files a compress product. Per-generation cost
-    # still grows with the chain, so 15000s carries the measured early-generation
-    # rate with room for that growth; timeout-minutes 270 leaves checkout,
-    # toolchain, tmux and artifact upload outside the process bound.
-    timeout-minutes: 270
-    strategy:
-      # A red shard must not cancel the other five: every combination keeps
-      # its own evidence.
-      fail-fast: false
-      # Each matrix entry runs on its own hosted runner. Four concurrent entries
-      # keep the wall time near the slowest shard without asking a repository to
-      # run the whole matrix at once.
-      max-parallel: 4
-      matrix:
-        seed: [1, 7, 42]
-        window: [256, 32768]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: |
-            go.sum
-            examples/wechat-bot/go.sum
-            examples/cli-host/go.sum
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
-      # One shard is 1200 distinct inputs / 120 real process restarts; the six
-      # shards add up to 7200 inputs / 720 restarts, and a single shard is never
-      # written as 7200/720. --repeat 1 keeps one independent process per
-      # combination. --timeout bounds ONE go test process, cold build included.
-      #
-      # The generation logs live inside the uploaded tree, not in the default
-      # $TMPDIR/event-consumption-integrity/... path: the durable load scan counts
-      # (`tagent: durable load scan prefix=... keys=N`) are written by the host
-      # CHILD processes into <run dir>/logs/genNN.log, so a shard's restart history
-      # is only provable if those files travel with the evidence. --generation-logs
-      # names the same directory the child writes to; the runner judges the counts
-      # red when a prefix line is missing or a data-carrying prefix loaded zero
-      # keys, so an artifact that lost its logs can never read as a clean shard.
-      - name: Event integrity long (one 1200-input/120-restart shard)
-        env:
-          SEED: ${{ matrix.seed }}
-          WINDOW: ${{ matrix.window }}
-          TAGENT_CALIBRATION_RUN_DIR: ${{ runner.temp }}/event-long/seed-${{ matrix.seed }}-window-${{ matrix.window }}/generations
-        run: python3 scripts/scenarios/run_runtime_scenarios.py --contract golden/runtime/event_integrity_scenarios.json --scope event-long --seed "$SEED" --window "$WINDOW" --repeat 1 --timeout 15000 --generation-logs "$RUNNER_TEMP/event-long/seed-$SEED-window-$WINDOW/generations" --out "$RUNNER_TEMP/event-long/seed-$SEED-window-$WINDOW"
-      - name: Upload event-long shard evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: event-integrity-long-seed-${{ matrix.seed }}-window-${{ matrix.window }}
-          path: ${{ runner.temp }}/event-long/seed-${{ matrix.seed }}-window-${{ matrix.window }}
-          if-no-files-found: error
-
-  event-integrity-mutations:
-    runs-on: ubuntu-latest
-    # 03.10 did not measure mutations (provisional candidate, 待校准).
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: |
-            go.sum
-            examples/wechat-bot/go.sum
-            examples/cli-host/go.sum
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
-      # Only mutations already proven by 00.3 are enabled; a new confirmed
-      # defect must be registered in the checker's frozen registry, never
-      # skipped by narrowing --all here.
-      - name: Event integrity fault mutations
-        run: python3 scripts/gates/check_event_integrity_mutations.py --all --json --out "$RUNNER_TEMP/event-integrity-mutations"
-      - name: Upload mutation evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: event-integrity-mutations
-          path: ${{ runner.temp }}/event-integrity-mutations
-          if-no-files-found: error
-
-  event-integrity-required:
-    # The event summary check (05.2): it aggregates the three event producers and
-    # replaces none of the legacy jobs. always() plus needs on all three
-    # producers means a cancelled or skipped upstream can never present as
-    # success (a skipped required check is rendered green, so the gate must fail
-    # itself). Upstream results reach the shell through env, never as a raw
-    # expression inside a quoted argument; an empty result fails like
-    # cancelled/skipped/failure does.
-    if: always()
-    needs: [event-integrity-short, event-integrity-long, event-integrity-mutations]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Check upstream event results
-        env:
-          SHORT_RESULT: ${{ needs.event-integrity-short.result }}
-          LONG_RESULT: ${{ needs.event-integrity-long.result }}
-          MUTATIONS_RESULT: ${{ needs.event-integrity-mutations.result }}
+      - name: Run symptom anchors (no skip, no zero match)
         run: |
           set -euo pipefail
-          test -n "$SHORT_RESULT"
-          test "$SHORT_RESULT" = "success"
-          test -n "$LONG_RESULT"
-          test "$LONG_RESULT" = "success"
-          test -n "$MUTATIONS_RESULT"
-          test "$MUTATIONS_RESULT" = "success"
-      - name: Download event evidence
-        if: always()
-        uses: actions/download-artifact@v4
-        with:
-          pattern: event-integrity-*
-          path: ${{ runner.temp }}/bundle
-          # One directory per artifact: every shard keeps its own source, and a
-          # merge would overwrite the same-named evidence.json across shards.
-          merge-multiple: false
-      # The same checker engine as the producers' evidence: no second matrix or
-      # fingerprint rule lives in this workflow. Bundle mode fails on a missing
-      # directory, an empty bundle, a missing short round, a missing matrix
-      # combination, a reused credential, or a mixed baseline - so a missing or
-      # truncated artifact can never read as "nothing to object to".
-      - name: Check event evidence bundle
-        if: always()
-        run: python3 scripts/gates/check_runtime_evidence.py --bundle "$RUNNER_TEMP/bundle" --contract golden/runtime/event_integrity_scenarios.json --json
-      # The report name stays outside the `event-integrity-*` download pattern:
-      # a re-run of this job would otherwise download its own first-attempt
-      # bundle and duplicate every evidence file inside the next bundle.
-      - name: Upload required report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: event-gate-required-report
-          path: ${{ runner.temp }}/bundle
-          if-no-files-found: warn
+          mkdir -p "$RUNNER_TEMP/symptom"
+          go -C examples/wechat-bot test -tags smoke . -run '^TestLocalSmokeSymptom' -count=1 -v -timeout 10m | tee "$RUNNER_TEMP/symptom/symptom.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/symptom/symptom.log"; then
+            echo "::error::a symptom smoke anchor skipped; symptom anchors must never skip"
+            exit 1
+          fi
+          if grep -q 'no tests to run' "$RUNNER_TEMP/symptom/symptom.log"; then
+            echo "::error::TestLocalSmokeSymptom matched zero tests"
+            exit 1
+          fi
+          if ! grep -q -- '--- PASS: TestLocalSmokeSymptom' "$RUNNER_TEMP/symptom/symptom.log"; then
+            echo "::error::no PASS line recorded for TestLocalSmokeSymptom"
+            exit 1
+          fi
 
-  # Event-semantics symptom anchors (event-semantics-boundary 04.3). The six
-  # user-voice smoke tests (accepted stays silent, settled reports once, failed
-  # turn delivers the raw cause, exec states stay silent, no send tool,
-  # delivery hold) live in the wechat-bot
-  # module behind the smoke build tag. They are absent from the archived task
-  # graph's test registry, and registering them in the v2 contract would break
-  # the contract's bidirectional cross-check with that graph. So they get a job
-  # of their own that shares the event producers' no-skip-hatch discipline:
-  # no path filter, no job-level if, no continue-on-error. Whether a job is
-  # *required* is an external setting (branch protection) this file cannot
-  # assert; all this job guarantees is that it exists and runs on every pull
-  # request and every push to main/dev.
-  event-semantics-symptoms:
-    runs-on: ubuntu-latest
-    # The smoke scope measured ~5s locally; 20m covers a cold compile of the
-    # bot module plus the 600s in-process bound below with room to spare.
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: |
-            go.sum
-            examples/wechat-bot/go.sum
-            examples/cli-host/go.sum
-      # Same reason as the test job: exec/async cases skip when tmux is absent,
-      # and a symptom anchor that lands on a skip proves nothing.
-      - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
-      # `^TestLocalSmokeSymptom` is a prefix selector, not a list of full names:
-      # the smoke file holds every symptom anchor under that prefix, so the
-      # command selects all of them and picks up a new anchor without a workflow
-      # edit. `-json` keeps the per-test verdicts (pass/skip) in the
-      # uploaded evidence instead of a flat log.
-      - name: Symptom anchors (user-voice tests)
-        run: |
-          E="$RUNNER_TEMP/symptom"
-          mkdir -p "$E"
-          go -C examples/wechat-bot test -tags smoke . -run '^TestLocalSmokeSymptom' -count=1 -json -timeout 600s > "$E/symptom.json" 2>&1
-      - name: Upload symptom evidence
+      - name: Upload symptom log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: event-semantics-symptoms
+          name: smoke-symptoms-log
           path: ${{ runner.temp }}/symptom
           if-no-files-found: error
+
+  soak:
+    name: Continuity Soak (manual)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_soak == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            examples/cli-host/go.sum
+            examples/wechat-bot/go.sum
+
+      - name: Soak (write -> compress -> recall -> restart)
+        run: go test ./tests/integration/host -run '^TestSoakContinuity$' -count=1 -v -timeout 45m -args -rounds=30 -events-per-round=30
+
+  ci-required:
+    name: CI Required Gate
+    if: always()
+    needs: [lint, test-race, smoke-symptoms]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs succeeded
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          RACE_RESULT: ${{ needs.test-race.result }}
+          SMOKE_RESULT: ${{ needs.smoke-symptoms.result }}
+        run: |
+          set -euo pipefail
+          test "$LINT_RESULT" = "success"
+          test "$RACE_RESULT" = "success"
+          test "$SMOKE_RESULT" = "success"

@@ -102,6 +102,26 @@ func Evaluate(ctx context.Context, sink *rl.CaptureSink, samples []rl.AnnexRecor
 	return total, complete, nil
 }
 
+// EvaluateSnapshots runs the sample qualification gate with each sample's
+// request element read back from its fixed snapshot reference: a reference that
+// cannot read back counts as a missing element, so a sample beside an
+// incomplete snapshot is marked incomplete instead of counted as complete.
+func EvaluateSnapshots(ctx context.Context, sink *rl.CaptureSink, samples []rl.AnnexRecord, capture *rl.TrajectoryCapture, refs []rl.SnapshotRef) (total int, complete int, err error) {
+	if sink == nil {
+		return 0, 0, ErrSampleSinkMissing
+	}
+	if len(samples) != len(refs) {
+		return 0, 0, fmt.Errorf("%w: %d samples, %d snapshot references", ErrSampleCountMismatch, len(samples), len(refs))
+	}
+	readbacks := make([]bool, len(refs))
+	for i, ref := range refs {
+		if _, readErr := SnapshotReadBack(capture, ref); readErr == nil {
+			readbacks[i] = true
+		}
+	}
+	return Evaluate(ctx, sink, samples, readbacks)
+}
+
 // verdictOrUnrated reports the verdict an acceptance annex carries: an empty
 // verdict means no independent verdict exists and is recorded as unrated, never
 // as a pass.

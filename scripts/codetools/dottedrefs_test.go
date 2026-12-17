@@ -1,5 +1,4 @@
 // 本文件负责点号引用门的位置精确性与判定形状：只查会被 import 的位置，未解析即红。
-// 规格: docs/comment-gate-tooling.md#dotted-refs
 package main
 
 import (

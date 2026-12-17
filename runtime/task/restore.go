@@ -116,7 +116,7 @@ type RestoreReport struct {
 	Tasks []RestoreOutcome
 }
 
-// Restore rebuilds the registry from one durable fact chain and admits each
+// RestoreChain rebuilds the registry from one durable fact chain and admits each
 // rebuilt task idempotently: a link the registry already folded adds no second
 // fact and opens no second obligation, so a repeated restore of the same chain
 // changes nothing. Each task's target is resolved against the current
@@ -127,7 +127,7 @@ type RestoreReport struct {
 // The restore retains no wrapper, binding or lease: the chain and the owner
 // binding are supplied per call and nothing captured by an earlier run is
 // revived through it.
-func (r *MemoryRegistry) Restore(ctx context.Context, chain []TaskRecord, owners OwnerBinding) (RestoreReport, error) {
+func (r *MemoryRegistry) RestoreChain(ctx context.Context, chain []TaskRecord, owners OwnerBinding) (RestoreReport, error) {
 	if owners == nil {
 		return RestoreReport{}, ErrNoOwnerBinding
 	}
@@ -164,30 +164,6 @@ func (r *MemoryRegistry) Restore(ctx context.Context, chain []TaskRecord, owners
 			report.Tasks[pos].Recovered = true
 		}
 		report.Tasks[pos].Status = r.tasks[taskID].status
-	}
-	r.resolveOutcomeOwnersLocked(ctx, &report, owners)
-	return report, nil
-}
-
-// CheckpointRestored reports one outcome per task a framework checkpoint
-// restored: the state the restored record holds and the owner the current
-// orchestration binding resolves its target to, resolved exactly as Restore
-// resolves the target of a rebuilt task. The outcome reports the recovery,
-// because the checkpoint rebuilt the task exactly as a chain fold rebuilds it and
-// the two paths answer the same account; a task the registry does not hold — one
-// that finished before the cut, which the checkpoint states nothing of — is left
-// out of the report and read back from its chain when a reader names it.
-func (r *MemoryRegistry) CheckpointRestored(ctx context.Context, taskIDs []event.TaskID, owners OwnerBinding) (RestoreReport, error) {
-	if owners == nil {
-		return RestoreReport{}, ErrNoOwnerBinding
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	report := RestoreReport{Tasks: make([]RestoreOutcome, 0, len(taskIDs))}
-	for _, taskID := range taskIDs {
-		if entry, held := r.tasks[taskID]; held {
-			report.Tasks = append(report.Tasks, RestoreOutcome{TaskID: taskID, Status: entry.status, Recovered: true})
-		}
 	}
 	r.resolveOutcomeOwnersLocked(ctx, &report, owners)
 	return report, nil

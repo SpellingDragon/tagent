@@ -308,7 +308,7 @@ func TestIgnoredGoFilesOutsideGitRepoIsEmpty(t *testing.T) {
 }
 
 // TestIgnoredGoFilesReportsGitIgnoredSources pins what the ratchet must refuse to count.
-// - A git-ignored source is absent from a checkout, so a baseline holding its findings is not reproducible.
+// - A git-ignored source is absent from a checkout, so a count that included it would not be reproducible.
 // - Scope is decided relative to the scan root, and nested modules are covered like the root module.
 // - The run is skipped when git is unavailable, because the contract is git's own exclusion scope.
 func TestIgnoredGoFilesReportsGitIgnoredSources(t *testing.T) {

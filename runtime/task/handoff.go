@@ -136,23 +136,10 @@ func (t *memoryTask) applyHandoff(taskID event.TaskID, target HandoffTarget) {
 	}
 }
 
-// CloseInstance closes one runtime instance. The notifications the closed
-// instance still owes delivery on are retained beside their frozen routing and
-// carried by the recovery path (Retained and RecoveryMaterial): a flush refuses
-// them by name as ErrInstanceClosed rather than dropping them or delivering
-// them into a later instance that reuses the address. Closing an instance that
-// holds nothing, or closing one twice, records nothing and reports no error.
-func (m *MemoryManager) CloseInstance(ctx context.Context, instance event.InstanceID) error {
-	m.registry.mu.Lock()
-	defer m.registry.mu.Unlock()
-	m.closed[instance] = true
-	return nil
-}
-
 // Retained reports the notifications one instance still owes delivery on, each
 // beside the routing its envelope froze, ordered by the stable notification
-// identity. This is what CloseInstance keeps and what RecoveryMaterial carries:
-// a retained notification is never dropped and never delivered elsewhere.
+// identity. A retained notification is never dropped and never delivered
+// elsewhere.
 func (m *MemoryManager) Retained(ctx context.Context, instance event.InstanceID) ([]Envelope, error) {
 	m.registry.mu.Lock()
 	defer m.registry.mu.Unlock()

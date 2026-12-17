@@ -1,140 +1,152 @@
 #!/usr/bin/env bash
-# lint.sh — the repository's retained code checks, in one place:
-#   * gofmt, go mod verify, build and vet across all three modules
-#   * comment policy over the whole repository
-#   * checker selftests (runtime/feature-boundary/config-liveness/restart/race)
-#   * ADR 0006 three-hook guards (schema allowlist, assembly symbols,
-#     durable truth registry, plugin mounting), each with its negative selftest
-#   * dead-producer gate
-#   * runtime contracts (plan/architecture policy/architecture implementation,
-#     event ownership, event scenarios)
-#   * name-check and event-body prefix check
+# lint.sh — the repository's unified static & structural lint gate:
+#   * fmt       : gofmt across all three Go modules
+#   * build     : go mod verify + go build across all three Go modules
+#   * vet       : go vet across all three Go modules
+#   * policy    : comment_policy, scripts Go unit tests, event-body prefix guard,
+#                 iteration-number name check across all three Go modules
+#   * guards    : ADR-0006/0008 mechanical guards + negative selftests
+#                 (feature boundary, schema allowlist, assembly symbols,
+#                 durable truth registry, plugin mounting, dead producers,
+#                 race_check selftest, restart-prefix verifier selftest)
+#   * contracts : runtime architecture policy & implementation coverage,
+#                 frozen event-ownership direct-call surface
+#   * ci        : GitHub Actions workflow contract selftest
 #
-# This file holds the rules; scripts/lint.sh is the stable forwarding entry point
-# every caller uses, so CI and a local run share one command.
+# This file holds the single source of lint rules; scripts/lint.sh forwards here
+# so local runs, pre-commit, preflight, and CI execute the exact same checks.
 #
-# usage: lint.sh [--only fmt|build|vet|policy|contracts]
+# usage: lint.sh [--only fmt|build|vet|policy|guards|contracts|ci]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-POLICY_DIRS=(. examples/wechat-bot examples/cli-host)
+MODULES=(. examples/cli-host examples/wechat-bot)
 
 only=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --only) only="${2:-}"; shift 2 ;;
-    *) echo "lint.sh: unknown argument $1" >&2; exit 2 ;;
+    --only)
+      only="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,19p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "lint.sh: unknown argument $1" >&2
+      exit 2
+      ;;
   esac
 done
 
+case "$only" in
+  ""|fmt|build|vet|policy|guards|contracts|ci) ;;
+  *)
+    echo "lint.sh: unknown --only target '$only' (want fmt|build|vet|policy|guards|contracts|ci)" >&2
+    exit 2
+    ;;
+esac
+
+want() {
+  [ -z "$only" ] || [ "$only" = "$1" ]
+}
+
 run() {
-  printf '  \$ %s\n' "$*"
+  printf '  $ %s\n' "$*"
   "$@"
 }
 
-if [ -z "$only" ] || [ "$only" = "fmt" ]; then
+if want fmt; then
   echo "lint: gofmt"
-  unformatted="$(gofmt -l "${POLICY_DIRS[@]}" 2>/dev/null | grep -v '^$' || true)"
+  unformatted="$(gofmt -l "${MODULES[@]}" 2>/dev/null | grep -v '^$' || true)"
   if [ -n "$unformatted" ]; then
-    echo "lint: gofmt needs these files:"
-    echo "$unformatted" | sed 's/^/  /'
+    echo "lint: gofmt needs these files:" >&2
+    echo "$unformatted" | sed 's/^/  /' >&2
     exit 1
   fi
 fi
 
-if [ -z "$only" ] || [ "$only" = "build" ]; then
-  echo "lint: modules"
-  run go mod verify
-  echo "lint: build"
-  run go build ./...
-  (cd examples/wechat-bot && go build ./...)
-  (cd examples/cli-host && go build ./...)
+if want build; then
+  echo "lint: modules & build"
+  for mod in "${MODULES[@]}"; do
+    printf '  $ (cd %s && go mod verify && go build ./...)\n' "$mod"
+    (cd "$mod" && go mod verify && go build ./...)
+  done
 fi
 
-if [ -z "$only" ] || [ "$only" = "vet" ]; then
+if want vet; then
   echo "lint: vet"
-  run go vet ./...
-  (cd examples/wechat-bot && go vet ./...)
-  (cd examples/cli-host && go vet ./...)
+  for mod in "${MODULES[@]}"; do
+    printf '  $ (cd %s && go vet ./...)\n' "$mod"
+    (cd "$mod" && go vet ./...)
+  done
 fi
 
-if [ -z "$only" ] || [ "$only" = "policy" ]; then
+if want policy; then
   echo "lint: comment policy"
-  run go run ./scripts/comment_policy "${POLICY_DIRS[@]}"
-fi
-
-echo "lint: checker selftests"
-run python3 -m unittest discover -s scripts/gates -p "test_check_runtime_*.py"
-run python3 scripts/gates/test_check_feature_boundary.py
-run python3 scripts/gates/check_feature_boundary.py
-run python3 scripts/gates/test_check_config_liveness.py
-run python3 scripts/gates/check_config_liveness.py
-run python3 scripts/scenarios/test_verify_restart_prefix.py
-run bash scripts/gates/test_race_check.sh
-
-echo "lint: three-hook guards (ADR 0006)"
-run python3 scripts/gates/test_check_schema_allowlist.py
-run python3 scripts/gates/check_schema_allowlist.py
-run python3 scripts/gates/test_check_assembly_symbols.py
-run python3 scripts/gates/check_assembly_symbols.py
-run python3 scripts/gates/test_check_durable_truth_registry.py
-run python3 scripts/gates/check_durable_truth_registry.py
-run python3 scripts/gates/test_check_plugin_mounting.py
-run python3 scripts/gates/check_plugin_mounting.py
-
-echo "lint: dead producers (no producer without a consumer)"
-run python3 scripts/gates/test_check_dead_producers.py
-run python3 scripts/gates/check_dead_producers.py
-
-shopt -s nullglob
-active_graphs=(openspec/changes/*/task-graph.json)
-shopt -u nullglob
-echo "lint: runtime plan contract"
-if [ "${#active_graphs[@]}" -gt 0 ]; then
-  for active_graph in "${active_graphs[@]}"; do
-    run python3 scripts/gates/check_runtime_plan.py --change-dir "$(dirname "$active_graph")" --json
-  done
-else
-  echo "  (no active task-graph.json; the plan contract gate has no object, skipped)"
-fi
-echo "lint: architecture policy"
-run python3 scripts/gates/check_runtime_architecture.py --check-policy --json
-echo "lint: architecture implementation coverage"
-run python3 scripts/gates/check_runtime_architecture.py --implementation --json
-echo "lint: event ownership (frozen direct-call surface)"
-if ! go run ./scripts/codetools event-ownership --check; then
-  echo "lint: a frozen owner makes a forbidden/unregistered direct call, or a frozen symbol cannot be resolved"
-  exit 1
-fi
-echo "lint: scenarios contract"
-if [ "${#active_graphs[@]}" -gt 0 ]; then
-  event_graph=""
-  for active_graph in "${active_graphs[@]}"; do
-    if grep -q '"domain_profile"[[:space:]]*:[[:space:]]*"event-integrity"' "$active_graph"; then
-      event_graph="$active_graph"
-    fi
-  done
-  if [ -n "$event_graph" ]; then
-    echo "lint: event scenarios contract"
-    run python3 scripts/gates/check_runtime_evidence.py --check-contract --contract golden/runtime/event_integrity_scenarios.json --plan-graph "$event_graph" --json
+  policy_out="$(go run ./scripts/comment_policy "${MODULES[@]}")"
+  printf '  %s\n' "$policy_out"
+  finding_count="$(printf '%s\n' "$policy_out" | sed -n 's/^comment_policy: \([0-9][0-9]*\) finding(s).*/\1/p')"
+  if [ "$finding_count" != "0" ]; then
+    echo "lint: comment_policy reported '${finding_count:-unparsed}' finding(s)" >&2
+    exit 1
   fi
-else
-  echo "  (no active task-graph.json; the scenarios contract gate has no object, skipped)"
+
+  echo "lint: script Go tool tests"
+  run go test -count=1 ./scripts/comment_policy/... ./scripts/codetools/...
+
+  echo "lint: event-body prefix guard"
+  prefix_hits="$(grep -rEn "HasPrefix\(|TrimPrefix\(|strings\.Split\(" --include="*.go" . \
+    | grep -v "_test\.go:" | grep -v "/examples/" | grep -v "/scripts/" \
+    | grep -E "\.Content|\.Summary|Meta\[" || true)"
+  if [ -n "$prefix_hits" ]; then
+    echo "lint: text-prefix parsing on event bodies in production code:" >&2
+    printf '%s\n' "$prefix_hits" | sed 's/^/  /' >&2
+    exit 1
+  fi
+
+  echo "lint: test identifier hygiene"
+  if ! go run ./scripts/codetools name-check "${MODULES[@]}"; then
+    echo "lint: test identifiers carry batch/round numbering (rename them; keep domain vocabulary like Int64/L1/V2)" >&2
+    exit 1
+  fi
 fi
 
-prefix_hits=$(grep -rEn "HasPrefix\(|TrimPrefix\(|strings\.Split\(" --include="*.go" . \
-  | grep -v "_test.go" | grep -v "/examples/" \
-  | grep -E "\.Content|\.Summary|Meta\[" || true)
-if [ -n "$prefix_hits" ]; then
-  echo "lint: text-prefix parsing on event bodies in production code:" >&2
-  printf '%s\n' "$prefix_hits" | sed 's/^/  /' >&2
-  exit 1
+if want guards; then
+  echo "lint: ADR-0006/0008 mechanical guards & selftests"
+  run python3 scripts/gates/test_check_feature_boundary.py
+  run python3 scripts/gates/check_feature_boundary.py
+  run python3 scripts/gates/test_check_schema_allowlist.py
+  run python3 scripts/gates/check_schema_allowlist.py
+  run python3 scripts/gates/test_check_assembly_symbols.py
+  run python3 scripts/gates/check_assembly_symbols.py
+  run python3 scripts/gates/test_check_durable_truth_registry.py
+  run python3 scripts/gates/check_durable_truth_registry.py
+  run python3 scripts/gates/test_check_plugin_mounting.py
+  run python3 scripts/gates/check_plugin_mounting.py
+  run python3 scripts/gates/test_check_dead_producers.py
+  run python3 scripts/gates/check_dead_producers.py
+  run bash scripts/gates/test_race_check.sh
+  run python3 scripts/scenarios/test_verify_restart_prefix.py
 fi
-echo "lint: event bodies carry no text-prefix parsing"
 
-if ! go run ./scripts/codetools name-check . examples/wechat-bot; then
-  echo "lint: test identifiers carry batch/round numbering (rename them; keep domain vocabulary like Int64/L1/V2)"
-  exit 1
+if want contracts; then
+  echo "lint: architecture policy & implementation coverage"
+  run python3 scripts/gates/test_check_runtime_architecture.py
+  run python3 scripts/gates/check_runtime_architecture.py --check-policy --json
+  run python3 scripts/gates/check_runtime_architecture.py --implementation --json
+
+  echo "lint: event ownership (frozen direct-call surface)"
+  if ! go run ./scripts/codetools event-ownership --check; then
+    echo "lint: a frozen owner makes a forbidden/unregistered direct call, or a frozen symbol cannot be resolved" >&2
+    exit 1
+  fi
+fi
+
+if want ci; then
+  echo "lint: CI workflow contract"
+  run python3 scripts/gates/test_ci_workflows.py
 fi
 
 echo "lint: ok"

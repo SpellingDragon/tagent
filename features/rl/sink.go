@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-
-	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/api/model"
 )
 
 // SinkRecordsFile is the file name the sink writes its record lines under.
@@ -47,6 +44,10 @@ var (
 	// ErrWriterMissing reports a sink built without a writer: the queue drains
 	// into one durable write point and never accumulates without one.
 	ErrWriterMissing = errors.New("rl: the capture sink was built without a writer")
+	// ErrCaptureWrite reports a record the writer refused to persist: the
+	// failure is named beside the record it stopped so it is never swallowed
+	// as an admitted write.
+	ErrCaptureWrite = errors.New("rl: the capture write failed")
 )
 
 // ErrCaptureRefused reports a record the capture refused at admission on the
@@ -129,6 +130,7 @@ type sinkEntry struct {
 	name    string
 	line    []byte
 	barrier bool
+	done    chan error
 }
 
 // sinkState names the admission state of one capture sink: open admits records,
@@ -159,6 +161,7 @@ type CaptureSink struct {
 	state      sinkState
 	budgetUsed int64
 	sealed     CaptureManifest
+	writeErr   error
 	sealDone   chan struct{}
 }
 
@@ -212,14 +215,22 @@ func (s *CaptureSink) run() {
 			return
 		}
 		err := s.writer.Append(entry.name, entry.line)
+		var wrapped error
+		if err != nil {
+			wrapped = fmt.Errorf("%w: %s: %v", ErrCaptureWrite, entry.name, err)
+		}
 		s.mu.Lock()
 		if err != nil {
+			s.writeErr = wrapped
 			s.counters.writeErrors++
 		} else {
 			s.counters.written++
 		}
 		s.counters.inFlight--
 		s.mu.Unlock()
+		if entry.done != nil {
+			entry.done <- wrapped
+		}
 	}
 }
 
@@ -239,14 +250,6 @@ func (s *CaptureSink) Record(ctx context.Context, attempt AttemptRecord) (Captur
 		return CaptureAdmission{}, err
 	}
 	return s.admitLine(line)
-}
-
-// RecordOutcome admits the attempt record of one model outcome through the
-// single observation face AttemptOf: the terminal it records is the Kind the
-// model reduction derived and none is re-derived here, so the capture and the
-// model share exactly one terminal account.
-func (s *CaptureSink) RecordOutcome(ctx context.Context, attemptID event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) (CaptureAdmission, error) {
-	return s.Record(ctx, AttemptOf(attemptID, decisionID, episodeID, outcome))
 }
 
 // RecordEpisode admits the episode record of one business process through the
@@ -319,12 +322,70 @@ func (s *CaptureSink) recordLine(ctx context.Context, kind RecordKind, line Line
 	return nil
 }
 
+// recordLineSync writes one versioned record line and waits for the writer to
+// account it: a malformed line, an admission refusal and a writer failure all
+// return as named errors instead of admitting a record the writer then drops
+// silently. The wait honors ctx, so a cancelled caller stops waiting while the
+// writer keeps its own accounting of the queued record.
+func (s *CaptureSink) recordLineSync(ctx context.Context, kind RecordKind, line Line) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	content, err := MarshalLine(line)
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	admission, err := s.admitLineWithDone(content, done)
+	if err != nil {
+		return err
+	}
+	if !admission.Admitted {
+		return fmt.Errorf("%w: the %s record under the %s bound: %s", ErrCaptureRefused, kind, admission.Bound, admission.Reason)
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// WriteError reports the last writer failure this sink observed, wrapped under
+// ErrCaptureWrite, or nil while every write reached storage.
+func (s *CaptureSink) WriteError() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeErr
+}
+
+// LossCount reports how many admitted records failed to reach storage on this
+// sink.
+func (s *CaptureSink) LossCount() int64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.counters.writeErrors
+}
+
 // admitLine admits one marshaled record line under the sink's three bounds and
 // reports the bound that refused it when it is not admitted. Every record kind
 // reaches the queue through this entry alone, so the per-record, in-flight and
 // byte bounds judge an episode, a decision and an attempt line alike, and a
 // refusal is counted in the loss ledger under the bound that refused it.
 func (s *CaptureSink) admitLine(line []byte) (CaptureAdmission, error) {
+	return s.admitLineWithDone(line, nil)
+}
+
+// admitLineWithDone is the shared admission body: one record line is judged
+// under the sink's bounds and queued with the optional completion signal the
+// synchronous writer path waits on.
+func (s *CaptureSink) admitLineWithDone(line []byte, done chan error) (CaptureAdmission, error) {
 	size := int64(len(line))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -345,7 +406,7 @@ func (s *CaptureSink) admitLine(line []byte) (CaptureAdmission, error) {
 	s.budgetUsed += size
 	s.counters.admitted++
 	s.counters.inFlight++
-	s.queue = append(s.queue, sinkEntry{name: SinkRecordsFile, line: line})
+	s.queue = append(s.queue, sinkEntry{name: SinkRecordsFile, line: line, done: done})
 	s.cond.Signal()
 	return CaptureAdmission{Admitted: true, Bound: BoundNone}, nil
 }
@@ -414,7 +475,7 @@ func (s *CaptureSink) finish() {
 	}
 	manifest := CaptureManifest{
 		CaptureID: s.id,
-		Sealed:    sync.Synced,
+		Sealed:    sync.Synced && ledger.WriteErrors == 0,
 		Partial:   len(reasons) > 0,
 		Records:   ledger.Written,
 		Dropped:   ledger.Dropped(),
@@ -423,10 +484,12 @@ func (s *CaptureSink) finish() {
 		Sync:      sync,
 		Reasons:   reasons,
 	}
-	if err := s.writer.Commit(manifest); err != nil {
-		manifest.Sealed = false
-		manifest.Partial = true
-		manifest.Reasons = append(manifest.Reasons, fmt.Sprintf("no writer seal: the seal could not be persisted: %v", err))
+	if manifest.Sealed {
+		if err := s.writer.Commit(manifest); err != nil {
+			manifest.Sealed = false
+			manifest.Partial = true
+			manifest.Reasons = append(manifest.Reasons, fmt.Sprintf("no writer seal: the seal could not be persisted: %v", err))
+		}
 	}
 	s.sealed = manifest
 	s.state = sinkSealed

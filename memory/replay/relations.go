@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 // MemoryRelations is the causal parent map between committed facts. Parents are
@@ -15,31 +14,6 @@ import (
 type MemoryRelations struct {
 	mu      sync.Mutex
 	parents map[event.EventID]event.EventID
-}
-
-// SetParent sets the parent of child, or clears it when parent is empty.
-func (r *MemoryRelations) SetParent(child event.EventID, parent event.EventID) error {
-	if child == "" {
-		return ledger.ErrKeyRequired
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	held, linked := r.parents[child]
-	if linked && held == parent {
-		return nil
-	}
-	if !linked && parent == "" {
-		return nil
-	}
-	if r.parents == nil {
-		r.parents = map[event.EventID]event.EventID{}
-	}
-	if parent == "" {
-		delete(r.parents, child)
-		return nil
-	}
-	r.parents[child] = parent
-	return nil
 }
 
 // GetParent returns the parent of child, empty when there is none.

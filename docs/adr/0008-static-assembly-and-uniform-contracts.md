@@ -19,9 +19,9 @@
 
 ### 2. 抛弃非 ADR 文档负债与文档/形状棘轮
 
-- 仓库长期文档面仅保留 `docs/adr/0001..0008.md`、根目录极简 `README.md` 与 `LICENSE`；运行期提示词与技能资产照常保留。
-- 物理移除 `openspec/specs/`、旧 `openspec/changes/archive/` 与滞留变更、除 `docs/adr/` 外的 `docs/` 文档、根 `GLOSSARY.md`/`README.en.md`/`CONTRIBUTING.md`/`CHANGELOG.md`、27 份生产包内嵌 `skeleton_assert.go` 与全部 `// 契约: docs/` 索引锁链注释。
-- 物理移除文档与形状棘轮门禁（`check_doc_budget`、`check_doc_links`、`check_spec_hygiene`、`gen_godoc`、`check_concept_budget`、`check_vocabulary_alignment`、`check_product_surface`、`check_window_bounds`、`package_layout`），并解除 `comment_policy` 的文档锚强制锁与旧基线棘轮；有效 ADR（0002–0006、0008）、代码与测试是唯一真源。
+- 仓库长期文档面精简为 `docs/adr/0001..0008.md`、两份与现行代码同构的精炼参考（`docs/ARCHITECTURE.md`、`docs/LINT_AND_CI.md`）、根目录 `README.md`、各独立示例/基准目录的 `README.md` 与 `LICENSE`；运行期提示词与技能资产照常保留。
+- 物理移除 `openspec/specs/`、历史沉积的旧 `openspec/changes/archive/` 与滞留变更、`docs/{wiki,api,demos,notes,archive,*.md}` 散文负债、根 `GLOSSARY.md`/`README.en.md`/`CONTRIBUTING.md`/`CHANGELOG.md`、27 份生产包内嵌 `skeleton_assert.go` 与全部 `// 契约: docs/` 索引锁链注释。
+- 物理移除文档与形状棘轮门禁（`check_doc_budget`、`check_doc_links`、`check_spec_hygiene`、`gen_godoc`、`check_concept_budget`、`check_vocabulary_alignment`、`check_product_surface`、`check_window_bounds`、`package_layout`、`check_runtime_structure`）及过期的 `runtime-rebuild` / `event-consumption-integrity` 检查夹具，解除 `comment_policy` 的文档锚强制锁与旧基线棘轮；有效 ADR（0002–0006、0008）、代码、行为测试与结构门禁是唯一真源。
 
 ### 3. 在 ADR-0006 三挂点之上确立四大统一度量衡正交契约
 

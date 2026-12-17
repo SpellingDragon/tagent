@@ -27,6 +27,10 @@ const (
 	// request evidence of one decision, landed before the request starts and
 	// readable back through the reference it carries.
 	RecordKindRequest RecordKind = "request"
+	// RecordKindObservation names a line carrying one ChainObservationRecord:
+	// one committed chain fact observed through the post-commit FactObserver
+	// with its real decision provenance.
+	RecordKindObservation RecordKind = "observation"
 )
 
 // legacyMarkerFields are the top level fields that belong to a legacy capture
@@ -61,6 +65,10 @@ var (
 	ErrSchemaMisuse = errors.New("rl: the record line declares the current schema over a legacy capture shape")
 	// ErrLineShape reports a line whose kind and payload do not agree.
 	ErrLineShape = errors.New("rl: the record line kind and payload do not agree")
+	// ErrObservationDecisionMissing reports a chain observation that carries no
+	// decision identity: an observation nothing joins to a decision is refused
+	// where it is written rather than persisted as an unattached line.
+	ErrObservationDecisionMissing = errors.New("rl: the chain observation carries no decision identity")
 )
 
 // Line is one versioned record line: the schema it was written with, the kind
@@ -89,19 +97,24 @@ type Line struct {
 	// same reason the annex is: the versioned line keeps its declared export
 	// surface, and RequestEvidence reads the evidence the line carries.
 	request *RequestEvidenceRecord
+	// observation is the chain observation of an observation line. It is
+	// unexported for the same reason the annex and request payloads are:
+	// Observation reads the record the line carries.
+	observation *ChainObservationRecord
 }
 
 // lineWire is the encoded shape of one line: the exported envelope fields of
 // Line plus the annex payload the line keeps unexported. Encoding and decoding
 // through it keeps the annex on the wire without adding an exported Line field.
 type lineWire struct {
-	Schema   SchemaVersion          `json:"schema"`
-	Kind     RecordKind             `json:"kind"`
-	Episode  *EpisodeRecord         `json:"episode,omitempty"`
-	Decision *DecisionRecord        `json:"decision,omitempty"`
-	Attempt  *AttemptRecord         `json:"attempt,omitempty"`
-	Annex    *AnnexRecord           `json:"annex,omitempty"`
-	Request  *RequestEvidenceRecord `json:"request,omitempty"`
+	Schema      SchemaVersion           `json:"schema"`
+	Kind        RecordKind              `json:"kind"`
+	Episode     *EpisodeRecord          `json:"episode,omitempty"`
+	Decision    *DecisionRecord         `json:"decision,omitempty"`
+	Attempt     *AttemptRecord          `json:"attempt,omitempty"`
+	Annex       *AnnexRecord            `json:"annex,omitempty"`
+	Request     *RequestEvidenceRecord  `json:"request,omitempty"`
+	Observation *ChainObservationRecord `json:"observation,omitempty"`
 }
 
 // MarshalJSON writes the line through its wire shape, including the annex
@@ -110,13 +123,14 @@ type lineWire struct {
 // carried beside them.
 func (l Line) MarshalJSON() ([]byte, error) {
 	return json.Marshal(lineWire{
-		Schema:   l.Schema,
-		Kind:     l.Kind,
-		Episode:  l.Episode,
-		Decision: l.Decision,
-		Attempt:  l.Attempt,
-		Annex:    l.annex,
-		Request:  l.request,
+		Schema:      l.Schema,
+		Kind:        l.Kind,
+		Episode:     l.Episode,
+		Decision:    l.Decision,
+		Attempt:     l.Attempt,
+		Annex:       l.annex,
+		Request:     l.request,
+		Observation: l.observation,
 	})
 }
 
@@ -129,13 +143,14 @@ func (l *Line) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*l = Line{
-		Schema:   wire.Schema,
-		Kind:     wire.Kind,
-		Episode:  wire.Episode,
-		Decision: wire.Decision,
-		Attempt:  wire.Attempt,
-		annex:    wire.Annex,
-		request:  wire.Request,
+		Schema:      wire.Schema,
+		Kind:        wire.Kind,
+		Episode:     wire.Episode,
+		Decision:    wire.Decision,
+		Attempt:     wire.Attempt,
+		annex:       wire.Annex,
+		request:     wire.Request,
+		observation: wire.Observation,
 	}
 	return nil
 }
@@ -156,10 +171,23 @@ func (l Line) RequestEvidence() *RequestEvidenceRecord {
 	return l.request
 }
 
+// Observation reports the chain observation of an observation line, or nil for a
+// line of another kind.
+func (l Line) Observation() *ChainObservationRecord {
+	return l.observation
+}
+
 // NewRequestEvidenceLine builds the versioned line of one request evidence
 // record, stamped with the schema version this package writes.
 func NewRequestEvidenceLine(record RequestEvidenceRecord) Line {
 	return Line{Schema: SchemaCurrent, Kind: RecordKindRequest, request: &record}
+}
+
+// NewObservationLine builds the versioned line of one chain observation record,
+// stamped with the schema version this package writes.
+func NewObservationLine(record ChainObservationRecord) Line {
+	record.Schema = SchemaCurrent
+	return Line{Schema: SchemaCurrent, Kind: RecordKindObservation, observation: &record}
 }
 
 // NewEpisodeLine builds the versioned line of one episode record, stamped with
@@ -213,7 +241,8 @@ func MarshalLine(line Line) ([]byte, error) {
 		line.Kind == RecordKindDecision && line.Decision != nil,
 		line.Kind == RecordKindAttempt && line.Attempt != nil,
 		line.Kind == RecordKindAnnex && line.annex != nil,
-		line.Kind == RecordKindRequest && line.request != nil:
+		line.Kind == RecordKindRequest && line.request != nil,
+		line.Kind == RecordKindObservation && line.observation != nil:
 	default:
 		return nil, fmt.Errorf("%w: kind %q", ErrLineShape, line.Kind)
 	}
@@ -229,6 +258,11 @@ func MarshalLine(line Line) ([]byte, error) {
 	}
 	if line.request != nil {
 		if err := ValidateRequestEvidence(*line.request); err != nil {
+			return nil, err
+		}
+	}
+	if line.observation != nil {
+		if err := ValidateObservation(*line.observation); err != nil {
 			return nil, err
 		}
 	}
@@ -297,9 +331,24 @@ func ParseLine(data []byte) (Line, error) {
 			return Line{}, err
 		}
 		return line, nil
+	case line.Kind == RecordKindObservation && line.observation != nil:
+		if err := ValidateObservation(*line.observation); err != nil {
+			return Line{}, err
+		}
+		return line, nil
 	default:
 		return Line{}, fmt.Errorf("%w: kind %q", ErrLineShape, line.Kind)
 	}
+}
+
+// ValidateObservation reports whether one chain observation record can be
+// written and read back: the decision identity is required, so an observation
+// nothing joins to a decision is refused where it is written.
+func ValidateObservation(record ChainObservationRecord) error {
+	if record.DecisionID == "" {
+		return ErrObservationDecisionMissing
+	}
+	return nil
 }
 
 // linePayloads counts the record payloads one line carries: exactly one kind is
@@ -307,7 +356,7 @@ func ParseLine(data []byte) (Line, error) {
 // beside the three record kinds even though they live in unexported fields.
 func linePayloads(line Line) int {
 	payloads := 0
-	for _, present := range []bool{line.Episode != nil, line.Decision != nil, line.Attempt != nil, line.annex != nil, line.request != nil} {
+	for _, present := range []bool{line.Episode != nil, line.Decision != nil, line.Attempt != nil, line.annex != nil, line.request != nil, line.observation != nil} {
 		if present {
 			payloads++
 		}

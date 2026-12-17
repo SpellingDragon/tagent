@@ -18,6 +18,13 @@ import (
 	"github.com/SpellingDragon/tagent/features/rl"
 )
 
+// SnapshotReadBack reads one fixed request snapshot back through its reference
+// and reconstructs the request it fixed, so a sample run proves its request
+// element from stored content rather than from a file that merely exists.
+func SnapshotReadBack(capture *rl.TrajectoryCapture, ref rl.SnapshotRef) (model.Request, error) {
+	return readback(capture, ref)
+}
+
 // readback reads one fixed request snapshot back through its reference and
 // reconstructs the request it fixed. The snapshot content is rechecked against
 // the reference digest at the read entry, and the reconstructed request is

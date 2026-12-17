@@ -4,9 +4,9 @@
 //
 // The package is a leaf and depends only on the Go standard library; it never
 // imports another tagent package. It describes data and holds no live objects
-// (no model, tool or plugin instances, no connections, no locks, no
-// generation). Turning a Declaration into live bindings belongs to the
-// composition root and to the state owner, not here.
+// (no model, tool or plugin instances, no connections, no locks). Turning a
+// Declaration into live bindings belongs to the composition root and to the
+// state owner, not here.
 //
 //   - config.go states the declaration vocabulary every host shares;
 //   - decode.go maps a decoded source tree onto it, rejecting every key the surface does not name;
@@ -19,20 +19,21 @@ import "time"
 // configuration source.
 //
 // A Declaration describes an organization in terms of data only: the entry
-// agent, the declared agent graph, the references those agents use, and the
-// version baseline the declaration was loaded against. Applying defaults and
-// normalizing content happens in the decode path that produces it.
+// agent, the declared agent graph and the references those agents use.
+// Applying defaults and normalizing content happens in the decode path that
+// produces it.
 type Declaration struct {
 	// Entry is the name of the entry agent that receives application input.
 	Entry string
-	// Agents lists the declared agents in declaration order. The order is
-	// significant: candidate resources are later constructed in it.
+	// Agents lists the declared agents in declaration order.
 	Agents []AgentSpec
 	// Refs lists organization level references (tools, sub-agent delegation
 	// targets and remote endpoints) that are not owned by a single agent.
 	Refs []ToolRef
-	// Baseline records the version baseline the declaration was loaded against.
-	Baseline string
+	// Plugins lists the plugin mounts the organization declares at the top
+	// level: each entry names a registered module beside its optional disabled
+	// switch and its with parameters.
+	Plugins []PluginMount
 	// Servers declares the MCP servers the organization binds by name: each
 	// entry fixes the transport, the endpoint and the environment variable
 	// holding the key. An empty map binds no server, so the MCP gateways
@@ -61,11 +62,12 @@ type AgentSpec struct {
 	// request carries is a subset of it, the full list by default, and the host
 	// narrows it at run time without republishing the binding.
 	Tools []ToolRef
-	// Plugins customizes the agent's builtin plugin set: an entry names a
-	// builtin plugin the framework mounts by default, and a "-" prefix disables
-	// it. An empty list mounts every builtin plugin, so a declaration that
-	// customizes one plugin never drops the others silently.
-	Plugins []string
+	// Plugins lists the agent's plugin mounts: a bare name mounts the plugin,
+	// a "-" prefix disables it, and the mapping form names the module beside
+	// its disabled switch and its with parameters. An empty list mounts every
+	// builtin plugin, so a declaration that customizes one plugin never drops
+	// the others silently.
+	Plugins []PluginMount
 	// TaskPolicy references the task policy applied to the agent's tasks.
 	TaskPolicy string
 	// Files lists the prompt and skill files the agent is assembled from, in

@@ -1,0 +1,30 @@
+=== RUN   TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceProjection"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceDelivery"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceTasks"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceInputs"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceCompress"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceGovernance"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "fallbackSlices"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceProjection"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceDelivery"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceTasks"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceInputs"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceCompress"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "SliceGovernance"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "IsFallbackSlice"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "fallbackSlices"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "restoredSlices"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "restoredSlices"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "IsFallbackSlice"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "IsFallbackSlice"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "restoredSlices"
+    uniform_consumer_anchor_test.go:339: quiet.go still carries retired checkpoint identifier "restoredSlices"
+    uniform_consumer_anchor_test.go:382: CheckpointScope with nil snapshot = <nil>, want ErrEmptySlicePayload
+--- FAIL: TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState (0.00s)
+=== RUN   TestUniformStatefulConsumerRefusesCorruptSlicePayload
+    uniform_consumer_anchor_test.go:815: CheckpointScope with nil snapshot = <nil>, want ErrEmptySlicePayload
+--- FAIL: TestUniformStatefulConsumerRefusesCorruptSlicePayload (0.08s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/runtime/checkpoint	0.534s
+FAIL

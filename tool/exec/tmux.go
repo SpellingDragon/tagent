@@ -47,16 +47,6 @@ var DefaultMonitorConfig = MonitorConfig{
 	FakeDeadDuration:          120 * time.Second,
 }
 
-// MonitorConfigFrom reads the monitor rhythm out of a configuration map over
-// the default rhythm: the four supported keys take duration strings, and a key
-// outside them — the retired tool-level compress section among them — is
-// ignored rather than consumed or refused. A supported key that carries no
-// duration is reported by name beside the default rhythm, so a malformed
-// setting is visible instead of silently replaced.
-func MonitorConfigFrom(values map[string]any) (MonitorConfig, error) {
-	return MonitorConfigWith(DefaultMonitorConfig, values)
-}
-
 // MonitorConfigWith reads the monitor rhythm out of a configuration map over
 // the base rhythm its caller declares: a key the map does not name keeps the
 // base of that generation, and a key it names replaces exactly that one field.

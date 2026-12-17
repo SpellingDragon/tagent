@@ -60,13 +60,6 @@ func NewBinder(registry Registry) *Binder {
 	return &Binder{registry: normalizeRegistry(registry), applied: map[string]DeclaredServer{}}
 }
 
-// ValidateDeclared reports whether one generation can be bound at all: every
-// server names an endpoint, no name repeats and every key variable is set.
-func ValidateDeclared(declared []DeclaredServer) error {
-	_, err := normalizeDeclared(declared)
-	return err
-}
-
 // Bind brings the live registry onto one generation of declared servers: a
 // server the generation dropped or redeclared is released, a server it added
 // or redeclared is registered, and a server whose declaration did not change is

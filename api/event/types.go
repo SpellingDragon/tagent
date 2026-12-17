@@ -6,8 +6,7 @@
 // representation is built beside it. Every identifier is a distinct string type,
 // so a session identifier cannot be passed where an agent identifier is
 // expected. The package also declares Fact, the fact category contract each fact
-// family satisfies in its own package; the families are registered in the fact
-// vocabulary page.
+// family satisfies in its own package.
 package event
 
 import (

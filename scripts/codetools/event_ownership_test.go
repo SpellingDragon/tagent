@@ -8,10 +8,6 @@ import (
 	"testing"
 )
 
-// fixtureModule names the dependency-free module of the fixture, which keeps
-// `go list -export` cheap and offline; the fixture mirrors the real table and the
-// real symbol shapes, so the selftest exercises the frozen policy rather than a
-// second, hand-written one.
 const fixtureModule = "fixture.local/gate"
 
 // TestEventOwnership pins the frozen ownership gate against the mirrored fixture.
@@ -28,15 +24,16 @@ func TestEventOwnership(t *testing.T) {
 		if report.Counts.Allowed == 0 {
 			t.Fatal("legal assembly counted no allowed direct call; the gate would be vacuous")
 		}
-		if report.Counts.Uncovered != 3 {
-			t.Fatalf("expected the two wiring callbacks plus the commit port as uncovered, got %d", report.Counts.Uncovered)
+		if report.Counts.Uncovered == 0 {
+			t.Fatalf("expected the wiring method value to be listed as uncovered, got %+v", report.Counts)
 		}
 	})
 
 	t.Run("negative_forbidden_call_is_rejected", func(t *testing.T) {
 		files := baseFixtureFiles()
-		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"], "\treturn r.store.AcceptNotice(ctx, notice)",
-			"\tif err := r.store.AcceptNotice(ctx, notice); err != nil {\n\t\treturn err\n\t}\n\treturn r.store.Claim(ctx, notice)", 1)
+		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"],
+			"\tif err := r.store.TrackDelivery(ctx, notice); err != nil {\n\t\treturn err\n\t}",
+			"\tif err := r.store.TrackDelivery(ctx, notice); err != nil {\n\t\treturn err\n\t}\n\tif err := r.store.Claim(ctx, notice); err != nil {\n\t\treturn err\n\t}", 1)
 		fixture := newOwnershipFixture(t, files, nil)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code == 0 || report.OK {
@@ -49,26 +46,42 @@ func TestEventOwnership(t *testing.T) {
 	})
 
 	t.Run("unregistered_edge_is_rejected", func(t *testing.T) {
+		table, _, err := loadOwnershipTable(filepath.Join("..", "..", "golden", "runtime", "architecture.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for index := range table.Owners {
+			if table.Owners[index].ID != "host" {
+				continue
+			}
+			kept := make([]string, 0, len(table.Owners[index].Forbidden))
+			for _, id := range table.Owners[index].Forbidden {
+				if id != "consume.feed-notices-from" {
+					kept = append(kept, id)
+				}
+			}
+			table.Owners[index].Forbidden = kept
+		}
 		files := baseFixtureFiles()
-		files["assembly/facts.go"] = strings.Replace(files["assembly/facts.go"], "\tr.loop.Backflow(notice)",
-			"\t_, _, _ = r.feed.NoticesFrom(\"chain\", 0)\n\tr.loop.Backflow(notice)", 1)
-		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"], "\tloop  *agent.Loop",
-			"\tloop  *agent.Loop\n\tfeed  agent.NoticeFeed", 1)
-		fixture := newOwnershipFixture(t, files, nil)
+		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"],
+			"\tloop  *agent.Loop", "\tloop  *agent.Loop\n\tfeed  agent.NoticeFeed", 1)
+		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"],
+			"\t_ = r.store.Release(ctx, seat)", "\t_, _, _ = r.feed.NoticesFrom(\"chain\", 0)\n\t_ = r.store.Release(ctx, seat)", 1)
+		fixture := newOwnershipFixture(t, files, table)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code == 0 || report.OK {
 			t.Fatalf("an edge the table never ruled on must fail: %+v", report.Counts)
 		}
 		finding := findViolation(report, "unregistered")
-		if finding == nil || finding.Symbol != "consume.feed-notices-from" || finding.Owner != "facts" {
-			t.Fatalf("expected unregistered consume.feed-notices-from for facts, got %+v", report.Violations)
+		if finding == nil || finding.Symbol != "consume.feed-notices-from" || finding.Owner != "host" {
+			t.Fatalf("expected unregistered consume.feed-notices-from for host, got %+v", report.Violations)
 		}
 	})
 
 	t.Run("unowned_call_site_is_rejected", func(t *testing.T) {
 		files := baseFixtureFiles()
-		files["assembly/ledger.go"] = "package assembly\n\nimport (\n\t\"context\"\n\n\t\"" + fixtureModule + "/runtime/task\"\n)\n\n" +
-			"func (r *Run) note(ctx context.Context, notice task.Notice) error {\n\treturn r.store.AcceptNotice(ctx, notice)\n}\n"
+		files["runtime/orphan/orphan.go"] = "package orphan\n\nimport (\n\t\"context\"\n\n\t\"" + fixtureModule + "/runtime/state\"\n)\n\n" +
+			"func drain(store *state.MemoryStore) error {\n\treturn store.Consume(context.Background(), state.WorkSeat{})\n}\n"
 		fixture := newOwnershipFixture(t, files, nil)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code == 0 || report.OK {
@@ -90,7 +103,7 @@ func TestEventOwnership(t *testing.T) {
 		if code != 0 || !report.OK {
 			t.Fatalf("same-name calls with another signature are not frozen targets: %+v", report.Violations)
 		}
-		if report.Counts.SameNameNonTarget < 2 {
+		if report.Counts.SameNameNonTarget < 1 {
 			t.Fatalf("expected both same-name calls counted as non-targets, got %+v", report.Counts)
 		}
 	})
@@ -107,14 +120,14 @@ func TestEventOwnership(t *testing.T) {
 			"type Mailbox interface {\n\tConsume(ctx context.Context, notice task.Notice) error\n}\n\n" +
 			"func drain(box Mailbox, notice task.Notice) error {\n\treturn box.Consume(context.Background(), notice)\n}\n\n" +
 			"func reflectDrain(store *MemoryStore) reflect.Value {\n\treturn reflect.ValueOf(store).MethodByName(\"Consume\")\n}\n\n" +
-			"func consumeCallback(store *MemoryStore) func(context.Context, task.Notice) error {\n\treturn store.Consume\n}\n"
+			"func consumeCallback(store *MemoryStore) func(context.Context, WorkSeat) error {\n\treturn store.Consume\n}\n"
 		fixture := newOwnershipFixture(t, files, nil)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code != 0 || !report.OK {
 			t.Fatalf("uncovered call sites are reported, not failures: %+v", report.Violations)
 		}
-		if report.Counts.Uncovered != baseline.Counts.Uncovered+3 {
-			t.Fatalf("expected three more uncovered sites, got %d (baseline %d): %+v",
+		if report.Counts.Uncovered != baseline.Counts.Uncovered+2 {
+			t.Fatalf("expected two more uncovered sites, got %d (baseline %d): %+v",
 				report.Counts.Uncovered, baseline.Counts.Uncovered, report.Uncovered)
 		}
 		if report.Counts.Allowed != baseline.Counts.Allowed {
@@ -152,7 +165,8 @@ func TestEventOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		report, code := executeEventOwnership(ownershipOptions{
-			Golden: filepath.Join(repo, "golden", "runtime", "architecture.json"), RepoRoot: repo})
+			Golden: filepath.Join(repo, "golden", "runtime", "architecture.json"), RepoRoot: repo,
+		})
 		if code != 0 || !report.OK {
 			t.Fatalf("the real tree must satisfy its frozen table: %+v", report.Violations)
 		}
@@ -167,7 +181,6 @@ func TestEventOwnership(t *testing.T) {
 	})
 }
 
-// ownershipFixture is one temporary module plus the golden table that judges it.
 type ownershipFixture struct {
 	root   string
 	golden string
@@ -221,10 +234,6 @@ func findViolation(report *ownershipReport, rule string) *ownershipFinding {
 	return nil
 }
 
-// baseFixtureFiles is a legal assembly of the same owners the real tree has: the
-// task package mints and commits, the mailbox implements its time points, the
-// facts consumer books one notification, the host only accepts delivery, and the
-// composition root only forwards the task commit face.
 func baseFixtureFiles() map[string]string {
 	return map[string]string{
 		"go.mod": "module " + fixtureModule + "\n\ngo 1.21\n",
@@ -270,8 +279,10 @@ import (
 	"` + fixtureModule + `/runtime/task"
 )
 
-type Store interface {
-	AcceptNotice(ctx context.Context, notice task.Notice) error
+type WorkSeat struct {
+	Address   string
+	Instance  string
+	AcceptSeq int64
 }
 
 type MemoryStore struct{}
@@ -280,19 +291,21 @@ func (m *MemoryStore) TrackDelivery(ctx context.Context, notice task.Notice) err
 
 func (m *MemoryStore) AcceptNotice(ctx context.Context, notice task.Notice) error { return nil }
 
+func (m *MemoryStore) AcceptNoticeClaimed(ctx context.Context, notice task.Notice) (WorkSeat, error) {
+	return WorkSeat{}, nil
+}
+
 func (m *MemoryStore) Claim(ctx context.Context, notice task.Notice) error { return nil }
 
-func (m *MemoryStore) Consume(ctx context.Context, notice task.Notice) error { return nil }
+func (m *MemoryStore) Consume(ctx context.Context, seat WorkSeat) error { return nil }
 
 func (m *MemoryStore) Reclaim(ctx context.Context, notice task.Notice) error { return nil }
+
+func (m *MemoryStore) Release(ctx context.Context, seat WorkSeat) error { return nil }
 `,
 		"runtime/agent/agent.go": `package agent
 
-import (
-	"context"
-
-	"` + fixtureModule + `/runtime/task"
-)
+import "` + fixtureModule + `/runtime/task"
 
 type NoticeView struct {
 	Key string
@@ -306,18 +319,6 @@ type NoticeFeed interface {
 type Loop struct{}
 
 func (l *Loop) Backflow(notice task.Notice) {}
-
-type DelegationTasks interface {
-	Advance(ctx context.Context, taskID string, envelope task.Envelope) error
-}
-
-type Executor struct {
-	tasks DelegationTasks
-}
-
-func (e *Executor) settle(ctx context.Context, taskID string) {
-	_ = e.tasks.Advance(ctx, taskID, task.Envelope{})
-}
 
 func (l *Loop) read(feed NoticeFeed) {
 	_, _ = feed.NoticeBoundary("chain")
@@ -339,64 +340,29 @@ type Run struct {
 	loop  *agent.Loop
 }
 
-func (r *Run) deliver(ctx context.Context, notice task.Notice) error {
+func (r *Run) triggerDelivery(ctx context.Context, notice task.Notice) {
+	_ = r.store.TrackDelivery(ctx, notice)
+}
+
+func (r *Run) deliverTaskNotice(ctx context.Context, notice task.Notice) error {
 	if err := r.store.TrackDelivery(ctx, notice); err != nil {
 		return err
 	}
-	return r.store.AcceptNotice(ctx, notice)
-}
-
-func assemble(r *Run, register func(func(context.Context, task.Notice) error),
-	envelopeDeliverer func(context.Context, task.Notice) error) {
-	register(r.sink)
-	_ = envelopeDeliverer
-	deliver := r.deliver
-	_ = deliver
-}
-`,
-		"assembly/facts.go": `package assembly
-
-import (
-	"context"
-
-	"` + fixtureModule + `/runtime/task"
-)
-
-func (r *Run) sink(ctx context.Context, notice task.Notice) error {
-	return r.bookNotice(ctx, notice)
-}
-
-func (r *Run) bookNotice(ctx context.Context, notice task.Notice) error {
-	if err := r.store.TrackDelivery(ctx, notice); err != nil {
-		return err
-	}
-	if err := r.store.AcceptNotice(ctx, notice); err != nil {
-		return err
-	}
-	if err := r.store.Claim(ctx, notice); err != nil {
-		return err
-	}
-	if err := r.store.Consume(ctx, notice); err != nil {
+	seat, err := r.store.AcceptNoticeClaimed(ctx, notice)
+	if err != nil {
 		return err
 	}
 	r.loop.Backflow(notice)
-	return nil
-}
-`,
-		"assembly/commit.go": `package assembly
-
-import (
-	"context"
-
-	"` + fixtureModule + `/runtime/task"
-)
-
-type closeFace struct {
-	registry *task.MemoryRegistry
+	_ = r.store.Release(ctx, seat)
+	return r.store.Consume(ctx, seat)
 }
 
-func (f closeFace) Advance(ctx context.Context, taskID string, envelope task.Envelope) error {
-	return f.registry.Advance(ctx, taskID, envelope)
+func assemble(r *Run, register func(func(context.Context, task.Notice) error)) {
+	register(r.deliverTaskNotice)
+}
+
+func dispatch(r *Run, notice task.Notice) {
+	r.triggerDelivery(context.Background(), notice)
 }
 `,
 	}

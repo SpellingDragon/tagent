@@ -153,10 +153,7 @@ func reciprocalRank(vector, keyword []ledger.OriginalRef, rankConstant int) Resu
 		if a.Owner != b.Owner {
 			return a.Owner.AgentID < b.Owner.AgentID || (a.Owner.AgentID == b.Owner.AgentID && a.Owner.SessionID < b.Owner.SessionID)
 		}
-		if a.Format != b.Format {
-			return a.Format < b.Format
-		}
-		return a.RetentionPolicy < b.RetentionPolicy
+		return a.Format < b.Format
 	})
 	return Result{Refs: refs}
 }

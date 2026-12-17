@@ -1,392 +1,817 @@
+// Package checkpoint coordinates recoverable stateful consumers over one scoped
+// fact store. Every registered consumer keeps one watermark per (consumer,
+// scope) pair, snapshots answer explicit JSON state for every scope, and
+// restoration replaces one scope's whole state before replaying the facts past
+// that consumer's own cut.
 package checkpoint
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
-	"strings"
+	"io"
+	"reflect"
+	"sort"
 	"sync"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory/ledger"
-	"github.com/SpellingDragon/tagent/memory/replay"
-	"github.com/SpellingDragon/tagent/runtime/state"
 )
 
-// SliceProjection names the session replay projection checkpoint slice.
-const SliceProjection = "projection"
+// checkpointFormatVersion is the envelope layout version this build writes and reads.
+const checkpointFormatVersion = 1
 
-// SliceDelivery names the outbound delivery obligation checkpoint slice.
-const SliceDelivery = "delivery"
+// StatefulConsumer is the plugin stateful consumer contract the coordinator drives.
+type StatefulConsumer = plugin.StatefulConsumer
 
-// SliceTasks names the task registry and settlement receipt checkpoint slice.
-const SliceTasks = "tasks"
-
-// SliceInputs names the pending round input checkpoint slice.
-const SliceInputs = "inputs"
-
-// SliceCompress names the unanswered compression judgment checkpoint slice.
-const SliceCompress = "compress"
-
-// SliceGovernance names the governance and approval attention checkpoint slice.
-const SliceGovernance = "governance"
-
-// quietPointKeyPrefix prefixes derived commit-order quiet-point markers in the KV store.
-const quietPointKeyPrefix = "tagent/checkpoint/v1/quiet:"
-
-// QuietPointKeyPrefix exports the quiet-point KV key prefix.
-const QuietPointKeyPrefix = quietPointKeyPrefix
-
-// ErrUnreadable reports a checkpoint fact whose payload fails decoding or verification.
-var ErrUnreadable = errors.New("assembly: the checkpoint fact states no readable checkpoint")
-
-// ErrSurvivorUnstated reports a projection survivor missing both chain body and carried fold text.
-var ErrSurvivorUnstated = errors.New("assembly: the checkpoint names a survivor the chain states no entry for")
-
-// ErrRequiredFactUnstated reports a slice-required fact absent from durable storage on restore.
-var ErrRequiredFactUnstated = errors.New("assembly: the checkpoint names a required fact the chain no longer holds")
-
-// fallbackSlices lists built-in slices that own dedicated cold-boot fallback coverage paths.
-var fallbackSlices = map[string]bool{
-	SliceProjection:         true,
-	SliceDelivery:           true,
-	SliceTasks:              true,
-	SliceInputs:             true,
-	SliceCompress:           true,
-	state.StateSliceMailbox: true,
-	SliceGovernance:         true,
+// WaterMark names the confirmed position of one consumer inside one scope: the
+// sequence and identity of the newest business fact whose state the consumer
+// holds.
+type WaterMark struct {
+	Seq     int64
+	EventID event.EventID
 }
 
-// IsFallbackSlice reports whether slice name has a built-in cold-boot fallback reader when omitted from a cut.
-func IsFallbackSlice(name string) bool {
-	return fallbackSlices[name]
+var (
+	// ErrCorruptCheckpoint reports a checkpoint record whose envelope cannot be decoded.
+	ErrCorruptCheckpoint = errors.New("checkpoint: corrupt checkpoint record")
+	// ErrCorruptSlice reports a consumer slice carrying unreadable payload bytes.
+	ErrCorruptSlice = errors.New("checkpoint: corrupt consumer slice payload")
+	// ErrEmptySlicePayload reports a consumer snapshot carrying no usable payload bytes.
+	ErrEmptySlicePayload = errors.New("checkpoint: consumer answered an empty slice payload")
+	// ErrInvalidConsumer reports a nil consumer or a consumer naming no name.
+	ErrInvalidConsumer = errors.New("checkpoint: invalid stateful consumer")
+	// ErrDuplicateConsumer reports a consumer name already registered.
+	ErrDuplicateConsumer = errors.New("checkpoint: duplicate consumer name")
+	// ErrNoStore reports a Consumer created without a fact store.
+	ErrNoStore = errors.New("checkpoint: no fact store is attached")
+	// ErrScopeListerUnsupported reports a fact store that lists no scopes.
+	ErrScopeListerUnsupported = errors.New("checkpoint: fact store lists no scopes")
+)
+
+type markKey struct {
+	consumer string
+	scope    durable.Scope
 }
 
-// orderedAppend is satisfied by storage engines supporting commit-ordered KV appends without extra barrier flushes.
-type orderedAppend interface {
-	AppendOrdered(ctx context.Context, batch ledger.Batch) error
+// checkpointEnvelope is the JSON body of one checkpoint fact in one scope: the
+// layout version, the scope's cut sequence and fact identity, and one raw JSON
+// payload per consumer name.
+type checkpointEnvelope struct {
+	Version    int                        `json:"version"`
+	CutSeq     int64                      `json:"cut_seq"`
+	CutEventID event.EventID              `json:"cut_event_id"`
+	Slices     map[string]json.RawMessage `json:"slices"`
 }
 
-// sessionSlot tracks in-flight writes and idle notification for one addressed session chain.
-type sessionSlot struct {
-	inFlight int
-	idle     chan struct{}
-}
-
-type slotKey struct {
-	partition int
-	session   event.SessionID
-}
-
-type chainSeed struct {
-	maxTokens int
-	survivors []replay.ProjectionEntry
-}
-
-type inputRecord struct {
-	address  event.Address
-	instance event.InstanceID
-	key      event.EventID
-}
-
-// Consumer coordinates global and per-session in-flight commit fences, checkpoint cuts, filer lifecycle, and boot restoration state.
+// Consumer coordinates registered stateful consumers over one scoped fact store:
+// per-(consumer, scope) watermarks, checkpoint snapshot writes, scope restores,
+// and the asynchronous session checkpoint filer.
 type Consumer struct {
-	mu       sync.Mutex
-	inFlight int
-	idle     chan struct{}
-	sessions map[event.Address]*sessionSlot
+	store durable.FactStore
+
+	mu        sync.Mutex
+	consumers []plugin.StatefulConsumer
+	byName    map[string]plugin.StatefulConsumer
+	marks     map[markKey]WaterMark
 
 	cpMu sync.Mutex
 
-	stateMu          sync.Mutex
-	filerStarted     bool
-	filerStopped     bool
-	cpDue            chan struct{}
-	cpPending        map[event.Address]struct{}
-	cpStop           chan struct{}
-	cpStopOnce       sync.Once
-	cpDone           chan struct{}
-	cpDoneOnce       sync.Once
-	filed            event.EventID
-	offset           event.CheckpointOffset
-	checkpointSlices map[string]bool
-	sessionCuts      map[slotKey]event.CheckpointOffset
-	restoreSeats     []interface {
-		SeatRestore(context.Context, []event.CheckpointSlice) error
-	}
-	coverageRestores []interface {
-		RestoreCoverage(context.Context, *ledger.Tier) error
-	}
-	restoredSlices   map[string]bool
-	fullReplayOnBoot bool
-	restoredProj     map[event.Address]*chainSeed
-	bootFilterActive bool
-	dormantRanges    map[string]bool
-	activeBootRanges []string
-	slotRangeKeys    map[slotKey]string
-	dormantSeeds     map[event.Address]*chainSeed
-	wakingSessions   map[event.Address]chan struct{}
-	wakeErrors       map[event.Address]error
-	restoredInputs   []inputRecord
+	stateMu      sync.Mutex
+	filerStarted bool
+	filerStopped bool
+	cpDue        chan struct{}
+	cpPending    map[event.Address]struct{}
+	cpStop       chan struct{}
+	cpStopOnce   sync.Once
+	cpDone       chan struct{}
+	cpDoneOnce   sync.Once
 }
 
-// NewFence constructs an idle commit fence and checkpoint state coordinator.
-func NewFence() *Consumer {
+// NewConsumer constructs a checkpoint coordinator over store.
+func NewConsumer(store durable.FactStore) *Consumer {
 	return &Consumer{
-		cpDue:            make(chan struct{}, 1),
-		cpStop:           make(chan struct{}),
-		cpDone:           make(chan struct{}),
-		sessionCuts:      map[slotKey]event.CheckpointOffset{},
-		checkpointSlices: map[string]bool{},
-		restoredSlices:   map[string]bool{},
+		store:     store,
+		byName:    map[string]plugin.StatefulConsumer{},
+		marks:     map[markKey]WaterMark{},
+		cpDue:     make(chan struct{}, 1),
+		cpPending: map[event.Address]struct{}{},
+		cpStop:    make(chan struct{}),
+		cpDone:    make(chan struct{}),
 	}
 }
 
-// Enter records the start of a global in-flight write unit.
-func (f *Consumer) Enter() {
-	f.mu.Lock()
-	if f.inFlight == 0 {
-		f.idle = make(chan struct{})
+// isNilConsumer reports whether the interface value is nil or holds a nil pointer.
+func isNilConsumer(consumer plugin.StatefulConsumer) bool {
+	if consumer == nil {
+		return true
 	}
-	f.inFlight++
-	f.mu.Unlock()
-}
-
-// Leave records the completion of a global in-flight write unit and wakes idle waiters at zero.
-func (f *Consumer) Leave() {
-	f.mu.Lock()
-	f.inFlight--
-	if f.inFlight <= 0 && f.idle != nil {
-		close(f.idle)
-		f.idle = nil
-	}
-	f.mu.Unlock()
-}
-
-// Await blocks until all global in-flight write units drain or ctx cancels.
-func (f *Consumer) Await(ctx context.Context) error {
-	for {
-		f.mu.Lock()
-		idle := f.idle
-		f.mu.Unlock()
-		if idle == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-idle:
-		}
+	value := reflect.ValueOf(consumer)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
 	}
 }
 
-// EnterSession records the start of an in-flight write unit scoped to addr.
-func (f *Consumer) EnterSession(addr event.Address) {
-	f.mu.Lock()
-	if f.inFlight == 0 {
-		f.idle = make(chan struct{})
+// Register adds one stateful consumer. A nil consumer, an empty name and a
+// repeated name are refused by name.
+func (c *Consumer) Register(consumer plugin.StatefulConsumer) error {
+	if c == nil {
+		return fmt.Errorf("%w: coordinator is nil", ErrInvalidConsumer)
 	}
-	f.inFlight++
-	if addr.SessionID != "" {
-		if f.sessions == nil {
-			f.sessions = map[event.Address]*sessionSlot{}
-		}
-		held := f.sessions[addr]
-		if held == nil {
-			held = &sessionSlot{}
-			f.sessions[addr] = held
-		}
-		if held.inFlight == 0 {
-			held.idle = make(chan struct{})
-		}
-		held.inFlight++
+	if isNilConsumer(consumer) {
+		return fmt.Errorf("%w: consumer is nil", ErrInvalidConsumer)
 	}
-	f.mu.Unlock()
+	name := consumer.Name()
+	if name == "" {
+		return fmt.Errorf("%w: consumer name is empty", ErrInvalidConsumer)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byName == nil {
+		c.byName = map[string]plugin.StatefulConsumer{}
+	}
+	if _, exists := c.byName[name]; exists {
+		return fmt.Errorf("%w: %q", ErrDuplicateConsumer, name)
+	}
+	c.consumers = append(c.consumers, consumer)
+	c.byName[name] = consumer
+	return nil
 }
 
-// LeaveSession records completion of a session-scoped write unit and releases idle waiters.
-func (f *Consumer) LeaveSession(addr event.Address) {
-	f.mu.Lock()
-	f.inFlight--
-	if f.inFlight <= 0 && f.idle != nil {
-		close(f.idle)
-		f.idle = nil
-	}
-	if addr.SessionID != "" {
-		if held := f.sessions[addr]; held != nil {
-			held.inFlight--
-			if held.inFlight <= 0 {
-				if held.idle != nil {
-					close(held.idle)
-					held.idle = nil
-				}
-				delete(f.sessions, addr)
-			}
-		}
-	}
-	f.mu.Unlock()
-}
-
-// AwaitSession blocks until all in-flight writes on addr drain or ctx cancels.
-func (f *Consumer) AwaitSession(ctx context.Context, addr event.Address) error {
-	if addr.SessionID == "" {
-		return f.Await(ctx)
-	}
-	for {
-		f.mu.Lock()
-		var idle chan struct{}
-		if held := f.sessions[addr]; held != nil {
-			idle = held.idle
-		}
-		f.mu.Unlock()
-		if idle == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-idle:
-		}
-	}
-}
-
-// QuietPointKey formats the commit-order marker key of partition and seq.
-func QuietPointKey(partition int, seq int64) string {
-	return quietPointKeyPrefix + strconv.Itoa(partition) + ":" + strconv.FormatInt(seq, 10)
-}
-
-// QuietPointCut parses a quiet-point marker key into its partition and expected checkpoint event key.
-func QuietPointCut(marker string) (int, event.EventID, bool) {
-	spelled, held := strings.CutPrefix(marker, quietPointKeyPrefix)
-	if !held {
-		return 0, "", false
-	}
-	partStr, seqStr, held := strings.Cut(spelled, ":")
-	if !held {
-		return 0, "", false
-	}
-	partition, err := strconv.Atoi(partStr)
-	if err != nil {
-		return 0, "", false
-	}
-	seq, err := strconv.ParseInt(seqStr, 10, 64)
-	if err != nil {
-		return 0, "", false
-	}
-	return partition, event.EventID(event.CheckpointKey(partition, seq)), true
-}
-
-// QuietPointBoundsAccount verifies that the checkpoint fact named by marker was durably committed in framework scope.
-func QuietPointBoundsAccount(ctx context.Context, tier *ledger.Tier, marker string) (bool, error) {
-	partition, cut, named := QuietPointCut(marker)
-	if !named {
-		return false, nil
-	}
-	_, held, err := tier.Segments.GetEventInScope(ctx, durable.Framework(), cut, partition)
-	if err != nil {
-		return false, fmt.Errorf("tagent: read the cut %s a quiet point names: %w", cut, err)
-	}
-	return held, nil
-}
-
-// StateQuietPoint records a quiet-point marker in the commit-ordered KV log under landingMu.
-func StateQuietPoint(ctx context.Context, tier *ledger.Tier, landingMu *sync.Mutex, partition int, seq int64, cut event.EventID) error {
-	if tier == nil {
+// Consumers answers the registered consumers in registration order.
+func (c *Consumer) Consumers() []plugin.StatefulConsumer {
+	if c == nil {
 		return nil
 	}
-	if _, ordered := tier.Store.(ledger.CommitOrder); !ordered {
-		return nil
-	}
-	if landingMu != nil {
-		landingMu.Lock()
-		defer landingMu.Unlock()
-	}
-	batch := ledger.Batch{Owner: durable.Framework(), Puts: []ledger.Pair{{
-		Key:   QuietPointKey(partition, seq),
-		Value: []byte(cut),
-	}}}
-	if appender, holds := tier.Store.(orderedAppend); holds {
-		return appender.AppendOrdered(ctx, batch)
-	}
-	return tier.Store.Commit(ctx, batch)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]plugin.StatefulConsumer(nil), c.consumers...)
 }
 
-// TailFactKeys collects KV keys committed after the newest verified framework quiet-point marker.
-func TailFactKeys(
-	ctx context.Context,
-	tier *ledger.Tier,
-	filtered bool,
-	activeRanges []string,
-	infof func(string, ...any),
-) (map[string]struct{}, error) {
-	if tier == nil || tier.Store == nil {
-		return nil, nil
+// Watermark answers the confirmed watermark of one consumer in one scope.
+func (c *Consumer) Watermark(consumerName string, scope durable.Scope) (WaterMark, bool) {
+	if c == nil {
+		return WaterMark{}, false
 	}
-	order, holds := tier.Store.(ledger.CommitOrder)
-	if !holds {
-		if infof != nil {
-			infof("tagent: the storage states no commit order, so the boot reads the whole task log")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	mark, ok := c.marks[markKey{consumer: consumerName, scope: scope}]
+	return mark, ok
+}
+
+// ApplyFact delivers one business fact to every registered consumer and advances
+// each consumer's own watermark in the fact's scope. A fact already covered by a
+// consumer's watermark is skipped, and a checkpoint record is never delivered as
+// a business fact.
+func (c *Consumer) ApplyFact(ctx context.Context, scope durable.Scope, record plugin.CommittedFact) error {
+	if c == nil {
+		return ErrNoStore
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if record.Type == event.TypeCheckpoint {
+		return nil
+	}
+	addr, err := AddressOfScope(scope)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
+	c.mu.Unlock()
+	for _, consumer := range consumers {
+		name := consumer.Name()
+		c.mu.Lock()
+		prior, seen := c.marks[markKey{consumer: name, scope: scope}]
+		c.mu.Unlock()
+		if seen && record.Seq > 0 && record.Seq <= prior.Seq {
+			continue
 		}
-		return nil, nil
+		if err := consumer.Apply(ctx, addr, record); err != nil {
+			return fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.ID, name, scope, err)
+		}
+		c.mu.Lock()
+		if c.marks == nil {
+			c.marks = map[markKey]WaterMark{}
+		}
+		c.marks[markKey{consumer: name, scope: scope}] = WaterMark{Seq: record.Seq, EventID: record.ID}
+		c.mu.Unlock()
 	}
-	tail := map[string]struct{}{}
-	marker := ""
-	if filtered {
-		if err := ledger.EachCommittedInRangeNewestFirst(ctx, tier, "framework", func(key string, _ []byte) (bool, error) {
-			if strings.HasPrefix(key, quietPointKeyPrefix) {
-				marker = key
-				return false, nil
+	return nil
+}
+
+// CheckpointScope snapshots every registered consumer for scope, encodes the
+// checkpoint envelope and appends one checkpoint fact in that scope; it reads
+// the cut before snapshotting so a cut never covers facts past the state
+// taken. A snapshot error, an empty or null snapshot payload, invalid JSON or
+// an encoding failure refuses the whole write before any fact is appended.
+func (c *Consumer) CheckpointScope(ctx context.Context, scope durable.Scope) (durable.FactRecord, error) {
+	if c == nil || c.store == nil {
+		return durable.FactRecord{}, ErrNoStore
+	}
+	if err := ctx.Err(); err != nil {
+		return durable.FactRecord{}, err
+	}
+	if err := scope.Validate(); err != nil {
+		return durable.FactRecord{}, err
+	}
+	addr, err := AddressOfScope(scope)
+	if err != nil {
+		return durable.FactRecord{}, err
+	}
+
+	c.cpMu.Lock()
+	defer c.cpMu.Unlock()
+
+	headers, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
+	if err != nil {
+		return durable.FactRecord{}, fmt.Errorf("checkpoint: scan scope %s for its cut: %w", scope, err)
+	}
+	cutSeq, cutID := latestBusinessCut(headers)
+
+	c.mu.Lock()
+	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
+	c.mu.Unlock()
+
+	slices := make(map[string]json.RawMessage, len(consumers))
+	for _, consumer := range consumers {
+		name := consumer.Name()
+		payload, err := consumer.Snapshot(ctx, addr)
+		if err != nil {
+			return durable.FactRecord{}, fmt.Errorf("checkpoint: snapshot consumer %q in %s: %w", name, scope, err)
+		}
+		trimmed := bytes.TrimSpace(payload)
+		if len(payload) == 0 || len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return durable.FactRecord{}, fmt.Errorf("%w: consumer %q in %s", ErrEmptySlicePayload, name, scope)
+		}
+		if !json.Valid(trimmed) {
+			return durable.FactRecord{}, fmt.Errorf("%w: consumer %q in %s carries unreadable JSON", ErrCorruptSlice, name, scope)
+		}
+		slices[name] = append(json.RawMessage(nil), trimmed...)
+	}
+
+	body, err := encodeCheckpoint(checkpointEnvelope{
+		Version:    checkpointFormatVersion,
+		CutSeq:     cutSeq,
+		CutEventID: cutID,
+		Slices:     slices,
+	})
+	if err != nil {
+		return durable.FactRecord{}, err
+	}
+	record := checkpointRecord(scope, body)
+	if err := c.store.Append(ctx, record); err != nil {
+		return durable.FactRecord{}, fmt.Errorf("checkpoint: append checkpoint for %s: %w", scope, err)
+	}
+	if stored, found, err := c.store.Get(ctx, scope, record.Header.ID); err == nil && found {
+		return stored, nil
+	}
+	return record, nil
+}
+
+// WriteCheckpoint is the named alias of CheckpointScope.
+func (c *Consumer) WriteCheckpoint(ctx context.Context, scope durable.Scope) (durable.FactRecord, error) {
+	return c.CheckpointScope(ctx, scope)
+}
+
+// checkpointRecord builds the durable fact record of one encoded checkpoint body.
+func checkpointRecord(scope durable.Scope, body []byte) durable.FactRecord {
+	sum := sha256.Sum256(append([]byte(scope.String()+"\n"), body...))
+	payload := sha256.Sum256(body)
+	return durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:            event.EventID("ckp-" + hex.EncodeToString(sum[:8])),
+			Scope:         scope,
+			Timestamp:     time.Now().UTC(),
+			Type:          event.TypeCheckpoint,
+			PayloadSHA256: hex.EncodeToString(payload[:]),
+			BodyLen:       int64(len(body)),
+			Summary:       "checkpoint " + scope.String(),
+		},
+		Body: body,
+	}
+}
+
+// encodeCheckpoint renders one checkpoint envelope as canonical JSON bytes.
+func encodeCheckpoint(env checkpointEnvelope) ([]byte, error) {
+	if env.Version != checkpointFormatVersion {
+		return nil, fmt.Errorf("%w: envelope version %d is not %d", ErrCorruptCheckpoint, env.Version, checkpointFormatVersion)
+	}
+	if env.CutSeq < 0 || (env.CutSeq == 0 && env.CutEventID != "") || (env.CutSeq > 0 && env.CutEventID == "") {
+		return nil, fmt.Errorf("%w: envelope cut (%d, %q) is inconsistent", ErrCorruptCheckpoint, env.CutSeq, env.CutEventID)
+	}
+	if env.Slices == nil {
+		env.Slices = map[string]json.RawMessage{}
+	}
+	for name, raw := range env.Slices {
+		if name == "" {
+			return nil, fmt.Errorf("%w: checkpoint slice names no consumer", ErrCorruptSlice)
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil, fmt.Errorf("%w: consumer %q carries no payload", ErrEmptySlicePayload, name)
+		}
+		if !json.Valid(trimmed) {
+			return nil, fmt.Errorf("%w: consumer %q carries unreadable JSON", ErrCorruptSlice, name)
+		}
+		env.Slices[name] = append(json.RawMessage(nil), trimmed...)
+	}
+	return json.Marshal(env)
+}
+
+// decodeCheckpoint reads one checkpoint fact body into its envelope, keeping
+// envelope syntax errors and slice payload errors apart by name.
+func decodeCheckpoint(record durable.FactRecord) (checkpointEnvelope, error) {
+	env := checkpointEnvelope{Slices: map[string]json.RawMessage{}}
+	decoder := json.NewDecoder(bytes.NewReader(record.Body))
+	token, err := decoder.Token()
+	if err != nil {
+		return checkpointEnvelope{}, fmt.Errorf("%w: record %q: %v", ErrCorruptCheckpoint, record.Header.ID, err)
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return checkpointEnvelope{}, fmt.Errorf("%w: record %q does not start a JSON object", ErrCorruptCheckpoint, record.Header.ID)
+	}
+	seenVersion := false
+	seenSlices := false
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return checkpointEnvelope{}, fmt.Errorf("%w: record %q: %v", ErrCorruptCheckpoint, record.Header.ID, err)
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return checkpointEnvelope{}, fmt.Errorf("%w: record %q carries a non-string field name", ErrCorruptCheckpoint, record.Header.ID)
+		}
+		switch key {
+		case "version":
+			if err := decoder.Decode(&env.Version); err != nil {
+				return checkpointEnvelope{}, fmt.Errorf("%w: record %q version: %v", ErrCorruptCheckpoint, record.Header.ID, err)
 			}
-			tail[key] = struct{}{}
-			return true, nil
-		}); err != nil {
-			return nil, err
+			seenVersion = true
+		case "cut_seq":
+			if err := decoder.Decode(&env.CutSeq); err != nil {
+				return checkpointEnvelope{}, fmt.Errorf("%w: record %q cut_seq: %v", ErrCorruptCheckpoint, record.Header.ID, err)
+			}
+		case "cut_event_id":
+			if err := decoder.Decode(&env.CutEventID); err != nil {
+				return checkpointEnvelope{}, fmt.Errorf("%w: record %q cut_event_id: %v", ErrCorruptCheckpoint, record.Header.ID, err)
+			}
+		case "slices":
+			slices, err := decodeCheckpointSlices(decoder, record.Header.ID)
+			if err != nil {
+				return checkpointEnvelope{}, err
+			}
+			env.Slices = slices
+			seenSlices = true
+		default:
+			var discard json.RawMessage
+			if err := decoder.Decode(&discard); err != nil {
+				return checkpointEnvelope{}, fmt.Errorf("%w: record %q field %q: %v", ErrCorruptCheckpoint, record.Header.ID, key, err)
+			}
 		}
-		if marker != "" {
-			for _, rangeKey := range activeRanges {
-				if err := ledger.EachCommittedInRangeNewestFirst(ctx, tier, rangeKey, func(key string, _ []byte) (bool, error) {
-					tail[key] = struct{}{}
-					return true, nil
-				}); err != nil {
-					return nil, err
+	}
+	if _, err := decoder.Token(); err != nil {
+		return checkpointEnvelope{}, fmt.Errorf("%w: record %q: %v", ErrCorruptCheckpoint, record.Header.ID, err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return checkpointEnvelope{}, fmt.Errorf("%w: record %q carries trailing data", ErrCorruptCheckpoint, record.Header.ID)
+	}
+	if !seenVersion || !seenSlices {
+		return checkpointEnvelope{}, fmt.Errorf("%w: record %q misses version or slices", ErrCorruptCheckpoint, record.Header.ID)
+	}
+	if env.Version != checkpointFormatVersion {
+		return checkpointEnvelope{}, fmt.Errorf("%w: record %q states version %d, want %d", ErrCorruptCheckpoint, record.Header.ID, env.Version, checkpointFormatVersion)
+	}
+	if env.CutSeq < 0 || (env.CutSeq == 0 && env.CutEventID != "") || (env.CutSeq > 0 && env.CutEventID == "") {
+		return checkpointEnvelope{}, fmt.Errorf("%w: record %q cut (%d, %q) is inconsistent", ErrCorruptCheckpoint, record.Header.ID, env.CutSeq, env.CutEventID)
+	}
+	return env, nil
+}
+
+// decodeCheckpointSlices decodes the slices object of one checkpoint envelope and
+// names the corrupt consumer when one slice payload cannot be read.
+func decodeCheckpointSlices(decoder *json.Decoder, recordID event.EventID) (map[string]json.RawMessage, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: record %q slices: %v", ErrCorruptSlice, recordID, err)
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("%w: record %q slices is not a JSON object", ErrCorruptSlice, recordID)
+	}
+	slices := map[string]json.RawMessage{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: record %q slices: %v", ErrCorruptSlice, recordID, err)
+		}
+		name, ok := keyToken.(string)
+		if !ok || name == "" {
+			return nil, fmt.Errorf("%w: record %q carries an empty consumer name", ErrCorruptSlice, recordID)
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("%w: consumer %q in record %q: %v", ErrCorruptSlice, name, recordID, err)
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil, fmt.Errorf("%w: consumer %q in record %q carries no payload", ErrEmptySlicePayload, name, recordID)
+		}
+		if !json.Valid(trimmed) {
+			return nil, fmt.Errorf("%w: consumer %q in record %q carries unreadable JSON", ErrCorruptSlice, name, recordID)
+		}
+		if _, duplicate := slices[name]; duplicate {
+			return nil, fmt.Errorf("%w: record %q states consumer %q twice", ErrCorruptSlice, recordID, name)
+		}
+		slices[name] = append(json.RawMessage(nil), trimmed...)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, fmt.Errorf("%w: record %q slices: %v", ErrCorruptSlice, recordID, err)
+	}
+	return slices, nil
+}
+
+// latestBusinessCut answers the highest sequence and identity among the non-checkpoint facts.
+func latestBusinessCut(records []durable.FactRecord) (int64, event.EventID) {
+	var cutSeq int64
+	var cutID event.EventID
+	for _, record := range records {
+		if record.Header.Type == event.TypeCheckpoint {
+			continue
+		}
+		if record.Header.Seq > cutSeq {
+			cutSeq, cutID = record.Header.Seq, record.Header.ID
+		}
+	}
+	return cutSeq, cutID
+}
+
+// sortRecordsBySeq orders records by sequence and then identity.
+func sortRecordsBySeq(records []durable.FactRecord) {
+	sort.Slice(records, func(i, j int) bool {
+		if records[i].Header.Seq != records[j].Header.Seq {
+			return records[i].Header.Seq < records[j].Header.Seq
+		}
+		return records[i].Header.ID < records[j].Header.ID
+	})
+}
+
+// scopeCut names the newest checkpoint cut found for one consumer in one scope.
+type scopeCut struct {
+	cutSeq    int64
+	cutID     event.EventID
+	payload   json.RawMessage
+	recordSeq int64
+	recordID  event.EventID
+}
+
+// RestoreScope restores every registered consumer of scope: each consumer with
+// its own newest slice cut restores that slice as whole replacement and replays
+// only the facts past its cut; a consumer without a slice in this scope replays
+// the scope's business facts from the start. Watermarks commit only after every
+// consumer of the scope succeeded.
+func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error {
+	if c == nil || c.store == nil {
+		return ErrNoStore
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	addr, err := AddressOfScope(scope)
+	if err != nil {
+		return err
+	}
+
+	c.cpMu.Lock()
+	defer c.cpMu.Unlock()
+
+	records, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope})
+	if err != nil {
+		return fmt.Errorf("checkpoint: scan scope %s for restore: %w", scope, err)
+	}
+	sortRecordsBySeq(records)
+
+	cuts := map[string]scopeCut{}
+	business := make([]durable.FactRecord, 0, len(records))
+	for _, record := range records {
+		if record.Header.Type != event.TypeCheckpoint {
+			business = append(business, record)
+			continue
+		}
+		env, err := decodeCheckpoint(record)
+		if err != nil {
+			return fmt.Errorf("checkpoint: restore %s checkpoint %q: %w", scope, record.Header.ID, err)
+		}
+		for name, payload := range env.Slices {
+			prior, seen := cuts[name]
+			newer := !seen || env.CutSeq > prior.cutSeq ||
+				(env.CutSeq == prior.cutSeq && (record.Header.Seq > prior.recordSeq ||
+					(record.Header.Seq == prior.recordSeq && record.Header.ID > prior.recordID)))
+			if newer {
+				cuts[name] = scopeCut{
+					cutSeq:    env.CutSeq,
+					cutID:     env.CutEventID,
+					payload:   append(json.RawMessage(nil), payload...),
+					recordSeq: record.Header.Seq,
+					recordID:  record.Header.ID,
 				}
 			}
 		}
-	} else {
-		if err := order.EachCommittedNewestFirst(ctx, func(key string, _ []byte) (bool, error) {
-			if strings.HasPrefix(key, quietPointKeyPrefix) {
-				marker = key
-				return false, nil
+	}
+
+	c.mu.Lock()
+	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
+	priorMarks := make([]WaterMark, len(consumers))
+	priorSeen := make([]bool, len(consumers))
+	for i, consumer := range consumers {
+		priorMarks[i], priorSeen[i] = c.marks[markKey{consumer: consumer.Name(), scope: scope}]
+	}
+	c.mu.Unlock()
+
+	type planItem struct {
+		consumer  plugin.StatefulConsumer
+		name      string
+		cut       scopeCut
+		hasCut    bool
+		mark      WaterMark
+		resume    WaterMark
+		hasResume bool
+	}
+	plan := make([]planItem, 0, len(consumers))
+	for i, consumer := range consumers {
+		name := consumer.Name()
+		cut, hasCut := cuts[name]
+		mark := WaterMark{}
+		if hasCut {
+			mark = WaterMark{Seq: cut.cutSeq, EventID: cut.cutID}
+		} else if priorSeen[i] {
+			mark = priorMarks[i]
+		}
+		plan = append(plan, planItem{
+			consumer:  consumer,
+			name:      name,
+			cut:       cut,
+			hasCut:    hasCut,
+			mark:      mark,
+			resume:    priorMarks[i],
+			hasResume: priorSeen[i],
+		})
+	}
+
+	for i := range plan {
+		item := &plan[i]
+		if !item.hasCut {
+			continue
+		}
+		if err := item.consumer.Restore(ctx, addr, item.cut.payload); err != nil {
+			return fmt.Errorf("checkpoint: restore consumer %q in %s: %w", item.name, scope, err)
+		}
+	}
+
+	for i := range plan {
+		item := &plan[i]
+		for _, record := range business {
+			if item.hasCut {
+				if record.Header.Seq <= item.cut.cutSeq {
+					continue
+				}
+			} else if item.hasResume && record.Header.Seq > 0 && record.Header.Seq <= item.resume.Seq {
+				continue
 			}
-			tail[key] = struct{}{}
-			return true, nil
-		}); err != nil {
-			return nil, err
+			fact := CommittedFactOf(record)
+			if err := item.consumer.Apply(ctx, addr, fact); err != nil {
+				return fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.Header.ID, item.name, scope, err)
+			}
+			item.mark = WaterMark{Seq: record.Header.Seq, EventID: record.Header.ID}
 		}
 	}
-	if marker == "" {
-		if infof != nil {
-			infof("tagent: the commit order states no quiet point of a cut, so the boot reads the whole task log")
-		}
-		return nil, nil
+
+	c.mu.Lock()
+	if c.marks == nil {
+		c.marks = map[markKey]WaterMark{}
 	}
-	bounded, err := QuietPointBoundsAccount(ctx, tier, marker)
-	if err != nil {
-		return nil, err
+	for _, item := range plan {
+		c.marks[markKey{consumer: item.name, scope: scope}] = item.mark
 	}
-	if !bounded {
-		if infof != nil {
-			infof("tagent: the quiet point %s names no filed cut, so the boot reads the whole task log", marker)
-		}
-		return nil, nil
-	}
-	return tail, nil
+	c.mu.Unlock()
+	return nil
 }
 
-// LockCheckpoint acquires the framework checkpoint serialization lock.
-func (c *Consumer) LockCheckpoint() { c.cpMu.Lock() }
+// sortScopes orders scopes with the framework scope first, then sessions by agent and session.
+func sortScopes(scopes []durable.Scope) {
+	sort.Slice(scopes, func(i, j int) bool {
+		addrI, sessionI := scopes[i].Address()
+		addrJ, sessionJ := scopes[j].Address()
+		if sessionI != sessionJ {
+			return !sessionI
+		}
+		if addrI.AgentID != addrJ.AgentID {
+			return addrI.AgentID < addrJ.AgentID
+		}
+		return addrI.SessionID < addrJ.SessionID
+	})
+}
 
-// UnlockCheckpoint releases the framework checkpoint serialization lock.
-func (c *Consumer) UnlockCheckpoint() { c.cpMu.Unlock() }
+// RestoreAll lists the scopes of the attached store and restores each one.
+func (c *Consumer) RestoreAll(ctx context.Context) error {
+	if c == nil || c.store == nil {
+		return ErrNoStore
+	}
+	lister, ok := c.store.(ledger.ScopeLister)
+	if !ok {
+		return ErrScopeListerUnsupported
+	}
+	scopes, err := lister.ListScopes(ctx)
+	if err != nil {
+		return fmt.Errorf("checkpoint: list scopes: %w", err)
+	}
+	sortScopes(scopes)
+	for _, scope := range scopes {
+		if err := c.RestoreScope(ctx, scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CommittedFactOf converts one durable fact record to the plugin committed fact,
+// copying metadata and body so callers cannot mutate stored state.
+func CommittedFactOf(record durable.FactRecord) plugin.CommittedFact {
+	meta := map[string]string(nil)
+	if record.Header.Meta != nil {
+		meta = make(map[string]string, len(record.Header.Meta))
+		for key, value := range record.Header.Meta {
+			meta[key] = value
+		}
+	}
+	return plugin.CommittedFact{
+		ID:            record.Header.ID,
+		Seq:           record.Header.Seq,
+		Timestamp:     record.Header.Timestamp,
+		Type:          record.Header.Type,
+		PayloadSHA256: record.Header.PayloadSHA256,
+		BodyLen:       record.Header.BodyLen,
+		Summary:       record.Header.Summary,
+		Meta:          meta,
+		Body:          append([]byte(nil), record.Body...),
+	}
+}
+
+// ScopeOfAddress maps the zero address to the framework scope and a complete
+// address to its session scope; a partial address is refused by name.
+func ScopeOfAddress(addr event.Address) (durable.Scope, error) {
+	if addr.IsZero() {
+		return durable.Framework(), nil
+	}
+	if !addr.IsComplete() {
+		return durable.Scope{}, fmt.Errorf("%w: address agent %q session %q", durable.ErrScopeIncomplete, addr.AgentID, addr.SessionID)
+	}
+	return durable.Session(addr), nil
+}
+
+// AddressOfScope maps one valid scope to the address consumers receive: zero
+// for the framework scope, the complete session address for a session scope.
+func AddressOfScope(scope durable.Scope) (event.Address, error) {
+	if err := scope.Validate(); err != nil {
+		return event.Address{}, err
+	}
+	if addr, ok := scope.Address(); ok {
+		return addr, nil
+	}
+	return event.Address{}, nil
+}
+
+// SortAddresses orders addresses lexicographically by AgentID then SessionID.
+func SortAddresses(addresses []event.Address) {
+	sort.Slice(addresses, func(i, j int) bool {
+		if addresses[i].AgentID != addresses[j].AgentID {
+			return addresses[i].AgentID < addresses[j].AgentID
+		}
+		return addresses[i].SessionID < addresses[j].SessionID
+	})
+}
+
+func (c *Consumer) ensureFilerLocked() {
+	if c.cpDue == nil {
+		c.cpDue = make(chan struct{}, 1)
+	}
+	if c.cpStop == nil {
+		c.cpStop = make(chan struct{})
+	}
+	if c.cpDone == nil {
+		c.cpDone = make(chan struct{})
+	}
+}
+
+// RequestSessionCheckpoint enqueues one complete session address for asynchronous
+// checkpoint filing.
+func (c *Consumer) RequestSessionCheckpoint(addr event.Address) {
+	if c == nil || !addr.IsComplete() {
+		return
+	}
+	c.stateMu.Lock()
+	if c.filerStopped {
+		c.stateMu.Unlock()
+		return
+	}
+	c.ensureFilerLocked()
+	due := c.cpDue
+	if c.cpPending == nil {
+		c.cpPending = map[event.Address]struct{}{}
+	}
+	c.cpPending[addr] = struct{}{}
+	c.stateMu.Unlock()
+	select {
+	case due <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Consumer) takeSessionDue() []event.Address {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if len(c.cpPending) == 0 {
+		return nil
+	}
+	pending := make([]event.Address, 0, len(c.cpPending))
+	for addr := range c.cpPending {
+		pending = append(pending, addr)
+	}
+	c.cpPending = nil
+	SortAddresses(pending)
+	return pending
+}
+
+// StartFiler launches the asynchronous checkpoint filer loop once.
+func (c *Consumer) StartFiler(ctx context.Context, file func(context.Context, event.Address) error, onErr func(event.Address, error)) {
+	if c == nil || file == nil {
+		return
+	}
+	c.stateMu.Lock()
+	if c.filerStarted || c.filerStopped {
+		c.stateMu.Unlock()
+		return
+	}
+	c.filerStarted = true
+	c.ensureFilerLocked()
+	due := c.cpDue
+	stop := c.cpStop
+	done := c.cpDone
+	c.stateMu.Unlock()
+
+	go func() {
+		defer c.cpDoneOnce.Do(func() { close(done) })
+		bg := context.WithoutCancel(ctx)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			select {
+			case <-stop:
+				return
+			case <-due:
+			}
+			for _, addr := range c.takeSessionDue() {
+				if err := file(bg, addr); err != nil && onErr != nil {
+					onErr(addr, err)
+				}
+			}
+		}
+	}()
+}
+
+// StopFiler halts any running checkpoint filer loop and waits for it to exit.
+func (c *Consumer) StopFiler() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.ensureFilerLocked()
+	started := c.filerStarted
+	c.filerStopped = true
+	stop := c.cpStop
+	done := c.cpDone
+	c.stateMu.Unlock()
+	c.cpStopOnce.Do(func() { close(stop) })
+	if started {
+		<-done
+	}
+}

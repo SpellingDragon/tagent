@@ -9,9 +9,7 @@ import (
 // SessionQuery is the live-binding face of the runtime: the sessions currently bound
 // to one agent.
 //
-// 红线清单（2 条）：
-// MUST answer the complete addresses of the sessions actually bound to the agent.
-// MUST NOT invent a session or report an address the run has not established.
+// It answers the complete addresses of sessions bound to the agent and reports no invented address.
 type SessionQuery interface {
 	// ActiveSessions returns the complete addresses of the sessions bound to
 	// agentID, in a deterministic order.

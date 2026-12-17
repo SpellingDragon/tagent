@@ -66,7 +66,7 @@ type durableConsumption interface {
 	// settled reports whether the receipt or the refusal of one notification is
 	// already in the account, so a restore opens no delivery for it; a read the
 	// account could not complete is named instead of answered as no receipt.
-	settled(notice task.Notice) (bool, error)
+	settled(ctx context.Context, notice task.Notice) (bool, error)
 }
 
 // noticeKey is the stable identity of one notification: the task, the execution
@@ -349,32 +349,6 @@ func (m *MemoryStore) Consume(ctx context.Context, addr event.Address, instance 
 	return nil
 }
 
-// Reclaim reasserts the claim of one mailbox entry an earlier claim left
-// unfinished, so an executor that stopped beside a claim picks the same input
-// up again and finishes it. The acceptance sequence and the claim state stay as
-// acceptance and the first claim recorded them: an entry still pending is
-// claimed through Claim, and an entry whose consumption completed is refused
-// by name.
-func (m *MemoryStore) Reclaim(ctx context.Context, addr event.Address, instance event.InstanceID, seq AcceptSeq) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	held, err := m.openSite(addr, instance)
-	if err != nil {
-		return err
-	}
-	entry := entryAt(&held.session, seq)
-	if entry == nil {
-		return ErrEntryUnknown
-	}
-	switch entry.Claim {
-	case ClaimConsumed:
-		return ErrClaimSettled
-	case ClaimPending:
-		return ErrNotClaimed
-	}
-	return nil
-}
-
 // Release returns one claimed input to the pending pool of the mailbox of the
 // site named, so an executor that stopped beside a claim hands the work back
 // instead of holding it forever: the next claim picks the same input up again
@@ -427,4 +401,26 @@ func entryAt(s *Session, seq AcceptSeq) *MailboxEntry {
 		}
 	}
 	return nil
+}
+
+// resetMailboxScope clears the in-memory mailbox bookkeeping of one scope so a
+// restore replaces that scope's state whole rather than appending onto stale
+// entries. A zero scope clears every site.
+func (m *MemoryStore) resetMailboxScope(scope event.Address) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, held := range m.sites {
+		if scope.IsComplete() && key.addr != scope {
+			continue
+		}
+		held.session.Mailbox = nil
+		held.session.Consumed = 0
+		held.nextSeq = 1
+	}
+	for key, accepted := range m.accepted {
+		if scope.IsComplete() && accepted.site.addr != scope {
+			continue
+		}
+		delete(m.accepted, key)
+	}
 }

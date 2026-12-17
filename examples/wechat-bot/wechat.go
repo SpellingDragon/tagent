@@ -101,8 +101,11 @@ type WechatAppConfig struct {
 	WorkspaceDir    string `yaml:"workspace_dir" json:"workspace_dir"`
 	// OpsSession declares the chat identity the two startup notices are delivered
 	// to; empty means this host's own ops session (see opsSessionAddress).
-	OpsSession string   `yaml:"ops_session" json:"ops_session,omitempty"`
-	Approvers  []string `yaml:"approvers" json:"approvers,omitempty"`
+	OpsSession         string   `yaml:"ops_session" json:"ops_session,omitempty"`
+	Approvers          []string `yaml:"approvers" json:"approvers,omitempty"`
+	ApprovalEnabled    bool     `yaml:"approval_enabled" json:"approval_enabled,omitempty"`
+	ApprovalDir        string   `yaml:"approval_dir" json:"approval_dir,omitempty"`
+	ApprovalTTLMinutes int      `yaml:"approval_ttl_minutes" json:"approval_ttl_minutes,omitempty"`
 }
 
 // EnsureDirs creates the directories the channel and the workspace need.
@@ -123,11 +126,12 @@ func (c *WechatAppConfig) EnsureDirs() error {
 }
 
 // wechatConfig is the application-side view of the one configuration source: the
-// entry agent, the approval section and the WeChat section. Everything else is
-// read by assembly.Boot, which refuses an unknown key before anything starts.
+// entry agent, the approval section derived from the wechat section and the
+// WeChat section. Everything else is read by assembly.Boot, which refuses an
+// unknown key before anything starts.
 type wechatConfig struct {
 	Entry      string          `yaml:"entry"`
-	Governance governanceEntry `yaml:"governance"`
+	Governance governanceEntry `yaml:"-"`
 	App        struct {
 		Wechat WechatAppConfig `yaml:"wechat"`
 	} `yaml:"app"`
@@ -142,20 +146,24 @@ func loadWechatConfig(path string) (wechatConfig, error) {
 		return wechatConfig{}, fmt.Errorf("wechat-bot: read %s: %w", path, err)
 	}
 	var source struct {
-		Entry      string          `yaml:"entry"`
-		Governance governanceEntry `yaml:"governance"`
-		App        yaml.Node       `yaml:"app"`
+		Entry string    `yaml:"entry"`
+		App   yaml.Node `yaml:"app"`
 	}
 	if err := yaml.Unmarshal(raw, &source); err != nil {
 		return wechatConfig{}, fmt.Errorf("wechat-bot: %w", err)
 	}
-	cfg := wechatConfig{Entry: strings.TrimSpace(source.Entry), Governance: source.Governance}
+	cfg := wechatConfig{Entry: strings.TrimSpace(source.Entry)}
 	if source.App.Kind != 0 {
 		section, err := strictWechatSection(source.App)
 		if err != nil {
 			return wechatConfig{}, fmt.Errorf("wechat-bot: app section: %w", err)
 		}
 		cfg.App.Wechat = section
+	}
+	cfg.Governance = governanceEntry{
+		Enabled:            cfg.App.Wechat.ApprovalEnabled,
+		Dir:                cfg.App.Wechat.ApprovalDir,
+		ApprovalTTLMinutes: cfg.App.Wechat.ApprovalTTLMinutes,
 	}
 	if cfg.App.Wechat.ConfigDir == "" {
 		cfg.App.Wechat.ConfigDir = ".wechat-config"
@@ -1387,7 +1395,6 @@ type wechatApp struct {
 	gateway *approvalGateway
 	host    *hostRuntime
 	typing  *sync.Map
-	face    string
 }
 
 // newWechatApp prepares the application side before Boot: the channel instance,
@@ -1419,8 +1426,8 @@ func (a *wechatApp) options() []assembly.HostOption {
 	options := []assembly.HostOption{
 		assembly.WithSender(a.host.sender),
 	}
-	if a.gateway.Enabled() {
-		options = append(options, assembly.WithApprover(approvalRuling(a.gateway)))
+	if a.gateway != nil {
+		options = append(options, assembly.WithApprovals(a.gateway.Manager()))
 	}
 	return options
 }
@@ -1448,7 +1455,6 @@ func (a *wechatApp) bindWechat(ctx context.Context, host *assembly.Host) error {
 		}
 		return turn.Terminal == tagentmodel.KindFailed, nil
 	}
-	a.face = host.FaceAddr()
 	a.gateway.SetSender(a.bot)
 	if err := login(ctx, a.bot); err != nil {
 		return err
@@ -1468,7 +1474,6 @@ func (a *wechatApp) banner(path string) {
 	fmt.Println("===========================================")
 	fmt.Printf("  Agent Name:  %s\n", a.cfg.Entry)
 	fmt.Printf("  Config:      %s\n", path)
-	fmt.Printf("  HTTP:        http://%s (/healthz, /task)\n", a.face)
 	fmt.Println("===========================================")
 }
 

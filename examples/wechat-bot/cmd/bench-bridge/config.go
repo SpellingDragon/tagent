@@ -1,3 +1,4 @@
+// Command bench-bridge exposes the wechat-bot runtime as a benchmark runner.
 package main
 
 import (

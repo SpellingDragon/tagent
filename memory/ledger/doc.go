@@ -1,11 +1,13 @@
-// Package ledger is the runtime's durable original-text layer: it names one
-// stored original and the reference metadata that scopes it, commits those bytes
-// and returns them byte for byte, and carries the storage tiers built beside
-// them.
+// Package ledger is the single-layer durable fact storage engine of the memory
+// axis: one compact frame log per Scope, written under an exclusive root write
+// lock and read back through the six FactStore roles of api/durable.
 //
-// The package speaks the fact vocabulary of the event package and nothing above
-// it, so the durable side cannot be reversed into the intelligent or governing
-// side. Its files sit under the ledger unit by the mechanism-subpackage rule of
-// CONTRIBUTING.md: the fact vocabulary (OriginalRef, Integrity), the read face
-// (the stores, RecallResult) and the durable local strategy (localfile).
+// A Scope owns one directory under the storage root — framework for the
+// framework range and sessions/<agent>/<session> for one complete address — and
+// that directory holds active.log beside the append-only history.log older
+// frames move to. Each frame carries its compact header inline with its body
+// and a CRC32C checksum, so a scope scan filters headers without reading bodies
+// and a byte-range read seeks straight into the body. The package also carries
+// the pure value type OriginalRef and the in-memory MemoryFactStore over the
+// same contract.
 package ledger

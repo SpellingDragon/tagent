@@ -3,189 +3,237 @@ package checkpoint_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory/ledger"
-	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 )
 
-// TestQuietPointAndFence verifies commit fence lifecycle, quiet-point key round-tripping, and cut comparison.
-func TestQuietPointAndFence(t *testing.T) {
+type factStoreOnly struct {
+	durable.FactStore
+}
+
+func TestRegisterRefusesNilEmptyAndDuplicateConsumers(t *testing.T) {
+	coordinator := checkpoint.NewConsumer(ledger.NewMemoryFactStore())
+	if err := coordinator.Register(nil); !errors.Is(err, checkpoint.ErrInvalidConsumer) {
+		t.Fatalf("Register(nil) = %v, want ErrInvalidConsumer", err)
+	}
+	var typedNil *matrixConsumer
+	if err := coordinator.Register(typedNil); !errors.Is(err, checkpoint.ErrInvalidConsumer) {
+		t.Fatalf("Register(typed nil) = %v, want ErrInvalidConsumer", err)
+	}
+	if err := coordinator.Register(newMatrixConsumer("")); !errors.Is(err, checkpoint.ErrInvalidConsumer) {
+		t.Fatalf("Register(empty name) = %v, want ErrInvalidConsumer", err)
+	}
+	first := newMatrixConsumer("alpha")
+	if err := coordinator.Register(first); err != nil {
+		t.Fatalf("Register(alpha) = %v, want nil", err)
+	}
+	if err := coordinator.Register(newMatrixConsumer("alpha")); !errors.Is(err, checkpoint.ErrDuplicateConsumer) {
+		t.Fatalf("Register(duplicate alpha) = %v, want ErrDuplicateConsumer", err)
+	}
+	if got := len(coordinator.Consumers()); got != 1 {
+		t.Fatalf("Consumers() length = %d, want 1", got)
+	}
+}
+
+func TestScopeAndCommittedFactHelpers(t *testing.T) {
+	zeroScope, err := checkpoint.ScopeOfAddress(event.Address{})
+	if err != nil || zeroScope != durable.Framework() {
+		t.Fatalf("ScopeOfAddress(zero) = (%s, %v), want framework", zeroScope, err)
+	}
+	addr := event.Address{AgentID: "agent-b", SessionID: "session-z"}
+	sessionScope, err := checkpoint.ScopeOfAddress(addr)
+	if err != nil || sessionScope != durable.Session(addr) {
+		t.Fatalf("ScopeOfAddress(%+v) = (%s, %v), want session scope", addr, sessionScope, err)
+	}
+	if _, err := checkpoint.ScopeOfAddress(event.Address{AgentID: "agent-b"}); !errors.Is(err, durable.ErrScopeIncomplete) || !errors.Is(err, durable.ErrInvalidScope) {
+		t.Fatalf("ScopeOfAddress(partial) = %v, want ErrScopeIncomplete/ErrInvalidScope", err)
+	}
+	if got, err := checkpoint.AddressOfScope(zeroScope); err != nil || got != (event.Address{}) {
+		t.Fatalf("AddressOfScope(framework) = (%+v, %v), want zero address", got, err)
+	}
+	if got, err := checkpoint.AddressOfScope(sessionScope); err != nil || got != addr {
+		t.Fatalf("AddressOfScope(session) = (%+v, %v), want %+v", got, err, addr)
+	}
+	var unnamed durable.Scope
+	if _, err := checkpoint.AddressOfScope(unnamed); !errors.Is(err, durable.ErrInvalidScope) {
+		t.Fatalf("AddressOfScope(zero scope) = %v, want ErrInvalidScope", err)
+	}
+
+	addresses := []event.Address{
+		{AgentID: "agent-b", SessionID: "session-a"},
+		{AgentID: "agent-a", SessionID: "session-z"},
+		{AgentID: "agent-a", SessionID: "session-a"},
+	}
+	checkpoint.SortAddresses(addresses)
+	if addresses[0].AgentID != "agent-a" || addresses[0].SessionID != "session-a" ||
+		addresses[1].AgentID != "agent-a" || addresses[1].SessionID != "session-z" ||
+		addresses[2].AgentID != "agent-b" {
+		t.Fatalf("SortAddresses = %+v, want agent-a/session-a, agent-a/session-z, agent-b/session-a", addresses)
+	}
+
+	stamp := time.UnixMilli(123456)
+	record := durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:            "f-1",
+			Scope:         sessionScope,
+			Seq:           7,
+			Timestamp:     stamp,
+			Type:          event.TypeAgentOutput,
+			PayloadSHA256: "abc",
+			BodyLen:       5,
+			Summary:       "summary",
+			Meta:          map[string]string{"k": "v"},
+		},
+		Body: []byte("hello"),
+	}
+	fact := checkpoint.CommittedFactOf(record)
+	if fact.ID != "f-1" || fact.Seq != 7 || !fact.Timestamp.Equal(stamp) || fact.Type != event.TypeAgentOutput ||
+		fact.PayloadSHA256 != "abc" || fact.BodyLen != 5 || fact.Summary != "summary" ||
+		fact.Meta["k"] != "v" || string(fact.Body) != "hello" {
+		t.Fatalf("CommittedFactOf = %+v, want lossless conversion", fact)
+	}
+	fact.Meta["k"] = "changed"
+	fact.Body[0] = 'H'
+	if record.Header.Meta["k"] != "v" || string(record.Body) != "hello" {
+		t.Fatalf("CommittedFactOf aliased source meta or body")
+	}
+}
+
+func TestApplyFactSkipsCheckpointsAndDuplicateWatermarks(t *testing.T) {
+	ctx := context.Background()
+	consumer := newMatrixConsumer("alpha")
+	coordinator := checkpoint.NewConsumer(ledger.NewMemoryFactStore())
+	if err := coordinator.Register(consumer); err != nil {
+		t.Fatalf("Register(alpha) = %v", err)
+	}
+	scopeA, _ := checkpoint.ScopeOfAddress(event.Address{AgentID: "agent-a", SessionID: "session-a"})
+	scopeB, _ := checkpoint.ScopeOfAddress(event.Address{AgentID: "agent-a", SessionID: "session-b"})
+	if err := coordinator.ApplyFact(ctx, scopeA, plugin.CommittedFact{ID: "cp-1", Seq: 1, Type: event.TypeCheckpoint}); err != nil {
+		t.Fatalf("ApplyFact(checkpoint) = %v, want nil", err)
+	}
+	if len(consumer.state(event.Address{AgentID: "agent-a", SessionID: "session-a"})) != 0 {
+		t.Fatalf("checkpoint fact reached business consumer Apply")
+	}
+	if _, ok := coordinator.Watermark("alpha", scopeA); ok {
+		t.Fatalf("checkpoint fact recorded a business watermark")
+	}
+	fact5 := plugin.CommittedFact{ID: "f-5", Seq: 5, Type: event.TypeAgentOutput}
+	if err := coordinator.ApplyFact(ctx, scopeA, fact5); err != nil {
+		t.Fatalf("ApplyFact(f-5) = %v", err)
+	}
+	if err := coordinator.ApplyFact(ctx, scopeA, fact5); err != nil {
+		t.Fatalf("duplicate ApplyFact(f-5) = %v", err)
+	}
+	if err := coordinator.ApplyFact(ctx, scopeA, plugin.CommittedFact{ID: "f-4", Seq: 4, Type: event.TypeAgentOutput}); err != nil {
+		t.Fatalf("stale ApplyFact(f-4) = %v", err)
+	}
+	mark, ok := coordinator.Watermark("alpha", scopeA)
+	if !ok || mark.Seq != 5 || mark.EventID != "f-5" {
+		t.Fatalf("Watermark(alpha, scopeA) = (%+v, %v), want Seq=5 EventID=f-5", mark, ok)
+	}
+	applied := consumer.state(event.Address{AgentID: "agent-a", SessionID: "session-a"})
+	if len(applied) != 1 || applied[0] != "f-5" {
+		t.Fatalf("applied facts = %v, want one f-5", applied)
+	}
+	if _, ok := coordinator.Watermark("alpha", scopeB); ok {
+		t.Fatalf("scope B watermark populated by scope A facts")
+	}
+}
+
+func TestRestoreAllRequiresScopeListerAndStore(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	wrapped := checkpoint.NewConsumer(factStoreOnly{FactStore: store})
+	if err := wrapped.RestoreAll(ctx); !errors.Is(err, checkpoint.ErrScopeListerUnsupported) {
+		t.Fatalf("RestoreAll on fact-store wrapper = %v, want ErrScopeListerUnsupported", err)
+	}
+	bare := checkpoint.NewConsumer(nil)
+	if _, err := bare.CheckpointScope(ctx, durable.Framework()); !errors.Is(err, checkpoint.ErrNoStore) {
+		t.Fatalf("CheckpointScope(nil store) = %v, want ErrNoStore", err)
+	}
+	if err := bare.RestoreScope(ctx, durable.Framework()); !errors.Is(err, checkpoint.ErrNoStore) {
+		t.Fatalf("RestoreScope(nil store) = %v, want ErrNoStore", err)
+	}
+	if err := bare.RestoreAll(ctx); !errors.Is(err, checkpoint.ErrNoStore) {
+		t.Fatalf("RestoreAll(nil store) = %v, want ErrNoStore", err)
+	}
+}
+
+func TestEmptyScopeExplicitEmptyStateRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	writer := checkpoint.NewConsumer(store)
+	if err := writer.Register(newMatrixConsumer("x-consumer")); err != nil {
+		t.Fatalf("Register(x-consumer) = %v", err)
+	}
+	record, err := writer.WriteCheckpoint(ctx, durable.Framework())
+	if err != nil {
+		t.Fatalf("WriteCheckpoint(framework) = %v", err)
+	}
+	if record.Header.Type != event.TypeCheckpoint || !strings.Contains(string(record.Body), `"x-consumer":[]`) {
+		t.Fatalf("framework checkpoint = type=%q body=%s, want explicit empty x-consumer slice", record.Header.Type, record.Body)
+	}
+	restored := newMatrixConsumer("x-consumer")
+	reader := checkpoint.NewConsumer(store)
+	if err := reader.Register(restored); err != nil {
+		t.Fatalf("Register(restored x-consumer) = %v", err)
+	}
+	if err := reader.RestoreAll(ctx); err != nil {
+		t.Fatalf("RestoreAll = %v", err)
+	}
+	if got := restored.state(event.Address{}); len(got) != 0 {
+		t.Fatalf("restored framework state = %v, want explicit empty", got)
+	}
+	mark, ok := reader.Watermark("x-consumer", durable.Framework())
+	if !ok || mark.Seq != 0 || mark.EventID != "" {
+		t.Fatalf("Watermark(x-consumer, framework) = (%+v, %v), want zero mark recorded", mark, ok)
+	}
+}
+
+func TestFenceAndFilerLifecycle(t *testing.T) {
 	ctx := context.Background()
 	fence := checkpoint.NewFence()
-	addr := event.Address{AgentID: "agent-a", SessionID: "chat-a"}
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	fence.EnterSession(addr)
 	fence.LeaveSession(addr)
 	if err := fence.AwaitSession(ctx, addr); err != nil {
-		t.Fatalf("AwaitSession: %v", err)
+		t.Fatalf("AwaitSession = %v", err)
 	}
 	fence.Enter()
 	fence.Leave()
 	if err := fence.Await(ctx); err != nil {
-		t.Fatalf("Await: %v", err)
+		t.Fatalf("Await = %v", err)
 	}
+	fence.Enter()
+	timeoutCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	if err := fence.Await(timeoutCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Await with in-flight unit = %v, want DeadlineExceeded", err)
+	}
+	fence.Leave()
 
-	marker := checkpoint.QuietPointKey(3, 42)
-	part, cut, ok := checkpoint.QuietPointCut(marker)
-	if !ok || part != 3 || string(cut) != event.CheckpointKey(3, 42) {
-		t.Fatalf("QuietPointCut(%q) = (%d, %q, %v)", marker, part, cut, ok)
-	}
-	off := event.CheckpointOffset{3: 42}
-	if checkpoint.PastCut(off, 3, 42) || !checkpoint.PastCut(off, 3, 43) {
-		t.Fatalf("PastCut mismatch for offset %v", off)
-	}
-	if !checkpoint.IsFallbackSlice(checkpoint.SliceProjection) {
-		t.Fatalf("IsFallbackSlice(%q) = false, want true", checkpoint.SliceProjection)
-	}
-}
-
-// TestProjectionAndInputsSliceRoundTrip verifies projection and pending-inputs slice serialization and decoding.
-func TestProjectionAndInputsSliceRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	addr := event.Address{AgentID: "agent-a", SessionID: "chat-a"}
-	entries := []replay.ProjectionEntry{{
-		Key:     "evt-1",
-		Type:    event.TypeExternalInput,
-		Summary: "hello",
-		Time:    time.UnixMilli(1000),
-	}}
-	rawProj, err := checkpoint.MarshalProjectionPayload(nil, false, []event.Address{addr}, func(a event.Address) (int, []replay.ProjectionEntry, bool) {
-		return 1000, entries, a == addr
-	})
-	if err != nil || len(rawProj) == 0 {
-		t.Fatalf("MarshalProjectionPayload = (%d, %v)", len(rawProj), err)
-	}
-	matProj, err := checkpoint.ProjectionSessionMaterial(rawProj)
-	if err != nil || len(matProj.RequiredFacts) != 1 || matProj.RequiredFacts[0] != "evt-1" {
-		t.Fatalf("ProjectionSessionMaterial = (%+v, %v)", matProj, err)
-	}
-	var gotCount int
-	if err := checkpoint.UnmarshalProjectionPayload(rawProj, func(_ event.Address, maxTokens int, got []replay.ProjectionEntry) {
-		if maxTokens == 1000 && len(got) == 1 {
-			gotCount++
-		}
-	}); err != nil || gotCount != 1 {
-		t.Fatalf("UnmarshalProjectionPayload = (count=%d, err=%v)", gotCount, err)
-	}
-
-	rawIn, err := checkpoint.MarshalInputsPayload(ctx, []event.Address{addr}, nil, func(event.Address) event.InstanceID {
-		return "inst-1"
-	}, func(event.Address) []event.Event {
-		return []event.Event{{Key: "in-1", Type: event.TypeExternalInput, Message: model.Message{Role: model.RoleUser, Content: "ask"}}}
-	})
-	if err != nil || len(rawIn) == 0 {
-		t.Fatalf("MarshalInputsPayload = (%d, %v)", len(rawIn), err)
-	}
-	var restoredInputs int
-	err = checkpoint.UnmarshalInputsPayload(ctx, rawIn, func(context.Context, event.EventID) error { return nil }, func(event.Address, event.InstanceID, event.EventID) {
-		restoredInputs++
-	})
-	if err != nil || restoredInputs != 1 {
-		t.Fatalf("UnmarshalInputsPayload = (count=%d, err=%v)", restoredInputs, err)
-	}
-}
-
-type stubReplayPorts struct{}
-
-func (stubReplayPorts) SeedFact(context.Context, event.Event) error { return nil }
-func (stubReplayPorts) AddressOf(evt event.Event) event.Address     { return evt.Owner }
-func (stubReplayPorts) AgentOf(evt event.Event) event.AgentID       { return evt.Owner.AgentID }
-func (stubReplayPorts) DecodeProduct(event.Event) (event.CompressProduct, bool) {
-	return event.CompressProduct{}, false
-}
-func (stubReplayPorts) NoteProduct(event.CompressProduct) {}
-func (stubReplayPorts) MapEntry(event.Event) (replay.ProjectionEntry, bool) {
-	return replay.ProjectionEntry{}, false
-}
-func (stubReplayPorts) FoldEntry(context.Context, event.Address, event.AgentID, replay.ProjectionEntry) {
-}
-func (stubReplayPorts) Warnf(string, ...any) {}
-
-type stubSeat struct{ called int }
-
-func (s *stubSeat) SeatRestore(context.Context, []event.CheckpointSlice) error {
-	s.called++
-	return nil
-}
-
-// TestConsumerStateAndWakeLifecycle verifies Consumer ownership of cuts, seeds, filer, wake locks, and FullReplay ports.
-func TestConsumerStateAndWakeLifecycle(t *testing.T) {
-	ctx := context.Background()
-	c := checkpoint.NewFence()
-	addr := event.Address{AgentID: "agent-a", SessionID: "chat-a"}
-	rangeKey := ledger.SessionRangeKey(addr)
-
-	c.LockCheckpoint()
-	c.NoteFiled("cp-1", event.CheckpointOffset{0: 10}, []string{checkpoint.SliceProjection})
-	c.RecordSessionCut(0, "chat-a", event.CheckpointOffset{0: 5})
-	c.UnlockCheckpoint()
-
-	key, off := c.Filed()
-	if key != "cp-1" || off[0] != 10 {
-		t.Fatalf("Filed = (%q, %v)", key, off)
-	}
-	if cut, ok := c.SessionCut(0, "chat-a"); !ok || cut[0] != 5 {
-		t.Fatalf("SessionCut = (%v, %v)", cut, ok)
-	}
-	if cpCut := c.CheckpointCut(checkpoint.SliceProjection); cpCut[0] != 10 {
-		t.Fatalf("CheckpointCut = %v", cpCut)
-	}
-
-	seat := &stubSeat{}
-	c.RegisterRestoreSeat(seat)
-	if err := c.SeatRestoreState(ctx, nil); err != nil || seat.called != 1 {
-		t.Fatalf("SeatRestoreState = (called=%d, err=%v)", seat.called, err)
-	}
-	c.NoteRestoredSlices([]event.CheckpointSlice{{Name: checkpoint.SliceProjection}})
-	if miss, name := c.JudgeCoverage([]string{checkpoint.SliceProjection, "custom"}); !miss || name != "custom" || !c.FullReplayOnBoot() {
-		t.Fatalf("JudgeCoverage = (%v, %q, full=%v)", miss, name, c.FullReplayOnBoot())
-	}
-
-	c.ActivateBootFilter(map[string]bool{rangeKey: true}, []string{"framework"}, map[int]map[event.SessionID]string{0: {"chat-a": rangeKey}})
-	c.StoreRestoredSeed(addr, 256, []replay.ProjectionEntry{{Key: "k1"}}, rangeKey)
-	if !c.IsDormantSession(addr, rangeKey) {
-		t.Fatal("IsDormantSession = false, want true")
-	}
-	inflight, _, needWake, maxTokens, hasSeed, entries := c.BeginWake(addr, rangeKey)
-	if inflight || !needWake || maxTokens != 256 || !hasSeed || len(entries) != 1 {
-		t.Fatalf("BeginWake = (inflight=%v needWake=%v max=%d hasSeed=%v entries=%d)", inflight, needWake, maxTokens, hasSeed, len(entries))
-	}
-	wakeErr := errors.New("corrupt wake")
-	c.EndWake(addr, rangeKey, wakeErr)
-	if !errors.Is(c.WakeError(addr), wakeErr) {
-		t.Fatalf("WakeError = %v, want %v", c.WakeError(addr), wakeErr)
-	}
-	inflight2, _, needWake2, _, _, _ := c.BeginWake(addr, rangeKey)
-	if inflight2 || !needWake2 {
-		t.Fatalf("retry BeginWake after failure = (inflight=%v, needWake=%v)", inflight2, needWake2)
-	}
-	c.EndWake(addr, rangeKey, nil)
-	if c.IsDormantSession(addr, rangeKey) {
-		t.Fatal("session remained dormant after successful EndWake")
-	}
-
-	doneCh := make(chan event.Address, 1)
-	c.StartFiler(ctx, func(_ context.Context, a event.Address) error {
-		doneCh <- a
+	coordinator := checkpoint.NewConsumer(ledger.NewMemoryFactStore())
+	done := make(chan event.Address, 1)
+	coordinator.StartFiler(ctx, func(_ context.Context, got event.Address) error {
+		done <- got
 		return nil
 	}, nil)
-	c.RequestSessionCheckpoint(addr)
+	coordinator.RequestSessionCheckpoint(event.Address{AgentID: "agent-a"})
+	coordinator.RequestSessionCheckpoint(addr)
 	select {
-	case got := <-doneCh:
+	case got := <-done:
 		if got != addr {
-			t.Fatalf("filer filed %v, want %v", got, addr)
+			t.Fatalf("filer filed %+v, want %+v", got, addr)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("filer timed out")
 	}
-	c.StopFiler()
-
-	products, landed, decoded, err := checkpoint.FullReplay(ctx, nil, stubReplayPorts{})
-	if err != nil || len(products) != 0 || len(landed) != 0 || decoded != 0 {
-		t.Fatalf("FullReplay(nil) = (%d, %d, %d, %v)", len(products), len(landed), decoded, err)
-	}
+	coordinator.StopFiler()
 }

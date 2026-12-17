@@ -24,7 +24,7 @@ func decodeDeclaration(source string, root *sourceNode) (*Declaration, error) {
 		return nil, &decodeError{source: source, line: root.line, reason: "expected a mapping"}
 	}
 	d.Raw = rawDocument(root)
-	fields, err := mapFields(source, "", root, "entry", "agents", "refs", "baseline", "mcp_servers")
+	fields, err := mapFields(source, "", root, "entry", "agents", "refs", "plugins", "mcp_servers")
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +37,7 @@ func decodeDeclaration(source string, root *sourceNode) (*Declaration, error) {
 	if d.Refs, err = toolRefsField(source, "refs", fields["refs"]); err != nil {
 		return nil, err
 	}
-	if d.Baseline, err = stringField(source, "baseline", fields["baseline"]); err != nil {
+	if d.Plugins, err = pluginsField(source, "plugins", fields["plugins"]); err != nil {
 		return nil, err
 	}
 	if d.Servers, err = mcpServersField(source, "mcp_servers", fields["mcp_servers"]); err != nil {
@@ -187,7 +187,7 @@ func decodeAgent(source, path string, n *sourceNode) (*AgentSpec, error) {
 	if a.Tools, err = toolRefsField(source, joinField(path, "tools"), fields["tools"]); err != nil {
 		return nil, err
 	}
-	if a.Plugins, err = stringSeqField(source, joinField(path, "plugins"), fields["plugins"]); err != nil {
+	if a.Plugins, err = pluginsField(source, joinField(path, "plugins"), fields["plugins"]); err != nil {
 		return nil, err
 	}
 	if a.TaskPolicy, err = stringField(source, joinField(path, "task_policy"), fields["task_policy"]); err != nil {

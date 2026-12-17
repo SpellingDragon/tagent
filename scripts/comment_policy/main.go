@@ -4,7 +4,6 @@
 //
 // - Length never decides compliance: content shape is the only judge.
 // - Rules are named in the output and documented on the matcher table below.
-// 规格: docs/comment-gate-tooling.md#ratchet-scope
 package main
 
 import (
@@ -429,7 +428,6 @@ func externalCoordRef(prose string) string {
 // beneath it.
 //
 // - The ratchet may not count any of them, and a query failing for any other reason is reported rather than swallowed.
-// 规格: docs/comment-gate-tooling.md#ratchet-scope
 func ignoredGoFiles(root string) map[string]bool {
 	out := map[string]bool{}
 	cmd := exec.Command("git", "-C", root, "ls-files", "-i", "-o", "--exclude-standard", "--", "*.go")
@@ -700,7 +698,7 @@ func checkDocForm(fset *token.FileSet, file *ast.File, path string, isTest bool)
 				for _, l := range lines {
 					if utf8.RuneCountInString(l) > testDocMaxLineRunes {
 						name(decl.Pos(), decl.Name.Name, "test-doc-line-too-long",
-							"test doc line exceeds the shape limit; split the intent into a bullet list or move the detail into docs/wiki")
+							"test doc line exceeds the shape limit; split the intent into a bullet list or move the detail into a long-lived document")
 						break
 					}
 				}

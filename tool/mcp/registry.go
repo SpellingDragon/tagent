@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
-	trpcmcp "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 )
 
 // ErrNameMissing and the other named failures of the live registry face each name the state they
@@ -257,33 +256,6 @@ func borrowServer(ctx context.Context, registry Registry, name string) (trpctool
 	return toolset, func() {}, true
 }
 
-// NativeConnector builds one native MCP tool set from its connection
-// declaration and brings its session up before the tool set is handed out: the
-// handshake and the tool listing run through the locked framework types the
-// connector returns, and nothing here implements the wire protocol. A session
-// that fails to come up is released before the failure is reported, so a
-// refused connection never leaks a client.
-type NativeConnector struct{}
-
-// NewNativeConnector returns the connector over the locked framework tool set.
-func NewNativeConnector() *NativeConnector {
-	return &NativeConnector{}
-}
-
-// Connect creates the native tool set described by config and initializes its
-// session. The transport spellings the configuration layer accepts are folded
-// onto the spellings the locked framework knows before the tool set is built:
-// the remote spellings collapse onto streamable while the framework's own
-// spellings pass through unchanged.
-func (c *NativeConnector) Connect(ctx context.Context, config trpcmcp.ConnectionConfig, opts ...trpcmcp.ToolSetOption) (*trpcmcp.ToolSet, error) {
-	config.Transport = normalizeTransport(config.Transport)
-	toolset := trpcmcp.NewMCPToolSet(config, opts...)
-	if err := toolset.Init(ctx); err != nil {
-		return nil, errors.Join(fmt.Errorf("mcp: connect to %s: %w", connectionTarget(config), err), toolset.Close())
-	}
-	return toolset, nil
-}
-
 // normalizeTransport folds the transport spellings the connection declaration
 // allows onto the ones the locked framework accepts.
 func normalizeTransport(transport string) string {
@@ -293,16 +265,4 @@ func normalizeTransport(transport string) string {
 	default:
 		return transport
 	}
-}
-
-// connectionTarget names the endpoint one connection declaration points at, for
-// a failure to name what it could not reach.
-func connectionTarget(config trpcmcp.ConnectionConfig) string {
-	if config.ServerURL != "" {
-		return fmt.Sprintf("%q", config.ServerURL)
-	}
-	if config.Command != "" {
-		return fmt.Sprintf("command %q", config.Command)
-	}
-	return config.Transport
 }

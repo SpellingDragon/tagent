@@ -8,43 +8,26 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
-// keyReadFixture wires one exact read over a table holding the facts a caller may
-// reach: the named keys are readable, so a shape that resolves to one of them is
-// served and a shape that resolves to nothing answers missing.
+// keyReadFixture wires one exact read over the single-layer facts holding the
+// keys a caller may reach: the named keys are readable, so a shape that
+// resolves to one of them is served and a shape that resolves to nothing
+// answers missing.
 func keyReadFixture(t *testing.T, keys ...event.EventID) *getTool {
 	t.Helper()
-	ctx := context.Background()
-	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
-	if err != nil {
-		t.Fatalf("open the memory tier: %v", err)
-	}
-	t.Cleanup(func() { tier.Segments.Close() })
-	originals := tier.Originals
-	scoped, ok := originals.(ledger.ScopedOriginalStore)
-	if !ok {
-		t.Fatalf("the memory tier holds %T, want the scoped original read face", originals)
-	}
-	events := map[event.EventID]memory.EventReference{}
-	refs := map[event.EventID]ledger.OriginalRef{}
-	partition := memory.PartitionIDFromName("agent-a")
-	for _, key := range keys {
-		ref := ledger.OriginalRef{Key: key, Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
-		if err := originals.Put(ctx, ref, []byte("the stored text of "+string(key)+"\n")); err != nil {
-			t.Fatalf("commit the original of %s: %v", key, err)
-		}
-		refs[key] = ref
-		events[key] = memory.EventReference{Key: key, PartitionID: partition, Type: event.TypeActionCommand, Summary: "call"}
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	facts := newRecallTestFacts()
+	for i, key := range keys {
+		facts.add(t, addr, key, event.TypeActionCommand, at.Add(time.Duration(i)*time.Second), "call", "the stored text of "+string(key)+"\n")
 	}
 	return &getTool{base: newBase(Reads{
-		Table:     tableStub{events: events, refs: refs},
-		Originals: scoped,
-		Trace:     traceStub{},
+		Facts: facts,
+		Trace: traceStub{},
 	}, []string{"agent-a"})}
 }
 

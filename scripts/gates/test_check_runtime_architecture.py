@@ -202,10 +202,10 @@ class PolicyTest(unittest.TestCase):
 
     def test_root_must_list_every_package(self):
         policy = copy.deepcopy(self.policy)
-        policy["edges"][0]["allow"] = [p for p in policy["edges"][0]["allow"] if p != "features/evolution"]
+        policy["edges"][0]["allow"] = [p for p in policy["edges"][0]["allow"] if p != "features/evolution/governance"]
         code, out, _ = self.check_policy(policy)
         self.assertNotEqual(code, 0)
-        self.assertIn("does not list package 'features/evolution'", out)
+        self.assertIn("does not list package 'features/evolution/governance'", out)
 
     def test_self_allowed_is_rejected(self):
         policy = copy.deepcopy(self.policy)
@@ -243,11 +243,10 @@ class PolicyTest(unittest.TestCase):
         edges = {edge["from"]: edge for edge in self.policy["edges"]}
         self.assertNotIn("memory/replica", edges)
 
-    def test_real_golden_storage_tiers_are_optional(self):
-        by_pattern = {entry["pattern"]: entry for entry in self.policy["packages"]}
+    def test_real_golden_retired_storage_tiers_are_removed(self):
+        pats = patterns(self.policy)
         for tier in ("memory/localfile", "memory/rustviking"):
-            self.assertIn(tier, by_pattern)
-            self.assertFalse(by_pattern[tier]["required"])
+            self.assertNotIn(tier, pats)
 
     def test_real_golden_query_projection_is_optional_registered_edge(self):
         by_pattern = {entry["pattern"]: entry for entry in self.policy["packages"]}
@@ -271,11 +270,11 @@ class PolicyTest(unittest.TestCase):
     def test_real_golden_event_ownership_is_frozen(self):
         table = self.policy["event_ownership"]
         owners = {owner["id"]: owner for owner in table["owners"]}
-        for owner in ("runtime/task", "runtime/state", "runtime/agent", "facts", "host"):
+        for owner in ("runtime/task", "runtime/state", "runtime/agent", "host"):
             self.assertIn(owner, owners)
         symbols = {symbol["id"]: symbol for symbol in table["symbols"]}
         for symbol in ("notice.issue", "mailbox.accept-notice", "mailbox.claim",
-                       "mailbox.consume", "host.deliver"):
+                       "mailbox.consume", "host.deliver-task-notice"):
             self.assertIn(symbol, symbols)
         allowed_somewhere = set()
         for owner in owners.values():
@@ -313,7 +312,7 @@ class PolicyTest(unittest.TestCase):
         policy["event_ownership"]["owners"].append({
             "id": "shadow",
             "packages": [self.root_pkg],
-            "allowed": ["host.deliver"],
+            "allowed": ["host.trigger-delivery"],
             "forbidden": [],
             "reason": "a package-wide claim beside file-scoped owners",
         })
@@ -325,7 +324,7 @@ class PolicyTest(unittest.TestCase):
         policy = copy.deepcopy(self.policy)
         host = next(owner for owner in policy["event_ownership"]["owners"]
                     if owner["id"] == "host")
-        host["files"][0] = "host*.go"
+        host["files"] = ["host*.go"]
         code, out, _ = self.check_policy(policy)
         self.assertNotEqual(code, 0)
         self.assertIn("exact *.go base name", out)
@@ -445,20 +444,20 @@ class ImplementationTest(unittest.TestCase):
     def test_unknown_package_is_rejected(self):
         text = go_list_stream(self.policy, extra_imports=None)
         extra = json.dumps({
-            "ImportPath": MODULE + "/state/reload",
+            "ImportPath": MODULE + "/state/unknown",
             "Name": "reload",
-            "Dir": "/fake/state/reload",
+            "Dir": "/fake/state/unknown",
             "Module": {"Path": MODULE},
             "Imports": [],
         })
         code, out, _ = self.run_impl(text + "\n" + extra)
         self.assertNotEqual(code, 0)
-        self.assertIn("unknown first-party package 'state/reload'", out)
+        self.assertIn("unknown first-party package 'state/unknown'", out)
 
     def test_missing_required_package_is_rejected(self):
-        code, out, _ = self.run_impl(go_list_stream(self.policy, omit=("features/evolution",)))
+        code, out, _ = self.run_impl(go_list_stream(self.policy, omit=("features/evolution/governance",)))
         self.assertNotEqual(code, 0)
-        self.assertIn("required planned package 'features/evolution' is not implemented", out)
+        self.assertIn("required planned package 'features/evolution/governance' is not implemented", out)
 
     def test_edge_violation_is_rejected(self):
         text = go_list_stream(self.policy, extra_imports={

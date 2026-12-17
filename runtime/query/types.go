@@ -1,7 +1,7 @@
 // Package query is the runtime's read-only inspection projection: it carries the
 // bounded, immutable view through which an already committed runtime state is
-// listed, described and followed across agents, sessions, invocations, tasks,
-// notices and resource leases.
+// listed, described and followed across agents, sessions, invocations, tasks
+// and notices.
 //
 // The projection is never a second source of truth and never grants
 // authorization of its own: it reads the facts the state, task, memory and plugin
@@ -15,7 +15,6 @@ import (
 	"errors"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
@@ -70,8 +69,6 @@ const (
 	ObjectTask ObjectKind = "task"
 	// ObjectNotice is a notice object.
 	ObjectNotice ObjectKind = "notice"
-	// ObjectLease is a resource lease object.
-	ObjectLease ObjectKind = "lease"
 	// ObjectAttention is an attention object: one question the owners still
 	// hold as a question at read time, read through the attention read face
 	// beside the three readings of the port.
@@ -87,7 +84,7 @@ const (
 // references name one object by that identity, never by struct equality:
 //   - two references name the same object when Kind and the identity fields of that kind match
 //   - an agent is named by Address.AgentID, a session by Address and InstanceID
-//   - an invocation is named by InvocationID, a task by TaskID, a lease by Lease.Kind and Lease.Key
+//   - an invocation is named by InvocationID, a task by TaskID
 //   - a notice is named by the TaskID, Round, Kind and Seq of Notice
 //   - an attention is named by the Kind, Target and Lineage of Attention; the validity it was filed under is content beside that identity
 //   - every other field of a reference is content beside that identity and takes no part in equality
@@ -110,8 +107,6 @@ type ObjectRef struct {
 	TaskID event.TaskID
 	// Notice names a notice object; it is empty for another kind.
 	Notice task.Notice
-	// Lease names a resource lease object; it is empty for another kind.
-	Lease state.LeaseRef
 	// attention names an attention object in the typed form its owner already
 	// answers in: the kind it was asked under, the target it was put to, the
 	// lineage it came from and the validity it was filed under. It is empty for

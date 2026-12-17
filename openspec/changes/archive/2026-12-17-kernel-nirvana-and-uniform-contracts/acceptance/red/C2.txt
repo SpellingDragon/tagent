@@ -1,0 +1,38 @@
+=== RUN   TestADR0007HotReloadColumnPurgedAndBindingsImmutable
+    static_bindings_anchor_test.go:49: retired hot reload file runtime/state/genregistry.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file runtime/state/publish.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file runtime/state/retire.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file runtime/state/lease.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file runtime/state/baseline.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file features/rl/lease_model.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file features/rl/lease_observer.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file features/rl/replacement.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file tool/exec/tmux_generation.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file api/event/config_change.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file api/event/model_replacement.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file assembly/host_reload.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file assembly/commit.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file assembly/prepare.go still exists
+    static_bindings_anchor_test.go:49: retired hot reload file examples/wechat-bot/config_watch.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/activation.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/criteria.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/gate.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/judge.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/policy.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/posterior.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/posterior_test.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/structural.go still exists
+    static_bindings_anchor_test.go:56: retired root package file features/evolution/structural_test.go still exists
+--- FAIL: TestADR0007HotReloadColumnPurgedAndBindingsImmutable (0.00s)
+=== RUN   TestStaticBindingsRefuseUnknownAgentAndNilEntry
+    static_bindings_anchor_test.go:71: runtime/state/binding.go still declares hot reload symbol "type StatePlan"
+    static_bindings_anchor_test.go:71: runtime/state/binding.go still declares hot reload symbol "type OrgPlan"
+    static_bindings_anchor_test.go:71: runtime/state/binding.go still declares hot reload symbol "type LeaseRef"
+    static_bindings_anchor_test.go:71: runtime/state/binding.go still declares hot reload symbol "type BindingHandle"
+    static_bindings_anchor_test.go:71: runtime/state/binding.go still declares hot reload symbol "type BindingRef"
+    static_bindings_anchor_test.go:71: runtime/state/binding.go still declares hot reload symbol "type Publication"
+    static_bindings_anchor_test.go:75: runtime/state/binding.go does not declare the static NewBindings constructor
+--- FAIL: TestStaticBindingsRefuseUnknownAgentAndNilEntry (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/runtime/state	0.485s
+FAIL

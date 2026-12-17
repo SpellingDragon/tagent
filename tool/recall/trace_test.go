@@ -6,36 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
-
-// traceChainTable answers one fixed chain and names every key it was asked for,
-// so the walk's reads are countable.
-type traceChainTable struct {
-	events map[event.EventID]memory.EventReference
-	reads  []event.EventID
-}
-
-// QueryEvents refuses an enumeration: a causal walk reads its chain by identity,
-// so a match set is a cost this walk never pays.
-func (c *traceChainTable) QueryEvents(context.Context, memory.QueryOptions) ([]memory.EventReference, error) {
-	return nil, errors.New("the causal walk asked for a match set")
-}
-
-// Event answers the fixed reference of one key and names it.
-func (c *traceChainTable) Event(key event.EventID) (memory.EventReference, bool) {
-	c.reads = append(c.reads, key)
-	reference, held := c.events[key]
-	return reference, held
-}
-
-// Reference answers no original: the walk answers items and never text.
-func (c *traceChainTable) Reference(event.EventID) (ledger.OriginalRef, bool) {
-	return ledger.OriginalRef{}, false
-}
 
 // traceChainParents answers the parent links of one fixed chain and names every
 // key it was asked for.
@@ -58,29 +33,37 @@ func (t traceErrorParents) GetParent(event.EventID) (event.EventID, error) {
 	return "", t.err
 }
 
+// traceFacts builds the single-layer facts holding the chain items under one
+// authorized partition.
+func traceFacts(t *testing.T, keys []event.EventID) *recallTestFacts {
+	t.Helper()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	facts := newRecallTestFacts()
+	for i, key := range keys {
+		facts.add(t, addr, key, event.TypeExternalInput, at.Add(time.Duration(i)*time.Second), "ask", "the text of "+string(key))
+	}
+	return facts
+}
+
 // TestTraceKeepsEventChainFailuresNamed pins failures from an unreadable starting or parent event reaching the caller by name.
 func TestTraceKeepsEventChainFailuresNamed(t *testing.T) {
-	items := map[event.EventID]memory.EventReference{
-		"chain-2": {Key: "chain-2", PartitionID: memory.PartitionIDFromName("agent-a")},
-	}
-	for _, failure := range []error{ledger.ErrArchiveMissing, ledger.ErrArchiveCorrupt, errors.New("chain read failed")} {
+	for _, failure := range []error{durable.ErrArchiveCorrupt, errors.New("chain read failed")} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			t.Run("starting event", func(t *testing.T) {
-				tool := &traceTool{base: newBase(Reads{
-					Table: tableStub{failures: map[event.EventID]error{"absent-start": failure}},
-					Trace: &traceChainParents{},
-				}, []string{"agent-a"})}
+				facts := traceFacts(t, []event.EventID{"chain-2"})
+				facts.failGetOn("absent-start", failure)
+				tool := &traceTool{base: newBase(Reads{Facts: facts, Trace: &traceChainParents{}}, []string{"agent-a"})}
 				answered, err := tool.Call(context.Background(), []byte(`{"key":"absent-start"}`))
 				if !errors.Is(err, failure) || answered != nil {
 					t.Fatalf("the archive-failed start answered (%v, %v), want the named failure", answered, err)
 				}
 			})
 			t.Run("parent event", func(t *testing.T) {
+				facts := traceFacts(t, []event.EventID{"chain-2"})
+				facts.failGetOn("absent-parent", failure)
 				tool := &traceTool{base: newBase(Reads{
-					Table: tableStub{
-						events:   items,
-						failures: map[event.EventID]error{"absent-parent": failure},
-					},
+					Facts: facts,
 					Trace: &traceChainParents{parent: map[event.EventID]event.EventID{"chain-2": "absent-parent"}},
 				}, []string{"agent-a"})}
 				answered, err := tool.Call(context.Background(), []byte(`{"key":"chain-2"}`))
@@ -94,21 +77,15 @@ func TestTraceKeepsEventChainFailuresNamed(t *testing.T) {
 
 // TestTraceKeepsArchiveFailuresNamed pins archive faults staying named and ordinary chain stops keeping their reasons.
 func TestTraceKeepsArchiveFailuresNamed(t *testing.T) {
-	items := map[event.EventID]memory.EventReference{
-		"chain-2": {Key: "chain-2", PartitionID: memory.PartitionIDFromName("agent-a")},
-	}
-	for _, failure := range []error{ledger.ErrArchiveMissing, ledger.ErrArchiveCorrupt} {
-		t.Run(failure.Error(), func(t *testing.T) {
-			tool := &traceTool{base: newBase(Reads{Table: &traceChainTable{events: items}, Trace: traceErrorParents{err: failure}}, []string{"agent-a"})}
-			answered, err := tool.Call(context.Background(), []byte(`{"key":"chain-2"}`))
-			if !errors.Is(err, failure) || answered != nil {
-				t.Fatalf("the archive-failed trace answered (%v, %v), want the named failure", answered, err)
-			}
-		})
+	facts := traceFacts(t, []event.EventID{"chain-2"})
+	tool := &traceTool{base: newBase(Reads{Facts: facts, Trace: traceErrorParents{err: durable.ErrArchiveCorrupt}}, []string{"agent-a"})}
+	answered, err := tool.Call(context.Background(), []byte(`{"key":"chain-2"}`))
+	if !errors.Is(err, durable.ErrArchiveCorrupt) || answered != nil {
+		t.Fatalf("the archive-failed trace answered (%v, %v), want the named failure", answered, err)
 	}
 	relation := errors.New("relation read failed")
-	tool := &traceTool{base: newBase(Reads{Table: &traceChainTable{events: items}, Trace: traceErrorParents{err: relation}}, []string{"agent-a"})}
-	answered, err := tool.Call(context.Background(), []byte(`{"key":"chain-2"}`))
+	tool = &traceTool{base: newBase(Reads{Facts: facts, Trace: traceErrorParents{err: relation}}, []string{"agent-a"})}
+	answered, err = tool.Call(context.Background(), []byte(`{"key":"chain-2"}`))
 	if err != nil {
 		t.Fatalf("the ordinary relation failure returned an error: %v", err)
 	}
@@ -120,7 +97,7 @@ func TestTraceKeepsArchiveFailuresNamed(t *testing.T) {
 		t.Fatalf("the ordinary relation failure answered %+v, want reason %q", answer, reasonRelationError)
 	}
 	missing := &traceTool{base: newBase(Reads{
-		Table: &traceChainTable{events: items},
+		Facts: facts,
 		Trace: &traceChainParents{parent: map[event.EventID]event.EventID{"chain-2": "absent-parent"}},
 	}, []string{"agent-a"})}
 	answered, err = missing.Call(context.Background(), []byte(`{"key":"chain-2"}`))
@@ -136,26 +113,23 @@ func TestTraceKeepsArchiveFailuresNamed(t *testing.T) {
 }
 
 // TestTraceOfDepthDPaysDLocalLookupsNotDHistoryWalks pins what one causal walk pays.
-//   - a chain of twelve facts answers twelve table lookups and twelve parent lookups, one of each per fact the answer carries
-//   - negative: a step that read the chain instead of its own fact answers more lookups than the depth, and the count names both beside the depth
-//   - the keys either face was asked for are the chain's alone, so no step enumerates the history the chain stands in
+//   - a chain of twelve facts answers twelve facts and twelve parent lookups, one identity lookup per fact the answer carries
+//   - the walk reads the chain by identity alone and never enumerates the history around it
+//   - the keys either face was asked for are the chain's alone
 func TestTraceOfDepthDPaysDLocalLookupsNotDHistoryWalks(t *testing.T) {
 	const depth = 12
 	chain := make([]event.EventID, 0, depth)
-	items := map[event.EventID]memory.EventReference{}
 	parents := map[event.EventID]event.EventID{}
-	partition := memory.PartitionIDFromName("agent-a")
 	for at := 1; at <= depth; at++ {
 		key := event.EventID(fmt.Sprintf("chain-%d", at))
 		chain = append(chain, key)
-		items[key] = memory.EventReference{Key: key, PartitionID: partition, Type: event.TypeExternalInput, Summary: "ask", Timestamp: int64(at)}
 		if at > 1 {
 			parents[key] = chain[at-2]
 		}
 	}
-	table := &traceChainTable{events: items}
+	facts := traceFacts(t, chain)
 	trace := &traceChainParents{parent: parents}
-	tool := &traceTool{base: newBase(Reads{Table: table, Trace: trace}, []string{"agent-a"})}
+	tool := &traceTool{base: newBase(Reads{Facts: facts, Trace: trace}, []string{"agent-a"})}
 	encoded, err := tool.Call(context.Background(), []byte(fmt.Sprintf(`{"key":%q,"max_steps":50}`, chain[depth-1])))
 	if err != nil {
 		t.Fatalf("walk the chain of %d facts: %v", depth, err)
@@ -168,16 +142,30 @@ func TestTraceOfDepthDPaysDLocalLookupsNotDHistoryWalks(t *testing.T) {
 		t.Fatalf("the walk answered count=%d items=%d complete=%v, want the %d facts of the chain up to its root",
 			answer.Count, len(answer.Items), answer.Complete, depth)
 	}
-	if len(trace.reads) != depth || len(table.reads) != depth {
-		t.Fatalf("the walk of depth %d paid %d parent lookups and %d event lookups, want one of each per fact: a step that read the chain pays a walk of the history for every fact it answers",
-			depth, len(trace.reads), len(table.reads))
+	if len(trace.reads) != depth {
+		t.Fatalf("the walk of depth %d paid %d parent lookups, want one per fact it answers", depth, len(trace.reads))
+	}
+	if facts.scans() != 0 {
+		t.Fatalf("the walk enumerated the history with %d Scan reads, want 0: it reads its chain by identity", facts.scans())
+	}
+	for _, key := range chain {
+		if got := facts.gets(key); got != 1 {
+			t.Fatalf("the walk paid %d identity lookups of %s, want one for the fact it answers", got, key)
+		}
 	}
 	named := map[event.EventID]bool{}
-	for _, key := range append(append([]event.EventID{}, trace.reads...), table.reads...) {
+	for _, key := range append(append([]event.EventID{}, trace.reads...), chain...) {
 		named[key] = true
 	}
 	for key := range named {
-		if _, onChain := items[key]; !onChain {
+		found := false
+		for _, onChain := range chain {
+			if onChain == key {
+				found = true
+				break
+			}
+		}
+		if !found {
 			t.Fatalf("the walk read %s, which stands outside the chain: the walk costs the chain it follows and never the history around it", key)
 		}
 	}

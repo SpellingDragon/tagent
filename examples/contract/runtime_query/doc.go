@@ -1,4 +1,2 @@
-// Package runtimequeryexample holds the canonical example of every read face the runtime
-// inventory gathers through: one file per interface, each a minimal implementation beside
-// the Example function that drives it through its real caller.
+// Package runtimequeryexample holds the canonical example of the bounded runtime inventory projection.
 package runtimequeryexample

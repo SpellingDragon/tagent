@@ -17,7 +17,7 @@
 # not a register.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 if [ ! -f go.mod ]; then
   echo "check_dependency_debt.sh: no go.mod here ($(pwd)) — run from the repository root" >&2
@@ -50,16 +50,15 @@ while IFS= read -r hit; do
   case "$directive" in
     *trpc.group/trpc-go/trpc-agent-go*)
       cat <<'REGISTER'
-    pinned: the fork tag v1.11.2-tagent.1 = upstream v1.11.2 + the 4
-      stream-close-contract commits (close event streams only after the producer
-      is done). The tag is published, so a fresh clone builds from the proxy.
+    pinned: the fork tag v1.11.2-tagent.3 = upstream v1.11.2 + stream-close
+      contract commits (close event streams only after the producer is done).
+      The tag is published, so a fresh clone builds from the Go module proxy.
     why: those commits reach no official tag yet; upstream PR #2637 carries them.
     retire when: #2637 is merged and an official tag carries the same commit set.
     then: go mod edit -dropreplace=trpc.group/trpc-go/trpc-agent-go
           go get trpc.group/trpc-go/trpc-agent-go@<official tag>
           go mod tidy && go mod verify
-          re-run short tests, the race gate, lint, openspec spec hygiene and the
-          bot module build, then note the removal in CHANGELOG.md (Unreleased).
+          re-run bash scripts/preflight.sh across all three Go modules.
 REGISTER
       ;;
     *)

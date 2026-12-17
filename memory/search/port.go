@@ -15,6 +15,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
@@ -85,9 +86,15 @@ type Query struct {
 	// first page, and a cursor is only ever carried forward from a Result, never
 	// constructed or guessed.
 	Cursor Cursor
-	// Partitions is the authorized partition set this query may read. An empty
-	// set authorizes nothing and is never read as every partition.
+	// Partitions is the authorized partition set this query may read, named by
+	// the stable partition names of the memory side. An empty set authorizes
+	// nothing and is never read as every partition.
 	Partitions []string
+	// Scopes is the exact durable scope set this query may read beside the
+	// named partitions. Both authorization fields form one union: an empty union
+	// authorizes no scope at all, a scope failing its own validation is refused
+	// by name, and the framework scope is read only when it is named here.
+	Scopes []durable.Scope
 	// Types restricts the query to the given frozen event types; it is empty
 	// when no type restriction applies.
 	Types []string
@@ -104,12 +111,18 @@ type Query struct {
 }
 
 // Validate returns the named refusal that rejects this query before it runs,
-// or nil when the query may run. The only refusal today is a query whose Text
-// is empty: retrieval runs for content, and an empty Text is refused by name
-// rather than degraded into a filter-only listing.
+// or nil when the query may run. A query whose Text is empty is refused by
+// name: retrieval runs for content, and an empty Text is refused rather than
+// degraded into a filter-only listing. A scope carried in Scopes that fails its
+// own validation is likewise refused by name instead of being dropped.
 func (q Query) Validate() error {
 	if q.Text == "" {
 		return ErrQueryTextMissing
+	}
+	for _, scope := range q.Scopes {
+		if err := scope.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

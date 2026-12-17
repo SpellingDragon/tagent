@@ -1,0 +1,3 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+factOffsetHeaderIndex	所属 Scope 磁盘 active.log 与 history.log 中已确认完整帧的紧凑帧头	Close	OpenTier	memory/ledger/config.go
+scanResistantVectorCache	单层 FactStore 中存活事件的 ID、文本 SHA-256 摘要与容量上限预算	pruneWithdrawnVectors	Search	memory/search/store_searcher.go

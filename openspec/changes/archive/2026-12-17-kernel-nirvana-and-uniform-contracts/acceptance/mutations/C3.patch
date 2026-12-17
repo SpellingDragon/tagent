@@ -1,0 +1,11 @@
+--- a/api/plugin/verdict.go
++++ b/api/plugin/verdict.go
+@@ -42,7 +42,7 @@
+ }
+ 
+ // IsAllow reports whether the verdict lets the pass continue.
+-func (v Verdict) IsAllow() bool { return v.Kind == VerdictAllow }
++func (v Verdict) IsAllow() bool { return v.Kind != VerdictHold && v.Kind != VerdictDeny }
+ 
+ // IsBlocking reports whether the verdict stops the pass: every kind other than
+ // VerdictAllow blocks, so an empty or unknown kind fails closed.

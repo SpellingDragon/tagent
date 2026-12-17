@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -227,24 +226,11 @@ func finalRoundBoundsInvocation(agent event.AgentID, decision string) Invocation
 func finalRoundBoundsLoop(t *testing.T, m model.Model) (*Loop, *invariantLoopHistory) {
 	t.Helper()
 	ids := []event.AgentID{"agent-a", "agent-b", "agent-c"}
-	declaration := &config.Declaration{Entry: "agent-a", Agents: make([]config.AgentSpec, 0, len(ids))}
 	held := make(map[event.AgentID]state.AgentBinding, len(ids))
 	for _, id := range ids {
-		declaration.Agents = append(declaration.Agents, config.AgentSpec{ID: string(id)})
 		held[id] = state.AgentBinding{Model: m, PromptSource: state.PromptSource{Version: "v1"}}
 	}
-	plan, err := state.NewStatePlan(
-		state.OrgPlan{Declaration: declaration, Fingerprint: "fp-bounds"},
-		held,
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("build the binding plan of the per-agent closing-round loop: %v", err)
-	}
-	bindings := state.NewBindings()
-	if err := bindings.Hold(plan); err != nil {
-		t.Fatalf("hold the binding generation of the per-agent closing-round loop: %v", err)
-	}
+	bindings := testBindings(t, held)
 	loop := NewLoop(bindings, state.NewOccupancy(), "instance-a", nil)
 	history := newInvariantLoopHistory()
 	loop.SetHistory(history)
@@ -375,21 +361,9 @@ func closingRoundInvocation() Invocation {
 // the closing-round marks.
 func closingRoundLoop(t *testing.T, m model.Model) (*Loop, *invariantLoopHistory, *closingRoundMarks) {
 	t.Helper()
-	declaration := &config.Declaration{Entry: "agent-a", Agents: []config.AgentSpec{{ID: "agent-a"}}}
-	plan, err := state.NewStatePlan(
-		state.OrgPlan{Declaration: declaration, Fingerprint: "fp-a"},
-		map[event.AgentID]state.AgentBinding{
-			"agent-a": {Model: m, PromptSource: state.PromptSource{Version: "v1"}},
-		},
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("build the binding plan of the closing-round loop: %v", err)
-	}
-	bindings := state.NewBindings()
-	if err := bindings.Hold(plan); err != nil {
-		t.Fatalf("hold the binding generation of the closing-round loop: %v", err)
-	}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: m, PromptSource: state.PromptSource{Version: "v1"}},
+	})
 	loop := NewLoop(bindings, state.NewOccupancy(), "instance-a", nil)
 	history := newInvariantLoopHistory()
 	marks := &closingRoundMarks{}

@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -466,23 +465,30 @@ func (c *invariantLoopCapture) admissions() []invariantLoopAdmission {
 // invariantLoop returns one loop over one held generation and one empty occupancy ledger.
 func invariantLoop(t *testing.T, serving model.Model) (*Loop, *state.Bindings, *state.Occupancy) {
 	t.Helper()
-	declaration := &config.Declaration{Entry: "agent-a", Agents: []config.AgentSpec{{ID: "agent-a"}}}
-	plan, err := state.NewStatePlan(
-		state.OrgPlan{Declaration: declaration, Fingerprint: "fp-a"},
-		map[event.AgentID]state.AgentBinding{
-			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
-		},
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("build the binding plan of the loop: %v", err)
-	}
-	bindings := state.NewBindings()
-	if err := bindings.Hold(plan); err != nil {
-		t.Fatalf("hold the binding generation of the loop: %v", err)
-	}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
 	slots := state.NewOccupancy()
 	return NewLoop(bindings, slots, "instance-a", nil), bindings, slots
+}
+
+// testBindings builds a static binding table for the agent tests.
+func testBindings(t *testing.T, entries map[event.AgentID]state.AgentBinding) *state.Bindings {
+	t.Helper()
+	bindings, err := state.NewBindings(entries)
+	if err != nil {
+		t.Fatalf("build bindings: %v", err)
+	}
+	return bindings
+}
+
+// placeholderBindings returns a non-empty binding table for tests that always
+// carry an explicit delegated binding.
+func placeholderBindings(t *testing.T) *state.Bindings {
+	t.Helper()
+	return testBindings(t, map[event.AgentID]state.AgentBinding{
+		"placeholder": {Model: newInvariantLoopModel("", nil)},
+	})
 }
 
 // invariantAwait waits for one expected state to arrive before a bounded deadline.
@@ -1417,7 +1423,7 @@ func TestStopResidentsAllowsWakeFromConsumerTool(t *testing.T) {
 	script := newClosingRoundScript(closingRoundStep{calls: []model.ToolCall{
 		closingRoundCall("call-wake-from-consumer", wakeFromConsumerToolName),
 	}})
-	loop := NewLoop(state.NewBindings(), state.NewOccupancy(), "instance-wake", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-wake", nil)
 	history := newInvariantLoopHistory()
 	loop.SetHistory(history)
 	var mu sync.Mutex
@@ -1482,7 +1488,7 @@ func TestStoppedSetRejectsSubmitBeforeExistingInstanceJoin(t *testing.T) {
 	script := newClosingRoundScript(closingRoundStep{calls: []model.ToolCall{
 		closingRoundCall("call-stopped-existing", wakeFromConsumerToolName),
 	}})
-	loop := NewLoop(state.NewBindings(), state.NewOccupancy(), "instance-stopped-existing", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-stopped-existing", nil)
 	history := newInvariantLoopHistory()
 	loop.SetHistory(history)
 	var mu sync.Mutex
@@ -1539,17 +1545,17 @@ func TestStoppedSetRejectsSubmitBeforeExistingInstanceJoin(t *testing.T) {
 	case <-time.After(backflowNestedBudget):
 		secondErr = errors.New("the second Submit did not return")
 	}
-	close(tool.hold)
-	select {
-	case <-stopped:
-	case <-time.After(backflowNestedWindow):
-		t.Fatal("StopResidents did not finish after releasing the existing Consumer")
-	}
 	if !errors.Is(secondErr, ErrDelegatedInstanceUnavailable) {
 		t.Fatalf("Submit beside stopped existing Consumer returned %v, want ErrDelegatedInstanceUnavailable", secondErr)
 	}
 	if after := len(history.SessionFacts(backflowNestedSite)); after != before {
 		t.Fatalf("facts after the refused Submit = %d, want the unchanged %d", after, before)
+	}
+	close(tool.hold)
+	select {
+	case <-stopped:
+	case <-time.After(backflowNestedWindow):
+		t.Fatal("StopResidents did not finish after releasing the existing Consumer")
 	}
 }
 
@@ -1600,7 +1606,7 @@ func (t *backflowNestedCallTool) Call(ctx context.Context, _ []byte) (any, error
 // the assembled runtime in.
 func newBackflowNestedLoop(t *testing.T, m model.Model, tool *backflowNestedCallTool) (*Loop, *invariantLoopHistory) {
 	t.Helper()
-	loop := NewLoop(state.NewBindings(), state.NewOccupancy(), "instance-a", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-a", nil)
 	history := newInvariantLoopHistory()
 	var mu sync.Mutex
 	seq := 0

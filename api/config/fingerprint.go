@@ -11,10 +11,9 @@ import (
 // Fingerprint returns the canonical organization fingerprint of d: a stable
 // string derived solely from the declaration surface, namely the entry agent,
 // the declared agent graph with its model selection, prompt sources and tool
-// declarations, the organization references and the version baseline. Live
-// objects (model handles, tool instances, connections, locks and generation
-// numbers) never contribute to the fingerprint, so reloading equivalent content
-// yields the same fingerprint.
+// declarations together with the organization references. Live objects (model
+// handles, tool instances, connections and locks) contribute nothing to the
+// fingerprint.
 //
 // The fingerprint is the SHA-256 of the canonical JSON encoding of the
 // declaration with defaults applied: omitted collections encode as empty ones,
@@ -33,11 +32,20 @@ func Fingerprint(d Declaration) (string, error) {
 
 // canonicalDeclaration is the declaration surface in canonical field order.
 type canonicalDeclaration struct {
-	Entry    string                        `json:"entry"`
-	Agents   []canonicalAgent              `json:"agents"`
-	Refs     []canonicalToolRef            `json:"refs"`
-	Baseline string                        `json:"baseline"`
-	Servers  map[string]canonicalMCPServer `json:"mcp_servers,omitempty"`
+	Entry   string                        `json:"entry"`
+	Agents  []canonicalAgent              `json:"agents"`
+	Refs    []canonicalToolRef            `json:"refs"`
+	Plugins []canonicalPluginMount        `json:"plugins,omitempty"`
+	Servers map[string]canonicalMCPServer `json:"mcp_servers,omitempty"`
+}
+
+// canonicalPluginMount is one plugin mount in canonical field order: the bare
+// name form and the parameterized mapping form of one plugin normalize onto
+// the same entry.
+type canonicalPluginMount struct {
+	Name     string         `json:"name"`
+	Disabled bool           `json:"disabled,omitempty"`
+	With     map[string]any `json:"with,omitempty"`
 }
 
 // canonicalMCPServer is one declared MCP server in canonical field order.
@@ -49,22 +57,22 @@ type canonicalMCPServer struct {
 
 // canonicalAgentCore is the core of one agent spec in canonical field order.
 type canonicalAgentCore struct {
-	ID         string               `json:"id"`
-	ParentID   string               `json:"parent_id"`
-	Model      string               `json:"model"`
-	Tools      []canonicalToolRef   `json:"tools"`
-	Plugins    []string             `json:"plugins"`
-	TaskPolicy string               `json:"task_policy"`
-	Files      []canonicalFileRef   `json:"files"`
-	FinalRound *canonicalFinalRound `json:"final_round,omitempty"`
+	ID         string                 `json:"id"`
+	ParentID   string                 `json:"parent_id"`
+	Model      string                 `json:"model"`
+	Tools      []canonicalToolRef     `json:"tools"`
+	Plugins    []canonicalPluginMount `json:"plugins"`
+	TaskPolicy string                 `json:"task_policy"`
+	Files      []canonicalFileRef     `json:"files"`
+	FinalRound *canonicalFinalRound   `json:"final_round,omitempty"`
 	// CompressThreshold and KeepRecentTasks are the fold settings of the agent:
 	// an agent that declares neither carries no entry of its own, so its
 	// canonical form names no fold setting and its fingerprint stays stable.
 	CompressThreshold float64 `json:"compress_threshold,omitempty"`
 	KeepRecentTasks   int     `json:"keep_recent_tasks,omitempty"`
 	// ContextWindow is the session context size the agent declares. It encodes
-	// even at zero, so a declaration's capacity is visible in the one fingerprint
-	// that decides whether a reload republishes.
+	// even at zero, so a declaration's capacity is visible in the canonical
+	// declaration surface.
 	ContextWindow int `json:"context_window"`
 	// Temperature, ThinkingEnabled, ReasoningEffort and MaxTokens are the request
 	// sampling and output limit the agent declares beside MaxToolIterations, the
@@ -175,11 +183,11 @@ type canonicalFileRef struct {
 // canonicalOf maps a normalized declaration onto its canonical form.
 func canonicalOf(d *Declaration) canonicalDeclaration {
 	return canonicalDeclaration{
-		Entry:    d.Entry,
-		Agents:   canonicalAgents(d.Agents),
-		Refs:     canonicalToolRefs(d.Refs),
-		Baseline: d.Baseline,
-		Servers:  canonicalMCPServers(d.Servers),
+		Entry:   d.Entry,
+		Agents:  canonicalAgents(d.Agents),
+		Refs:    canonicalToolRefs(d.Refs),
+		Plugins: canonicalPluginMounts(d.Plugins),
+		Servers: canonicalMCPServers(d.Servers),
 	}
 }
 
@@ -195,7 +203,7 @@ func canonicalAgents(in []AgentSpec) []canonicalAgent {
 				ParentID:          a.ParentID,
 				Model:             a.Model,
 				Tools:             canonicalToolRefs(a.Tools),
-				Plugins:           canonicalStrings(a.Plugins),
+				Plugins:           canonicalPluginMounts(a.Plugins),
 				TaskPolicy:        a.TaskPolicy,
 				Files:             canonicalFileRefs(a.Files),
 				FinalRound:        canonicalFinalRoundOf(a.FinalRound),
@@ -391,6 +399,16 @@ func canonicalFileRefs(in []FileRef) []canonicalFileRef {
 func canonicalStrings(in []string) []string {
 	out := make([]string, 0, len(in))
 	out = append(out, in...)
+	return out
+}
+
+// canonicalPluginMounts maps plugin mounts onto canonical forms, preserving the
+// declared order. Empty with parameters normalize onto no with entry.
+func canonicalPluginMounts(in []PluginMount) []canonicalPluginMount {
+	out := make([]canonicalPluginMount, 0, len(in))
+	for _, m := range in {
+		out = append(out, canonicalPluginMount{Name: m.Name, Disabled: m.Disabled, With: cloneRawMap(m.With)})
+	}
 	return out
 }
 

@@ -1,0 +1,301 @@
+package meditation
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
+)
+
+// ModuleName is the registered module name of the meditation module.
+const ModuleName = "meditation"
+
+const stateVersion = 1
+
+// ErrCorruptState reports a meditation state payload this code cannot read.
+var ErrCorruptState = errors.New("meditation: corrupt state payload")
+
+// State is the recoverable state of one meditation scope: its execution
+// watermark, its energy charge and its reflection cooldown state.
+type State struct {
+	Version        int         `json:"version"`
+	Watermark      time.Time   `json:"watermark"`
+	Energy         EnergyState `json:"energy"`
+	Deferred       int         `json:"deferred"`
+	LastDeferredAt time.Time   `json:"last_deferred_at,omitempty"`
+	Pending        string      `json:"pending,omitempty"`
+	PendingAt      time.Time   `json:"pending_at,omitempty"`
+}
+
+func emptyState() State {
+	return State{
+		Version: stateVersion,
+		Energy:  EnergyState{Charged: []string{}},
+	}
+}
+
+func (s State) clone() State {
+	out := s
+	out.Energy = s.Energy.clone()
+	return out
+}
+
+type scopeState struct {
+	state    State
+	poisoned error
+}
+
+// Consumer is the standard stateful consumer of the meditation module.
+type Consumer struct {
+	mu     sync.Mutex
+	scopes map[event.Address]*scopeState
+}
+
+// NewConsumer answers an empty meditation consumer.
+func NewConsumer() *Consumer {
+	return &Consumer{scopes: map[event.Address]*scopeState{}}
+}
+
+// Name reports the consumer name the checkpoint coordinator keys it under.
+func (c *Consumer) Name() string { return ModuleName }
+
+func (c *Consumer) stateForLocked(scope event.Address) *scopeState {
+	if c.scopes == nil {
+		c.scopes = map[event.Address]*scopeState{}
+	}
+	st := c.scopes[scope]
+	if st == nil {
+		st = &scopeState{state: emptyState()}
+		c.scopes[scope] = st
+	}
+	if st.poisoned == nil && st.state.Version == 0 {
+		st.state = emptyState()
+	}
+	return st
+}
+
+// Apply folds one committed fact into the scope energy charge.
+func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin.CommittedFact) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c == nil {
+		return nil
+	}
+	if record.Type == event.TypeCheckpoint {
+		return nil
+	}
+	stamp := record.Meta[event.MetaKeyTriggerSource]
+	if SelfManagedLineage(stamp) {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.stateForLocked(scope)
+	if st.poisoned != nil {
+		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
+	}
+	key := string(record.ID)
+	for _, charged := range st.state.Energy.Charged {
+		if key != "" && charged == key {
+			return nil
+		}
+	}
+	if st.state.Energy.Charges == 0 {
+		st.state.Energy.WindowStart = record.Timestamp
+	}
+	st.state.Energy.Charges++
+	st.state.Energy.LastChargeAt = record.Timestamp
+	st.state.Energy.LastSource = key
+	st.state.Energy.LastLineage = stamp
+	st.state.Energy.LastRequest = record.Meta[MetaKeyActivationRequest] != ""
+	if key != "" {
+		st.state.Energy.Charged = append(st.state.Energy.Charged, key)
+		if len(st.state.Energy.Charged) > energyWindowLimit {
+			st.state.Energy.Charged = st.state.Energy.Charged[len(st.state.Energy.Charged)-energyWindowLimit:]
+		}
+	}
+	return nil
+}
+
+// State answers a copy of the restored state of one scope.
+func (c *Consumer) State(scope event.Address) (State, error) {
+	if c == nil {
+		return emptyState(), nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.scopes[scope]
+	if st == nil {
+		return emptyState(), nil
+	}
+	if st.poisoned != nil {
+		return State{}, fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
+	}
+	return st.state.clone(), nil
+}
+
+// Watermark answers the execution watermark of one scope.
+func (c *Consumer) Watermark(scope event.Address) (Watermark, error) {
+	state, err := c.State(scope)
+	if err != nil {
+		return Watermark{}, err
+	}
+	return Watermark{Moment: state.Watermark}, nil
+}
+
+// AdvanceWatermark moves the watermark of one scope to the moment a consumed
+// reflection turn was injected at and leaves it unmoved when not later.
+func (c *Consumer) AdvanceWatermark(ctx context.Context, scope event.Address, moment time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.stateForLocked(scope)
+	if st.poisoned != nil {
+		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
+	}
+	if !moment.After(st.state.Watermark) {
+		return nil
+	}
+	st.state.Watermark = moment
+	st.state.Deferred = 0
+	return nil
+}
+
+// Snapshot states the scope watermark, charge and cooldown state as explicit JSON.
+func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	state := emptyState()
+	if c != nil {
+		c.mu.Lock()
+		st := c.scopes[scope]
+		if st != nil {
+			if st.poisoned != nil {
+				c.mu.Unlock()
+				return nil, fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
+			}
+			state = st.state.clone()
+		}
+		c.mu.Unlock()
+	}
+	state.Version = stateVersion
+	if state.Energy.Charged == nil {
+		state.Energy.Charged = []string{}
+	}
+	return json.Marshal(state)
+}
+
+func decodeState(data []byte) (State, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return State{}, fmt.Errorf("%w: empty state payload", ErrCorruptState)
+	}
+	state := State{}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&state); err != nil {
+		return State{}, fmt.Errorf("%w: %v", ErrCorruptState, err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return State{}, fmt.Errorf("%w: trailing data", ErrCorruptState)
+	}
+	if state.Version != stateVersion {
+		return State{}, fmt.Errorf("%w: version %d, want %d", ErrCorruptState, state.Version, stateVersion)
+	}
+	if state.Energy.Charges < 0 {
+		return State{}, fmt.Errorf("%w: negative charge %d", ErrCorruptState, state.Energy.Charges)
+	}
+	if state.Deferred < 0 {
+		return State{}, fmt.Errorf("%w: negative deferred count %d", ErrCorruptState, state.Deferred)
+	}
+	if len(state.Energy.Charged) > energyWindowLimit {
+		return State{}, fmt.Errorf("%w: charge set carries %d entries", ErrCorruptState, len(state.Energy.Charged))
+	}
+	if state.Energy.Charged == nil {
+		state.Energy.Charged = []string{}
+	}
+	return state, nil
+}
+
+// Restore replaces the whole state of one scope with the stored payload. A
+// corrupt payload is refused by name and leaves the reflection gate closed.
+func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c == nil {
+		return nil
+	}
+	state, err := decodeState(data)
+	if err != nil {
+		c.mu.Lock()
+		st := c.stateForLocked(scope)
+		st.poisoned = err
+		c.mu.Unlock()
+		return err
+	}
+	c.mu.Lock()
+	if c.scopes == nil {
+		c.scopes = map[event.Address]*scopeState{}
+	}
+	c.scopes[scope] = &scopeState{state: state.clone()}
+	c.mu.Unlock()
+	return nil
+}
+
+type scopeGate struct {
+	consumer *Consumer
+	scope    event.Address
+}
+
+// Gate answers the WatermarkGate and energy store bound to one scope.
+func (c *Consumer) Gate(scope event.Address) WatermarkGate {
+	return &scopeGate{consumer: c, scope: scope}
+}
+
+func (g *scopeGate) Current(ctx context.Context) (Watermark, error) {
+	if err := ctx.Err(); err != nil {
+		return Watermark{}, err
+	}
+	return g.consumer.Watermark(g.scope)
+}
+
+func (g *scopeGate) Advance(ctx context.Context, moment time.Time) error {
+	return g.consumer.AdvanceWatermark(ctx, g.scope, moment)
+}
+
+func (g *scopeGate) LoadEnergy() (EnergyState, error) {
+	state, err := g.consumer.State(g.scope)
+	if err != nil {
+		return EnergyState{}, err
+	}
+	return state.Energy.clone(), nil
+}
+
+func (g *scopeGate) SaveEnergy(energy EnergyState) error {
+	if g.consumer == nil {
+		return nil
+	}
+	g.consumer.mu.Lock()
+	defer g.consumer.mu.Unlock()
+	st := g.consumer.stateForLocked(g.scope)
+	if st.poisoned != nil {
+		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
+	}
+	st.state.Energy = energy.clone()
+	return nil
+}

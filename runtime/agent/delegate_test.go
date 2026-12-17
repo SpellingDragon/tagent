@@ -30,7 +30,7 @@ func TestDelegationObservation(t *testing.T) {
 		defer watchDelegationLog(t, observer)()
 		tasks := newDelegationTasksFace()
 		tasks.deliverFresh(task.AdmissionReceipt{CallID: "call-1", TaskID: "task-1", Accepted: true, Kind: task.AdmissionFresh})
-		ledger := NewDelegator(tasks, delegationBorrow{}, "inst-1")
+		ledger := NewDelegator(tasks, nil, "inst-1")
 		if _, err := ledger.Delegate(ctx, observationDelegation("call-1")); err != nil {
 			t.Fatalf("admit the delegation: %v", err)
 		}
@@ -50,7 +50,7 @@ func TestDelegationObservation(t *testing.T) {
 		defer watchDelegationLog(t, observer)()
 		tasks := newDelegationTasksFace()
 		tasks.deliverFresh(task.AdmissionReceipt{CallID: "call-1", TaskID: "task-1", Accepted: true, Kind: task.AdmissionFresh})
-		ledger := NewDelegator(tasks, delegationBorrow{}, "inst-1")
+		ledger := NewDelegator(tasks, nil, "inst-1")
 		if _, err := ledger.Delegate(ctx, Delegation{}); err == nil {
 			t.Fatal("admission of an unnamed delegation = nil, want the named refusal")
 		}
@@ -83,7 +83,7 @@ func TestDelegationObservation(t *testing.T) {
 		defer watchDelegationLog(t, observer)()
 		tasks := newDelegationTasksFace()
 		tasks.deliverFresh(task.AdmissionReceipt{CallID: "call-1", TaskID: "task-1", Accepted: true, Kind: task.AdmissionFresh})
-		ledger := NewDelegator(tasks, delegationBorrow{}, "inst-1")
+		ledger := NewDelegator(tasks, nil, "inst-1")
 		if _, err := ledger.Delegate(ctx, observationDelegation("call-1")); err != nil {
 			t.Fatalf("admit the delegation beside a failing logger: %v", err)
 		}
@@ -105,7 +105,6 @@ func observationDelegation(callID string) Delegation {
 		DecisionID:   "dec-1",
 		CallID:       callID,
 		Sites:        DelegationSites{Target: event.Address{AgentID: "helper", SessionID: "session-helper"}},
-		Ref:          state.BindingRef{AgentID: "helper", InstanceID: "inst-1", Generation: 1},
 	}
 }
 
@@ -194,7 +193,7 @@ func delegationSettled(t *testing.T) *Delegator {
 	ctx := context.Background()
 	tasks := newDelegationTasksFace()
 	tasks.deliverFresh(task.AdmissionReceipt{CallID: "call-1", TaskID: "task-1", Accepted: true, Kind: task.AdmissionFresh})
-	ledger := NewDelegator(tasks, delegationBorrow{}, "inst-1")
+	ledger := NewDelegator(tasks, nil, "inst-1")
 	if _, err := ledger.Delegate(ctx, observationDelegation("call-1")); err != nil {
 		t.Fatalf("admit the delegation: %v", err)
 	}
@@ -217,21 +216,6 @@ func delegationRoundOf(ledger *Delegator, taskID event.TaskID) (task.Status, int
 		return task.StatusUnknown, 0, task.StatusUnknown, false
 	}
 	return entry.record.Status, entry.round, entry.pending, true
-}
-
-// delegationBorrow is the borrowing face of the observation checks: it serves one
-// handle that holds no releasing work, so the ledger's own bookkeeping is what the
-// checks read.
-type delegationBorrow struct{}
-
-// Borrow serves the handle of the generation a request begins under.
-func (delegationBorrow) Borrow(context.Context, event.AgentID) (*state.BindingHandle, error) {
-	return &state.BindingHandle{}, nil
-}
-
-// BorrowDerived serves the handle a delegated request inherits.
-func (delegationBorrow) BorrowDerived(context.Context, state.BindingRef) (*state.BindingHandle, error) {
-	return &state.BindingHandle{}, nil
 }
 
 // delegationTasksFace is the task face the observation checks hand the ledger: it
@@ -410,7 +394,7 @@ func TestDelegationEntryRestored(t *testing.T) {
 	}
 
 	t.Run("a settled task restores onto the round it reached", func(t *testing.T) {
-		ledger := NewDelegator(newDelegationTasksFace(), delegationBorrow{}, "inst-1")
+		ledger := NewDelegator(newDelegationTasksFace(), nil, "inst-1")
 		if err := ledger.RestoreEntry("task-restored", restoredSpec("task-restored"), task.StatusSettled); err != nil {
 			t.Fatalf("restore the settled delegation = %v", err)
 		}
@@ -442,7 +426,7 @@ func TestDelegationEntryRestored(t *testing.T) {
 	})
 
 	t.Run("a running task is still refused by name", func(t *testing.T) {
-		ledger := NewDelegator(newDelegationTasksFace(), delegationBorrow{}, "inst-1")
+		ledger := NewDelegator(newDelegationTasksFace(), nil, "inst-1")
 		if err := ledger.RestoreEntry("task-running", restoredSpec("task-running"), task.StatusRunning); err != nil {
 			t.Fatalf("restore the running delegation = %v", err)
 		}
@@ -468,7 +452,7 @@ func TestDelegationEntryRestored(t *testing.T) {
 	})
 
 	t.Run("a task of another family is refused by name", func(t *testing.T) {
-		ledger := NewDelegator(newDelegationTasksFace(), delegationBorrow{}, "inst-1")
+		ledger := NewDelegator(newDelegationTasksFace(), nil, "inst-1")
 		foreign := restoredSpec("task-foreign")
 		foreign.TriggerSource = ""
 		if err := ledger.RestoreEntry("task-foreign", foreign, task.StatusSettled); !errors.Is(err, ErrDelegationUnknown) {
@@ -491,7 +475,7 @@ func TestDelegationEntryRestored(t *testing.T) {
 func TestDelegatedTaskCommitFailureLeavesNoSegment(t *testing.T) {
 	refused := errors.New("agent: the ledger refused the task fact")
 	site := event.Address{AgentID: "agent-reviewer", SessionID: "session-caller#sub:call-review"}
-	loop := NewLoop(state.NewBindings(), state.NewOccupancy(), "instance-batch", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-batch", nil)
 	history := newInvariantLoopHistory()
 	loop.SetHistory(history)
 	ledger := &batchCommitFace{history: history, refuse: delegatedPartTask, cause: refused}
@@ -544,7 +528,7 @@ func TestDelegatedTaskCommitFailureLeavesNoSegment(t *testing.T) {
 	}
 	invariantAwait(t, resident.Resting)
 
-	restarted := NewLoop(state.NewBindings(), state.NewOccupancy(), "instance-batch-restart", nil)
+	restarted := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-batch-restart", nil)
 	restarted.SetHistory(history)
 	restartedScript := newInvariantLoopModel("the restarted round must not run", nil)
 	restartedBinding := state.AgentBinding{Model: restartedScript, PromptSource: state.PromptSource{Version: "v1"}}
@@ -608,7 +592,7 @@ func (f *batchCommitFace) commit(evt event.Event) (event.EventID, error) {
 func TestDelegatedInstructionLandsOncePerSite(t *testing.T) {
 	const instruction = "record every finding beside the file it names"
 	site := event.Address{AgentID: "agent-reviewer", SessionID: "session-caller#sub:call-review"}
-	loop := NewLoop(state.NewBindings(), state.NewOccupancy(), "instance-instruction", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-instruction", nil)
 	history := newInvariantLoopHistory()
 	loop.SetHistory(history)
 	ledger := newDelegatedBatchLedger(history)
@@ -776,7 +760,7 @@ func (l *delegatedBatchLedger) landed(part string) int {
 func TestDelegatedInputRefusalLandsNothing(t *testing.T) {
 	refused := errors.New("agent: the ledger refused the delegated input")
 	site := event.Address{AgentID: "agent-refused", SessionID: "session-refused"}
-	loop := NewLoop(state.NewBindings(), state.NewOccupancy(), "instance-refused", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-refused", nil)
 	history := newInvariantLoopHistory()
 	loop.SetHistory(history)
 

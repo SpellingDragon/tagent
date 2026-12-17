@@ -67,14 +67,9 @@ mcp_servers:
 #     两腿上限与融合秩常数是机制常量(不在声明面),api_key_env 指向的变量缺失时
 #     具名拒启动(embedding key is not set)。
 
-# ===== 治理闸(装配期恒挂 WithGovernance;此处开启审批面)=====
-# 行为详情见 docs/wiki/platform/agent-behavior-matrix.md 与 platform-subsystems.md(historical-verbatim,
-# 描述的是已移除的子系统;本宿主实际只消费下面四个键)。
-governance:
-  enabled: true
-  enforcement: warn            # warn(放行) 是本宿主支持的另一档;strict 时追加 WithStrict——critical 恒需人工批准(不受此放松)
-  dir: data/governance         # 审批持久化目录(空=纯内存)
-  # approval_ttl_minutes: 30   # 审批有效期;缺省(0)时由 approval 包取自身默认
+# ===== 插件挂载(统一 Module 注册表)=====
+plugins:
+  - approval
 
 # ===== Agent 配置 =====
 entry: tagent
@@ -260,3 +255,6 @@ app:
     workspace_dir: ".tagent-workspace"   # 入站附件/长文本落盘(容器内 TAGENT_WECHAT_WORKSPACE_DIR 覆盖)
     # ops_session: "wxid_owner"          # 启动通知(重启恢复通报/系统告警)的固定目标会话;空=宿主运维会址 <session-prefix>ops
     # approvers: ["wxid_owner"]          # critical 操作的消息批准白名单;空=消息批准关闭,只经 CLI 批准
+    approval_enabled: true          # 开启审批面(消息裁决与 CLI 裁决共读同一审批台账)
+    approval_dir: ""                # 审批台账经单层 FactStore 持久化;空取工单默认根
+    approval_ttl_minutes: 30        # 审批有效期;缺省时由 approval 包取自身默认

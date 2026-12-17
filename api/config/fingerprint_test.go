@@ -17,7 +17,6 @@ import (
 // - computing the fingerprint leaves the declaration, including its raw document, unmodified
 func TestFingerprintIsStableUnderDefaultsAndRepeatedLoads(t *testing.T) {
 	const base = `entry: main
-baseline: v1
 refs:
   - name: remote
     params:
@@ -55,7 +54,6 @@ agents:
 	}
 
 	explicit := loadConfigDeclaration(t, `entry: main
-baseline: v1
 refs:
   - name: remote
     params:
@@ -78,8 +76,7 @@ agents:
 		t.Fatalf("fingerprint with the default kind spelled out = %q, want %q", got, fp1)
 	}
 
-	reordered := loadConfigDeclaration(t, `baseline: v1
-entry: main
+	reordered := loadConfigDeclaration(t, `entry: main
 agents:
   - model: m1
     id: main
@@ -100,7 +97,6 @@ refs:
 	}
 
 	changed := loadConfigDeclaration(t, `entry: main
-baseline: v1
 refs:
   - name: remote
     params:
@@ -266,7 +262,7 @@ agents:
 	clone.Refs[0].Params["token"] = "changed"
 	clone.Agents[0].ID = "other"
 	clone.Agents[0].Tools[0].Params["mode"] = "slow"
-	clone.Agents[0].Plugins[0] = "changed"
+	clone.Agents[0].Plugins[0].Name = "changed"
 	clone.Agents[0].Files[0].Path = "other.md"
 	clone.Raw["entry"] = "other"
 	rawAgents := clone.Raw["agents"].([]any)
@@ -283,12 +279,12 @@ agents:
 	}
 
 	agents := original.AgentSpecs()
-	agents[0].Plugins[0] = "changed"
+	agents[0].Plugins[0].Name = "changed"
 	refs := original.ToolRefs()
 	refs[0].Params["token"] = "changed"
 	raw := original.RawDocument()
 	raw["entry"] = "other"
-	if got := original.Agents[0].Plugins[0]; got != "audit" {
+	if got := original.Agents[0].Plugins[0].Name; got != "audit" {
 		t.Fatalf("AgentSpecs handed out a shared plugin slice: %q", got)
 	}
 	if got := original.Refs[0].Params["token"]; got != "secret" {

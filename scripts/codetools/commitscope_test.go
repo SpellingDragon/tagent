@@ -1,5 +1,4 @@
 // 本文件负责提交范围一致性门的判定形状：docs 标题遇代码路径即红，纯文档与代码标题放过。
-// 规格: docs/comment-gate-tooling.md#commit-scope
 package main
 
 import (

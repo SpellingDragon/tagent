@@ -17,7 +17,6 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/runtime/agent"
-	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
@@ -45,8 +44,8 @@ var ErrTargetArguments = errors.New("subagent: the call names no declared argume
 
 // TargetOptions fixes what the composition root hands one target tool: the
 // declared target's identity and purpose, the assembly its delegated turn runs
-// on, the builder that runs it, the delegation and borrowing faces of the run
-// and the call arguments that travel as the handoff's refs.
+// on, the builder that runs it, the delegation face of the run and the call
+// arguments that travel as the handoff's refs.
 type TargetOptions struct {
 	// Name is the tool name the model sees: the declared target agent identity.
 	Name string
@@ -63,8 +62,6 @@ type TargetOptions struct {
 	Builder Builder
 	// Delegation is the task face the call is admitted through.
 	Delegation Delegation
-	// Bindings is the state owner's borrowing face.
-	Bindings state.Borrow
 	// EventParams lists the call arguments whose values are handed over as the
 	// source refs of the delegated input, in declaration order.
 	EventParams []string
@@ -85,29 +82,57 @@ type Target struct {
 // The target tool satisfies the native callable tool port.
 var _ trpctool.CallableTool = (*Target)(nil)
 
-// NewTarget returns the target tool over the declared faces.
-func NewTarget(opts TargetOptions) (*Target, error) {
+// NewTarget returns the target tool over the declared faces beside the
+// continuation account it parks its delegated rounds in: a target built beside
+// no account mints its own, and every tool built beside an account another
+// tool answered with parks its rounds in that shared account, so a re-entry
+// reaches the task through the tool that served it exactly as it does on the
+// generic call_subagent tool. The account stays opaque to the caller: this
+// package is the only one that can construct or extend it.
+func NewTarget(opts TargetOptions, shared ...continuationTable) (*Target, error) {
 	if strings.TrimSpace(opts.Name) == "" {
 		return nil, ErrTargetNameMissing
 	}
 	if opts.Delegation == nil {
 		return nil, ErrDelegationMissing
 	}
-	if opts.Bindings == nil {
-		return nil, ErrBindingsMissing
-	}
 	if opts.Assembly == nil {
 		return nil, ErrAssemblyMissing
 	}
+	table := newContinuations()
+	if len(shared) > 0 && shared[0] != nil {
+		existing, ok := shared[0].(*continuations)
+		if !ok {
+			return nil, fmt.Errorf("subagent: the continuation table is not one this package builds")
+		}
+		if existing != nil {
+			table = existing
+		}
+	}
+	faces := delegationFaces{
+		delegation:    opts.Delegation,
+		continuations: table,
+	}
+	table.adopt(faces)
 	return &Target{
 		name:            opts.Name,
 		description:     opts.Description,
 		descriptionFile: opts.DescriptionFile,
 		assembly:        opts.Assembly,
 		builder:         opts.Builder,
-		faces:           delegationFaces{delegation: opts.Delegation, bindings: opts.Bindings},
+		faces:           faces,
 		params:          append([]string(nil), opts.EventParams...),
 	}, nil
+}
+
+// Continuations reports the continuation account this target parks its
+// delegated rounds in, so a host re-enters a target's task through the same
+// account the generic tool uses.
+func (t *Target) Continuations() continuationTable {
+	if t == nil {
+		return nil
+	}
+	return t.faces.continuations
 }
 
 // Declaration implements the native callable tool port. The description is read

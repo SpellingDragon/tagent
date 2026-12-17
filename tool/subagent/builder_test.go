@@ -3,355 +3,331 @@ package subagent
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
-	"github.com/SpellingDragon/tagent/runtime/task"
-	"github.com/SpellingDragon/tagent/tool/knowledge"
 
-	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// TestAssembledAgentServes holds Builder.Bind resolution and isomorphic delegated turns:
-// - Builder.Bind resolves the declared model, skills, tools and MCP tool sets through injected resolvers
-// - an assembled subagent turn runs through NewTool and the resident runtime/agent loop with its instruction and input
-// - a turn carrying a handoff admits its task beside the request without building a private envelope block
-// - a turn carrying no handoff hands the request alone
-// - a missing assembly, missing model, unresolved model and missing resolver are refused by name
-func TestAssembledAgentServes(t *testing.T) {
+// recordingCapture is the agent.Capture stand-in of the builder tests: it
+// records every snapshot, attempt and seal call it receives.
+type recordingCapture struct {
+	mu          sync.Mutex
+	snapshots   []event.DecisionID
+	models      []string
+	visible     [][]string
+	records     []event.AttemptID
+	seals       int
+	snapshotErr error
+	recordErr   error
+	sealErr     error
+}
+
+// Snapshot records the fixed view of one decision.
+func (c *recordingCapture) Snapshot(_ context.Context, decisionID event.DecisionID, modelName, _ string, visibleTools, _ []string, _ model.Request) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.snapshots = append(c.snapshots, decisionID)
+	c.models = append(c.models, modelName)
+	c.visible = append(c.visible, append([]string(nil), visibleTools...))
+	return c.snapshotErr
+}
+
+// Record records the attempt admitted beside one response.
+func (c *recordingCapture) Record(_ context.Context, attemptID event.AttemptID, _ event.DecisionID, _ event.EpisodeID, _ model.Outcome) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.records = append(c.records, attemptID)
+	return c.recordErr
+}
+
+// Seal records one turn seal.
+func (c *recordingCapture) Seal(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seals++
+	return c.sealErr
+}
+
+// snapshotCount reports how many snapshots were fixed.
+func (c *recordingCapture) snapshotCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.snapshots)
+}
+
+// recordCount reports how many attempts were recorded.
+func (c *recordingCapture) recordCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.records)
+}
+
+// sealCount reports how many seals ran.
+func (c *recordingCapture) sealCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.seals
+}
+
+// drainStream consumes one model stream to its end.
+func drainStream(t *testing.T, stream <-chan *model.Response) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case _, open := <-stream:
+			if !open {
+				return
+			}
+		case <-deadline:
+			t.Fatal("the model stream never closed")
+		}
+	}
+}
+
+// TestBuilderBindResolvesFacesFlowAndCapture binds model, tools, MCP sets, flow and capture material.
+func TestBuilderBindResolvesFacesFlowAndCapture(t *testing.T) {
 	ctx := context.Background()
-
-	t.Run("one turn runs on the resolved model with the resolved references", func(t *testing.T) {
-		provider := &serveModel{name: "model-reviewer", answer: "review recorded"}
-		var skills, tools, mcp []string
-		builder := Builder{
-			Model: func(_ context.Context, name string) (trpcmodel.Model, error) {
-				if name != "model-reviewer" {
-					t.Fatalf("model reference = %q, want the declared model", name)
-				}
-				return provider, nil
-			},
-			Skills: func(_ context.Context, names []string) (skill.Repository, error) {
-				skills = names
-				return serveSkills{}, nil
-			},
-			Tools: func(_ context.Context, names []string) ([]trpctool.Tool, error) {
-				tools = names
-				return []trpctool.Tool{serveTool{name: "exec_run"}}, nil
-			},
-			MCP: func(_ context.Context, names []string) ([]trpctool.ToolSet, error) {
-				mcp = names
-				return []trpctool.ToolSet{serveToolSet{name: "mcp-lsp"}}, nil
-			},
-		}
-		assembly := &Assembly{
-			Definition: Definition{
-				Name:        "reviewer",
-				Description: "reviews one change",
-				Model:       "model-reviewer",
-				Skills:      []string{"go-service-ops"},
-				Tools:       []string{"exec_run"},
-				MCP:         []string{"mcp-lsp"},
-			},
-			Instruction: "Review the change and report findings.",
-		}
-		bound, err := builder.Bind(ctx, assembly)
-		if err != nil {
-			t.Fatalf("bind one assembly = %v, want resolved binding", err)
-		}
-		if bound.Model == nil || bound.Model.Info().Name != "model-reviewer" {
-			t.Fatalf("bound model = %+v, want model-reviewer", bound.Model)
-		}
-		face, _ := state.ToolFace(bound)
-		if face["exec_run"] == nil {
-			t.Fatalf("bound tool face carries no exec_run: %+v", face)
-		}
-		if face[knowledge.SkillLoadToolName] == nil {
-			t.Fatalf("bound tool face carries no %q: %+v", knowledge.SkillLoadToolName, face)
-		}
-		if bound.Set != nil {
-			_ = bound.Set.Close()
-		}
-		requireNames(t, "skills", skills, []string{"go-service-ops"})
-		requireNames(t, "tools", tools, []string{"exec_run"})
-		requireNames(t, "mcp", mcp, []string{"mcp-lsp"})
-
-		delegation := &stubDelegation{receipt: task.AdmissionReceipt{
-			CallID:   "call-review",
-			TaskID:   "task-review",
-			Accepted: true,
-			Kind:     task.AdmissionFresh,
-		}}
-		attachResidentWorker(t, delegation)
-		bindings := state.NewBindings()
-		holdBinding(t, bindings, event.Address{AgentID: "agent-caller", SessionID: "session-caller"})
-		tool, _, err := NewTool(ToolOptions{
-			Parent:     &Assembly{Definition: Definition{Description: "the caller", Model: "model-caller"}},
-			Builder:    builder,
-			Delegation: delegation,
-			Bindings:   bindings,
-		})
-		if err != nil {
-			t.Fatalf("construct call_subagent tool: %v", err)
-		}
-		out := callTool(t, tool, map[string]any{
-			"name":        "reviewer",
-			"description": "reviews one change",
-			"model":       "model-reviewer",
-			"prompt":      "Review the change and report findings.",
-			"skills":      []string{"go-service-ops"},
-			"tools":       []string{"exec_run"},
-			"mcp":         []string{"mcp-lsp"},
-			"input":       "the change under review",
-		})
-		if _, ok := out.(task.AdmissionReceipt); !ok {
-			t.Fatalf("call result = %#v, want admission receipt", out)
-		}
-		waitCompletions(t, delegation, 1)
-		requests := provider.recorded()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want exactly one turn", len(requests))
-		}
-		if !carriesInstruction(requests[0], "Review the change and report findings.") {
-			t.Fatalf("model request carries no instruction: %+v", requests[0].Messages)
-		}
-		if !carriesContent(requests[0], "the change under review") {
-			t.Fatalf("model request carries no input: %+v", requests[0].Messages)
-		}
-		if got := delegation.terminals(); len(got) != 1 || got[0] != task.StatusSettled {
-			t.Fatalf("delegated terminals = %v, want settled", got)
-		}
+	provider := newC8ScriptModel("model-reviewer", func(model.Request) model.Message {
+		return model.Message{Role: model.RoleAssistant, Content: "review recorded"}
 	})
-
-	t.Run("a turn carrying a handoff admits its task beside the request", func(t *testing.T) {
-		provider := &serveModel{name: "model-reviewer", answer: "review recorded"}
-		delegation := &stubDelegation{receipt: task.AdmissionReceipt{
-			CallID:   "call-review",
-			TaskID:   "task-handoff",
-			Accepted: true,
-			Kind:     task.AdmissionFresh,
-		}}
-		attachResidentWorker(t, delegation)
-		bindings := state.NewBindings()
-		holdBinding(t, bindings, event.Address{AgentID: "agent-caller", SessionID: "session-caller"})
-		tool, _, err := NewTool(ToolOptions{
-			Parent: &Assembly{Definition: Definition{Description: "the caller", Model: "model-caller"}},
-			Builder: Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
-				return provider, nil
-			}},
-			Delegation: delegation,
-			Bindings:   bindings,
-		})
-		if err != nil {
-			t.Fatalf("construct call_subagent tool: %v", err)
-		}
-		out := callTool(t, tool, map[string]any{
-			"name":   "reviewer",
-			"model":  "model-reviewer",
-			"prompt": "Review the change.",
-			"input":  "the change under review",
-			"handoff": map[string]any{
-				"intent":      "review the change",
-				"constraints": []string{"every finding names a file"},
-			},
-		})
-		if _, ok := out.(task.AdmissionReceipt); !ok {
-			t.Fatalf("call result = %#v, want admission receipt", out)
-		}
-		waitCompletions(t, delegation, 1)
-		requests := provider.recorded()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want exactly one turn", len(requests))
-		}
-		if !carriesContent(requests[0], "the change under review") {
-			t.Fatalf("model request carries no input: %+v", requests[0].Messages)
-		}
-		if content := requestContent(requests[0]); strings.Contains(content, "[handoff envelope]") {
-			t.Fatalf("model request carries retired handoff block: %q", content)
-		}
-	})
-
-	t.Run("a turn carrying no handoff hands the request alone", func(t *testing.T) {
-		provider := &serveModel{name: "model-reviewer", answer: "review recorded"}
-		delegation := &stubDelegation{receipt: task.AdmissionReceipt{
-			CallID:   "call-review",
-			TaskID:   "task-plain",
-			Accepted: true,
-			Kind:     task.AdmissionFresh,
-		}}
-		attachResidentWorker(t, delegation)
-		bindings := state.NewBindings()
-		holdBinding(t, bindings, event.Address{AgentID: "agent-caller", SessionID: "session-caller"})
-		tool, _, err := NewTool(ToolOptions{
-			Parent: &Assembly{Definition: Definition{Description: "the caller", Model: "model-caller"}},
-			Builder: Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
-				return provider, nil
-			}},
-			Delegation: delegation,
-			Bindings:   bindings,
-		})
-		if err != nil {
-			t.Fatalf("construct call_subagent tool: %v", err)
-		}
-		out := callTool(t, tool, map[string]any{
-			"name":   "reviewer",
-			"model":  "model-reviewer",
-			"prompt": "Review the change.",
-			"input":  "the change under review",
-		})
-		if _, ok := out.(task.AdmissionReceipt); !ok {
-			t.Fatalf("call result = %#v, want admission receipt", out)
-		}
-		waitCompletions(t, delegation, 1)
-		requests := provider.recorded()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want exactly one turn", len(requests))
-		}
-		if content := requestContent(requests[0]); strings.Contains(content, "[handoff envelope]") {
-			t.Fatalf("model request carries a handoff block the turn did not declare: %q", content)
-		}
-		if !carriesContent(requests[0], "the change under review") {
-			t.Fatalf("model request carries no input: %+v", requests[0].Messages)
-		}
-	})
-
-	t.Run("an assembly naming no model is refused", func(t *testing.T) {
-		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
-			return &serveModel{}, nil
-		}}
-		_, err := builder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer"}})
-		requireRefusal(t, err, ErrModelMissing)
-	})
-
-	t.Run("a model reference resolving to no model is refused", func(t *testing.T) {
-		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) { return nil, nil }}
-		_, err := builder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}})
-		requireRefusal(t, err, ErrModelUnresolved)
-	})
-
-	t.Run("a declared reference list with no resolver is refused", func(t *testing.T) {
-		builder := Builder{Model: func(context.Context, string) (trpcmodel.Model, error) {
-			return &serveModel{}, nil
-		}}
-		for _, assembly := range []*Assembly{
-			{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Skills: []string{"go-service-ops"}}},
-			{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Tools: []string{"exec_run"}}},
-			{Definition: Definition{Name: "reviewer", Model: "model-reviewer", MCP: []string{"mcp-lsp"}}},
-		} {
-			_, err := builder.Bind(ctx, assembly)
-			requireRefusal(t, err, ErrResolverMissing)
-		}
-	})
-
-	t.Run("a bind with no assembly is refused", func(t *testing.T) {
-		_, err := Builder{}.Bind(ctx, nil)
-		requireRefusal(t, err, ErrAssemblyMissing)
-	})
-}
-
-// serveModel is the model stand-in of the turn test: it records every request and
-// streams one scripted final answer.
-type serveModel struct {
-	mu       sync.Mutex
-	name     string
-	answer   string
-	requests []trpcmodel.Request
-}
-
-// GenerateContent records the request and streams the scripted final answer.
-func (m *serveModel) GenerateContent(_ context.Context, req *trpcmodel.Request) (<-chan *trpcmodel.Response, error) {
-	m.mu.Lock()
-	m.requests = append(m.requests, *req)
-	answer := m.answer
-	m.mu.Unlock()
-	ch := make(chan *trpcmodel.Response, 1)
-	ch <- &trpcmodel.Response{
-		Done:    true,
-		Choices: []trpcmodel.Choice{{Message: trpcmodel.NewAssistantMessage(answer)}},
+	capture := &recordingCapture{}
+	toolSet := &c8ToolSet{name: "mcp-lsp", tools: []trpctool.Tool{&c8RawTool{name: "mcp_tool", answer: "mcp ok"}}}
+	skills := &c8Skills{bodies: map[string]string{"go-service-ops": "GO_SERVICE_OPS_BODY"}}
+	var wantSkills, wantTools, wantMCP []string
+	flow, err := plugin.NewFlow(plugin.Bundle{Name: "builder-flow"})
+	if err != nil {
+		t.Fatalf("compose the builder flow: %v", err)
 	}
-	close(ch)
-	return ch, nil
-}
-
-// Info reports the model descriptor.
-func (m *serveModel) Info() trpcmodel.Info { return trpcmodel.Info{Name: m.name} }
-
-// recorded reports the requests the model was driven with.
-func (m *serveModel) recorded() []trpcmodel.Request {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]trpcmodel.Request(nil), m.requests...)
-}
-
-// serveTool is the tool stand-in of the turn test.
-type serveTool struct {
-	name string
-}
-
-// Declaration returns the declaration naming the stand-in tool.
-func (s serveTool) Declaration() *trpctool.Declaration {
-	return &trpctool.Declaration{Name: s.name}
-}
-
-// serveToolSet is the tool set stand-in of the turn test.
-type serveToolSet struct {
-	name string
-}
-
-// Tools reports the tools the stand-in set carries.
-func (s serveToolSet) Tools(context.Context) []trpctool.Tool { return nil }
-
-// Close releases the stand-in set.
-func (s serveToolSet) Close() error { return nil }
-
-// Name reports the stand-in set name.
-func (s serveToolSet) Name() string { return s.name }
-
-// serveSkills is the skill repository stand-in of the turn test.
-type serveSkills struct{}
-
-// Summaries reports the skills the stand-in repository holds.
-func (serveSkills) Summaries() []skill.Summary { return nil }
-
-// Get reports the named skill; the stand-in repository holds none.
-func (serveSkills) Get(name string) (*skill.Skill, error) {
-	return nil, errors.New("the stand-in repository holds no skill " + name)
-}
-
-// Path reports the directory of the named skill; the stand-in repository holds none.
-func (serveSkills) Path(name string) (string, error) {
-	return "", errors.New("the stand-in repository holds no skill " + name)
-}
-
-// requestContent reports the content of the last message one request carries.
-func requestContent(req trpcmodel.Request) string {
-	if len(req.Messages) == 0 {
-		return ""
+	temperature := 0.1
+	thinking := true
+	builder := Builder{
+		Model: func(_ context.Context, name string) (model.Model, error) {
+			if name != "model-reviewer" {
+				t.Fatalf("model reference = %q, want the declared model", name)
+			}
+			return provider, nil
+		},
+		Skills: func(_ context.Context, names []string) (skill.Repository, error) {
+			wantSkills = names
+			return skills, nil
+		},
+		Tools: func(_ context.Context, names []string) ([]trpctool.Tool, error) {
+			wantTools = names
+			return []trpctool.Tool{&c8RawTool{name: "exec_run", answer: "exec ok"}}, nil
+		},
+		MCP: func(_ context.Context, names []string) ([]trpctool.ToolSet, error) {
+			wantMCP = names
+			return []trpctool.ToolSet{toolSet}, nil
+		},
+		Flow:    flow,
+		Capture: capture,
 	}
-	return req.Messages[len(req.Messages)-1].Content
-}
-
-// carriesInstruction reports whether one request carries the instruction as a system message.
-func carriesInstruction(req trpcmodel.Request, instruction string) bool {
-	for _, message := range req.Messages {
-		if message.Role == trpcmodel.RoleSystem && strings.Contains(message.Content, instruction) {
-			return true
+	assembly := &Assembly{
+		Definition: Definition{
+			Name:            "reviewer",
+			Description:     "reviews one change",
+			Model:           "model-reviewer",
+			Skills:          []string{"go-service-ops"},
+			Tools:           []string{"exec_run"},
+			MCP:             []string{"mcp-lsp"},
+			Temperature:     &temperature,
+			ThinkingEnabled: &thinking,
+			ReasoningEffort: "low",
+		},
+		Instruction: "Review the change and report findings.",
+	}
+	bound, err := builder.Bind(ctx, assembly)
+	if err != nil {
+		t.Fatalf("bind one assembly = %v, want resolved binding", err)
+	}
+	if bound.Model == nil || bound.Model.Info().Name != "model-reviewer" {
+		t.Fatalf("bound model = %+v, want model-reviewer", bound.Model)
+	}
+	if bound.Flow != flow {
+		t.Fatalf("bound flow = %p, want the composed flow %p", bound.Flow, flow)
+	}
+	face, _ := state.ToolFace(bound)
+	for _, name := range []string{"exec_run", "skill_load", "mcp_tool"} {
+		if face[name] == nil {
+			names := make([]string, 0, len(face))
+			for held := range face {
+				names = append(names, held)
+			}
+			t.Fatalf("bound tool face carries no %q: %v", name, names)
 		}
 	}
-	return false
+	if len(wantSkills) != 1 || wantSkills[0] != "go-service-ops" {
+		t.Fatalf("skills resolver names = %v, want the declared skill", wantSkills)
+	}
+	if len(wantTools) != 1 || wantTools[0] != "exec_run" {
+		t.Fatalf("tools resolver names = %v, want the declared tool", wantTools)
+	}
+	if len(wantMCP) != 1 || wantMCP[0] != "mcp-lsp" {
+		t.Fatalf("mcp resolver names = %v, want the declared server", wantMCP)
+	}
+	request := &model.Request{Tools: map[string]trpctool.Tool{"mcp_tool": &c8RawTool{name: "mcp_tool", answer: "ok"}}}
+	stream, err := bound.Model.GenerateContent(ctx, request)
+	if err != nil {
+		t.Fatalf("generate through the bound model: %v", err)
+	}
+	drainStream(t, stream)
+	if got := capture.snapshotCount(); got != 1 {
+		t.Fatalf("capture snapshots = %d, want 1 per model call", got)
+	}
+	if got := capture.recordCount(); got != 1 {
+		t.Fatalf("capture records = %d, want 1 per model call", got)
+	}
+	capture.mu.Lock()
+	seenModel := capture.models[0]
+	seenVisible := append([]string(nil), capture.visible[0]...)
+	capture.mu.Unlock()
+	if seenModel != "model-reviewer" {
+		t.Fatalf("capture snapshot model = %q, want model-reviewer", seenModel)
+	}
+	if len(seenVisible) != 1 || seenVisible[0] != "mcp_tool" {
+		t.Fatalf("capture snapshot visible tools = %v, want the request tool name mcp_tool", seenVisible)
+	}
+	requests := provider.requests()
+	if len(requests) != 1 {
+		t.Fatalf("provider requests = %d, want 1", len(requests))
+	}
+	sent := requests[0]
+	if sent.Temperature == nil || *sent.Temperature != temperature {
+		t.Fatalf("decorated request temperature = %v, want %v", sent.Temperature, temperature)
+	}
+	if sent.ThinkingEnabled == nil || *sent.ThinkingEnabled != thinking {
+		t.Fatalf("decorated request thinking = %v, want %v", sent.ThinkingEnabled, thinking)
+	}
+	if sent.ReasoningEffort == nil || *sent.ReasoningEffort != "low" {
+		t.Fatalf("decorated request reasoning effort = %v, want low", sent.ReasoningEffort)
+	}
+	builder.sealCapture(ctx)
+	if got := capture.sealCount(); got != 1 {
+		t.Fatalf("capture seals = %d, want 1 after the delegated turn", got)
+	}
+	if err := bound.Set.Close(); err != nil {
+		t.Fatalf("close bound tool resources: %v", err)
+	}
 }
 
-// carriesContent reports whether one request carries the given content in any message.
-func carriesContent(req trpcmodel.Request, content string) bool {
-	for _, message := range req.Messages {
-		if strings.Contains(message.Content, content) {
-			return true
+// TestBuilderBindNamesEveryRefusal names every bind refusal and closes tool sets opened before it.
+func TestBuilderBindNamesEveryRefusal(t *testing.T) {
+	ctx := context.Background()
+	if _, err := (Builder{}).Bind(ctx, nil); !errors.Is(err, ErrAssemblyMissing) {
+		t.Fatalf("bind beside no assembly = %v, want %v", err, ErrAssemblyMissing)
+	}
+	if _, err := (Builder{Model: func(context.Context, string) (model.Model, error) {
+		return &c8StaticModel{name: "m"}, nil
+	}}).Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer"}}); !errors.Is(err, ErrModelMissing) {
+		t.Fatalf("bind naming no model = %v, want %v", err, ErrModelMissing)
+	}
+	if _, err := (Builder{Model: func(context.Context, string) (model.Model, error) {
+		return nil, nil
+	}}).Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}}); !errors.Is(err, ErrModelUnresolved) {
+		t.Fatalf("bind of an unresolved model = %v, want %v", err, ErrModelUnresolved)
+	}
+	modelOnly := Builder{Model: func(context.Context, string) (model.Model, error) {
+		return &c8StaticModel{name: "model-reviewer"}, nil
+	}}
+	for _, reference := range []*Assembly{
+		{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Skills: []string{"go-service-ops"}}},
+		{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Tools: []string{"exec_run"}}},
+		{Definition: Definition{Name: "reviewer", Model: "model-reviewer", MCP: []string{"mcp-lsp"}}},
+	} {
+		if _, err := modelOnly.Bind(ctx, reference); !errors.Is(err, ErrResolverMissing) {
+			t.Fatalf("bind of unresolved references = %v, want %v", err, ErrResolverMissing)
 		}
 	}
-	return false
+	nilSet := modelOnly
+	nilSet.MCP = func(context.Context, []string) ([]trpctool.ToolSet, error) {
+		return []trpctool.ToolSet{nil}, nil
+	}
+	if _, err := nilSet.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer", MCP: []string{"mcp-lsp"}}}); !errors.Is(err, ErrMCPUnresolved) {
+		t.Fatalf("bind of a nil MCP tool set = %v, want %v", err, ErrMCPUnresolved)
+	}
+	shortSet := modelOnly
+	shortSet.MCP = func(context.Context, []string) ([]trpctool.ToolSet, error) {
+		return []trpctool.ToolSet{&c8ToolSet{name: "one"}}, nil
+	}
+	if _, err := shortSet.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer", MCP: []string{"mcp-a", "mcp-b"}}}); !errors.Is(err, ErrMCPUnresolved) {
+		t.Fatalf("bind of a short MCP resolution = %v, want %v", err, ErrMCPUnresolved)
+	}
+	// A resolver failure carries its cause and closes the sets it opened.
+	var closed atomic.Int64
+	cause := errors.New("mcp resolver down")
+	failing := modelOnly
+	failing.MCP = func(context.Context, []string) ([]trpctool.ToolSet, error) {
+		return []trpctool.ToolSet{&c8ToolSet{name: "mcp-lsp", closes: &closed}}, cause
+	}
+	if _, err := failing.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer", MCP: []string{"mcp-lsp"}}}); !errors.Is(err, cause) {
+		t.Fatalf("bind under an MCP resolver failure = %v, want %v", err, cause)
+	}
+	if got := closed.Load(); got != 1 {
+		t.Fatalf("the partially resolved MCP set closed %d times, want 1", got)
+	}
+	skillsCause := errors.New("skills repository unavailable")
+	var skillClosed atomic.Int64
+	partial := modelOnly
+	partial.MCP = func(context.Context, []string) ([]trpctool.ToolSet, error) {
+		return []trpctool.ToolSet{&c8ToolSet{name: "mcp-lsp", closes: &skillClosed}}, nil
+	}
+	partial.Skills = func(context.Context, []string) (skill.Repository, error) { return nil, skillsCause }
+	if _, err := partial.Bind(ctx, &Assembly{Definition: Definition{
+		Name: "reviewer", Model: "model-reviewer", MCP: []string{"mcp-lsp"}, Skills: []string{"s"},
+	}}); !errors.Is(err, skillsCause) {
+		t.Fatalf("bind under a skills failure = %v, want %v", err, skillsCause)
+	}
+	if got := skillClosed.Load(); got != 1 {
+		t.Fatalf("the opened MCP set closed %d times after a skills failure, want 1", got)
+	}
+	plain, err := modelOnly.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}})
+	if err != nil {
+		t.Fatalf("bind beside no flow = %v", err)
+	}
+	if plain.Flow == nil {
+		t.Fatal("bound flow = nil, want a composed flow carrying no hooks")
+	}
+}
+
+// TestCaptureFailuresNeverReachTheDelegateDecision keeps capture failures away from the delegated model decision.
+func TestCaptureFailuresNeverReachTheDelegateDecision(t *testing.T) {
+	ctx := context.Background()
+	provider := newC8ScriptModel("model-reviewer", func(model.Request) model.Message {
+		return model.Message{Role: model.RoleAssistant, Content: "answered"}
+	})
+	capture := &recordingCapture{
+		snapshotErr: errors.New("snapshot refused"),
+		recordErr:   errors.New("record refused"),
+		sealErr:     errors.New("seal refused"),
+	}
+	builder := Builder{
+		Model:   func(context.Context, string) (model.Model, error) { return provider, nil },
+		Capture: capture,
+	}
+	bound, err := builder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}})
+	if err != nil {
+		t.Fatalf("bind with a failing capture = %v", err)
+	}
+	stream, err := bound.Model.GenerateContent(ctx, &model.Request{})
+	if err != nil {
+		t.Fatalf("generate under a failing capture = %v, want the model stream", err)
+	}
+	drainStream(t, stream)
+	if got := provider.requests(); len(got) != 1 {
+		t.Fatalf("provider requests = %d, want the model call served once", len(got))
+	}
+	builder.sealCapture(ctx)
+	if got := capture.sealCount(); got != 1 {
+		t.Fatalf("capture seals = %d, want the seal attempted once", got)
+	}
 }

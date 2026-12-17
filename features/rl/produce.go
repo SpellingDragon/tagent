@@ -14,11 +14,10 @@ import (
 // through. The three methods cover the three record kinds, one call per record
 // written at the point that record actually originates.
 //
-// The redline list (4 rules):
-// MUST write each record at the point that record actually originates.
-// MUST report a record it cannot accept as an error.
-// MUST NOT edit the fields of a record it persists or projects.
-// MUST NOT drop a record it could not accept without reporting it.
+// The recorder face holds four rules: each record is written at the point that
+// record actually originates; a record it cannot accept is reported as an error;
+// the fields of a record it persists or projects stay as observed; and a record
+// it could not accept is never dropped without reporting it.
 //
 // - The production face of the versioned records: one episode boundary, one model decision, one observable model attempt each write their record through this face, exactly as the production point observed them.
 // - A production point records what it observed and derives nothing: the terminal comes from the single model reduction, the response is the native response the attempt saw, and no record here re-classifies a state of its own.
@@ -95,17 +94,14 @@ func ValidateAnnex(record AnnexRecord) error {
 // from that body through LogprobsStateOf so a value the response never returned
 // is never reported as present.
 //
-// The model version is read from the identity the serving version declared on
-// the response it handed over, so the version a record names is the one that
-// actually served the attempt rather than the one in effect when the record was
-// written. A response naming no identity is recorded unversioned.
+// The model version is read from the response's serving identity: a response
+// naming no version identity is recorded unversioned.
 func AttemptOf(id event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) AttemptRecord {
 	logprobs, source := LogprobsStateOf(outcome.Body)
 	response := model.Response{}
 	modelVersion := ""
 	if outcome.Body != nil {
 		response = *outcome.Body
-		modelVersion = ParseModelIdentity(outcome.Body.Model).Version
 	}
 	return AttemptRecord{
 		Schema:         SchemaCurrent,
@@ -133,54 +129,4 @@ func AttemptError(outcome model.Outcome) string {
 		return cause.Error()
 	}
 	return ""
-}
-
-// RecorderAdapter adapts the execution loop's surviving narrow face onto this
-// package's record pipeline: the loop hands over the attempt it admitted — the
-// request view material of a decision and the reduced outcome of an attempt —
-// and the adapter assembles the versioned attempt record and hands it to the
-// wrapped recorder exactly as the attempt observed it. The adapter edits no
-// field of the record it assembles and derives nothing: the attempt record is
-// built through the single observation face AttemptOf, and a visible member
-// that ran unversioned is recorded unversioned rather than assumed current.
-//
-// - The attempt admission is the one production point this adapter writes: the loop merged its attempt record into the capture admission, so one observable model attempt is one write here and never two.
-// - The episode boundary and the stored input of a decision are not observed at this point, so no episode or decision record is assembled here: a consumer that needs them derives them from the capture's own evidence beside the chain the run keeps, and this adapter invents neither.
-// - The snapshot and the seal belong to the capture that fixes and closes them; accepting them here keeps one loop observation crossing one face, and writes nothing of its own.
-//
-// The methods below carry built-in, event and model types only — the same
-// shapes the execution loop's capture face crosses — so this adapter satisfies
-// that face with no package edge into the execution core.
-type RecorderAdapter struct {
-	inner Recorder
-}
-
-// NewRecorderAdapter wraps one record pipeline in the capture face the
-// execution loop attaches: the attempt assembled from the one admission the
-// loop hands over is written through inner.
-func NewRecorderAdapter(inner Recorder) RecorderAdapter {
-	return RecorderAdapter{inner: inner}
-}
-
-// Snapshot accepts the view material of one decision's request without writing
-// a record of its own: the snapshot is the capture's to fix, and the view is
-// read back from that evidence rather than restated as a decision record here.
-func (a RecorderAdapter) Snapshot(ctx context.Context, decisionID event.DecisionID, modelName, promptVersion string, visibleTools, visibleSkills []string, req model.Request) error {
-	return nil
-}
-
-// Record builds the attempt record of one observed attempt through the single
-// observation face and writes it through the wrapped pipeline: the terminal it
-// records is the one the model reduction derived, and none is re-derived here.
-// The attempt's decision is named by the identity the loop admitted it under, so
-// an attempt of an intermediate decision stays replayable exactly like the last.
-func (a RecorderAdapter) Record(ctx context.Context, attemptID event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) error {
-	return a.inner.RecordAttempt(ctx, AttemptOf(attemptID, decisionID, episodeID, outcome))
-}
-
-// Seal accepts the close of the turn's capture without sealing anything of its
-// own: the seal is the capture's account of what its writer confirmed, and this
-// adapter keeps no queue to close.
-func (a RecorderAdapter) Seal(ctx context.Context) error {
-	return nil
 }

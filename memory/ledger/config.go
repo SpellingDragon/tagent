@@ -6,14 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
-	"time"
+
+	"github.com/SpellingDragon/tagent/api/durable"
+	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// StorageType names one storage tier of the original and segment stores.
+// StorageType names one storage tier of the memory axis.
 type StorageType string
 
 const (
@@ -21,115 +22,206 @@ const (
 	// and declares no recovery across process exit.
 	StorageMemory StorageType = "memory"
 	// StorageLocalFile is the retired name of the durable local tier. The build
-	// opens it as the journal, the one durable local engine, and refuses a root
-	// that still holds the retired sharded-snapshot layout by name: a caller that
-	// names no layout selects StorageJournal. The name is kept because deployments
-	// and checks still carry it; renaming it is a separate cleanup, not a second
-	// engine.
+	// opens it as the single-layer frame-log store StorageJournal names; the
+	// name stays because deployments and checks still carry it.
 	StorageLocalFile StorageType = "localfile"
-	// StorageJournal is the durable local tier: key values are the records of one
-	// append-only journal under a root directory. A commit is one frame, and the
-	// log's sync is its only barrier.
+	// StorageJournal is the durable local tier: one single-layer frame log per
+	// Scope under a root directory, with an exclusive write lock on the root.
 	StorageJournal StorageType = "journal"
 )
 
-// legacySealedDirName names the directory the replaced sealed-segment layout filed its
-// closed intervals in. Nothing of this build writes it, so a directory holding it states
-// a layout whose bytes no log of this build carries.
-const legacySealedDirName = "segments"
-
-// kvDirName names the directory under a root that holds the engine's own log: the WAL a
-// barrier of no key lands in. A session's facts land in that session's range and the
-// global consumers' facts land in the framework range, so this log states no fact a
-// consumer committed; the checks that name the engine's own directory file it under this
-// name, and the shared journal this build replaced filed every range under the directory
-// legacySharedDirName names.
-const kvDirName = "journal"
-
-// StorageConfig locates one storage tier: the tier name and the root directory
-// the persistent tiers persist under.
+// StorageConfig locates one storage tier: the tier name, the root directory the
+// persistent tier persists under, and whether this open carries write rights.
 type StorageConfig struct {
 	// Type names the tier to open.
 	Type StorageType
-	// Root is the directory the durable tiers persist under.
+	// Root is the directory the durable tier persists under.
 	Root string
-	// Engine, when set, is the engine the tier opens over instead of the one Type
-	// names. It is the seam a caller wraps to observe, delay or fail commits: the
-	// wrapper implements the same AtomicStore, so the injection works over any
-	// engine and never names a file layout. A tier beside no wrapper opens the
-	// engine Type names.
-	Engine AtomicStore
-	// WriteRights declares that this open writes the root it names: it holds that
+	// WriteRights declares that this open writes the root it names: it holds the
 	// root's exclusive write lock for as long as the view lives, so a second such
-	// open, in this process or another, is refused by name. A caller that commits
-	// to the root declares it, and the boot that stands for one runtime instance
-	// over that root does too. An open that declares nothing is a component view:
-	// it holds no write rights and reads beside the writer that does.
+	// open, in this process or another, answers durable.ErrRootWriteLocked. An
+	// open that declares none is a read view: it holds no exclusive lock and a
+	// mutating operation answers durable.ErrReadWithoutWriteRights.
 	WriteRights bool
-	// RetentionWindows registers, per retention policy, the window an original
-	// recall keeps the references of that policy readable for. A policy with no
-	// registered window keeps its references readable indefinitely, and a window
-	// of zero or less reports every read of that policy as expired.
-	RetentionWindows map[string]time.Duration
 }
 
-// StoreCapabilities names what one opened tier guarantees, so a tier that holds
-// nothing across process exit says so instead of appearing durable.
+// StoreCapabilities names what one opened tier guarantees.
 type StoreCapabilities struct {
 	// Tier is the tier the capabilities describe.
 	Tier StorageType
-	// Durable reports whether a successful commit outlives the process that made
-	// it.
+	// Durable reports whether a successful commit outlives the process that made it.
 	Durable bool
-	// AtomicBatch reports whether a commit carrying several keys lands whole or
-	// not at all. A tier that declares false lands one key per call and answers
-	// ErrBatchNotAtomic for every larger batch, having landed none of it.
+	// AtomicBatch reports whether a commit carrying several records lands whole
+	// or not at all.
 	AtomicBatch bool
 }
 
-// Tier is one opened storage tier: the original store and the segment store of
-// the same backend, together with the capabilities that backend guarantees and
-// the engine both stores commit through.
+// Tier is one opened storage tier: the single-layer FactStore of its backend,
+// the capabilities that backend guarantees and the close handle both share.
 type Tier struct {
-	// Originals commits and recalls original bytes.
-	Originals OriginalStore
-	// Segments commits events behind the segment commit barrier.
-	Segments *FileSegmentStore
-	// Store is the engine this tier holds, as the interface every engine
-	// implements: the stores above read and commit through it, and a caller never
-	// names the engine behind it.
-	Store AtomicStore
+	// Store is the single-layer FactStore this tier opens.
+	Store durable.FactStore
 	// Capabilities names what the backend guarantees.
 	Capabilities StoreCapabilities
-	// mu makes the end of the view one event, so two closes of one tier cannot
-	// both end it.
+	// mu makes Close one event across concurrent callers.
 	mu sync.Mutex
-	// closed reports whether Close ended this tier, so a repeated Close releases
-	// nothing a second time.
+	// closed reports whether Close already ended this tier.
 	closed bool
+}
+
+// ScopeLister answers the scopes a store holds without opening their logs.
+type ScopeLister interface {
+	// ListScopes answers every scope the store currently holds.
+	ListScopes(ctx context.Context) ([]durable.Scope, error)
 }
 
 // ErrUnknownTier reports a storage config whose tier name matches no known tier.
 var ErrUnknownTier = errors.New("memory: unknown storage tier")
 
-// ErrRootRequired reports a persistent tier opened without the directory it
-// persists under.
+// ErrRootRequired reports a persistent tier opened without the directory it persists under.
 var ErrRootRequired = errors.New("memory: persistent tiers require a root directory")
 
-// ErrJournalLegacyLayout reports a data directory that holds a layout this build
-// replaced — the shared journal, the sealed segments or the sharded snapshots —
-// so the caller is told to open a new directory rather than being handed a
-// half-read store.
-var ErrJournalLegacyLayout = errors.New("memory: data directory holds a layout this build replaced, open a new directory")
+// ErrJournalLegacyLayout and its sibling error aliases mirror the durable
+// contract sentinels they report, so a caller matching either name sees one
+// error.
+var (
+	// ErrJournalLegacyLayout reports a root holding the retired multi-key layout.
+	ErrJournalLegacyLayout = durable.ErrJournalLegacyLayout
+	// ErrRootWriteLocked reports a second write-rights open of a held root.
+	ErrRootWriteLocked = durable.ErrRootWriteLocked
+	// ErrArchiveCorrupt reports a frame or archive that fails its checks.
+	ErrArchiveCorrupt = durable.ErrArchiveCorrupt
+	// ErrConflict reports one fact identity stored with different content.
+	ErrConflict = durable.ErrConflict
+	// ErrEventKeyRequired reports a fact operation without an identity.
+	ErrEventKeyRequired = durable.ErrEventKeyRequired
+	// ErrClosed reports an operation on a closed store.
+	ErrClosed = durable.ErrClosed
+	// ErrReadWithoutWriteRights reports a mutating call on a read-only view.
+	ErrReadWithoutWriteRights = durable.ErrReadWithoutWriteRights
+)
 
-// rejectLegacyShardLayout refuses a journal directory that still holds a layout
-// this build replaced: the retired sharded-snapshot layout — a shard directory, or a
-// shard_*.json file — and the sealed-segment layout whose intervals lived in the
-// segments directory beside a log this build never sealed. The refused directory is
-// left exactly as it was — nothing is migrated, cleaned or overwritten, so the build
-// that wrote that layout still reads it.
-func rejectLegacyShardLayout(dir string) error {
-	entries, err := os.ReadDir(dir)
+const (
+	// sessionRangeDirName names the directory session scopes are filed under.
+	sessionRangeDirName = "sessions"
+	// frameworkRangeDirName names the directory of the framework scope.
+	frameworkRangeDirName = "framework"
+	// activeLogFileName names the active frame log of one scope directory.
+	activeLogFileName = "active.log"
+	// historyLogFileName names the append-only history log of one scope directory.
+	historyLogFileName = "history.log"
+	// activeLogSwitchFileName names the temporary file one rotation writes the
+	// retained active frames into before it replaces active.log.
+	activeLogSwitchFileName = "active.log.switch"
+	// rootWriteLockFileName names the zero-byte marker carrying the root flock.
+	rootWriteLockFileName = ".write-lock"
+	// rangeEmptyPart is the directory name one empty address part is written as.
+	rangeEmptyPart = "_"
+	// rangeHexDigits is the alphabet one escaped byte is written in.
+	rangeHexDigits = "0123456789abcdef"
+)
+
+// retiredRootEntries names the entries of the retired layouts that a new open
+// refuses without touching them.
+var retiredRootEntries = map[string]bool{
+	"journal":  true,
+	"kv":       true,
+	"segments": true,
+}
+
+// SessionRangeKey answers the storage range key one complete session address
+// maps to, relative to the storage root with forward slashes.
+func SessionRangeKey(addr event.Address) string {
+	return sessionRangeKey(addr)
+}
+
+// sessionRangeKey answers the directory one session scope is filed under.
+func sessionRangeKey(addr event.Address) string {
+	return sessionRangeDirName + "/" + rangePartOf(string(addr.AgentID)) + "/" + rangePartOf(string(addr.SessionID))
+}
+
+// rangePartOf escapes one address part into one directory name: every byte a
+// file name may carry as itself is kept and every other byte is written as an
+// underscore beside two hex digits, so a part holding a separator, a parent
+// directory or an escape character states one child of the directory it is
+// filed under and no part reaches a directory above the root.
+func rangePartOf(part string) string {
+	if part == "" {
+		return rangeEmptyPart
+	}
+	var out strings.Builder
+	out.Grow(len(part))
+	for at := 0; at < len(part); at++ {
+		c := part[at]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-':
+			out.WriteByte(c)
+		default:
+			out.WriteByte('_')
+			out.WriteByte(rangeHexDigits[c>>4])
+			out.WriteByte(rangeHexDigits[c&0x0f])
+		}
+	}
+	return out.String()
+}
+
+// unrangePartOf reverses rangePartOf, reporting false for a segment that does
+// not decode to one address part.
+func unrangePartOf(part string) (string, bool) {
+	if part == rangeEmptyPart {
+		return "", true
+	}
+	out := make([]byte, 0, len(part))
+	for at := 0; at < len(part); {
+		c := part[at]
+		if c != '_' {
+			out = append(out, c)
+			at++
+			continue
+		}
+		if at+2 >= len(part) {
+			return "", false
+		}
+		hi, okHi := hexNibble(part[at+1])
+		lo, okLo := hexNibble(part[at+2])
+		if !okHi || !okLo {
+			return "", false
+		}
+		out = append(out, hi<<4|lo)
+		at += 3
+	}
+	return string(out), true
+}
+
+// hexNibble decodes one hex digit.
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// scopeRangeKey answers the relative log directory key one scope maps to.
+func scopeRangeKey(scope durable.Scope) (string, error) {
+	if err := scope.Validate(); err != nil {
+		return "", err
+	}
+	if addr, session := scope.Address(); session {
+		return sessionRangeKey(addr), nil
+	}
+	return frameworkRangeDirName, nil
+}
+
+// rejectLegacyLayout refuses a root that still holds the retired multi-key
+// journal layout: the shared journal directory, the root journal directory, the
+// sealed-segment directory or a sharded snapshot file. The refused root is left
+// exactly as it was: nothing is migrated, cleaned or overwritten.
+func rejectLegacyLayout(root string) error {
+	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -137,75 +229,53 @@ func rejectLegacyShardLayout(dir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() {
-			if entry.Name() == legacySealedDirName {
-				return fmt.Errorf("%w: %s holds the sealed intervals of the replaced layout, whose bytes this build states in no log",
-					ErrJournalLegacyLayout, filepath.Join(dir, entry.Name()))
-			}
-			return fmt.Errorf("%w: %s", ErrJournalLegacyLayout, filepath.Join(dir, entry.Name()))
+		name := entry.Name()
+		path := filepath.Join(root, name)
+		if retiredRootEntries[name] {
+			return fmt.Errorf("%w: %s holds a retired multi-key journal layout", durable.ErrJournalLegacyLayout, path)
 		}
-		if name := entry.Name(); strings.HasPrefix(name, "shard_") && strings.HasSuffix(name, ".json") {
-			return fmt.Errorf("%w: %s", ErrJournalLegacyLayout, filepath.Join(dir, name))
+		if strings.HasPrefix(name, "shard_") && strings.HasSuffix(name, ".json") {
+			return fmt.Errorf("%w: %s holds a retired sharded snapshot layout", durable.ErrJournalLegacyLayout, path)
 		}
 	}
 	return nil
 }
 
-// rootWriteLockFileName names the file inside a storage root that carries the
-// root's write lock: the kernel records which process holds the lock, so the file
-// stays a zero-byte marker the lock never writes to.
-const rootWriteLockFileName = ".write-lock"
-
-// ErrRootWriteLocked reports a write-rights open of a storage root another process
-// already holds write rights on: one root carries one writer, so the second open
-// is refused by name instead of committing over the slots the first one's index
-// points at.
-var ErrRootWriteLocked = errors.New("memory: another process holds write rights on this storage root")
-
-// ErrCommitAfterClose reports a commit through a view whose Close ended it, so a
-// caller that kept writing states the closed view instead of writing beside the
-// process that took the root over.
-var ErrCommitAfterClose = errors.New("memory: commit through a closed view")
-
-// ErrReadAfterClose reports a read through a view whose Close ended it: the view
-// states the closed view by name instead of answering the absence its released
-// handle states, so a caller tells a view it ended from a body the log cannot answer.
-var ErrReadAfterClose = errors.New("memory: read through a closed view")
-
 // rootWriteLock is the exclusive lock one write-rights open holds on a storage
 // root for as long as that view lives.
-//   - The lock is the kernel's flock on a marker file inside the root, so the kernel drops it when the holding process exits and no recovery path exists that would clear a stale lock
-//   - Every acquisition is non-blocking, so a writer that cannot take a root is refused at once instead of waiting behind the writer holding it
-//   - One root carries one lock: every write the root admits holds it and takes no lock after it, so the order is that lock and nothing after
 type rootWriteLock struct {
-	// root is the storage root this lock covers.
 	root string
-	// file is the marker the kernel holds the lock on.
 	file *os.File
 }
 
-// acquireRootWriteLock takes the exclusive write lock of root and answers the lock
-// the caller releases when its view ends.
+// acquireRootWriteLock takes the exclusive write lock of root and answers the
+// lock the caller releases when its view ends.
 func acquireRootWriteLock(root string) (*rootWriteLock, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		return nil, err
+	_, statErr := os.Stat(root)
+	createdRoot := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !createdRoot {
+		return nil, statErr
+	}
+	if createdRoot {
+		if err := mkdirAllSynced(root); err != nil {
+			return nil, err
+		}
 	}
 	file, err := os.OpenFile(filepath.Join(root, rootWriteLockFileName), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("tagent: open the write lock of %s: %w", root, err)
+		return nil, fmt.Errorf("ledger: open the write lock of %s: %w", root, err)
 	}
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
+		_ = file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, fmt.Errorf("%w: %s", ErrRootWriteLocked, root)
+			return nil, fmt.Errorf("%w: %s", durable.ErrRootWriteLocked, root)
 		}
-		return nil, fmt.Errorf("tagent: take the write lock of %s: %w", root, err)
+		return nil, fmt.Errorf("ledger: take the write lock of %s: %w", root, err)
 	}
 	return &rootWriteLock{root: root, file: file}, nil
 }
 
-// release gives root up to a later writer and repeats as a no-op, so a view that
-// closes twice releases nothing the second time.
+// release gives root up to a later writer and repeats as a no-op.
 func (l *rootWriteLock) release() error {
 	if l == nil || l.file == nil {
 		return nil
@@ -215,81 +285,81 @@ func (l *rootWriteLock) release() error {
 	return file.Close()
 }
 
-// OpenAtomicStore opens the engine the config names, without opening a tier over
-// it. A caller that wants to observe or fail commits opens the engine here,
-// wraps it, and hands the wrapper back through StorageConfig.Engine: the wrapper
-// is the same interface, so every engine takes the same injection.
-func OpenAtomicStore(ctx context.Context, cfg StorageConfig) (AtomicStore, error) {
+// OpenFactStore opens the single-layer FactStore the config names. The memory
+// tier answers an in-memory store, and the durable tiers answer the single-layer
+// frame-log store over cfg.Root.
+func OpenFactStore(ctx context.Context, cfg StorageConfig) (durable.FactStore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	switch cfg.Type {
 	case StorageMemory:
-		return newMemKV(), nil
+		return NewMemoryFactStore(), nil
 	case StorageJournal, StorageLocalFile:
 		if cfg.Root == "" {
 			return nil, ErrRootRequired
 		}
-		var lock *rootWriteLock
-		if cfg.WriteRights {
-			held, err := acquireRootWriteLock(cfg.Root)
-			if err != nil {
-				return nil, err
-			}
-			lock = held
-		}
-		store, err := openSessionRoot(cfg)
-		if err != nil {
-			lock.release()
-			return nil, err
-		}
-		store.lock = lock
-		return store, nil
+		return openFileFactStore(cfg)
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrUnknownTier, cfg.Type)
 	}
-	return nil, fmt.Errorf("%w: %q", ErrUnknownTier, cfg.Type)
 }
 
-// OpenTier opens one storage tier over its backend.
-//   - The memory tier holds only what the process holds; the durable local tier appends to the journal under Root
-//   - Each call opens its own store over the same backend, so a caller reads exactly what an earlier process committed
-//   - A config that carries an engine opens the tier over that engine instead, so a caller wraps the engine at the seam and the tier takes the wrapper unchanged
-//   - The journal tier's write path is one append-only file with one writer handle per opened view, and each commit is appended as one whole frame, so a view reading beside a writer cannot see half a frame
-//   - One directory carries one writer: an open that declares StorageConfig.WriteRights holds the root's write lock, and a second such open, in this process or another, is refused by name with ErrRootWriteLocked, so two writers never commit over one slot
-//   - This open hands the declaration through unchanged, so a caller that commits to the root declares the rights and every other caller holds none: a component view opens beside the live writer, a commit carrying keys through it is refused as ErrCommitWithoutWriteRights, and Close gives the root up to the next writer
-//   - The kernel holds the lock, so it drops when the holding process exits; no recovery pass clears a stale lock, and durability never depended on the lock, because the barrier is the log's own sync
-//   - The config's RetentionWindows register the original-recall window of each retention policy on the tier's original store, so a read of a reference outside its registered window is named expired; a policy the config leaves unregistered keeps its references readable indefinitely
-func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
-	store := cfg.Engine
-	if store == nil {
-		opened, err := OpenAtomicStore(ctx, cfg)
+// openFileFactStore opens the single-layer frame-log store over one root. A
+// root holding any retired layout is refused by name before any lock file or
+// directory is created under it.
+func openFileFactStore(cfg StorageConfig) (*fileFactStore, error) {
+	if err := rejectLegacyLayout(cfg.Root); err != nil {
+		return nil, err
+	}
+	var lock *rootWriteLock
+	if cfg.WriteRights {
+		held, err := acquireRootWriteLock(cfg.Root)
 		if err != nil {
 			return nil, err
 		}
-		store = opened
+		lock = held
 	}
-	originals, err := newKVOriginalStore(store, cfg.RetentionWindows)
-	if err != nil {
+	return newFileFactStore(cfg.Root, cfg.WriteRights, lock), nil
+}
+
+// OpenTier opens one storage tier over its backend: the memory tier holds only
+// what the process holds, while the durable tiers open the single-layer
+// frame-log store under Root. A durable open that declares WriteRights holds
+// the root's exclusive write lock and a second such open is refused by name
+// with durable.ErrRootWriteLocked, while an open that declares none is a read
+// view; each call opens its own store over the same backend, so a caller reads
+// exactly what an earlier process committed, and Close releases the store and
+// its root write lock and repeats as a no-op.
+func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	segments, err := newFileSegmentStore(store)
+	store, err := OpenFactStore(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 	return &Tier{
-		Originals:    originals,
-		Segments:     segments,
 		Store:        store,
 		Capabilities: StoreCapabilities{Tier: cfg.Type, Durable: cfg.Type != StorageMemory, AtomicBatch: true},
 	}, nil
 }
 
-// Close ends this tier's view of its backend: the segment store completes its
-// final barrier, the engine behind it closes, and a durable tier gives its
-// storage root up to the next writer.
-//   - The root's write rights leave with this close, so the next writer — in this process or another — is admitted instead of being refused for a view that already ended
-//   - The release happens however the barrier ended, because the engine closes the journal handle and the write lock together, so a failed barrier never leaves the root locked
-//   - A repeated Close ends nothing twice and answers nil, so a caller that closes a run twice does not see an error the first close did not report
-//   - The engine closes once, through the segment store, because both stores of a tier read and commit through that one engine
+// ListScopes answers the scopes the tier's store holds without opening their
+// logs, when the backend supports scope listing.
+func (t *Tier) ListScopes(ctx context.Context) ([]durable.Scope, error) {
+	if t == nil || t.Store == nil {
+		return nil, nil
+	}
+	if lister, ok := t.Store.(ScopeLister); ok {
+		return lister.ListScopes(ctx)
+	}
+	return nil, nil
+}
+
+// Close ends this tier's view of its backend: the store closes, the root's
+// write rights leave with this close, and a repeated Close ends nothing twice
+// and answers nil. A nil tier closes as a no-op.
 func (t *Tier) Close() error {
 	if t == nil {
 		return nil
@@ -300,104 +370,23 @@ func (t *Tier) Close() error {
 		return nil
 	}
 	t.closed = true
-	return t.Segments.Close()
+	if t.Store == nil {
+		return nil
+	}
+	return t.Store.Close()
 }
 
-// memKV is the memory tier key-value view: it holds every value for the life of
-// the process and hands nothing to disk, so a commit completes a barrier over
-// state that any later process starts without.
-type memKV struct {
-	mu   sync.RWMutex
-	data map[string][]byte
-}
-
-// newMemKV returns an empty in-memory key-value view.
-func newMemKV() *memKV {
-	return &memKV{data: map[string][]byte{}}
-}
-
-var _ AtomicStore = (*memKV)(nil)
-
-// Read returns the pairs the fetch names: the one value held under the key it
-// names, or every held pair whose key carries the named prefix, ordered by key.
-func (m *memKV) Read(ctx context.Context, fetch Fetch) ([]Pair, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+// StatSessionWatermarks inspects every session scope directory under tier's
+// root via os.Stat alone, answering [2]int64{activeBytes, historyBytes} keyed
+// by range key without opening any log or reading file contents. Non-file
+// stores answer nil, nil.
+func StatSessionWatermarks(tier *Tier) (map[string][2]int64, error) {
+	if tier == nil || tier.Store == nil {
+		return nil, nil
 	}
-	if !fetch.Owner.IsZero() {
-		if err := fetch.Owner.Validate(); err != nil {
-			return nil, err
-		}
+	store, ok := tier.Store.(*fileFactStore)
+	if !ok {
+		return nil, nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if fetch.Key != "" {
-		value, held := m.data[fetch.Key]
-		if !held {
-			return nil, nil
-		}
-		return []Pair{{Key: fetch.Key, Value: append([]byte(nil), value...)}}, nil
-	}
-	var out []Pair
-	for key, value := range m.data {
-		if strings.HasPrefix(key, fetch.Prefix) {
-			out = append(out, Pair{Key: key, Value: append([]byte(nil), value...)})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
-	return out, nil
-}
-
-// Keys returns the keys the prefix names, in key order.
-func (m *memKV) Keys(ctx context.Context, prefix string) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]string, 0, len(m.data))
-	for key := range m.data {
-		if strings.HasPrefix(key, prefix) {
-			out = append(out, key)
-		}
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-// Namespaces returns the key namespaces of the in-process keys without reading
-// values.
-func (m *memKV) Namespaces(ctx context.Context) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	namespaces := map[string]struct{}{}
-	for key := range m.data {
-		namespaces[keyNamespaceOf(key)] = struct{}{}
-	}
-	out := make([]string, 0, len(namespaces))
-	for namespace := range namespaces {
-		out = append(out, namespace)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-// Commit applies the batch in place of whatever was held there; the in-process
-// view already holds what a barrier would publish.
-func (m *memKV) Commit(ctx context.Context, batch Batch) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, key := range batch.Deletes {
-		delete(m.data, key)
-	}
-	for _, put := range batch.Puts {
-		m.data[put.Key] = append([]byte(nil), put.Value...)
-	}
-	return ctx.Err()
+	return store.statSessionWatermarks()
 }

@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
@@ -48,10 +47,6 @@ type Delegation struct {
 	// is recorded as traffic the agent manages for itself; an empty stamp
 	// records no source.
 	TriggerSource string
-	// Ref is the initiating binding reference the delegated request carries: the
-	// delegated turn binds the target the application selected at the generation
-	// its initiator took, and never the generation effective at its own start.
-	Ref state.BindingRef
 	// Status is the phase the admitted task reached; a terminal status is
 	// reported only after the obligations of the delegated call are cleared.
 	Status task.Status
@@ -295,7 +290,6 @@ func identityOf(notice task.Notice) noticeIdentity {
 // terminal waiting for the task's obligations to clear before it is reported.
 type delegationEntry struct {
 	record   Delegation
-	pin      *state.BindingHandle
 	round    int64
 	seen     map[noticeIdentity]bool
 	pending  task.Status
@@ -317,7 +311,7 @@ type delegationEntry struct {
 type Delegator struct {
 	mu       sync.Mutex
 	tasks    DelegationTasks
-	holder   state.Borrow
+	bindings *state.Bindings
 	instance event.InstanceID
 	entries  map[event.TaskID]*delegationEntry
 	open     int
@@ -329,10 +323,10 @@ type Delegator struct {
 
 // NewDelegator returns an empty delegation ledger over the task face and the
 // state owner's borrowing face, scoped to one runtime instance.
-func NewDelegator(tasks DelegationTasks, holder state.Borrow, instance event.InstanceID) *Delegator {
+func NewDelegator(tasks DelegationTasks, bindings *state.Bindings, instance event.InstanceID) *Delegator {
 	return &Delegator{
 		tasks:    tasks,
-		holder:   holder,
+		bindings: bindings,
 		instance: instance,
 		entries:  map[event.TaskID]*delegationEntry{},
 	}
@@ -424,15 +418,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		delegateDebug("tagent: delegation refused result=issuer call=%s agent=%s", req.CallID, issuer.AgentID)
 		return task.AdmissionReceipt{}, ErrDelegationIssuerIncomplete
 	}
-	pin, err := d.holder.BorrowDerived(ctx, state.BindingRef{
-		AgentID:    issuer.AgentID,
-		InstanceID: req.Ref.InstanceID,
-		Generation: req.Ref.Generation,
-	})
-	if err != nil {
-		delegateDebug("tagent: delegation refused result=pin call=%s agent=%s err=%v", req.CallID, issuer.AgentID, err)
-		return task.AdmissionReceipt{}, err
-	}
 	d.mu.Lock()
 	d.open++
 	d.mu.Unlock()
@@ -455,7 +440,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 	})
 	if err != nil || !receipt.Accepted {
 		d.withdrawBooking()
-		_ = pin.Release(ctx)
 		if err != nil {
 			delegateDebug("tagent: delegation refused result=admission call=%s agent=%s err=%v", req.CallID, issuer.AgentID, err)
 			return receipt, err
@@ -465,7 +449,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 	}
 	if receipt.Kind != task.AdmissionFresh {
 		d.withdrawBooking()
-		_ = pin.Release(ctx)
 		delegateDebug("tagent: delegation admitted result=dedup task=%s agent=%s call=%s", receipt.TaskID, issuer.AgentID, req.CallID)
 		return receipt, nil
 	}
@@ -477,7 +460,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 	d.mu.Lock()
 	d.entries[receipt.TaskID] = &delegationEntry{
 		record:   record,
-		pin:      pin,
 		round:    1,
 		seen:     map[noticeIdentity]bool{},
 		booked:   true,
@@ -509,7 +491,7 @@ func (d *Delegator) Submit(ctx context.Context, in DelegatedInput) (DelegatedAns
 	if resident == nil {
 		return DelegatedAnswer{}, ErrDelegationUnwired
 	}
-	in = d.withBindingPlugins(ctx, in)
+	in = d.withBindingFlow(ctx, in)
 	return resident.SubmitDelegated(ctx, in)
 }
 
@@ -527,42 +509,42 @@ func (d *Delegator) SubmitBeside(ctx context.Context, in DelegatedInput, started
 		}
 		return DelegatedAnswer{}, ErrDelegationUnwired
 	}
-	in = d.withBindingPlugins(ctx, in)
+	in = d.withBindingFlow(ctx, in)
 	return resident.SubmitDelegatedBeside(ctx, in, started)
 }
 
-// IssuerOf reports the issuing agent of an open delegation running at site, or
-// false when no active delegation targets that site.
-func (d *Delegator) IssuerOf(site event.Address) (event.AgentID, bool) {
-	if d == nil || !site.IsComplete() {
-		return "", false
-	}
-	_, issuer, ok := d.bindingLookup(site)
-	return issuer, ok && issuer != ""
-}
-
-// withBindingPlugins fills empty binding plugins from the held generation of
-// the delegated target agent, or of the issuing agent when the target is an
-// ad-hoc assembly not published in the holder.
-func (d *Delegator) withBindingPlugins(ctx context.Context, in DelegatedInput) DelegatedInput {
-	if len(in.Binding.Plugins) > 0 || d.holder == nil || !in.Site.IsComplete() {
+// withBindingFlow fills an empty delegated binding from the static binding
+// table of the target agent, falling back to the issuer for an ad-hoc target.
+func (d *Delegator) withBindingFlow(ctx context.Context, in DelegatedInput) DelegatedInput {
+	if d.bindings == nil || !in.Site.IsComplete() {
 		return in
 	}
-	ref, issuer, _ := d.bindingLookup(in.Site)
-	handle := d.borrowBindingForSite(ctx, in.Site.AgentID, issuer, ref)
-	if handle == nil {
+	if in.Binding.Model != nil && in.Binding.Flow != nil {
 		return in
 	}
-	if len(handle.Binding.Plugins) > 0 {
-		in.Binding.Plugins = append([]plugin.Instance(nil), handle.Binding.Plugins...)
+	if binding, err := d.bindings.Get(in.Site.AgentID); err == nil && binding.Model != nil {
+		if in.Binding.Model == nil {
+			in.Binding = binding
+		} else if in.Binding.Flow == nil {
+			in.Binding.Flow = binding.Flow
+		}
+		return in
 	}
-	_ = handle.Release(ctx)
+	if _, issuer, ok := d.bindingLookup(in.Site); ok && issuer != "" && issuer != in.Site.AgentID {
+		if binding, err := d.bindings.Get(issuer); err == nil && binding.Model != nil {
+			if in.Binding.Model == nil {
+				in.Binding = binding
+			} else if in.Binding.Flow == nil {
+				in.Binding.Flow = binding.Flow
+			}
+		}
+	}
 	return in
 }
 
-// bindingLookup finds the open delegation matching site and returns its pinned
-// generation reference and issuing agent.
-func (d *Delegator) bindingLookup(site event.Address) (state.BindingRef, event.AgentID, bool) {
+// bindingLookup finds the open delegation matching site and reports its issuing
+// agent.
+func (d *Delegator) bindingLookup(site event.Address) (state.AgentBinding, event.AgentID, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, entry := range d.entries {
@@ -570,44 +552,14 @@ func (d *Delegator) bindingLookup(site event.Address) (state.BindingRef, event.A
 			continue
 		}
 		if entry.record.Sites.Target == site {
-			return entry.record.Ref, entry.record.Sites.Issuer.AgentID, true
+			return state.AgentBinding{}, entry.record.Sites.Issuer.AgentID, true
 		}
 		if entry.record.CallID != "" && entry.record.Sites.Issuer.SessionID != "" &&
 			site.SessionID == event.SessionID(string(entry.record.Sites.Issuer.SessionID)+"#sub:"+entry.record.CallID) {
-			return entry.record.Ref, entry.record.Sites.Issuer.AgentID, true
+			return state.AgentBinding{}, entry.record.Sites.Issuer.AgentID, true
 		}
 	}
-	return state.BindingRef{}, "", false
-}
-
-// borrowBindingForSite borrows the target agent binding at ref when pinned or
-// from the current generation otherwise, falling back to issuer when target is
-// not a published agent.
-func (d *Delegator) borrowBindingForSite(ctx context.Context, target, issuer event.AgentID, ref state.BindingRef) *state.BindingHandle {
-	borrowAgent := func(agentID event.AgentID) (*state.BindingHandle, error) {
-		if agentID == "" {
-			return nil, state.ErrAgentUnknown
-		}
-		if ref.Generation != 0 {
-			return d.holder.BorrowDerived(ctx, state.BindingRef{
-				AgentID:    agentID,
-				InstanceID: ref.InstanceID,
-				Generation: ref.Generation,
-			})
-		}
-		return d.holder.Borrow(ctx, agentID)
-	}
-	handle, err := borrowAgent(target)
-	if err == nil {
-		return handle
-	}
-	if errors.Is(err, state.ErrAgentUnknown) && issuer != "" && issuer != target {
-		handle, err = borrowAgent(issuer)
-		if err == nil {
-			return handle
-		}
-	}
-	return nil
+	return state.AgentBinding{}, "", false
 }
 
 // Observe records one notification of an admitted delegation into the progress
@@ -885,7 +837,6 @@ func (d *Delegator) land(ctx context.Context, taskID event.TaskID) error {
 		return nil
 	}
 	d.mu.Lock()
-	var pin *state.BindingHandle
 	landed := task.StatusUnknown
 	if entry.pending != task.StatusUnknown {
 		entry.record.Status = entry.pending
@@ -895,8 +846,6 @@ func (d *Delegator) land(ctx context.Context, taskID event.TaskID) error {
 			entry.booked = false
 			d.withdrawBookingLocked()
 		}
-		pin = entry.pin
-		entry.pin = nil
 	}
 	agentID := entry.record.Sites.Issuer.AgentID
 	elapsed := time.Since(entry.admitted)
@@ -905,9 +854,7 @@ func (d *Delegator) land(ctx context.Context, taskID event.TaskID) error {
 		delegateInfo("tagent: delegation settled task=%s agent=%s status=%s elapsed=%s",
 			taskID, agentID, delegationStatusName(landed), elapsed.Round(time.Microsecond))
 	}
-	if pin != nil {
-		return pin.Release(ctx)
-	}
+	_ = ctx
 	return nil
 }
 
@@ -950,27 +897,6 @@ func (d *Delegator) Pending() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.open
-}
-
-// TurnBorrow returns the borrowing face the delegated turn of one admitted
-// delegation runs under. Every borrow it opens resolves on the generation the
-// initiating reference names — the application-selected target at that
-// generation — and a derived borrow of a nested delegation is forced onto the
-// same generation, so a chain of delegations never drifts onto the latest one.
-func (d *Delegator) TurnBorrow(taskID event.TaskID) (state.Borrow, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[taskID]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
-	}
-	return turnBorrow{
-		holder: d.holder,
-		ref: state.BindingRef{
-			InstanceID: entry.record.Ref.InstanceID,
-			Generation: entry.record.Ref.Generation,
-		},
-	}, nil
 }
 
 // pendLocked marks the terminal one notification carries as waiting for the
@@ -1023,15 +949,7 @@ func delegationStatusName(status task.Status) string {
 	}
 }
 
-// delegateDebug renders one line of the delegation face at DEBUG: the admission
-// the ledger admitted, deduplicated or refused, and the settle it withheld
-// while an obligation is still open. A line carries the task, the agent, the
-// native call identity and the outcome word — labels and identities only.
-//
-// The redline list (3 rules):
-// MUST stay a bypass: a failing logger is a missing line, never a failed delegation.
-// MUST keep one line per admission, per refusal and per withheld settle.
-// MUST NOT render the delegated prompt, the target input or the model output.
+// delegateDebug renders one line of the delegation face at DEBUG.
 func delegateDebug(format string, args ...any) {
 	logger := frameworkLogger()
 	if logger == nil {
@@ -1042,15 +960,7 @@ func delegateDebug(format string, args ...any) {
 }
 
 // delegateInfo renders the one line a delegation writes at INFO when its
-// terminal really lands: the task, the agent whose turn ran, the terminal
-// status and the elapsed life of the call from admission to the report. A
-// delegation is a turn of another agent, so its completion belongs beside the
-// turn boundaries rather than in the per-fact detail.
-//
-// The redline list (3 rules):
-// MUST be written once per landed terminal, whatever entry landed it.
-// MUST stay a bypass: a failing logger is a missing line, never a withheld terminal.
-// MUST NOT render the delegated prompt, the target input or the model output.
+// terminal really lands.
 func delegateInfo(format string, args ...any) {
 	logger := frameworkLogger()
 	if logger == nil {
@@ -1058,34 +968,4 @@ func delegateInfo(format string, args ...any) {
 	}
 	defer func() { _ = recover() }()
 	logger.Infof(format, args...)
-}
-
-// turnBorrow is the borrowing face of one delegated turn: every borrow names
-// the agent the turn asks for on the instance and generation the initiating
-// reference carried, so the turn never reads the global latest table and a
-// nested delegation inherits the very same generation.
-type turnBorrow struct {
-	holder state.Borrow
-	ref    state.BindingRef
-}
-
-// Borrow returns a handle to the binding of the initiating generation for one
-// agent, held for the whole life of the borrow.
-func (t turnBorrow) Borrow(ctx context.Context, agentID event.AgentID) (*state.BindingHandle, error) {
-	return t.holder.BorrowDerived(ctx, state.BindingRef{
-		AgentID:    agentID,
-		InstanceID: t.ref.InstanceID,
-		Generation: t.ref.Generation,
-	})
-}
-
-// BorrowDerived returns a handle on the initiating generation for the agent the
-// reference names; the generation of the passed reference is never taken, so a
-// delegated borrow cannot drift onto another generation.
-func (t turnBorrow) BorrowDerived(ctx context.Context, ref state.BindingRef) (*state.BindingHandle, error) {
-	return t.holder.BorrowDerived(ctx, state.BindingRef{
-		AgentID:    ref.AgentID,
-		InstanceID: t.ref.InstanceID,
-		Generation: t.ref.Generation,
-	})
 }

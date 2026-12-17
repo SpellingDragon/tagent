@@ -18,7 +18,6 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
-	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
@@ -62,11 +61,10 @@ type segment struct {
 	// paired names the tasks whose settled result this segment took: the
 	// consumption of each is written beside the delivery of this segment, never
 	// beside the pairing alone.
-	paired   []event.TaskID
-	pipeline *plugin.Pipeline
-	started  time.Time
-	rounds   int
-	dirty    bool
+	paired  []event.TaskID
+	started time.Time
+	rounds  int
+	dirty   bool
 	// trigger is the trigger-source stamp of the material the segment opened
 	// on: the lineage its closing answer leaves under.
 	trigger string
@@ -571,28 +569,6 @@ const (
 	TaskOrphaned TaskState = "orphaned"
 )
 
-// AwaitTaskState waits until the named task stops being awaited by a flying
-// segment and answers the settled state: the segment either delivers the answer
-// that pairs the result (consumed) or closes beside it (orphaned). The pairing a
-// segment takes before it closes never answers consumed by itself, so the wait
-// spans the whole window between admission and delivery. A wait the context ends
-// answers the state as it stands, so the caller decides over a named moment
-// instead of guessing across that window.
-func (c *Consumer) AwaitTaskState(ctx context.Context, taskID event.TaskID) TaskState {
-	for {
-		switch state := c.TaskState(taskID); state {
-		case TaskAwaited:
-		default:
-			return state
-		}
-		select {
-		case <-ctx.Done():
-			return c.TaskState(taskID)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-}
-
 // TaskState reports what became of the named task on this address. A task this
 // address never admitted answers empty, which the notice-driven follow-up reads
 // as unattended and drives.
@@ -1051,9 +1027,6 @@ func (c *Consumer) driveSegment(ctx context.Context, seg *segment) bool {
 	seg.dirty = false
 	seg.decisions = append(seg.decisions, decision)
 	seg.answered = false
-	if flow, flowErr := plugin.NewFlow(decision.Binding.Plugins); flowErr == nil {
-		seg.pipeline = &flow
-	}
 	for _, adm := range running {
 		seg.pending[adm.taskID] = adm
 		if adm.batch {
@@ -1367,9 +1340,6 @@ func (s *segment) harvest(ctx context.Context, l *Loop) []model.Message {
 			s.whole--
 		}
 		out = append(out, observationOf(pair.item.msg, pair.call.callID, pair.call.tool))
-		if pair.item.fact != "" && s.pipeline != nil {
-			l.publish(s.pipeline.After(ctx, pair.item.fact))
-		}
 	}
 	return out
 }
@@ -1672,23 +1642,6 @@ func (cs *Consumers) SetProgress(pulse func()) {
 	cs.progress = pulse
 	for _, consumer := range cs.live {
 		consumer.SetProgress(pulse)
-	}
-}
-
-// SetTurnContext attaches the decorator every decision of every segment these
-// loops fly runs under: the host stamps the lineage of the material that opened
-// the segment, so a body a call of that decision sends leaves under the line of
-// its own turn. The setter is separate from the constructor so the declared
-// construction shape of the set stays as it is.
-func (cs *Consumers) SetTurnContext(decorate func(ctx context.Context, trigger string) context.Context) {
-	if cs == nil {
-		return
-	}
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cs.turnContext = decorate
-	for _, consumer := range cs.live {
-		consumer.turnContext = decorate
 	}
 }
 
@@ -2131,15 +2084,4 @@ func (w *writers) Stopped() (bool, []string) {
 		names = append(names, w.live[slot].name)
 	}
 	return false, names
-}
-
-// WriterObligations renders the writers that have not confirmed their stop as
-// the report entries of one close: each one named by the production it runs
-// instead of by a task identity it never held.
-func WriterObligations(names []string) []UnsettledObligation {
-	out := make([]UnsettledObligation, 0, len(names))
-	for _, name := range names {
-		out = append(out, UnsettledObligation{Reason: reasonWriterNotStopped + ": " + name})
-	}
-	return out
 }

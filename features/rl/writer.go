@@ -51,11 +51,10 @@ var (
 // drains its record lines into it and the seal of the capture is what this
 // writer confirms.
 //
-// The redline list (4 rules):
-// MUST report the digest entry of every file it actually wrote, in file name order.
-// MUST report its own sync result at seal time.
-// MUST NOT infer a sync result from record counts or file digests.
-// MUST NOT satisfy a bound by removing or rotating what is already stored.
+// The writer contract holds four rules: the digest entry of every file it
+// actually wrote is reported in file name order; its own sync result is reported
+// at seal time; no sync result is inferred from record counts or file digests;
+// and a bound is not satisfied by removing or rotating what is already stored.
 type CaptureWriter interface {
 	// Append persists one record line under the named file. A line the writer
 	// cannot persist is reported as an error and counted as a write loss by the
@@ -134,11 +133,17 @@ func (w *FileCaptureWriter) Append(name string, line []byte) error {
 	}
 	payload := append(append([]byte(nil), line...), '\n')
 	written, err := entry.file.Write(payload)
-	entry.digest.Write(payload[:written])
-	entry.bytes += int64(written)
+	if err == nil && written != len(payload) {
+		err = fmt.Errorf("%w: %s wrote %d of %d bytes", ErrCaptureWrite, name, written, len(payload))
+	}
 	if err != nil {
+		if truncated := entry.file.Truncate(entry.bytes); truncated != nil {
+			err = fmt.Errorf("%v (truncate back to %d bytes: %w)", err, entry.bytes, truncated)
+		}
 		return err
 	}
+	entry.digest.Write(payload)
+	entry.bytes += int64(len(payload))
 	entry.records++
 	return nil
 }

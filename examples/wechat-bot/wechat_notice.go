@@ -139,7 +139,39 @@ func opsScene(host *assembly.Host) tailQuerier {
 	if run == nil {
 		return sceneFace{}
 	}
-	return sceneFace{read: run.ObservedEvents}
+	return sceneFace{read: func(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		allowed := make(map[int]bool, len(opts.PartitionIDs))
+		for _, id := range opts.PartitionIDs {
+			allowed[id] = true
+		}
+		refs := make([]memory.EventReference, 0)
+		for _, evt := range run.SessionFacts(event.Address{}) {
+			partition := memory.PartitionIDFromName(string(evt.Owner.AgentID))
+			if len(allowed) > 0 && !allowed[partition] {
+				continue
+			}
+			refs = append(refs, memory.EventReference{
+				Key:         evt.Key,
+				PartitionID: partition,
+				Type:        string(evt.Type),
+				Summary:     evt.Meta[event.MetaKeyEventSummary],
+				Timestamp:   evt.Timestamp.UnixMilli(),
+			})
+		}
+		sort.SliceStable(refs, func(i, j int) bool {
+			if opts.OrderBy == memory.QueryOrderByDesc {
+				return refs[i].Timestamp > refs[j].Timestamp
+			}
+			return refs[i].Timestamp < refs[j].Timestamp
+		})
+		if opts.Limit > 0 && len(refs) > opts.Limit {
+			refs = refs[:opts.Limit]
+		}
+		return refs, nil
+	}}
 }
 
 // fetchWALTail 按时间倒序取该 agent 最新的有限条事件；查询错误一律上抛以走显式降级。

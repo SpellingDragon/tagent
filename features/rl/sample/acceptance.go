@@ -45,7 +45,7 @@ func Accept(attemptID event.AttemptID, task bench.Task, workspace, output string
 func artifactRefs(taskID, workspace, output string) []string {
 	refs := []string{}
 	if workspace != "" {
-		_ = filepath.Walk(workspace, func(path string, info os.FileInfo, err error) error {
+		walkErr := filepath.Walk(workspace, func(path string, info os.FileInfo, err error) error {
 			if err != nil || info == nil || info.IsDir() {
 				return nil
 			}
@@ -56,7 +56,7 @@ func artifactRefs(taskID, workspace, output string) []string {
 			refs = append(refs, fmt.Sprintf("artifact:%s/workspace/%s", taskID, filepath.ToSlash(rel)))
 			return nil
 		})
-		if len(refs) == 0 {
+		if walkErr != nil || len(refs) == 0 {
 			refs = append(refs, fmt.Sprintf("artifact:%s/workspace", taskID))
 		}
 	}

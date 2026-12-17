@@ -102,7 +102,7 @@ func (t *queryTool) Declaration() *trpctool.Declaration {
 // name instead of being answered through a narrower rule the caller did not
 // ask for.
 func (t *queryTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
-	if t.reads.Embedder == nil || t.reads.Searcher == nil || t.reads.Table == nil {
+	if t.reads.Embedder == nil || t.reads.Searcher == nil || t.reads.Facts == nil {
 		return nil, unwired(QueryToolName)
 	}
 	var args queryArgs
@@ -126,12 +126,15 @@ func (t *queryTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		NextCursor: string(result.NextCursor),
 	}
 	for _, ref := range result.Refs {
-		landed, held := t.reads.Table.Event(ref.Key)
-		if !held || !t.admits(landed.PartitionID) {
+		hit, held, _, err := t.lookupEvent(ctx, ref.Key)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", QueryToolName, err)
+		}
+		if !held || !t.admits(hit.partition) {
 			answer.Dropped++
 			continue
 		}
-		answer.Items = append(answer.Items, itemOf(landed))
+		answer.Items = append(answer.Items, itemOf(hit.reference()))
 	}
 	answer.Count = len(answer.Items)
 	return encode(QueryToolName, answer)

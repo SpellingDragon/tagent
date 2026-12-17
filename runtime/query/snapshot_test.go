@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
@@ -140,12 +139,6 @@ func invariantNoticeDetail(id event.TaskID, seq int64) Detail {
 		Ref:   ObjectRef{Kind: ObjectNotice, Notice: task.Notice{TaskID: id, Round: 1, Kind: "progress", Seq: seq}},
 		State: DetailState{NoticePhase: NoticePhaseOwed},
 	}
-}
-
-// invariantLeaseDetail builds one addressless lease entry.
-func invariantLeaseDetail(kind, key string) Detail {
-	lease := state.LeaseRef{Kind: kind, Key: key, Ref: "release-" + key}
-	return Detail{Ref: ObjectRef{Kind: ObjectLease, Lease: lease}, State: DetailState{Holder: lease}}
 }
 
 // invariantFilter builds one filter over the given authorization agents and kinds.
@@ -295,7 +288,7 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 
 // TestProjectionScopeInvariants pins that authorization narrows before anything is read or counted.
 // - an object outside the authorization scope is never materialized and never counted as omitted
-// - an empty scope covers nothing while a lease needs only some authorized reader
+// - an empty scope covers nothing while an authorized scope reads its in-scope objects
 // - a detail outside the scope is refused as outside, never disguised as absent
 // - a detail inside the scope but outside the filter is refused as absent
 // - a frozen reading keeps answering its own content after the owners advance
@@ -311,7 +304,6 @@ func TestProjectionScopeInvariants(t *testing.T) {
 		src.put(invariantSessionDetail(allowed, "s1", "instance-1"))
 		src.put(invariantSessionDetail(denied, "s2", "instance-1"))
 		src.put(invariantTaskDetail("task-1"))
-		src.put(invariantLeaseDetail("model", "native"))
 
 		projection := NewBoundedProjection(src, 2, Budget{})
 		snap, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{allowed}))
@@ -341,10 +333,9 @@ func TestProjectionScopeInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("an empty scope covers nothing while a lease needs some authorized reader", func(t *testing.T) {
+	t.Run("an empty scope covers nothing while an authorized scope reads its objects", func(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(allowed, true, false, false))
-		src.put(invariantLeaseDetail("gpu", "0"))
 		projection := NewBoundedProjection(src, 2, Budget{})
 
 		empty, _, err := projection.Snapshot(ctx, ListFilter{})
@@ -362,14 +353,8 @@ func TestProjectionScopeInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("scoped snapshot: %v", err)
 		}
-		var leases int
-		for _, detail := range scoped.Details {
-			if detail.Ref.Kind == ObjectLease {
-				leases++
-			}
-		}
-		if leases != 1 {
-			t.Fatalf("leases = %d, want the addressless lease visible to one authorized reader", leases)
+		if len(scoped.Details) != 1 || scoped.Details[0].Ref.Kind != ObjectAgent {
+			t.Fatalf("details = %+v, want the one authorized agent visible", scoped.Details)
 		}
 	})
 
@@ -429,7 +414,7 @@ func TestProjectionScopeInvariants(t *testing.T) {
 }
 
 // TestProjectionOrderAndBudgetInvariants pins the identity order and the honest budget boundary.
-// - kinds order agent, session, invocation, task, notice, lease whatever order they are held in
+// - kinds order agent, session, invocation, task, notice whatever order they are held in
 // - content beside an identity never splits one object into two identities
 // - the pages of one read concatenate into exactly its snapshot details
 // - an object budget holds its bound and counts every identity it left out
@@ -441,14 +426,12 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 
 	t.Run("kinds and identity fields form one stable total order", func(t *testing.T) {
 		refs := []ObjectRef{
-			{Kind: ObjectLease, Lease: state.LeaseRef{Kind: "gpu", Key: "1"}},
 			{Kind: ObjectNotice, Notice: task.Notice{TaskID: "task-2", Round: 1, Kind: "progress", Seq: 2}},
 			{Kind: ObjectTask, TaskID: "task-2"},
 			{Kind: ObjectInvocation, InvocationID: "inv-2"},
 			{Kind: ObjectSession, Address: event.Address{AgentID: allowed, SessionID: "s2"}, InstanceID: "instance-1"},
 			{Kind: ObjectAgent, Address: event.Address{AgentID: "agent-b"}},
 			{Kind: ObjectAgent, Address: event.Address{AgentID: allowed}},
-			{Kind: ObjectLease, Lease: state.LeaseRef{Kind: "gpu", Key: "0"}},
 			{Kind: ObjectNotice, Notice: task.Notice{TaskID: "task-2", Round: 0, Kind: "progress", Seq: 9}},
 			{Kind: ObjectSession, Address: event.Address{AgentID: allowed, SessionID: "s1"}, InstanceID: "instance-1"},
 		}
@@ -463,7 +446,6 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 			ObjectInvocation,
 			ObjectTask,
 			ObjectNotice, ObjectNotice,
-			ObjectLease, ObjectLease,
 		}
 		if len(kinds) != len(want) {
 			t.Fatalf("order = %v, want %v", kinds, want)
@@ -494,11 +476,6 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 		noticeB := ObjectRef{Kind: ObjectNotice, Notice: task.Notice{TaskID: "task-1", Round: 1, Kind: "progress", Seq: 1, Event: "event-2"}}
 		if refIDOf(noticeA) != refIDOf(noticeB) {
 			t.Fatalf("notice identities differ by the pointed fact, want the fact left as content")
-		}
-		leaseA := ObjectRef{Kind: ObjectLease, Lease: state.LeaseRef{Kind: "gpu", Key: "0", Ref: "one"}}
-		leaseB := ObjectRef{Kind: ObjectLease, Lease: state.LeaseRef{Kind: "gpu", Key: "0", Ref: "two"}}
-		if refIDOf(leaseA) != refIDOf(leaseB) {
-			t.Fatalf("lease identities differ by the release reference, want one resource identity")
 		}
 	})
 

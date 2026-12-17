@@ -11,7 +11,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/SpellingDragon/tagent/features/rl"
+	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
@@ -46,6 +47,11 @@ type Builder struct {
 	Tools ToolResolver
 	// MCP resolves the MCP server references into the tool sets they name.
 	MCP ToolSetResolver
+	// Flow is the composed request/call/delivery/observer pipeline the bound
+	// sub-agent decisions are governed by through the isomorphic kernel
+	// dispatch. Nil binds a flow carrying no hooks, so every delegated call
+	// still enters the kernel dispatch path instead of bypassing it.
+	Flow *plugin.Flow
 	// Facts reads the committed fact one handoff reference names: the delegated
 	// round resolves the references of its call into the materials it commits. A
 	// builder beside no reader resolves no material and keeps the round runnable.
@@ -54,7 +60,7 @@ type Builder struct {
 	// calls through: every call of the turn is fixed and admitted under one scope
 	// of the request view it runs on, and the turn seals the capture when it ends.
 	// Nil keeps every call of the delegated path uncaptured.
-	Capture rl.CaptureScope
+	Capture agent.Capture
 }
 
 // ErrAssemblyMissing reports a bind asked for without an assembly.
@@ -69,18 +75,25 @@ var ErrModelUnresolved = errors.New("subagent: the model reference resolved to n
 // ErrResolverMissing reports a declared reference list the builder holds no resolver for.
 var ErrResolverMissing = errors.New("subagent: no resolver is attached for the declared references")
 
+// ErrMCPUnresolved reports an MCP reference list that did not resolve to one
+// tool set per declared reference: a missing, nil or short resolution is
+// refused by name instead of silently dropping the MCP face.
+var ErrMCPUnresolved = errors.New("subagent: the mcp reference resolved to no tool set")
+
 // Bind resolves the live material one assembly binds a delegated turn to: the model the
 // assembly names, wrapped with the capture scope and the declared sampling every request
-// of that turn carries, beside the tools the assembly declares and the skill and MCP
-// faces it declares. The binding is what the resident instance of the delegated execution
-// site decides on, so the turn runs on the sub-agent's own material rather than on a
-// generation a declared agent holds.
+// of that turn carries, beside the tools the assembly declares, the skill and MCP
+// faces it declares and the composed pipeline flow that governs its calls. The binding is
+// what the resident instance of the delegated execution site decides on, so the turn runs
+// on the sub-agent's own material rather than on a generation a declared agent holds.
 //
 // The declared skill repository and MCP tool sets ride the binding's tool-set connection:
 // a delegated turn assembles its own requests from the binding, so the skill load tool
 // fixes the body it read on the same resources the request assembly publishes, and the
 // tools of a resolved MCP server are registered beside them. A declared face the builder
-// holds no resolver for is refused by name.
+// holds no resolver for, and an MCP reference resolving to no tool set, is refused by
+// name; any tool set resolved before a refusal is closed so no connection outlives the
+// refused bind.
 func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, error) {
 	if a == nil {
 		return state.AgentBinding{}, ErrAssemblyMissing
@@ -89,8 +102,17 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 	if err != nil {
 		return state.AgentBinding{}, err
 	}
+	flow := b.Flow
+	if flow == nil {
+		composed, err := plugin.NewFlow()
+		if err != nil {
+			return state.AgentBinding{}, err
+		}
+		flow = composed
+	}
 	bound := state.AgentBinding{
 		Model: withSampling(withCapture(model, a.Name, b.Capture), a.Definition),
+		Flow:  flow,
 	}
 	if len(a.Tools) > 0 {
 		tools, err := b.resolveTools(ctx, a.Tools)
@@ -116,7 +138,7 @@ func (b Builder) sealCapture(ctx context.Context) {
 	if b.Capture == nil {
 		return
 	}
-	_, _ = b.Capture.Seal(ctx)
+	_ = b.Capture.Seal(ctx)
 }
 
 // resolveModel settles the model one assembly runs on.
@@ -146,6 +168,9 @@ func (b Builder) resolveSkills(ctx context.Context, names []string) (skill.Repos
 	if err != nil {
 		return nil, fmt.Errorf("subagent: skills %v: %w", names, err)
 	}
+	if repository == nil {
+		return nil, fmt.Errorf("%w: skills %v resolved to no repository", ErrResolverMissing, names)
+	}
 	return repository, nil
 }
 
@@ -161,14 +186,16 @@ func (b Builder) resolveTools(ctx context.Context, names []string) ([]trpctool.T
 	return tools, nil
 }
 
-// resolveToolSets settles the tool sets the declared MCP servers name.
+// resolveToolSets settles the tool sets the declared MCP servers name. A partial
+// resolution returned beside an error is handed back too, so the caller closes
+// every set that was opened before the refusal.
 func (b Builder) resolveToolSets(ctx context.Context, names []string) ([]trpctool.ToolSet, error) {
 	if b.MCP == nil {
 		return nil, fmt.Errorf("%w: mcp %v", ErrResolverMissing, names)
 	}
 	sets, err := b.MCP(ctx, names)
 	if err != nil {
-		return nil, fmt.Errorf("subagent: mcp %v: %w", names, err)
+		return sets, fmt.Errorf("subagent: mcp %v: %w", names, err)
 	}
 	return sets, nil
 }
@@ -179,6 +206,10 @@ func (b Builder) resolveToolSets(ctx context.Context, names []string) ([]trpctoo
 // tools of the declared MCP servers, and the request assembly reads the bodies a load
 // fixed off exactly these resources: a delegated turn mounts no tRPC agent, so the load
 // state flows back through the binding rather than through a state delta.
+//
+// Every declared MCP reference must resolve to one non-nil tool set carrying its tools;
+// a nil set, a missing set or a resolver error refuses the bind by name and closes every
+// set opened so far, so no MCP connection is silently dropped or leaked.
 func (b Builder) bindFaces(ctx context.Context, a *Assembly) (*state.ToolResources, error) {
 	if len(a.Skills) == 0 && len(a.MCP) == 0 {
 		return nil, nil
@@ -187,26 +218,46 @@ func (b Builder) bindFaces(ctx context.Context, a *Assembly) (*state.ToolResourc
 	if len(a.MCP) > 0 {
 		resolved, err := b.resolveToolSets(ctx, a.MCP)
 		if err != nil {
+			closeToolSets(resolved)
 			return nil, err
+		}
+		if len(resolved) != len(a.MCP) {
+			closeToolSets(resolved)
+			return nil, fmt.Errorf("%w: mcp %v resolved %d tool set(s), want %d",
+				ErrMCPUnresolved, a.MCP, len(resolved), len(a.MCP))
+		}
+		for i, set := range resolved {
+			if set == nil {
+				closeToolSets(resolved)
+				return nil, fmt.Errorf("%w: mcp %q resolved to no tool set", ErrMCPUnresolved, a.MCP[i])
+			}
 		}
 		sets = resolved
 	}
 	face := state.NewToolResources(a.Name, sets...)
 	for _, set := range sets {
-		if set == nil {
-			continue
-		}
 		face.Register(state.ToolKindFunction, set.Name(), set.Tools(ctx)...)
 	}
 	if len(a.Skills) > 0 {
 		repository, err := b.resolveSkills(ctx, a.Skills)
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, face.Close())
 		}
 		loader := &skillLoadTool{inner: toolskill.NewLoadTool(repository), repo: repository, resources: face}
 		face.Register(state.ToolKindSkill, strings.Join(a.Skills, ","), loader)
 	}
 	return face, nil
+}
+
+// closeToolSets closes every non-nil tool set of one refused resolution, so no
+// connection outlives the bind that opened it.
+func closeToolSets(sets []trpctool.ToolSet) {
+	for _, set := range sets {
+		if set == nil {
+			continue
+		}
+		_ = set.Close()
+	}
 }
 
 // skillLoadTool is the request-boundary glue of the framework skill load tool on a

@@ -12,9 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/features/evolution/governance"
-	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 )
@@ -80,7 +77,6 @@ func newApprovalGateway(gov governanceEntry, approvers []string) *approvalGatewa
 			g.approvers = append(g.approvers, id)
 		}
 	}
-	g.manager.AddChannel(g)
 	return g
 }
 
@@ -218,50 +214,6 @@ func shortDigest(digest string) string {
 		return digest[:8]
 	}
 	return digest
-}
-
-// approvalRuling adapts the governance policy of this section onto the approval
-// seat the host consults before every call. The policy is the same gate the
-// assembly used to attach itself: critical calls wait for an approval, strict
-// refusals are terminal, and everything else runs.
-func approvalRuling(gateway *approvalGateway) task.Approver {
-	policyOpts := []governance.PolicyOption{}
-	if gateway != nil {
-		policyOpts = append(policyOpts, governance.WithApprovals(gateway.Manager()))
-		if gateway.strict {
-			policyOpts = append(policyOpts, governance.WithStrict())
-		}
-	}
-	return policyRuling(governance.Open(policyOpts...))
-}
-
-// policyRuling is the application-side copy of the core adapter: it consumes the
-// one Before pass the call carries and reports the class the task wrapper admits
-// the call under. A refused call is terminal, a held call is a wait, and a call
-// driven without its pass is refused closed rather than ruled at a guess.
-func policyRuling(governor plugin.Governor) task.Approver {
-	return func(ctx context.Context, _ string, _ []byte) (task.Ruling, error) {
-		pass, ok := plugin.CallPassFrom(ctx)
-		if !ok {
-			return task.Ruling{}, errors.New("wechat-bot: the call carries no Before pass to rule over")
-		}
-		decision, err := governor.Judge(pass)
-		if err != nil {
-			return task.Ruling{}, err
-		}
-		reason := decision.Reason
-		if decision.Rule != "" {
-			reason = fmt.Sprintf("%s (rule: %s)", decision.Reason, decision.Rule)
-		}
-		switch {
-		case decision.Refused():
-			return task.Ruling{Kind: task.RulingDeny, Reason: reason}, nil
-		case decision.Disposition == plugin.DispositionHold:
-			return task.Ruling{Kind: task.RulingHold, Reason: reason}, nil
-		default:
-			return task.Ruling{Kind: task.RulingRun, Reason: reason}, nil
-		}
-	}
 }
 
 // runApprovalCLI resolves one ruling typed on the command line, before the bot

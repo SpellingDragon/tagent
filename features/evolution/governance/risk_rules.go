@@ -2,95 +2,156 @@ package governance
 
 import (
 	"fmt"
+	"path"
 	"strings"
-
-	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// ToolRiskRule is one entry of the declared risk table: a tool name or a
-// tool-name prefix beside the grade the default risk assessment renders for it.
-// The entry is plain configuration — a name, the prefix marker and a level — and
-// carries no match function of its own.
-//
-// A rule whose Prefix is set matches every tool whose name starts with the rule's
-// Tool prefix, and a trailing "*" in Tool marks that prefix explicitly; a rule
-// without Prefix matches the tool name exactly.
-type ToolRiskRule struct {
-	// Tool is the tool name, or the tool-name prefix when Prefix is set.
-	Tool string
-	// Prefix reports whether Tool names a prefix instead of an exact name.
-	Prefix bool
-	// Level is the grade the assessment renders for a matched tool.
-	Level plugin.RiskLevel
+// RiskLevel grades the risk of one tool call, from low to critical.
+type RiskLevel string
+
+const (
+	// RiskLow is the grade of a read-only call.
+	RiskLow RiskLevel = "low"
+	// RiskMedium is the grade of an ordinary mutating call.
+	RiskMedium RiskLevel = "medium"
+	// RiskHigh is the grade of an irreversible or privileged call.
+	RiskHigh RiskLevel = "high"
+	// RiskCritical is the grade of a call that is blocked outright.
+	RiskCritical RiskLevel = "critical"
+)
+
+// Rank reports the strength of one risk grade; an empty or unknown grade ranks zero.
+func (r RiskLevel) Rank() int {
+	switch r {
+	case RiskCritical:
+		return 4
+	case RiskHigh:
+		return 3
+	case RiskMedium:
+		return 2
+	case RiskLow:
+		return 1
+	default:
+		return 0
+	}
 }
 
-// RiskRules is the declared risk table: the ordered entries one policy grades
-// tool calls with. The table is the default risk assessment — it renders a grade
-// only when the one Before pass carries none — and the selection prefers an
-// exact tool name over the longest matching prefix, then the policy's default
-// grade.
+// ToolRiskRule is one entry of the declared risk table: a tool name, a prefix or a
+// glob pattern beside the grade and optional action the rule applies.
+type ToolRiskRule struct {
+	// Tool is the exact tool name, or the prefix when Prefix is set.
+	Tool string
+	// Prefix marks Tool as a prefix match.
+	Prefix bool
+	// Pattern is a glob pattern matched against the tool name.
+	Pattern string
+	// Level is the risk grade the rule assigns.
+	Level RiskLevel
+	// Action optionally overrides the default ruling for the grade.
+	Action string
+	// Reason is the readable text attached to the verdict and audit record.
+	Reason string
+	// ID names the rule in the verdict and the audit record.
+	ID string
+}
+
+// RiskRules is the ordered declared risk table.
 type RiskRules []ToolRiskRule
 
-// WithRiskRules attaches the declared risk table the policy grades with when the
-// one Before pass carries no grade. The entries are validated at construction:
-// an empty tool name or an unknown grade refuses the policy by panicking, so a
-// table that could grade nothing never starts as a gate.
-func WithRiskRules(rules ...ToolRiskRule) PolicyOption {
-	table := append(RiskRules(nil), rules...)
-	return func(p *Policy) {
-		if err := table.validate(); err != nil {
-			panic(err)
-		}
-		p.riskRules = append(RiskRules(nil), table...)
+func normalizeAction(action string) string {
+	return strings.ToLower(strings.TrimSpace(action))
+}
+
+func validAction(action string) bool {
+	switch normalizeAction(action) {
+	case "", "allow", "audit", "record", "warn", "hold", "deny":
+		return true
+	default:
+		return false
 	}
 }
 
-// grade reports the grade the table renders for one tool name: the level of the
-// exact rule naming the tool, else the level of the longest prefix rule the tool
-// starts with, else no grade. An exact rule wins over every prefix rule, and the
-// first declared rule wins a tie between prefixes of one length.
-func (rules RiskRules) grade(tool string) (plugin.RiskLevel, bool) {
-	var longest *ToolRiskRule
-	longestLen := 0
-	for i := range rules {
-		rule := &rules[i]
-		if !rule.Prefix {
-			if rule.Tool == tool {
-				return rule.Level, true
-			}
-			continue
-		}
-		prefix := prefixName(rule.Tool)
-		if !strings.HasPrefix(tool, prefix) {
-			continue
-		}
-		if longest == nil || len(prefix) > longestLen {
-			longest, longestLen = rule, len(prefix)
-		}
-	}
-	if longest != nil {
-		return longest.Level, true
-	}
-	return "", false
-}
-
-// validate reports the first entry that cannot grade a call: an entry with no
-// tool name and an entry whose level is not a declared grade are both refused,
-// so a broken table is reported where it is stated instead of grading nothing.
+// validate reports the first entry that cannot grade a call.
 func (rules RiskRules) validate() error {
 	for i, rule := range rules {
-		if strings.TrimSpace(rule.Tool) == "" {
-			return fmt.Errorf("governance: risk rule %d names no tool", i)
+		hasMatch := strings.TrimSpace(rule.Tool) != "" || strings.TrimSpace(rule.Pattern) != ""
+		if !hasMatch {
+			return fmt.Errorf("governance: risk rule %d names no tool or pattern", i)
 		}
 		if rule.Level.Rank() == 0 {
 			return fmt.Errorf("governance: risk rule %d (%s) carries the unknown risk grade %q", i, rule.Tool, rule.Level)
+		}
+		if strings.TrimSpace(rule.Pattern) != "" {
+			if _, err := path.Match(rule.Pattern, ""); err != nil {
+				return fmt.Errorf("governance: risk rule %d carries invalid pattern %q: %w", i, rule.Pattern, err)
+			}
+		}
+		if !validAction(rule.Action) {
+			return fmt.Errorf("governance: risk rule %d carries unknown action %q", i, rule.Action)
+		}
+		if rule.Level == RiskCritical {
+			switch normalizeAction(rule.Action) {
+			case "", "deny", "hold":
+			default:
+				return fmt.Errorf("governance: critical risk rule %d cannot use action %q", i, rule.Action)
+			}
 		}
 	}
 	return nil
 }
 
-// prefixName reports the tool-name prefix one prefix rule declares: a trailing
-// "*" marks the prefix explicitly and is not part of the matched name.
-func prefixName(tool string) string {
-	return strings.TrimSuffix(tool, "*")
+// literalPrefixLen reports how many leading bytes a pattern states literally.
+func literalPrefixLen(pattern string) int {
+	if i := strings.IndexAny(pattern, "*?["); i >= 0 {
+		return i
+	}
+	return len(pattern)
+}
+
+// match reports the rule covering one tool name: an exact name beats every prefix
+// or pattern rule, and the longest literal prefix beats a shorter one.
+func (rules RiskRules) match(tool string) (ToolRiskRule, bool) {
+	for _, rule := range rules {
+		if rule.Pattern != "" || rule.Prefix || strings.HasSuffix(rule.Tool, "*") {
+			continue
+		}
+		if rule.Tool == tool {
+			return rule, true
+		}
+	}
+	var best ToolRiskRule
+	bestLen := -1
+	for _, rule := range rules {
+		matched := false
+		prefixLen := 0
+		switch {
+		case strings.TrimSpace(rule.Pattern) != "":
+			if ok, err := path.Match(rule.Pattern, tool); err == nil && ok {
+				matched = true
+				prefixLen = literalPrefixLen(rule.Pattern)
+			}
+		case rule.Prefix || strings.HasSuffix(rule.Tool, "*"):
+			prefix := strings.TrimSuffix(rule.Tool, "*")
+			if strings.HasPrefix(tool, prefix) {
+				matched = true
+				prefixLen = len(prefix)
+			}
+		}
+		if matched && prefixLen > bestLen {
+			best = rule
+			bestLen = prefixLen
+		}
+	}
+	if bestLen >= 0 {
+		return best, true
+	}
+	return ToolRiskRule{}, false
+}
+
+// ruleIDOf answers the rule identity a verdict and audit record name.
+func ruleIDOf(rule ToolRiskRule) string {
+	if strings.TrimSpace(rule.ID) != "" {
+		return rule.ID
+	}
+	return "governance.risk_rule"
 }

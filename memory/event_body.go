@@ -1,7 +1,7 @@
-// The body schema one committed event carries through the segment store: the
-// canonical identity and every field the event itself carries — the metadata
-// projection, the native payload and the lineage identifiers — and the owner,
-// format and retention policy the reference beside it is registered under. The
+// The body schema one committed event carries through the single-layer fact
+// store: the canonical identity and every field the event itself carries — the
+// metadata projection, the native payload and the lineage identifiers — and
+// the owner and format the reference beside it is registered under. The
 // light fields a query filters and matches on are not stored beside those: the
 // summary is read out of the metadata projection and the content out of the
 // native payload when the record is built, so no field of a committed event is
@@ -13,9 +13,9 @@
 // bytes an earlier writer committed under another identity field carry no
 // identity under this schema and are refused by name, because that state is
 // rebuilt cold instead of migrated. The original text behind the event is the
-// content of this body: the original store keeps the reference metadata beside it
-// and answers the scoped read out of these very bytes, so no copy of the text is
-// stored beside the event that already carries it.
+// content of this body: the FactStore keeps the payload digest in the frame
+// header beside these very bytes, so no copy of the text is stored beside the
+// event that already carries it.
 package memory
 
 import (
@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -44,8 +45,6 @@ type EventBody struct {
 	Owner event.Address `json:"owner"`
 	// Format is the original format the reference is registered in.
 	Format string `json:"format"`
-	// RetentionPolicy is the retention policy the reference is held under.
-	RetentionPolicy string `json:"retention_policy"`
 
 	// Meta carries the metadata projection the event committed with: every
 	// entry kept whole, so a restored fact reads its summary, its trigger
@@ -93,38 +92,37 @@ var ErrFactKeyConflict = errors.New("memory: the event key already names another
 
 // BodyFromEvent derives the body of one event: its canonical key, frozen type,
 // its event time on the millisecond axis, the whole metadata projection, native
-// payload and lineage identifiers the event carries, and the owner, format and
-// retention policy the reference beside it is registered under. Nothing the
-// event already carries is copied into a light field of its own, so the body
-// keeps one copy of every field and the record of a query derives the rest. An
-// event carrying no key is refused by name.
-func BodyFromEvent(ev event.Event, format, retentionPolicy string) (EventBody, error) {
+// payload and lineage identifiers the event carries, and the owner and format
+// the reference beside it is registered under. Nothing the event already
+// carries is copied into a light field of its own, so the body keeps one copy
+// of every field and the record of a query derives the rest. An event carrying
+// no key is refused by name.
+func BodyFromEvent(ev event.Event, format string) (EventBody, error) {
 	if ev.Key == "" {
-		return EventBody{}, ledger.ErrEventKeyRequired
+		return EventBody{}, durable.ErrEventKeyRequired
 	}
 	meta := make(map[string]string, len(ev.Meta))
 	for key, value := range ev.Meta {
 		meta[key] = value
 	}
 	return EventBody{
-		Key:             ev.Key,
-		Type:            ev.Type,
-		Timestamp:       ev.Timestamp.UnixMilli(),
-		Owner:           ev.Owner,
-		Format:          format,
-		RetentionPolicy: retentionPolicy,
-		Meta:            meta,
-		Message:         ev.Message,
-		Source:          ev.Source,
-		Target:          ev.Target,
-		InvocationID:    ev.InvocationID,
-		TaskID:          ev.TaskID,
-		InstanceID:      ev.InstanceID,
-		EpisodeID:       ev.EpisodeID,
-		DecisionID:      ev.DecisionID,
-		AttemptID:       ev.AttemptID,
-		CallID:          ev.CallID,
-		ApprovalID:      ev.ApprovalID,
+		Key:          ev.Key,
+		Type:         ev.Type,
+		Timestamp:    ev.Timestamp.UnixMilli(),
+		Owner:        ev.Owner,
+		Format:       format,
+		Meta:         meta,
+		Message:      ev.Message,
+		Source:       ev.Source,
+		Target:       ev.Target,
+		InvocationID: ev.InvocationID,
+		TaskID:       ev.TaskID,
+		InstanceID:   ev.InstanceID,
+		EpisodeID:    ev.EpisodeID,
+		DecisionID:   ev.DecisionID,
+		AttemptID:    ev.AttemptID,
+		CallID:       ev.CallID,
+		ApprovalID:   ev.ApprovalID,
 	}, nil
 }
 
@@ -189,13 +187,12 @@ func (b EventBody) Record(partitionID int, windowTS int64) EventRecord {
 	}
 }
 
-// Ref returns the reference of the body: the key it names and the owner,
-// format and retention policy its reference is registered under. The integrity
-// stays undeclared here — the original store computes it over the bytes it
-// commits, so a derived reference never carries a completeness claim of its
-// own.
+// Ref returns the reference of the body: the key it names and the owner and
+// format its reference is registered under. The single-layer FactStore records
+// the payload digest over the bytes it stores, so a derived reference carries
+// no completeness claim of its own.
 func (b EventBody) Ref() ledger.OriginalRef {
-	return ledger.OriginalRef{Key: b.Key, Owner: b.Owner, Format: b.Format, RetentionPolicy: b.RetentionPolicy}
+	return ledger.OriginalRef{Key: b.Key, Owner: b.Owner, Format: b.Format}
 }
 
 // Event restores the very event the body carries: every field it committed
@@ -234,13 +231,12 @@ func (b EventBody) Event() event.Event {
 // identity stands for one immutable fact, so a second commit under an identity
 // is answered as the fact it already names only when nothing of the fact
 // itself moved. The stamps the commit protocol generates beside a fact — the
-// record time, the invocation identity, the runtime instance, the format and
-// the retention policy — describe the commit rather than the fact and decide
-// nothing here; the format and the retention policy describe the reference
-// registered beside it, likewise. The stamps a caller may declare — the
-// source, the target and the task — join the judgment only where both sides
-// declare them: a stamp one body left unstated matches anything, and two
-// different declared stamps never name the same fact.
+// record time, the invocation identity, the runtime instance and the format —
+// describe the commit rather than the fact and decide nothing here; the format
+// describes the reference registered beside it, likewise. The stamps a caller
+// may declare — the source, the target and the task — join the judgment only
+// where both sides declare them: a stamp one body left unstated matches
+// anything, and two different declared stamps never name the same fact.
 func (b EventBody) SameFact(other EventBody) bool {
 	left, err := b.canonical()
 	if err != nil {
@@ -292,13 +288,13 @@ func sameTaskStamp(left, right event.TaskID) bool {
 // canonical returns the encoded fact content of one body: the body the event
 // behind it projects to with every protocol-generated stamp and reference
 // registration removed — the record time, the invocation identity, the runtime
-// instance, the format and the retention policy — beside the caller-declared
-// range and task stamps, which SameFact judges pairwise instead. Two bodies
-// compare as the facts they name and never as two commits or two references
-// beside them. The projection runs through the event the body restores, so the
-// comparison is over the event itself and not over any copy of it stored beside.
+// instance and the format — beside the caller-declared range and task stamps,
+// which SameFact judges pairwise instead. Two bodies compare as the facts they
+// name and never as two commits or two references beside them. The projection
+// runs through the event the body restores, so the comparison is over the event
+// itself and not over any copy of it stored beside.
 func (b EventBody) canonical() ([]byte, error) {
-	body, err := BodyFromEvent(b.Event(), b.Format, b.RetentionPolicy)
+	body, err := BodyFromEvent(b.Event(), b.Format)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +302,6 @@ func (b EventBody) canonical() ([]byte, error) {
 	body.InvocationID = ""
 	body.InstanceID = ""
 	body.Format = ""
-	body.RetentionPolicy = ""
 	body.Source = event.Address{}
 	body.Target = event.Address{}
 	body.TaskID = ""

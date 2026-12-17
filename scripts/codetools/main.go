@@ -3,7 +3,6 @@
 // go/printer form, decls prints one JSON object per top-level declaration.
 //
 // - Both subcommands exit non-zero on unreadable or unparsable input so a silent skip cannot masquerade as a pass.
-// 规格: docs/comment-gate-tooling.md#usage
 package main
 
 import (
@@ -114,7 +113,6 @@ func printNoComments(fset *token.FileSet, file *ast.File) (string, error) {
 // on the lines that remain.
 //
 // - Lines carrying string-literal content are exempt, including the empty lines a raw string holds.
-// 规格: docs/comment-gate-tooling.md#equality-witness
 func dropBlankLines(s string) string {
 	flags := literalFlags(s)
 	var out []string
@@ -160,7 +158,6 @@ func literalFlags(text string) []bool {
 // so printing yields code whose semantics are unchanged.
 //
 // - Only File.Comments is consulted because it holds every comment group in the file.
-// 规格: docs/comment-gate-tooling.md#equality-witness
 func clearComments(file *ast.File) {
 	var keep []*ast.CommentGroup
 	for _, g := range file.Comments {

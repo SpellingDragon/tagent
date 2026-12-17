@@ -7,12 +7,12 @@ func (d *Declaration) Clone() *Declaration {
 		return nil
 	}
 	out := &Declaration{
-		Entry:    d.Entry,
-		Agents:   cloneAgents(d.Agents),
-		Refs:     cloneToolRefs(d.Refs),
-		Baseline: d.Baseline,
-		Servers:  cloneServerSpecs(d.Servers),
-		Raw:      cloneRawMap(d.Raw),
+		Entry:   d.Entry,
+		Agents:  cloneAgents(d.Agents),
+		Refs:    cloneToolRefs(d.Refs),
+		Plugins: clonePluginMounts(d.Plugins),
+		Servers: cloneServerSpecs(d.Servers),
+		Raw:     cloneRawMap(d.Raw),
 	}
 	return out
 }
@@ -51,7 +51,7 @@ func cloneAgents(in []AgentSpec) []AgentSpec {
 func cloneAgentSpec(in AgentSpec) AgentSpec {
 	out := in
 	out.Tools = cloneToolRefs(in.Tools)
-	out.Plugins = cloneStrings(in.Plugins)
+	out.Plugins = clonePluginMounts(in.Plugins)
 	out.Files = cloneFileRefs(in.Files)
 	out.Memory.ReadNamespaces = cloneStrings(in.Memory.ReadNamespaces)
 	out.Meditation.ObservedNamespaces = cloneStrings(in.Meditation.ObservedNamespaces)
@@ -114,6 +114,19 @@ func cloneFileRefs(in []FileRef) []FileRef {
 	}
 	out := make([]FileRef, len(in))
 	copy(out, in)
+	return out
+}
+
+// clonePluginMounts deep copies a slice of plugin mounts, including every with
+// parameter value.
+func clonePluginMounts(in []PluginMount) []PluginMount {
+	if in == nil {
+		return nil
+	}
+	out := make([]PluginMount, len(in))
+	for i := range in {
+		out[i] = PluginMount{Name: in[i].Name, Disabled: in[i].Disabled, With: cloneRawMap(in[i].With)}
+	}
 	return out
 }
 

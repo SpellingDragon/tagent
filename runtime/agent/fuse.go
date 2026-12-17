@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/model"
-	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
 
@@ -71,18 +70,6 @@ var constructedFuses struct {
 	limits FuseLimits
 }
 
-// SetDefaultFuseLimits declares the fuses every loop constructed after this call
-// is built beside, and reports the declaration it replaced so a caller restores
-// the previous one when its own scope ends. A loop already running keeps the
-// declaration it was constructed with until its own setter replaces it.
-func SetDefaultFuseLimits(limits FuseLimits) FuseLimits {
-	constructedFuses.mu.Lock()
-	defer constructedFuses.mu.Unlock()
-	previous := constructedFuses.limits
-	constructedFuses.limits = limits
-	return previous
-}
-
 // DefaultFuseLimits reports the declaration a loop is constructed beside.
 func DefaultFuseLimits() FuseLimits {
 	constructedFuses.mu.RLock()
@@ -121,7 +108,7 @@ func (l *Loop) fusesOf() FuseLimits {
 // MUST NOT answer a batch the book never filed: an unknown digest answers none, never a fabricated approval.
 type ApprovalBook interface {
 	// Request registers one pending approval request and reports it as stored.
-	Request(ctx context.Context, id, tool string, jsonArgs []byte, risk plugin.RiskLevel, rule, reason string) (*approval.ApprovalRequest, error)
+	Request(ctx context.Context, id, tool string, jsonArgs []byte, risk string, rule, reason string) (*approval.ApprovalRequest, error)
 	// Lookup reports the request one (tool, arguments) pair is read under with
 	// its effective status.
 	Lookup(tool, argsDigest string) *approval.ApprovalRequest
@@ -133,17 +120,6 @@ type ApprovalBook interface {
 var constructedBook struct {
 	mu   sync.RWMutex
 	book ApprovalBook
-}
-
-// SetDefaultApprovalBook declares the approval book every loop constructed
-// after this call parks through, and reports the book it replaced so a caller
-// restores the previous one when its own scope ends.
-func SetDefaultApprovalBook(book ApprovalBook) ApprovalBook {
-	constructedBook.mu.Lock()
-	defer constructedBook.mu.Unlock()
-	previous := constructedBook.book
-	constructedBook.book = book
-	return previous
 }
 
 // DefaultApprovalBook reports the approval book a loop is constructed beside.
@@ -301,7 +277,7 @@ func (l *Loop) awaitBatch(ctx context.Context, batch parkedBatch) (batchOutcome,
 	if book == nil {
 		return batchUnwired, ""
 	}
-	req, err := book.Request(ctx, batch.id, batchApprovalTool, batch.doc, plugin.RiskLevel(""), batch.rule, batch.reason)
+	req, err := book.Request(ctx, batch.id, batchApprovalTool, batch.doc, "", batch.rule, batch.reason)
 	if err != nil {
 		consumerDebug("tagent: consumer tool fuse registration failed approval=%s err=%v", batch.id, err)
 	}

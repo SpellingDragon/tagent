@@ -236,6 +236,28 @@ func (r *MemoryRegistry) SnapshotCheckpoint(ctx context.Context) ([]byte, error)
 	return json.Marshal(wire)
 }
 
+// validateRegistryCheckpoint refuses a checkpoint payload carrying a task of
+// no identity, a repeated identity, an unknown status or a negative revision.
+func validateRegistryCheckpoint(wire RegistryCheckpoint) error {
+	seen := make(map[event.TaskID]bool, len(wire.Tasks))
+	for _, stated := range wire.Tasks {
+		if stated.TaskID == "" {
+			return fmt.Errorf("task: the checkpoint states a task with no identity")
+		}
+		if seen[stated.TaskID] {
+			return fmt.Errorf("task: the checkpoint states the task %s twice", stated.TaskID)
+		}
+		seen[stated.TaskID] = true
+		if stated.Status == StatusUnknown {
+			return fmt.Errorf("task: the checkpoint states the task %s at no determinable status", stated.TaskID)
+		}
+		if stated.Revision < 0 {
+			return fmt.Errorf("task: the checkpoint states the task %s at revision %d", stated.TaskID, stated.Revision)
+		}
+	}
+	return nil
+}
+
 // RestoreCheckpoint puts the open tasks a checkpoint states back as the account
 // of this registry, and reports the revision each of them stands at through
 // CheckpointCoverage, so the boot folds only the links that landed past it. A

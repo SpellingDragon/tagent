@@ -1,0 +1,11 @@
+--- a/runtime/delivery/consumer.go
++++ b/runtime/delivery/consumer.go
+@@ -263,7 +263,7 @@
+ 		return nil, err
+ 	}
+ 	c.mu.Lock()
+-	items := make([]obligationWire, 0)
++	var items []obligationWire
+ 	for _, ob := range c.obligations {
+ 		if ob == nil || !StateUnsettled(ob.state) {
+ 			continue

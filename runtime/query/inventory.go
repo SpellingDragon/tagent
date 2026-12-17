@@ -105,13 +105,6 @@ type NoticeEntry struct {
 	Blocked []task.BlockedObligation
 }
 
-// LeaseEntry is one held resource lease, kept exactly as the resource ledger
-// registered it.
-type LeaseEntry struct {
-	// Lease is the registration the release path names the resource by.
-	Lease state.LeaseRef
-}
-
 // NoticePhase names the delivery phase one notification stands in. The phases
 // are distinct readings of the delivery path: a notification occupies exactly
 // one of them at a time and no reading adds them together.
@@ -163,11 +156,11 @@ func (e *SourceError) Is(target error) bool {
 	return target == ErrSourceUnreadable
 }
 
-// Inventory is the read-only runtime inventory: the detail of the six runtime
-// dimensions — agents, sessions, invocations, tasks, notifications and resource
-// leases — gathered through the read faces of the owners that already hold
-// those facts. One view reads every dimension from one gathering, and the
-// counts reported beside the detail are derived from that same detail.
+// Inventory is the read-only runtime inventory: the detail of the runtime
+// dimensions — agents, sessions, invocations, tasks and notifications —
+// gathered through the read faces of the owners that already hold those facts.
+// One view reads every dimension from one gathering, and the counts reported
+// beside the detail are derived from that same detail.
 //
 // The inventory is a projection and never an owner: it records nothing, widens
 // no authorization and computes no total across dimensions. A source that
@@ -186,7 +179,7 @@ func NewInventory(reads Reading) *Inventory {
 	return &Inventory{reads: reads}
 }
 
-// View reads the six dimensions in one gathering and returns the immutable
+// View reads the runtime dimensions in one gathering and returns the immutable
 // total view of the runtime. The detail and the counts of one view describe one
 // reading of the owners, and a source that cannot be read refuses the whole
 // view by name instead of answering a partial view as a normal one.
@@ -253,19 +246,8 @@ func (inv *Inventory) Notices(ctx context.Context) ([]NoticeEntry, error) {
 	return g.notices, nil
 }
 
-// Leases reads the resource-lease dimension alone and returns the held
-// registrations in their acquisition order. An unreadable source refuses the
-// dimension by name instead of answering an empty one.
-func (inv *Inventory) Leases(ctx context.Context) ([]LeaseEntry, error) {
-	g := inv.gather(ctx)
-	if cause, ok := g.errs[ObjectLease]; ok {
-		return nil, &SourceError{Dimension: ObjectLease, Cause: cause}
-	}
-	return g.leases, nil
-}
-
 // InventoryView is one immutable total view of the runtime: the detail of the
-// six dimensions beside the readings derived from that detail. Every slice a
+// dimensions beside the readings derived from that detail. Every slice a
 // caller reads is a copy, so a write through a returned slice reaches neither
 // this view nor any later read of it.
 type InventoryView struct {
@@ -274,7 +256,6 @@ type InventoryView struct {
 	invocations []InvocationEntry
 	tasks       []TaskEntry
 	notices     []NoticeEntry
-	leases      []LeaseEntry
 	attention   []task.AttentionQuestion
 }
 
@@ -319,11 +300,6 @@ func (v InventoryView) Notices() []NoticeEntry {
 	return out
 }
 
-// Leases returns a copy of the resource-lease detail of this view.
-func (v InventoryView) Leases() []LeaseEntry {
-	return append([]LeaseEntry(nil), v.leases...)
-}
-
 // Attention returns a copy of the attention detail of this view: the questions
 // the read face still held as questions at the reading, each in the typed form
 // its owner answered in.
@@ -347,7 +323,6 @@ func (v InventoryView) Counts() InventoryCounts {
 		Invocations: len(v.invocations),
 		Tasks:       len(v.tasks),
 		Notices:     len(v.notices),
-		Leases:      len(v.leases),
 	}
 	for _, agent := range v.agents {
 		if agent.Configured {
@@ -379,8 +354,6 @@ type InventoryCounts struct {
 	Tasks int
 	// Notices counts the notification entries.
 	Notices int
-	// Leases counts the resource-lease entries.
-	Leases int
 }
 
 // AgentCounts reports the three agent readings of one view. They overlap on
@@ -397,7 +370,7 @@ type AgentCounts struct {
 
 // inventoryDimensions fixes the order affected dimensions are named in when a
 // read fails on more than one of them.
-var inventoryDimensions = []ObjectKind{ObjectAgent, ObjectSession, ObjectInvocation, ObjectTask, ObjectNotice, ObjectLease, ObjectAttention}
+var inventoryDimensions = []ObjectKind{ObjectAgent, ObjectSession, ObjectInvocation, ObjectTask, ObjectNotice, ObjectAttention}
 
 // siteReading is one site's owner reading shared by every dimension projecting
 // it: the session snapshot of the site beside the execution slot it currently
@@ -419,7 +392,6 @@ type gathering struct {
 	invocations []InvocationEntry
 	tasks       []TaskEntry
 	notices     []NoticeEntry
-	leases      []LeaseEntry
 	attention   []task.AttentionQuestion
 	owed        []task.OutboxNotice
 	errs        map[ObjectKind]error
@@ -462,12 +434,11 @@ func (g *gathering) view() InventoryView {
 		invocations: g.invocations,
 		tasks:       g.tasks,
 		notices:     g.notices,
-		leases:      g.leases,
 		attention:   g.attention,
 	}
 }
 
-// gather reads every source once and projects the six dimensions from those
+// gather reads every source once and projects the dimensions from those
 // answers.
 func (inv *Inventory) gather(ctx context.Context) *gathering {
 	g := &gathering{errs: map[ObjectKind]error{}}
@@ -476,7 +447,7 @@ func (inv *Inventory) gather(ctx context.Context) *gathering {
 		return g
 	}
 	inv.readSites(ctx, g)
-	inv.readGeneration(ctx, g)
+	inv.readAgents(ctx, g)
 	inv.readTasks(ctx, g)
 	inv.readInvocations(g)
 	inv.readNotices(g)
@@ -535,14 +506,13 @@ func siteLess(aAddr event.Address, aInstance event.InstanceID, bAddr event.Addre
 	return aInstance < bInstance
 }
 
-// readGeneration projects the agent dimension from the identities the binding
-// generation configures, the resident sites and the held execution slots —
-// keeping the three readings apart — and the lease dimension from the resource
-// registrations of that same generation.
-func (inv *Inventory) readGeneration(ctx context.Context, g *gathering) {
-	generation, err := inv.reads.Published(ctx)
+// readAgents projects the agent dimension from the identities the static
+// binding table configures, the resident sites and the held execution slots —
+// keeping the three readings apart.
+func (inv *Inventory) readAgents(ctx context.Context, g *gathering) {
+	configured, err := inv.reads.Agents(ctx)
 	if err != nil {
-		g.fail(err, ObjectAgent, ObjectLease)
+		g.fail(err, ObjectAgent)
 		return
 	}
 	byAgent := map[event.AgentID]*AgentEntry{}
@@ -554,7 +524,7 @@ func (inv *Inventory) readGeneration(ctx context.Context, g *gathering) {
 		byAgent[id] = entry
 		return entry
 	}
-	for _, id := range generation.Agents {
+	for _, id := range configured {
 		agent(id).Configured = true
 	}
 	for _, reading := range g.sites {
@@ -570,9 +540,6 @@ func (inv *Inventory) readGeneration(ctx context.Context, g *gathering) {
 	sort.Slice(g.agents, func(i, j int) bool {
 		return g.agents[i].AgentID < g.agents[j].AgentID
 	})
-	for _, ref := range generation.Leases {
-		g.leases = append(g.leases, LeaseEntry{Lease: ref})
-	}
 }
 
 // readTasks projects the task dimension from the tasks the task owner holds,
@@ -780,7 +747,7 @@ func NewInventorySource(inv *Inventory) ReadingSource {
 	return inventorySource{inv: inv}
 }
 
-// inventorySource freezes one gathering of the six inventory dimensions: the
+// inventorySource freezes one gathering of the inventory dimensions: the
 // production ReadingSource of the projection, reading the owners through the
 // read-only inventory and recording nothing of its own.
 type inventorySource struct {
@@ -817,10 +784,7 @@ type viewDetailSource struct {
 
 // freezeView freezes one inventory view into its detail source: one projection
 // per object identity, ordered by the stable identity order every page and
-// snapshot of the reading follows. Repeated registrations of one resource
-// lease collapse to the newest registration — the resource is one object and
-// its release reference is content — so a re-registered lease is one changed
-// entry and never two objects.
+// snapshot of the reading follows.
 func freezeView(view InventoryView) *viewDetailSource {
 	src := &viewDetailSource{entries: map[refID]func() Detail{}}
 	refs := map[refID]ObjectRef{}
@@ -853,11 +817,6 @@ func freezeView(view InventoryView) *viewDetailSource {
 		entry := entry
 		ref := ObjectRef{Kind: ObjectNotice, Address: entry.Target, InstanceID: entry.TargetInstance, Notice: entry.Notice}
 		add(ref, func() Detail { return noticeDetailOf(entry) })
-	}
-	for _, entry := range view.Leases() {
-		entry := entry
-		ref := ObjectRef{Kind: ObjectLease, Lease: entry.Lease}
-		add(ref, func() Detail { return leaseDetailOf(entry) })
 	}
 	for _, question := range view.Attention() {
 		question := question

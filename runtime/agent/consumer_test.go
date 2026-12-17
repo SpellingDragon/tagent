@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -333,25 +332,10 @@ func newResidentInstanceRig(t *testing.T) *residentInstanceRig {
 // hands it, so a check can hold one decision of the run in flight.
 func newResidentInstanceRigWithModel(t *testing.T, behaviour model.Model) *residentInstanceRig {
 	t.Helper()
-	declaration := &config.Declaration{
-		Entry:  residentInstanceEntry,
-		Agents: []config.AgentSpec{{ID: residentInstanceEntry}, {ID: residentInstanceOther}},
-	}
-	plan, err := state.NewStatePlan(
-		state.OrgPlan{Declaration: declaration, Fingerprint: "fp-resident"},
-		map[event.AgentID]state.AgentBinding{
-			residentInstanceEntry: {Model: behaviour, PromptSource: state.PromptSource{Version: "v1"}},
-			residentInstanceOther: {Model: behaviour, PromptSource: state.PromptSource{Version: "v1"}},
-		},
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("build the binding plan of the resident run: %v", err)
-	}
-	bindings := state.NewBindings()
-	if err := bindings.Hold(plan); err != nil {
-		t.Fatalf("hold the binding generation of the resident run: %v", err)
-	}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		residentInstanceEntry: {Model: behaviour, PromptSource: state.PromptSource{Version: "v1"}},
+		residentInstanceOther: {Model: behaviour, PromptSource: state.PromptSource{Version: "v1"}},
+	})
 	history := newInvariantLoopHistory()
 	loop := NewLoop(bindings, state.NewOccupancy(), "instance-resident", nil)
 	loop.SetHistory(history)
@@ -934,24 +918,9 @@ type receiptRig struct {
 // native tools a check hands it.
 func newReceiptRig(t *testing.T, behaviour model.Model, tools []trpctool.Tool) *receiptRig {
 	t.Helper()
-	declaration := &config.Declaration{
-		Entry:  receiptEntryAgent,
-		Agents: []config.AgentSpec{{ID: receiptEntryAgent}},
-	}
-	plan, err := state.NewStatePlan(
-		state.OrgPlan{Declaration: declaration, Fingerprint: "fp-receipt"},
-		map[event.AgentID]state.AgentBinding{
-			receiptEntryAgent: {Model: behaviour, Tools: tools, PromptSource: state.PromptSource{Version: "v1"}},
-		},
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("build the binding plan of the receipt run: %v", err)
-	}
-	bindings := state.NewBindings()
-	if err := bindings.Hold(plan); err != nil {
-		t.Fatalf("hold the binding generation of the receipt run: %v", err)
-	}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		receiptEntryAgent: {Model: behaviour, Tools: tools, PromptSource: state.PromptSource{Version: "v1"}},
+	})
 	history := newInvariantLoopHistory()
 	loop := NewLoop(bindings, state.NewOccupancy(), "instance-receipt", nil)
 	loop.SetHistory(history)

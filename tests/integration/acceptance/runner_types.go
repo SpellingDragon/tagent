@@ -1,12 +1,5 @@
-// Package acceptance holds the type skeleton for the acceptance scenario
-// runner. The runner loads scenario contracts from the golden contract file
-// (golden/runtime/scenarios.json), drives the official runtime entry points,
-// derives observations from the official API output, and evaluates assertions
-// against the expected observations. This skeleton declares types and
-// interfaces only and carries no runner logic; the phase-2 implementation
-// fills in the
-// behavior behind these declarations.
-// 规格: docs/wiki/agent/agent-architecture.md#test-support
+// Package acceptance holds the scenario contract types and acceptance tests
+// driven against golden/runtime/scenarios.json over the public runtime entries.
 package acceptance
 
 import "context"

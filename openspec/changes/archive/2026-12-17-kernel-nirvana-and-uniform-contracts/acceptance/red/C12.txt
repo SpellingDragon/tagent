@@ -1,0 +1,31 @@
+=== RUN   TestThinStaticAssemblyEliminatesMirrorsGlobalSkillMapAndFileFactBypass
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: legacy_defects.go: contains syncDeliveryMirror
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: legacy_defects.go: contains skillLoads
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: legacy_defects.go:8: global skillLoads variable present
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: legacy_defects.go:10: syncDeliveryMirror function present
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: legacy_defects.go:12: (*Host).Reload method present
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: legacy_defects.go:17: anonymous embedded struct field
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: tools.go: contains skillLoads
+    thin_static_assembly_anchor_test.go:227: legacy anti-pattern present: wiring.go: contains skillLoads
+    thin_static_assembly_anchor_test.go:270: ADR-0007 Host.Reload method still exists on *assembly.Host
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=1
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-17T16:13:56+08:00	[34mINFO[0m	agent/delegate.go:864	tagent: delegation settled task=task-e4d4bbcbb76a00fa34b244a1ca334f8c agent=user status=settled elapsed=33.952ms
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-17T16:13:56+08:00	[34mINFO[0m	agent/delegate.go:864	tagent: delegation settled task=task-4f182855222e529f964092c0233e631e agent=user status=settled elapsed=34.093ms
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    thin_static_assembly_anchor_test.go:333: process-global skill map leaked marker "THIN_ALPHA_SKILL_MARKER" into independent Host B
+--- FAIL: TestThinStaticAssemblyEliminatesMirrorsGlobalSkillMapAndFileFactBypass (0.53s)
+=== RUN   TestThinStaticAssemblyRefusesFileFactCommitFailureFailClosed
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    thin_static_assembly_anchor_test.go:442: Invoke succeeded while the file fact could not commit, want ErrFileFactCommit
+    thin_static_assembly_anchor_test.go:450: model calls after refused file fact commit = 1, want 0 (no fallback to in-memory prompt)
+2026-12-17T16:13:56+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+--- FAIL: TestThinStaticAssemblyRefusesFileFactCommitFailureFailClosed (0.06s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.917s
+FAIL

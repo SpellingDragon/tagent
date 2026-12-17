@@ -43,9 +43,9 @@ type FactResolver func(id event.EventID) (model.Message, bool)
 // a commitment over a fact the ledger refused.
 //
 // The redline list (3 rules):
-// MUST store the whole event as it stands, minting an identity only for an event that carries none.
-// MUST report the identity that fact committed under, so the observation reads that very fact back.
-// MUST report a refused commit beside no identity, so the caller decides what a fact that never landed means.
+// store the whole event as it stands, minting an identity only for an event that carries none.
+// report the identity that fact committed under, so the observation reads that very fact back.
+// report a refused commit beside no identity, so the caller decides what a fact that never landed means.
 type FactCommit func(evt event.Event) (event.EventID, error)
 
 // FactCommitScoped is the commit face of the facts a producer outside a dispatch
@@ -57,8 +57,8 @@ type FactCommit func(evt event.Event) (event.EventID, error)
 // range here.
 //
 // The redline list (2 rules):
-// MUST land the fact under the range the caller states, deriving none from the address it carries.
-// MUST report a refused commit beside no identity, so the caller decides what a fact that never landed means.
+// land the fact under the range the caller states, deriving none from the address it carries.
+// report a refused commit beside no identity, so the caller decides what a fact that never landed means.
 type FactCommitScoped func(evt event.Event, scope durable.Scope) (event.EventID, error)
 
 // FactPipelines assembles the ordered plugin pipeline of one agent, so the
@@ -69,9 +69,9 @@ type FactCommitScoped func(evt event.Event, scope durable.Scope) (event.EventID,
 // bypass, never part of the commit.
 //
 // The redline list (2 rules):
-// MUST assemble the faces of the published generation of the named agent, in its declared order.
-// MUST NOT run a second observation beside the pipeline it answers.
-type FactPipelines func(agentID event.AgentID) (plugin.Pipeline, error)
+// assemble the faces of the published generation of the named agent, in its declared order.
+// Does not run a second observation beside the pipeline it answers.
+type FactPipelines func(agentID event.AgentID) (*plugin.Flow, error)
 
 // NoticeView is one notification fact as the session chain's projection carries
 // it: the canonical identity the fact committed under beside the input material
@@ -95,9 +95,9 @@ type NoticeView struct {
 // - The boundary is re-resolved by identity each drive, not a kept position: a fold rewrite moves the sequence; remembered identities report each notice once.
 //
 // The redline list (3 rules):
-// MUST report the ended-material boundary and the notices the chain carries from it on, in chain order.
-// MUST report a chain that carries no projection as carrying none, never as an empty projection.
-// MUST NOT answer an entry outside the identity prefix it was handed.
+// report the ended-material boundary and the notices the chain carries from it on, in chain order.
+// report a chain that carries no projection as carrying none, never as an empty projection.
+// Does not answer an entry outside the identity prefix it was handed.
 type NoticeFeed interface {
 	// NoticeBoundary reports the position the ended material of the named chain
 	// ends at, resolved from the fact identity the boundary records, and whether
@@ -134,10 +134,10 @@ var ErrFactPipelineUnwired = errors.New("agent: no fact pipeline is attached to 
 // keeps, so no second record kind is minted here to repeat what the run holds.
 //
 // The redline list (4 rules):
-// MUST fix the request view before the request starts and never rebuild it from the options of a finished call.
-// MUST admit every observed attempt beside the response that produced it and report a refused admission as a counted loss.
-// MUST seal the turn once its productions stopped and report the seal failure as a counted loss.
-// MUST NOT let a capture failure reach the model decision, and MUST NOT make admission wait on a writer.
+// fix the request view before the request starts and never rebuild it from the options of a finished call.
+// admit every observed attempt beside the response that produced it and report a refused admission as a counted loss.
+// seal the turn once its productions stopped and report the seal failure as a counted loss.
+// Does not let a capture failure reach the model decision, and does not make admission wait on a writer.
 type Capture interface {
 	// Snapshot fixes the view one decision's request runs on before the request
 	// starts: the model name, the prompt version, the tools visible to it and the
@@ -189,7 +189,7 @@ type Turn struct {
 // - A settled task notification backflows to the invocation that issued the call and drives that invocation's next decision, which borrows the generation effective at its own start — never one chosen in advance.
 // - The watchdog budget of a drive is read at the boundary between its rounds: the round that boundary finds the budget spent is the closing round, and the drive ends when that round returns. The budget is the one the drive's own agent declares, and the loop's default while that agent declares none.
 type Loop struct {
-	borrow   state.Borrow
+	bindings *state.Bindings
 	slots    *state.Occupancy
 	instance event.InstanceID
 	facts    FactResolver
@@ -226,6 +226,7 @@ type Loop struct {
 	// a loop that carries two sets still drives one instance per address.
 	instances map[event.Address]*Consumer
 	flight    map[event.Address]modelFlight
+	observed  map[event.EventID]struct{}
 	// fuses holds the execution-side storm fuse this loop admits under: the
 	// per-response call cap, which a drive that declares one for itself
 	// replaces. A cap at zero is the fuse off, so a loop beside no declaration
@@ -244,15 +245,16 @@ type Loop struct {
 // NewLoop returns the event loop over the state owner's borrowing face, the
 // session decision-slot ledger and the fact resolver that turns a recorded
 // result fact into the native tool message it carries.
-func NewLoop(borrow state.Borrow, slots *state.Occupancy, instance event.InstanceID, facts FactResolver) *Loop {
+func NewLoop(bindings *state.Bindings, slots *state.Occupancy, instance event.InstanceID, facts FactResolver) *Loop {
 	return &Loop{
-		borrow:    borrow,
+		bindings:  bindings,
 		slots:     slots,
 		instance:  instance,
 		facts:     facts,
 		intakes:   map[event.InvocationID]*intake{},
 		instances: map[event.Address]*Consumer{},
 		flight:    map[event.Address]modelFlight{},
+		observed:  map[event.EventID]struct{}{},
 		fuses:     DefaultFuseLimits(),
 		book:      DefaultApprovalBook(),
 		writers:   newWriters(),
@@ -279,9 +281,9 @@ func (l *Loop) drive(ctx context.Context, inv Invocation) (Turn, error) {
 // transcript content.
 //
 // The redline list (3 rules):
-// MUST stay a bypass: a failing logger is a missing line, never a failed drive.
-// MUST keep the INFO stream bounded by leaving every consumer line at DEBUG.
-// MUST NOT render transcript, message or tool-output content.
+// stay a bypass: a failing logger is a missing line, never a failed drive.
+// keep the INFO stream bounded by leaving every consumer line at DEBUG.
+// Does not render transcript, message or tool-output content.
 func consumerDebug(format string, args ...any) {
 	logger := frameworkLogger()
 	if logger == nil {
@@ -307,9 +309,9 @@ func frameworkLogger() trpclog.Logger {
 // the restore that puts the default back, both under the swap lock.
 //
 // The redline list (3 rules):
-// MUST swap under the same lock every framework reader takes, so an observation never races a running consumer.
-// MUST answer a restore that holds the logger the swap found, never a value read beside the lock.
-// MUST NOT read or write the framework logger outside that lock.
+// swap under the same lock every framework reader takes, so an observation never races a running consumer.
+// answer a restore that holds the logger the swap found, never a value read beside the lock.
+// Does not read or write the framework logger outside that lock.
 func SwapFrameworkLogger(observer trpclog.Logger) func() {
 	logSwapLock.Lock()
 	defer logSwapLock.Unlock()
@@ -328,9 +330,9 @@ func SwapFrameworkLogger(observer trpclog.Logger) func() {
 // discipline of the consumer face applies to this line too.
 //
 // The redline list (3 rules):
-// MUST stay a bypass: a failing logger is a missing line, never a failed drive.
-// MUST carry the named cause beside the identity of the fact family it belongs to.
-// MUST NOT render transcript, message or tool-output content.
+// stay a bypass: a failing logger is a missing line, never a failed drive.
+// carry the named cause beside the identity of the fact family it belongs to.
+// Does not render transcript, message or tool-output content.
 func consumerWarn(format string, args ...any) {
 	logger := frameworkLogger()
 	if logger == nil {
@@ -348,9 +350,9 @@ func consumerWarn(format string, args ...any) {
 // face applies to this line too.
 //
 // The redline list (3 rules):
-// MUST stay a bypass: a failing logger is a missing line, never a failed drive.
-// MUST carry the named cause beside the identity of the fact family it belongs to.
-// MUST NOT render transcript, message or tool-output content.
+// stay a bypass: a failing logger is a missing line, never a failed drive.
+// carry the named cause beside the identity of the fact family it belongs to.
+// Does not render transcript, message or tool-output content.
 func consumerError(format string, args ...any) {
 	logger := frameworkLogger()
 	if logger == nil {
@@ -387,11 +389,17 @@ func consumerError(format string, args ...any) {
 func (l *Loop) Backflow(invocationID event.InvocationID, notice task.Notice) error {
 	switch notice.Kind {
 	case task.NoticeProgress:
-		l.commitProgressFact(invocationID, notice)
-		return nil
+		return l.commitProgressFact(invocationID, notice)
 	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled:
 	default:
 		return nil
+	}
+	in := l.intakeFor(invocationID)
+	addr := in.rangeAddress()
+	key, commitErr := l.commitSettled(context.Background(), invocationID, addr, notice)
+	if commitErr != nil {
+		consumerError("tagent: the delivery fact of task %s did not commit: %v", notice.TaskID, commitErr)
+		return commitErr
 	}
 	msg := model.Message{Role: model.RoleTool}
 	if l.facts != nil {
@@ -399,17 +407,13 @@ func (l *Loop) Backflow(invocationID event.InvocationID, notice task.Notice) err
 			msg = got
 		}
 	}
-	in := l.intakeFor(invocationID)
-	addr := in.rangeAddress()
-	key, commitErr := l.commitSettled(context.Background(), invocationID, addr, notice)
-	if commitErr != nil {
-		consumerError("tagent: the delivery fact of task %s did not commit: %v", notice.TaskID, commitErr)
-	}
 	in.deliver(notice.TaskID, delivered{msg: msg, fact: notice.Event})
-	if consumers := l.drivingSet(); consumers != nil {
-		consumers.wakeFact(addr, key)
+	if key != "" {
+		if consumers := l.drivingSet(); consumers != nil {
+			consumers.wakeFact(addr, key)
+		}
 	}
-	return commitErr
+	return nil
 }
 
 // WakeAddress ensures the resident Consumer of one address and signals that facts
@@ -432,13 +436,17 @@ func (l *Loop) WakeAddress(addr event.Address) *Consumer {
 // and projection record of the report, and a progress report is never input
 // material of a decision — the model is told what the user asked, never what the
 // task pipeline is doing in its rounds.
-func (l *Loop) commitProgressFact(invocationID event.InvocationID, notice task.Notice) {
+func (l *Loop) commitProgressFact(invocationID event.InvocationID, notice task.Notice) error {
 	in := l.intakeFor(invocationID)
-	if addr := in.rangeAddress(); addr.IsComplete() {
-		if _, err := l.commitNotice(invocationID, addr, notice); err != nil {
-			consumerWarn("tagent: the notice fact of task %s did not commit: %v", notice.TaskID, err)
-		}
+	addr := in.rangeAddress()
+	if !addr.IsComplete() {
+		return nil
 	}
+	if _, err := l.commitNotice(invocationID, addr, notice); err != nil {
+		consumerWarn("tagent: the notice fact of task %s did not commit: %v", notice.TaskID, err)
+		return err
+	}
+	return nil
 }
 
 // commitNotice commits one progress notification as the notice fact of its
@@ -514,7 +522,7 @@ func (l *Loop) observeFact(ctx context.Context, inv Invocation, evt event.Event)
 	if observed {
 		return
 	}
-	l.afterPass(ctx, inv.Address.AgentID, evt.Key)
+	l.observeOnce(ctx, inv.Address.AgentID, evt)
 }
 
 // startsRange reports whether one committed fact starts the range it belongs to:
@@ -766,7 +774,7 @@ func (l *Loop) commitFactKey(ctx context.Context, agentID event.AgentID, evt eve
 // committed fact stands there to observe.
 func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt event.Event, scope durable.Scope) (event.EventID, error) {
 	l.mu.Lock()
-	commit, scoped, pipelines := l.commit, l.scoped, l.pipelines
+	commit, scoped := l.commit, l.scoped
 	l.mu.Unlock()
 	var key event.EventID
 	var err error
@@ -787,55 +795,104 @@ func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt
 	if key == "" {
 		return "", nil
 	}
-	if pipelines == nil {
-		l.publish(view.Presentation{Fact: key, Gaps: []view.ObservationGap{{
-			Plugin: factPipelineName,
-			Fact:   key,
-			Err:    ErrFactPipelineUnwired,
-		}}})
-		return key, nil
-	}
-	l.afterPass(ctx, agentID, key)
+	evt.Key = key
+	l.observeOnce(ctx, agentID, evt)
 	return key, nil
 }
 
-// CommitFactFor commits one fact on behalf of the named agent under the range the
-// caller states and runs the After pass of that fact, and reports the identity the
-// fact committed under. It is exposed so a producer outside a dispatch — the
-// configuration source judging a model replacement — lands its fact in the one
-// ledger and is observed through the faces of that agent's published generation
-// exactly as the loop's own facts are. The range is the caller's to state because
-// the fact speaks about an agent and names no session of its own: a configuration
-// change is folded by the global consumers of the run, so it states the framework
-// range. An empty identity beside no error reports a loop beside no commit face for
-// the range the caller states, and a refused commit reports the failure beside no
-// identity.
-func (l *Loop) CommitFactFor(ctx context.Context, agentID event.AgentID, evt event.Event, scope durable.Scope) (event.EventID, error) {
-	return l.commitFactInRange(ctx, agentID, evt, scope)
-}
-
-// afterPass runs the After pass of one committed fact through the pipeline of
-// the named agent, and records a refused assembly as a named gap beside that
-// fact: the fact stays committed exactly as it committed and the drive moves on.
-func (l *Loop) afterPass(ctx context.Context, agentID event.AgentID, key event.EventID) {
-	l.mu.Lock()
-	pipelines := l.pipelines
-	l.mu.Unlock()
-	if pipelines == nil {
+// observeOnce runs the committed-fact PostHook pass of one fact exactly once
+// per loop: the fact identity is recorded before the observers run, so a fact
+// observed by the commit path is never observed again by the pull path. A
+// PostHook failure is recorded as a RecordingLoss beside a visible gap and
+// never rolls the committed fact back.
+func (l *Loop) observeOnce(ctx context.Context, agentID event.AgentID, evt event.Event) {
+	if evt.Key == "" {
 		return
 	}
-	pipeline, err := pipelines(agentID)
-	if err != nil {
-		l.publish(view.Presentation{Fact: key, Gaps: []view.ObservationGap{{
+	l.mu.Lock()
+	if l.observed == nil {
+		l.observed = map[event.EventID]struct{}{}
+	}
+	if _, seen := l.observed[evt.Key]; seen {
+		l.mu.Unlock()
+		return
+	}
+	l.observed[evt.Key] = struct{}{}
+	pipelines := l.pipelines
+	bindings := l.bindings
+	l.mu.Unlock()
+	var flow *plugin.Flow
+	if pipelines != nil {
+		observedFlow, err := pipelines(agentID)
+		if err != nil {
+			l.publish(view.Presentation{Fact: evt.Key, Gaps: []view.ObservationGap{{
+				Plugin: factPipelineName,
+				Fact:   evt.Key,
+				Err:    err,
+			}}})
+			return
+		}
+		flow = observedFlow
+	} else if bindings != nil {
+		binding, err := bindings.Get(agentID)
+		if err == nil {
+			flow = binding.Flow
+		}
+	}
+	if flow == nil {
+		return
+	}
+	observation := l.factObservationOf(agentID, evt, bindings)
+	if err := flow.Observe(ctx, observation); err != nil {
+		l.noteRecordingLoss("fact-observer", string(evt.Key), err)
+		l.publish(view.Presentation{Fact: evt.Key, Gaps: []view.ObservationGap{{
 			Plugin: factPipelineName,
-			Fact:   key,
+			Fact:   evt.Key,
 			Err:    err,
 		}}})
 		return
 	}
-	presentation := pipeline.After(ctx, key)
-	l.publish(presentation)
-	consumerDebug("tagent: consumer after-pass agent=%s fact=%s gaps=%d", agentID, key, len(presentation.Gaps))
+	l.publish(view.Presentation{Fact: evt.Key})
+	consumerDebug("tagent: consumer after-pass agent=%s fact=%s", agentID, evt.Key)
+}
+
+// factObservationOf builds the plugin FactObservation one committed event
+// presents to the PostHook observers.
+func (l *Loop) factObservationOf(agentID event.AgentID, evt event.Event, bindings *state.Bindings) plugin.FactObservation {
+	scope := event.Address{}
+	if evt.Owner.IsComplete() {
+		scope = evt.Owner
+	}
+	meta := make(map[string]string, len(evt.Meta))
+	for key, value := range evt.Meta {
+		meta[key] = value
+	}
+	body, err := json.Marshal(evt.Message)
+	if err != nil {
+		body = nil
+	}
+	promptVersion := ""
+	if bindings != nil {
+		if binding, err := bindings.Get(agentID); err == nil {
+			promptVersion = binding.PromptSource.Version
+		}
+	}
+	return plugin.FactObservation{
+		Scope: scope,
+		Record: plugin.CommittedFact{
+			ID:        evt.Key,
+			Timestamp: evt.Timestamp,
+			Type:      evt.Type,
+			BodyLen:   int64(len(body)),
+			Summary:   evt.Meta[event.MetaKeyEventSummary],
+			Meta:      meta,
+			Body:      body,
+		},
+		AgentID:       agentID,
+		SessionID:     evt.Owner.SessionID,
+		DecisionID:    evt.DecisionID,
+		PromptVersion: promptVersion,
+	}
 }
 
 // SetCapture attaches the trajectory capture face this loop fixes each
@@ -863,27 +920,14 @@ func (l *Loop) SetFactCommit(commit FactCommit) {
 }
 
 // SetFactCommitScoped attaches the commit face the loop files the facts of a
-// caller-stated range through, so a producer outside a dispatch that commits
-// through CommitFactFor lands its fact in the one ledger and is observed back as
-// it committed. A nil face keeps that entry committing nothing. The setter is
-// separate from the constructor so the declared construction shape of the loop
-// stays as it is.
+// caller-stated range through, so a producer outside a dispatch lands its fact
+// in the one ledger and is observed back as it committed. A nil face keeps that
+// entry committing nothing. The setter is separate from the constructor so the
+// declared construction shape of the loop stays as it is.
 func (l *Loop) SetFactCommitScoped(commit FactCommitScoped) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.scoped = commit
-}
-
-// SetFactPipelines attaches the pipeline face the After pass of a fact
-// committed outside a dispatch is assembled through, so that pass runs over the
-// faces of the published generation rather than a pipeline of the loop's own. A
-// nil face beside a commit face is a wiring gap reported on the first committed
-// fact. The setter is separate from the constructor so the declared
-// construction shape of the loop stays as it is.
-func (l *Loop) SetFactPipelines(pipelines FactPipelines) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.pipelines = pipelines
 }
 
 // SetNoticeFeed attaches the incremental read face the drive reads the progress
@@ -1041,7 +1085,48 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 	if err != nil {
 		return BoundaryView{}, model.Request{}, err
 	}
-	return view, model.Request{Messages: finalRequestMessages(view.Messages, transcript, round, view.DynamicSystem), Tools: tools, ToolOrder: toolOrder}, nil
+	base := make([]model.Message, 0, len(view.Messages)+len(transcript)+1)
+	base = append(base, view.Messages...)
+	base = append(base, transcript...)
+	if round.final {
+		base = append(base, model.Message{Role: model.RoleUser, Content: round.prompt})
+	}
+	segments, version, skillNames, err := l.dynamicRequestMaterial(ctx, inv.Address, binding)
+	if err != nil {
+		return BoundaryView{}, model.Request{}, err
+	}
+	if strings.TrimSpace(view.DynamicSystem) != "" {
+		segments = append(segments, view.DynamicSystem)
+	}
+	payload, verdict, err := l.AssembleRequest(ctx, AssembleRequest{
+		Address:       inv.Address,
+		Binding:       binding,
+		Messages:      base,
+		DynamicSystem: segments,
+		Tools:         toolOrder,
+		Meta:          map[string]string{"prompt_version": version},
+	})
+	if err != nil {
+		return BoundaryView{}, model.Request{}, fmt.Errorf("tagent: assemble the request: %w", err)
+	}
+	if !verdict.IsAllow() {
+		return BoundaryView{}, model.Request{}, fmt.Errorf("%w: %s", ErrRequestRefused, verdict.String())
+	}
+	dynamic := joinDynamicSystem(payload.DynamicSystem)
+	messages := append([]model.Message(nil), payload.Messages...)
+	if dynamic != "" {
+		messages = append(messages, model.Message{Role: model.RoleSystem, Content: dynamic})
+	}
+	if version == "" {
+		version = view.PromptVersion
+	}
+	outView := BoundaryView{
+		Messages:      view.Messages,
+		DynamicSystem: dynamic,
+		PromptVersion: version,
+		VisibleSkills: mergeSkillNames(view.VisibleSkills, skillNames),
+	}
+	return outView, model.Request{Messages: messages, Tools: tools, ToolOrder: toolOrder}, nil
 }
 
 // RecordingLoss is one training record a production point could not write:
@@ -1083,18 +1168,6 @@ func (l *Loop) RecordingLosses() []RecordingLoss {
 // the inspection face of the run — while the loop keeps the committed fact
 // itself and never retracts it for anything this presentation carries.
 type PresentationSink func(presentation view.Presentation)
-
-// SetPresentations attaches the presentation sink this loop hands each After
-// pass outcome to. The After pass itself runs either way — exactly once per
-// committed fact and only after that fact's canonical commit — and a nil sink
-// drops the presentation only, never the fact it was rendered from. The setter
-// is separate from the constructor so the declared construction shape of the
-// loop stays as it is.
-func (l *Loop) SetPresentations(sink PresentationSink) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.present = sink
-}
 
 // SetConsumers assigns the loop's only Consumer set during assembly and returns
 // the actual current set. The first non-nil set wins; later replacement or clearing
@@ -1586,9 +1659,9 @@ type modelFlight struct {
 // carries, or that no model request of that address is executing.
 //
 // The redline list (3 rules):
-// MUST report the decision this loop runs, never a decision another loop runs.
-// MUST report no flight once the decision of that address ended.
-// MUST NOT take a decision just to read it: the read starts nothing.
+// report the decision this loop runs, never a decision another loop runs.
+// report no flight once the decision of that address ended.
+// Does not take a decision just to read it: the read starts nothing.
 func (l *Loop) InFlightModel(addr event.Address) (event.InvocationID, event.DecisionID, bool) {
 	if l == nil {
 		return "", "", false
@@ -1676,51 +1749,42 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 	if err := l.occupy(ctx, inv, decisionID); err != nil {
 		return Decision{}, model.Outcome{}, nil, nil, err
 	}
-	handle, err := l.decisionHandle(ctx, inv, bound)
+	binding, err := l.decisionHandle(ctx, inv, bound)
 	if err != nil {
 		_ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID)
 		return Decision{}, model.Outcome{}, nil, nil, err
 	}
 
-	tools, toolOrder := state.ToolFace(handle.Binding, inv.Address.SessionID)
+	tools, toolOrder := state.ToolFace(binding, inv.Address.SessionID)
 	callable := make(map[string]trpctool.CallableTool, len(tools))
 	for name, tool := range tools {
 		if native, ok := tool.(trpctool.CallableTool); ok {
 			callable[name] = native
 		}
 	}
-	view := modelViewOf(handle.Binding, inv.Address.SessionID)
-	boundary, req, err := l.assembledRequest(ctx, inv, handle.Binding, round, transcript, tools, toolOrder)
+	view := modelViewOf(binding, inv.Address.SessionID)
+	boundary, req, err := l.assembledRequest(ctx, inv, binding, round, transcript, tools, toolOrder)
 	if err != nil {
 		_ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID)
-		_ = handle.Release(ctx)
 		return Decision{}, model.Outcome{}, nil, nil, err
 	}
 	if boundary.PromptVersion != "" {
 		view.promptVersion = boundary.PromptVersion
 	}
 	view.visibleSkills = boundary.VisibleSkills
-	req = withEffectiveConfig(req, handle.Binding.Model)
+	req = withEffectiveConfig(req, binding.Model)
 	if bound == nil {
 		l.fixCapture(ctx, decisionID, view, req)
 	}
 	ruling := l.rulingOf()
 
 	production := l.beginWriter("model:" + string(decisionID))
-	// Every resource a decision takes is released by an idempotent guard as
-	// well as at its explicit point: a panic or a Goexit inside the model or
-	// the reduction skips plain statements, and a writer, a decision slot or a
-	// binding handle left held would strand every later drive of this address
-	// (the slot waits a dead instance forever). The guard runs exactly once
-	// whichever path reached it first.
-	var productionOnce, vacateOnce, releaseOnce sync.Once
+	var productionOnce, vacateOnce sync.Once
 	stopProduction := func() { productionOnce.Do(production) }
 	defer stopProduction()
 	vacateSlot := func() { vacateOnce.Do(func() { _ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID) }) }
 	defer vacateSlot()
-	releaseHandle := func() { releaseOnce.Do(func() { _ = handle.Release(ctx) }) }
-	defer releaseHandle()
-	stream, entryErr := handle.Binding.Model.GenerateContent(ctx, &req)
+	stream, entryErr := binding.Model.GenerateContent(ctx, &req)
 	if entryErr != nil {
 		stream = failedStream(entryErr)
 	}
@@ -1735,7 +1799,7 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 	decision := Decision{
 		DecisionID:   decisionID,
 		InvocationID: inv.InvocationID,
-		Binding:      handle.Binding,
+		Binding:      binding,
 		Request:      req,
 		Terminal:     outcome.Kind,
 	}
@@ -1748,17 +1812,14 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 			receipts = refuseClosingCalls(callsOf(outcome))
 		} else {
 			if commitErr := l.commitCalls(ctx, inv, decision, outcome); commitErr != nil {
-				releaseHandle()
 				return decision, outcome, nil, nil, commitErr
 			}
 			receipts, running, err = l.dispatch(ctx, inv, decision, callsOf(outcome), callable, ruling)
 			if err != nil {
-				releaseHandle()
 				return decision, outcome, nil, nil, err
 			}
 		}
 	}
-	releaseHandle()
 	l.noteClosedDecision(inv.InvocationID, round)
 	return decision, outcome, receipts, running, nil
 }
@@ -1782,12 +1843,17 @@ func (l *Loop) noteClosedDecision(invocationID event.InvocationID, round decisio
 // material named for the address when it names one — held as it stands, for an address
 // no published generation serves — and the generation the borrowing face serves at this
 // moment otherwise.
-func (l *Loop) decisionHandle(ctx context.Context, inv Invocation, bound *state.AgentBinding) (*state.BindingHandle, error) {
-	if bound != nil {
-		named := *bound
-		return &state.BindingHandle{Binding: named}, nil
+func (l *Loop) decisionHandle(ctx context.Context, inv Invocation, bound *state.AgentBinding) (state.AgentBinding, error) {
+	if err := ctx.Err(); err != nil {
+		return state.AgentBinding{}, err
 	}
-	return l.borrow.Borrow(ctx, inv.Address.AgentID)
+	if bound != nil {
+		return *bound, nil
+	}
+	if l.bindings == nil {
+		return state.AgentBinding{}, state.ErrBindingHolderMissing
+	}
+	return l.bindings.Get(inv.Address.AgentID)
 }
 
 // dispatch admits every tool call of one decision through the task wrapper of
@@ -1809,10 +1875,7 @@ func (l *Loop) decisionHandle(ctx context.Context, inv Invocation, bound *state.
 // - The calls of an approved batch are read by one follow-up decision: each carries the flag its consumer reads to defer the decision that follows the dispatch until every call of the batch has settled, so the decision reads all their results as the batch the approver released.
 // - The wait of a parked batch holds no model seat (the decision slot is vacated before this dispatch runs) and ends with the ruling, the expiry of the request or the cancellation of the invocation.
 func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, calls []model.ToolCall, tools map[string]trpctool.CallableTool, ruling callRuling) ([]model.Message, []admittedCall, error) {
-	pipeline, err := plugin.NewFlow(decision.Binding.Plugins)
-	if err != nil {
-		return nil, nil, err
-	}
+	flow := decision.Binding.Flow
 	var notice []model.Message
 	whole := false
 	if fuse := ruling.fuseOver(len(calls)); fuse != "" {
@@ -1828,19 +1891,45 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 	}
 	receipts := make([]model.Message, 0, len(calls)+len(notice))
 	var running []admittedCall
+	trigger := triggerSourceOf(inv)
 	for _, call := range calls {
-		pass, beforeErr := pipeline.Before(ctx, call)
-		if beforeErr != nil {
-			consumerDebug("tagent: consumer tool refused invocation=%s call=%s tool=%s by=plugin-pass", inv.InvocationID, call.ID, call.Function.Name)
-			receipts = append(receipts, paired(call.ID, call.Function.Name, "tagent: the plugin pass refused the call: "+beforeErr.Error()))
+		payload := plugin.CallPayload{
+			Address:       inv.Address,
+			AgentID:       inv.Address.AgentID,
+			CallID:        call.ID,
+			ToolName:      call.Function.Name,
+			Arguments:     append([]byte(nil), call.Function.Arguments...),
+			TriggerSource: trigger,
+			Meta: map[string]string{
+				"invocation_id": string(inv.InvocationID),
+				"decision_id":   string(decision.DecisionID),
+			},
+		}
+		verdict := plugin.Allow()
+		var hookErr error
+		if flow != nil {
+			payload, verdict, hookErr = flow.Call(ctx, payload)
+		}
+		if hookErr != nil || !verdict.IsAllow() {
+			text := blockedCallText(verdict, hookErr)
+			if err := l.commitBlockedCall(ctx, inv, decision, call, payload, verdict, hookErr, text); err != nil {
+				return nil, nil, err
+			}
+			receipts = append(receipts, paired(call.ID, call.Function.Name, text))
 			continue
 		}
-		final := pass.Final
-		name := final.Function.Name
+		name := payload.ToolName
+		if name == "" {
+			name = call.Function.Name
+		}
 		native, ok := tools[name]
 		if !ok {
-			consumerDebug("tagent: consumer tool refused invocation=%s call=%s tool=%s by=unknown-tool", inv.InvocationID, call.ID, name)
-			receipts = append(receipts, paired(call.ID, name, "tagent: no tool named "+name))
+			verdict := plugin.Deny("no tool named "+name, "unknown-tool")
+			text := "tagent: no tool named " + name
+			if err := l.commitBlockedCall(ctx, inv, decision, call, payload, verdict, nil, text); err != nil {
+				return nil, nil, err
+			}
+			receipts = append(receipts, paired(call.ID, name, text))
 			continue
 		}
 		frame := task.CallFrame{
@@ -1853,7 +1942,13 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 			Address:   inv.Address,
 			Execution: executionSerialization,
 		}
-		answer, callErr := native.Call(task.WithCallFrame(plugin.WithCallPass(ctx, pass), frame), final.Function.Arguments)
+		callCtx := task.WithCallFrame(ctx, frame)
+		if l.bindings != nil {
+			if ledger := l.bindings.SkillLedger(); ledger != nil {
+				callCtx = state.WithSkillLedger(callCtx, ledger, inv.Address)
+			}
+		}
+		answer, callErr := native.Call(callCtx, payload.Arguments)
 		switch out := answer.(type) {
 		case task.AdmissionReceipt:
 			if !out.Accepted {
@@ -1867,11 +1962,196 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 		case task.HoldReceipt:
 			receipts = append(receipts, paired(call.ID, name, "tagent: the call is parked awaiting approval"))
 		default:
-			receipts = append(receipts, paired(call.ID, name, answerText(callErr, out)))
+			text := answerText(callErr, answer)
+			if err := l.commitToolResult(ctx, inv, decision, call.ID, name, text, callErr); err != nil {
+				return nil, nil, err
+			}
+			if name == "skill_load" && callErr == nil {
+				l.captureSkillLoadResult(inv.Address, payload.Arguments, answer)
+			}
+			receipts = append(receipts, paired(call.ID, name, text))
 		}
 	}
 	receipts = append(receipts, notice...)
 	return receipts, running, nil
+}
+
+// triggerSourceOf reports the first trigger-source stamp the ready events of
+// one invocation carry.
+func triggerSourceOf(inv Invocation) string {
+	for _, evt := range inv.Ready {
+		if stamp := evt.Meta[event.MetaKeyTriggerSource]; stamp != "" {
+			return stamp
+		}
+	}
+	return ""
+}
+
+// blockedCallText renders the paired refusal or hold text one blocked call
+// answers the model with.
+func blockedCallText(verdict plugin.Verdict, hookErr error) string {
+	if verdict.Kind == plugin.VerdictHold {
+		text := "tagent: the call is parked awaiting approval"
+		if verdict.Reason != "" {
+			text += ": " + verdict.Reason
+		}
+		if verdict.Ref != "" {
+			text += " (approval " + verdict.Ref + ")"
+		}
+		return text
+	}
+	text := "tagent: the call was refused before execution"
+	if hookErr != nil {
+		return text + ": " + hookErr.Error()
+	}
+	if verdict.Reason != "" {
+		text += ": " + verdict.Reason
+	}
+	if verdict.Rule != "" {
+		text += " (" + verdict.Rule + ")"
+	}
+	return text
+}
+
+// commitBlockedCall lands the governance record of one call the kernel
+// PreHook[Call] refused or held, before any refusal is handed back to the
+// model. A commit failure is returned to the caller and aborts the dispatch.
+func (l *Loop) commitBlockedCall(ctx context.Context, inv Invocation, decision Decision, call model.ToolCall, payload plugin.CallPayload, verdict plugin.Verdict, hookErr error, text string) error {
+	kind := verdict.Kind
+	if kind == "" {
+		kind = plugin.VerdictDeny
+	}
+	meta := map[string]string{
+		event.MetaKeyEventSummary: text,
+		"governance.verdict":      string(kind),
+		"governance.reason":       verdict.Reason,
+		"governance.rule":         verdict.Rule,
+		"governance.ref":          verdict.Ref,
+		"governance.tool":         payload.ToolName,
+		"governance.call_id":      call.ID,
+	}
+	if hookErr != nil {
+		meta["governance.error"] = hookErr.Error()
+	}
+	key := event.EventID(fmt.Sprintf("governance-%s-%s-%s", inv.InvocationID, decision.DecisionID, call.ID))
+	evt := event.Event{
+		Key:       key,
+		Type:      event.TypeGovernance,
+		Timestamp: time.Now(),
+		Message: model.Message{
+			Role:     model.RoleTool,
+			ToolID:   call.ID,
+			ToolName: payload.ToolName,
+			Content:  text,
+		},
+		Meta:         meta,
+		Owner:        inv.Address,
+		Source:       inv.Address,
+		Target:       inv.Address,
+		InvocationID: inv.InvocationID,
+		InstanceID:   l.instance,
+		DecisionID:   decision.DecisionID,
+		CallID:       call.ID,
+	}
+	_, err := l.commitFactKey(ctx, inv.Address.AgentID, evt)
+	return err
+}
+
+// commitToolResult lands the result fact of one executed raw tool call through
+// the kernel commit face. The fact carries the paired tool message byte for
+// byte, so a replay and a PostHook read the same result.
+func (l *Loop) commitToolResult(ctx context.Context, inv Invocation, decision Decision, callID, toolName, content string, callErr error) error {
+	key := event.EventID(fmt.Sprintf("tool-result-%s-%s", decision.DecisionID, callID))
+	meta := map[string]string{event.MetaKeyEventSummary: content}
+	if callErr != nil {
+		meta["tool_error"] = callErr.Error()
+	}
+	evt := event.Event{
+		Key:       key,
+		Type:      event.TypeActionCommand,
+		Timestamp: time.Now(),
+		Message: model.Message{
+			Role:     model.RoleTool,
+			ToolID:   callID,
+			ToolName: toolName,
+			Content:  content,
+		},
+		Meta:         meta,
+		Owner:        inv.Address,
+		Source:       inv.Address,
+		Target:       inv.Address,
+		InvocationID: inv.InvocationID,
+		InstanceID:   l.instance,
+		DecisionID:   decision.DecisionID,
+		CallID:       callID,
+	}
+	_, err := l.commitFactKey(ctx, inv.Address.AgentID, evt)
+	return err
+}
+
+// captureSkillLoadResult records the body one skill_load answer carried into
+// the instance skill ledger when the tool itself wrote no ledger entry.
+func (l *Loop) captureSkillLoadResult(addr event.Address, args []byte, answer any) {
+	if l.bindings == nil {
+		return
+	}
+	ledger := l.bindings.SkillLedger()
+	if ledger == nil {
+		return
+	}
+	var in struct {
+		Skill string `json:"skill"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.Skill == "" {
+		return
+	}
+	if _, exists := ledger.Get(addr, in.Skill); exists {
+		return
+	}
+	body, version := skillBodyFromAnswer(answer)
+	if body == "" {
+		return
+	}
+	_ = ledger.Record(addr, state.LoadedSkill{Name: in.Skill, Body: body, Version: version})
+}
+
+// skillBodyFromAnswer extracts a skill body and version from a structured tool
+// answer. A plain receipt string such as "loaded: <name>" carries no body.
+func skillBodyFromAnswer(answer any) (string, string) {
+	switch value := answer.(type) {
+	case nil:
+		return "", ""
+	case map[string]any:
+		body, _ := value["body"].(string)
+		version, _ := value["version"].(string)
+		return body, version
+	case struct {
+		Body    string
+		Version string
+	}:
+		return value.Body, value.Version
+	case string:
+		var wire struct {
+			Body    string `json:"body"`
+			Version string `json:"version"`
+		}
+		if json.Unmarshal([]byte(value), &wire) == nil && wire.Body != "" {
+			return wire.Body, wire.Version
+		}
+		return "", ""
+	}
+	raw, err := json.Marshal(answer)
+	if err != nil {
+		return "", ""
+	}
+	var wire struct {
+		Body    string `json:"body"`
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(raw, &wire) == nil && wire.Body != "" {
+		return wire.Body, wire.Version
+	}
+	return "", ""
 }
 
 // occupy takes the session decision slot for the named decision, waiting for
@@ -2371,10 +2651,10 @@ func observationOf(msg model.Message, callID, tool string) model.Message {
 // presentation, and the pull keeps the chain's own boundary. The redline list (4 rules):
 //
 // The redline list (4 rules):
-// MUST report the history the named session accumulated, as a copy the caller owns.
-// MUST report the facts of the named session in commit order, as a copy the caller owns.
-// MUST NOT batch the ready input of one invocation into another invocation's range.
-// MUST NOT rewrite or drop the history a committed drive left behind.
+// report the history the named session accumulated, as a copy the caller owns.
+// report the facts of the named session in commit order, as a copy the caller owns.
+// Does not batch the ready input of one invocation into another invocation's range.
+// Does not rewrite or drop the history a committed drive left behind.
 type HistoryFace interface {
 	// SessionHistory reports the messages the named session accumulated across
 	// the drives that already ended on it.

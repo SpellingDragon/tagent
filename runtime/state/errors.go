@@ -1,7 +1,7 @@
-// The failure cause chain of the two reload paths: a structural change that is
+// The failure cause chain of declaration reads: a structural change that is
 // refused or fails keeps the chain of the causes it rests on — the source file,
 // the normalized line within it and the named reason beside it — so the
-// failure is locatable and is never swallowed into a generic reload failure.
+// failure is locatable and is never swallowed into a generic failure.
 //
 // Each link wraps the failure it reports, so the chain stays matchable by
 // errors.Is and errors.As all the way down: the source and the line locate the

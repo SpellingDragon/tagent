@@ -59,7 +59,7 @@ func TestProgressReadsFromTheCommittedChain(t *testing.T) {
 			t.Fatal("the recovery material carries no chain for a task the instance still owes")
 		}
 		restored, _ := invariantRegistry(t)
-		report, err := restored.Restore(ctx, chain, invariantOwners{})
+		report, err := restored.RestoreChain(ctx, chain, invariantOwners{})
 		if err != nil {
 			t.Fatalf("fold the chain back: %v", err)
 		}
@@ -123,7 +123,7 @@ func TestProgressReadsFromTheCommittedChain(t *testing.T) {
 			},
 		}
 		registry, _ := invariantRegistry(t)
-		report, err := registry.Restore(ctx, chain, invariantOwners{})
+		report, err := registry.RestoreChain(ctx, chain, invariantOwners{})
 		if err != nil {
 			t.Fatalf("fold a chain written while progress was a status: %v", err)
 		}

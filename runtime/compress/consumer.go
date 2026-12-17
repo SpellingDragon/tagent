@@ -1,108 +1,60 @@
-// Package compress runs the context compression consumer and window accounting.
+// Package compress owns the compression request ledger, fold-window accounting
+// and fold product facts of the runtime. Its consumer folds committed
+// compression facts and checkpoints its unanswered requests as explicit JSON.
 package compress
 
 import (
+	"bytes"
 	"context"
-	"strings"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
 	"sync"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/memory/ledger"
-	"github.com/SpellingDragon/tagent/memory/replay"
+	"github.com/SpellingDragon/tagent/memory"
 )
 
-// CompressionConsumerName is the stable name the compression consumer answers.
-const CompressionConsumerName = "compress-consumer"
+const (
+	// ConsumerName is the stateful consumer name of the compression ledger.
+	ConsumerName = "compress"
+	// ModuleName is the plugin registry name of the compress module.
+	ModuleName = "compress"
+	// CheckpointSliceName is the state slice key of the compression consumer.
+	CheckpointSliceName = ConsumerName
+	// ProducerName names the mechanism compression products are filed under.
+	ProducerName = "runtime.compress"
 
-// ProducerName names the mechanism a compress product is filed under on the durable chain.
-const ProducerName = "assembly.compress-consumer"
+	// MetaKeyRequest names the answered request key on a compress product fact.
+	MetaKeyRequest = "compress_request"
+	// MetaKeyProducer names the executing producer on a compress product fact.
+	MetaKeyProducer = "compress_producer"
+	// MetaKeySubject names the judged subject on a compress request fact.
+	MetaKeySubject = "compress_subject"
+	// MetaKeyKey names the product key on a compress product fact.
+	MetaKeyKey = "compress_key"
+	// MetaKeyCovered names the newline-joined covered keys on a compress product fact.
+	MetaKeyCovered = "compress_covered"
+	// MetaKeyText names the product text on a compress product fact.
+	MetaKeyText = "compress_text"
+	// MetaKeySurvivors names the encoded survivor checkpoint on a compress product fact.
+	MetaKeySurvivors = "compress_survivors"
+)
 
-// CheckpointSliceName is the state slice key storing unanswered compression judgments.
-const CheckpointSliceName = "compress"
-
-// ProjectionSliceName is the state slice key storing session projection survivors.
-const ProjectionSliceName = "projection"
-
-// MetaKeyRequest names the judgment request key carried on a compress product fact.
-const MetaKeyRequest = "compress_request"
-
-// MetaKeyProducer names the producer identifier carried on a compress product fact.
-const MetaKeyProducer = "compress_producer"
-
-// MetaKeyKey names the projection entry key carried on a compress product fact.
-const MetaKeyKey = "compress_key"
-
-// MetaKeyCovered names the newline-joined covered fact keys carried on a compress product fact.
-const MetaKeyCovered = "compress_covered"
-
-// MetaKeyText names the folded text carried on a compress product fact.
-const MetaKeyText = "compress_text"
-
-// MetaKeySurvivors names the encoded survivor checkpoint carried on a compress product fact.
-const MetaKeySurvivors = "compress_survivors"
-
-// coveredSeparator separates the covered keys one product fact states.
-const coveredSeparator = "\n"
-
-// ConsumerMaterial declares post-commit fact observation with gap recording on failure for the compression consumer.
-func ConsumerMaterial() plugin.Material {
-	return plugin.Material{
-		Reads:   plugin.PortFactObservation,
-		Timing:  plugin.TimingPostCommit,
-		Failure: plugin.RecordGap,
-	}
-}
-
-// PlanProducts maps judgment request identities to the fold products window plans over folded.
-func PlanProducts(ctx context.Context, folded *replay.ReplayProjection, window FoldWindow) map[event.EventID]replay.FoldProduct {
-	threshold := window.VolumeThresholdBytes()
-	if threshold <= 0 || folded == nil {
-		return nil
-	}
-	report, err := folded.PlanByAge(ctx, replay.AgeFoldPlan{
-		KeepRecent:      window.KeepRecentTasks,
-		VolumeThreshold: threshold,
-	})
-	if err != nil || len(report.Products) == 0 {
-		return nil
-	}
-	named := make(map[event.EventID]replay.FoldProduct, len(report.Products))
-	for _, product := range report.Products {
-		named[product.Request.ID] = product
-	}
-	return named
-}
-
-// SummarizeProduct upgrades a history summary product with a semantic gist, falling back to mechanical text on degradation.
-func SummarizeProduct(
-	ctx context.Context,
-	addr event.Address,
-	product replay.FoldProduct,
-	gist func(context.Context, event.Address, string) (string, error),
-	warnf func(string, ...any),
-) replay.FoldProduct {
-	if gist == nil || product.Entry.Type != replay.ProjectionTypeHistorySummary {
-		return product
-	}
-	raw, err := gist(ctx, addr, product.Entry.Content)
-	if err != nil {
-		if warnf != nil {
-			warnf("tagent: the semantic summary of session %s stayed mechanical err=%v", addr.SessionID, err)
-		}
-		return product
-	}
-	text := strings.TrimSpace(raw)
-	if text == "" {
-		if warnf != nil {
-			warnf("tagent: the semantic summary of session %s answered no text, kept mechanical", addr.SessionID)
-		}
-		return product
-	}
-	product.Entry.Content = text
-	return product
-}
+var (
+	// ErrInvalidParams reports module parameters outside the declared fields.
+	ErrInvalidParams = errors.New("compress: invalid module params")
+	// ErrCorruptSnapshot reports a snapshot payload that cannot be restored.
+	ErrCorruptSnapshot = errors.New("compress: corrupt snapshot payload")
+	// ErrCorruptRecord reports a compression fact body that cannot be decoded.
+	ErrCorruptRecord = errors.New("compress: corrupt compress fact")
+	// ErrNoStore reports a module built without a fact store.
+	ErrNoStore = errors.New("compress: no fact store is attached")
+)
 
 type pendingItem struct {
 	request  event.CompressRequest
@@ -110,243 +62,407 @@ type pendingItem struct {
 	windowed bool
 }
 
-type consumerHost struct {
-	mu        sync.Mutex
-	judgments map[event.Address][]pendingItem
-	struck    int
-	rev       uint64
+// PendingRequest is one unanswered compression request beside its fold window.
+type PendingRequest struct {
+	// Request is the unanswered compression judgment.
+	Request event.CompressRequest
+	// Window is the fold window the judgment was filed under.
+	Window FoldWindow
+	// Windowed reports whether Window was recorded with the judgment.
+	Windowed bool
 }
 
-// NewConsumer constructs a compression judgment host owning pending session fold queues and strike accounting.
-func NewConsumer() interface {
-	Record(addr event.Address, request event.CompressRequest, window FoldWindow)
-	RecordRestored(addr event.Address, request event.CompressRequest)
-	NoteProduct(product event.CompressProduct)
-	Strike(requestID event.EventID) bool
-	StruckNotes() int
-	Pending(addr event.Address, yield func(request event.CompressRequest, window FoldWindow, windowed bool))
-	Snapshot(yield func(addr event.Address, request event.CompressRequest, window FoldWindow, windowed bool)) (uint64, int)
-	MarshalSlice() ([]byte, error)
-	MarshalSessionSlice(addr event.Address) ([]byte, error)
-	RestoreSlice(payload []byte, unreadableErr error) error
-	RestoreCoverage(ctx context.Context, tier *ledger.Tier) (int, int, error)
-	Reduce(ctx context.Context, evt event.Event) error
-	Execute(ctx context.Context, addr event.Address, ports interface {
-		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
-		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
-		FileProduct(context.Context, event.Address, event.CompressProduct) error
-		HasGist() bool
-		Gist(context.Context, event.Address, string) (string, error)
-		Warnf(string, ...any)
-	}) error
-} {
-	return &consumerHost{judgments: map[event.Address][]pendingItem{}}
+type snapshotWire struct {
+	Pending []pendingWire `json:"pending"`
 }
 
-// Record stores one compression judgment under its filing fold window.
-func (h *consumerHost) Record(addr event.Address, request event.CompressRequest, window FoldWindow) {
-	h.note(addr, pendingItem{request: request, window: window, windowed: true})
+type pendingWire struct {
+	ID       event.EventID `json:"id"`
+	Producer string        `json:"producer,omitempty"`
+	Subject  string        `json:"subject,omitempty"`
+	Reason   string        `json:"reason,omitempty"`
+	AtMs     int64         `json:"at_ms,omitempty"`
+	Address  event.Address `json:"address,omitempty"`
+	Window   *FoldWindow   `json:"window,omitempty"`
 }
 
-// RecordRestored stores one restored compression judgment without a pinned fold window.
-func (h *consumerHost) RecordRestored(addr event.Address, request event.CompressRequest) {
-	h.note(addr, pendingItem{request: request})
+// Option configures one compression consumer at construction.
+type Option func(*Consumer)
+
+// WithClock overrides the clock the consumer reads.
+func WithClock(now func() time.Time) Option {
+	return func(c *Consumer) {
+		if c != nil && now != nil {
+			c.now = now
+		}
+	}
 }
 
-func (h *consumerHost) note(addr event.Address, item pendingItem) {
-	if h == nil || addr.SessionID == "" || item.request.ID == "" {
+// WithWindow overrides the default fold window of the consumer.
+func WithWindow(window FoldWindow) Option {
+	return func(c *Consumer) {
+		if c != nil {
+			c.defaultWindow = window
+			c.windowed = true
+		}
+	}
+}
+
+// Consumer is the compression stateful consumer over one single-layer fact store.
+type Consumer struct {
+	mu            sync.Mutex
+	store         durable.FactStore
+	now           func() time.Time
+	defaultWindow FoldWindow
+	windowed      bool
+	pending       map[event.Address][]pendingItem
+}
+
+var _ plugin.StatefulConsumer = (*Consumer)(nil)
+
+// NewConsumer constructs one compression consumer over store and options.
+func NewConsumer(store durable.FactStore, opts ...Option) *Consumer {
+	c := &Consumer{
+		store:   store,
+		now:     time.Now,
+		pending: map[event.Address][]pendingItem{},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// Name reports the stateful consumer name of the compression ledger.
+func (c *Consumer) Name() string { return ConsumerName }
+
+// Window answers the default fold window of the consumer.
+func (c *Consumer) Window() FoldWindow {
+	if c == nil {
+		return FoldWindow{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.defaultWindow
+}
+
+// Record queues one unanswered compression request under its fold window.
+func (c *Consumer) Record(addr event.Address, request event.CompressRequest, window FoldWindow) {
+	if c == nil || addr.SessionID == "" || request.ID == "" {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.judgments == nil {
-		h.judgments = map[event.Address][]pendingItem{}
+	if window == (FoldWindow{}) {
+		window = c.Window()
 	}
-	for at, held := range h.judgments[addr] {
-		if held.request.ID != item.request.ID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == nil {
+		c.pending = map[event.Address][]pendingItem{}
+	}
+	held := c.pending[addr]
+	for at := range held {
+		if held[at].request.ID != request.ID {
 			continue
 		}
-		if !held.windowed && item.windowed {
-			h.judgments[addr][at] = item
-			h.rev++
+		updated := held[at]
+		if request.Producer != "" {
+			updated.request.Producer = request.Producer
 		}
+		if request.Subject != "" {
+			updated.request.Subject = request.Subject
+		}
+		if request.Reason != "" {
+			updated.request.Reason = request.Reason
+		}
+		if !request.At.IsZero() {
+			updated.request.At = request.At
+		}
+		if !updated.windowed || window != (FoldWindow{}) {
+			updated.window = window
+			updated.windowed = true
+		}
+		held[at] = updated
+		c.pending[addr] = held
 		return
 	}
-	h.judgments[addr] = append(h.judgments[addr], item)
-	h.rev++
+	c.pending[addr] = append(held, pendingItem{request: request, window: window, windowed: true})
 }
 
-// NoteProduct strikes the pending judgment answered by product.
-func (h *consumerHost) NoteProduct(product event.CompressProduct) {
-	if h == nil || product.Answers.Request == "" {
-		return
-	}
-	h.Strike(product.Answers.Request)
-}
-
-// Strike removes requestID from pending session judgments and increments the strike count when found.
-func (h *consumerHost) Strike(requestID event.EventID) bool {
-	if h == nil || requestID == "" {
+// Answer removes one answered request from the pending queue.
+func (c *Consumer) Answer(requestID event.EventID) bool {
+	if c == nil || requestID == "" {
 		return false
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for addr, filed := range h.judgments {
-		for at, held := range filed {
-			if held.request.ID != requestID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for addr, filed := range c.pending {
+		for at, item := range filed {
+			if item.request.ID != requestID {
 				continue
 			}
 			rest := append(filed[:at], filed[at+1:]...)
 			if len(rest) == 0 {
-				delete(h.judgments, addr)
+				delete(c.pending, addr)
 			} else {
-				h.judgments[addr] = rest
+				c.pending[addr] = rest
 			}
-			h.struck++
-			h.rev++
 			return true
 		}
 	}
 	return false
 }
 
-// StruckNotes reports how many pending judgments have been struck by settled products.
-func (h *consumerHost) StruckNotes() int {
-	if h == nil {
-		return 0
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.struck
-}
-
-// Pending yields queued judgments for addr in filing order.
-func (h *consumerHost) Pending(addr event.Address, yield func(request event.CompressRequest, window FoldWindow, windowed bool)) {
-	if h == nil || yield == nil {
+// NoteProduct answers the request one committed compression product addressed.
+func (c *Consumer) NoteProduct(product event.CompressProduct) {
+	if product.Answers.Request == "" {
 		return
 	}
-	h.mu.Lock()
-	filed := append([]pendingItem(nil), h.judgments[addr]...)
-	h.mu.Unlock()
-	for _, item := range filed {
-		yield(item.request, item.window, item.windowed)
-	}
+	c.Answer(product.Answers.Request)
 }
 
-// Snapshot yields every queued judgment across sessions along with the monotonic state revision and strike count.
-func (h *consumerHost) Snapshot(yield func(addr event.Address, request event.CompressRequest, window FoldWindow, windowed bool)) (uint64, int) {
-	if h == nil {
-		return 0, 0
+// Pending answers the unanswered requests of addr in filing order.
+func (c *Consumer) Pending(addr event.Address) []event.CompressRequest {
+	items := c.PendingRequests(addr)
+	out := make([]event.CompressRequest, 0, len(items))
+	for _, item := range items {
+		out = append(out, item.Request)
 	}
-	h.mu.Lock()
-	rev := h.rev
-	struck := h.struck
-	var copyMap map[event.Address][]pendingItem
-	if yield != nil && len(h.judgments) > 0 {
-		copyMap = make(map[event.Address][]pendingItem, len(h.judgments))
-		for addr, filed := range h.judgments {
-			copyMap[addr] = append([]pendingItem(nil), filed...)
-		}
-	}
-	h.mu.Unlock()
-	if yield != nil {
-		for addr, filed := range copyMap {
-			for _, item := range filed {
-				yield(addr, item.request, item.window, item.windowed)
-			}
-		}
-	}
-	return rev, struck
+	return out
 }
 
-// ExecutePending folds material for unanswered requests of addr and commits the resulting products.
-func ExecutePending(
-	ctx context.Context,
-	addr event.Address,
-	requests []event.CompressRequest,
-	ports interface {
-		WindowFor(event.EventID) (FoldWindow, bool)
-		ProjectionOf(context.Context, event.Address) (*replay.ReplayProjection, FoldWindow, bool)
-		HoldsProduct(context.Context, event.Address, event.EventID, event.EventID) (bool, error)
-		FileProduct(context.Context, event.Address, event.CompressProduct) error
-		Strike(event.EventID)
-		HasGist() bool
-		Gist(context.Context, event.Address, string) (string, error)
-		Warnf(string, ...any)
-	},
-) error {
-	if ports == nil || addr.SessionID == "" {
+// PendingRequests answers the unanswered requests of addr beside their windows.
+func (c *Consumer) PendingRequests(addr event.Address) []PendingRequest {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := []PendingRequest{}
+	addresses := make([]event.Address, 0, len(c.pending))
+	for candidate := range c.pending {
+		if scopeMatchesAddress(addr, candidate) {
+			addresses = append(addresses, candidate)
+		}
+	}
+	sort.Slice(addresses, func(i, j int) bool {
+		if addresses[i].AgentID != addresses[j].AgentID {
+			return addresses[i].AgentID < addresses[j].AgentID
+		}
+		return addresses[i].SessionID < addresses[j].SessionID
+	})
+	for _, candidate := range addresses {
+		for _, item := range c.pending[candidate] {
+			out = append(out, PendingRequest{Request: item.request, Window: item.window, Windowed: item.windowed})
+		}
+	}
+	return out
+}
+
+// Apply folds one committed compression request or product fact into the queue.
+func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin.CommittedFact) error {
+	if c == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(requests) == 0 {
+	if record.Type != event.CompressRequestType && record.Type != event.CompressProductType {
 		return nil
 	}
-	projection, current, carried := ports.ProjectionOf(ctx, addr)
-	if !carried || projection == nil {
+	body, err := memory.DecodeEventBody(record.Body)
+	if err != nil {
+		return fmt.Errorf("compress: decode fact %q: %w", record.ID, err)
+	}
+	evt := body.Event()
+	if evt.Key == "" {
+		evt.Key = record.ID
+	}
+	if evt.Type == "" {
+		evt.Type = record.Type
+	}
+	switch evt.Type {
+	case event.CompressRequestType:
+		addr := addressOf(evt)
+		if !addr.IsComplete() && scope.IsComplete() {
+			addr = scope
+		}
+		if addr.SessionID == "" {
+			return nil
+		}
+		request := event.CompressRequest{
+			ID:       evt.Key,
+			Producer: evt.Meta[MetaKeyProducer],
+			Subject:  evt.Meta[MetaKeySubject],
+			Reason:   evt.Meta[event.MetaKeyEventSummary],
+			At:       evt.Timestamp,
+		}
+		c.Record(addr, request, c.Window())
+		return nil
+	case event.CompressProductType:
+		product, ok := ProductOf(evt)
+		if !ok {
+			return fmt.Errorf("%w: fact %q carries no decodable compress product", ErrCorruptRecord, record.ID)
+		}
+		c.NoteProduct(product)
+		return nil
+	default:
 		return nil
 	}
-	folded := replay.ProjectionWithoutType(ctx, projection, SettlementEntryType)
-	if folded == nil {
+}
+
+// Observe folds one post-commit compression observation into the queue.
+func (c *Consumer) Observe(ctx context.Context, fact plugin.FactObservation) error {
+	addr := fact.Scope
+	if !addr.IsComplete() && fact.AgentID != "" && fact.SessionID != "" {
+		addr = event.Address{AgentID: fact.AgentID, SessionID: fact.SessionID}
+	}
+	return c.Apply(ctx, addr, fact.Record)
+}
+
+// Snapshot answers the pending compression requests of scope as explicit JSON.
+func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, error) {
+	if c == nil {
+		return []byte(`{"pending":[]}`), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	items := make([]pendingWire, 0)
+	for addr, filed := range c.pending {
+		if !scopeMatchesAddress(scope, addr) {
+			continue
+		}
+		for _, item := range filed {
+			if item.request.ID == "" {
+				continue
+			}
+			wire := pendingWire{
+				ID:       item.request.ID,
+				Producer: item.request.Producer,
+				Subject:  item.request.Subject,
+				Reason:   item.request.Reason,
+				Address:  addr,
+			}
+			if !item.request.At.IsZero() {
+				wire.AtMs = item.request.At.UnixMilli()
+			}
+			if item.windowed {
+				window := item.window
+				wire.Window = &window
+			}
+			items = append(items, wire)
+		}
+	}
+	c.mu.Unlock()
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Address.AgentID != items[j].Address.AgentID {
+			return items[i].Address.AgentID < items[j].Address.AgentID
+		}
+		if items[i].Address.SessionID != items[j].Address.SessionID {
+			return items[i].Address.SessionID < items[j].Address.SessionID
+		}
+		return items[i].ID < items[j].ID
+	})
+	return json.Marshal(snapshotWire{Pending: items})
+}
+
+// Restore replaces the whole pending state of scope with the stored payload.
+func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte) error {
+	if c == nil {
 		return nil
 	}
-	resolveWindow := func(id event.EventID) FoldWindow {
-		if w, ok := ports.WindowFor(id); ok {
-			return w
-		}
-		return current
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	named := map[FoldWindow]map[event.EventID]replay.FoldProduct{}
-	for _, req := range requests {
-		window := resolveWindow(req.ID)
-		if _, planned := named[window]; planned {
-			continue
-		}
-		named[window] = PlanProducts(ctx, folded, window)
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("%w: empty payload", ErrCorruptSnapshot)
 	}
-	batch := make([]replay.FoldProduct, 0, len(requests))
-	for _, req := range requests {
-		product, stands := named[resolveWindow(req.ID)][req.ID]
-		if !stands {
-			continue
-		}
-		executed, err := ports.HoldsProduct(ctx, addr, req.ID, product.Entry.Key)
-		if err != nil {
-			return err
-		}
-		if executed {
-			ports.Strike(req.ID)
-			continue
-		}
-		batch = append(batch, replay.CoverEntriesOfType(product, projection, SettlementEntryType))
+	var wire snapshotWire
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
 	}
-	var gistFn func(context.Context, event.Address, string) (string, error)
-	if ports.HasGist() {
-		gistFn = ports.Gist
+	seen := map[event.EventID]bool{}
+	type restoredItem struct {
+		addr event.Address
+		item pendingItem
 	}
-	for at := range batch {
-		batch[at] = SummarizeProduct(ctx, addr, batch[at], gistFn, ports.Warnf)
-	}
-	var checkpoint []byte
-	if len(batch) > 0 {
-		checkpoint = replay.EncodeAnchorSurvivors(replay.FoldedEntries(projection.Entries(), batch))
-	}
-	for at, product := range batch {
-		minted := event.CompressProductFor(product.Request.ID, ProducerName, product.Entry.Key, product.Covered, product.Entry.Content)
-		if at == len(batch)-1 {
-			minted = minted.WithCheckpoint(checkpoint)
+	restored := make([]restoredItem, 0, len(wire.Pending))
+	for _, entry := range wire.Pending {
+		if entry.ID == "" {
+			return fmt.Errorf("%w: pending request names no identity", ErrCorruptSnapshot)
 		}
-		if err := ports.FileProduct(ctx, addr, minted); err != nil {
-			return err
+		if seen[entry.ID] {
+			return fmt.Errorf("%w: request %q appears twice", ErrCorruptSnapshot, entry.ID)
 		}
-		projection.ApplyProducts([]replay.FoldProduct{product})
+		seen[entry.ID] = true
+		addr := entry.Address
+		if !addr.IsComplete() {
+			if scope.IsComplete() {
+				addr = scope
+			} else {
+				return fmt.Errorf("%w: request %q names no session address", ErrCorruptSnapshot, entry.ID)
+			}
+		}
+		if addr.SessionID == "" {
+			return fmt.Errorf("%w: request %q names no session", ErrCorruptSnapshot, entry.ID)
+		}
+		if scope.IsComplete() && !scopeMatchesAddress(scope, addr) {
+			return fmt.Errorf("%w: request %q belongs to another scope", ErrCorruptSnapshot, entry.ID)
+		}
+		request := event.CompressRequest{
+			ID:       entry.ID,
+			Producer: entry.Producer,
+			Subject:  entry.Subject,
+			Reason:   entry.Reason,
+		}
+		if entry.AtMs != 0 {
+			request.At = time.UnixMilli(entry.AtMs)
+		}
+		item := pendingItem{request: request}
+		if entry.Window != nil {
+			item.window = *entry.Window
+			item.windowed = true
+		}
+		restored = append(restored, restoredItem{addr: addr, item: item})
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for addr := range c.pending {
+		if scopeMatchesAddress(scope, addr) {
+			delete(c.pending, addr)
+		}
+	}
+	if c.pending == nil {
+		c.pending = map[event.Address][]pendingItem{}
+	}
+	for _, item := range restored {
+		c.pending[item.addr] = append(c.pending[item.addr], item.item)
 	}
 	return nil
 }
 
-// addressOf resolves the replay address of evt from Owner, Target, then Source.
+// scopeMatchesAddress reports whether address belongs to scope.
+func scopeMatchesAddress(scope, addr event.Address) bool {
+	if scope.IsZero() {
+		return true
+	}
+	if addr.SessionID == "" {
+		return false
+	}
+	if scope.SessionID != "" && addr.SessionID != scope.SessionID {
+		return false
+	}
+	if scope.AgentID != "" && addr.AgentID != "" && addr.AgentID != scope.AgentID {
+		return false
+	}
+	return true
+}
+
+// addressOf resolves the replay address of evt from Owner, Target then Source.
 func addressOf(evt event.Event) event.Address {
 	var agentID event.AgentID
 	var sessionID event.SessionID
@@ -359,82 +475,4 @@ func addressOf(evt event.Event) event.Address {
 		}
 	}
 	return event.Address{AgentID: agentID, SessionID: sessionID}
-}
-
-// JudgmentOf extracts the session address and compression request from a committed request fact.
-func JudgmentOf(evt event.Event) (event.Address, event.CompressRequest, bool) {
-	if evt.Type != event.CompressRequestType || evt.Key == "" {
-		return event.Address{}, event.CompressRequest{}, false
-	}
-	addr := addressOf(evt)
-	if addr.SessionID == "" {
-		return event.Address{}, event.CompressRequest{}, false
-	}
-	return addr, event.CompressRequest{
-		ID:     evt.Key,
-		Reason: evt.Meta[event.MetaKeyEventSummary],
-		At:     evt.Timestamp,
-	}, true
-}
-
-// ProductEvent encodes one compression product into its committed durable fact shape.
-func ProductEvent(addr event.Address, product event.CompressProduct, at time.Time) event.Event {
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	covered := make([]string, 0, len(product.Covered))
-	for _, key := range product.Covered {
-		covered = append(covered, string(key))
-	}
-	survivors := product.Checkpoint()
-	return event.Event{
-		Key:       product.ID,
-		Type:      product.FactType(),
-		Timestamp: at,
-		Meta: map[string]string{
-			event.MetaKeyEventSummary: "compress product " + string(product.Key),
-			MetaKeyRequest:            string(product.Answers.Request),
-			MetaKeyProducer:           product.Answers.Producer,
-			MetaKeyKey:                string(product.Key),
-			MetaKeyCovered:            strings.Join(covered, coveredSeparator),
-			MetaKeyText:               product.Text,
-			MetaKeySurvivors:          string(survivors),
-		},
-		Owner: addr,
-	}
-}
-
-// ProductOf decodes and verifies a committed compression product fact.
-func ProductOf(evt event.Event) (event.CompressProduct, bool) {
-	key := event.EventID(evt.Meta[MetaKeyKey])
-	request := event.EventID(evt.Meta[MetaKeyRequest])
-	if key == "" || request == "" {
-		return event.CompressProduct{}, false
-	}
-	product := event.CompressProductFor(request, evt.Meta[MetaKeyProducer], key, coveredOf(evt.Meta[MetaKeyCovered]), evt.Meta[MetaKeyText])
-	if product.ID != evt.Key {
-		return event.CompressProduct{}, false
-	}
-	if carried := evt.Meta[MetaKeySurvivors]; carried != "" {
-		if !replay.ValidAnchorSurvivors([]byte(carried)) {
-			return event.CompressProduct{}, false
-		}
-		product = product.WithCheckpoint([]byte(carried))
-	}
-	return product, true
-}
-
-// coveredOf parses newline-separated covered fact keys in recorded order.
-func coveredOf(covered string) []event.EventID {
-	if covered == "" {
-		return nil
-	}
-	parts := strings.Split(covered, coveredSeparator)
-	out := make([]event.EventID, 0, len(parts))
-	for _, part := range parts {
-		if part != "" {
-			out = append(out, event.EventID(part))
-		}
-	}
-	return out
 }

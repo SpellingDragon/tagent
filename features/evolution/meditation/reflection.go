@@ -94,10 +94,7 @@ type ReflectionReceipt struct {
 //
 // The receipt is the only evidence that a reflection turn ran: a fire that was
 // only written never advances the watermark.
-// The redline list (3 rules):
-// MUST commit the reflection input as a fact of the agent's own partition.
-// MUST report the outcome of the turn the injected input drove.
-// MUST NOT report a reflection turn as consumed from a fire that was only written.
+// The receipt reports the outcome of the turn the injected input drove.
 type ReflectionInput interface {
 	// InjectReflection commits one reflection input into the agent's own loop
 	// session and reports the outcome of its turn.
@@ -265,13 +262,6 @@ func (r *Reflection) Pending() (event.EventID, bool) {
 		return "", false
 	}
 	return r.pending.key, true
-}
-
-// DeferredCount reports how many reflections yielded since the last consumed one.
-func (r *Reflection) DeferredCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.deferred
 }
 
 // LastDeferredAt reports the moment of the most recent deferral.

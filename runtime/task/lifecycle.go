@@ -49,14 +49,6 @@ var ErrCommitUncertain = errors.New("task: the commit outcome of this change is 
 // and admission face.
 type RegistryOption func(*MemoryRegistry)
 
-// WithActivity attaches the pulse the registry reports each time it applied a
-// committed fact: a close waiting on the rest criterion reads the pulse instead
-// of polling the account for the movement it already made. The pulse is a
-// report, never a judgment.
-func WithActivity(report func()) RegistryOption {
-	return func(r *MemoryRegistry) { r.activity = report }
-}
-
 // WithConcurrencyLimit caps how many tasks the registry holds non-terminal at once. An
 // admission past that limit is refused by name, and the tasks already admitted are kept.
 func WithConcurrencyLimit(limit int) RegistryOption {

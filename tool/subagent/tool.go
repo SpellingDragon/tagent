@@ -18,20 +18,21 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
+	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // ToolName is the tool name the declaration and the configuration reference share.
 const ToolName = "call_subagent"
 
+// CallSubagentRef is the reference resolving onto the call_subagent tool.
+const CallSubagentRef = ToolName
+
 // deniedMarker heads every refusal the tool answers with.
 const deniedMarker = "[call_subagent_denied]"
 
 // ErrDelegationMissing reports a tool constructed with no delegation face.
 var ErrDelegationMissing = errors.New("call_subagent: no delegation face is attached")
-
-// ErrBindingsMissing reports a tool constructed with no borrowing face.
-var ErrBindingsMissing = errors.New("call_subagent: no borrowing face is attached")
 
 // ErrPipelineMissing reports a delegated round asked for from a delegation face that
 // carries no resident-instance face: nothing would run the round the call admitted.
@@ -93,8 +94,8 @@ type startedPipeline interface {
 }
 
 // ToolOptions is what the composition root fixes when it registers the tool: the parent
-// assembly inheritance reads, the builder the delegated turn runs on, the delegation face
-// the call is admitted through and the state owner's borrowing face.
+// assembly inheritance reads, the builder the delegated turn runs on and the delegation
+// face the call is admitted through.
 type ToolOptions struct {
 	// Parent is the assembly an assembled sub-agent inherits undeclared fields from;
 	// nil means no inheritance.
@@ -103,9 +104,6 @@ type ToolOptions struct {
 	Builder Builder
 	// Delegation is the task face the call is admitted through.
 	Delegation Delegation
-	// Bindings is the state owner's borrowing face: the initiating generation a
-	// delegated turn inherits is taken here when the call is issued.
-	Bindings state.Borrow
 }
 
 // continuationTable is the continuation account a tool parks its delegated
@@ -142,12 +140,11 @@ type Tool struct {
 }
 
 // delegationFaces is what every delegating tool of this package admits a turn through:
-// the task face the call is admitted as, the borrowing face the initiating generation is
-// taken from, and the continuation the served round parks in. A target tool and the
-// generic call share exactly these, so one admission path serves both.
+// the task face the call is admitted as and the continuation account the served round
+// parks in. A target tool and the generic call share exactly these, so one admission
+// path serves both.
 type delegationFaces struct {
 	delegation    Delegation
-	bindings      state.Borrow
 	continuations *continuations
 }
 
@@ -165,9 +162,6 @@ func NewTool(opts ToolOptions, shared ...continuationTable) (*Tool, continuation
 	if opts.Delegation == nil {
 		return nil, nil, ErrDelegationMissing
 	}
-	if opts.Bindings == nil {
-		return nil, nil, ErrBindingsMissing
-	}
 	table := newContinuations()
 	if len(shared) > 0 && shared[0] != nil {
 		existing, ok := shared[0].(*continuations)
@@ -180,7 +174,6 @@ func NewTool(opts ToolOptions, shared ...continuationTable) (*Tool, continuation
 	}
 	faces := delegationFaces{
 		delegation:    opts.Delegation,
-		bindings:      opts.Bindings,
 		continuations: table,
 	}
 	table.adopt(faces)
@@ -189,6 +182,16 @@ func NewTool(opts ToolOptions, shared ...continuationTable) (*Tool, continuation
 		builder: opts.Builder,
 		faces:   faces,
 	}, table, nil
+}
+
+// Continuations reports the continuation account this tool parks its delegated
+// rounds in, so the composition root shares one account among every delegating
+// tool of the run (the generic tool and every target tool alike).
+func (t *Tool) Continuations() continuationTable {
+	if t == nil {
+		return nil
+	}
+	return t.faces.continuations
 }
 
 // Declaration implements the native callable tool port. The description states the two
@@ -325,9 +328,9 @@ func subAddressOf(caller event.Address, assembly *Assembly, callID string) event
 
 // admit hands one assembled call to the delegation face: the call is admitted under the
 // identity of the decision that issued it, at the execution site minted for the delegated
-// turn beside the caller it reports back to, the initiating generation is borrowed for the
-// reference the delegated turn inherits, and a fresh admission starts the delegated turn
-// beside the receipt it already returned, carrying the source refs the call handed over.
+// turn beside the caller it reports back to, and a fresh admission starts the delegated
+// turn beside the receipt it already returned, carrying the source refs the call handed
+// over.
 //
 // The structured handoff the call declared is held to Validate here — the quality gate of
 // the call parameters, before any admission side effect — and is never threaded into the
@@ -346,7 +349,7 @@ func (d delegationFaces) admit(ctx context.Context, builder Builder, frame task.
 	if !site.IsComplete() {
 		return task.AdmissionReceipt{}, ErrAddressIncomplete
 	}
-	handle, err := d.bindings.Borrow(ctx, frame.Address.AgentID)
+	bound, err := builder.Bind(ctx, assembly)
 	if err != nil {
 		return task.AdmissionReceipt{}, err
 	}
@@ -356,18 +359,24 @@ func (d delegationFaces) admit(ctx context.Context, builder Builder, frame task.
 		CallID:        frame.Identity.CallID,
 		Sites:         agent.DelegationSites{Target: site, Issuer: frame.Address},
 		TriggerSource: event.LineageDelegation,
-		Ref:           handle.Ref,
 	})
-	releaseErr := handle.Release(ctx)
 	if err != nil {
+		closeFace(bound.Set)
 		return receipt, err
 	}
-	if releaseErr != nil {
-		return receipt, releaseErr
+	if !receipt.Accepted {
+		closeFace(bound.Set)
+		return receipt, agent.ErrDelegationAdmissionRefused
 	}
-	if receipt.Kind == task.AdmissionFresh {
-		go d.serve(context.WithoutCancel(ctx), builder, receipt.TaskID, assembly, site, input, refs)
+	if receipt.Kind != task.AdmissionFresh {
+		closeFace(bound.Set)
+		return receipt, nil
 	}
+	go func() {
+		if err := d.serve(context.WithoutCancel(ctx), builder, receipt.TaskID, assembly, site, &bound, input, refs); err != nil {
+			reportDelegatedFailure(receipt.TaskID, err)
+		}
+	}()
 	return receipt, nil
 }
 
@@ -381,15 +390,32 @@ func (d delegationFaces) admit(ctx context.Context, builder Builder, frame task.
 // arriving inside the round is refused by name and one arriving after it serves the next
 // round of the same task. A tool always carries a table: given none it builds
 // its own, so the round it served is re-entrant through this tool alone.
-func (d delegationFaces) serve(ctx context.Context, builder Builder, taskID event.TaskID, assembly *Assembly, site event.Address, input string, refs []event.EventID) {
+func (d delegationFaces) serve(ctx context.Context, builder Builder, taskID event.TaskID, assembly *Assembly, site event.Address, bound *state.AgentBinding, input string, refs []event.EventID) error {
 	if d.continuations != nil {
 		d.continuations.register(taskID, d, builder, assembly, site)
+		defer d.continuations.idle(taskID)
 	}
-	status, body := d.runRound(ctx, builder, assembly, site, input, refs, nil)
-	_ = d.completeDelegation(ctx, taskID, status, body)
-	if d.continuations != nil {
-		d.continuations.idle(taskID)
+	status, body := d.runRound(ctx, builder, assembly, site, bound, input, refs, nil)
+	if err := d.completeDelegation(ctx, taskID, status, body); err != nil {
+		if d.continuations != nil {
+			d.continuations.Release(taskID)
+		}
+		return fmt.Errorf("subagent: settle delegated task %s: %w", taskID, err)
 	}
+	return nil
+}
+
+// reportDelegatedFailure reports one background delegated round whose task
+// settlement failed, at ERROR beside the named cause: a settlement write is the
+// record the caller's task account answers from, so a failure that reaches no
+// caller is never dropped in silence.
+func reportDelegatedFailure(taskID event.TaskID, err error) {
+	logger := trpclog.Default
+	if logger == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	logger.Errorf("tagent: the settlement of delegated task %s failed: %v", taskID, err)
 }
 
 // runRound serves one round of one delegated task at the execution site the call minted
@@ -408,24 +434,30 @@ func (d delegationFaces) serve(ctx context.Context, builder Builder, taskID even
 // through Submit alone and reports the start when the round returns. Every path reports
 // exactly once, so the caller waiting on the report is never left waiting on a round that
 // already failed.
-func (d delegationFaces) runRound(ctx context.Context, builder Builder, assembly *Assembly, site event.Address, input string, refs []event.EventID, started func(error)) (task.Status, string) {
+func (d delegationFaces) runRound(ctx context.Context, builder Builder, assembly *Assembly, site event.Address, preset *state.AgentBinding, input string, refs []event.EventID, started func(error)) (task.Status, string) {
 	report := roundStart(started)
 	pipeline, ok := d.delegation.(delegatedPipeline)
 	if !ok {
 		report(ErrPipelineMissing)
 		return task.StatusFailed, ErrPipelineMissing.Error()
 	}
-	bound, err := builder.Bind(ctx, assembly)
-	if err != nil {
-		report(err)
-		return task.StatusFailed, named(err)
+	var bound state.AgentBinding
+	if preset != nil {
+		bound = *preset
+	} else {
+		resolved, err := builder.Bind(ctx, assembly)
+		if err != nil {
+			report(err)
+			return task.StatusFailed, named(err)
+		}
+		bound = resolved
 	}
 	defer closeFace(bound.Set)
-	// The declaration travels only on the round of a tool that parks a continuation
-	// account: that is the round a re-entry can serve again. A target tool keeps no
-	// account of its own, so its round is not re-entrant after a restart and carries
-	// no declaration a later process could rebuild it from.
+	// The declaration travels on the round so a later process can rebuild the
+	// delegated input: the round parks in a continuation account a re-entry can
+	// serve again.
 	var declaration []byte
+	var err error
 	if d.continuations != nil {
 		declaration, err = encodeDelegatedDeclaration(assembly)
 		if err != nil {
@@ -504,11 +536,15 @@ func roundStart(started func(error)) func(error) {
 // not recorded; a first round reports it beside the contract it always had.
 func (d delegationFaces) completeDelegation(ctx context.Context, taskID event.TaskID, status task.Status, body string) error {
 	if result, ok := d.delegation.(ResultDelegation); ok {
-		_, err := result.CompleteWithResult(ctx, taskID, status, "", body)
-		return err
+		if _, err := result.CompleteWithResult(ctx, taskID, status, "", body); err != nil {
+			return fmt.Errorf("subagent: settle task %s: %w", taskID, err)
+		}
+		return nil
 	}
-	_, err := d.delegation.Complete(ctx, taskID, status, "")
-	return err
+	if _, err := d.delegation.Complete(ctx, taskID, status, ""); err != nil {
+		return fmt.Errorf("subagent: settle task %s: %w", taskID, err)
+	}
+	return nil
 }
 
 // denied renders one refusal as result text: the named case beside the source, field and

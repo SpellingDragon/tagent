@@ -67,10 +67,10 @@ type CheckpointSlice struct {
 type Checkpoint struct {
 	// Key is the fact key the checkpoint commits under: a framework cut names the
 	// partition it was filed in beside the sequence slot it was taken at, and a
-	// session cut names the content identity of that cut (see CheckpointSessionKey).
-	// A framework cut's slot advances with every landing of its partition, and a
-	// session cut is addressed over the chain and state it states, so no two cuts of
-	// the runtime name one key.
+	// session cut names the content identity of that cut. A framework cut's slot
+	// advances with every landing of its partition, and a session cut is addressed
+	// over the chain and state it states, so no two cuts of the runtime name one
+	// key.
 	Key string
 	// ID is the content-addressed identity of the checkpoint: two cuts stating
 	// the same state answer the same identity.
@@ -95,50 +95,6 @@ func CheckpointKey(partition int, seq int64) string {
 // checkpointKeyPrefix marks a checkpoint fact key: the family is read back by
 // the frozen event type and never by a key's spelling.
 const checkpointKeyPrefix = "checkpoint:"
-
-// checkpointSessionKeyPrefix marks the fact key of a session cut: one checkpoint
-// states one chain, and the key is the content identity of that cut rather than a
-// position in any sequence (see CheckpointSessionKey).
-const checkpointSessionKeyPrefix = checkpointKeyPrefix + "session:"
-
-// checkpointSessionKeyContent is the content one session cut's key is addressed
-// over: the payload layout version, the chain the cut states, the watermark that
-// chain stands at and the slices. The address is part of the content because a
-// checkpoint payload states no owner — the owner travels on the fact — so the state
-// alone does not say which chain it was stated for: two sessions of one agent
-// stating the same slices at one watermark are two cuts of two chains.
-type checkpointSessionKeyContent struct {
-	Version int               `json:"version"`
-	Agent   AgentID           `json:"agent"`
-	Session SessionID         `json:"session"`
-	Offset  CheckpointOffset  `json:"offset"`
-	Slices  []CheckpointSlice `json:"slices"`
-}
-
-// CheckpointSessionKey answers the fact key one session cut is filed under: the
-// content identity of the cut — its owner beside the watermark and the slices —
-// never the partition slot the cut was taken at. A sequence slot is a position
-// inside one chain's log, so it names no fact across chains: two sessions of one
-// agent that stand at one slot file two facts of their own instead of overwriting
-// one another, and a cut re-stating the state a filed cut of its chain already
-// states keeps that cut's key.
-//
-// The checkpoint payload carries its own identity (see CheckpointFor), which names
-// the state; this key names the fact, which is that state of one chain.
-func CheckpointSessionKey(owner Address, offset CheckpointOffset, slices []CheckpointSlice) (EventID, error) {
-	body, err := json.Marshal(checkpointSessionKeyContent{
-		Version: CheckpointVersion,
-		Agent:   owner.AgentID,
-		Session: owner.SessionID,
-		Offset:  offset,
-		Slices:  slices,
-	})
-	if err != nil {
-		return "", fmt.Errorf("event: render the session checkpoint key: %w", err)
-	}
-	sum := sha256.Sum256(body)
-	return EventID(checkpointSessionKeyPrefix + hex.EncodeToString(sum[:8])), nil
-}
 
 // CheckpointPayload is the payload layout of one checkpoint fact: the layout
 // version, the identity the payload content-addresses to, the cut and the state
@@ -207,28 +163,6 @@ func (c Checkpoint) FactKey() string { return c.Key }
 // FactType returns the frozen type a checkpoint is read as.
 func (c Checkpoint) FactType() string { return TypeCheckpoint }
 
-// CheckpointSliceNames reports the names of the slices one checkpoint carries,
-// sorted, so a reader that only needs to know what a checkpoint covers answers
-// without decoding the state of every consumer.
-func (c Checkpoint) CheckpointSliceNames() []string {
-	names := make([]string, 0, len(c.Slices))
-	for _, slice := range c.Slices {
-		names = append(names, slice.Name)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// MetaEntries states the two metadata entries one checkpoint fact carries from
-// the cut it was taken at: the partition-sequence watermark and the slice names,
-// both sorted so the fact renders the same text for the same coverage.
-func (c Checkpoint) MetaEntries() map[string]string {
-	return map[string]string{
-		MetaKeyCheckpointOffset: c.Offset.String(),
-		MetaKeyCheckpointSlices: strings.Join(c.CheckpointSliceNames(), checkpointNameSeparator),
-	}
-}
-
 // String renders one watermark as the sorted partition:seq pairs.
 func (o CheckpointOffset) String() string {
 	partitions := make([]int, 0, len(o))
@@ -268,12 +202,11 @@ func parseCheckpointOffset(rendered string) (CheckpointOffset, bool) {
 	return offset, true
 }
 
-// checkpointPairSeparator and checkpointNameSeparator separate the entries of
-// the two rendered metadata fields: neither a partition number nor a consumer
-// name carries either, so both lists read back in their own order.
+// checkpointPairSeparator separates the entries of the rendered watermark:
+// neither a partition number nor a consumer name carries it, so the list reads
+// back in its own order.
 const (
 	checkpointPairSeparator = ","
-	checkpointNameSeparator = ","
 )
 
 // A framework checkpoint is a fact.

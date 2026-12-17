@@ -6,10 +6,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 // traceStub answers one parent or one named error for the parentOf tests.
@@ -21,38 +21,17 @@ type traceStub struct {
 // GetParent returns the configured answer.
 func (s traceStub) GetParent(event.EventID) (event.EventID, error) { return s.parent, s.err }
 
-// tableStub answers the declared durable table from fixed maps, and names the
-// failure of the keys a check marks unreadable through ChainFailureNamer.
-type tableStub struct {
-	events   map[event.EventID]memory.EventReference
-	refs     map[event.EventID]ledger.OriginalRef
-	failures map[event.EventID]error
-}
-
-// QueryEvents answers no match: the exact read never queries.
-func (s tableStub) QueryEvents(context.Context, memory.QueryOptions) ([]memory.EventReference, error) {
-	return nil, nil
-}
-
-// Event answers the fixed reference of one key.
-func (s tableStub) Event(key event.EventID) (memory.EventReference, bool) {
-	reference, held := s.events[key]
-	return reference, held
-}
-
-// Reference answers the fixed original reference of one key.
-func (s tableStub) Reference(key event.EventID) (ledger.OriginalRef, bool) {
-	reference, held := s.refs[key]
-	return reference, held
-}
-
-// ChainFailure names the failure under one key and the empty nil otherwise.
-func (s tableStub) ChainFailure(key event.EventID) error { return s.failures[key] }
-
 // TestParentOfNamesRelationError pins parent failures apart from no parent.
 func TestParentOfNamesRelationError(t *testing.T) {
-	tool := &getTool{base: base{reads: Reads{Trace: traceStub{err: errors.New("parent read failed")}}}}
-	item, err := tool.parentOf("child")
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	facts := newRecallTestFacts()
+	facts.add(t, addr, "child", event.TypeExternalInput, at, "ask", "the child event")
+	facts.add(t, addr, "child-parent", event.TypeExternalInput, at.Add(time.Second), "parent", "the parent event")
+
+	tool := &getTool{base: newBase(Reads{Facts: facts, Trace: traceStub{err: errors.New("parent read failed")}}, []string{"agent-a"})}
+	item, err := tool.parentOf(ctx, "child")
 	if item != nil || err == nil {
 		t.Fatalf("the failing trace returned item=%v err=%v, want the failure named", item, err)
 	}
@@ -60,14 +39,14 @@ func TestParentOfNamesRelationError(t *testing.T) {
 		t.Fatalf("the failing trace answered %v, want the cause it carried", err)
 	}
 	tool.reads.Trace = traceStub{parent: ""}
-	item, err = tool.parentOf("child")
+	item, err = tool.parentOf(ctx, "child")
 	if item != nil || err != nil {
 		t.Fatalf("the empty parent returned item=%v err=%v, want no parent and no failure", item, err)
 	}
-	tool.reads.Table = tableStub{failures: map[event.EventID]error{"child-parent": ledger.ErrSegmentBodyMissing}}
+	facts.failGetOn("child-parent", durable.ErrArchiveCorrupt)
 	tool.reads.Trace = traceStub{parent: "child-parent"}
-	item, err = tool.parentOf("child")
-	if item != nil || !errors.Is(err, ledger.ErrSegmentBodyMissing) {
+	item, err = tool.parentOf(ctx, "child")
+	if item != nil || !errors.Is(err, durable.ErrArchiveCorrupt) {
 		t.Fatalf("the corrupt parent returned item=%v err=%v, want the corruption named", item, err)
 	}
 }
@@ -75,31 +54,13 @@ func TestParentOfNamesRelationError(t *testing.T) {
 // TestRecallReasonFoundConsistent pins the answer vocabulary: an answer that served text carries no reason, whatever else the read had to report.
 func TestRecallReasonFoundConsistent(t *testing.T) {
 	ctx := context.Background()
-	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
-	if err != nil {
-		t.Fatalf("open the memory tier: %v", err)
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	facts := newRecallTestFacts()
+	for i, key := range []event.EventID{"served", "parented", "orphaned"} {
+		facts.add(t, addr, key, event.TypeExternalInput, at.Add(time.Duration(i)*time.Second), "ask", "the served text of "+string(key)+"\n")
 	}
-	t.Cleanup(func() { tier.Segments.Close() })
-	originals := tier.Originals
-	scoped, ok := originals.(ledger.ScopedOriginalStore)
-	if !ok {
-		t.Fatalf("the memory tier holds %T, want the scoped original read face", originals)
-	}
-	events := map[event.EventID]memory.EventReference{}
-	refs := map[event.EventID]ledger.OriginalRef{}
-	for _, key := range []event.EventID{"served", "parented", "orphaned"} {
-		ref := ledger.OriginalRef{Key: key, Owner: event.Address{AgentID: "agent-a", SessionID: "session-a"}, Format: "text"}
-		if err := originals.Put(ctx, ref, []byte("the served text of "+string(key)+"\n")); err != nil {
-			t.Fatalf("commit the original of %s: %v", key, err)
-		}
-		refs[key] = ref
-		events[key] = memory.EventReference{Key: key, PartitionID: memory.PartitionIDFromName("agent-a"), Type: event.TypeExternalInput, Summary: "ask"}
-	}
-	tool := &getTool{base: newBase(Reads{
-		Table:     tableStub{events: events, refs: refs},
-		Originals: scoped,
-		Trace:     traceStub{},
-	}, []string{"agent-a"})}
+	tool := &getTool{base: newBase(Reads{Facts: facts, Trace: traceStub{}}, []string{"agent-a"})}
 	for _, call := range []struct {
 		name string
 		args string

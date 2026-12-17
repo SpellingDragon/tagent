@@ -16,7 +16,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
-	"github.com/SpellingDragon/tagent/features/rl"
+	"github.com/SpellingDragon/tagent/runtime/agent"
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -33,7 +33,7 @@ var errWorkerStreamMissing = errors.New("subagent: the worker model answered wit
 // withCapture wraps one worker model with the trajectory capture the builder
 // carries. A nil capture keeps the model as it stands, so the uncaptured
 // delegated path adds no layer to the request.
-func withCapture(inner trpcmodel.Model, worker string, capture rl.CaptureScope) trpcmodel.Model {
+func withCapture(inner trpcmodel.Model, worker string, capture agent.Capture) trpcmodel.Model {
 	if inner == nil || capture == nil {
 		return inner
 	}
@@ -57,7 +57,7 @@ type capturedModel struct {
 	// worker names the assembly the captured calls belong to.
 	worker string
 	// capture is the run's trajectory capture every call is fixed and admitted through.
-	capture rl.CaptureScope
+	capture agent.Capture
 }
 
 var (
@@ -141,8 +141,8 @@ func (m *capturedModel) GenerateContentIter(ctx context.Context, request *trpcmo
 // scoped to the view of that call beside the decision and attempt identities it
 // records under and the single reduction of the responses the call produced.
 type observation struct {
-	// capture is the capture scoped to the request view of this call.
-	capture rl.Capture
+	// capture is the capture every call is fixed and admitted through.
+	capture agent.Capture
 	// decision is the identity the call is fixed and recorded under.
 	decision event.DecisionID
 	// attempt is the identity of the one observable attempt this call is.
@@ -156,15 +156,13 @@ type observation struct {
 // a counted loss at the capture and never a failed call.
 func (m *capturedModel) observe(ctx context.Context, request *trpcmodel.Request) *observation {
 	decision := event.DecisionID(fmt.Sprintf("worker-%s-%d", m.worker, workerDecisionSeq.Add(1)))
-	view := rl.ModelViewRef{Model: m.inner.Info().Name, VisibleTools: versioned(visibleTools(request))}
-	scoped := m.capture.Scope(view, decision)
 	var sent model.Request
 	if request != nil {
 		sent = *request
 	}
-	_, _ = scoped.Snapshot(ctx, sent)
+	_ = m.capture.Snapshot(ctx, decision, m.inner.Info().Name, "", visibleTools(request), nil, sent)
 	return &observation{
-		capture:  scoped,
+		capture:  m.capture,
 		decision: decision,
 		attempt:  event.AttemptID("attempt-" + string(decision)),
 		reducer:  model.NewReducer(nil),
@@ -175,7 +173,7 @@ func (m *capturedModel) observe(ctx context.Context, request *trpcmodel.Request)
 // record is a counted loss at the capture's own ledger and never reaches the
 // worker's decision.
 func (o *observation) admit(ctx context.Context) {
-	_, _ = o.capture.Record(ctx, rl.AttemptOf(o.attempt, o.decision, "", o.reducer.Outcome()))
+	_ = o.capture.Record(ctx, o.attempt, o.decision, "", o.reducer.Outcome())
 }
 
 // finish closes the reduction of one served call beside its attempt: a call the
@@ -253,15 +251,4 @@ func visibleTools(request *trpcmodel.Request) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-// versioned records visible names as unversioned view members: the worker names
-// each visible tool it runs with and invents no version beside a member that
-// carries none.
-func versioned(names []string) []rl.VersionedName {
-	out := make([]rl.VersionedName, 0, len(names))
-	for _, name := range names {
-		out = append(out, rl.VersionedName{Name: name})
-	}
-	return out
 }

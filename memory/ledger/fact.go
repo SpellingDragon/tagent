@@ -2,9 +2,7 @@ package ledger
 
 import "github.com/SpellingDragon/tagent/api/event"
 
-// FactKey returns the EventID owning the original. The reference scope (owner,
-// format and retention policy) keeps references registered side by side; every
-// EventID owns an independent body, even when another event has identical bytes.
+// FactKey returns the EventID owning the original reference.
 func (r OriginalRef) FactKey() string { return string(r.Key) }
 
 // FactType returns the frozen type a reference ticket is read as.

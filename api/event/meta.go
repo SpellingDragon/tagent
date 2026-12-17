@@ -4,7 +4,7 @@ import "strings"
 
 // TypeExternalInput, TypeAgentOutput, TypeActionCommand, TypeThinkingPlan,
 // TypeContextCompress, TypeTaskSettled, TypeFeedback, TypeGovernance and the
-// three TypeAttention roles are the frozen skeleton event type strings.
+// three TypeAttention roles are the frozen event type strings.
 //
 // LineageDelegation is the trigger-source stamp a delegated call carries on its
 // admission record: the delegated turn is traffic the agent manages for itself.
@@ -119,16 +119,6 @@ const (
 	// MetaKeyAttentionClearance names the word a clearance carries: answer,
 	// expiry or work-end.
 	MetaKeyAttentionClearance = "attention.clearance"
-
-	// MetaKeyCheckpointOffset names the partition-sequence watermark one
-	// framework checkpoint covers, rendered as the sorted partition:seq pairs.
-	// It is read to decide coverage without decoding the state slices, and it
-	// states the same cut the payload states.
-	MetaKeyCheckpointOffset = "checkpoint.offset"
-	// MetaKeyCheckpointSlices names the state slices one framework checkpoint
-	// carries, rendered as the sorted consumer names, so what a checkpoint
-	// covers is queryable without decoding the state of every consumer.
-	MetaKeyCheckpointSlices = "checkpoint.slices"
 )
 
 // MetaPrefix marks a pass-through business metadata key: any key carrying this

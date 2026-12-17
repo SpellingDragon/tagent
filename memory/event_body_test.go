@@ -156,7 +156,7 @@ func TestEventBodyKeepsEveryFieldAcrossTheRoundTrip(t *testing.T) {
 		CallID:       "call-body",
 		ApprovalID:   "approval-body",
 	}
-	body, err := BodyFromEvent(original, "text/plain", "keep")
+	body, err := BodyFromEvent(original, "text/plain")
 	if err != nil {
 		t.Fatalf("derive the body of the event: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestEventBodyStoresNoLightFieldBesideTheEvent(t *testing.T) {
 		Message:   model.Message{Role: model.RoleUser, Content: "the one content"},
 		Owner:     event.Address{AgentID: "agent-a", SessionID: "session-body"},
 	}
-	body, err := BodyFromEvent(original, "text/plain", "keep")
+	body, err := BodyFromEvent(original, "text/plain")
 	if err != nil {
 		t.Fatalf("derive the body of the event: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestSameFactJudgesTheFactAndNotTheCommit(t *testing.T) {
 		Message:   model.Message{Role: model.RoleUser, Content: "the one fact"},
 		Owner:     addr,
 	}
-	body, err := BodyFromEvent(fact, "text/plain", "keep")
+	body, err := BodyFromEvent(fact, "text/plain")
 	if err != nil {
 		t.Fatalf("derive the body of the fact: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestSameFactJudgesTheFactAndNotTheCommit(t *testing.T) {
 	restamped.Timestamp = time.UnixMilli(1785019699999)
 	restamped.InvocationID = "inv-second"
 	restamped.InstanceID = "instance-second"
-	repeat, err := BodyFromEvent(restamped, "text/plain", "keep")
+	repeat, err := BodyFromEvent(restamped, "text/plain")
 	if err != nil {
 		t.Fatalf("derive the body of the re-sent fact: %v", err)
 	}
@@ -244,7 +244,7 @@ func TestSameFactJudgesTheFactAndNotTheCommit(t *testing.T) {
 	}
 	moved := fact
 	moved.Message = model.Message{Role: model.RoleUser, Content: "another fact"}
-	conflict, err := BodyFromEvent(moved, "text/plain", "keep")
+	conflict, err := BodyFromEvent(moved, "text/plain")
 	if err != nil {
 		t.Fatalf("derive the body of the moved fact: %v", err)
 	}

@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 // ProjectionEntry is one ordered item of a projection: the canonical identity of
@@ -126,11 +126,6 @@ type MemoryEventChain struct {
 	facts map[event.EventID]ChainFact
 }
 
-// NewMemoryEventChain returns an empty in-memory fact chain.
-func NewMemoryEventChain() *MemoryEventChain {
-	return &MemoryEventChain{facts: map[event.EventID]ChainFact{}}
-}
-
 var _ EventChain = (*MemoryEventChain)(nil)
 
 // Commit stores one fact of the chain. A repeat of the committed fact is
@@ -140,13 +135,13 @@ func (c *MemoryEventChain) Commit(ctx context.Context, fact ChainFact) error {
 		return err
 	}
 	if fact.Key == "" {
-		return ledger.ErrEventKeyRequired
+		return durable.ErrEventKeyRequired
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if prior, held := c.facts[fact.Key]; held {
 		if prior.Content != fact.Content || prior.Summary != fact.Summary || prior.Type != fact.Type {
-			return ledger.ErrContentConflict
+			return durable.ErrConflict
 		}
 		return nil
 	}
@@ -277,18 +272,6 @@ func RenderProjection(entries []ProjectionEntry) []byte {
 		out = append(out, '\n')
 	}
 	return out
-}
-
-// StatedRole reports the role the fact's own message carried, empty beside a
-// fact whose message stated none.
-func (e ProjectionEntry) StatedRole() string { return e.messageRole }
-
-// WithMessageRole returns the entry beside the role its own message carried:
-// the one setter for a field a cross-package assembly fills, so the entry's
-// public shape stays closed.
-func WithMessageRole(entry ProjectionEntry, role string) ProjectionEntry {
-	entry.messageRole = role
-	return entry
 }
 
 // Generation reports the recorder generation the fact behind the entry was

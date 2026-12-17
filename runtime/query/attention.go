@@ -119,7 +119,7 @@ func attentionKeyOf(question task.AttentionQuestion) (kind, target, lineage stri
 // attentionTargetSep is the separator one attention target names an agent
 // session with. A question put to a session reads as "agent/session" and is
 // scoped to that session; a question whose target names no session belongs to no
-// address and stays readable under any scope, the way a lease does.
+// address and stays readable under any non-empty scope.
 const attentionTargetSep = "/"
 
 // attentionAddressOf answers the address one attention target names, so a

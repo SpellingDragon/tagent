@@ -154,13 +154,6 @@ func (r *ToolResources) Register(kind ToolKind, source string, tools ...trpctool
 	}
 }
 
-// Resources reports the registration records in registration order.
-func (r *ToolResources) Resources() []ToolResource {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]ToolResource(nil), r.records...)
-}
-
 // FixateSkillLoad fixes one skill load at the named request boundary: the
 // first load of that skill in one request reads the body through the given
 // read and keeps it as that request's fixed view, the loads that follow in the

@@ -22,7 +22,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
-	"github.com/SpellingDragon/tagent/features/evolution"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	openaimodel "trpc.group/trpc-go/trpc-agent-go/model/openai"
 
@@ -135,9 +134,8 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	return cfg, nil
 }
 
-// assemble builds the one runtime this process runs: the declaration, the
-// native model behind it and the governance every publication is decided
-// under, published through the sole public assembly entry.
+// assemble builds the one runtime this process runs: the declaration and the
+// native model behind it, assembled through the sole public assembly entry.
 func assemble(ctx context.Context, cfg cliConfig) (*assembly.Run, error) {
 	native, err := newNativeModel(cfg)
 	if err != nil {
@@ -147,9 +145,7 @@ func assemble(ctx context.Context, cfg cliConfig) (*assembly.Run, error) {
 		Entry:  cfg.agentID,
 		Agents: []config.AgentSpec{{ID: cfg.agentID, Model: cfg.modelName}},
 	}
-	opts := []assembly.Option{
-		assembly.WithGovernance(evolution.NewPolicy(evolution.NewStructuralGate())),
-	}
+	var opts []assembly.Option
 	if cfg.dataDir != "" {
 		opts = append(opts, assembly.WithStorage(ledger.StorageConfig{
 			Type: ledger.StorageJournal,

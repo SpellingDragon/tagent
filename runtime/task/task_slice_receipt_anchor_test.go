@@ -7,55 +7,25 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// taskSliceFactLog is the fact log the reduction anchors store through: an in-process map.
-type taskSliceFactLog struct {
-	held map[string][]byte
-}
-
-// Put stores one value under its key.
-func (l *taskSliceFactLog) Put(_ context.Context, _ durable.Scope, key string, value []byte) error {
-	l.held[key] = append([]byte(nil), value...)
-	return nil
-}
-
-// Get answers one stored value.
-func (l *taskSliceFactLog) Get(_ context.Context, key string) ([]byte, bool, error) {
-	value, held := l.held[key]
-	return value, held, nil
-}
-
-// Scan answers every stored pair under the prefix.
-func (l *taskSliceFactLog) Scan(_ context.Context, prefix string) (map[string][]byte, error) {
-	out := map[string][]byte{}
-	for key, value := range l.held {
-		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
-			out[key] = value
-		}
-	}
-	return out, nil
-}
-
-// Sync completes the barrier.
-func (l *taskSliceFactLog) Sync(context.Context) error { return nil }
-
 // settleSeed is the chain one anchor seats against: the admission material beside the record whose three notices the account owes, before any receipt lands.
 type settleSeed struct {
-	log     *taskSliceFactLog
+	store   durable.FactStore
 	commit  *state.DurableCommit
 	taskID  event.TaskID
 	spec    task.Spec
 	notices []task.Notice
 }
 
-// seedSettleChain commits the admission material and one three-notice record into a fresh log, so an anchor seats a chain it can also read back.
+// seedSettleChain commits the admission material and one three-notice record into a fresh single-layer FactStore, so an anchor seats a chain it can also read back.
 func seedSettleChain(t *testing.T) settleSeed {
 	t.Helper()
 	ctx := context.Background()
-	log := &taskSliceFactLog{held: map[string][]byte{}}
+	store := ledger.NewMemoryFactStore()
 	taskID := event.TaskID("task-owed-receipt")
 	spec := task.Spec{
 		CallID: "call-owed", DedupKey: "dedup-owed",
@@ -66,7 +36,7 @@ func seedSettleChain(t *testing.T) settleSeed {
 		TriggerSource: "user",
 		Execution:     task.Serialization("session-owed-serialized"),
 	}
-	commit := state.NewEmptyDurableCommit(log, nil)
+	commit := state.NewEmptyDurableCommit(store, nil)
 	if err := commit.Seat(ctx, nil, nil); err != nil {
 		t.Fatalf("open the account: %v", err)
 	}
@@ -93,7 +63,7 @@ func seedSettleChain(t *testing.T) settleSeed {
 	if result, err := commit.Commit(ctx, record); err != nil || result != task.CommitCommitted {
 		t.Fatalf("commit the three-notice record = (%v, %v)", result, err)
 	}
-	return settleSeed{log: log, commit: commit, taskID: taskID, spec: spec, notices: notices}
+	return settleSeed{store: store, commit: commit, taskID: taskID, spec: spec, notices: notices}
 }
 
 // consumeFirst records the attempt of the first notice beside its claim and its consumption, so the chain holds one receipt and the record still owes the other two.
@@ -104,13 +74,12 @@ func (s settleSeed) consumeFirst(t *testing.T) task.Notice {
 	if err := store.TrackDelivery(ctx, s.taskID, task.HandoffTarget{Target: s.spec.Target, TargetInstance: s.spec.InstanceID}); err != nil {
 		t.Fatalf("register the delivery: %v", err)
 	}
-	mailboxPayload, err := json.Marshal(struct {
-		Owed []task.OutboxNotice `json:"owed"`
-	}{Owed: s.commit.OwedNotices()})
+	consumer := state.NewMailboxConsumer(store)
+	mailboxPayload, err := consumer.Snapshot(ctx, event.Address{})
 	if err != nil {
 		t.Fatalf("state the mailbox slice: %v", err)
 	}
-	if err := state.NewMailboxState(store).RestoreState(ctx, mailboxPayload); err != nil {
+	if err := consumer.Restore(ctx, event.Address{}, mailboxPayload); err != nil {
 		t.Fatalf("restore the mailbox: %v", err)
 	}
 	if err := store.RecordAttempt(ctx, s.notices[0], state.SettleAttempt{Terminal: "completed"}); err != nil {
@@ -170,9 +139,9 @@ func (s settleSeed) payloadStatingConsumed(t *testing.T, consumed []task.StatedC
 }
 
 // seatOver seats one stated payload over one chain and answers the account it built, so a caller reads that account without paying the seat twice.
-func seatOver(t *testing.T, log *taskSliceFactLog, payload []byte) *state.DurableCommit {
+func seatOver(t *testing.T, store durable.FactStore, payload []byte) *state.DurableCommit {
 	t.Helper()
-	seated := state.NewEmptyDurableCommit(log, nil)
+	seated := state.NewEmptyDurableCommit(store, nil)
 	if err := seated.Seat(context.Background(), payload, map[string]struct{}{}); err != nil {
 		t.Fatalf("seat the stated account: %v", err)
 	}
@@ -199,7 +168,7 @@ func TestTaskSliceReadsBackTheReceiptItDoesNotState(t *testing.T) {
 	settled := seed.consumeFirst(t)
 	payload := seed.payloadStatingConsumed(t, nil)
 
-	seated := seatOver(t, seed.log, payload)
+	seated := seatOver(t, seed.store, payload)
 	if owesNotice(seated, settled) {
 		t.Fatalf("the slice that omits the consumption family re-owed the notice %s: an omission states no receipt and never the empty account, so the seat reads the receipt back from the chain",
 			settled.FactKey())
@@ -220,7 +189,7 @@ func TestTaskSliceReadsBackTheReceiptItDoesNotState(t *testing.T) {
 	}
 
 	unreceipted := seedSettleChain(t)
-	if !owesNotice(seatOver(t, unreceipted.log, payload), settled) {
+	if !owesNotice(seatOver(t, unreceipted.store, payload), settled) {
 		t.Fatalf("the same slice over a chain holding no receipt owed the notice %s nothing, want it owed: the receipt the seat answers is the one the chain holds",
 			settled.FactKey())
 	}
@@ -236,7 +205,7 @@ func TestTaskSliceTrustsAStatedEmptyReceiptSet(t *testing.T) {
 	settled := seed.consumeFirst(t)
 	payload := seed.payloadStatingConsumed(t, []task.StatedConsumption{})
 
-	seated := seatOver(t, seed.log, payload)
+	seated := seatOver(t, seed.store, payload)
 	if got := len(seated.ReceiptsOf(seed.taskID).Consumed); got != 0 {
 		t.Fatalf("the seat of a slice that states no consumption answers %d receipt(s), want the 0 the statement makes: reading the chain past a stated empty set would answer a receipt the slice denies",
 			got)

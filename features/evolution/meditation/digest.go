@@ -19,10 +19,7 @@ import (
 // face at the same watermark renders the same summary. A render that cannot
 // reach the face reports that it is unavailable by name rather than presenting
 // an empty summary as a quiet face.
-// The redline list (3 rules):
-// MUST render the same summary for the same face at the same watermark.
-// MUST report the count a bound left out beside the rendering it bounded.
-// MUST NOT present an unreachable face as a quiet one.
+// The rendering is deterministic, reports the count a bound left out, and refuses an unreachable face by name.
 type Digest interface {
 	// Render returns the bounded self-state summary of the observed face since
 	// the given watermark. When the face holds more than the bound renders, the

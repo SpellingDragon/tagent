@@ -1,56 +1,20 @@
 {
-  "concept_ratchet": {
-    "removed_min": 5,
-    "new_max": 59,
-    "exported_interfaces_max": 76,
-    "note": "new_max 1->4 (boundary-closure), 4->7 (restart-recovery: RecoveryTicket/LoadScan/LoadStats), 7->38 (hot-update-and-purity-closure: generation-scoped registry GenRegistry/GenBuilder/GenBuilt/GenInstances/GenRegistration/GenResources/GenerationFaces/GenerationConsumer/GenHostSpec, storage engine AtomicStore/Batch/Fetch/Pair/MigrateReport, training export SFTInput/SFTSample/SFTDataset/SFTRow/PreferenceDataset/PreferenceRow/DatasetRefusal/RefusalName/EvidenceOptions/EvidenceExporter/EvidenceLines/FileEvidenceLines/SnapshotReadBack/RequestEvidenceRecord, meditation mount Plan/Faces, ChainFailureNamer, GenerationConfig), 38->44 (hot-update-and-purity-closure 12 checkpoint state: Checkpoint/CheckpointOffset/CheckpointSlice/CheckpointPayload 事实族、Stateful/StateRegistry 状态接缝、RegistryCheckpoint/TaskCheckpoint 任务账; 同波 CheckpointMeta/MailboxState/CheckpointObligation 内化不出公共面); 44->47 (session-checkpoint-material-unification U3 material contract: Material 声明面 + Timing/Failure 两个策略枚举，六端口保留为兼容读法、不新增端口，reducer/emitter 内化，exported_interfaces 不抬)；exported_interfaces_max 78->82 (AtomicStore, ChainFailureNamer, GenerationFaces, EvidenceLines, SnapshotReadBack), 82->83 (Stateful). 两个数都是本波实测值，非收敛目标：后续波次每新增一个导出名，棘轮按名判红而不是抬升到新常态。 勘误（W8-VOCAB）：`TaskCheckpoint` 已更名 `StatedTask`（任务账只有一个 checkpoint 术语，`RegistryCheckpoint` 为容器），绑定键与 S2 基线行同名改，new_max/removed_min 两个数未动。 47->54 (runtime-recovery-ideal W3 实测值，按名抬升而非收敛目标: task 托管 05 增添 StatedConsumption/StatedAttempt/StatedRefusal/Receipts 四个 checkpoint 账目类型，governance/退位 增添 RelocateReport 声明面与 SettleAccount 结算账读面，TicketOf 是函数不入类型清单); exported_interfaces_max 83->84 (SettleAccount 是退位/结算账的读面接口，按名抬升). 抬升理由与逐名清单记于 openspec/changes/runtime-recovery-ideal/ORCHESTRATION.md 台账与 04 tasks.md 执行证据。 54->56 (runtime-recovery-ideal R83 逐名裁定: FactCommitOutcome 是 CommitFact 的五分类提交结果契约 memory/ledger/segment_store.go——FactAlreadyPresent 不是错误故不退化 typed error; AttentionFactLog 是冻结包边下的结构端口 runtime/task/approval/attention_log.go——runtime/task/approval 与 features/evolution/governance 的 forbidden 均含 memory，签名只用内置类型使 memory tier 的 fact log 结构满足而两向无需包边); exported_interfaces_max 84->85 (AttentionFactLog，冻结包边下唯一跨边界形态，按名抬升). 逐名清单与裁定依据记于 openspec/changes/runtime-recovery-ideal/ORCHESTRATION.md R83。 56->58 (runtime-recovery-ideal G4 逐名裁定，按名抬升非收敛目标: CommitOrder 是存储引擎陈述提交序的能力 memory/ledger/atomic_store.go——引擎实现它、boot 经类型断言据此点名比最新框架 checkpoint 更新的尾部，读不到该能力的引擎读全史; IndexEntry 是一次提交归档的存储索引条目 memory/ledger/segment_store.go——CommittedIndexEntry 的返回面被 assembly 的提交序走查跨包读取，索引条目是 event-segment-store 的已登记记录形态; ChainSource 是一任务事实链的按身份读面 runtime/task/checkpoint.go——checkpoint 以水位陈述已结任务时由 assembly 的 tasksStateSlice.RestoreState 接线，签名只用内置与 event 类型故两向无需包边); exported_interfaces_max 85->87 (CommitOrder 与 ChainSource 两个新导出接口，各 1 方法，不触 S1；IndexEntry 是声明面不入接口计数). 逐名裁定与生产消费者记于 openspec/changes/runtime-recovery-ideal/ORCHESTRATION.md 台账（G4）。 58->57 (runtime-recovery-ideal 10.R8b 端口收口实测下调，非放宽: 三个同族持久面端口收口为 api/durable.FactLog，AttentionFactLog 整条删除，该名原在 new 集合内故随之落 removed 5->6；GovernanceEventLog 与 FactLog 均在基线集合内，不出 new，FactLog 由 runtime/state 迁 api/durable 故 relocations 1->2，net -1 逐名指向 AttentionFactLog)；exported_interfaces_max 87->85 (按声明数实测: FactLog 1->1 搬迁净 0、GovernanceEventLog 1->0、AttentionFactLog 1->0；三份同名异构的持久面声明连同其 doc 块删除，消费者一并改指 durability 叶的同一端口)。逐名清单与归属推导记于 openspec/changes/runtime-recovery-ideal/changes/10-contract-sync-dead-code/design.md 与 ORCHESTRATION.md R85/R98。 勘误（R7）：`IndexEntry` 与其唯一候选消费者 `CommittedIndexEntry` 均已删除（后者随 12.103 判词净删成为死生产者，处置见 06 design D12.8），绑定与类型同批移除，实测 bindings 57→56、new 57→56、removed 34 不动；new_max 57 未抬未降。；57->59 (recovery-coverage-and-archive-costs 会话 WAL 与消费者检查点: 写入范围 Scope、会话保留集 SessionRetention、带范围提交面 FactCommitScoped、会话材料 SessionMaterial，四个均已绑定活跃主 spec；同波封段/manifest/热收缩/归档根机器删除，其导出面随之退出)；exported_interfaces_max 85->76 (kernel-isomorphism-and-architecture-purification 06.601 纯化收口实测下调: 移除旁路观测接口 ObservationSource/ObservationSink/Observer 等冗余导出接口后全仓实测 exported_interfaces=75，棘轮上限由 85 收紧至 76)"
-  },
   "schema_version": 1,
   "config_facts": {
     "schema_version": 1,
-    "statement": "文件是编辑界面，链是账：配置真相由声明事实承载，一切变更（手工 /reload、watcher、重启对账）经唯一发布入口生效；回执读链上最新结果事实。",
-    "declaration": {
-      "type": "config.declaration",
-      "type_source": "api/config.Declaration.FactType",
-      "identity": "api/config.Declaration.FactKey",
-      "committed_by": [
-        "assembly.reconcileBootConfig",
-        "assembly.Host.Reload"
-      ]
-    },
-    "publication": {
-      "type": "config.publication",
-      "committed_by": "assembly.publicationRecords",
-      "results": [
-        "published",
-        "unchanged",
-        "load-failed",
-        "governance-rejected",
-        "install-failed"
-      ]
-    },
-    "entry": {
-      "publisher": "state.Publisher.Publish",
-      "adoption": "state.Publisher.Adopt",
-      "restart_reconcile": "assembly.reconcileBootConfig",
-      "watcher": "examples/wechat-bot.watchConfig"
-    },
+    "statement": "配置是静态声明：宿主文档经 strict 解码一次，宿主按声明装配后不再热更新；任何配置变更经重启生效。",
     "packages": [
       "assembly",
-      "runtime/state",
-      "api/config",
-      "examples/wechat-bot"
+      "api/config"
     ],
     "edges": [
-      "assembly->runtime/state",
-      "assembly->api/config",
-      "examples/wechat-bot->assembly"
+      "assembly->api/config"
     ]
   },
   "mounting": {
     "invariant": [
-      "装配根 SHALL NOT 直接构造具体特性组件再挂进插件管道：对插件管道集合的成员增补 SHALL 只来自转发已解析集合，或取声明名集与代际注册表的解析结果。",
-      "特性 SHALL 经 plugins: 声明与代际注册表按名挂载；装配根 SHALL NOT 把「先具体构造、再无条件挂入」当作挂载方式，挂载动态性 SHALL 是不变量而非实现选项。",
+      "装配根 SHALL NOT 直接构造具体特性组件再挂进插件管道：模块成员 SHALL 只由注册表实现文件集中登记，其余装配路径 SHALL 经声明参数与统一 Module 注册表的 BuildAll 解析结果构建。",
+      "特性 SHALL 经 plugins: 声明与统一 Module 注册表按名挂载；装配根 SHALL NOT 把「先具体构造、再无条件挂入」当作挂载方式，参数化挂载 SHALL 是不变量而非实现选项。",
       "plugins: 声明 SHALL 有生产消费方：声明名集 SHALL 被逐项迭代求值；配置包自身的编解码、克隆与指纹映射 SHALL NOT 计为消费方，仅出现在变更提示中的引用 SHALL NOT 计为消费方。"
     ],
     "gate": "scripts/gates/check_plugin_mounting.py",
@@ -58,17 +22,16 @@
       "key": "plugins",
       "accepted_by": "api/config/decode.go agentKeys",
       "dialect": "assembly/host_document.go hostAgent",
-      "mapped_by": "assembly/host_document.go mapDocument"
+      "mapped_by": "assembly/host_document.go Declaration"
     },
     "registry_implementation": [
-      "assembly/compress_mount.go",
-      "assembly/plugin_catalog.go"
+      "assembly/modules.go"
     ]
   },
-  "change": "runtime-rebuild",
+  "change": "kernel-nirvana-and-uniform-contracts",
   "module_path": "github.com/SpellingDragon/tagent",
   "root_package": "assembly",
-  "description": "runtime-rebuild 的结构覆盖政策（人工制定，不从当前残件的 imports 自动学习）。只登记计划允许的一方差包与允许的包间边；未登记的包、未允许的边一律失败并等人工批准，不用通配豁免。",
+  "description": "静态装配与统一度量衡契约（ADR-0008）的一方包依赖与事件归属结构政策。只登记显式允许的一方差包与包间边，未登记包、越界 import 与通配豁免一律阻断。",
   "scope": {
     "exclude_dir_names": [
       "scripts",
@@ -110,7 +73,7 @@
       "pattern": "api/durable",
       "role": "durable-facts",
       "required": true,
-      "reason": "事实的耐久写读面（FactLog：Put/Scan/Sync）；纯叶子只引 stdlib。三个同族持久面端口（state 的任务事实账、governance 的治理事件流、approval 的注意力链）收口于此：三者签名逐字同构且由同一对生产类型承担（memory/ledger.TierFacts、assembly.memoryFactLog），三消费者 allow 三元交集只有 api/event 与 api/plugin，前者 reason 是事件身份与事实载体、唯一接口 Fact 无 context/error，装下存储行为端口须改宽其 reason（边界跟实现走，否决），后者是三拓展点插件协议；故新建叶子，类型名沿用 FactLog 不造第三名（runtime-recovery-ideal 10.R8）。"
+      "reason": "单层 FactStore 的 Scope/FactStore/FactHeader/FactRecord/ScanQuery 契约面：只引 api/event 的事实身份，是唯一持久真相。"
     },
     {
       "pattern": "api/config",
@@ -195,19 +158,13 @@
       "pattern": "features/rl",
       "role": "training-data",
       "required": true,
-      "reason": "因果训练记录、导出与 SFT 消费（本次为数据闭环＋SFT 范围）。"
+      "reason": "训练轨迹采集、导出与样本模块（统一 Module/Flow 观察器与写入器）；不依赖组合根、热更机制或旧观察旁路。"
     },
     {
       "pattern": "features/rl/sample",
       "role": "training-sample",
       "required": true,
       "reason": "训练样本闭环（boundary-closure 07）：请求回读证明、独立验收器与 Seal 前样本资格门；复用 06.1a 的 bench 根包判定任务产物，不依赖执行器/runner，根包 features/rl 保持 data-and-ports。"
-    },
-    {
-      "pattern": "features/evolution",
-      "role": "self-improve",
-      "required": true,
-      "reason": "反思与自演进的登记/评估/回滚，不强制反向 governance 依赖。"
     },
     {
       "pattern": "runtime/query",
@@ -232,18 +189,6 @@
       "role": "adapter",
       "required": true,
       "reason": "MCP 连接/发现/固定网关适配（工具适配位于 tool/ 子树，与既有 tool/mcp 路径一致），不重写协议。"
-    },
-    {
-      "pattern": "memory/localfile",
-      "role": "storage-tier",
-      "required": false,
-      "reason": "localfile 存储档适配（memory 的允许实现子包）。存储档不等于包名：是否独立成包待设计核，required=false 允许适配，完整能力由行为 test 证明，不以目录出现当交付。"
-    },
-    {
-      "pattern": "memory/rustviking",
-      "role": "storage-tier",
-      "required": false,
-      "reason": "rustviking(file) 存储档适配（memory 的允许实现子包）。两种存储档不强制等于两个包；required=false 允许适配，完整能力由行为 test 证明。"
     },
     {
       "pattern": "memory/search",
@@ -368,13 +313,10 @@
         "api/model",
         "features/rl",
         "features/rl/sample",
-        "features/evolution",
         "runtime/query",
         "tool/exec",
         "tool/file",
         "tool/mcp",
-        "memory/localfile",
-        "memory/rustviking",
         "api/event",
         "memory/search",
         "memory/ledger",
@@ -409,7 +351,8 @@
         "memory",
         "memory/ledger",
         "memory/replay",
-        "runtime/state"
+        "runtime/state",
+        "api/durable"
       ],
       "forbidden": [
         "assembly",
@@ -446,7 +389,8 @@
         "runtime/agent",
         "runtime/state",
         "runtime/task",
-        "runtime/task/approval"
+        "runtime/task/approval",
+        "api/plugin"
       ],
       "forbidden": [
         "assembly",
@@ -469,7 +413,6 @@
         "runtime/state",
         "api/config",
         "api/plugin",
-        "features/evolution",
         "memory"
       ],
       "reason": "宿主壳只驱动组合根的公共面并读词汇与只读投影：组合根（唯一装配入口与 Run 的公开方法）、event/model 词汇、runtime/query 只读投影、rl 反馈面、agent/task 的公开请求类型；不持有状态、不装配、不反向改写运行时（package-zero-debt 第五弹）。"
@@ -485,8 +428,7 @@
         "memory",
         "api/plugin",
         "api/model",
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "事件是纯叶子：不得 import 任何其他一方包。"
     },
@@ -503,8 +445,7 @@
         "memory",
         "api/plugin",
         "api/model",
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "事实的耐久写读面以 api/event 的完整 (agent, session) 地址表达写入范围（recovery-coverage-and-archive-costs D1：Scope 只有 Session(addr)/Framework() 两值，范围与 Ref.Owner 一致性由其校验），因此只多引 event 这一纯叶子词汇；其余一方包仍不引——三本账与其实现者两向无需包边（runtime-recovery-ideal 10.R8）。"
     },
@@ -522,7 +463,6 @@
         "api/plugin",
         "api/model",
         "features/rl",
-        "features/evolution",
         "assembly"
       ],
       "reason": "呈现词汇是纯叶子：只引 event 的事实身份（EventID），不引用任何其他一方包；呈现不写、不读存储、不驱动执行（fact-loop-convergence D3）。"
@@ -566,8 +506,7 @@
         "runtime/task",
         "memory",
         "api/plugin",
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "模型协议只经 event 记录事实；natives 来自外部框架，不自建影子类型。"
     },
@@ -579,12 +518,12 @@
         "api/model",
         "api/plugin",
         "api/durable",
-        "runtime/task"
+        "runtime/task",
+        "memory/ledger"
       ],
       "forbidden": [
         "runtime/agent",
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "state 实现 task 通知出口（contracts §4 mailbox 幂等接纳 + R1 装配序 store→manager）；state→task 边经主编排者批准加入（apply 骨架层 C，2026-10-13）。"
     },
@@ -603,23 +542,21 @@
         "api/durable"
       ],
       "forbidden": [
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "执行器借 state 绑定并处理任务义务；plan 明确允许在确有必要时直接 import task 以避免影子接口；提交后呈现的交付面 PresentationSink 以 view 词汇传读（fact-loop-convergence 03.2）；裁决实现由 governance 域承担，执行器只调其窄口（package-zero-debt 终审反转）。 提交面以 durable 的 Scope 声明落点范围（recovery-coverage-and-archive-costs：FactCommitScoped），故引 durable。"
     },
     {
       "from": "runtime/task",
       "allow": [
-        "api/event"
+        "api/event",
+        "api/plugin"
       ],
       "forbidden": [
         "runtime/agent",
         "runtime/state",
         "memory",
-        "api/plugin",
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "任务经注入提交端口与事件表达变化，不反向依赖执行器与状态容器。"
     },
@@ -627,14 +564,14 @@
       "from": "memory",
       "allow": [
         "api/event",
-        "memory/ledger"
+        "memory/ledger",
+        "api/durable"
       ],
       "forbidden": [
         "runtime/agent",
         "runtime/state",
         "api/plugin",
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "持久事实只发事件；不得反向依赖上层的智能与治理。根 memory 只声明自己的读出面（事件体、查询、迁移、压缩请求日志），其声明中出现的原文引用与引用面直接引 memory/ledger 的词汇，根不再复制子包声明的兼容别名面（package-restructure D3）。"
     },
@@ -648,36 +585,9 @@
         "runtime/state",
         "api/plugin",
         "features/rl",
-        "features/evolution",
         "memory"
       ],
       "reason": "嵌入装配只读 api/config 声明的嵌入连接并调用外部 provider SDK：不读写事实、不持运行时状态，也不反向依赖根 memory 的投影面。"
-    },
-    {
-      "from": "memory/localfile",
-      "allow": [
-        "memory",
-        "api/event"
-      ],
-      "forbidden": [
-        "runtime/agent",
-        "runtime/state",
-        "api/plugin"
-      ],
-      "reason": "存储档实现只依赖 memory 领域接口与事件。"
-    },
-    {
-      "from": "memory/rustviking",
-      "allow": [
-        "memory",
-        "api/event"
-      ],
-      "forbidden": [
-        "runtime/agent",
-        "runtime/state",
-        "api/plugin"
-      ],
-      "reason": "存储档实现只依赖 memory 领域接口与事件。"
     },
     {
       "from": "memory/ledger",
@@ -691,7 +601,6 @@
         "runtime/task",
         "api/plugin",
         "features/rl",
-        "features/evolution",
         "memory",
         "memory/replay"
       ],
@@ -701,7 +610,8 @@
       "from": "memory/replay",
       "allow": [
         "api/event",
-        "memory/ledger"
+        "memory/ledger",
+        "api/durable"
       ],
       "forbidden": [
         "runtime/agent",
@@ -709,7 +619,6 @@
         "runtime/task",
         "api/plugin",
         "features/rl",
-        "features/evolution",
         "memory"
       ],
       "reason": "重放读出只读 ledger 事实与 event 身份；不依赖根 memory 的读出面，避免与根成环。"
@@ -744,7 +653,6 @@
         "runtime/agent",
         "runtime/state",
         "features/rl",
-        "features/evolution",
         "features/evolution/governance",
         "features/telemetry",
         "runtime/task/approval"
@@ -764,7 +672,6 @@
         "memory",
         "api/model",
         "features/rl",
-        "features/evolution",
         "features/evolution/governance",
         "assembly"
       ],
@@ -784,7 +691,6 @@
         "memory",
         "api/model",
         "features/rl",
-        "features/evolution",
         "features/telemetry",
         "assembly"
       ],
@@ -804,7 +710,6 @@
         "memory",
         "api/model",
         "features/rl",
-        "features/evolution",
         "features/evolution/governance",
         "features/telemetry",
         "assembly"
@@ -822,10 +727,9 @@
       "forbidden": [
         "runtime/agent",
         "runtime/state",
-        "features/evolution",
         "assembly"
       ],
-      "reason": "采集与导出消费者：可从 model/memory 取真实产出与原文，但禁止依赖 agent、根组合根（plan 明确禁止 rl→agent/root）。; LeaseObserver implements plugin.Instance to consume config_change facts of the model dimension through the pipeline - the same PostCommitObserver pattern as the meditation driver and the age fold"
+      "reason": "训练轨迹采集、导出与样本模块（统一 Module/Flow 观察器与写入器）；不依赖组合根、热更机制或旧观察旁路。"
     },
     {
       "from": "features/rl/sample",
@@ -838,20 +742,6 @@
       "reason": "样本子包消费父包 rl 的记录/快照/封账面，复用 bench 根包的任务与验收器导出（features/rl/sample→bench，非 features/rl→bench）；只读任务产物，不依赖 runner 或执行器。"
     },
     {
-      "from": "features/evolution",
-      "allow": [
-        "runtime/state",
-        "api/event",
-        "api/model",
-        "memory"
-      ],
-      "forbidden": [
-        "runtime/agent",
-        "features/rl"
-      ],
-      "reason": "反思与自演进消费 state/model/memory 事实；不强制反向 governance，也不依赖执行器内部。"
-    },
-    {
       "from": "runtime/query",
       "allow": [
         "api/event",
@@ -862,8 +752,7 @@
       ],
       "forbidden": [
         "runtime/agent",
-        "features/rl",
-        "features/evolution"
+        "features/rl"
       ],
       "reason": "只读投影：读 event 事实与 state/task/memory/plugin 只读端口，不写、不依赖执行器/训练/自演进；定向避免与执行器成环。"
     },
@@ -903,7 +792,8 @@
       "allow": [
         "memory",
         "api/event",
-        "memory/ledger"
+        "memory/ledger",
+        "api/durable"
       ],
       "forbidden": [
         "runtime/agent",
@@ -952,7 +842,8 @@
         "runtime/state",
         "runtime/task",
         "memory/embedder",
-        "features/rl"
+        "features/rl",
+        "api/plugin"
       ],
       "reason": "装配器只读声明/状态/事件词汇并把调用交回既有委派面，不向核心包反向依赖；handoff refs 与请求侧共用 memory/replay 的 AssembleBudgetPrefix 预算装配，事实文本按 api/model 的消息面读出（material-flow P3/P6）。; Builder.Capture wraps the worker model with the run capture scope so delegated attempts enter the same trajectory"
     },
@@ -963,7 +854,8 @@
         "memory",
         "memory/ledger",
         "memory/replay",
-        "memory/search"
+        "memory/search",
+        "api/durable"
       ],
       "reason": "工具面只读记忆域的既有读面（观测表/原文读路径/父链/检索端口）与事件身份，自己既不持存储也不做检索。"
     },
@@ -1001,8 +893,8 @@
   },
   "event_ownership": {
     "schema_version": 1,
-    "frozen_by": "openspec/changes/archive/2026-10-25-event-consumption-integrity/changes/00-contract-evidence/evidence/00.3-frozen-contract.json",
-    "statement": "通知身份（TaskID/Round/Kind/Seq）只由 runtime/task 层生产，别处不得另铸；邮箱三个时点（受理/领取/消费）只由 runtime/state 的邮箱实现，由 facts 随动消费者在一处记账，宿主不复制第二份消费状态；宿主只登记路由、受理通知并提交终态交付事实。本表冻结的是可解析的直接调用点，不声称可静态识别任意“第二状态仓”语义；未登记或解析不到的调用点一律报出，不静默放行。",
+    "frozen_by": "openspec/changes/kernel-nirvana-and-uniform-contracts/acceptance/closure.tsv",
+    "statement": "通知身份（TaskID/Round/Kind/Seq）只由 runtime/task 层生产；邮箱时点只由 runtime/state 的邮箱实现登记；装配根只登记路由、受理/消费通知并提交终态交付事实，不复制第二份消费状态。本表冻结的是可解析的直接调用点，未登记或解析不到的调用点一律报出。",
     "symbols": [
       {
         "id": "notice.issue",
@@ -1012,7 +904,7 @@
         ],
         "method": "IssueNotice",
         "role": "notice-identity-production",
-        "reason": "通知身份的唯一铸造口（NoticeSequencer/MemoryRegistry）；wrapper 固定 Seq:0 的既有观察见 00.1 E2 待验项，本表不改实现。"
+        "reason": "通知身份的唯一铸造口。"
       },
       {
         "id": "notice.advance",
@@ -1022,7 +914,7 @@
         ],
         "method": "Advance",
         "role": "notice-identity-production",
-        "reason": "状态迁移与其待发通知在同一提交里落地：这是 task 层交付通知的唯一提交面。"
+        "reason": "状态迁移与其待发通知在同一提交里落地。"
       },
       {
         "id": "notice.execute",
@@ -1032,7 +924,7 @@
         ],
         "method": "execute",
         "role": "notice-identity-production",
-        "reason": "工具结果在这里构造 Notice 并交注入的 mailbox 端口，是通知体的生产点。"
+        "reason": "工具结果在这里构造 Notice 并交注入的 mailbox 端口。"
       },
       {
         "id": "mailbox.track-delivery",
@@ -1042,18 +934,27 @@
         ],
         "method": "TrackDelivery",
         "role": "delivery-route",
-        "reason": "登记任务通知的未来路由；投递面与邮箱共有，但只写路由、不写消费状态。"
+        "reason": "登记任务通知的未来路由，只写路由不写消费状态。"
       },
       {
         "id": "mailbox.accept-notice",
         "pkg": "runtime/state",
         "receivers": [
-          "MemoryStore",
-          "Store"
+          "MemoryStore"
         ],
         "method": "AcceptNotice",
         "role": "mailbox-time-point",
-        "reason": "受理按身份幂等：投递面与随动消费者都可受理，二者都落 state 自己的账；受理不等于消费完成。"
+        "reason": "按身份幂等受理通知，落 state 自己的账。"
+      },
+      {
+        "id": "mailbox.accept-notice-claimed",
+        "pkg": "runtime/state",
+        "receivers": [
+          "MemoryStore"
+        ],
+        "method": "AcceptNoticeClaimed",
+        "role": "mailbox-time-point",
+        "reason": "受理并返回领取席位，供随动路径继续消费。"
       },
       {
         "id": "mailbox.claim",
@@ -1063,7 +964,7 @@
         ],
         "method": "Claim",
         "role": "mailbox-time-point",
-        "reason": "领取是逻辑消费的第一步，只允许邮箱实现与随动消费者调用；领取不得提前确认。"
+        "reason": "领取是逻辑消费的第一步，不得提前确认。"
       },
       {
         "id": "mailbox.consume",
@@ -1073,17 +974,17 @@
         ],
         "method": "Consume",
         "role": "mailbox-time-point",
-        "reason": "消费完成并写 ConsumeReceipt；宿主不得代为确认，已确认不得重做。"
+        "reason": "消费完成并写消费回执，已确认不得重做。"
       },
       {
-        "id": "mailbox.reclaim",
+        "id": "mailbox.release",
         "pkg": "runtime/state",
         "receivers": [
           "MemoryStore"
         ],
-        "method": "Reclaim",
+        "method": "Release",
         "role": "mailbox-time-point",
-        "reason": "未消费项重领属于恢复扫描，不是随动消费路径；恢复接线若要消费此口，须先由编排者扩充本表。"
+        "reason": "回灌失败时释放已受理项，不写入已结算消费。"
       },
       {
         "id": "consume.feed-boundary",
@@ -1093,7 +994,7 @@
         ],
         "method": "NoticeBoundary",
         "role": "logical-consumption-read",
-        "reason": "通知投影的只读边界：读的只是已提交事实，不得成为第二份事实账。"
+        "reason": "通知投影的只读边界。"
       },
       {
         "id": "consume.feed-notices-from",
@@ -1103,7 +1004,7 @@
         ],
         "method": "NoticesFrom",
         "role": "logical-consumption-read",
-        "reason": "通知投影的只读增量读，按身份前缀只报本调用自己的通知。"
+        "reason": "通知投影的只读增量读。"
       },
       {
         "id": "consume.backflow",
@@ -1113,37 +1014,27 @@
         ],
         "method": "Backflow",
         "role": "logical-consumption-read",
-        "reason": "把已记账的通知回灌发起 invocation 的下一决策，不改投邻居会话。"
+        "reason": "把已记账的通知回灌发起 invocation 的下一决策。"
       },
       {
-        "id": "consume.sink",
+        "id": "host.trigger-delivery",
         "pkg": "assembly",
         "receivers": [
           "Run"
         ],
-        "method": "sink",
-        "role": "logical-consumption-booking",
-        "reason": "任务通知进入随动 intake 的唯一入口（作为回调交给 task.Wrapper 的 mailbox 端口）。"
-      },
-      {
-        "id": "consume.book-notice",
-        "pkg": "assembly",
-        "receivers": [
-          "Run"
-        ],
-        "method": "bookNotice",
-        "role": "logical-consumption-booking",
-        "reason": "受理/领取/消费三时点在同一处记账后再回灌：逻辑消费的唯一记账点。"
-      },
-      {
-        "id": "host.deliver",
-        "pkg": "assembly",
-        "receivers": [
-          "Run"
-        ],
-        "method": "deliver",
+        "method": "triggerDelivery",
         "role": "delivery",
-        "reason": "manager 交给宿主的投递口：登记路由、受理通知并提交终态交付事实，不代签消费。"
+        "reason": "提交输出事实后经统一交付消费者触发投递。"
+      },
+      {
+        "id": "host.deliver-task-notice",
+        "pkg": "assembly",
+        "receivers": [
+          "Run"
+        ],
+        "method": "deliverTaskNotice",
+        "role": "delivery",
+        "reason": "任务通知投递口：登记路由、受理通知并提交终态交付事实，不代签消费。"
       }
     ],
     "owners": [
@@ -1160,14 +1051,14 @@
         "forbidden": [
           "mailbox.track-delivery",
           "mailbox.accept-notice",
+          "mailbox.accept-notice-claimed",
           "mailbox.claim",
           "mailbox.consume",
-          "mailbox.reclaim",
-          "consume.sink",
-          "consume.book-notice",
-          "host.deliver"
+          "mailbox.release",
+          "host.trigger-delivery",
+          "host.deliver-task-notice"
         ],
-        "reason": "通知身份与 outbox 提交由 task 层生产；通知经注入的 mailbox 端口交出，生产者不自行领取、消费或投递。"
+        "reason": "通知身份与 outbox 提交由 task 层生产；生产者不自行领取、消费或投递。"
       },
       {
         "id": "runtime/state",
@@ -1177,9 +1068,10 @@
         "allowed": [
           "mailbox.track-delivery",
           "mailbox.accept-notice",
+          "mailbox.accept-notice-claimed",
           "mailbox.claim",
           "mailbox.consume",
-          "mailbox.reclaim"
+          "mailbox.release"
         ],
         "forbidden": [
           "notice.issue",
@@ -1188,9 +1080,10 @@
           "consume.feed-boundary",
           "consume.feed-notices-from",
           "consume.backflow",
-          "host.deliver"
+          "host.trigger-delivery",
+          "host.deliver-task-notice"
         ],
-        "reason": "邮箱只实现受理/领取/消费/重领四个时点；它不铸造通知身份、不读自己的投影、不驱动回合。"
+        "reason": "邮箱只实现受理/领取/消费/重领/释放时点；它不铸造通知身份、不驱动回合。"
       },
       {
         "id": "runtime/agent",
@@ -1199,408 +1092,49 @@
         ],
         "allowed": [
           "consume.feed-boundary",
-          "consume.feed-notices-from"
-        ],
-        "forbidden": [
-          "mailbox.track-delivery",
-          "mailbox.accept-notice",
-          "mailbox.claim",
-          "mailbox.consume",
-          "mailbox.reclaim",
-          "notice.issue",
-          "notice.execute",
-          "host.deliver"
-        ],
-        "reason": "执行器只读通知投影；它不经邮箱做第二份消费记账，也不代 task 层提交状态迁移。"
-      },
-      {
-        "id": "facts",
-        "packages": [
-          "assembly"
-        ],
-        "files": [
-          "facts.go"
-        ],
-        "allowed": [
-          "mailbox.track-delivery",
-          "mailbox.accept-notice",
-          "mailbox.claim",
-          "mailbox.consume",
-          "consume.sink",
-          "consume.book-notice",
+          "consume.feed-notices-from",
           "consume.backflow"
         ],
         "forbidden": [
-          "mailbox.reclaim",
+          "mailbox.track-delivery",
+          "mailbox.accept-notice",
+          "mailbox.accept-notice-claimed",
+          "mailbox.claim",
+          "mailbox.consume",
+          "mailbox.release",
           "notice.issue",
           "notice.advance",
           "notice.execute",
-          "host.deliver"
+          "host.trigger-delivery",
+          "host.deliver-task-notice"
         ],
-        "reason": "随动消费者在同一处完成受理/领取/消费并回灌；它不铸造身份、不重领、不替宿主投递。"
+        "reason": "执行器只读通知投影并回灌自己的 invocation；它不经邮箱做第二份消费记账。"
       },
       {
         "id": "host",
         "packages": [
           "assembly"
         ],
-        "files": [
-          "age_fold.go",
-          "host.go",
-          "host_capture.go",
-          "host_face.go",
-          "host_model.go",
-          "host_reload.go",
-          "invoke.go",
-          "prepare.go",
-          "read.go",
-          "request.go",
-          "run.go",
-          "settle_turn.go",
-          "tagent.go",
-          "tools.go"
-        ],
         "allowed": [
           "mailbox.track-delivery",
           "mailbox.accept-notice",
-          "host.deliver"
-        ],
-        "forbidden": [
-          "mailbox.claim",
+          "mailbox.accept-notice-claimed",
           "mailbox.consume",
-          "mailbox.reclaim",
-          "notice.issue",
-          "notice.advance",
-          "notice.execute",
-          "consume.sink",
-          "consume.book-notice"
-        ],
-        "reason": "宿主只登记路由、受理通知并提交终态交付事实；领取与消费属于随动消费者，宿主不复制第二份消费状态。"
-      },
-      {
-        "id": "assembly-commit",
-        "packages": [
-          "assembly"
-        ],
-        "files": [
-          "commit.go"
-        ],
-        "allowed": [
+          "mailbox.release",
+          "consume.backflow",
+          "host.trigger-delivery",
+          "host.deliver-task-notice",
           "notice.advance"
         ],
         "forbidden": [
-          "mailbox.track-delivery",
-          "mailbox.accept-notice",
           "mailbox.claim",
-          "mailbox.consume",
-          "mailbox.reclaim",
           "notice.issue",
-          "notice.execute"
+          "notice.execute",
+          "consume.feed-boundary",
+          "consume.feed-notices-from"
         ],
-        "reason": "组合根的提交面只把 task.Manager 注入的状态迁移转交 MemoryRegistry.Advance；它不另写通知身份，也不碰邮箱。"
+        "reason": "宿主只登记路由、受理并提交终态交付事实，不复制第二份消费状态。"
       }
     ]
-  },
-  "concept_bindings": {
-    "baseline": {
-      "commit": "3b727199d1084f655dfc1a4912051d6885f1a576"
-    },
-    "bindings": {
-      "Task": {
-        "concept": "live benchmark task",
-        "kind": "declaration",
-        "spec": "live-benchmark"
-      },
-      "Verifier": {
-        "concept": "live benchmark acceptance",
-        "kind": "port",
-        "spec": "live-benchmark"
-      },
-      "AnnexRecord": {
-        "concept": "training sample loop acceptance annex",
-        "kind": "fact",
-        "spec": "offline-training-export"
-      },
-      "LoadScan": {
-        "concept": "read cost measurement of one prefix scanned while the commit rebuilds from the durable record kinds",
-        "kind": "declaration",
-        "spec": "delivery-closure"
-      },
-      "LoadStats": {
-        "concept": "read cost measurement set of the commit rebuild",
-        "kind": "declaration",
-        "spec": "delivery-closure"
-      },
-      "GenerationConfig": {
-        "concept": "model generation parameters one request carries (原生采样字段随请求进同一执行代)",
-        "kind": "declaration",
-        "spec": "generation-bound-model-references"
-      },
-      "GenHostSpec": {
-        "concept": "host document dialect one candidate generation is published under (contract: docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md)",
-        "kind": "declaration",
-        "spec": "config-hot-reload"
-      },
-      "GenerationConsumer": {
-        "concept": "generation-scoped consumer registration as the run reports it",
-        "kind": "declaration",
-        "spec": "config-hot-reload"
-      },
-      "GenerationFaces": {
-        "concept": "per-generation native face of every declared agent",
-        "kind": "port",
-        "spec": "config-hot-reload"
-      },
-      "GenRegistry": {
-        "concept": "generation-scoped consumer registry of one assembly",
-        "kind": "port",
-        "spec": "config-hot-reload"
-      },
-      "GenBuilder": {
-        "concept": "construction of one registered consumer's per-generation instance",
-        "kind": "port",
-        "spec": "config-hot-reload"
-      },
-      "GenBuilt": {
-        "concept": "one constructed consumer of one candidate generation",
-        "kind": "declaration",
-        "spec": "config-hot-reload"
-      },
-      "GenInstances": {
-        "concept": "constructed consumer set of one candidate generation",
-        "kind": "declaration",
-        "spec": "config-hot-reload"
-      },
-      "GenRegistration": {
-        "concept": "one consumer's mount on the generation-scoped registry",
-        "kind": "declaration",
-        "spec": "config-hot-reload"
-      },
-      "GenResources": {
-        "concept": "what one per-generation consumer construction answers (独占资源账 + 复原面)",
-        "kind": "declaration",
-        "spec": "config-hot-reload"
-      },
-      "Plan": {
-        "concept": "one reflection section a document enables, resolved at its mount",
-        "kind": "declaration",
-        "spec": "meditation-agent-partition"
-      },
-      "Faces": {
-        "concept": "run faces one mounted reflection is assembled over",
-        "kind": "port",
-        "spec": "meditation-autonomy"
-      },
-      "SFTInput": {
-        "concept": "one input a batched turn presented, beside the source it came from",
-        "kind": "declaration",
-        "spec": "offline-training-export"
-      },
-      "RequestEvidenceRecord": {
-        "concept": "durable request evidence of one model decision",
-        "kind": "fact",
-        "spec": "offline-training-export"
-      },
-      "AtomicStore": {
-        "concept": "the atomic storage engine every tier opens: one commit behind one barrier and one read face",
-        "kind": "port",
-        "spec": "partition-local-storage-access"
-      },
-      "Batch": {
-        "concept": "one write set committed as a unit",
-        "kind": "declaration",
-        "spec": "partition-local-storage-access"
-      },
-      "Fetch": {
-        "concept": "one read: a named key, or every key under a named prefix",
-        "kind": "read",
-        "spec": "partition-local-storage-access"
-      },
-      "Pair": {
-        "concept": "one key-value entry a read returns or a commit writes",
-        "kind": "declaration",
-        "spec": "partition-local-storage-access"
-      },
-      "ChainFailureNamer": {
-        "concept": "durable read face naming why it answers no readable event for one key",
-        "kind": "port",
-        "spec": "recall-protocol"
-      },
-      "EvidenceExporter": {
-        "concept": "assembly of training rows from the request evidence one capture landed",
-        "kind": "port",
-        "spec": "offline-training-export"
-      },
-      "EvidenceLines": {
-        "concept": "read-only face of the record lines one capture landed",
-        "kind": "port",
-        "spec": "offline-training-export"
-      },
-      "FileEvidenceLines": {
-        "concept": "record lines one capture directory holds",
-        "kind": "read",
-        "spec": "offline-training-export"
-      },
-      "SnapshotReadBack": {
-        "concept": "read-back of the runtime request snapshot one reference names",
-        "kind": "port",
-        "spec": "offline-training-export"
-      },
-      "EvidenceOptions": {
-        "concept": "bounds of the rows one evidence export emits",
-        "kind": "declaration",
-        "spec": "offline-training-export"
-      },
-      "SFTDataset": {
-        "concept": "SFT export of one evidence chain: assembled rows beside refused rows",
-        "kind": "read",
-        "spec": "offline-training-export"
-      },
-      "SFTRow": {
-        "concept": "one supervised fine-tuning row assembled from landed evidence",
-        "kind": "declaration",
-        "spec": "offline-training-export"
-      },
-      "PreferenceDataset": {
-        "concept": "preference export of one evidence chain: assembled pairs beside refused rows",
-        "kind": "read",
-        "spec": "offline-training-export"
-      },
-      "PreferenceRow": {
-        "concept": "one preference pair assembled from landed evidence",
-        "kind": "declaration",
-        "spec": "offline-training-export"
-      },
-      "DatasetRefusal": {
-        "concept": "one row an export refused, named so an operator routes it",
-        "kind": "declaration",
-        "spec": "offline-training-export"
-      },
-      "RefusalName": {
-        "concept": "name of the way one export row was refused",
-        "kind": "declaration",
-        "spec": "offline-training-export"
-      },
-      "Checkpoint": {
-        "concept": "framework checkpoint fact: one cut carrying every recoverable state slice the consumers delegated to the framework",
-        "kind": "fact",
-        "spec": "fact-vocabulary"
-      },
-      "CheckpointOffset": {
-        "concept": "partition-sequence watermark one checkpoint covers: the committed sequence slot of every partition at the cut",
-        "kind": "declaration",
-        "spec": "fact-vocabulary"
-      },
-      "Scope": {
-        "concept": "the range one write states: the complete (agent, session) address a session's facts belong to, or the framework range the global consumers restore",
-        "kind": "port",
-        "spec": "event-segment-store"
-      },
-      "SessionRetention": {
-        "concept": "the valid events one session keeps: the records its consumers still read back beside the increments past the newest cut",
-        "kind": "read",
-        "spec": "log-archival"
-      },
-      "FactCommitScoped": {
-        "concept": "the commit face that states the range of the fact it lands",
-        "kind": "port",
-        "spec": "session-fact-lifecycle"
-      },
-      "SessionMaterial": {
-        "concept": "the recoverable state one consumer delegates for one session: its payload beside the committed facts a restore reads back",
-        "kind": "declaration",
-        "spec": "session-checkpoint-material"
-      },
-      "CheckpointSlice": {
-        "concept": "one state slice a checkpoint carries: the consumer name it is keyed by beside that consumer's own payload",
-        "kind": "declaration",
-        "spec": "fact-vocabulary"
-      },
-      "CheckpointPayload": {
-        "concept": "payload layout of one checkpoint fact: the layout version, the identity it content-addresses to, the cut and the state slices",
-        "kind": "declaration",
-        "spec": "fact-vocabulary"
-      },
-      "Stateful": {
-        "concept": "one consumer's recoverable state as the framework sees it: the name it is keyed by, the state it states and the restore that puts it back",
-        "kind": "port",
-        "spec": "session-checkpoint-material"
-      },
-      "StateRegistry": {
-        "concept": "ordered account of the state holders mounted on one runtime, aggregated at one cut and restored from one",
-        "kind": "port",
-        "spec": "session-checkpoint-material"
-      },
-      "StateSeat": {
-        "concept": "governance recoverable state as the framework carries it: the tail each governance stream ended at, the index those streams folded and the approval book the rulings park calls with, restored as one slice and continued by the events past its cut",
-        "kind": "declaration",
-        "spec": "session-checkpoint-material"
-      },
-      "RegistryCheckpoint": {
-        "concept": "task account a checkpoint states: one entry per task record the registry holds at the cut",
-        "kind": "declaration",
-        "spec": "task-registry-rebuild"
-      },
-      "StatedTask": {
-        "concept": "one entry of the task account a checkpoint states: the admission declaration, the held state and the chain revision that state corresponds to",
-        "kind": "declaration",
-        "spec": "task-registry-rebuild"
-      },
-      "Material": {
-        "concept": "the material one face reads: the routing it consumes, when it consumes it and what a failure of it leaves behind, declared by the face or read off the port it serves for a face that declares none",
-        "kind": "declaration",
-        "spec": "orchestration"
-      },
-      "Timing": {
-        "concept": "when one face consumes the material it reads: before the side effect it guards, beside a commit, or while one request is assembled",
-        "kind": "declaration",
-        "spec": "orchestration"
-      },
-      "Failure": {
-        "concept": "what one failed face leaves behind: a refused pass, a named gap, an obligation kept in the account that owes it, or a dropped product",
-        "kind": "declaration",
-        "spec": "orchestration"
-      },
-      "StatedConsumption": {
-        "concept": "one completed logical consumption of a task a checkpoint states: the notice identity the receipt answers beside the committed event the notice pointed at",
-        "kind": "declaration",
-        "spec": "task-registry-rebuild"
-      },
-      "StatedAttempt": {
-        "concept": "the follow-up turn of one notification as a checkpoint states it: the notice the attempt belongs to beside the terminal that turn ended on, empty while it is in flight",
-        "kind": "declaration",
-        "spec": "task-registry-rebuild"
-      },
-      "StatedRefusal": {
-        "concept": "the feedback fact of one notification a delivery target refused, as a checkpoint states it: the notice, the routing it was offered to, the offering instance, the reason and the instant",
-        "kind": "declaration",
-        "spec": "task-registry-rebuild"
-      },
-      "Receipts": {
-        "concept": "the settle account one task's durable record holds: the consumptions it completed, the attempts its follow-up turns are and the refusals its targets answered",
-        "kind": "declaration",
-        "spec": "task-registry-rebuild"
-      },
-      "SettleAccount": {
-        "concept": "read face of the receipts one task settled, so a checkpoint states the account of the tasks it names instead of scanning the durable history they already closed",
-        "kind": "read",
-        "spec": "task-registry-rebuild"
-      },
-      "FactCommitOutcome": {
-        "concept": "what one whole-fact commit left in the store: the fact landed whole and took one sequence slot, the store already held it whole, the identity is held under another content, the durable outcome the store cannot name, or the refusal",
-        "kind": "read",
-        "spec": "session-fact-lifecycle"
-      },
-      "CommitOrder": {
-        "concept": "the order an engine's commits landed in: the keys it holds beside the value each key's newest statement carries, named from the newest committed record to the oldest, so a boot names the chains younger than the newest framework checkpoint instead of reading the whole log",
-        "kind": "port",
-        "spec": "session-checkpoint-material"
-      },
-      "ChainSource": {
-        "concept": "the durable fact chain of one task read by its identity: the read a checkpoint spares for the tasks it states whole, and the read a task stated as a watermark answers the first time a reader names it",
-        "kind": "port",
-        "spec": "session-checkpoint-material"
-      }
-    }
   }
 }

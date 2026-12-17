@@ -4,7 +4,6 @@
 //
 // - Paths are module-relative and must exist under both roots (comment-check) or in the head root (merge-check); the shell wrappers materialize the baseline with git archive.
 // - Both exit non-zero when a violation is printed.
-// 规格: docs/comment-gate-tooling.md#table-discipline
 package main
 
 import (
@@ -369,7 +368,6 @@ func outsideLiterals(text string, fn func(string) string) string {
 // every selector name comparable while making alias choice irrelevant to the witness.
 //
 // - Blinding is a code-level concern and stops at a literal edge.
-// 规格: docs/comment-gate-tooling.md#equality-witness
 func qualifierBlind(text string) string {
 	return outsideLiterals(text, func(s string) string {
 		return qualifierRE.ReplaceAllString(s, "Q.")

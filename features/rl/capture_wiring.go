@@ -41,6 +41,10 @@ var ErrCaptureSinkMissing = errors.New("rl: the trajectory capture was built bes
 // overrun is named here rather than hidden as a bound the capture kept.
 var ErrCaptureSwapFailed = errors.New("rl: the capture could not swap the evicted snapshot out")
 
+// ErrCaptureSeal reports a capture whose seal could not be confirmed after a
+// writer failure or a swap release failure.
+var ErrCaptureSeal = errors.New("rl: the capture seal failed")
+
 const (
 	// DefaultCaptureBudgetBytes is the resident byte budget a capture takes when
 	// its construction names none: 64MB of fixed request snapshots.
@@ -83,9 +87,9 @@ type CaptureBudget struct {
 // The scope is what keeps the frozen Capture signature honest: Snapshot is
 // handed the request alone, so the view the request runs on is supplied by the
 // boundary that declares it and never reconstructed inside the capture.
-// The redline list (2 rules):
-// MUST scope one capture per decision view, never share a scope across decisions.
-// MUST NOT reconstruct a view inside the capture: the boundary declares it.
+// The capture boundary holds two rules: one capture is scoped to one decision
+// view and never shared across decisions; a view is declared by the boundary and
+// never reconstructed inside the capture.
 type CaptureScope interface {
 	Capture
 	// Scope returns the capture of one decision's request view.
@@ -133,14 +137,6 @@ type fixedSnapshot struct {
 	decision event.DecisionID
 	ref      SnapshotRef
 	size     int64
-}
-
-// NewTrajectoryCapture returns the capture of one trajectory over its bounded
-// sink, under the projection policy its snapshots are taken with. A missing
-// capture identity or sink is refused by name: a capture seals the account of
-// the identity it belongs to and drains into exactly one write point.
-func NewTrajectoryCapture(id string, sink *CaptureSink, policy SnapshotPolicy) (*TrajectoryCapture, error) {
-	return NewTrajectoryCaptureWithBudget(id, sink, policy, CaptureBudget{})
 }
 
 // NewTrajectoryCaptureWithBudget returns the capture of one trajectory under the
@@ -212,8 +208,57 @@ func (c *TrajectoryCapture) Seal(ctx context.Context) (CaptureManifest, error) {
 		return CaptureManifest{}, ErrCaptureSinkMissing
 	}
 	manifest, err := c.sink.Seal(ctx)
-	c.releaseResident()
-	return manifest, err
+	releaseErr := c.releaseResident()
+	if err != nil {
+		return manifest, err
+	}
+	if releaseErr != nil {
+		return manifest, releaseErr
+	}
+	if writeErr := c.WriteError(); writeErr != nil {
+		return manifest, fmt.Errorf("%w: %v", ErrCaptureSeal, writeErr)
+	}
+	return manifest, nil
+}
+
+// WriteError reports the last writer failure of the capture's sink, or nil
+// while every write reached storage.
+func (c *TrajectoryCapture) WriteError() error {
+	if c == nil || c.sink == nil {
+		return nil
+	}
+	return c.sink.WriteError()
+}
+
+// LossCount reports how many admitted records failed to reach storage on this
+// capture's sink; a write failure increments it at once and never leaves the
+// loss out of the account.
+func (c *TrajectoryCapture) LossCount() int64 {
+	if c == nil || c.sink == nil {
+		return 0
+	}
+	return c.Ledger().WriteErrors
+}
+
+// RecordDecision writes one decision record line through the capture's bounded
+// sink and returns the writer's answer: a refused admission or a refused write
+// is reported as a named error instead of being dropped silently.
+func (c *TrajectoryCapture) RecordDecision(ctx context.Context, record DecisionRecord) error {
+	if c == nil || c.sink == nil {
+		return ErrCaptureSinkMissing
+	}
+	return c.sink.recordLineSync(ctx, RecordKindDecision, NewDecisionLine(record))
+}
+
+// RecordObservation writes one chain observation record line through the
+// capture's bounded sink and returns the writer's answer: a refused admission or
+// a refused write is reported as a named error instead of being dropped
+// silently.
+func (c *TrajectoryCapture) RecordObservation(ctx context.Context, record ChainObservationRecord) error {
+	if c == nil || c.sink == nil {
+		return ErrCaptureSinkMissing
+	}
+	return c.sink.recordLineSync(ctx, RecordKindObservation, NewObservationLine(record))
 }
 
 // Ledger reports the loss account of the capture's sink.
@@ -307,21 +352,25 @@ func (c *TrajectoryCapture) readLocked(ref SnapshotRef) (RequestSnapshot, error)
 // releaseResident writes every resident snapshot to the swap store and drops it
 // from the heap, so a sealed capture holds none of the views it fixed while
 // they stay readable in fix order. A swap that fails keeps its snapshot
-// resident: a release with nowhere to write would be a loss, not a release.
-func (c *TrajectoryCapture) releaseResident() {
+// resident and reports the named failure rather than counting as a release.
+func (c *TrajectoryCapture) releaseResident() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.swapDir == "" {
-		return
+		return nil
 	}
+	var errs []error
 	for c.evictFrom < len(c.fixed) {
 		entry := c.fixed[c.evictFrom]
 		c.evictFrom++
 		if _, held := c.snapshots[entry.ref.SnapshotID]; !held {
 			continue
 		}
-		_ = c.swapOutLocked(entry)
+		if err := c.swapOutLocked(entry); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // nextSnapshotID mints the identity of one request snapshot: the decision it
@@ -470,7 +519,7 @@ func (c *TrajectoryCapture) recordEvidence(ctx context.Context, record RequestEv
 	if c == nil || c.sink == nil {
 		return ErrCaptureSinkMissing
 	}
-	return c.sink.RecordRequestEvidence(ctx, record)
+	return c.sink.recordLineSync(ctx, RecordKindRequest, NewRequestEvidenceLine(record))
 }
 
 // Record admits one attempt through the trajectory's bounded sink.

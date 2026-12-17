@@ -9,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -83,9 +83,9 @@ func (t *traceTool) Declaration() *trpctool.Declaration {
 // Call walks the parent chain back from one key. A starting key the read face
 // does not hold is refused by name, because no chain starts there; a link that
 // breaks further back stops the walk and is answered with the part already read
-// beside the reason it stopped.
+// beside the reason it stopped. An archive failure is returned by name.
 func (t *traceTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
-	if t.reads.Table == nil || t.reads.Trace == nil {
+	if t.reads.Facts == nil || t.reads.Trace == nil {
 		return nil, unwired(TraceToolName)
 	}
 	var args traceArgs
@@ -106,23 +106,25 @@ func (t *traceTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 			break
 		}
 		read[current] = true
-		landed, held := t.reads.Table.Event(current)
-		if !held {
-			if err := chainFailure(t.reads.Table, current); err != nil {
-				return nil, fmt.Errorf("%s: read %s: %w", TraceToolName, current, err)
-			}
+		hit, held, outOfScope, err := t.lookupEvent(ctx, current)
+		if err != nil {
+			return nil, fmt.Errorf("%s: read %s: %w", TraceToolName, current, err)
 		}
-		if !held || !t.admits(landed.PartitionID) {
+		if !held {
 			if current == start {
 				return nil, fmt.Errorf("%s: %w: %s", TraceToolName, ErrRecallMissing, current)
 			}
-			answer.Reason = missingReason(held)
+			if outOfScope {
+				answer.Reason = reasonOutOfScope
+			} else {
+				answer.Reason = reasonMissingAncestor
+			}
 			break
 		}
-		answer.Items = append(answer.Items, itemOf(landed))
+		answer.Items = append(answer.Items, itemOf(hit.reference()))
 		parent, err := t.reads.Trace.GetParent(current)
 		if err != nil {
-			if errors.Is(err, ledger.ErrArchiveMissing) || errors.Is(err, ledger.ErrArchiveCorrupt) {
+			if errors.Is(err, durable.ErrArchiveCorrupt) {
 				return nil, fmt.Errorf("%s: read the parent of %s: %w", TraceToolName, current, err)
 			}
 			answer.Reason = reasonRelationError
@@ -141,25 +143,6 @@ func (t *traceTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	}
 	answer.Count = len(answer.Items)
 	return encode(TraceToolName, answer)
-}
-
-// chainFailure names why table holds no readable event for key, or answers nil
-// when the table carries no failure face or names no failure.
-func chainFailure(table Table, key event.EventID) error {
-	namer, ok := table.(ChainFailureNamer)
-	if !ok {
-		return nil
-	}
-	return namer.ChainFailure(key)
-}
-
-// missingReason names why one link of the walk could not be read: the table
-// holds no such event, or it holds one outside the granted partitions.
-func missingReason(held bool) string {
-	if held {
-		return reasonOutOfScope
-	}
-	return reasonMissingAncestor
 }
 
 // clampSteps resolves the step bound one walk runs under: the default when it

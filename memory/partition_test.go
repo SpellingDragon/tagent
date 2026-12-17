@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
+	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
@@ -46,51 +49,53 @@ func TestPartitionIdentityIsOneStableMapping(t *testing.T) {
 	}
 }
 
-// TestOneKeyFilesUnderOnePartition pins the key rule: one committed key names one position, and a replay elsewhere is refused instead of filed twice.
-// - a repeat of the committed record is idempotent and adds no second event
-// - the same key under another partition is refused by name
-// - the same key under another window or sequence slot is refused by name
-// - the same key with other bytes is refused by name
-// - the published position stays the one the first commit took
-func TestOneKeyFilesUnderOnePartition(t *testing.T) {
+// TestOneKeyFilesUnderOneScope pins one committed key filing one fact in one scope with idempotent replay.
+func TestOneKeyFilesUnderOneScope(t *testing.T) {
 	ctx := context.Background()
-	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
+	store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{Type: ledger.StorageMemory})
 	if err != nil {
-		t.Fatalf("open the in-memory tier: %v", err)
+		t.Fatalf("open the in-memory FactStore: %v", err)
 	}
-	committed := ledger.SegmentRecord{
-		PartitionID: 0, WindowTS: 10, Seq: 1, EventKey: "ea01", EventTime: 10, Body: []byte(`{"probe":"one"}`),
+	defer store.Close()
+	scope := durable.Session(event.Address{AgentID: "agent-a", SessionID: "session-partition"})
+	body := []byte(`{"probe":"one"}`)
+	committed := durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:        "ea01",
+			Scope:     scope,
+			Timestamp: time.UnixMilli(10),
+			Type:      "agent_output",
+			BodyLen:   int64(len(body)),
+		},
+		Body: body,
 	}
-	if err := tier.Segments.StoreEvent(ctx, committed); err != nil {
+	if err := store.Append(ctx, committed); err != nil {
 		t.Fatalf("commit the first record: %v", err)
 	}
-	if err := tier.Segments.StoreEvent(ctx, committed); err != nil {
+	if err := store.Append(ctx, committed); err != nil {
 		t.Fatalf("repeat the committed record: %v", err)
 	}
-	if count := tier.Segments.EventCount(); count != 1 {
-		t.Fatalf("event count after a repeat = %d, want the one committed event", count)
+	conflict := committed
+	conflict.Body = []byte(`{"probe":"two"}`)
+	conflict.Header.BodyLen = int64(len(conflict.Body))
+	if err := store.Append(ctx, conflict); !errors.Is(err, durable.ErrConflict) {
+		t.Fatalf("committing the same key with other bytes = %v, want durable.ErrConflict", err)
 	}
-
-	refused := map[string]ledger.SegmentRecord{
-		"another partition": {PartitionID: 1, WindowTS: 10, Seq: 1, EventKey: "ea01", EventTime: 10, Body: committed.Body},
-		"another window":    {PartitionID: 0, WindowTS: 11, Seq: 1, EventKey: "ea01", EventTime: 11, Body: committed.Body},
-		"another slot":      {PartitionID: 0, WindowTS: 10, Seq: 2, EventKey: "ea01", EventTime: 10, Body: committed.Body},
-		"other bytes":       {PartitionID: 0, WindowTS: 10, Seq: 1, EventKey: "ea01", EventTime: 10, Body: []byte(`{"probe":"two"}`)},
-	}
-	for name, record := range refused {
-		if err := tier.Segments.StoreEvent(ctx, record); !errors.Is(err, ledger.ErrContentConflict) {
-			t.Fatalf("committing the same key under %s = %v, want ledger.ErrContentConflict", name, err)
-		}
-	}
-	if count := tier.Segments.EventCount(); count != 1 {
-		t.Fatalf("event count after refused commits = %d, want the one committed event", count)
-	}
-	stored, held, err := tier.Segments.GetEvent(ctx, "ea01")
+	stored, held, err := store.Get(ctx, scope, "ea01")
 	if err != nil || !held {
 		t.Fatalf("read the committed key = (held %v, %v), want it published", held, err)
 	}
-	if stored.PartitionID != 0 || stored.WindowTS != 10 || stored.Seq != 1 || string(stored.Body) != `{"probe":"one"}` {
-		t.Fatalf("published position = %+v, want the partition, window, slot and bytes of the first commit", stored)
+	if string(stored.Body) != `{"probe":"one"}` {
+		t.Fatalf("stored bytes = %q, want the first commit", stored.Body)
+	}
+	otherScope := durable.Session(event.Address{AgentID: "agent-b", SessionID: "session-other"})
+	other := committed
+	other.Header.Scope = otherScope
+	if err := store.Append(ctx, other); err != nil {
+		t.Fatalf("same key in another scope: %v", err)
+	}
+	if _, held, err := store.Get(ctx, otherScope, "ea01"); err != nil || !held {
+		t.Fatalf("read of the sibling scope key = (held %v, %v), want it held", held, err)
 	}
 }
 

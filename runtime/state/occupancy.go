@@ -107,39 +107,6 @@ func (o *Occupancy) Slot(addr event.Address, instance event.InstanceID) (event.I
 	return held.invocation, held.decision, true
 }
 
-// Withdraw removes one queued input from execution beside the site that
-// accepted it: the input stays accepted and readable in the mailbox, and it is
-// never started on a decision. Withdrawal is recorded immediately and never
-// waits for a decision in flight to end.
-func (o *Occupancy) Withdraw(addr event.Address, instance event.InstanceID, seq AcceptSeq) error {
-	key, err := occupancyKey(addr, instance)
-	if err != nil {
-		return err
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	marks, ok := o.withdrawn[key]
-	if !ok {
-		marks = map[AcceptSeq]struct{}{}
-		o.withdrawn[key] = marks
-	}
-	marks[seq] = struct{}{}
-	return nil
-}
-
-// Withdrawn reports whether the queued input at one acceptance sequence was
-// withdrawn from execution beside the site named.
-func (o *Occupancy) Withdrawn(addr event.Address, instance event.InstanceID, seq AcceptSeq) bool {
-	key, err := occupancyKey(addr, instance)
-	if err != nil {
-		return false
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	_, ok := o.withdrawn[key][seq]
-	return ok
-}
-
 // occupancyKey returns the site identity one occupancy operation names, or the
 // error naming why no site identity answers.
 func occupancyKey(addr event.Address, instance event.InstanceID) (siteKey, error) {

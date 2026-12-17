@@ -1,5 +1,4 @@
 // 本文件负责提交范围一致性门：docs 类提交不得夹带代码路径。
-// 规格: docs/comment-gate-tooling.md#commit-scope
 package main
 
 import (

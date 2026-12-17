@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 // QueryOrderByAsc and QueryOrderByDesc are the two orderings a query names:
@@ -78,28 +78,6 @@ type QueryOptions struct {
 	// Keyword matches the stored summary or content case-insensitively;
 	// empty narrows nothing.
 	Keyword string
-	// keyPrefix narrows the returned set to the records whose canonical event
-	// key carries this prefix. It is deliberately unexported: the prefix is a
-	// read-face detail of one caller (the delivery settlement family reads its
-	// own records back by "delivery."), not a declarative term of the query
-	// language, so it stays behind Prefix and WithKeyPrefix and never widens
-	// the API contract. The filter narrows the returned set only; the scan
-	// cost stays the scope the partitions already state.
-	keyPrefix string
-}
-
-// WithKeyPrefix returns a copy of these options narrowed to the records whose
-// canonical event key carries the given prefix. An empty prefix clears the
-// narrowing, so the zero value of QueryOptions stays the unfiltered query.
-func (o QueryOptions) WithKeyPrefix(prefix string) QueryOptions {
-	o.keyPrefix = prefix
-	return o
-}
-
-// Prefix reports the key prefix these options narrow their returned set to,
-// and the empty string beside no narrowing.
-func (o QueryOptions) Prefix() string {
-	return o.keyPrefix
 }
 
 // Validate returns the named refusal that rejects this query before it runs,
@@ -146,9 +124,6 @@ func (o QueryOptions) ResolvePartitions() []int {
 // MatchesReference reports whether ref satisfies the key prefix, millisecond
 // time bounds, and event type filters stated by these options.
 func (o QueryOptions) MatchesReference(ref EventReference) bool {
-	if o.keyPrefix != "" && !strings.HasPrefix(string(ref.Key), o.keyPrefix) {
-		return false
-	}
 	if o.StartTime > 0 && ref.Timestamp < o.StartTime {
 		return false
 	}
@@ -280,7 +255,7 @@ func (q *MemoryEventQuery) Store(ctx context.Context, rec EventRecord) error {
 		return err
 	}
 	if rec.Key == "" {
-		return ledger.ErrEventKeyRequired
+		return durable.ErrEventKeyRequired
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()

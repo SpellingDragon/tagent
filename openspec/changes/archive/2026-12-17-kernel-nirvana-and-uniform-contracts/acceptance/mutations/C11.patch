@@ -1,0 +1,11 @@
+--- a/features/rl/module.go
++++ b/features/rl/module.go
+@@ -196,7 +196,7 @@
+ 	observer := newChainObserver(capture)
+ 	return plugin.Bundle{
+ 		Name:          ModuleName,
+-		FactObservers: []plugin.FactObserver{observer.observe},
++		FactObservers: nil,
+ 		Close:         observer.close,
+ 	}, nil
+ }

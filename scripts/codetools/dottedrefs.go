@@ -1,5 +1,4 @@
 // 本文件负责点号模块引用门：机器会真去 import 的引用必须可解析或显式登记。
-// 规格: docs/comment-gate-tooling.md#dotted-refs
 package main
 
 import (
