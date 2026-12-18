@@ -122,19 +122,18 @@ agents:
           model: embedding-3
           api_key_env: ZAI_API_KEY
           dimensions: 512
-    # 冥想(自察缺省,r14/r14b/ADR 0005):主语=本 agent 自身,反思回合跑在专属反思会话
-    # (tagent-session:tagent:reflection),经验卡片落本分区与本会话链——用户业务会话零污染,
-    # 同一 agent 的全分区真实内容可读,教训由 recall 拉取、send 推送到目标活跃会话。
-    # 触发是自持状态机(ADR 0003):外部事件充电,激活即一条既有 external_input 携带因果元数据;
-    # 没有 ticker,interval 是两次点火之间的下限,min_gap 是两次已消费反思的最小间隔。
-    # observed_namespaces 缺省=自身分区(自察);显式列他人分区即跨域策展,须落在 read 授权内。
-    # 一个进程只驱动一条反思循环:第二个 enabled 的 agent 拒启动。
-    meditation:
-      enabled: true
-      interval: 30m
-      min_gap: 2h
-      prompt_file: meditation.md
-      deliver_to: [tagent]
+    # 冥想(自察缺省,ADR 0003 / ADR 0005 / ADR 0009):经标准 plugins: 声明参数化挂载,
+    # 主语=本 agent 自身,反思回合跑在专属反思会话(reflection),经验卡片落本分区与本会话链——
+    # 用户业务会话零污染,同一 agent 的全分区真实内容可读,教训由 recall 拉取并按 deliver_to 通知。
+    # 触发是链上可重放状态机(ADR 0003):interval 是调度节奏,min_gap 是两次已消费反思的最小间隔;
+    # observed_namespaces 缺省=自身分区(自察);显式列他人分区须落在 read_namespaces 授权内。
+    plugins:
+      - name: meditation
+        with:
+          interval: 30m
+          min_gap: 2h
+          prompt_file: meditation.md
+          deliver_to: [tagent]
     # 已接线的模型参数(不写走模型默认): temperature / thinking_enabled /
     #   reasoning_effort / max_tokens(输出限,经 decorate 发 provider) / max_tool_iterations(映射看门狗轮数)
     # 待接线: task_terminal_ttl / task_default_ttl

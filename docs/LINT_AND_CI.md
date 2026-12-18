@@ -76,10 +76,10 @@ git config core.hooksPath scripts/hooks
 | 文件 | 消费方 | 用途 |
 |---|---|---|
 | `architecture.json` | `check_runtime_architecture.py`、`check_plugin_mounting.py`、`codetools event-ownership` | 一方产品包白名单、包间依赖边 DAG、模块注册表定位与事件归属冻结表 |
-| `schema_allowlist.json` | `check_schema_allowlist.py` | ADR-0006 R1 agent 配置通用节与受审例外表 |
+| `schema_allowlist.json` | `check_schema_allowlist.py` | ADR-0006 R1 / ADR-0009 agent 配置通用节与受审例外表（当前为零例外） |
 | `assembly_symbols.json` | `check_assembly_symbols.py`、`check_feature_boundary.py` | ADR-0006 R2 装配根特性路径符号登记（当前为零例外） |
 | `durable_truth.json` | `check_durable_truth_registry.py` | ADR-0006 R3 持久存储与键前缀唯一真相登记表 |
 | `plugin_mounts.json` | `check_plugin_mounting.py` | ADR-0006 R5 模块挂载受审例外表（当前为零例外） |
 | `dead_producers.json` | `check_dead_producers.py` | 扫描包范围与外部接口回调豁免表 |
 | `fold_plan_golden.json`、`fold_contract.json` | `memory/replay/age_plan_test.go#TestFoldPlanGolden` | 段龄折叠计划的逐字段金样与规则说明 |
-| `scenarios.json` | `tests/integration/acceptance/scenario_contract.go` | 确定性契约验收场景合同 |
+| `scenarios.json` | `tests/integration/acceptance/scenario_contract.go` | 确定性契约验收场景合同（加载时以 Go AST 校验全部 `test_package:test_name` 与 `anchor_tests` 存在性） |

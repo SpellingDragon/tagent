@@ -254,8 +254,8 @@ func (d *w4PlainDelegation) Submit(ctx context.Context, in agent.DelegatedInput)
 	return d.state.submit(ctx, in)
 }
 
-// TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands pins the single-turn tool contract, flow inheritance and lifecycle closure.
-func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t *testing.T) {
+// TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands pins the single-turn tool contract, flow inheritance and lifecycle closure.
+func TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands(t *testing.T) {
 	var newTool func(ToolOptions) (*Tool, error) = NewTool
 	var newTarget func(TargetOptions) (*Target, error) = NewTarget
 	var closeTool func(*Tool, context.Context) error = (*Tool).Close
@@ -465,8 +465,8 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	}
 }
 
-// TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure pins prompt refusal, round failure and settlement failure propagation.
-func TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testing.T) {
+// TestSubagentPackageRefusesMissingPromptFileAndPropagatesSettlementFailure pins prompt refusal, round failure and settlement failure propagation.
+func TestSubagentPackageRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testing.T) {
 	parent := &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}}
 	builder := w4Builder()
 

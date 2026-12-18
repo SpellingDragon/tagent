@@ -1,0 +1,5 @@
+structure	authority	invalidated_by	rebuilt_by	evidence_file
+scoped_frame_header_index	scoped_single_layer_fact_log	Append	buildScopeIndex	memory/ledger/factstore.go
+scan_resistant_vector_cache	scoped_single_layer_fact_log#embeddings	SetMaxCachedVectors	Search	memory/search/store_searcher.go
+consumer_scope_watermarks	scoped_single_layer_fact_log#checkpoints	ApplyFact	RestoreScope	runtime/checkpoint/quiet.go
+scoped_approval_book	scoped_single_layer_fact_log#approvals	Apply	Restore	runtime/task/approval/approval.go

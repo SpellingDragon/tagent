@@ -25,11 +25,11 @@ agents:
     system_prompt:
       files: [alpha.md]
     tools:
-      - { kind: tool, id: send }
+      - { kind: tool, id: recall_query }
     memory:
-      type: localfile
-    meditation:
-      enabled: true
+      type: journal
+    plugins:
+      - { name: meditation }
 """
 
 CLEAN_ASSEMBLY = """package assembly
@@ -56,23 +56,23 @@ BASE_SYMBOLS = ["RecallPort", "resolveKept", "validateKept"]
 FIXTURE_AGENT_KEYS = """package config
 
 var agentKeys = []string{
-	"id", "model", "tools", "plugins", "memory", "meditation",
-	"max_tokens", "provider_context_window", "output_reserve",
+	"id", "model", "tools", "plugins", "memory",
+	"max_tokens", "context_window", "keep_recent_tasks",
 }
 """
 
 FIXTURE_HOST_DOCUMENT = """package assembly
 
 type hostAgent struct {
-	Provider     string `yaml:"provider"`
-	Model        string `yaml:"model"`
-	SystemPrompt hostPrompt `yaml:"system_prompt"`
-	Tools        []hostToolRef `yaml:"tools"`
-	SkillDirs    []string `yaml:"skill_dirs"`
-	ReadRoot     string `yaml:"read_root"`
-	Memory       config.MemorySpec `yaml:"memory"`
-	Meditation   config.MeditationSpec `yaml:"meditation"`
-	OutputReserve *int `yaml:"output_reserve"`
+	Provider        string `yaml:"provider"`
+	Model           string `yaml:"model"`
+	SystemPrompt    hostPrompt `yaml:"system_prompt"`
+	Tools           []hostToolRef `yaml:"tools"`
+	SkillDirs       []string `yaml:"skill_dirs"`
+	ReadRoot        string `yaml:"read_root"`
+	Memory          config.MemorySpec `yaml:"memory"`
+	Plugins         []config.PluginMount `yaml:"plugins"`
+	KeepRecentTasks int `yaml:"keep_recent_tasks"`
 }
 """
 
@@ -258,10 +258,15 @@ def main():
          contains=["check_feature_boundary: ok", "r1 host_documents=1",
                    "r2 go_files=2 symbols=3"])
 
-    bad_host = CLEAN_HOST.replace("    meditation:", "    fancy_feature: {}\n    meditation:")
+    bad_host = CLEAN_HOST.replace("    plugins:", "    fancy_feature: {}\n    plugins:")
     case("new feature-specific schema section is rejected",
          host=bad_host, expected_rc=1,
          contains=["fancy_feature", "R1", "new feature-specific schema section"])
+
+    meditation_host = CLEAN_HOST.replace("    plugins:", "    meditation: { enabled: true }\n    plugins:")
+    case("retired meditation feature section is rejected",
+         host=meditation_host, expected_rc=1,
+         contains=["meditation", "R1", "new feature-specific schema section"])
 
     flow_host = "agents: {a: {fancy_feature: {}}}\n"
     case("flow-style feature-specific schema section is rejected",
@@ -271,7 +276,7 @@ def main():
     # the declarations carry is never read as a feature section (positive), and a
     # sequence-shaped agents block reaches the same verdict as a mapping (negative).
     case("a declared key the copy had fallen behind on is not a feature section",
-         host="agents:\n  alpha:\n    model: fixture\n    output_reserve: 2048\n",
+         host="agents:\n  alpha:\n    model: fixture\n    keep_recent_tasks: 2\n",
          expected_rc=0, contains=["check_feature_boundary: ok"])
 
     case("list-style agents are scanned and a feature section is rejected",
@@ -280,7 +285,7 @@ def main():
          contains=["fancy_feature", "R1", "under agents.alpha"])
 
     case("list-style agents with declared keys only pass",
-         host="agents:\n  - id: alpha\n    model: fixture\n    output_reserve: 2048\n",
+         host="agents:\n  - id: alpha\n    model: fixture\n    keep_recent_tasks: 2\n",
          expected_rc=0, contains=["check_feature_boundary: ok"])
 
     case("list-style item with its marker alone on the line is scanned",

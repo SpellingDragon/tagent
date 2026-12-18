@@ -26,11 +26,9 @@ providers:
   zhipu:       { provider: openai, api_endpoint: "https://open.bigmodel.cn/api/coding/paas/v4", api_key_env: "ZAI_API_KEY" }
   deepseek:    { provider: openai, api_endpoint: "https://api.deepseek.com/v1", api_key_env: "DEEPSEEK_API_KEY" }
 
-# ===== 治理闸(rollout 期间照常记录 critical 操作)=====
-governance:
-  enabled: true
-  enforcement: warn
-  dir: data/governance
+# ===== 插件挂载(rollout 期间经统一 Module 注册表挂载治理闸)=====
+plugins:
+  - name: governance
 
 # ===== Agent 配置(集合与 tagent.yaml 一致,仅模型/端点/超时长)=====
 entry: tagent
@@ -40,8 +38,6 @@ agents:
   tagent:
     system_prompt:
       files: [AGENTS.md, SOUL.md, USER.md, TOOLS.md]
-    tools:
-      - { kind: tool, id: send }
 
   knowledge:
     provider: deepseek
@@ -71,8 +67,6 @@ agents:
   meditator:
     system_prompt:
       files: [meditator_agent.md]
-    tools:
-      - { kind: tool, id: send }
 
 # ===== 应用专属配置 =====
 app:

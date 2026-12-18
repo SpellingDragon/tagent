@@ -2,15 +2,15 @@
 
 事件驱动、静态装配的 Go Agent 框架。以单一事实存储、三挂点同构管线与参数化模块注册表连接输入、任务、工具、记忆与宿主，支持可恢复的长期运行。
 
-## 核心架构（ADR-0008）
+## 核心架构（ADR-0008 / ADR-0009）
 
-- **启动期静态不可变装配**：废止 ADR-0007 运行期多代热更；配置经 strict 解码一次构建不可变 `runtime/state.Bindings`，配置变更通过进程级优雅排空重启生效。
-- **6 角色单层 `FactStore`**（`api/durable`、`memory/ledger`）：每个 `Scope` 一条 CRC32C 校验帧日志（`active.log` + `history.log`），全目录树 `fsync`，中部损坏拒绝截断（`ErrArchiveCorrupt`）。
-- **三挂点同构管线**（`api/plugin`）：`PreHook[T]` / `PostHook[T]` 泛型钩子配合单一 `Verdict{Allow, Hold, Deny}` 短路裁决，贯穿请求、工具调用与交付。
-- **二维显式空态恢复**（`runtime/checkpoint`）：按 `(consumer, scope)` 独立追踪单一水位，零待办以显式空态整块替换，无豁免白名单。
-- **参数化 `Module` 注册表**（`api/config`、`api/plugin`、`assembly/modules.go`）：`delivery`、`compress`、`approval`、`governance`、`meditation`、`telemetry`、`rl` 全部经 `plugins:` 声明平权挂载；主/子 Agent 共享同一 `runtime/agent.Loop` 治理与落盘内核。
+- **启动期静态不可变装配与有界真排空**：废止 ADR-0007 运行期多代热更；配置经 strict 解码一次构建不可变 `runtime/state.Bindings`，物理清零 `meditation`/`governance`/`telemetry`/`storage` 旧专属节并由 `Run.Close` 在截止时间内有界排空、落盘全受触碰作用域检查点。
+- **6 角色单层 `FactStore`**（`api/durable`、`memory/ledger`）：每个 `Scope` 一条 CRC32C 校验帧日志（`active.log` + `history.log`），全目录树 `fsync`，`history.log` 零静默截断、`ReadSlice` 整帧校验，损坏必返 `ErrArchiveCorrupt`；`memory/search` 采用支持冷 `protected` 降级的双段 SLRU 向量缓存。
+- **纯三挂点同构管线**（`api/plugin`）：`PreHook[T]` / `PostHook[T]` 泛型钩子配合单一 `Verdict{Allow, Hold, Deny}` 短路裁决，贯穿请求、工具调用与交付；`governance` `hold` 经 `CallPayload.Meta` 协议委托 `approval` 统一建单（无审批器时 fail-closed），`meditation` 与 `rl` 完全自包含运作并经通用 `Modules` 表自报诊断。
+- **原子围栏检查点与单作用域恢复**（`runtime/checkpoint`、`runtime/task/approval`）：按 `(consumer, scope)` 独立追踪单一水位，提交与快照由原子写围栏互斥，冷启动先读帧头后按需重放尾部正文；会话级审批事实与快照统一落入 `durable.Session(addr)`。
+- **参数化 `Module` 注册表与单轮同构子 Agent**（`api/config`、`api/plugin`、`assembly/modules.go`、`tool/subagent`）：`delivery`、`compress`、`approval`、`governance`、`meditation`、`telemetry`、`rl` 全部经 `plugins:` 声明平权挂载；主/子 Agent 共享同一 `runtime/agent.Loop` 治理、完整声明工具面（含 `exec`/`mcp_*`）与单次规范 `FactObserver` 观测，`golden/runtime/` 四大守卫表全表零例外。
 
-详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/LINT_AND_CI.md](docs/LINT_AND_CI.md) 与 [docs/adr/0008-static-assembly-and-uniform-contracts.md](docs/adr/0008-static-assembly-and-uniform-contracts.md)。
+详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/LINT_AND_CI.md](docs/LINT_AND_CI.md)、[docs/adr/0008-static-assembly-and-uniform-contracts.md](docs/adr/0008-static-assembly-and-uniform-contracts.md) 与 [docs/adr/0009-feature-endpoint-and-pure-three-hooks.md](docs/adr/0009-feature-endpoint-and-pure-three-hooks.md)。
 
 ## 仓库目录（三 Go Module）
 
@@ -30,7 +30,7 @@
 | `golden/runtime/` | 架构依赖 DAG、ADR-0006 守护注册表、段龄与验收金样 |
 | `scripts/` | 统一 Lint、3-module Race 门禁、`codetools`、`comment_policy` 与运维辅助脚本 |
 | `tests/integration/` | 13 个端到端契约集成测试包 |
-| `docs/` | [ARCHITECTURE.md](docs/ARCHITECTURE.md)、[LINT_AND_CI.md](docs/LINT_AND_CI.md) 与架构裁决 `docs/adr/0001..0008.md` |
+| `docs/` | [ARCHITECTURE.md](docs/ARCHITECTURE.md)、[LINT_AND_CI.md](docs/LINT_AND_CI.md) 与架构裁决 `docs/adr/0001..0009.md` |
 
 ## 架构裁决记录（ADR）
 
@@ -41,7 +41,8 @@
 - [0005](docs/adr/0005-reflection-subject-is-the-host-itself.md) 反思对象是宿主自身
 - [0006](docs/adr/0006-three-hooks-is-the-core-iteration-principle.md) 三挂点是核心迭代原则
 - [0007](docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md) 运行期代际插件生命周期（已被 ADR-0008 废止）
-- [0008](docs/adr/0008-static-assembly-and-uniform-contracts.md) 静态装配与统一度量衡契约（现行架构宪法）
+- [0008](docs/adr/0008-static-assembly-and-uniform-contracts.md) 静态装配与统一度量衡契约
+- [0009](docs/adr/0009-feature-endpoint-and-pure-three-hooks.md) 特性终点收敛与纯三挂点闭合（现行终态）
 
 ## 构建、验证与 CI
 

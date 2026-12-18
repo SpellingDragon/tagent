@@ -1,0 +1,1420 @@
+{
+  "change": "kernel-feature-endpoint-closure",
+  "why": "以五域一次封顶完成 tagent 框架的特性终点收敛：第一，封闭单层 FactStore 在 history.log 与 ReadSlice 上的损坏校验缺口，修复 StoreSearcher 向量缓存 protected 段永久锁死与分页预算整数溢出；第二，为 runtime/checkpoint 建立在线提交与快照切口的原子写围栏并实现先帧头后尾部正文的两阶段冷启动按需恢复，同时将 ApprovalManager 持久化事实与快照统一归位至单作用域以根除已拒审批重启逆转复活；第三，打通 governance hold 委托 approval 统一建单、meditation 模块链上可重放反思状态机与 rl 模块纯三挂点自包含轨迹采集，并在 api/plugin 确立模块可选自报诊断契约；第四，物理剪除 tool/subagent 未接线的多轮 continuation 孤岛与独立 capture 封口器，恢复声明式子 Agent 的 exec/mcp_call/mcp_discover 完整工具面，打通动态与声明式子 Agent 的 Flow 治理继承、全事实单次 FactObserver 规范事件体观测、尾部动态 RoleSystem 提示词组装及受控协程生命周期；第五，物理清零 api/config 与 assembly 全部旧特性专属配置节兼容糖（meditation/governance/telemetry/storage）及 schema_allowlist 例外、剥离 Loop.SetCapture 内核录制专口与 assembly 特性具象强转、将 DiagnosticReport 特性字段泛化为通用模块读数表、兑现 Run.Close 有界真排空并将 examples/wechat-bot 双 YAML 迁移至标准 plugins 声明，把一切未计划特性健康交给三挂点的自由未来。",
+  "symptom": {
+    "user_quotes": [
+      {
+        "id": "S1",
+        "quote": "让我们继续往下走，走出一条干净的路，走向框架的特性终点——健康的让没有计划的特性交给一个自由的未来；物理删除未接线的 continuationTable（subagent 定型为纯粹单轮全同构委派），剥离 assembly/Loop 的 rl 特权预扫描与专用 CaptureFace，收敛至纯三挂点"
+      },
+      {
+        "id": "S2",
+        "quote": "我们的核心应该是小而精美的，有所接受，遇上问题时保持充分的开放性；不做兼容，有不合理的或者过时的机制就清理；五域一次封顶，甚至没有版本后缀"
+      },
+      {
+        "id": "S3",
+        "quote": "在 meditation.Module 内闭环启动 Reflection 并将放电与水位推进落为链上可重放事实；将 Diagnostics 特性专属字段泛化为通用模块读数表"
+      },
+      {
+        "id": "S4",
+        "quote": "删除全部专属配置节语法糖（meditation/governance/telemetry/storage）并清零 schema_allowlist 例外（迁移 wechat-bot YAML 至 plugins:）；approval 归位单作用域；governance hold 交 approval 统一建单"
+      }
+    ],
+    "anchor_test": {
+      "command": "go test ./tests/integration/host -run '^(TestSymptomSubagentIsomorphicToolsAndObservation|TestSymptomCheckpointAtomicCutAndApprovalNoResurrection|TestSymptomThreeHooksHoldTicketAndZeroCompatAssembly|TestSymptomGracefulCloseDrainsWithoutAbortingOrHanging)$' -count=1 -v",
+      "test_cases": [
+        "TestSymptomSubagentIsomorphicToolsAndObservation",
+        "TestSymptomCheckpointAtomicCutAndApprovalNoResurrection",
+        "TestSymptomThreeHooksHoldTicketAndZeroCompatAssembly",
+        "TestSymptomGracefulCloseDrainsWithoutAbortingOrHanging"
+      ],
+      "red_log": "acceptance/red/C10.txt"
+    },
+    "must_answer_no": {
+      "question": "若全部 10 个叶任务与收尾门禁全绿完成，框架是否仍残留未接通的半截特性孤岛（subagent 多轮 continuationTable、rl 内核录制专口与特权预扫描）或旧特性专属配置节兼容糖（meditation/governance/telemetry/storage 与 schema_allowlist 例外）、子 Agent 委派是否仍静默剥离 exec/mcp_call/mcp_discover 工具或漏跑 FactObserver、并发提交与快照是否仍会撕裂切口或使已拒审批重启逆转复活、governance hold 是否仍会无单死锁、meditation 是否仍断路不启动反思、以及 Host.Close 是否仍会提前腰斩在途请求或死锁挂起？",
+      "answer": "不会——未接线的 continuationTable 与 rl 内核录制专口已物理剪除，subagent 定型为纯粹单轮全同构委派（exec/mcp_call/mcp_discover、尾部动态 RoleSystem、Flow 治理与 FactObserver 全对齐）；FactStore 归档零静默截断、ReadSlice 强制帧级校验且 StoreSearcher 缓存具备 protected 降级淘汰；checkpoint 提交与快照具备原子写围栏且冷启动按需先读帧头后读尾部正文；approval 事实与快照统一归位单作用域且与 governance hold 协同建单；meditation 模块闭环驱动 Reflection 并将放电与水位推进落为链上可重放事实；Diagnostics 泛化为通用模块读数表且旧配置兼容糖与 schema_allowlist 例外全部清零；Run.Close 按排空预算有界排空全部常驻循环与受控子任务。"
+    }
+  },
+  "adrs": [
+    {
+      "id": "ADR-01",
+      "title": "剪除 subagent 多轮 continuation 孤岛与 rl 内核专口，定型单轮全同构委派与纯三挂点采集",
+      "decision": "物理删除未接线的 tool/subagent/continuation.go 与 capture.go，恢复 assembly/tools.go 对声明式子 Agent exec/mcp_call/mcp_discover 工具与尾部动态 PromptSource 的同构装配，打通动态与声明式子 Agent 的实例级 Flow 治理继承与 FactObserver 单次规范观测；剥离 runtime/agent.Loop.SetCapture 与 assembly 预扫描 openTrajectoryCapture，使 rl.Module 完全经 RequestHook、FactObserver 与 Bundle.Close 自包含运作。",
+      "tradeoff": "舍弃内核中半截未接通的多轮 task 续接预设与专用轨迹钩子，换取主/子执行核 100% 同构与零特权扩展面，把多轮长会话编排与训练环路健康交给外部插件自由实现。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "新增内置 send 续接工具把 continuationTable 强行接入组合根",
+          "reason": "违背把未计划特性交给自由未来的收敛原则，扩大核心工具与状态机负担"
+        },
+        {
+          "option": "保留 Loop.SetCapture 内核专口仅修补子 Agent 重复 Seal",
+          "reason": "为单一可选模块保留非三挂点的内核专用录制通道，破坏三挂点唯一扩展轨道"
+        }
+      ],
+      "leaves": [
+        "03-three-hooks-modules-and-zero-compat-config#03.302",
+        "04-isomorphic-agent-and-subagent-endpoint#04.401",
+        "04-isomorphic-agent-and-subagent-endpoint#04.402",
+        "05-zero-compat-assembly-and-host-closure#05.501"
+      ]
+    },
+    {
+      "id": "ADR-02",
+      "title": "闭环 meditation 链上可重放反思状态机，并将组合根 Diagnostics 泛化为通用模块读数表",
+      "decision": "在 features/evolution/meditation.Module.Build 内经标准 ModuleEnv 端口闭环实例化并驱动 Reflection 状态机，将放电与水位推进编码为链上可重放事实以保证崩溃恢复幂等；同时移除 assembly.DiagnosticReport 中硬编码的 Reflection/Training/Telemetry 具象字段，改由 api/plugin 可选模块诊断接口汇总为 Modules map[string]any。",
+      "tradeoff": "修改 DiagnosticReport 结构并要求选装模块自报读数，换取 wechat-bot 线上冥想能力真实闭环以及 assembly 组合根对具体特性名的彻底零感知。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "保留 assembly/diagnostics.go 中的 Reflection/Training/Telemetry 具象结构体",
+          "reason": "使静态组合根永久硬编码三个特定模块类型，违反内外平权与零特性名耦合纪律"
+        },
+        {
+          "option": "从核心仓直接删除 meditation 模块",
+          "reason": "wechat-bot 现行线上配置已在消费冥想能力，闭环其三挂点实现即可兼顾功能与纯度"
+        }
+      ],
+      "leaves": [
+        "03-three-hooks-modules-and-zero-compat-config#03.301",
+        "03-three-hooks-modules-and-zero-compat-config#03.302",
+        "05-zero-compat-assembly-and-host-closure#05.501",
+        "05-zero-compat-assembly-and-host-closure#05.502"
+      ]
+    },
+    {
+      "id": "ADR-03",
+      "title": "清零全部旧特性专属配置节兼容糖，对齐 approval 单作用域与 governance hold 协同建单",
+      "decision": "物理移除 api/config.MeditationSpec/TelemetrySpec 及 assembly/host_document.go 中 meditation/governance/telemetry/storage 向 plugins 的隐式兼容糖，清零 golden/runtime/schema_allowlist.json 例外并迁移 wechat-bot YAML 至纯 plugins 声明；将带完整会话地址的审批事实与快照统一落入 durable.Session(addr)；约定前置 governance 命中 hold 时在 CallPayload.Meta 标记待审意图交由后序 approval 统一建单返回带 ref 的 VerdictHold（未挂载 approval 时 fail-closed 转 VerdictDeny）。",
+      "tradeoff": "要求宿主 YAML 一次性迁移至标准 plugins 列表且不再容忍旧专属节，彻底根除双轨配置债务、无审批单死锁挂起与跨作用域已拒审批复活。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "保留 host_document.go 与 schema_allowlist.json 的旧配置兼容糖",
+          "reason": "违背不做兼容原则，使 ADR-0006 R1 长期背负历史豁免并维持双套解码路径"
+        },
+        {
+          "option": "让 governance 直接持有 ApprovalManager 具体指针建单",
+          "reason": "制造 features/evolution/governance 到具体审批管理器的硬耦合，破坏 PreHook 代数串联正交性"
+        }
+      ],
+      "leaves": [
+        "02-checkpoint-fence-and-approval-scope#02.202",
+        "03-three-hooks-modules-and-zero-compat-config#03.301",
+        "05-zero-compat-assembly-and-host-closure#05.501",
+        "05-zero-compat-assembly-and-host-closure#05.502"
+      ]
+    },
+    {
+      "id": "ADR-04",
+      "title": "建立 checkpoint 提交-快照原子写围栏与两阶段帧头优先按需冷启动恢复",
+      "decision": "在 runtime/checkpoint.Consumer 内以统一的提交-快照读写围栏包裹 FactStore.Append+ApplyFact 与 CheckpointScope 的 Scan(cut)+Snapshot，保证 cutSeq 与全体 StatefulConsumer 内存状态严格原子对应；RestoreScope 第一阶段仅以 HeadersOnly 扫描帧头并按身份读取 checkpoint 帧，仅对 Seq > minCutSeq 的未快照尾部业务帧读取正文重放。",
+      "tradeoff": "在线提交与同 Scope 快照之间引入轻量围栏同步，彻底根除并发撕裂丢事实/重放缺陷，并将休眠已快照会话的冷启动正文磁盘读取降为零。",
+      "high_risk": false,
+      "rejected_alternatives": [
+        {
+          "option": "维持无锁分离的 Append 与 ApplyFact 仅调整注释措辞",
+          "reason": "并发拍快照在原理上仍会落盘 CutSeq=K 与 K-1 消费者状态导致重启永久丢事实"
+        }
+      ],
+      "leaves": [
+        "02-checkpoint-fence-and-approval-scope#02.201",
+        "05-zero-compat-assembly-and-host-closure#05.501"
+      ]
+    },
+    {
+      "id": "ADR-05",
+      "title": "封闭单层 FactStore 归档与切片校验、修复 StoreSearcher 双段 SLRU 降级淘汰并兑现 Close 有界真排空",
+      "decision": "在 memory/ledger 中禁止对已归档 history.log 执行静默尾截断、收紧 active.log 半帧截断判据、为 ReadSlice 补齐整帧 CRC32C 与 PayloadSHA256 校验并限制冷 Scope 驻留索引上限；在 memory/search 中将向量缓存改为支持冷 protected 降级回 probation 的双段 SLRU 且随翻页窗口扩展双腿 TopK；在 Run.Close 中移除 StopResidentsWithin 后的强制无界 consumers.Stop()，有界排空常驻循环、投递重试与受控子任务并覆盖全活跃作用域检查点。",
+      "tradeoff": "ReadSlice 读取大事件切片时需校验所属帧摘要，换取 recall_get 零脏字节穿透、检索缓存工作集切换不僵死以及进程重启排空确定性。",
+      "high_risk": false,
+      "rejected_alternatives": [
+        {
+          "option": "允许 ReadSlice 跳过帧校验以追求局部少读字节",
+          "reason": "违背单层 FactStore 损坏必具名报 ErrArchiveCorrupt 的核心持久契约"
+        }
+      ],
+      "leaves": [
+        "01-factstore-and-search-purity#01.101",
+        "01-factstore-and-search-purity#01.102",
+        "04-isomorphic-agent-and-subagent-endpoint#04.401",
+        "05-zero-compat-assembly-and-host-closure#05.501"
+      ]
+    }
+  ],
+  "architecture": {
+    "strict_edges": false,
+    "modules": [
+      {
+        "id": "memory_ledger",
+        "path_prefix": "memory/ledger",
+        "role": "单层 CRC32C 帧日志 FactStore：history.log 零截断、ReadSlice 帧校验与有界冷 Scope 索引",
+        "op": "modify",
+        "leaves": [
+          "01-factstore-and-search-purity#01.101"
+        ],
+        "ports": [
+          {
+            "name": "SingleLayerFactStoreEngine",
+            "signature": "Append / ReadSlice / Scan / RotateToHistory",
+            "symbols": [
+              "Append",
+              "ReadSlice",
+              "Scan",
+              "RotateToHistory"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "01-factstore-and-search-purity#01.101"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "memory_search",
+        "path_prefix": "memory/search",
+        "role": "单遍解码混合检索器与支持冷 protected 降级的双段 SLRU 向量缓存",
+        "op": "modify",
+        "leaves": [
+          "01-factstore-and-search-purity#01.102"
+        ],
+        "ports": [
+          {
+            "name": "ScanResistantStoreSearcher",
+            "signature": "StoreSearcher / NewStoreSearcher / SetMaxCachedVectors / Search",
+            "symbols": [
+              "StoreSearcher",
+              "NewStoreSearcher",
+              "SetMaxCachedVectors",
+              "Search"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "01-factstore-and-search-purity#01.102"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runtime_checkpoint",
+        "path_prefix": "runtime/checkpoint",
+        "role": "提交-快照原子写围栏与两阶段帧头优先按需恢复协调器",
+        "op": "modify",
+        "leaves": [
+          "02-checkpoint-fence-and-approval-scope#02.201"
+        ],
+        "ports": [
+          {
+            "name": "AtomicCheckpointCoordinator",
+            "signature": "Consumer / NewConsumer / ApplyFact / CheckpointScope / RestoreScope",
+            "symbols": [
+              "Consumer",
+              "NewConsumer",
+              "ApplyFact",
+              "CheckpointScope",
+              "RestoreScope"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "02-checkpoint-fence-and-approval-scope#02.201"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runtime_approval",
+        "path_prefix": "runtime/task/approval",
+        "role": "单作用域对齐的审批状态机与前置治理待审标记幂等建单器",
+        "op": "modify",
+        "leaves": [
+          "02-checkpoint-fence-and-approval-scope#02.202"
+        ],
+        "ports": [
+          {
+            "name": "SingleScopeApprovalBook",
+            "signature": "ApprovalManager / NewApprovalManager / Apply / Snapshot",
+            "symbols": [
+              "ApprovalManager",
+              "NewApprovalManager",
+              "Apply",
+              "Snapshot"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "02-checkpoint-fence-and-approval-scope#02.202"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "api_plugin",
+        "path_prefix": "api/plugin",
+        "role": "三挂点泛型钩子、参数化 Module Env 注入与模块可选自报诊断读数契约",
+        "op": "modify",
+        "leaves": [
+          "03-three-hooks-modules-and-zero-compat-config#03.301"
+        ],
+        "ports": [
+          {
+            "name": "ThreeHooksModuleAndDiagnosticsContract",
+            "signature": "PreHook / PostHook / Module / Bundle / Flow / NewFlow",
+            "symbols": [
+              "PreHook",
+              "PostHook",
+              "Module",
+              "Bundle",
+              "Flow",
+              "NewFlow"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "03-three-hooks-modules-and-zero-compat-config#03.301"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "features_governance",
+        "path_prefix": "features/evolution/governance",
+        "role": "基于 PreHook[Call] 的风险治理策略与 hold 待审意图协同标注模块",
+        "op": "modify",
+        "leaves": [
+          "03-three-hooks-modules-and-zero-compat-config#03.301"
+        ],
+        "ports": [
+          {
+            "name": "GovernancePolicyModule",
+            "signature": "Policy / NewPolicy / PreCall",
+            "symbols": [
+              "Policy",
+              "NewPolicy",
+              "PreCall"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "03-three-hooks-modules-and-zero-compat-config#03.301"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "features_meditation",
+        "path_prefix": "features/evolution/meditation",
+        "role": "纯三挂点闭环启动 Reflection 与链上可重放放电水位的冥想演化模块",
+        "op": "modify",
+        "leaves": [
+          "03-three-hooks-modules-and-zero-compat-config#03.302"
+        ],
+        "ports": [
+          {
+            "name": "ReplayableMeditationModule",
+            "signature": "Module / NewModule / Reflection / NewReflection",
+            "symbols": [
+              "Module",
+              "NewModule",
+              "Reflection",
+              "NewReflection"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "03-three-hooks-modules-and-zero-compat-config#03.302"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "features_rl",
+        "path_prefix": "features/rl",
+        "role": "纯三挂点（RequestHook + FactObserver + Bundle.Close）自包含轨迹采集模块",
+        "op": "modify",
+        "leaves": [
+          "03-three-hooks-modules-and-zero-compat-config#03.302",
+          "05-zero-compat-assembly-and-host-closure#05.501"
+        ],
+        "ports": [
+          {
+            "name": "ThreeHooksRLCaptureModule",
+            "signature": "ModuleParams / DecodeModuleParams / TrajectoryCapture",
+            "symbols": [
+              "ModuleParams",
+              "DecodeModuleParams",
+              "TrajectoryCapture"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "03-three-hooks-modules-and-zero-compat-config#03.302",
+              "05-zero-compat-assembly-and-host-closure#05.501"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runtime_agent",
+        "path_prefix": "runtime/agent",
+        "role": "剥离专用 Capture 钩子、主/子 100% 同构观测与治理且有界排空的单一回合执行核",
+        "op": "modify",
+        "leaves": [
+          "04-isomorphic-agent-and-subagent-endpoint#04.401",
+          "05-zero-compat-assembly-and-host-closure#05.501"
+        ],
+        "ports": [
+          {
+            "name": "IsomorphicAgentLoopPort",
+            "signature": "NewLoop / Delegator / NewDelegator / Consumers / NewConsumers",
+            "symbols": [
+              "NewLoop",
+              "Delegator",
+              "NewDelegator",
+              "Consumers",
+              "NewConsumers"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "04-isomorphic-agent-and-subagent-endpoint#04.401",
+              "05-zero-compat-assembly-and-host-closure#05.501"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "tool_subagent",
+        "path_prefix": "tool/subagent",
+        "role": "剪除未接线多轮 continuation 孤岛与独立 capture 后的纯粹单轮同构子 Agent 委派工具",
+        "op": "modify",
+        "leaves": [
+          "04-isomorphic-agent-and-subagent-endpoint#04.402"
+        ],
+        "ports": [
+          {
+            "name": "SingleTurnIsomorphicSubagentPort",
+            "signature": "Tool / NewTool / Target / NewTarget / Builder",
+            "symbols": [
+              "Tool",
+              "NewTool",
+              "Target",
+              "NewTarget",
+              "Builder"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "04-isomorphic-agent-and-subagent-endpoint#04.402"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "api_config",
+        "path_prefix": "api/config",
+        "role": "清零 MeditationSpec/TelemetrySpec 专属节后的纯净通用静态声明与 PluginMount",
+        "op": "modify",
+        "leaves": [
+          "05-zero-compat-assembly-and-host-closure#05.501"
+        ],
+        "ports": [
+          {
+            "name": "ZeroCompatGenericConfigPort",
+            "signature": "Declaration / AgentSpec / PluginMount",
+            "symbols": [
+              "Declaration",
+              "AgentSpec",
+              "PluginMount"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "05-zero-compat-assembly-and-host-closure#05.501"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "assembly",
+        "path_prefix": "assembly",
+        "role": "零兼容配置解码、零特性具象强转、通用模块诊断表与有界真排空的极薄静态组合根",
+        "op": "modify",
+        "leaves": [
+          "04-isomorphic-agent-and-subagent-endpoint#04.402",
+          "05-zero-compat-assembly-and-host-closure#05.501",
+          "05-zero-compat-assembly-and-host-closure#05.502"
+        ],
+        "ports": [
+          {
+            "name": "ZeroSpecialCaseStaticAssemblyPort",
+            "signature": "Host / Boot / Run / Assemble / Diagnostics",
+            "symbols": [
+              "Host",
+              "Boot",
+              "Run",
+              "Assemble",
+              "Diagnostics"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "05-zero-compat-assembly-and-host-closure#05.501"
+            ]
+          }
+        ]
+      }
+    ],
+    "edges": [
+      {
+        "from": "assembly",
+        "to": "features_rl",
+        "contract": "仅在 assembly/modules.go 统一注册 rl.Module，剥离 openTrajectoryCapture 单实例预扫描与 Loop.SetCapture 专口接线",
+        "reason": "解除组合根与执行核对 rl 模块的特权感知，使轨迹采集回归纯三挂点平权模块",
+        "op": "modify",
+        "leaves": [
+          "03-three-hooks-modules-and-zero-compat-config#03.302",
+          "05-zero-compat-assembly-and-host-closure#05.501"
+        ]
+      },
+      {
+        "from": "assembly",
+        "to": "tool_subagent",
+        "contract": "单返回值 subagent.NewTool/NewTarget 绑定完整声明工具集（含 exec/mcp_*）与同构 PromptSource，无 continuationTable",
+        "reason": "消除半截未接线多轮续接表并修复线上声明式子 Agent 工具静默剥离",
+        "op": "modify",
+        "leaves": [
+          "04-isomorphic-agent-and-subagent-endpoint#04.402"
+        ]
+      },
+      {
+        "from": "assembly",
+        "to": "api_plugin",
+        "contract": "通过统一 Registry.BuildAll 构建模块并经通用模块诊断接口汇总 Diagnostics",
+        "reason": "彻底移除组合根对具体插件消费者的指针类型强转与专属诊断结构体",
+        "op": "modify",
+        "leaves": [
+          "03-three-hooks-modules-and-zero-compat-config#03.301",
+          "05-zero-compat-assembly-and-host-closure#05.501"
+        ]
+      }
+    ],
+    "forbidden_edges": [
+      {
+        "from": "tool_subagent",
+        "to": "features_rl",
+        "reason": "子 Agent 工具层严禁反向依赖或感知特定可选特性包"
+      },
+      {
+        "from": "runtime_agent",
+        "to": "features_rl",
+        "reason": "回合执行核严禁导入或定制任何特定可选特性包"
+      },
+      {
+        "from": "runtime_agent",
+        "to": "features_meditation",
+        "reason": "回合执行核严禁出现冥想演化特性分支"
+      },
+      {
+        "from": "features_governance",
+        "to": "runtime_approval",
+        "reason": "治理策略通过标准 CallPayload 元数据与 Verdict 在三挂点链上同审批模块正交协同，禁止硬指针耦合"
+      },
+      {
+        "from": "api_config",
+        "to": "assembly",
+        "reason": "静态配置声明包严禁反向依赖组合根"
+      }
+    ],
+    "state_ownership": [
+      {
+        "id": "scoped_single_layer_fact_log",
+        "kind": "authority",
+        "carrier": "memory/ledger 每 Scope 单层 CRC32C 帧日志 active.log 与不可截断的已封存归档 history.log",
+        "owner_module": "memory_ledger",
+        "op": "modify",
+        "derived_from": "-",
+        "invalidated_by": "FactStore.Append 原子追加与 RotateToHistory 归档封存",
+        "rebuilt_by": "重开 Scope 时对 history.log 严格零截断验帧，对 active.log 仅回滚文件最末半写尾帧，ReadSlice 强制校验所属帧摘要",
+        "leaves": [
+          "01-factstore-and-search-purity#01.101"
+        ]
+      },
+      {
+        "id": "scoped_frame_header_index",
+        "kind": "projection",
+        "carrier": "memory/ledger 有界 LRU 驻留的每 Scope 紧凑帧头偏移内存索引",
+        "owner_module": "memory_ledger",
+        "evidence_file": "memory/ledger/factstore.go",
+        "op": "modify",
+        "derived_from": "scoped_single_layer_fact_log",
+        "invalidated_by": "Append",
+        "rebuilt_by": "buildScopeIndex",
+        "leaves": [
+          "01-factstore-and-search-purity#01.101"
+        ]
+      },
+      {
+        "id": "scan_resistant_vector_cache",
+        "kind": "projection",
+        "carrier": "memory/search 支持冷 protected 降级回 probation 的双段有界 SLRU 向量嵌入缓存",
+        "owner_module": "memory_search",
+        "evidence_file": "memory/search/store_searcher.go",
+        "op": "modify",
+        "derived_from": "scoped_single_layer_fact_log#embeddings",
+        "invalidated_by": "SetMaxCachedVectors",
+        "rebuilt_by": "Search",
+        "leaves": [
+          "01-factstore-and-search-purity#01.102"
+        ]
+      },
+      {
+        "id": "consumer_scope_watermarks",
+        "kind": "projection",
+        "carrier": "runtime/checkpoint 原子围栏保护下的 (consumer, scope) 二维进度水位与显式空态检查点",
+        "owner_module": "runtime_checkpoint",
+        "evidence_file": "runtime/checkpoint/quiet.go",
+        "op": "modify",
+        "derived_from": "scoped_single_layer_fact_log#checkpoints",
+        "invalidated_by": "ApplyFact",
+        "rebuilt_by": "RestoreScope",
+        "leaves": [
+          "02-checkpoint-fence-and-approval-scope#02.201"
+        ]
+      },
+      {
+        "id": "scoped_approval_book",
+        "kind": "projection",
+        "carrier": "runtime/task/approval 与会话单作用域严格对齐的审批请求内存账本",
+        "owner_module": "runtime_approval",
+        "evidence_file": "runtime/task/approval/approval.go",
+        "op": "modify",
+        "derived_from": "scoped_single_layer_fact_log#approvals",
+        "invalidated_by": "Apply",
+        "rebuilt_by": "Restore",
+        "leaves": [
+          "02-checkpoint-fence-and-approval-scope#02.202"
+        ]
+      }
+    ]
+  },
+  "core_logic": {
+    "sequences": [
+      {
+        "id": "SEQ-01",
+        "title": "主/子 Agent 全工具面同构装配、governance hold 协同建单与全事实单次 PostHook 观测",
+        "participants": [
+          "assembly",
+          "tool_subagent",
+          "runtime_agent",
+          "api_plugin",
+          "features_governance",
+          "runtime_approval"
+        ],
+        "shared_prefix": [
+          {
+            "from": "assembly",
+            "to": "api_plugin",
+            "action": "启动期仅按标准 plugins 列表调用 Registry.BuildAll 构造模块，拒绝一切旧特性专属配置节"
+          }
+        ],
+        "fork": {
+          "divergence_point": "声明式与动态子 Agent 的工具面构建、governance hold 审批建单及事实提交后 FactObserver 触发路径",
+          "guard_before": "assemblyOf 硬编码剥离 exec/mcp_call/mcp_discover 且丢弃未接线 continuationTable；governance hold 无单直接短路后序 approval；动态子 Agent 空 Flow 遮蔽继承且 observeOnce 只查静态 bindings 漏跑 FactObserver",
+          "guard_after": "剪除 continuation 孤岛并完整保留声明式子 Agent 工具集与尾部动态 PromptSource；governance hold 标记待审元数据交由 approval 统一建单返回带 ref 的 VerdictHold；Loop 从实例级绑定解析 Flow 并以规范事件体触发全部提交事实的 FactObserver",
+          "equivalence": "behavioral_change",
+          "branch_before": [
+            {
+              "from": "assembly",
+              "to": "tool_subagent",
+              "action": "assemblyOf 静默跳过 exec 与 mcp_* 工具且 instructionOf 吞错写入链首静态消息"
+            },
+            {
+              "from": "features_governance",
+              "to": "api_plugin",
+              "action": "PreCall 返回无 ref 的 VerdictHold 直接短路 ComposePre，后序 approval 模块不运行建单"
+            },
+            {
+              "from": "runtime_agent",
+              "to": "api_plugin",
+              "action": "observeOnce 查静态 bindings 未命中动态子 Agent 且裸序列化 Message 导致 compress 观察报错"
+            }
+          ],
+          "branch_after": [
+            {
+              "from": "assembly",
+              "to": "tool_subagent",
+              "action": "单轮委派完整挂载目标 Agent 声明的 exec/mcp_*/file/recall 工具与尾部动态 PromptSource"
+            },
+            {
+              "from": "features_governance",
+              "to": "runtime_approval",
+              "action": "经 CallPayload 待审元数据将 hold 意图透传至 approval.PreCall 幂等建单并返回真实审批 ref（无审批器时 fail-closed 转 Deny）"
+            },
+            {
+              "from": "runtime_agent",
+              "to": "api_plugin",
+              "action": "主/子 Agent 共享同一实例级 Flow 与规范事件体编码，每条已落盘事实精确执行一次 PostHook 观测链（含遥测、压缩与 RL）"
+            }
+          ]
+        },
+        "shared_suffix": [
+          {
+            "from": "assembly",
+            "to": "runtime_agent",
+            "action": "Host.Close 在排空预算内有界等待常驻循环与受控子任务自然收束并落盘全活跃作用域检查点"
+          }
+        ],
+        "leaves": [
+          "02-checkpoint-fence-and-approval-scope#02.202",
+          "03-three-hooks-modules-and-zero-compat-config#03.301",
+          "03-three-hooks-modules-and-zero-compat-config#03.302",
+          "04-isomorphic-agent-and-subagent-endpoint#04.401",
+          "04-isomorphic-agent-and-subagent-endpoint#04.402",
+          "05-zero-compat-assembly-and-host-closure#05.501"
+        ]
+      }
+    ],
+    "state_machines": [
+      {
+        "id": "SM-01",
+        "title": "原子围栏检查点、单作用域审批与有界停机排空生命周期状态机",
+        "states": [
+          "BootHeaderRestored",
+          "RunningUnderCommitFence",
+          "QuiescingWithinDeadline",
+          "CheckpointedAndClosed"
+        ],
+        "invariants": [
+          "同一 Scope 内 FactStore.Append+ApplyFact 与 CheckpointScope 的 Scan(cut)+Snapshot 严格互斥，CutSeq 精确等于全体 StatefulConsumer 已折叠的最后一条业务事实序号",
+          "冷启动 RestoreScope 先以 HeadersOnly 定位各消费者 cutSeq，休眠已覆盖会话零业务正文读取；会话审批请求与裁决事实同落 Session(addr)，重启绝不逆转已裁决状态",
+          "Run.Close 在 deadline 内允许在途回合与受控子任务自然排空，不提前强行 cancel 腰斩；超时未收束写入者在有界时间内记入 Unsettled 返回而绝不永久挂起"
+        ],
+        "transitions": [
+          {
+            "id": "T1_HeaderFirstRestore",
+            "from_state": "BootHeaderRestored",
+            "to_state": "RunningUnderCommitFence",
+            "event": "Assemble 启动期执行 RestoreAll 恢复框架与各会话作用域状态",
+            "guard": "history.log 与 checkpoint 帧完整无损且会话审批快照属于同一作用域",
+            "action": "两阶段恢复：先 HeadersOnly 读帧头并解码末尾 checkpoint 恢复各消费者快照，仅对 Seq > minCutSeq 的尾部业务帧按需读盘调用 Apply",
+            "op": "modify",
+            "failure_post": {
+              "disk": "history.log 截断或中部损坏绝不执行 truncateTail，磁盘原始字节 100% 原样保留",
+              "memory": "返回具名 ErrArchiveCorrupt 或 ErrCorruptSlice，拒绝构造半恢复状态的 Run 实例并关闭已建模块",
+              "retry": "修复或替换损坏存储根后重新 Boot 可按确定性水位恢复"
+            },
+            "leaves": [
+              "01-factstore-and-search-purity#01.101",
+              "02-checkpoint-fence-and-approval-scope#02.201",
+              "02-checkpoint-fence-and-approval-scope#02.202"
+            ]
+          },
+          {
+            "id": "T2_AtomicCommitAndSnapshot",
+            "from_state": "RunningUnderCommitFence",
+            "to_state": "RunningUnderCommitFence",
+            "event": "并发执行业务/审批/冥想放电事实提交与 CheckpointScope 快照落盘",
+            "guard": "获取目标 Scope 提交-快照围栏锁且全部注册 StatefulConsumer 返回非空合法 JSON 快照",
+            "action": "在线提交在同一围栏内完成 Append 与 ApplyFact；快照在排他围栏内读取精确 cutSeq 并一次性拍下全体消费者一致内存切片写入 checkpoint 帧",
+            "op": "modify",
+            "failure_post": {
+              "disk": "任一消费者 Snapshot 失败或编码非法时在 Append 前中止，不写入撕裂或半截 checkpoint 帧",
+              "memory": "各消费者内存水位维持提交前一致值，无跨消费者状态偏斜",
+              "retry": "下一次 CheckpointScope 或停机快照可从同一连续事实链重新生成完整切口"
+            },
+            "leaves": [
+              "02-checkpoint-fence-and-approval-scope#02.201",
+              "03-three-hooks-modules-and-zero-compat-config#03.302",
+              "05-zero-compat-assembly-and-host-closure#05.501"
+            ]
+          },
+          {
+            "id": "T3_BoundedGracefulClose",
+            "from_state": "RunningUnderCommitFence",
+            "to_state": "CheckpointedAndClosed",
+            "event": "调用 Host.Close / Run.Close 触发进程级排空停机",
+            "guard": "按 CloseRequest 解析截止时间 deadline 并置 closing 围栏拒收新请求",
+            "action": "在 deadline 预算内等待常驻会话循环、受控子 Agent 委派与投递循环自然收束（不紧调无界 Stop 提前腰斩或死等），落盘 Framework 与全部受触碰会话检查点后按逆序关闭模块 Flow 与 FactStore",
+            "op": "modify",
+            "failure_post": {
+              "disk": "已排空作用域的最终检查点完整 fsync 落盘，FactStore 关闭后无悬挂后台协程写入",
+              "memory": "超时仍未响应底层取消的阻塞写入者被记入 DrainReport.Unsettled 并在 deadline 有界返回",
+              "retry": "新进程重启 Boot 后直接从落盘检查点与尾部事实无缝接续未完成义务"
+            },
+            "leaves": [
+              "04-isomorphic-agent-and-subagent-endpoint#04.401",
+              "04-isomorphic-agent-and-subagent-endpoint#04.402",
+              "05-zero-compat-assembly-and-host-closure#05.501"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "contracts": [
+    {
+      "id": "C1",
+      "kind": "MUST",
+      "capability": "factstore-and-search-purity",
+      "domain": "01-factstore-and-search-purity",
+      "title": "单层 FactStore 封存 history.log 零静默截断、ReadSlice 强制帧级校验与冷 Scope 索引有界驻留",
+      "when": "打开含短尾或全零尾块的已归档 history.log、打开中部帧长膨胀越界的 active.log、经 ReadSlice 读取损坏帧字节以及在有界容量下遍历大量休眠 Scope",
+      "then": "history.log 与中部帧长损坏一律具名返回 ErrArchiveCorrupt 且零字节截断，ReadSlice 校验所属帧 CRC32C 与 PayloadSHA256 拒绝脏字节穿透，冷休眠 Scope 帧头索引按上限淘汰且再次访问无损重装",
+      "witness": "test",
+      "leaf": "01-factstore-and-search-purity#01.101",
+      "test": "TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum",
+      "command": "go test ./memory/ledger -run '^(TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum|TestFactStoreRefusesTruncatedHistoryAndCorruptSliceBody)$' -count=1 -v",
+      "red_log": "acceptance/red/C1.txt",
+      "mutation": "acceptance/mutations/C1.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C2",
+      "kind": "MUST",
+      "capability": "factstore-and-search-purity",
+      "domain": "01-factstore-and-search-purity",
+      "title": "StoreSearcher 双段 SLRU 向量缓存冷 protected 降级淘汰、深翻页动态召回与预算溢出钳制",
+      "when": "在向量缓存填满后切换会话或时间窗工作集进行多轮检索、发起 Limit > 20 或深游标翻页检索、以及传入超大分页 Limit 与超大重放 Token 预算",
+      "then": "冷 protected 向量随新热候选晋升正常降级淘汰而不锁死 99.9% 容量，深翻页与 Limit > 20 不被硬常数 20 截断，极大 Limit 与极大预算安全钳制零 panic 零静默空返",
+      "witness": "test",
+      "leaf": "01-factstore-and-search-purity#01.102",
+      "test": "TestStoreSearcherVectorCacheDemotesColdProtectedOnWorkingSetShift",
+      "command": "go test ./memory/search ./memory/replay -run '^(TestStoreSearcherVectorCacheDemotesColdProtectedOnWorkingSetShift|TestStoreSearcherAndReplayBudgetClampOverflowCleanly)$' -count=1 -v",
+      "red_log": "acceptance/red/C2.txt",
+      "mutation": "acceptance/mutations/C2.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C3",
+      "kind": "MUST",
+      "capability": "checkpoint-fence-and-approval-scope",
+      "domain": "02-checkpoint-fence-and-approval-scope",
+      "title": "runtime/checkpoint 在线提交与快照切口原子写围栏及冷启动先帧头后尾部正文按需恢复",
+      "when": "多线程高并发交错执行事实提交折叠与 CheckpointScope 快照落盘后重启恢复，并对全部消费者已被最新检查点覆盖的休眠会话执行 RestoreScope",
+      "then": "每个检查点的 CutSeq 与全体消费者快照状态 100% 原子对齐（零丢事实、零重复折叠、零跨消费者撕裂），且已覆盖休眠会话在冷启动期间对业务事实正文执行零磁盘读取",
+      "witness": "test",
+      "leaf": "02-checkpoint-fence-and-approval-scope#02.201",
+      "test": "TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore",
+      "command": "go test ./runtime/checkpoint -run '^(TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore|TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead)$' -count=1 -v",
+      "red_log": "acceptance/red/C3.txt",
+      "mutation": "acceptance/mutations/C3.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C4",
+      "kind": "MUST",
+      "capability": "checkpoint-fence-and-approval-scope",
+      "domain": "02-checkpoint-fence-and-approval-scope",
+      "title": "ApprovalManager 会话单作用域事实/快照对齐防复活与前置治理待审标记幂等建单",
+      "when": "在会话写过含 pending 审批单的检查点后执行 Decide(denied/approved) 并直接崩溃重启，或前置 CallHook 在 CallPayload.Meta 注入待审意图流经 ApprovalManager.PreCall",
+      "then": "会话审批请求与裁决事实统一落入同一 Session(addr) 作用域，重启后已拒绝或已批准请求绝不逆转复活回 pending，且前置待审意图在 PreCall 幂等生成可裁决审批单并返回携带真实 ref 的 VerdictHold",
+      "witness": "test",
+      "leaf": "02-checkpoint-fence-and-approval-scope#02.202",
+      "test": "TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting",
+      "command": "go test ./runtime/task/approval -run '^(TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting|TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision)$' -count=1 -v",
+      "red_log": "acceptance/red/C4.txt",
+      "mutation": "acceptance/mutations/C4.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C5",
+      "kind": "MUST",
+      "capability": "three-hooks-modules-and-zero-compat",
+      "domain": "03-three-hooks-modules-and-zero-compat-config",
+      "title": "governance hold 委托 approval 协同建单（无审批器时 fail-closed）与 api/plugin 模块可选诊断契约",
+      "when": "governance 风险规则配置 action: hold 并分别在挂载与未挂载 approval 模块的管线中拦截高危工具调用，且通过 Flow 读取各选装模块自报诊断读数",
+      "then": "挂载 approval 时调用被挂起且审批账本真实生成对应待批请求（批准后可放行），未挂载 approval 时 fail-closed 转为 VerdictDeny 拒绝无单死锁，且 Flow 按注册模块聚合只读诊断快照",
+      "witness": "test",
+      "leaf": "03-three-hooks-modules-and-zero-compat-config#03.301",
+      "test": "TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics",
+      "command": "go test ./api/plugin ./features/evolution/governance ./features/telemetry -run '^(TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics|TestGovernanceHoldFailsClosedWhenNoApproverMounted)$' -count=1 -v",
+      "red_log": "acceptance/red/C5.txt",
+      "mutation": "acceptance/mutations/C5.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C6",
+      "kind": "MUST",
+      "capability": "three-hooks-modules-and-zero-compat",
+      "domain": "03-three-hooks-modules-and-zero-compat-config",
+      "title": "meditation.Module 闭环启动 Reflection 链上可重放状态机，且 rl.Module 纯三挂点自包含采集",
+      "when": "经 meditation.Module.Build 挂载冥想模块注入外部事件触发反思并在未写新检查点时模拟崩溃重放日志，同时在零 Loop.SetCapture 专口下经 rl.Module 的 RequestHook/FactObserver/Close 采集主子回合轨迹",
+      "then": "meditation 真实点火驱动反思注入并将放电与水位推进记入链上可重放事实使崩溃重放不重复反思同一批历史，rl 模块仅凭标准三挂点完整落盘并封口轨迹且自报模块诊断读数",
+      "witness": "test",
+      "leaf": "03-three-hooks-modules-and-zero-compat-config#03.302",
+      "test": "TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks",
+      "command": "go test ./features/evolution/meditation ./features/rl -run '^(TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks|TestMeditationAndRLModulesRefuseInvalidParamsAndCorruptWatermark)$' -count=1 -v",
+      "red_log": "acceptance/red/C6.txt",
+      "mutation": "acceptance/mutations/C6.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C7",
+      "kind": "MUST",
+      "capability": "isomorphic-agent-and-subagent-endpoint",
+      "domain": "04-isomorphic-agent-and-subagent-endpoint",
+      "title": "Loop 主/子同构 Flow 治理继承、全事实单次规范事件体 FactObserver、尾部动态 RoleSystem 与有界排空",
+      "when": "驱动主 Agent、声明式子 Agent 与动态子 Agent 执行回合与压缩事实观测，并在存在慢速回合与卡死底层流时调用有界停机排空",
+      "then": "主/子 Agent 均按实例级 Flow 执行治理并对全部落盘事实以 DecodeEventBody 兼容的规范事件体精确触发一次 FactObserver（零 compress ErrEventBody 损失且 Loop.observed 有界），子 Agent 共享尾部动态 RoleSystem，且有界排空在预算内不提前腰斩、超时按预算返回不死等",
+      "witness": "test",
+      "leaf": "04-isomorphic-agent-and-subagent-endpoint#04.401",
+      "test": "TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded",
+      "command": "go test ./runtime/agent ./runtime/compress -run '^(TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded|TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel)$' -count=1 -v",
+      "red_log": "acceptance/red/C7.txt",
+      "mutation": "acceptance/mutations/C7.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C8",
+      "kind": "MUST-NOT",
+      "capability": "isomorphic-agent-and-subagent-endpoint",
+      "domain": "04-isomorphic-agent-and-subagent-endpoint",
+      "title": "物理剪除 tool/subagent 多轮 continuation 孤岛与独立 capture，恢复声明式子 Agent exec/mcp_* 完整工具面",
+      "when": "审计 tool/subagent 源码与符号面，并经 assembly 工具构建器装配显式声明了 exec、mcp_call、mcp_discover 与提示词文件的声明式子 Agent 及动态子 Agent",
+      "then": "tool/subagent 包内不存在未接线的 continuationTable 或私自封口共享 sink 的 capture 包装器，Builder.Bind 不注入遮蔽治理的空 Flow，声明式子 Agent 完整获得 exec/mcp_call/mcp_discover 工具与非吞错提示词绑定，且委派协程受生命周期管控无悬挂写入",
+      "witness": "test",
+      "leaf": "04-isomorphic-agent-and-subagent-endpoint#04.402",
+      "test": "TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands",
+      "command": "go test ./tool/subagent ./assembly -run '^(TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands|TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure)$' -count=1 -v",
+      "red_log": "acceptance/red/C8.txt",
+      "mutation": "acceptance/mutations/C8.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C9",
+      "kind": "MUST-NOT",
+      "capability": "zero-compat-assembly-and-host-closure",
+      "domain": "05-zero-compat-assembly-and-host-closure",
+      "title": "清零 api/config 与 assembly 专属配置节兼容糖、Loop.SetCapture 专口、具象强转及特化诊断字段，兑现 Run.Close 真排空",
+      "when": "向 DecodeStrict 与 assembly.Boot 传入旧 meditation/governance/telemetry/storage 专属配置节，审计 assembly 具象强转与 DiagnosticReport 结构，并在并发回合与后台委派下调用 Run.Close",
+      "then": "一切旧特性专属配置节在建目录前即具名拒绝，Loop.SetCapture、openTrajectoryCapture 与 *delivery.Consumer 强转清零，DiagnosticReport 通过通用 Modules 表返回模块自报读数，Run.Close 接通 SetDeliveryPending、同步确认回流并在预算内真排空且落盘 Framework 与活跃会话检查点",
+      "witness": "test",
+      "leaf": "05-zero-compat-assembly-and-host-closure#05.501",
+      "test": "TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose",
+      "command": "go test ./api/config ./assembly ./cli -run '^(TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose|TestHostBootRefusesRemovedFeatureSectionsBeforeWorkspaceCreation)$' -count=1 -v",
+      "red_log": "acceptance/red/C9.txt",
+      "mutation": "acceptance/mutations/C9.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C10",
+      "kind": "MUST",
+      "capability": "zero-compat-assembly-and-host-closure",
+      "domain": "05-zero-compat-assembly-and-host-closure",
+      "title": "五域首日直译症状总锚端到端全绿、golden/runtime 四大守卫全表零例外与双示例宿主纯 plugins 对齐",
+      "when": "运行 4 条变更级首日直译症状总锚用例、加载迁移后的 examples/wechat-bot 双 YAML 配置与包内测试并执行全量架构与三挂点机械守卫",
+      "then": "4 条首日直译症状锚在不修改签字锁定 AST 的前提下由红转绿，golden/runtime/architecture.json 将 tool/subagent→features/rl 与 features/evolution/governance→runtime/task/approval 移入 forbidden 并清理残留 Builder.Capture 描述，golden/runtime/schema_allowlist.json 等四大守卫表实现全表零例外且 scenarios.json 全部锚点符号 100% 真实在场，examples/wechat-bot（含双 YAML 与包内测试内联配置）与 examples/cli-host 及架构文档同步闭合",
+      "witness": "test",
+      "leaf": "05-zero-compat-assembly-and-host-closure#05.502",
+      "test": "TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid",
+      "command": "go test ./tests/integration/host ./assembly -run '^(TestSymptomSubagentIsomorphicToolsAndObservation|TestSymptomCheckpointAtomicCutAndApprovalNoResurrection|TestSymptomThreeHooksHoldTicketAndZeroCompatAssembly|TestSymptomGracefulCloseDrainsWithoutAbortingOrHanging|TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid|TestEndpointGuardsRejectDanglingScenarioAnchorAndLegacySchemaException)$' -count=1 -v",
+      "red_log": "acceptance/red/C10.txt",
+      "mutation": "acceptance/mutations/C10.patch",
+      "require": "-",
+      "forbid": "-"
+    }
+  ],
+  "domains": [
+    {
+      "id": "01-factstore-and-search-purity",
+      "milestone": "M1: 单层 FactStore 损坏校验封口与 StoreSearcher 双段 SLRU 抗僵死收口",
+      "responsibility": "封闭 memory/ledger 在 history.log 静默尾截断、active.log 中部帧长越界截断与 ReadSlice 裸读无校验上的持久契约缺口并为冷休眠 Scope 索引设界；修复 memory/search 向量缓存 protected 段永久僵死、深翻页单腿硬截断及分页/重放预算整数溢出",
+      "depends_on": [],
+      "interface": "memory/ledger.OpenFactStore / FactStore.ReadSlice / memory/search.StoreSearcher / memory/replay.ReplayProjection",
+      "forbidden": "禁止新增 api/durable 接口方法造成多余抽象、禁止对已归档 history.log 执行任何静默 Truncate、禁止保留无降级路径的锁死 protected 向量槽",
+      "capability": "factstore-and-search-purity",
+      "leaves": [
+        {
+          "id": "01.101",
+          "goal": "禁止 memory/ledger 对已封存 history.log 执行 truncateTail（短尾或零帧一律报 ErrArchiveCorrupt），收紧 active.log 半帧截断仅限真实文件尾残，为 ReadSlice 补齐所属帧 CRC32C 与 PayloadSHA256 校验，并为冷休眠 Scope 帧头索引增加有界驻留淘汰",
+          "symptom_ids": [
+            "S2"
+          ],
+          "depends_on": [],
+          "touches": [
+            "memory/ledger"
+          ],
+          "verify": "go test ./memory/ledger -run '^(TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum|TestFactStoreRefusesTruncatedHistoryAndCorruptSliceBody)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum"
+            ],
+            "neg": [
+              "TestFactStoreRefusesTruncatedHistoryAndCorruptSliceBody"
+            ],
+            "consumer": "memory/ledger/factstore.go#ReadSlice"
+          },
+          "closure": {
+            "entry_file": "memory/ledger/factstore.go",
+            "entry_symbol": "ReadSlice",
+            "e2e_anchor": "TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum",
+            "failure_anchor": "TestFactStoreRefusesTruncatedHistoryAndCorruptSliceBody",
+            "post_disk": "history.log 与中部损坏的 active.log 零字节截断，磁盘原始帧完整保留供取证",
+            "post_memory": "损坏帧读取立即返回具名 ErrArchiveCorrupt，冷休眠 Scope 索引超界时安全卸载不泄漏",
+            "post_retry": "对完好 Scope 或卸载后的冷 Scope 再次执行 ReadSlice 与 Scan 按需无损重建帧头索引并返回一致字节",
+            "recovery_anchor": "TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum",
+            "derived": "scoped_frame_header_index"
+          }
+        },
+        {
+          "id": "01.102",
+          "goal": "将 memory/search 向量缓存升级为支持冷 protected 条目降级回 probation 的双段有界 SLRU（消除工作集切换后 99.9% 容量僵死与前端候选饿死），使双腿 TopK 随翻页窗口 offset+limit 动态扩展，并钳制 StoreSearcher.page 与 memory/replay 预算乘法的整数溢出",
+          "symptom_ids": [
+            "S2"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.101"
+          ],
+          "touches": [
+            "memory/search",
+            "memory/replay"
+          ],
+          "verify": "go test ./memory/search ./memory/replay -run '^(TestStoreSearcherVectorCacheDemotesColdProtectedOnWorkingSetShift|TestStoreSearcherAndReplayBudgetClampOverflowCleanly)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestStoreSearcherVectorCacheDemotesColdProtectedOnWorkingSetShift"
+            ],
+            "neg": [
+              "TestStoreSearcherAndReplayBudgetClampOverflowCleanly"
+            ],
+            "consumer": "memory/search/store_searcher.go#Search"
+          },
+          "closure": {
+            "entry_file": "memory/search/store_searcher.go",
+            "entry_symbol": "Search",
+            "e2e_anchor": "TestStoreSearcherVectorCacheDemotesColdProtectedOnWorkingSetShift",
+            "failure_anchor": "TestStoreSearcherAndReplayBudgetClampOverflowCleanly",
+            "post_disk": "纯内存检索与重放预算计算零磁盘改动，底层单层事实账本只读",
+            "post_memory": "缓存总条目严格受限于 maxEntries 且新工作集热向量正常晋升驱逐冷旧向量，极大分页或预算参数不触发负长度 slice panic",
+            "post_retry": "相同查询与游标重跑返回确定性稳定排序分页结果",
+            "recovery_anchor": "TestStoreSearcherVectorCacheDemotesColdProtectedOnWorkingSetShift",
+            "derived": "scan_resistant_vector_cache"
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-checkpoint-fence-and-approval-scope",
+      "milestone": "M2: 检查点提交-快照原子写围栏、冷启动帧头优先恢复与审批单作用域闭合",
+      "responsibility": "闭合 runtime/checkpoint 在线事实提交折叠与快照切口的原子互斥围栏并实现先 HeadersOnly 读帧头、仅按需读尾部未快照业务正文的两阶段冷启动恢复；将 runtime/task/approval 持久化事实与检查点快照统一对齐至单作用域并支持前置治理待审标记幂等建单",
+      "depends_on": [
+        "01-factstore-and-search-purity#01.101"
+      ],
+      "interface": "runtime/checkpoint.Consumer / Consumer.CheckpointScope / Consumer.RestoreScope / runtime/task/approval.ApprovalManager",
+      "forbidden": "禁止保留未接线的死锁 Fence 孤岛或失真注释、禁止 RestoreScope 无条件全扫已快照覆盖的历史大正文、禁止会话审批单跨 Framework 与 Session 双作用域分裂存储",
+      "capability": "checkpoint-fence-and-approval-scope",
+      "leaves": [
+        {
+          "id": "02.201",
+          "goal": "在 runtime/checkpoint.Consumer 建立提交折叠（Append+ApplyFact）与快照切口（CheckpointScope）的原子读写围栏（清理未接线死代码并修正伪断言注释），并将 RestoreScope 改造为先 HeadersOnly 扫帧头与读取 checkpoint 帧、仅对 Seq > minCutSeq 尾部业务帧读取正文重放的两阶段按需恢复",
+          "symptom_ids": [
+            "S2"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.101"
+          ],
+          "touches": [
+            "runtime/checkpoint"
+          ],
+          "verify": "go test ./runtime/checkpoint -run '^(TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore|TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore"
+            ],
+            "neg": [
+              "TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead"
+            ],
+            "consumer": "runtime/checkpoint/quiet.go#CheckpointScope"
+          },
+          "closure": {
+            "entry_file": "runtime/checkpoint/quiet.go",
+            "entry_symbol": "CheckpointScope",
+            "e2e_anchor": "TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore",
+            "failure_anchor": "TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead",
+            "post_disk": "快照失败或空/损坏切片在落盘前整单拒绝，已落盘 checkpoint 的 CutSeq 与切片状态严格原子一致",
+            "post_memory": "各 (consumer, scope) 水位与消费者内存态零跨协程撕裂，损坏 checkpoint 恢复立即报错中止",
+            "post_retry": "重启或再次调用 RestoreScope 时休眠已覆盖会话零业务正文读取并幂等恢复至精确切口",
+            "recovery_anchor": "TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore",
+            "derived": "consumer_scope_watermarks"
+          }
+        },
+        {
+          "id": "02.202",
+          "goal": "将 ApprovalManager 具备完整会话地址的审批请求与 Decide 裁决事实统一落盘并快照于 durable.Session(addr) 单一作用域（仅无会话请求归 Framework），消除重启后旧会话快照覆盖新裁决的逆转复活缺陷，并在 PreCall 消费前置治理待审元数据幂等建单返回带 ref 的 VerdictHold",
+          "symptom_ids": [
+            "S4"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.101"
+          ],
+          "touches": [
+            "runtime/task/approval"
+          ],
+          "verify": "go test ./runtime/task/approval -run '^(TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting|TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting"
+            ],
+            "neg": [
+              "TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision"
+            ],
+            "consumer": "runtime/task/approval/approval.go#NewApprovalManager"
+          },
+          "closure": {
+            "entry_file": "runtime/task/approval/approval.go",
+            "entry_symbol": "NewApprovalManager",
+            "e2e_anchor": "TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting",
+            "failure_anchor": "TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision",
+            "post_disk": "审批待批与批准/拒绝裁决事实同落所属会话单层日志，非法快照恢复不污染持久帧",
+            "post_memory": "Restore 仅替换对应作用域账本且尾部裁决事实按同一作用域 Seq 顺序前滚，绝不复活已拒绝/已批准请求",
+            "post_retry": "同一工具与参数摘要在待审期间重入 PreCall 幂等复用同一审批单号，获批后放行消费",
+            "recovery_anchor": "TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting",
+            "derived": "scoped_approval_book"
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-three-hooks-modules-and-zero-compat-config",
+      "milestone": "M3: 三挂点模块真闭环（governance hold 协同、meditation 可重放点火、rl 纯三挂点采集与模块自报诊断）",
+      "responsibility": "在 api/plugin 增设轻量可选模块诊断与运行时宿主回调端口；打通 governance action: hold 与 approval 的协同建单（无审批器时 fail-closed）；在 meditation.Module 内闭环驱动 Reflection 循环并将放电/水位推进落为链上可重放事实；使 rl.Module 完全经三挂点自包含采集轨迹并自报诊断",
+      "depends_on": [
+        "01-factstore-and-search-purity#01.101",
+        "02-checkpoint-fence-and-approval-scope#02.201",
+        "02-checkpoint-fence-and-approval-scope#02.202",
+        "04-isomorphic-agent-and-subagent-endpoint#04.401",
+        "04-isomorphic-agent-and-subagent-endpoint#04.402"
+      ],
+      "interface": "api/plugin.Module / api/plugin.Flow / features/evolution/governance.NewModule / features/evolution/meditation.NewModule / features/rl.Module",
+      "forbidden": "禁止在 governance 中硬引用 ApprovalManager 具体指针、禁止 meditation 仅内存放电导致崩溃重放重复反思、禁止 rl 模块继续依赖 Loop.SetCapture 内核专口",
+      "capability": "three-hooks-modules-and-zero-compat",
+      "leaves": [
+        {
+          "id": "03.301",
+          "goal": "在 api/plugin 确立模块可选自报诊断读数契约（Bundle.Diagnostics / Flow.Diagnostics）与 ModuleEnv 标准运行时注入端口，修复 governance.Policy 命中 action: hold 时通过 CallPayload 待审元数据委托后序 approval 统一建单（并在 Flow 调用链尾对未被审批器消费建单的待审委托统一执行 fail-closed VerdictDeny 转换），并为 telemetry 模块接入自报诊断读数",
+          "symptom_ids": [
+            "S3",
+            "S4"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.101",
+            "02-checkpoint-fence-and-approval-scope#02.201",
+            "02-checkpoint-fence-and-approval-scope#02.202",
+            "04-isomorphic-agent-and-subagent-endpoint#04.401",
+            "04-isomorphic-agent-and-subagent-endpoint#04.402"
+          ],
+          "touches": [
+            "api/plugin",
+            "features/evolution/governance",
+            "features/telemetry"
+          ],
+          "verify": "go test ./api/plugin ./features/evolution/governance ./features/telemetry -run '^(TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics|TestGovernanceHoldFailsClosedWhenNoApproverMounted)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics"
+            ],
+            "neg": [
+              "TestGovernanceHoldFailsClosedWhenNoApproverMounted"
+            ],
+            "consumer": "features/evolution/governance/policy.go#NewPolicy"
+          },
+          "closure": {
+            "entry_file": "features/evolution/governance/policy.go",
+            "entry_symbol": "NewPolicy",
+            "e2e_anchor": "TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics",
+            "failure_anchor": "TestGovernanceHoldFailsClosedWhenNoApproverMounted",
+            "post_disk": "挂载 approval 时 hold 规则真实落盘待审请求，未挂载 approval 时 fail-closed 阻断且零脏工具副作用",
+            "post_memory": "治理审计记录与审批账本单号一一对应，无悬空无单 VerdictHold",
+            "post_retry": "审批员批准对应单号后重提调用正常通过治理与审批双钩子放行",
+            "recovery_anchor": "TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics",
+            "derived": "-"
+          }
+        },
+        {
+          "id": "03.302",
+          "goal": "在 features/evolution/meditation.Module.Build 中经 ModuleEnv 完整接线并启动 Reflection 状态机（确保首次 tick 在 RestoreAll 水位恢复与 Loop 就绪后方才求值点火，清理未同步空壳状态字段，将放电与水位推进作为链上可重放事实写入并折叠以防崩溃重复反思，同时自报冥想诊断读数），并将 features/rl.Module 及包内测试改造为纯三挂点（RequestHook + FactObserver + Bundle.Close + 自报诊断）自包含轨迹采集（暂留 CaptureAdapter/CaptureMetaKey 声明供未重装 assembly 过渡编译，由 05.501 级联物理删除）",
+          "symptom_ids": [
+            "S1",
+            "S3"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.101",
+            "02-checkpoint-fence-and-approval-scope#02.201",
+            "02-checkpoint-fence-and-approval-scope#02.202",
+            "03-three-hooks-modules-and-zero-compat-config#03.301",
+            "04-isomorphic-agent-and-subagent-endpoint#04.401",
+            "04-isomorphic-agent-and-subagent-endpoint#04.402"
+          ],
+          "touches": [
+            "features/evolution/meditation",
+            "features/rl"
+          ],
+          "verify": "go test ./features/evolution/meditation ./features/rl -run '^(TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks|TestMeditationAndRLModulesRefuseInvalidParamsAndCorruptWatermark)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks"
+            ],
+            "neg": [
+              "TestMeditationAndRLModulesRefuseInvalidParamsAndCorruptWatermark"
+            ],
+            "consumer": "features/evolution/meditation/module.go#NewModule"
+          },
+          "closure": {
+            "entry_file": "features/evolution/meditation/module.go",
+            "entry_symbol": "NewModule",
+            "e2e_anchor": "TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks",
+            "failure_anchor": "TestMeditationAndRLModulesRefuseInvalidParamsAndCorruptWatermark",
+            "post_disk": "冥想激活与放电水位事实经标准提交口 fsync 落链，rl 轨迹快照与观察记录在模块自身目录完整落盘并在 Bundle.Close 唯一封口",
+            "post_memory": "损坏冥想快照保持 Fail-Closed 毒化门禁拒绝错误点火，Bundle.Close 干净停止后台协调器",
+            "post_retry": "崩溃重启后无需依赖停机快照即可从链上放电水位事实重放恢复精确能量与 Watermark，不重复反思旧事实",
+            "recovery_anchor": "TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks",
+            "derived": "-"
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-isomorphic-agent-and-subagent-endpoint",
+      "milestone": "M4: 主/子 Agent 100% 同构执行核与未接线 subagent 多轮续接孤岛物理剪除",
+      "responsibility": "修复 runtime/agent.Loop 在动态/声明式子 Agent 上的 Flow 治理继承、全事实单次规范事件体 FactObserver 观测、尾部动态 RoleSystem 组装、Loop.observed 有界窗口与有界停机排空；物理剪除 tool/subagent 中未接线的多轮 continuation 续接表与独立 capture 封口孤岛，并修复 assembly 工具装配对声明式子 Agent exec/mcp_* 工具的静默剥离与提示词吞错",
+      "depends_on": [
+        "01-factstore-and-search-purity#01.101",
+        "01-factstore-and-search-purity#01.102",
+        "02-checkpoint-fence-and-approval-scope#02.201",
+        "02-checkpoint-fence-and-approval-scope#02.202"
+      ],
+      "interface": "runtime/agent.NewLoop / runtime/agent.NewDelegator / tool/subagent.NewTool / tool/subagent.NewTarget",
+      "forbidden": "禁止保留未接线的 continuationTable 或 subagent 独立轨迹封口包装器、禁止在 assemblyOf 中剥离目标子 Agent 显式声明的 exec 或 mcp_* 工具、禁止动态子 Agent 因空 Flow 跳过治理或跳过 FactObserver",
+      "capability": "isomorphic-agent-and-subagent-endpoint",
+      "leaves": [
+        {
+          "id": "04.401",
+          "goal": "在 runtime/agent.Loop 与 Delegator 中打通实例级绑定 Flow 的治理继承与 observeOnce 动态/声明式子 Agent 全事实单次观测，将 factObservationOf 载荷统一为与 runtime/compress DecodeEventBody 兼容的规范事件体并为 Loop.observed 设界，支持子 Agent 共享尾部动态 RoleSystem 提示词组装，且完善 StopResidentsWithin(deadline) 有界排空与超时收束",
+          "symptom_ids": [
+            "S1",
+            "S2"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.101",
+            "01-factstore-and-search-purity#01.102",
+            "02-checkpoint-fence-and-approval-scope#02.201",
+            "02-checkpoint-fence-and-approval-scope#02.202"
+          ],
+          "touches": [
+            "runtime/agent",
+            "runtime/compress"
+          ],
+          "verify": "go test ./runtime/agent ./runtime/compress -run '^(TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded|TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded"
+            ],
+            "neg": [
+              "TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel"
+            ],
+            "consumer": "runtime/agent/loop.go#NewLoop"
+          },
+          "closure": {
+            "entry_file": "runtime/agent/loop.go",
+            "entry_symbol": "NewLoop",
+            "e2e_anchor": "TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded",
+            "failure_anchor": "TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel",
+            "post_disk": "主/子 Agent 提交的输入、工具结果、压缩与输出事实均一致落盘，无悬挂半截段",
+            "post_memory": "Loop.observed 滑动窗口严格有界，compress 观察器零 ErrEventBody 记录损失，超时阻塞流不锁死停机调用方",
+            "post_retry": "排空后重启或再次委派子 Agent 按同一实例级 Flow 与尾部动态系统提示词确定性执行",
+            "recovery_anchor": "TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded",
+            "derived": "-"
+          }
+        },
+        {
+          "id": "04.402",
+          "goal": "物理删除 tool/subagent/continuation.go、continuation_test.go、capture.go 与 capture_test.go（收敛 subagent.NewTool 为无死返回值的纯粹单轮委派，消除 Builder.Bind 空 Flow 遮蔽并将委派执行纳入受控生命周期），同时修复 assembly/tools.go 完整保留声明式子 Agent 的 exec/mcp_call/mcp_discover 工具面、绑定同构 PromptSource 并拒绝静默吞掉缺失提示词文件错误",
+          "symptom_ids": [
+            "S1",
+            "S2"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.101",
+            "01-factstore-and-search-purity#01.102",
+            "02-checkpoint-fence-and-approval-scope#02.201",
+            "02-checkpoint-fence-and-approval-scope#02.202",
+            "04-isomorphic-agent-and-subagent-endpoint#04.401"
+          ],
+          "touches": [
+            "tool/subagent",
+            "assembly/tools.go",
+            "assembly/subagent_tools_endpoint_test.go"
+          ],
+          "verify": "go test ./tool/subagent ./assembly -run '^(TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands|TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands"
+            ],
+            "neg": [
+              "TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure"
+            ],
+            "consumer": "tool/subagent/tool.go#NewTool"
+          },
+          "closure": {
+            "entry_file": "tool/subagent/tool.go",
+            "entry_symbol": "NewTool",
+            "e2e_anchor": "TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands",
+            "failure_anchor": "TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure",
+            "post_disk": "结算失败如实向父回合上报错误回执，停机关闭后无脱离管控的后台子 Agent 悬挂写盘",
+            "post_memory": "包内零孤立续接表驻留，未显式覆盖 Flow 时自动透传继承父/目标治理管线",
+            "post_retry": "修复缺失提示词或重试单轮委派可按完整声明工具面正常执行并落盘结果",
+            "recovery_anchor": "TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands",
+            "derived": "-"
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-zero-compat-assembly-and-host-closure",
+      "milestone": "M5: 零兼容配置去糖、零特判静态组合根、有界真排空 Close 与双宿主/守卫封顶",
+      "responsibility": "清零 api/config 与 assembly 旧特性专属配置节兼容糖、Loop.SetCapture 内核录制专口、组合根具体插件指针强转及 DiagnosticReport 特性专属槽位；收口 Run.Close 真排空、同步任务通知回流、SetDeliveryPending 接线与全活跃作用域检查点；将 golden/runtime 守卫表例外全部清零并迁移 examples/wechat-bot 双 YAML 与架构文档至终态",
+      "depends_on": [
+        "01-factstore-and-search-purity#01.102",
+        "02-checkpoint-fence-and-approval-scope#02.201",
+        "02-checkpoint-fence-and-approval-scope#02.202",
+        "03-three-hooks-modules-and-zero-compat-config#03.301",
+        "03-three-hooks-modules-and-zero-compat-config#03.302",
+        "04-isomorphic-agent-and-subagent-endpoint#04.401",
+        "04-isomorphic-agent-and-subagent-endpoint#04.402"
+      ],
+      "interface": "api/config.DecodeStrict / assembly.Boot / assembly.Assemble / (*assembly.Run).Diagnostics / (*assembly.Run).Close / cli.Main",
+      "forbidden": "禁止在 api/config 或 host_document.go 保留任何特性专属配置节语法糖、禁止在 assembly 保留任何具体插件类型断言或特定特性诊断结构体、禁止 Run.Close 在 StopResidentsWithin 后调用强制无界 Stop()",
+      "capability": "zero-compat-assembly-and-host-closure",
+      "leaves": [
+        {
+          "id": "05.501",
+          "goal": "物理移除 api/config.MeditationSpec/TelemetrySpec 及 assembly/host_document.go 全部旧特性专属配置节兼容糖，移除 runtime/agent.Capture 接口与 Loop.SetCapture 专口（同步清理 examples/contract/runtime_agent/Capture_example.go 契约样例与 golden/runtime/durable_truth.json 的 assembly.trajectory-capture 条目）、assembly 对 rl 的预扫描（级联物理删除 features/rl 中零引用的 CaptureAdapter/CaptureMetaKey 过渡桥）与 *delivery.Consumer 具象强转，将 DiagnosticReport 特性字段泛化为通用 Modules 读数映射并在 combineFlows 中合并 Diagnostics 与链尾待审守卫（同步 cli 与关联集成测试断言，严禁修改签字锁定的 endpoint_closure_symptom_test.go），确保 RestoreAll 与 Loop 就绪后激活模块运行钩子，并收口 Run.Close 有界真排空、提交围栏接线、SetDeliveryPending 接线、deliverTaskNotice 回流确认、Run.events 有界缓存及 Framework/全受触碰会话停机检查点",
+          "symptom_ids": [
+            "S1",
+            "S2",
+            "S3",
+            "S4"
+          ],
+          "depends_on": [
+            "01-factstore-and-search-purity#01.102",
+            "02-checkpoint-fence-and-approval-scope#02.201",
+            "02-checkpoint-fence-and-approval-scope#02.202",
+            "03-three-hooks-modules-and-zero-compat-config#03.301",
+            "03-three-hooks-modules-and-zero-compat-config#03.302",
+            "04-isomorphic-agent-and-subagent-endpoint#04.401",
+            "04-isomorphic-agent-and-subagent-endpoint#04.402"
+          ],
+          "touches": [
+            "api/config",
+            "features/rl",
+            "runtime/agent",
+            "assembly",
+            "cli",
+            "examples/contract/runtime_agent",
+            "golden/runtime/durable_truth.json",
+            "tests/integration"
+          ],
+          "verify": "go test ./api/config ./assembly ./cli -run '^(TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose|TestHostBootRefusesRemovedFeatureSectionsBeforeWorkspaceCreation)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose"
+            ],
+            "neg": [
+              "TestHostBootRefusesRemovedFeatureSectionsBeforeWorkspaceCreation"
+            ],
+            "consumer": "assembly/host.go#Boot"
+          },
+          "closure": {
+            "entry_file": "assembly/host.go",
+            "entry_symbol": "Boot",
+            "e2e_anchor": "TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose",
+            "failure_anchor": "TestHostBootRefusesRemovedFeatureSectionsBeforeWorkspaceCreation",
+            "post_disk": "含旧特性专属节的配置在创建任何工作目录前即拒绝；正常 Close 原子落盘 Framework 与全部受触碰会话检查点并释放根写锁",
+            "post_memory": "Run.events 有界不泄漏，Close 在 deadline 内不提前腰斩在途请求且超时不永久阻塞",
+            "post_retry": "排空停机后以标准 plugins 配置重启 Boot 可零丢账恢复全部消费者与模块状态",
+            "recovery_anchor": "TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose",
+            "derived": "-"
+          }
+        },
+        {
+          "id": "05.502",
+          "goal": "收紧 golden/runtime/architecture.json（将 tool/subagent→features/rl 与 features/evolution/governance→runtime/task/approval 由 allow 移入 forbidden 并清理残留 Builder.Capture 描述），清零 golden/runtime/schema_allowlist.json 的 meditation 例外并复核 durable_truth.json 零陈旧条目，修复 golden/runtime/scenarios.json 全部 4 条悬空测试锚并补强验收加载器的锚点符号存在性校验，同步收紧 scripts/gates/*，将 examples/wechat-bot/tagent.yaml、tagent.rl.yaml 及包内测试内联旧 storage 配置节迁移至纯 plugins 标准挂载，更新 docs/adr/0009-feature-endpoint-and-pure-three-hooks.md、docs/ARCHITECTURE.md 与 docs/LINT_AND_CI.md，打通全部 4 条首日直译症状总锚由红转绿",
+          "symptom_ids": [
+            "S1",
+            "S2",
+            "S3",
+            "S4"
+          ],
+          "depends_on": [
+            "05-zero-compat-assembly-and-host-closure#05.501"
+          ],
+          "touches": [
+            "assembly/endpoint_gates_test.go",
+            "tests/integration/acceptance",
+            "golden/runtime",
+            "scripts/gates",
+            "examples/wechat-bot",
+            "examples/cli-host",
+            "docs",
+            "README.md"
+          ],
+          "verify": "go test ./tests/integration/host ./assembly -run '^(TestSymptomSubagentIsomorphicToolsAndObservation|TestSymptomCheckpointAtomicCutAndApprovalNoResurrection|TestSymptomThreeHooksHoldTicketAndZeroCompatAssembly|TestSymptomGracefulCloseDrainsWithoutAbortingOrHanging|TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid|TestEndpointGuardsRejectDanglingScenarioAnchorAndLegacySchemaException)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestSymptomSubagentIsomorphicToolsAndObservation",
+              "TestSymptomCheckpointAtomicCutAndApprovalNoResurrection",
+              "TestSymptomThreeHooksHoldTicketAndZeroCompatAssembly",
+              "TestSymptomGracefulCloseDrainsWithoutAbortingOrHanging",
+              "TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid"
+            ],
+            "neg": [
+              "TestEndpointGuardsRejectDanglingScenarioAnchorAndLegacySchemaException"
+            ],
+            "consumer": "assembly/run.go#Assemble"
+          },
+          "closure": {
+            "entry_file": "assembly/run.go",
+            "entry_symbol": "Assemble",
+            "e2e_anchor": "TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid",
+            "failure_anchor": "TestEndpointGuardsRejectDanglingScenarioAnchorAndLegacySchemaException",
+            "post_disk": "四大架构守卫注册表零例外且 examples/wechat-bot 双 YAML 严格满足纯 plugins 零兼容 schema，不触碰任何 .wechat-config/data 目录",
+            "post_memory": "验收加载器遇悬空 anchor_tests 立即报错阻断空绿，三模块编译与竞态零告警",
+            "post_retry": "重复执行 lint.sh、race_check.sh 与首日症状总锚幂等全绿",
+            "recovery_anchor": "TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid",
+            "derived": "-"
+          }
+        }
+      ]
+    }
+  ],
+  "f_gates": {
+    "allowed_roots": [
+      "README.md",
+      "api",
+      "assembly",
+      "cli",
+      "docs",
+      "examples",
+      "features",
+      "golden",
+      "memory",
+      "openspec",
+      "runtime",
+      "scripts",
+      "tests",
+      "tool"
+    ]
+  }
+}

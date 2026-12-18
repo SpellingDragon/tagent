@@ -1,0 +1,11 @@
+--- a/runtime/checkpoint/quiet.go
++++ b/runtime/checkpoint/quiet.go
+@@ -531,7 +531,7 @@
+ 	unlock := c.lockScope(scope)
+ 	defer unlock()
+ 
+-	headers, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
++	headers, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: false})
+ 	if err != nil {
+ 		return fmt.Errorf("checkpoint: scan scope %s for restore: %w", scope, err)
+ 	}

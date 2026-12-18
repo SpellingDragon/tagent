@@ -1,0 +1,10 @@
+--- a/runtime/task/approval/approval.go
++++ b/runtime/task/approval/approval.go
+@@ -465,6 +465,7 @@
+ 	if err != nil {
+ 		return err
+ 	}
++	scope = durable.Framework()
+ 	body, err := encodeRequest(req)
+ 	if err != nil {
+ 		return err

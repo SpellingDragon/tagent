@@ -178,19 +178,8 @@ func anchorVerifyASTCleanliness(t *testing.T) {
 	})
 }
 
-func anchorVerifyGenericDiagnosticsAndCrossLayerHold(t *testing.T, ctx context.Context) {
+func anchorPrepareGenericDiagnosticsAndCrossLayerHoldFixture(t *testing.T) (string, *approval.ApprovalManager, *anchorSender) {
 	t.Helper()
-	reportType := reflect.TypeOf(DiagnosticReport{})
-	for _, removed := range []string{"Reflection", "Training", "Telemetry"} {
-		if _, exists := reportType.FieldByName(removed); exists {
-			t.Errorf("DiagnosticReport still exposes feature-specific field %s", removed)
-		}
-	}
-	modulesField, hasModules := reportType.FieldByName("Modules")
-	if !hasModules || modulesField.Type != reflect.TypeOf(map[string]any{}) {
-		t.Errorf("DiagnosticReport missing generic Modules map[string]any field")
-	}
-
 	root := t.TempDir()
 	storeDir := filepath.Join(root, "store")
 	rlDir := filepath.Join(root, "rl")
@@ -268,14 +257,22 @@ agents:
 	if err := os.WriteFile(cfgPath, []byte(doc), 0o644); err != nil {
 		t.Fatalf("write tagent.yaml: %v", err)
 	}
-
 	approvals := approval.NewApprovalManager("", time.Hour)
-	sender := &anchorSender{}
-	host, err := Boot(cfgPath, WithApprovals(approvals), WithSender(sender))
-	if err != nil {
-		t.Fatalf("Boot standard plugins host failed: %v", err)
+	return cfgPath, approvals, &anchorSender{}
+}
+
+func anchorVerifyGenericDiagnosticsAndCrossLayerHold(t *testing.T, ctx context.Context, host *Host, approvals *approval.ApprovalManager) {
+	t.Helper()
+	reportType := reflect.TypeOf(DiagnosticReport{})
+	for _, removed := range []string{"Reflection", "Training", "Telemetry"} {
+		if _, exists := reportType.FieldByName(removed); exists {
+			t.Errorf("DiagnosticReport still exposes feature-specific field %s", removed)
+		}
 	}
-	t.Cleanup(func() { _ = host.Close(context.Background()) })
+	modulesField, hasModules := reportType.FieldByName("Modules")
+	if !hasModules || modulesField.Type != reflect.TypeOf(map[string]any{}) {
+		t.Errorf("DiagnosticReport missing generic Modules map[string]any field")
+	}
 
 	addr := event.Address{AgentID: "main", SessionID: "session-c9"}
 	turn, err := host.Invoke(ctx, InvokeRequest{
@@ -561,7 +558,13 @@ func TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose(t *testing.T) 
 	defer cancel()
 
 	anchorVerifyASTCleanliness(t)
-	anchorVerifyGenericDiagnosticsAndCrossLayerHold(t, ctx)
+	cfgPath, approvals, sender := anchorPrepareGenericDiagnosticsAndCrossLayerHoldFixture(t)
+	host, err := Boot(cfgPath, WithApprovals(approvals), WithSender(sender))
+	if err != nil {
+		t.Fatalf("Boot standard plugins host failed: %v", err)
+	}
+	t.Cleanup(func() { _ = host.Close(context.Background()) })
+	anchorVerifyGenericDiagnosticsAndCrossLayerHold(t, ctx, host, approvals)
 	anchorVerifyGracefulDrainAndRestart(t, ctx)
 	anchorVerifyStuckCloseCut(t, ctx)
 }

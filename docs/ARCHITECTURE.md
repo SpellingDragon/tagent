@@ -1,6 +1,6 @@
 # tagent 架构总览
 
-本文档描述 tagent 在 [ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md) 之后的现行架构：以**启动期静态不可变装配**取代运行期多代热更，并在 [ADR-0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) 三挂点之上确立四大统一度量衡契约。
+本文档描述 tagent 在 [ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md) 与 [ADR-0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) 之后的现行架构：以**启动期静态不可变装配**取代运行期多代热更，在 [ADR-0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) 三挂点之上确立四大统一度量衡契约，并完成五域特性终点收敛与零例外封口。
 
 ## 1. 设计总纲
 
@@ -16,8 +16,8 @@
 
 - **作用域隔离**：每个 `durable.Scope`（`Session(addr)` 或 `Framework()`）独占目录 `sessions/<agent>/<session>/active.log`（及只追加的 `history.log`），不再存在多层段仓、双写镜像或 `kvOriginalStore` 多键套娃。
 - **6 项生产角色**：事实写入与追加、按作用域与前缀范围扫描、按身份精确读取、按顺序号/边界轮转归档、显式 `Sync` 与全局根写锁、以及面向检视/检索的只读读取面。
-- **诚实持久与损坏拒绝**：写入路径全目录树 `fsync`；每条记录带 CRC32C 校验；日志中部出现零帧或损坏帧时拒绝静默截断，返回具名错误 `ErrArchiveCorrupt`。
-- **检索与重折**（`memory/replay`、`memory/search`）：`memory/replay` 按段龄规则执行有界重折（金样钉在 `golden/runtime/fold_plan_golden.json`）；`memory/search.StoreSearcher` 对单层帧日志单遍解码，并维护扫描抗抖动的有界向量缓存。
+- **诚实持久与损坏拒绝**：写入路径全目录树 `fsync`；每条记录带 CRC32C 与 `PayloadSHA256` 校验；`history.log` 禁止任何静默尾截断，`active.log` 严格限定半帧边界，`ReadSlice` 强制整帧校验，损坏必返回具名错误 `ErrArchiveCorrupt`；冷休眠 `Scope` 索引有界驻留。
+- **检索与重折**（`memory/replay`、`memory/search`）：`memory/replay` 按段龄规则执行有界重折（金样钉在 `golden/runtime/fold_plan_golden.json`）；`memory/search.StoreSearcher` 对单层帧日志单遍解码，维护支持冷 `protected` 降级淘汰的双段 SLRU 向量缓存并随翻页扩展双腿 TopK。
 
 ### 2.2 同构三挂点管线与单一 `Verdict`（`api/plugin`）
 
@@ -28,26 +28,26 @@ type PreHook[T any] func(ctx context.Context, in T) (T, Verdict, error)
 type PostHook[T any] func(ctx context.Context, fact T) error
 ```
 
-- **单一 `Verdict`**：`Allow()`、`Hold(reason, rule, ref)`、`Deny(reason, rule)`；`ComposePre` 按注册顺序串联执行，遇到首个 `IsBlocking()` 裁决即短路。
-- **三类核心载荷**：`RequestHook = PreHook[RequestPayload]`（模型请求前）、`CallHook = PreHook[CallPayload]`（工具调用前治理/审批）、`DeliveryHook = PreHook[DeliveryPayload]`（出站交付前）与 `FactObserver = PostHook[FactObservation]`（事实提交后观察）。
-- **统一管线对象**：`api/plugin.Flow`（别名 `Pipeline`）由 `NewFlow(bundles...)` 一次性装配并负责按序 `Close`。
+- **单一 `Verdict`**：`Allow()`、`Hold(reason, rule, ref)`、`Deny(reason, rule)`；`ComposePre` 按注册顺序串联执行，遇到首个 `IsBlocking()` 裁决即短路；前序 `governance` 命中 `hold` 时通过 `CallPayload.Meta` 协议交由后序 `approval` 统一建单（无审批器时 fail-closed 转为 `Deny`），无 `features/evolution/governance -> runtime/task/approval` 依赖边。
+- **三类核心载荷**：`RequestHook = PreHook[RequestPayload]`（模型请求前）、`CallHook = PreHook[CallPayload]`（工具调用前治理/审批）、`DeliveryHook = PreHook[DeliveryPayload]`（出站交付前）与 `FactObserver = PostHook[FactObservation]`（事实提交后单次规范观测）。
+- **统一管线与可选诊断**：`api/plugin.Flow`（别名 `Pipeline`）由 `NewFlow(bundles...)` 一次性装配并负责按序 `Close`；可选模块经 `Bundle.Diagnostics` 自报只读读数并汇总至 `assembly.DiagnosticReport.Modules` 通用映射，组合根零特性硬编码与零具象强转。
 
-### 2.3 二维显式空态恢复协议（`api/plugin`、`runtime/checkpoint`）
+### 2.3 二维显式空态恢复与原子围栏协议（`api/plugin`、`runtime/checkpoint`、`runtime/task/approval`）
 
 `api/plugin.StatefulConsumer` 定义统一有状态消费者接口（`Name`、`Apply`、`Snapshot`、`Restore`），由 `runtime/checkpoint.Consumer`（`runtime/checkpoint/quiet.go`）统一编排：
 
-- **二维水位**：按 `(consumerName, scope)` 独立维护 `WaterMark`，不存在全局一维 `restoredSlices` 误判或内置 `fallbackSlices` 豁免名单。
-- **显式空态**：当某个消费者在作用域内无待办状态时，快照显式记录空态载荷；恢复时整块替换内存态，杜绝重启后“空切片复活旧账”或绕过检查点全量扫描。
-- **静默围栏**：`runtime/checkpoint.Fence` 协调会话级与全局级静默排空，保障检查点落盘与进程关闭时在途事务边界一致。
+- **二维水位与原子写围栏**：按 `(consumerName, scope)` 独立维护 `WaterMark`，不存在全局一维 `restoredSlices` 误判或内置 `fallbackSlices` 豁免名单；同一 `Scope` 内 `FactStore.Append + ApplyFact` 与 `CheckpointScope` 的 `Scan(cut) + Snapshot` 由原子写围栏严格互斥，消除切口撕裂。
+- **帧头优先冷启动与显式空态**：`RestoreScope` 第一阶段仅以 `HeadersOnly` 定位检查点，仅对 `Seq > minCutSeq` 的尾部未快照业务帧读取正文，休眠已快照会话实现零正文读取；零待办以显式空态整块替换；会话级审批事实与快照统一归位 `durable.Session(addr)`，杜绝已拒审批重启复活。
+- **静默围栏与有界排空**：`runtime/checkpoint.Fence` 配合 `Run.Close` / `Host.Close` 在截止时间预算内真排空常驻循环、投递重试与受控子任务，落盘 `Framework` 与全部受触碰会话检查点。
 
 ### 2.4 参数化 `PluginMount` 与 `Module` 注册表（`api/config`、`api/plugin`、`assembly/modules.go`）
 
-- **声明形态**（`api/config/plugin_mount.go`）：在宿主 YAML 的 `plugins:` 列表中以裸名（`- approval`）或参数对象（`- name: compress` + `with: { context_window: 32000 }`）声明，经 `DecodeStrict` 严格校验，任何未知配置键或已移除旧键（如 `reload`、`archive`、`retention_windows`、`config_watch`）在创建任何工作目录前即返回 `config.ErrUnknownConfigKey`。
-- **模块注册表**（`api/plugin/module.go`）：所有内置与外部特性实现 `Module`（`Name()`、`Build(ctx, env, params) (Bundle, error)`）并登记在 `assembly/modules.go` 的单一注册表中；`Registry.BuildAll` 按声明参数构造所有模块并合成为只读 `*plugin.Flow`，任一模块参数非法或构建失败时自动回滚关闭已构建模块。
+- **零兼容声明形态**（`api/config/plugin_mount.go`）：在宿主 YAML 的 `plugins:` 列表中以裸名（`- approval`）或参数对象（`- name: compress` + `with: { context_window: 32000 }`）声明，经 `DecodeStrict` 严格校验，任何未知配置键或已退场专属节（`meditation`、`governance`、`telemetry`、`storage`、`reload`、`archive`、`retention_windows`、`config_watch`）在创建任何工作目录前即返回 `config.ErrUnknownConfigKey`，`golden/runtime/schema_allowlist.json` 全表零例外。
+- **模块注册表**（`api/plugin/module.go`）：所有内置与外部特性实现 `Module`（`Name()`、`Build(ctx, env, params) (Bundle, error)`）并登记在 `assembly/modules.go` 的单一注册表中；`Registry.BuildAll` 按声明参数构造所有模块并合成为只读 `*plugin.Flow`，`meditation` 与 `rl` 均完全经三挂点与标准 `ModuleEnv` 自包含运作，任一模块参数非法或构建失败时自动回滚关闭已构建模块。
 
 ## 3. 同构执行核与工具面（`runtime/agent`、`tool/`）
 
-- **主/子 Agent 同构执行**：`runtime/agent/loop.go` 将 `PreHook[CallPayload]` 治理裁决与 `FailClosed` 工具结果事实落盘内聚在内核 `Loop.dispatch` 中；主 Agent 与经 `tool/subagent` 委派的子 Agent 经过完全一致的治理、审批、落盘与诊断路径，无双份循环实现，也无 `tool/* -> features/*` 反向依赖。
+- **主/子 Agent 纯粹单轮同构执行**：`runtime/agent/loop.go` 将 `PreHook[CallPayload]` 治理裁决、`FailClosed` 工具结果事实落盘、全事实单次规范 `FactObserver` 观测与尾部动态 `RoleSystem` 组装内聚在内核 `Loop` 中；动态与声明式子 Agent 共享完整工具面（含 `exec`/`mcp_call`/`mcp_discover`）与实例级 `Flow` 治理，无 `Loop.SetCapture` 专口、无未接线的多轮 `continuationTable` 孤岛，且 `tool/subagent -> features/rl` 显式禁止。
 - **实例绑定技能账本**：`runtime/state.SkillLedger`（`runtime/state/skills.go`）挂载在不可变 `Bindings` 实例上，通过上下文 `WithSkillLedger` 按会话地址记录已加载技能，彻底消除进程级全局可变映射。
 - **工具包职责**：
   - `tool/exec`：受控命令执行与 `tmux` 异步会话生命周期。
@@ -88,4 +88,5 @@ cli (宿主命令壳) ───────────────────�
 | [0005](adr/0005-reflection-subject-is-the-host-itself.md) | 反思对象是宿主自身 | accepted |
 | [0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) | 三挂点是核心迭代原则 | accepted |
 | [0007](adr/0007-generation-scoped-runtime-plugin-lifecycle.md) | 运行期代际插件生命周期 | **superseded by ADR-0008** |
-| [0008](adr/0008-static-assembly-and-uniform-contracts.md) | 静态装配与统一度量衡契约 | accepted（现行总纲） |
+| [0008](adr/0008-static-assembly-and-uniform-contracts.md) | 静态装配与统一度量衡契约 | accepted |
+| [0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) | 特性终点收敛与纯三挂点闭合 | accepted（现行终态） |

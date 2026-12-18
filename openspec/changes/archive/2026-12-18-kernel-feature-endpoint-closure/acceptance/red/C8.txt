@@ -1,0 +1,42 @@
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/tool/subagent	0.352s [no tests to run]
+=== RUN   TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands
+    subagent_tools_endpoint_test.go:251: tool/subagent/continuation.go still exists (stat err=<nil>), want physically deleted
+    subagent_tools_endpoint_test.go:251: tool/subagent/continuation_test.go still exists (stat err=<nil>), want physically deleted
+    subagent_tools_endpoint_test.go:251: tool/subagent/capture.go still exists (stat err=<nil>), want physically deleted
+    subagent_tools_endpoint_test.go:251: tool/subagent/capture_test.go still exists (stat err=<nil>), want physically deleted
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: builder.go references withCapture
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: builder.go references sealCapture
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: builder_test.go references sealCapture
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: capture.go references withCapture
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: capture_test.go references withCapture
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: continuation.go references Continuations
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: continuation_test.go references Continuations
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: subagent_clean_anchor_test.go references Continuations
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: target.go references continuationTable
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: target.go references Continuations
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: tool.go references continuationTable
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: tool.go references Continuations
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: tool.go references sealCapture
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: tool_test.go references continuationTable
+    subagent_tools_endpoint_test.go:255: tool/subagent carries forbidden island reference: tool_test.go references Continuations
+    subagent_tools_endpoint_test.go:268: Builder.Bind with nil Flow bound 0x562a9b2a4a20, want nil so the target or issuer flow inherits
+2026-12-18T00:46:24+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:46:24+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:46:24+08:00	[34mINFO[0m	agent/delegate.go:844	tagent: delegation settled task=task-b06a84f3b6f0fa2a94d515af2977a81b agent=main status=settled elapsed=1.066ms
+2026-12-18T00:46:24+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:46:24+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:46:24+08:00	[34mINFO[0m	agent/delegate.go:844	tagent: delegation settled task=task-e2be80d341b01e84792e87ab9c2281fc agent=main status=settled elapsed=371µs
+2026-12-18T00:46:24+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:46:24+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:46:24+08:00	[34mINFO[0m	agent/delegate.go:844	tagent: delegation settled task=task-288af7ebcec19ceb12308c5e08b145d6 agent=main status=settled elapsed=1.261ms
+2026-12-18T00:46:24+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    subagent_tools_endpoint_test.go:387: action session chain head = {Key:delegated-action@session-w4#sub:call-action-instruction Type:external_input Timestamp:2026-12-18 00:46:24.583 +0800 CST Meta:map[delegated_part:instruction trigger_source:delegation] Message:{Role:system Content:action prompt guidance ContentParts:[] ToolID: ToolName: ToolCalls:[] ReasoningContent: ReasoningSignature:} Owner:{AgentID:action SessionID:session-w4#sub:call-action} Source:{AgentID:action SessionID:session-w4#sub:call-action} Target:{AgentID:action SessionID:session-w4#sub:call-action} InvocationID: TaskID: InstanceID:instance-c2c3a6906391c54f EpisodeID: DecisionID: AttemptID: CallID: ApprovalID:}, want no leading synthetic system message
+--- FAIL: TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands (0.02s)
+=== RUN   TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure
+    subagent_tools_endpoint_test.go:440: Assemble accepted declared sub-agent with missing prompt file "missing_action_prompt.md", want named refusal
+--- FAIL: TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.321s
+FAIL

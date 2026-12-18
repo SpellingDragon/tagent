@@ -39,7 +39,7 @@
       "scope": "deterministic",
       "anchor_tests": [
         "tests/integration/retention:TestFactStoreRetentionRotationAndWatermarks",
-        "memory/ledger:TestSingleLayerFactStoreZeroLossAndCorruptRefusal"
+        "memory/ledger:TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan"
       ],
       "observations": {
         "single_layer_frame_log": true,
@@ -56,8 +56,8 @@
       "status": "active",
       "scope": "deterministic",
       "anchor_tests": [
-        "assembly:TestNirvanaCoherenceAnchor",
-        "runtime/agent:TestIsomorphicDispatchPreHookAndFailClosed"
+        "assembly:TestNirvanaMinimalKernelUniformContractsAndIsomorphism",
+        "runtime/agent:TestLoopDispatchEnforcesKernelGovernanceSinglePostHookAndTailSystem"
       ],
       "observations": {
         "prehook_blocks_before_call": true,
@@ -75,7 +75,7 @@
       "scope": "deterministic",
       "anchor_tests": [
         "tests/integration/state:TestDurableCommitAndMailboxEstablish",
-        "runtime/checkpoint:TestTwoDimensionalStatefulConsumerRecovery"
+        "runtime/checkpoint:TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState"
       ],
       "observations": {
         "two_dimensional_watermark": true,

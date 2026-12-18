@@ -38,6 +38,33 @@ func (silentTelemetryLogger) Fatalf(string, ...any) {}
 // TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics pins delegated hold tickets and module diagnostics.
 func TestGovernanceHoldDelegatesTicketMintingAndFlowCollectsModuleDiagnostics(t *testing.T) {
 	ctx := context.Background()
+	pol, err := governance.NewPolicy(governance.PolicyConfig{
+		RiskRules: []governance.ToolRiskRule{{
+			Tool:   "deploy_prod",
+			Level:  governance.RiskHigh,
+			Action: "hold",
+			ID:     "gov.deploy.hold",
+			Reason: "prod deploy needs approval",
+		}},
+	})
+	if err != nil || pol.Name() != governance.ModuleName {
+		t.Fatalf("NewPolicy = (%v, %v), want policy named %q", pol, err, governance.ModuleName)
+	}
+	addr := event.Address{AgentID: "agent-policy", SessionID: "sess-policy"}
+	held, verdict, err := pol.PreCall(ctx, plugin.CallPayload{
+		Address:   addr,
+		AgentID:   addr.AgentID,
+		CallID:    "call-policy-hold",
+		ToolName:  "deploy_prod",
+		Arguments: []byte(`{"env":"prod"}`),
+	})
+	if err != nil || verdict.Kind != plugin.VerdictAllow || held.Meta[plugin.MetaHoldRequested] != "true" {
+		t.Fatalf("PreCall(deploy_prod) = (%+v, %+v, %v), want delegated hold allow with %s=true", held, verdict, err, plugin.MetaHoldRequested)
+	}
+	if held.Meta[plugin.MetaHoldReason] != "prod deploy needs approval" || held.Meta[plugin.MetaHoldRule] != "gov.deploy.hold" ||
+		held.Meta[plugin.MetaHoldRisk] != string(governance.RiskHigh) {
+		t.Fatalf("PreCall(deploy_prod) meta = %+v, want delegated hold marker for gov.deploy.hold", held.Meta)
+	}
 	verifySingleLayerHoldAndDiagnostics(t, ctx)
 	verifyCrossLayerCombineFlowsAndDiagnostics(t, ctx)
 	verifyModuleEnvPortsAndPackageBoundaries(t, ctx)

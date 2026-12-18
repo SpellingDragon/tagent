@@ -1,0 +1,9 @@
+=== RUN   TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting
+    approval_scope_anchor_test.go:32: session scope misses pending fact for approval-denied-scope
+--- FAIL: TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting (0.00s)
+=== RUN   TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision
+    approval_scope_anchor_test.go:42: missing requests Restore = <nil>, want named snapshot refusal
+--- FAIL: TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/runtime/task/approval	0.248s
+FAIL

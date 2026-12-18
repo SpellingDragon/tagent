@@ -34,8 +34,8 @@ func TestWechatStaticHostBootsAndDelivers(t *testing.T) {
 		"plugins:\n" +
 		"  - approval\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: journal, root: " + filepath.Join(root, "data") + " }\n" +
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n" +
 		"app:\n" +
 		"  wechat:\n" +
 		"    config_dir: " + filepath.Join(root, "wx") + "\n" +

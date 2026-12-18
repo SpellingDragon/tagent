@@ -1,0 +1,9 @@
+=== RUN   TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore
+    fence_and_restore_anchor_test.go:368: atomic cut verification failed: at seq 10 consumer skew: alpha=[2 3 4 5 6 7 8 9] beta=[1 2 3 4 5 6 7 8 9]
+--- FAIL: TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore (0.00s)
+=== RUN   TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead
+    fence_and_restore_anchor_test.go:611: RestoreScope(anchor-envelope) read 3 business bodies through a full scan, want 0
+--- FAIL: TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/runtime/checkpoint	0.453s
+FAIL

@@ -1,0 +1,13 @@
+--- a/assembly/run.go
++++ b/assembly/run.go
+@@ -647,6 +647,9 @@
+ 		var stopped []string
+ 		if r.loop != nil {
+ 			stopped = r.loop.StopResidentsWithin(deadline)
+ 		}
++		if r.consumers != nil {
++			r.consumers.Stop()
++		}
+ 		if r.retryStop != nil {
+ 			close(r.retryStop)
+ 		}

@@ -26,7 +26,14 @@ const (
 // TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting pins single-scope approval persistence, restart non-resurrection and delegated hold ticket minting.
 func TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting(t *testing.T) {
 	ctx := context.Background()
-	verifySessionScopeApprovalWorkflow(t, ctx)
+	store := ledger.NewMemoryFactStore()
+	now := time.Unix(10100, 0)
+	clock := func() time.Time { return now }
+	mgr := approval.NewApprovalManager("", time.Hour,
+		approval.WithApprovalStore(store),
+		approval.WithApprovalClock(clock),
+	)
+	verifySessionScopeApprovalWorkflow(t, ctx, store, mgr, clock)
 	verifyGovernanceHoldTicketMinting(t, ctx)
 }
 
@@ -39,16 +46,9 @@ func TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision(t *testing.T) {
 	verifyInvalidBoundaryInputs(t, ctx)
 }
 
-func verifySessionScopeApprovalWorkflow(t *testing.T, ctx context.Context) {
+func verifySessionScopeApprovalWorkflow(t *testing.T, ctx context.Context, store durable.FactStore, mgr *approval.ApprovalManager, clock func() time.Time) {
 	t.Helper()
-	store := ledger.NewMemoryFactStore()
-	now := time.Unix(10100, 0)
-	clock := func() time.Time { return now }
 	addr := event.Address{AgentID: "agent-scope", SessionID: "session-scope"}
-	mgr := approval.NewApprovalManager("", time.Hour,
-		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
-	)
 	verifyDecisionSurvivesRestartWithoutResurrection(t, ctx, store, mgr, addr, clock,
 		"approval-denied-scope", "exec_denied_tool", []byte(`{"cmd":"rm"}`), approval.ApprovalDenied)
 	verifyDecisionSurvivesRestartWithoutResurrection(t, ctx, store, mgr, addr, clock,

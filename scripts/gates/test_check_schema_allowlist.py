@@ -27,7 +27,16 @@ agents:
     provider: fixture
     model: fixture
     plugins:
-      - { id: audit }
+      - { name: meditation }
+"""
+
+EXCEPTION_HOST = """provider: fixture
+agents:
+  alpha:
+    provider: fixture
+    model: fixture
+    plugins:
+      - { name: audit }
     meditation:
       enabled: true
 """
@@ -45,7 +54,7 @@ def write(root, rel, text):
 def exception(**overrides):
     entry = {
         "key": "meditation",
-        "reason": "grandfathered host section pending the generic plugins mount",
+        "reason": "temporary reviewed host section under ADR breakthrough protocol",
         "adr": ADR,
         "user_ruling": "fixture ruling",
         "review_by": FUTURE,
@@ -62,7 +71,7 @@ def registry(exceptions=None, generic=None):
         "review_by": FUTURE,
         "reason": "fixture registry",
         "generic_keys": generic or ["provider", "model", "plugins"],
-        "exceptions": [exception()] if exceptions is None else exceptions,
+        "exceptions": [] if exceptions is None else exceptions,
     }
 
 
@@ -120,11 +129,21 @@ def case(name, host=None, data=None, expected_rc=0, contains=(), excludes=()):
 
 
 def main():
-    case("generic sections plus the registered exception pass")
+    case(
+        "zero-exception generic host passes",
+        contains=["exceptions=0", "check_schema_allowlist: ok"],
+    )
+
+    case(
+        "generic sections plus a reviewed exception pass",
+        host=EXCEPTION_HOST,
+        data=registry(exceptions=[exception()]),
+        contains=["exceptions=1", "check_schema_allowlist: ok"],
+    )
 
     bad = CLEAN_HOST.replace(
-        "    plugins:\n      - { id: audit }\n",
-        "    plugins:\n      - { id: audit }\n    fancy_feature:\n      enabled: true\n",
+        "    plugins:\n      - { name: meditation }\n",
+        "    plugins:\n      - { name: meditation }\n    fancy_feature:\n      enabled: true\n",
     )
     case(
         "a new feature-specific section is rejected",
@@ -142,9 +161,10 @@ def main():
 
     case(
         "meditation without a registered exception is rejected",
+        host=EXCEPTION_HOST,
         data=registry(exceptions=[]),
         expected_rc=1,
-        contains=["meditation", "R1"],
+        contains=["meditation", "R1", "no reviewed exception"],
     )
 
     case(
@@ -158,6 +178,7 @@ def main():
     del missing_review["review_by"]
     case(
         "an exception without a review deadline is rejected",
+        host=EXCEPTION_HOST,
         data=registry(exceptions=[missing_review]),
         expected_rc=1,
         contains=["missing review_by"],
@@ -165,6 +186,7 @@ def main():
 
     case(
         "an expired exception review deadline is rejected",
+        host=EXCEPTION_HOST,
         data=registry(exceptions=[exception(review_by="2000-01-01")]),
         expected_rc=1,
         contains=["has passed"],
@@ -172,6 +194,7 @@ def main():
 
     case(
         "an exception without an existing ADR is rejected",
+        host=EXCEPTION_HOST,
         data=registry(exceptions=[exception(adr="docs/adr/missing.md")]),
         expected_rc=1,
         contains=["does not exist"],
@@ -195,7 +218,7 @@ def main():
     case(
         "a generic section must be named in the registry allowlist",
         host=CLEAN_HOST,
-        data=registry(exceptions=[exception()], generic=["provider", "model"]),
+        data=registry(exceptions=[], generic=["provider", "model"]),
         expected_rc=1,
         contains=["plugins", "no reviewed exception"],
     )
@@ -210,7 +233,7 @@ def main():
     case(
         "list-style agents name an unregistered feature section",
         host="agents:\n  - id: alpha\n    model: fixture\n    fancy_feature:\n      enabled: true\n",
-        data=registry(exceptions=[exception()], generic=["provider", "model", "plugins", "id"]),
+        data=registry(exceptions=[], generic=["provider", "model", "plugins", "id"]),
         expected_rc=1,
         contains=["fancy_feature", "R1", "under agents.alpha"],
         excludes=["'id'"],

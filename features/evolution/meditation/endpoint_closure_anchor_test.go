@@ -41,7 +41,8 @@ func TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks(t 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	verifyMeditationModuleReplayableReflection(t, ctx)
+	medMod := meditation.NewModule()
+	verifyMeditationModuleReplayableReflection(t, ctx, medMod)
 	verifyRLModulePureThreeHooksCapture(t, ctx)
 	verifyEndpointClosureImportBoundaries(t)
 }
@@ -282,7 +283,7 @@ func readRLDiagnostics(t *testing.T, ctx context.Context, flow *plugin.Flow) rl.
 	return snap
 }
 
-func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Context) {
+func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Context, medMod *meditation.Module) {
 	t.Helper()
 	root := t.TempDir()
 	promptDir := filepath.Join(root, "prompts")
@@ -305,7 +306,7 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 
 	ready := make(chan struct{})
 	reg := plugin.NewRegistry()
-	if err := reg.Register(meditation.NewModule()); err != nil {
+	if err := reg.Register(medMod); err != nil {
 		t.Fatalf("Register(meditation): %v", err)
 	}
 	mount := []plugin.MountSpec{{

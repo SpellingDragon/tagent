@@ -81,6 +81,43 @@ func TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum(t *testing.T
 	base := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
 	verifySealedHistoryReadSlice(t, ctx, base)
 	verifyColdScopeHeaderIndexResidency(t, ctx, base)
+
+	root := t.TempDir()
+	store, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open corrupt-slice store: %v", err)
+	}
+	addr := event.Address{AgentID: "agent-slice", SessionID: "session-slice"}
+	scope := durable.Session(addr)
+	id := event.EventID("slice-corrupt-1")
+	body := []byte("read-slice-corrupt-body")
+	if err := store.Append(ctx, testFactRecord(scope, id, "agent_output", base, body, "slice")); err != nil {
+		t.Fatalf("append slice fact: %v", err)
+	}
+	whole, total, held, err := store.ReadSlice(ctx, scope, id, 0, int64(len(body)))
+	if err != nil || !held || total != int64(len(body)) || !bytes.Equal(whole, body) {
+		t.Fatalf("ReadSlice(intact) = (%q, %d, %v, %v), want %q", whole, total, held, err, body)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close slice store: %v", err)
+	}
+	activePath := filepath.Join(root, filepath.FromSlash(SessionRangeKey(addr)), activeLogFileName)
+	corrupted := append([]byte(nil), readLedgerLog(t, activePath)...)
+	headerLen := int(binary.LittleEndian.Uint32(corrupted[8:12]))
+	corrupted[factFrameFixedBytes+headerLen] ^= 0xff
+	writeLedgerLog(t, activePath, corrupted)
+	reopened, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("reopen corrupt-slice store: %v", err)
+	}
+	damaged, _, held, err := reopened.ReadSlice(ctx, scope, id, 0, int64(len(body)))
+	if !errors.Is(err, durable.ErrArchiveCorrupt) || held {
+		t.Errorf("ReadSlice(damaged body) = (%q, held=%v, err=%v), want ErrArchiveCorrupt refusal", damaged, held, err)
+	}
+	assertLedgerLogUnchanged(t, activePath, corrupted, "damaged body active.log")
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close corrupt-slice store: %v", err)
+	}
 }
 
 func verifySealedHistoryReadSlice(t *testing.T, ctx context.Context, base time.Time) {

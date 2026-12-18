@@ -3,12 +3,11 @@
 
 R1 schema sections: agent declarations in host YAML may use only the generic
    agent keys. The generic set is not restated here: it is read out of
-   api/config/decode.go's agentKeys, the one place the decoder declares which
-   keys an agent mapping may carry, so a key the decoder accepts is never read
-   as a feature-specific section and this gate can never hold a second copy of
-   that vocabulary. A key that still names a feature section (meditation) is
-   refused here unless the reviewed exception registry of
-   check_schema_allowlist.py allows it.
+   api/config/decode.go's agentKeys and assembly/host_document.go's hostAgent,
+   the sole places the decoders declare which keys an agent mapping may carry,
+   so a key the decoder accepts is never read as a feature-specific section and
+   this gate can never hold a second copy of that vocabulary. Any feature
+   section such as meditation: is absent from those decoders and refused here.
 R2 assembly symbols: declarations shaped resolve<Feature>/validate<Feature>/
    <feature>Port under assembly/ must be listed in the shared R2 baseline,
    golden/runtime/assembly_symbols.json (the same registry read by

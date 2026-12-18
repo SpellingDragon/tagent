@@ -1,0 +1,47 @@
+=== RUN   TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    endpoint_closure_anchor_test.go:719: worker request 0 tail system = "PRE_REQUEST_MARKER:w3-worker", want "WORKER_PROMPT_MARKER_V1\n\nPRE_REQUEST_MARKER:w3-worker"
+    endpoint_closure_anchor_test.go:726: worker request 0 tool order [] misses "blocked_tool"
+    endpoint_closure_anchor_test.go:726: worker request 0 tool order [] misses "echo_tool"
+    endpoint_closure_anchor_test.go:726: worker request 0 tool order [] misses "declared_from_set"
+    endpoint_closure_anchor_test.go:719: worker request 1 tail system = "PRE_REQUEST_MARKER:w3-worker", want "WORKER_PROMPT_MARKER_V1\n\nPRE_REQUEST_MARKER:w3-worker"
+    endpoint_closure_anchor_test.go:726: worker request 1 tool order [] misses "blocked_tool"
+    endpoint_closure_anchor_test.go:726: worker request 1 tool order [] misses "echo_tool"
+    endpoint_closure_anchor_test.go:726: worker request 1 tool order [] misses "declared_from_set"
+    endpoint_closure_anchor_test.go:734: worker tool counts = (blocked 0, echo 0, set 0), want (0, 1, 1)
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    endpoint_closure_anchor_test.go:772: dynamic request 0 tail system = "PRE_REQUEST_MARKER:w3-dynamic", want "DYNAMIC_PROMPT_MARKER_V1\n\nPRE_REQUEST_MARKER:w3-dynamic"
+    endpoint_closure_anchor_test.go:772: dynamic request 1 tail system = "PRE_REQUEST_MARKER:w3-dynamic", want "DYNAMIC_PROMPT_MARKER_V1\n\nPRE_REQUEST_MARKER:w3-dynamic"
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    endpoint_closure_anchor_test.go:877: slow request tail system = "PRE_REQUEST_MARKER:w3-slow", want "SLOW_PROMPT_MARKER_V1\n\nPRE_REQUEST_MARKER:w3-slow"
+    endpoint_closure_anchor_test.go:906: Loop.observed kept 4244 entries after 4224 facts, want at most 4096
+    endpoint_closure_anchor_test.go:909: Loop.observed kept the oldest injected fact outside its window
+    endpoint_closure_anchor_test.go:915: main-loop: fact delegated-w3-main-session#sub:call-dyn-cf5e098c47735cd4 (external_input) observed 0 times, want exactly 1
+    endpoint_closure_anchor_test.go:915: main-loop: fact governance-w3-main-session#sub:call-dyn#c1-decision-w3-main-session#sub:call-dyn#c1-5-w3-call-dyn-blocked (governance) observed 0 times, want exactly 1
+    endpoint_closure_anchor_test.go:915: main-loop: fact tool-result-decision-w3-main-session#sub:call-dyn#c1-5-w3-call-dyn-echo (action_command) observed 0 times, want exactly 1
+    endpoint_closure_anchor_test.go:915: main-loop: fact w3-fact-12 (thinking_plan) observed 0 times, want exactly 1
+    endpoint_closure_anchor_test.go:915: main-loop: fact w3-fact-15 (agent_output) observed 0 times, want exactly 1
+    endpoint_closure_anchor_test.go:915: main-loop: 4238 of 4243 observed bodies are not canonical event bodies (first: fact cmpout-e5d654efcd9e5b7b (compress.product): body carries no top-level "key" field)
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+    endpoint_closure_anchor_test.go:962: restart request 0 tail system = "PRE_REQUEST_MARKER:w3-restart", want "RESTART_PROMPT_MARKER_V1\n\nPRE_REQUEST_MARKER:w3-restart"
+    endpoint_closure_anchor_test.go:968: restart request 0 tool order [] misses the declared tools
+    endpoint_closure_anchor_test.go:962: restart request 1 tail system = "PRE_REQUEST_MARKER:w3-restart", want "RESTART_PROMPT_MARKER_V1\n\nPRE_REQUEST_MARKER:w3-restart"
+    endpoint_closure_anchor_test.go:968: restart request 1 tool order [] misses the declared tools
+    endpoint_closure_anchor_test.go:975: restart tool counts = (blocked 0, echo 0), want (0, 1)
+    endpoint_closure_anchor_test.go:980: restart-loop: 5 of 5 observed bodies are not canonical event bodies (first: fact delegated-w3-main-session#sub:call-restart-d63716ce499efec6 (external_input): body carries no top-level "key" field)
+--- FAIL: TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded (0.15s)
+=== RUN   TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel
+    endpoint_closure_anchor_test.go:1024: decisionHandle returned a bound binding with no Flow, want the static binding flow
+2026-12-18T00:30:41+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=0
+--- FAIL: TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel (0.06s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/runtime/agent	0.635s
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/runtime/compress	0.182s [no tests to run]
+FAIL

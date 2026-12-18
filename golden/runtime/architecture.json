@@ -682,19 +682,19 @@
       "allow": [
         "api/event",
         "api/plugin",
-        "api/durable",
-        "runtime/task/approval"
+        "api/durable"
       ],
       "forbidden": [
         "runtime/agent",
         "runtime/state",
+        "runtime/task/approval",
         "memory",
         "api/model",
         "features/rl",
         "features/telemetry",
         "assembly"
       ],
-      "reason": "治理实现域：Policy/BudgetManager/GoalRegistry/DenialLedger 实现 plugin.Governor，审批交由 task/approval 的窄口，不拥有状态、不依赖执行器（package-zero-debt 终审反转）。"
+      "reason": "治理实现域：Policy/BudgetManager/GoalRegistry/DenialLedger 实现 plugin.CallHook/FactObserver/StatefulConsumer，待审裁决通过 CallPayload.Meta 协议与 plugin.Verdict 正交协同审批模块，不直接依赖 runtime/task/approval、不拥有状态、不依赖执行器。"
     },
     {
       "from": "runtime/task/approval",
@@ -842,10 +842,12 @@
         "runtime/state",
         "runtime/task",
         "memory/embedder",
-        "features/rl",
         "api/plugin"
       ],
-      "reason": "装配器只读声明/状态/事件词汇并把调用交回既有委派面，不向核心包反向依赖；handoff refs 与请求侧共用 memory/replay 的 AssembleBudgetPrefix 预算装配，事实文本按 api/model 的消息面读出（material-flow P3/P6）。; Builder.Capture wraps the worker model with the run capture scope so delegated attempts enter the same trajectory"
+      "forbidden": [
+        "features/rl"
+      ],
+      "reason": "装配器只读声明/状态/事件词汇并把调用交回既有委派面，不向核心包或可选特性反向依赖；handoff refs 与请求侧共用 memory/replay 的 AssembleBudgetPrefix 预算装配，事实文本按 api/model 的消息面读出（material-flow P3/P6）。"
     },
     {
       "from": "tool/recall",

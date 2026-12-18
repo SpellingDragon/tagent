@@ -1,0 +1,12 @@
+=== RUN   TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks
+    endpoint_closure_anchor_test.go:44: meditation injected 0 reflections after Ready closed, want 1
+--- FAIL: TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks (0.57s)
+=== RUN   TestMeditationAndRLModulesRefuseInvalidParamsAndCorruptWatermark
+    endpoint_closure_anchor_test.go:55: meditation State snapshot still carries dead field "deferred": {"version":1,"watermark":"0001-01-01T00:00:00Z","energy":{"charges":0,"window_start":"0001-01-01T00:00:00Z","last_charge_at":"0001-01-01T00:00:00Z","last_source":"","last_lineage":"","last_rule":"","last_active_at":"0001-01-01T00:00:00Z","last_request":false,"charged":[]},"deferred":0,"last_deferred_at":"0001-01-01T00:00:00Z","pending_at":"0001-01-01T00:00:00Z"}
+--- FAIL: TestMeditationAndRLModulesRefuseInvalidParamsAndCorruptWatermark (0.02s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/features/evolution/meditation	1.121s
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/features/rl	0.678s [no tests to run]
+FAIL

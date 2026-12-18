@@ -7,11 +7,11 @@ and the model parameters). A feature-specific section such as 'meditation:' is
 not a generic mount: it is red unless a reviewed exception is registered in
 golden/runtime/schema_allowlist.json.
 
-The existing 'meditation' section is registered once as grandfather debt for the
-landing of this guard; it is not a precedent. Every exception entry must carry
-its reason, the ADR that argued it, the user ruling that approved it, and a
-review deadline. A missing one of those is red (the ADR 0006 breakthrough
-protocol: ADR + user ruling + registry entry, all three or red).
+The repository enforces zero grandfather exceptions in
+golden/runtime/schema_allowlist.json (ADR 0009). Any future exception entry
+must carry its reason, the ADR that argued it, the user ruling that approved
+it, and a review deadline. A missing one of those is red (the ADR 0006
+breakthrough protocol: ADR + user ruling + registry entry, all three or red).
 
 Scope: every YAML/YML document under the repository with a top-level 'agents:'
 block, excluding generated/openspec/vendor trees. The indentation parser is the

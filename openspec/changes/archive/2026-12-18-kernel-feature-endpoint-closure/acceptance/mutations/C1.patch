@@ -1,0 +1,20 @@
+--- a/memory/ledger/factstore.go
++++ b/memory/ledger/factstore.go
+@@ -1304,15 +1304,11 @@
+ 		return nil, totalLen, false, err
+ 	}
+ 	path := filepath.Join(dir, ref.fileKind.fileName())
+-	data, err := readFileRange(path, ref.frameOffset, ref.frameLen)
+-	if err != nil {
+-		return nil, totalLen, false, err
+-	}
+-	record, err := decodeFactFrame(scope, data, ref)
++	body, err := readFileRange(path, ref.bodyOffset+offset, end-offset)
+ 	if err != nil {
+ 		return nil, totalLen, false, err
+ 	}
+-	return record.Body[offset:end], totalLen, true, nil
++	return body, totalLen, true, nil
+ }
+ 
+ // Scan filters the compact frame headers of query.Scope, orders matched

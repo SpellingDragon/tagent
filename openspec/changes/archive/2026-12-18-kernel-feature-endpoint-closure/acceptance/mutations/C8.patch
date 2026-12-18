@@ -1,0 +1,12 @@
+--- a/assembly/tools.go
++++ b/assembly/tools.go
+@@ -650,7 +650,8 @@
+ 			}
+ 			continue
+ 		}
+-		if ref.Name == subagent.CallSubagentRef {
++		switch ref.Name {
++		case subagent.CallSubagentRef, tagentexec.PresetName, "mcp_call", "mcp_discover":
+ 			continue
+ 		}
+ 		definition.Tools = append(definition.Tools, ref.Name)
