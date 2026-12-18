@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
@@ -30,6 +31,166 @@ import (
 
 // eventFormat names the committed event body schema.
 const eventFormat = "tagent.event.v1"
+
+// runEventCacheLimit bounds the in-process event cache so long runs stay memory bounded.
+const runEventCacheLimit = 4096
+
+// lockScope acquires the per-scope commit and checkpoint mutex.
+func (r *Run) lockScope(scope durable.Scope) func() {
+	r.scopeLockMu.Lock()
+	if r.scopeLocks == nil {
+		r.scopeLocks = map[durable.Scope]*sync.Mutex{}
+	}
+	mu, ok := r.scopeLocks[scope]
+	if !ok {
+		mu = &sync.Mutex{}
+		r.scopeLocks[scope] = mu
+	}
+	r.scopeLockMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// moduleEnv builds the standard runtime ports handed to plugin modules at startup.
+func (r *Run) moduleEnv(agentID event.AgentID) plugin.ModuleEnv {
+	return plugin.ModuleEnv{
+		AgentID:     agentID,
+		WorkDir:     r.workDir,
+		PromptDir:   r.promptDir,
+		Lifecycle:   r.ctx,
+		Ready:       r.ready,
+		QueryFacts:  r.queryFactsForModule,
+		ReadFact:    r.CommittedEvent,
+		CommitFact:  r.commitFactForModule,
+		InjectInput: r.injectInputForModule,
+	}
+}
+
+// queryFactsForModule scans committed non-checkpoint facts across tracked session scopes.
+func (r *Run) queryFactsForModule(ctx context.Context, q plugin.FactQuery) ([]plugin.FactReference, error) {
+	if r == nil || r.store == nil {
+		return nil, ErrHostStorageMissing
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var partFilter map[int]bool
+	if len(q.PartitionIDs) > 0 {
+		partFilter = make(map[int]bool, len(q.PartitionIDs))
+		for _, id := range q.PartitionIDs {
+			partFilter[id] = true
+		}
+	}
+	addrs := r.trackedAddresses(ctx)
+	refs := make([]plugin.FactReference, 0)
+	for _, addr := range addrs {
+		partID := memory.PartitionIDFromName(string(addr.AgentID))
+		if len(partFilter) > 0 && !partFilter[partID] {
+			continue
+		}
+		records, err := r.store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(addr)})
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range records {
+			if rec.Header.Type == event.TypeCheckpoint {
+				continue
+			}
+			if !q.StartTime.IsZero() && rec.Header.Timestamp.Before(q.StartTime) {
+				continue
+			}
+			refs = append(refs, plugin.FactReference{
+				ID:          rec.Header.ID,
+				PartitionID: partID,
+				Type:        rec.Header.Type,
+				Timestamp:   rec.Header.Timestamp,
+			})
+		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		if !refs[i].Timestamp.Equal(refs[j].Timestamp) {
+			if q.Descending {
+				return refs[i].Timestamp.After(refs[j].Timestamp)
+			}
+			return refs[i].Timestamp.Before(refs[j].Timestamp)
+		}
+		if q.Descending {
+			return refs[i].ID > refs[j].ID
+		}
+		return refs[i].ID < refs[j].ID
+	})
+	if q.Limit > 0 && len(refs) > q.Limit {
+		refs = refs[:q.Limit]
+	}
+	return refs, nil
+}
+
+// commitFactForModule commits one module-authored fact into its explicit scope.
+func (r *Run) commitFactForModule(ctx context.Context, addr event.Address, evt event.Event) (event.EventID, error) {
+	scope := durable.Framework()
+	if addr.IsComplete() {
+		scope = durable.Session(addr)
+		if evt.Owner == (event.Address{}) {
+			evt.Owner = addr
+		}
+	}
+	return r.commitEvent(ctx, evt, scope)
+}
+
+// injectInputForModule commits an injected input into target and awaits its consumption.
+func (r *Run) injectInputForModule(ctx context.Context, target event.Address, evt event.Event) (plugin.InjectReceipt, error) {
+	if r == nil || r.loop == nil || r.bindings == nil || r.isClosing() {
+		return plugin.InjectReceipt{}, ErrHostClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return plugin.InjectReceipt{}, err
+	}
+	if !target.IsComplete() {
+		return plugin.InjectReceipt{}, ErrHostAddressMissing
+	}
+	if _, err := r.bindings.Get(target.AgentID); err != nil {
+		return plugin.InjectReceipt{}, fmt.Errorf("%w: %q", ErrHostAgentUndeclared, target.AgentID)
+	}
+	if err := r.establish(ctx, target); err != nil {
+		return plugin.InjectReceipt{}, err
+	}
+	evt.Owner = target
+	evt.Source = target
+	evt.Target = target
+	if evt.Type == "" {
+		evt.Type = event.TypeExternalInput
+	}
+	if evt.Timestamp.IsZero() {
+		evt.Timestamp = time.Now().UTC()
+	}
+	if evt.InstanceID == "" {
+		evt.InstanceID = r.instance
+	}
+	if evt.InvocationID == "" {
+		evt.InvocationID = event.InvocationID(fmt.Sprintf("%s#inject-%d", target.SessionID, r.invSeq.Add(1)))
+	}
+	if evt.Key == "" {
+		evt.Key = event.EventID(fmt.Sprintf("input-%s", evt.InvocationID))
+	}
+	key, err := r.commitEvent(ctx, evt, durable.Session(target))
+	if err != nil {
+		return plugin.InjectReceipt{}, err
+	}
+	if r.isClosing() {
+		return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: "host closing"}, nil
+	}
+	consumer := r.loop.WakeAddress(target)
+	if consumer == nil {
+		return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: "host closing"}, nil
+	}
+	if _, err := consumer.WaitAnswer(ctx, []event.EventID{key}); err != nil {
+		if r.isClosing() || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: err.Error()}, nil
+		}
+		return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: err.Error()}, err
+	}
+	return plugin.InjectReceipt{Key: key, Outcome: "consumed", At: time.Now().UTC()}, nil
+}
 
 // delegationProxy forwards the subagent delegation face to the ledger built
 // once the static binding table stands.
@@ -161,7 +322,9 @@ func (r *Run) commitEvent(ctx context.Context, evt event.Event, scope durable.Sc
 		},
 		Body: encoded,
 	}
+	unlock := r.lockScope(scope)
 	if err := r.store.Append(ctx, record); err != nil {
+		unlock()
 		return "", err
 	}
 	if stored, ok, err := r.store.Get(ctx, scope, evt.Key); err == nil && ok {
@@ -169,8 +332,18 @@ func (r *Run) commitEvent(ctx context.Context, evt event.Event, scope durable.Sc
 	}
 	if r.checkpoint != nil {
 		if err := r.checkpoint.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(record)); err != nil {
+			unlock()
 			return "", err
 		}
+	}
+	unlock()
+	if addr, isSession := scope.Address(); isSession && addr.IsComplete() {
+		r.mu.Lock()
+		if r.sites == nil {
+			r.sites = map[event.Address]struct{}{}
+		}
+		r.sites[addr] = struct{}{}
+		r.mu.Unlock()
 	}
 	r.rememberEvent(evt)
 	if evt.Type == event.TypeAgentOutput {
@@ -187,7 +360,7 @@ func mintEventKey(evt event.Event) event.EventID {
 	return event.EventID("evt-" + hex.EncodeToString(sum[:8]))
 }
 
-// rememberEvent records one committed event in the in-process read index.
+// rememberEvent records one committed event in the bounded in-process read index.
 func (r *Run) rememberEvent(evt event.Event) {
 	if evt.Key == "" {
 		return
@@ -196,7 +369,15 @@ func (r *Run) rememberEvent(evt event.Event) {
 	if r.events == nil {
 		r.events = map[event.EventID]event.Event{}
 	}
+	if _, exists := r.events[evt.Key]; !exists {
+		r.eventOrder = append(r.eventOrder, evt.Key)
+	}
 	r.events[evt.Key] = evt
+	for len(r.events) > runEventCacheLimit && len(r.eventOrder) > 0 {
+		oldest := r.eventOrder[0]
+		r.eventOrder = r.eventOrder[1:]
+		delete(r.events, oldest)
+	}
 	r.mu.Unlock()
 }
 
@@ -479,16 +660,13 @@ func (r *Run) deliverTaskNotice(ctx context.Context, env task.Envelope) (task.De
 		})
 	}
 	invocation := r.invocationOfTask(ctx, notice.TaskID)
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		backCtx := context.Background()
-		if err := r.loop.Backflow(invocation, notice); err != nil {
-			_ = r.mailbox.Release(backCtx, seat.Address, seat.Instance, seat.AcceptSeq)
-			return
-		}
-		_ = r.mailbox.Consume(backCtx, seat.Address, seat.Instance, seat.AcceptSeq)
-	}()
+	if err := r.loop.Backflow(invocation, notice); err != nil {
+		_ = r.mailbox.Release(ctx, seat.Address, seat.Instance, seat.AcceptSeq)
+		return task.DeliveryPending, err
+	}
+	if err := r.mailbox.Consume(ctx, seat.Address, seat.Instance, seat.AcceptSeq); err != nil {
+		return task.DeliveryPending, err
+	}
 	return task.DeliveryAccepted, nil
 }
 
@@ -591,20 +769,12 @@ func approverCallHook(approve task.Approver) plugin.CallHook {
 	}
 }
 
-// withCallHook prepends one call hook to a composed flow without touching the
-// flow's bundle closer ledger.
+// withCallHook prepends one call hook to a composed flow.
 func withCallHook(flow *plugin.Flow, hook plugin.CallHook) *plugin.Flow {
-	if hook == nil || flow == nil {
+	if hook == nil {
 		return flow
 	}
-	return &plugin.Flow{
-		Request:   flow.Request,
-		Call:      plugin.ComposePre(hook, flow.Call),
-		Delivery:  flow.Delivery,
-		Observe:   flow.Observe,
-		Consumers: flow.Consumers,
-		Tools:     flow.Tools,
-	}
+	return plugin.CombineFlows(&plugin.Flow{Call: hook}, flow)
 }
 
 // runReading answers the runtime inventory from the owners that hold the facts.

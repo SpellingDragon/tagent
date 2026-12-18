@@ -154,18 +154,18 @@ func agentsField(source string, e *sourceEntry) ([]AgentSpec, error) {
 }
 
 // agentKeys are the agent keys the declaration surface names: the core fields
-// this package reads itself and the four domain sections, which are plain
+// this package reads itself and the three domain sections, which are plain
 // fields of AgentSpec.
 var agentKeys = []string{
 	"id", "parent_id", "model", "tools", "plugins", "task_policy", "files",
 	"final_round", "compress_threshold", "keep_recent_tasks", "context_window",
 	"temperature", "thinking_enabled", "reasoning_effort",
 	"max_tokens", "max_tool_iterations", "max_calls_per_response",
-	"memory", "meditation", "file", "exec",
+	"memory", "file", "exec",
 }
 
 // decodeAgent maps one agent mapping onto an agent spec: the core keys first,
-// then the four domain sections in canonical slot order.
+// then the three domain sections in canonical slot order.
 func decodeAgent(source, path string, n *sourceNode) (*AgentSpec, error) {
 	if n == nil || n.kind != sourceMap {
 		return nil, &decodeError{source: source, line: nodeLine(n), field: path, reason: "expected a mapping"}
@@ -227,9 +227,6 @@ func decodeAgent(source, path string, n *sourceNode) (*AgentSpec, error) {
 		return nil, err
 	}
 	if a.Memory, err = memoryField(source, joinField(path, "memory"), fields["memory"]); err != nil {
-		return nil, err
-	}
-	if a.Meditation, err = meditationField(source, joinField(path, "meditation"), fields["meditation"]); err != nil {
 		return nil, err
 	}
 	if a.File, err = fileField(source, joinField(path, "file"), fields["file"]); err != nil {
@@ -324,34 +321,6 @@ func embeddingField(source, field string, e *sourceEntry) (EmbeddingSpec, error)
 	return spec, nil
 }
 
-// meditationField maps one meditation section mapping onto its declaration.
-func meditationField(source, field string, e *sourceEntry) (MeditationSpec, error) {
-	spec := MeditationSpec{}
-	fields, declared, err := sectionFields(source, field, e, "enabled", "interval", "min_gap", "prompt_file", "observed_namespaces", "deliver_to")
-	if err != nil || !declared {
-		return spec, err
-	}
-	if spec.Enabled, err = boolField(source, joinField(field, "enabled"), fields["enabled"]); err != nil {
-		return MeditationSpec{}, err
-	}
-	if spec.Interval, err = durationField(source, joinField(field, "interval"), fields["interval"]); err != nil {
-		return MeditationSpec{}, err
-	}
-	if spec.MinGap, err = durationField(source, joinField(field, "min_gap"), fields["min_gap"]); err != nil {
-		return MeditationSpec{}, err
-	}
-	if spec.PromptFile, err = stringField(source, joinField(field, "prompt_file"), fields["prompt_file"]); err != nil {
-		return MeditationSpec{}, err
-	}
-	if spec.ObservedNamespaces, err = stringSeqField(source, joinField(field, "observed_namespaces"), fields["observed_namespaces"]); err != nil {
-		return MeditationSpec{}, err
-	}
-	if spec.DeliverTo, err = stringSeqField(source, joinField(field, "deliver_to"), fields["deliver_to"]); err != nil {
-		return MeditationSpec{}, err
-	}
-	return spec, nil
-}
-
 // fileField maps one file section mapping onto its declaration.
 func fileField(source, field string, e *sourceEntry) (FileSpec, error) {
 	spec := FileSpec{}
@@ -402,22 +371,6 @@ func monitorField(source, field string, e *sourceEntry) (MonitorSpec, error) {
 		return MonitorSpec{}, err
 	}
 	return spec, nil
-}
-
-// boolField reads one optional boolean field; an absent or null field reads as
-// false.
-func boolField(source, field string, e *sourceEntry) (bool, error) {
-	if isAbsent(e) {
-		return false, nil
-	}
-	if e.value.kind != sourceScalar {
-		return false, &decodeError{source: source, line: nodeLine(e.value), field: field, reason: "expected a boolean"}
-	}
-	value, ok := e.value.scalar.(bool)
-	if !ok {
-		return false, &decodeError{source: source, line: entryLine(e), field: field, reason: "expected a boolean"}
-	}
-	return value, nil
 }
 
 // optionalFloatField reads one optional number field into a pointer: an absent

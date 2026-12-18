@@ -44,6 +44,18 @@ type CallPayload struct {
 	Meta          map[string]string
 }
 
+const (
+	// MetaHoldRequested marks a call whose approval ticket minting is delegated
+	// to a downstream approval hook when set to "true".
+	MetaHoldRequested = "tagent.approval.hold_requested"
+	// MetaHoldReason carries the hold reason forwarded to the approval ticket.
+	MetaHoldReason = "tagent.approval.hold_reason"
+	// MetaHoldRule carries the matched rule identity forwarded to the approval ticket.
+	MetaHoldRule = "tagent.approval.hold_rule"
+	// MetaHoldRisk carries the risk grade forwarded to the approval ticket.
+	MetaHoldRisk = "tagent.approval.hold_risk"
+)
+
 // DeliveryPayload is the outbound delivery a DeliveryHook transforms and rules
 // over before it reaches a channel.
 type DeliveryPayload struct {

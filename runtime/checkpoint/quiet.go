@@ -81,8 +81,7 @@ type Consumer struct {
 	consumers []plugin.StatefulConsumer
 	byName    map[string]plugin.StatefulConsumer
 	marks     map[markKey]WaterMark
-
-	cpMu sync.Mutex
+	fence     *scopeFence
 
 	stateMu      sync.Mutex
 	filerStarted bool
@@ -101,11 +100,23 @@ func NewConsumer(store durable.FactStore) *Consumer {
 		store:     store,
 		byName:    map[string]plugin.StatefulConsumer{},
 		marks:     map[markKey]WaterMark{},
+		fence:     newScopeFence(),
 		cpDue:     make(chan struct{}, 1),
 		cpPending: map[event.Address]struct{}{},
 		cpStop:    make(chan struct{}),
 		cpDone:    make(chan struct{}),
 	}
+}
+
+// lockScope acquires the scope fence and answers its unlock function.
+func (c *Consumer) lockScope(scope durable.Scope) func() {
+	c.mu.Lock()
+	if c.fence == nil {
+		c.fence = newScopeFence()
+	}
+	fence := c.fence
+	c.mu.Unlock()
+	return fence.lock(scope)
 }
 
 // isNilConsumer reports whether the interface value is nil or holds a nil pointer.
@@ -170,9 +181,10 @@ func (c *Consumer) Watermark(consumerName string, scope durable.Scope) (WaterMar
 }
 
 // ApplyFact delivers one business fact to every registered consumer and advances
-// each consumer's own watermark in the fact's scope. A fact already covered by a
-// consumer's watermark is skipped, and a checkpoint record is never delivered as
-// a business fact.
+// each consumer's own watermark in the fact's scope under the scope fence, so a
+// checkpoint snapshot observes either the whole delivery or none of it. A fact
+// already covered by a consumer's watermark is skipped, and a checkpoint record
+// is never delivered as a business fact.
 func (c *Consumer) ApplyFact(ctx context.Context, scope durable.Scope, record plugin.CommittedFact) error {
 	if c == nil {
 		return ErrNoStore
@@ -190,6 +202,8 @@ func (c *Consumer) ApplyFact(ctx context.Context, scope durable.Scope, record pl
 	if err != nil {
 		return err
 	}
+	unlock := c.lockScope(scope)
+	defer unlock()
 	c.mu.Lock()
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
 	c.mu.Unlock()
@@ -214,11 +228,12 @@ func (c *Consumer) ApplyFact(ctx context.Context, scope durable.Scope, record pl
 	return nil
 }
 
-// CheckpointScope snapshots every registered consumer for scope, encodes the
-// checkpoint envelope and appends one checkpoint fact in that scope; it reads
-// the cut before snapshotting so a cut never covers facts past the state
-// taken. A snapshot error, an empty or null snapshot payload, invalid JSON or
-// an encoding failure refuses the whole write before any fact is appended.
+// CheckpointScope snapshots every registered consumer for scope under the scope
+// fence, encodes the checkpoint envelope and appends one checkpoint fact in that
+// scope. The cut names the newest business fact every registered consumer has
+// folded in the scope. A snapshot error, an empty or null snapshot payload,
+// invalid JSON or an encoding failure refuses the whole write before any fact
+// is appended.
 func (c *Consumer) CheckpointScope(ctx context.Context, scope durable.Scope) (durable.FactRecord, error) {
 	if c == nil || c.store == nil {
 		return durable.FactRecord{}, ErrNoStore
@@ -234,17 +249,12 @@ func (c *Consumer) CheckpointScope(ctx context.Context, scope durable.Scope) (du
 		return durable.FactRecord{}, err
 	}
 
-	c.cpMu.Lock()
-	defer c.cpMu.Unlock()
-
-	headers, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
-	if err != nil {
-		return durable.FactRecord{}, fmt.Errorf("checkpoint: scan scope %s for its cut: %w", scope, err)
-	}
-	cutSeq, cutID := latestBusinessCut(headers)
+	unlock := c.lockScope(scope)
+	defer unlock()
 
 	c.mu.Lock()
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
+	cutSeq, cutID := c.confirmedCutLocked(scope, consumers)
 	c.mu.Unlock()
 
 	slices := make(map[string]json.RawMessage, len(consumers))
@@ -444,19 +454,21 @@ func decodeCheckpointSlices(decoder *json.Decoder, recordID event.EventID) (map[
 	return slices, nil
 }
 
-// latestBusinessCut answers the highest sequence and identity among the non-checkpoint facts.
-func latestBusinessCut(records []durable.FactRecord) (int64, event.EventID) {
-	var cutSeq int64
-	var cutID event.EventID
+// latestCheckpointRecord answers the checkpoint frame with the highest sequence.
+func latestCheckpointRecord(records []durable.FactRecord) (durable.FactRecord, bool) {
+	var latest durable.FactRecord
+	found := false
 	for _, record := range records {
-		if record.Header.Type == event.TypeCheckpoint {
+		if record.Header.Type != event.TypeCheckpoint {
 			continue
 		}
-		if record.Header.Seq > cutSeq {
-			cutSeq, cutID = record.Header.Seq, record.Header.ID
+		if !found || record.Header.Seq > latest.Header.Seq ||
+			(record.Header.Seq == latest.Header.Seq && record.Header.ID > latest.Header.ID) {
+			latest = record
+			found = true
 		}
 	}
-	return cutSeq, cutID
+	return latest, found
 }
 
 // sortRecordsBySeq orders records by sequence and then identity.
@@ -469,20 +481,38 @@ func sortRecordsBySeq(records []durable.FactRecord) {
 	})
 }
 
-// scopeCut names the newest checkpoint cut found for one consumer in one scope.
-type scopeCut struct {
-	cutSeq    int64
-	cutID     event.EventID
-	payload   json.RawMessage
-	recordSeq int64
-	recordID  event.EventID
+// confirmedCutLocked answers the cut a checkpoint written for scope carries: the
+// newest business fact every registered consumer has folded through this
+// coordinator in scope. A scope where any registered consumer holds no confirmed
+// watermark keeps cut zero.
+func (c *Consumer) confirmedCutLocked(scope durable.Scope, consumers []plugin.StatefulConsumer) (int64, event.EventID) {
+	if len(consumers) == 0 {
+		return 0, ""
+	}
+	var minSeq int64
+	var minID event.EventID
+	for i, consumer := range consumers {
+		mark, seen := c.marks[markKey{consumer: consumer.Name(), scope: scope}]
+		if !seen {
+			return 0, ""
+		}
+		if i == 0 || mark.Seq < minSeq || (mark.Seq == minSeq && mark.EventID < minID) {
+			minSeq, minID = mark.Seq, mark.EventID
+		}
+	}
+	if minSeq <= 0 {
+		return 0, ""
+	}
+	return minSeq, minID
 }
 
-// RestoreScope restores every registered consumer of scope: each consumer with
-// its own newest slice cut restores that slice as whole replacement and replays
-// only the facts past its cut; a consumer without a slice in this scope replays
-// the scope's business facts from the start. Watermarks commit only after every
-// consumer of the scope succeeded.
+// RestoreScope restores every registered consumer of scope from the newest
+// checkpoint frame and replays the business facts past each consumer's own cut.
+// The scan reads only frame headers; the checkpoint frame and the tail business
+// frames past the lowest cut are read by identity. A consumer without a slice
+// in that checkpoint replays from the start, or past its confirmed watermark
+// when the coordinator already holds one in the scope. Watermarks commit only
+// after every consumer of the scope succeeded.
 func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error {
 	if c == nil || c.store == nil {
 		return ErrNoStore
@@ -498,41 +528,33 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 		return err
 	}
 
-	c.cpMu.Lock()
-	defer c.cpMu.Unlock()
+	unlock := c.lockScope(scope)
+	defer unlock()
 
-	records, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope})
+	headers, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
 	if err != nil {
 		return fmt.Errorf("checkpoint: scan scope %s for restore: %w", scope, err)
 	}
-	sortRecordsBySeq(records)
+	sortRecordsBySeq(headers)
 
-	cuts := map[string]scopeCut{}
-	business := make([]durable.FactRecord, 0, len(records))
-	for _, record := range records {
-		if record.Header.Type != event.TypeCheckpoint {
-			business = append(business, record)
-			continue
+	latestCheckpoint, hasCheckpoint := latestCheckpointRecord(headers)
+	slices := map[string]json.RawMessage{}
+	cutSeq := int64(0)
+	cutID := event.EventID("")
+	if hasCheckpoint {
+		record, found, err := c.store.Get(ctx, scope, latestCheckpoint.Header.ID)
+		if err != nil {
+			return fmt.Errorf("checkpoint: restore %s checkpoint %q: %w", scope, latestCheckpoint.Header.ID, err)
+		}
+		if !found {
+			return fmt.Errorf("checkpoint: restore %s checkpoint %q: record is missing", scope, latestCheckpoint.Header.ID)
 		}
 		env, err := decodeCheckpoint(record)
 		if err != nil {
 			return fmt.Errorf("checkpoint: restore %s checkpoint %q: %w", scope, record.Header.ID, err)
 		}
-		for name, payload := range env.Slices {
-			prior, seen := cuts[name]
-			newer := !seen || env.CutSeq > prior.cutSeq ||
-				(env.CutSeq == prior.cutSeq && (record.Header.Seq > prior.recordSeq ||
-					(record.Header.Seq == prior.recordSeq && record.Header.ID > prior.recordID)))
-			if newer {
-				cuts[name] = scopeCut{
-					cutSeq:    env.CutSeq,
-					cutID:     env.CutEventID,
-					payload:   append(json.RawMessage(nil), payload...),
-					recordSeq: record.Header.Seq,
-					recordID:  record.Header.ID,
-				}
-			}
-		}
+		slices = env.Slices
+		cutSeq, cutID = env.CutSeq, env.CutEventID
 	}
 
 	c.mu.Lock()
@@ -547,48 +569,73 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 	type planItem struct {
 		consumer  plugin.StatefulConsumer
 		name      string
-		cut       scopeCut
-		hasCut    bool
-		mark      WaterMark
+		payload   json.RawMessage
+		hasSlice  bool
+		cutSeq    int64
+		floor     int64
 		resume    WaterMark
 		hasResume bool
+		mark      WaterMark
 	}
 	plan := make([]planItem, 0, len(consumers))
+	minFloor := int64(0)
+	floorSet := false
 	for i, consumer := range consumers {
 		name := consumer.Name()
-		cut, hasCut := cuts[name]
-		mark := WaterMark{}
-		if hasCut {
-			mark = WaterMark{Seq: cut.cutSeq, EventID: cut.cutID}
+		item := planItem{consumer: consumer, name: name, resume: priorMarks[i], hasResume: priorSeen[i]}
+		payload, hasSlice := slices[name]
+		if hasSlice {
+			item.hasSlice = true
+			item.payload = append(json.RawMessage(nil), payload...)
+			item.cutSeq = cutSeq
+			item.floor = cutSeq
+			item.mark = WaterMark{Seq: cutSeq, EventID: cutID}
 		} else if priorSeen[i] {
-			mark = priorMarks[i]
+			item.floor = priorMarks[i].Seq
+			item.mark = priorMarks[i]
 		}
-		plan = append(plan, planItem{
-			consumer:  consumer,
-			name:      name,
-			cut:       cut,
-			hasCut:    hasCut,
-			mark:      mark,
-			resume:    priorMarks[i],
-			hasResume: priorSeen[i],
-		})
+		if !floorSet || item.floor < minFloor {
+			minFloor = item.floor
+			floorSet = true
+		}
+		plan = append(plan, item)
 	}
 
 	for i := range plan {
 		item := &plan[i]
-		if !item.hasCut {
+		if !item.hasSlice {
 			continue
 		}
-		if err := item.consumer.Restore(ctx, addr, item.cut.payload); err != nil {
+		if err := item.consumer.Restore(ctx, addr, item.payload); err != nil {
 			return fmt.Errorf("checkpoint: restore consumer %q in %s: %w", item.name, scope, err)
 		}
 	}
 
+	tail := make([]durable.FactRecord, 0)
+	if len(plan) > 0 && floorSet {
+		for _, header := range headers {
+			if header.Header.Type == event.TypeCheckpoint {
+				continue
+			}
+			if header.Header.Seq <= minFloor {
+				continue
+			}
+			stored, found, err := c.store.Get(ctx, scope, header.Header.ID)
+			if err != nil {
+				return fmt.Errorf("checkpoint: read business fact %q in %s: %w", header.Header.ID, scope, err)
+			}
+			if !found {
+				return fmt.Errorf("checkpoint: restore %s: business fact %q is missing", scope, header.Header.ID)
+			}
+			tail = append(tail, stored)
+		}
+	}
+
 	for i := range plan {
 		item := &plan[i]
-		for _, record := range business {
-			if item.hasCut {
-				if record.Header.Seq <= item.cut.cutSeq {
+		for _, record := range tail {
+			if item.hasSlice {
+				if record.Header.Seq <= item.cutSeq {
 					continue
 				}
 			} else if item.hasResume && record.Header.Seq > 0 && record.Header.Seq <= item.resume.Seq {

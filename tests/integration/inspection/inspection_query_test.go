@@ -33,8 +33,8 @@ func TestQuerySnapshotScopesAndDiagnostics(t *testing.T) {
 		"providers:\n" +
 		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: journal, root: " + filepath.Join(root, "data") + " }\n"
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
 	path := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -75,8 +75,11 @@ func TestQuerySnapshotScopesAndDiagnostics(t *testing.T) {
 	if report.Instance == "" || !report.Switches.Telemetry {
 		t.Fatalf("Diagnostics identity/switches = (%q, %+v), want instance and telemetry switch", report.Instance, report.Switches)
 	}
-	if !report.Telemetry.Face.Available && report.Telemetry.Face.Open {
-		t.Fatalf("Telemetry face reported open while unavailable: %+v", report.Telemetry.Face)
+	if report.Modules == nil {
+		t.Fatalf("Diagnostics Modules map is nil, want non-nil map")
+	}
+	if _, mounted := report.Modules["telemetry"]; mounted {
+		t.Fatalf("Telemetry module reported while not mounted: %+v", report.Modules)
 	}
 	if !report.Lifecycle.Reconciliation.Wired {
 		t.Fatalf("Diagnostics lifecycle reconciliation not wired: %+v", report.Lifecycle)

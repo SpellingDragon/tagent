@@ -355,13 +355,6 @@ agents:
           model: embedding-3
           api_key_env: ZAI_API_KEY
           dimensions: 512
-    meditation:
-      enabled: true
-      interval: 30m
-      min_gap: 5m
-      prompt_file: prompts/meditation.md
-      observed_namespaces: [team]
-      deliver_to: [main]
     file:
       base_dir: /srv/workspace
       read_roots: [/srv/workspace]
@@ -375,7 +368,7 @@ agents:
 `
 	decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))
 	if err != nil {
-		t.Fatalf("decodeConfigFile over the four declared sections = %v, want the sections read", err)
+		t.Fatalf("decodeConfigFile over the three declared sections = %v, want the sections read", err)
 	}
 	agent := decl.Agents[0]
 	if agent.Memory.Type != "localfile" || agent.Memory.Path != "/var/lib/tagent/memory" || len(agent.Memory.ReadNamespaces) != 2 {
@@ -390,13 +383,6 @@ agents:
 		embedding.APIKeyEnv != "ZAI_API_KEY" || embedding.Dimensions != 512 {
 		t.Fatalf("embedding = %+v, want the declared provider connection", embedding)
 	}
-	meditation := agent.Meditation
-	if !meditation.Enabled || meditation.Interval != 30*time.Minute || meditation.MinGap != 5*time.Minute {
-		t.Fatalf("meditation cadence = %+v, want the declared switch and durations", meditation)
-	}
-	if meditation.PromptFile != "prompts/meditation.md" || len(meditation.ObservedNamespaces) != 1 || len(meditation.DeliverTo) != 1 {
-		t.Fatalf("meditation face = %+v, want the declared prompt, observation face and target", meditation)
-	}
 	if agent.File.BaseDir != "/srv/workspace" || len(agent.File.ReadRoots) != 1 {
 		t.Fatalf("file face = %+v, want the declared base directory and read roots", agent.File)
 	}
@@ -410,9 +396,9 @@ agents:
 		t.Fatalf("exec monitor = %+v, want %+v", agent.Exec.Monitor, wantMonitor)
 	}
 	plain := decl.Agents[1]
-	if !plain.Memory.isZero() || !plain.Meditation.isZero() || !plain.File.isZero() || !plain.Exec.isZero() {
-		t.Fatalf("undeclared sections = %+v/%+v/%+v/%+v, want the zero section of each kind",
-			plain.Memory, plain.Meditation, plain.File, plain.Exec)
+	if !plain.Memory.isZero() || !plain.File.isZero() || !plain.Exec.isZero() {
+		t.Fatalf("undeclared sections = %+v/%+v/%+v, want the zero section of each kind",
+			plain.Memory, plain.File, plain.Exec)
 	}
 	partial, err := decodeConfigFile(context.Background(), writeConfigSource(t, "partial.yaml", "entry: main\nagents:\n  - id: main\n    memory:\n      type: localfile\n"))
 	if err != nil {
@@ -484,11 +470,11 @@ func TestStrictDecodeRefusesUndeclaredSectionKeys(t *testing.T) {
 			wantLine: 6,
 		},
 		{
-			name:     "meditation key",
-			body:     "entry: main\nagents:\n  - id: main\n    meditation:\n      cadence: 30m\n",
-			field:    "agents[0].meditation.cadence",
+			name:     "retired meditation section",
+			body:     "entry: main\nagents:\n  - id: main\n    meditation:\n      enabled: true\n",
+			field:    "agents[0].meditation",
 			reason:   "unknown field",
-			wantLine: 5,
+			wantLine: 4,
 		},
 		{
 			name:     "file key",

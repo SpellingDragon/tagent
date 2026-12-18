@@ -4,10 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
-
-	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/api/model"
 )
 
 // Recorder is the face one production point writes its versioned records
@@ -33,24 +29,6 @@ type Recorder interface {
 	// RecordAttempt writes the attempt record of one observable model attempt at
 	// the point that attempt produced its response.
 	RecordAttempt(ctx context.Context, record AttemptRecord) error
-}
-
-// LogprobsStateOf reports how the logprobs of one observed response are known:
-// logprobs the response actually returned stand present, and a response that
-// returned none stands unknown with no source, because a plain absence of
-// logprobs is never reported as a provider declaration of unsupported. A
-// LogprobsUnsupported state rests on a declaration the caller names and is
-// never derived here.
-func LogprobsStateOf(resp *model.Response) (LogprobsState, string) {
-	if resp == nil {
-		return LogprobsUnknown, ""
-	}
-	for _, choice := range resp.Choices {
-		if choice.Logprobs != nil {
-			return LogprobsPresent, ""
-		}
-	}
-	return LogprobsUnknown, ""
 }
 
 // ErrLogprobsSourceMissing reports an attempt carrying a LogprobsUnsupported
@@ -85,48 +63,4 @@ func ValidateAnnex(record AnnexRecord) error {
 		return fmt.Errorf("%w: attempt %q, bench task %q", ErrAnnexIdentityMissing, record.AttemptID, record.TaskID)
 	}
 	return nil
-}
-
-// AttemptOf is the single observation face of one observable model attempt:
-// the record of what the reduction actually produced. The terminal is the Kind
-// the model reduction derived — it is never re-derived here — the response is
-// the native response body the attempt observed, and the logprobs state is read
-// from that body through LogprobsStateOf so a value the response never returned
-// is never reported as present.
-//
-// The model version is read from the response's serving identity: a response
-// naming no version identity is recorded unversioned.
-func AttemptOf(id event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) AttemptRecord {
-	logprobs, source := LogprobsStateOf(outcome.Body)
-	response := model.Response{}
-	modelVersion := ""
-	if outcome.Body != nil {
-		response = *outcome.Body
-	}
-	return AttemptRecord{
-		Schema:         SchemaCurrent,
-		ID:             id,
-		DecisionID:     decisionID,
-		EpisodeID:      episodeID,
-		ModelVersion:   modelVersion,
-		Response:       response,
-		Terminal:       outcome.Kind,
-		Usage:          outcome.Usage,
-		Error:          AttemptError(outcome),
-		Logprobs:       logprobs,
-		LogprobsSource: source,
-		Timestamp:      time.Now(),
-	}
-}
-
-// AttemptError reports the error text one observed attempt carries: the same
-// cause the reduction reports, read through the one accessor every face shares
-// so the attempt record and the observation line can never name two causes for
-// one request. It is empty for an attempt that observed no error, and it reports
-// what was observed without judging a terminal.
-func AttemptError(outcome model.Outcome) string {
-	if cause := outcome.Cause(); cause != nil {
-		return cause.Error()
-	}
-	return ""
 }

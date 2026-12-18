@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
@@ -37,20 +38,54 @@ var ErrInvalidBundle = errors.New("plugin: invalid bundle")
 // ErrDuplicateBundle reports two bundles carrying one name.
 var ErrDuplicateBundle = errors.New("plugin: bundle declared twice")
 
+// FactQuery filters committed fact references readable through ModuleEnv.
+type FactQuery struct {
+	PartitionIDs []int
+	StartTime    time.Time
+	Descending   bool
+	Limit        int
+}
+
+// FactReference locates one committed fact returned by a module fact query.
+type FactReference struct {
+	ID          event.EventID
+	PartitionID int
+	Type        string
+	Timestamp   time.Time
+}
+
+// InjectReceipt reports the admission outcome of an injected input event.
+type InjectReceipt struct {
+	Key     event.EventID
+	Outcome string
+	At      time.Time
+	Reason  string
+}
+
+// DiagnosticsFunc answers a read-only diagnostic reading for one mounted module.
+type DiagnosticsFunc func(ctx context.Context) (any, error)
+
 // ModuleEnv is the small set of base dependencies the composition root hands
 // every module at startup: the agent the module is mounted for, the working and
-// prompt directories of that agent and the free-form startup entries beside
-// them.
+// prompt directories of that agent, the optional runtime ports and the
+// free-form startup entries beside them.
 type ModuleEnv struct {
-	AgentID   event.AgentID
-	WorkDir   string
-	PromptDir string
-	Meta      map[string]any
+	AgentID     event.AgentID
+	WorkDir     string
+	PromptDir   string
+	Lifecycle   context.Context
+	Ready       <-chan struct{}
+	QueryFacts  func(ctx context.Context, query FactQuery) ([]FactReference, error)
+	ReadFact    func(ctx context.Context, id event.EventID) (event.Event, error)
+	CommitFact  func(ctx context.Context, scope event.Address, evt event.Event) (event.EventID, error)
+	InjectInput func(ctx context.Context, target event.Address, evt event.Event) (InjectReceipt, error)
+	Meta        map[string]any
 }
 
 // Bundle is the capability set one module Build answers: the hooks of the three
-// pipeline stages, the post-commit observers, the stateful consumers, the tools
-// and the close hook that releases module resources.
+// pipeline stages, the post-commit observers, the stateful consumers, the tools,
+// the optional diagnostics reader and the close hook that releases module
+// resources.
 type Bundle struct {
 	Name          string
 	RequestHooks  []RequestHook
@@ -59,6 +94,7 @@ type Bundle struct {
 	FactObservers []FactObserver
 	Consumers     []StatefulConsumer
 	Tools         []trpctool.Tool
+	Diagnostics   DiagnosticsFunc
 	Close         func(context.Context) error
 }
 

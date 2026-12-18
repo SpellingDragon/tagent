@@ -24,7 +24,7 @@ func writeThinYAML(t *testing.T, root, body string) string {
 	return path
 }
 
-// TestBootDocumentNormalizesFeatureMountsAndRejectsUnknownKeys checks declaration normalization and strict document decoding.
+// TestBootDocumentNormalizesFeatureMountsAndRejectsUnknownKeys checks explicit plugin mounts and strict document decoding.
 func TestBootDocumentNormalizesFeatureMountsAndRejectsUnknownKeys(t *testing.T) {
 	root := t.TempDir()
 	path := writeThinYAML(t, root, fmt.Sprintf(`entry: user
@@ -33,13 +33,15 @@ model: model-entry
 prompt_dir: %q
 providers:
   local: { provider: openai, api_endpoint: "http://127.0.0.1:0/v1", api_key_env: TAGENT_TEST_API_KEY }
-governance:
-  risk_rules:
-    - { tool: skill_load, level: high, action: audit }
-telemetry:
-  otel_enabled: true
 plugins:
   - compress
+  - name: governance
+    with:
+      risk_rules:
+        - { tool: skill_load, level: high, action: audit }
+  - name: telemetry
+    with:
+      otel_enabled: true
 agents:
   user:
     model: model-entry
@@ -74,10 +76,10 @@ agents:
 		t.Errorf("explicit compress mount missing: %+v", decl.Plugins)
 	}
 	if _, ok := top["governance"]; !ok || top["governance"].With["risk_rules"] == nil {
-		t.Errorf("normalized governance mount missing: %+v", top["governance"])
+		t.Errorf("explicit governance mount missing: %+v", top["governance"])
 	}
 	if _, ok := top["telemetry"]; !ok || top["telemetry"].With["otel_enabled"] != true {
-		t.Errorf("normalized telemetry mount missing: %+v", top["telemetry"])
+		t.Errorf("explicit telemetry mount missing: %+v", top["telemetry"])
 	}
 	for _, spec := range decl.Agents {
 		if spec.ID == "user" {
@@ -97,27 +99,26 @@ agents:
 		t.Errorf("unknown key error = %v, want ErrUnknownConfigKey", err)
 	}
 
-	conflictRoot := t.TempDir()
-	conflictPath := writeThinYAML(t, conflictRoot, fmt.Sprintf(`entry: user
+	dupRoot := t.TempDir()
+	dupPath := writeThinYAML(t, dupRoot, fmt.Sprintf(`entry: user
 provider: local
 model: m
 prompt_dir: %q
 providers:
   local: { provider: openai, api_endpoint: "http://127.0.0.1:0/v1", api_key_env: E }
-governance:
-  risk_rules: []
 plugins:
+  - name: governance
   - name: governance
 agents:
   user:
     model: m
-`, conflictRoot))
-	conflictDoc, err := loadHostDocument(conflictPath)
+`, dupRoot))
+	dupDoc, err := loadHostDocument(dupPath)
 	if err != nil {
-		t.Fatalf("load conflict document: %v", err)
+		t.Fatalf("load duplicate mount document: %v", err)
 	}
-	if _, err := conflictDoc.Declaration(); !errors.Is(err, ErrConflictingFeatureMount) {
-		t.Errorf("conflicting feature mount error = %v, want ErrConflictingFeatureMount", err)
+	if _, err := dupDoc.Declaration(); !errors.Is(err, plugin.ErrDuplicateMount) {
+		t.Errorf("duplicate mount error = %v, want plugin.ErrDuplicateMount", err)
 	}
 }
 
@@ -138,7 +139,7 @@ providers:
 agents:
   user:
     model: model-entry
-storage: { type: journal, root: "`+storageRoot+`" }
+    memory: { type: journal, path: "`+storageRoot+`" }
 `)
 	if _, err := Boot(path); !errors.Is(err, plugin.ErrUnknownModule) {
 		t.Fatalf("Boot with unknown module error = %v, want ErrUnknownModule", err)
@@ -150,7 +151,7 @@ storage: { type: journal, root: "`+storageRoot+`" }
 agents:
   user:
     model: model-entry
-storage: { type: journal, root: "`+storageRoot+`" }
+    memory: { type: journal, path: "`+storageRoot+`" }
 `)
 	if _, err := Boot(path); !errors.Is(err, compress.ErrInvalidParams) {
 		t.Fatalf("Boot with invalid module params error = %v, want compress.ErrInvalidParams", err)
@@ -158,7 +159,7 @@ storage: { type: journal, root: "`+storageRoot+`" }
 	writeThinYAML(t, root, base+`agents:
   user:
     model: model-entry
-storage: { type: journal, root: "`+storageRoot+`" }
+    memory: { type: journal, path: "`+storageRoot+`" }
 `)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

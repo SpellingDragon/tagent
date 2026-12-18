@@ -108,9 +108,31 @@ func TestGovernanceCallHookRulesBudgetAndAudit(t *testing.T) {
 	if err != nil || verdict.Kind != plugin.VerdictDeny || !verdict.IsBlocking() {
 		t.Fatalf("second high call verdict = (%+v, %v), want budget deny", verdict, err)
 	}
-	_, verdict, err = hook(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4"})
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref != "" {
-		t.Fatalf("hold rule verdict = (%+v, %v), want hold", verdict, err)
+	heldPayload, verdict, err := hook(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4"})
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("hold rule single hook verdict = (%+v, %v), want allow delegating ticket minting", verdict, err)
+	}
+	if heldPayload.Meta[plugin.MetaHoldRequested] != "true" ||
+		heldPayload.Meta[plugin.MetaHoldReason] != "needs human" ||
+		heldPayload.Meta[plugin.MetaHoldRule] != "governance.risk_rule" ||
+		heldPayload.Meta[plugin.MetaHoldRisk] != string(RiskHigh) {
+		t.Fatalf("hold rule delegated meta = %+v, want all four MetaHold keys", heldPayload.Meta)
+	}
+	flowWithoutApprover, err := plugin.NewFlow(bundle)
+	if err != nil {
+		t.Fatalf("NewFlow(governance) = %v", err)
+	}
+	_, unwiredVerdict, err := flowWithoutApprover.Call(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4-unwired"})
+	if err != nil || unwiredVerdict.Kind != plugin.VerdictDeny || !unwiredVerdict.IsBlocking() || unwiredVerdict.Rule != "governance.risk_rule" || unwiredVerdict.Reason != "needs human" {
+		t.Fatalf("flow without approver verdict = (%+v, %v), want fail-closed deny", unwiredVerdict, err)
+	}
+	diagMap, err := flowWithoutApprover.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics = %v", err)
+	}
+	snap, ok := diagMap[ModuleName].(DiagnosticsSnapshot)
+	if !ok || snap.RuleCount != 3 || !snap.BudgetEnabled || snap.Scopes != 1 || snap.AuditCount < 4 {
+		t.Fatalf("governance diagnostics = %#v, want 3 rules, budget enabled, 1 scope and >=4 audits", diagMap[ModuleName])
 	}
 	_, verdict, err = hook(ctx, plugin.CallPayload{Address: addr, ToolName: "read_file", CallID: "call-5"})
 	if err != nil || !verdict.IsAllow() {

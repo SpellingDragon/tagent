@@ -170,6 +170,19 @@ func (m *stateMachine) snapshot() EnergyState {
 	return m.state.clone()
 }
 
+func (m *stateMachine) syncFromStore() {
+	if m == nil || m.store == nil {
+		return
+	}
+	record, err := m.store.LoadEnergy()
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.state = record.clone()
+	m.mu.Unlock()
+}
+
 func (m *stateMachine) persistLocked() {
 	if m.store == nil {
 		return

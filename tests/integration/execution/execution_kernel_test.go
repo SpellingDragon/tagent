@@ -77,16 +77,18 @@ func TestAssembledLoopGovernanceDeniesToolBeforeExecution(t *testing.T) {
 		"prompt_dir: " + root + "\n" +
 		"providers:\n" +
 		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
-		"governance:\n" +
-		"  risk_rules:\n" +
-		"    - { tool: skill_load, level: high, action: deny, reason: denied by rule }\n" +
+		"plugins:\n" +
+		"  - name: governance\n" +
+		"    with:\n" +
+		"      risk_rules:\n" +
+		"        - { tool: skill_load, level: high, action: deny, reason: denied by rule }\n" +
 		"agents:\n" +
 		"  user:\n" +
 		"    model: model-entry\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n" +
 		"    tools:\n" +
 		"      - { kind: tool, id: skill_load }\n" +
-		"    skill_dirs: [" + filepath.Join(root, "skills") + "]\n" +
-		"storage: { type: journal, root: " + filepath.Join(root, "data") + " }\n"
+		"    skill_dirs: [" + filepath.Join(root, "skills") + "]\n"
 	path := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)

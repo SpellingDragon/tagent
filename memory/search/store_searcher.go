@@ -54,7 +54,8 @@ const defaultMaxCachedVectors = 1024
 
 // vectorCacheEntry holds one cached candidate embedding beside its event
 // identity, its durable scope, its candidate text SHA-256 digest and the search
-// epoch that last admitted or reused it.
+// epoch that last admitted or reused it. probation marks the entry in the
+// probation segment of the two-segment SLRU cache.
 type vectorCacheEntry struct {
 	key       event.EventID
 	scope     durable.Scope
@@ -73,23 +74,27 @@ type seenEntry struct {
 }
 
 // scanResistantVectorCache maintains derived candidate embeddings under an
-// entry cap, split into a protected working set and one probation probe slot.
-// A scan miss never evicts a protected entry: while capacity is available the
-// first candidates fill the protected segment and the probe slot, and once full
-// only a probe entry observed cold in the current search epoch can be replaced
-// by a candidate already seen in an earlier search epoch. The durable store
+// entry cap as a two-segment LRU. Newly admitted vectors enter the probation
+// segment; a probation hit promotes to protected, and when protected is at its
+// cap the coldest protected entry is demoted back to the probation head.
+// Overflow beyond maxEntries evicts from the probation tail, so cold protected
+// entries cannot pin the cache forever after a working-set shift. A scan miss
+// never directly evicts a protected entry: while capacity is available the
+// first candidates fill probation, and once full only a candidate observed in
+// an earlier search epoch can replace a cold probation entry. The durable store
 // stays the sole truth of event presence and text; this cache holds derived
 // vectors keyed by live event identity and current text digest.
 type scanResistantVectorCache struct {
-	maxEntries   int
-	protectedCap int
-	order        *list.List
-	items        map[event.EventID]*list.Element
-	protected    int
-	probation    int
-	seen         map[event.EventID]*list.Element
-	seenOrder    *list.List
-	epoch        uint64
+	maxEntries     int
+	protectedCap   int
+	protectedOrder *list.List
+	probationOrder *list.List
+	items          map[event.EventID]*list.Element
+	protected      int
+	probation      int
+	seen           map[event.EventID]*list.Element
+	seenOrder      *list.List
+	epoch          uint64
 }
 
 // newScanResistantVectorCache creates an empty bounded cache with maxEntries
@@ -100,27 +105,41 @@ func newScanResistantVectorCache(maxEntries int) *scanResistantVectorCache {
 		maxEntries = defaultMaxCachedVectors
 	}
 	cache := &scanResistantVectorCache{
-		order:     list.New(),
-		items:     map[event.EventID]*list.Element{},
-		seen:      map[event.EventID]*list.Element{},
-		seenOrder: list.New(),
+		protectedOrder: list.New(),
+		probationOrder: list.New(),
+		items:          map[event.EventID]*list.Element{},
+		seen:           map[event.EventID]*list.Element{},
+		seenOrder:      list.New(),
 	}
 	cache.setMaxEntries(maxEntries)
 	return cache
 }
 
-// setMaxEntries updates the cache capacity and trims entries beyond the new
-// bound, reshaping the protected and probation counts to the new capacity.
+// protectedCapacity splits maxEntries into a protected segment and a probation
+// reserve of at least one slot, so a full protected segment always leaves a
+// probation slot for newly admitted candidates.
+func protectedCapacity(maxEntries int) int {
+	if maxEntries <= 1 {
+		return 0
+	}
+	probationReserve := (maxEntries + 4) / 5
+	if probationReserve < 1 {
+		probationReserve = 1
+	}
+	if probationReserve >= maxEntries {
+		probationReserve = maxEntries - 1
+	}
+	return maxEntries - probationReserve
+}
+
+// setMaxEntries updates the cache capacity and reshapes the protected and
+// probation segments to the new bound.
 func (c *scanResistantVectorCache) setMaxEntries(maxEntries int) {
 	if maxEntries <= 0 {
 		maxEntries = defaultMaxCachedVectors
 	}
 	c.maxEntries = maxEntries
-	if maxEntries > 1 {
-		c.protectedCap = maxEntries - 1
-	} else {
-		c.protectedCap = 0
-	}
+	c.protectedCap = protectedCapacity(maxEntries)
 	c.trim()
 }
 
@@ -134,11 +153,14 @@ func (c *scanResistantVectorCache) size() int {
 	return len(c.items)
 }
 
-// snapshot returns a copy of the cached entries ordered from the most to the
-// least recently used.
+// snapshot returns a copy of the cached entries with the protected segment
+// first and then the probation segment, each from most to least recently used.
 func (c *scanResistantVectorCache) snapshot() []vectorCacheEntry {
 	out := make([]vectorCacheEntry, 0, len(c.items))
-	for elem := c.order.Front(); elem != nil; elem = elem.Next() {
+	for elem := c.protectedOrder.Front(); elem != nil; elem = elem.Next() {
+		out = append(out, *elem.Value.(*vectorCacheEntry))
+	}
+	for elem := c.probationOrder.Front(); elem != nil; elem = elem.Next() {
 		out = append(out, *elem.Value.(*vectorCacheEntry))
 	}
 	return out
@@ -146,7 +168,9 @@ func (c *scanResistantVectorCache) snapshot() []vectorCacheEntry {
 
 // get returns a copy of the cached embedding for key when its text digest
 // matches, recording the current search epoch on the entry. A mismatched digest
-// removes the stale entry and reports a miss.
+// removes the stale entry and reports a miss. A probation hit promotes to
+// protected and demotes the coldest protected entry back to probation when the
+// protected segment is full.
 func (c *scanResistantVectorCache) get(key event.EventID, digest [32]byte) ([]float32, bool) {
 	elem, held := c.items[key]
 	if !held {
@@ -158,11 +182,10 @@ func (c *scanResistantVectorCache) get(key event.EventID, digest [32]byte) ([]fl
 		return nil, false
 	}
 	entry.lastEpoch = c.epoch
-	c.order.MoveToFront(elem)
-	if entry.probation && c.protected < c.protectedCap {
-		entry.probation = false
-		c.probation--
-		c.protected++
+	if entry.probation {
+		c.promote(elem)
+	} else {
+		c.protectedOrder.MoveToFront(elem)
 	}
 	return append([]float32(nil), entry.vector...), true
 }
@@ -193,10 +216,10 @@ func (c *scanResistantVectorCache) observeMiss(key event.EventID) bool {
 }
 
 // put inserts or refreshes key under scope, digest and vector. While capacity
-// is available a candidate is admitted; once full, a candidate observed in an
-// earlier search epoch can replace only a cold probation probe slot, so a
-// sequential scan over more candidates than capacity leaves the protected
-// working set intact.
+// is available a candidate is admitted to the probation head; once full, a
+// candidate observed in an earlier search epoch can replace a cold probation
+// entry, so a sequential scan over more candidates than capacity leaves the
+// protected working set intact.
 func (c *scanResistantVectorCache) put(key event.EventID, scope durable.Scope, digest [32]byte, vector []float32, eligible bool) bool {
 	if len(vector) == 0 || c.maxEntries <= 0 {
 		return false
@@ -208,40 +231,40 @@ func (c *scanResistantVectorCache) put(key event.EventID, scope durable.Scope, d
 		entry.digest = digest
 		entry.vector = copied
 		entry.lastEpoch = c.epoch
-		c.order.MoveToFront(elem)
+		if entry.probation {
+			c.probationOrder.MoveToFront(elem)
+		} else {
+			c.protectedOrder.MoveToFront(elem)
+		}
 		return true
 	}
-	if c.order.Len() < c.maxEntries {
-		entry := &vectorCacheEntry{
+	if c.size() < c.maxEntries {
+		c.insertProbationFront(&vectorCacheEntry{
 			key:       key,
 			scope:     scope,
 			digest:    digest,
 			vector:    copied,
-			probation: c.protected >= c.protectedCap,
+			probation: true,
 			lastEpoch: c.epoch,
-		}
-		c.insert(entry)
+		})
 		c.forgetSeen(key)
 		return true
 	}
 	if !eligible {
 		return false
 	}
-	var probationElem *list.Element
-	for elem := c.order.Back(); elem != nil; elem = elem.Prev() {
-		if elem.Value.(*vectorCacheEntry).probation {
-			probationElem = elem
+	var victim *list.Element
+	for elem := c.probationOrder.Back(); elem != nil; elem = elem.Prev() {
+		if elem.Value.(*vectorCacheEntry).lastEpoch < c.epoch {
+			victim = elem
 			break
 		}
 	}
-	if probationElem == nil {
+	if victim == nil {
 		return false
 	}
-	if probationElem.Value.(*vectorCacheEntry).lastEpoch >= c.epoch {
-		return false
-	}
-	c.removeElement(probationElem)
-	c.insert(&vectorCacheEntry{
+	c.removeElement(victim)
+	c.insertProbationFront(&vectorCacheEntry{
 		key:       key,
 		scope:     scope,
 		digest:    digest,
@@ -253,6 +276,44 @@ func (c *scanResistantVectorCache) put(key event.EventID, scope durable.Scope, d
 	return true
 }
 
+// promote moves a hit probation entry to the protected head. When the
+// protected segment is at its cap the coldest protected entry is demoted to
+// the probation head, so cold protected entries cannot stay pinned forever.
+func (c *scanResistantVectorCache) promote(elem *list.Element) {
+	entry := elem.Value.(*vectorCacheEntry)
+	if c.protectedCap <= 0 {
+		c.probationOrder.MoveToFront(elem)
+		return
+	}
+	c.probationOrder.Remove(elem)
+	c.probation--
+	entry.probation = false
+	c.items[entry.key] = c.protectedOrder.PushFront(entry)
+	c.protected++
+	for c.protected > c.protectedCap {
+		tail := c.protectedOrder.Back()
+		if tail == nil {
+			break
+		}
+		c.demote(tail)
+	}
+}
+
+// demote moves one protected entry to the probation head, keeping its recency
+// epoch so a cold demoted entry can be replaced by an eligible miss or evicted
+// from the probation tail.
+func (c *scanResistantVectorCache) demote(elem *list.Element) {
+	entry := elem.Value.(*vectorCacheEntry)
+	if entry.probation {
+		return
+	}
+	c.protectedOrder.Remove(elem)
+	c.protected--
+	entry.probation = true
+	c.items[entry.key] = c.probationOrder.PushFront(entry)
+	c.probation++
+}
+
 // remove deletes key from the cached entries and the observed-miss set.
 func (c *scanResistantVectorCache) remove(key event.EventID) {
 	if elem, held := c.items[key]; held {
@@ -261,29 +322,25 @@ func (c *scanResistantVectorCache) remove(key event.EventID) {
 	c.forgetSeen(key)
 }
 
-// insert adds one entry at the front of the recency list and updates segment
-// counts.
-func (c *scanResistantVectorCache) insert(entry *vectorCacheEntry) {
-	elem := c.order.PushFront(entry)
-	c.items[entry.key] = elem
-	if entry.probation {
-		c.probation++
-	} else {
-		c.protected++
-	}
+// insertProbationFront adds one entry at the head of the probation segment.
+func (c *scanResistantVectorCache) insertProbationFront(entry *vectorCacheEntry) {
+	entry.probation = true
+	c.items[entry.key] = c.probationOrder.PushFront(entry)
+	c.probation++
 }
 
-// removeElement removes one entry element from the list and map and updates
-// segment counts.
+// removeElement removes one entry element from its segment list and the map and
+// updates segment counts.
 func (c *scanResistantVectorCache) removeElement(elem *list.Element) {
 	entry := elem.Value.(*vectorCacheEntry)
-	c.order.Remove(elem)
-	delete(c.items, entry.key)
 	if entry.probation {
+		c.probationOrder.Remove(elem)
 		c.probation--
 	} else {
+		c.protectedOrder.Remove(elem)
 		c.protected--
 	}
+	delete(c.items, entry.key)
 }
 
 // forgetSeen drops key from the bounded observed-miss set when present.
@@ -295,56 +352,26 @@ func (c *scanResistantVectorCache) forgetSeen(key event.EventID) {
 	}
 }
 
-// trim enforces the capacity bound, the protected and probation segment caps
-// and the bounded observed-miss set.
+// trim enforces the capacity bound by evicting from the probation tail,
+// demotes protected overflow to probation and bounds the observed-miss set.
 func (c *scanResistantVectorCache) trim() {
-	for c.order.Len() > c.maxEntries {
-		back := c.order.Back()
-		if back == nil {
+	for c.size() > c.maxEntries {
+		if tail := c.probationOrder.Back(); tail != nil {
+			c.removeElement(tail)
+			continue
+		}
+		tail := c.protectedOrder.Back()
+		if tail == nil {
 			break
 		}
-		c.removeElement(back)
+		c.removeElement(tail)
 	}
 	for c.protected > c.protectedCap {
-		var victim *list.Element
-		for elem := c.order.Back(); elem != nil; elem = elem.Prev() {
-			if !elem.Value.(*vectorCacheEntry).probation {
-				victim = elem
-				break
-			}
-		}
-		if victim == nil {
+		tail := c.protectedOrder.Back()
+		if tail == nil {
 			break
 		}
-		if c.probation >= 1 {
-			var probationVictim *list.Element
-			for elem := c.order.Back(); elem != nil; elem = elem.Prev() {
-				if elem.Value.(*vectorCacheEntry).probation {
-					probationVictim = elem
-					break
-				}
-			}
-			if probationVictim != nil {
-				c.removeElement(probationVictim)
-				continue
-			}
-		}
-		victim.Value.(*vectorCacheEntry).probation = true
-		c.protected--
-		c.probation++
-	}
-	for c.probation > 1 {
-		var probationVictim *list.Element
-		for elem := c.order.Back(); elem != nil; elem = elem.Prev() {
-			if elem.Value.(*vectorCacheEntry).probation {
-				probationVictim = elem
-				break
-			}
-		}
-		if probationVictim == nil {
-			break
-		}
-		c.removeElement(probationVictim)
+		c.demote(tail)
 	}
 	for c.seenOrder.Len() > c.maxEntries {
 		front := c.seenOrder.Front()
@@ -365,9 +392,10 @@ func (c *scanResistantVectorCache) trim() {
 // beside no embedder answers through the keyword leg alone, which is the
 // byte-identical fallback the hybrid contract states.
 //
-// Both leg bounds are the one page bound of this package and the fusion runs
-// under its canonical rank constant: the retrieval rules are the mechanism's
-// own, so no deployment tunes them through a searcher.
+// Both leg bounds floor at the one page bound of this package and extend with
+// the paged window offset+limit so deep pages never lose legal hits, and the
+// fusion runs under its canonical rank constant: the retrieval rules are the
+// mechanism's own, so no deployment tunes them through a searcher.
 type StoreSearcher struct {
 	store       durable.FactReader
 	embedder    memory.Embedder
@@ -381,7 +409,8 @@ type StoreSearcher struct {
 // NewStoreSearcher returns a searcher over the single-layer fact reader store.
 // embedder may name nothing, and then the vector leg is empty for every query.
 // fusion may name nothing, and then the reciprocal rank fusion under
-// RRFRankConstant answers. Both leg bounds are DefaultLimit.
+// RRFRankConstant answers. Both leg bounds floor at DefaultLimit and extend
+// with the paged window offset+limit.
 func NewStoreSearcher(store durable.FactReader, embedder memory.Embedder, fusion Fusion) *StoreSearcher {
 	if fusion == nil {
 		fusion = NewRRFFusion()
@@ -478,8 +507,9 @@ func (s *StoreSearcher) Search(ctx context.Context, q Query) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	keyword := s.keywordLeg(q, candidates)
-	vector, err := s.vectorLeg(ctx, q, strategy, candidates)
+	legLimit := s.legBound(offset, q.PageLimit())
+	keyword := s.keywordLeg(q, candidates, legLimit)
+	vector, err := s.vectorLeg(ctx, q, strategy, candidates, legLimit)
 	if err != nil {
 		return Result{}, err
 	}
@@ -649,13 +679,47 @@ func (s *StoreSearcher) readCandidates(ctx context.Context, q Query, scopes []du
 	return unique, nil
 }
 
+// legBound returns how many top hits each retrieval leg must carry for the
+// page window at offset: the configured leg floor extended by offset+limit+1
+// so a page can see whether one more hit follows it, clamped so a huge offset
+// or limit never overflows.
+func (s *StoreSearcher) legBound(offset, limit int) int {
+	bound := DefaultLimit
+	if s.keywordTopK > bound {
+		bound = s.keywordTopK
+	}
+	if s.vectorTopK > bound {
+		bound = s.vectorTopK
+	}
+	if limit > 0 {
+		window := limit
+		if window < math.MaxInt {
+			window++
+		}
+		if offset > 0 {
+			if window > math.MaxInt-offset {
+				window = math.MaxInt
+			} else {
+				window += offset
+			}
+		}
+		if window > bound {
+			bound = window
+		}
+	}
+	if bound <= 0 {
+		bound = DefaultLimit
+	}
+	return bound
+}
+
 // keywordLeg answers the keyword leg from the decoded candidates in their
 // processing order, bounded by the mechanism leg bound.
-func (s *StoreSearcher) keywordLeg(q Query, candidates []searchCandidate) []ledger.OriginalRef {
+func (s *StoreSearcher) keywordLeg(q Query, candidates []searchCandidate, limit int) []ledger.OriginalRef {
 	queryFold := strings.ToLower(q.Text)
 	keyword := make([]ledger.OriginalRef, 0, len(candidates))
 	for _, candidate := range candidates {
-		if s.keywordTopK > 0 && len(keyword) >= s.keywordTopK {
+		if limit > 0 && len(keyword) >= limit {
 			break
 		}
 		if matchesKeyword(queryFold, candidate.summary, candidate.text, true) {
@@ -669,7 +733,7 @@ func (s *StoreSearcher) keywordLeg(q Query, candidates []searchCandidate) []ledg
 // embedded once, each candidate text is scored against the cached or freshly
 // computed vector, and an embedder failure drops the failed candidate from this
 // leg without caching a placeholder vector.
-func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, strategy Strategy, candidates []searchCandidate) ([]ledger.OriginalRef, error) {
+func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, strategy Strategy, candidates []searchCandidate, limit int) ([]ledger.OriginalRef, error) {
 	if strategy != StrategyHybrid || s.embedder == nil || len(candidates) == 0 {
 		return nil, nil
 	}
@@ -714,8 +778,8 @@ func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, strategy Strateg
 	for _, hit := range hits {
 		vector = append(vector, hit.ref)
 	}
-	if s.vectorTopK > 0 && len(vector) > s.vectorTopK {
-		vector = vector[:s.vectorTopK]
+	if limit > 0 && len(vector) > limit {
+		vector = vector[:limit]
 	}
 	return vector, nil
 }
@@ -814,16 +878,18 @@ func matchesKeyword(queryFold, summary, candidateText string, hasCandidateText b
 // the page after this one. The zero NextCursor means this is the last page, so
 // a cursor is handed out only while references remain behind the page.
 func (s *StoreSearcher) page(refs []ledger.OriginalRef, offset int, q Query) Result {
-	limit := q.PageLimit()
-	if offset >= len(refs) {
+	if offset < 0 || offset >= len(refs) {
 		return Result{Refs: []ledger.OriginalRef{}}
 	}
-	end := offset + limit
+	limit := q.PageLimit()
+	remaining := len(refs) - offset
+	end := len(refs)
+	if limit < remaining {
+		end = offset + limit
+	}
 	next := Cursor("")
 	if end < len(refs) {
 		next = encodeCursor(cursorToken{Offset: end, Sig: s.signature(q)})
-	} else {
-		end = len(refs)
 	}
 	page := make([]ledger.OriginalRef, end-offset)
 	copy(page, refs[offset:end])

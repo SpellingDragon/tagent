@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/delivery"
 )
@@ -67,12 +65,6 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 	workDir := filepath.Dir(configPath)
 	options := append([]HostOption(nil), opts...)
 	options = append(options, withHostDocument(doc), withPromptDir(doc.PromptDir), withWorkDir(workDir))
-	if strings.TrimSpace(doc.Storage.Type) != "" {
-		options = append(options, WithStorage(ledger.StorageConfig{
-			Type: ledger.StorageType(strings.TrimSpace(doc.Storage.Type)),
-			Root: doc.Storage.Root,
-		}))
-	}
 	run, err := Assemble(context.Background(), decl, natives, options...)
 	if err != nil {
 		return nil, err

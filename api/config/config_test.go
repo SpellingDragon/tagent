@@ -1,9 +1,10 @@
-// The four domain sections the agent declaration spells out decode from one
+// The three domain sections the agent declaration spells out decode from one
 // document, fingerprint as one stable surface, and leave no trace when absent.
 package config
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -37,14 +38,6 @@ func TestRegisteredSectionsLoadOneDocument(t *testing.T) {
 		t.Fatalf("memory embedding = %+v, want the declared connection", memory.Engine.Embedding)
 	}
 
-	reflection := agent.Meditation
-	if !reflection.Enabled || reflection.Interval != 30*time.Minute || reflection.MinGap != 5*time.Minute {
-		t.Fatalf("meditation = %+v, want the declared cadence", reflection)
-	}
-	if reflection.PromptFile != "reflect.md" || len(reflection.DeliverTo) != 1 || reflection.DeliverTo[0] != "main" {
-		t.Fatalf("meditation target = %+v, want the declared prompt and delivery", reflection)
-	}
-
 	files := agent.File
 	if files.BaseDir != "/srv/workspace" || len(files.ReadRoots) != 1 || files.ReadRoots[0] != "/srv/workspace" {
 		t.Fatalf("file section = %+v, want the declared base and read roots", files)
@@ -56,7 +49,7 @@ func TestRegisteredSectionsLoadOneDocument(t *testing.T) {
 	}
 
 	if got, want := fingerprintOf(t, *declaration), sectionsFingerprint; got != want {
-		t.Fatalf("fingerprint of the four-section declaration = %q, want %q", got, want)
+		t.Fatalf("fingerprint of the three-section declaration = %q, want %q", got, want)
 	}
 }
 
@@ -69,7 +62,6 @@ agents:
   - id: main
     model: m1
     memory: {}
-    meditation: {}
     file: {}
     exec: {}
 `)
@@ -90,9 +82,14 @@ func TestRegisteredSectionsRefuseAnUnknownSectionKey(t *testing.T) {
 			t.Fatalf("refusal %q does not name %q", err, want)
 		}
 	}
+
+	_, err = decodeConfigFile(context.Background(), writeConfigSource(t, "meditation.yaml", "entry: main\nagents:\n  - id: main\n    meditation: {}\n"))
+	if !errors.Is(err, ErrUnknownConfigKey) {
+		t.Fatalf("decode over retired meditation section = %v, want ErrUnknownConfigKey", err)
+	}
 }
 
-// sectionsCanonical is one declaration naming all four agent sections.
+// sectionsCanonical is one declaration naming all three agent sections.
 const sectionsCanonical = `entry: main
 agents:
   - id: main
@@ -108,15 +105,6 @@ agents:
           provider: openai
           model: text-embedding-3-small
           api_key_env: OPENAI_API_KEY
-    meditation:
-      enabled: true
-      interval: 30m
-      min_gap: 5m
-      prompt_file: reflect.md
-      observed_namespaces:
-        - team
-      deliver_to:
-        - main
     file:
       base_dir: /srv/workspace
       read_roots:
@@ -130,7 +118,7 @@ agents:
 // sectionsFingerprint is the canonical fingerprint of sectionsCanonical.
 // The canonical agent core encodes context_window even at zero, so this hash
 // migrates whenever the always-encoded core keys change.
-const sectionsFingerprint = "518097d446f64b79720b309870c1a8d103cddfb0cebadf4d4505665619d8a481"
+const sectionsFingerprint = "15fd57d8c78f8a5eefb9bf6002e478fb6c36662823af81542b5b5e5f64eb58b1"
 
 // TestRequestBudgetFieldsDecodeAndFingerprint pins the two optional budget fields end to end.
 // - both decode from an agent mapping by their declared keys

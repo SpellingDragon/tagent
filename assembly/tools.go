@@ -11,11 +11,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
-	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/search"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -211,12 +211,7 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 	}
 	var execTools []trpctool.Tool
 	if needsExec {
-		manager := r.ensureExecManager()
-		monitor := spec.Exec.Monitor
-		rhythm := tagentexec.MonitorConfigFromBase(
-			monitor.Interval, monitor.StableDuration, monitor.InteractiveStableDuration, monitor.FakeDeadDuration,
-		)
-		execTools = tagentexec.NewPreset(manager, rhythm)
+		execTools = r.execPresetTools(spec)
 	}
 
 	for _, ref := range spec.Tools {
@@ -273,14 +268,20 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 	}
 	if needsSubagent {
 		builder := r.builderFor(id, decl, agents, modelTable, byModelName, repos, next)
-		tool, _, err := subagent.NewTool(subagent.ToolOptions{
-			Parent:     r.assemblyOf(spec, repos[id]),
+		parentAssembly, err := r.assemblyOf(spec, repos[id])
+		if err != nil {
+			return nil, err
+		}
+		tool, err := subagent.NewTool(subagent.ToolOptions{
+			Parent:     parentAssembly,
 			Builder:    builder,
 			Delegation: proxy,
+			Lifecycle:  r.ctx,
 		})
 		if err != nil {
 			return nil, err
 		}
+		r.fileClosers = append(r.fileClosers, subagentCloser{close: tool.Close})
 		appendToolUnique(&tools, tool)
 	}
 
@@ -295,6 +296,49 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 
 // errAgentReferenceCycle reports an agent reference that closes a cycle.
 var errAgentReferenceCycle = errors.New("tagent: the agent reference closes a cycle")
+
+// ErrPromptFileUnreadable reports a declared prompt file that cannot be read; an
+// assembly carrying one is refused before any agent binds.
+var ErrPromptFileUnreadable = errors.New("tagent: the declared prompt file cannot be read")
+
+// subagentCloseTimeout bounds the wait one run close spends on a subagent tool.
+const subagentCloseTimeout = 2 * time.Second
+
+// subagentCloser adapts a subagent tool's Close to the run's closer ledger.
+type subagentCloser struct {
+	close func(context.Context) error
+}
+
+// Close closes the wrapped subagent tool inside the bounded budget.
+func (c subagentCloser) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), subagentCloseTimeout)
+	defer cancel()
+	return c.CloseContext(ctx)
+}
+
+// CloseContext closes the wrapped subagent tool inside the caller context.
+func (c subagentCloser) CloseContext(ctx context.Context) error {
+	if c.close == nil {
+		return nil
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), subagentCloseTimeout)
+		defer cancel()
+	}
+	return c.close(ctx)
+}
+
+// execPresetTools builds the declared execution preset of one agent under its
+// monitor rhythm.
+func (r *Run) execPresetTools(spec config.AgentSpec) []trpctool.Tool {
+	manager := r.ensureExecManager()
+	monitor := spec.Exec.Monitor
+	rhythm := tagentexec.MonitorConfigFromBase(
+		monitor.Interval, monitor.StableDuration, monitor.InteractiveStableDuration, monitor.FakeDeadDuration,
+	)
+	return tagentexec.NewPreset(manager, rhythm)
+}
 
 // agentRef reports the declared agent one reference authorizes, or the empty
 // string when the reference names no agent.
@@ -475,12 +519,15 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 		return nil, err
 	}
 	builder := r.builderFor(targetID, decl, agents, modelTable, byModelName, repos, chain)
-	assembly := r.assemblyOf(targetSpec, repos[targetID])
+	assembly, err := r.assemblyOf(targetSpec, repos[targetID])
+	if err != nil {
+		return nil, err
+	}
 	name := strings.TrimSpace(ref.Name)
 	if name == "" {
 		name = target
 	}
-	return subagent.NewTarget(subagent.TargetOptions{
+	targetTool, err := subagent.NewTarget(subagent.TargetOptions{
 		Name:            name,
 		Description:     targetDescription(name),
 		DescriptionFile: strings.TrimSpace(ref.Params[subagent.ParamDescriptionFile]),
@@ -488,7 +535,13 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 		Builder:         builder,
 		Delegation:      proxy,
 		EventParams:     splitList(ref.Params[subagent.ParamEventParams]),
+		Lifecycle:       r.ctx,
 	})
+	if err != nil {
+		return nil, err
+	}
+	r.fileClosers = append(r.fileClosers, subagentCloser{close: targetTool.Close})
+	return targetTool, nil
 }
 
 // builderFor builds the subagent builder of one target agent.
@@ -528,12 +581,38 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 				}
 			}
 			out := make([]trpctool.Tool, 0, len(names))
+			seen := map[string]bool{}
+			appendResolved := func(tool trpctool.Tool) {
+				name := ""
+				if declaration := tool.Declaration(); declaration != nil && declaration.Name != "" {
+					name = declaration.Name
+					if seen[name] {
+						return
+					}
+					seen[name] = true
+				}
+				out = append(out, tool)
+			}
 			for _, name := range names {
+				if name == tagentexec.PresetName {
+					for _, presetTool := range r.execPresetTools(targetSpec) {
+						declaration := presetTool.Declaration()
+						if declaration == nil || declaration.Name == "" {
+							continue
+						}
+						tool, found := byName[declaration.Name]
+						if !found {
+							return nil, fmt.Errorf("%w: tool reference %q", subagent.ErrResolverMissing, declaration.Name)
+						}
+						appendResolved(tool)
+					}
+					continue
+				}
 				tool, found := byName[name]
 				if !found {
 					return nil, fmt.Errorf("%w: tool reference %q", subagent.ErrResolverMissing, name)
 				}
-				out = append(out, tool)
+				appendResolved(tool)
 			}
 			return out, nil
 		},
@@ -554,14 +633,15 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 			return repo.Repository, nil
 		}
 	}
-	if r.captureAdapter != nil {
-		builder.Capture = r.captureAdapter
-	}
 	return builder
 }
 
-// assemblyOf builds the subagent assembly of one declared agent.
-func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) *subagent.Assembly {
+// assemblyOf builds the subagent assembly of one declared agent after validating
+// its declared prompt files.
+func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) (*subagent.Assembly, error) {
+	if err := r.checkPromptFiles(spec); err != nil {
+		return nil, err
+	}
 	definition := subagent.Definition{
 		Name:            spec.ID,
 		Description:     targetDescription(spec.ID),
@@ -579,39 +659,34 @@ func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) *subagent.
 			}
 			continue
 		}
-		switch ref.Name {
-		case subagent.CallSubagentRef, tagentexec.PresetName, "mcp_call", "mcp_discover":
+		if ref.Name == subagent.CallSubagentRef {
 			continue
 		}
 		definition.Tools = append(definition.Tools, ref.Name)
 	}
 	return &subagent.Assembly{
-		Definition:  definition,
-		Instruction: r.instructionOf(spec),
-	}
+		Definition:   definition,
+		PromptSource: state.PromptSource{Files: append([]config.FileRef(nil), spec.Files...)},
+	}, nil
 }
 
-// instructionOf reads the prompt files one declared agent carries as its
-// instruction text.
-func (r *Run) instructionOf(spec config.AgentSpec) string {
-	var parts []string
+// checkPromptFiles refuses an agent whose declared prompt files cannot be read,
+// resolving relative paths against the run prompt directory.
+func (r *Run) checkPromptFiles(spec config.AgentSpec) error {
 	for _, ref := range spec.Files {
-		if ref.Kind != config.FileKindPrompt && ref.Kind != "" {
-			continue
-		}
 		path := ref.Path
-		if !filepath.IsAbs(path) && r != nil {
-			path = filepath.Join(r.promptDir, filepath.FromSlash(path))
+		if !filepath.IsAbs(path) {
+			dir := ""
+			if r != nil {
+				dir = r.promptDir
+			}
+			path = filepath.Join(dir, filepath.FromSlash(path))
 		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		if text := strings.TrimSpace(string(raw)); text != "" {
-			parts = append(parts, text)
+		if _, err := os.ReadFile(path); err != nil {
+			return fmt.Errorf("%w: agent %q file %q: %w", ErrPromptFileUnreadable, spec.ID, ref.Path, err)
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	return nil
 }
 
 // targetDescription renders the declared purpose of one agent target.
@@ -645,15 +720,4 @@ func specOf(decl *config.Declaration, id event.AgentID) (config.AgentSpec, bool)
 		}
 	}
 	return config.AgentSpec{}, false
-}
-
-// flowHasObservers reports whether any composed flow carries a post-commit
-// observer.
-func flowHasObservers(flows []*plugin.Flow) bool {
-	for _, flow := range flows {
-		if flow != nil && flow.Observe != nil {
-			return true
-		}
-	}
-	return false
 }

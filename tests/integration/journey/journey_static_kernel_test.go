@@ -14,6 +14,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
+	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/runtime/query"
 )
 
@@ -52,8 +53,8 @@ func journeyDocument(root, endpoint string) string {
 		"    with:\n" +
 		"      output_dir: " + filepath.Join(root, "rl") + "\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: journal, root: " + filepath.Join(root, "data") + " }\n"
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
 }
 
 // TestJourneyStaticBootAllModulesRestartAndClose checks all seven modules compose through Boot and survive restart.
@@ -95,8 +96,9 @@ func TestJourneyStaticBootAllModulesRestartAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}
-	if !report.Training.Recorder || !report.Training.Face.Available || !report.Training.Face.Open {
-		t.Fatalf("training face = %+v, want wired and open", report.Training)
+	rlDiag, ok := report.Modules["rl"].(rl.DiagnosticsSnapshot)
+	if !ok || rlDiag.Decisions == 0 {
+		t.Fatalf("rl module diagnostics = %#v, want rl.DiagnosticsSnapshot with Decisions>0", report.Modules["rl"])
 	}
 	facts := host.Run().SessionFacts(addr)
 	if len(facts) == 0 {

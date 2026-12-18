@@ -423,6 +423,7 @@ func rankOf(refs []ledger.OriginalRef, ref ledger.OriginalRef) int {
 //   - the constructor derives both leg bounds from DefaultLimit
 //   - the fusion runs under the canonical RRFRankConstant
 //   - the searcher carries no independent write of either bound
+//   - a page Limit above DefaultLimit extends both legs to the requested window
 //   - one hybrid Search scans each authorized scope exactly once
 func TestRetrievalTuningDerived(t *testing.T) {
 	ctx := context.Background()
@@ -460,8 +461,8 @@ func TestRetrievalTuningDerived(t *testing.T) {
 	if got := reader.scanCount(); got != 1 {
 		t.Fatalf("hybrid Scan count = %d, want 1 single scan", got)
 	}
-	if len(hybridRes.Refs) != DefaultLimit {
-		t.Fatalf("hybrid result count = %d, want vectorTopK cap %d", len(hybridRes.Refs), DefaultLimit)
+	if len(hybridRes.Refs) != 25 {
+		t.Fatalf("hybrid result count = %d, want the requested page 25: legs extend with offset+limit instead of stopping at DefaultLimit %d", len(hybridRes.Refs), DefaultLimit)
 	}
 	queryEmbeds := emb.count("x")
 	if queryEmbeds != 1 {

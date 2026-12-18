@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,21 +18,22 @@ import (
 // ModuleName is the registered module name of the meditation module.
 const ModuleName = "meditation"
 
+// EventTypeDischarge is the committed fact type recording a reflection discharge and watermark advance.
+const EventTypeDischarge = "meditation.discharge"
+
+// MetaKeyWatermark names the RFC3339Nano watermark timestamp carried by a discharge fact.
+const MetaKeyWatermark = "meditation.watermark"
+
 const stateVersion = 1
 
 // ErrCorruptState reports a meditation state payload this code cannot read.
 var ErrCorruptState = errors.New("meditation: corrupt state payload")
 
-// State is the recoverable state of one meditation scope: its execution
-// watermark, its energy charge and its reflection cooldown state.
+// State is the recoverable state of one meditation scope: its execution watermark and energy charge.
 type State struct {
-	Version        int         `json:"version"`
-	Watermark      time.Time   `json:"watermark"`
-	Energy         EnergyState `json:"energy"`
-	Deferred       int         `json:"deferred"`
-	LastDeferredAt time.Time   `json:"last_deferred_at,omitempty"`
-	Pending        string      `json:"pending,omitempty"`
-	PendingAt      time.Time   `json:"pending_at,omitempty"`
+	Version   int         `json:"version"`
+	Watermark time.Time   `json:"watermark"`
+	Energy    EnergyState `json:"energy"`
 }
 
 func emptyState() State {
@@ -81,7 +83,7 @@ func (c *Consumer) stateForLocked(scope event.Address) *scopeState {
 	return st
 }
 
-// Apply folds one committed fact into the scope energy charge.
+// Apply folds one committed fact into the scope watermark and energy charge.
 func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin.CommittedFact) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -89,18 +91,50 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.stateForLocked(scope)
+	if st.poisoned != nil {
+		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
+	}
 	if record.Type == event.TypeCheckpoint {
+		return nil
+	}
+	if record.Type == EventTypeDischarge {
+		wm := record.Timestamp
+		if raw := strings.TrimSpace(record.Meta[MetaKeyWatermark]); raw != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				wm = parsed
+			}
+		}
+		if !wm.IsZero() && !st.state.Watermark.IsZero() && wm.Before(st.state.Watermark) {
+			return nil
+		}
+		if wm.After(st.state.Watermark) {
+			st.state.Watermark = wm
+		}
+		st.state.Energy.Charges = 0
+		st.state.Energy.WindowStart = time.Time{}
+		st.state.Energy.Charged = []string{}
+		st.state.Energy.LastRequest = false
+		if rule := strings.TrimSpace(record.Meta[MetaKeyActivationRule]); rule != "" {
+			st.state.Energy.LastRule = rule
+		}
+		activeAt := record.Timestamp
+		if activeAt.IsZero() {
+			activeAt = wm
+		}
+		if !activeAt.IsZero() && (st.state.Energy.LastActiveAt.IsZero() || activeAt.After(st.state.Energy.LastActiveAt)) {
+			st.state.Energy.LastActiveAt = activeAt
+		}
 		return nil
 	}
 	stamp := record.Meta[event.MetaKeyTriggerSource]
 	if SelfManagedLineage(stamp) {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	st := c.stateForLocked(scope)
-	if st.poisoned != nil {
-		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
+	if !st.state.Watermark.IsZero() && !record.Timestamp.IsZero() && !record.Timestamp.After(st.state.Watermark) {
+		return nil
 	}
 	key := string(record.ID)
 	for _, charged := range st.state.Energy.Charged {
@@ -170,11 +204,10 @@ func (c *Consumer) AdvanceWatermark(ctx context.Context, scope event.Address, mo
 		return nil
 	}
 	st.state.Watermark = moment
-	st.state.Deferred = 0
 	return nil
 }
 
-// Snapshot states the scope watermark, charge and cooldown state as explicit JSON.
+// Snapshot states the scope watermark and energy charge as explicit JSON.
 func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -218,9 +251,6 @@ func decodeState(data []byte) (State, error) {
 	}
 	if state.Energy.Charges < 0 {
 		return State{}, fmt.Errorf("%w: negative charge %d", ErrCorruptState, state.Energy.Charges)
-	}
-	if state.Deferred < 0 {
-		return State{}, fmt.Errorf("%w: negative deferred count %d", ErrCorruptState, state.Deferred)
 	}
 	if len(state.Energy.Charged) > energyWindowLimit {
 		return State{}, fmt.Errorf("%w: charge set carries %d entries", ErrCorruptState, len(state.Energy.Charged))

@@ -39,8 +39,8 @@ func TestDeliveryRestartRedelivery(t *testing.T) {
 		"providers:\n" +
 		"  local: { provider: openai, api_endpoint: \"" + provider.endpoint() + "\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: localfile, root: " + root + " }\n"
+		"  user:\n" +
+		"    memory: { type: localfile, path: " + root + " }\n"
 	if err := os.WriteFile(configPath, []byte(document), 0o644); err != nil {
 		t.Fatalf("write the host document: %v", err)
 	}

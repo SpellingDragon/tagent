@@ -6,17 +6,6 @@
   "reason": "Every persistent truth surface and durable key namespace in production code is registered once. The single-layer FactStore is the one durable truth; sidecar ledgers and retired stores are not registered.",
   "surfaces": [
     {
-      "id": "assembly.trajectory-capture",
-      "kind": "filesystem-store",
-      "owner": "assembly",
-      "files": [
-        "assembly/modules.go"
-      ],
-      "prefixes": [],
-      "reason": "Opens the configured trajectory capture directory before the RL module writer persists capture records under it.",
-      "review_by": "2027-12-31"
-    },
-    {
       "id": "features.rl.trajectory-capture",
       "kind": "filesystem-store",
       "owner": "features/rl",

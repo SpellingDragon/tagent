@@ -186,6 +186,7 @@ agents:
   user:
     model: thin-entry
     context_window: 32000
+    memory: { type: journal, path: %q }
     tools:
       - { kind: agent, agent: worker }
   worker:
@@ -198,8 +199,7 @@ agents:
           context_window: 32000
     tools:
       - { kind: tool, id: skill_load }
-storage: { type: journal, root: %q }
-`, root, apiURL+"/v1", filepath.Join(root, "skills"), storageRoot)
+`, root, apiURL+"/v1", storageRoot, filepath.Join(root, "skills"))
 	cfgPath := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(cfgPath, []byte(doc), 0o644); err != nil {
 		panic(err)
@@ -406,9 +406,9 @@ agents:
   user:
     model: model-entry
     context_window: 32000
+    memory: { type: journal, path: %q }
     system_prompt:
       files: [prompt.md]
-storage: { type: journal, root: %q }
 `, root, srv.URL+"/v1", storageRoot)
 	cfgPath := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(cfgPath, []byte(doc), 0o644); err != nil {

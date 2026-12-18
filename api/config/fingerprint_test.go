@@ -171,7 +171,6 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 	bare := fingerprintOf(t, *decl)
 	zeroed := *decl.Clone()
 	zeroed.Agents[0].Memory = MemorySpec{}
-	zeroed.Agents[0].Meditation = MeditationSpec{}
 	zeroed.Agents[0].File = FileSpec{}
 	zeroed.Agents[0].Exec = ExecSpec{}
 	if got := fingerprintOf(t, zeroed); got != bare {
@@ -183,9 +182,6 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 	}{
 		{name: "memory tier", mutate: func(s *AgentSpec) { s.Memory.Type = "localfile" }},
 		{name: "embedding connection", mutate: func(s *AgentSpec) { s.Memory.Engine.Embedding.Model = "embedding-3" }},
-		{name: "meditation switch", mutate: func(s *AgentSpec) { s.Meditation.Enabled = true }},
-		{name: "meditation cadence", mutate: func(s *AgentSpec) { s.Meditation.Interval = time.Minute }},
-		{name: "delivery target", mutate: func(s *AgentSpec) { s.Meditation.DeliverTo = []string{"main"} }},
 		{name: "base directory", mutate: func(s *AgentSpec) { s.File.BaseDir = "/tmp/base" }},
 		{name: "read root", mutate: func(s *AgentSpec) { s.File.ReadRoots = []string{"/tmp/a"} }},
 		{name: "monitor interval", mutate: func(s *AgentSpec) { s.Exec.Monitor.Interval = time.Second }},
@@ -206,28 +202,22 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 }
 
 // TestCloneOwnsTheSectionSlices pins that a copied declaration shares no section slice with its source.
-// - mutating the read namespaces, the delivery target or the read roots of a copy reaches none of the original
+// - mutating the read namespaces or the read roots of a copy reaches none of the original
 func TestCloneOwnsTheSectionSlices(t *testing.T) {
 	decl := loadConfigDeclaration(t, `entry: main
 agents:
   - id: main
     memory:
       read_namespaces: [audit]
-    meditation:
-      deliver_to: [main]
     file:
       read_roots: [/tmp/a]
 `)
 	clone := decl.Clone()
 	clone.Agents[0].Memory.ReadNamespaces[0] = "changed"
-	clone.Agents[0].Meditation.DeliverTo[0] = "changed"
 	clone.Agents[0].File.ReadRoots[0] = "changed"
 	agent := decl.Agents[0]
 	if got := agent.Memory.ReadNamespaces[0]; got != "audit" {
 		t.Fatalf("mutating a clone reached the source read face: %q", got)
-	}
-	if got := agent.Meditation.DeliverTo[0]; got != "main" {
-		t.Fatalf("mutating a clone reached the source delivery list: %q", got)
 	}
 	if got := agent.File.ReadRoots[0]; got != "/tmp/a" {
 		t.Fatalf("mutating a clone reached the source read roots: %q", got)

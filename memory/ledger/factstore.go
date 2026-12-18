@@ -147,8 +147,10 @@ type factFrameRef struct {
 
 // factOffsetHeaderIndex is the compact in-memory index of one opened Scope:
 // the compact header and file offsets of every confirmed frame in active.log
-// and history.log, with no body bytes held. Close drops every index and a later
-// open rebuilds one for a touched Scope by streaming frame headers past bodies.
+// and history.log, with no body bytes held. Resident indexes are bounded per
+// store; a dropped index (least-recently-touched Scope or Close) leaves the
+// logs as the authority and a later touch rebuilds it by streaming frame
+// headers past bodies.
 type factOffsetHeaderIndex struct {
 	byID    map[event.EventID]*factFrameRef
 	active  []*factFrameRef
@@ -188,13 +190,21 @@ type logFileStamp struct {
 }
 
 // scopeLogState is one touched Scope: its compact index beside the stat
-// snapshots of its two log files.
+// snapshots of its two log files and its slot in the store residency order.
 type scopeLogState struct {
 	scope        durable.Scope
+	key          string
 	index        *factOffsetHeaderIndex
 	activeStamp  logFileStamp
 	historyStamp logFileStamp
+	newer        *scopeLogState
+	older        *scopeLogState
 }
+
+// defaultResidentScopeLimit bounds how many Scope header indexes one open store
+// keeps resident; the least-recently-touched indexes beyond the bound are
+// dropped and rebuilt from their logs when those Scopes are touched again.
+const defaultResidentScopeLimit = 64
 
 // fileFactStore is the single-layer per-Scope frame-log FactStore over one root
 // directory.
@@ -205,6 +215,9 @@ type fileFactStore struct {
 	lock        *rootWriteLock
 	closed      bool
 	scopes      map[string]*scopeLogState
+	hottest     *scopeLogState
+	coldest     *scopeLogState
+	residentCap int
 }
 
 var _ durable.FactStore = (*fileFactStore)(nil)
@@ -217,6 +230,7 @@ func newFileFactStore(root string, writeRights bool, lock *rootWriteLock) *fileF
 		writeRights: writeRights,
 		lock:        lock,
 		scopes:      make(map[string]*scopeLogState),
+		residentCap: defaultResidentScopeLimit,
 	}
 }
 
@@ -680,10 +694,12 @@ func fileRangeAllZero(file *os.File, start, end int64) (bool, error) {
 }
 
 // scanLogHeaders streams one scope log and answers one reference per complete
-// frame, seeking past each body. An incomplete tail is truncated behind a file
-// and directory sync on a write-rights store and ignored on a read-only view.
-// A damaged frame in the middle answers durable.ErrArchiveCorrupt without
-// touching the file.
+// frame, seeking past each body. history.log is archival: any incomplete or
+// damaged frame answers durable.ErrArchiveCorrupt without modifying the file.
+// On active.log only a trailing half-frame that stops inside one frame of the
+// log tail is truncated behind a file and directory sync on a write-rights
+// store and ignored on a read-only view; any other damage answers
+// durable.ErrArchiveCorrupt without touching the file.
 func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind factFileKind) ([]*factFrameRef, logFileStamp, error) {
 	stamp, err := fileStampOf(path)
 	if err != nil {
@@ -692,8 +708,9 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 	if !stamp.exists {
 		return nil, stamp, nil
 	}
+	archived := kind == factFileHistory
 	flags := os.O_RDONLY
-	if s.writeRights {
+	if s.writeRights && !archived {
 		flags = os.O_RDWR
 	}
 	file, err := os.OpenFile(path, flags, 0)
@@ -711,6 +728,9 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 	size := info.Size()
 	truncated := false
 	truncateTail := func(offset int64) error {
+		if archived {
+			return fmt.Errorf("%w: archived %s ends with an incomplete frame at offset %d", durable.ErrArchiveCorrupt, path, offset)
+		}
 		if !s.writeRights {
 			return nil
 		}
@@ -722,6 +742,14 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		}
 		truncated = true
 		return nil
+	}
+	readRemaining := func(offset int64) ([]byte, error) {
+		buf := make([]byte, size-offset)
+		n, err := file.ReadAt(buf, offset)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		return buf[:n], nil
 	}
 	var refs []*factFrameRef
 	offset := int64(0)
@@ -770,6 +798,19 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		}
 		headerEnd := offset + factFrameFixedBytes + headerLen
 		if headerEnd > size {
+			if archived {
+				_ = file.Close()
+				return nil, stamp, fmt.Errorf("%w: archived %s ends with an incomplete frame header at offset %d", durable.ErrArchiveCorrupt, path, offset)
+			}
+			remaining, readErr := readRemaining(offset)
+			if readErr != nil {
+				_ = file.Close()
+				return nil, stamp, readErr
+			}
+			if !tornHeaderPrefix(remaining, headerLen) || spanHoldsCompleteFrame(scope, remaining, factFrameFixedBytes) {
+				_ = file.Close()
+				return nil, stamp, fmt.Errorf("%w: %s frame at offset %d declares a header past the log end", durable.ErrArchiveCorrupt, path, offset)
+			}
 			if err := truncateTail(offset); err != nil {
 				_ = file.Close()
 				return nil, stamp, err
@@ -779,13 +820,7 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		headerBytes := make([]byte, headerLen)
 		if _, err := file.ReadAt(headerBytes, offset+factFrameFixedBytes); err != nil {
 			_ = file.Close()
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				if truncErr := truncateTail(offset); truncErr != nil {
-					return nil, stamp, truncErr
-				}
-				break
-			}
-			return nil, stamp, err
+			return nil, stamp, fmt.Errorf("%w: %s frame header at offset %d is truncated", durable.ErrArchiveCorrupt, path, offset)
 		}
 		var wire factWireHeader
 		if err := json.Unmarshal(headerBytes, &wire); err != nil {
@@ -801,6 +836,19 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		}
 		frameEnd := offset + totalLen
 		if frameEnd > size {
+			if archived {
+				_ = file.Close()
+				return nil, stamp, fmt.Errorf("%w: archived %s ends with an incomplete frame body at offset %d", durable.ErrArchiveCorrupt, path, offset)
+			}
+			remaining, readErr := readRemaining(offset)
+			if readErr != nil {
+				_ = file.Close()
+				return nil, stamp, readErr
+			}
+			if spanHoldsCompleteFrame(scope, remaining, factFrameFixedBytes+headerLen) {
+				_ = file.Close()
+				return nil, stamp, fmt.Errorf("%w: %s frame at offset %d declares a body past the log end over later committed frames", durable.ErrArchiveCorrupt, path, offset)
+			}
 			if err := truncateTail(offset); err != nil {
 				_ = file.Close()
 				return nil, stamp, err
@@ -832,6 +880,56 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		return nil, stamp, err
 	}
 	return refs, after, nil
+}
+
+// tornHeaderPrefix reports whether the bytes of one candidate active.log tail
+// hold a frame header that stopped mid-JSON, which is what an interrupted write
+// leaves. A complete JSON header inside fewer bytes than the declared header
+// length, or a header that is already invalid JSON, answers false.
+func tornHeaderPrefix(remaining []byte, headerLen int64) bool {
+	if int64(len(remaining)) < factFrameFixedBytes {
+		return false
+	}
+	headerPart := remaining[factFrameFixedBytes:]
+	if int64(len(headerPart)) >= headerLen {
+		return false
+	}
+	var wire factWireHeader
+	err := json.NewDecoder(bytes.NewReader(headerPart)).Decode(&wire)
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+// spanHoldsCompleteFrame reports whether bytes after one candidate tail frame
+// offset hold another complete frame that passes its own checks, so the
+// candidate is a damaged middle frame rather than a file-tail half-frame.
+func spanHoldsCompleteFrame(scope durable.Scope, span []byte, minStart int64) bool {
+	if minStart > int64(len(span)) {
+		return false
+	}
+	search := int(minStart)
+	for search <= len(span)-factFrameMinBytes {
+		at := bytes.Index(span[search:], factFrameMagic[:])
+		if at < 0 {
+			return false
+		}
+		start := search + at
+		search = start + 1
+		candidate := span[start:]
+		if len(candidate) < factFrameMinBytes {
+			continue
+		}
+		totalLen := int64(binary.LittleEndian.Uint32(candidate[4:8]))
+		if totalLen < factFrameMinBytes || totalLen > factFrameMaxBytes || totalLen > int64(len(candidate)) {
+			continue
+		}
+		if _, err := decodeFactFrame(scope, candidate[:totalLen], nil); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // scopeDir answers the directory one scope owns under the storage root.
@@ -870,9 +968,64 @@ func (s *fileFactStore) buildScopeIndex(scope durable.Scope, dir string) (*factO
 	return idx, activeStamp, historyStamp, nil
 }
 
-// loadScopeLocked answers the cached state of one scope, building its index on
-// first touch and rebuilding a read-only view's index when the disk stamps of
-// its log files changed. The store lock is held.
+// touchScopeLocked marks one resident Scope state as the most recently used in
+// the store residency order. The store lock is held.
+func (s *fileFactStore) touchScopeLocked(state *scopeLogState) {
+	if s.hottest == state {
+		return
+	}
+	s.unlinkScopeLocked(state)
+	state.newer = nil
+	state.older = s.hottest
+	if s.hottest != nil {
+		s.hottest.newer = state
+	}
+	s.hottest = state
+	if s.coldest == nil {
+		s.coldest = state
+	}
+}
+
+// unlinkScopeLocked removes one Scope state from the store residency order.
+// The store lock is held.
+func (s *fileFactStore) unlinkScopeLocked(state *scopeLogState) {
+	if state.newer != nil {
+		state.newer.older = state.older
+	} else if s.hottest == state {
+		s.hottest = state.older
+	}
+	if state.older != nil {
+		state.older.newer = state.newer
+	} else if s.coldest == state {
+		s.coldest = state.newer
+	}
+	state.newer = nil
+	state.older = nil
+}
+
+// evictColdScopesLocked drops the least-recently-touched resident Scope states
+// until the resident count fits the store cap. The store lock is held.
+func (s *fileFactStore) evictColdScopesLocked() {
+	for s.residentCap > 0 && len(s.scopes) > s.residentCap && s.coldest != nil {
+		cold := s.coldest
+		s.unlinkScopeLocked(cold)
+		delete(s.scopes, cold.key)
+	}
+}
+
+// dropScopeLocked forgets one cached Scope state and its residency slot. The
+// store lock is held.
+func (s *fileFactStore) dropScopeLocked(key string) {
+	if state, held := s.scopes[key]; held {
+		s.unlinkScopeLocked(state)
+		delete(s.scopes, key)
+	}
+}
+
+// loadScopeLocked answers the cached state of one scope, touching its
+// residency slot, building its index on first touch (or after eviction) and
+// rebuilding a read-only view's index when the disk stamps of its log files
+// changed. The store lock is held.
 func (s *fileFactStore) loadScopeLocked(scope durable.Scope) (*scopeLogState, error) {
 	key, err := scopeRangeKey(scope)
 	if err != nil {
@@ -881,6 +1034,7 @@ func (s *fileFactStore) loadScopeLocked(scope durable.Scope) (*scopeLogState, er
 	dir := filepath.Join(s.root, filepath.FromSlash(key))
 	if state, held := s.scopes[key]; held {
 		if s.writeRights {
+			s.touchScopeLocked(state)
 			return state, nil
 		}
 		activeStamp, err := fileStampOf(filepath.Join(dir, activeLogFileName))
@@ -892,8 +1046,10 @@ func (s *fileFactStore) loadScopeLocked(scope durable.Scope) (*scopeLogState, er
 			return nil, err
 		}
 		if activeStamp == state.activeStamp && historyStamp == state.historyStamp {
+			s.touchScopeLocked(state)
 			return state, nil
 		}
+		s.dropScopeLocked(key)
 	}
 	idx, activeStamp, historyStamp, err := s.buildScopeIndex(scope, dir)
 	if err != nil {
@@ -901,11 +1057,14 @@ func (s *fileFactStore) loadScopeLocked(scope durable.Scope) (*scopeLogState, er
 	}
 	state := &scopeLogState{
 		scope:        scope,
+		key:          key,
 		index:        idx,
 		activeStamp:  activeStamp,
 		historyStamp: historyStamp,
 	}
 	s.scopes[key] = state
+	s.touchScopeLocked(state)
+	s.evictColdScopesLocked()
 	return state, nil
 }
 
@@ -1034,7 +1193,7 @@ func (s *fileFactStore) Append(ctx context.Context, records ...durable.FactRecor
 	}
 	newSize, err := appendFileBytesSynced(dir, activePath, buf)
 	if err != nil {
-		delete(s.scopes, key)
+		s.dropScopeLocked(key)
 		return err
 	}
 	offset := baseOffset
@@ -1102,9 +1261,10 @@ func (s *fileFactStore) Get(ctx context.Context, scope durable.Scope, id event.E
 	return rec, true, nil
 }
 
-// ReadSlice reads up to limit body bytes starting at offset directly at the
-// indexed body offset, naming the total body length and whether the fact
-// exists.
+// ReadSlice reads up to limit body bytes starting at offset after verifying the
+// owning frame's CRC32C and payload SHA-256, naming the total body length and
+// whether the fact exists. A zero limit or an offset at the end answers an
+// empty slice without reading the frame.
 func (s *fileFactStore) ReadSlice(ctx context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1144,11 +1304,15 @@ func (s *fileFactStore) ReadSlice(ctx context.Context, scope durable.Scope, id e
 		return nil, totalLen, false, err
 	}
 	path := filepath.Join(dir, ref.fileKind.fileName())
-	body, err := readFileRange(path, ref.bodyOffset+offset, end-offset)
+	data, err := readFileRange(path, ref.frameOffset, ref.frameLen)
 	if err != nil {
 		return nil, totalLen, false, err
 	}
-	return body, totalLen, true, nil
+	record, err := decodeFactFrame(scope, data, ref)
+	if err != nil {
+		return nil, totalLen, false, err
+	}
+	return record.Body[offset:end], totalLen, true, nil
 }
 
 // Scan filters the compact frame headers of query.Scope, orders matched
@@ -1252,7 +1416,7 @@ func (s *fileFactStore) RotateToHistory(ctx context.Context, scope durable.Scope
 		return durable.RotateResult{}, err
 	}
 	fail := func(cause error) (durable.RotateResult, error) {
-		delete(s.scopes, key)
+		s.dropScopeLocked(key)
 		return durable.RotateResult{}, cause
 	}
 	var toArchive, kept []*factFrameRef
@@ -1406,6 +1570,8 @@ func (s *fileFactStore) Close() error {
 	}
 	s.closed = true
 	s.scopes = nil
+	s.hottest = nil
+	s.coldest = nil
 	err := s.lock.release()
 	s.lock = nil
 	return err

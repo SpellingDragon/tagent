@@ -513,30 +513,20 @@ func (d *Delegator) SubmitBeside(ctx context.Context, in DelegatedInput, started
 	return resident.SubmitDelegatedBeside(ctx, in, started)
 }
 
-// withBindingFlow fills an empty delegated binding from the static binding
-// table of the target agent, falling back to the issuer for an ad-hoc target.
-func (d *Delegator) withBindingFlow(ctx context.Context, in DelegatedInput) DelegatedInput {
-	if d.bindings == nil || !in.Site.IsComplete() {
+// withBindingFlow fills a delegated binding from the static binding table: a
+// declared target receives every field its binding left empty, while an ad-hoc
+// target inherits only the faces its issuer lends.
+func (d *Delegator) withBindingFlow(_ context.Context, in DelegatedInput) DelegatedInput {
+	if d == nil || d.bindings == nil || !in.Site.IsComplete() {
 		return in
 	}
-	if in.Binding.Model != nil && in.Binding.Flow != nil {
-		return in
-	}
-	if binding, err := d.bindings.Get(in.Site.AgentID); err == nil && binding.Model != nil {
-		if in.Binding.Model == nil {
-			in.Binding = binding
-		} else if in.Binding.Flow == nil {
-			in.Binding.Flow = binding.Flow
-		}
+	if declared, err := d.bindings.Get(in.Site.AgentID); err == nil {
+		in.Binding = inheritDeclaredBinding(in.Binding, declared)
 		return in
 	}
 	if _, issuer, ok := d.bindingLookup(in.Site); ok && issuer != "" && issuer != in.Site.AgentID {
-		if binding, err := d.bindings.Get(issuer); err == nil && binding.Model != nil {
-			if in.Binding.Model == nil {
-				in.Binding = binding
-			} else if in.Binding.Flow == nil {
-				in.Binding.Flow = binding.Flow
-			}
+		if declared, err := d.bindings.Get(issuer); err == nil {
+			in.Binding = inheritIssuerBinding(in.Binding, declared)
 		}
 	}
 	return in

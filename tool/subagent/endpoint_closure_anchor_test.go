@@ -1,0 +1,688 @@
+package subagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/runtime/agent"
+	"github.com/SpellingDragon/tagent/runtime/state"
+	"github.com/SpellingDragon/tagent/runtime/task"
+)
+
+// w4ForbiddenReferences audits the package sources for the retired island
+// symbols and forbidden reverse imports.
+func w4ForbiddenReferences(t *testing.T, root string) []string {
+	t.Helper()
+	dir := filepath.Join(root, "tool", "subagent")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read tool/subagent directory: %v", err)
+	}
+	forbidden := []string{
+		"continuation" + "Table",
+		"Continu" + "ations",
+		"with" + "Capture",
+		"seal" + "Capture",
+	}
+	fset := token.NewFileSet()
+	var found []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("read %s: %v", path, readErr)
+		}
+		text := string(raw)
+		for _, symbol := range forbidden {
+			if strings.Contains(text, symbol) {
+				found = append(found, entry.Name()+" references "+symbol)
+			}
+		}
+		parsed, parseErr := parser.ParseFile(fset, path, raw, parser.ImportsOnly)
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", path, parseErr)
+		}
+		for _, imp := range parsed.Imports {
+			impPath := strings.Trim(imp.Path.Value, `"`)
+			if strings.HasPrefix(impPath, "github.com/SpellingDragon/tagent/features/") ||
+				impPath == "github.com/SpellingDragon/tagent/assembly" ||
+				strings.HasPrefix(impPath, "github.com/SpellingDragon/tagent/assembly/") {
+				found = append(found, entry.Name()+" imports "+impPath)
+			}
+		}
+	}
+	return found
+}
+
+// w4Builder builds one static subagent builder for the package anchors.
+func w4Builder() Builder {
+	return Builder{Model: func(_ context.Context, name string) (model.Model, error) {
+		return &c8StaticModel{name: name, answer: "w4 static answer"}, nil
+	}}
+}
+
+// w4DelegationState is the shared state of the package delegation stubs.
+type w4DelegationState struct {
+	mu             sync.Mutex
+	next           int
+	admissions     []agent.Delegation
+	terminals      []task.Status
+	bodies         []string
+	settleAttempts int
+	submitAnswer   agent.DelegatedAnswer
+	submitErr      error
+	settleErr      error
+	blocking       bool
+	entered        chan struct{}
+	cancelObserved chan struct{}
+	release        chan struct{}
+	enteredOnce    sync.Once
+	cancelOnce     sync.Once
+}
+
+// newW4DelegationState returns a delegation state with fresh blocking channels.
+func newW4DelegationState() *w4DelegationState {
+	return &w4DelegationState{
+		entered:        make(chan struct{}),
+		cancelObserved: make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+}
+
+// delegate admits one fresh task for the call.
+func (s *w4DelegationState) delegate(_ context.Context, req agent.Delegation) (task.AdmissionReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admissions = append(s.admissions, req)
+	s.next++
+	return task.AdmissionReceipt{
+		CallID:   req.CallID,
+		TaskID:   event.TaskID(fmt.Sprintf("w4-task-%d", s.next)),
+		Accepted: true,
+		Kind:     task.AdmissionFresh,
+	}, nil
+}
+
+// complete records one terminal settlement and returns the configured failure.
+func (s *w4DelegationState) complete(_ context.Context, _ event.TaskID, status task.Status, text string) (task.Notice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.terminals = append(s.terminals, status)
+	s.bodies = append(s.bodies, text)
+	s.settleAttempts++
+	return task.Notice{}, s.settleErr
+}
+
+// submit serves one round or blocks until the context is cancelled.
+func (s *w4DelegationState) submit(ctx context.Context, _ agent.DelegatedInput) (agent.DelegatedAnswer, error) {
+	s.mu.Lock()
+	blocking := s.blocking
+	answer := s.submitAnswer
+	submitErr := s.submitErr
+	s.mu.Unlock()
+	if blocking {
+		s.enteredOnce.Do(func() { close(s.entered) })
+		<-ctx.Done()
+		s.cancelOnce.Do(func() { close(s.cancelObserved) })
+		<-s.release
+		return agent.DelegatedAnswer{Status: task.StatusCancelled}, nil
+	}
+	if submitErr != nil {
+		return agent.DelegatedAnswer{}, submitErr
+	}
+	if answer.Status == task.StatusUnknown {
+		answer = agent.DelegatedAnswer{Status: task.StatusSettled, Body: "w4-settled"}
+	}
+	return answer, nil
+}
+
+// setSettleErr fixes the error the settlement writes answer.
+func (s *w4DelegationState) setSettleErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.settleErr = err
+}
+
+// setSubmit fixes the round answer or error one Submit answers.
+func (s *w4DelegationState) setSubmit(answer agent.DelegatedAnswer, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.submitAnswer = answer
+	s.submitErr = err
+}
+
+// setBlocking makes the next Submit wait for cancellation.
+func (s *w4DelegationState) setBlocking(blocking bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blocking = blocking
+}
+
+// admissionCount reports how many tasks the stub admitted.
+func (s *w4DelegationState) admissionCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.admissions)
+}
+
+// terminalCount reports how many settlement writes the stub received.
+func (s *w4DelegationState) terminalCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.terminals)
+}
+
+// terminalAt reports the status of the n-th settlement write.
+func (s *w4DelegationState) terminalAt(n int) task.Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n < 0 || n >= len(s.terminals) {
+		return task.StatusUnknown
+	}
+	return s.terminals[n]
+}
+
+// bodyAt reports the text of the n-th settlement write.
+func (s *w4DelegationState) bodyAt(n int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n < 0 || n >= len(s.bodies) {
+		return ""
+	}
+	return s.bodies[n]
+}
+
+// w4ResultDelegation is a delegation stub carrying the result-body extension.
+type w4ResultDelegation struct {
+	state *w4DelegationState
+}
+
+// Delegate forwards the admission.
+func (d *w4ResultDelegation) Delegate(ctx context.Context, req agent.Delegation) (task.AdmissionReceipt, error) {
+	return d.state.delegate(ctx, req)
+}
+
+// Complete records one terminal without a body.
+func (d *w4ResultDelegation) Complete(ctx context.Context, taskID event.TaskID, status task.Status, fact event.EventID) (task.Notice, error) {
+	return d.state.complete(ctx, taskID, status, "")
+}
+
+// CompleteWithResult records one terminal beside its result text.
+func (d *w4ResultDelegation) CompleteWithResult(ctx context.Context, taskID event.TaskID, status task.Status, _ event.EventID, text string) (task.Notice, error) {
+	return d.state.complete(ctx, taskID, status, text)
+}
+
+// Submit serves one round through the shared state.
+func (d *w4ResultDelegation) Submit(ctx context.Context, in agent.DelegatedInput) (agent.DelegatedAnswer, error) {
+	return d.state.submit(ctx, in)
+}
+
+// w4PlainDelegation is a delegation stub without the result-body extension.
+type w4PlainDelegation struct {
+	state *w4DelegationState
+}
+
+// Delegate forwards the admission.
+func (d *w4PlainDelegation) Delegate(ctx context.Context, req agent.Delegation) (task.AdmissionReceipt, error) {
+	return d.state.delegate(ctx, req)
+}
+
+// Complete records one terminal.
+func (d *w4PlainDelegation) Complete(ctx context.Context, taskID event.TaskID, status task.Status, fact event.EventID) (task.Notice, error) {
+	return d.state.complete(ctx, taskID, status, "")
+}
+
+// Submit serves one round through the shared state.
+func (d *w4PlainDelegation) Submit(ctx context.Context, in agent.DelegatedInput) (agent.DelegatedAnswer, error) {
+	return d.state.submit(ctx, in)
+}
+
+// TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands pins the single-turn tool contract, flow inheritance and lifecycle closure.
+func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t *testing.T) {
+	var newTool func(ToolOptions) (*Tool, error) = NewTool
+	var newTarget func(TargetOptions) (*Target, error) = NewTarget
+	var closeTool func(*Tool, context.Context) error = (*Tool).Close
+	var closeTarget func(*Target, context.Context) error = (*Target).Close
+	if newTool == nil || newTarget == nil || closeTool == nil || closeTarget == nil {
+		t.Fatal("subagent tool signatures did not converge")
+	}
+
+	root := c8RepoRoot(t)
+	for _, rel := range []string{
+		"tool/subagent/continuation.go",
+		"tool/subagent/continuation_test.go",
+		"tool/subagent/capture.go",
+		"tool/subagent/capture_test.go",
+	} {
+		if _, err := os.Stat(filepath.Join(root, rel)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s still exists (stat err=%v), want physically deleted", rel, err)
+		}
+	}
+	for _, finding := range w4ForbiddenReferences(t, root) {
+		t.Errorf("tool/subagent carries forbidden reference: %s", finding)
+	}
+
+	ctx := context.Background()
+	builder := w4Builder()
+	bound, err := builder.Bind(ctx, &Assembly{Definition: Definition{Name: "worker", Model: "model-worker"}})
+	if err != nil {
+		t.Fatalf("Builder.Bind without flow: %v", err)
+	}
+	if bound.Flow != nil {
+		t.Errorf("Builder.Bind with nil Flow bound %p, want nil", bound.Flow)
+	}
+	flow, err := plugin.NewFlow(plugin.Bundle{Name: "w4-flow"})
+	if err != nil {
+		t.Fatalf("compose builder flow: %v", err)
+	}
+	withFlow := builder
+	withFlow.Flow = flow
+	boundFlow, err := withFlow.Bind(ctx, &Assembly{Definition: Definition{Name: "worker", Model: "model-worker"}})
+	if err != nil {
+		t.Fatalf("Builder.Bind with flow: %v", err)
+	}
+	if boundFlow.Flow != flow {
+		t.Errorf("Builder.Bind with flow = %p, want %p", boundFlow.Flow, flow)
+	}
+
+	files := []config.FileRef{{Path: "prompts/worker.md", Kind: config.FileKindPrompt}}
+	fileSource := state.NewFileSource(t.TempDir(), nil)
+	promptBuilder := builder
+	promptBuilder.PromptSource = state.PromptSource{Files: files}
+	promptBuilder.FileSource = fileSource
+	boundDeclared, err := promptBuilder.Bind(ctx, &Assembly{
+		Definition:   Definition{Name: "worker", Model: "model-worker"},
+		PromptSource: state.PromptSource{Files: []config.FileRef{{Path: "prompts/declared.md", Kind: config.FileKindPrompt}}},
+	})
+	if err != nil {
+		t.Fatalf("Builder.Bind with declared prompt source: %v", err)
+	}
+	if len(boundDeclared.PromptSource.Files) != 1 || boundDeclared.PromptSource.Files[0].Path != "prompts/declared.md" {
+		t.Errorf("bound prompt source = %+v, want the declared prompt file", boundDeclared.PromptSource)
+	}
+	if boundDeclared.FileSource != fileSource {
+		t.Errorf("bound file source = %p, want %p", boundDeclared.FileSource, fileSource)
+	}
+	boundFallback, err := promptBuilder.Bind(ctx, &Assembly{Definition: Definition{Name: "worker", Model: "model-worker"}})
+	if err != nil {
+		t.Fatalf("Builder.Bind with builder prompt source: %v", err)
+	}
+	if len(boundFallback.PromptSource.Files) != 1 || boundFallback.PromptSource.Files[0].Path != "prompts/worker.md" {
+		t.Errorf("bound fallback prompt source = %+v, want the builder prompt file", boundFallback.PromptSource)
+	}
+	files[0].Path = "prompts/mutated.md"
+	if boundFallback.PromptSource.Files[0].Path != "prompts/worker.md" {
+		t.Errorf("bound prompt source aliases the builder slice: %+v", boundFallback.PromptSource.Files)
+	}
+
+	blockingState := newW4DelegationState()
+	blockingState.setBlocking(true)
+	tool, err := NewTool(ToolOptions{
+		Parent:     &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}},
+		Builder:    builder,
+		Delegation: &w4ResultDelegation{state: blockingState},
+		Lifecycle:  context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("construct lifecycle tool: %v", err)
+	}
+	callArgs := []byte(`{"name":"worker","model":"model-worker","prompt":"work","input":"start"}`)
+	out, err := tool.Call(c8FrameContext("call-w4-close"), callArgs)
+	if err != nil {
+		t.Fatalf("call lifecycle tool: %v", err)
+	}
+	receipt, ok := out.(task.AdmissionReceipt)
+	if !ok || !receipt.Accepted || receipt.Kind != task.AdmissionFresh {
+		t.Fatalf("lifecycle tool answered %#v, want a fresh admission receipt", out)
+	}
+	select {
+	case <-blockingState.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delegated round never entered Submit")
+	}
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer closeCancel()
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- tool.Close(closeCtx) }()
+	select {
+	case <-blockingState.cancelObserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel the in-flight delegated round")
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before the in-flight round drained: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(blockingState.release)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after the in-flight round drained")
+	}
+	if got := blockingState.terminalAt(0); got != task.StatusCancelled {
+		t.Errorf("cancelled round terminal = %v, want cancelled", got)
+	}
+	if got := blockingState.terminalCount(); got != 1 {
+		t.Errorf("settlement writes after close = %d, want 1", got)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := blockingState.terminalCount(); got != 1 {
+		t.Errorf("background write landed after Close returned: %d settlements", got)
+	}
+	afterClose, err := tool.Call(c8FrameContext("call-w4-after-close"), callArgs)
+	if err != nil {
+		t.Fatalf("call closed tool returned protocol error: %v", err)
+	}
+	if text, ok := afterClose.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrToolClosed.Error()) {
+		t.Errorf("call closed tool answered %#v, want a named closed denial", afterClose)
+	}
+	if got := blockingState.admissionCount(); got != 1 {
+		t.Errorf("admissions after close = %d, want 1", got)
+	}
+	if err := tool.Close(ctx); err != nil {
+		t.Errorf("second Close = %v, want nil", err)
+	}
+
+	plainState := newW4DelegationState()
+	target, err := NewTarget(TargetOptions{
+		Name:        "worker_tool",
+		Description: "worker",
+		Assembly:    &Assembly{Definition: Definition{Name: "worker", Model: "model-worker"}},
+		Builder:     builder,
+		Delegation:  &w4PlainDelegation{state: plainState},
+	})
+	if err != nil {
+		t.Fatalf("construct target tool: %v", err)
+	}
+	if err := target.Close(ctx); err != nil {
+		t.Fatalf("close target tool: %v", err)
+	}
+	targetOut, err := target.Call(c8FrameContext("call-w4-target-closed"), []byte(`{"input":"later"}`))
+	if err != nil {
+		t.Fatalf("call closed target returned protocol error: %v", err)
+	}
+	if text, ok := targetOut.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrToolClosed.Error()) {
+		t.Errorf("call closed target answered %#v, want a named closed denial", targetOut)
+	}
+	if got := plainState.admissionCount(); got != 0 {
+		t.Errorf("closed target admitted %d tasks, want 0", got)
+	}
+
+	timedState := newW4DelegationState()
+	timedState.setBlocking(true)
+	timedTool, err := NewTool(ToolOptions{
+		Parent:     &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}},
+		Builder:    builder,
+		Delegation: &w4ResultDelegation{state: timedState},
+		Lifecycle:  context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("construct timed lifecycle tool: %v", err)
+	}
+	if _, err := timedTool.Call(c8FrameContext("call-w4-timeout"), callArgs); err != nil {
+		t.Fatalf("call timed lifecycle tool: %v", err)
+	}
+	select {
+	case <-timedState.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed delegated round never entered Submit")
+	}
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	if closeErr := timedTool.Close(shortCtx); closeErr == nil {
+		t.Error("Close under an expired budget = nil, want a timeout error")
+	}
+	close(timedState.release)
+	time.Sleep(30 * time.Millisecond)
+	if got := timedState.terminalCount(); got != 0 {
+		t.Errorf("abandoned round wrote %d settlements after Close returned", got)
+	}
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer finalCancel()
+	if err := timedTool.Close(finalCtx); err != nil {
+		t.Errorf("final Close after round drain = %v", err)
+	}
+}
+
+// TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure pins prompt refusal, round failure and settlement failure propagation.
+func TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testing.T) {
+	parent := &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}}
+	builder := w4Builder()
+
+	func() {
+		state := newW4DelegationState()
+		tool, err := NewTool(ToolOptions{Parent: parent, Builder: builder, Delegation: &w4ResultDelegation{state: state}})
+		if err != nil {
+			t.Fatalf("construct tool: %v", err)
+		}
+		t.Cleanup(func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = tool.Close(closeCtx)
+		})
+		relativeArgs, err := json.Marshal(map[string]any{
+			"name": "worker", "model": "model-worker", "prompt": "./w4-does-not-exist.md", "input": "start",
+		})
+		if err != nil {
+			t.Fatalf("encode relative arguments: %v", err)
+		}
+		out, err := tool.Call(c8FrameContext("call-w4-relative-missing-prompt"), relativeArgs)
+		if err != nil {
+			t.Fatalf("call_subagent with relative missing prompt returned protocol error: %v", err)
+		}
+		if text, ok := out.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrFileUnreadable.Error()) {
+			t.Fatalf("relative missing prompt answered %#v, want a named refusal carrying %q", out, ErrFileUnreadable)
+		}
+		if got := state.admissionCount(); got != 0 {
+			t.Fatalf("relative missing prompt admitted %d tasks, want 0", got)
+		}
+		missingPath := filepath.Join(t.TempDir(), "missing_prompt.md")
+		args, err := json.Marshal(map[string]any{
+			"name": "worker", "model": "model-worker", "prompt": missingPath, "input": "start",
+		})
+		if err != nil {
+			t.Fatalf("encode arguments: %v", err)
+		}
+		out, err = tool.Call(c8FrameContext("call-w4-missing-prompt"), args)
+		if err != nil {
+			t.Fatalf("call_subagent with missing prompt returned protocol error: %v", err)
+		}
+		text, ok := out.(string)
+		if !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrFileUnreadable.Error()) || !strings.Contains(text, "no task was admitted") {
+			t.Fatalf("missing prompt answered %#v, want a named refusal carrying %q", out, ErrFileUnreadable)
+		}
+		if got := state.admissionCount(); got != 0 {
+			t.Fatalf("missing prompt admitted %d tasks, want 0", got)
+		}
+		if err := os.WriteFile(missingPath, []byte("repaired prompt text"), 0o644); err != nil {
+			t.Fatalf("write repaired prompt file: %v", err)
+		}
+		out, err = tool.Call(c8FrameContext("call-w4-repaired-prompt"), args)
+		if err != nil {
+			t.Fatalf("call_subagent after prompt repair: %v", err)
+		}
+		receipt, ok := out.(task.AdmissionReceipt)
+		if !ok || !receipt.Accepted || receipt.Kind != task.AdmissionFresh {
+			t.Fatalf("repaired prompt answered %#v, want a fresh admission receipt", out)
+		}
+		c8Wait(t, func() bool { return state.terminalCount() >= 1 }, "repaired prompt round settlement")
+		if got := state.terminalAt(0); got != task.StatusSettled {
+			t.Errorf("repaired prompt terminal = %v, want settled", got)
+		}
+		if got := state.bodyAt(0); got != "w4-settled" {
+			t.Errorf("repaired prompt body = %q, want the round result", got)
+		}
+		if got := state.admissionCount(); got != 1 {
+			t.Errorf("repaired prompt admissions = %d, want 1", got)
+		}
+	}()
+
+	func() {
+		state := newW4DelegationState()
+		state.setSubmit(agent.DelegatedAnswer{Status: task.StatusFailed, Failure: "w4 round failure cause"}, nil)
+		tool, err := NewTool(ToolOptions{Parent: parent, Builder: builder, Delegation: &w4ResultDelegation{state: state}})
+		if err != nil {
+			t.Fatalf("construct failed-round tool: %v", err)
+		}
+		t.Cleanup(func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = tool.Close(closeCtx)
+		})
+		out, err := tool.Call(c8FrameContext("call-w4-round-fail"), []byte(`{"name":"worker","model":"model-worker","prompt":"work","input":"start"}`))
+		if err != nil {
+			t.Fatalf("call failed-round tool: %v", err)
+		}
+		if _, ok := out.(task.AdmissionReceipt); !ok {
+			t.Fatalf("failed-round call answered %#v, want an admission receipt", out)
+		}
+		c8Wait(t, func() bool { return state.terminalCount() >= 1 }, "failed round settlement")
+		if got := state.terminalAt(0); got != task.StatusFailed {
+			t.Errorf("failed round terminal = %v, want failed", got)
+		}
+		if got := state.bodyAt(0); !strings.Contains(got, "w4 round failure cause") {
+			t.Errorf("failed round body = %q, want the failure cause", got)
+		}
+	}()
+
+	func() {
+		state := newW4DelegationState()
+		state.setSubmit(agent.DelegatedAnswer{}, errors.New("w4 pipeline boom"))
+		tool, err := NewTool(ToolOptions{Parent: parent, Builder: builder, Delegation: &w4ResultDelegation{state: state}})
+		if err != nil {
+			t.Fatalf("construct pipeline-error tool: %v", err)
+		}
+		t.Cleanup(func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = tool.Close(closeCtx)
+		})
+		if _, err := tool.Call(c8FrameContext("call-w4-pipeline-fail"), []byte(`{"name":"worker","model":"model-worker","prompt":"work","input":"start"}`)); err != nil {
+			t.Fatalf("call pipeline-error tool: %v", err)
+		}
+		c8Wait(t, func() bool { return state.terminalCount() >= 1 }, "pipeline error settlement")
+		if got := state.terminalAt(0); got != task.StatusFailed {
+			t.Errorf("pipeline error terminal = %v, want failed", got)
+		}
+		if got := state.bodyAt(0); !strings.Contains(got, "w4 pipeline boom") {
+			t.Errorf("pipeline error body = %q, want the pipeline cause", got)
+		}
+	}()
+
+	func() {
+		settleErr := errors.New("w4 result settlement refused")
+		state := newW4DelegationState()
+		state.setSettleErr(settleErr)
+		var hookMu sync.Mutex
+		var observed []SettlementFailure
+		tool, err := NewTool(ToolOptions{
+			Parent:     parent,
+			Builder:    builder,
+			Delegation: &w4ResultDelegation{state: state},
+			OnSettlementError: func(taskID event.TaskID, err error) {
+				hookMu.Lock()
+				observed = append(observed, SettlementFailure{TaskID: taskID, Err: err})
+				hookMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("construct settlement-failure tool: %v", err)
+		}
+		out, err := tool.Call(c8FrameContext("call-w4-settle-fail"), []byte(`{"name":"worker","model":"model-worker","prompt":"work","input":"start"}`))
+		if err != nil {
+			t.Fatalf("call settlement-failure tool: %v", err)
+		}
+		receipt, ok := out.(task.AdmissionReceipt)
+		if !ok || !receipt.Accepted {
+			t.Fatalf("settlement-failure call answered %#v, want an admission receipt", out)
+		}
+		c8Wait(t, func() bool { return len(tool.SettlementErrors()) >= 1 }, "recorded settlement failure")
+		recorded := tool.SettlementErrors()
+		if len(recorded) != 1 || recorded[0].TaskID != receipt.TaskID || !errors.Is(recorded[0].Err, settleErr) {
+			t.Errorf("recorded settlement failures = %+v, want task %s beside %v", recorded, receipt.TaskID, settleErr)
+		}
+		hookMu.Lock()
+		gotObserved := append([]SettlementFailure(nil), observed...)
+		hookMu.Unlock()
+		if len(gotObserved) != 1 || gotObserved[0].TaskID != receipt.TaskID || !errors.Is(gotObserved[0].Err, settleErr) {
+			t.Errorf("observed settlement failures = %+v, want task %s beside %v", gotObserved, receipt.TaskID, settleErr)
+		}
+		if got := state.terminalAt(0); got != task.StatusSettled {
+			t.Errorf("settlement attempt terminal = %v, want settled", got)
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if closeErr := tool.Close(closeCtx); !errors.Is(closeErr, settleErr) {
+			t.Errorf("Close error = %v, want it to carry %v", closeErr, settleErr)
+		}
+	}()
+
+	func() {
+		settleErr := errors.New("w4 plain settlement refused")
+		state := newW4DelegationState()
+		state.setSettleErr(settleErr)
+		var hookMu sync.Mutex
+		var observed []SettlementFailure
+		tool, err := NewTool(ToolOptions{
+			Parent:     parent,
+			Builder:    builder,
+			Delegation: &w4PlainDelegation{state: state},
+			OnSettlementError: func(taskID event.TaskID, err error) {
+				hookMu.Lock()
+				observed = append(observed, SettlementFailure{TaskID: taskID, Err: err})
+				hookMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("construct plain settlement-failure tool: %v", err)
+		}
+		out, err := tool.Call(c8FrameContext("call-w4-plain-settle-fail"), []byte(`{"name":"worker","model":"model-worker","prompt":"work","input":"start"}`))
+		if err != nil {
+			t.Fatalf("call plain settlement-failure tool: %v", err)
+		}
+		receipt, ok := out.(task.AdmissionReceipt)
+		if !ok || !receipt.Accepted {
+			t.Fatalf("plain settlement-failure call answered %#v, want an admission receipt", out)
+		}
+		c8Wait(t, func() bool { return len(tool.SettlementErrors()) >= 1 }, "recorded plain settlement failure")
+		recorded := tool.SettlementErrors()
+		if len(recorded) != 1 || recorded[0].TaskID != receipt.TaskID || !errors.Is(recorded[0].Err, settleErr) {
+			t.Errorf("recorded plain settlement failures = %+v, want task %s beside %v", recorded, receipt.TaskID, settleErr)
+		}
+		hookMu.Lock()
+		gotObserved := append([]SettlementFailure(nil), observed...)
+		hookMu.Unlock()
+		if len(gotObserved) != 1 || gotObserved[0].TaskID != receipt.TaskID || !errors.Is(gotObserved[0].Err, settleErr) {
+			t.Errorf("observed plain settlement failures = %+v, want task %s beside %v", gotObserved, receipt.TaskID, settleErr)
+		}
+		if got := state.terminalAt(0); got != task.StatusSettled {
+			t.Errorf("plain settlement attempt terminal = %v, want settled", got)
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if closeErr := tool.Close(closeCtx); !errors.Is(closeErr, settleErr) {
+			t.Errorf("plain Close error = %v, want it to carry %v", closeErr, settleErr)
+		}
+	}()
+}

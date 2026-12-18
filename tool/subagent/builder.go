@@ -9,10 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
@@ -49,18 +49,19 @@ type Builder struct {
 	MCP ToolSetResolver
 	// Flow is the composed request/call/delivery/observer pipeline the bound
 	// sub-agent decisions are governed by through the isomorphic kernel
-	// dispatch. Nil binds a flow carrying no hooks, so every delegated call
-	// still enters the kernel dispatch path instead of bypassing it.
+	// dispatch. Nil leaves the binding flow empty so the delegated binding
+	// inherits the flow of its declared target or issuer.
 	Flow *plugin.Flow
+	// PromptSource is the default prompt source of every assembly that declares
+	// none.
+	PromptSource state.PromptSource
+	// FileSource reads the prompt files the binding names at each request
+	// boundary; nil leaves the boundary reading PromptSource.Root when stated.
+	FileSource *state.FileSource
 	// Facts reads the committed fact one handoff reference names: the delegated
 	// round resolves the references of its call into the materials it commits. A
 	// builder beside no reader resolves no material and keeps the round runnable.
 	Facts FactReader
-	// Capture is the trajectory capture the delegated turn records its model
-	// calls through: every call of the turn is fixed and admitted under one scope
-	// of the request view it runs on, and the turn seals the capture when it ends.
-	// Nil keeps every call of the delegated path uncaptured.
-	Capture agent.Capture
 }
 
 // ErrAssemblyMissing reports a bind asked for without an assembly.
@@ -81,11 +82,12 @@ var ErrResolverMissing = errors.New("subagent: no resolver is attached for the d
 var ErrMCPUnresolved = errors.New("subagent: the mcp reference resolved to no tool set")
 
 // Bind resolves the live material one assembly binds a delegated turn to: the model the
-// assembly names, wrapped with the capture scope and the declared sampling every request
-// of that turn carries, beside the tools the assembly declares, the skill and MCP
-// faces it declares and the composed pipeline flow that governs its calls. The binding is
-// what the resident instance of the delegated execution site decides on, so the turn runs
-// on the sub-agent's own material rather than on a generation a declared agent holds.
+// assembly names, wrapped with the declared sampling every request of that turn carries,
+// beside the tools the assembly declares, the skill and MCP faces it declares, the flow
+// the builder fixes (nil when the assembly inherits the target or issuer flow) and the
+// prompt source the assembly carries. The binding is what the resident instance of the
+// delegated execution site decides on, so the turn runs on the sub-agent's own material
+// rather than on a generation a declared agent holds.
 //
 // The declared skill repository and MCP tool sets ride the binding's tool-set connection:
 // a delegated turn assembles its own requests from the binding, so the skill load tool
@@ -102,17 +104,11 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 	if err != nil {
 		return state.AgentBinding{}, err
 	}
-	flow := b.Flow
-	if flow == nil {
-		composed, err := plugin.NewFlow()
-		if err != nil {
-			return state.AgentBinding{}, err
-		}
-		flow = composed
-	}
 	bound := state.AgentBinding{
-		Model: withSampling(withCapture(model, a.Name, b.Capture), a.Definition),
-		Flow:  flow,
+		Model:        withSampling(model, a.Definition),
+		Flow:         b.Flow,
+		PromptSource: mergePromptSource(b.PromptSource, a.PromptSource),
+		FileSource:   b.FileSource,
 	}
 	if len(a.Tools) > 0 {
 		tools, err := b.resolveTools(ctx, a.Tools)
@@ -131,14 +127,22 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 	return bound, nil
 }
 
-// sealCapture seals the capture of the delegated turn this builder served, or
-// seals nothing while the builder carries none. A refused seal is a counted loss
-// at the capture and never reaches the turn's outcome.
-func (b Builder) sealCapture(ctx context.Context) {
-	if b.Capture == nil {
-		return
+// mergePromptSource overlays the declared prompt source over the builder default,
+// copying file references so later edits reach neither side.
+func mergePromptSource(base, declared state.PromptSource) state.PromptSource {
+	out := base
+	if len(declared.Files) > 0 {
+		out.Files = slices.Clone(declared.Files)
+	} else {
+		out.Files = slices.Clone(base.Files)
 	}
-	_ = b.Capture.Seal(ctx)
+	if declared.Root != "" {
+		out.Root = declared.Root
+	}
+	if declared.Version != "" {
+		out.Version = declared.Version
+	}
+	return out
 }
 
 // resolveModel settles the model one assembly runs on.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -18,7 +19,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
@@ -171,9 +171,8 @@ type Run struct {
 	runFlow          *plugin.Flow
 	agentFlows       map[event.AgentID]*plugin.Flow
 	flows            []*plugin.Flow
-	deliveryConsumer *delivery.Consumer
-	capture          *rl.TrajectoryCapture
-	captureAdapter   *rl.CaptureAdapter
+	deliveryConsumer deliveryAccount
+	ready            chan struct{}
 	retryStop        chan struct{}
 
 	mcpRegistry *mcpgw.ServerRegistry
@@ -181,7 +180,10 @@ type Run struct {
 	execManager *tagentexec.Manager
 	fileClosers []io.Closer
 
+	scopeLockMu   sync.Mutex
+	scopeLocks    map[durable.Scope]*sync.Mutex
 	events        map[event.EventID]event.Event
+	eventOrder    []event.EventID
 	sites         map[event.Address]struct{}
 	toolsMu       sync.Mutex
 	toolCache     map[event.AgentID][]trpctool.Tool
@@ -193,7 +195,60 @@ type Run struct {
 	closeOnce     sync.Once
 	closeErr      error
 	closeReport   agent.DrainReport
-	observers     bool
+}
+
+// storageConfigOf derives the single-layer storage configuration from the
+// explicit WithStorage option or the declared agent memory sections.
+func storageConfigOf(decl *config.Declaration, cfg *assemblyConfig) (ledger.StorageConfig, error) {
+	if cfg != nil && cfg.storage != nil {
+		out := *cfg.storage
+		out.WriteRights = true
+		return out, nil
+	}
+	var chosen ledger.StorageConfig
+	found := false
+	ordered := make([]config.AgentSpec, 0, len(decl.Agents))
+	for _, spec := range decl.Agents {
+		if spec.ID == decl.Entry {
+			ordered = append(ordered, spec)
+		}
+	}
+	for _, spec := range decl.Agents {
+		if spec.ID != decl.Entry {
+			ordered = append(ordered, spec)
+		}
+	}
+	for _, spec := range ordered {
+		tierType := strings.TrimSpace(spec.Memory.Type)
+		root := strings.TrimSpace(spec.Memory.Path)
+		if tierType == "" && root == "" {
+			continue
+		}
+		if tierType == "" {
+			tierType = string(ledger.StorageJournal)
+		}
+		if root != "" && !filepath.IsAbs(root) && cfg != nil && strings.TrimSpace(cfg.workDir) != "" {
+			root = filepath.Clean(filepath.Join(cfg.workDir, root))
+		}
+		candidate := ledger.StorageConfig{
+			Type:        ledger.StorageType(tierType),
+			Root:        root,
+			WriteRights: true,
+		}
+		if !found {
+			chosen = candidate
+			found = true
+			continue
+		}
+		if chosen.Type != candidate.Type || chosen.Root != candidate.Root {
+			return ledger.StorageConfig{}, fmt.Errorf("tagent: conflicting memory storage declarations (%s:%s vs %s:%s)",
+				chosen.Type, chosen.Root, candidate.Type, candidate.Root)
+		}
+	}
+	if found {
+		return chosen, nil
+	}
+	return ledger.StorageConfig{Type: ledger.StorageMemory}, nil
 }
 
 // Assemble builds the static runtime of one declaration over the native models
@@ -224,10 +279,9 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 			return nil, fmt.Errorf("%w: agent %q", ErrHostModelMissing, spec.ID)
 		}
 	}
-	storageCfg := ledger.StorageConfig{Type: ledger.StorageMemory}
-	if cfg.storage != nil {
-		storageCfg = *cfg.storage
-		storageCfg.WriteRights = true
+	storageCfg, err := storageConfigOf(decl, cfg)
+	if err != nil {
+		return nil, err
 	}
 	tier, err := ledger.OpenTier(ctx, storageCfg)
 	if err != nil {
@@ -248,6 +302,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		ctx:           runCtx,
 		cancel:        cancel,
 		instance:      newInstanceID(),
+		decl:          decl,
 		promptDir:     cfg.promptDir,
 		workDir:       cfg.workDir,
 		store:         store,
@@ -258,6 +313,8 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		agentFlows:    map[event.AgentID]*plugin.Flow{},
 		combinedFlows: map[event.AgentID]*plugin.Flow{},
 		toolCache:     map[event.AgentID][]trpctool.Tool{},
+		ready:         make(chan struct{}),
+		scopeLocks:    map[durable.Scope]*sync.Mutex{},
 		events:        map[event.EventID]event.Event{},
 		sites:         map[event.Address]struct{}{},
 		mcpRegistry:   mcpgw.NewServerRegistry(),
@@ -265,8 +322,8 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	assembled := false
 	defer func() {
 		if !assembled {
-			_ = r.closeFlows(context.Background())
 			r.cancel()
+			_ = r.closeFlows(context.Background())
 			cleanup()
 		}
 	}()
@@ -275,7 +332,10 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	r.mailbox = state.NewMemoryStore(r.authority, r.durableCommit)
 	r.taskRegistry = task.NewMemoryRegistry(r.durableCommit, task.NewMemoryAdmission())
 
-	topMounts := append([]config.PluginMount(nil), decl.Plugins...)
+	topMounts := make([]config.PluginMount, 0, len(decl.Plugins)+1)
+	for _, mount := range decl.Plugins {
+		topMounts = append(topMounts, mount)
+	}
 	if cfg.hostSender != nil && !declaresMount(topMounts, moduleDelivery) {
 		topMounts = append(topMounts, config.PluginMount{Name: moduleDelivery})
 	}
@@ -287,26 +347,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	if err != nil {
 		return nil, err
 	}
-	meta := map[string]any{}
-	if params, has := rlMountParams(decl); has {
-		capture, err := openTrajectoryCapture(params, cfg.workDir, event.AgentID(decl.Entry))
-		if err != nil {
-			return nil, err
-		}
-		r.capture = capture
-		adapter, err := rl.NewCaptureAdapter(capture)
-		if err != nil {
-			return nil, err
-		}
-		r.captureAdapter = adapter
-		meta[rl.CaptureMetaKey] = capture
-	}
-	runFlow, err := registry.BuildAll(ctx, plugin.ModuleEnv{
-		AgentID:   event.AgentID(decl.Entry),
-		WorkDir:   cfg.workDir,
-		PromptDir: cfg.promptDir,
-		Meta:      meta,
-	}, mountSpecs(topMounts))
+	runFlow, err := registry.BuildAll(ctx, r.moduleEnv(event.AgentID(decl.Entry)), mountSpecs(topMounts))
 	if err != nil {
 		return nil, err
 	}
@@ -318,13 +359,13 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 			continue
 		}
 		id := event.AgentID(spec.ID)
-		flow, err := registry.BuildAll(ctx, plugin.ModuleEnv{
-			AgentID:   id,
-			WorkDir:   cfg.workDir,
-			PromptDir: cfg.promptDir,
-			Meta:      meta,
-		}, mountSpecs(spec.Plugins))
+		agentMounts := make([]config.PluginMount, 0, len(spec.Plugins))
+		for _, mount := range spec.Plugins {
+			agentMounts = append(agentMounts, mount)
+		}
+		flow, err := registry.BuildAll(ctx, r.moduleEnv(id), mountSpecs(agentMounts))
 		if err != nil {
+			r.cancel()
 			r.closeFlows(context.Background())
 			return nil, err
 		}
@@ -332,18 +373,19 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		r.flows = append(r.flows, flow)
 	}
 	r.bindDeliveryFlow()
-	r.observers = flowHasObservers(r.flows)
 
 	cp := checkpoint.NewConsumer(store)
 	coreConsumers := []plugin.StatefulConsumer{r.durableCommit, state.NewMailboxConsumer(r.mailbox), r.taskRegistry}
 	for _, consumer := range coreConsumers {
 		if err := cp.Register(consumer); err != nil {
+			r.cancel()
 			r.closeFlows(context.Background())
 			return nil, err
 		}
 	}
 	for _, consumer := range runFlow.Consumers {
 		if err := cp.Register(consumer); err != nil {
+			r.cancel()
 			r.closeFlows(context.Background())
 			return nil, err
 		}
@@ -357,6 +399,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		for _, consumer := range flow.Consumers {
 			wrapped := &scopedConsumer{name: consumer.Name() + "@" + string(id), inner: consumer}
 			if err := cp.Register(wrapped); err != nil {
+				r.cancel()
 				r.closeFlows(context.Background())
 				return nil, err
 			}
@@ -364,12 +407,14 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	}
 	r.checkpoint = cp
 	if err := cp.RestoreAll(ctx); err != nil {
+		r.cancel()
 		r.closeFlows(context.Background())
 		return nil, err
 	}
 
 	mcpBinder := mcpgw.NewBinder(r.mcpRegistry)
 	if err := mcpBinder.Bind(ctx, declaredServersOf(decl)); err != nil {
+		r.cancel()
 		r.closeFlows(context.Background())
 		return nil, err
 	}
@@ -378,6 +423,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	proxy := &delegationProxy{}
 	bindings, err := r.buildBindings(ctx, decl, agents, cfg, proxy)
 	if err != nil {
+		r.cancel()
 		r.closeFlows(context.Background())
 		return nil, err
 	}
@@ -401,15 +447,13 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	if cfg.approvals != nil {
 		loop.SetApprovalBook(cfg.approvals)
 	}
-	if r.captureAdapter != nil {
-		loop.SetCapture(r.captureAdapter)
-	}
 	if entrySpec, ok := specOf(decl, event.AgentID(decl.Entry)); ok && entrySpec.MaxCallsPerResponse > 0 {
 		loop.SetFuseLimits(agent.FuseLimits{CallCap: entrySpec.MaxCallsPerResponse})
 	}
 	delegator.SetResident(loop)
 	r.consumers = agent.NewConsumers(loop, r.ctx, nil)
 	loop.SetConsumers(r.consumers)
+	loop.SetDeliveryPending(r.deliveryPending)
 
 	r.projection = query.NewProjection(query.NewInventory(runReading{run: r}), 8)
 	if r.deliveryConsumer != nil {
@@ -431,6 +475,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 			}
 		}()
 	}
+	close(r.ready)
 	assembled = true
 	return r, nil
 }
@@ -583,8 +628,9 @@ func (r *Run) Invoke(ctx context.Context, req InvokeRequest) (agent.Turn, error)
 	return answer.Turn, err
 }
 
-// Close drains the resident loops, writes the final session checkpoints,
-// closes every composed flow and releases the fact store and its write lock.
+// Close drains the resident loops inside the request budget, writes final
+// framework and session checkpoints, closes every composed flow and releases
+// the fact store and its write lock.
 func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainReport, error) {
 	if r == nil {
 		return agent.DrainReport{}, ErrHostClosed
@@ -596,19 +642,11 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 		}
 		r.mu.Lock()
 		r.closing = true
-		sessions := make([]event.Address, 0, len(r.sites))
-		for addr := range r.sites {
-			if addr.IsComplete() {
-				sessions = append(sessions, addr)
-			}
-		}
 		r.mu.Unlock()
+
 		var stopped []string
 		if r.loop != nil {
 			stopped = r.loop.StopResidentsWithin(deadline)
-		}
-		if r.consumers != nil {
-			r.consumers.Stop()
 		}
 		if r.retryStop != nil {
 			close(r.retryStop)
@@ -618,43 +656,100 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 			r.wg.Wait()
 			close(waitDone)
 		}()
-		select {
-		case <-waitDone:
-		case <-time.After(time.Until(deadline)):
+		if remaining := time.Until(deadline); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-waitDone:
+				timer.Stop()
+			case <-timer.C:
+			}
+		} else {
+			select {
+			case <-waitDone:
+			default:
+			}
 		}
-		cpCtx := ctx
-		if cpCtx == nil {
-			cpCtx = context.Background()
+
+		drained := len(stopped) == 0
+		r.mu.Lock()
+		sessions := make([]event.Address, 0, len(r.sites))
+		for addr := range r.sites {
+			if addr.IsComplete() {
+				sessions = append(sessions, addr)
+			}
 		}
+		r.mu.Unlock()
+		sort.Slice(sessions, func(i, j int) bool {
+			if sessions[i].AgentID != sessions[j].AgentID {
+				return sessions[i].AgentID < sessions[j].AgentID
+			}
+			return sessions[i].SessionID < sessions[j].SessionID
+		})
+
+		r.cancel()
+		cleanupCtx := ctx
+		if cleanupCtx == nil {
+			cleanupCtx = context.Background()
+		}
+		var cleanupCancel context.CancelFunc
+		if !drained {
+			cleanupCtx, cleanupCancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+		}
+		if cleanupCancel != nil {
+			defer cleanupCancel()
+		}
+
 		var errs []error
 		if r.checkpoint != nil {
+			scopes := make([]durable.Scope, 0, 1+len(sessions))
+			scopes = append(scopes, durable.Framework())
 			for _, addr := range sessions {
-				if _, err := r.checkpoint.CheckpointScope(cpCtx, durable.Session(addr)); err != nil {
-					errs = append(errs, err)
+				scopes = append(scopes, durable.Session(addr))
+			}
+			for _, scope := range scopes {
+				if !drained && cleanupCtx.Err() != nil {
+					break
+				}
+				unlock := r.lockScope(scope)
+				_, cpErr := r.checkpoint.CheckpointScope(cleanupCtx, scope)
+				unlock()
+				if cpErr != nil && drained {
+					errs = append(errs, cpErr)
 				}
 			}
 		}
-		errs = append(errs, r.closeFlows(cpCtx))
+		if flowErr := r.closeFlows(cleanupCtx); flowErr != nil && drained {
+			errs = append(errs, flowErr)
+		}
 		if r.execManager != nil {
-			r.execManager.Close(cpCtx)
+			r.execManager.Close(cleanupCtx)
 		}
 		for _, closer := range r.fileClosers {
-			if closer != nil {
+			if closer == nil {
+				continue
+			}
+			if ctxCloser, ok := closer.(interface{ CloseContext(context.Context) error }); ok {
+				_ = ctxCloser.CloseContext(cleanupCtx)
+			} else {
 				_ = closer.Close()
 			}
 		}
 		if r.mcpRegistry != nil {
-			if err := r.mcpRegistry.Close(); err != nil {
-				errs = append(errs, err)
+			if mcpErr := r.mcpRegistry.Close(); mcpErr != nil && drained {
+				errs = append(errs, mcpErr)
 			}
 		}
 		if r.tier != nil {
-			if err := r.tier.Close(); err != nil {
-				errs = append(errs, err)
+			if tierErr := r.tier.Close(); tierErr != nil && drained {
+				errs = append(errs, tierErr)
 			}
 		}
-		r.cancel()
-		report := agent.DrainReport{Outcome: agent.CloseQuiesced, Drained: len(stopped) == 0}
+
+		outcome := agent.CloseQuiesced
+		if !drained {
+			outcome = agent.CloseCut
+		}
+		report := agent.DrainReport{Outcome: outcome, Drained: drained}
 		for _, name := range stopped {
 			report.Unsettled = append(report.Unsettled, agent.UnsettledObligation{Reason: "writer still open: " + name})
 		}

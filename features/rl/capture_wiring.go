@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
@@ -532,103 +531,6 @@ func (s *scopedCapture) Seal(ctx context.Context) (CaptureManifest, error) {
 	return s.owner.Seal(ctx)
 }
 
-// CaptureAdapter adapts one scoped capture onto the execution loop's narrow
-// capture face: the loop hands the scattered observations of a decision — the
-// request view material, the stored input events and the reduced outcome — and
-// the adapter assembles them into the fixed view, the scoped snapshot and the
-// attempt record the capture takes.
-//
-// The adapter crosses built-in, event and model types only, so the capture side
-// attaches through the loop's face with no package edge into the execution
-// core. A record the capture refuses is returned as a named refusal, which the
-// loop counts as a recording loss and never carries into the model decision.
-type CaptureAdapter struct {
-	scope CaptureScope
-
-	mu     sync.Mutex
-	scoped map[event.DecisionID]Capture
-	order  []event.DecisionID
-}
-
-var _ interface {
-	Snapshot(context.Context, event.DecisionID, string, string, []string, []string, model.Request) error
-	Record(context.Context, event.AttemptID, event.DecisionID, event.EpisodeID, model.Outcome) error
-	Seal(context.Context) error
-} = (*CaptureAdapter)(nil)
-
-// NewCaptureAdapter wraps one scoped capture in the face the execution loop
-// attaches. A capture that cannot be scoped is refused by name: the loop hands
-// a request's view material per decision, and a capture beside no scope would
-// have to invent the view it fixes.
-func NewCaptureAdapter(scope CaptureScope) (*CaptureAdapter, error) {
-	if scope == nil {
-		return nil, ErrCaptureUnscoped
-	}
-	return &CaptureAdapter{scope: scope, scoped: map[event.DecisionID]Capture{}}, nil
-}
-
-// Snapshot fixes the view of one decision's request before the request starts
-// and keeps the scope that carries it, so the attempt of the same decision
-// records against the very view its request was fixed on. The visible tools and
-// skills are the names the loop observed the request run with, each recorded
-// without a version the loop invented.
-func (a *CaptureAdapter) Snapshot(ctx context.Context, decisionID event.DecisionID, modelName, promptVersion string, visibleTools, visibleSkills []string, req model.Request) error {
-	view := ModelViewRef{
-		Model:         modelName,
-		PromptVersion: promptVersion,
-		VisibleTools:  unversionedMembers(visibleTools),
-		VisibleSkills: unversionedMembers(visibleSkills),
-	}
-	scoped := a.scope.Scope(view, decisionID)
-	if _, err := scoped.Snapshot(ctx, req); err != nil {
-		return err
-	}
-	a.mu.Lock()
-	if _, held := a.scoped[decisionID]; !held {
-		a.order = append(a.order, decisionID)
-	}
-	a.scoped[decisionID] = scoped
-	a.mu.Unlock()
-	return nil
-}
-
-// Record admits the attempt of one decision through the capture: the record is
-// assembled through the single observation face AttemptOf from the outcome the
-// model reduction produced, so the terminal it names is that reduction's own.
-func (a *CaptureAdapter) Record(ctx context.Context, attemptID event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) error {
-	scoped := a.scopeOf(decisionID)
-	admission, err := scoped.Record(ctx, AttemptOf(attemptID, decisionID, episodeID, outcome))
-	if err != nil {
-		return err
-	}
-	if !admission.Admitted {
-		return fmt.Errorf("%w: bound=%s: %s", ErrCaptureRefused, admission.Bound, admission.Reason)
-	}
-	return nil
-}
-
-// Seal closes the capture at the end of the turn it observed. The wait is
-// bounded: a writer that does not confirm in time leaves the sink's explicit
-// partial account, never a completed seal invented here.
-func (a *CaptureAdapter) Seal(ctx context.Context) error {
-	sealing, cancel := context.WithTimeout(ctx, captureSealTimeout)
-	defer cancel()
-	_, err := a.scope.Seal(sealing)
-	return err
-}
-
-// scopeOf reports the scope of one decision, or the capture itself when that
-// decision fixed no view: an attempt whose snapshot was refused is still
-// recorded against the trajectory rather than dropped.
-func (a *CaptureAdapter) scopeOf(decisionID event.DecisionID) Capture {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if scoped, held := a.scoped[decisionID]; held {
-		return scoped
-	}
-	return a.scope
-}
-
 // unversionedMembers records visible names as unversioned view members: the
 // loop names each visible tool and skill the request runs with and never
 // invents a version beside a member that carries none.
@@ -693,8 +595,3 @@ func readSwapFile(dir string, ref SnapshotRef) (RequestSnapshot, error) {
 	}
 	return ParseSnapshot(content)
 }
-
-// captureSealTimeout bounds the seal one turn waits for: a writer that does not
-// confirm in time is reported as the explicit partial state of the sink, never
-// as a completed seal.
-const captureSealTimeout = 5 * time.Second

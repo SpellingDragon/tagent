@@ -47,8 +47,8 @@ func TestRLModuleCapturesTurnAndValidatesParams(t *testing.T) {
 		"    with:\n" +
 		"      output_dir: " + outputDir + "\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: journal, root: " + filepath.Join(root, "data") + " }\n"
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
 	path := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -70,11 +70,12 @@ func TestRLModuleCapturesTurnAndValidatesParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}
-	if !report.Training.Recorder || !report.Training.Face.Available || !report.Training.Face.Open {
-		t.Fatalf("training diagnostics = %+v, want recorder available and open", report.Training)
+	rlDiag, ok := report.Modules["rl"].(rl.DiagnosticsSnapshot)
+	if !ok || rlDiag.Decisions == 0 {
+		t.Fatalf("rl module diagnostics = %#v, want rl.DiagnosticsSnapshot with Decisions>0", report.Modules["rl"])
 	}
-	if len(report.Training.Losses) != 0 {
-		t.Fatalf("training recording losses = %+v, want none", report.Training.Losses)
+	if rlDiag.Losses != 0 {
+		t.Fatalf("rl recording losses = %+v, want none", rlDiag)
 	}
 	if err := host.Close(ctx); err != nil {
 		t.Fatalf("Close failed: %v", err)

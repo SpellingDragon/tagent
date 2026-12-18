@@ -45,8 +45,8 @@ type Declaration struct {
 }
 
 // AgentSpec is the declaration of a single agent inside an organization: the
-// core every host shares and the four domain sections it may declare (memory,
-// meditation, file and exec). Every section is a plain field, so one file names
+// core every host shares and the three domain sections it may declare (memory,
+// file and exec). Every section is a plain field, so one file names
 // every key of an agent declaration and a reader reaches a section by reading
 // the field instead of going through a registration mechanism.
 type AgentSpec struct {
@@ -132,11 +132,6 @@ type AgentSpec struct {
 	// the semantic engine its recall vocabulary embeds with. The zero value
 	// declares no memory binding.
 	Memory MemorySpec
-	// Meditation is the scheduled reflection this agent declares: whether it
-	// runs, the cadence it ticks at, the prompt its input carries, the
-	// namespaces it observes and the declared agents its result flows back to.
-	// The zero value enables no reflection.
-	Meditation MeditationSpec
 	// File is the file surface this agent declares: the root every relative
 	// path of its file tools resolves under and the extra roots an absolute
 	// read path may name. The zero value declares no file surface.
@@ -194,26 +189,6 @@ type EmbeddingSpec struct {
 	APIEndpoint string `yaml:"api_endpoint"`
 }
 
-// MeditationSpec is the scheduled reflection one agent declares: whether it
-// runs, the tick cadence and the floor between two consumed reflections, the
-// prompt its input carries, the namespaces it observes and the declared agents
-// its result flows back to.
-type MeditationSpec struct {
-	// Enabled states whether this agent runs the reflection loop.
-	Enabled bool `yaml:"enabled"`
-	// Interval is the tick cadence; 0 takes the engine default cadence.
-	Interval time.Duration `yaml:"interval"`
-	// MinGap is the floor between two consumed reflections; 0 places no floor.
-	MinGap time.Duration `yaml:"min_gap"`
-	// PromptFile is the file the static reflection prompt is read from.
-	PromptFile string `yaml:"prompt_file"`
-	// ObservedNamespaces declares the observed face; empty means the agent's
-	// own partition.
-	ObservedNamespaces []string `yaml:"observed_namespaces"`
-	// DeliverTo lists the declared agents the reflection result flows back to.
-	DeliverTo []string `yaml:"deliver_to"`
-}
-
 // FileSpec is the file face one agent declares: the root every relative path of
 // its file tools resolves under and the extra roots an absolute read path may
 // name.
@@ -248,20 +223,6 @@ type MonitorSpec struct {
 	InteractiveStableDuration time.Duration `yaml:"interactive_stable_duration"`
 	// FakeDeadDuration is the span after which a silent run is suspected dead.
 	FakeDeadDuration time.Duration `yaml:"fake_dead_duration"`
-}
-
-// TelemetrySpec is the observation face a host document declares: the switch
-// every committed fact is observed under and the OTLP endpoint the observation
-// layers export through. Both keys are optional: the zero section keeps the
-// log face the host carries by default, and an endpoint beside the switch off
-// is refused by the reader instead of being read past.
-type TelemetrySpec struct {
-	// OTelEnabled attaches the layered OTel observation face beside the audit
-	// record; false keeps the log observer.
-	OTelEnabled bool `yaml:"otel_enabled"`
-	// Endpoint is the OTLP collector endpoint (host:port) the trace and metric
-	// layers export through; empty keeps the framework handles in effect.
-	Endpoint string `yaml:"endpoint"`
 }
 
 // MCPServerSpec is one MCP server the declaration binds: the transport, the

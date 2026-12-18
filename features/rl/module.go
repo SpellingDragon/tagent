@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -21,12 +22,20 @@ import (
 // under in the plugin registry.
 const ModuleName = "rl"
 
-// CaptureMetaKey names the optional ModuleEnv.Meta entry a host uses to hand
-// the RL module an already-open *TrajectoryCapture, so the module's fact
-// observer and the host's capture port write into one trajectory account. A
-// host that omits the entry lets the module open its own capture under the
-// module parameters.
-const CaptureMetaKey = "rl.capture"
+const maxPendingRequestsPerAddress = 64
+
+// DiagnosticsSnapshot is the read-only diagnostics reading reported by the RL module.
+type DiagnosticsSnapshot struct {
+	CaptureID    string
+	OutputDir    string
+	Snapshots    int
+	Decisions    int64
+	Observations int64
+	Losses       int64
+	LastLoss     string
+	Sealed       bool
+	Partial      bool
+}
 
 // ErrModuleParams and the other named errors of the RL observation module:
 // each names the way a module build was refused, so a caller routes it by name.
@@ -43,8 +52,7 @@ var (
 // zero bound takes the sink default, and every bound is validated non-negative
 // at decode time so a negative value is refused rather than read as unlimited.
 type ModuleParams struct {
-	// OutputDir is the directory the capture writes its records under. It is
-	// required when the host injects no capture through CaptureMetaKey, and
+	// OutputDir is the directory the capture writes its records under. It
 	// defaults to filepath.Join(env.WorkDir, "rl") when WorkDir is stated.
 	OutputDir string
 	// CaptureID names the capture account the module opens; empty derives a
@@ -179,8 +187,7 @@ func moduleBound(key string, value any) (int64, error) {
 }
 
 // buildModule is the BuildFunc of Module: it decodes the module parameters,
-// resolves the capture account (the host-injected one when env.Meta names it,
-// otherwise the one opened under OutputDir) and answers the observation bundle.
+// resolves the capture account and answers the self-contained observation bundle.
 func buildModule(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
 	if err := ctx.Err(); err != nil {
 		return plugin.Bundle{}, err
@@ -189,43 +196,32 @@ func buildModule(ctx context.Context, env plugin.ModuleEnv, params map[string]an
 	if err != nil {
 		return plugin.Bundle{}, err
 	}
-	capture, err := resolveModuleCapture(env, decoded)
+	capture, outputDir, err := resolveModuleCapture(env, decoded)
 	if err != nil {
 		return plugin.Bundle{}, err
 	}
-	observer := newChainObserver(capture)
+	observer := newChainObserver(capture, outputDir)
 	return plugin.Bundle{
 		Name:          ModuleName,
+		RequestHooks:  []plugin.RequestHook{observer.onRequest},
 		FactObservers: []plugin.FactObserver{observer.observe},
+		Diagnostics:   observer.diagnostics,
 		Close:         observer.close,
 	}, nil
 }
 
-// resolveModuleCapture answers the trajectory capture the module observes
-// through: the capture the host injected through CaptureMetaKey, or a new
-// capture opened under the decoded output directory.
-func resolveModuleCapture(env plugin.ModuleEnv, decoded ModuleParams) (*TrajectoryCapture, error) {
-	if env.Meta != nil {
-		if raw, provided := env.Meta[CaptureMetaKey]; provided {
-			capture, ok := raw.(*TrajectoryCapture)
-			if !ok || capture == nil {
-				return nil, fmt.Errorf("%w: %s must be a non-nil *TrajectoryCapture", ErrModuleParams, CaptureMetaKey)
-			}
-			if decoded.CaptureID != "" && decoded.CaptureID != capture.CaptureID() {
-				return nil, fmt.Errorf("%w: capture_id %q does not match the injected capture %q", ErrModuleParams, decoded.CaptureID, capture.CaptureID())
-			}
-			return capture, nil
-		}
-	}
+// resolveModuleCapture opens the trajectory capture under the decoded output
+// directory.
+func resolveModuleCapture(env plugin.ModuleEnv, decoded ModuleParams) (*TrajectoryCapture, string, error) {
 	dir := decoded.OutputDir
 	if dir == "" && env.WorkDir != "" {
 		dir = filepath.Join(env.WorkDir, "rl")
 	}
 	if dir == "" {
-		return nil, fmt.Errorf("%w: output_dir is required when no capture is injected", ErrModuleParams)
+		return nil, "", fmt.Errorf("%w: output_dir is required when no work directory is stated", ErrModuleParams)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("%w: create %s: %v", ErrModuleOpen, dir, err)
+		return nil, "", fmt.Errorf("%w: create %s: %v", ErrModuleOpen, dir, err)
 	}
 	captureID := decoded.CaptureID
 	if captureID == "" {
@@ -237,7 +233,7 @@ func resolveModuleCapture(env plugin.ModuleEnv, decoded ModuleParams) (*Trajecto
 	}
 	writer, err := NewFileCaptureWriter(dir, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%w: open the writer under %s: %v", ErrModuleOpen, dir, err)
+		return nil, "", fmt.Errorf("%w: open the writer under %s: %v", ErrModuleOpen, dir, err)
 	}
 	sink, err := NewCaptureSink(captureID, SinkConfig{
 		MaxRecordBytes: decoded.MaxRecordBytes,
@@ -245,32 +241,79 @@ func resolveModuleCapture(env plugin.ModuleEnv, decoded ModuleParams) (*Trajecto
 		MaxBytes:       decoded.MaxBytes,
 	}, writer)
 	if err != nil {
-		return nil, fmt.Errorf("%w: open the sink under %s: %v", ErrModuleOpen, dir, err)
+		return nil, "", fmt.Errorf("%w: open the sink under %s: %v", ErrModuleOpen, dir, err)
 	}
 	capture, err := NewTrajectoryCaptureWithBudget(captureID, sink, SnapshotPolicy{}, CaptureBudget{SwapDir: decoded.SwapDir})
 	if err != nil {
-		return nil, fmt.Errorf("%w: open the capture under %s: %v", ErrModuleOpen, dir, err)
+		return nil, "", fmt.Errorf("%w: open the capture under %s: %v", ErrModuleOpen, dir, err)
 	}
-	return capture, nil
+	return capture, dir, nil
 }
 
-// chainObserver records the committed chain facts one module observes through
-// the standard post-commit FactObserver pass: each decision is recorded once, and
-// every decision-scoped fact lands as a chain observation carrying its real
-// decision identity, prompt version, agent and session identities and tool order.
-type chainObserver struct {
-	capture *TrajectoryCapture
+type pendingRequestView struct {
+	view ModelViewRef
+	req  model.Request
+}
 
-	mu        sync.Mutex
-	toolOrder int
-	decisions map[event.DecisionID]bool
-	losses    int64
-	lastLoss  error
+// chainObserver records pre-request snapshots and committed chain facts through
+// the standard RequestHook, FactObserver, Diagnostics and Close module hooks.
+type chainObserver struct {
+	capture   *TrajectoryCapture
+	outputDir string
+
+	mu                sync.Mutex
+	toolOrder         int
+	decisions         map[event.DecisionID]bool
+	fixedViews        map[event.DecisionID]ModelViewRef
+	pendingByAddr     map[event.Address][]pendingRequestView
+	decisionsCount    int64
+	observationsCount int64
+	losses            int64
+	lastLoss          error
+	sealed            bool
+	partial           bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // newChainObserver returns the observer over one capture account.
-func newChainObserver(capture *TrajectoryCapture) *chainObserver {
-	return &chainObserver{capture: capture, decisions: map[event.DecisionID]bool{}}
+func newChainObserver(capture *TrajectoryCapture, outputDir string) *chainObserver {
+	return &chainObserver{
+		capture:       capture,
+		outputDir:     outputDir,
+		decisions:     map[event.DecisionID]bool{},
+		fixedViews:    map[event.DecisionID]ModelViewRef{},
+		pendingByAddr: map[event.Address][]pendingRequestView{},
+	}
+}
+
+func (o *chainObserver) onRequest(ctx context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+	if o == nil || o.capture == nil {
+		return in, plugin.Allow(), nil
+	}
+	req := buildObservedRequest(in)
+	view := buildObservedModelView(in)
+	if decisionID := event.DecisionID(strings.TrimSpace(in.Meta["decision_id"])); decisionID != "" {
+		fixed, err := o.capture.Scope(view, decisionID).Snapshot(ctx, req)
+		if err != nil {
+			_ = o.noteLoss("snapshot", decisionID, err)
+			return in, plugin.Allow(), nil
+		}
+		o.mu.Lock()
+		o.fixedViews[decisionID] = fixed
+		o.mu.Unlock()
+		return in, plugin.Allow(), nil
+	}
+	addr := requestAddressOf(in)
+	o.mu.Lock()
+	queue := append(o.pendingByAddr[addr], pendingRequestView{view: view, req: req})
+	if len(queue) > maxPendingRequestsPerAddress {
+		queue = queue[len(queue)-maxPendingRequestsPerAddress:]
+	}
+	o.pendingByAddr[addr] = queue
+	o.mu.Unlock()
+	return in, plugin.Allow(), nil
 }
 
 // observe is the FactObserver adapted into the module bundle: a fact carrying no
@@ -287,21 +330,31 @@ func (o *chainObserver) observe(ctx context.Context, observation plugin.FactObse
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	message := decodeObservedMessage(observation.Record.Body)
+	decoded := decodeObservedEvent(observation.Record.Body)
 	toolAction := observation.Record.Type == event.TypeActionCommand || observation.Record.Type == event.TypeGovernance
-	toolName, callID := observedTool(message, observation, toolAction)
+	toolName, callID := observedTool(decoded, observation, toolAction)
 	order, first := o.advance(observation.DecisionID, observation.ToolOrder, toolAction)
 	var errs []error
 	if first {
+		modelView, snapErr := o.resolveDecisionView(ctx, observation)
+		if snapErr != nil {
+			errs = append(errs, snapErr)
+		}
 		record := DecisionRecord{
-			Schema:      SchemaCurrent,
-			ID:          observation.DecisionID,
-			InputEvents: observedInputEvents(observation.Record),
-			ModelView:   ModelViewRef{PromptVersion: observation.PromptVersion},
-			Timestamp:   observation.Record.Timestamp,
+			Schema:       SchemaCurrent,
+			ID:           observation.DecisionID,
+			InvocationID: decoded.InvocationID,
+			EpisodeID:    decoded.EpisodeID,
+			InputEvents:  observedInputEvents(observation.Record),
+			ModelView:    modelView,
+			Timestamp:    observation.Record.Timestamp,
 		}
 		if err := o.capture.RecordDecision(ctx, record); err != nil {
 			errs = append(errs, o.noteLoss("decision", observation.DecisionID, err))
+		} else {
+			o.mu.Lock()
+			o.decisionsCount++
+			o.mu.Unlock()
 		}
 	}
 	record := ChainObservationRecord{
@@ -319,8 +372,62 @@ func (o *chainObserver) observe(ctx context.Context, observation plugin.FactObse
 	}
 	if err := o.capture.RecordObservation(ctx, record); err != nil {
 		errs = append(errs, o.noteLoss("observation", observation.DecisionID, err))
+	} else {
+		o.mu.Lock()
+		o.observationsCount++
+		o.mu.Unlock()
 	}
 	return errors.Join(errs...)
+}
+
+func (o *chainObserver) resolveDecisionView(ctx context.Context, observation plugin.FactObservation) (ModelViewRef, error) {
+	o.mu.Lock()
+	if fixed, ok := o.fixedViews[observation.DecisionID]; ok {
+		delete(o.fixedViews, observation.DecisionID)
+		o.mu.Unlock()
+		if fixed.PromptVersion == "" {
+			fixed.PromptVersion = observation.PromptVersion
+		}
+		return fixed, nil
+	}
+	pending, ok := o.popPendingLocked(observation)
+	o.mu.Unlock()
+	if !ok {
+		return ModelViewRef{PromptVersion: observation.PromptVersion}, nil
+	}
+	if pending.view.PromptVersion == "" {
+		pending.view.PromptVersion = observation.PromptVersion
+	}
+	fixed, err := o.capture.Scope(pending.view, observation.DecisionID).Snapshot(ctx, pending.req)
+	if err != nil {
+		return pending.view, o.noteLoss("snapshot", observation.DecisionID, err)
+	}
+	return fixed, nil
+}
+
+func (o *chainObserver) popPendingLocked(observation plugin.FactObservation) (pendingRequestView, bool) {
+	candidates := make([]event.Address, 0, 2)
+	if observation.Scope.IsComplete() || observation.Scope != (event.Address{}) {
+		candidates = append(candidates, observation.Scope)
+	}
+	derived := event.Address{AgentID: observation.AgentID, SessionID: observation.SessionID}
+	if derived != (event.Address{}) && (len(candidates) == 0 || candidates[0] != derived) {
+		candidates = append(candidates, derived)
+	}
+	for _, addr := range candidates {
+		queue := o.pendingByAddr[addr]
+		if len(queue) == 0 {
+			continue
+		}
+		head := queue[0]
+		if len(queue) == 1 {
+			delete(o.pendingByAddr, addr)
+		} else {
+			o.pendingByAddr[addr] = queue[1:]
+		}
+		return head, true
+	}
+	return pendingRequestView{}, false
 }
 
 // advance answers the tool order of one observation and whether this is the
@@ -355,46 +462,183 @@ func (o *chainObserver) noteLoss(kind string, decision event.DecisionID, err err
 	return fmt.Errorf("rl: record %s of decision %q: %w", kind, decision, err)
 }
 
-// close seals the observed capture and reports a refused seal, a partial seal
-// or a recorded write failure as a named error.
+// close seals the observed capture once and reports a refused seal, a partial
+// seal, an observation loss or a recorded write failure as a named error.
 func (o *chainObserver) close(ctx context.Context) error {
 	if o == nil || o.capture == nil {
 		return nil
 	}
-	manifest, err := o.capture.Seal(ctx)
-	if err != nil {
-		return err
-	}
-	if writeErr := o.capture.WriteError(); writeErr != nil {
-		return fmt.Errorf("%w: %v", ErrCaptureSeal, writeErr)
-	}
-	if !manifest.Sealed || manifest.Partial {
-		return fmt.Errorf("%w: sealed=%t partial=%t reasons=%v", ErrCaptureSeal, manifest.Sealed, manifest.Partial, manifest.Reasons)
-	}
-	return nil
+	o.closeOnce.Do(func() {
+		manifest, err := o.capture.Seal(ctx)
+		writeErr := o.capture.WriteError()
+		o.mu.Lock()
+		o.sealed = manifest.Sealed
+		o.partial = manifest.Partial
+		losses := o.losses
+		lastLoss := o.lastLoss
+		if writeErr != nil || losses > 0 {
+			o.sealed = false
+			o.partial = true
+		}
+		o.mu.Unlock()
+		if err != nil {
+			o.closeErr = err
+			return
+		}
+		if writeErr != nil {
+			o.closeErr = fmt.Errorf("%w: %v", ErrCaptureSeal, writeErr)
+			return
+		}
+		if !manifest.Sealed || manifest.Partial {
+			o.closeErr = fmt.Errorf("%w: sealed=%t partial=%t reasons=%v", ErrCaptureSeal, manifest.Sealed, manifest.Partial, manifest.Reasons)
+			return
+		}
+		if losses > 0 {
+			o.closeErr = fmt.Errorf("%w: %d observation loss(es): %v", ErrCaptureSeal, losses, lastLoss)
+			return
+		}
+	})
+	return o.closeErr
 }
 
-// decodeObservedMessage decodes the native message a committed fact carries; an
-// empty or non-object body answers the zero message.
-func decodeObservedMessage(body []byte) model.Message {
+func (o *chainObserver) diagnostics(ctx context.Context) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if o == nil || o.capture == nil {
+		return DiagnosticsSnapshot{}, nil
+	}
+	captureID := o.capture.CaptureID()
+	snapshots := len(o.capture.SnapshotRefs())
+	sinkLosses := o.capture.LossCount()
+	writeErr := o.capture.WriteError()
+	o.mu.Lock()
+	losses := o.losses
+	if sinkLosses > losses {
+		losses = sinkLosses
+	}
+	lastLoss := ""
+	if o.lastLoss != nil {
+		lastLoss = o.lastLoss.Error()
+	} else if writeErr != nil {
+		lastLoss = writeErr.Error()
+	}
+	snap := DiagnosticsSnapshot{
+		CaptureID:    captureID,
+		OutputDir:    o.outputDir,
+		Snapshots:    snapshots,
+		Decisions:    o.decisionsCount,
+		Observations: o.observationsCount,
+		Losses:       losses,
+		LastLoss:     lastLoss,
+		Sealed:       o.sealed,
+		Partial:      o.partial,
+	}
+	o.mu.Unlock()
+	return snap, nil
+}
+
+func requestAddressOf(in plugin.RequestPayload) event.Address {
+	addr := in.Address
+	if addr.AgentID == "" {
+		addr.AgentID = in.AgentID
+	}
+	return addr
+}
+
+func buildObservedRequest(in plugin.RequestPayload) model.Request {
+	messages := make([]model.Message, 0, len(in.Messages)+1)
+	messages = append(messages, in.Messages...)
+	if dynamic := joinObservedSystem(in.DynamicSystem); dynamic != "" {
+		messages = append(messages, model.Message{Role: model.RoleSystem, Content: dynamic})
+	}
+	return model.Request{
+		Messages:  messages,
+		ToolOrder: append([]string(nil), in.Tools...),
+	}
+}
+
+func joinObservedSystem(segments []string) string {
+	parts := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		if trimmed := strings.TrimSpace(seg); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func buildObservedModelView(in plugin.RequestPayload) ModelViewRef {
+	modelName := strings.TrimSpace(in.Meta["model"])
+	if modelName == "" {
+		modelName = strings.TrimSpace(string(in.AgentID))
+	}
+	if modelName == "" {
+		modelName = strings.TrimSpace(string(in.Address.AgentID))
+	}
+	if modelName == "" {
+		modelName = "unknown"
+	}
+	return ModelViewRef{
+		Model:         modelName,
+		PromptVersion: strings.TrimSpace(in.Meta["prompt_version"]),
+		VisibleTools:  unversionedMembers(in.Tools),
+		VisibleSkills: unversionedMembers(splitCommaList(in.Meta["visible_skills"])),
+	}
+}
+
+func splitCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+type observedEventPayload struct {
+	Message      model.Message      `json:"message"`
+	InvocationID event.InvocationID `json:"invocation_id,omitempty"`
+	EpisodeID    event.EpisodeID    `json:"episode_id,omitempty"`
+	CallID       string             `json:"call_id,omitempty"`
+}
+
+// decodeObservedEvent decodes either the canonical committed event envelope or
+// a bare native message carried in a committed fact body.
+func decodeObservedEvent(body []byte) observedEventPayload {
 	if len(body) == 0 {
-		return model.Message{}
+		return observedEventPayload{}
 	}
-	var message model.Message
-	if err := json.Unmarshal(body, &message); err != nil {
-		return model.Message{}
+	var envelope observedEventPayload
+	if err := json.Unmarshal(body, &envelope); err == nil {
+		msg := envelope.Message
+		if msg.Role != "" || msg.Content != "" || msg.ToolName != "" || msg.ToolID != "" || len(msg.ToolCalls) > 0 || envelope.CallID != "" || envelope.InvocationID != "" {
+			return envelope
+		}
 	}
-	return message
+	var direct model.Message
+	if err := json.Unmarshal(body, &direct); err == nil {
+		return observedEventPayload{Message: direct}
+	}
+	return observedEventPayload{}
 }
 
 // observedTool reports the tool call identity and name one tool action fact
 // carries, reading the message first and the governance metadata beside it.
-func observedTool(message model.Message, observation plugin.FactObservation, toolAction bool) (string, string) {
+func observedTool(decoded observedEventPayload, observation plugin.FactObservation, toolAction bool) (string, string) {
 	if !toolAction {
 		return "", ""
 	}
-	name := message.ToolName
-	callID := message.ToolID
+	name := decoded.Message.ToolName
+	callID := decoded.Message.ToolID
+	if callID == "" {
+		callID = decoded.CallID
+	}
 	if name == "" {
 		name = observation.Record.Meta["governance.tool"]
 	}

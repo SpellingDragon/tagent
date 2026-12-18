@@ -12,6 +12,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
@@ -90,9 +91,38 @@ func TestLoopTurnInvariants(t *testing.T) {
 
 	t.Run("a model entry error reaches the same single reduction every stream does", func(t *testing.T) {
 		behaviour := newInvariantLoopModel("", errors.New("agent: the model entry refused the request"))
-		loop, _, _ := invariantLoop(t, behaviour)
-		capture := &invariantLoopCapture{}
-		loop.SetCapture(capture)
+		var reqMu sync.Mutex
+		var seenReqs []plugin.RequestPayload
+		var seenObs []plugin.FactObservation
+		flow, err := plugin.NewFlow(plugin.Bundle{
+			Name: "loop-invariant-test",
+			RequestHooks: []plugin.RequestHook{
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					reqMu.Lock()
+					seenReqs = append(seenReqs, in)
+					reqMu.Unlock()
+					return in, plugin.Allow(), nil
+				},
+			},
+			FactObservers: []plugin.FactObserver{
+				func(_ context.Context, fact plugin.FactObservation) error {
+					reqMu.Lock()
+					seenObs = append(seenObs, fact)
+					reqMu.Unlock()
+					return nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		loop, _, _ := invariantLoopWithFlow(t, behaviour, flow)
+		loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+			if evt.Key == "" {
+				evt.Key = "fact-" + event.EventID(evt.Type)
+			}
+			return evt.Key, nil
+		})
 		turn, err := loop.drive(ctx, Invocation{
 			InvocationID: "invocation-1",
 			Address:      invariantLoopAddress,
@@ -112,27 +142,73 @@ func TestLoopTurnInvariants(t *testing.T) {
 		if turn.DecisionCount != 1 {
 			t.Fatalf("decisions beside a refused model entry = %d, want the one attempt", turn.DecisionCount)
 		}
-		admitted := capture.admissions()
-		views := capture.views()
-		if len(admitted) != 1 || len(views) != 1 {
-			t.Fatalf("admissions beside a refused model entry = (%d attempts, %d views), want one of each", len(admitted), len(capture.views()))
+		reqMu.Lock()
+		gotReqs := append([]plugin.RequestPayload(nil), seenReqs...)
+		gotObs := append([]plugin.FactObservation(nil), seenObs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 1 {
+			t.Fatalf("request hooks observed = %d, want 1", len(gotReqs))
 		}
-		if got := admitted[0].outcome.Kind; got != model.KindFailed {
-			t.Fatalf("admitted attempt outcome = %v, want the reduced terminal itself", got)
+		if gotReqs[0].Meta["model"] != "loop-model" || gotReqs[0].Meta["prompt_version"] != "v1" {
+			t.Fatalf("request hook meta = %+v, want model=loop-model and prompt_version=v1", gotReqs[0].Meta)
 		}
-		if admitted[0].episodeID != "episode-1" || admitted[0].decisionID != views[0].decisionID {
-			t.Fatalf("admitted attempt = (%s, %s), want the episode the ready input named beside the decision it belongs to", admitted[0].episodeID, admitted[0].decisionID)
+		foundFailedOutput := false
+		for _, obs := range gotObs {
+			if obs.Record.Type == event.TypeAgentOutput && obs.DecisionID != "" && obs.Record.Meta[outputMetaTerminal] == model.KindFailed.String() {
+				foundFailedOutput = true
+			}
+		}
+		if !foundFailedOutput {
+			t.Fatalf("fact observations = %+v, want failed agent output observation with decision id", gotObs)
 		}
 	})
 
-	t.Run("an intermediate decision's outcome stays replayable through the capture", func(t *testing.T) {
+	t.Run("an intermediate decision's outcome stays observable through standard request and fact hooks", func(t *testing.T) {
 		script := newClosingRoundScript(
 			closingRoundStep{calls: []model.ToolCall{closingRoundCall("call-1", "echo-a")}},
 			closingRoundStep{answer: "delivered"},
 		)
-		loop, history, _ := closingRoundLoop(t, script)
-		capture := &invariantLoopCapture{}
-		loop.SetCapture(capture)
+		var reqMu sync.Mutex
+		var seenReqs []plugin.RequestPayload
+		var seenObs []plugin.FactObservation
+		flow, err := plugin.NewFlow(plugin.Bundle{
+			Name: "loop-invariant-test",
+			RequestHooks: []plugin.RequestHook{
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					reqMu.Lock()
+					seenReqs = append(seenReqs, in)
+					reqMu.Unlock()
+					return in, plugin.Allow(), nil
+				},
+			},
+			FactObservers: []plugin.FactObserver{
+				func(_ context.Context, fact plugin.FactObservation) error {
+					reqMu.Lock()
+					seenObs = append(seenObs, fact)
+					reqMu.Unlock()
+					return nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: script, PromptSource: state.PromptSource{Version: "v1"}, Flow: flow},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "instance-a", nil)
+		history := newInvariantLoopHistory()
+		marks := &closingRoundMarks{}
+		loop.SetHistory(history)
+		loop.SetRequestFace(marks.face)
+		var seq int
+		loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+			seq++
+			if evt.Key == "" {
+				evt.Key = event.EventID(fmt.Sprintf("fact-%d", seq))
+			}
+			return evt.Key, nil
+		})
 		turn, err := loop.drive(ctx, Invocation{
 			InvocationID: "invocation-1",
 			Address:      closingRoundAddress,
@@ -149,26 +225,21 @@ func TestLoopTurnInvariants(t *testing.T) {
 		if turn.DecisionCount != 2 || turn.Terminal != model.KindCompleted {
 			t.Fatalf("turn = (%v, %d decisions), want the tool round beside the answering one", turn.Terminal, turn.DecisionCount)
 		}
-		admitted := capture.admissions()
-		views := capture.views()
-		if len(admitted) != 2 || len(views) != 2 {
-			t.Fatalf("capture = (%d attempts, %d views), want one per decision of the drive", len(admitted), len(views))
+		reqMu.Lock()
+		gotReqs := append([]plugin.RequestPayload(nil), seenReqs...)
+		gotObs := append([]plugin.FactObservation(nil), seenObs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 2 {
+			t.Fatalf("request hooks observed = %d, want 2 (one per decision)", len(gotReqs))
 		}
-		for i, admission := range admitted {
-			if admission.decisionID != views[i].decisionID {
-				t.Fatalf("admitted attempt %d names decision %q, want %q", i, admission.decisionID, views[i].decisionID)
+		decisionIDs := map[event.DecisionID]bool{}
+		for _, obs := range gotObs {
+			if obs.DecisionID != "" {
+				decisionIDs[obs.DecisionID] = true
 			}
-			if admission.episodeID != "episode-1" {
-				t.Fatalf("admitted attempt %d names episode %q, want the ready input's own", i, admission.episodeID)
-			}
 		}
-		intermediate := admitted[0].outcome
-		if intermediate.Body == nil || !intermediate.Body.IsToolCallResponse() {
-			t.Fatalf("admitted intermediate outcome = %+v, want the tool call the reduction kept", intermediate)
-		}
-		last := admitted[1].outcome
-		if last.Kind != model.KindCompleted || last.Body == nil || last.Body.IsToolCallResponse() {
-			t.Fatalf("admitted last outcome = %+v, want the answer the reduction kept", last)
+		if len(decisionIDs) != 2 {
+			t.Fatalf("observed distinct decisions = %v, want 2", decisionIDs)
 		}
 		if committed := history.SessionHistory(closingRoundAddress); !invariantCarries(committed, "delivered") {
 			t.Fatalf("committed transcript = %+v, want the last decision's answer kept as the drive's word", committed)
@@ -398,75 +469,17 @@ func (h *invariantLoopHistory) land(evt event.Event) {
 	h.facts[evt.Owner.SessionID] = append(h.facts[evt.Owner.SessionID], evt)
 }
 
-// invariantLoopView is the request view material one decision was admitted with.
-type invariantLoopView struct {
-	decisionID    event.DecisionID
-	modelName     string
-	promptVersion string
-	visibleTools  []string
-}
-
-// invariantLoopAdmission is one attempt the loop admitted through its evidence face.
-type invariantLoopAdmission struct {
-	attemptID  event.AttemptID
-	decisionID event.DecisionID
-	episodeID  event.EpisodeID
-	outcome    model.Outcome
-}
-
-// invariantLoopCapture is the loop's evidence face in a test: it keeps the view
-// material each decision was fixed with and the outcome each admission carried,
-// so one attempt of one decision is readable after the drive ended.
-type invariantLoopCapture struct {
-	mu       sync.Mutex
-	fixed    []invariantLoopView
-	recorded []invariantLoopAdmission
-	sealed   int
-}
-
-// Snapshot keeps the view material one decision's request was fixed on.
-func (c *invariantLoopCapture) Snapshot(_ context.Context, decisionID event.DecisionID, modelName, promptVersion string, visibleTools, _ []string, _ model.Request) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.fixed = append(c.fixed, invariantLoopView{decisionID: decisionID, modelName: modelName, promptVersion: promptVersion, visibleTools: append([]string(nil), visibleTools...)})
-	return nil
-}
-
-// Record admits one observed attempt beside the outcome the reduction produced.
-func (c *invariantLoopCapture) Record(_ context.Context, attemptID event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.recorded = append(c.recorded, invariantLoopAdmission{attemptID: attemptID, decisionID: decisionID, episodeID: episodeID, outcome: outcome})
-	return nil
-}
-
-// Seal counts one closed turn.
-func (c *invariantLoopCapture) Seal(context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.sealed++
-	return nil
-}
-
-// views reports the request views fixed so far.
-func (c *invariantLoopCapture) views() []invariantLoopView {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]invariantLoopView(nil), c.fixed...)
-}
-
-// admissions reports the attempts admitted so far.
-func (c *invariantLoopCapture) admissions() []invariantLoopAdmission {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]invariantLoopAdmission(nil), c.recorded...)
-}
-
 // invariantLoop returns one loop over one held generation and one empty occupancy ledger.
 func invariantLoop(t *testing.T, serving model.Model) (*Loop, *state.Bindings, *state.Occupancy) {
 	t.Helper()
+	return invariantLoopWithFlow(t, serving, nil)
+}
+
+// invariantLoopWithFlow returns one loop over one held generation, optional flow and one empty occupancy ledger.
+func invariantLoopWithFlow(t *testing.T, serving model.Model, flow *plugin.Flow) (*Loop, *state.Bindings, *state.Occupancy) {
+	t.Helper()
 	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
-		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}, Flow: flow},
 	})
 	slots := state.NewOccupancy()
 	return NewLoop(bindings, slots, "instance-a", nil), bindings, slots

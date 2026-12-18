@@ -8,6 +8,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	tagentmodel "github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
 // effectiveRequestModel is the model stand-in that declares generation
@@ -43,53 +44,52 @@ func (m *effectiveRequestModel) servedConfig() tagentmodel.GenerationConfig {
 	return m.served
 }
 
-// requestEvidenceCapture keeps the parameters of every request the loop fixed
-// evidence for, encoded the way the capture persists them.
-type requestEvidenceCapture struct {
-	mu         sync.Mutex
-	parameters [][]byte
+// plainRequestModel records the generation config received by a model that
+// declares no effective configuration of its own.
+type plainRequestModel struct {
+	*invariantLoopModel
+	mu     sync.Mutex
+	served tagentmodel.GenerationConfig
 }
 
-// Snapshot keeps the generation configuration of one fixed request.
-func (c *requestEvidenceCapture) Snapshot(_ context.Context, _ event.DecisionID, _, _ string, _, _ []string, request tagentmodel.Request) error {
-	encoded, err := json.Marshal(request.GenerationConfig)
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.parameters = append(c.parameters, encoded)
-	return nil
+func (m *plainRequestModel) GenerateContent(ctx context.Context, request *tagentmodel.Request) (<-chan *tagentmodel.Response, error) {
+	m.mu.Lock()
+	m.served = request.GenerationConfig
+	m.mu.Unlock()
+	return m.invariantLoopModel.GenerateContent(ctx, request)
 }
 
-// Record admits one attempt and keeps nothing of it.
-func (c *requestEvidenceCapture) Record(context.Context, event.AttemptID, event.DecisionID, event.EpisodeID, tagentmodel.Outcome) error {
-	return nil
+func (m *plainRequestModel) servedConfig() tagentmodel.GenerationConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.served
 }
 
-// Seal closes the turn.
-func (c *requestEvidenceCapture) Seal(context.Context) error { return nil }
-
-// fixedParameters reports the parameters of the requests fixed so far.
-func (c *requestEvidenceCapture) fixedParameters() [][]byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make([][]byte, 0, len(c.parameters))
-	out = append(out, c.parameters...)
-	return out
-}
-
-// TestLoopRequestEvidenceCarriesEffectiveConfig pins the request evidence to the configuration the provider receives.
-//   - a model that reports declared parameters fixes evidence carrying them, and the provider receives the same values
-//   - a model that reports none leaves the evidence naming no parameter instead of an invented default
+// TestLoopRequestEvidenceCarriesEffectiveConfig pins request hook evidence and the effective configuration the provider receives.
+//   - a model that reports declared parameters delivers those exact values to the provider while RequestHook receives model metadata
+//   - a model that reports none leaves the provider request naming no invented parameter
 func TestLoopRequestEvidenceCarriesEffectiveConfig(t *testing.T) {
 	temperature, effort, outputLimit := 0.3, "high", 8000
 	declared := tagentmodel.GenerationConfig{Temperature: &temperature, ReasoningEffort: &effort, MaxTokens: &outputLimit}
-	drive := func(t *testing.T, serving tagentmodel.Model) (*requestEvidenceCapture, tagentmodel.GenerationConfig) {
+	drive := func(t *testing.T, serving tagentmodel.Model) []plugin.RequestPayload {
 		t.Helper()
-		loop, _, _ := invariantLoop(t, serving)
-		capture := &requestEvidenceCapture{}
-		loop.SetCapture(capture)
+		var mu sync.Mutex
+		var payloads []plugin.RequestPayload
+		flow, err := plugin.NewFlow(plugin.Bundle{
+			Name: "effective-config-test",
+			RequestHooks: []plugin.RequestHook{
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					mu.Lock()
+					payloads = append(payloads, in)
+					mu.Unlock()
+					return in, plugin.Allow(), nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		loop, _, _ := invariantLoopWithFlow(t, serving, flow)
 		turn, err := loop.drive(context.Background(), Invocation{
 			InvocationID: "invocation-evidence",
 			Address:      invariantLoopAddress,
@@ -102,22 +102,19 @@ func TestLoopRequestEvidenceCarriesEffectiveConfig(t *testing.T) {
 		if turn.DecisionCount != 1 {
 			t.Fatalf("decisions = %d, want the one decision of the turn", turn.DecisionCount)
 		}
-		return capture, declared
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]plugin.RequestPayload(nil), payloads...)
 	}
 
-	t.Run("declared parameters reach the evidence and the provider alike", func(t *testing.T) {
+	t.Run("declared parameters reach the provider and request hook observes model metadata", func(t *testing.T) {
 		serving := &effectiveRequestModel{invariantLoopModel: newInvariantLoopModel("answer-a", nil), declared: declared}
-		capture, want := drive(t, serving)
-		fixed := capture.fixedParameters()
-		if len(fixed) != 1 {
-			t.Fatalf("fixed parameters = %d, want the one decision's evidence", len(fixed))
+		payloads := drive(t, serving)
+		if len(payloads) != 1 {
+			t.Fatalf("request hook payloads = %d, want 1", len(payloads))
 		}
-		encoded, err := json.Marshal(want)
-		if err != nil {
-			t.Fatalf("encode the declared configuration: %v", err)
-		}
-		if string(fixed[0]) != string(encoded) {
-			t.Fatalf("fixed parameters = %s, want the declared %s the provider runs under", fixed[0], encoded)
+		if payloads[0].Meta["model"] != "loop-model" || payloads[0].Meta["prompt_version"] != "v1" {
+			t.Fatalf("request hook meta = %+v, want model=loop-model and prompt_version=v1", payloads[0].Meta)
 		}
 		served := serving.servedConfig()
 		if served.Temperature == nil || *served.Temperature != temperature {
@@ -131,19 +128,23 @@ func TestLoopRequestEvidenceCarriesEffectiveConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("a model reporting no declaration leaves the evidence naming none", func(t *testing.T) {
-		capture, _ := drive(t, newInvariantLoopModel("answer-b", nil))
-		fixed := capture.fixedParameters()
-		if len(fixed) != 1 {
-			t.Fatalf("fixed parameters = %d, want the one decision's evidence", len(fixed))
+	t.Run("a model reporting no declaration leaves the provider config naming none", func(t *testing.T) {
+		serving := &plainRequestModel{invariantLoopModel: newInvariantLoopModel("answer-b", nil)}
+		payloads := drive(t, serving)
+		if len(payloads) != 1 {
+			t.Fatalf("request hook payloads = %d, want 1", len(payloads))
+		}
+		encoded, err := json.Marshal(serving.servedConfig())
+		if err != nil {
+			t.Fatalf("encode served config: %v", err)
 		}
 		var held map[string]any
-		if err := json.Unmarshal(fixed[0], &held); err != nil {
-			t.Fatalf("decode the fixed parameters %s: %v", fixed[0], err)
+		if err := json.Unmarshal(encoded, &held); err != nil {
+			t.Fatalf("decode served config %s: %v", encoded, err)
 		}
 		for _, invented := range []string{"temperature", "reasoning_effort", "thinking_enabled", "max_tokens"} {
 			if _, present := held[invented]; present {
-				t.Fatalf("fixed parameters = %s, want no %s invented beside a request that declares none", fixed[0], invented)
+				t.Fatalf("served parameters = %s, want no %s invented beside a request that declares none", encoded, invented)
 			}
 		}
 	})

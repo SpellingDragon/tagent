@@ -2,6 +2,8 @@ package rl_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -31,32 +33,13 @@ const (
 	rlWorkerPromptVersion = "prompt-worker-v1"
 )
 
-// TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErrors captures isomorphic main and subagent decisions with sealed sample read-back.
+// TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErrors captures main and subagent decisions via three hooks.
 func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErrors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	root := t.TempDir()
 	captureDir := filepath.Join(root, "capture")
 	swapDir := filepath.Join(root, "swap")
-	if err := os.MkdirAll(captureDir, 0o755); err != nil {
-		t.Fatalf("create the capture directory: %v", err)
-	}
-	writer, err := rl.NewFileCaptureWriter(captureDir, 4)
-	if err != nil {
-		t.Fatalf("open the capture writer: %v", err)
-	}
-	sink, err := rl.NewCaptureSink("cap-rl-anchor", rl.SinkConfig{}, writer)
-	if err != nil {
-		t.Fatalf("open the capture sink: %v", err)
-	}
-	trajectory, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-anchor", sink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: swapDir})
-	if err != nil {
-		t.Fatalf("open the trajectory capture: %v", err)
-	}
-	var capturePort rl.Capture = trajectory
-	if capturePort == nil {
-		t.Fatal("the trajectory capture does not satisfy the Capture port")
-	}
 
 	registry := plugin.NewRegistry()
 	if err := registry.Register(rl.Module); err != nil {
@@ -70,17 +53,28 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 	env := plugin.ModuleEnv{
 		AgentID: mainAddr.AgentID,
 		WorkDir: root,
-		Meta:    map[string]any{rl.CaptureMetaKey: trajectory},
 	}
-	flow, err := registry.BuildAll(ctx, env, []plugin.MountSpec{{
+	bundle, err := registry.Build(ctx, env, plugin.MountSpec{
 		Name: "rl",
-		With: map[string]any{"capture_id": "cap-rl-anchor", "max_in_flight": 512},
-	}})
+		With: map[string]any{
+			"output_dir":    captureDir,
+			"swap_dir":      swapDir,
+			"capture_id":    "cap-rl-anchor",
+			"max_in_flight": 512,
+		},
+	})
 	if err != nil {
-		t.Fatalf("mount the rl module through the standard registry: %v", err)
+		t.Fatalf("build the rl module through the standard registry: %v", err)
 	}
-	if flow == nil {
-		t.Fatal("the rl module answered no flow")
+	if len(bundle.RequestHooks) != 1 || len(bundle.FactObservers) != 1 || bundle.Diagnostics == nil || bundle.Close == nil {
+		_ = bundle.Close(ctx)
+		t.Fatalf("rl bundle = (req=%d obs=%d diag=%v close=%v), want RequestHook, FactObserver, Diagnostics and Close",
+			len(bundle.RequestHooks), len(bundle.FactObservers), bundle.Diagnostics != nil, bundle.Close != nil)
+	}
+	flow, err := plugin.NewFlow(bundle)
+	if err != nil {
+		_ = bundle.Close(ctx)
+		t.Fatalf("compose the rl flow: %v", err)
 	}
 
 	mainModel := rlScriptedModel{name: "main-model", steps: []func(*model.Request) model.Message{
@@ -132,11 +126,6 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 	loop := agent.NewLoop(bindings, state.NewOccupancy(), "instance-rl-anchor", nil)
 	loop.SetHistory(chain)
 	loop.SetFactCommit(chain.commit)
-	adapter, err := rl.NewCaptureAdapter(trajectory)
-	if err != nil {
-		t.Fatalf("open the capture adapter: %v", err)
-	}
-	loop.SetCapture(rlTestTurnCapture{adapter: adapter})
 	consumers := agent.NewConsumers(loop, ctx, nil)
 	loop.SetConsumers(consumers)
 	t.Cleanup(func() {
@@ -169,43 +158,17 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 		t.Fatalf("recording losses = %+v, want none beside a healthy capture", losses)
 	}
 
-	snapshots := trajectory.Snapshots()
-	refs := trajectory.SnapshotRefs()
-	if len(snapshots) != 2 || len(refs) != 2 {
-		t.Fatalf("fixed snapshots = (%d snapshots, %d refs), want the two main decisions captured", len(snapshots), len(refs))
+	diagBeforeClose := rlReadDiagnostics(t, ctx, flow)
+	if diagBeforeClose.CaptureID != "cap-rl-anchor" || diagBeforeClose.OutputDir != captureDir || diagBeforeClose.Snapshots != 4 || diagBeforeClose.Decisions != 4 || diagBeforeClose.Observations == 0 || diagBeforeClose.Losses != 0 {
+		t.Fatalf("diagnostics before close = %+v, want 4 snapshots, 4 decisions, observations>0 and 0 losses", diagBeforeClose)
 	}
-	for i, ref := range refs {
-		request, readErr := sample.SnapshotReadBack(trajectory, ref)
-		if readErr != nil {
-			t.Fatalf("read snapshot %d back: %v", i, readErr)
-		}
-		if len(request.Messages) == 0 {
-			t.Fatalf("snapshot %d read back with no messages", i)
-		}
-	}
-	finalMain := rlFactOfType(t, chain.factsOf(mainAddr), event.TypeAgentOutput)
-	finalAnnex := sample.Accept(event.AttemptID("attempt-"+string(finalMain.DecisionID)), rlTask(t, "qa-01"), t.TempDir(), "391")
-	if finalAnnex.Verdict != sample.VerdictPass {
-		t.Fatalf("main acceptance verdict = %q, want %q", finalAnnex.Verdict, sample.VerdictPass)
-	}
-	var finalRef rl.SnapshotRef
-	for i, snap := range snapshots {
-		if snap.Decision == finalMain.DecisionID {
-			finalRef = refs[i]
-		}
-	}
-	if finalRef.SnapshotID == "" {
-		t.Fatalf("no snapshot reference fixed for the final main decision %q", finalMain.DecisionID)
-	}
-	total, complete, err := sample.EvaluateSnapshots(ctx, sink, []rl.AnnexRecord{finalAnnex}, trajectory, []rl.SnapshotRef{finalRef})
-	if err != nil {
-		t.Fatalf("run the sample qualification gate: %v", err)
-	}
-	if total != 1 || complete != 1 {
-		t.Fatalf("sample gate counts = (%d, %d), want 1/1 complete", total, complete)
-	}
+
 	if err := flow.Close(ctx); err != nil {
 		t.Fatalf("close the rl module bundle: %v", err)
+	}
+	diagAfterClose := rlReadDiagnostics(t, ctx, flow)
+	if !diagAfterClose.Sealed || diagAfterClose.Partial {
+		t.Fatalf("diagnostics after close = %+v, want sealed non-partial", diagAfterClose)
 	}
 
 	lines := rlReadLines(t, filepath.Join(captureDir, rl.SinkRecordsFile))
@@ -216,7 +179,76 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 	if manifest.Records != int64(len(lines)) {
 		t.Fatalf("manifest records = %d, want the %d landed lines", manifest.Records, len(lines))
 	}
+
+	finalMain := rlFactOfType(t, chain.factsOf(mainAddr), event.TypeAgentOutput)
 	rlAssertIsomorphicTrajectory(t, chain, lines, mainAddr, workerAddr, finalMain.DecisionID)
+
+	readbackDir := filepath.Join(root, "readback")
+	if err := os.MkdirAll(readbackDir, 0o755); err != nil {
+		t.Fatalf("create readback dir: %v", err)
+	}
+	readbackWriter, err := rl.NewFileCaptureWriter(readbackDir, 4)
+	if err != nil {
+		t.Fatalf("open readback writer: %v", err)
+	}
+	readbackSink, err := rl.NewCaptureSink("cap-rl-readback", rl.SinkConfig{}, readbackWriter)
+	if err != nil {
+		t.Fatalf("open readback sink: %v", err)
+	}
+	readbackCapture, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-readback", readbackSink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: swapDir})
+	if err != nil {
+		t.Fatalf("open readback capture: %v", err)
+	}
+
+	var finalRef rl.SnapshotRef
+	snapshotCount := 0
+	for _, line := range lines {
+		if line.Kind != rl.RecordKindDecision || line.Decision == nil {
+			continue
+		}
+		ref := line.Decision.ModelView.Snapshot
+		if ref.SnapshotID == "" || ref.Digest == "" {
+			t.Fatalf("decision %q missing SnapshotRef: %+v", line.Decision.ID, line.Decision.ModelView)
+		}
+		snapshotCount++
+		raw := rlReadSwapBytes(t, swapDir, ref)
+		if err := rl.VerifySnapshot(ref, raw); err != nil {
+			t.Fatalf("VerifySnapshot(%q): %v", ref.SnapshotID, err)
+		}
+		req, readErr := sample.SnapshotReadBack(readbackCapture, ref)
+		if readErr != nil {
+			t.Fatalf("SnapshotReadBack(%q): %v", ref.SnapshotID, readErr)
+		}
+		if len(req.Messages) == 0 {
+			t.Fatalf("snapshot %q read back with no messages", ref.SnapshotID)
+		}
+		if line.Decision.ID == finalMain.DecisionID {
+			finalRef = ref
+		}
+	}
+	if snapshotCount != 4 || finalRef.SnapshotID == "" {
+		t.Fatalf("verified snapshots = %d (finalRef=%q), want 4 snapshots including final main decision", snapshotCount, finalRef.SnapshotID)
+	}
+
+	finalAnnex := sample.Accept(event.AttemptID("attempt-"+string(finalMain.DecisionID)), rlTask(t, "qa-01"), t.TempDir(), "391")
+	if finalAnnex.Verdict != sample.VerdictPass {
+		t.Fatalf("main acceptance verdict = %q, want %q", finalAnnex.Verdict, sample.VerdictPass)
+	}
+	total, complete, err := sample.EvaluateSnapshots(ctx, readbackSink, []rl.AnnexRecord{finalAnnex}, readbackCapture, []rl.SnapshotRef{finalRef})
+	if err != nil {
+		t.Fatalf("run the sample qualification gate: %v", err)
+	}
+	if total != 1 || complete != 1 {
+		t.Fatalf("sample gate counts = (%d, %d), want 1/1 complete", total, complete)
+	}
+	gateManifest, err := readbackSink.Seal(ctx)
+	if err != nil || !gateManifest.Sealed || gateManifest.Partial {
+		t.Fatalf("seal readback gate = (%+v, %v), want sealed non-partial", gateManifest, err)
+	}
+	gateLines := rlReadLines(t, filepath.Join(readbackDir, rl.SinkRecordsFile))
+	if !rlHasAnnexVerdict(gateLines, sample.VerdictPass) {
+		t.Fatal("no sealed pass annex line found in the readback gate product")
+	}
 }
 
 // TestRLModuleReportsRecordingLossOnWriteFailure reports named write losses and sample-gate refusals beside a repaired write path.
@@ -229,22 +261,7 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if err := os.MkdirAll(captureDir, 0o755); err != nil {
 		t.Fatalf("create the capture directory: %v", err)
 	}
-	writer, err := rl.NewFileCaptureWriter(captureDir, 4)
-	if err != nil {
-		t.Fatalf("open the capture writer: %v", err)
-	}
-	sink, err := rl.NewCaptureSink("cap-rl-loss", rl.SinkConfig{}, writer)
-	if err != nil {
-		t.Fatalf("open the capture sink: %v", err)
-	}
-	trajectory, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-loss", sink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: swapDir})
-	if err != nil {
-		t.Fatalf("open the trajectory capture: %v", err)
-	}
-	var capturePort rl.Capture = trajectory
-	if capturePort == nil {
-		t.Fatal("the trajectory capture does not satisfy the Capture port")
-	}
+
 	registry := plugin.NewRegistry()
 	if err := registry.Register(rl.Module); err != nil {
 		t.Fatalf("register the rl module: %v", err)
@@ -253,7 +270,6 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	env := plugin.ModuleEnv{
 		AgentID: mainAddr.AgentID,
 		WorkDir: root,
-		Meta:    map[string]any{rl.CaptureMetaKey: trajectory},
 	}
 	for _, invalid := range []map[string]any{
 		{"output_dir": 42},
@@ -272,8 +288,8 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build the rl module from its output_dir parameter: %v", err)
 	}
-	if standalone.Name != "rl" || len(standalone.FactObservers) != 1 || standalone.Close == nil {
-		t.Fatalf("standalone bundle = %+v, want the rl observation bundle with an observer and close hook", standalone)
+	if standalone.Name != "rl" || len(standalone.RequestHooks) != 1 || len(standalone.FactObservers) != 1 || standalone.Diagnostics == nil || standalone.Close == nil {
+		t.Fatalf("standalone bundle = %+v, want the rl observation bundle with request hook, observer, diagnostics and close hook", standalone)
 	}
 	if err := standalone.Close(ctx); err != nil {
 		t.Fatalf("close the standalone rl bundle: %v", err)
@@ -285,7 +301,11 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 
 	flow, err := registry.BuildAll(ctx, env, []plugin.MountSpec{{
 		Name: "rl",
-		With: map[string]any{"capture_id": "cap-rl-loss"},
+		With: map[string]any{
+			"output_dir": captureDir,
+			"swap_dir":   swapDir,
+			"capture_id": "cap-rl-loss",
+		},
 	}})
 	if err != nil {
 		t.Fatalf("mount the rl module for the write-failure checks: %v", err)
@@ -331,11 +351,6 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	loop := agent.NewLoop(bindings, state.NewOccupancy(), "instance-rl-loss", nil)
 	loop.SetHistory(chain)
 	loop.SetFactCommit(chain.commit)
-	adapter, err := rl.NewCaptureAdapter(trajectory)
-	if err != nil {
-		t.Fatalf("open the capture adapter: %v", err)
-	}
-	loop.SetCapture(rlTestTurnCapture{adapter: adapter})
 	consumers := agent.NewConsumers(loop, ctx, nil)
 	loop.SetConsumers(consumers)
 	t.Cleanup(func() {
@@ -367,13 +382,12 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if !rlHasNamedWriteLoss(lossesAfterFirst, rl.ErrCaptureWrite) {
 		t.Fatalf("recording losses = %+v, want a fact-observer loss wrapping ErrCaptureWrite", lossesAfterFirst)
 	}
-	if errors := rlFactErrorsOfType(chain.factsOf(mainAddr), event.TypeAgentOutput); errors == 0 {
+	if got := rlFactErrorsOfType(chain.factsOf(mainAddr), event.TypeAgentOutput); got == 0 {
 		t.Fatal("the first failing turn committed no agent_output fact: write failure damaged the main fact chain")
 	}
-	firstLossCount := trajectory.LossCount()
-	firstWriteErrors := trajectory.Ledger().WriteErrors
-	if firstLossCount == 0 || firstWriteErrors == 0 || trajectory.WriteError() == nil {
-		t.Fatalf("capture loss account = (losses %d, write errors %d, err %v), want the refused writes counted at once", firstLossCount, firstWriteErrors, trajectory.WriteError())
+	diagFirst := rlReadDiagnostics(t, ctx, flow)
+	if diagFirst.Losses == 0 || diagFirst.LastLoss == "" {
+		t.Fatalf("diagnostics after first failing turn = %+v, want non-zero losses and last loss", diagFirst)
 	}
 
 	secondTurn, err := rlDriveMainTurn(ctx, chain, consumers, mainAddr, "input-loss-2")
@@ -387,8 +401,9 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if len(lossesAfterSecond) <= len(lossesAfterFirst) {
 		t.Fatalf("recording losses after the second failing turn = %d, want strictly more than %d", len(lossesAfterSecond), len(lossesAfterFirst))
 	}
-	if trajectory.LossCount() <= firstLossCount || trajectory.Ledger().WriteErrors <= firstWriteErrors {
-		t.Fatalf("capture loss count = %d, want strictly more than %d", trajectory.LossCount(), firstLossCount)
+	diagSecond := rlReadDiagnostics(t, ctx, flow)
+	if diagSecond.Losses <= diagFirst.Losses {
+		t.Fatalf("diagnostics losses after second failing turn = %d, want strictly more than %d", diagSecond.Losses, diagFirst.Losses)
 	}
 	if got := rlFactErrorsOfType(chain.factsOf(mainAddr), event.TypeAgentOutput); got != 2 {
 		t.Fatalf("agent_output facts after two failing turns = %d, want 2 committed turns kept intact", got)
@@ -405,10 +420,6 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 		t.Fatalf("partial capture state = %+v, want an unsealed partial account", partial)
 	}
 
-	missing := rl.SnapshotRef{SnapshotID: "incomplete-snapshot", Digest: "missing-digest"}
-	if _, err := sample.SnapshotReadBack(trajectory, missing); err == nil {
-		t.Fatal("SnapshotReadBack of a missing snapshot = nil error, want the incomplete snapshot rejected")
-	}
 	gateDir := filepath.Join(root, "gate")
 	if err := os.MkdirAll(gateDir, 0o755); err != nil {
 		t.Fatalf("create the gate directory: %v", err)
@@ -421,8 +432,16 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the gate sink: %v", err)
 	}
+	gateCapture, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-gate", gateSink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: swapDir})
+	if err != nil {
+		t.Fatalf("open the gate capture: %v", err)
+	}
+	missing := rl.SnapshotRef{SnapshotID: "incomplete-snapshot", Digest: "missing-digest"}
+	if _, err := sample.SnapshotReadBack(gateCapture, missing); err == nil {
+		t.Fatal("SnapshotReadBack of a missing snapshot = nil error, want the incomplete snapshot rejected")
+	}
 	incompleteAnnex := sample.Accept("attempt:incomplete", rlTask(t, "qa-01"), t.TempDir(), "391")
-	gateTotal, gateComplete, err := sample.EvaluateSnapshots(ctx, gateSink, []rl.AnnexRecord{incompleteAnnex}, trajectory, []rl.SnapshotRef{missing})
+	gateTotal, gateComplete, err := sample.EvaluateSnapshots(ctx, gateSink, []rl.AnnexRecord{incompleteAnnex}, gateCapture, []rl.SnapshotRef{missing})
 	if err != nil {
 		t.Fatalf("run the sample gate over an incomplete snapshot: %v", err)
 	}
@@ -449,8 +468,6 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	for _, id := range rlDecisionIDs(chain.factsOf(mainAddr)) {
 		beforeRepair[id] = true
 	}
-	writtenBeforeRepair := trajectory.Ledger().Written
-	writeErrorsBeforeRepair := trajectory.Ledger().WriteErrors
 	thirdTurn, err := rlDriveMainTurn(ctx, chain, consumers, mainAddr, "input-loss-3")
 	if err != nil {
 		t.Fatalf("drive the turn after restoring permissions: %v", err)
@@ -461,27 +478,25 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if len(loop.RecordingLosses()) != len(lossesAfterSecond) {
 		t.Fatalf("recording losses after the repaired turn = %d, want no new loss beside %d", len(loop.RecordingLosses()), len(lossesAfterSecond))
 	}
-	if got := trajectory.Ledger().WriteErrors; got != writeErrorsBeforeRepair {
-		t.Fatalf("write errors after the repaired turn = %d, want no new write failure beside %d", got, writeErrorsBeforeRepair)
+	diagRepaired := rlReadDiagnostics(t, ctx, flow)
+	if diagRepaired.Losses != diagSecond.Losses {
+		t.Fatalf("diagnostics losses after repaired turn = %d, want unchanged %d", diagRepaired.Losses, diagSecond.Losses)
 	}
-	if got := trajectory.Ledger().Written; got <= writtenBeforeRepair {
-		t.Fatalf("written records after the repaired turn = %d, want more than %d landed after permissions were restored", got, writtenBeforeRepair)
+	if diagRepaired.Decisions < 2 {
+		t.Fatalf("diagnostics decisions after repaired turn = %d, want >=2 landed after permissions were restored", diagRepaired.Decisions)
 	}
-	refs := trajectory.SnapshotRefs()
-	if len(refs) < 2 {
-		t.Fatalf("fixed snapshots after repair = %d, want the repaired turn requests captured", len(refs))
-	}
-	for _, ref := range refs {
-		if _, err := sample.SnapshotReadBack(trajectory, ref); err != nil {
-			t.Fatalf("SnapshotReadBack of %s after repair: %v", ref.SnapshotID, err)
-		}
-	}
-	if _, sealErr := trajectory.Seal(ctx); !errors.Is(sealErr, rl.ErrCaptureSeal) {
-		t.Fatalf("seal over the lossy capture = %v, want ErrCaptureSeal", sealErr)
+
+	if err := flow.Close(ctx); !errors.Is(err, rl.ErrCaptureSeal) {
+		t.Fatalf("closing the lossy rl bundle = %v, want ErrCaptureSeal surfaced", err)
 	}
 	if _, err := os.Stat(filepath.Join(captureDir, rl.SealFileName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("seal file state after the lossy seal = %v, want no incomplete sample file sealed", err)
 	}
+	diagClosed := rlReadDiagnostics(t, ctx, flow)
+	if diagClosed.Sealed || !diagClosed.Partial || diagClosed.Losses == 0 {
+		t.Fatalf("diagnostics after lossy close = %+v, want unsealed partial with losses", diagClosed)
+	}
+
 	linesAfterRepair := rlReadLines(t, filepath.Join(captureDir, rl.SinkRecordsFile))
 	repairedDecisions := make(map[event.DecisionID]bool)
 	for _, id := range rlDecisionIDs(chain.factsOf(mainAddr)) {
@@ -495,15 +510,47 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	foundRepaired := false
 	for _, line := range linesAfterRepair {
 		if line.Kind == rl.RecordKindDecision && line.Decision != nil && repairedDecisions[line.Decision.ID] {
+			if line.Decision.ModelView.Snapshot.SnapshotID == "" {
+				t.Fatalf("repaired decision %q carries empty SnapshotRef", line.Decision.ID)
+			}
+			raw := rlReadSwapBytes(t, swapDir, line.Decision.ModelView.Snapshot)
+			if err := rl.VerifySnapshot(line.Decision.ModelView.Snapshot, raw); err != nil {
+				t.Fatalf("VerifySnapshot repaired decision %q: %v", line.Decision.ID, err)
+			}
 			foundRepaired = true
 		}
 	}
 	if !foundRepaired {
 		t.Fatal("no decision record of the repaired turn landed on disk after restoring permissions")
 	}
-	if err := flow.Close(ctx); !errors.Is(err, rl.ErrCaptureSeal) {
-		t.Fatalf("closing the lossy rl bundle = %v, want ErrCaptureSeal surfaced", err)
+}
+
+func rlReadDiagnostics(t *testing.T, ctx context.Context, flow *plugin.Flow) rl.DiagnosticsSnapshot {
+	t.Helper()
+	diag, err := flow.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("flow.Diagnostics: %v", err)
 	}
+	raw, ok := diag[rl.ModuleName]
+	if !ok {
+		t.Fatalf("flow.Diagnostics missing %q: %+v", rl.ModuleName, diag)
+	}
+	snap, ok := raw.(rl.DiagnosticsSnapshot)
+	if !ok {
+		t.Fatalf("flow.Diagnostics[%q] type = %T, want rl.DiagnosticsSnapshot", rl.ModuleName, raw)
+	}
+	return snap
+}
+
+func rlReadSwapBytes(t *testing.T, swapDir string, ref rl.SnapshotRef) []byte {
+	t.Helper()
+	sum := sha256.Sum256([]byte(ref.SnapshotID))
+	path := filepath.Join(swapDir, "snapshot-"+hex.EncodeToString(sum[:])+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read swap file %s for %q: %v", path, ref.SnapshotID, err)
+	}
+	return raw
 }
 
 // rlScriptedModel answers a scripted sequence of messages and records every
@@ -556,22 +603,6 @@ func (t *rlRawTool) Call(context.Context, []byte) (any, error) {
 	t.calls.Add(1)
 	return t.answer, nil
 }
-
-// rlTestTurnCapture adapts the RL capture adapter onto the loop capture face
-// while keeping the loop's per-turn seal from closing the run-wide account.
-type rlTestTurnCapture struct {
-	adapter *rl.CaptureAdapter
-}
-
-func (c rlTestTurnCapture) Snapshot(ctx context.Context, decisionID event.DecisionID, modelName, promptVersion string, visibleTools, visibleSkills []string, req model.Request) error {
-	return c.adapter.Snapshot(ctx, decisionID, modelName, promptVersion, visibleTools, visibleSkills, req)
-}
-
-func (c rlTestTurnCapture) Record(ctx context.Context, attemptID event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) error {
-	return c.adapter.Record(ctx, attemptID, decisionID, episodeID, outcome)
-}
-
-func (c rlTestTurnCapture) Seal(context.Context) error { return nil }
 
 // rlTestChain is the in-memory chain face and commit face used by the anchor.
 type rlTestChain struct {
@@ -689,8 +720,7 @@ func rlAssertIsomorphicTrajectory(t *testing.T, chain *rlTestChain, lines []rl.L
 			if line.Observation() != nil {
 				observations = append(observations, *line.Observation())
 			}
-		case rl.RecordKindRequest, rl.RecordKindAttempt:
-		case rl.RecordKindAnnex:
+		case rl.RecordKindRequest, rl.RecordKindAttempt, rl.RecordKindAnnex:
 		default:
 			t.Fatalf("unexpected trajectory line kind %q", line.Kind)
 		}
@@ -760,6 +790,9 @@ func rlAssertIsomorphicTrajectory(t *testing.T, chain *rlTestChain, lines []rl.L
 	}
 	mainDecisionFound, workerDecisionFound := false, false
 	for id, record := range decisions {
+		if record.ModelView.Snapshot.SnapshotID == "" {
+			t.Fatalf("decision %q missing SnapshotRef in ModelView", id)
+		}
 		for _, fact := range facts {
 			if fact.DecisionID != id {
 				continue
@@ -781,9 +814,6 @@ func rlAssertIsomorphicTrajectory(t *testing.T, chain *rlTestChain, lines []rl.L
 	}
 	if !mainDecisionFound || !workerDecisionFound {
 		t.Fatalf("decision records = (main %t, worker %t), want decisions from both chains bound to real decision ids", mainDecisionFound, workerDecisionFound)
-	}
-	if !rlHasAnnexVerdict(lines, sample.VerdictPass) {
-		t.Fatal("no sealed pass annex line found in the capture product")
 	}
 }
 

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
-	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/runtime/query"
@@ -32,14 +32,6 @@ const DiagnosticSwitchEnv = "TAGENT_DIAGNOSTICS"
 
 // ErrDiagnosticSwitchUnknown reports a diagnostic switch naming no subsystem.
 var ErrDiagnosticSwitchUnknown = errors.New("tagent: the diagnostic switch names no subsystem of this host")
-
-const (
-	reasonSwitchClosed = "the diagnostic switch of this subsystem is off"
-	reasonFaceOpen     = "the switch opened the face over its wired subsystem"
-	reasonNoAnchors    = "the run carries no reflection anchor store"
-	reasonNoRecorder   = "the run carries no training recorder"
-	reasonNoObserver   = "the run carries no observation face"
-)
 
 // DiagnosticSwitches names the diagnostic faces the host was started with.
 type DiagnosticSwitches struct {
@@ -71,75 +63,6 @@ func DiagnosticSwitchesFromEnv() (DiagnosticSwitches, error) {
 		}
 	}
 	return switches, nil
-}
-
-// DiagnosticFace reports the state of one optional diagnostic face.
-type DiagnosticFace struct {
-	// Subsystem names the face this reading belongs to.
-	Subsystem DiagnosticSubsystem
-	// Open reports whether the switch opened a wired face.
-	Open bool
-	// Available reports whether the subsystem behind the face is wired.
-	Available bool
-	// Reason names the state of the face.
-	Reason string
-}
-
-// DiagnosticWatermark is the reflection watermark reading.
-type DiagnosticWatermark struct {
-	// Wired reports whether the assembly carries a reflection watermark store.
-	Wired bool
-	// Established reports whether the watermark was read.
-	Established bool
-	// Moment is the watermark; zero marks no consumed turn yet.
-	Moment time.Time
-	// Reason names an unestablished watermark.
-	Reason string
-}
-
-// DiagnosticReflection is the reflection and self-evolution reading.
-type DiagnosticReflection struct {
-	// Face is the switch and wiring reading of this subsystem.
-	Face DiagnosticFace
-	// Watermark is the reflection watermark reading.
-	Watermark DiagnosticWatermark
-}
-
-// DiagnosticRecordingLoss is one training record the production points could
-// not write.
-type DiagnosticRecordingLoss struct {
-	// Kind names the record kind.
-	Kind string
-	// ID is the identity of the record.
-	ID string
-	// Reason is the named failure that stopped the write.
-	Reason string
-}
-
-// DiagnosticTraining is the training record reading.
-type DiagnosticTraining struct {
-	// Face is the switch and wiring reading of this subsystem.
-	Face DiagnosticFace
-	// Recorder reports whether the assembly carries a training recorder.
-	Recorder bool
-	// Snapshots counts the request snapshots the run holds.
-	Snapshots int
-	// Losses lists the records the production points could not write.
-	Losses []DiagnosticRecordingLoss
-}
-
-// DiagnosticTelemetry is the post-commit observation reading.
-type DiagnosticTelemetry struct {
-	// Face is the switch and wiring reading of this subsystem.
-	Face DiagnosticFace
-	// Observer reports whether the assembly carries an observation face.
-	Observer bool
-	// Presentations counts the After pass presentations the run took.
-	Presentations int
-	// Views counts the rendered views.
-	Views int
-	// Gaps counts the visible observation gaps.
-	Gaps int
 }
 
 // DiagnosticRecovery is one restored task of the startup fold.
@@ -182,12 +105,8 @@ type DiagnosticReport struct {
 	Switches DiagnosticSwitches
 	// Query is the unified runtime map.
 	Query query.Snapshot
-	// Reflection is the reflection and self-evolution reading.
-	Reflection DiagnosticReflection
-	// Training is the training record reading.
-	Training DiagnosticTraining
-	// Telemetry is the post-commit observation reading.
-	Telemetry DiagnosticTelemetry
+	// Modules holds read-only diagnostics reported by mounted plugin flows.
+	Modules map[string]any
 	// Lifecycle is the host lifecycle reading.
 	Lifecycle DiagnosticLifecycle
 }
@@ -199,55 +118,68 @@ func (r *Run) Diagnostics(ctx context.Context, filter query.ListFilter, switches
 	if err != nil {
 		return DiagnosticReport{}, err
 	}
+	modules, err := r.moduleDiagnostics(ctx)
+	if err != nil {
+		return DiagnosticReport{}, err
+	}
 	report := DiagnosticReport{
-		Instance:   r.instance,
-		Switches:   switches,
-		Query:      snapshot,
-		Reflection: r.reflectionFace(switches.Reflection),
-		Training:   r.trainingFace(switches.Training),
-		Telemetry:  r.telemetryFace(switches.Telemetry),
-		Lifecycle:  r.lifecycleFace(),
+		Instance:  r.instance,
+		Switches:  switches,
+		Query:     snapshot,
+		Modules:   modules,
+		Lifecycle: r.lifecycleFace(),
 	}
 	return report, nil
 }
 
-// reflectionFace reports the reflection watermark wiring of the run.
-func (r *Run) reflectionFace(open bool) DiagnosticReflection {
-	return DiagnosticReflection{
-		Face:      diagnosticFace(SubsystemReflection, open, false, reasonNoAnchors),
-		Watermark: DiagnosticWatermark{Reason: reasonNoAnchors},
+// moduleDiagnostics aggregates read-only diagnostics from the run-level and
+// per-agent flows in declaration order.
+func (r *Run) moduleDiagnostics(ctx context.Context) (map[string]any, error) {
+	out := map[string]any{}
+	if r == nil {
+		return out, nil
 	}
-}
-
-// trainingFace reports the training record wiring of the run.
-func (r *Run) trainingFace(open bool) DiagnosticTraining {
-	wired := r.capture != nil
-	reading := DiagnosticTraining{
-		Face:     diagnosticFace(SubsystemTraining, open, wired, reasonNoRecorder),
-		Recorder: wired,
-		Losses:   []DiagnosticRecordingLoss{},
-	}
-	if wired {
-		reading.Snapshots = len(r.capture.Snapshots())
-	}
-	if r.loop != nil {
-		for _, loss := range r.loop.RecordingLosses() {
-			reason := ""
-			if loss.Err != nil {
-				reason = loss.Err.Error()
-			}
-			reading.Losses = append(reading.Losses, DiagnosticRecordingLoss{Kind: loss.Kind, ID: loss.ID, Reason: reason})
+	if r.runFlow != nil {
+		readings, err := r.runFlow.Diagnostics(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for name, reading := range readings {
+			out[name] = reading
 		}
 	}
-	return reading
-}
-
-// telemetryFace reports the observation face of the run.
-func (r *Run) telemetryFace(open bool) DiagnosticTelemetry {
-	return DiagnosticTelemetry{
-		Face:     diagnosticFace(SubsystemTelemetry, open, r.observers, reasonNoObserver),
-		Observer: r.observers,
+	var ids []event.AgentID
+	if r.decl != nil {
+		ids = agentIDsInOrder(r.decl.Agents)
+	} else {
+		for id := range r.agentFlows {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	}
+	for _, id := range ids {
+		flow := r.agentFlows[id]
+		if flow == nil {
+			continue
+		}
+		readings, err := flow.Diagnostics(ctx)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(readings))
+		for name := range readings {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			key := name
+			if _, exists := out[key]; exists {
+				key = string(id) + ":" + name
+			}
+			out[key] = readings[name]
+		}
+	}
+	return out, nil
 }
 
 // lifecycleFace reports whether the run is closing and the open delegations.
@@ -260,18 +192,4 @@ func (r *Run) lifecycleFace() DiagnosticLifecycle {
 		reading.Reconciliation = DiagnosticReconciliation{Wired: true, Booked: r.delegator.Pending()}
 	}
 	return reading
-}
-
-// diagnosticFace reports one optional face: an unwired subsystem stays closed.
-func diagnosticFace(subsystem DiagnosticSubsystem, open, available bool, missing string) DiagnosticFace {
-	face := DiagnosticFace{Subsystem: subsystem, Open: open && available, Available: available}
-	switch {
-	case !available:
-		face.Reason = missing
-	case !open:
-		face.Reason = reasonSwitchClosed
-	default:
-		face.Reason = reasonFaceOpen
-	}
-	return face
 }

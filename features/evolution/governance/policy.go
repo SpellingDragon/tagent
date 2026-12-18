@@ -126,7 +126,7 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 				reason = criticalGateReason
 			}
 			p.record(scope, SubtypeApproval, in, level, ruleID, reason)
-			return annotated, plugin.Hold(reason, ruleID, annotated.Meta["approval.ref"]), nil
+			return withHoldRequestMeta(annotated, reason, ruleID, level), plugin.Allow(), nil
 		}
 		if action == "allow" || action == "audit" || action == "record" || action == "warn" {
 			action = "deny"
@@ -150,7 +150,7 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 			reason = "risk rule held the call for approval"
 		}
 		p.record(scope, SubtypeApproval, in, level, ruleID, reason)
-		return annotated, plugin.Hold(reason, ruleID, annotated.Meta["approval.ref"]), nil
+		return withHoldRequestMeta(annotated, reason, ruleID, level), plugin.Allow(), nil
 	}
 
 	if (level == RiskHigh || level == RiskMedium) && p.consumer != nil {
@@ -179,7 +179,7 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 }
 
 func withGovernanceMeta(in plugin.CallPayload, level RiskLevel, ruleID, action string) plugin.CallPayload {
-	meta := make(map[string]string, len(in.Meta)+3)
+	meta := make(map[string]string, len(in.Meta)+7)
 	for k, v := range in.Meta {
 		meta[k] = v
 	}
@@ -192,6 +192,31 @@ func withGovernanceMeta(in plugin.CallPayload, level RiskLevel, ruleID, action s
 	}
 	in.Meta = meta
 	return in
+}
+
+func withHoldRequestMeta(in plugin.CallPayload, reason, ruleID string, level RiskLevel) plugin.CallPayload {
+	in.Meta[plugin.MetaHoldRequested] = "true"
+	in.Meta[plugin.MetaHoldReason] = reason
+	in.Meta[plugin.MetaHoldRule] = ruleID
+	in.Meta[plugin.MetaHoldRisk] = string(level)
+	return in
+}
+
+// Diagnostics answers a read-only snapshot of the policy rules and audit counters.
+func (p *Policy) Diagnostics(ctx context.Context) (DiagnosticsSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return DiagnosticsSnapshot{}, err
+	}
+	if p == nil {
+		return DiagnosticsSnapshot{}, nil
+	}
+	scopes, audits, budgetEnabled := p.consumer.diagnosticsCounts()
+	return DiagnosticsSnapshot{
+		RuleCount:     len(p.rules),
+		BudgetEnabled: budgetEnabled,
+		AuditCount:    audits,
+		Scopes:        scopes,
+	}, nil
 }
 
 func (p *Policy) record(scope event.Address, subtype string, in plugin.CallPayload, level RiskLevel, ruleID, reason string) {

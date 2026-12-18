@@ -155,8 +155,8 @@ func TestArchitectureGuardsRejectBypassAndRemovedLegacyConfig(t *testing.T) {
 			"providers:\n" +
 			"  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 			"agents:\n" +
-			"  user: {}\n" +
-			"storage: { type: journal, root: " + storage + " }\n" + legacy
+			"  user:\n" +
+			"    memory: { type: journal, path: " + storage + " }\n" + legacy
 		path := filepath.Join(work, "tagent.yaml")
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			t.Fatalf("write legacy config: %v", err)

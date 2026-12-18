@@ -332,13 +332,11 @@ func scriptedHostDocumentWithAgent(root, endpoint, modelName, agentBlock string)
 	b.WriteString("providers:\n")
 	b.WriteString("  local: { provider: openai, api_endpoint: \"" + endpoint + "\", api_key_env: TAGENT_TEST_API_KEY }\n")
 	b.WriteString("agents:\n")
-	if strings.TrimSpace(agentBlock) == "" {
-		b.WriteString("  user: {}\n")
-	} else {
-		b.WriteString("  user:\n")
+	b.WriteString("  user:\n")
+	b.WriteString("    memory: { type: localfile, path: " + root + " }\n")
+	if strings.TrimSpace(agentBlock) != "" {
 		b.WriteString(agentBlock)
 	}
-	b.WriteString("storage: { type: localfile, root: " + root + " }\n")
 	return b.String()
 }
 
@@ -352,9 +350,9 @@ func structuralScriptedHostDocument(root, endpoint string) string {
 	b.WriteString("providers:\n")
 	b.WriteString("  local: { provider: openai, api_endpoint: \"" + endpoint + "\", api_key_env: TAGENT_TEST_API_KEY }\n")
 	b.WriteString("agents:\n")
-	b.WriteString("  user: {}\n")
+	b.WriteString("  user:\n")
+	b.WriteString("    memory: { type: localfile, path: " + root + " }\n")
 	b.WriteString("  other: {}\n")
-	b.WriteString("storage: { type: localfile, root: " + root + " }\n")
 	return b.String()
 }
 

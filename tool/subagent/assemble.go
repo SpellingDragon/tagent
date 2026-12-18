@@ -2,7 +2,12 @@
 // data the subagent builder binds.
 package subagent
 
-import "context"
+import (
+	"context"
+	"slices"
+
+	"github.com/SpellingDragon/tagent/runtime/state"
+)
 
 // Assembly is the resolved sub-agent definition the subagent builder binds.
 //
@@ -14,6 +19,9 @@ type Assembly struct {
 	Definition
 	// Instruction is the prompt text the sub-agent runs on.
 	Instruction string
+	// PromptSource is the structural prompt source of the sub-agent: the declared
+	// files read at every request boundary by the binding the turn runs on.
+	PromptSource state.PromptSource
 }
 
 // Assemble resolves one declaration against its parent: a declared field overrides
@@ -86,5 +94,10 @@ func inherit(a *Assembly, parent *Assembly) {
 	}
 	if a.Instruction == "" {
 		a.Instruction = parent.Instruction
+	}
+	if a.Instruction == "" && len(a.PromptSource.Files) == 0 {
+		a.PromptSource.Root = parent.PromptSource.Root
+		a.PromptSource.Files = slices.Clone(parent.PromptSource.Files)
+		a.PromptSource.Version = parent.PromptSource.Version
 	}
 }

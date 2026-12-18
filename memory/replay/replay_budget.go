@@ -12,6 +12,7 @@ package replay
 import (
 	"context"
 	"errors"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +58,19 @@ var (
 	// non-positive token budget.
 	ErrBudgetInvalid = errors.New("memory: budget assembly needs a positive token budget")
 )
+
+// budgetChars converts a positive token budget to its character room without
+// overflowing: a budget past the multiplication bound clamps to math.MaxInt so
+// a huge budget keeps every entry whole instead of wrapping to a negative room.
+func budgetChars(budget int) int {
+	if budget <= 0 {
+		return 0
+	}
+	if budget > math.MaxInt/budgetCharsPerToken {
+		return math.MaxInt
+	}
+	return budget * budgetCharsPerToken
+}
 
 // ReplayProjection is the replayable projection: the ordered model view of one
 // fact chain. A cold start replays a chain into it and an assembly reads a
@@ -171,7 +185,7 @@ func (p *ReplayProjection) assembleBudgetLocked(budget, prefix int) []Projection
 	if prefix >= 0 && prefix < len(entries) {
 		entries = entries[:prefix]
 	}
-	limit := budget * budgetCharsPerToken
+	limit := budgetChars(budget)
 	used := 0
 	out := make([]ProjectionEntry, 0, len(entries)+1)
 	if p.recovery != nil {

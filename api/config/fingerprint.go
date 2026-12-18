@@ -87,14 +87,13 @@ type canonicalAgentCore struct {
 }
 
 // canonicalAgent is one agent spec in canonical field order: the core fields
-// followed by the four domain sections, each encoded only while the agent
+// followed by the three domain sections, each encoded only while the agent
 // declares it.
 type canonicalAgent struct {
 	canonicalAgentCore
-	Memory     *canonicalMemory     `json:"memory,omitempty"`
-	Meditation *canonicalMeditation `json:"meditation,omitempty"`
-	File       *canonicalFile       `json:"file,omitempty"`
-	Exec       *canonicalExec       `json:"exec,omitempty"`
+	Memory *canonicalMemory `json:"memory,omitempty"`
+	File   *canonicalFile   `json:"file,omitempty"`
+	Exec   *canonicalExec   `json:"exec,omitempty"`
 }
 
 // canonicalMemory is one memory declaration in canonical field order.
@@ -118,18 +117,6 @@ type canonicalEmbedding struct {
 	APIKeyEnv   string `json:"api_key_env"`
 	Dimensions  int    `json:"dimensions,omitempty"`
 	APIEndpoint string `json:"api_endpoint,omitempty"`
-}
-
-// canonicalMeditation is one meditation declaration in canonical field order.
-// The cadence is named in nanoseconds, so two spellings of one duration
-// normalize onto the same fingerprint.
-type canonicalMeditation struct {
-	Enabled            bool     `json:"enabled,omitempty"`
-	IntervalNS         int64    `json:"interval_ns,omitempty"`
-	MinGapNS           int64    `json:"min_gap_ns,omitempty"`
-	PromptFile         string   `json:"prompt_file,omitempty"`
-	ObservedNamespaces []string `json:"observed_namespaces"`
-	DeliverTo          []string `json:"deliver_to"`
 }
 
 // canonicalFile is one file face in canonical field order.
@@ -217,10 +204,9 @@ func canonicalAgents(in []AgentSpec) []canonicalAgent {
 				MaxTokens:         a.MaxTokens,
 				MaxToolIterations: a.MaxToolIterations,
 			},
-			Memory:     a.Memory.canonical(),
-			Meditation: a.Meditation.canonical(),
-			File:       a.File.canonical(),
-			Exec:       a.Exec.canonical(),
+			Memory: a.Memory.canonical(),
+			File:   a.File.canonical(),
+			Exec:   a.Exec.canonical(),
 		})
 	}
 	return out
@@ -280,29 +266,6 @@ func (s EmbeddingSpec) canonical() *canonicalEmbedding {
 // isZero reports whether the embedding declaration names no connection at all.
 func (s EmbeddingSpec) isZero() bool {
 	return s == EmbeddingSpec{}
-}
-
-// canonical maps one meditation declaration onto its canonical form, or names
-// no meditation section at all while the declaration enables no reflection and
-// names no field of one.
-func (s MeditationSpec) canonical() *canonicalMeditation {
-	if s.isZero() {
-		return nil
-	}
-	return &canonicalMeditation{
-		Enabled:            s.Enabled,
-		IntervalNS:         int64(s.Interval),
-		MinGapNS:           int64(s.MinGap),
-		PromptFile:         s.PromptFile,
-		ObservedNamespaces: canonicalStrings(s.ObservedNamespaces),
-		DeliverTo:          canonicalStrings(s.DeliverTo),
-	}
-}
-
-// isZero reports whether the meditation declaration enables no reflection.
-func (s MeditationSpec) isZero() bool {
-	return !s.Enabled && s.Interval == 0 && s.MinGap == 0 && s.PromptFile == "" &&
-		len(s.ObservedNamespaces) == 0 && len(s.DeliverTo) == 0
 }
 
 // canonical maps one file face onto its canonical form, or names no file

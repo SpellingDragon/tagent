@@ -28,9 +28,9 @@ func (d *c8DedupDelegation) Delegate(context.Context, agent.Delegation) (task.Ad
 }
 
 // c8Tool builds the call_subagent tool over one delegation and one builder.
-func c8Tool(t *testing.T, delegation Delegation, builder Builder) (*Tool, continuationTable) {
+func c8Tool(t *testing.T, delegation Delegation, builder Builder) *Tool {
 	t.Helper()
-	tool, table, err := NewTool(ToolOptions{
+	tool, err := NewTool(ToolOptions{
 		Parent:     &Assembly{Definition: Definition{Name: "caller", Description: "the caller", Model: "model-caller"}},
 		Builder:    builder,
 		Delegation: delegation,
@@ -38,7 +38,12 @@ func c8Tool(t *testing.T, delegation Delegation, builder Builder) (*Tool, contin
 	if err != nil {
 		t.Fatalf("construct call_subagent tool: %v", err)
 	}
-	return tool, table
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = tool.Close(ctx)
+	})
+	return tool
 }
 
 // c8PlainBuilder resolves any model name to one static model.
@@ -50,7 +55,7 @@ func c8PlainBuilder() Builder {
 
 // TestSubagentToolDeclaration pins the declaration surface the model reads.
 func TestSubagentToolDeclaration(t *testing.T) {
-	tool, _ := c8Tool(t, &c8Delegation{}, Builder{})
+	tool := c8Tool(t, &c8Delegation{}, Builder{})
 	declaration := tool.Declaration()
 	if declaration.Name != ToolName {
 		t.Fatalf("declaration name = %q, want %q", declaration.Name, ToolName)
@@ -85,7 +90,7 @@ func TestSubagentToolDeclaration(t *testing.T) {
 func TestSubagentToolRefusals(t *testing.T) {
 	ctx := c8FrameContext("call-refuse")
 	delegation := &c8Delegation{}
-	tool, _ := c8Tool(t, delegation, c8PlainBuilder())
+	tool := c8Tool(t, delegation, c8PlainBuilder())
 	checkDenial := func(name string, args []byte, want error) {
 		t.Helper()
 		out, err := tool.Call(ctx, args)
@@ -111,7 +116,7 @@ func TestSubagentToolRefusals(t *testing.T) {
 		t.Fatalf("call without a frame = %v, want %v", err, task.ErrCallFrameMissing)
 	}
 	failingDelegation := &c8Delegation{delegateErr: errors.New("delegation face down")}
-	failingTool, _ := c8Tool(t, failingDelegation, c8PlainBuilder())
+	failingTool := c8Tool(t, failingDelegation, c8PlainBuilder())
 	out, err := failingTool.Call(ctx, []byte(`{"name":"reviewer","model":"model-reviewer","prompt":"p"}`))
 	if err != nil {
 		t.Fatalf("refused delegation returned a protocol error: %v", err)
@@ -124,10 +129,7 @@ func TestSubagentToolRefusals(t *testing.T) {
 // TestSubagentToolAdmitsAndSettlesRound admits a fresh task, settles the round and starts none on dedup.
 func TestSubagentToolAdmitsAndSettlesRound(t *testing.T) {
 	delegation := &c8Delegation{}
-	tool, table := c8Tool(t, delegation, c8PlainBuilder())
-	if table == nil || tool.Continuations() != table {
-		t.Fatal("the tool reports no continuation account")
-	}
+	tool := c8Tool(t, delegation, c8PlainBuilder())
 	out, err := tool.Call(c8FrameContext("call-admit"), []byte(`{"name":"reviewer","description":"reviews","model":"model-reviewer","prompt":"review the change","input":"the change"}`))
 	if err != nil {
 		t.Fatalf("call_subagent = %v", err)
@@ -150,7 +152,7 @@ func TestSubagentToolAdmitsAndSettlesRound(t *testing.T) {
 	dedup := &c8DedupDelegation{receipt: task.AdmissionReceipt{
 		CallID: "call-dedup", TaskID: "task-dedup", Accepted: true, Kind: task.AdmissionDedup,
 	}}
-	dedupTool, _ := c8Tool(t, dedup, c8PlainBuilder())
+	dedupTool := c8Tool(t, dedup, c8PlainBuilder())
 	out, err = dedupTool.Call(c8FrameContext("call-dedup"), []byte(`{"name":"reviewer","model":"model-reviewer","prompt":"p"}`))
 	if err != nil {
 		t.Fatalf("dedup call_subagent = %v", err)
@@ -192,9 +194,11 @@ func TestTargetToolDeclarationAndCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("construct target: %v", err)
 	}
-	if target.Continuations() == nil {
-		t.Fatal("target carries no continuation account")
-	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = target.Close(closeCtx)
+	})
 	description := target.Declaration().Description
 	if !strings.Contains(description, "target description from file") || !strings.Contains(description, "bare ok") {
 		t.Fatalf("target declaration description = %q, want the file description and the bare receipt promise", description)

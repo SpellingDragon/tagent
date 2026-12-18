@@ -170,10 +170,8 @@ type Reflection struct {
 	facts ObservedFacts
 	input ReflectionInput
 
-	mu         sync.Mutex
-	pending    *pendingReflection
-	deferred   int
-	deferredAt time.Time
+	mu      sync.Mutex
+	pending *pendingReflection
 
 	// machine is the self-sustaining charge of this loop: external facts
 	// accumulate, one rule discharges and the activation resets it.
@@ -264,13 +262,6 @@ func (r *Reflection) Pending() (event.EventID, bool) {
 	return r.pending.key, true
 }
 
-// LastDeferredAt reports the moment of the most recent deferral.
-func (r *Reflection) LastDeferredAt() time.Time {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.deferredAt
-}
-
 // Tick runs one reflection tick at now: it establishes the execution watermark,
 // reads the observed face once, renders the digest from that same pass, applies
 // the pending guard, the freshness judgment and the rhythm floor, and injects one
@@ -296,6 +287,7 @@ func (r *Reflection) Tick(ctx context.Context, now time.Time) TickOutcome {
 	if err != nil {
 		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the execution watermark cannot be established: " + err.Error(), Cause: err}}
 	}
+	r.machine.syncFromStore()
 	scan, err := observe(ctx, r.scope, r.facts, ObservationScanRequest{
 		Since:     watermark.Moment,
 		PageLimit: r.cfg.Face.PageLimit,
@@ -407,6 +399,10 @@ func (r *Reflection) fire(ctx context.Context, now time.Time, watermark Watermar
 	return outcome
 }
 
+type dischargeAdvancer interface {
+	AdvanceWithMeta(ctx context.Context, moment time.Time, meta map[string]string) error
+}
+
 // NoteOutcome settles what became of the reflection input awaiting one.
 //
 // A consumed turn advances the execution watermark to that input's injection
@@ -433,20 +429,23 @@ func (r *Reflection) NoteOutcome(ctx context.Context, receipt ReflectionReceipt)
 	case ReflectionDeferred:
 		r.mu.Lock()
 		r.pending = nil
-		r.deferred++
-		r.deferredAt = receipt.At
 		r.mu.Unlock()
 		return nil
 	case ReflectionConsumed:
 		if r.gate == nil {
 			return ErrWatermarkSourceUnwired
 		}
-		if err := r.gate.Advance(ctx, pending.at); err != nil {
+		var err error
+		if advancer, ok := r.gate.(dischargeAdvancer); ok {
+			err = advancer.AdvanceWithMeta(ctx, pending.at, pending.event.Meta)
+		} else {
+			err = r.gate.Advance(ctx, pending.at)
+		}
+		if err != nil {
 			return fmt.Errorf("evolution: advance the execution watermark: %w", err)
 		}
 		r.mu.Lock()
 		r.pending = nil
-		r.deferred = 0
 		r.mu.Unlock()
 		return nil
 	default:

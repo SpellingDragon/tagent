@@ -234,3 +234,53 @@ func TestCommitObserverForwardsFact(t *testing.T) {
 		t.Fatalf("nil sink = %v, want ErrCommitObserverUnwired", err)
 	}
 }
+
+func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
+	ctx := context.Background()
+	sinkErr := errors.New("sink failed")
+	calls := 0
+	sink := FactSinkFunc(func(_ context.Context, _ plugin.FactObservation) error {
+		calls++
+		if calls == 2 {
+			return sinkErr
+		}
+		return nil
+	})
+	module := NewModule(WithSink(sink), WithLogger(&recordingLogger{}))
+	bundle, err := module.Build(ctx, plugin.ModuleEnv{}, map[string]any{
+		"otel_enabled": true,
+		"endpoint":     "collector:4317",
+	})
+	if err != nil {
+		t.Fatalf("Build = %v", err)
+	}
+	if bundle.Diagnostics == nil {
+		t.Fatal("bundle.Diagnostics = nil, want diagnostics function")
+	}
+	flow, err := plugin.NewFlow(bundle)
+	if err != nil {
+		t.Fatalf("NewFlow = %v", err)
+	}
+	if err := flow.Observe(ctx, turnObservations()[0]); err != nil {
+		t.Fatalf("first Observe = %v", err)
+	}
+	if err := flow.Observe(ctx, turnObservations()[1]); !errors.Is(err, sinkErr) {
+		t.Fatalf("second Observe = %v, want sinkErr", err)
+	}
+	diagMap, err := flow.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics = %v", err)
+	}
+	snap, ok := diagMap[ModuleName].(DiagnosticsSnapshot)
+	if !ok {
+		t.Fatalf("Diagnostics[%q] type = %T, want DiagnosticsSnapshot", ModuleName, diagMap[ModuleName])
+	}
+	if !snap.Observer || !snap.SinkWired || !snap.OTELEnabled || snap.Endpoint != "collector:4317" || snap.Observed != 2 || snap.Errors != 1 {
+		t.Fatalf("DiagnosticsSnapshot = %+v, want observed=2 errors=1 otel=true endpoint=collector:4317", snap)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := bundle.Diagnostics(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Diagnostics(canceled) = %v, want context.Canceled", err)
+	}
+}

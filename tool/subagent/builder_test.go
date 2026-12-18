@@ -3,12 +3,10 @@ package subagent
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
@@ -16,67 +14,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/skill"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
-
-// recordingCapture is the agent.Capture stand-in of the builder tests: it
-// records every snapshot, attempt and seal call it receives.
-type recordingCapture struct {
-	mu          sync.Mutex
-	snapshots   []event.DecisionID
-	models      []string
-	visible     [][]string
-	records     []event.AttemptID
-	seals       int
-	snapshotErr error
-	recordErr   error
-	sealErr     error
-}
-
-// Snapshot records the fixed view of one decision.
-func (c *recordingCapture) Snapshot(_ context.Context, decisionID event.DecisionID, modelName, _ string, visibleTools, _ []string, _ model.Request) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.snapshots = append(c.snapshots, decisionID)
-	c.models = append(c.models, modelName)
-	c.visible = append(c.visible, append([]string(nil), visibleTools...))
-	return c.snapshotErr
-}
-
-// Record records the attempt admitted beside one response.
-func (c *recordingCapture) Record(_ context.Context, attemptID event.AttemptID, _ event.DecisionID, _ event.EpisodeID, _ model.Outcome) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.records = append(c.records, attemptID)
-	return c.recordErr
-}
-
-// Seal records one turn seal.
-func (c *recordingCapture) Seal(context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.seals++
-	return c.sealErr
-}
-
-// snapshotCount reports how many snapshots were fixed.
-func (c *recordingCapture) snapshotCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.snapshots)
-}
-
-// recordCount reports how many attempts were recorded.
-func (c *recordingCapture) recordCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.records)
-}
-
-// sealCount reports how many seals ran.
-func (c *recordingCapture) sealCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.seals
-}
 
 // drainStream consumes one model stream to its end.
 func drainStream(t *testing.T, stream <-chan *model.Response) {
@@ -94,13 +31,12 @@ func drainStream(t *testing.T, stream <-chan *model.Response) {
 	}
 }
 
-// TestBuilderBindResolvesFacesFlowAndCapture binds model, tools, MCP sets, flow and capture material.
-func TestBuilderBindResolvesFacesFlowAndCapture(t *testing.T) {
+// TestBuilderBindResolvesFacesFlowAndPromptSource binds model, tools, MCP sets, flow and prompt material.
+func TestBuilderBindResolvesFacesFlowAndPromptSource(t *testing.T) {
 	ctx := context.Background()
 	provider := newC8ScriptModel("model-reviewer", func(model.Request) model.Message {
 		return model.Message{Role: model.RoleAssistant, Content: "review recorded"}
 	})
-	capture := &recordingCapture{}
 	toolSet := &c8ToolSet{name: "mcp-lsp", tools: []trpctool.Tool{&c8RawTool{name: "mcp_tool", answer: "mcp ok"}}}
 	skills := &c8Skills{bodies: map[string]string{"go-service-ops": "GO_SERVICE_OPS_BODY"}}
 	var wantSkills, wantTools, wantMCP []string
@@ -129,8 +65,7 @@ func TestBuilderBindResolvesFacesFlowAndCapture(t *testing.T) {
 			wantMCP = names
 			return []trpctool.ToolSet{toolSet}, nil
 		},
-		Flow:    flow,
-		Capture: capture,
+		Flow: flow,
 	}
 	assembly := &Assembly{
 		Definition: Definition{
@@ -181,22 +116,6 @@ func TestBuilderBindResolvesFacesFlowAndCapture(t *testing.T) {
 		t.Fatalf("generate through the bound model: %v", err)
 	}
 	drainStream(t, stream)
-	if got := capture.snapshotCount(); got != 1 {
-		t.Fatalf("capture snapshots = %d, want 1 per model call", got)
-	}
-	if got := capture.recordCount(); got != 1 {
-		t.Fatalf("capture records = %d, want 1 per model call", got)
-	}
-	capture.mu.Lock()
-	seenModel := capture.models[0]
-	seenVisible := append([]string(nil), capture.visible[0]...)
-	capture.mu.Unlock()
-	if seenModel != "model-reviewer" {
-		t.Fatalf("capture snapshot model = %q, want model-reviewer", seenModel)
-	}
-	if len(seenVisible) != 1 || seenVisible[0] != "mcp_tool" {
-		t.Fatalf("capture snapshot visible tools = %v, want the request tool name mcp_tool", seenVisible)
-	}
 	requests := provider.requests()
 	if len(requests) != 1 {
 		t.Fatalf("provider requests = %d, want 1", len(requests))
@@ -211,9 +130,20 @@ func TestBuilderBindResolvesFacesFlowAndCapture(t *testing.T) {
 	if sent.ReasoningEffort == nil || *sent.ReasoningEffort != "low" {
 		t.Fatalf("decorated request reasoning effort = %v, want low", sent.ReasoningEffort)
 	}
-	builder.sealCapture(ctx)
-	if got := capture.sealCount(); got != 1 {
-		t.Fatalf("capture seals = %d, want 1 after the delegated turn", got)
+	iterModel, ok := bound.Model.(model.IterModel)
+	if !ok {
+		t.Fatal("sampled bound model does not implement model.IterModel")
+	}
+	seq, err := iterModel.GenerateContentIter(ctx, &model.Request{})
+	if err != nil {
+		t.Fatalf("generate iter through the bound model: %v", err)
+	}
+	iterCount := 0
+	for range seq {
+		iterCount++
+	}
+	if iterCount == 0 {
+		t.Fatal("GenerateContentIter yielded 0 responses, want at least 1")
 	}
 	if err := bound.Set.Close(); err != nil {
 		t.Fatalf("close bound tool resources: %v", err)
@@ -294,40 +224,7 @@ func TestBuilderBindNamesEveryRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bind beside no flow = %v", err)
 	}
-	if plain.Flow == nil {
-		t.Fatal("bound flow = nil, want a composed flow carrying no hooks")
-	}
-}
-
-// TestCaptureFailuresNeverReachTheDelegateDecision keeps capture failures away from the delegated model decision.
-func TestCaptureFailuresNeverReachTheDelegateDecision(t *testing.T) {
-	ctx := context.Background()
-	provider := newC8ScriptModel("model-reviewer", func(model.Request) model.Message {
-		return model.Message{Role: model.RoleAssistant, Content: "answered"}
-	})
-	capture := &recordingCapture{
-		snapshotErr: errors.New("snapshot refused"),
-		recordErr:   errors.New("record refused"),
-		sealErr:     errors.New("seal refused"),
-	}
-	builder := Builder{
-		Model:   func(context.Context, string) (model.Model, error) { return provider, nil },
-		Capture: capture,
-	}
-	bound, err := builder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer"}})
-	if err != nil {
-		t.Fatalf("bind with a failing capture = %v", err)
-	}
-	stream, err := bound.Model.GenerateContent(ctx, &model.Request{})
-	if err != nil {
-		t.Fatalf("generate under a failing capture = %v, want the model stream", err)
-	}
-	drainStream(t, stream)
-	if got := provider.requests(); len(got) != 1 {
-		t.Fatalf("provider requests = %d, want the model call served once", len(got))
-	}
-	builder.sealCapture(ctx)
-	if got := capture.sealCount(); got != 1 {
-		t.Fatalf("capture seals = %d, want the seal attempted once", got)
+	if plain.Flow != nil {
+		t.Fatalf("bound flow = %p, want nil so the target or issuer flow inherits", plain.Flow)
 	}
 }

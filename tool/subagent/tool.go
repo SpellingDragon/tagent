@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/runtime/agent"
@@ -43,6 +44,19 @@ var ErrAddressIncomplete = errors.New("call_subagent: the call frame names no co
 
 // ErrArguments reports arguments the declaration does not name.
 var ErrArguments = errors.New("call_subagent: the arguments do not match the declaration")
+
+// ErrToolClosed reports a delegation call refused because the tool was closed or
+// its lifecycle was cancelled.
+var ErrToolClosed = errors.New("subagent: the delegation tool is closed")
+
+// SettlementFailure pairs one delegated task whose terminal settlement write
+// failed with the cause the settlement returned.
+type SettlementFailure struct {
+	// TaskID is the delegated task whose settlement failed.
+	TaskID event.TaskID
+	// Err is the cause the settlement write returned.
+	Err error
+}
 
 // Delegation is the task face one sub-agent call is admitted through: the admission that
 // answers the caller with a receipt, and the terminal report of that same task once the
@@ -104,31 +118,12 @@ type ToolOptions struct {
 	Builder Builder
 	// Delegation is the task face the call is admitted through.
 	Delegation Delegation
-}
-
-// continuationTable is the continuation account a tool parks its delegated
-// rounds in: one entry per served task, claimed and served again by a re-entry.
-// The account itself stays inside this package — its type is unexported and only
-// NewTool mints one — so the mechanism never becomes a public type a caller can
-// construct or extend; a run only carries the one account it shares among the
-// tools of its agents by this face.
-type continuationTable = interface {
-	// Served reports whether the table still serves the named task a round.
-	Served(taskID event.TaskID) bool
-	// Release ends the continuation of one task.
-	Release(taskID event.TaskID)
-	// Reenter hands fresh input to the named task and serves its next round.
-	Reenter(ctx context.Context, taskID event.TaskID, input string) error
-	// Claim takes the one round slot of the named task.
-	Claim(taskID event.TaskID) error
-	// Abandon gives back a claimed slot without serving a round.
-	Abandon(taskID event.TaskID)
-	// Serve serves the next round of a task a caller already claimed.
-	Serve(ctx context.Context, taskID event.TaskID, input string, after func(error)) error
-	// Seed rebuilds the continuation of one task from the declaration its
-	// delegated input fact carries, so a re-entry after a restart serves the next
-	// round of a task this process never admitted in memory.
-	Seed(taskID event.TaskID, declaration []byte, siteSession event.SessionID, builder Builder) error
+	// Lifecycle is the parent context of every delegated round of this tool: its
+	// cancellation cancels the rounds, and nil leaves the tool with its own
+	// background lifetime closed by Close.
+	Lifecycle context.Context
+	// OnSettlementError observes one delegated settlement write that failed.
+	OnSettlementError func(event.TaskID, error)
 }
 
 // Tool is the call_subagent tool: one declaration naming both assembly sources, and a
@@ -140,58 +135,198 @@ type Tool struct {
 }
 
 // delegationFaces is what every delegating tool of this package admits a turn through:
-// the task face the call is admitted as and the continuation account the served round
-// parks in. A target tool and the generic call share exactly these, so one admission
-// path serves both.
+// the task face a round is admitted and settled through beside the lifecycle that
+// cancels and tracks the delegated goroutines of that round.
 type delegationFaces struct {
-	delegation    Delegation
-	continuations *continuations
+	delegation Delegation
+	lifecycle  *delegationLifecycle
+}
+
+// newDelegationFaces builds the shared delegation faces of one tool over the
+// lifecycle parent and optional settlement observer.
+func newDelegationFaces(delegation Delegation, parent context.Context, onSettlementError func(event.TaskID, error)) delegationFaces {
+	return delegationFaces{
+		delegation: delegation,
+		lifecycle:  newDelegationLifecycle(parent, onSettlementError),
+	}
+}
+
+// delegationLifecycle bounds the delegated goroutines of one tool: Close refuses
+// new delegations, cancels the in-flight rounds and waits for the tracked goroutines
+// inside its budget, while the parent context cancels every round when it ends.
+type delegationLifecycle struct {
+	mu                sync.Mutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	closed            bool
+	abandoned         bool
+	wg                sync.WaitGroup
+	onSettlementError func(event.TaskID, error)
+	settlementErrors  []SettlementFailure
+}
+
+// newDelegationLifecycle returns the lifecycle of one tool over the parent context.
+func newDelegationLifecycle(parent context.Context, onSettlementError func(event.TaskID, error)) *delegationLifecycle {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return &delegationLifecycle{ctx: ctx, cancel: cancel, onSettlementError: onSettlementError}
+}
+
+// accepting reports whether the lifecycle admits a new delegation.
+func (l *delegationLifecycle) accepting() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.ctx.Err() != nil {
+		return ErrToolClosed
+	}
+	return nil
+}
+
+// begin reserves one tracked delegated goroutine and returns the context it runs
+// under beside the release that marks the goroutine done.
+func (l *delegationLifecycle) begin(callCtx context.Context) (context.Context, func(), error) {
+	if l == nil {
+		if callCtx == nil {
+			callCtx = context.Background()
+		}
+		return callCtx, func() {}, nil
+	}
+	l.mu.Lock()
+	if l.closed || l.ctx.Err() != nil {
+		l.mu.Unlock()
+		return nil, nil, ErrToolClosed
+	}
+	l.wg.Add(1)
+	l.mu.Unlock()
+	if callCtx == nil {
+		callCtx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(callCtx))
+	stop := context.AfterFunc(l.ctx, cancel)
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			stop()
+			cancel()
+			l.wg.Done()
+		})
+	}
+	return runCtx, release, nil
+}
+
+// close refuses new delegations, cancels the lifecycle context and waits for every
+// tracked delegated goroutine inside the ctx budget, returning the wait error beside
+// every recorded settlement failure.
+func (l *delegationLifecycle) close(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	l.cancel()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	go func() {
+		l.wg.Wait()
+		close(done)
+	}()
+	var errs []error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		l.mu.Lock()
+		l.abandoned = true
+		l.mu.Unlock()
+		errs = append(errs, fmt.Errorf("subagent: close timed out waiting for in-flight delegated rounds: %w", ctx.Err()))
+	}
+	l.mu.Lock()
+	for _, failure := range l.settlementErrors {
+		errs = append(errs, fmt.Errorf("subagent: settlement of delegated task %s failed: %w", failure.TaskID, failure.Err))
+	}
+	l.mu.Unlock()
+	return errors.Join(errs...)
+}
+
+// isAbandoned reports whether a bounded close returned before this lifecycle's
+// tracked rounds drained.
+func (l *delegationLifecycle) isAbandoned() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.abandoned
+}
+
+// recordSettlementError reports one failed settlement write through the log and
+// observer and keeps the failure readable on the tool.
+func (l *delegationLifecycle) recordSettlementError(taskID event.TaskID, err error) {
+	if err == nil {
+		return
+	}
+	if l == nil {
+		reportDelegatedFailure(taskID, err)
+		return
+	}
+	l.mu.Lock()
+	l.settlementErrors = append(l.settlementErrors, SettlementFailure{TaskID: taskID, Err: err})
+	observer := l.onSettlementError
+	l.mu.Unlock()
+	reportDelegatedFailure(taskID, err)
+	if observer != nil {
+		observer(taskID, err)
+	}
+}
+
+// settlementErrorsSnapshot reports the recorded settlement failures as a copy.
+func (l *delegationLifecycle) settlementErrorsSnapshot() []SettlementFailure {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]SettlementFailure(nil), l.settlementErrors...)
 }
 
 // The tool satisfies the native callable tool port.
 var _ trpctool.CallableTool = (*Tool)(nil)
 
-// NewTool returns the call_subagent tool over the faces the caller fixes, beside
-// the continuation account it parks its delegated rounds in: a tool built beside
-// no account mints the one account its rounds are parked in, and every later tool
-// of the same run is built beside the account the first tool answered with, so a
-// re-entry after a generation change reaches the task through the tool that
-// served it. The account stays opaque to the caller: this package is the only one
-// that can construct or extend it.
-func NewTool(opts ToolOptions, shared ...continuationTable) (*Tool, continuationTable, error) {
+// NewTool returns the call_subagent tool over the delegation face and lifecycle the
+// caller fixes.
+func NewTool(opts ToolOptions) (*Tool, error) {
 	if opts.Delegation == nil {
-		return nil, nil, ErrDelegationMissing
+		return nil, ErrDelegationMissing
 	}
-	table := newContinuations()
-	if len(shared) > 0 && shared[0] != nil {
-		existing, ok := shared[0].(*continuations)
-		if !ok {
-			return nil, nil, fmt.Errorf("subagent: the continuation table is not one this package builds")
-		}
-		if existing != nil {
-			table = existing
-		}
-	}
-	faces := delegationFaces{
-		delegation:    opts.Delegation,
-		continuations: table,
-	}
-	table.adopt(faces)
 	return &Tool{
 		parent:  opts.Parent,
 		builder: opts.Builder,
-		faces:   faces,
-	}, table, nil
+		faces:   newDelegationFaces(opts.Delegation, opts.Lifecycle, opts.OnSettlementError),
+	}, nil
 }
 
-// Continuations reports the continuation account this tool parks its delegated
-// rounds in, so the composition root shares one account among every delegating
-// tool of the run (the generic tool and every target tool alike).
-func (t *Tool) Continuations() continuationTable {
-	if t == nil {
+// Close refuses new delegations, cancels every in-flight delegated round and waits
+// for the tracked rounds inside the ctx budget.
+func (t *Tool) Close(ctx context.Context) error {
+	if t == nil || t.faces.lifecycle == nil {
 		return nil
 	}
-	return t.faces.continuations
+	return t.faces.lifecycle.close(ctx)
+}
+
+// SettlementErrors reports the delegated settlement writes that failed.
+func (t *Tool) SettlementErrors() []SettlementFailure {
+	if t == nil || t.faces.lifecycle == nil {
+		return nil
+	}
+	return t.faces.lifecycle.settlementErrorsSnapshot()
 }
 
 // Declaration implements the native callable tool port. The description states the two
@@ -284,6 +419,9 @@ func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if !ok {
 		return nil, task.ErrCallFrameMissing
 	}
+	if err := t.faces.lifecycle.accepting(); err != nil {
+		return t.denied(err), nil
+	}
 	args, unknown, err := parseCallArgs(jsonArgs)
 	if err != nil {
 		if errors.Is(err, ErrHandoffArguments) {
@@ -326,6 +464,17 @@ func subAddressOf(caller event.Address, assembly *Assembly, callID string) event
 	}
 }
 
+// DelegatedSiteSession reports the session of the execution site one delegated
+// call runs in: the caller session the call was issued from beside the native
+// call identity the site was minted for. The identity is the frozen one the tool
+// mints the site under, never a stamp of the round.
+func DelegatedSiteSession(caller event.SessionID, callID string) event.SessionID {
+	if caller == "" || callID == "" {
+		return ""
+	}
+	return event.SessionID(string(caller) + "#sub:" + callID)
+}
+
 // admit hands one assembled call to the delegation face: the call is admitted under the
 // identity of the decision that issued it, at the execution site minted for the delegated
 // turn beside the caller it reports back to, and a fresh admission starts the delegated
@@ -349,11 +498,21 @@ func (d delegationFaces) admit(ctx context.Context, builder Builder, frame task.
 	if !site.IsComplete() {
 		return task.AdmissionReceipt{}, ErrAddressIncomplete
 	}
-	bound, err := builder.Bind(ctx, assembly)
+	runCtx, release, err := d.lifecycle.begin(ctx)
 	if err != nil {
 		return task.AdmissionReceipt{}, err
 	}
-	receipt, err := d.delegation.Delegate(ctx, agent.Delegation{
+	spawned := false
+	defer func() {
+		if !spawned {
+			release()
+		}
+	}()
+	bound, err := builder.Bind(runCtx, assembly)
+	if err != nil {
+		return task.AdmissionReceipt{}, err
+	}
+	receipt, err := d.delegation.Delegate(runCtx, agent.Delegation{
 		InvocationID:  frame.Identity.InvocationID,
 		DecisionID:    frame.Identity.DecisionID,
 		CallID:        frame.Identity.CallID,
@@ -372,35 +531,38 @@ func (d delegationFaces) admit(ctx context.Context, builder Builder, frame task.
 		closeFace(bound.Set)
 		return receipt, nil
 	}
+	spawned = true
 	go func() {
-		if err := d.serve(context.WithoutCancel(ctx), builder, receipt.TaskID, assembly, site, &bound, input, refs); err != nil {
-			reportDelegatedFailure(receipt.TaskID, err)
-		}
+		defer release()
+		_ = d.serve(runCtx, builder, receipt.TaskID, assembly, site, &bound, input, refs)
 	}()
 	return receipt, nil
 }
 
+// delegationSettleTimeout bounds the detached settlement write of a round whose
+// lifecycle context was cancelled while the round ran.
+const delegationSettleTimeout = 2 * time.Second
+
 // serve runs the delegated turn of one fresh admission at its own execution site and
 // reports its terminal: a turn that ends settles its task and one that fails reports the
 // failure. A settle the ledger refuses leaves the task where it is rather than inventing
-// an outcome.
-//
-// The round it serves is also the continuation a re-entry hands input to: the served task
-// is registered before the round runs and marked idle once it settled, so a re-entry
-// arriving inside the round is refused by name and one arriving after it serves the next
-// round of the same task. A tool always carries a table: given none it builds
-// its own, so the round it served is re-entrant through this tool alone.
+// an outcome. Every score is recorded on the lifecycle beside the log line, so a
+// settlement failure reaches the observer and Close beside the caller's log.
 func (d delegationFaces) serve(ctx context.Context, builder Builder, taskID event.TaskID, assembly *Assembly, site event.Address, bound *state.AgentBinding, input string, refs []event.EventID) error {
-	if d.continuations != nil {
-		d.continuations.register(taskID, d, builder, assembly, site)
-		defer d.continuations.idle(taskID)
-	}
 	status, body := d.runRound(ctx, builder, assembly, site, bound, input, refs, nil)
-	if err := d.completeDelegation(ctx, taskID, status, body); err != nil {
-		if d.continuations != nil {
-			d.continuations.Release(taskID)
-		}
-		return fmt.Errorf("subagent: settle delegated task %s: %w", taskID, err)
+	if d.lifecycle.isAbandoned() {
+		return fmt.Errorf("subagent: task %s settlement skipped after close timeout", taskID)
+	}
+	settleCtx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		settleCtx, cancel = context.WithTimeout(context.Background(), delegationSettleTimeout)
+		defer cancel()
+	}
+	if err := d.completeDelegation(settleCtx, taskID, status, body); err != nil {
+		wrapped := fmt.Errorf("subagent: settle delegated task %s: %w", taskID, err)
+		d.lifecycle.recordSettlementError(taskID, wrapped)
+		return wrapped
 	}
 	return nil
 }
@@ -453,32 +615,20 @@ func (d delegationFaces) runRound(ctx context.Context, builder Builder, assembly
 		bound = resolved
 	}
 	defer closeFace(bound.Set)
-	// The declaration travels on the round so a later process can rebuild the
-	// delegated input: the round parks in a continuation account a re-entry can
-	// serve again.
-	var declaration []byte
-	var err error
-	if d.continuations != nil {
-		declaration, err = encodeDelegatedDeclaration(assembly)
-		if err != nil {
-			report(err)
-			return task.StatusFailed, named(err)
-		}
-	}
 	in := agent.DelegatedInput{
 		Site:        site,
 		Binding:     bound,
 		Instruction: assembly.Instruction,
 		Request:     input,
 		Materials:   materialsOf(ctx, builder.Facts, refs),
-	}.WithDeclaration(declaration)
+	}
 	var answer agent.DelegatedAnswer
+	var err error
 	if beside, carries := d.delegation.(startedPipeline); carries && started != nil {
 		answer, err = beside.SubmitBeside(ctx, in, report)
 	} else {
 		answer, err = pipeline.Submit(ctx, in)
 	}
-	builder.sealCapture(ctx)
 	if err != nil {
 		report(err)
 		return task.StatusFailed, named(err)
@@ -531,9 +681,8 @@ func roundStart(started func(error)) func(error) {
 
 // completeDelegation reports the terminal of one delegated round beside the body it
 // produced: a delegation that carries result material is asked for it, and one that
-// does not is settled exactly as it was before the body travelled. The refusal is
-// returned so the caller of a re-entered round learns that the outcome it produced was
-// not recorded; a first round reports it beside the contract it always had.
+// does not is settled through Complete alone. The refusal is returned so the caller
+// records that the outcome it produced was not persisted.
 func (d delegationFaces) completeDelegation(ctx context.Context, taskID event.TaskID, status task.Status, body string) error {
 	if result, ok := d.delegation.(ResultDelegation); ok {
 		if _, err := result.CompleteWithResult(ctx, taskID, status, "", body); err != nil {

@@ -65,6 +65,12 @@ type TargetOptions struct {
 	// EventParams lists the call arguments whose values are handed over as the
 	// source refs of the delegated input, in declaration order.
 	EventParams []string
+	// Lifecycle is the parent context of every delegated round of this tool: its
+	// cancellation cancels the rounds, and nil leaves the tool with its own
+	// background lifetime closed by Close.
+	Lifecycle context.Context
+	// OnSettlementError observes one delegated settlement write that failed.
+	OnSettlementError func(event.TaskID, error)
 }
 
 // Target is the model-visible face of one declared agent reference: a tool of
@@ -82,14 +88,9 @@ type Target struct {
 // The target tool satisfies the native callable tool port.
 var _ trpctool.CallableTool = (*Target)(nil)
 
-// NewTarget returns the target tool over the declared faces beside the
-// continuation account it parks its delegated rounds in: a target built beside
-// no account mints its own, and every tool built beside an account another
-// tool answered with parks its rounds in that shared account, so a re-entry
-// reaches the task through the tool that served it exactly as it does on the
-// generic call_subagent tool. The account stays opaque to the caller: this
-// package is the only one that can construct or extend it.
-func NewTarget(opts TargetOptions, shared ...continuationTable) (*Target, error) {
+// NewTarget returns the target tool over the declared face and lifecycle the
+// caller fixes.
+func NewTarget(opts TargetOptions) (*Target, error) {
 	if strings.TrimSpace(opts.Name) == "" {
 		return nil, ErrTargetNameMissing
 	}
@@ -99,40 +100,32 @@ func NewTarget(opts TargetOptions, shared ...continuationTable) (*Target, error)
 	if opts.Assembly == nil {
 		return nil, ErrAssemblyMissing
 	}
-	table := newContinuations()
-	if len(shared) > 0 && shared[0] != nil {
-		existing, ok := shared[0].(*continuations)
-		if !ok {
-			return nil, fmt.Errorf("subagent: the continuation table is not one this package builds")
-		}
-		if existing != nil {
-			table = existing
-		}
-	}
-	faces := delegationFaces{
-		delegation:    opts.Delegation,
-		continuations: table,
-	}
-	table.adopt(faces)
 	return &Target{
 		name:            opts.Name,
 		description:     opts.Description,
 		descriptionFile: opts.DescriptionFile,
 		assembly:        opts.Assembly,
 		builder:         opts.Builder,
-		faces:           faces,
+		faces:           newDelegationFaces(opts.Delegation, opts.Lifecycle, opts.OnSettlementError),
 		params:          append([]string(nil), opts.EventParams...),
 	}, nil
 }
 
-// Continuations reports the continuation account this target parks its
-// delegated rounds in, so a host re-enters a target's task through the same
-// account the generic tool uses.
-func (t *Target) Continuations() continuationTable {
-	if t == nil {
+// Close refuses new delegations, cancels every in-flight delegated round and waits
+// for the tracked rounds inside the ctx budget.
+func (t *Target) Close(ctx context.Context) error {
+	if t == nil || t.faces.lifecycle == nil {
 		return nil
 	}
-	return t.faces.continuations
+	return t.faces.lifecycle.close(ctx)
+}
+
+// SettlementErrors reports the delegated settlement writes that failed.
+func (t *Target) SettlementErrors() []SettlementFailure {
+	if t == nil || t.faces.lifecycle == nil {
+		return nil
+	}
+	return t.faces.lifecycle.settlementErrorsSnapshot()
 }
 
 // Declaration implements the native callable tool port. The description is read
@@ -191,6 +184,9 @@ func (t *Target) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	frame, ok := task.CallFrameFrom(ctx)
 	if !ok {
 		return nil, task.ErrCallFrameMissing
+	}
+	if err := t.faces.lifecycle.accepting(); err != nil {
+		return t.denied(err), nil
 	}
 	args, err := t.parseArgs(jsonArgs)
 	if err != nil {

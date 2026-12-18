@@ -1,8 +1,6 @@
 // The host document dialect one Boot call decodes: the declared agents, their
-// prompts, tools and providers, and the model each agent samples through. The
-// document maps onto the shared declaration vocabulary; the optional feature
-// declarations (governance, telemetry, meditation and plugins) normalize into
-// plugin mounts that the single Module registry builds.
+// prompts, tools, providers and explicit plugin mounts, and the model each
+// agent samples through.
 package assembly
 
 import (
@@ -38,10 +36,6 @@ var ErrUnknownAgentReference = errors.New("tagent: the agent reference names no 
 // ErrUnknownHostTool reports a declared tool id this host does not contribute.
 var ErrUnknownHostTool = errors.New("tagent: the declared tool is not contributed by this host")
 
-// ErrConflictingFeatureMount reports a feature declared through both a
-// dedicated document field and an explicit plugin mount of the same name.
-var ErrConflictingFeatureMount = errors.New("tagent: the feature is declared twice in one scope")
-
 // hostDocument is the host document dialect one Boot call decodes.
 type hostDocument struct {
 	Entry          string                          `yaml:"entry"`
@@ -50,20 +44,10 @@ type hostDocument struct {
 	PromptDir      string                          `yaml:"prompt_dir"`
 	Providers      map[string]hostProvider         `yaml:"providers"`
 	Agents         map[string]hostAgent            `yaml:"agents"`
-	Storage        hostStorage                     `yaml:"storage"`
 	TimeoutSeconds int                             `yaml:"request_timeout_seconds"`
 	MCPServers     map[string]config.MCPServerSpec `yaml:"mcp_servers"`
-	Governance     map[string]any                  `yaml:"governance"`
-	Telemetry      config.TelemetrySpec            `yaml:"telemetry"`
-	Meditation     config.MeditationSpec           `yaml:"meditation"`
 	Plugins        []config.PluginMount            `yaml:"plugins"`
 	App            map[string]any                  `yaml:"app"`
-}
-
-// hostStorage is the top-level storage section of a host document.
-type hostStorage struct {
-	Type string `yaml:"type"`
-	Root string `yaml:"root"`
 }
 
 // hostProvider is one entry of the provider registry.
@@ -75,29 +59,26 @@ type hostProvider struct {
 
 // hostAgent is one agent section of a host document.
 type hostAgent struct {
-	Provider          string                `yaml:"provider"`
-	Model             string                `yaml:"model"`
-	SystemPrompt      hostPrompt            `yaml:"system_prompt"`
-	Tools             []hostToolRef         `yaml:"tools"`
-	SkillDirs         []string              `yaml:"skill_dirs"`
-	ReadRoot          string                `yaml:"read_root"`
-	FinalRound        *hostFinalRound       `yaml:"final_round"`
-	Memory            config.MemorySpec     `yaml:"memory"`
-	Meditation        config.MeditationSpec `yaml:"meditation"`
-	File              config.FileSpec       `yaml:"file"`
-	Exec              config.ExecSpec       `yaml:"exec"`
-	Governance        map[string]any        `yaml:"governance"`
-	Telemetry         config.TelemetrySpec  `yaml:"telemetry"`
-	Plugins           []config.PluginMount  `yaml:"plugins"`
-	Temperature       *float64              `yaml:"temperature"`
-	ThinkingEnabled   *bool                 `yaml:"thinking_enabled"`
-	ReasoningEffort   string                `yaml:"reasoning_effort"`
-	MaxTokens         int                   `yaml:"max_tokens"`
-	MaxToolIterations int                   `yaml:"max_tool_iterations"`
-	MaxCallsPerResp   int                   `yaml:"max_calls_per_response"`
-	ContextWindow     *int                  `yaml:"context_window"`
-	CompressThreshold float64               `yaml:"compress_threshold"`
-	KeepRecentTasks   int                   `yaml:"keep_recent_tasks"`
+	Provider          string               `yaml:"provider"`
+	Model             string               `yaml:"model"`
+	SystemPrompt      hostPrompt           `yaml:"system_prompt"`
+	Tools             []hostToolRef        `yaml:"tools"`
+	SkillDirs         []string             `yaml:"skill_dirs"`
+	ReadRoot          string               `yaml:"read_root"`
+	FinalRound        *hostFinalRound      `yaml:"final_round"`
+	Memory            config.MemorySpec    `yaml:"memory"`
+	File              config.FileSpec      `yaml:"file"`
+	Exec              config.ExecSpec      `yaml:"exec"`
+	Plugins           []config.PluginMount `yaml:"plugins"`
+	Temperature       *float64             `yaml:"temperature"`
+	ThinkingEnabled   *bool                `yaml:"thinking_enabled"`
+	ReasoningEffort   string               `yaml:"reasoning_effort"`
+	MaxTokens         int                  `yaml:"max_tokens"`
+	MaxToolIterations int                  `yaml:"max_tool_iterations"`
+	MaxCallsPerResp   int                  `yaml:"max_calls_per_response"`
+	ContextWindow     *int                 `yaml:"context_window"`
+	CompressThreshold float64              `yaml:"compress_threshold"`
+	KeepRecentTasks   int                  `yaml:"keep_recent_tasks"`
 }
 
 // hostPrompt is the prompt section of one agent.
@@ -142,13 +123,12 @@ func loadHostDocument(path string) (*hostDocument, error) {
 	return doc, nil
 }
 
-// Declaration maps the host document onto the shared organization declaration
-// with all feature declarations normalized into plugin mounts.
+// Declaration maps the host document onto the shared organization declaration.
 func (d *hostDocument) Declaration() (*config.Declaration, error) {
 	agents := make(map[string]config.AgentSpec, len(d.Agents))
 	for id := range d.Agents {
 		entry := d.Agents[id]
-		mounts, err := mergeMounts(entry.Plugins, derivedAgentMounts(entry))
+		mounts, err := uniqueMounts(entry.Plugins)
 		if err != nil {
 			return nil, fmt.Errorf("tagent: agent %q plugins: %w", id, err)
 		}
@@ -166,7 +146,6 @@ func (d *hostDocument) Declaration() (*config.Declaration, error) {
 			CompressThreshold:   entry.CompressThreshold,
 			KeepRecentTasks:     entry.KeepRecentTasks,
 			Memory:              entry.Memory,
-			Meditation:          entry.Meditation,
 			File:                entry.File,
 			Exec:                entry.Exec,
 			Plugins:             mounts,
@@ -183,7 +162,7 @@ func (d *hostDocument) Declaration() (*config.Declaration, error) {
 		spec.Tools = refs
 		agents[id] = spec
 	}
-	topMounts, err := mergeMounts(d.Plugins, derivedTopMounts(*d))
+	topMounts, err := uniqueMounts(d.Plugins)
 	if err != nil {
 		return nil, fmt.Errorf("tagent: document plugins: %w", err)
 	}
@@ -191,40 +170,10 @@ func (d *hostDocument) Declaration() (*config.Declaration, error) {
 	return mapped.Declaration()
 }
 
-// derivedTopMounts normalizes the top-level feature declarations of a document.
-func derivedTopMounts(d hostDocument) []config.PluginMount {
-	var mounts []config.PluginMount
-	if len(d.Governance) > 0 {
-		mounts = append(mounts, config.PluginMount{Name: "governance", With: cloneMap(d.Governance)})
-	}
-	if d.Telemetry.OTelEnabled || strings.TrimSpace(d.Telemetry.Endpoint) != "" {
-		mounts = append(mounts, config.PluginMount{Name: "telemetry", With: telemetryParams(d.Telemetry)})
-	}
-	if !zeroMeditation(d.Meditation) {
-		mounts = append(mounts, config.PluginMount{Name: "meditation", With: meditationParams(d.Meditation)})
-	}
-	return mounts
-}
-
-// derivedAgentMounts normalizes the agent-level feature declarations.
-func derivedAgentMounts(a hostAgent) []config.PluginMount {
-	var mounts []config.PluginMount
-	if len(a.Governance) > 0 {
-		mounts = append(mounts, config.PluginMount{Name: "governance", With: cloneMap(a.Governance)})
-	}
-	if a.Telemetry.OTelEnabled || strings.TrimSpace(a.Telemetry.Endpoint) != "" {
-		mounts = append(mounts, config.PluginMount{Name: "telemetry", With: telemetryParams(a.Telemetry)})
-	}
-	if !zeroMeditation(a.Meditation) {
-		mounts = append(mounts, config.PluginMount{Name: "meditation", With: meditationParams(a.Meditation)})
-	}
-	return mounts
-}
-
-// mergeMounts joins explicit plugin mounts with normalized feature mounts and
-// refuses one module named twice.
-func mergeMounts(explicit, derived []config.PluginMount) ([]config.PluginMount, error) {
-	out := make([]config.PluginMount, 0, len(explicit)+len(derived))
+// uniqueMounts copies explicit plugin mounts and refuses one module named twice
+// in the same scope.
+func uniqueMounts(explicit []config.PluginMount) ([]config.PluginMount, error) {
+	out := make([]config.PluginMount, 0, len(explicit))
 	seen := make(map[string]bool, len(explicit))
 	for _, mount := range explicit {
 		name := strings.TrimSpace(mount.Name)
@@ -234,59 +183,7 @@ func mergeMounts(explicit, derived []config.PluginMount) ([]config.PluginMount, 
 		seen[name] = true
 		out = append(out, mount)
 	}
-	for _, mount := range derived {
-		name := strings.TrimSpace(mount.Name)
-		if seen[name] {
-			return nil, fmt.Errorf("%w: module %q", ErrConflictingFeatureMount, name)
-		}
-		seen[name] = true
-		out = append(out, mount)
-	}
 	return out, nil
-}
-
-// zeroMeditation reports whether one meditation section declares nothing.
-func zeroMeditation(spec config.MeditationSpec) bool {
-	return !spec.Enabled && spec.Interval == 0 && spec.MinGap == 0 && spec.PromptFile == "" &&
-		len(spec.ObservedNamespaces) == 0 && len(spec.DeliverTo) == 0
-}
-
-// meditationParams maps one declaration section onto module parameters.
-func meditationParams(spec config.MeditationSpec) map[string]any {
-	params := map[string]any{}
-	if spec.Interval > 0 {
-		params["interval"] = spec.Interval.String()
-	}
-	if spec.MinGap > 0 {
-		params["min_gap"] = spec.MinGap.String()
-	}
-	if strings.TrimSpace(spec.PromptFile) != "" {
-		params["prompt_file"] = spec.PromptFile
-	}
-	if len(spec.DeliverTo) > 0 {
-		params["deliver_to"] = append([]string(nil), spec.DeliverTo...)
-	}
-	if len(spec.ObservedNamespaces) > 0 {
-		params["observed_namespaces"] = append([]string(nil), spec.ObservedNamespaces...)
-	}
-	return params
-}
-
-// telemetryParams maps one telemetry section onto module parameters.
-func telemetryParams(spec config.TelemetrySpec) map[string]any {
-	return map[string]any{"otel_enabled": spec.OTelEnabled, "endpoint": spec.Endpoint}
-}
-
-// cloneMap copies one free-form parameter map.
-func cloneMap(in map[string]any) map[string]any {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string]any, len(in))
-	for key, value := range in {
-		out[key] = value
-	}
-	return out
 }
 
 // promptFiles reads the prompt files one declared agent is assembled from.

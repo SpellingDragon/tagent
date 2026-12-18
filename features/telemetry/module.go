@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
@@ -21,6 +22,16 @@ const ModuleName = "telemetry"
 
 // ErrInvalidParams reports module parameters outside the declared schema.
 var ErrInvalidParams = errors.New("telemetry: invalid module parameters")
+
+// DiagnosticsSnapshot is the read-only diagnostics reading reported by the telemetry module.
+type DiagnosticsSnapshot struct {
+	Observer    bool
+	SinkWired   bool
+	OTELEnabled bool
+	Endpoint    string
+	Observed    int64
+	Errors      int64
+}
 
 // Option configures the telemetry module at construction.
 type Option func(*Module)
@@ -121,16 +132,34 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 		return plugin.Bundle{}, err
 	}
 
+	var observed atomic.Int64
+	var errCount atomic.Int64
 	logger := trpclog.Default
 	if m != nil && m.logger != nil {
 		logger = m.logger
 	}
 	logObserver := NewLogObserver(logger)
-	observers := []plugin.FactObserver{plugin.FactObserver(logObserver.Observe)}
+	observers := []plugin.FactObserver{
+		func(obsCtx context.Context, fact plugin.FactObservation) error {
+			observed.Add(1)
+			if err := logObserver.Observe(obsCtx, fact); err != nil {
+				errCount.Add(1)
+				return err
+			}
+			return nil
+		},
+	}
 
-	if m != nil && m.sink != nil {
+	sinkWired := m != nil && m.sink != nil
+	if sinkWired {
 		commitObserver := NewCommitObserver(m.sink)
-		observers = append(observers, commitObserver.FactObserver())
+		observers = append(observers, func(obsCtx context.Context, fact plugin.FactObservation) error {
+			if err := commitObserver.Observe(obsCtx, fact); err != nil {
+				errCount.Add(1)
+				return err
+			}
+			return nil
+		})
 	}
 	if cfg.otelEnabled {
 		opts := make([]SDKOption, 0, 2)
@@ -144,7 +173,13 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 		if err != nil {
 			return plugin.Bundle{}, err
 		}
-		observers = append(observers, sdk.FactObserver())
+		observers = append(observers, func(obsCtx context.Context, fact plugin.FactObservation) error {
+			if err := sdk.Observe(obsCtx, fact); err != nil {
+				errCount.Add(1)
+				return err
+			}
+			return nil
+		})
 	}
 
 	var closeOnce sync.Once
@@ -169,7 +204,20 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 	return plugin.Bundle{
 		Name:          ModuleName,
 		FactObservers: observers,
-		Close:         closeFn,
+		Diagnostics: func(diagCtx context.Context) (any, error) {
+			if err := diagCtx.Err(); err != nil {
+				return nil, err
+			}
+			return DiagnosticsSnapshot{
+				Observer:    len(observers) > 0,
+				SinkWired:   sinkWired,
+				OTELEnabled: cfg.otelEnabled,
+				Endpoint:    cfg.endpoint,
+				Observed:    observed.Load(),
+				Errors:      errCount.Load(),
+			}, nil
+		},
+		Close: closeFn,
 	}, nil
 }
 

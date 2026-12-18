@@ -29,6 +29,18 @@ import (
 // time, the rest queued.
 const executionSerialization task.Serialization = "session-serialized"
 
+const (
+	// observedWindow bounds how many committed fact identities one loop
+	// remembers for its single-observation guard.
+	observedWindow = 4096
+	// instanceBindingWindow bounds how many mounted address bindings remain
+	// readable after the consumer that mounted them ended.
+	instanceBindingWindow = 4096
+	// eventBodyFormat names the committed event body schema the observation
+	// payload encodes under.
+	eventBodyFormat = "tagent.event.v1"
+)
+
 // FactResolver reports the native tool message one recorded result fact
 // carries. The fact identity comes from the settled notification of a call, so
 // the loop pairs the tool message with the call it answers.
@@ -121,39 +133,6 @@ const factPipelineName = "fact-pipeline"
 // dropped observation.
 var ErrFactPipelineUnwired = errors.New("agent: no fact pipeline is attached to observe through")
 
-// Capture is the narrow trajectory capture face this loop fixes and records
-// through: the request view is fixed before the request starts, every observed
-// attempt is admitted under the capture's own bound, and the turn seals what it
-// held when it ends. The observations cross as the loop observed them — the
-// decision identity, the request view material, the reduced outcome — and never
-// as a record of another package's shape, so the capture side attaches through
-// this face with no package edge into the execution core. The attempt admission
-// is the loop's only record-producing point: the episode identity travels on the
-// ready input, the decision's model view material is what Snapshot fixed before
-// the request started, and the stored input events are the chain the ledger
-// keeps, so no second record kind is minted here to repeat what the run holds.
-//
-// The redline list (4 rules):
-// fix the request view before the request starts and never rebuild it from the options of a finished call.
-// admit every observed attempt beside the response that produced it and report a refused admission as a counted loss.
-// seal the turn once its productions stopped and report the seal failure as a counted loss.
-// Does not let a capture failure reach the model decision, and does not make admission wait on a writer.
-type Capture interface {
-	// Snapshot fixes the view one decision's request runs on before the request
-	// starts: the model name, the prompt version, the tools visible to it and the
-	// skills visible to it, beside the request as it stands. The request is
-	// observed, never edited.
-	Snapshot(ctx context.Context, decisionID event.DecisionID, modelName, promptVersion string, visibleTools, visibleSkills []string, req model.Request) error
-	// Record admits one observed attempt beside the response that produced it:
-	// the outcome arrives reduced, and the record side shares that terminal
-	// rather than deriving a second one.
-	Record(ctx context.Context, attemptID event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) error
-	// Seal closes the turn's capture and reports the manifest a real writer
-	// confirmed; a seal that found records in flight is a named failure, never a
-	// completed capture.
-	Seal(ctx context.Context) error
-}
-
 // Turn is the outcome one invocation's drive reports: the number of decisions
 // it ran and the terminal its latest decision reduced to.
 type Turn struct {
@@ -203,7 +182,6 @@ type Loop struct {
 	// intakeWindow ended ranges stand in it.
 	ended     []event.InvocationID
 	history   HistoryFace
-	capture   Capture
 	commit    FactCommit
 	scoped    FactCommitScoped
 	pipelines FactPipelines
@@ -227,6 +205,17 @@ type Loop struct {
 	instances map[event.Address]*Consumer
 	flight    map[event.Address]modelFlight
 	observed  map[event.EventID]struct{}
+	// observedOrder and observedNext form the bounded ring the single-observation
+	// guard evicts from: a key past the window leaves the set so a long-lived
+	// loop keeps a fixed memory ceiling.
+	observedOrder []event.EventID
+	observedNext  int
+	// instanceBindings keeps the bounded per-address binding summary the
+	// observation pass reads for an address whose consumer already left the
+	// live registry.
+	instanceBindings     map[event.Address]instanceBinding
+	instanceBindingOrder []event.Address
+	instanceBindingNext  int
 	// fuses holds the execution-side storm fuse this loop admits under: the
 	// per-response call cap, which a drive that declares one for itself
 	// replaces. A cap at zero is the fuse off, so a loop beside no declaration
@@ -247,17 +236,18 @@ type Loop struct {
 // result fact into the native tool message it carries.
 func NewLoop(bindings *state.Bindings, slots *state.Occupancy, instance event.InstanceID, facts FactResolver) *Loop {
 	return &Loop{
-		bindings:  bindings,
-		slots:     slots,
-		instance:  instance,
-		facts:     facts,
-		intakes:   map[event.InvocationID]*intake{},
-		instances: map[event.Address]*Consumer{},
-		flight:    map[event.Address]modelFlight{},
-		observed:  map[event.EventID]struct{}{},
-		fuses:     DefaultFuseLimits(),
-		book:      DefaultApprovalBook(),
-		writers:   newWriters(),
+		bindings:         bindings,
+		slots:            slots,
+		instance:         instance,
+		facts:            facts,
+		intakes:          map[event.InvocationID]*intake{},
+		instances:        map[event.Address]*Consumer{},
+		flight:           map[event.Address]modelFlight{},
+		observed:         map[event.EventID]struct{}{},
+		instanceBindings: map[event.Address]instanceBinding{},
+		fuses:            DefaultFuseLimits(),
+		book:             DefaultApprovalBook(),
+		writers:          newWriters(),
 	}
 }
 
@@ -805,6 +795,10 @@ func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt
 // observed by the commit path is never observed again by the pull path. A
 // PostHook failure is recorded as a RecordingLoss beside a visible gap and
 // never rolls the committed fact back.
+//
+// - The instance binding mounted for the event owner answers first, so a
+// declared or ad-hoc sub-agent observes through the flow its resident
+// consumer carries even when its agent identity is absent from the static table.
 func (l *Loop) observeOnce(ctx context.Context, agentID event.AgentID, evt event.Event) {
 	if evt.Key == "" {
 		return
@@ -817,32 +811,60 @@ func (l *Loop) observeOnce(ctx context.Context, agentID event.AgentID, evt event
 		l.mu.Unlock()
 		return
 	}
-	l.observed[evt.Key] = struct{}{}
+	l.rememberObservedLocked(evt.Key)
 	pipelines := l.pipelines
 	bindings := l.bindings
+	var instance *Consumer
+	var remembered instanceBinding
+	var hasRemembered bool
+	if evt.Owner.IsComplete() {
+		instance = l.instances[evt.Owner]
+		remembered, hasRemembered = l.instanceBindings[evt.Owner]
+	}
 	l.mu.Unlock()
 	var flow *plugin.Flow
-	if pipelines != nil {
-		observedFlow, err := pipelines(agentID)
-		if err != nil {
-			l.publish(view.Presentation{Fact: evt.Key, Gaps: []view.ObservationGap{{
-				Plugin: factPipelineName,
-				Fact:   evt.Key,
-				Err:    err,
-			}}})
-			return
-		}
-		flow = observedFlow
-	} else if bindings != nil {
-		binding, err := bindings.Get(agentID)
-		if err == nil {
-			flow = binding.Flow
+	promptVersion := ""
+	var bound *state.AgentBinding
+	if instance != nil {
+		bound = instance.binding()
+	}
+	if bound != nil {
+		flow = bound.Flow
+		promptVersion = bound.PromptSource.Version
+	} else if hasRemembered {
+		flow = remembered.flow
+		promptVersion = remembered.promptVersion
+	}
+	if flow == nil {
+		if pipelines != nil {
+			observedFlow, err := pipelines(agentID)
+			if err != nil {
+				l.publish(view.Presentation{Fact: evt.Key, Gaps: []view.ObservationGap{{
+					Plugin: factPipelineName,
+					Fact:   evt.Key,
+					Err:    err,
+				}}})
+				return
+			}
+			flow = observedFlow
+		} else if bindings != nil {
+			if binding, err := bindings.Get(agentID); err == nil {
+				flow = binding.Flow
+				if promptVersion == "" {
+					promptVersion = binding.PromptSource.Version
+				}
+			}
 		}
 	}
 	if flow == nil {
 		return
 	}
-	observation := l.factObservationOf(agentID, evt, bindings)
+	if promptVersion == "" && bindings != nil {
+		if binding, err := bindings.Get(agentID); err == nil {
+			promptVersion = binding.PromptSource.Version
+		}
+	}
+	observation := l.factObservationOf(agentID, evt, promptVersion)
 	if err := flow.Observe(ctx, observation); err != nil {
 		l.noteRecordingLoss("fact-observer", string(evt.Key), err)
 		l.publish(view.Presentation{Fact: evt.Key, Gaps: []view.ObservationGap{{
@@ -856,27 +878,45 @@ func (l *Loop) observeOnce(ctx context.Context, agentID event.AgentID, evt event
 	consumerDebug("tagent: consumer after-pass agent=%s fact=%s", agentID, evt.Key)
 }
 
+// rememberObservedLocked records one observed fact identity in the bounded
+// window, evicting the oldest identity once the window is full.
+func (l *Loop) rememberObservedLocked(key event.EventID) {
+	l.observed[key] = struct{}{}
+	if len(l.observedOrder) < observedWindow {
+		l.observedOrder = append(l.observedOrder, key)
+		return
+	}
+	if l.observedNext >= len(l.observedOrder) {
+		l.observedNext = 0
+	}
+	delete(l.observed, l.observedOrder[l.observedNext])
+	l.observedOrder[l.observedNext] = key
+	l.observedNext = (l.observedNext + 1) % observedWindow
+}
+
 // factObservationOf builds the plugin FactObservation one committed event
-// presents to the PostHook observers.
-func (l *Loop) factObservationOf(agentID event.AgentID, evt event.Event, bindings *state.Bindings) plugin.FactObservation {
-	scope := event.Address{}
-	if evt.Owner.IsComplete() {
-		scope = evt.Owner
+// presents to the PostHook observers. The scope keeps the owner address when
+// complete and falls back to target then source otherwise, and the body is the
+// canonical committed event body the compression consumer and the query face
+// decode.
+func (l *Loop) factObservationOf(agentID event.AgentID, evt event.Event, promptVersion string) plugin.FactObservation {
+	scope := evt.Owner
+	if !scope.IsComplete() {
+		if evt.Target.IsComplete() {
+			scope = evt.Target
+		} else if evt.Source.IsComplete() {
+			scope = evt.Source
+		}
 	}
 	meta := make(map[string]string, len(evt.Meta))
 	for key, value := range evt.Meta {
 		meta[key] = value
 	}
-	body, err := json.Marshal(evt.Message)
-	if err != nil {
-		body = nil
+	observedAgent := agentID
+	if observedAgent == "" {
+		observedAgent = scope.AgentID
 	}
-	promptVersion := ""
-	if bindings != nil {
-		if binding, err := bindings.Get(agentID); err == nil {
-			promptVersion = binding.PromptSource.Version
-		}
-	}
+	body := eventBodyOf(evt)
 	return plugin.FactObservation{
 		Scope: scope,
 		Record: plugin.CommittedFact{
@@ -888,23 +928,64 @@ func (l *Loop) factObservationOf(agentID event.AgentID, evt event.Event, binding
 			Meta:      meta,
 			Body:      body,
 		},
-		AgentID:       agentID,
-		SessionID:     evt.Owner.SessionID,
+		AgentID:       observedAgent,
+		SessionID:     scope.SessionID,
 		DecisionID:    evt.DecisionID,
 		PromptVersion: promptVersion,
 	}
 }
 
-// SetCapture attaches the trajectory capture face this loop fixes each
-// decision's request view through, admits each observed attempt through and
-// seals the turn through. A nil face captures nothing. A refused fix, record
-// or seal is a counted recording loss and never reaches the model decision, and
-// the setter is separate from the constructor so the declared construction
-// shape of the loop stays as it is.
-func (l *Loop) SetCapture(capture Capture) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.capture = capture
+// eventBody is the committed event body schema the observation payload encodes
+// under, field for field identical to memory.EventBody.
+type eventBody struct {
+	Key          event.EventID      `json:"key"`
+	Type         string             `json:"type"`
+	Timestamp    int64              `json:"timestamp"`
+	Owner        event.Address      `json:"owner"`
+	Format       string             `json:"format"`
+	Meta         map[string]string  `json:"meta,omitempty"`
+	Message      model.Message      `json:"message"`
+	Source       event.Address      `json:"source"`
+	Target       event.Address      `json:"target"`
+	InvocationID event.InvocationID `json:"invocation_id,omitempty"`
+	TaskID       event.TaskID       `json:"task_id,omitempty"`
+	InstanceID   event.InstanceID   `json:"instance_id,omitempty"`
+	EpisodeID    event.EpisodeID    `json:"episode_id,omitempty"`
+	DecisionID   event.DecisionID   `json:"decision_id,omitempty"`
+	AttemptID    event.AttemptID    `json:"attempt_id,omitempty"`
+	CallID       string             `json:"call_id,omitempty"`
+	ApprovalID   string             `json:"approval_id,omitempty"`
+}
+
+// eventBodyOf encodes one committed event under the canonical body schema.
+func eventBodyOf(evt event.Event) []byte {
+	meta := make(map[string]string, len(evt.Meta))
+	for key, value := range evt.Meta {
+		meta[key] = value
+	}
+	body, err := json.Marshal(eventBody{
+		Key:          evt.Key,
+		Type:         evt.Type,
+		Timestamp:    evt.Timestamp.UnixMilli(),
+		Owner:        evt.Owner,
+		Format:       eventBodyFormat,
+		Meta:         meta,
+		Message:      evt.Message,
+		Source:       evt.Source,
+		Target:       evt.Target,
+		InvocationID: evt.InvocationID,
+		TaskID:       evt.TaskID,
+		InstanceID:   evt.InstanceID,
+		EpisodeID:    evt.EpisodeID,
+		DecisionID:   evt.DecisionID,
+		AttemptID:    evt.AttemptID,
+		CallID:       evt.CallID,
+		ApprovalID:   evt.ApprovalID,
+	})
+	if err != nil {
+		return nil
+	}
+	return body
 }
 
 // SetFactCommit attaches the commit face the loop commits the facts it produces
@@ -985,65 +1066,6 @@ func withEffectiveConfig(request model.Request, serving model.Model) model.Reque
 	return request
 }
 
-// fixCapture fixes the request view of one decision through the attached
-// capture before that request starts, or fixes nothing while no capture is
-// attached. A fix the capture refused is counted as an explicit recording loss
-// beside its decision identity and never carried into the model decision.
-func (l *Loop) fixCapture(ctx context.Context, decisionID event.DecisionID, view modelView, req model.Request) {
-	l.mu.Lock()
-	capture := l.capture
-	l.mu.Unlock()
-	if capture == nil {
-		return
-	}
-	if err := capture.Snapshot(ctx, decisionID, view.modelName, view.promptVersion, view.visibleTools, view.visibleSkills, req); err != nil {
-		l.noteRecordingLoss("capture-snapshot", string(decisionID), err)
-	}
-}
-
-// recordCaptureAttempt admits one observed attempt through the attached capture
-// beside the response that produced it, or admits nothing while no capture is
-// attached. A refused admission is counted as an explicit recording loss beside
-// its attempt identity and never carried into the model decision.
-func (l *Loop) recordCaptureAttempt(ctx context.Context, attemptID event.AttemptID, decisionID event.DecisionID, episodeID event.EpisodeID, outcome model.Outcome) {
-	l.mu.Lock()
-	capture := l.capture
-	l.mu.Unlock()
-	if capture == nil {
-		return
-	}
-	if err := capture.Record(ctx, attemptID, decisionID, episodeID, outcome); err != nil {
-		l.noteRecordingLoss("capture-attempt", string(attemptID), err)
-	}
-}
-
-// recordAttempt admits one observed attempt of a decision through the attached
-// capture beside the response that produced it. It is the decision's one
-// record-producing point: the episode identity is read from the ready input's
-// own application boundary and never guessed, the response is the native one the
-// attempt observed and the terminal is the one the reduction derived. A refused
-// admission is counted as a recording loss and never carried into the model
-// decision.
-func (l *Loop) recordAttempt(ctx context.Context, inv Invocation, decisionID event.DecisionID, attemptID event.AttemptID, outcome model.Outcome) {
-	l.recordCaptureAttempt(ctx, attemptID, decisionID, episodeOfReady(inv.Ready), outcome)
-}
-
-// sealCapture seals the capture of the turn the drive served, or seals nothing
-// while no capture is attached. The seal runs once the drive's productions
-// stopped, so it accounts exactly what the turn admitted; a refused seal is
-// counted as an explicit recording loss and never as a completed capture.
-func (l *Loop) sealCapture(ctx context.Context) {
-	l.mu.Lock()
-	capture := l.capture
-	l.mu.Unlock()
-	if capture == nil {
-		return
-	}
-	if err := capture.Seal(ctx); err != nil {
-		l.noteRecordingLoss("capture-seal", "", err)
-	}
-}
-
 // beginWriter registers one production of this loop that is starting now and
 // answers the confirmation that closes its registration. The ledger is the
 // loop's own: a production of a loop is not a task, so the registration names
@@ -1098,13 +1120,26 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 	if strings.TrimSpace(view.DynamicSystem) != "" {
 		segments = append(segments, view.DynamicSystem)
 	}
+	if version == "" {
+		version = view.PromptVersion
+	}
+	mergedSkills := mergeSkillNames(view.VisibleSkills, skillNames)
+	meta := map[string]string{"prompt_version": version}
+	if binding.Model != nil {
+		if modelName := strings.TrimSpace(binding.Model.Info().Name); modelName != "" {
+			meta["model"] = modelName
+		}
+	}
+	if len(mergedSkills) > 0 {
+		meta["visible_skills"] = strings.Join(mergedSkills, ",")
+	}
 	payload, verdict, err := l.AssembleRequest(ctx, AssembleRequest{
 		Address:       inv.Address,
 		Binding:       binding,
 		Messages:      base,
 		DynamicSystem: segments,
 		Tools:         toolOrder,
-		Meta:          map[string]string{"prompt_version": version},
+		Meta:          meta,
 	})
 	if err != nil {
 		return BoundaryView{}, model.Request{}, fmt.Errorf("tagent: assemble the request: %w", err)
@@ -1117,14 +1152,11 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 	if dynamic != "" {
 		messages = append(messages, model.Message{Role: model.RoleSystem, Content: dynamic})
 	}
-	if version == "" {
-		version = view.PromptVersion
-	}
 	outView := BoundaryView{
 		Messages:      view.Messages,
 		DynamicSystem: dynamic,
 		PromptVersion: version,
-		VisibleSkills: mergeSkillNames(view.VisibleSkills, skillNames),
+		VisibleSkills: mergedSkills,
 	}
 	return outView, model.Request{Messages: messages, Tools: tools, ToolOrder: toolOrder}, nil
 }
@@ -1258,18 +1290,13 @@ func (l *Loop) StopResidents() {
 }
 
 // StopResidentsWithin ends the loop's one current Consumer set inside the named
-// deadline: the set is marked first — no further instance mounts, no context
-// of a flying loop is cancelled by the mark itself, and each loop the set
-// already holds ends its own life once the work it holds really ends — and
-// the join that follows waits for those exits under the same deadline, so a
-// close whose budget arrived returns beside the loops still flying instead of
-// blocking on them. A loop the budget ended beside inside a model production
-// is left flying and named in the answer; its production stays named by the
-// writer ledger of the run, so the close that spent its budget reports it and
-// a later drive finishes it for real. A loop the budget ended beside between
-// turns is closed by its own loop (see Consumers.awaitStopped), so no entry
-// waits on a driver that already spent its close. A zero deadline joins
-// without one.
+// deadline: the set is marked first — no further instance mounts and no context
+// of a flying loop is cancelled by the mark itself, so each loop finishes the
+// work it holds and ends on its own — and the join that follows waits for those
+// exits under the same deadline. A budget that arrives while loops still run
+// cancels each remaining loop and answers their addresses unsettled in
+// deterministic order without blocking on a loop that ignores cancellation, so
+// the close returns inside its budget. A zero deadline joins without one.
 func (l *Loop) StopResidentsWithin(deadline time.Time) []string {
 	if l == nil {
 		return nil
@@ -1480,6 +1507,7 @@ func (l *Loop) submitDelegated(ctx context.Context, in DelegatedInput, started f
 		report(ErrDelegatedInstanceUnavailable)
 		return DelegatedAnswer{}, ErrDelegatedInstanceUnavailable
 	}
+	in.Binding = l.resolveDelegatedBinding(in.Site, "", in.Binding)
 	consumer := consumers.mount(in.Site, &in.Binding)
 	if consumer == nil {
 		report(ErrDelegatedInstanceUnavailable)
@@ -1732,9 +1760,7 @@ func (l *Loop) decideOn(ctx context.Context, inv Invocation, transcript []model.
 
 // decideWith is the one decision body both entries run: the handle is the named binding
 // when the material names one and the generation the borrowing face serves at this
-// moment otherwise. A decision on a named binding is captured by that binding's own
-// model beside the turn it serves, so the loop fixes no second view of the same calls
-// and records no second attempt.
+// moment otherwise.
 // - The request reads the session-scoped tool face: reflection-only tools stay visible to the dedicated reflection session alone, and no entry turn carries them.
 func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []model.Message, round decisionRound, bound *state.AgentBinding) (Decision, model.Outcome, []model.Message, []admittedCall, error) {
 	if round.final {
@@ -1745,7 +1771,6 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 	decisionID := l.nextDecisionID(inv)
 	release := l.markModelInFlight(inv.Address, inv.InvocationID, decisionID)
 	defer release()
-	attemptID := event.AttemptID(fmt.Sprintf("attempt-%s", decisionID))
 	if err := l.occupy(ctx, inv, decisionID); err != nil {
 		return Decision{}, model.Outcome{}, nil, nil, err
 	}
@@ -1762,20 +1787,12 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 			callable[name] = native
 		}
 	}
-	view := modelViewOf(binding, inv.Address.SessionID)
-	boundary, req, err := l.assembledRequest(ctx, inv, binding, round, transcript, tools, toolOrder)
+	_, req, err := l.assembledRequest(ctx, inv, binding, round, transcript, tools, toolOrder)
 	if err != nil {
 		_ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID)
 		return Decision{}, model.Outcome{}, nil, nil, err
 	}
-	if boundary.PromptVersion != "" {
-		view.promptVersion = boundary.PromptVersion
-	}
-	view.visibleSkills = boundary.VisibleSkills
 	req = withEffectiveConfig(req, binding.Model)
-	if bound == nil {
-		l.fixCapture(ctx, decisionID, view, req)
-	}
 	ruling := l.rulingOf()
 
 	production := l.beginWriter("model:" + string(decisionID))
@@ -1790,9 +1807,6 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 	}
 	outcome := model.ReduceChannel(ctx, stream, nil)
 	stopProduction()
-	if bound == nil {
-		l.recordAttempt(ctx, inv, decisionID, attemptID, outcome)
-	}
 	consumerDebug("tagent: consumer decision invocation=%s decision=%s terminal=%s calls=%d closing=%t",
 		inv.InvocationID, decisionID, outcome.Kind, len(callsOf(outcome)), round.final)
 
@@ -1842,18 +1856,30 @@ func (l *Loop) noteClosedDecision(invocationID event.InvocationID, round decisio
 // decisionHandle reports the binding handle one decision runs on: the binding the
 // material named for the address when it names one — held as it stands, for an address
 // no published generation serves — and the generation the borrowing face serves at this
-// moment otherwise.
+// moment otherwise. A bound handle carrying no flow falls back to the flow the agent
+// declares so governance never runs bare.
 func (l *Loop) decisionHandle(ctx context.Context, inv Invocation, bound *state.AgentBinding) (state.AgentBinding, error) {
 	if err := ctx.Err(); err != nil {
 		return state.AgentBinding{}, err
 	}
 	if bound != nil {
-		return *bound, nil
+		handle := *bound
+		if handle.Flow == nil {
+			handle.Flow = l.flowForAgent(inv.Address.AgentID)
+		}
+		return handle, nil
 	}
 	if l.bindings == nil {
 		return state.AgentBinding{}, state.ErrBindingHolderMissing
 	}
-	return l.bindings.Get(inv.Address.AgentID)
+	handle, err := l.bindings.Get(inv.Address.AgentID)
+	if err != nil {
+		return state.AgentBinding{}, err
+	}
+	if handle.Flow == nil {
+		handle.Flow = l.flowForAgent(inv.Address.AgentID)
+	}
+	return handle, nil
 }
 
 // dispatch admits every tool call of one decision through the task wrapper of
@@ -2539,36 +2565,6 @@ func episodeOfReady(ready []event.Event) event.EpisodeID {
 		}
 	}
 	return ""
-}
-
-// modelView is the model view material one request actually runs on, carried
-// across the capture face in the built-in shapes that face crosses: the model
-// and prompt version of the borrowed generation, the names of the tools visible
-// to the request and the names of the skills visible to it. A member that ran
-// unversioned is named unversioned rather than assumed current: the record side
-// pins each visible member by the material it is handed and invents no version
-// of its own.
-type modelView struct {
-	modelName     string
-	promptVersion string
-	visibleTools  []string
-	visibleSkills []string
-}
-
-// modelViewOf fixes the model view one request actually runs on before the
-// request starts: the model and prompt version of the borrowed generation and
-// the tools visible to the request. The skills visible to it are read off the
-// request boundary view beside this, because the boundary assembly is the one
-// home of the rule naming which skills a request makes visible. The view is
-// never rebuilt from the options of a finished call.
-func modelViewOf(binding state.AgentBinding, session event.SessionID) modelView {
-	view := modelView{
-		modelName:     binding.Model.Info().Name,
-		promptVersion: binding.PromptSource.Version,
-	}
-	_, order := state.ToolFace(binding, session)
-	view.visibleTools = append(view.visibleTools, order...)
-	return view
 }
 
 // answerText reports the answer text of a call kept in the shape the call

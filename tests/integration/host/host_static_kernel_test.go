@@ -63,8 +63,8 @@ func hostBootDocument(t *testing.T, root, endpoint, extra string) string {
 		"providers:\n" +
 		"  local: { provider: openai, api_endpoint: \"" + endpoint + "\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: journal, root: " + root + " }\n" + extra
+		"  user:\n" +
+		"    memory: { type: journal, path: " + root + " }\n" + extra
 	path := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write host document: %v", err)

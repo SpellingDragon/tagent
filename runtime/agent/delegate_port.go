@@ -58,50 +58,26 @@ func (l *Loop) Delegate(ctx context.Context, req DelegateRequest) (DelegateResul
 	if !req.Site.IsComplete() {
 		return DelegateResult{Status: task.StatusFailed, Failure: ErrDelegatedSiteIncomplete.Error()}, ErrDelegatedSiteIncomplete
 	}
-	binding := req.Binding
-	if binding == nil || binding.Model == nil || binding.Flow == nil {
-		var resolved state.AgentBinding
+	var binding state.AgentBinding
+	if req.Binding != nil {
+		binding = *req.Binding
+	} else {
 		var err error
-		if l != nil && l.bindings != nil {
-			resolved, err = l.bindings.Get(req.Site.AgentID)
-			if err != nil && req.Issuer.AgentID != "" && req.Issuer.AgentID != req.Site.AgentID {
-				resolved, err = l.bindings.Get(req.Issuer.AgentID)
-			}
-		} else {
+		if l == nil || l.bindings == nil {
 			err = state.ErrBindingHolderMissing
+		} else if _, err = l.bindings.Get(req.Site.AgentID); err != nil && req.Issuer.AgentID != "" && req.Issuer.AgentID != req.Site.AgentID {
+			_, err = l.bindings.Get(req.Issuer.AgentID)
 		}
-		if err == nil {
-			if binding == nil {
-				binding = &resolved
-			} else {
-				merged := *binding
-				if merged.Model == nil {
-					merged.Model = resolved.Model
-				}
-				if merged.Flow == nil {
-					merged.Flow = resolved.Flow
-				}
-				if len(merged.Tools) == 0 {
-					merged.Tools = resolved.Tools
-				}
-				if len(merged.PromptSource.Files) == 0 && merged.PromptSource.Root == "" {
-					merged.PromptSource = resolved.PromptSource
-				}
-				if merged.FileSource == nil {
-					merged.FileSource = resolved.FileSource
-				}
-				if merged.Set == nil {
-					merged.Set = resolved.Set
-				}
-				binding = &merged
-			}
-		} else if binding == nil {
+		if err != nil {
 			return DelegateResult{Status: task.StatusFailed, Failure: err.Error()}, err
 		}
 	}
+	if l != nil {
+		binding = l.resolveDelegatedBinding(req.Site, req.Issuer.AgentID, binding)
+	}
 	in := DelegatedInput{
 		Site:        req.Site,
-		Binding:     *binding,
+		Binding:     binding,
 		Instruction: req.Instruction,
 		Request:     req.Request,
 		Materials:   append([]event.Event(nil), req.Materials...),

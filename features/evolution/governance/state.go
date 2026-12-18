@@ -177,6 +177,21 @@ func (c *Consumer) BudgetUsage(ctx context.Context, scope event.Address, level R
 	return c.budgetUsage(scope, level), nil
 }
 
+func (c *Consumer) diagnosticsCounts() (scopes int, audits int, budgetEnabled bool) {
+	if c == nil {
+		return 0, 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	scopes = len(c.scopes)
+	for _, state := range c.scopes {
+		if state != nil {
+			audits += len(state.audits)
+		}
+	}
+	return scopes, audits, c.budgetCfg != nil
+}
+
 // Apply folds one committed governance fact into the scope audit list.
 func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin.CommittedFact) error {
 	if err := ctx.Err(); err != nil {

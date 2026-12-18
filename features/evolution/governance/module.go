@@ -19,6 +19,14 @@ const ModuleName = "governance"
 // ErrInvalidParams reports module parameters outside the declared schema.
 var ErrInvalidParams = errors.New("governance: invalid module parameters")
 
+// DiagnosticsSnapshot is the read-only diagnostics reading reported by the governance module.
+type DiagnosticsSnapshot struct {
+	RuleCount     int
+	BudgetEnabled bool
+	AuditCount    int
+	Scopes        int
+}
+
 // Module is the standard parameterized governance module.
 type Module struct{}
 
@@ -46,7 +54,10 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		CallHooks:     []plugin.CallHook{plugin.CallHook(policy.PreCall)},
 		FactObservers: []plugin.FactObserver{plugin.FactObserver(policy.Observe)},
 		Consumers:     []plugin.StatefulConsumer{policy.Consumer()},
-		Close:         func(context.Context) error { return nil },
+		Diagnostics: func(diagCtx context.Context) (any, error) {
+			return policy.Diagnostics(diagCtx)
+		},
+		Close: func(context.Context) error { return nil },
 	}, nil
 }
 

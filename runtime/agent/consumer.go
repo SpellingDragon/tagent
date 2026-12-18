@@ -231,7 +231,6 @@ func (c *Consumer) driveInvocation(ctx context.Context, inv Invocation) (turn Tu
 	}()
 	production := c.loop.beginWriter("drive:" + string(inv.InvocationID))
 	defer production()
-	defer c.loop.sealCapture(ctx)
 	c.openSegmentFor(ctx, inv.InvocationID, inv.Ready, inv.Ready, true)
 	c.consume(ctx)
 	answer, ok := c.closedAnswer()
@@ -1235,9 +1234,6 @@ func (c *Consumer) settleSegment(ctx context.Context, seg *segment, answer Segme
 	notify := c.notify
 	c.notify = make(chan struct{})
 	c.mu.Unlock()
-	if !seg.explicit {
-		c.loop.sealCapture(ctx)
-	}
 	close(notify)
 	c.loop.retireIntake(seg.inv.InvocationID)
 	c.noteProgress()
@@ -1766,6 +1762,9 @@ func (cs *Consumers) mount(addr event.Address, bound *state.AgentBinding) *Consu
 	consumer.mu.Lock()
 	consumer.bound = bound
 	consumer.mu.Unlock()
+	if cs.loop != nil {
+		cs.loop.rememberInstanceBinding(addr, bound)
+	}
 	return consumer
 }
 
@@ -1908,17 +1907,13 @@ func (cs *Consumers) haltSignal() <-chan struct{} {
 }
 
 // awaitStopped waits until every loop this set mounted confirmed its own exit,
-// or the named deadline arrived. When the deadline ends beside loops that
-// still fly, each of them is judged by what it holds: a loop inside a model
-// production is left exactly as it is — its resources stay owned, its
-// production stays named by the writer ledger of the run, and a later drive
-// finishes it for real — and its address is the name the answer reports; a
-// loop that stands between turns, waiting on a settlement no close may answer
-// for it, is released by cancelling its context, so its own loop closes the
-// segment it left flying and answers the entries waiting on it with the named
-// cancellation — never a fact nobody produced and never a waiter left on a
-// driver that already returned. A zero deadline waits without one and cancels
-// nothing.
+// or the named deadline arrived. Before the deadline nothing is cancelled, so a
+// turn that finishes inside the budget runs to completion and exits on its own.
+// Once the deadline arrives every loop whose done channel is still open has
+// its context cancelled and is named unsettled in deterministic address order;
+// the wait returns immediately beside those loops instead of blocking on a
+// stream or blocked segment that ignores cancellation. A zero deadline waits
+// without a bound and cancels nothing.
 func (cs *Consumers) awaitStopped(deadline time.Time) []string {
 	if cs == nil {
 		return nil
@@ -1932,37 +1927,57 @@ func (cs *Consumers) awaitStopped(deadline time.Time) []string {
 	if len(loops) == 0 {
 		return nil
 	}
+	sort.Slice(loops, func(i, j int) bool {
+		if loops[i].addr.AgentID != loops[j].addr.AgentID {
+			return loops[i].addr.AgentID < loops[j].addr.AgentID
+		}
+		return loops[i].addr.SessionID < loops[j].addr.SessionID
+	})
 	var budget <-chan time.Time
 	if !deadline.IsZero() {
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
 		budget = timer.C
 	}
-	flying := make([]string, 0, len(loops))
 	for at, consumer := range loops {
+		select {
+		case <-consumer.done:
+			continue
+		default:
+		}
 		if budget == nil {
 			<-consumer.done
 			continue
 		}
 		select {
 		case <-consumer.done:
+			continue
 		case <-budget:
-			for _, rest := range loops[at:] {
-				if cs.loop != nil {
-					if _, _, inModel := cs.loop.InFlightModel(rest.addr); inModel {
-						flying = append(flying, "consumer:"+string(rest.addr.AgentID)+"/"+string(rest.addr.SessionID))
-						continue
-					}
-				}
-				cs.mu.Lock()
-				cancel := rest.cancel
-				cs.mu.Unlock()
-				if cancel != nil {
-					cancel()
-				}
-			}
-			return flying
+			return cs.settleRemaining(loops[at:])
 		}
+	}
+	return nil
+}
+
+// settleRemaining cancels every loop of the snapshot that has not confirmed its
+// exit at the deadline and reports their addresses as unsettled. A loop whose
+// done channel closed meanwhile is skipped, and no wait blocks on the exits of
+// the loops that stay open.
+func (cs *Consumers) settleRemaining(loops []*Consumer) []string {
+	var flying []string
+	for _, rest := range loops {
+		select {
+		case <-rest.done:
+			continue
+		default:
+		}
+		cs.mu.Lock()
+		cancel := rest.cancel
+		cs.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		flying = append(flying, "consumer:"+string(rest.addr.AgentID)+"/"+string(rest.addr.SessionID))
 	}
 	return flying
 }

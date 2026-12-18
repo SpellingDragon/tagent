@@ -197,27 +197,9 @@ func TestEmptyScopeExplicitEmptyStateRoundTrip(t *testing.T) {
 	}
 }
 
-func TestFenceAndFilerLifecycle(t *testing.T) {
+func TestFilerLifecycle(t *testing.T) {
 	ctx := context.Background()
-	fence := checkpoint.NewFence()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
-	fence.EnterSession(addr)
-	fence.LeaveSession(addr)
-	if err := fence.AwaitSession(ctx, addr); err != nil {
-		t.Fatalf("AwaitSession = %v", err)
-	}
-	fence.Enter()
-	fence.Leave()
-	if err := fence.Await(ctx); err != nil {
-		t.Fatalf("Await = %v", err)
-	}
-	fence.Enter()
-	timeoutCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-	defer cancel()
-	if err := fence.Await(timeoutCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Await with in-flight unit = %v, want DeadlineExceeded", err)
-	}
-	fence.Leave()
 
 	coordinator := checkpoint.NewConsumer(ledger.NewMemoryFactStore())
 	done := make(chan event.Address, 1)

@@ -863,13 +863,15 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 	delegation := &c8Delegation{resident: loop}
 	parent := &Assembly{Definition: Definition{Name: "c8-caller", Description: "caller", Model: "model-caller"}}
 
-	tool, table, err := NewTool(ToolOptions{Parent: parent, Builder: builder, Delegation: delegation})
+	tool, err := NewTool(ToolOptions{Parent: parent, Builder: builder, Delegation: delegation})
 	if err != nil {
 		t.Fatalf("construct the call_subagent tool: %v", err)
 	}
-	if table == nil || tool.Continuations() == nil {
-		t.Fatalf("the call_subagent tool carries no continuation account")
-	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = tool.Close(closeCtx)
+	})
 	toolArgs := `{"name":"c8-tool-sub","description":"tool sub","model":"model-tool","prompt":"tool instruction","mcp":["mcp-c8"],"input":"tool first round request"}`
 	toolOut, err := tool.Call(c8FrameContext("call-c8-tool-1"), []byte(toolArgs))
 	if err != nil {
@@ -895,15 +897,8 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 	if got := mcpBlocked.calls.Load(); got != 0 {
 		t.Errorf("blocked MCP tool calls = %d, want 0 under the kernel PreHook governance", got)
 	}
-	if err := table.Reenter(ctx, toolReceipt.TaskID, "tool second round input"); err != nil {
-		t.Fatalf("re-enter the tool task: %v", err)
-	}
-	c8Wait(t, func() bool { return delegation.terminalCount() >= 2 }, "the tool second round settlement")
-	if got := delegation.bodyAt(1); got != "tool second answer" {
-		t.Errorf("tool second round body = %q, want the re-entered round answer", got)
-	}
 	if got := delegation.admissionCount(); got != 1 {
-		t.Errorf("delegations = %d, want the one task the re-entered round serves", got)
+		t.Errorf("delegations = %d, want the one task the tool admitted", got)
 	}
 
 	targetAssembly := &Assembly{
@@ -926,10 +921,11 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 	if err != nil {
 		t.Fatalf("construct the target tool: %v", err)
 	}
-	targetTable := target.Continuations()
-	if targetTable == nil {
-		t.Fatalf("the target tool carries no continuation account")
-	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = target.Close(closeCtx)
+	})
 	targetOut, err := target.Call(c8FrameContext("call-c8-target-1"), []byte(`{"input":"target first round request"}`))
 	if err != nil {
 		t.Fatalf("call the target tool: %v", err)
@@ -938,8 +934,8 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 	if !ok || !targetReceipt.Accepted || targetReceipt.Kind != task.AdmissionFresh {
 		t.Fatalf("target tool answered %#v, want a fresh admission receipt", targetOut)
 	}
-	c8Wait(t, func() bool { return delegation.terminalCount() >= 3 }, "the target round settlement")
-	if got := delegation.bodyAt(2); got != "target closing answer" {
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 2 }, "the target round settlement")
+	if got := delegation.bodyAt(1); got != "target closing answer" {
 		t.Errorf("target round body = %q, want the closing answer from the inherited default window budget", got)
 	}
 	if got := skills.getCount("c8-skill"); got == 0 {
@@ -948,15 +944,8 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 	if got := skills.getCount("blocked-skill"); got != 0 {
 		t.Errorf("the blocked skill load read the skill %d times, want 0 under kernel governance", got)
 	}
-	if err := targetTable.Reenter(ctx, targetReceipt.TaskID, "target second round input"); err != nil {
-		t.Fatalf("re-enter the target task: %v", err)
-	}
-	c8Wait(t, func() bool { return delegation.terminalCount() >= 4 }, "the target second round settlement")
-	if got := delegation.bodyAt(3); got != "target second answer" {
-		t.Errorf("target second round body = %q, want the re-entered round answer", got)
-	}
 	if got := delegation.admissionCount(); got != 2 {
-		t.Errorf("delegations = %d, want the one task per tool entry and none per re-entry", got)
+		t.Errorf("delegations = %d, want the one task per tool entry and none beyond it", got)
 	}
 	if got := chain.governanceCount(); got < 2 {
 		t.Errorf("governance facts = %d, want the blocked calls recorded by the kernel dispatch", got)
@@ -987,10 +976,15 @@ func TestSubagentPropagatesMCPAndSettlementErrorsFailClosed(t *testing.T) {
 		},
 	}
 	retryDelegation := &c8Delegation{}
-	retryTool, retryTable, err := NewTool(ToolOptions{Parent: parent, Builder: retryBuilder, Delegation: retryDelegation})
+	retryTool, err := NewTool(ToolOptions{Parent: parent, Builder: retryBuilder, Delegation: retryDelegation})
 	if err != nil {
 		t.Fatalf("construct the retry call_subagent tool: %v", err)
 	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = retryTool.Close(closeCtx)
+	})
 	retryArgs := []byte(`{"name":"c8-worker","description":"worker","model":"model-worker","prompt":"work","mcp":["mcp-c8"],"input":"start"}`)
 	out, err := retryTool.Call(c8FrameContext("call-c8-mcp-fail"), retryArgs)
 	if err != nil {
@@ -1003,16 +997,13 @@ func TestSubagentPropagatesMCPAndSettlementErrorsFailClosed(t *testing.T) {
 	if got := retryDelegation.admissionCount(); got != 0 {
 		t.Errorf("delegations admitted under MCP failure = %d, want 0 orphan task", got)
 	}
-	if retryTable.Served("c8-task-1") {
-		t.Errorf("MCP failure left an in-flight continuation entry for a task that was never admitted")
-	}
 
 	nilSetBuilder := retryBuilder
 	nilSetBuilder.MCP = func(_ context.Context, names []string) ([]trpctool.ToolSet, error) {
 		return []trpctool.ToolSet{nil}, nil
 	}
 	nilSetDelegation := &c8Delegation{}
-	nilSetTool, _, err := NewTool(ToolOptions{Parent: parent, Builder: nilSetBuilder, Delegation: nilSetDelegation})
+	nilSetTool, err := NewTool(ToolOptions{Parent: parent, Builder: nilSetBuilder, Delegation: nilSetDelegation})
 	if err != nil {
 		t.Fatalf("construct the nil-set call_subagent tool: %v", err)
 	}
@@ -1060,7 +1051,7 @@ func TestSubagentPropagatesMCPAndSettlementErrorsFailClosed(t *testing.T) {
 		},
 	}
 	failingDelegation := &c8Delegation{settleErr: settleFailure}
-	faces := delegationFaces{delegation: failingDelegation, continuations: newContinuations()}
+	faces := newDelegationFaces(failingDelegation, context.Background(), nil)
 	settleAssembly := &Assembly{
 		Definition:  Definition{Name: "c8-settle-sub", Model: "model-sub", MCP: []string{"mcp-c8"}},
 		Instruction: "settle instruction",
@@ -1077,77 +1068,12 @@ func TestSubagentPropagatesMCPAndSettlementErrorsFailClosed(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(serveErr), "task-c8-settle-fail") {
 		t.Errorf("serve under settlement failure = %v, want the failed task named", serveErr)
 	}
-	if faces.continuations.Served("task-c8-settle-fail") {
-		t.Errorf("settlement failure left an in-flight continuation entry for the failed task")
+	recorded := faces.lifecycle.settlementErrorsSnapshot()
+	if len(recorded) != 1 || recorded[0].TaskID != "task-c8-settle-fail" || !errors.Is(recorded[0].Err, settleFailure) {
+		t.Errorf("settlement failures recorded = %+v, want the failed task beside %v", recorded, settleFailure)
 	}
 	if settleOpens.Load() == 0 || settleOpens.Load() != settleCloses.Load() {
 		t.Errorf("settlement failure left ToolResources handles open: opened=%d closed=%d", settleOpens.Load(), settleCloses.Load())
-	}
-
-	// 3) A continuation round whose settlement write fails reports the named
-	// error to the caller, gives the in-flight slot back, keeps the input owed
-	// and succeeds on retry through the same kernel.
-	var contOpens, contCloses atomic.Int64
-	contBuilder := Builder{
-		Model: func(_ context.Context, name string) (model.Model, error) {
-			return &c8StaticModel{name: name, answer: "c8 continuation answer"}, nil
-		},
-		MCP: func(_ context.Context, names []string) ([]trpctool.ToolSet, error) {
-			contOpens.Add(1)
-			return []trpctool.ToolSet{&c8ToolSet{name: names[0], closes: &contCloses}}, nil
-		},
-	}
-	contDelegation := &c8Delegation{}
-	contTool, contTable, err := NewTool(ToolOptions{Parent: parent, Builder: contBuilder, Delegation: contDelegation})
-	if err != nil {
-		t.Fatalf("construct the continuation call_subagent tool: %v", err)
-	}
-	contArgs := []byte(`{"name":"c8-cont","description":"cont","model":"model-cont","prompt":"cont prompt","mcp":["mcp-c8"],"input":"first round"}`)
-	contOut, err := contTool.Call(c8FrameContext("call-c8-cont"), contArgs)
-	if err != nil {
-		t.Fatalf("call the continuation tool: %v", err)
-	}
-	contReceipt, ok := contOut.(task.AdmissionReceipt)
-	if !ok || !contReceipt.Accepted {
-		t.Fatalf("continuation tool answered %#v, want an admission receipt", contOut)
-	}
-	c8Wait(t, func() bool { return contDelegation.terminalCount() >= 1 }, "the first continuation round settlement")
-	contDelegation.setSettleErr(settleFailure)
-	if err := contTable.Claim(contReceipt.TaskID); err != nil {
-		t.Fatalf("claim the continuation round: %v", err)
-	}
-	ended := make(chan error, 1)
-	if err := contTable.Serve(ctx, contReceipt.TaskID, "second round input", func(err error) { ended <- err }); err != nil {
-		t.Fatalf("serve the failing continuation round: %v", err)
-	}
-	select {
-	case err := <-ended:
-		if !errors.Is(err, settleFailure) {
-			t.Errorf("continuation settlement failure = %v, want the named %v", err, settleFailure)
-		}
-	case <-time.After(8 * time.Second):
-		t.Fatalf("the continuation round never reported its failed settlement")
-	}
-	if err := contTable.Claim(contReceipt.TaskID); err != nil {
-		t.Errorf("the continuation slot was not given back after the failed settlement: %v", err)
-	} else {
-		contTable.Abandon(contReceipt.TaskID)
-	}
-	contDelegation.setSettleErr(nil)
-	if err := contTable.Reenter(ctx, contReceipt.TaskID, "third round input"); err != nil {
-		t.Fatalf("re-enter after the settlement failure was fixed: %v", err)
-	}
-	c8Wait(t, func() bool { return contDelegation.terminalCount() >= 3 }, "the retried continuation round settlement")
-	rounds := contDelegation.roundsCopy()
-	if len(rounds) < 3 {
-		t.Fatalf("continuation rounds served = %d, want the first round, the failed round and the retried round", len(rounds))
-	}
-	lastRequest := rounds[len(rounds)-1].Request
-	if !strings.Contains(lastRequest, "second round input") || !strings.Contains(lastRequest, "third round input") {
-		t.Errorf("the retried round request = %q, want the owed input ahead of the handed input", lastRequest)
-	}
-	if contOpens.Load() == 0 || contOpens.Load() != contCloses.Load() {
-		t.Errorf("continuation rounds left ToolResources handles open: opened=%d closed=%d", contOpens.Load(), contCloses.Load())
 	}
 
 	failMCP.Store(false)

@@ -1,6 +1,7 @@
 package approval
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -32,11 +33,23 @@ func encodeSnapshot(requests []ApprovalRequest) ([]byte, error) {
 	return json.Marshal(approvalSnapshot{Requests: requests})
 }
 
-// decodeSnapshot parses one scope's explicit approval snapshot.
+// decodeSnapshot parses one scope's explicit approval snapshot and refuses a
+// payload that is not an object naming a non-null requests array.
 func decodeSnapshot(data []byte) ([]ApprovalRequest, error) {
-	var wire approvalSnapshot
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return nil, fmt.Errorf("approval: decode the approval snapshot: %w", err)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, fmt.Errorf("%w: decode the approval snapshot: %w", ErrApprovalSnapshotInvalid, err)
 	}
-	return wire.Requests, nil
+	raw, present := fields["requests"]
+	if !present {
+		return nil, fmt.Errorf("%w: the approval snapshot names no requests field", ErrApprovalSnapshotInvalid)
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, fmt.Errorf("%w: the approval snapshot requests field is null", ErrApprovalSnapshotInvalid)
+	}
+	var requests []ApprovalRequest
+	if err := json.Unmarshal(raw, &requests); err != nil {
+		return nil, fmt.Errorf("%w: decode the approval snapshot requests: %w", ErrApprovalSnapshotInvalid, err)
+	}
+	return requests, nil
 }

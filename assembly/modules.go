@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
@@ -20,9 +17,18 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/compress"
 	"github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
-
-	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
+
+// deliveryAccount is the narrow behavior face the composition root drives
+// outbound delivery obligations through.
+type deliveryAccount interface {
+	Deliver(ctx context.Context, obligation string, d plugin.DeliveryPayload) (int, string)
+	RunDueRetries(ctx context.Context, now time.Time) (int, error)
+	Obligations() []delivery.Obligation
+	HeldDeliveries() []delivery.HeldDelivery
+	Approve(ctx context.Context, obligation string) error
+	Refuse(ctx context.Context, obligation string) error
+}
 
 // moduleDelivery names the delivery module; the sibling constants name the other standard modules.
 const (
@@ -137,20 +143,7 @@ func mountSpecs(mounts []config.PluginMount) []plugin.MountSpec {
 
 // combineFlows joins a run-level flow with one agent flow into one pipeline.
 func combineFlows(base, extra *plugin.Flow) *plugin.Flow {
-	switch {
-	case base == nil:
-		return extra
-	case extra == nil:
-		return base
-	}
-	return &plugin.Flow{
-		Request:   plugin.ComposePre(base.Request, extra.Request),
-		Call:      plugin.ComposePre(base.Call, extra.Call),
-		Delivery:  plugin.ComposePre(base.Delivery, extra.Delivery),
-		Observe:   plugin.ComposePost(base.Observe, extra.Observe),
-		Consumers: append(append([]plugin.StatefulConsumer{}, base.Consumers...), extra.Consumers...),
-		Tools:     append(append([]trpctool.Tool{}, base.Tools...), extra.Tools...),
-	}
+	return plugin.CombineFlows(base, extra)
 }
 
 // scopedConsumer keys one agent-level consumer under a per-agent name so two
@@ -180,67 +173,6 @@ func (c *scopedConsumer) Restore(ctx context.Context, scope event.Address, data 
 	return c.inner.Restore(ctx, scope, data)
 }
 
-// rlMountParams finds the first enabled rl mount in the declaration.
-func rlMountParams(decl *config.Declaration) (map[string]any, bool) {
-	for _, mount := range decl.Plugins {
-		if strings.TrimSpace(mount.Name) == moduleRL && !mount.Disabled {
-			return mount.With, true
-		}
-	}
-	for _, spec := range decl.Agents {
-		for _, mount := range spec.Plugins {
-			if strings.TrimSpace(mount.Name) == moduleRL && !mount.Disabled {
-				return mount.With, true
-			}
-		}
-	}
-	return nil, false
-}
-
-// openTrajectoryCapture opens the one capture account shared by the RL module
-// and the loop capture adapter of a run.
-func openTrajectoryCapture(params map[string]any, workDir string, agent event.AgentID) (*rl.TrajectoryCapture, error) {
-	decoded, err := rl.DecodeModuleParams(params)
-	if err != nil {
-		return nil, err
-	}
-	dir := strings.TrimSpace(decoded.OutputDir)
-	if dir == "" && strings.TrimSpace(workDir) != "" {
-		dir = filepath.Join(workDir, "rl")
-	}
-	if dir == "" {
-		return nil, fmt.Errorf("%w: output_dir is required when no work directory is declared", rl.ErrModuleParams)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("%w: create %s: %v", rl.ErrModuleOpen, dir, err)
-	}
-	captureID := decoded.CaptureID
-	if captureID == "" {
-		if agent != "" {
-			captureID = "rl:" + string(agent)
-		} else {
-			captureID = "rl"
-		}
-	}
-	writer, err := rl.NewFileCaptureWriter(dir, 0)
-	if err != nil {
-		return nil, fmt.Errorf("%w: open the writer under %s: %v", rl.ErrModuleOpen, dir, err)
-	}
-	sink, err := rl.NewCaptureSink(captureID, rl.SinkConfig{
-		MaxRecordBytes: decoded.MaxRecordBytes,
-		MaxInFlight:    decoded.MaxInFlight,
-		MaxBytes:       decoded.MaxBytes,
-	}, writer)
-	if err != nil {
-		return nil, fmt.Errorf("%w: open the sink under %s: %v", rl.ErrModuleOpen, dir, err)
-	}
-	capture, err := rl.NewTrajectoryCaptureWithBudget(captureID, sink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: decoded.SwapDir})
-	if err != nil {
-		return nil, fmt.Errorf("%w: open the capture under %s: %v", rl.ErrModuleOpen, dir, err)
-	}
-	return capture, nil
-}
-
 // bindDeliveryFlow finds the delivery consumer among the built flows and binds
 // the composed flow as its delivery hook pipeline.
 func (r *Run) bindDeliveryFlow() {
@@ -252,8 +184,8 @@ func (r *Run) bindDeliveryFlow() {
 			continue
 		}
 		for _, consumer := range flow.Consumers {
-			if dc, ok := consumer.(*delivery.Consumer); ok {
-				r.deliveryConsumer = dc
+			if account, ok := consumer.(deliveryAccount); ok {
+				r.deliveryConsumer = account
 				_ = delivery.BindFlow(flow)
 				return
 			}

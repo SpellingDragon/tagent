@@ -54,8 +54,6 @@ func cloneAgentSpec(in AgentSpec) AgentSpec {
 	out.Plugins = clonePluginMounts(in.Plugins)
 	out.Files = cloneFileRefs(in.Files)
 	out.Memory.ReadNamespaces = cloneStrings(in.Memory.ReadNamespaces)
-	out.Meditation.ObservedNamespaces = cloneStrings(in.Meditation.ObservedNamespaces)
-	out.Meditation.DeliverTo = cloneStrings(in.Meditation.DeliverTo)
 	out.File.ReadRoots = cloneStrings(in.File.ReadRoots)
 	out.Temperature = cloneFloat64(in.Temperature)
 	out.ThinkingEnabled = cloneBool(in.ThinkingEnabled)

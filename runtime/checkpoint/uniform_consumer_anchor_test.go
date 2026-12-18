@@ -38,6 +38,7 @@ type matrixConsumer struct {
 	name        string
 	states      map[event.Address][]event.EventID
 	applied     map[event.Address][]event.EventID
+	skipFacts   map[event.EventID]bool
 	restores    []matrixRestore
 	snapshotFn  func(event.Address) ([]byte, error)
 	restoreErrs map[event.Address]error
@@ -49,6 +50,7 @@ func newMatrixConsumer(name string) *matrixConsumer {
 		name:        name,
 		states:      map[event.Address][]event.EventID{},
 		applied:     map[event.Address][]event.EventID{},
+		skipFacts:   map[event.EventID]bool{},
 		restoreErrs: map[event.Address]error{},
 		applyErrs:   map[event.Address]error{},
 	}
@@ -61,6 +63,9 @@ func (c *matrixConsumer) Apply(_ context.Context, scope event.Address, record pl
 	defer c.mu.Unlock()
 	if err := c.applyErrs[scope]; err != nil {
 		return err
+	}
+	if c.skipFacts[record.ID] {
+		return nil
 	}
 	c.states[scope] = append(c.states[scope], record.ID)
 	c.applied[scope] = append(c.applied[scope], record.ID)
@@ -151,6 +156,14 @@ func (c *matrixConsumer) setSnapshotFn(fn func(event.Address) ([]byte, error)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snapshotFn = fn
+}
+
+func (c *matrixConsumer) skipFact(ids ...event.EventID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range ids {
+		c.skipFacts[id] = true
+	}
 }
 
 func (c *matrixConsumer) setRestoreErr(scope event.Address, err error) {
@@ -471,11 +484,11 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 
 	c1 := writer.append(scopeC, "c-1", event.TypeExternalInput, `{"n":1}`)
 	c2 := writer.append(scopeC, "c-2", event.TypeAgentOutput, `{"n":2}`)
-	if err := yWriter.Apply(ctx, sessionC, checkpoint.CommittedFactOf(c1)); err != nil {
-		t.Fatalf("yWriter Apply(c-1) = %v", err)
-	}
-	if err := yWriter.Apply(ctx, sessionC, checkpoint.CommittedFactOf(c2)); err != nil {
-		t.Fatalf("yWriter Apply(c-2) = %v", err)
+	xWriter.skipFact(c1.Header.ID, c2.Header.ID)
+	for _, rec := range []durable.FactRecord{c1, c2} {
+		if err := restorer.ApplyFact(ctx, scopeC, checkpoint.CommittedFactOf(rec)); err != nil {
+			t.Fatalf("restorer ApplyFact(%s) = %v", rec.Header.ID, err)
+		}
 	}
 	cpC, err := restorer.CheckpointScope(ctx, scopeC)
 	if err != nil {
@@ -622,9 +635,15 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 	}
 
 	blankX := newMatrixConsumer("x-consumer")
+	blankX.skipFact(c1.Header.ID, c2.Header.ID, c3.Header.ID)
 	rewriter := checkpoint.NewConsumer(store)
 	if err := rewriter.Register(blankX); err != nil {
 		t.Fatalf("rewriter.Register(x-consumer) = %v", err)
+	}
+	for _, rec := range []durable.FactRecord{c1, c2, c3} {
+		if err := rewriter.ApplyFact(ctx, scopeC, checkpoint.CommittedFactOf(rec)); err != nil {
+			t.Fatalf("rewriter ApplyFact(%s) = %v", rec.Header.ID, err)
+		}
 	}
 	beforeC := len(checkpointRecordsOf(t, store, scopeC))
 	cpC2, err := rewriter.CheckpointScope(ctx, scopeC)

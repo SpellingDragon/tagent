@@ -176,3 +176,54 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 	}
 	_ = durable.Framework()
 }
+
+func TestApprovalHoldMetaConstantsMatchDelegationProtocol(t *testing.T) {
+	pairs := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"MetaHoldRequested", approval.MetaHoldRequested, "tagent.approval.hold_requested"},
+		{"MetaHoldReason", approval.MetaHoldReason, "tagent.approval.hold_reason"},
+		{"MetaHoldRule", approval.MetaHoldRule, "tagent.approval.hold_rule"},
+		{"MetaHoldRisk", approval.MetaHoldRisk, "tagent.approval.hold_risk"},
+	}
+	for _, pair := range pairs {
+		if pair.got != pair.want {
+			t.Errorf("%s = %q, want %q", pair.name, pair.got, pair.want)
+		}
+	}
+}
+
+func TestApprovalFrameworkRequestStaysInFrameworkScope(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	now := time.Unix(9000, 0)
+	mgr := approval.NewApprovalManager("", time.Hour,
+		approval.WithApprovalStore(store),
+		approval.WithApprovalClock(func() time.Time { return now }),
+	)
+	args := []byte(`{"global":1}`)
+	req, err := mgr.Request(ctx, "approval-framework", "global_tool", args, "high", "rule-global", "framework review")
+	if err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	if req.Address.IsZero() == false || req.ID != "approval-framework" {
+		t.Fatalf("framework request = %+v, want zero address and id approval-framework", req)
+	}
+	frameworkRecords, err := store.Scan(ctx, durable.ScanQuery{Scope: durable.Framework(), Types: []string{approval.ApprovalRecordType}})
+	if err != nil || len(frameworkRecords) != 1 {
+		t.Fatalf("framework scope scan = (%d records, %v), want 1", len(frameworkRecords), err)
+	}
+	snap, err := mgr.Snapshot(ctx, event.Address{})
+	if err != nil {
+		t.Fatalf("framework Snapshot: %v", err)
+	}
+	restored := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	if err := restored.Restore(ctx, event.Address{}, snap); err != nil {
+		t.Fatalf("framework Restore: %v", err)
+	}
+	if got := restored.Lookup("global_tool", approval.ArgsDigest(args)); got == nil || got.ID != "approval-framework" {
+		t.Fatalf("restored framework lookup = %+v, want approval-framework", got)
+	}
+}

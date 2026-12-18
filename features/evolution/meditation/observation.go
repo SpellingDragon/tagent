@@ -182,13 +182,13 @@ type ObservationScanRequest struct {
 	FactLimit int
 }
 
-// windowStart encodes a strictly-after watermark onto the inclusive lower bound
-// of the read face.
+// windowStart encodes a watermark onto the inclusive millisecond lower bound of
+// the read face; observe filters timestamps strictly after Watermark.
 func windowStart(since time.Time) int64 {
 	if since.IsZero() {
 		return 0
 	}
-	return since.UnixMilli() + 1
+	return since.UnixMilli()
 }
 
 // partitionOf reads the partition a hydrated fact was filed under, falling back
@@ -269,6 +269,9 @@ func observe(ctx context.Context, scope ReflectionScope, facts ObservedFacts, re
 		}
 		fact, ok := hydrate(ref)
 		if !ok {
+			continue
+		}
+		if !scan.Watermark.IsZero() && !fact.Timestamp.After(scan.Watermark) {
 			continue
 		}
 		if !negativeFeedback(fact) {

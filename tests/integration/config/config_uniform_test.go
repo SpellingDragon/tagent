@@ -41,8 +41,8 @@ func TestHostDocumentStrictDecodeAndPluginMounts(t *testing.T) {
 		"    with:\n" +
 		"      ttl: 5m\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: journal, root: " + filepath.Join(root, "data") + " }\n"
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
 	path := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -72,8 +72,8 @@ func TestHostDocumentStrictDecodeAndPluginMounts(t *testing.T) {
 		"providers:\n" +
 		"  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"agents:\n" +
-		"  user: {}\n" +
-		"storage: { type: journal, root: " + filepath.Join(root, "legacy-data") + " }\n" +
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "legacy-data") + " }\n" +
 		"reload: { enabled: true }\n"
 	legacyPath := filepath.Join(root, "legacy.yaml")
 	if err := os.WriteFile(legacyPath, []byte(legacy), 0o644); err != nil {
