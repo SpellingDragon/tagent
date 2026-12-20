@@ -25,16 +25,15 @@ cd examples/wechat-bot
 
 | Agent | 角色 | 工具面 |
 |---|---|---|
-| `tagent` | 入口主 Agent：接收消息、编排委派、直接回复 | `{kind: agent}` 委派（`knowledge`/`recall`/`plan`/`action`）+ `send` |
-| `knowledge` | 知识获取与检索 | `skill_search`、`skill_load`、`read_file`、`mcp_call`、`mcp_discover` |
+| `tagent` | 入口主 Agent：接收消息、编排委派、自动投递回复 | `{agent: <id>}` 委派（`knowledge`/`recall`/`plan`/`action`） |
+| `knowledge` | 知识获取与检索 | `skill_search`、`skill_load`、`read_file`、`mcp_discover` |
 | `recall` | 跨会话记忆召回 | `recall_query`、`recall_get`、`recall_recent`、`recall_trace` |
-| `action` | 文件与命令执行 | 文件工具集、`exec`、`mcp_call`、`mcp_discover` |
+| `action` | 文件与命令执行 | 文件工具集、`exec`、`mcp_call` |
 | `plan` | 计划拆解与规格管理 | `spec` + 文件工具集 |
-| `meditator` | 可选跨域反思代理（默认注释） | `send`、文件工具集、`exec`、`recall_*` |
 
 ## 治理审批与消息链路
 
-1. **入站审批与去重**：消息先经 `approvalGateway.Resolve` 识别审批指令（`approve/reject <digest>`，仅 `app.wechat.approvers` 白名单生效，也支持零服务器 CLI `./wechat-bot approve <digest>`），再按消息去重键受理。
+1. **入站审批与去重**：顶层 `plugins:` 挂载 `approval` 后，宿主经 `host.Approvals()` 暴露唯一受围栏审批账本，应用侧通过 `gateway.BindManager(host.Approvals())` 绑定（不再读取已退场的 `app.wechat.approval_*` 双轨键，也不自建第二份 `ApprovalManager`）。审批单落盘后由守护进程在线实时推送给 `app.wechat.approvers` 白名单审批人，消息先经 `approvalGateway.Resolve` 识别审批指令（`approve/reject <digest>`，统一收敛至在线微信白名单通道），再按消息去重键受理。
 2. **入站分类与落盘**：媒体附件与超长文本经 `wechat_files.go` 流式落盘到 `workspace_dir`，随后按显式会址加锁驱动 `host.Invoke`。
 3. **出站交付**：未投递的 assistant 正文经 `deliverTurn` 分段发送，文件候选经安全检查后投递（拒绝发送可执行文件）。
 
@@ -44,7 +43,7 @@ cd examples/wechat-bot
 
 | 路径 | 说明 |
 |---|---|
-| `main.go` | 宿主启动：加载应用配置 → 审批 CLI / 通道准备 → `assembly.Boot` → 绑定微信运行循环 |
+| `main.go` | 宿主启动：加载应用配置 → 通道准备 → `assembly.Boot` → `gateway.BindManager(host.Approvals())` → 绑定微信运行循环 |
 | `wechat.go` | 宿主运行态：消息受理、会址串行化、`assembly.MessageSender` 投递实现 |
 | `wechat_files.go` / `wechat_approval.go` / `wechat_notice.go` | 附件/长文本落盘、审批网关、重启恢复通知 |
 | `tagent.yaml` / `tagent.rl.yaml` | 主配置文件与 RL 采集参数基线（均遵循 strict schema） |

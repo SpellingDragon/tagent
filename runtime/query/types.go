@@ -110,20 +110,10 @@ type ObjectRef struct {
 	// attention names an attention object in the typed form its owner already
 	// answers in: the kind it was asked under, the target it was put to, the
 	// lineage it came from and the validity it was filed under. It is empty for
-	// another kind and is read through AttentionQuestion, so an attention
-	// reference carries the whole question its owner answered as one value
-	// instead of growing the reference vocabulary one field per dimension.
+	// another kind, so an attention reference carries the whole question its
+	// owner answered as one value instead of growing the reference vocabulary
+	// one field per dimension.
 	attention task.AttentionQuestion
-}
-
-// AttentionQuestion answers the attention object this reference names: the
-// question exactly as the owner that holds it answers it, so a reader telling
-// one attention object from another reads the kind it was asked under, the
-// target it was put to and the lineage it came from, and never the identity of
-// another kind's object. A reference that names no attention object answers the
-// zero question.
-func (r ObjectRef) AttentionQuestion() task.AttentionQuestion {
-	return r.attention
 }
 
 // Cursor is the opaque continuation token of one bounded, paged read.

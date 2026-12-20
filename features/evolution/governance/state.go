@@ -3,8 +3,6 @@ package governance
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,8 +62,10 @@ type stateWire struct {
 // Consumer is the standard stateful consumer of the governance module: per-scope
 // budget windows and governance audit records, snapshotted as explicit JSON.
 type Consumer struct {
-	budgetCfg *BudgetConfig
-	clock     func() time.Time
+	budgetCfg   *BudgetConfig
+	rules       RiskRules
+	defaultRisk RiskLevel
+	clock       func() time.Time
 
 	mu     sync.Mutex
 	scopes map[event.Address]*scopeState
@@ -108,18 +108,42 @@ func (c *Consumer) stateForLocked(scope event.Address) *scopeState {
 	return state
 }
 
-func (c *Consumer) admit(scope event.Address, level RiskLevel) error {
-	if c == nil || c.budgetCfg == nil {
+func (c *Consumer) canAdmit(scope event.Address, level RiskLevel) error {
+	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
 		return nil
 	}
 	c.mu.Lock()
-	state := c.stateForLocked(scope)
-	budget := state.budget
+	state := c.scopes[scope]
+	var budget *BudgetManager
+	if state != nil {
+		budget = state.budget
+	}
 	c.mu.Unlock()
 	if budget == nil {
 		return nil
 	}
-	return budget.Admit(level)
+	return budget.Check(level)
+}
+
+func (c *Consumer) chargeBudget(scope event.Address, factID string, level RiskLevel) {
+	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
+		return
+	}
+	c.mu.Lock()
+	state := c.stateForLocked(scope)
+	if factID != "" {
+		if state.seen[factID] {
+			c.mu.Unlock()
+			return
+		}
+		state.seen[factID] = true
+	}
+	budget := state.budget
+	c.mu.Unlock()
+	if budget == nil {
+		return
+	}
+	_ = budget.Admit(level)
 }
 
 func (c *Consumer) budgetUsage(scope event.Address, level RiskLevel) int64 {
@@ -192,29 +216,70 @@ func (c *Consumer) diagnosticsCounts() (scopes int, audits int, budgetEnabled bo
 	return scopes, audits, c.budgetCfg != nil
 }
 
-// Apply folds one committed governance fact into the scope audit list.
+// Apply folds committed governance audits and deducts window budget on committed action commands.
 func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin.CommittedFact) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c == nil || record.Type != event.TypeGovernance {
+	if c == nil {
 		return nil
 	}
-	c.observe(scope, record)
+	switch record.Type {
+	case event.TypeGovernance:
+		c.observe(scope, record)
+	case event.TypeActionCommand:
+		if level, ok := c.levelForCommand(record); ok {
+			c.chargeBudget(scope, string(record.ID), level)
+		}
+	}
 	return nil
+}
+
+func (c *Consumer) levelForCommand(record plugin.CommittedFact) (RiskLevel, bool) {
+	rawLevel := record.Meta["governance.level"]
+	if rawLevel == "" {
+		rawLevel = record.Meta["level"]
+	}
+	if level, ok := parseStrictRiskLevel(rawLevel); ok {
+		return level, true
+	}
+	tool := record.Meta["tool"]
+	if tool == "" {
+		tool = record.Meta["governance.tool"]
+	}
+	if tool == "" {
+		return "", false
+	}
+	if rule, matched := c.rules.match(tool); matched {
+		return rule.Level, true
+	}
+	if c.defaultRisk.Rank() != 0 {
+		return c.defaultRisk, true
+	}
+	return "", false
 }
 
 func (c *Consumer) observe(scope event.Address, record plugin.CommittedFact) {
 	if record.Type != event.TypeGovernance {
 		return
 	}
-	level := parseRiskLevelValue(record.Meta["level"])
+	rawLevel := record.Meta["level"]
+	if rawLevel == "" {
+		rawLevel = record.Meta["governance.level"]
+	}
+	level := parseRiskLevelValue(rawLevel)
 	subtype := record.Meta[MetaKeySubtype]
 	if subtype == "" {
-		subtype = record.Meta["governance.verdict"]
-	}
-	if subtype == "" {
-		subtype = SubtypeAudit
+		switch record.Meta["governance.verdict"] {
+		case string(plugin.VerdictHold):
+			subtype = SubtypeApproval
+		case string(plugin.VerdictDeny):
+			subtype = SubtypeDenial
+		case string(plugin.VerdictAllow):
+			subtype = SubtypeAudit
+		default:
+			subtype = SubtypeAudit
+		}
 	}
 	tool := record.Meta["tool"]
 	if tool == "" {
@@ -373,9 +438,4 @@ func parseStrictRiskLevel(s string) (RiskLevel, bool) {
 		return "", false
 	}
 	return level, true
-}
-
-func argsDigest(args []byte) string {
-	sum := sha256.Sum256(args)
-	return hex.EncodeToString(sum[:])
 }

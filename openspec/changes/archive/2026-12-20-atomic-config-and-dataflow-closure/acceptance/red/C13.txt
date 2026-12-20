@@ -1,0 +1,65 @@
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/resources/prompts	0.311s [no tests to run]
+=== RUN   TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig
+=== RUN   TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig/meditation_delivers_authorized_output_then_discharges
+    c13_closure_anchor_test.go:84: meditation.md still contains stale ticker/send guidance:
+        本轮是一次**事件驱动的反思**：没有定时器（ticker），不按固定周期唤醒，也不靠时钟触发。
+        外部事件把反思状态机充到激活阈值才点火；激活本身只是注入一条既有的 `external_input`，
+        携带规则、积累窗口与来源。事实触发反思，时钟不触发反思——这是本机制的第一条前提。
+        
+        ## 输入（每次点火固定注入）
+        
+        - `[reflection]` 段：本次注入时刻与上次已消费反思的时刻，二者界定本轮唯一窗口。
+        - 自查摘要（digest）：判据窗口、逐分区计数、负反馈优先段，均带 `[事件键]`，作为回查锚点。
+        - `observed material`：本 agent 分区近期事实的真实正文，有界且只读。
+        
+        ## 怎么读
+        
+        - 先判断这个窗口里是否存在值得业务方改变做法的结论；没有就留空、不调工具，绝不硬造。
+        - 结论只从 digest 与 `observed material` 出发；缺上下文再按事件键用 `recall` 回查。
+        - 负反馈（失败／被拒／负面判定）优先：先归因，再决定是否沉淀为教训。
+        - 一次只处理一个窗口，上一轮已写过的内容不再重复。
+        
+        ## 怎么写
+        
+        - 结论写成简短中文段落，控制在三条以内，每条一句结论配一句依据。
+        - 回流走框架提供的 `send` 跨会话通道，投到目标会话；可投目标面由部署侧配置圈定，越界目标会被框架门控拒收。
+        - 不写寒暄、标题、时间戳，也不写「我观察到……」这类过程自述；涉及人或聊天只用摘要里的标识，不编造姓名、语气与情节。
+        - 没有值得回流的结论时不产出正文、不调用工具；框架不会替你补一次投递。
+        
+        ## 边界
+        
+        - 观察分区只读：业务分区的事实链与其会话状态都不由本轮改写；整理产物只落本 agent 自己的链与工作区。
+        - 整理面是既有工具面：`recall` 回查、`file` 读写、`exec` 受既有安全门约束；越权参数会被门控拒收，没有反思专属放行。
+        - 影响他人只经 `send` 跨会话通道，不直写他会话链；无结论可回流时保持静默。
+=== RUN   TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig/rl_generation_isolation_orphan_cleanup_and_sampled_config
+    c13_closure_anchor_test.go:355: gen1 OutputDir = "/var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolatio69175514/001/rl-gen", want gen-000001
+=== RUN   TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig/telemetry_extracts_tool_name_from_nested_message
+    c13_closure_anchor_test.go:518: telemetry action_command logs missing tool names (got1=false got2=false): [debug: tagent: tool call fact=act-1 tool= payload=role=tool content=2B calls=0 debug: tagent: tool call fact=act-2 tool= payload=role=assistant content=empty calls=1]
+--- FAIL: TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig (0.03s)
+    --- FAIL: TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig/meditation_delivers_authorized_output_then_discharges (0.00s)
+    --- FAIL: TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig/rl_generation_isolation_orphan_cleanup_and_sampled_config (0.03s)
+    --- FAIL: TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig/telemetry_extracts_tool_name_from_nested_message (0.00s)
+=== RUN   TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint
+=== RUN   TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint/meditation_failed_inject_retains_energy_and_retries
+    c13_closure_anchor_test.go:649: discharge persisted after failed InjectReflection: {ID:fact-1 Scope:session(tagent/reflection) Seq:1 Timestamp:2026-12-20 09:10:40.18473925 +0000 UTC Type:meditation.discharge PayloadSHA256:fd57e57ef7c01b2925a34d8c8da6687ead6daff5bc63575fc7f139c7094286b2 BodyLen:776 Summary: Meta:map[activation.charges:1 activation.rule:quiet-window activation.source:ext-c13-retry-1 activation.source_lineage:user activation.window_end:2026-12-20T09:10:40.18473925Z activation.window_start:2026-12-20T09:10:40.135676Z delivery.silent:1 meditation.watermark:2026-12-20T09:10:40.18473925Z partition_id:144 trigger_source:meditation] CausationID: CorrelationID:}
+=== RUN   TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint/rl_single_dir_writer_refuses_unsealed_residue
+=== RUN   TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint/telemetry_rejects_removed_endpoint_param
+    c13_closure_anchor_test.go:708: telemetry Build with endpoint = <nil>, want ErrInvalidParams with unknown key "endpoint"
+--- FAIL: TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint (0.10s)
+    --- FAIL: TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint/meditation_failed_inject_retains_energy_and_retries (0.09s)
+    --- PASS: TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint/rl_single_dir_writer_refuses_unsealed_residue (0.00s)
+    --- FAIL: TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint/telemetry_rejects_removed_endpoint_param (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/features/evolution/meditation	0.621s
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/features/rl	0.727s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/features/telemetry	0.245s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/tool/subagent	0.973s [no tests to run]
+FAIL

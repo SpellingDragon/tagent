@@ -88,16 +88,16 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 		{
 			name:     "unknown tool reference key",
 			file:     "org.yaml",
-			body:     "refs:\n  - name: remote\n    extra: 1\n",
-			field:    "refs[0].extra",
+			body:     "agents:\n  - id: main\n    tools:\n      - name: remote\n        extra: 1\n",
+			field:    "agents[0].tools[0].extra",
 			reason:   "unknown field",
-			wantLine: 3,
+			wantLine: 5,
 		},
 		{
-			name:     "unknown file reference key",
+			name:     "unknown prompt key",
 			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    files:\n      - path: prompt.md\n        mode: 1\n",
-			field:    "agents[0].files[0].mode",
+			body:     "agents:\n  - id: main\n    system_prompt:\n      files: [prompt.md]\n      mode: 1\n",
+			field:    "agents[0].system_prompt.mode",
 			reason:   "unknown field",
 			wantLine: 5,
 		},
@@ -112,10 +112,10 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 		{
 			name:     "duplicate parameter key",
 			file:     "org.yaml",
-			body:     "refs:\n  - name: remote\n    params:\n      token: a\n      token: b\n",
-			field:    "refs[0].params.token",
+			body:     "agents:\n  - id: main\n    tools:\n      - name: remote\n        params:\n          token: a\n          token: b\n",
+			field:    "agents[0].tools[0].params.token",
 			reason:   "duplicate field",
-			wantLine: 5,
+			wantLine: 7,
 		},
 		{
 			name:     "root is a sequence",
@@ -125,11 +125,11 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 			wantLine: 1,
 		},
 		{
-			name:     "agents is a mapping",
+			name:     "agents is a scalar",
 			file:     "org.yaml",
-			body:     "agents: {}\n",
+			body:     "agents: 3\n",
 			field:    "agents",
-			reason:   "expected a sequence",
+			reason:   "expected a mapping or sequence",
 			wantLine: 1,
 		},
 		{
@@ -167,24 +167,24 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 		{
 			name:     "tool reference name is missing",
 			file:     "org.yaml",
-			body:     "refs:\n  - endpoint: http://example\n",
-			field:    "refs[0].name",
-			reason:   "required field missing",
-			wantLine: 2,
-		},
-		{
-			name:     "file reference path is missing",
-			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    files:\n      - kind: prompt\n",
-			field:    "agents[0].files[0].path",
+			body:     "agents:\n  - id: main\n    tools:\n      - params: {}\n",
+			field:    "agents[0].tools[0].name",
 			reason:   "required field missing",
 			wantLine: 4,
 		},
 		{
-			name:     "file kind is outside the declared set",
+			name:     "system prompt files is not a sequence",
 			file:     "org.yaml",
-			body:     "agents:\n  - id: main\n    files:\n      - path: prompt.md\n        kind: binary\n",
-			field:    "agents[0].files[0].kind",
+			body:     "agents:\n  - id: main\n    system_prompt:\n      files: prompt.md\n",
+			field:    "agents[0].system_prompt.files",
+			reason:   "expected a sequence",
+			wantLine: 4,
+		},
+		{
+			name:     "tool kind is outside the declared set",
+			file:     "org.yaml",
+			body:     "agents:\n  - id: main\n    tools:\n      - name: read_file\n        kind: binary\n",
+			field:    "agents[0].tools[0].kind",
 			reason:   "unknown kind \"binary\"",
 			wantLine: 5,
 		},
@@ -247,10 +247,10 @@ func TestStrictDecodeRefusesEveryUndeclaredShape(t *testing.T) {
 		{
 			name:     "reference parameter value is not a string",
 			file:     "org.yaml",
-			body:     "refs:\n  - name: remote\n    params:\n      mode: 1\n",
-			field:    "refs[0].params.mode",
+			body:     "agents:\n  - id: main\n    tools:\n      - name: remote\n        params:\n          mode: 1\n",
+			field:    "agents[0].tools[0].params.mode",
 			reason:   "expected a string",
-			wantLine: 4,
+			wantLine: 6,
 		},
 		{
 			name:   "unsupported source extension",
@@ -542,7 +542,7 @@ func TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("decodeConfigFile(%q) = %v, want the zero declaration", tc.body, err)
 			}
-			if decl.Entry != "" || decl.Agents != nil || decl.Refs != nil || decl.Raw != nil {
+			if decl.Entry != "" || decl.Agents != nil || decl.Plugins != nil || decl.Raw != nil {
 				t.Fatalf("decodeConfigFile(%q) = %+v, want the zero declaration with no raw document", tc.body, decl)
 			}
 		})

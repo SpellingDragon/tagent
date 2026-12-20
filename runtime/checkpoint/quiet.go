@@ -16,6 +16,8 @@ import (
 	"io"
 	"reflect"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -72,40 +74,70 @@ type checkpointEnvelope struct {
 }
 
 // Consumer coordinates registered stateful consumers over one scoped fact store:
-// per-(consumer, scope) watermarks, checkpoint snapshot writes, scope restores,
-// and the asynchronous session checkpoint filer.
+// per-(consumer, scope) watermarks, fenced fact commits, salted checkpoint
+// snapshot writes, automatic history rotation, and scope restores.
 type Consumer struct {
 	store durable.FactStore
 
-	mu        sync.Mutex
-	consumers []plugin.StatefulConsumer
-	byName    map[string]plugin.StatefulConsumer
-	marks     map[markKey]WaterMark
-	fence     *scopeFence
+	mu              sync.Mutex
+	consumers       []plugin.StatefulConsumer
+	byName          map[string]plugin.StatefulConsumer
+	marks           map[markKey]WaterMark
+	fence           *scopeFence
+	rotateThreshold int64
+	dirtyScopes     map[durable.Scope]struct{}
+	gens            map[durable.Scope]uint64
+	maxSeq          map[durable.Scope]int64
+	seeded          map[durable.Scope]bool
+	rotatedFloor    map[durable.Scope]int64
+}
 
-	stateMu      sync.Mutex
-	filerStarted bool
-	filerStopped bool
-	cpDue        chan struct{}
-	cpPending    map[event.Address]struct{}
-	cpStop       chan struct{}
-	cpStopOnce   sync.Once
-	cpDone       chan struct{}
-	cpDoneOnce   sync.Once
+// DefaultRotateThreshold is the default active frame span before CheckpointScope rotates old frames to history.
+const DefaultRotateThreshold int64 = 512
+
+// ConsumerOption configures a checkpoint coordinator during construction.
+type ConsumerOption func(*Consumer)
+
+// WithRotateThreshold configures the active frame span that triggers history rotation.
+func WithRotateThreshold(frames int64) ConsumerOption {
+	return func(c *Consumer) {
+		if c != nil && frames > 0 {
+			c.rotateThreshold = frames
+		}
+	}
+}
+
+// FactCommitterFunc commits one durable fact record and returns its assigned header and freshness.
+type FactCommitterFunc = func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error)
+
+// FactCommitterBinder receives the coordinator commit entry during consumer registration.
+type FactCommitterBinder interface {
+	BindFactCommitter(FactCommitterFunc)
 }
 
 // NewConsumer constructs a checkpoint coordinator over store.
-func NewConsumer(store durable.FactStore) *Consumer {
-	return &Consumer{
-		store:     store,
-		byName:    map[string]plugin.StatefulConsumer{},
-		marks:     map[markKey]WaterMark{},
-		fence:     newScopeFence(),
-		cpDue:     make(chan struct{}, 1),
-		cpPending: map[event.Address]struct{}{},
-		cpStop:    make(chan struct{}),
-		cpDone:    make(chan struct{}),
+func NewConsumer(store durable.FactStore, opts ...ConsumerOption) *Consumer {
+	c := &Consumer{
+		store:           store,
+		byName:          map[string]plugin.StatefulConsumer{},
+		marks:           map[markKey]WaterMark{},
+		fence:           newScopeFence(),
+		rotateThreshold: DefaultRotateThreshold,
+		dirtyScopes:     map[durable.Scope]struct{}{},
+		gens:            map[durable.Scope]uint64{},
+		maxSeq:          map[durable.Scope]int64{},
+		seeded:          map[durable.Scope]bool{},
+		rotatedFloor:    map[durable.Scope]int64{},
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	if c.rotateThreshold <= 0 {
+		c.rotateThreshold = DefaultRotateThreshold
+	}
+	return c
 }
 
 // lockScope acquires the scope fence and answers its unlock function.
@@ -147,15 +179,19 @@ func (c *Consumer) Register(consumer plugin.StatefulConsumer) error {
 		return fmt.Errorf("%w: consumer name is empty", ErrInvalidConsumer)
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.byName == nil {
 		c.byName = map[string]plugin.StatefulConsumer{}
 	}
 	if _, exists := c.byName[name]; exists {
+		c.mu.Unlock()
 		return fmt.Errorf("%w: %q", ErrDuplicateConsumer, name)
 	}
 	c.consumers = append(c.consumers, consumer)
 	c.byName[name] = consumer
+	c.mu.Unlock()
+	if binder, ok := consumer.(FactCommitterBinder); ok {
+		binder.BindFactCommitter(c.CommitFact)
+	}
 	return nil
 }
 
@@ -180,11 +216,259 @@ func (c *Consumer) Watermark(consumerName string, scope durable.Scope) (WaterMar
 	return mark, ok
 }
 
+// DirtyScopes answers the scopes modified since their last checkpoint in stable order.
+func (c *Consumer) DirtyScopes() []durable.Scope {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if len(c.dirtyScopes) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	scopes := make([]durable.Scope, 0, len(c.dirtyScopes))
+	for scope := range c.dirtyScopes {
+		scopes = append(scopes, scope)
+	}
+	c.mu.Unlock()
+	sortScopes(scopes)
+	return scopes
+}
+
+// noteDirtyLocked marks scope as awaiting a checkpoint.
+func (c *Consumer) noteDirtyLocked(scope durable.Scope) {
+	if c.dirtyScopes == nil {
+		c.dirtyScopes = map[durable.Scope]struct{}{}
+	}
+	c.dirtyScopes[scope] = struct{}{}
+}
+
+// noteMaxSeqLocked raises the tracked high-water sequence of scope.
+func (c *Consumer) noteMaxSeqLocked(scope durable.Scope, seq int64) {
+	if c.maxSeq == nil {
+		c.maxSeq = map[durable.Scope]int64{}
+	}
+	if seq > c.maxSeq[scope] {
+		c.maxSeq[scope] = seq
+	}
+}
+
+// noteGenLocked raises the tracked checkpoint generation salt of scope.
+func (c *Consumer) noteGenLocked(scope durable.Scope, gen uint64) {
+	if c.gens == nil {
+		c.gens = map[durable.Scope]uint64{}
+	}
+	if gen > c.gens[scope] {
+		c.gens[scope] = gen
+	}
+}
+
+// noteRotatedFloorLocked raises the tracked rotation floor of scope.
+func (c *Consumer) noteRotatedFloorLocked(scope durable.Scope, floor int64) {
+	if floor <= 0 {
+		return
+	}
+	if c.rotatedFloor == nil {
+		c.rotatedFloor = map[durable.Scope]int64{}
+	}
+	if floor > c.rotatedFloor[scope] {
+		c.rotatedFloor[scope] = floor
+	}
+}
+
+// scanScopeHeadersForBoot prefers active.log headers and falls back to full scan when no checkpoint is present.
+func (c *Consumer) scanScopeHeadersForBoot(ctx context.Context, scope durable.Scope) ([]durable.FactRecord, bool, error) {
+	if activeScanner, ok := c.store.(ledger.ActiveHeaderScanner); ok {
+		activeHeaders, err := activeScanner.ScanActiveHeaders(ctx, scope)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, rec := range activeHeaders {
+			if rec.Header.Type == event.TypeCheckpoint {
+				return activeHeaders, true, nil
+			}
+		}
+	}
+	headers, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	return headers, false, nil
+}
+
+// minFrameSeq answers the lowest positive sequence present in headers.
+func minFrameSeq(headers []durable.FactRecord) int64 {
+	var minSeq int64
+	for _, rec := range headers {
+		if rec.Header.Seq <= 0 {
+			continue
+		}
+		if minSeq == 0 || rec.Header.Seq < minSeq {
+			minSeq = rec.Header.Seq
+		}
+	}
+	return minSeq
+}
+
+// seedScopeWaterLocked initializes sequence, generation, and rotation floor state from stored headers once per scope.
+func (c *Consumer) seedScopeWaterLocked(ctx context.Context, scope durable.Scope) error {
+	c.mu.Lock()
+	alreadySeeded := c.seeded != nil && c.seeded[scope]
+	c.mu.Unlock()
+	if alreadySeeded {
+		return nil
+	}
+	headers, _, err := c.scanScopeHeadersForBoot(ctx, scope)
+	if err != nil {
+		return fmt.Errorf("checkpoint: scan scope %s headers: %w", scope, err)
+	}
+	var maxSeenSeq int64
+	var maxSeenGen uint64
+	for _, rec := range headers {
+		if rec.Header.Seq > maxSeenSeq {
+			maxSeenSeq = rec.Header.Seq
+		}
+		if rec.Header.Type == event.TypeCheckpoint {
+			if gen := parseCheckpointGeneration(rec.Header.ID); gen > maxSeenGen {
+				maxSeenGen = gen
+			}
+		}
+	}
+	floor := minFrameSeq(headers)
+	c.mu.Lock()
+	c.noteMaxSeqLocked(scope, maxSeenSeq)
+	c.noteGenLocked(scope, maxSeenGen)
+	c.noteRotatedFloorLocked(scope, floor)
+	if c.seeded == nil {
+		c.seeded = map[durable.Scope]bool{}
+	}
+	c.seeded[scope] = true
+	c.mu.Unlock()
+	return nil
+}
+
+// applyFactLocked delivers one business fact to registered consumers under the scope fence.
+func (c *Consumer) applyFactLocked(ctx context.Context, scope durable.Scope, addr event.Address, record plugin.CommittedFact) (bool, error) {
+	if record.Type == event.TypeCheckpoint {
+		return false, nil
+	}
+	c.mu.Lock()
+	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
+	c.noteMaxSeqLocked(scope, record.Seq)
+	c.mu.Unlock()
+	advanced := false
+	for _, consumer := range consumers {
+		name := consumer.Name()
+		c.mu.Lock()
+		prior, seen := c.marks[markKey{consumer: name, scope: scope}]
+		c.mu.Unlock()
+		if seen && record.Seq > 0 && record.Seq <= prior.Seq {
+			continue
+		}
+		if err := consumer.Apply(ctx, addr, record); err != nil {
+			return advanced, fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.ID, name, scope, err)
+		}
+		c.mu.Lock()
+		if c.marks == nil {
+			c.marks = map[markKey]WaterMark{}
+		}
+		c.marks[markKey{consumer: name, scope: scope}] = WaterMark{Seq: record.Seq, EventID: record.ID}
+		c.noteDirtyLocked(scope)
+		c.mu.Unlock()
+		advanced = true
+	}
+	return advanced, nil
+}
+
+// CommitFact appends one fact through AppendCommitted and folds it into registered consumers under the scope fence.
+func (c *Consumer) CommitFact(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
+	if c == nil || c.store == nil {
+		return durable.CommittedFact{}, ErrNoStore
+	}
+	if err := ctx.Err(); err != nil {
+		return durable.CommittedFact{}, err
+	}
+	scope := record.Header.Scope
+	if err := scope.Validate(); err != nil {
+		return durable.CommittedFact{}, err
+	}
+	addr, err := AddressOfScope(scope)
+	if err != nil {
+		return durable.CommittedFact{}, err
+	}
+	unlock := c.lockScope(scope)
+	defer unlock()
+	results, err := ledger.AppendCommitted(ctx, c.store, record)
+	if err != nil {
+		return durable.CommittedFact{}, err
+	}
+	if len(results) != 1 {
+		return durable.CommittedFact{}, fmt.Errorf("%w: append returned %d facts, want 1", ErrCorruptCheckpoint, len(results))
+	}
+	item := results[0]
+	c.mu.Lock()
+	c.noteMaxSeqLocked(scope, item.Header.Seq)
+	if item.Fresh && item.Header.Type != event.TypeCheckpoint {
+		c.noteDirtyLocked(scope)
+	}
+	c.mu.Unlock()
+	if item.Header.Type == event.TypeCheckpoint {
+		return item, nil
+	}
+	fullRecord := record
+	fullRecord.Header = item.Header
+	if _, err := c.applyFactLocked(ctx, scope, addr, CommittedFactOf(fullRecord)); err != nil {
+		return item, err
+	}
+	if item.Fresh {
+		if err := c.maybeAutoCheckpointLocked(ctx, scope, addr); err != nil {
+			return item, err
+		}
+	}
+	return item, nil
+}
+
+// maybeAutoCheckpointLocked snapshots and rotates scope once the confirmed cut passes rotateThreshold.
+func (c *Consumer) maybeAutoCheckpointLocked(ctx context.Context, scope durable.Scope, addr event.Address) error {
+	c.mu.Lock()
+	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
+	cutSeq, _ := c.confirmedCutLocked(scope, consumers)
+	threshold := c.rotateThreshold
+	if threshold <= 0 {
+		threshold = DefaultRotateThreshold
+	}
+	floor := c.rotatedFloor[scope]
+	if floor < 1 {
+		floor = 1
+	}
+	seeded := c.seeded != nil && c.seeded[scope]
+	c.mu.Unlock()
+	if len(consumers) == 0 || cutSeq <= floor || cutSeq-floor <= threshold {
+		return nil
+	}
+	if !seeded {
+		if err := c.seedScopeWaterLocked(ctx, scope); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		floor = c.rotatedFloor[scope]
+		if floor < 1 {
+			floor = 1
+		}
+		c.mu.Unlock()
+		if cutSeq <= floor || cutSeq-floor <= threshold {
+			return nil
+		}
+	}
+	_, err := c.checkpointScopeLocked(ctx, scope, addr)
+	return err
+}
+
 // ApplyFact delivers one business fact to every registered consumer and advances
 // each consumer's own watermark in the fact's scope under the scope fence, so a
 // checkpoint snapshot observes either the whole delivery or none of it. A fact
 // already covered by a consumer's watermark is skipped, and a checkpoint record
-// is never delivered as a business fact.
+// is skipped rather than delivered as a business fact.
 func (c *Consumer) ApplyFact(ctx context.Context, scope durable.Scope, record plugin.CommittedFact) error {
 	if c == nil {
 		return ErrNoStore
@@ -204,36 +488,14 @@ func (c *Consumer) ApplyFact(ctx context.Context, scope durable.Scope, record pl
 	}
 	unlock := c.lockScope(scope)
 	defer unlock()
-	c.mu.Lock()
-	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
-	c.mu.Unlock()
-	for _, consumer := range consumers {
-		name := consumer.Name()
-		c.mu.Lock()
-		prior, seen := c.marks[markKey{consumer: name, scope: scope}]
-		c.mu.Unlock()
-		if seen && record.Seq > 0 && record.Seq <= prior.Seq {
-			continue
-		}
-		if err := consumer.Apply(ctx, addr, record); err != nil {
-			return fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.ID, name, scope, err)
-		}
-		c.mu.Lock()
-		if c.marks == nil {
-			c.marks = map[markKey]WaterMark{}
-		}
-		c.marks[markKey{consumer: name, scope: scope}] = WaterMark{Seq: record.Seq, EventID: record.ID}
-		c.mu.Unlock()
-	}
-	return nil
+	_, err = c.applyFactLocked(ctx, scope, addr, record)
+	return err
 }
 
 // CheckpointScope snapshots every registered consumer for scope under the scope
-// fence, encodes the checkpoint envelope and appends one checkpoint fact in that
-// scope. The cut names the newest business fact every registered consumer has
-// folded in the scope. A snapshot error, an empty or null snapshot payload,
-// invalid JSON or an encoding failure refuses the whole write before any fact
-// is appended.
+// fence, encodes the salted checkpoint envelope record and appends it through
+// AppendCommitted. When the confirmed cut advances past the rotation threshold,
+// older frames are rotated to history.log.
 func (c *Consumer) CheckpointScope(ctx context.Context, scope durable.Scope) (durable.FactRecord, error) {
 	if c == nil || c.store == nil {
 		return durable.FactRecord{}, ErrNoStore
@@ -251,7 +513,11 @@ func (c *Consumer) CheckpointScope(ctx context.Context, scope durable.Scope) (du
 
 	unlock := c.lockScope(scope)
 	defer unlock()
+	return c.checkpointScopeLocked(ctx, scope, addr)
+}
 
+// checkpointScopeLocked snapshots consumers, appends a salted checkpoint frame, and rotates under the held scope fence.
+func (c *Consumer) checkpointScopeLocked(ctx context.Context, scope durable.Scope, addr event.Address) (durable.FactRecord, error) {
 	c.mu.Lock()
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
 	cutSeq, cutID := c.confirmedCutLocked(scope, consumers)
@@ -283,13 +549,56 @@ func (c *Consumer) CheckpointScope(ctx context.Context, scope durable.Scope) (du
 	if err != nil {
 		return durable.FactRecord{}, err
 	}
-	record := checkpointRecord(scope, body)
-	if err := c.store.Append(ctx, record); err != nil {
+	if err := c.seedScopeWaterLocked(ctx, scope); err != nil {
+		return durable.FactRecord{}, err
+	}
+	c.mu.Lock()
+	nextGen := c.gens[scope] + 1
+	if maxKnown := c.maxSeq[scope]; maxKnown > 0 && uint64(maxKnown)+1 > nextGen {
+		nextGen = uint64(maxKnown) + 1
+	}
+	threshold := c.rotateThreshold
+	if threshold <= 0 {
+		threshold = DefaultRotateThreshold
+	}
+	floor := c.rotatedFloor[scope]
+	if floor < 1 {
+		floor = 1
+	}
+	c.mu.Unlock()
+	record := checkpointRecord(scope, nextGen, body)
+	committed, err := ledger.AppendCommitted(ctx, c.store, record)
+	if err != nil {
 		return durable.FactRecord{}, fmt.Errorf("checkpoint: append checkpoint for %s: %w", scope, err)
 	}
-	if stored, found, err := c.store.Get(ctx, scope, record.Header.ID); err == nil && found {
-		return stored, nil
+	if len(committed) != 1 {
+		return durable.FactRecord{}, fmt.Errorf("%w: append checkpoint returned %d facts, want 1", ErrCorruptCheckpoint, len(committed))
 	}
+	record.Header = committed[0].Header
+	c.mu.Lock()
+	c.noteGenLocked(scope, nextGen)
+	c.noteMaxSeqLocked(scope, record.Header.Seq)
+	c.mu.Unlock()
+	if cutSeq > 0 {
+		keepFromSeq := cutSeq
+		if record.Header.Seq > 0 && keepFromSeq > record.Header.Seq {
+			keepFromSeq = record.Header.Seq
+		}
+		if keepFromSeq > floor && keepFromSeq-floor >= threshold {
+			if _, err := c.store.RotateToHistory(ctx, scope, keepFromSeq); err != nil {
+				return durable.FactRecord{}, fmt.Errorf("checkpoint: rotate %s at seq %d: %w", scope, keepFromSeq, err)
+			}
+			c.mu.Lock()
+			if c.rotatedFloor == nil {
+				c.rotatedFloor = map[durable.Scope]int64{}
+			}
+			c.rotatedFloor[scope] = keepFromSeq
+			c.mu.Unlock()
+		}
+	}
+	c.mu.Lock()
+	delete(c.dirtyScopes, scope)
+	c.mu.Unlock()
 	return record, nil
 }
 
@@ -298,13 +607,17 @@ func (c *Consumer) WriteCheckpoint(ctx context.Context, scope durable.Scope) (du
 	return c.CheckpointScope(ctx, scope)
 }
 
-// checkpointRecord builds the durable fact record of one encoded checkpoint body.
-func checkpointRecord(scope durable.Scope, body []byte) durable.FactRecord {
-	sum := sha256.Sum256(append([]byte(scope.String()+"\n"), body...))
+// checkpointRecord builds the durable fact record of one encoded checkpoint body with generation salt in its identity.
+func checkpointRecord(scope durable.Scope, generation uint64, body []byte) durable.FactRecord {
+	sumInput := make([]byte, 0, len(scope.String())+1+len(body))
+	sumInput = append(sumInput, scope.String()...)
+	sumInput = append(sumInput, '\n')
+	sumInput = append(sumInput, body...)
+	sum := sha256.Sum256(sumInput)
 	payload := sha256.Sum256(body)
 	return durable.FactRecord{
 		Header: durable.FactHeader{
-			ID:            event.EventID("ckp-" + hex.EncodeToString(sum[:8])),
+			ID:            event.EventID(fmt.Sprintf("ckp-%d-%s", generation, hex.EncodeToString(sum[:8]))),
 			Scope:         scope,
 			Timestamp:     time.Now().UTC(),
 			Type:          event.TypeCheckpoint,
@@ -314,6 +627,23 @@ func checkpointRecord(scope durable.Scope, body []byte) durable.FactRecord {
 		},
 		Body: body,
 	}
+}
+
+// parseCheckpointGeneration extracts the numeric generation prefix from a salted checkpoint identity.
+func parseCheckpointGeneration(id event.EventID) uint64 {
+	raw, ok := strings.CutPrefix(string(id), "ckp-")
+	if !ok {
+		return 0
+	}
+	genPart, _, hasSalt := strings.Cut(raw, "-")
+	if !hasSalt || genPart == "" {
+		return 0
+	}
+	gen, err := strconv.ParseUint(genPart, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return gen
 }
 
 // encodeCheckpoint renders one checkpoint envelope as canonical JSON bytes.
@@ -531,11 +861,31 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 	unlock := c.lockScope(scope)
 	defer unlock()
 
-	headers, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
+	headers, activeOnly, err := c.scanScopeHeadersForBoot(ctx, scope)
 	if err != nil {
 		return fmt.Errorf("checkpoint: scan scope %s for restore: %w", scope, err)
 	}
 	sortRecordsBySeq(headers)
+	bootActiveMin := int64(0)
+	if activeOnly {
+		bootActiveMin = minFrameSeq(headers)
+	}
+
+	var maxSeenSeq int64
+	var maxBizSeq int64
+	var maxSeenGen uint64
+	for _, header := range headers {
+		if header.Header.Seq > maxSeenSeq {
+			maxSeenSeq = header.Header.Seq
+		}
+		if header.Header.Type == event.TypeCheckpoint {
+			if gen := parseCheckpointGeneration(header.Header.ID); gen > maxSeenGen {
+				maxSeenGen = gen
+			}
+		} else if header.Header.Seq > maxBizSeq {
+			maxBizSeq = header.Header.Seq
+		}
+	}
 
 	latestCheckpoint, hasCheckpoint := latestCheckpointRecord(headers)
 	slices := map[string]json.RawMessage{}
@@ -611,6 +961,30 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 		}
 	}
 
+	if activeOnly && len(plan) > 0 && floorSet && bootActiveMin > 0 && bootActiveMin > minFloor+1 {
+		fullHeaders, scanErr := c.store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
+		if scanErr != nil {
+			return fmt.Errorf("checkpoint: scan scope %s history for restore: %w", scope, scanErr)
+		}
+		sortRecordsBySeq(fullHeaders)
+		headers = fullHeaders
+		maxSeenSeq = 0
+		maxBizSeq = 0
+		maxSeenGen = 0
+		for _, header := range headers {
+			if header.Header.Seq > maxSeenSeq {
+				maxSeenSeq = header.Header.Seq
+			}
+			if header.Header.Type == event.TypeCheckpoint {
+				if gen := parseCheckpointGeneration(header.Header.ID); gen > maxSeenGen {
+					maxSeenGen = gen
+				}
+			} else if header.Header.Seq > maxBizSeq {
+				maxBizSeq = header.Header.Seq
+			}
+		}
+	}
+
 	tail := make([]durable.FactRecord, 0)
 	if len(plan) > 0 && floorSet {
 		for _, header := range headers {
@@ -655,6 +1029,18 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 	}
 	for _, item := range plan {
 		c.marks[markKey{consumer: item.name, scope: scope}] = item.mark
+	}
+	c.noteMaxSeqLocked(scope, maxSeenSeq)
+	c.noteGenLocked(scope, maxSeenGen)
+	if bootActiveMin > 0 {
+		c.noteRotatedFloorLocked(scope, bootActiveMin)
+	}
+	if c.seeded == nil {
+		c.seeded = map[durable.Scope]bool{}
+	}
+	c.seeded[scope] = true
+	if len(tail) > 0 || (hasCheckpoint && maxBizSeq > cutSeq) || (!hasCheckpoint && maxBizSeq > 0) {
+		c.noteDirtyLocked(scope)
 	}
 	c.mu.Unlock()
 	return nil
@@ -752,113 +1138,4 @@ func SortAddresses(addresses []event.Address) {
 		}
 		return addresses[i].SessionID < addresses[j].SessionID
 	})
-}
-
-func (c *Consumer) ensureFilerLocked() {
-	if c.cpDue == nil {
-		c.cpDue = make(chan struct{}, 1)
-	}
-	if c.cpStop == nil {
-		c.cpStop = make(chan struct{})
-	}
-	if c.cpDone == nil {
-		c.cpDone = make(chan struct{})
-	}
-}
-
-// RequestSessionCheckpoint enqueues one complete session address for asynchronous
-// checkpoint filing.
-func (c *Consumer) RequestSessionCheckpoint(addr event.Address) {
-	if c == nil || !addr.IsComplete() {
-		return
-	}
-	c.stateMu.Lock()
-	if c.filerStopped {
-		c.stateMu.Unlock()
-		return
-	}
-	c.ensureFilerLocked()
-	due := c.cpDue
-	if c.cpPending == nil {
-		c.cpPending = map[event.Address]struct{}{}
-	}
-	c.cpPending[addr] = struct{}{}
-	c.stateMu.Unlock()
-	select {
-	case due <- struct{}{}:
-	default:
-	}
-}
-
-func (c *Consumer) takeSessionDue() []event.Address {
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	if len(c.cpPending) == 0 {
-		return nil
-	}
-	pending := make([]event.Address, 0, len(c.cpPending))
-	for addr := range c.cpPending {
-		pending = append(pending, addr)
-	}
-	c.cpPending = nil
-	SortAddresses(pending)
-	return pending
-}
-
-// StartFiler launches the asynchronous checkpoint filer loop once.
-func (c *Consumer) StartFiler(ctx context.Context, file func(context.Context, event.Address) error, onErr func(event.Address, error)) {
-	if c == nil || file == nil {
-		return
-	}
-	c.stateMu.Lock()
-	if c.filerStarted || c.filerStopped {
-		c.stateMu.Unlock()
-		return
-	}
-	c.filerStarted = true
-	c.ensureFilerLocked()
-	due := c.cpDue
-	stop := c.cpStop
-	done := c.cpDone
-	c.stateMu.Unlock()
-
-	go func() {
-		defer c.cpDoneOnce.Do(func() { close(done) })
-		bg := context.WithoutCancel(ctx)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			select {
-			case <-stop:
-				return
-			case <-due:
-			}
-			for _, addr := range c.takeSessionDue() {
-				if err := file(bg, addr); err != nil && onErr != nil {
-					onErr(addr, err)
-				}
-			}
-		}
-	}()
-}
-
-// StopFiler halts any running checkpoint filer loop and waits for it to exit.
-func (c *Consumer) StopFiler() {
-	if c == nil {
-		return
-	}
-	c.stateMu.Lock()
-	c.ensureFilerLocked()
-	started := c.filerStarted
-	c.filerStopped = true
-	stop := c.cpStop
-	done := c.cpDone
-	c.stateMu.Unlock()
-	c.cpStopOnce.Do(func() { close(stop) })
-	if started {
-		<-done
-	}
 }

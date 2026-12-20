@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/compress"
+	"github.com/SpellingDragon/tagent/runtime/delivery"
 )
 
 // writeThinYAML writes one host document file under a temp root.
@@ -57,13 +60,13 @@ agents:
         with:
           budget: { max_high_risk: 2 }
 `, root))
-	doc, err := loadHostDocument(path)
+	rawDecl, err := config.LoadDeclaration(path)
 	if err != nil {
-		t.Fatalf("load document: %v", err)
+		t.Fatalf("load declaration: %v", err)
 	}
-	decl, err := doc.Declaration()
+	decl, _, err := normalizeDeclaration(rawDecl, root)
 	if err != nil {
-		t.Fatalf("Declaration: %v", err)
+		t.Fatalf("normalizeDeclaration: %v", err)
 	}
 	top := map[string]config.PluginMount{}
 	for _, mount := range decl.Plugins {
@@ -95,7 +98,7 @@ agents:
 	}
 
 	unknownPath := writeThinYAML(t, t.TempDir(), "entry: user\nunknown_key: true\n")
-	if _, err := loadHostDocument(unknownPath); !errors.Is(err, config.ErrUnknownConfigKey) {
+	if _, err := config.LoadDeclaration(unknownPath); !errors.Is(err, config.ErrUnknownConfigKey) {
 		t.Errorf("unknown key error = %v, want ErrUnknownConfigKey", err)
 	}
 
@@ -113,12 +116,12 @@ agents:
   user:
     model: m
 `, dupRoot))
-	dupDoc, err := loadHostDocument(dupPath)
+	dupDecl, err := config.LoadDeclaration(dupPath)
 	if err != nil {
 		t.Fatalf("load duplicate mount document: %v", err)
 	}
-	if _, err := dupDoc.Declaration(); !errors.Is(err, plugin.ErrDuplicateMount) {
-		t.Errorf("duplicate mount error = %v, want plugin.ErrDuplicateMount", err)
+	if _, err := config.MergePluginMounts(dupDecl.Plugins, nil, 0); !errors.Is(err, config.ErrInvalidPluginMount) {
+		t.Errorf("duplicate mount error = %v, want config.ErrInvalidPluginMount", err)
 	}
 }
 
@@ -176,5 +179,63 @@ agents:
 	}
 	if err := again.Close(ctx); err != nil {
 		t.Fatalf("second Close failed: %v", err)
+	}
+
+	autoDecl := &config.Declaration{
+		Entry:   "main",
+		Plugins: []config.PluginMount{{Name: "approval"}},
+		Agents: []config.AgentSpec{
+			{ID: "main", Model: "surface-model", ContextWindow: 4000},
+			{ID: "helper", Model: "surface-model", Plugins: []config.PluginMount{{Name: "approval", Disabled: true}}},
+		},
+	}
+	autoRun, err := Assemble(ctx, autoDecl, map[event.AgentID]NativeAgent{
+		"main":   {Model: surfaceModel{}},
+		"helper": {Model: surfaceModel{}},
+	}, WithSender(&surfaceSender{}))
+	if err != nil {
+		t.Fatalf("Assemble auto compress + singleton consumers: %v", err)
+	}
+	names := map[string]int{}
+	for _, c := range autoRun.checkpoint.Consumers() {
+		names[c.Name()]++
+	}
+	if names["compress@main"] != 1 {
+		t.Errorf("compress@main count = %d, want 1 (all=%v)", names["compress@main"], names)
+	}
+	if names["compress@helper"] != 0 {
+		t.Errorf("compress@helper count = %d, want 0 (all=%v)", names["compress@helper"], names)
+	}
+	if names["approval"] != 1 || names["approval@main"] != 0 || names["approval@helper"] != 0 {
+		t.Errorf("approval consumer registrations = %v, want canonical singleton once", names)
+	}
+	if names["delivery"] != 1 || names["delivery@main"] != 0 || names["delivery@helper"] != 0 {
+		t.Errorf("delivery consumer registrations = %v, want canonical singleton once", names)
+	}
+	if autoRun.Approvals() == nil {
+		t.Errorf("autoRun.Approvals() = nil, want non-nil shared manager")
+	}
+	hookCalled := false
+	hookFlow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "agent-delivery-hook",
+		DeliveryHooks: []plugin.DeliveryHook{
+			func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+				hookCalled = true
+				return in, plugin.Deny("blocked by agent hook", "agent.rule"), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow agent delivery hook: %v", err)
+	}
+	autoRun.combinedFlows["helper"] = hookFlow
+	if outcome, _ := autoRun.deliveryConsumer.Deliver(ctx, "obl-agent-hook", plugin.DeliveryPayload{
+		Target:  event.Address{AgentID: "helper", SessionID: "s1"},
+		Content: "should block",
+	}); outcome != delivery.OutcomeRefused || !hookCalled {
+		t.Errorf("per-agent delivery hook = (outcome=%d, called=%v), want refused and called", outcome, hookCalled)
+	}
+	if _, err := autoRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}); err != nil {
+		t.Fatalf("close autoRun: %v", err)
 	}
 }

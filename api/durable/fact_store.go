@@ -266,6 +266,20 @@ type FactStore interface {
 	Close() error
 }
 
+// CommittedFact pairs one committed record header with whether this call wrote a
+// new frame rather than matching an already stored identity.
+type CommittedFact struct {
+	Header FactHeader
+	Fresh  bool
+}
+
+// CommittedFactStore extends FactStore with an atomic append that answers the
+// assigned headers and freshness flags of every input record in order.
+type CommittedFactStore interface {
+	FactStore
+	AppendCommitted(ctx context.Context, records ...FactRecord) ([]CommittedFact, error)
+}
+
 // FactReader is the read-only capability of a FactStore, for consumers that
 // read facts without the right to append or rotate.
 type FactReader interface {

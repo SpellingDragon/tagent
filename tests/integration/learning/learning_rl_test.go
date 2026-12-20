@@ -66,7 +66,7 @@ func TestRLModuleCapturesTurnAndValidatesParams(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Invoke failed: %v", err)
 	}
-	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}}, assembly.DiagnosticSwitches{Training: true})
+	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}})
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}

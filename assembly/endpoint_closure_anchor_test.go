@@ -292,7 +292,7 @@ func anchorVerifyGenericDiagnosticsAndCrossLayerHold(t *testing.T, ctx context.C
 
 	report, err := host.Run().Diagnostics(ctx, query.ListFilter{
 		Scope: query.AuthorizationScope{Agents: []event.AgentID{"main"}, Sessions: []event.Address{addr}},
-	}, DiagnosticSwitches{})
+	})
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}

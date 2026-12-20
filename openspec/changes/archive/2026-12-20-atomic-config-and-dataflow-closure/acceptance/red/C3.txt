@@ -1,0 +1,70 @@
+=== RUN   TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge
+    atomic_config_test.go:19: prompts.Names() = [], want meditation.md and final_round.md
+--- FAIL: TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge (0.00s)
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_refs
+    atomic_config_test.go:257: ParseDeclaration(refs) error = not implemented, want ErrUnknownConfigKey
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_parent_id
+    atomic_config_test.go:257: ParseDeclaration(parent_id) error = not implemented, want ErrUnknownConfigKey
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_task_policy
+    atomic_config_test.go:257: ParseDeclaration(task_policy) error = not implemented, want ErrUnknownConfigKey
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_endpoint
+    atomic_config_test.go:257: ParseDeclaration(endpoint) error = not implemented, want ErrUnknownConfigKey
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_max_tool_iterations
+    atomic_config_test.go:257: ParseDeclaration(max_tool_iterations) error = not implemented, want ErrUnknownConfigKey
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_read_root
+    atomic_config_test.go:257: ParseDeclaration(read_root) error = not implemented, want ErrUnknownConfigKey
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_map_agent_id
+    atomic_config_test.go:257: ParseDeclaration(map_agent_id) error = not implemented, want ErrUnknownConfigKey
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/system_prompt_files_and_text
+    atomic_config_test.go:335: ParseDeclaration(system_prompt_files_and_text) error = "not implemented", want substring "files"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/final_round_prompt_and_prompt_file
+    atomic_config_test.go:335: ParseDeclaration(final_round_prompt_and_prompt_file) error = "not implemented", want substring "prompt_file"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/tool_description_and_description_file
+    atomic_config_test.go:335: ParseDeclaration(tool_description_and_description_file) error = "not implemented", want substring "description_file"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/tool_kind_with_agent
+    atomic_config_test.go:335: ParseDeclaration(tool_kind_with_agent) error = "not implemented", want substring "agent"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/tool_kind_with_event_params
+    atomic_config_test.go:335: ParseDeclaration(tool_kind_with_event_params) error = "not implemented", want substring "event_params"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/agent_kind_missing_agent
+    atomic_config_test.go:335: ParseDeclaration(agent_kind_missing_agent) error = "not implemented", want substring "agent"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/duplicate_seq_agent_id
+    atomic_config_test.go:335: ParseDeclaration(duplicate_seq_agent_id) error = "not implemented", want substring "main"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/unknown_builtin_system_prompt
+    atomic_config_test.go:335: ParseDeclaration(unknown_builtin_system_prompt) error = "not implemented", want substring "no_such_template"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/unknown_builtin_final_round
+    atomic_config_test.go:335: ParseDeclaration(unknown_builtin_final_round) error = "not implemented", want substring "no_such_template"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/unknown_builtin_tool_description
+    atomic_config_test.go:335: ParseDeclaration(unknown_builtin_tool_description) error = "not implemented", want substring "no_such_template"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/orphan_compress_threshold
+    atomic_config_test.go:335: ParseDeclaration(orphan_compress_threshold) error = "not implemented", want substring "context_window"
+=== RUN   TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/orphan_keep_recent_tasks
+    atomic_config_test.go:335: ParseDeclaration(orphan_keep_recent_tasks) error = "not implemented", want substring "context_window"
+=== NAME  TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts
+    atomic_config_test.go:341: duplicate top-level plugin error = not implemented, want ErrInvalidPluginMount
+--- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_refs (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_parent_id (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_task_policy (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_endpoint (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_max_tool_iterations (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_read_root (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/ghost_map_agent_id (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/system_prompt_files_and_text (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/final_round_prompt_and_prompt_file (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/tool_description_and_description_file (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/tool_kind_with_agent (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/tool_kind_with_event_params (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/agent_kind_missing_agent (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/duplicate_seq_agent_id (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/unknown_builtin_system_prompt (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/unknown_builtin_final_round (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/unknown_builtin_tool_description (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/orphan_compress_threshold (0.00s)
+    --- FAIL: TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts/orphan_keep_recent_tasks (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/api/config	0.485s
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/resources/prompts	0.249s [no tests to run]
+FAIL

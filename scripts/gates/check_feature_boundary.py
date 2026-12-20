@@ -3,11 +3,12 @@
 
 R1 schema sections: agent declarations in host YAML may use only the generic
    agent keys. The generic set is not restated here: it is read out of
-   api/config/decode.go's agentKeys and assembly/host_document.go's hostAgent,
-   the sole places the decoders declare which keys an agent mapping may carry,
-   so a key the decoder accepts is never read as a feature-specific section and
-   this gate can never hold a second copy of that vocabulary. Any feature
-   section such as meditation: is absent from those decoders and refused here.
+   api/config/decode.go's agentKeys and cross-checked against
+   api/config/config.go's AgentSpec struct, the single declaration source for
+   which keys an agent mapping may carry, so a key the decoder accepts is never
+   read as a feature-specific section and this gate can never hold a second copy
+   of that vocabulary. Any feature section such as meditation: is absent from
+   the decoder and refused here.
 R2 assembly symbols: declarations shaped resolve<Feature>/validate<Feature>/
    <feature>Port under assembly/ must be listed in the shared R2 baseline,
    golden/runtime/assembly_symbols.json (the same registry read by
@@ -33,15 +34,13 @@ import sys
 DEFAULT_BASELINE = "golden/runtime/assembly_symbols.json"
 DEFAULT_DOCUMENTS = ("examples/wechat-bot/tagent.yaml", "tagent.yaml")
 
-# The two declaration surfaces an agent section is decoded by: the config chain
-# (decode.go's agentKeys) and the host document dialect (hostAgent's yaml tags).
-# The gate reads them instead of holding a copy, because a copy is what let a
-# legal key (output_reserve) read as a feature section while the surface moved.
+# The single declaration surface an agent section is decoded by: api/config/decode.go's
+# agentKeys, cross-checked against api/config/config.go's AgentSpec struct.
 AGENT_KEYS_FILE = os.path.join("api", "config", "decode.go")
+AGENT_SPEC_FILE = os.path.join("api", "config", "config.go")
 AGENT_KEYS_BLOCK = re.compile(r"var agentKeys = \[\]string\{(.*?)\n\}", re.S)
-HOST_DOCUMENT_FILE = os.path.join("assembly", "host_document.go")
-HOST_AGENT_BLOCK = re.compile(r"^type hostAgent struct \{(.*?)^\}", re.S | re.M)
-YAML_TAG = re.compile(r'yaml:"([a-z_]+)"')
+AGENT_SPEC_BLOCK = re.compile(r"^type AgentSpec struct \{(.*?)^\}", re.S | re.M)
+STRUCT_FIELD_RE = re.compile(r"^[ \t]*([A-Z][A-Za-z0-9_]*)[ \t]+", re.M)
 QUOTED_KEY = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
 
 # Methods are scanned too: feature-specific assembly paths have appeared as
@@ -64,17 +63,13 @@ def read_text(path):
 
 
 def generic_agent_keys(root):
-    """The generic agent keys, read out of the two surfaces that decode them.
+    """The generic agent keys, read from api/config/decode.go and verified against AgentSpec.
 
-    Reading the declarations is what makes R1 one registration rather than two:
-    a key either decoder accepts for an agent section is generic by definition,
-    and no hand-written copy of that vocabulary can fall behind the source it
-    copies. The config chain (api/config/decode.go agentKeys) is required; the
-    host document dialect (assembly/host_document.go's hostAgent tags) joins the
-    set while that file exists, which is the only window in which a host document
-    may carry those keys at all. An unreadable required file or a missing
-    declaration is a named error, never an empty allowlist — that would refuse
-    every key and read as a thousand violations of one cause.
+    Reading the single declaration source keeps R1 aligned with the decoder
+    vocabulary without a second copy. Every key listed in agentKeys (aside from
+    the mapping identifier 'id') must have a matching CamelCase field on
+    api/config/config.go's AgentSpec struct. An unreadable file, missing
+    declaration, or key/field drift is a named error.
     """
     path = os.path.join(root, AGENT_KEYS_FILE)
     try:
@@ -90,18 +85,25 @@ def generic_agent_keys(root):
     if not keys:
         raise ValueError("the agent key declaration {} names no agent key".format(AGENT_KEYS_FILE))
 
-    host_path = os.path.join(root, HOST_DOCUMENT_FILE)
-    if os.path.exists(host_path):
-        try:
-            host_text = read_text(host_path)
-        except (OSError, UnicodeError) as exc:
-            raise ValueError("the host document dialect {} is unreadable: {}".format(HOST_DOCUMENT_FILE, exc))
-        host_blocks = HOST_AGENT_BLOCK.findall(host_text)
-        if not host_blocks:
-            raise ValueError(
-                "the host document dialect {} carries no hostAgent struct".format(HOST_DOCUMENT_FILE))
-        for block in host_blocks:
-            keys.update(YAML_TAG.findall(block))
+    spec_path = os.path.join(root, AGENT_SPEC_FILE)
+    try:
+        spec_text = strip_go_comments(read_text(spec_path))
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("the agent spec declaration {} is unreadable: {}".format(AGENT_SPEC_FILE, exc))
+    spec_blocks = AGENT_SPEC_BLOCK.findall(spec_text)
+    if not spec_blocks:
+        raise ValueError("the agent spec declaration {} carries no AgentSpec struct".format(AGENT_SPEC_FILE))
+    spec_fields = {name.lower() for block in spec_blocks for name in STRUCT_FIELD_RE.findall(block)}
+    missing = sorted(
+        key for key in keys
+        if key != "id" and key.replace("_", "").lower() not in spec_fields
+    )
+    if missing:
+        raise ValueError(
+            "the agent key declaration {} names key(s) absent from {} AgentSpec: {}".format(
+                AGENT_KEYS_FILE, AGENT_SPEC_FILE, ", ".join(missing)
+            )
+        )
     return frozenset(keys)
 
 

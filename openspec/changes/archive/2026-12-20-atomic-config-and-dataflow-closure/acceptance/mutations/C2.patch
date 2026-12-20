@@ -1,0 +1,11 @@
+--- a/runtime/checkpoint/quiet.go
++++ b/runtime/checkpoint/quiet.go
+@@ -523,7 +523,7 @@
+ 	payload := sha256.Sum256(body)
+ 	return durable.FactRecord{
+ 		Header: durable.FactHeader{
+-			ID:            event.EventID(fmt.Sprintf("ckp-%d-%s", generation, hex.EncodeToString(sum[:8]))),
++			ID:            event.EventID("ckp-" + hex.EncodeToString(sum[:8])),
+ 			Scope:         scope,
+ 			Timestamp:     time.Now().UTC(),
+ 			Type:          event.TypeCheckpoint,

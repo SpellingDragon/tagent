@@ -17,22 +17,19 @@ import (
 // - computing the fingerprint leaves the declaration, including its raw document, unmodified
 func TestFingerprintIsStableUnderDefaultsAndRepeatedLoads(t *testing.T) {
 	const base = `entry: main
-refs:
-  - name: remote
-    params:
-      beta: two
-      alpha: one
-    endpoint: http://example
 agents:
   - id: main
     model: m1
-    task_policy: default
     tools:
       - name: local
+        params:
+          beta: two
+          alpha: one
     plugins:
       - audit
-    files:
-      - path: prompt.md
+    system_prompt:
+      files:
+        - prompt.md
 `
 	d1 := loadConfigDeclaration(t, base)
 	d2 := loadConfigDeclaration(t, base)
@@ -54,65 +51,56 @@ agents:
 	}
 
 	explicit := loadConfigDeclaration(t, `entry: main
-refs:
-  - name: remote
-    params:
-      beta: two
-      alpha: one
-    endpoint: http://example
 agents:
   - id: main
     model: m1
-    task_policy: default
     tools:
-      - name: local
+      - kind: tool
+        id: local
+        params:
+          beta: two
+          alpha: one
     plugins:
       - audit
-    files:
-      - path: prompt.md
-        kind: prompt
+    system_prompt:
+      files:
+        - prompt.md
 `)
 	if got := fingerprintOf(t, *explicit); got != fp1 {
-		t.Fatalf("fingerprint with the default kind spelled out = %q, want %q", got, fp1)
+		t.Fatalf("fingerprint with the default tool kind spelled out = %q, want %q", got, fp1)
 	}
 
 	reordered := loadConfigDeclaration(t, `entry: main
 agents:
   - model: m1
     id: main
-    files:
-      - path: prompt.md
+    system_prompt:
+      files: [prompt.md]
     plugins: [audit]
-    tools: [{name: local}]
-    task_policy: default
-refs:
-  - endpoint: http://example
-    params:
-      alpha: one
-      beta: two
-    name: remote
+    tools:
+      - params:
+          alpha: one
+          beta: two
+        name: local
 `)
 	if got := fingerprintOf(t, *reordered); got != fp1 {
 		t.Fatalf("fingerprint with reordered source keys = %q, want %q", got, fp1)
 	}
 
 	changed := loadConfigDeclaration(t, `entry: main
-refs:
-  - name: remote
-    params:
-      beta: two
-      alpha: one
-    endpoint: http://example
 agents:
   - id: main
     model: m2
-    task_policy: default
     tools:
       - name: local
+        params:
+          beta: two
+          alpha: one
     plugins:
       - audit
-    files:
-      - path: prompt.md
+    system_prompt:
+      files:
+        - prompt.md
 `)
 	if got := fingerprintOf(t, *changed); got == fp1 {
 		t.Fatalf("fingerprint did not move when the model changed: %q", got)
@@ -229,10 +217,6 @@ agents:
 // - the accessor forms hand out copies with the same isolation
 func TestCloneOwnsEveryNestedValue(t *testing.T) {
 	const source = `entry: main
-refs:
-  - name: remote
-    params:
-      token: secret
 agents:
   - id: main
     tools:
@@ -241,19 +225,19 @@ agents:
           mode: fast
     plugins:
       - audit
-    files:
-      - path: prompt.md
+    system_prompt:
+      files:
+        - prompt.md
 `
 	original := loadConfigDeclaration(t, source)
 	before := original.Clone()
 
 	clone := original.Clone()
 	clone.Entry = "other"
-	clone.Refs[0].Params["token"] = "changed"
 	clone.Agents[0].ID = "other"
 	clone.Agents[0].Tools[0].Params["mode"] = "slow"
 	clone.Agents[0].Plugins[0].Name = "changed"
-	clone.Agents[0].Files[0].Path = "other.md"
+	clone.Agents[0].SystemPrompt.Files[0] = "other.md"
 	clone.Raw["entry"] = "other"
 	rawAgents := clone.Raw["agents"].([]any)
 	rawAgents[0].(map[string]any)["id"] = "other"
@@ -270,15 +254,10 @@ agents:
 
 	agents := original.AgentSpecs()
 	agents[0].Plugins[0].Name = "changed"
-	refs := original.ToolRefs()
-	refs[0].Params["token"] = "changed"
 	raw := original.RawDocument()
 	raw["entry"] = "other"
 	if got := original.Agents[0].Plugins[0].Name; got != "audit" {
 		t.Fatalf("AgentSpecs handed out a shared plugin slice: %q", got)
-	}
-	if got := original.Refs[0].Params["token"]; got != "secret" {
-		t.Fatalf("ToolRefs handed out a shared parameter map: %q", got)
 	}
 	if got := original.Raw["entry"]; got != "main" {
 		t.Fatalf("RawDocument handed out a shared document: %v", got)
@@ -286,7 +265,7 @@ agents:
 }
 
 // TestAgentSamplingDecodesFingerprintsAndClones pins one agent's sampling across its faces:
-//   - the four sampling keys decode into the values the source named
+//   - the sampling keys decode into the values the source named
 //   - an omitted key keeps no value, so a declared zero stays distinct
 //   - naming any one sampling field moves the fingerprint
 //   - a clone owns its pointers, so mutating it moves neither original nor values
@@ -298,7 +277,7 @@ agents:
     temperature: 0
     thinking_enabled: false
     reasoning_effort: high
-    max_tool_iterations: 2
+    max_calls_per_response: 2
 `)
 	spec := decl.Agents[0]
 	if spec.Temperature == nil || *spec.Temperature != 0 {
@@ -310,16 +289,16 @@ agents:
 	if spec.ReasoningEffort != "high" {
 		t.Fatalf("decoded reasoning effort = %q, want %q", spec.ReasoningEffort, "high")
 	}
-	if spec.MaxToolIterations != 2 {
-		t.Fatalf("decoded max tool iterations = %d, want 2", spec.MaxToolIterations)
+	if spec.MaxCallsPerResponse != 2 {
+		t.Fatalf("decoded max calls per response = %d, want 2", spec.MaxCallsPerResponse)
 	}
 
 	bare := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n")
 	if bare.Agents[0].Temperature != nil || bare.Agents[0].ThinkingEnabled != nil {
 		t.Fatalf("omitted sampling decoded as (%v, %v), want no value", bare.Agents[0].Temperature, bare.Agents[0].ThinkingEnabled)
 	}
-	if bare.Agents[0].ReasoningEffort != "" || bare.Agents[0].MaxToolIterations != 0 {
-		t.Fatalf("omitted sampling decoded as (%q, %d), want no value", bare.Agents[0].ReasoningEffort, bare.Agents[0].MaxToolIterations)
+	if bare.Agents[0].ReasoningEffort != "" || bare.Agents[0].MaxCallsPerResponse != 0 {
+		t.Fatalf("omitted sampling decoded as (%q, %d), want no value", bare.Agents[0].ReasoningEffort, bare.Agents[0].MaxCallsPerResponse)
 	}
 	barePrint := fingerprintOf(t, *bare)
 	if got := fingerprintOf(t, *decl); got == barePrint {
@@ -333,7 +312,7 @@ agents:
 		{name: "temperature", mutate: func(spec *AgentSpec) { zero := 0.0; spec.Temperature = &zero }},
 		{name: "thinking switch", mutate: func(spec *AgentSpec) { disabled := false; spec.ThinkingEnabled = &disabled }},
 		{name: "reasoning effort", mutate: func(spec *AgentSpec) { spec.ReasoningEffort = "high" }},
-		{name: "tool iteration bound", mutate: func(spec *AgentSpec) { spec.MaxToolIterations = 2 }},
+		{name: "calls per response bound", mutate: func(spec *AgentSpec) { spec.MaxCallsPerResponse = 2 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			named := *bare.Clone()

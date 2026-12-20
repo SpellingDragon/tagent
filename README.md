@@ -4,11 +4,11 @@
 
 ## 核心架构（ADR-0008 / ADR-0009）
 
-- **启动期静态不可变装配与有界真排空**：废止 ADR-0007 运行期多代热更；配置经 strict 解码一次构建不可变 `runtime/state.Bindings`，物理清零 `meditation`/`governance`/`telemetry`/`storage` 旧专属节并由 `Run.Close` 在截止时间内有界排空、落盘全受触碰作用域检查点。
-- **6 角色单层 `FactStore`**（`api/durable`、`memory/ledger`）：每个 `Scope` 一条 CRC32C 校验帧日志（`active.log` + `history.log`），全目录树 `fsync`，`history.log` 零静默截断、`ReadSlice` 整帧校验，损坏必返 `ErrArchiveCorrupt`；`memory/search` 采用支持冷 `protected` 降级的双段 SLRU 向量缓存。
-- **纯三挂点同构管线**（`api/plugin`）：`PreHook[T]` / `PostHook[T]` 泛型钩子配合单一 `Verdict{Allow, Hold, Deny}` 短路裁决，贯穿请求、工具调用与交付；`governance` `hold` 经 `CallPayload.Meta` 协议委托 `approval` 统一建单（无审批器时 fail-closed），`meditation` 与 `rl` 完全自包含运作并经通用 `Modules` 表自报诊断。
-- **原子围栏检查点与单作用域恢复**（`runtime/checkpoint`、`runtime/task/approval`）：按 `(consumer, scope)` 独立追踪单一水位，提交与快照由原子写围栏互斥，冷启动先读帧头后按需重放尾部正文；会话级审批事实与快照统一落入 `durable.Session(addr)`。
-- **参数化 `Module` 注册表与单轮同构子 Agent**（`api/config`、`api/plugin`、`assembly/modules.go`、`tool/subagent`）：`delivery`、`compress`、`approval`、`governance`、`meditation`、`telemetry`、`rl` 全部经 `plugins:` 声明平权挂载；主/子 Agent 共享同一 `runtime/agent.Loop` 治理、完整声明工具面（含 `exec`/`mcp_*`）与单次规范 `FactObserver` 观测，`golden/runtime/` 四大守卫表全表零例外。
+- **单一原子化 `api/config` 静态不可变装配与有界真排空**：废止 ADR-0007 运行期多代热更并移除 `api/document`；`api/config` 统一支持 `builtin:<name>` 内建模板、裸工具名与 `{ agent: <id>, ... }` 委派简写、`MergePluginMounts` 消减（含顶层 `-compress` 禁用继承）及正数 `context_window` 自动启用 `compress`；配置经 strict 解码并在加载期一次性锚定 `baseDir`（校验 `skill_dirs` 存在并自动纳入只读 `ReadRoots`、按 `memory.engine.embedding` 装配真实 `memory/embedder` 缺密钥拒启动），物理清零 `read_root`、`max_tool_iterations`、`telemetry.endpoint` 及旧专属节；`Run.Close` 先停止后台写者并有界排空子任务，再以独立有界 `cleanupCtx` 零吞错对 `Framework` 与全脏 `Scope` 落盘最终检查点及模块封口。
+- **6 角色单层 `FactStore`**（`api/durable`、`memory/ledger`）：每个 `Scope` 一条 CRC32C 校验帧日志（`active.log` + `history.log`），全目录树 `fsync`，`HeadersOnly` 与 `ReadSlice` 整帧校验、`AppendCommitted` 消除双倍 I/O、`RotateToHistory` 借轻量 `rotate.intent` 实现半帧断电 $O(1)$ 截断自愈（无 intent 损坏严返 `ErrArchiveCorrupt`）、冷启动按需惰性加载 `history.log`；`memory/search` 采用 4-bit Count-Min Sketch 频率素描准入并支持冷 `protected` 降级的双段 SLRU 向量缓存。
+- **纯三挂点同构管线与全序格裁决**（`api/plugin`）：`PreHook[T]` / `PostHook[T]` 泛型钩子配合顺序无关的全序格 `Verdict{Allow < Hold < Deny}`，贯穿请求、工具调用与交付；`governance` 以 `PreCall` 只读查额配合 `Apply` 事件折叠对称扣减窗口预算；`ModelObserver` 供 `rl`（排他锁下 `gen-NNNNNN/` 运行世代子目录隔离与生效采样透传）与 `telemetry` 单通道观测；`meditation` 经 `WithPortsResolver` 按精确 `AgentID` 受权消费，免 `send` 工具将非空反思结论受权投递至 `deliver_to` 活跃业务会话并在成功消费后推进 `discharge` 水位；`Run.Diagnostics(ctx, filter)` 通用 `Modules` 表自报诊断。
+- **受围栏单一提交口、全局单向锁序与单次核销审批**（`runtime/checkpoint`、`runtime/task/approval`）：确立 `checkpoint.scopeFence -> 业务 mu` 全局单向锁序（短锁预占位/锁外 `CommitFact`/失败回滚），同一 `Scope` 写围栏原子执行落盘与折叠并在锁外单次触发 `FactObserver`，运行期达门槛自动拍快照轮转；`checkpointRecord` 携带单调世代序号盐根除 ABA 吞帧；会话级审批账本归位 `durable.Session(addr)` 并由 `Host.Approvals()` 唯一暴露（移除 `BindStore`），批准单执行单次核销（`ApprovalConsumed` 上链防重放）且拒绝单受 TTL 过期约束。
+- **参数化 `Module` 注册表、单轮同构子 Agent 与共享 MCP 借用**（`api/config`、`api/plugin`、`assembly/modules.go`、`tool/subagent`）：`delivery`、`compress`、`approval`、`governance`、`meditation`、`telemetry`、`rl` 全部经 `plugins:` 声明平权挂载，`scopedConsumer` 严格按 `AgentID` 隔离状态；主/子 Agent 单 `RoleSystem` 同构（动态按名调用已声明 Agent 优先继承目标自身配置）、共享同一 `runtime/agent.Loop` 治理与完整声明工具面、并经 `ServerRegistry.Borrow` 引用计数安全借用共享 MCP 连接。
 
 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/LINT_AND_CI.md](docs/LINT_AND_CI.md)、[docs/adr/0008-static-assembly-and-uniform-contracts.md](docs/adr/0008-static-assembly-and-uniform-contracts.md) 与 [docs/adr/0009-feature-endpoint-and-pure-three-hooks.md](docs/adr/0009-feature-endpoint-and-pure-three-hooks.md)。
 
@@ -16,7 +16,7 @@
 
 | 路径 | 职责 |
 |---|---|
-| `api/` | 稳定契约词汇：`config`、`document`、`durable`、`event`、`model`、`plugin`、`view` |
+| `api/` | 稳定契约词汇：`config`、`durable`、`event`、`model`、`plugin`、`view` |
 | `assembly/` | 极薄静态组合根：`Boot` / `Assemble`、`Run`、模块注册表与只读诊断 |
 | `runtime/` | 执行内核：`agent`、`checkpoint`、`compress`、`delivery`、`query`、`state`、`task`（含 `approval`） |
 | `memory/` | 单层帧日志 `ledger`、段龄重折 `replay`、单遍检索与扫描抗抖动缓存 `search`、`embedder` |
@@ -26,7 +26,7 @@
 | `bench/`、`internal/bench/` | 评测框架与零凭据公开微基准（见 [internal/bench/README.md](internal/bench/README.md)） |
 | `examples/cli-host/` | 独立 Go module：零凭据最小命令行宿主（见 [examples/cli-host/README.md](examples/cli-host/README.md)） |
 | `examples/wechat-bot/` | 独立 Go module：完整渠道与工具面宿主（见 [examples/wechat-bot/README.md](examples/wechat-bot/README.md)） |
-| `resources/prompts/` | 运行期系统与工具提示词资产 |
+| `resources/prompts/` | 运行期系统与工具提示词资产及 `builtin:<name>` 嵌入模板真源 |
 | `golden/runtime/` | 架构依赖 DAG、ADR-0006 守护注册表、段龄与验收金样 |
 | `scripts/` | 统一 Lint、3-module Race 门禁、`codetools`、`comment_policy` 与运维辅助脚本 |
 | `tests/integration/` | 13 个端到端契约集成测试包 |

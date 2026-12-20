@@ -15,7 +15,7 @@
         "features/rl/module.go"
       ],
       "prefixes": [],
-      "reason": "Trajectory capture record files, seal marker and swapped request snapshots written by the RL module.",
+      "reason": "Trajectory capture record files, exclusive directory lock capture.lock, seal marker seal.json and persisted request snapshots under snapshots/ inside per-run generation subdirectories (gen-NNNNNN) written by the RL module.",
       "review_by": "2027-12-31"
     },
     {
@@ -26,7 +26,7 @@
         "memory/ledger/factstore.go"
       ],
       "prefixes": [],
-      "reason": "The single-layer FactStore: one CRC32C-checksummed frame log per durable Scope under sessions/<agent>/<session>/active.log with an append-only history.log, fsynced on write and guarded by the root write lock. No sidecar segment, journal or original store exists.",
+      "reason": "The single-layer FactStore: one CRC32C-checksummed frame log per durable Scope under sessions/<agent>/<session>/active.log with an append-only history.log, rotation intent marker rotate.intent for crash recovery, fsynced on write and guarded by the root write lock. No sidecar segment, journal or original store exists.",
       "review_by": "2027-12-31"
     },
     {

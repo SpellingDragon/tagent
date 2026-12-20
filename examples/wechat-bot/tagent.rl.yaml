@@ -1,18 +1,15 @@
 # ============================================================================
 # tagent WeChat Bot · RL rollout 参数基线
 # ============================================================================
-# 状态:RL 训练环路在本仓无实现——组合根只消费 rl/ 的 capture 侧(Recorder/RequestSnapshot),
-#   sft/import/verifier/reward_ledger 与 export 导出器无生产消费者;模型热换(SwappableModel)
-#   与 HTTP /task 面不在任何装配里,宿主 main.go 亦无 RL 分支,故 ./run.sh rl 入口已退役。
-#   本文件保留为**可装载的参数基线**:
-#   TAGENT_CONFIG=tagent.rl.yaml ./run.sh 可直接读它启动,重接线时以它为起点。
+# 说明:本文件保留为可装载的最小参数基线(挂载 governance 治理闸),
+#   TAGENT_CONFIG=tagent.rl.yaml ./run.sh 可直接读它启动;按需采集轨迹时在 plugins:
+#   中追加 `- name: rl` 即可经三挂点标准模块启用(不再需要特权采集通道)。
 #
-# 解码纪律:与 tagent.yaml 同一个 strict 面(未知键拒启动),故只写宿主 schema 读取的键;
-#   未接线键清单见 README「待接线清单」。
+# 解码纪律:与 tagent.yaml 走同一个 api/config strict 解码(未知键与缺失提示词文件拒启动)。
 #
 # 与 tagent.yaml 的差异四处:模型(glm-5 经 areal_proxy,与训练侧一致) · 端点(本机
 #   OpenAI 兼容 proxy 占位,rollout 侧注入实际地址时经 TAGENT_API_ENDPOINT 覆盖 entry) ·
-#   超时(7200s,rollout 比对话长) · entry 未声明 final_round(即无界,对话基线是 24 轮/3300s)。
+#   超时(7200s,rollout 比对话长) · entry 未声明 final_round(即无界)。
 #   providers 表同时只留 areal_proxy/zhipu/deepseek 三条(未被引用的连接器不声明)。
 # ============================================================================
 
@@ -26,18 +23,18 @@ providers:
   zhipu:       { provider: openai, api_endpoint: "https://open.bigmodel.cn/api/coding/paas/v4", api_key_env: "ZAI_API_KEY" }
   deepseek:    { provider: openai, api_endpoint: "https://api.deepseek.com/v1", api_key_env: "DEEPSEEK_API_KEY" }
 
-# ===== 插件挂载(rollout 期间经统一 Module 注册表挂载治理闸)=====
+# ===== 插件挂载(经统一 Module 注册表挂载治理闸)=====
 plugins:
-  - name: governance
+  - governance
 
-# ===== Agent 配置(集合与 tagent.yaml 一致,仅模型/端点/超时长)=====
+# ===== Agent 配置(集合与 tagent.yaml 一致,仅模型/端点/超时不同)=====
 entry: tagent
 prompt_dir: resources/prompts
 
 agents:
   tagent:
     system_prompt:
-      files: [AGENTS.md, SOUL.md, USER.md, TOOLS.md]
+      files: [AGENTS.md, SOUL.md]
 
   knowledge:
     provider: deepseek
@@ -49,10 +46,10 @@ agents:
     system_prompt:
       files: [recall_agent.md]
     tools:
-      - { kind: tool, id: recall_query }
-      - { kind: tool, id: recall_get }
-      - { kind: tool, id: recall_recent }
-      - { kind: tool, id: recall_trace }
+      - recall_query
+      - recall_get
+      - recall_recent
+      - recall_trace
 
   action:
     system_prompt:
@@ -77,6 +74,7 @@ app:
     workspace_dir: ".tagent-workspace"
     # approvers: ["wxid_owner"]
 
-# 待接线(本宿主不读,启用前须先在 host_runtime.go 接 schema 与装配):
-#   memory / compress / meditation / max_tool_iterations / context_window / temperature /
-#   thinking_enabled / compress_threshold,以及除 send 与已声明的 recall_* 外的工具面与子 agent 委派。
+# 说明:本基线仅声明最小字段。memory/context_window/compress_threshold/temperature/
+#   thinking_enabled/reasoning_effort/max_tokens/max_calls_per_response 以及
+#   plugins(approval/compress/delivery/meditation/rl/telemetry)均已在 api/config 与
+#   assembly 中接线,按需在对应 agent 或顶层声明即可启用。

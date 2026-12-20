@@ -1709,7 +1709,10 @@ func TestStopResidentsClosesWhatTheLoopMounted(t *testing.T) {
 	if got := residents.Ensure(addr); got != nil {
 		t.Fatalf("a stopped resident set mounted an instance for %s again, want none", addr.SessionID)
 	}
-	if rig.loop.drivesAddress(addr) {
+	rig.loop.mu.Lock()
+	_, addrHeld := rig.loop.instances[addr]
+	rig.loop.mu.Unlock()
+	if addrHeld {
 		t.Fatal("the loop still names a driver for the address it stopped")
 	}
 	if _, err := consumer.WaitAnswer(context.Background(), []event.EventID{key}); !errors.Is(err, ErrSegmentCancelled) {

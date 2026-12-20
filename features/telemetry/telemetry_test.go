@@ -249,7 +249,6 @@ func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
 	module := NewModule(WithSink(sink), WithLogger(&recordingLogger{}))
 	bundle, err := module.Build(ctx, plugin.ModuleEnv{}, map[string]any{
 		"otel_enabled": true,
-		"endpoint":     "collector:4317",
 	})
 	if err != nil {
 		t.Fatalf("Build = %v", err)
@@ -275,8 +274,8 @@ func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatalf("Diagnostics[%q] type = %T, want DiagnosticsSnapshot", ModuleName, diagMap[ModuleName])
 	}
-	if !snap.Observer || !snap.SinkWired || !snap.OTELEnabled || snap.Endpoint != "collector:4317" || snap.Observed != 2 || snap.Errors != 1 {
-		t.Fatalf("DiagnosticsSnapshot = %+v, want observed=2 errors=1 otel=true endpoint=collector:4317", snap)
+	if !snap.Observer || !snap.SinkWired || !snap.OTELEnabled || snap.Endpoint != "" || snap.Observed != 2 || snap.Errors != 1 {
+		t.Fatalf("DiagnosticsSnapshot = %+v, want observed=2 errors=1 otel=true empty endpoint", snap)
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()

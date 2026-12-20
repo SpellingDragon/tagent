@@ -58,16 +58,23 @@ const rollbackPrefix = "reactivate-rollback:"
 //
 //   - The shared apply derives the round the re-entry opened; only the deadline stamp and the reported verdict stay outside it, so a chain fold leaves both empty rather than inferring them (see applyFactLocked).
 func (r *MemoryRegistry) Reactivate(ctx context.Context, taskID event.TaskID) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	entry, ok, err := r.hydrateLocked(ctx, taskID)
+	releaseTask, err := r.lockTaskCommit(ctx, taskID)
 	if err != nil {
 		return 0, err
 	}
+	defer releaseTask()
+	r.mu.Lock()
+	entry, ok, err := r.hydrateLocked(ctx, taskID)
+	if err != nil {
+		r.mu.Unlock()
+		return 0, err
+	}
 	if !ok {
+		r.mu.Unlock()
 		return 0, ErrTaskNotFound
 	}
 	if err := entry.reentrant(); err != nil {
+		r.mu.Unlock()
 		return 0, err
 	}
 	record := CommitRecord{
@@ -76,18 +83,29 @@ func (r *MemoryRegistry) Reactivate(ctx context.Context, taskID event.TaskID) (i
 		ExpectedRevision: entry.revision,
 		Status:           StatusRunning,
 	}
-	result, applied, err := r.applyCommitLocked(ctx, entry, record)
+	commit := r.commit
+	r.mu.Unlock()
+	result, err := commit.Commit(ctx, record)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if result != CommitCommitted {
 		if err == nil {
 			err = ErrCommitUncertain
 		}
 		return 0, err
 	}
-	if applied {
-		entry.ttlAnchor = entry.changedAt
-		entry.reported = LogicalActive
+	cur, applied, applyErr := r.finishCommitLocked(taskID, entry, record)
+	if applyErr != nil {
+		return 0, applyErr
 	}
-	return entry.round, nil
+	if applied || cur.ttlAnchor.IsZero() {
+		if cur.changedAt.IsZero() {
+			cur.changedAt = r.now()
+		}
+		cur.ttlAnchor = cur.changedAt
+		cur.reported = LogicalActive
+	}
+	return cur.round, nil
 }
 
 // Reentrant reports whether the task may be re-entered, without moving it: the
@@ -144,13 +162,19 @@ func (t *memoryTask) reentrant() error {
 // - Only an attempt that never happened is compensated: a round whose input already committed is never put back to the settled outcome it came from. Its failure is the round's own real result, recorded along that round, and a caller holding the ok answered for the committed input may not withdraw it here.
 // - The round number stays consumed — a round identity is never reused, so the notification identities of the attempts that followed keep their own — and the re-entry deadline keeps counting from the reactivation, which reads no differently for a task that holds its terminal fact.
 func (r *MemoryRegistry) RollbackReactivation(ctx context.Context, taskID event.TaskID, round int64) error {
+	releaseTask, err := r.lockTaskCommit(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	defer releaseTask()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	entry, ok := r.tasks[taskID]
 	if !ok {
+		r.mu.Unlock()
 		return ErrTaskNotFound
 	}
 	if entry.status != StatusRunning || entry.round != round {
+		r.mu.Unlock()
 		return fmt.Errorf("%w: %s round %d", ErrReactivationRollback, taskID, round)
 	}
 	record := CommitRecord{
@@ -159,14 +183,19 @@ func (r *MemoryRegistry) RollbackReactivation(ctx context.Context, taskID event.
 		ExpectedRevision: entry.revision,
 		Status:           StatusSettled,
 	}
-	result, _, err := r.applyCommitLocked(ctx, entry, record)
+	commit := r.commit
+	r.mu.Unlock()
+	result, err := commit.Commit(ctx, record)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if result != CommitCommitted {
 		if err == nil {
 			err = ErrCommitUncertain
 		}
 		return err
 	}
-	return nil
+	_, _, applyErr := r.finishCommitLocked(taskID, entry, record)
+	return applyErr
 }
 
 // reactivationSeq reports how many reactivation facts one task already stores. The

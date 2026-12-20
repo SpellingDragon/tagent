@@ -116,9 +116,9 @@ agents:
 `
 
 // sectionsFingerprint is the canonical fingerprint of sectionsCanonical.
-// The canonical agent core encodes context_window even at zero, so this hash
-// migrates whenever the always-encoded core keys change.
-const sectionsFingerprint = "15fd57d8c78f8a5eefb9bf6002e478fb6c36662823af81542b5b5e5f64eb58b1"
+// It updates whenever the always-encoded canonical declaration keys change
+// (here after removing refs, parent_id and task_policy).
+const sectionsFingerprint = "1c9af76d0951d893b5b74fa120c2d911768903cd0f585ee592056f98769af1b4"
 
 // TestRequestBudgetFieldsDecodeAndFingerprint pins the two optional budget fields end to end.
 // - both decode from an agent mapping by their declared keys

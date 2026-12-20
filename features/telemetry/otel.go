@@ -42,30 +42,34 @@ type AuditSink interface {
 	Audit(ctx context.Context, record AuditRecord) error
 }
 
-// AuditSinkFunc adapts one function into an AuditSink.
-type AuditSinkFunc func(ctx context.Context, record AuditRecord) error
-
-// Audit runs the adapted sink function.
-func (f AuditSinkFunc) Audit(ctx context.Context, record AuditRecord) error {
-	return f(ctx, record)
-}
-
 // SDKObserver records the layered OTel observation of each committed fact.
 type SDKObserver struct {
-	tracer  trace.Tracer
-	meter   metric.Meter
-	counter metric.Int64Counter
-	audit   AuditSink
-	enabled bool
+	tracer      trace.Tracer
+	meter       metric.Meter
+	counter     metric.Int64Counter
+	modelCalls  metric.Int64Counter
+	modelTokens metric.Int64Counter
+	audit       AuditSink
+	enabled     bool
 }
 
 const (
-	spanName    = "tagent.commit"
-	meterName   = "tagent/telemetry"
-	counterName = "tagent.committed.facts"
+	spanName        = "tagent.commit"
+	modelSpanName   = "tagent.model.call"
+	meterName       = "tagent/telemetry"
+	counterName     = "tagent.committed.facts"
+	modelCallsName  = "tagent.model.calls"
+	modelTokensName = "tagent.model.tokens"
 )
 
-var attrEventType = attribute.Key("tagent.event.type")
+var (
+	attrEventType     = attribute.Key("tagent.event.type")
+	attrModelName     = attribute.Key("tagent.model")
+	attrModelTerminal = attribute.Key("tagent.model.terminal")
+	attrDecisionID    = attribute.Key("tagent.decision.id")
+	attrTokensTotal   = attribute.Key("tagent.tokens.total")
+	attrLatencyMs     = attribute.Key("tagent.latency_ms")
+)
 
 // SDKOption configures one SDKObserver at construction.
 type SDKOption func(*SDKObserver)
@@ -116,7 +120,23 @@ func NewSDKObserver(audit AuditSink, opts ...SDKOption) (*SDKObserver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: counter %s: %w", counterName, err)
 	}
+	modelCalls, err := o.meter.Int64Counter(modelCallsName,
+		metric.WithDescription("Model decision calls observed"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("telemetry: counter %s: %w", modelCallsName, err)
+	}
+	modelTokens, err := o.meter.Int64Counter(modelTokensName,
+		metric.WithDescription("Model tokens observed"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("telemetry: counter %s: %w", modelTokensName, err)
+	}
 	o.counter = counter
+	o.modelCalls = modelCalls
+	o.modelTokens = modelTokens
 	return o, nil
 }
 
@@ -158,5 +178,37 @@ func (o *SDKObserver) Observe(ctx context.Context, fact plugin.FactObservation) 
 func (o *SDKObserver) FactObserver() plugin.FactObserver {
 	return func(ctx context.Context, fact plugin.FactObservation) error {
 		return o.Observe(ctx, fact)
+	}
+}
+
+// ObserveModel records one model decision call span and token counters when OTel is enabled.
+func (o *SDKObserver) ObserveModel(ctx context.Context, obs plugin.ModelObservation) error {
+	if o == nil {
+		return errors.New("telemetry: observe model on a nil SDK observer")
+	}
+	if !o.enabled {
+		return nil
+	}
+	attrs := []attribute.KeyValue{
+		attrModelName.String(obs.Model),
+		attrModelTerminal.String(obs.Terminal),
+		attrDecisionID.String(string(obs.DecisionID)),
+		attrTokensTotal.Int(obs.Usage.TotalTokens),
+		attrLatencyMs.Int64(obs.Latency.Milliseconds()),
+	}
+	_, span := o.tracer.Start(ctx, modelSpanName)
+	span.SetAttributes(attrs...)
+	span.End()
+	o.modelCalls.Add(ctx, 1, metric.WithAttributes(attrModelName.String(obs.Model), attrModelTerminal.String(obs.Terminal)))
+	if obs.Usage.TotalTokens > 0 {
+		o.modelTokens.Add(ctx, int64(obs.Usage.TotalTokens), metric.WithAttributes(attrModelName.String(obs.Model)))
+	}
+	return nil
+}
+
+// ModelObserver answers the standard PostHook[ModelObservation] face of the observer.
+func (o *SDKObserver) ModelObserver() plugin.ModelObserver {
+	return func(ctx context.Context, obs plugin.ModelObservation) error {
+		return o.ObserveModel(ctx, obs)
 	}
 }

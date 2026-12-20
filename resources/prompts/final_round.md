@@ -1,0 +1,1 @@
+tagent: the budget of this invocation is spent — this is your final round. Answer now: summarise what you completed, deliver the artefacts this invocation already produced, and close every reference you opened. Tool calls are not admitted in this round.

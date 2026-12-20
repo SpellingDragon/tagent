@@ -33,28 +33,18 @@ const (
 	ApprovalDenied ApprovalStatus = "denied"
 	// ApprovalExpired is a request that outlived its validity without a ruling.
 	ApprovalExpired ApprovalStatus = "expired"
+	// ApprovalConsumed is a terminal state recorded once an approved request is used.
+	ApprovalConsumed ApprovalStatus = "consumed"
 )
+
+// batchApprovalTool is the tool name used by loop storm-fuse approval batches.
+const batchApprovalTool = "tagent:tool-call-batch"
 
 // ApprovalConsumerName is the StatefulConsumer name of the approval book.
 const ApprovalConsumerName = "approval"
 
 // ApprovalRecordType is the committed fact type the approval book stores.
 const ApprovalRecordType = "tagent.approval.request"
-
-// MetaHoldRequested and its sibling keys carry the delegated hold protocol on
-// CallPayload.Meta so an upstream governance hook delegates ticket minting to
-// the approval PreCall without coupling to the approval package.
-const (
-	// MetaHoldRequested marks a call whose ruling is delegated to approval;
-	// the value "true" asks PreCall to mint or reuse a pending request.
-	MetaHoldRequested = "tagent.approval.hold_requested"
-	// MetaHoldReason carries the readable hold reason for the minted request.
-	MetaHoldReason = "tagent.approval.hold_reason"
-	// MetaHoldRule carries the matched rule identity for the minted request.
-	MetaHoldRule = "tagent.approval.hold_rule"
-	// MetaHoldRisk carries the risk grade for the minted request.
-	MetaHoldRisk = "tagent.approval.hold_risk"
-)
 
 var (
 	// ErrApprovalNotFound reports a ruling that names no registered request.
@@ -126,9 +116,9 @@ type ApprovalRequest struct {
 }
 
 // EffectiveStatus answers the status the request stands in at nowMs, treating
-// an unresolved past-validity request as expired.
+// pending, denied, or unconsumed approved requests past ExpiresMs as expired.
 func (r ApprovalRequest) EffectiveStatus(nowMs int64) ApprovalStatus {
-	if r.Status == ApprovalPending && r.ExpiresMs > 0 && nowMs > r.ExpiresMs {
+	if (r.Status == ApprovalPending || r.Status == ApprovalDenied || r.Status == ApprovalApproved) && r.ExpiresMs > 0 && nowMs > r.ExpiresMs {
 		return ApprovalExpired
 	}
 	return r.Status
@@ -177,24 +167,20 @@ func WithRequiredTools(tools ...string) ApprovalOption {
 // decision facts and snapshot slices; a request without a complete address
 // lives in durable.Framework().
 type ApprovalManager struct {
-	mu       sync.RWMutex
-	now      func() time.Time
-	ttl      time.Duration
-	store    durable.FactStore
-	required map[string]bool
-	requests map[string]*ApprovalRequest
-	byKey    map[string]string
+	writeMu   sync.Mutex
+	mu        sync.RWMutex
+	now       func() time.Time
+	ttl       time.Duration
+	store     durable.FactStore
+	committer func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error)
+	required  map[string]bool
+	requests  map[string]*ApprovalRequest
+	byKey     map[string]string
 }
 
 var (
 	_ plugin.StatefulConsumer = (*ApprovalManager)(nil)
 )
-
-// scopeLister names the optional FactStore capability BindStore uses to load
-// every stored scope instead of the framework scope alone.
-type scopeLister interface {
-	ListScopes(ctx context.Context) ([]durable.Scope, error)
-}
 
 // NewApprovalManager returns an approval manager. The dir parameter is kept in
 // the signature for the composition root's wiring; the book persists through
@@ -227,19 +213,6 @@ func scopeOfAddress(addr event.Address) (durable.Scope, error) {
 		return durable.Scope{}, fmt.Errorf("%w: agent %q session %q", ErrApprovalAddressInvalid, addr.AgentID, addr.SessionID)
 	}
 	return durable.Session(addr), nil
-}
-
-// addressOfScope answers the address a validated scope names for the
-// StatefulConsumer face: zero for the framework scope and the session address
-// for a session scope.
-func addressOfScope(scope durable.Scope) (event.Address, error) {
-	if err := scope.Validate(); err != nil {
-		return event.Address{}, err
-	}
-	if addr, ok := scope.Address(); ok {
-		return addr, nil
-	}
-	return event.Address{}, nil
 }
 
 // requestScopeKey names the scope part of one lookup key.
@@ -280,7 +253,7 @@ func validateApprovalRequestFields(req ApprovalRequest) error {
 		return fmt.Errorf("approval: request %s names no argument digest", req.ID)
 	}
 	switch req.Status {
-	case ApprovalPending, ApprovalApproved, ApprovalDenied, ApprovalExpired:
+	case ApprovalPending, ApprovalApproved, ApprovalDenied, ApprovalExpired, ApprovalConsumed:
 	default:
 		return fmt.Errorf("%w: request %s states %q", ErrApprovalStatusUnknown, req.ID, req.Status)
 	}
@@ -395,80 +368,17 @@ func cloneRequest(req *ApprovalRequest) *ApprovalRequest {
 // Name reports the StatefulConsumer name of the approval book.
 func (a *ApprovalManager) Name() string { return ApprovalConsumerName }
 
-// BindStore attaches the single-layer FactStore the book persists to and loads
-// every stored approval request from the framework scope and every listed
-// session scope.
-func (a *ApprovalManager) BindStore(ctx context.Context, store durable.FactStore) error {
-	if a == nil || store == nil {
-		return nil
-	}
-	scopes := []durable.Scope{durable.Framework()}
-	if lister, ok := store.(scopeLister); ok {
-		listed, err := lister.ListScopes(ctx)
-		if err != nil {
-			return fmt.Errorf("approval: list scopes: %w", err)
-		}
-		hasFramework := false
-		scopes = scopes[:0]
-		for _, scope := range listed {
-			if scope.IsFramework() {
-				hasFramework = true
-			}
-			scopes = append(scopes, scope)
-		}
-		if !hasFramework {
-			scopes = append([]durable.Scope{durable.Framework()}, scopes...)
-		}
-	}
-	a.mu.Lock()
-	a.store = store
-	a.mu.Unlock()
-	for _, scope := range scopes {
-		if err := scope.Validate(); err != nil {
-			return fmt.Errorf("approval: load requests: %w", err)
-		}
-		addr, err := addressOfScope(scope)
-		if err != nil {
-			return fmt.Errorf("approval: load requests: %w", err)
-		}
-		records, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, Types: []string{ApprovalRecordType}})
-		if err != nil {
-			return fmt.Errorf("approval: load requests from %s: %w", scope, err)
-		}
-		sort.Slice(records, func(i, j int) bool {
-			if records[i].Header.Seq != records[j].Header.Seq {
-				return records[i].Header.Seq < records[j].Header.Seq
-			}
-			return records[i].Header.ID < records[j].Header.ID
-		})
-		for _, record := range records {
-			fact := plugin.CommittedFact{
-				ID: record.Header.ID, Seq: record.Header.Seq, Timestamp: record.Header.Timestamp,
-				Type: record.Header.Type, Summary: record.Header.Summary, Meta: record.Header.Meta, Body: record.Body,
-			}
-			if err := a.Apply(ctx, addr, fact); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// persistLocked writes one request record to the attached store under the
-// request's own scope. The caller holds the write lock.
-func (a *ApprovalManager) persistLocked(ctx context.Context, req ApprovalRequest) error {
-	if a.store == nil {
-		return nil
-	}
+// approvalFactRecord encodes one request as its durable fact record under the request scope.
+func (a *ApprovalManager) approvalFactRecord(req ApprovalRequest) (durable.FactRecord, error) {
 	scope, err := scopeOfAddress(req.Address)
 	if err != nil {
-		return err
+		return durable.FactRecord{}, err
 	}
 	body, err := encodeRequest(req)
 	if err != nil {
-		return err
+		return durable.FactRecord{}, err
 	}
-	record := durable.FactRecord{
+	return durable.FactRecord{
 		Header: durable.FactHeader{
 			ID:        event.EventID("approval/request/" + req.ID + "/" + string(req.Status)),
 			Scope:     scope,
@@ -478,11 +388,53 @@ func (a *ApprovalManager) persistLocked(ctx context.Context, req ApprovalRequest
 			Summary:   req.ToolName + " " + string(req.Status),
 		},
 		Body: body,
+	}, nil
+}
+
+// persistApprovalFact writes one request through the fenced committer or committed fact store without holding a.mu.
+func (a *ApprovalManager) persistApprovalFact(ctx context.Context, req ApprovalRequest, committer func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error), store durable.FactStore) error {
+	if committer == nil && store == nil {
+		return nil
 	}
-	if err := a.store.Append(ctx, record); err != nil {
+	record, err := a.approvalFactRecord(req)
+	if err != nil {
+		return err
+	}
+	if committer != nil {
+		if _, err := committer(ctx, record); err != nil {
+			return fmt.Errorf("approval: persist request %s: %w", req.ID, err)
+		}
+		return nil
+	}
+	committedStore, ok := store.(durable.CommittedFactStore)
+	if !ok {
+		return fmt.Errorf("approval: persist request %s: store does not implement durable.CommittedFactStore", req.ID)
+	}
+	if _, err := committedStore.AppendCommitted(ctx, record); err != nil {
 		return fmt.Errorf("approval: persist request %s: %w", req.ID, err)
 	}
 	return nil
+}
+
+// canAdvanceStatus reports whether a committed record may move an existing request forward.
+func canAdvanceStatus(from, to ApprovalStatus) bool {
+	if from == ApprovalPending {
+		return to != ApprovalPending
+	}
+	return from == ApprovalApproved && to == ApprovalConsumed
+}
+
+// recordCommittedLocked folds a persisted request into the in-memory index idempotently.
+func (a *ApprovalManager) recordCommittedLocked(req ApprovalRequest) {
+	if a.requests == nil {
+		a.requests = map[string]*ApprovalRequest{}
+	}
+	if prior, held := a.requests[req.ID]; held && !canAdvanceStatus(prior.Status, req.Status) {
+		return
+	}
+	dup := req
+	a.requests[req.ID] = &dup
+	a.rebuildByKeyLocked()
 }
 
 // Apply folds one committed approval record of the named scope into the book.
@@ -515,13 +467,8 @@ func (a *ApprovalManager) Apply(ctx context.Context, scope event.Address, record
 		a.requests = map[string]*ApprovalRequest{}
 		a.byKey = map[string]string{}
 	}
-	if prior, held := a.requests[req.ID]; held {
-		if prior.Status != ApprovalPending {
-			return nil
-		}
-		if req.Status == ApprovalPending {
-			return nil
-		}
+	if prior, held := a.requests[req.ID]; held && !canAdvanceStatus(prior.Status, req.Status) {
+		return nil
 	}
 	dup := req
 	a.requests[req.ID] = &dup
@@ -635,79 +582,154 @@ func (a *ApprovalManager) RequestIn(ctx context.Context, address event.Address, 
 	if _, err := scopeOfAddress(address); err != nil {
 		return nil, err
 	}
+	explicitID := id != ""
 	if id == "" {
 		id = mintApprovalID()
 	}
 	digest := ArgsDigest(jsonArgs)
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.requests == nil {
 		a.requests = map[string]*ApprovalRequest{}
 	}
 	if a.byKey == nil {
 		a.rebuildByKeyLocked()
 	}
-	if prior := a.lookupScopedLocked(address, tool, digest); prior != nil {
-		return cloneRequest(prior), nil
-	}
-	if existing, held := a.requests[id]; held {
-		return nil, fmt.Errorf("approval: request identity %s already names another approval subject", existing.ID)
-	}
 	nowMs := a.now().UnixMilli()
+	if existing, held := a.requests[id]; held {
+		if existing.Address == address && existing.ToolName == tool && existing.ArgsDigest == digest {
+			out := *existing
+			out.Status = out.EffectiveStatus(nowMs)
+			a.mu.Unlock()
+			return &out, nil
+		}
+		existingID := existing.ID
+		a.mu.Unlock()
+		return nil, fmt.Errorf("approval: request identity %s already names another approval subject", existingID)
+	}
+	if prior := a.lookupScopedLocked(address, tool, digest); prior != nil {
+		status := prior.EffectiveStatus(nowMs)
+		reuse := false
+		if explicitID {
+			reuse = tool != batchApprovalTool && status == ApprovalPending
+		} else {
+			reuse = status == ApprovalPending || status == ApprovalApproved || status == ApprovalDenied
+		}
+		if reuse {
+			out := *prior
+			out.Status = status
+			a.mu.Unlock()
+			return &out, nil
+		}
+	}
 	req := ApprovalRequest{
 		ApprovalSubject:  ApprovalSubject{ID: id, ToolName: tool, ArgsDigest: digest},
 		ApprovalEvidence: ApprovalEvidence{ArgsPreview: truncateArgs(string(jsonArgs), 500), RiskLevel: risk, RuleID: rule, Reason: reason},
 		ApprovalState:    ApprovalState{CreatedMs: nowMs, ExpiresMs: nowMs + a.ttl.Milliseconds(), Status: ApprovalPending},
 		Address:          address,
 	}
-	if err := a.persistLocked(ctx, req); err != nil {
+	committer, store := a.committer, a.store
+	a.mu.Unlock()
+	if err := a.persistApprovalFact(ctx, req, committer, store); err != nil {
 		return nil, err
 	}
-	a.requests[id] = &req
-	a.byKey[requestKey(address, tool, digest)] = id
-	return cloneRequest(&req), nil
+	a.mu.Lock()
+	a.recordCommittedLocked(req)
+	out := cloneRequest(&req)
+	a.mu.Unlock()
+	return out, nil
 }
 
-// resolveHoldRequest answers the standing request of one (address, tool,
-// argsDigest) triple, minting and persisting a fresh pending request when none
-// exists or only an expired standing request is held. The whole check and mint
-// runs under one write lock so concurrent delegated holds share one ticket.
-func (a *ApprovalManager) resolveHoldRequest(ctx context.Context, address event.Address, tool string, jsonArgs []byte, risk, rule, reason string) (*ApprovalRequest, error) {
+// consumeApprovedLocked persists ApprovalConsumed for an approved request and returns the pre-consumption snapshot.
+// The caller holds a.writeMu and a.mu on entry and a.mu is released before returning.
+func (a *ApprovalManager) consumeApprovedLocked(ctx context.Context, prior *ApprovalRequest) (*ApprovalRequest, error) {
+	approved := *prior
+	approved.Status = ApprovalApproved
+	consumed := *prior
+	consumed.Status = ApprovalConsumed
+	committer, store := a.committer, a.store
+	a.mu.Unlock()
+	if err := a.persistApprovalFact(ctx, consumed, committer, store); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	a.recordCommittedLocked(consumed)
+	a.mu.Unlock()
+	return &approved, nil
+}
+
+// ResolveHold returns the standing request for (addr, tool, argsDigest), consumes
+// an approved ticket once by persisting ApprovalConsumed, or mints a fresh pending
+// request when none stands or the prior request expired or was consumed.
+func (a *ApprovalManager) ResolveHold(ctx context.Context, addr event.Address, tool string, args []byte, risk, rule, reason, ref string) (*ApprovalRequest, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if a == nil {
+		return nil, ErrApprovalIdentityMissing
 	}
 	if strings.TrimSpace(tool) == "" {
 		return nil, ErrApprovalToolMissing
 	}
-	if _, err := scopeOfAddress(address); err != nil {
+	if _, err := scopeOfAddress(addr); err != nil {
 		return nil, err
 	}
-	digest := ArgsDigest(jsonArgs)
+	digest := ArgsDigest(args)
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.requests == nil {
 		a.requests = map[string]*ApprovalRequest{}
 		a.byKey = map[string]string{}
 	}
 	nowMs := a.now().UnixMilli()
-	if prior := a.lookupScopedLocked(address, tool, digest); prior != nil {
-		switch prior.EffectiveStatus(nowMs) {
-		case ApprovalPending, ApprovalApproved, ApprovalDenied:
-			return cloneRequest(prior), nil
+	if ref != "" {
+		if byRef, ok := a.requests[ref]; ok && byRef != nil && byRef.Address == addr && byRef.ToolName == tool && byRef.ArgsDigest == digest {
+			status := byRef.EffectiveStatus(nowMs)
+			if status == ApprovalApproved {
+				return a.consumeApprovedLocked(ctx, byRef)
+			}
+			if status == ApprovalPending || status == ApprovalDenied {
+				out := *byRef
+				out.Status = status
+				a.mu.Unlock()
+				return &out, nil
+			}
 		}
 	}
-	req := ApprovalRequest{
-		ApprovalSubject:  ApprovalSubject{ID: mintApprovalID(), ToolName: tool, ArgsDigest: digest},
-		ApprovalEvidence: ApprovalEvidence{ArgsPreview: truncateArgs(string(jsonArgs), 500), RiskLevel: risk, RuleID: rule, Reason: reason},
-		ApprovalState:    ApprovalState{CreatedMs: nowMs, ExpiresMs: nowMs + a.ttl.Milliseconds(), Status: ApprovalPending},
-		Address:          address,
+	if prior := a.lookupScopedLocked(addr, tool, digest); prior != nil {
+		status := prior.EffectiveStatus(nowMs)
+		if status == ApprovalApproved {
+			return a.consumeApprovedLocked(ctx, prior)
+		}
+		if status == ApprovalPending || status == ApprovalDenied {
+			out := *prior
+			out.Status = status
+			a.mu.Unlock()
+			return &out, nil
+		}
 	}
-	if err := a.persistLocked(ctx, req); err != nil {
+	id := mintApprovalID()
+	if ref != "" && a.requests[ref] == nil {
+		id = ref
+	}
+	req := ApprovalRequest{
+		ApprovalSubject:  ApprovalSubject{ID: id, ToolName: tool, ArgsDigest: digest},
+		ApprovalEvidence: ApprovalEvidence{ArgsPreview: truncateArgs(string(args), 500), RiskLevel: risk, RuleID: rule, Reason: reason},
+		ApprovalState:    ApprovalState{CreatedMs: nowMs, ExpiresMs: nowMs + a.ttl.Milliseconds(), Status: ApprovalPending},
+		Address:          addr,
+	}
+	committer, store := a.committer, a.store
+	a.mu.Unlock()
+	if err := a.persistApprovalFact(ctx, req, committer, store); err != nil {
 		return nil, err
 	}
-	a.requests[req.ID] = &req
-	a.byKey[requestKey(address, tool, digest)] = req.ID
-	return cloneRequest(&req), nil
+	a.mu.Lock()
+	a.recordCommittedLocked(req)
+	out := cloneRequest(&req)
+	a.mu.Unlock()
+	return out, nil
 }
 
 func truncateArgs(s string, max int) string {
@@ -727,33 +749,43 @@ func (a *ApprovalManager) Decide(id string, status ApprovalStatus, by string) (*
 	if status != ApprovalApproved && status != ApprovalDenied {
 		return nil, ErrApprovalRulingUnknown
 	}
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	req, held := a.requests[id]
 	if !held {
+		a.mu.Unlock()
 		return nil, ErrApprovalNotFound
 	}
 	nowMs := a.now().UnixMilli()
 	effective := req.EffectiveStatus(nowMs)
 	if effective == ApprovalExpired {
 		req.Status = ApprovalExpired
+		a.mu.Unlock()
 		return nil, ErrApprovalExpired
 	}
 	if req.Status != ApprovalPending {
 		if req.Status == status {
-			return cloneRequest(req), nil
+			out := cloneRequest(req)
+			a.mu.Unlock()
+			return out, nil
 		}
+		a.mu.Unlock()
 		return nil, ErrApprovalAlreadyDecided
 	}
 	updated := *req
 	updated.Status = status
 	updated.DecidedBy = by
-	if err := a.persistLocked(context.Background(), updated); err != nil {
+	committer, store := a.committer, a.store
+	a.mu.Unlock()
+	if err := a.persistApprovalFact(context.Background(), updated, committer, store); err != nil {
 		return nil, err
 	}
-	req.Status = status
-	req.DecidedBy = by
-	return cloneRequest(req), nil
+	a.mu.Lock()
+	a.recordCommittedLocked(updated)
+	out := cloneRequest(&updated)
+	a.mu.Unlock()
+	return out, nil
 }
 
 // Lookup reports the request of one (tool, argsDigest) pair with its effective
@@ -800,63 +832,8 @@ func (a *ApprovalManager) Pending() []*ApprovalRequest {
 	return out
 }
 
-// grantApproval answers the payload an approved call continues with: a cloned
-// meta map carrying approval.id and without the consumed hold marker, so the
-// caller-owned map stays unchanged.
-func grantApproval(in plugin.CallPayload, approvalID string) plugin.CallPayload {
-	meta := make(map[string]string, len(in.Meta)+1)
-	for key, value := range in.Meta {
-		meta[key] = value
-	}
-	delete(meta, MetaHoldRequested)
-	meta["approval.id"] = approvalID
-	in.Meta = meta
-	return in
-}
-
-// withoutHoldMarker removes a stale hold marker from the payload meta before
-// an allowed call proceeds, cloning the map instead of mutating the caller's.
-func withoutHoldMarker(in plugin.CallPayload) plugin.CallPayload {
-	if in.Meta == nil {
-		return in
-	}
-	if _, present := in.Meta[MetaHoldRequested]; !present {
-		return in
-	}
-	meta := make(map[string]string, len(in.Meta))
-	for key, value := range in.Meta {
-		meta[key] = value
-	}
-	delete(meta, MetaHoldRequested)
-	in.Meta = meta
-	return in
-}
-
-// verdictForApproval answers the standard PreHook ruling one resolved request
-// produces at nowMs.
-func verdictForApproval(in plugin.CallPayload, req *ApprovalRequest, nowMs int64) (plugin.CallPayload, plugin.Verdict, error) {
-	switch req.EffectiveStatus(nowMs) {
-	case ApprovalApproved:
-		return grantApproval(in, req.ID), plugin.Allow(), nil
-	case ApprovalDenied:
-		return in, plugin.Deny(req.Reason, req.RuleID), nil
-	case ApprovalExpired:
-		return in, plugin.Deny("approval request expired", "approval.expired"), nil
-	case ApprovalPending:
-		return in, plugin.Hold(req.Reason, req.RuleID, req.ID), nil
-	default:
-		return in, plugin.Deny("approval request carries no known status", "approval.error"), nil
-	}
-}
-
-// PreCall is the standard PreHook[plugin.CallPayload] face of the approval
-// book: an approved request allows the call, a denied or expired request denies
-// it, a pending request holds it at its approval reference, and a tool listed
-// as requiring approval registers a fresh pending request and holds the call.
-// A payload carrying MetaHoldRequested "true" asks PreCall to mint or reuse a
-// real pending ticket and hold at its reference; once that ticket is approved
-// PreCall allows the call with the consumed hold marker removed from a cloned
-// meta map.
+// PreCall returns a Hold verdict for tools listed in required and Allow otherwise.
+// Ticket minting and approval resolution happen in the execution loop through ResolveHold.
 func (a *ApprovalManager) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
 	if err := ctx.Err(); err != nil {
 		return in, plugin.Deny(err.Error(), "error"), err
@@ -867,40 +844,13 @@ func (a *ApprovalManager) PreCall(ctx context.Context, in plugin.CallPayload) (p
 	if _, err := scopeOfAddress(in.Address); err != nil {
 		return in, plugin.Deny(err.Error(), "approval.error"), err
 	}
-	digest := ArgsDigest(in.Arguments)
-	if in.Meta[MetaHoldRequested] == "true" {
-		if strings.TrimSpace(in.ToolName) == "" {
-			return in, plugin.Deny(ErrApprovalToolMissing.Error(), "approval.error"), ErrApprovalToolMissing
-		}
-		reason := strings.TrimSpace(in.Meta[MetaHoldReason])
-		if reason == "" {
-			reason = "call requires approval"
-		}
-		risk := strings.TrimSpace(in.Meta[MetaHoldRisk])
-		if risk == "" {
-			risk = "high"
-		}
-		rule := strings.TrimSpace(in.Meta[MetaHoldRule])
-		req, err := a.resolveHoldRequest(ctx, in.Address, in.ToolName, in.Arguments, risk, rule, reason)
-		if err != nil {
-			return in, plugin.Deny(err.Error(), "approval.error"), err
-		}
-		return verdictForApproval(in, req, a.now().UnixMilli())
-	}
-	if existing := a.lookupScoped(in.Address, in.ToolName, digest); existing != nil {
-		return verdictForApproval(in, existing, a.now().UnixMilli())
-	}
 	a.mu.RLock()
 	needs := a.required[in.ToolName]
 	a.mu.RUnlock()
-	if !needs {
-		return withoutHoldMarker(in), plugin.Allow(), nil
+	if needs {
+		return in, plugin.Hold("call requires approval", "approval.required", ""), nil
 	}
-	req, err := a.RequestIn(ctx, in.Address, "", in.ToolName, in.Arguments, "", "approval.required", "call requires approval")
-	if err != nil {
-		return in, plugin.Deny(err.Error(), "approval.error"), err
-	}
-	return in, plugin.Hold(req.Reason, req.RuleID, req.ID), nil
+	return in, plugin.Allow(), nil
 }
 
 // CallHook returns the approval PreCall as a standard plugin.CallHook.
@@ -908,4 +858,70 @@ func (a *ApprovalManager) CallHook() plugin.CallHook {
 	return plugin.CallHook(func(ctx context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
 		return a.PreCall(ctx, in)
 	})
+}
+
+// WithApprovalFactCommitter attaches the fenced commit callback for approval facts.
+func WithApprovalFactCommitter(fn func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error)) ApprovalOption {
+	return func(a *ApprovalManager) { a.committer = fn }
+}
+
+// BindFactCommitter wires the coordinator fenced commit entry onto the approval manager.
+func (a *ApprovalManager) BindFactCommitter(fn func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error)) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.committer = fn
+	a.mu.Unlock()
+}
+
+// LookupIn reports the request matching (addr, tool, argsDigest) within the given scope.
+func (a *ApprovalManager) LookupIn(addr event.Address, tool, argsDigest string) *ApprovalRequest {
+	return a.lookupScoped(addr, tool, argsDigest)
+}
+
+// LookupByID reports the request matching id with its effective status at the current clock.
+func (a *ApprovalManager) LookupByID(id string) *ApprovalRequest {
+	if a == nil || id == "" {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	req := a.requests[id]
+	if req == nil {
+		return nil
+	}
+	dup := *req
+	dup.Status = dup.EffectiveStatus(a.now().UnixMilli())
+	return &dup
+}
+
+// ConsumeApproved transitions an approved request in addr to ApprovalConsumed and returns its pre-consumption state.
+func (a *ApprovalManager) ConsumeApproved(ctx context.Context, addr event.Address, id string) (*ApprovalRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a == nil || id == "" {
+		return nil, ErrApprovalNotFound
+	}
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	a.mu.Lock()
+	req, held := a.requests[id]
+	if !held || req == nil {
+		a.mu.Unlock()
+		return nil, ErrApprovalNotFound
+	}
+	if req.Address != addr {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: request %s belongs to another scope", durable.ErrScopeOwnerMismatch, id)
+	}
+	status := req.EffectiveStatus(a.now().UnixMilli())
+	if status == ApprovalApproved {
+		return a.consumeApprovedLocked(ctx, req)
+	}
+	out := *req
+	out.Status = status
+	a.mu.Unlock()
+	return &out, nil
 }

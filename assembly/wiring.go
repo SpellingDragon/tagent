@@ -7,11 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
@@ -19,10 +17,12 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/resources/prompts"
 	"github.com/SpellingDragon/tagent/runtime/agent"
-	"github.com/SpellingDragon/tagent/runtime/checkpoint"
+	"github.com/SpellingDragon/tagent/runtime/compress"
 	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
@@ -35,60 +35,104 @@ const eventFormat = "tagent.event.v1"
 // runEventCacheLimit bounds the in-process event cache so long runs stay memory bounded.
 const runEventCacheLimit = 4096
 
-// lockScope acquires the per-scope commit and checkpoint mutex.
-func (r *Run) lockScope(scope durable.Scope) func() {
-	r.scopeLockMu.Lock()
-	if r.scopeLocks == nil {
-		r.scopeLocks = map[durable.Scope]*sync.Mutex{}
-	}
-	mu, ok := r.scopeLocks[scope]
-	if !ok {
-		mu = &sync.Mutex{}
-		r.scopeLocks[scope] = mu
-	}
-	r.scopeLockMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
-}
-
-// moduleEnv builds the standard runtime ports handed to plugin modules at startup.
+// moduleEnv builds the base runtime directories handed to plugin modules at startup.
 func (r *Run) moduleEnv(agentID event.AgentID) plugin.ModuleEnv {
+	promptDir := r.workDir
+	if r.decl != nil && r.decl.PromptDir != "" {
+		promptDir = r.decl.PromptDir
+	}
 	return plugin.ModuleEnv{
-		AgentID:     agentID,
-		WorkDir:     r.workDir,
-		PromptDir:   r.promptDir,
-		Lifecycle:   r.ctx,
-		Ready:       r.ready,
-		QueryFacts:  r.queryFactsForModule,
-		ReadFact:    r.CommittedEvent,
-		CommitFact:  r.commitFactForModule,
-		InjectInput: r.injectInputForModule,
+		AgentID:   agentID,
+		WorkDir:   r.workDir,
+		PromptDir: promptDir,
 	}
 }
 
-// queryFactsForModule scans committed non-checkpoint facts across tracked session scopes.
-func (r *Run) queryFactsForModule(ctx context.Context, q plugin.FactQuery) ([]plugin.FactReference, error) {
-	if r == nil || r.store == nil {
-		return nil, ErrHostStorageMissing
+// foldWindowOf returns the declared fold window for one agent when context_window is positive.
+func (r *Run) foldWindowOf(agentID event.AgentID) (compress.FoldWindow, bool) {
+	if r == nil || r.decl == nil {
+		return compress.FoldWindow{}, false
 	}
+	spec, ok := specOf(r.decl, agentID)
+	if !ok || spec.ContextWindow <= 0 {
+		return compress.FoldWindow{}, false
+	}
+	threshold := spec.CompressThreshold
+	if threshold <= 0 {
+		threshold = config.DefaultCompressThreshold
+	}
+	keep := spec.KeepRecentTasks
+	if keep <= 0 {
+		keep = config.DefaultKeepRecentTasks
+	}
+	return compress.FoldWindow{
+		ContextWindow:     spec.ContextWindow,
+		CompressThreshold: threshold,
+		KeepRecentTasks:   keep,
+	}, true
+}
+
+// meditationPortsOf builds the host-authorized ports bound to one exact agent identity.
+func (r *Run) meditationPortsOf(agentID event.AgentID) (meditation.AgentPorts, bool) {
+	if r == nil || r.decl == nil {
+		return meditation.AgentPorts{}, false
+	}
+	spec, ok := specOf(r.decl, agentID)
+	if !ok {
+		return meditation.AgentPorts{}, false
+	}
+	namespaces := memory.PartitionsOf(spec.ID, spec.Memory.ReadNamespaces)
+	allowedAgents := make(map[event.AgentID]bool, len(namespaces))
+	for _, ns := range namespaces {
+		allowedAgents[event.AgentID(ns)] = true
+	}
+	return meditation.AgentPorts{
+		ReadNamespaces: namespaces,
+		Facts:          &meditationFacts{run: r, allowedAgents: allowedAgents},
+		Sessions:       r,
+		CommitFact:     r.commitFactForModule,
+		InjectInput:    r.injectInputForModule,
+		Lifecycle:      r.ctx,
+		Ready:          r.ready,
+	}, true
+}
+
+// meditationFacts adapts the run's fact store and read index to meditation.ObservedFacts.
+type meditationFacts struct {
+	run           *Run
+	allowedAgents map[event.AgentID]bool
+}
+
+// QueryEvents scans only the authorized agent identities and partitions requested by opts.
+func (m *meditationFacts) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var partFilter map[int]bool
-	if len(q.PartitionIDs) > 0 {
-		partFilter = make(map[int]bool, len(q.PartitionIDs))
-		for _, id := range q.PartitionIDs {
-			partFilter[id] = true
-		}
+	if err := opts.Validate(); err != nil {
+		return nil, err
 	}
-	addrs := r.trackedAddresses(ctx)
-	refs := make([]plugin.FactReference, 0)
-	for _, addr := range addrs {
-		partID := memory.PartitionIDFromName(string(addr.AgentID))
-		if len(partFilter) > 0 && !partFilter[partID] {
+	if m == nil || m.run == nil || m.run.store == nil {
+		return nil, ErrHostStorageMissing
+	}
+	partitions := opts.ResolvePartitions()
+	if len(partitions) == 0 {
+		return []memory.EventReference{}, nil
+	}
+	allowed := make(map[int]bool, len(partitions))
+	for _, part := range partitions {
+		allowed[part] = true
+	}
+	keyword := strings.ToLower(strings.TrimSpace(opts.Keyword))
+	matched := make([]memory.EventReference, 0)
+	for _, addr := range m.run.trackedAddresses(ctx) {
+		if !m.allowedAgents[addr.AgentID] {
 			continue
 		}
-		records, err := r.store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(addr)})
+		partID := memory.PartitionIDFromName(string(addr.AgentID))
+		if !allowed[partID] {
+			continue
+		}
+		records, err := m.run.store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(addr)})
 		if err != nil {
 			return nil, err
 		}
@@ -96,33 +140,43 @@ func (r *Run) queryFactsForModule(ctx context.Context, q plugin.FactQuery) ([]pl
 			if rec.Header.Type == event.TypeCheckpoint {
 				continue
 			}
-			if !q.StartTime.IsZero() && rec.Header.Timestamp.Before(q.StartTime) {
-				continue
-			}
-			refs = append(refs, plugin.FactReference{
-				ID:          rec.Header.ID,
+			ref := memory.EventReference{
+				Key:         rec.Header.ID,
 				PartitionID: partID,
 				Type:        rec.Header.Type,
-				Timestamp:   rec.Header.Timestamp,
-			})
-		}
-	}
-	sort.Slice(refs, func(i, j int) bool {
-		if !refs[i].Timestamp.Equal(refs[j].Timestamp) {
-			if q.Descending {
-				return refs[i].Timestamp.After(refs[j].Timestamp)
+				Summary:     rec.Header.Summary,
+				Timestamp:   rec.Header.Timestamp.UnixMilli(),
 			}
-			return refs[i].Timestamp.Before(refs[j].Timestamp)
+			if !opts.MatchesReference(ref) {
+				continue
+			}
+			if keyword != "" {
+				haystack := strings.ToLower(ref.Summary)
+				if !strings.Contains(haystack, keyword) {
+					if evt, ok := eventOfRecord(rec); !ok || !strings.Contains(strings.ToLower(evt.Message.Content), keyword) {
+						continue
+					}
+				}
+			}
+			matched = append(matched, ref)
 		}
-		if q.Descending {
-			return refs[i].ID > refs[j].ID
-		}
-		return refs[i].ID < refs[j].ID
-	})
-	if q.Limit > 0 && len(refs) > q.Limit {
-		refs = refs[:q.Limit]
 	}
-	return refs, nil
+	return opts.OrderAndPage(matched), nil
+}
+
+// CommittedFact returns the committed event for id when owned by an authorized agent.
+func (m *meditationFacts) CommittedFact(ctx context.Context, id event.EventID) (event.Event, error) {
+	if m == nil || m.run == nil {
+		return event.Event{}, ErrHostClosed
+	}
+	evt, err := m.run.CommittedEvent(ctx, id)
+	if err != nil {
+		return event.Event{}, err
+	}
+	if evt.Owner.AgentID == "" || !m.allowedAgents[evt.Owner.AgentID] {
+		return event.Event{}, fmt.Errorf("%w: %s", ErrCommittedFactMissing, id)
+	}
+	return evt, nil
 }
 
 // commitFactForModule commits one module-authored fact into its explicit scope.
@@ -138,21 +192,21 @@ func (r *Run) commitFactForModule(ctx context.Context, addr event.Address, evt e
 }
 
 // injectInputForModule commits an injected input into target and awaits its consumption.
-func (r *Run) injectInputForModule(ctx context.Context, target event.Address, evt event.Event) (plugin.InjectReceipt, error) {
+func (r *Run) injectInputForModule(ctx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
 	if r == nil || r.loop == nil || r.bindings == nil || r.isClosing() {
-		return plugin.InjectReceipt{}, ErrHostClosed
+		return meditation.ReflectionReceipt{}, ErrHostClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return plugin.InjectReceipt{}, err
+		return meditation.ReflectionReceipt{}, err
 	}
 	if !target.IsComplete() {
-		return plugin.InjectReceipt{}, ErrHostAddressMissing
+		return meditation.ReflectionReceipt{}, ErrHostAddressMissing
 	}
 	if _, err := r.bindings.Get(target.AgentID); err != nil {
-		return plugin.InjectReceipt{}, fmt.Errorf("%w: %q", ErrHostAgentUndeclared, target.AgentID)
+		return meditation.ReflectionReceipt{}, fmt.Errorf("%w: %q", ErrHostAgentUndeclared, target.AgentID)
 	}
 	if err := r.establish(ctx, target); err != nil {
-		return plugin.InjectReceipt{}, err
+		return meditation.ReflectionReceipt{}, err
 	}
 	evt.Owner = target
 	evt.Source = target
@@ -174,22 +228,22 @@ func (r *Run) injectInputForModule(ctx context.Context, target event.Address, ev
 	}
 	key, err := r.commitEvent(ctx, evt, durable.Session(target))
 	if err != nil {
-		return plugin.InjectReceipt{}, err
+		return meditation.ReflectionReceipt{}, err
 	}
 	if r.isClosing() {
-		return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: "host closing"}, nil
+		return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: "host closing"}, nil
 	}
 	consumer := r.loop.WakeAddress(target)
 	if consumer == nil {
-		return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: "host closing"}, nil
+		return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: "host closing"}, nil
 	}
 	if _, err := consumer.WaitAnswer(ctx, []event.EventID{key}); err != nil {
 		if r.isClosing() || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: err.Error()}, nil
+			return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: err.Error()}, nil
 		}
-		return plugin.InjectReceipt{Key: key, Outcome: "deferred", At: time.Now().UTC(), Reason: err.Error()}, err
+		return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: err.Error()}, err
 	}
-	return plugin.InjectReceipt{Key: key, Outcome: "consumed", At: time.Now().UTC()}, nil
+	return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionConsumed, At: time.Now().UTC()}, nil
 }
 
 // delegationProxy forwards the subagent delegation face to the ledger built
@@ -244,11 +298,30 @@ func (p *delegationProxy) SubmitBeside(ctx context.Context, in agent.DelegatedIn
 // taskDelegation joins the task registry transition face with the manager's
 // admission, obligation and flush faces into one DelegationTasks port.
 type taskDelegation struct {
+	run      *Run
 	registry *task.MemoryRegistry
 	manager  *task.MemoryManager
 }
 
 var _ agent.DelegationTasks = (*taskDelegation)(nil)
+
+type taskFlushPlanKey struct{}
+
+type stagedTaskNotice struct {
+	ctx context.Context
+	env task.Envelope
+}
+
+type taskFlushOutcome struct {
+	outcome task.DeliveryAcceptance
+	err     error
+}
+
+type taskFlushPlan struct {
+	collect  bool
+	pending  []stagedTaskNotice
+	outcomes map[string]taskFlushOutcome
+}
 
 // Admit admits one delegated call through the task manager.
 func (t *taskDelegation) Admit(ctx context.Context, spec task.Spec) (task.AdmissionReceipt, error) {
@@ -265,21 +338,44 @@ func (t *taskDelegation) Obligations(ctx context.Context, taskID event.TaskID) (
 	return t.manager.Obligations(ctx, taskID)
 }
 
-// Flush delivers the notifications of one task whose obligations are still open.
+// Flush stages open notifications under the registry lock, delivers them outside that lock to preserve the durable write lock order, and replays their outcomes.
 func (t *taskDelegation) Flush(ctx context.Context, taskID event.TaskID) error {
-	return t.manager.Flush(ctx, taskID)
+	if t.run == nil {
+		return t.manager.Flush(ctx, taskID)
+	}
+	plan := &taskFlushPlan{collect: true}
+	plannedCtx := context.WithValue(ctx, taskFlushPlanKey{}, plan)
+	if err := t.manager.Flush(plannedCtx, taskID); err != nil {
+		return err
+	}
+	if len(plan.pending) == 0 {
+		return nil
+	}
+	plan.collect = false
+	plan.outcomes = make(map[string]taskFlushOutcome, len(plan.pending))
+	for _, item := range plan.pending {
+		outcome, err := t.run.deliverTaskNoticeNow(item.ctx, item.env)
+		plan.outcomes[item.env.Notice.FactKey()] = taskFlushOutcome{outcome: outcome, err: err}
+	}
+	return t.manager.Flush(plannedCtx, taskID)
 }
 
-// commitEvent lands one event as a single-layer fact record, advances every
-// registered stateful consumer in the fact's scope, remembers the event for
-// in-process reads and triggers the outbound delivery of agent output whose
-// declaration owes a body.
+// commitEvent lands one event through the checkpoint fenced commit channel and returns its assigned key.
 func (r *Run) commitEvent(ctx context.Context, evt event.Event, scope durable.Scope) (event.EventID, error) {
+	committed, err := r.commitEventRecord(ctx, evt, scope)
+	if err != nil {
+		return "", err
+	}
+	return committed.Header.ID, nil
+}
+
+// commitEventRecord appends one event once via CommitFact, remembers it for reads, and triggers outbound delivery for fresh outputs.
+func (r *Run) commitEventRecord(ctx context.Context, evt event.Event, scope durable.Scope) (durable.CommittedFact, error) {
 	if r == nil || r.store == nil {
-		return "", ErrHostStorageMissing
+		return durable.CommittedFact{}, ErrHostStorageMissing
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return durable.CommittedFact{}, err
 	}
 	if evt.Key == "" {
 		evt.Key = mintEventKey(evt)
@@ -298,15 +394,15 @@ func (r *Run) commitEvent(ctx context.Context, evt event.Event, scope durable.Sc
 		}
 	}
 	if err := scope.Matches(evt.Owner); err != nil {
-		return "", err
+		return durable.CommittedFact{}, err
 	}
 	body, err := memory.BodyFromEvent(evt, eventFormat)
 	if err != nil {
-		return "", err
+		return durable.CommittedFact{}, err
 	}
 	encoded, err := body.Encode()
 	if err != nil {
-		return "", err
+		return durable.CommittedFact{}, err
 	}
 	sum := sha256.Sum256(encoded)
 	record := durable.FactRecord{
@@ -322,22 +418,23 @@ func (r *Run) commitEvent(ctx context.Context, evt event.Event, scope durable.Sc
 		},
 		Body: encoded,
 	}
-	unlock := r.lockScope(scope)
-	if err := r.store.Append(ctx, record); err != nil {
-		unlock()
-		return "", err
-	}
-	if stored, ok, err := r.store.Get(ctx, scope, evt.Key); err == nil && ok {
-		record = stored
-	}
+	var committed durable.CommittedFact
 	if r.checkpoint != nil {
-		if err := r.checkpoint.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(record)); err != nil {
-			unlock()
-			return "", err
+		committed, err = r.checkpoint.CommitFact(ctx, record)
+		if err != nil {
+			return durable.CommittedFact{}, err
 		}
+	} else {
+		results, appendErr := ledger.AppendCommitted(ctx, r.store, record)
+		if appendErr != nil {
+			return durable.CommittedFact{}, appendErr
+		}
+		if len(results) != 1 {
+			return durable.CommittedFact{}, fmt.Errorf("tagent: append returned %d facts, want 1", len(results))
+		}
+		committed = results[0]
 	}
-	unlock()
-	if addr, isSession := scope.Address(); isSession && addr.IsComplete() {
+	if addr, isSession := scope.Address(); isSession && addr.IsComplete() && !r.reflectionSessions[addr] {
 		r.mu.Lock()
 		if r.sites == nil {
 			r.sites = map[event.Address]struct{}{}
@@ -345,11 +442,17 @@ func (r *Run) commitEvent(ctx context.Context, evt event.Event, scope durable.Sc
 		r.sites[addr] = struct{}{}
 		r.mu.Unlock()
 	}
-	r.rememberEvent(evt)
-	if evt.Type == event.TypeAgentOutput {
-		r.triggerDelivery(ctx, evt)
+	evt.Key = committed.Header.ID
+	if !committed.Header.Timestamp.IsZero() {
+		evt.Timestamp = committed.Header.Timestamp
 	}
-	return evt.Key, nil
+	if committed.Fresh {
+		r.rememberEvent(evt)
+		if evt.Type == event.TypeAgentOutput {
+			r.triggerDelivery(ctx, evt)
+		}
+	}
+	return committed, nil
 }
 
 // mintEventKey derives one deterministic event identity for an event that
@@ -509,6 +612,29 @@ func (r *Run) matchingScopes(addr event.Address) []durable.Scope {
 	return out
 }
 
+// delegatedInstructionOf returns the explicit instruction committed for a delegated sub-session, if any.
+func (r *Run) delegatedInstructionOf(ctx context.Context, addr event.Address) (string, bool) {
+	if r == nil || r.store == nil || !addr.IsComplete() {
+		return "", false
+	}
+	if !strings.Contains(string(addr.SessionID), "#sub:") {
+		return "", false
+	}
+	key := event.EventID("delegated-" + string(addr.AgentID) + "@" + string(addr.SessionID) + "-instruction")
+	rec, found, err := r.store.Get(ctx, durable.Session(addr), key)
+	if err != nil || !found {
+		return "", false
+	}
+	evt, decoded := eventOfRecord(rec)
+	if !decoded || evt.Message.Role != model.RoleSystem || strings.TrimSpace(evt.Message.Content) == "" {
+		return "", false
+	}
+	if evt.Meta["delegated_part"] != "instruction" {
+		return "", false
+	}
+	return evt.Message.Content, true
+}
+
 // requestBoundary fixes the prompt files at the request boundary, files every
 // static file fact into the fact store and answers the trailing dynamic system
 // section of the request. A file fact that cannot land refuses the request
@@ -520,16 +646,41 @@ func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundar
 	var segments []string
 	var visibleSkills []string
 	version := ""
-	for _, ref := range boundary.Binding.PromptSource.Files {
-		content, fileVersion, err := r.fixateFile(ctx, boundary.Agent, ref)
-		if err != nil {
-			return agent.BoundaryView{}, err
+	if customPrompt, hasCustom := r.delegatedInstructionOf(ctx, boundary.Chain.Address); hasCustom {
+		sum := sha256.Sum256([]byte(customPrompt))
+		version = hex.EncodeToString(sum[:])
+	} else {
+		if inline := r.inlinePrompts[boundary.Agent]; inline != "" && len(boundary.Binding.PromptSource.Files) == 0 {
+			sum := sha256.Sum256([]byte(inline))
+			version = hex.EncodeToString(sum[:])
+			if strings.TrimSpace(inline) != "" {
+				segments = append(segments, inline)
+			}
 		}
-		if strings.TrimSpace(content) != "" {
-			segments = append(segments, content)
+		var fileVersions []string
+		for _, ref := range boundary.Binding.PromptSource.Files {
+			content, fileVersion, err := r.fixateFile(ctx, boundary.Agent, ref)
+			if err != nil {
+				return agent.BoundaryView{}, err
+			}
+			if strings.TrimSpace(content) != "" {
+				segments = append(segments, content)
+			}
+			fileVersions = append(fileVersions, fileVersion)
 		}
-		if version == "" {
-			version = fileVersion
+		switch len(fileVersions) {
+		case 0:
+		case 1:
+			if version == "" {
+				version = fileVersions[0]
+			}
+		default:
+			hasher := sha256.New()
+			for _, fv := range fileVersions {
+				_, _ = hasher.Write([]byte(fv))
+				_, _ = hasher.Write([]byte{'\n'})
+			}
+			version = hex.EncodeToString(hasher.Sum(nil))
 		}
 	}
 	if resources, ok := boundary.Binding.Set.(*state.ToolResources); ok {
@@ -556,15 +707,25 @@ func (r *Run) fixateFile(ctx context.Context, agentID event.AgentID, ref config.
 		kind = string(config.FileKindPrompt)
 	}
 	rel := ref.Path
-	path := rel
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(r.promptDir, filepath.FromSlash(rel))
+	var content string
+	if name, isBuiltin := prompts.ParseBuiltin(rel); isBuiltin {
+		body, ok := prompts.Lookup(name)
+		if !ok {
+			return "", "", fmt.Errorf("%w: agent %q unknown builtin template %q", ErrPromptFileUnreadable, agentID, rel)
+		}
+		content = body
+	} else {
+		baseDir := r.workDir
+		if r.decl != nil && r.decl.PromptDir != "" {
+			baseDir = r.decl.PromptDir
+		}
+		path := anchorPath(baseDir, rel)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", "", fmt.Errorf("tagent: read the declared prompt file %q: %w", rel, err)
+		}
+		content = string(raw)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", "", fmt.Errorf("tagent: read the declared prompt file %q: %w", rel, err)
-	}
-	content := string(raw)
 	sum := sha256.Sum256([]byte(content))
 	version := hex.EncodeToString(sum[:])
 	header := "file " + strconv.Quote(rel) + " kind=" + kind + " version=" + version
@@ -588,9 +749,12 @@ func (r *Run) fixateFile(ctx context.Context, agentID event.AgentID, ref config.
 }
 
 // triggerDelivery hands one deliverable agent output to the delivery consumer.
-// A delegated execution site owns no outbound channel and is never sent.
+// A delegated execution site or an agent without delivery enabled is never sent.
 func (r *Run) triggerDelivery(ctx context.Context, evt event.Event) {
 	if r == nil || r.deliveryConsumer == nil || !evt.Owner.IsComplete() {
+		return
+	}
+	if r.deliveryAgents != nil && evt.Owner.AgentID != "" && !r.deliveryAgents[evt.Owner.AgentID] {
 		return
 	}
 	if strings.Contains(string(evt.Owner.SessionID), "#sub:") {
@@ -613,10 +777,23 @@ func (r *Run) triggerDelivery(ctx context.Context, evt event.Event) {
 	_, _ = r.deliveryConsumer.Deliver(ctx, obligation, payload)
 }
 
-// deliverTaskNotice accepts one task notification into the mailbox, hands its
-// settled result back to the issuing invocation's range and consumes the
-// mailbox entry once the backflow landed.
+// deliverTaskNotice defers delivery when called under a taskFlushPlan so mailbox durability commits run outside the registry mutex.
 func (r *Run) deliverTaskNotice(ctx context.Context, env task.Envelope) (task.DeliveryAcceptance, error) {
+	if plan, ok := ctx.Value(taskFlushPlanKey{}).(*taskFlushPlan); ok && plan != nil {
+		if plan.collect {
+			plan.pending = append(plan.pending, stagedTaskNotice{ctx: ctx, env: env})
+			return task.DeliveryPending, nil
+		}
+		if res, decided := plan.outcomes[env.Notice.FactKey()]; decided {
+			return res.outcome, res.err
+		}
+		return task.DeliveryPending, nil
+	}
+	return r.deliverTaskNoticeNow(ctx, env)
+}
+
+// deliverTaskNoticeNow accepts one task notification into the mailbox, hands its settled result back to the issuing invocation range, and consumes the mailbox entry once backflow lands.
+func (r *Run) deliverTaskNoticeNow(ctx context.Context, env task.Envelope) (task.DeliveryAcceptance, error) {
 	if r == nil || r.mailbox == nil || r.loop == nil {
 		return task.DeliveryRejected, ErrHostClosed
 	}

@@ -140,13 +140,15 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 	if mainAnswer.Turn.Terminal != model.KindCompleted || mainAnswer.Turn.DecisionCount != 2 {
 		t.Fatalf("main turn = (%v, %d decisions), want completed across two decisions", mainAnswer.Turn.Terminal, mainAnswer.Turn.DecisionCount)
 	}
-	delegated, err := loop.Delegate(ctx, agent.DelegateRequest{
-		Site:          workerAddr,
-		Issuer:        mainAddr,
-		InvocationID:  "inv-worker-anchor",
-		Request:       "run the worker turn",
-		Instruction:   "worker instruction",
-		TriggerSource: event.LineageDelegation,
+	workerBinding, err := bindings.Get(workerAddr.AgentID)
+	if err != nil {
+		t.Fatalf("bindings.Get(worker): %v", err)
+	}
+	delegated, err := loop.SubmitDelegated(ctx, agent.DelegatedInput{
+		Site:        workerAddr,
+		Binding:     workerBinding,
+		Request:     "run the worker turn",
+		Instruction: "worker instruction",
 	})
 	if err != nil {
 		t.Fatalf("delegate the worker turn: %v", err)
@@ -159,8 +161,10 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 	}
 
 	diagBeforeClose := rlReadDiagnostics(t, ctx, flow)
-	if diagBeforeClose.CaptureID != "cap-rl-anchor" || diagBeforeClose.OutputDir != captureDir || diagBeforeClose.Snapshots != 4 || diagBeforeClose.Decisions != 4 || diagBeforeClose.Observations == 0 || diagBeforeClose.Losses != 0 {
-		t.Fatalf("diagnostics before close = %+v, want 4 snapshots, 4 decisions, observations>0 and 0 losses", diagBeforeClose)
+	genDir := diagBeforeClose.OutputDir
+	genSwapDir := filepath.Join(swapDir, filepath.Base(genDir))
+	if diagBeforeClose.CaptureID != "cap-rl-anchor" || filepath.Dir(genDir) != captureDir || filepath.Base(genDir) != "gen-000001" || diagBeforeClose.Snapshots != 4 || diagBeforeClose.Decisions != 4 || diagBeforeClose.Observations == 0 || diagBeforeClose.Losses != 0 {
+		t.Fatalf("diagnostics before close = %+v, want generation dir under %s with 4 snapshots, 4 decisions, observations>0 and 0 losses", diagBeforeClose, captureDir)
 	}
 
 	if err := flow.Close(ctx); err != nil {
@@ -171,8 +175,8 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 		t.Fatalf("diagnostics after close = %+v, want sealed non-partial", diagAfterClose)
 	}
 
-	lines := rlReadLines(t, filepath.Join(captureDir, rl.SinkRecordsFile))
-	manifest := rlReadSeal(t, captureDir)
+	lines := rlReadLines(t, filepath.Join(genDir, rl.SinkRecordsFile))
+	manifest := rlReadSeal(t, genDir)
 	if !manifest.Sealed || manifest.Partial || manifest.CaptureID != "cap-rl-anchor" || manifest.Records == 0 || manifest.Dropped != 0 {
 		t.Fatalf("sealed manifest = %+v, want a complete capture of the main and worker trajectories", manifest)
 	}
@@ -195,7 +199,7 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 	if err != nil {
 		t.Fatalf("open readback sink: %v", err)
 	}
-	readbackCapture, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-readback", readbackSink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: swapDir})
+	readbackCapture, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-readback", readbackSink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: genSwapDir})
 	if err != nil {
 		t.Fatalf("open readback capture: %v", err)
 	}
@@ -211,7 +215,7 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisionsWithoutSwallowingErro
 			t.Fatalf("decision %q missing SnapshotRef: %+v", line.Decision.ID, line.Decision.ModelView)
 		}
 		snapshotCount++
-		raw := rlReadSwapBytes(t, swapDir, ref)
+		raw := rlReadSwapBytes(t, genSwapDir, ref)
 		if err := rl.VerifySnapshot(ref, raw); err != nil {
 			t.Fatalf("VerifySnapshot(%q): %v", ref.SnapshotID, err)
 		}
@@ -294,7 +298,15 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if err := standalone.Close(ctx); err != nil {
 		t.Fatalf("close the standalone rl bundle: %v", err)
 	}
-	standaloneSeal := rlReadSeal(t, standaloneDir)
+	standaloneRaw, err := standalone.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("read standalone diagnostics: %v", err)
+	}
+	standaloneDiag, ok := standaloneRaw.(rl.DiagnosticsSnapshot)
+	if !ok {
+		t.Fatalf("standalone diagnostics type = %T, want rl.DiagnosticsSnapshot", standaloneRaw)
+	}
+	standaloneSeal := rlReadSeal(t, standaloneDiag.OutputDir)
 	if !standaloneSeal.Sealed || standaloneSeal.Partial {
 		t.Fatalf("standalone seal = %+v, want a clean empty capture seal", standaloneSeal)
 	}
@@ -358,13 +370,15 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 		loop.StopResidents()
 	})
 
-	if err := os.Chmod(captureDir, 0o555); err != nil {
+	genDir := rlReadDiagnostics(t, ctx, flow).OutputDir
+	genSwapDir := filepath.Join(swapDir, filepath.Base(genDir))
+	if err := os.Chmod(genDir, 0o555); err != nil {
 		t.Fatalf("make the capture directory read-only: %v", err)
 	}
 	restored := false
 	t.Cleanup(func() {
 		if !restored {
-			_ = os.Chmod(captureDir, 0o755)
+			_ = os.Chmod(genDir, 0o755)
 		}
 	})
 
@@ -409,10 +423,10 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 		t.Fatalf("agent_output facts after two failing turns = %d, want 2 committed turns kept intact", got)
 	}
 
-	if _, err := os.Stat(filepath.Join(captureDir, rl.SealFileName)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(genDir, rl.SealFileName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("seal file state after write failures = %v, want no incomplete capture sealed", err)
 	}
-	partial, err := rl.ReadCaptureSeal(captureDir)
+	partial, err := rl.ReadCaptureSeal(genDir)
 	if err != nil {
 		t.Fatalf("read the partial capture state: %v", err)
 	}
@@ -432,7 +446,7 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the gate sink: %v", err)
 	}
-	gateCapture, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-gate", gateSink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: swapDir})
+	gateCapture, err := rl.NewTrajectoryCaptureWithBudget("cap-rl-gate", gateSink, rl.SnapshotPolicy{}, rl.CaptureBudget{SwapDir: genSwapDir})
 	if err != nil {
 		t.Fatalf("open the gate capture: %v", err)
 	}
@@ -460,7 +474,7 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 		t.Fatal("the sample gate persisted no incomplete marker for the incomplete snapshot")
 	}
 
-	if err := os.Chmod(captureDir, 0o755); err != nil {
+	if err := os.Chmod(genDir, 0o755); err != nil {
 		t.Fatalf("restore the capture directory permissions: %v", err)
 	}
 	restored = true
@@ -489,7 +503,7 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 	if err := flow.Close(ctx); !errors.Is(err, rl.ErrCaptureSeal) {
 		t.Fatalf("closing the lossy rl bundle = %v, want ErrCaptureSeal surfaced", err)
 	}
-	if _, err := os.Stat(filepath.Join(captureDir, rl.SealFileName)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(genDir, rl.SealFileName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("seal file state after the lossy seal = %v, want no incomplete sample file sealed", err)
 	}
 	diagClosed := rlReadDiagnostics(t, ctx, flow)
@@ -497,7 +511,7 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 		t.Fatalf("diagnostics after lossy close = %+v, want unsealed partial with losses", diagClosed)
 	}
 
-	linesAfterRepair := rlReadLines(t, filepath.Join(captureDir, rl.SinkRecordsFile))
+	linesAfterRepair := rlReadLines(t, filepath.Join(genDir, rl.SinkRecordsFile))
 	repairedDecisions := make(map[event.DecisionID]bool)
 	for _, id := range rlDecisionIDs(chain.factsOf(mainAddr)) {
 		if !beforeRepair[id] {
@@ -513,7 +527,7 @@ func TestRLModuleReportsRecordingLossOnWriteFailure(t *testing.T) {
 			if line.Decision.ModelView.Snapshot.SnapshotID == "" {
 				t.Fatalf("repaired decision %q carries empty SnapshotRef", line.Decision.ID)
 			}
-			raw := rlReadSwapBytes(t, swapDir, line.Decision.ModelView.Snapshot)
+			raw := rlReadSwapBytes(t, genSwapDir, line.Decision.ModelView.Snapshot)
 			if err := rl.VerifySnapshot(line.Decision.ModelView.Snapshot, raw); err != nil {
 				t.Fatalf("VerifySnapshot repaired decision %q: %v", line.Decision.ID, err)
 			}

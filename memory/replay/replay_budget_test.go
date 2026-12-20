@@ -101,21 +101,6 @@ func TestRequestBudgetEnforced(t *testing.T) {
 		if total := contentBytes(under); total > 80 {
 			t.Fatalf("the request carried %d bytes under an 80-byte budget: %q", total, under)
 		}
-
-		hinted := NewReplayProjection()
-		hinted.noteRecovery(2, false)
-		hinted.Append(ctx, ProjectionEntry{Key: "hint-1", Type: event.TypeAgentOutput, Summary: "s", Content: strings.Repeat("h", 1800), Time: budgetNow})
-
-		withHint, err := hinted.AssembleBudget(ctx, 10)
-		if err != nil {
-			t.Fatalf("AssembleBudget with the recovery hint: %v", err)
-		}
-		if len(withHint) == 0 {
-			t.Fatal("the hinted assembly presented nothing, want the recovery hint under the budget")
-		}
-		if total := contentBytes(withHint); total > 40 {
-			t.Fatalf("the request carried %d bytes under a 40-byte budget: %q", total, withHint)
-		}
 	})
 
 	t.Run("a non-positive budget is refused by name", func(t *testing.T) {

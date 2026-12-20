@@ -40,6 +40,7 @@
 !cmd/bench-bridge/main.go
 !cmd/bench-bridge/config.go
 !cmd/bench-bridge/protocol.go
+!cmd/bench-bridge/bridge_test.go
 !exec_tool_desc.md
 !train_tagent.py
 !train_rl_config.yaml

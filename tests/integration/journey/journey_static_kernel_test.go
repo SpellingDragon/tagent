@@ -39,9 +39,7 @@ func journeyDocument(root, endpoint string) string {
 		"  local: { provider: openai, api_endpoint: \"" + endpoint + "\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"plugins:\n" +
 		"  - delivery\n" +
-		"  - name: compress\n" +
-		"    with:\n" +
-		"      context_window: 32000\n" +
+		"  - compress\n" +
 		"  - approval\n" +
 		"  - name: governance\n" +
 		"    with:\n" +
@@ -54,6 +52,7 @@ func journeyDocument(root, endpoint string) string {
 		"      output_dir: " + filepath.Join(root, "rl") + "\n" +
 		"agents:\n" +
 		"  user:\n" +
+		"    context_window: 32000\n" +
 		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
 }
 
@@ -92,7 +91,7 @@ func TestJourneyStaticBootAllModulesRestartAndClose(t *testing.T) {
 	if len(sender.sent) == 0 || sender.sent[0] != "journey-ok" {
 		t.Fatalf("delivered = %+v, want journey-ok", sender.sent)
 	}
-	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}}, assembly.DiagnosticSwitches{Training: true})
+	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}})
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}

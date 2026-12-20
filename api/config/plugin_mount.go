@@ -11,7 +11,7 @@ import (
 // ErrInvalidPluginMount reports one plugin mount entry outside the two declared
 // spellings: a bare plugin name (with an optional leading "-" that disables the
 // plugin) or a mapping naming the plugin beside its disabled switch and its
-// with parameters.
+// with parameters. It also classifies empty or duplicate mounts within one layer.
 var ErrInvalidPluginMount = errors.New("config: invalid plugin mount")
 
 // PluginMount declares one plugin a static composition mounts: the module name
@@ -24,6 +24,80 @@ type PluginMount struct {
 	Disabled bool `yaml:"disabled"`
 	// With holds the module parameters; the module decodes and validates them.
 	With map[string]any `yaml:"with"`
+}
+
+// MergePluginMounts merges top-level and agent-level plugin mounts in order.
+// A "-name" entry disables that plugin across layers until a later enabled
+// mount re-enables it, a matching enabled agent mount replaces the top-level
+// mount in place with its own With map, distinct enabled agent mounts append,
+// and positive contextWindow injects "compress" unless already present or disabled.
+func MergePluginMounts(top, agent []PluginMount, contextWindow int) ([]PluginMount, error) {
+	if err := validateMountLayer("top-level", top); err != nil {
+		return nil, err
+	}
+	if err := validateMountLayer("agent", agent); err != nil {
+		return nil, err
+	}
+
+	merged := make([]PluginMount, 0, len(top)+len(agent)+1)
+	indexByName := make(map[string]int, len(top)+len(agent))
+	disabled := make(map[string]bool)
+	for _, m := range top {
+		name := strings.TrimSpace(m.Name)
+		if m.Disabled {
+			disabled[name] = true
+			continue
+		}
+		disabled[name] = false
+		indexByName[name] = len(merged)
+		merged = append(merged, PluginMount{Name: name, With: cloneRawMap(m.With)})
+	}
+
+	for _, m := range agent {
+		name := strings.TrimSpace(m.Name)
+		if m.Disabled {
+			disabled[name] = true
+			if idx, ok := indexByName[name]; ok {
+				merged = append(merged[:idx], merged[idx+1:]...)
+				delete(indexByName, name)
+				for i := idx; i < len(merged); i++ {
+					indexByName[merged[i].Name] = i
+				}
+			}
+			continue
+		}
+		disabled[name] = false
+		copyMount := PluginMount{Name: name, With: cloneRawMap(m.With)}
+		if idx, ok := indexByName[name]; ok {
+			merged[idx] = copyMount
+			continue
+		}
+		indexByName[name] = len(merged)
+		merged = append(merged, copyMount)
+	}
+
+	if contextWindow > 0 {
+		if _, exists := indexByName["compress"]; !exists && !disabled["compress"] {
+			merged = append(merged, PluginMount{Name: "compress"})
+		}
+	}
+	return merged, nil
+}
+
+// validateMountLayer rejects empty names and duplicate module names within one layer.
+func validateMountLayer(layer string, mounts []PluginMount) error {
+	seen := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			return fmt.Errorf("%w: %s plugin name is empty", ErrInvalidPluginMount, layer)
+		}
+		if seen[name] {
+			return fmt.Errorf("%w: duplicate %s plugin mount %q", ErrInvalidPluginMount, layer, name)
+		}
+		seen[name] = true
+	}
+	return nil
 }
 
 // mountFromBare parses the bare string spelling: "name" mounts the plugin and
@@ -52,7 +126,7 @@ func (m *PluginMount) UnmarshalYAML(node *yaml.Node) error {
 	switch node.Kind {
 	case yaml.ScalarNode:
 		if node.Tag != "!!str" {
-			return fmt.Errorf("%w: the entry must be a string or a mapping", ErrInvalidPluginMount)
+			return fmt.Errorf("%w: the entry expects a string or a mapping", ErrInvalidPluginMount)
 		}
 		mount, err := mountFromBare(node.Value)
 		if err != nil {
@@ -66,7 +140,7 @@ func (m *PluginMount) UnmarshalYAML(node *yaml.Node) error {
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			keyNode, valueNode := node.Content[i], node.Content[i+1]
 			if keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
-				return fmt.Errorf("%w: mapping keys must be strings", ErrInvalidPluginMount)
+				return fmt.Errorf("%w: mapping keys expect strings", ErrInvalidPluginMount)
 			}
 			key := keyNode.Value
 			if seen[key] {
@@ -76,16 +150,16 @@ func (m *PluginMount) UnmarshalYAML(node *yaml.Node) error {
 			switch key {
 			case "name":
 				if valueNode.Kind != yaml.ScalarNode || valueNode.Tag != "!!str" {
-					return fmt.Errorf("%w: field name must be a string", ErrInvalidPluginMount)
+					return fmt.Errorf("%w: field name expects a string", ErrInvalidPluginMount)
 				}
 				mount.Name = strings.TrimSpace(valueNode.Value)
 			case "disabled":
 				if valueNode.Kind != yaml.ScalarNode || valueNode.Tag != "!!bool" {
-					return fmt.Errorf("%w: field disabled must be a boolean", ErrInvalidPluginMount)
+					return fmt.Errorf("%w: field disabled expects a boolean", ErrInvalidPluginMount)
 				}
 				var disabled bool
 				if err := valueNode.Decode(&disabled); err != nil {
-					return fmt.Errorf("%w: field disabled must be a boolean", ErrInvalidPluginMount)
+					return fmt.Errorf("%w: field disabled expects a boolean", ErrInvalidPluginMount)
 				}
 				mount.Disabled = disabled
 			case "with":
@@ -93,7 +167,7 @@ func (m *PluginMount) UnmarshalYAML(node *yaml.Node) error {
 					continue
 				}
 				if valueNode.Kind != yaml.MappingNode {
-					return fmt.Errorf("%w: field with must be a mapping", ErrInvalidPluginMount)
+					return fmt.Errorf("%w: field with expects a mapping", ErrInvalidPluginMount)
 				}
 				with := map[string]any{}
 				if err := valueNode.Decode(&with); err != nil {
@@ -110,7 +184,7 @@ func (m *PluginMount) UnmarshalYAML(node *yaml.Node) error {
 		*m = mount
 		return nil
 	default:
-		return fmt.Errorf("%w: the entry must be a string or a mapping", ErrInvalidPluginMount)
+		return fmt.Errorf("%w: the entry expects a string or a mapping", ErrInvalidPluginMount)
 	}
 }
 

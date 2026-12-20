@@ -21,8 +21,8 @@
     "declaration": {
       "key": "plugins",
       "accepted_by": "api/config/decode.go agentKeys",
-      "dialect": "assembly/host_document.go hostAgent",
-      "mapped_by": "assembly/host_document.go Declaration"
+      "spec": "api/config/config.go AgentSpec.Plugins",
+      "mapped_by": "api/config/decode.go decodeAgent"
     },
     "registry_implementation": [
       "assembly/modules.go"
@@ -40,7 +40,6 @@
       "vendor",
       "node_modules",
       "docs",
-      "resources",
       "testdata",
       ".git",
       ".github",
@@ -80,12 +79,6 @@
       "role": "declaration",
       "required": true,
       "reason": "纯组织声明解析与规范化指纹，不依赖运行时包。"
-    },
-    {
-      "pattern": "api/document",
-      "role": "declaration-dialect",
-      "required": true,
-      "reason": "宿主文档方言的共用适配面：把各宿主自己的文档映射成声明形 Document，并从中派生出组织声明；只引 api/config 的声明词汇，不装配运行时。"
     },
     {
       "pattern": "runtime/state",
@@ -134,19 +127,19 @@
       "pattern": "features/evolution/governance",
       "role": "governance-implementation",
       "required": true,
-      "reason": "三拓展点之一 Governor 的实现域：策略、预算、目标与拒绝台账（Policy/BudgetManager/GoalRegistry/DenialLedger）实现 plugin.Governor 的裁决窄口，只读 event 与审批通道，不拥有运行时状态（package-zero-debt 终审反转显式登记）。"
+      "reason": "治理模块实现域：Policy/BudgetManager/Consumer 实现 plugin.CallHook/FactObserver/StatefulConsumer，只读 event 与 plugin 词汇，不拥有运行时状态。"
     },
     {
       "pattern": "features/telemetry",
       "role": "observation-implementation",
       "required": true,
-      "reason": "三拓展点之一 Observer/AuditSink 的实现域：SDKObserver/Recorder/CommitObserver 把已提交事实送往 OTel 与审计面，只读 event 与 plugin 词汇，不拥有运行时状态（package-zero-debt 终审反转显式登记）。"
+      "reason": "观测模块实现域：SDKObserver/CommitObserver/LogObserver 把已提交事实与模型响应送往 OTel 与日志面，只读 event 与 plugin 词汇，不拥有运行时状态。"
     },
     {
       "pattern": "runtime/task/approval",
       "role": "task-approval",
       "required": true,
-      "reason": "审批是任务生命周期的一环：ApprovalChannel 与 ApprovalManager 的台账/扫描/裁决归 task 域的子包，引 plugin 的裁决词汇、event 的注意力事实词汇与父包的 Attention 面（package-zero-debt 终审反转显式登记；注意力原语统一后显式登记父包边）。"
+      "reason": "审批是任务生命周期的一环：ApprovalManager 的台账/扫描/单次核销/裁决归 task 域的子包，引 plugin 的裁决词汇、event 的注意力事实词汇与 durable 提交面。"
     },
     {
       "pattern": "api/model",
@@ -292,24 +285,32 @@
       "role": "checkpoint-coordinator",
       "required": true,
       "reason": "静点围栏、切点发现与编解码、未答尾链扫描与投影/输入/任务/治理切片协调（storage-purity-and-runtime-decomposition 05.503）：消费事件、replay 投影、ledger 存储与 state/task/governance 恢复接缝，不反向依赖组合根。"
+    },
+    {
+      "pattern": "resources/prompts",
+      "role": "leaf-resources",
+      "required": true,
+      "reason": "嵌入的内置提示词与工具描述模板资源包；纯叶子，无一方依赖。"
     }
   ],
   "edges": [
     {
       "from": "assembly",
       "allow": [
-        "api/config",
-        "api/document",
+        "cli",
+        "api/event",
         "api/durable",
+        "api/config",
         "runtime/state",
         "runtime/agent",
         "runtime/task",
-        "runtime/compress",
-        "runtime/delivery",
-        "runtime/checkpoint",
         "memory",
         "memory/embedder",
         "api/plugin",
+        "api/view",
+        "features/evolution/governance",
+        "features/telemetry",
+        "runtime/task/approval",
         "api/model",
         "features/rl",
         "features/rl/sample",
@@ -317,7 +318,6 @@
         "tool/exec",
         "tool/file",
         "tool/mcp",
-        "api/event",
         "memory/search",
         "memory/ledger",
         "memory/replay",
@@ -330,13 +330,12 @@
         "tool/recall",
         "tool/knowledge",
         "tool/spec",
-        "api/view",
-        "features/evolution/governance",
-        "features/telemetry",
-        "runtime/task/approval",
-        "cli",
         "bench/metrics",
-        "bench/report"
+        "bench/report",
+        "runtime/compress",
+        "runtime/delivery",
+        "runtime/checkpoint",
+        "resources/prompts"
       ],
       "forbidden": [],
       "reason": "组合根是唯一装配与发布点，必须显式列出全部自有包（禁止用通配；event 亦显式，以便有新增时强制复核；view 自 fact-loop-convergence 03.3 起显式登记；memory/ledger、memory/replay、evolution/meditation 随 package-restructure 01.1/02.1/02.2 显式登记；governance/telemetry/task/approval 随 package-zero-debt 终审反转显式登记；cli 随终审第五弹显式登记）。"
@@ -345,14 +344,11 @@
       "from": "runtime/compress",
       "allow": [
         "api/config",
+        "api/durable",
         "api/event",
-        "api/model",
         "api/plugin",
         "memory",
-        "memory/ledger",
-        "memory/replay",
-        "runtime/state",
-        "api/durable"
+        "memory/replay"
       ],
       "forbidden": [
         "assembly",
@@ -365,12 +361,8 @@
       "allow": [
         "api/durable",
         "api/event",
-        "api/model",
         "api/plugin",
-        "memory",
-        "memory/ledger",
-        "runtime/agent",
-        "runtime/state"
+        "memory/ledger"
       ],
       "forbidden": [
         "assembly",
@@ -383,14 +375,8 @@
       "allow": [
         "api/durable",
         "api/event",
-        "memory",
-        "memory/ledger",
-        "memory/replay",
-        "runtime/agent",
-        "runtime/state",
-        "runtime/task",
-        "runtime/task/approval",
-        "api/plugin"
+        "api/plugin",
+        "memory/ledger"
       ],
       "forbidden": [
         "assembly",
@@ -401,12 +387,11 @@
     {
       "from": "cli",
       "allow": [
-        "assembly",
         "api/event",
         "api/model",
-        "runtime/query",
-        "features/rl",
+        "assembly",
         "runtime/agent",
+        "runtime/query",
         "runtime/task"
       ],
       "forbidden": [
@@ -469,7 +454,9 @@
     },
     {
       "from": "api/config",
-      "allow": [],
+      "allow": [
+        "resources/prompts"
+      ],
       "forbidden": [
         "runtime/state",
         "runtime/agent",
@@ -481,25 +468,8 @@
       "reason": "纯声明解析，不触运行时与绑定。"
     },
     {
-      "from": "api/document",
-      "allow": [
-        "api/config"
-      ],
-      "forbidden": [
-        "runtime/state",
-        "runtime/agent",
-        "runtime/task",
-        "memory",
-        "api/plugin",
-        "api/model"
-      ],
-      "reason": "宿主方言适配只读声明词汇：把宿主文档映射成 Document 并由 api/config 派生声明，不触运行时、绑定与存储。"
-    },
-    {
       "from": "api/model",
-      "allow": [
-        "api/event"
-      ],
+      "allow": [],
       "forbidden": [
         "runtime/agent",
         "runtime/state",
@@ -513,13 +483,13 @@
     {
       "from": "runtime/state",
       "allow": [
-        "api/event",
         "api/config",
+        "api/durable",
+        "api/event",
         "api/model",
         "api/plugin",
-        "api/durable",
-        "runtime/task",
-        "memory/ledger"
+        "memory/ledger",
+        "runtime/task"
       ],
       "forbidden": [
         "runtime/agent",
@@ -530,16 +500,14 @@
     {
       "from": "runtime/agent",
       "allow": [
+        "api/durable",
         "api/event",
         "api/model",
         "api/plugin",
         "api/view",
-        "features/evolution/governance",
         "runtime/state",
         "runtime/task",
-        "runtime/task/approval",
-        "memory/replay",
-        "api/durable"
+        "runtime/task/approval"
       ],
       "forbidden": [
         "features/rl"
@@ -563,9 +531,9 @@
     {
       "from": "memory",
       "allow": [
+        "api/durable",
         "api/event",
-        "memory/ledger",
-        "api/durable"
+        "memory/ledger"
       ],
       "forbidden": [
         "runtime/agent",
@@ -592,8 +560,8 @@
     {
       "from": "memory/ledger",
       "allow": [
-        "api/event",
-        "api/durable"
+        "api/durable",
+        "api/event"
       ],
       "forbidden": [
         "runtime/agent",
@@ -609,9 +577,7 @@
     {
       "from": "memory/replay",
       "allow": [
-        "api/event",
-        "memory/ledger",
-        "api/durable"
+        "api/event"
       ],
       "forbidden": [
         "runtime/agent",
@@ -626,15 +592,11 @@
     {
       "from": "features/evolution/meditation",
       "allow": [
-        "api/config",
         "api/event",
         "api/model",
         "api/plugin",
         "memory",
-        "memory/ledger",
-        "memory/replay",
-        "api/document",
-        "runtime/task"
+        "resources/prompts"
       ],
       "forbidden": [
         "runtime/agent",
@@ -646,8 +608,7 @@
     {
       "from": "api/plugin",
       "allow": [
-        "api/event",
-        "api/view"
+        "api/event"
       ],
       "forbidden": [
         "runtime/agent",
@@ -657,7 +618,7 @@
         "features/telemetry",
         "runtime/task/approval"
       ],
-      "reason": "插件按阶段执行，由组合根构造、state 持有；只以事件表达观测；After 趟读出呈现词汇并以 view 类型返回（事实类型声明已自 plugin 迁出到 view，fact-loop-convergence 03.1/03.2）；根内只留三拓展点抽象（相位、Observer/AuditSink、Governor），obs/audit/governance/approval 实现分派到 telemetry/governance/task/approval 各领域（package-zero-debt 终审反转）。"
+      "reason": "插件按三挂点管线执行，由组合根构造、state 持有；只以事件表达观测；After 趟读出呈现词汇并以 view 类型返回；根内保留统一 PreHook/PostHook/Flow/Module/StatefulConsumer 契约，具体实现分派到 telemetry/governance/task/approval 各领域。"
     },
     {
       "from": "features/telemetry",
@@ -675,14 +636,13 @@
         "features/evolution/governance",
         "assembly"
       ],
-      "reason": "观测实现域：SDKObserver/Recorder/CommitObserver 只读已提交事件与 plugin.Observer/AuditSink 词汇，不拥有状态、不依赖任何领域实现（package-zero-debt 终审反转）。"
+      "reason": "观测实现域：SDKObserver/CommitObserver/LogObserver 只读已提交事件、模型响应与 plugin.FactObserver/ModelObserver 词汇，不拥有状态、不依赖任何领域实现。"
     },
     {
       "from": "features/evolution/governance",
       "allow": [
         "api/event",
-        "api/plugin",
-        "api/durable"
+        "api/plugin"
       ],
       "forbidden": [
         "runtime/agent",
@@ -694,15 +654,14 @@
         "features/telemetry",
         "assembly"
       ],
-      "reason": "治理实现域：Policy/BudgetManager/GoalRegistry/DenialLedger 实现 plugin.CallHook/FactObserver/StatefulConsumer，待审裁决通过 CallPayload.Meta 协议与 plugin.Verdict 正交协同审批模块，不直接依赖 runtime/task/approval、不拥有状态、不依赖执行器。"
+      "reason": "治理实现域：Policy/BudgetManager/Consumer 实现 plugin.CallHook/FactObserver/StatefulConsumer，待审裁决通过全序格 plugin.Verdict 与审批模块正交协同，不直接依赖 runtime/task/approval、不拥有状态、不依赖执行器。"
     },
     {
       "from": "runtime/task/approval",
       "allow": [
-        "api/event",
-        "api/plugin",
         "api/durable",
-        "runtime/task"
+        "api/event",
+        "api/plugin"
       ],
       "forbidden": [
         "runtime/agent",
@@ -721,7 +680,6 @@
       "allow": [
         "api/event",
         "api/model",
-        "memory",
         "api/plugin"
       ],
       "forbidden": [
@@ -734,10 +692,10 @@
     {
       "from": "features/rl/sample",
       "allow": [
-        "features/rl",
-        "bench",
         "api/event",
-        "api/model"
+        "api/model",
+        "bench",
+        "features/rl"
       ],
       "reason": "样本子包消费父包 rl 的记录/快照/封账面，复用 bench 根包的任务与验收器导出（features/rl/sample→bench，非 features/rl→bench）；只读任务产物，不依赖 runner 或执行器。"
     },
@@ -746,9 +704,7 @@
       "allow": [
         "api/event",
         "runtime/state",
-        "runtime/task",
-        "memory",
-        "api/plugin"
+        "runtime/task"
       ],
       "forbidden": [
         "runtime/agent",
@@ -759,9 +715,7 @@
     {
       "from": "tool/exec",
       "allow": [
-        "api/config",
-        "api/event",
-        "runtime/state"
+        "api/event"
       ],
       "forbidden": [
         "runtime/agent",
@@ -771,16 +725,12 @@
     },
     {
       "from": "tool/file",
-      "allow": [
-        "api/config"
-      ],
+      "allow": [],
       "reason": "文件工具面只做锁定 tRPC 文件工具集的声明化封装，经 api/config 注册自己的声明段，不反向依赖核心包。"
     },
     {
       "from": "tool/mcp",
-      "allow": [
-        "api/event"
-      ],
+      "allow": [],
       "forbidden": [
         "runtime/agent",
         "runtime/state"
@@ -790,10 +740,10 @@
     {
       "from": "memory/search",
       "allow": [
-        "memory",
+        "api/durable",
         "api/event",
-        "memory/ledger",
-        "api/durable"
+        "memory",
+        "memory/ledger"
       ],
       "forbidden": [
         "runtime/agent",
@@ -832,17 +782,11 @@
     {
       "from": "tool/subagent",
       "allow": [
-        "runtime/agent",
-        "api/config",
         "api/event",
-        "api/model",
-        "memory",
-        "memory/search",
-        "memory/replay",
+        "api/plugin",
+        "runtime/agent",
         "runtime/state",
-        "runtime/task",
-        "memory/embedder",
-        "api/plugin"
+        "runtime/task"
       ],
       "forbidden": [
         "features/rl"
@@ -852,12 +796,11 @@
     {
       "from": "tool/recall",
       "allow": [
+        "api/durable",
         "api/event",
         "memory",
         "memory/ledger",
-        "memory/replay",
-        "memory/search",
-        "api/durable"
+        "memory/search"
       ],
       "reason": "工具面只读记忆域的既有读面（观测表/原文读路径/父链/检索端口）与事件身份，自己既不持存储也不做检索。"
     },
@@ -880,6 +823,18 @@
       "from": "bench/report",
       "allow": [],
       "reason": "Markdown 对照报告只读 metrics 文档，不 import 任何 runner 或运行时包。"
+    },
+    {
+      "from": "resources/prompts",
+      "allow": [],
+      "forbidden": [
+        "assembly",
+        "cli",
+        "runtime/agent",
+        "runtime/state",
+        "features/rl"
+      ],
+      "reason": "内置模板资源纯叶子包，禁止反向依赖装配或运行时。"
     }
   ],
   "external": {

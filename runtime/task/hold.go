@@ -111,13 +111,6 @@ var ErrApprovalDigestMismatch = errors.New("task: the approval response names ot
 // refused by name instead of overwriting the ruling already recorded.
 var errHoldFactConflict = errors.New("task: the attention fact key of this hold stands for other content")
 
-// holdAnswerGranted and holdAnswerDenied are the words one approval response is
-// filed under, so a ruling reads back as the decision it stated.
-const (
-	holdAnswerGranted = "granted"
-	holdAnswerDenied  = "denied"
-)
-
 // NewApprovalID issues the approval identity of one hold: "approval-" beside the
 // lowercase hex of 16 random bytes. tagent issues it when the host parks a call
 // in a hold, so one held call is resolved against a globally unique identity
@@ -236,23 +229,6 @@ func holdQuestion(hold Hold) AttentionFact {
 	}
 }
 
-// holdAnswer is the attention answer one response states: whether the held call
-// proceeds, rendered as the word the answer carries, beside the reason the host
-// stated.
-func holdAnswer(hold Hold, answer ApprovalAnswer) AttentionFact {
-	word := holdAnswerDenied
-	if answer.Granted {
-		word = holdAnswerGranted
-	}
-	return AttentionFact{
-		Type:    event.TypeAttentionAnswer,
-		Kind:    AttentionKindApproval,
-		Target:  hold.ApprovalID,
-		Lineage: hold.ExpectedDigest,
-		Detail:  AttentionDetail{Text: word, By: answer.Reason},
-	}
-}
-
 // Record stores the waiting state of one parked task as the attention question it
 // waits under. A repeated record of the same task keeps the waiting state already
 // stored.
@@ -273,50 +249,4 @@ func (b *HoldBook) Waiting(taskID event.TaskID) (Hold, bool) {
 	defer b.mu.Unlock()
 	hold, ok := b.holds[taskID]
 	return hold, ok
-}
-
-// Resolve consumes one approval response for the hold of the named task and
-// reports the ruling that took effect. The response is bound to the hold it
-// resolves: answer.ApprovalID must name the approval identity issued when that
-// call was parked, and answer.ExpectedDigest must match the digest of the
-// arguments that were held. A response that matches neither is refused beside
-// ErrApprovalIdentityMismatch or ErrApprovalDigestMismatch and is never applied
-// to another call or to the same call over changed arguments. The response lands
-// as the answer of the question the hold raised, so a repeated response under the
-// same approval identity is idempotent: the first response takes effect, the
-// chain refuses the second landing and the repeat reports the first ruling
-// without consuming a second one.
-func (b *HoldBook) Resolve(taskID event.TaskID, answer ApprovalAnswer) (ApprovalAnswer, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	hold, ok := b.holds[taskID]
-	if !ok {
-		return ApprovalAnswer{}, fmt.Errorf("%w: no hold was issued for %s", ErrApprovalIdentityMismatch, taskID)
-	}
-	if answer.ApprovalID != hold.ApprovalID {
-		return ApprovalAnswer{}, fmt.Errorf("%w: %s", ErrApprovalIdentityMismatch, answer.ApprovalID)
-	}
-	if answer.ExpectedDigest != hold.ExpectedDigest {
-		return ApprovalAnswer{}, fmt.Errorf("%w: %s", ErrApprovalDigestMismatch, answer.ApprovalID)
-	}
-	if prior, ok := b.answers[hold.ApprovalID]; ok {
-		return prior, nil
-	}
-	if err := b.landAnswer(hold, answer); err != nil {
-		if errors.Is(err, errHoldFactConflict) {
-			if prior, ok := b.answers[hold.ApprovalID]; ok {
-				return prior, nil
-			}
-		}
-		return ApprovalAnswer{}, err
-	}
-	b.answers[hold.ApprovalID] = answer
-	return answer, nil
-}
-
-// landAnswer files one response as the answer of the question its hold raised, so
-// the chain carries which response took effect for that hold.
-func (b *HoldBook) landAnswer(hold Hold, answer ApprovalAnswer) error {
-	_, err := b.face.Commit(context.Background(), holdAnswer(hold, answer))
-	return err
 }

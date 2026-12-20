@@ -29,68 +29,88 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	composed := plugin.ComposePre(hook)
 	payload := plugin.CallPayload{Address: address, AgentID: address.AgentID, CallID: "c1", ToolName: "dangerous_tool", Arguments: []byte(`{"x":1}`)}
 	_, verdict, err := composed(ctx, payload)
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref == "" {
-		t.Fatalf("first call = (%+v, %v), want hold with approval ref", verdict, err)
+	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref != "" {
+		t.Fatalf("first call = (%+v, %v), want pure hold verdict without minting ref", verdict, err)
 	}
+	if len(mgr.Pending()) != 0 {
+		t.Fatalf("PreCall minted pending request unexpectedly: %+v", mgr.Pending())
+	}
+	firstReq, err := mgr.ResolveHold(ctx, address, payload.ToolName, payload.Arguments, "high", verdict.Rule, verdict.Reason, verdict.Ref)
+	if err != nil || firstReq == nil || firstReq.Status != approval.ApprovalPending {
+		t.Fatalf("first ResolveHold = (%+v, %v), want pending request", firstReq, err)
+	}
+	reqID := firstReq.ID
 	pending := mgr.Pending()
-	if len(pending) != 1 || pending[0].ID != verdict.Ref {
-		t.Fatalf("pending = %+v, want the held request %s", pending, verdict.Ref)
+	if len(pending) != 1 || pending[0].ID != reqID {
+		t.Fatalf("pending = %+v, want the held request %s", pending, reqID)
 	}
-	reqID := verdict.Ref
 
-	restarted := approval.NewApprovalManager("", time.Minute, approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
-	if err := restarted.BindStore(ctx, store); err != nil {
-		t.Fatalf("BindStore: %v", err)
+	snap, err := mgr.Snapshot(ctx, address)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
 	}
-	_, verdict, err = restarted.CallHook()(ctx, payload)
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref != reqID {
-		t.Fatalf("restarted hold = (%+v, %v), want hold ref %s", verdict, err, reqID)
+	restarted := approval.NewApprovalManager("", time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	if err := restarted.Restore(ctx, address, snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	reheld, err := restarted.ResolveHold(ctx, address, payload.ToolName, payload.Arguments, "high", verdict.Rule, verdict.Reason, "")
+	if err != nil || reheld == nil || reheld.Status != approval.ApprovalPending || reheld.ID != reqID {
+		t.Fatalf("restarted ResolveHold = (%+v, %v), want pending ref %s", reheld, err, reqID)
 	}
 
 	if _, err := restarted.Decide(reqID, approval.ApprovalApproved, "alice@host"); err != nil {
 		t.Fatalf("Decide approved: %v", err)
 	}
-	_, verdict, err = restarted.CallHook()(ctx, payload)
-	if err != nil || verdict.Kind != plugin.VerdictAllow {
-		t.Fatalf("approved verdict = (%+v, %v), want allow", verdict, err)
+	approved, err := restarted.ResolveHold(ctx, address, payload.ToolName, payload.Arguments, "high", verdict.Rule, verdict.Reason, "")
+	if err != nil || approved == nil || approved.Status != approval.ApprovalApproved {
+		t.Fatalf("approved ResolveHold = (%+v, %v), want approved", approved, err)
 	}
 
-	third := approval.NewApprovalManager("", time.Minute, approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
-	if err := third.BindStore(ctx, store); err != nil {
-		t.Fatalf("third BindStore: %v", err)
+	snapApproved, err := restarted.Snapshot(ctx, address)
+	if err != nil {
+		t.Fatalf("Snapshot approved: %v", err)
 	}
-	if _, verdict, err := third.CallHook()(ctx, payload); err != nil || verdict.Kind != plugin.VerdictAllow {
-		t.Fatalf("third approval verdict = (%+v, %v), want allow", verdict, err)
+	third := approval.NewApprovalManager("", time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	if err := third.Restore(ctx, address, snapApproved); err != nil {
+		t.Fatalf("third Restore: %v", err)
+	}
+	if got, err := third.ResolveHold(ctx, address, payload.ToolName, payload.Arguments, "high", verdict.Rule, verdict.Reason, ""); err != nil || got == nil || got.Status != approval.ApprovalPending || got.ID == reqID {
+		t.Fatalf("third ResolveHold after consumption = (%+v, %v), want fresh pending distinct from %s", got, err, reqID)
+	}
+	if consumed := third.LookupByID(reqID); consumed == nil || consumed.Status != approval.ApprovalConsumed {
+		t.Fatalf("LookupByID(%s) after consumption = %+v, want consumed", reqID, consumed)
 	}
 
-	denyPayload := plugin.CallPayload{Address: address, ToolName: "dangerous_tool", Arguments: []byte(`{"x":2}`)}
-	_, verdict, err = third.CallHook()(ctx, denyPayload)
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref == reqID {
-		t.Fatalf("changed-argument call = (%+v, %v), want a fresh hold", verdict, err)
+	denyArgs := []byte(`{"x":2}`)
+	denyReq, err := third.ResolveHold(ctx, address, "dangerous_tool", denyArgs, "high", "approval.required", "call requires approval", "")
+	if err != nil || denyReq == nil || denyReq.Status != approval.ApprovalPending || denyReq.ID == reqID {
+		t.Fatalf("changed-argument ResolveHold = (%+v, %v), want fresh pending hold", denyReq, err)
 	}
-	denyID := verdict.Ref
-	if _, err := third.Decide(denyID, approval.ApprovalDenied, "bob@host"); err != nil {
+	if _, err := third.Decide(denyReq.ID, approval.ApprovalDenied, "bob@host"); err != nil {
 		t.Fatalf("Decide denied: %v", err)
 	}
-	fourth := approval.NewApprovalManager("", time.Minute, approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
-	if err := fourth.BindStore(ctx, store); err != nil {
-		t.Fatalf("fourth BindStore: %v", err)
+	snapDenied, err := third.Snapshot(ctx, address)
+	if err != nil {
+		t.Fatalf("Snapshot denied: %v", err)
 	}
-	if _, verdict, err := fourth.CallHook()(ctx, denyPayload); err != nil || verdict.Kind != plugin.VerdictDeny {
-		t.Fatalf("denied verdict after restart = (%+v, %v), want deny", verdict, err)
+	fourth := approval.NewApprovalManager("", time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	if err := fourth.Restore(ctx, address, snapDenied); err != nil {
+		t.Fatalf("fourth Restore: %v", err)
+	}
+	if got, err := fourth.ResolveHold(ctx, address, "dangerous_tool", denyArgs, "high", "approval.required", "call requires approval", ""); err != nil || got == nil || got.Status != approval.ApprovalDenied {
+		t.Fatalf("denied ResolveHold after restore = (%+v, %v), want denied", got, err)
 	}
 
-	expPayload := plugin.CallPayload{Address: address, ToolName: "dangerous_tool", Arguments: []byte(`{"x":3}`)}
-	_, verdict, err = fourth.CallHook()(ctx, expPayload)
-	if err != nil || verdict.Kind != plugin.VerdictHold {
-		t.Fatalf("expiry request = (%+v, %v), want hold", verdict, err)
+	expArgs := []byte(`{"x":3}`)
+	expReq, err := fourth.ResolveHold(ctx, address, "dangerous_tool", expArgs, "high", "approval.required", "call requires approval", "")
+	if err != nil || expReq == nil || expReq.Status != approval.ApprovalPending {
+		t.Fatalf("expiry ResolveHold = (%+v, %v), want pending", expReq, err)
 	}
-	expiredID := verdict.Ref
 	now = now.Add(2 * time.Minute)
-	if _, verdict, err := fourth.CallHook()(ctx, expPayload); err != nil || verdict.Kind != plugin.VerdictDeny {
-		t.Fatalf("expired verdict = (%+v, %v), want deny", verdict, err)
+	if got := fourth.LookupIn(address, "dangerous_tool", approval.ArgsDigest(expArgs)); got == nil || got.Status != approval.ApprovalExpired {
+		t.Fatalf("expired LookupIn = %+v, want expired", got)
 	}
-	if _, err := fourth.Decide(expiredID, approval.ApprovalApproved, "late"); !errors.Is(err, approval.ErrApprovalExpired) {
+	if _, err := fourth.Decide(expReq.ID, approval.ApprovalApproved, "late"); !errors.Is(err, approval.ErrApprovalExpired) {
 		t.Fatalf("late Decide = %v, want ErrApprovalExpired", err)
 	}
 }
@@ -175,24 +195,6 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 		t.Fatalf("Apply other fact: %v", err)
 	}
 	_ = durable.Framework()
-}
-
-func TestApprovalHoldMetaConstantsMatchDelegationProtocol(t *testing.T) {
-	pairs := []struct {
-		name string
-		got  string
-		want string
-	}{
-		{"MetaHoldRequested", approval.MetaHoldRequested, "tagent.approval.hold_requested"},
-		{"MetaHoldReason", approval.MetaHoldReason, "tagent.approval.hold_reason"},
-		{"MetaHoldRule", approval.MetaHoldRule, "tagent.approval.hold_rule"},
-		{"MetaHoldRisk", approval.MetaHoldRisk, "tagent.approval.hold_risk"},
-	}
-	for _, pair := range pairs {
-		if pair.got != pair.want {
-			t.Errorf("%s = %q, want %q", pair.name, pair.got, pair.want)
-		}
-	}
 }
 
 func TestApprovalFrameworkRequestStaysInFrameworkScope(t *testing.T) {

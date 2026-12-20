@@ -45,6 +45,13 @@ func executeObligation(ctx context.Context, c *Consumer, obligation string, d pl
 	}
 
 	c.mu.Lock()
+	if c.inflight == nil {
+		c.inflight = map[string]struct{}{}
+	}
+	if _, busy := c.inflight[obligation]; busy {
+		c.mu.Unlock()
+		return OutcomeHeld, "the delivery obligation is already in flight"
+	}
 	existing := c.obligations[obligation]
 	prevAttempt := 0
 	if existing != nil {
@@ -74,7 +81,13 @@ func executeObligation(ctx context.Context, c *Consumer, obligation string, d pl
 			d.Meta = cloneMeta(existing.delivery.Meta)
 		}
 	}
+	c.inflight[obligation] = struct{}{}
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.inflight, obligation)
+		c.mu.Unlock()
+	}()
 
 	if state, ok, err := c.terminalStateInStore(ctx, d.Target, obligation); err != nil {
 		return OutcomeRefused, "the delivery settlement state cannot be read: " + err.Error()

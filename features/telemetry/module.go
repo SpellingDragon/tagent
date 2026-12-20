@@ -25,12 +25,13 @@ var ErrInvalidParams = errors.New("telemetry: invalid module parameters")
 
 // DiagnosticsSnapshot is the read-only diagnostics reading reported by the telemetry module.
 type DiagnosticsSnapshot struct {
-	Observer    bool
-	SinkWired   bool
-	OTELEnabled bool
-	Endpoint    string
-	Observed    int64
-	Errors      int64
+	Observer      bool
+	SinkWired     bool
+	OTELEnabled   bool
+	Endpoint      string
+	Observed      int64
+	ModelObserved int64
+	Errors        int64
 }
 
 // Option configures the telemetry module at construction.
@@ -90,7 +91,6 @@ func (m *Module) Name() string { return ModuleName }
 
 type telemetryParams struct {
 	otelEnabled bool
-	endpoint    string
 }
 
 func decodeParams(params map[string]any) (telemetryParams, error) {
@@ -106,18 +106,9 @@ func decodeParams(params map[string]any) (telemetryParams, error) {
 				return telemetryParams{}, fmt.Errorf("%w: otel_enabled must be a bool", ErrInvalidParams)
 			}
 			out.otelEnabled = flag
-		case "endpoint":
-			text, ok := value.(string)
-			if !ok {
-				return telemetryParams{}, fmt.Errorf("%w: endpoint must be a string", ErrInvalidParams)
-			}
-			out.endpoint = text
 		default:
 			return telemetryParams{}, fmt.Errorf("%w: unknown key %q", ErrInvalidParams, key)
 		}
-	}
-	if !out.otelEnabled && out.endpoint != "" {
-		return telemetryParams{}, fmt.Errorf("%w: endpoint is declared while otel_enabled is false", ErrInvalidParams)
 	}
 	return out, nil
 }
@@ -133,16 +124,29 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 	}
 
 	var observed atomic.Int64
+	var modelObserved atomic.Int64
 	var errCount atomic.Int64
 	logger := trpclog.Default
 	if m != nil && m.logger != nil {
 		logger = m.logger
 	}
 	logObserver := NewLogObserver(logger)
+	logFact := logObserver.FactObserver()
 	observers := []plugin.FactObserver{
 		func(obsCtx context.Context, fact plugin.FactObservation) error {
 			observed.Add(1)
-			if err := logObserver.Observe(obsCtx, fact); err != nil {
+			if err := logFact(obsCtx, fact); err != nil {
+				errCount.Add(1)
+				return err
+			}
+			return nil
+		},
+	}
+	logModel := logObserver.ModelObserver()
+	modelObservers := []plugin.ModelObserver{
+		func(obsCtx context.Context, obs plugin.ModelObservation) error {
+			modelObserved.Add(1)
+			if err := logModel(obsCtx, obs); err != nil {
 				errCount.Add(1)
 				return err
 			}
@@ -152,9 +156,9 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 
 	sinkWired := m != nil && m.sink != nil
 	if sinkWired {
-		commitObserver := NewCommitObserver(m.sink)
+		commitFact := NewCommitObserver(m.sink).FactObserver()
 		observers = append(observers, func(obsCtx context.Context, fact plugin.FactObservation) error {
-			if err := commitObserver.Observe(obsCtx, fact); err != nil {
+			if err := commitFact(obsCtx, fact); err != nil {
 				errCount.Add(1)
 				return err
 			}
@@ -173,8 +177,17 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 		if err != nil {
 			return plugin.Bundle{}, err
 		}
+		sdkFact := sdk.FactObserver()
 		observers = append(observers, func(obsCtx context.Context, fact plugin.FactObservation) error {
-			if err := sdk.Observe(obsCtx, fact); err != nil {
+			if err := sdkFact(obsCtx, fact); err != nil {
+				errCount.Add(1)
+				return err
+			}
+			return nil
+		})
+		sdkModel := sdk.ModelObserver()
+		modelObservers = append(modelObservers, func(obsCtx context.Context, obs plugin.ModelObservation) error {
+			if err := sdkModel(obsCtx, obs); err != nil {
 				errCount.Add(1)
 				return err
 			}
@@ -202,19 +215,20 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 	}
 
 	return plugin.Bundle{
-		Name:          ModuleName,
-		FactObservers: observers,
+		Name:           ModuleName,
+		FactObservers:  observers,
+		ModelObservers: modelObservers,
 		Diagnostics: func(diagCtx context.Context) (any, error) {
 			if err := diagCtx.Err(); err != nil {
 				return nil, err
 			}
 			return DiagnosticsSnapshot{
-				Observer:    len(observers) > 0,
-				SinkWired:   sinkWired,
-				OTELEnabled: cfg.otelEnabled,
-				Endpoint:    cfg.endpoint,
-				Observed:    observed.Load(),
-				Errors:      errCount.Load(),
+				Observer:      len(observers) > 0,
+				SinkWired:     sinkWired,
+				OTELEnabled:   cfg.otelEnabled,
+				Observed:      observed.Load(),
+				ModelObserved: modelObserved.Load(),
+				Errors:        errCount.Load(),
 			}, nil
 		},
 		Close: closeFn,

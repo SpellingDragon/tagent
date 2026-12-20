@@ -19,7 +19,9 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/memory/embedder"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
@@ -30,6 +32,7 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 	tagentexec "github.com/SpellingDragon/tagent/tool/exec"
 	mcpgw "github.com/SpellingDragon/tagent/tool/mcp"
+	"github.com/SpellingDragon/tagent/tool/subagent"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -90,8 +93,6 @@ type assemblyConfig struct {
 	approvals  *approval.ApprovalManager
 	storage    *ledger.StorageConfig
 	embedder   memory.Embedder
-	doc        *hostDocument
-	promptDir  string
 	workDir    string
 }
 
@@ -143,14 +144,13 @@ type InvokeRequest struct {
 // binding table, the event loop, the task and delegation accounts, the
 // checkpoint coordinator and the composed plugin pipelines.
 type Run struct {
-	mu        sync.Mutex
-	wg        sync.WaitGroup
-	ctx       context.Context
-	cancel    context.CancelFunc
-	instance  event.InstanceID
-	decl      *config.Declaration
-	promptDir string
-	workDir   string
+	mu       sync.Mutex
+	wg       sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	instance event.InstanceID
+	decl     *config.Declaration
+	workDir  string
 
 	cfg           *assemblyConfig
 	store         durable.FactStore
@@ -168,20 +168,24 @@ type Run struct {
 	consumers     *agent.Consumers
 	slots         *state.Occupancy
 
-	runFlow          *plugin.Flow
-	agentFlows       map[event.AgentID]*plugin.Flow
-	flows            []*plugin.Flow
-	deliveryConsumer deliveryAccount
-	ready            chan struct{}
-	retryStop        chan struct{}
+	approvals          *approval.ApprovalManager
+	approvalAgents     map[event.AgentID]bool
+	deliveryAgents     map[event.AgentID]bool
+	reflectionSessions map[event.Address]bool
+	emb                memory.Embedder
+	inlinePrompts      map[event.AgentID]string
+	flows              []*plugin.Flow
+	bgClosers          []func(context.Context) error
+	deliveryConsumer   deliveryAccount
+	ready              chan struct{}
+	retryStop          chan struct{}
 
-	mcpRegistry *mcpgw.ServerRegistry
-	mcpGateways *mcpgw.Gateways
-	execManager *tagentexec.Manager
-	fileClosers []io.Closer
+	mcpRegistry     *mcpgw.ServerRegistry
+	mcpGateways     *mcpgw.Gateways
+	execManager     *tagentexec.Manager
+	subagentClosers []subagentCloser
+	fileClosers     []io.Closer
 
-	scopeLockMu   sync.Mutex
-	scopeLocks    map[durable.Scope]*sync.Mutex
 	events        map[event.EventID]event.Event
 	eventOrder    []event.EventID
 	sites         map[event.Address]struct{}
@@ -197,11 +201,22 @@ type Run struct {
 	closeReport   agent.DrainReport
 }
 
+// Approvals returns the shared approval manager of this run, or nil when approval is not enabled.
+func (r *Run) Approvals() *approval.ApprovalManager {
+	if r == nil {
+		return nil
+	}
+	return r.approvals
+}
+
 // storageConfigOf derives the single-layer storage configuration from the
 // explicit WithStorage option or the declared agent memory sections.
 func storageConfigOf(decl *config.Declaration, cfg *assemblyConfig) (ledger.StorageConfig, error) {
 	if cfg != nil && cfg.storage != nil {
 		out := *cfg.storage
+		if out.Root != "" && !filepath.IsAbs(out.Root) && strings.TrimSpace(cfg.workDir) != "" {
+			out.Root = filepath.Clean(filepath.Join(cfg.workDir, out.Root))
+		}
 		out.WriteRights = true
 		return out, nil
 	}
@@ -260,16 +275,21 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	if decl == nil {
 		return nil, ErrHostConfigMissing
 	}
-	if strings.TrimSpace(decl.Entry) == "" || len(decl.Agents) == 0 {
-		return nil, ErrDeclarationInvalid
-	}
-	cfg := &assemblyConfig{workDir: ".", promptDir: "."}
+	cfg := &assemblyConfig{workDir: "."}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(cfg)
 		}
 	}
-	for _, spec := range decl.Agents {
+	prepared, inlinePrompts, err := normalizeDeclaration(decl, cfg.workDir)
+	if err != nil {
+		return nil, err
+	}
+	baseDir, err := filepath.Abs(cfg.workDir)
+	if err != nil {
+		return nil, fmt.Errorf("tagent: resolve work dir %q: %w", cfg.workDir, err)
+	}
+	for _, spec := range prepared.Agents {
 		id := event.AgentID(spec.ID)
 		if id == "" || strings.TrimSpace(spec.Model) == "" {
 			return nil, fmt.Errorf("%w: agent %q", ErrHostModelMissing, spec.ID)
@@ -279,7 +299,50 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 			return nil, fmt.Errorf("%w: agent %q", ErrHostModelMissing, spec.ID)
 		}
 	}
-	storageCfg, err := storageConfigOf(decl, cfg)
+	ids := agentIDsInOrder(prepared.Agents)
+	topMounts := make([]config.PluginMount, 0, len(prepared.Plugins)+1)
+	for _, mount := range prepared.Plugins {
+		topMounts = append(topMounts, mount)
+	}
+	if cfg.hostSender != nil && !declaresMount(topMounts, moduleDelivery) {
+		topMounts = append(topMounts, config.PluginMount{Name: moduleDelivery})
+	}
+	mergedByAgent := make(map[event.AgentID][]config.PluginMount, len(prepared.Agents))
+	approvalAgents := make(map[event.AgentID]bool, len(prepared.Agents))
+	deliveryAgents := make(map[event.AgentID]bool, len(prepared.Agents))
+	reflectionSessions := make(map[event.Address]bool)
+	entryID := event.AgentID(prepared.Entry)
+	topMeditation := hasEnabledMount(topMounts, moduleMeditation)
+	for _, spec := range prepared.Agents {
+		id := event.AgentID(spec.ID)
+		merged, mergeErr := config.MergePluginMounts(topMounts, spec.Plugins, spec.ContextWindow)
+		if mergeErr != nil {
+			return nil, fmt.Errorf("tagent: agent %q plugins: %w", spec.ID, mergeErr)
+		}
+		if id != entryID && topMeditation && !hasEnabledMount(spec.Plugins, moduleMeditation) {
+			merged = withoutMount(merged, moduleMeditation)
+		}
+		mergedByAgent[id] = merged
+		if hasEnabledMount(merged, moduleApproval) || (cfg.approvals != nil && !hasDisabledMount(spec.Plugins, moduleApproval)) {
+			approvalAgents[id] = true
+		}
+		if hasEnabledMount(merged, moduleDelivery) {
+			deliveryAgents[id] = true
+		}
+		if sessionName, ok := meditationSessionOf(merged); ok {
+			reflectionSessions[event.Address{AgentID: id, SessionID: event.SessionID(sessionName)}] = true
+		}
+	}
+	if cfg.approvals == nil {
+		if _, ttlErr := sharedApprovalManager(nil, nil, mergedByAgent, ids); ttlErr != nil {
+			return nil, ttlErr
+		}
+	}
+	emb, err := embedderFor(prepared, cfg)
+	if err != nil {
+		return nil, err
+	}
+	storageCfg, err := storageConfigOf(prepared, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -296,28 +359,37 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		return nil, ErrHostStorageMissing
 	}
 
+	approvals, err := sharedApprovalManager(store, cfg.approvals, mergedByAgent, ids)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	r := &Run{
-		cfg:           cfg,
-		ctx:           runCtx,
-		cancel:        cancel,
-		instance:      newInstanceID(),
-		decl:          decl,
-		promptDir:     cfg.promptDir,
-		workDir:       cfg.workDir,
-		store:         store,
-		tier:          tier,
-		authority:     state.NewAuthority(),
-		inspector:     state.Subject("tagent.inspector"),
-		slots:         state.NewOccupancy(),
-		agentFlows:    map[event.AgentID]*plugin.Flow{},
-		combinedFlows: map[event.AgentID]*plugin.Flow{},
-		toolCache:     map[event.AgentID][]trpctool.Tool{},
-		ready:         make(chan struct{}),
-		scopeLocks:    map[durable.Scope]*sync.Mutex{},
-		events:        map[event.EventID]event.Event{},
-		sites:         map[event.Address]struct{}{},
-		mcpRegistry:   mcpgw.NewServerRegistry(),
+		cfg:                cfg,
+		ctx:                runCtx,
+		cancel:             cancel,
+		instance:           newInstanceID(),
+		decl:               prepared,
+		workDir:            baseDir,
+		store:              store,
+		tier:               tier,
+		authority:          state.NewAuthority(),
+		inspector:          state.Subject("tagent.inspector"),
+		slots:              state.NewOccupancy(),
+		approvals:          approvals,
+		approvalAgents:     approvalAgents,
+		deliveryAgents:     deliveryAgents,
+		reflectionSessions: reflectionSessions,
+		emb:                emb,
+		inlinePrompts:      inlinePrompts,
+		combinedFlows:      map[event.AgentID]*plugin.Flow{},
+		toolCache:          map[event.AgentID][]trpctool.Tool{},
+		ready:              make(chan struct{}),
+		events:             map[event.EventID]event.Event{},
+		sites:              map[event.Address]struct{}{},
+		mcpRegistry:        mcpgw.NewServerRegistry(),
 	}
 	assembled := false
 	defer func() {
@@ -332,123 +404,107 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	r.mailbox = state.NewMemoryStore(r.authority, r.durableCommit)
 	r.taskRegistry = task.NewMemoryRegistry(r.durableCommit, task.NewMemoryAdmission())
 
-	topMounts := make([]config.PluginMount, 0, len(decl.Plugins)+1)
-	for _, mount := range decl.Plugins {
-		topMounts = append(topMounts, mount)
-	}
-	if cfg.hostSender != nil && !declaresMount(topMounts, moduleDelivery) {
-		topMounts = append(topMounts, config.PluginMount{Name: moduleDelivery})
-	}
 	var sender delivery.Sender
 	if cfg.hostSender != nil {
 		sender = cfg.hostSender
 	}
-	registry, err := buildModuleRegistry(store, sender, cfg.approvals)
+	registry, err := buildModuleRegistry(store, sender, r)
 	if err != nil {
 		return nil, err
 	}
-	runFlow, err := registry.BuildAll(ctx, r.moduleEnv(event.AgentID(decl.Entry)), mountSpecs(topMounts))
-	if err != nil {
-		return nil, err
-	}
-	r.runFlow = runFlow
-	r.flows = append(r.flows, runFlow)
-	ordered := append([]config.AgentSpec(nil), decl.Agents...)
-	for _, spec := range ordered {
-		if len(spec.Plugins) == 0 {
-			continue
-		}
+	for _, spec := range prepared.Agents {
 		id := event.AgentID(spec.ID)
-		agentMounts := make([]config.PluginMount, 0, len(spec.Plugins))
-		for _, mount := range spec.Plugins {
-			agentMounts = append(agentMounts, mount)
+		flow, buildErr := registry.BuildAll(ctx, r.moduleEnv(id), mountSpecs(mergedByAgent[id]))
+		if buildErr != nil {
+			return nil, buildErr
 		}
-		flow, err := registry.BuildAll(ctx, r.moduleEnv(id), mountSpecs(agentMounts))
-		if err != nil {
-			r.cancel()
-			r.closeFlows(context.Background())
-			return nil, err
-		}
-		r.agentFlows[id] = flow
+		r.combinedFlows[id] = flow
 		r.flows = append(r.flows, flow)
 	}
-	r.bindDeliveryFlow()
 
 	cp := checkpoint.NewConsumer(store)
-	coreConsumers := []plugin.StatefulConsumer{r.durableCommit, state.NewMailboxConsumer(r.mailbox), r.taskRegistry}
+	coreConsumers := []plugin.StatefulConsumer{
+		r.durableCommit,
+		state.NewMailboxConsumer(r.mailbox),
+		r.taskRegistry,
+	}
 	for _, consumer := range coreConsumers {
 		if err := cp.Register(consumer); err != nil {
-			r.cancel()
-			r.closeFlows(context.Background())
 			return nil, err
 		}
 	}
-	for _, consumer := range runFlow.Consumers {
-		if err := cp.Register(consumer); err != nil {
-			r.cancel()
-			r.closeFlows(context.Background())
-			return nil, err
-		}
-	}
-	ids := agentIDsInOrder(ordered)
+	r.durableCommit.BindFactCommitter(cp.CommitFact)
+	seenSingleton := map[string]bool{}
 	for _, id := range ids {
-		flow := r.agentFlows[id]
+		flow := r.combinedFlows[id]
 		if flow == nil {
 			continue
 		}
 		for _, consumer := range flow.Consumers {
-			wrapped := &scopedConsumer{name: consumer.Name() + "@" + string(id), inner: consumer}
+			name := consumer.Name()
+			if name == moduleApproval || name == moduleDelivery {
+				if seenSingleton[name] {
+					continue
+				}
+				seenSingleton[name] = true
+				if err := cp.Register(consumer); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			wrapped := &scopedConsumer{name: name + "@" + string(id), agentID: id, inner: consumer}
 			if err := cp.Register(wrapped); err != nil {
-				r.cancel()
-				r.closeFlows(context.Background())
 				return nil, err
 			}
 		}
 	}
+	if r.approvals != nil && !seenSingleton[moduleApproval] {
+		seenSingleton[moduleApproval] = true
+		if err := cp.Register(r.approvals); err != nil {
+			return nil, err
+		}
+	}
 	r.checkpoint = cp
 	if err := cp.RestoreAll(ctx); err != nil {
-		r.cancel()
-		r.closeFlows(context.Background())
 		return nil, err
 	}
 
 	mcpBinder := mcpgw.NewBinder(r.mcpRegistry)
-	if err := mcpBinder.Bind(ctx, declaredServersOf(decl)); err != nil {
-		r.cancel()
-		r.closeFlows(context.Background())
+	if err := mcpBinder.Bind(ctx, declaredServersOf(prepared)); err != nil {
 		return nil, err
 	}
 	r.mcpGateways = mcpgw.NewGateways(r.mcpRegistry, mcpgw.NewRegistryDiscovery())
 
+	commonCallCap, uniformCallCap := uniformCallCapOf(prepared.Agents)
 	proxy := &delegationProxy{}
-	bindings, err := r.buildBindings(ctx, decl, agents, cfg, proxy)
+	bindings, err := r.buildBindings(ctx, prepared, agents, cfg, proxy)
 	if err != nil {
-		r.cancel()
-		r.closeFlows(context.Background())
 		return nil, err
 	}
 	r.bindings = bindings
+	r.bindDeliveryFlow()
 
 	r.taskManager = task.NewMemoryManager(r.taskRegistry, nil, task.WithEnvelopeDeliverer(r.deliverTaskNotice))
-	delegator := agent.NewDelegator(&taskDelegation{registry: r.taskRegistry, manager: r.taskManager}, bindings, r.instance)
+	delegator := agent.NewDelegator(&taskDelegation{run: r, registry: r.taskRegistry, manager: r.taskManager}, bindings, r.instance)
 	r.delegator = delegator
 	proxy.delegate = delegator
 	loop := agent.NewLoop(bindings, r.slots, r.instance, r.lookupFact)
 	r.loop = loop
 	loop.SetHistory(r)
 	loop.SetRequestFace(r.requestBoundary)
-	loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
-		return r.commitEvent(context.Background(), evt, durable.Scope{})
-	})
-	loop.SetFactCommitScoped(func(evt event.Event, scope durable.Scope) (event.EventID, error) {
-		return r.commitEvent(context.Background(), evt, scope)
-	})
-	loop.SetAgentFinalRounds(finalRoundPolicies(decl))
-	if cfg.approvals != nil {
-		loop.SetApprovalBook(cfg.approvals)
+	loop.SetFactCommitter(r.commitEventRecord)
+	loop.SetAgentFinalRounds(finalRoundPolicies(prepared))
+	if r.approvals != nil {
+		loop.SetApprovalBook(&scopedApprovalBook{inner: r.approvals, allowed: r.approvalAgents})
 	}
-	if entrySpec, ok := specOf(decl, event.AgentID(decl.Entry)); ok && entrySpec.MaxCallsPerResponse > 0 {
-		loop.SetFuseLimits(agent.FuseLimits{CallCap: entrySpec.MaxCallsPerResponse})
+	if uniformCallCap {
+		if commonCallCap > 0 {
+			loop.SetFuseLimits(agent.FuseLimits{CallCap: commonCallCap})
+		}
+	} else {
+		for _, spec := range prepared.Agents {
+			loop.SetAgentFuseLimits(event.AgentID(spec.ID), agent.FuseLimits{CallCap: spec.MaxCallsPerResponse})
+		}
 	}
 	delegator.SetResident(loop)
 	r.consumers = agent.NewConsumers(loop, r.ctx, nil)
@@ -480,6 +536,20 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	return r, nil
 }
 
+// uniformCallCapOf reports whether all declared agents share one MaxCallsPerResponse bound.
+func uniformCallCapOf(specs []config.AgentSpec) (int, bool) {
+	if len(specs) == 0 {
+		return 0, true
+	}
+	first := specs[0].MaxCallsPerResponse
+	for _, spec := range specs[1:] {
+		if spec.MaxCallsPerResponse != first {
+			return 0, false
+		}
+	}
+	return first, true
+}
+
 // buildBindings constructs the immutable binding table of one declaration.
 func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agents map[event.AgentID]NativeAgent, cfg *assemblyConfig, proxy *delegationProxy) (*state.Bindings, error) {
 	entries := make(map[event.AgentID]state.AgentBinding, len(decl.Agents))
@@ -489,14 +559,20 @@ func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agent
 	for _, spec := range decl.Agents {
 		id := event.AgentID(spec.ID)
 		native := agents[id]
-		modelTable[id] = native.Model
+		sampled := subagent.WithSampling(native.Model, subagent.Sampling{
+			Temperature:     spec.Temperature,
+			ThinkingEnabled: spec.ThinkingEnabled,
+			ReasoningEffort: spec.ReasoningEffort,
+			MaxTokens:       spec.MaxTokens,
+		})
+		modelTable[id] = sampled
 		if _, held := byModelName[spec.Model]; !held {
-			byModelName[spec.Model] = native.Model
+			byModelName[spec.Model] = sampled
 		}
 	}
 	for _, spec := range decl.Agents {
 		id := event.AgentID(spec.ID)
-		repo, err := skillRepositoryOf(cfg, r.promptDir, spec)
+		repo, err := skillRepositoryOf(r.workDir, spec)
 		if err != nil {
 			return nil, err
 		}
@@ -506,7 +582,7 @@ func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agent
 	}
 	for _, spec := range decl.Agents {
 		id := event.AgentID(spec.ID)
-		flow := combineFlows(r.runFlow, r.agentFlows[id])
+		flow := r.combinedFlows[id]
 		if cfg.approver != nil {
 			flow = withCallHook(flow, approverCallHook(cfg.approver))
 		}
@@ -524,11 +600,15 @@ func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agent
 				appendToolUnique(&tools, extra)
 			}
 		}
+		var promptSource state.PromptSource
+		if r.inlinePrompts[id] == "" {
+			promptSource = state.PromptSource{Files: append([]config.FileRef(nil), spec.Files...)}
+		}
 		entries[id] = state.AgentBinding{
 			Model:        modelTable[id],
 			Tools:        tools,
 			Flow:         flow,
-			PromptSource: state.PromptSource{Files: append([]config.FileRef(nil), spec.Files...)},
+			PromptSource: promptSource,
 		}
 	}
 	return state.NewBindings(entries)
@@ -628,26 +708,32 @@ func (r *Run) Invoke(ctx context.Context, req InvokeRequest) (agent.Turn, error)
 	return answer.Turn, err
 }
 
-// Close drains the resident loops inside the request budget, writes final
-// framework and session checkpoints, closes every composed flow and releases
-// the fact store and its write lock.
+// Close validates req first, drains loops, background retries and subagent closers within deadline,
+// checkpoints framework and all dirty/tracked scopes, then cancels lifecycle and releases resources.
 func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainReport, error) {
 	if r == nil {
 		return agent.DrainReport{}, ErrHostClosed
 	}
+	deadline, err := req.Resolve()
+	if err != nil {
+		return agent.DrainReport{}, err
+	}
 	r.closeOnce.Do(func() {
-		deadline, err := req.Resolve()
-		if err != nil {
-			deadline = time.Now().Add(10 * time.Second)
-		}
 		r.mu.Lock()
 		r.closing = true
 		r.mu.Unlock()
+
+		var unsettled []agent.UnsettledObligation
+		var errs []error
 
 		var stopped []string
 		if r.loop != nil {
 			stopped = r.loop.StopResidentsWithin(deadline)
 		}
+		for _, name := range stopped {
+			unsettled = append(unsettled, agent.UnsettledObligation{Reason: "writer still open: " + name})
+		}
+
 		if r.retryStop != nil {
 			close(r.retryStop)
 		}
@@ -662,63 +748,67 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 			case <-waitDone:
 				timer.Stop()
 			case <-timer.C:
+				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "delivery retry loop still open"})
 			}
 		} else {
 			select {
 			case <-waitDone:
 			default:
+				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "delivery retry loop still open"})
 			}
 		}
 
-		drained := len(stopped) == 0
-		r.mu.Lock()
-		sessions := make([]event.Address, 0, len(r.sites))
-		for addr := range r.sites {
-			if addr.IsComplete() {
-				sessions = append(sessions, addr)
+		for _, closer := range r.subagentClosers {
+			subDrainCtx, subCancel := context.WithDeadline(context.Background(), deadline)
+			subErr := closer.CloseContext(subDrainCtx)
+			subCancel()
+			if subErr != nil {
+				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "subagent drain: " + subErr.Error()})
+				if !errors.Is(subErr, context.DeadlineExceeded) && !errors.Is(subErr, context.Canceled) {
+					errs = append(errs, subErr)
+				}
 			}
 		}
-		r.mu.Unlock()
-		sort.Slice(sessions, func(i, j int) bool {
-			if sessions[i].AgentID != sessions[j].AgentID {
-				return sessions[i].AgentID < sessions[j].AgentID
+		if r.delegator != nil {
+			if pending := r.delegator.Pending(); pending > 0 {
+				unsettled = append(unsettled, agent.UnsettledObligation{Reason: fmt.Sprintf("delegations still pending: %d", pending)})
 			}
-			return sessions[i].SessionID < sessions[j].SessionID
-		})
+		}
 
-		r.cancel()
+		drained := len(unsettled) == 0
 		cleanupCtx := ctx
-		if cleanupCtx == nil {
-			cleanupCtx = context.Background()
-		}
 		var cleanupCancel context.CancelFunc
-		if !drained {
-			cleanupCtx, cleanupCancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+		switch {
+		case cleanupCtx == nil || cleanupCtx.Err() != nil:
+			timeout := 5 * time.Second
+			if !drained {
+				timeout = 2 * time.Second
+			}
+			cleanupCtx, cleanupCancel = context.WithTimeout(context.Background(), timeout)
+		case !drained:
+			cleanupCtx, cleanupCancel = context.WithTimeout(context.Background(), 2*time.Second)
 		}
 		if cleanupCancel != nil {
 			defer cleanupCancel()
 		}
 
-		var errs []error
+		r.cancel()
+		if bgErr := r.stopBackground(cleanupCtx); bgErr != nil {
+			errs = append(errs, bgErr)
+		}
 		if r.checkpoint != nil {
-			scopes := make([]durable.Scope, 0, 1+len(sessions))
-			scopes = append(scopes, durable.Framework())
-			for _, addr := range sessions {
-				scopes = append(scopes, durable.Session(addr))
-			}
+			scopes := r.checkpointScopesToFlush()
 			for _, scope := range scopes {
-				if !drained && cleanupCtx.Err() != nil {
+				if cleanupErr := cleanupCtx.Err(); cleanupErr != nil {
+					errs = append(errs, cleanupErr)
 					break
 				}
-				unlock := r.lockScope(scope)
-				_, cpErr := r.checkpoint.CheckpointScope(cleanupCtx, scope)
-				unlock()
-				if cpErr != nil && drained {
+				if _, cpErr := r.checkpoint.CheckpointScope(cleanupCtx, scope); cpErr != nil {
 					errs = append(errs, cpErr)
 				}
 			}
 		}
-		if flowErr := r.closeFlows(cleanupCtx); flowErr != nil && drained {
+		if flowErr := r.closeFlows(cleanupCtx); flowErr != nil {
 			errs = append(errs, flowErr)
 		}
 		if r.execManager != nil {
@@ -728,19 +818,15 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 			if closer == nil {
 				continue
 			}
-			if ctxCloser, ok := closer.(interface{ CloseContext(context.Context) error }); ok {
-				_ = ctxCloser.CloseContext(cleanupCtx)
-			} else {
-				_ = closer.Close()
-			}
+			_ = closer.Close()
 		}
 		if r.mcpRegistry != nil {
-			if mcpErr := r.mcpRegistry.Close(); mcpErr != nil && drained {
+			if mcpErr := r.mcpRegistry.Close(); mcpErr != nil {
 				errs = append(errs, mcpErr)
 			}
 		}
 		if r.tier != nil {
-			if tierErr := r.tier.Close(); tierErr != nil && drained {
+			if tierErr := r.tier.Close(); tierErr != nil {
 				errs = append(errs, tierErr)
 			}
 		}
@@ -749,10 +835,7 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 		if !drained {
 			outcome = agent.CloseCut
 		}
-		report := agent.DrainReport{Outcome: outcome, Drained: drained}
-		for _, name := range stopped {
-			report.Unsettled = append(report.Unsettled, agent.UnsettledObligation{Reason: "writer still open: " + name})
-		}
+		report := agent.DrainReport{Outcome: outcome, Drained: drained, Unsettled: unsettled}
 		r.mu.Lock()
 		r.closed = true
 		r.closeReport = report
@@ -762,14 +845,59 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 	return r.closeReport, r.closeErr
 }
 
-// closeFlows closes every composed flow once.
+// checkpointScopesToFlush returns Framework first followed by deduplicated tracked and dirty scopes in stable order.
+func (r *Run) checkpointScopesToFlush() []durable.Scope {
+	seen := map[durable.Scope]bool{durable.Framework(): true}
+	var rest []durable.Scope
+	r.mu.Lock()
+	for addr := range r.sites {
+		if addr.IsComplete() {
+			scope := durable.Session(addr)
+			if !seen[scope] {
+				seen[scope] = true
+				rest = append(rest, scope)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if r.checkpoint != nil {
+		for _, scope := range r.checkpoint.DirtyScopes() {
+			if scope.IsZero() || seen[scope] {
+				continue
+			}
+			seen[scope] = true
+			rest = append(rest, scope)
+		}
+	}
+	sort.Slice(rest, func(i, j int) bool {
+		ai, okI := rest[i].Address()
+		aj, okJ := rest[j].Address()
+		if okI && okJ {
+			if ai.AgentID != aj.AgentID {
+				return ai.AgentID < aj.AgentID
+			}
+			if ai.SessionID != aj.SessionID {
+				return ai.SessionID < aj.SessionID
+			}
+		}
+		return rest[i].String() < rest[j].String()
+	})
+	out := make([]durable.Scope, 0, 1+len(rest))
+	out = append(out, durable.Framework())
+	return append(out, rest...)
+}
+
+// closeFlows closes every composed flow once in reverse order.
 func (r *Run) closeFlows(ctx context.Context) error {
 	var errs []error
+	seen := map[*plugin.Flow]bool{}
 	for i := len(r.flows) - 1; i >= 0; i-- {
-		if r.flows[i] == nil {
+		flow := r.flows[i]
+		if flow == nil || seen[flow] {
 			continue
 		}
-		if err := r.flows[i].Close(ctx); err != nil {
+		seen[flow] = true
+		if err := flow.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -834,25 +962,118 @@ func (r *Run) SessionFacts(addr event.Address) []event.Event {
 	return r.sessionEvents(addr)
 }
 
-// ActiveSessions returns the tracked session addresses, optionally narrowed by
-// agent identity.
+// ActiveSessions returns the tracked and persisted business session addresses, excluding reflection sessions.
 func (r *Run) ActiveSessions(agentID event.AgentID) []event.Address {
-	r.mu.Lock()
-	out := make([]event.Address, 0, len(r.sites))
-	for addr := range r.sites {
+	addrs := r.trackedAddresses(context.Background())
+	out := make([]event.Address, 0, len(addrs))
+	for _, addr := range addrs {
 		if agentID != "" && addr.AgentID != agentID {
+			continue
+		}
+		if r.reflectionSessions[addr] {
 			continue
 		}
 		out = append(out, addr)
 	}
-	r.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].AgentID != out[j].AgentID {
-			return out[i].AgentID < out[j].AgentID
-		}
-		return out[i].SessionID < out[j].SessionID
-	})
 	return out
+}
+
+// isZeroEmbedding reports whether an embedding specification leaves all fields unset.
+func isZeroEmbedding(spec config.EmbeddingSpec) bool {
+	return strings.TrimSpace(spec.Provider) == "" &&
+		strings.TrimSpace(spec.Model) == "" &&
+		strings.TrimSpace(spec.APIKeyEnv) == "" &&
+		spec.Dimensions == 0 &&
+		strings.TrimSpace(spec.APIEndpoint) == ""
+}
+
+// embedderFor returns the explicitly provided embedder or builds one from the single declared memory engine.
+func embedderFor(decl *config.Declaration, cfg *assemblyConfig) (memory.Embedder, error) {
+	if cfg != nil && cfg.embedder != nil {
+		return cfg.embedder, nil
+	}
+	var chosen config.EngineSpec
+	found := false
+	for _, spec := range decl.Agents {
+		eng := spec.Memory.Engine
+		eng.Backend = strings.TrimSpace(eng.Backend)
+		eng.Embedding.Provider = strings.TrimSpace(eng.Embedding.Provider)
+		eng.Embedding.Model = strings.TrimSpace(eng.Embedding.Model)
+		eng.Embedding.APIKeyEnv = strings.TrimSpace(eng.Embedding.APIKeyEnv)
+		eng.Embedding.APIEndpoint = strings.TrimSpace(eng.Embedding.APIEndpoint)
+		if eng.Backend == "" && isZeroEmbedding(eng.Embedding) {
+			continue
+		}
+		if !found {
+			chosen = eng
+			found = true
+			continue
+		}
+		if chosen != eng {
+			return nil, fmt.Errorf("tagent: conflicting memory engine declarations (%s/%s vs %s/%s)",
+				chosen.Backend, chosen.Embedding.Model, eng.Backend, eng.Embedding.Model)
+		}
+	}
+	if !found {
+		return nil, nil
+	}
+	if isZeroEmbedding(chosen.Embedding) {
+		if strings.EqualFold(chosen.Backend, "semantic") {
+			return nil, fmt.Errorf("%w: memory.engine.backend %q requires embedding declaration", embedder.ErrEmbeddingDeclaration, chosen.Backend)
+		}
+		return nil, nil
+	}
+	return embedder.New(chosen.Embedding)
+}
+
+// withoutMount returns mounts without any entry matching name.
+func withoutMount(mounts []config.PluginMount, name string) []config.PluginMount {
+	out := make([]config.PluginMount, 0, len(mounts))
+	for _, mount := range mounts {
+		if strings.TrimSpace(mount.Name) == name {
+			continue
+		}
+		out = append(out, mount)
+	}
+	return out
+}
+
+// meditationSessionOf returns the reflection session name for an enabled meditation mount.
+func meditationSessionOf(mounts []config.PluginMount) (string, bool) {
+	for _, mount := range mounts {
+		if mount.Disabled || strings.TrimSpace(mount.Name) != moduleMeditation {
+			continue
+		}
+		if raw, ok := mount.With["session"].(string); ok && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw), true
+		}
+		return meditation.DefaultSession, true
+	}
+	return "", false
+}
+
+// recordBGCloser registers one background module stop hook invoked before final checkpoints.
+func (r *Run) recordBGCloser(fn func(context.Context) error) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.bgClosers = append(r.bgClosers, fn)
+	r.mu.Unlock()
+}
+
+// stopBackground stops all registered background module drivers in reverse order.
+func (r *Run) stopBackground(ctx context.Context) error {
+	r.mu.Lock()
+	closers := append([]func(context.Context) error(nil), r.bgClosers...)
+	r.mu.Unlock()
+	var errs []error
+	for i := len(closers) - 1; i >= 0; i-- {
+		if err := closers[i](ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // CommittedFacts reports how many events this process committed.
@@ -922,6 +1143,26 @@ func summaryOf(msg model.Message) string {
 func declaresMount(mounts []config.PluginMount, name string) bool {
 	for _, mount := range mounts {
 		if strings.TrimSpace(mount.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// hasEnabledMount reports whether one mount list enables a module.
+func hasEnabledMount(mounts []config.PluginMount, name string) bool {
+	for _, mount := range mounts {
+		if !mount.Disabled && strings.TrimSpace(mount.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDisabledMount reports whether one mount list explicitly disables a module.
+func hasDisabledMount(mounts []config.PluginMount, name string) bool {
+	for _, mount := range mounts {
+		if mount.Disabled && strings.TrimSpace(mount.Name) == name {
 			return true
 		}
 	}

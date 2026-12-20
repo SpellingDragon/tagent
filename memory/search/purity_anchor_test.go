@@ -163,10 +163,9 @@ func TestStoreSearcherVectorCacheDemotesColdProtectedOnWorkingSetShift(t *testin
 func verifyCacheDemotesColdProtected(t *testing.T) {
 	t.Helper()
 	cache := newScanResistantVectorCache(4)
-	cache.beginSearch()
 	keys := []event.EventID{"slru-a", "slru-b", "slru-c", "slru-d"}
 	for _, key := range keys {
-		if !cache.put(key, durable.Scope{}, [32]byte{}, []float32{1, 0}, false) {
+		if !cache.put(key, durable.Scope{}, [32]byte{}, []float32{1, 0}, nil) {
 			t.Fatalf("seed put of %s was refused with free capacity", key)
 		}
 	}

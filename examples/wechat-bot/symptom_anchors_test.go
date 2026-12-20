@@ -23,7 +23,8 @@ import (
 func TestLocalSmokeSymptomAcceptedSilent(t *testing.T) {
 	rig := newRoutingRig(t)
 	channel := newFakeChannel()
-	gateway := newApprovalGateway(governanceEntry{Enabled: true}, []string{"boss"})
+	gateway := newApprovalGateway([]string{"boss"})
+	gateway.BindManager(approval.NewApprovalManager("", 0))
 	cfg := WechatAppConfig{WorkspaceDir: t.TempDir()}
 	typing := bindChannel(rig.host, channel, cfg)
 	registerHandlers(rig.host, channel, gateway, cfg, typing)
@@ -41,7 +42,8 @@ func TestLocalSmokeSymptomAcceptedSilent(t *testing.T) {
 func TestLocalSmokeSymptomSettledOnce(t *testing.T) {
 	rig := newRoutingRig(t)
 	channel := newFakeChannel()
-	gateway := newApprovalGateway(governanceEntry{Enabled: true}, []string{"boss"})
+	gateway := newApprovalGateway([]string{"boss"})
+	gateway.BindManager(approval.NewApprovalManager("", 0))
 	cfg := WechatAppConfig{WorkspaceDir: t.TempDir()}
 	typing := bindChannel(rig.host, channel, cfg)
 	registerHandlers(rig.host, channel, gateway, cfg, typing)
@@ -72,7 +74,8 @@ func TestLocalSmokeSymptomFailureNotice(t *testing.T) {
 
 // TestLocalSmokeSymptomExecStateSilent checks an unknown approval ruling stays named and pending.
 func TestLocalSmokeSymptomExecStateSilent(t *testing.T) {
-	gateway := newApprovalGateway(governanceEntry{Enabled: true}, []string{"boss"})
+	gateway := newApprovalGateway([]string{"boss"})
+	gateway.BindManager(approval.NewApprovalManager("", 0))
 	handled, _, err := gateway.Resolve("boss", "approve deadbeef")
 	if !handled || !errors.Is(err, approval.ErrApprovalNotFound) {
 		t.Fatalf("unknown ruling = (%v, %v), want ErrApprovalNotFound", handled, err)

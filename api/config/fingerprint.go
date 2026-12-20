@@ -10,15 +10,16 @@ import (
 
 // Fingerprint returns the canonical organization fingerprint of d: a stable
 // string derived solely from the declaration surface, namely the entry agent,
-// the declared agent graph with its model selection, prompt sources and tool
-// declarations together with the organization references. Live objects (model
-// handles, tool instances, connections and locks) contribute nothing to the
-// fingerprint.
+// optional provider and prompt defaults, the declared agent graph with its
+// model selection, prompt sources, skill directories, tool declarations and
+// sampling/guardrail settings. Live objects (model handles, tool instances,
+// connections and locks) contribute nothing to the fingerprint.
 //
 // The fingerprint is the SHA-256 of the canonical JSON encoding of the
 // declaration with defaults applied: omitted collections encode as empty ones,
-// map keys encode in order, negative zero normalizes to zero and the decoded
-// source document is left out. The declaration d is not modified.
+// map keys encode in order, shorthand and explicit spellings normalize to one
+// form and the decoded source document is left out. The declaration d is not
+// modified.
 func Fingerprint(d Declaration) (string, error) {
 	normalized := d.Clone()
 	applyDefaults(normalized)
@@ -32,11 +33,29 @@ func Fingerprint(d Declaration) (string, error) {
 
 // canonicalDeclaration is the declaration surface in canonical field order.
 type canonicalDeclaration struct {
-	Entry   string                        `json:"entry"`
-	Agents  []canonicalAgent              `json:"agents"`
-	Refs    []canonicalToolRef            `json:"refs"`
-	Plugins []canonicalPluginMount        `json:"plugins,omitempty"`
-	Servers map[string]canonicalMCPServer `json:"mcp_servers,omitempty"`
+	Entry                 string                        `json:"entry"`
+	Provider              string                        `json:"provider,omitempty"`
+	Model                 string                        `json:"model,omitempty"`
+	PromptDir             string                        `json:"prompt_dir,omitempty"`
+	Providers             map[string]canonicalProvider  `json:"providers,omitempty"`
+	RequestTimeoutSeconds int                           `json:"request_timeout_seconds,omitempty"`
+	Agents                []canonicalAgent              `json:"agents"`
+	Plugins               []canonicalPluginMount        `json:"plugins,omitempty"`
+	Servers               map[string]canonicalMCPServer `json:"mcp_servers,omitempty"`
+	App                   map[string]any                `json:"app,omitempty"`
+}
+
+// canonicalProvider is one provider connection in canonical field order.
+type canonicalProvider struct {
+	Provider    string `json:"provider,omitempty"`
+	APIEndpoint string `json:"api_endpoint,omitempty"`
+	APIKeyEnv   string `json:"api_key_env,omitempty"`
+}
+
+// canonicalPrompt is one system prompt declaration in canonical field order.
+type canonicalPrompt struct {
+	Files []string `json:"files,omitempty"`
+	Text  string   `json:"text,omitempty"`
 }
 
 // canonicalPluginMount is one plugin mount in canonical field order: the bare
@@ -57,33 +76,23 @@ type canonicalMCPServer struct {
 
 // canonicalAgentCore is the core of one agent spec in canonical field order.
 type canonicalAgentCore struct {
-	ID         string                 `json:"id"`
-	ParentID   string                 `json:"parent_id"`
-	Model      string                 `json:"model"`
-	Tools      []canonicalToolRef     `json:"tools"`
-	Plugins    []canonicalPluginMount `json:"plugins"`
-	TaskPolicy string                 `json:"task_policy"`
-	Files      []canonicalFileRef     `json:"files"`
-	FinalRound *canonicalFinalRound   `json:"final_round,omitempty"`
-	// CompressThreshold and KeepRecentTasks are the fold settings of the agent:
-	// an agent that declares neither carries no entry of its own, so its
-	// canonical form names no fold setting and its fingerprint stays stable.
-	CompressThreshold float64 `json:"compress_threshold,omitempty"`
-	KeepRecentTasks   int     `json:"keep_recent_tasks,omitempty"`
-	// ContextWindow is the session context size the agent declares. It encodes
-	// even at zero, so a declaration's capacity is visible in the canonical
-	// declaration surface.
-	ContextWindow int `json:"context_window"`
-	// Temperature, ThinkingEnabled, ReasoningEffort and MaxTokens are the request
-	// sampling and output limit the agent declares beside MaxToolIterations, the
-	// tool-round bound. A nil pointer or a zero omits the key, so a declaration
-	// that names none keeps the fingerprint the surface had before they existed
-	// while a declared value encodes as itself.
-	Temperature       *float64 `json:"temperature,omitempty"`
-	ThinkingEnabled   *bool    `json:"thinking_enabled,omitempty"`
-	ReasoningEffort   string   `json:"reasoning_effort,omitempty"`
-	MaxTokens         int      `json:"max_tokens,omitempty"`
-	MaxToolIterations int      `json:"max_tool_iterations,omitempty"`
+	ID                  string                 `json:"id"`
+	Provider            string                 `json:"provider,omitempty"`
+	Model               string                 `json:"model"`
+	SystemPrompt        *canonicalPrompt       `json:"system_prompt,omitempty"`
+	SkillDirs           []string               `json:"skill_dirs,omitempty"`
+	Tools               []canonicalToolRef     `json:"tools"`
+	Plugins             []canonicalPluginMount `json:"plugins"`
+	Files               []canonicalFileRef     `json:"files"`
+	FinalRound          *canonicalFinalRound   `json:"final_round,omitempty"`
+	CompressThreshold   float64                `json:"compress_threshold,omitempty"`
+	KeepRecentTasks     int                    `json:"keep_recent_tasks,omitempty"`
+	ContextWindow       int                    `json:"context_window"`
+	Temperature         *float64               `json:"temperature,omitempty"`
+	ThinkingEnabled     *bool                  `json:"thinking_enabled,omitempty"`
+	ReasoningEffort     string                 `json:"reasoning_effort,omitempty"`
+	MaxTokens           int                    `json:"max_tokens,omitempty"`
+	MaxCallsPerResponse int                    `json:"max_calls_per_response,omitempty"`
 }
 
 // canonicalAgent is one agent spec in canonical field order: the core fields
@@ -138,27 +147,24 @@ type canonicalMonitor struct {
 	FakeDeadDurationNS          int64 `json:"fake_dead_duration_ns,omitempty"`
 }
 
-// isZero reports whether the server declaration names nothing at all.
-func (s MCPServerSpec) isZero() bool {
-	return s == MCPServerSpec{}
-}
-
 // canonicalFinalRound is one agent's watchdog budget in canonical field order.
-// An agent that declares no bound carries none of it, so its canonical form
-// names no budget and its fingerprint stays the one the declaration surface had
-// before the budget existed.
 type canonicalFinalRound struct {
 	MaxRounds      int     `json:"max_rounds,omitempty"`
 	BudgetSeconds  float64 `json:"budget_seconds,omitempty"`
 	TimeoutSeconds float64 `json:"timeout_seconds,omitempty"`
 	Prompt         string  `json:"prompt,omitempty"`
+	PromptFile     string  `json:"prompt_file,omitempty"`
 }
 
-// canonicalToolRef is one tool ref in canonical field order.
+// canonicalToolRef is one normalized tool or delegation reference in canonical field order.
 type canonicalToolRef struct {
-	Name     string            `json:"name"`
-	Params   map[string]string `json:"params"`
-	Endpoint string            `json:"endpoint"`
+	Kind            string            `json:"kind"`
+	Name            string            `json:"name"`
+	Agent           string            `json:"agent,omitempty"`
+	Params          map[string]string `json:"params"`
+	Description     string            `json:"description,omitempty"`
+	DescriptionFile string            `json:"description_file,omitempty"`
+	EventParams     []string          `json:"event_params,omitempty"`
 }
 
 // canonicalFileRef is one file ref in canonical field order.
@@ -170,39 +176,69 @@ type canonicalFileRef struct {
 // canonicalOf maps a normalized declaration onto its canonical form.
 func canonicalOf(d *Declaration) canonicalDeclaration {
 	return canonicalDeclaration{
-		Entry:   d.Entry,
-		Agents:  canonicalAgents(d.Agents),
-		Refs:    canonicalToolRefs(d.Refs),
-		Plugins: canonicalPluginMounts(d.Plugins),
-		Servers: canonicalMCPServers(d.Servers),
+		Entry:                 d.Entry,
+		Provider:              d.Provider,
+		Model:                 d.Model,
+		PromptDir:             d.PromptDir,
+		Providers:             canonicalProviders(d.Providers),
+		RequestTimeoutSeconds: d.RequestTimeoutSeconds,
+		Agents:                canonicalAgents(d.Agents),
+		Plugins:               canonicalPluginMounts(d.Plugins),
+		Servers:               canonicalMCPServers(d.Servers),
+		App:                   canonicalRawMap(d.App),
 	}
 }
 
-// canonicalAgents maps agent specs onto canonical agent forms in declaration
-// order: the core fields first and then the four domain sections in the slot
-// order the declaration surface always encoded them.
+// canonicalProviders maps provider specs onto canonical forms.
+func canonicalProviders(in map[string]ProviderSpec) map[string]canonicalProvider {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]canonicalProvider, len(in))
+	for name, spec := range in {
+		out[name] = canonicalProvider{
+			Provider:    spec.Provider,
+			APIEndpoint: spec.APIEndpoint,
+			APIKeyEnv:   spec.APIKeyEnv,
+		}
+	}
+	return out
+}
+
+// canonicalPromptOf maps a system prompt spec onto its canonical form.
+func canonicalPromptOf(s PromptSpec) *canonicalPrompt {
+	if s.isZero() {
+		return nil
+	}
+	return &canonicalPrompt{
+		Files: canonicalOptionalStrings(s.Files),
+		Text:  s.Text,
+	}
+}
+
+// canonicalAgents maps agent specs onto canonical agent forms in declaration order.
 func canonicalAgents(in []AgentSpec) []canonicalAgent {
 	out := make([]canonicalAgent, 0, len(in))
 	for _, a := range in {
 		out = append(out, canonicalAgent{
 			canonicalAgentCore: canonicalAgentCore{
-				ID:                a.ID,
-				ParentID:          a.ParentID,
-				Model:             a.Model,
-				Tools:             canonicalToolRefs(a.Tools),
-				Plugins:           canonicalPluginMounts(a.Plugins),
-				TaskPolicy:        a.TaskPolicy,
-				Files:             canonicalFileRefs(a.Files),
-				FinalRound:        canonicalFinalRoundOf(a.FinalRound),
-				CompressThreshold: a.CompressThreshold,
-				KeepRecentTasks:   a.KeepRecentTasks,
-
-				ContextWindow:     a.ContextWindow,
-				Temperature:       a.Temperature,
-				ThinkingEnabled:   a.ThinkingEnabled,
-				ReasoningEffort:   strings.TrimSpace(a.ReasoningEffort),
-				MaxTokens:         a.MaxTokens,
-				MaxToolIterations: a.MaxToolIterations,
+				ID:                  a.ID,
+				Provider:            a.Provider,
+				Model:               a.Model,
+				SystemPrompt:        canonicalPromptOf(a.SystemPrompt),
+				SkillDirs:           canonicalOptionalStrings(a.SkillDirs),
+				Tools:               canonicalToolRefs(a.Tools),
+				Plugins:             canonicalPluginMounts(a.Plugins),
+				Files:               canonicalFileRefs(a.Files),
+				FinalRound:          canonicalFinalRoundOf(a.FinalRound),
+				CompressThreshold:   a.CompressThreshold,
+				KeepRecentTasks:     a.KeepRecentTasks,
+				ContextWindow:       a.ContextWindow,
+				Temperature:         a.Temperature,
+				ThinkingEnabled:     a.ThinkingEnabled,
+				ReasoningEffort:     strings.TrimSpace(a.ReasoningEffort),
+				MaxTokens:           a.MaxTokens,
+				MaxCallsPerResponse: a.MaxCallsPerResponse,
 			},
 			Memory: a.Memory.canonical(),
 			File:   a.File.canonical(),
@@ -212,8 +248,7 @@ func canonicalAgents(in []AgentSpec) []canonicalAgent {
 	return out
 }
 
-// canonical maps one memory declaration onto its canonical form, or names no
-// memory section at all while the declaration names no binding.
+// canonical maps one memory declaration onto its canonical form.
 func (s MemorySpec) canonical() *canonicalMemory {
 	if s.isZero() {
 		return nil
@@ -231,8 +266,7 @@ func (s MemorySpec) isZero() bool {
 	return s.Type == "" && s.Path == "" && len(s.ReadNamespaces) == 0 && s.Engine.isZero()
 }
 
-// canonical maps one semantic engine onto its canonical form, or names no
-// engine at all while the declaration names none.
+// canonical maps one semantic engine onto its canonical form.
 func (s EngineSpec) canonical() *canonicalEngine {
 	if s.isZero() {
 		return nil
@@ -248,8 +282,7 @@ func (s EngineSpec) isZero() bool {
 	return s == EngineSpec{}
 }
 
-// canonical maps one embedding connection onto its canonical form, or names no
-// connection at all while the declaration names none.
+// canonical maps one embedding connection onto its canonical form.
 func (s EmbeddingSpec) canonical() *canonicalEmbedding {
 	if s.isZero() {
 		return nil
@@ -268,9 +301,7 @@ func (s EmbeddingSpec) isZero() bool {
 	return s == EmbeddingSpec{}
 }
 
-// canonical maps one file face onto its canonical form, or names no file
-// section at all while the declaration names neither a base directory nor a
-// read root.
+// canonical maps one file face onto its canonical form.
 func (s FileSpec) canonical() *canonicalFile {
 	if s.isZero() {
 		return nil
@@ -283,8 +314,7 @@ func (s FileSpec) isZero() bool {
 	return s.BaseDir == "" && len(s.ReadRoots) == 0
 }
 
-// canonical maps one execution face onto its canonical form, or names no exec
-// section at all while the declaration names no monitor rhythm.
+// canonical maps one execution face onto its canonical form.
 func (s ExecSpec) canonical() *canonicalExec {
 	if s.isZero() {
 		return nil
@@ -295,8 +325,7 @@ func (s ExecSpec) canonical() *canonicalExec {
 // isZero reports whether the execution face names no rhythm at all.
 func (s ExecSpec) isZero() bool { return s.Monitor == MonitorSpec{} }
 
-// canonical maps one monitor rhythm onto its canonical form, or names no rhythm
-// at all while the declaration names none.
+// canonical maps one monitor rhythm onto its canonical form.
 func (s MonitorSpec) canonical() *canonicalMonitor {
 	if s == (MonitorSpec{}) {
 		return nil
@@ -309,8 +338,7 @@ func (s MonitorSpec) canonical() *canonicalMonitor {
 	}
 }
 
-// canonicalMCPServers maps the declared servers onto their canonical forms,
-// keyed by the name each is bound under.
+// canonicalMCPServers maps declared servers onto their canonical forms.
 func canonicalMCPServers(in map[string]MCPServerSpec) map[string]canonicalMCPServer {
 	if len(in) == 0 {
 		return nil
@@ -322,8 +350,7 @@ func canonicalMCPServers(in map[string]MCPServerSpec) map[string]canonicalMCPSer
 	return out
 }
 
-// canonicalFinalRoundOf maps one watchdog budget onto its canonical form, or
-// names no budget at all while the budget places no bound.
+// canonicalFinalRoundOf maps one watchdog budget onto its canonical form.
 func canonicalFinalRoundOf(s FinalRoundSpec) *canonicalFinalRound {
 	if s.isZero() {
 		return nil
@@ -333,6 +360,46 @@ func canonicalFinalRoundOf(s FinalRoundSpec) *canonicalFinalRound {
 		BudgetSeconds:  s.BudgetSeconds,
 		TimeoutSeconds: s.TimeoutSeconds,
 		Prompt:         s.Prompt,
+		PromptFile:     s.PromptFile,
+	}
+}
+
+// normalizeToolRef maps shorthand and explicit spellings of one tool or delegation ref onto one canonical value.
+func normalizeToolRef(r ToolRef) canonicalToolRef {
+	kind := strings.TrimSpace(r.Kind)
+	agent := strings.TrimSpace(r.Agent)
+	name := strings.TrimSpace(r.Name)
+	id := strings.TrimSpace(r.ID)
+	if kind == "" && agent != "" {
+		kind = "agent"
+	}
+	if kind == "" {
+		kind = "tool"
+	}
+	params := canonicalStringMap(r.Params)
+	if kind == "agent" {
+		if name == "" {
+			name = id
+		}
+		if name == "" {
+			name = agent
+		}
+		if agent != "" {
+			params["agent"] = agent
+		}
+	} else {
+		if name == "" {
+			name = id
+		}
+	}
+	return canonicalToolRef{
+		Kind:            kind,
+		Name:            name,
+		Agent:           agent,
+		Params:          params,
+		Description:     r.Description,
+		DescriptionFile: r.DescriptionFile,
+		EventParams:     canonicalOptionalStrings(r.EventParams),
 	}
 }
 
@@ -340,11 +407,7 @@ func canonicalFinalRoundOf(s FinalRoundSpec) *canonicalFinalRound {
 func canonicalToolRefs(in []ToolRef) []canonicalToolRef {
 	out := make([]canonicalToolRef, 0, len(in))
 	for _, r := range in {
-		out = append(out, canonicalToolRef{
-			Name:     r.Name,
-			Params:   canonicalStringMap(r.Params),
-			Endpoint: r.Endpoint,
-		})
+		out = append(out, normalizeToolRef(r))
 	}
 	return out
 }
@@ -365,8 +428,17 @@ func canonicalStrings(in []string) []string {
 	return out
 }
 
-// canonicalPluginMounts maps plugin mounts onto canonical forms, preserving the
-// declared order. Empty with parameters normalize onto no with entry.
+// canonicalOptionalStrings returns nil for empty slices so omitempty drops them.
+func canonicalOptionalStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// canonicalPluginMounts maps plugin mounts onto canonical forms, preserving declared order.
 func canonicalPluginMounts(in []PluginMount) []canonicalPluginMount {
 	out := make([]canonicalPluginMount, 0, len(in))
 	for _, m := range in {
@@ -382,4 +454,12 @@ func canonicalStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// canonicalRawMap returns nil for empty maps so omitempty drops them.
+func canonicalRawMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	return cloneRawMap(in)
 }

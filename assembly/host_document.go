@@ -1,6 +1,5 @@
-// The host document dialect one Boot call decodes: the declared agents, their
-// prompts, tools, providers and explicit plugin mounts, and the model each
-// agent samples through.
+// The declaration normalization and native model construction helpers shared by
+// Boot and Assemble over the single api/config.Declaration model.
 package assembly
 
 import (
@@ -10,12 +9,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
-	"github.com/SpellingDragon/tagent/api/document"
-	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/resources/prompts"
 	"github.com/SpellingDragon/tagent/tool/exec"
 	tagentfile "github.com/SpellingDragon/tagent/tool/file"
 	"github.com/SpellingDragon/tagent/tool/knowledge"
@@ -29,230 +29,17 @@ import (
 	trpcopenai "trpc.group/trpc-go/trpc-agent-go/model/openai"
 )
 
-// ErrUnknownAgentReference reports an agent reference that names no declared
-// agent.
+// ErrUnknownAgentReference reports an agent reference that names no declared agent.
 var ErrUnknownAgentReference = errors.New("tagent: the agent reference names no declared agent")
 
 // ErrUnknownHostTool reports a declared tool id this host does not contribute.
 var ErrUnknownHostTool = errors.New("tagent: the declared tool is not contributed by this host")
 
-// hostDocument is the host document dialect one Boot call decodes.
-type hostDocument struct {
-	Entry          string                          `yaml:"entry"`
-	Provider       string                          `yaml:"provider"`
-	Model          string                          `yaml:"model"`
-	PromptDir      string                          `yaml:"prompt_dir"`
-	Providers      map[string]hostProvider         `yaml:"providers"`
-	Agents         map[string]hostAgent            `yaml:"agents"`
-	TimeoutSeconds int                             `yaml:"request_timeout_seconds"`
-	MCPServers     map[string]config.MCPServerSpec `yaml:"mcp_servers"`
-	Plugins        []config.PluginMount            `yaml:"plugins"`
-	App            map[string]any                  `yaml:"app"`
-}
+// ErrSkillDirInvalid reports a declared skill directory that does not exist or is not a directory.
+var ErrSkillDirInvalid = errors.New("tagent: the declared skill directory is invalid")
 
-// hostProvider is one entry of the provider registry.
-type hostProvider struct {
-	Provider    string `yaml:"provider"`
-	APIEndpoint string `yaml:"api_endpoint"`
-	APIKeyEnv   string `yaml:"api_key_env"`
-}
-
-// hostAgent is one agent section of a host document.
-type hostAgent struct {
-	Provider          string               `yaml:"provider"`
-	Model             string               `yaml:"model"`
-	SystemPrompt      hostPrompt           `yaml:"system_prompt"`
-	Tools             []hostToolRef        `yaml:"tools"`
-	SkillDirs         []string             `yaml:"skill_dirs"`
-	ReadRoot          string               `yaml:"read_root"`
-	FinalRound        *hostFinalRound      `yaml:"final_round"`
-	Memory            config.MemorySpec    `yaml:"memory"`
-	File              config.FileSpec      `yaml:"file"`
-	Exec              config.ExecSpec      `yaml:"exec"`
-	Plugins           []config.PluginMount `yaml:"plugins"`
-	Temperature       *float64             `yaml:"temperature"`
-	ThinkingEnabled   *bool                `yaml:"thinking_enabled"`
-	ReasoningEffort   string               `yaml:"reasoning_effort"`
-	MaxTokens         int                  `yaml:"max_tokens"`
-	MaxToolIterations int                  `yaml:"max_tool_iterations"`
-	MaxCallsPerResp   int                  `yaml:"max_calls_per_response"`
-	ContextWindow     *int                 `yaml:"context_window"`
-	CompressThreshold float64              `yaml:"compress_threshold"`
-	KeepRecentTasks   int                  `yaml:"keep_recent_tasks"`
-}
-
-// hostPrompt is the prompt section of one agent.
-type hostPrompt struct {
-	Files []string `yaml:"files"`
-}
-
-// hostFinalRound is the watchdog budget one agent declares.
-type hostFinalRound struct {
-	MaxRounds      int     `yaml:"max_rounds"`
-	BudgetSeconds  float64 `yaml:"budget_seconds"`
-	TimeoutSeconds float64 `yaml:"timeout_seconds"`
-	Prompt         string  `yaml:"prompt"`
-}
-
-// hostToolRef is one tool reference of an agent declaration.
-type hostToolRef struct {
-	Kind            string   `yaml:"kind"`
-	ID              string   `yaml:"id"`
-	Agent           string   `yaml:"agent"`
-	DescriptionFile string   `yaml:"description_file"`
-	EventParams     []string `yaml:"event_params"`
-}
-
-// loadHostDocument reads and strictly decodes the configuration source one Boot
-// call starts with.
-func loadHostDocument(path string) (*hostDocument, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, ErrHostConfigMissing
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("tagent: read %s: %w", path, err)
-	}
-	doc := &hostDocument{}
-	if err := config.DecodeStrict(path, raw, doc); err != nil {
-		return nil, fmt.Errorf("tagent: %w", err)
-	}
-	if strings.TrimSpace(doc.PromptDir) == "" {
-		doc.PromptDir = "."
-	}
-	return doc, nil
-}
-
-// Declaration maps the host document onto the shared organization declaration.
-func (d *hostDocument) Declaration() (*config.Declaration, error) {
-	agents := make(map[string]config.AgentSpec, len(d.Agents))
-	for id := range d.Agents {
-		entry := d.Agents[id]
-		mounts, err := uniqueMounts(entry.Plugins)
-		if err != nil {
-			return nil, fmt.Errorf("tagent: agent %q plugins: %w", id, err)
-		}
-		spec := config.AgentSpec{
-			ID:                  id,
-			Model:               d.modelName(id),
-			FinalRound:          entry.finalRound(),
-			Temperature:         entry.Temperature,
-			ThinkingEnabled:     entry.ThinkingEnabled,
-			ReasoningEffort:     entry.ReasoningEffort,
-			MaxTokens:           entry.MaxTokens,
-			MaxToolIterations:   entry.MaxToolIterations,
-			MaxCallsPerResponse: entry.MaxCallsPerResp,
-			ContextWindow:       derefInt(entry.ContextWindow),
-			CompressThreshold:   entry.CompressThreshold,
-			KeepRecentTasks:     entry.KeepRecentTasks,
-			Memory:              entry.Memory,
-			File:                entry.File,
-			Exec:                entry.Exec,
-			Plugins:             mounts,
-		}
-		files, err := d.promptFiles(id)
-		if err != nil {
-			return nil, err
-		}
-		spec.Files = files
-		refs, err := d.toolRefs(id)
-		if err != nil {
-			return nil, err
-		}
-		spec.Tools = refs
-		agents[id] = spec
-	}
-	topMounts, err := uniqueMounts(d.Plugins)
-	if err != nil {
-		return nil, fmt.Errorf("tagent: document plugins: %w", err)
-	}
-	mapped := document.Document{Entry: d.Entry, Agents: agents, Servers: d.MCPServers, Plugins: topMounts}
-	return mapped.Declaration()
-}
-
-// uniqueMounts copies explicit plugin mounts and refuses one module named twice
-// in the same scope.
-func uniqueMounts(explicit []config.PluginMount) ([]config.PluginMount, error) {
-	out := make([]config.PluginMount, 0, len(explicit))
-	seen := make(map[string]bool, len(explicit))
-	for _, mount := range explicit {
-		name := strings.TrimSpace(mount.Name)
-		if seen[name] {
-			return nil, fmt.Errorf("%w: module %q", plugin.ErrDuplicateMount, name)
-		}
-		seen[name] = true
-		out = append(out, mount)
-	}
-	return out, nil
-}
-
-// promptFiles reads the prompt files one declared agent is assembled from.
-func (d *hostDocument) promptFiles(id string) ([]config.FileRef, error) {
-	files, _, err := document.PromptFiles(d.PromptDir, d.Agents[id].SystemPrompt.Files)
-	if err != nil {
-		return nil, fmt.Errorf("tagent: %w", err)
-	}
-	return files, nil
-}
-
-// modelName reports the model one agent runs against.
-func (d *hostDocument) modelName(id string) string {
-	if name := strings.TrimSpace(d.Agents[id].Model); name != "" {
-		return name
-	}
-	return strings.TrimSpace(d.Model)
-}
-
-// finalRound reports the watchdog budget of one agent section.
-func (a hostAgent) finalRound() config.FinalRoundSpec {
-	if a.FinalRound == nil {
-		return config.FinalRoundSpec{}
-	}
-	return config.FinalRoundSpec{
-		MaxRounds:      a.FinalRound.MaxRounds,
-		BudgetSeconds:  a.FinalRound.BudgetSeconds,
-		TimeoutSeconds: a.FinalRound.TimeoutSeconds,
-		Prompt:         a.FinalRound.Prompt,
-	}
-}
-
-// toolRefs resolves the tool references one declared agent carries.
-func (d *hostDocument) toolRefs(id string) ([]config.ToolRef, error) {
-	refs := make([]config.ToolRef, 0, len(d.Agents[id].Tools))
-	for _, ref := range d.Agents[id].Tools {
-		kind := strings.TrimSpace(ref.Kind)
-		if kind == "" && strings.TrimSpace(ref.Agent) != "" {
-			kind = "agent"
-		}
-		switch kind {
-		case "tool":
-			if !hostContributes(ref.ID) {
-				return nil, fmt.Errorf("%w: %q declared by %q", ErrUnknownHostTool, ref.ID, id)
-			}
-			refs = append(refs, config.ToolRef{Name: ref.ID})
-		case "agent":
-			target := strings.TrimSpace(ref.Agent)
-			if _, ok := d.Agents[target]; target == "" || !ok {
-				return nil, fmt.Errorf("%w: %q referenced by %q", ErrUnknownAgentReference, target, id)
-			}
-			params := map[string]string{subagent.ParamAgent: target}
-			if file := strings.TrimSpace(ref.DescriptionFile); file != "" {
-				params[subagent.ParamDescriptionFile] = filepath.Join(d.PromptDir, file)
-			}
-			if len(ref.EventParams) > 0 {
-				params[subagent.ParamEventParams] = strings.Join(ref.EventParams, ",")
-			}
-			name := target
-			if declared := strings.TrimSpace(ref.ID); declared != "" {
-				name = declared
-			}
-			refs = append(refs, config.ToolRef{Name: name, Params: params})
-		default:
-			return nil, fmt.Errorf("tagent: agent %q declares tool kind %q, which this host does not wire", id, ref.Kind)
-		}
-	}
-	return refs, nil
-}
+// hostAPIEndpointEnv names the environment variable overriding the entry provider endpoint.
+const hostAPIEndpointEnv = "TAGENT_API_ENDPOINT"
 
 // hostToolIDs lists the tool ids the host assembly accepts in a declaration.
 var hostToolIDs = append(append([]string{
@@ -280,96 +67,366 @@ func hostContributes(id string) bool {
 	return false
 }
 
-// modelFor constructs the native model of one declared agent from its provider
-// entry.
-func (d *hostDocument) modelFor(agentID, providerName, modelName string, client *http.Client) (trpcmodel.Model, error) {
-	providerName = strings.TrimSpace(providerName)
-	provider, ok := d.Providers[providerName]
-	if !ok {
-		return nil, fmt.Errorf("tagent: the host document declares no provider %q", providerName)
-	}
-	if protocol := strings.TrimSpace(provider.Provider); protocol != "" && protocol != "openai" {
-		return nil, fmt.Errorf("tagent: provider %q runs protocol %q, which this host does not wire", providerName, protocol)
-	}
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		return nil, fmt.Errorf("tagent: agent %q declares no model", agentID)
-	}
-	keyEnv := strings.TrimSpace(provider.APIKeyEnv)
-	if keyEnv == "" {
-		return nil, fmt.Errorf("tagent: provider %q names no api_key_env", providerName)
-	}
-	key := os.Getenv(keyEnv)
-	if key == "" {
-		return nil, fmt.Errorf("tagent: provider %q requires %s in the environment", providerName, keyEnv)
-	}
-	endpoint := strings.TrimSpace(provider.APIEndpoint)
-	if agentID == strings.TrimSpace(d.Entry) {
-		if override := os.Getenv(hostAPIEndpointEnv); override != "" {
-			endpoint = override
+// sortAgentSpecs returns declared agents with entry first and the rest sorted by ID.
+func sortAgentSpecs(entry string, agents []config.AgentSpec) []config.AgentSpec {
+	out := make([]config.AgentSpec, 0, len(agents))
+	var rest []config.AgentSpec
+	for _, spec := range agents {
+		if spec.ID == entry {
+			out = append(out, spec)
+			continue
 		}
+		rest = append(rest, spec)
 	}
-	opts := []trpcopenai.Option{
-		trpcopenai.WithAPIKey(key),
-		trpcopenai.WithOptimizeForCache(false),
-	}
-	if agentID == strings.TrimSpace(d.Entry) {
-		opts = append(opts, trpcopenai.WithChatTelemetry(true))
-	}
-	if endpoint != "" {
-		opts = append(opts, trpcopenai.WithBaseURL(endpoint))
-	}
-	if client != nil {
-		opts = append(opts, trpcopenai.WithOpenAIOptions(option.WithHTTPClient(client)))
-	}
-	return trpcopenai.New(modelName, opts...), nil
+	sort.Slice(rest, func(i, j int) bool { return rest[i].ID < rest[j].ID })
+	return append(out, rest...)
 }
 
-// hostAPIEndpointEnv names the environment variable that overrides the endpoint
-// of the entry agent's provider.
-const hostAPIEndpointEnv = "TAGENT_API_ENDPOINT"
+// anchorPath converts relative paths to clean absolute paths anchored at base.
+func anchorPath(base, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	native := filepath.FromSlash(trimmed)
+	if filepath.IsAbs(native) {
+		return filepath.Clean(native)
+	}
+	return filepath.Clean(filepath.Join(base, native))
+}
 
-// requestTimeout reports the HTTP timeout the models of this document run
-// under.
-func (d *hostDocument) requestTimeout() time.Duration {
-	if d.TimeoutSeconds > 0 {
-		return time.Duration(d.TimeoutSeconds) * time.Second
+// normalizeDeclaration clones decl, anchors relative paths once against baseDir, and verifies prompt readability.
+func normalizeDeclaration(decl *config.Declaration, baseDir string) (*config.Declaration, map[event.AgentID]string, error) {
+	if decl == nil {
+		return nil, nil, ErrHostConfigMissing
+	}
+	cloned := decl.Clone()
+	entry := strings.TrimSpace(cloned.Entry)
+	if entry == "" || len(cloned.Agents) == 0 {
+		return nil, nil, ErrDeclarationInvalid
+	}
+	cloned.Entry = entry
+	declaredIDs := make(map[string]bool, len(cloned.Agents))
+	for _, spec := range cloned.Agents {
+		id := strings.TrimSpace(spec.ID)
+		if id == "" {
+			return nil, nil, ErrDeclarationInvalid
+		}
+		if declaredIDs[id] {
+			return nil, nil, fmt.Errorf("%w: duplicate agent %q", ErrDeclarationInvalid, id)
+		}
+		declaredIDs[id] = true
+	}
+	if !declaredIDs[entry] {
+		return nil, nil, fmt.Errorf("%w: entry %q not declared", ErrDeclarationInvalid, entry)
+	}
+
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = "."
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("tagent: resolve base dir %q: %w", baseDir, err)
+	}
+	promptBase := absBase
+	if strings.TrimSpace(cloned.PromptDir) != "" {
+		promptBase = anchorPath(absBase, cloned.PromptDir)
+	}
+	cloned.PromptDir = promptBase
+	cloned.Agents = sortAgentSpecs(entry, cloned.Agents)
+
+	inlinePrompts := map[event.AgentID]string{}
+	defaultProvider := strings.TrimSpace(cloned.Provider)
+	defaultModel := strings.TrimSpace(cloned.Model)
+	for i := range cloned.Agents {
+		spec := &cloned.Agents[i]
+		spec.ID = strings.TrimSpace(spec.ID)
+		if strings.TrimSpace(spec.Provider) == "" {
+			spec.Provider = defaultProvider
+		}
+		if strings.TrimSpace(spec.Model) == "" {
+			spec.Model = defaultModel
+		}
+		if len(spec.SystemPrompt.Files) > 0 && spec.SystemPrompt.Text != "" {
+			return nil, nil, fmt.Errorf("%w: agent %q sets both system_prompt.files and system_prompt.text", ErrDeclarationInvalid, spec.ID)
+		}
+		if spec.SystemPrompt.Text != "" {
+			inlinePrompts[event.AgentID(spec.ID)] = spec.SystemPrompt.Text
+		}
+		files, err := normalizePromptFiles(spec.ID, promptBase, absBase, spec.SystemPrompt.Files, spec.Files)
+		if err != nil {
+			return nil, nil, err
+		}
+		spec.Files = files
+
+		if len(spec.SkillDirs) > 0 {
+			dirs := make([]string, 0, len(spec.SkillDirs))
+			seenDir := map[string]bool{}
+			for _, dir := range spec.SkillDirs {
+				anchored := anchorPath(absBase, dir)
+				if anchored == "" {
+					continue
+				}
+				info, statErr := os.Stat(anchored)
+				if statErr != nil {
+					return nil, nil, fmt.Errorf("%w: agent %q skill_dir %q: %w", ErrSkillDirInvalid, spec.ID, dir, statErr)
+				}
+				if !info.IsDir() {
+					return nil, nil, fmt.Errorf("%w: agent %q skill_dir %q is not a directory", ErrSkillDirInvalid, spec.ID, dir)
+				}
+				if !seenDir[anchored] {
+					seenDir[anchored] = true
+					dirs = append(dirs, anchored)
+				}
+			}
+			spec.SkillDirs = dirs
+		}
+		if strings.TrimSpace(spec.Memory.Path) != "" {
+			spec.Memory.Path = anchorPath(absBase, spec.Memory.Path)
+		}
+		if strings.TrimSpace(spec.File.BaseDir) != "" {
+			spec.File.BaseDir = anchorPath(absBase, spec.File.BaseDir)
+		}
+		if len(spec.File.ReadRoots) > 0 {
+			roots := make([]string, 0, len(spec.File.ReadRoots))
+			for _, root := range spec.File.ReadRoots {
+				if anchored := anchorPath(absBase, root); anchored != "" {
+					roots = append(roots, anchored)
+				}
+			}
+			spec.File.ReadRoots = roots
+		}
+		if spec.FinalRound.Prompt != "" && strings.TrimSpace(spec.FinalRound.PromptFile) != "" {
+			return nil, nil, fmt.Errorf("%w: agent %q sets both final_round.prompt and final_round.prompt_file", ErrDeclarationInvalid, spec.ID)
+		}
+		if pf := strings.TrimSpace(spec.FinalRound.PromptFile); pf != "" {
+			if name, isBuiltin := prompts.ParseBuiltin(pf); isBuiltin {
+				body, ok := prompts.Lookup(name)
+				if !ok {
+					return nil, nil, fmt.Errorf("%w: agent %q unknown builtin template %q", ErrPromptFileUnreadable, spec.ID, pf)
+				}
+				spec.FinalRound.Prompt = body
+				spec.FinalRound.PromptFile = ""
+			} else {
+				anchored := anchorPath(promptBase, pf)
+				body, err := os.ReadFile(anchored)
+				if err != nil {
+					return nil, nil, fmt.Errorf("%w: agent %q final_round.prompt_file %q: %w", ErrPromptFileUnreadable, spec.ID, pf, err)
+				}
+				spec.FinalRound.Prompt = string(body)
+				spec.FinalRound.PromptFile = ""
+			}
+		}
+		refs, err := normalizeToolRefs(spec.ID, promptBase, declaredIDs, spec.Tools)
+		if err != nil {
+			return nil, nil, err
+		}
+		spec.Tools = refs
+	}
+	return cloned, inlinePrompts, nil
+}
+
+// normalizePromptFiles anchors prompt references and verifies readability before any storage directory is opened.
+func normalizePromptFiles(agentID, promptBase, absBase string, declared []string, existing []config.FileRef) ([]config.FileRef, error) {
+	if len(existing) == 0 && len(declared) == 0 {
+		return nil, nil
+	}
+	source := existing
+	if len(source) == 0 {
+		source = make([]config.FileRef, 0, len(declared))
+		for _, entry := range declared {
+			source = append(source, config.FileRef{Path: entry, Kind: config.FileKindPrompt})
+		}
+	}
+	out := make([]config.FileRef, 0, len(source))
+	for _, ref := range source {
+		kind := ref.Kind
+		if kind == "" {
+			kind = config.FileKindPrompt
+		}
+		rawPath := strings.TrimSpace(ref.Path)
+		if rawPath == "" {
+			continue
+		}
+		if name, isBuiltin := prompts.ParseBuiltin(rawPath); isBuiltin {
+			if _, ok := prompts.Lookup(name); !ok {
+				return nil, fmt.Errorf("%w: agent %q unknown builtin template %q", ErrPromptFileUnreadable, agentID, rawPath)
+			}
+			out = append(out, config.FileRef{Path: prompts.BuiltinPrefix + strings.TrimSpace(name), Kind: kind})
+			continue
+		}
+		base := promptBase
+		if kind == config.FileKindSkill {
+			base = absBase
+		}
+		absPath := anchorPath(base, rawPath)
+		if _, err := os.ReadFile(absPath); err != nil {
+			return nil, fmt.Errorf("%w: agent %q file %q: %w", ErrPromptFileUnreadable, agentID, rawPath, err)
+		}
+		out = append(out, config.FileRef{Path: absPath, Kind: kind})
+	}
+	return out, nil
+}
+
+// normalizeToolRefs verifies host tools and agent references and anchors relative description files to baseDir.
+func normalizeToolRefs(agentID, baseDir string, declaredIDs map[string]bool, refs []config.ToolRef) ([]config.ToolRef, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make([]config.ToolRef, 0, len(refs))
+	for _, ref := range refs {
+		kind := strings.TrimSpace(ref.Kind)
+		target := strings.TrimSpace(ref.Agent)
+		if target == "" {
+			target = agentRef(ref)
+		}
+		if kind == "" {
+			if target != "" {
+				kind = "agent"
+			} else {
+				kind = "tool"
+			}
+		}
+		switch kind {
+		case "tool":
+			if len(ref.EventParams) > 0 {
+				return nil, fmt.Errorf("%w: agent %q tool %q sets event_params", ErrDeclarationInvalid, agentID, ref.Name)
+			}
+			if strings.TrimSpace(ref.Agent) != "" {
+				return nil, fmt.Errorf("%w: agent %q tool %q sets agent target %q", ErrDeclarationInvalid, agentID, ref.Name, ref.Agent)
+			}
+			name := strings.TrimSpace(ref.Name)
+			if name == "" {
+				name = strings.TrimSpace(ref.ID)
+			}
+			if !hostContributes(name) {
+				return nil, fmt.Errorf("%w: %q declared by %q", ErrUnknownHostTool, name, agentID)
+			}
+			ref.Kind = "tool"
+			ref.ID = name
+			ref.Name = name
+			out = append(out, ref)
+		case "agent":
+			if target == "" || !declaredIDs[target] {
+				return nil, fmt.Errorf("%w: %q referenced by %q", ErrUnknownAgentReference, target, agentID)
+			}
+			params := make(map[string]string, len(ref.Params)+3)
+			for k, v := range ref.Params {
+				params[k] = v
+			}
+			params[subagent.ParamAgent] = target
+			descFile := strings.TrimSpace(ref.DescriptionFile)
+			if descFile == "" {
+				descFile = strings.TrimSpace(params[subagent.ParamDescriptionFile])
+			}
+			if descFile != "" {
+				if name, isBuiltin := prompts.ParseBuiltin(descFile); isBuiltin {
+					body, ok := prompts.Lookup(name)
+					if !ok {
+						return nil, fmt.Errorf("%w: agent %q unknown builtin template %q", ErrPromptFileUnreadable, agentID, descFile)
+					}
+					if ref.Description == "" {
+						ref.Description = body
+					}
+					ref.DescriptionFile = ""
+					delete(params, subagent.ParamDescriptionFile)
+				} else {
+					anchored := anchorPath(baseDir, descFile)
+					if _, err := os.ReadFile(anchored); err != nil {
+						return nil, fmt.Errorf("%w: agent %q description_file %q: %w", ErrPromptFileUnreadable, agentID, descFile, err)
+					}
+					if strings.TrimSpace(ref.DescriptionFile) != "" {
+						ref.DescriptionFile = anchored
+					}
+					params[subagent.ParamDescriptionFile] = anchored
+				}
+			}
+			if len(ref.EventParams) > 0 && strings.TrimSpace(params[subagent.ParamEventParams]) == "" {
+				params[subagent.ParamEventParams] = strings.Join(ref.EventParams, ",")
+			}
+			name := strings.TrimSpace(ref.Name)
+			if name == "" {
+				name = strings.TrimSpace(ref.ID)
+			}
+			if name == "" {
+				name = target
+			}
+			ref.Kind = "agent"
+			ref.ID = name
+			ref.Name = name
+			ref.Agent = target
+			ref.Params = params
+			out = append(out, ref)
+		default:
+			return nil, fmt.Errorf("tagent: agent %q declares tool kind %q, which this host does not wire", agentID, ref.Kind)
+		}
+	}
+	return out, nil
+}
+
+// requestTimeoutOf reports the HTTP timeout configured for provider clients.
+func requestTimeoutOf(decl *config.Declaration) time.Duration {
+	if decl != nil && decl.RequestTimeoutSeconds > 0 {
+		return time.Duration(decl.RequestTimeoutSeconds) * time.Second
 	}
 	return 10 * time.Minute
 }
 
-// modelRef reports the provider registry key and model name one declared agent
-// resolves in this document.
-func (d *hostDocument) modelRef(id string) (string, string) {
-	providerName := strings.TrimSpace(d.Agents[id].Provider)
-	if providerName == "" {
-		providerName = strings.TrimSpace(d.Provider)
-	}
-	return providerName, d.modelName(id)
-}
-
-// derefInt reports the pointed integer or zero.
-func derefInt(p *int) int {
-	if p == nil {
-		return 0
-	}
-	return *p
-}
-
-// nativeModels builds the native model of every declared agent of this document.
-func (d *hostDocument) nativeModels(ctx context.Context) (map[string]trpcmodel.Model, error) {
-	client := &http.Client{Timeout: d.requestTimeout()}
-	out := make(map[string]trpcmodel.Model, len(d.Agents))
-	for id := range d.Agents {
+// nativeModelsFor constructs the native model of every declared agent from decl.Providers.
+func nativeModelsFor(ctx context.Context, decl *config.Declaration) (map[event.AgentID]trpcmodel.Model, error) {
+	client := &http.Client{Timeout: requestTimeoutOf(decl)}
+	entry := strings.TrimSpace(decl.Entry)
+	out := make(map[event.AgentID]trpcmodel.Model, len(decl.Agents))
+	for _, spec := range decl.Agents {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		providerName, modelName := d.modelRef(id)
-		native, err := d.modelFor(id, providerName, modelName, client)
-		if err != nil {
-			return nil, err
+		providerName := strings.TrimSpace(spec.Provider)
+		if providerName == "" {
+			providerName = strings.TrimSpace(decl.Provider)
 		}
-		out[id] = native
+		provider, ok := decl.Providers[providerName]
+		if !ok {
+			return nil, fmt.Errorf("tagent: the host document declares no provider %q", providerName)
+		}
+		if protocol := strings.TrimSpace(provider.Provider); protocol != "" && protocol != "openai" {
+			return nil, fmt.Errorf("tagent: provider %q runs protocol %q, which this host does not wire", providerName, protocol)
+		}
+		modelName := strings.TrimSpace(spec.Model)
+		if modelName == "" {
+			modelName = strings.TrimSpace(decl.Model)
+		}
+		if modelName == "" {
+			return nil, fmt.Errorf("tagent: agent %q declares no model", spec.ID)
+		}
+		keyEnv := strings.TrimSpace(provider.APIKeyEnv)
+		if keyEnv == "" {
+			return nil, fmt.Errorf("tagent: provider %q names no api_key_env", providerName)
+		}
+		key := os.Getenv(keyEnv)
+		if key == "" {
+			return nil, fmt.Errorf("tagent: provider %q requires %s in the environment", providerName, keyEnv)
+		}
+		endpoint := strings.TrimSpace(provider.APIEndpoint)
+		if spec.ID == entry {
+			if override := os.Getenv(hostAPIEndpointEnv); override != "" {
+				endpoint = override
+			}
+		}
+		opts := []trpcopenai.Option{
+			trpcopenai.WithAPIKey(key),
+			trpcopenai.WithOptimizeForCache(false),
+		}
+		if spec.ID == entry {
+			opts = append(opts, trpcopenai.WithChatTelemetry(true))
+		}
+		if endpoint != "" {
+			opts = append(opts, trpcopenai.WithBaseURL(endpoint))
+		}
+		if client != nil {
+			opts = append(opts, trpcopenai.WithOpenAIOptions(option.WithHTTPClient(client)))
+		}
+		out[event.AgentID(spec.ID)] = trpcopenai.New(modelName, opts...)
 	}
 	return out, nil
 }

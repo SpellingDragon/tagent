@@ -42,6 +42,8 @@ type Definition struct {
 	// ReasoningEffort names the reasoning effort every request of the sub-agent
 	// carries. Empty declares none, so the model default stands.
 	ReasoningEffort string
+	// MaxTokens bounds generated tokens when positive; zero keeps the model default.
+	MaxTokens int
 	// promptText marks a Prompt the loader already resolved to text.
 	promptText bool
 }

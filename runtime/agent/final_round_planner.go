@@ -68,13 +68,6 @@ type FinalRoundPlanner struct {
 	policy func(event.AgentID) FinalRoundPolicy
 }
 
-// Observer answers the standard FactObserver face of the planner.
-func (p *FinalRoundPlanner) Observer() plugin.FactObserver {
-	return func(ctx context.Context, fact plugin.FactObservation) error {
-		return p.ObserveCommit(ctx, fact.Record.ID)
-	}
-}
-
 // Observe serves the FactObserver method form for callers that adapt the
 // planner through a method value.
 func (p *FinalRoundPlanner) Observe(ctx context.Context, fact plugin.FactObservation) error {
@@ -88,9 +81,6 @@ func (p *FinalRoundPlanner) Observe(ctx context.Context, fact plugin.FactObserva
 func NewFinalRoundPlanner(chain FinalRoundChain, policy func(event.AgentID) FinalRoundPolicy) *FinalRoundPlanner {
 	return &FinalRoundPlanner{chain: chain, policy: policy}
 }
-
-// Name reports the stable name of this planner instance.
-func (p *FinalRoundPlanner) Name() string { return FinalRoundPlannerName }
 
 // ObserveCommit judges the budget of the segment one committed fact belongs to
 // and files the closing round of the range whose budget is spent.

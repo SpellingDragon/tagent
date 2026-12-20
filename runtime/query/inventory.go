@@ -307,67 +307,6 @@ func (v InventoryView) Attention() []task.AttentionQuestion {
 	return append([]task.AttentionQuestion(nil), v.attention...)
 }
 
-// Counts derives the per-dimension readings of this view from its own detail
-// entries. A count and the detail behind it are one reading: the number is
-// counted off the very entries the caller can list beside it.
-//
-// The numbers stay separate readings and are never summed into one: the count
-// of one dimension is never added to the count of another, since an "agent plus
-// session plus task" total counts unlike things and answers no question, and
-// the three agent readings are never added together either, since configured,
-// resident and busy are three readings over the same agent entries and never
-// one "running" number.
-func (v InventoryView) Counts() InventoryCounts {
-	counts := InventoryCounts{
-		Sessions:    len(v.sessions),
-		Invocations: len(v.invocations),
-		Tasks:       len(v.tasks),
-		Notices:     len(v.notices),
-	}
-	for _, agent := range v.agents {
-		if agent.Configured {
-			counts.Agents.Configured++
-		}
-		if agent.Resident {
-			counts.Agents.Resident++
-		}
-		if agent.Busy {
-			counts.Agents.Busy++
-		}
-	}
-	return counts
-}
-
-// InventoryCounts reports how many detail entries one view holds per dimension.
-// Every number is derived from the detail entries of the same view, so a count
-// is always a reading of the detail the caller holds beside it and never a
-// second measurement taken elsewhere.
-type InventoryCounts struct {
-	// Agents reports the three agent readings, each counted off the agent
-	// entries on its own.
-	Agents AgentCounts
-	// Sessions counts the session entries.
-	Sessions int
-	// Invocations counts the invocation entries.
-	Invocations int
-	// Tasks counts the task entries.
-	Tasks int
-	// Notices counts the notification entries.
-	Notices int
-}
-
-// AgentCounts reports the three agent readings of one view. They overlap on
-// purpose: one agent may be configured, resident and busy at once, and each
-// number counts the entries carrying that one reading.
-type AgentCounts struct {
-	// Configured counts the agent entries whose agent the configuration names.
-	Configured int
-	// Resident counts the agent entries holding a session site.
-	Resident int
-	// Busy counts the agent entries currently holding an execution slot.
-	Busy int
-}
-
 // inventoryDimensions fixes the order affected dimensions are named in when a
 // read fails on more than one of them.
 var inventoryDimensions = []ObjectKind{ObjectAgent, ObjectSession, ObjectInvocation, ObjectTask, ObjectNotice, ObjectAttention}

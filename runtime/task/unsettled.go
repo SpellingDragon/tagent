@@ -100,10 +100,10 @@ func (u Unsettled) Resting() bool {
 // delivery for and those a mailbox accepted with nobody consuming them — and the
 // session chains that answer the input rounds they hold with no answer.
 //
-// The redline list (3 rules):
-// MUST answer each set from the account that owns it, never from a copy kept beside it.
-// MUST answer a set without a second ledger of its own: the commit sequence that fences a read is handed to ReadUnsettled by the account, not held here.
-// MUST NOT answer a set from an in-process shadow ledger the chain cannot compute back.
+// Contract rules (3 items):
+// Answers each set from the account that owns it rather than from a side copy.
+// Answers a set without a second ledger of its own: the commit sequence that fences a read is handed to ReadUnsettled by the account, not held here.
+// Avoids answering a set from an in-process shadow ledger the chain cannot compute back.
 type UnsettledSource interface {
 	// Unfinished reports the tasks accepted and not terminal.
 	Unfinished(ctx context.Context) ([]UnsettledWork, error)

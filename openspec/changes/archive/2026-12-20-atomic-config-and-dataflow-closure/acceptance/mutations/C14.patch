@@ -1,0 +1,11 @@
+--- a/api/config/plugin_mount.go
++++ b/api/config/plugin_mount.go
+@@ -77,7 +77,7 @@
+ 	}
+ 
+ 	if contextWindow > 0 {
+-		if _, exists := indexByName["compress"]; !exists && !disabled["compress"] {
++		if _, exists := indexByName["compress"]; !exists {
+ 			merged = append(merged, PluginMount{Name: "compress"})
+ 		}
+ 	}

@@ -242,26 +242,6 @@ type WorkSeat struct {
 	Claim ClaimState
 }
 
-// Refused reports whether one notification already carries a refusal: the
-// refusal is that notification's consumption result, so the rest criterion reads
-// it instead of waiting on a delivery the target will never accept.
-func (m *MemoryStore) Refused(notice task.Notice) bool {
-	if m == nil || notice.TaskID == "" {
-		return false
-	}
-	m.mu.Lock()
-	_, held := m.refusals[noticeKeyOf(notice)]
-	m.mu.Unlock()
-	if held {
-		return true
-	}
-	if m.rejections == nil {
-		return false
-	}
-	_, held = m.rejections.refusalOf(notice)
-	return held
-}
-
 // Unconsumed reports every mailbox entry whose consumption has not completed,
 // across every site this store holds, ordered by address, instance and
 // acceptance sequence so the same account always answers in the same order. An
@@ -277,12 +257,16 @@ func (m *MemoryStore) Unconsumed() []WorkSeat {
 			if entry.Claim == ClaimConsumed {
 				continue
 			}
+			claim := entry.Claim
+			if claim == ClaimCommitting {
+				claim = ClaimClaimed
+			}
 			seats = append(seats, WorkSeat{
 				Address:   key.addr,
 				Instance:  key.instance,
 				AcceptSeq: entry.AcceptSeq,
 				Notice:    entry.Notice,
-				Claim:     entry.Claim,
+				Claim:     claim,
 			})
 		}
 	}
@@ -300,31 +284,6 @@ func (m *MemoryStore) Unconsumed() []WorkSeat {
 		return left.AcceptSeq < right.AcceptSeq
 	})
 	return seats
-}
-
-// Attempt reports the attempt record of one notification and whether this
-// mailbox holds one at all: the record of the one follow-up turn the
-// notification started, beside the terminal that turn ended on. A durable
-// account behind the mailbox answers from the log, so a process that starts over
-// the same log reads the attempt the stopped process left; a mailbox beside none
-// answers from its own bookkeeping alone. A record the durable account could not
-// reach is reported by name beside no answer, so a caller that drives a turn on
-// "no attempt" never drives it on a read the storage did not complete.
-func (m *MemoryStore) Attempt(ctx context.Context, notice task.Notice) (SettleAttempt, bool, error) {
-	if notice.TaskID == "" {
-		return SettleAttempt{}, false, ErrNoticeIdentityMissing
-	}
-	if err := ctx.Err(); err != nil {
-		return SettleAttempt{}, false, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.attemptsLog != nil {
-		attempt, held, err := m.attemptsLog.attemptOf(ctx, notice)
-		return attempt, held, err
-	}
-	attempt, held := m.attempts[noticeKeyOf(notice)]
-	return attempt, held, nil
 }
 
 // RecordAttempt records one attempt of a notification's follow-up turn: the

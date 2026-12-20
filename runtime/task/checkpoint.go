@@ -141,11 +141,11 @@ type Receipts struct {
 // one task holds. A commit over the durable log answers it; a checkpoint beside no
 // durable commit states the empty account of every task it names.
 //
-// The redline list (3 rules):
-// 红线: 结算账是只读面——只读已提交的 durable 记录，不写账、不改任务状态。
-// MUST answer every task the checkpoint names, empty families stated as empty lists.
-// MUST NOT answer a receipt of a task other than the one its notice belongs to.
-// MUST NOT scan a durable prefix a checkpoint receipt already covers.
+// Contract rules (3 items):
+// Read-only view: reads committed durable records without writing or mutating task state.
+// Answers every task the checkpoint names, empty families stated as empty lists.
+// Answers only receipts whose notice belongs to the queried task.
+// Avoids scanning a durable prefix a checkpoint receipt already covers.
 type SettleAccount interface {
 	// ReceiptsOf answers the receipts one task holds, ordered by notice identity.
 	ReceiptsOf(taskID event.TaskID) Receipts
@@ -357,10 +357,10 @@ func (t *memoryTask) settledAtCut() bool {
 // and event types only, so the storage layer's commit satisfies it structurally
 // and no package edge is required in either direction.
 //
-// The redline list (3 rules):
-// MUST answer the fact chain of one task in commit order, its admission link first.
-// MUST carry the admission material on the admission link alone.
-// MUST NOT answer a chain that carries no admission material.
+// Contract rules (3 items):
+// Answers the fact chain of one task in commit order, its admission link first.
+// Carries the admission material on the admission link alone.
+// Omits chains that carry no admission material.
 type ChainSource interface {
 	// Records answers the durable fact chain of one task in commit order, the
 	// admission link carrying the declaration the task was admitted under.

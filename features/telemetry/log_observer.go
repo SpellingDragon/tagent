@@ -28,26 +28,71 @@ func NewLogObserver(logger trpclog.Logger) *LogObserver {
 	return &LogObserver{logger: logger}
 }
 
-type payloadShape struct {
-	Role      string            `json:"role"`
-	Content   string            `json:"content"`
-	ToolCalls []json.RawMessage `json:"tool_calls"`
+type contentPartShape struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
 }
 
-func factShape(fact plugin.FactObservation) string {
+type toolCallFunctionShape struct {
+	Name string `json:"name"`
+}
+
+type toolCallShape struct {
+	Function toolCallFunctionShape `json:"function"`
+}
+
+type payloadShape struct {
+	Role         string             `json:"role"`
+	Content      string             `json:"content"`
+	ContentParts []contentPartShape `json:"content_parts"`
+	ToolName     string             `json:"tool_name"`
+	ToolCalls    []toolCallShape    `json:"tool_calls"`
+}
+
+type envelopeShape struct {
+	payloadShape
+	Message *payloadShape `json:"message"`
+}
+
+func (s payloadShape) hasContent() bool {
+	return s.Role != "" || s.Content != "" || len(s.ContentParts) > 0 || s.ToolName != "" || len(s.ToolCalls) > 0
+}
+
+func decodePayloadShape(body []byte) payloadShape {
 	var shape payloadShape
-	if len(fact.Record.Body) > 0 {
-		_ = json.Unmarshal(fact.Record.Body, &shape)
+	if len(body) > 0 {
+		var env envelopeShape
+		if err := json.Unmarshal(body, &env); err == nil {
+			if env.Message != nil && env.Message.hasContent() {
+				shape = *env.Message
+			} else {
+				shape = env.payloadShape
+			}
+		}
+	}
+	return shape
+}
+
+func factShapeFrom(shape payloadShape) string {
+	contentLen := len(shape.Content)
+	if contentLen == 0 && len(shape.ContentParts) > 0 {
+		for _, part := range shape.ContentParts {
+			contentLen += len(part.Text)
+		}
 	}
 	size := "empty"
-	if shape.Content != "" {
-		size = fmt.Sprintf("%dB", len(shape.Content))
+	if contentLen > 0 {
+		size = fmt.Sprintf("%dB", contentLen)
 	}
 	role := shape.Role
 	if role == "" {
 		role = "unknown"
 	}
 	return fmt.Sprintf("role=%s content=%s calls=%d", role, size, len(shape.ToolCalls))
+}
+
+func factShape(fact plugin.FactObservation) string {
+	return factShapeFrom(decodePayloadShape(fact.Record.Body))
 }
 
 // Observe renders one committed fact observation into its line. A failing logger
@@ -92,8 +137,15 @@ func (o *LogObserver) render(fact plugin.FactObservation) {
 		if tool == "" {
 			tool = record.Meta["governance.tool"]
 		}
+		shape := decodePayloadShape(record.Body)
+		if tool == "" {
+			tool = shape.ToolName
+		}
+		if tool == "" && len(shape.ToolCalls) > 0 {
+			tool = shape.ToolCalls[0].Function.Name
+		}
 		o.logger.Debugf("tagent: tool call fact=%s tool=%s payload=%s",
-			record.ID, tool, factShape(fact))
+			record.ID, tool, factShapeFrom(shape))
 	case event.TypeTaskSettled:
 		o.logger.Debugf("tagent: delivery fact=%s target=%s/%s payload=%s",
 			record.ID, agent, session, factShape(fact))
@@ -115,5 +167,28 @@ func (o *LogObserver) quietDebug(format string, args ...any) {
 func (o *LogObserver) FactObserver() plugin.FactObserver {
 	return func(ctx context.Context, fact plugin.FactObservation) error {
 		return o.Observe(ctx, fact)
+	}
+}
+
+// ObserveModel renders one model observation into a bounded framework log line.
+func (o *LogObserver) ObserveModel(_ context.Context, obs plugin.ModelObservation) (err error) {
+	if o == nil || o.logger == nil {
+		return ErrLogObserverUnwired
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			o.quietDebug("tagent: log observer recovered a failing logger: %v", recovered)
+			err = nil
+		}
+	}()
+	o.logger.Infof("tagent: model call decision=%s model=%s terminal=%s prompt_tokens=%d completion_tokens=%d total_tokens=%d latency_ms=%d",
+		obs.DecisionID, obs.Model, obs.Terminal, obs.Usage.PromptTokens, obs.Usage.CompletionTokens, obs.Usage.TotalTokens, obs.Latency.Milliseconds())
+	return nil
+}
+
+// ModelObserver returns the plugin model observer that observes through this log observer.
+func (o *LogObserver) ModelObserver() plugin.ModelObserver {
+	return func(ctx context.Context, obs plugin.ModelObservation) error {
+		return o.ObserveModel(ctx, obs)
 	}
 }

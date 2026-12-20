@@ -92,6 +92,9 @@ func inherit(a *Assembly, parent *Assembly) {
 	if a.ReasoningEffort == "" {
 		a.ReasoningEffort = parent.ReasoningEffort
 	}
+	if a.MaxTokens <= 0 {
+		a.MaxTokens = parent.MaxTokens
+	}
 	if a.Instruction == "" {
 		a.Instruction = parent.Instruction
 	}

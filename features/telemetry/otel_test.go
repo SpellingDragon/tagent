@@ -161,8 +161,8 @@ func TestSDKObserverLayersAndSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSDKObserver open = %v", err)
 	}
-	if openObserver.counter == nil || len(openMeter.names) != 1 || openMeter.names[0] != counterName {
-		t.Fatalf("open observer counter/names = %v / %v, want %s", openObserver.counter, openMeter.names, counterName)
+	if openObserver.counter == nil || openObserver.modelCalls == nil || openObserver.modelTokens == nil || len(openMeter.names) != 3 || openMeter.names[0] != counterName || openMeter.names[1] != modelCallsName || openMeter.names[2] != modelTokensName {
+		t.Fatalf("open observer counter/names = %v / %v, want [%s %s %s]", openObserver.counter, openMeter.names, counterName, modelCallsName, modelTokensName)
 	}
 	if err := openObserver.Observe(ctx, invariantObservation("event-1", "turn.completed")); err != nil {
 		t.Fatalf("Observe open = %v", err)

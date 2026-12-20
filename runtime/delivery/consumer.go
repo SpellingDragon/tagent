@@ -12,6 +12,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 type obligation struct {
@@ -92,6 +93,7 @@ func WithClock(now func() time.Time) Option {
 type Consumer struct {
 	mu          sync.Mutex
 	store       durable.FactStore
+	commitFact  func(context.Context, durable.FactRecord) (durable.CommittedFact, error)
 	sender      Sender
 	hook        plugin.DeliveryHook
 	flow        *plugin.Flow
@@ -100,9 +102,20 @@ type Consumer struct {
 	now         func() time.Time
 	obligations map[string]*obligation
 	retries     map[string]*retryEntry
+	inflight    map[string]struct{}
 }
 
 var _ plugin.StatefulConsumer = (*Consumer)(nil)
+
+// BindFactCommitter attaches the fenced commit function used to persist settlement facts.
+func (c *Consumer) BindFactCommitter(commit func(context.Context, durable.FactRecord) (durable.CommittedFact, error)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.commitFact = commit
+	c.mu.Unlock()
+}
 
 // NewConsumer constructs one delivery consumer over store, sender and options.
 func NewConsumer(store durable.FactStore, sender Sender, opts ...Option) *Consumer {
@@ -114,6 +127,7 @@ func NewConsumer(store durable.FactStore, sender Sender, opts ...Option) *Consum
 		now:         time.Now,
 		obligations: map[string]*obligation{},
 		retries:     map[string]*retryEntry{},
+		inflight:    map[string]struct{}{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -180,15 +194,6 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 	return nil
 }
 
-// Observe folds one post-commit observation into the delivery ledger.
-func (c *Consumer) Observe(ctx context.Context, fact plugin.FactObservation) error {
-	addr := fact.Scope
-	if !addr.IsComplete() && fact.AgentID != "" && fact.SessionID != "" {
-		addr = event.Address{AgentID: fact.AgentID, SessionID: fact.SessionID}
-	}
-	return c.Apply(ctx, addr, fact.Record)
-}
-
 // adoptLocked folds one settlement record into memory.
 func (c *Consumer) adoptLocked(rec SettlementRecord, seq int64, due time.Time) {
 	state := rec.State
@@ -198,6 +203,9 @@ func (c *Consumer) adoptLocked(rec SettlementRecord, seq int64, due time.Time) {
 	now := c.now().UTC()
 	cur := c.obligations[rec.Obligation]
 	if cur != nil && cur.seq > 0 && seq > 0 && seq < cur.seq {
+		return
+	}
+	if cur != nil && cur.seq > 0 && seq > 0 && cur.seq == seq && cur.state == state {
 		return
 	}
 	if cur != nil && StateSettled(cur.state) {
@@ -432,7 +440,12 @@ func (c *Consumer) recordSettlement(ctx context.Context, rec SettlementRecord) e
 	if !rec.Target.IsComplete() {
 		return fmt.Errorf("%w: obligation %q names no complete target", ErrCorruptRecord, rec.Obligation)
 	}
-	if c.store != nil {
+	c.mu.Lock()
+	commit := c.commitFact
+	store := c.store
+	c.mu.Unlock()
+	var committedSeq int64
+	if commit != nil || store != nil {
 		body, err := json.Marshal(rec)
 		if err != nil {
 			return err
@@ -456,12 +469,24 @@ func (c *Consumer) recordSettlement(ctx context.Context, rec SettlementRecord) e
 			},
 			Body: body,
 		}
-		if err := c.store.Append(ctx, record); err != nil {
-			return fmt.Errorf("delivery: record settlement %s: %w", factID, err)
+		if commit != nil {
+			committed, err := commit(ctx, record)
+			if err != nil {
+				return fmt.Errorf("delivery: record settlement %s: %w", factID, err)
+			}
+			committedSeq = committed.Header.Seq
+		} else {
+			committed, err := ledger.AppendCommitted(ctx, store, record)
+			if err != nil {
+				return fmt.Errorf("delivery: record settlement %s: %w", factID, err)
+			}
+			if len(committed) > 0 {
+				committedSeq = committed[0].Header.Seq
+			}
 		}
 	}
 	c.mu.Lock()
-	c.adoptLocked(rec, 0, time.Time{})
+	c.adoptLocked(rec, committedSeq, time.Time{})
 	c.mu.Unlock()
 	return nil
 }
@@ -578,6 +603,10 @@ func (c *Consumer) RunDueRetries(ctx context.Context, now time.Time) (int, error
 		ob := c.obligations[item.id]
 		entry := c.retries[item.id]
 		if ob == nil || ob.state != HeldStateOf(ReasonRetrying) || entry == nil || entry.due.After(now) {
+			c.mu.Unlock()
+			continue
+		}
+		if _, busy := c.inflight[item.id]; busy {
 			c.mu.Unlock()
 			continue
 		}

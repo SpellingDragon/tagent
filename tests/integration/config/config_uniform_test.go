@@ -34,14 +34,13 @@ func TestHostDocumentStrictDecodeAndPluginMounts(t *testing.T) {
 		"providers:\n" +
 		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"plugins:\n" +
-		"  - name: compress\n" +
-		"    with:\n" +
-		"      context_window: 32000\n" +
+		"  - compress\n" +
 		"  - name: approval\n" +
 		"    with:\n" +
 		"      ttl: 5m\n" +
 		"agents:\n" +
 		"  user:\n" +
+		"    context_window: 32000\n" +
 		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
 	path := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {

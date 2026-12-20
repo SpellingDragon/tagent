@@ -50,10 +50,9 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		return plugin.Bundle{}, err
 	}
 	return plugin.Bundle{
-		Name:          ModuleName,
-		CallHooks:     []plugin.CallHook{plugin.CallHook(policy.PreCall)},
-		FactObservers: []plugin.FactObserver{plugin.FactObserver(policy.Observe)},
-		Consumers:     []plugin.StatefulConsumer{policy.Consumer()},
+		Name:      ModuleName,
+		CallHooks: []plugin.CallHook{plugin.CallHook(policy.PreCall)},
+		Consumers: []plugin.StatefulConsumer{policy.Consumer()},
 		Diagnostics: func(diagCtx context.Context) (any, error) {
 			return policy.Diagnostics(diagCtx)
 		},

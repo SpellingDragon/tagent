@@ -1,0 +1,11 @@
+--- a/runtime/task/approval/approval.go
++++ b/runtime/task/approval/approval.go
+@@ -648,7 +648,7 @@
+ 	approved := *prior
+ 	approved.Status = ApprovalApproved
+ 	consumed := *prior
+-	consumed.Status = ApprovalConsumed
++	consumed.Status = ApprovalApproved
+ 	committer, store := a.committer, a.store
+ 	a.mu.Unlock()
+ 	if err := a.persistApprovalFact(ctx, consumed, committer, store); err != nil {

@@ -42,29 +42,10 @@ const (
 	AttentionPhaseCleared AttentionPhase = "cleared"
 )
 
-// Attention reads the attention dimension alone and returns the questions the
-// read face still holds as questions at read time, in the stable identity order
-// of the dimension. A port that wires no attention face refuses the dimension
-// beside ErrAttentionUnwired instead of answering an empty presence that would
-// read as "nothing is waiting".
-func (inv *Inventory) Attention(ctx context.Context) ([]task.AttentionQuestion, error) {
-	if inv == nil || inv.reads == nil {
-		return nil, &SourceError{Dimension: ObjectAttention, Cause: ErrSourceUnreadable}
-	}
-	if _, ok := inv.reads.(AttentionReading); !ok {
-		return nil, &SourceError{Dimension: ObjectAttention, Cause: ErrAttentionUnwired}
-	}
-	g := inv.gather(ctx)
-	if cause, ok := g.errs[ObjectAttention]; ok {
-		return nil, &SourceError{Dimension: ObjectAttention, Cause: cause}
-	}
-	return append([]task.AttentionQuestion(nil), g.attention...), nil
-}
-
 // readAttention projects the attention dimension from the read face the port
 // wires beside its three readings. A port that wires none answers no question
-// here and leaves the naming of that absence to Inventory.Attention, so the six
-// dimensions of the total view keep answering from the port they always read.
+// here, so the other dimensions of the total view keep answering from the port
+// they read.
 func (inv *Inventory) readAttention(ctx context.Context, g *gathering) {
 	face, ok := inv.reads.(AttentionReading)
 	if !ok {

@@ -96,23 +96,26 @@ type noticeKey struct {
 // refusal is the feedback fact the criterion reads.
 func (m *MemoryStore) AcceptNotice(ctx context.Context, notice task.Notice) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if _, accepted, err := m.noticeSeat(notice); err != nil || accepted {
+		m.mu.Unlock()
 		return err
 	}
 	route, ok := m.deliveries[notice.TaskID]
 	if !ok {
+		m.mu.Unlock()
 		return ErrDeliveryNotAllowed
 	}
 	target := siteKey{addr: route.Target, instance: route.TargetInstance}
 	held, err := m.openTarget(target)
 	if err != nil {
 		if errors.Is(err, ErrSessionClosed) {
-			return m.refuse(ctx, notice, target, err)
+			return m.refuseUnlocking(ctx, notice, target, err)
 		}
+		m.mu.Unlock()
 		return err
 	}
 	m.appendEntry(ctx, held, notice, target)
+	m.mu.Unlock()
 	return nil
 }
 
@@ -123,9 +126,9 @@ func (m *MemoryStore) AcceptNotice(ctx context.Context, notice task.Notice) erro
 // claimed or consumed is refused with ErrClaimConflict.
 func (m *MemoryStore) AcceptNoticeClaimed(ctx context.Context, notice task.Notice) (WorkSeat, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	prior, accepted, err := m.noticeSeat(notice)
 	if err != nil {
+		m.mu.Unlock()
 		return WorkSeat{}, err
 	}
 	var held *site
@@ -134,6 +137,7 @@ func (m *MemoryStore) AcceptNoticeClaimed(ctx context.Context, notice task.Notic
 	if accepted {
 		held, err = m.openSite(prior.site.addr, prior.site.instance)
 		if err != nil {
+			m.mu.Unlock()
 			return WorkSeat{}, err
 		}
 		target = prior.site
@@ -141,43 +145,44 @@ func (m *MemoryStore) AcceptNoticeClaimed(ctx context.Context, notice task.Notic
 	} else {
 		route, ok := m.deliveries[notice.TaskID]
 		if !ok {
+			m.mu.Unlock()
 			return WorkSeat{}, ErrDeliveryNotAllowed
 		}
 		target = siteKey{addr: route.Target, instance: route.TargetInstance}
 		held, err = m.openTarget(target)
 		if err != nil {
 			if errors.Is(err, ErrSessionClosed) {
-				return WorkSeat{}, m.refuse(ctx, notice, target, err)
+				return WorkSeat{}, m.refuseUnlocking(ctx, notice, target, err)
 			}
+			m.mu.Unlock()
 			return WorkSeat{}, err
 		}
 		seq = m.appendEntry(ctx, held, notice, target)
 	}
 	entry := entryAt(&held.session, seq)
 	if entry == nil {
+		m.mu.Unlock()
 		return WorkSeat{}, ErrEntryUnknown
 	}
 	if entry.Claim != ClaimPending {
+		m.mu.Unlock()
 		return WorkSeat{}, ErrClaimConflict
 	}
 	entry.Claim = ClaimClaimed
-	return WorkSeat{
+	seat := WorkSeat{
 		Address:   target.addr,
 		Instance:  target.instance,
 		AcceptSeq: seq,
 		Notice:    entry.Notice,
 		Claim:     entry.Claim,
-	}, nil
+	}
+	m.mu.Unlock()
+	return seat, nil
 }
 
-// refuse answers one notification the target site refused: the refusal lands as
-// the feedback fact it is, carrying the notification it answers beside the
-// routing it was offered to and the reason the site gave, and the notification is
-// reported as answered beside that fact. A refusal the account does not confirm
-// reports the write failure instead, so a caller never reads a notification as
-// answered on an unconfirmed write and keeps it owed for the next flush.
-// - The refusal is the consumption result of its notification, so it advances the movement sequence a judgment is fenced by.
-func (m *MemoryStore) refuse(ctx context.Context, notice task.Notice, target siteKey, cause error) error {
+// refuseUnlocking records a closed-site refusal outside m.mu and releases m.mu before returning.
+func (m *MemoryStore) refuseUnlocking(ctx context.Context, notice task.Notice, target siteKey, cause error) error {
+	key := noticeKeyOf(notice)
 	rejection := Rejection{
 		Notice:   notice,
 		Target:   target.addr,
@@ -185,14 +190,23 @@ func (m *MemoryStore) refuse(ctx context.Context, notice task.Notice, target sit
 		Reason:   cause.Error(),
 		At:       time.Now(),
 	}
-	m.refusals[noticeKeyOf(notice)] = rejection
-	if m.rejections != nil {
-		if err := m.rejections.recordRejection(ctx, rejection); err != nil {
-			delete(m.refusals, noticeKeyOf(notice))
+	_, already := m.refusals[key]
+	m.refusals[key] = rejection
+	rejections := m.rejections
+	m.mu.Unlock()
+	if rejections != nil {
+		if err := rejections.recordRejection(ctx, rejection); err != nil {
+			m.mu.Lock()
+			if !already {
+				delete(m.refusals, key)
+			}
+			m.mu.Unlock()
 			return fmt.Errorf("state: the refusal of %s left no fact: %w", notice.FactKey(), err)
 		}
 	}
+	m.mu.Lock()
 	m.moved()
+	m.mu.Unlock()
 	return fmt.Errorf("%w: %w", ErrDeliveryRefused, cause)
 }
 
@@ -316,34 +330,64 @@ func (m *MemoryStore) Claim(ctx context.Context, addr event.Address, instance ev
 // claimed is refused.
 func (m *MemoryStore) Consume(ctx context.Context, addr event.Address, instance event.InstanceID, seq AcceptSeq) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	held, err := m.openSite(addr, instance)
 	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
 	entry := entryAt(&held.session, seq)
 	if entry == nil {
+		m.mu.Unlock()
 		return ErrEntryUnknown
 	}
 	if entry.Claim == ClaimConsumed {
+		m.mu.Unlock()
 		return ErrClaimSettled
 	}
+	if entry.Claim == ClaimCommitting {
+		m.mu.Unlock()
+		return ErrClaimConflict
+	}
 	if entry.Claim != ClaimClaimed {
+		m.mu.Unlock()
 		return ErrNotClaimed
 	}
-	if m.consumptions != nil {
-		if err := m.consumptions.recordConsumption(ctx, entry.Notice); err != nil {
+	entry.Claim = ClaimCommitting
+	notice := entry.Notice
+	consumptions := m.consumptions
+	m.mu.Unlock()
+
+	if consumptions != nil {
+		if err := consumptions.recordConsumption(ctx, notice); err != nil {
+			m.mu.Lock()
+			if curSite, openErr := m.openSite(addr, instance); openErr == nil {
+				if cur := entryAt(&curSite.session, seq); cur != nil && cur.Notice == notice && cur.Claim == ClaimCommitting {
+					cur.Claim = ClaimClaimed
+				}
+			}
+			m.mu.Unlock()
 			return err
 		}
 	}
-	entry.Claim = ClaimConsumed
-	entry.Receipt = ConsumeReceipt{Completed: true}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	curSite, openErr := m.openSite(addr, instance)
+	if openErr != nil {
+		return nil
+	}
+	cur := entryAt(&curSite.session, seq)
+	if cur == nil || cur.Notice != notice || cur.Claim != ClaimCommitting {
+		return nil
+	}
+	cur.Claim = ClaimConsumed
+	cur.Receipt = ConsumeReceipt{Completed: true}
 	for {
-		next := entryAt(&held.session, held.session.Consumed+1)
+		next := entryAt(&curSite.session, curSite.session.Consumed+1)
 		if next == nil || next.Claim != ClaimConsumed {
 			break
 		}
-		held.session.Consumed++
+		curSite.session.Consumed++
 	}
 	m.moved()
 	return nil
@@ -369,6 +413,8 @@ func (m *MemoryStore) Release(ctx context.Context, addr event.Address, instance 
 	switch entry.Claim {
 	case ClaimConsumed:
 		return ErrClaimSettled
+	case ClaimCommitting:
+		return ErrClaimConflict
 	case ClaimPending:
 		return ErrNotClaimed
 	}

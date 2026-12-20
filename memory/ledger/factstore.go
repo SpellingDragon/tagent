@@ -189,16 +189,29 @@ type logFileStamp struct {
 	modTimeNano int64
 }
 
+// ActiveHeaderScanner returns compact headers from active.log without loading history.log.
+type ActiveHeaderScanner interface {
+	ScanActiveHeaders(ctx context.Context, scope durable.Scope) ([]durable.FactRecord, error)
+}
+
+// rotateIntent records the recovery boundary of an in-progress rotation.
+type rotateIntent struct {
+	BaseHistorySize int64 `json:"base_history_size"`
+	KeepFromSeq     int64 `json:"keep_from_seq"`
+}
+
 // scopeLogState is one touched Scope: its compact index beside the stat
 // snapshots of its two log files and its slot in the store residency order.
 type scopeLogState struct {
-	scope        durable.Scope
-	key          string
-	index        *factOffsetHeaderIndex
-	activeStamp  logFileStamp
-	historyStamp logFileStamp
-	newer        *scopeLogState
-	older        *scopeLogState
+	scope         durable.Scope
+	key           string
+	index         *factOffsetHeaderIndex
+	activeStamp   logFileStamp
+	historyStamp  logFileStamp
+	historyLoaded bool
+	historyCap    int64
+	newer         *scopeLogState
+	older         *scopeLogState
 }
 
 // defaultResidentScopeLimit bounds how many Scope header indexes one open store
@@ -221,6 +234,8 @@ type fileFactStore struct {
 }
 
 var _ durable.FactStore = (*fileFactStore)(nil)
+var _ durable.CommittedFactStore = (*fileFactStore)(nil)
+var _ ActiveHeaderScanner = (*fileFactStore)(nil)
 
 // newFileFactStore returns an open file store view over root with no scope
 // log touched yet.
@@ -277,6 +292,33 @@ func prepareFactBatch(records []durable.FactRecord) ([]durable.FactRecord, durab
 		out[i] = rec
 	}
 	return out, scope, nil
+}
+
+// committedBatchResult builds one CommittedFact per prepared input record in
+// order from the selected new records after sequence assignment and the store
+// header lookup.
+func committedBatchResult(prepared []durable.FactRecord, selected []durable.FactRecord, existing func(event.EventID) (durable.FactHeader, bool)) ([]durable.CommittedFact, error) {
+	assigned := make(map[event.EventID]durable.FactHeader, len(selected))
+	freshSeen := make(map[event.EventID]bool, len(selected))
+	for _, rec := range selected {
+		assigned[rec.Header.ID] = rec.Header
+	}
+	out := make([]durable.CommittedFact, len(prepared))
+	for i, rec := range prepared {
+		id := rec.Header.ID
+		if header, isNew := assigned[id]; isNew {
+			fresh := !freshSeen[id]
+			freshSeen[id] = true
+			out[i] = durable.CommittedFact{Header: cloneFactHeader(header), Fresh: fresh}
+			continue
+		}
+		header, held := existing(id)
+		if !held {
+			return nil, fmt.Errorf("%w: committed fact %q is missing from the store index", durable.ErrArchiveCorrupt, id)
+		}
+		out[i] = durable.CommittedFact{Header: cloneFactHeader(header), Fresh: false}
+	}
+	return out, nil
 }
 
 // selectFactBatch drops idempotent repeats and refuses an identity already
@@ -693,14 +735,66 @@ func fileRangeAllZero(file *os.File, start, end int64) (bool, error) {
 	return true, nil
 }
 
+const factVerifyChunkBytes = 32 << 10
+
+// verifyFrameTail streams a complete frame's body and trailing CRC32C word
+// using scratch, verifying both CRC32C and payload SHA-256 without keeping
+// body bytes in memory.
+func verifyFrameTail(file *os.File, path string, offset int64, fixed [factFrameFixedBytes]byte, headerBytes []byte, wire factWireHeader, scratch []byte) error {
+	if len(scratch) == 0 {
+		scratch = make([]byte, factVerifyChunkBytes)
+	}
+	crcHash := crc32.New(factCRCTable)
+	_, _ = crcHash.Write(fixed[4:factFrameFixedBytes])
+	_, _ = crcHash.Write(headerBytes)
+	shaHash := sha256.New()
+	bodyPos := offset + factFrameFixedBytes + int64(len(headerBytes))
+	remaining := wire.BodyLen
+	for remaining > 0 {
+		chunkLen := int64(len(scratch))
+		if remaining < chunkLen {
+			chunkLen = remaining
+		}
+		chunk := scratch[:chunkLen]
+		n, err := file.ReadAt(chunk, bodyPos)
+		if int64(n) != chunkLen {
+			if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%w: %s frame body at offset %d is truncated", durable.ErrArchiveCorrupt, path, offset)
+			}
+			return fmt.Errorf("ledger: read %s frame body at offset %d: %w", path, offset, err)
+		}
+		_, _ = crcHash.Write(chunk)
+		_, _ = shaHash.Write(chunk)
+		bodyPos += chunkLen
+		remaining -= chunkLen
+	}
+	var trailer [4]byte
+	n, err := file.ReadAt(trailer[:], bodyPos)
+	if n != len(trailer) {
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("%w: %s frame checksum at offset %d is truncated", durable.ErrArchiveCorrupt, path, offset)
+		}
+		return fmt.Errorf("ledger: read %s frame checksum at offset %d: %w", path, offset, err)
+	}
+	wantCRC := binary.LittleEndian.Uint32(trailer[:])
+	if gotCRC := crcHash.Sum32(); wantCRC != gotCRC {
+		return fmt.Errorf("%w: %s frame at offset %d fails its CRC32C checksum", durable.ErrArchiveCorrupt, path, offset)
+	}
+	if !strings.EqualFold(wire.PayloadSHA256, hex.EncodeToString(shaHash.Sum(nil))) {
+		return fmt.Errorf("%w: %s frame at offset %d fails its payload checksum", durable.ErrArchiveCorrupt, path, offset)
+	}
+	return nil
+}
+
 // scanLogHeaders streams one scope log and answers one reference per complete
-// frame, seeking past each body. history.log is archival: any incomplete or
+// frame after verifying each frame's trailing CRC32C and payload SHA-256
+// without retaining body bytes. history.log is archival: any incomplete or
 // damaged frame answers durable.ErrArchiveCorrupt without modifying the file.
 // On active.log only a trailing half-frame that stops inside one frame of the
 // log tail is truncated behind a file and directory sync on a write-rights
 // store and ignored on a read-only view; any other damage answers
 // durable.ErrArchiveCorrupt without touching the file.
-func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind factFileKind) ([]*factFrameRef, logFileStamp, error) {
+func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind factFileKind, maxSize int64) ([]*factFrameRef, logFileStamp, error) {
 	stamp, err := fileStampOf(path)
 	if err != nil {
 		return nil, logFileStamp{}, err
@@ -726,6 +820,9 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		return nil, stamp, err
 	}
 	size := info.Size()
+	if maxSize >= 0 && maxSize < size {
+		size = maxSize
+	}
 	truncated := false
 	truncateTail := func(offset int64) error {
 		if archived {
@@ -752,6 +849,7 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		return buf[:n], nil
 	}
 	var refs []*factFrameRef
+	verifyBuf := make([]byte, factVerifyChunkBytes)
 	offset := int64(0)
 	for offset < size {
 		if size-offset < factFrameFixedBytes {
@@ -763,13 +861,14 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 		}
 		var fixed [factFrameFixedBytes]byte
 		if _, err := file.ReadAt(fixed[:], offset); err != nil {
-			_ = file.Close()
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				if truncErr := truncateTail(offset); truncErr != nil {
+					_ = file.Close()
 					return nil, stamp, truncErr
 				}
 				break
 			}
+			_ = file.Close()
 			return nil, stamp, err
 		}
 		if !bytes.Equal(fixed[0:4], factFrameMagic[:]) {
@@ -854,6 +953,10 @@ func (s *fileFactStore) scanLogHeaders(scope durable.Scope, path string, kind fa
 				return nil, stamp, err
 			}
 			break
+		}
+		if err := verifyFrameTail(file, path, offset, fixed, headerBytes, wire, verifyBuf); err != nil {
+			_ = file.Close()
+			return nil, stamp, err
 		}
 		header := headerOfWire(wire, scope)
 		refs = append(refs, &factFrameRef{
@@ -941,31 +1044,161 @@ func (s *fileFactStore) scopeDir(scope durable.Scope) (string, string, error) {
 	return filepath.Join(s.root, filepath.FromSlash(key)), key, nil
 }
 
-// buildScopeIndex builds the compact header index of one scope by streaming
-// history.log and active.log frame headers past their bodies.
-func (s *fileFactStore) buildScopeIndex(scope durable.Scope, dir string) (*factOffsetHeaderIndex, logFileStamp, logFileStamp, error) {
-	idx := newFactOffsetHeaderIndex()
-	historyRefs, historyStamp, err := s.scanLogHeaders(scope, filepath.Join(dir, historyLogFileName), factFileHistory)
+// writeRotateIntent persists the rotation recovery manifest atomically behind fsync.
+func writeRotateIntent(dir string, intent rotateIntent) error {
+	data, err := json.Marshal(intent)
 	if err != nil {
-		return nil, logFileStamp{}, logFileStamp{}, err
+		return err
 	}
-	for _, ref := range historyRefs {
+	tempPath := filepath.Join(dir, rotateIntentTempFileName)
+	intentPath := filepath.Join(dir, rotateIntentFileName)
+	if err := writeFileBytesSynced(tempPath, data); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, intentPath); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return syncDir(dir)
+}
+
+// reconcileRotateIntent heals an interrupted rotation when rotate.intent exists.
+func (s *fileFactStore) reconcileRotateIntent(scope durable.Scope, dir string, activeRefs []*factFrameRef) ([]*factFrameRef, logFileStamp, bool, int64, error) {
+	intentPath := filepath.Join(dir, rotateIntentFileName)
+	raw, err := os.ReadFile(intentPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, logFileStamp{}, false, -1, nil
+		}
+		return nil, logFileStamp{}, false, -1, err
+	}
+	var intent rotateIntent
+	if err := json.Unmarshal(raw, &intent); err != nil || intent.BaseHistorySize < 0 || intent.KeepFromSeq <= 0 {
+		return nil, logFileStamp{}, false, -1, fmt.Errorf("%w: unreadable rotate.intent in %s", durable.ErrArchiveCorrupt, dir)
+	}
+	activeHasOld := false
+	for _, ref := range activeRefs {
+		if ref.header.Seq < intent.KeepFromSeq {
+			activeHasOld = true
+			break
+		}
+	}
+	historyPath := filepath.Join(dir, historyLogFileName)
+	tempPath := filepath.Join(dir, activeLogSwitchFileName)
+	if activeHasOld {
+		histSize, exists, statErr := statLogSize(historyPath)
+		if statErr != nil {
+			return nil, logFileStamp{}, false, -1, statErr
+		}
+		if exists && histSize < intent.BaseHistorySize {
+			return nil, logFileStamp{}, false, -1, fmt.Errorf("%w: history.log shorter than rotate.intent base size %d in %s", durable.ErrArchiveCorrupt, intent.BaseHistorySize, dir)
+		}
+		if !s.writeRights {
+			return nil, logFileStamp{}, false, intent.BaseHistorySize, nil
+		}
+		if exists && histSize > intent.BaseHistorySize {
+			file, openErr := os.OpenFile(historyPath, os.O_RDWR, 0)
+			if openErr != nil {
+				return nil, logFileStamp{}, false, -1, openErr
+			}
+			if truncErr := file.Truncate(intent.BaseHistorySize); truncErr != nil {
+				_ = file.Close()
+				return nil, logFileStamp{}, false, -1, truncErr
+			}
+			if syncErr := file.Sync(); syncErr != nil {
+				_ = file.Close()
+				return nil, logFileStamp{}, false, -1, syncErr
+			}
+			if closeErr := file.Close(); closeErr != nil {
+				return nil, logFileStamp{}, false, -1, closeErr
+			}
+		}
+		if rmErr := os.Remove(tempPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, logFileStamp{}, false, -1, rmErr
+		}
+		if rmErr := os.Remove(intentPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, logFileStamp{}, false, -1, rmErr
+		}
+		if syncErr := syncDir(dir); syncErr != nil {
+			return nil, logFileStamp{}, false, -1, syncErr
+		}
+		return nil, logFileStamp{}, false, -1, nil
+	}
+	histRefs, histStamp, scanErr := s.scanLogHeaders(scope, historyPath, factFileHistory, -1)
+	if scanErr != nil {
+		return nil, logFileStamp{}, false, -1, scanErr
+	}
+	if s.writeRights {
+		if rmErr := os.Remove(tempPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, logFileStamp{}, false, -1, rmErr
+		}
+		if rmErr := os.Remove(intentPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, logFileStamp{}, false, -1, rmErr
+		}
+		if syncErr := syncDir(dir); syncErr != nil {
+			return nil, logFileStamp{}, false, -1, syncErr
+		}
+	}
+	return histRefs, histStamp, true, -1, nil
+}
+
+// buildScopeIndex indexes active.log eagerly, reconciles any rotate.intent, and
+// stats history.log so history bytes stay unread until needed.
+func (s *fileFactStore) buildScopeIndex(scope durable.Scope, dir string) (*factOffsetHeaderIndex, logFileStamp, logFileStamp, bool, int64, error) {
+	idx := newFactOffsetHeaderIndex()
+	activeRefs, activeStamp, err := s.scanLogHeaders(scope, filepath.Join(dir, activeLogFileName), factFileActive, -1)
+	if err != nil {
+		return nil, logFileStamp{}, logFileStamp{}, false, -1, err
+	}
+	histRefs, histStamp, histScanned, histCap, err := s.reconcileRotateIntent(scope, dir, activeRefs)
+	if err != nil {
+		return nil, logFileStamp{}, logFileStamp{}, false, -1, err
+	}
+	if !histScanned {
+		histStamp, err = fileStampOf(filepath.Join(dir, historyLogFileName))
+		if err != nil {
+			return nil, logFileStamp{}, logFileStamp{}, false, -1, err
+		}
+	}
+	for _, ref := range histRefs {
 		if err := idx.register(ref); err != nil {
-			return nil, logFileStamp{}, logFileStamp{}, err
+			return nil, logFileStamp{}, logFileStamp{}, false, -1, err
 		}
 		idx.history = append(idx.history, ref)
 	}
-	activeRefs, activeStamp, err := s.scanLogHeaders(scope, filepath.Join(dir, activeLogFileName), factFileActive)
-	if err != nil {
-		return nil, logFileStamp{}, logFileStamp{}, err
-	}
 	for _, ref := range activeRefs {
 		if err := idx.register(ref); err != nil {
-			return nil, logFileStamp{}, logFileStamp{}, err
+			return nil, logFileStamp{}, logFileStamp{}, false, -1, err
 		}
 		idx.active = append(idx.active, ref)
 	}
-	return idx, activeStamp, historyStamp, nil
+	historyLoaded := histScanned || !histStamp.exists
+	return idx, activeStamp, histStamp, historyLoaded, histCap, nil
+}
+
+// ensureHistoryLoadedLocked lazily scans and verifies history.log once per loaded scope state.
+func (s *fileFactStore) ensureHistoryLoadedLocked(state *scopeLogState) (bool, error) {
+	if state.historyLoaded {
+		return false, nil
+	}
+	dir, _, err := s.scopeDir(state.scope)
+	if err != nil {
+		return false, err
+	}
+	historyRefs, historyStamp, err := s.scanLogHeaders(state.scope, filepath.Join(dir, historyLogFileName), factFileHistory, state.historyCap)
+	if err != nil {
+		return false, err
+	}
+	for _, ref := range historyRefs {
+		if err := state.index.register(ref); err != nil {
+			return false, err
+		}
+		state.index.history = append(state.index.history, ref)
+	}
+	state.historyStamp = historyStamp
+	state.historyLoaded = true
+	return true, nil
 }
 
 // touchScopeLocked marks one resident Scope state as the most recently used in
@@ -1026,46 +1259,48 @@ func (s *fileFactStore) dropScopeLocked(key string) {
 // residency slot, building its index on first touch (or after eviction) and
 // rebuilding a read-only view's index when the disk stamps of its log files
 // changed. The store lock is held.
-func (s *fileFactStore) loadScopeLocked(scope durable.Scope) (*scopeLogState, error) {
+func (s *fileFactStore) loadScopeLocked(scope durable.Scope) (*scopeLogState, bool, error) {
 	key, err := scopeRangeKey(scope)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	dir := filepath.Join(s.root, filepath.FromSlash(key))
 	if state, held := s.scopes[key]; held {
 		if s.writeRights {
 			s.touchScopeLocked(state)
-			return state, nil
+			return state, false, nil
 		}
 		activeStamp, err := fileStampOf(filepath.Join(dir, activeLogFileName))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		historyStamp, err := fileStampOf(filepath.Join(dir, historyLogFileName))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if activeStamp == state.activeStamp && historyStamp == state.historyStamp {
 			s.touchScopeLocked(state)
-			return state, nil
+			return state, false, nil
 		}
 		s.dropScopeLocked(key)
 	}
-	idx, activeStamp, historyStamp, err := s.buildScopeIndex(scope, dir)
+	idx, activeStamp, historyStamp, historyLoaded, historyCap, err := s.buildScopeIndex(scope, dir)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	state := &scopeLogState{
-		scope:        scope,
-		key:          key,
-		index:        idx,
-		activeStamp:  activeStamp,
-		historyStamp: historyStamp,
+		scope:         scope,
+		key:           key,
+		index:         idx,
+		activeStamp:   activeStamp,
+		historyStamp:  historyStamp,
+		historyLoaded: historyLoaded,
+		historyCap:    historyCap,
 	}
 	s.scopes[key] = state
 	s.touchScopeLocked(state)
 	s.evictColdScopesLocked()
-	return state, nil
+	return state, true, nil
 }
 
 // frameFileCache holds one open log file per file kind for the duration of one
@@ -1085,20 +1320,28 @@ func newFrameFileCache(scope durable.Scope, dir string) *frameFileCache {
 	}
 }
 
+// openFile returns a cached read handle for ref's log file beside its path.
+func (c *frameFileCache) openFile(ref *factFrameRef) (*os.File, string, error) {
+	path := filepath.Join(c.dir, ref.fileKind.fileName())
+	if file, held := c.files[ref.fileKind]; held {
+		return file, path, nil
+	}
+	opened, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, path, fmt.Errorf("%w: %s is missing", durable.ErrArchiveCorrupt, path)
+		}
+		return nil, path, fmt.Errorf("ledger: open %s: %w", path, err)
+	}
+	c.files[ref.fileKind] = opened
+	return opened, path, nil
+}
+
 // read loads and decodes one indexed frame through the cached handle.
 func (c *frameFileCache) read(ref *factFrameRef) (durable.FactRecord, error) {
-	file, held := c.files[ref.fileKind]
-	if !held {
-		path := filepath.Join(c.dir, ref.fileKind.fileName())
-		opened, err := os.Open(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return durable.FactRecord{}, fmt.Errorf("%w: %s is missing", durable.ErrArchiveCorrupt, path)
-			}
-			return durable.FactRecord{}, fmt.Errorf("ledger: open %s: %w", path, err)
-		}
-		c.files[ref.fileKind] = opened
-		file = opened
+	file, _, err := c.openFile(ref)
+	if err != nil {
+		return durable.FactRecord{}, err
 	}
 	buf := make([]byte, ref.frameLen)
 	n, err := file.ReadAt(buf, ref.frameOffset)
@@ -1111,6 +1354,48 @@ func (c *frameFileCache) read(ref *factFrameRef) (durable.FactRecord, error) {
 	return decodeFactFrame(c.scope, buf, ref)
 }
 
+// verify checks one indexed frame's prefix, header consistency, trailing CRC32C,
+// and body SHA-256 without keeping body bytes in memory.
+func (c *frameFileCache) verify(ref *factFrameRef, scratch []byte) error {
+	file, path, err := c.openFile(ref)
+	if err != nil {
+		return err
+	}
+	var fixed [factFrameFixedBytes]byte
+	if n, err := file.ReadAt(fixed[:], ref.frameOffset); n != len(fixed) {
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("%w: frame at %d is truncated", durable.ErrArchiveCorrupt, ref.frameOffset)
+		}
+		return fmt.Errorf("ledger: read frame prefix at %d: %w", ref.frameOffset, err)
+	}
+	if !bytes.Equal(fixed[0:4], factFrameMagic[:]) {
+		return fmt.Errorf("%w: frame at %d carries an invalid magic", durable.ErrArchiveCorrupt, ref.frameOffset)
+	}
+	totalLen := int64(binary.LittleEndian.Uint32(fixed[4:8]))
+	headerLen := int64(binary.LittleEndian.Uint32(fixed[8:12]))
+	if totalLen != ref.frameLen || headerLen <= 0 || headerLen > factMaxHeaderBytes ||
+		int64(factFrameFixedBytes)+headerLen+4 > totalLen {
+		return fmt.Errorf("%w: frame at %d carries an invalid length", durable.ErrArchiveCorrupt, ref.frameOffset)
+	}
+	headerBytes := make([]byte, headerLen)
+	if n, err := file.ReadAt(headerBytes, ref.frameOffset+factFrameFixedBytes); int64(n) != headerLen {
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("%w: frame header at %d is truncated", durable.ErrArchiveCorrupt, ref.frameOffset)
+		}
+		return fmt.Errorf("ledger: read frame header at %d: %w", ref.frameOffset, err)
+	}
+	var wire factWireHeader
+	if err := json.Unmarshal(headerBytes, &wire); err != nil {
+		return fmt.Errorf("%w: frame at %d carries an unreadable header: %v", durable.ErrArchiveCorrupt, ref.frameOffset, err)
+	}
+	bodyLen := totalLen - factFrameFixedBytes - headerLen - 4
+	if wire.ID != ref.header.ID || wire.BodyLen != bodyLen || wire.BodyLen != ref.bodyLen ||
+		!strings.EqualFold(wire.PayloadSHA256, ref.header.PayloadSHA256) || wire.Seq != ref.header.Seq {
+		return fmt.Errorf("%w: frame at %d disagrees with its indexed header", durable.ErrArchiveCorrupt, ref.frameOffset)
+	}
+	return verifyFrameTail(file, path, ref.frameOffset, fixed, headerBytes, wire, scratch)
+}
+
 // close releases every handle the cache opened.
 func (c *frameFileCache) close() {
 	for kind, file := range c.files {
@@ -1119,68 +1404,140 @@ func (c *frameFileCache) close() {
 	}
 }
 
+// AppendCommitted commits records atomically through store and returns the
+// assigned header and freshness flag of every input record in order. Stores
+// implementing durable.CommittedFactStore execute it in one write path; other
+// stores fall back to Get, Append, and Get.
+func AppendCommitted(ctx context.Context, store durable.FactStore, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
+	if store == nil {
+		return nil, durable.ErrClosed
+	}
+	if committed, ok := store.(durable.CommittedFactStore); ok {
+		return committed.AppendCommitted(ctx, records...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		if err := store.Append(ctx); err != nil {
+			return nil, err
+		}
+		return []durable.CommittedFact{}, nil
+	}
+	prepared, _, err := prepareFactBatch(records)
+	if err != nil {
+		return nil, err
+	}
+	existed := make(map[event.EventID]bool, len(prepared))
+	for _, rec := range prepared {
+		if _, checked := existed[rec.Header.ID]; checked {
+			continue
+		}
+		_, found, err := store.Get(ctx, rec.Header.Scope, rec.Header.ID)
+		if err != nil {
+			return nil, err
+		}
+		existed[rec.Header.ID] = found
+	}
+	if err := store.Append(ctx, records...); err != nil {
+		return nil, err
+	}
+	freshSeen := make(map[event.EventID]bool, len(prepared))
+	out := make([]durable.CommittedFact, len(prepared))
+	for i, rec := range prepared {
+		stored, found, err := store.Get(ctx, rec.Header.Scope, rec.Header.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: committed fact %q is missing after append", durable.ErrArchiveCorrupt, rec.Header.ID)
+		}
+		fresh := !existed[rec.Header.ID] && !freshSeen[rec.Header.ID]
+		freshSeen[rec.Header.ID] = true
+		out[i] = durable.CommittedFact{Header: cloneFactHeader(stored.Header), Fresh: fresh}
+	}
+	return out, nil
+}
+
 // Append commits the records atomically as one durable batch under the scope's
 // active frame log: all records are validated and deduplicated against the
 // in-memory header index before any byte is written, missing sequence numbers
 // and payload digests are filled, and the index updates only after the write
 // and sync barrier complete.
 func (s *fileFactStore) Append(ctx context.Context, records ...durable.FactRecord) error {
+	_, err := s.AppendCommitted(ctx, records...)
+	return err
+}
+
+// AppendCommitted commits records atomically under the scope's active frame log
+// and returns the assigned header and freshness flag of every input record in order.
+func (s *fileFactStore) AppendCommitted(ctx context.Context, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return durable.ErrClosed
+		return nil, durable.ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if !s.writeRights {
-		return durable.ErrReadWithoutWriteRights
+		return nil, durable.ErrReadWithoutWriteRights
 	}
 	if len(records) == 0 {
-		return nil
+		return []durable.CommittedFact{}, nil
 	}
 	prepared, scope, err := prepareFactBatch(records)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	state, err := s.loadScopeLocked(scope)
+	state, _, err := s.loadScopeLocked(scope)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if _, err := s.ensureHistoryLoadedLocked(state); err != nil {
+		return nil, err
 	}
 	idx := state.index
-	selected, err := selectFactBatch(prepared, func(id event.EventID) (string, bool) {
+	existingHeader := func(id event.EventID) (durable.FactHeader, bool) {
 		ref, held := idx.byID[id]
+		if !held {
+			return durable.FactHeader{}, false
+		}
+		return ref.header, true
+	}
+	selected, err := selectFactBatch(prepared, func(id event.EventID) (string, bool) {
+		header, held := existingHeader(id)
 		if !held {
 			return "", false
 		}
-		return ref.header.PayloadSHA256, true
+		return header.PayloadSHA256, true
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(selected) == 0 {
-		return nil
+		return committedBatchResult(prepared, nil, existingHeader)
 	}
 	maxSeq, err := assignSequences(selected, idx.maxSeq)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	frames := make([][]byte, len(selected))
 	totalBytes := 0
 	for i, rec := range selected {
 		frame, err := encodeFactFrame(rec)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		frames[i] = frame
 		totalBytes += len(frame)
 	}
 	dir, key, err := s.scopeDir(scope)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := ensureDirectoryHierarchy(s.root, dir); err != nil {
-		return err
+		return nil, err
 	}
 	buf := make([]byte, 0, totalBytes)
 	for _, frame := range frames {
@@ -1194,7 +1551,7 @@ func (s *fileFactStore) Append(ctx context.Context, records ...durable.FactRecor
 	newSize, err := appendFileBytesSynced(dir, activePath, buf)
 	if err != nil {
 		s.dropScopeLocked(key)
-		return err
+		return nil, err
 	}
 	offset := baseOffset
 	for i, rec := range selected {
@@ -1217,7 +1574,7 @@ func (s *fileFactStore) Append(ctx context.Context, records ...durable.FactRecor
 	} else {
 		state.activeStamp = logFileStamp{exists: true, size: newSize}
 	}
-	return nil
+	return committedBatchResult(prepared, selected, existingHeader)
 }
 
 // Get reads one fact by identity within scope, verifying its frame CRC32C and
@@ -1237,11 +1594,17 @@ func (s *fileFactStore) Get(ctx context.Context, scope durable.Scope, id event.E
 	if id == "" {
 		return durable.FactRecord{}, false, durable.ErrEventKeyRequired
 	}
-	state, err := s.loadScopeLocked(scope)
+	state, _, err := s.loadScopeLocked(scope)
 	if err != nil {
 		return durable.FactRecord{}, false, err
 	}
 	ref, held := state.index.byID[id]
+	if !held && !state.historyLoaded {
+		if _, err := s.ensureHistoryLoadedLocked(state); err != nil {
+			return durable.FactRecord{}, false, err
+		}
+		ref, held = state.index.byID[id]
+	}
 	if !held {
 		return durable.FactRecord{}, false, nil
 	}
@@ -1263,8 +1626,8 @@ func (s *fileFactStore) Get(ctx context.Context, scope durable.Scope, id event.E
 
 // ReadSlice reads up to limit body bytes starting at offset after verifying the
 // owning frame's CRC32C and payload SHA-256, naming the total body length and
-// whether the fact exists. A zero limit or an offset at the end answers an
-// empty slice without reading the frame.
+// whether the fact exists. Zero-limit and past-end reads verify the owning
+// frame before returning an empty slice. Returned slices own their backing array.
 func (s *fileFactStore) ReadSlice(ctx context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1283,25 +1646,33 @@ func (s *fileFactStore) ReadSlice(ctx context.Context, scope durable.Scope, id e
 	if offset < 0 || limit < 0 {
 		return nil, 0, false, fmt.Errorf("ledger: negative slice range offset=%d limit=%d", offset, limit)
 	}
-	state, err := s.loadScopeLocked(scope)
+	state, _, err := s.loadScopeLocked(scope)
 	if err != nil {
 		return nil, 0, false, err
 	}
 	ref, held := state.index.byID[id]
+	if !held && !state.historyLoaded {
+		if _, err := s.ensureHistoryLoadedLocked(state); err != nil {
+			return nil, 0, false, err
+		}
+		ref, held = state.index.byID[id]
+	}
 	if !held {
 		return nil, 0, false, nil
 	}
 	totalLen := ref.bodyLen
-	if offset >= totalLen || limit == 0 {
-		return []byte{}, totalLen, true, nil
-	}
-	end := offset + limit
-	if end > totalLen || end < offset {
-		end = totalLen
-	}
 	dir, _, err := s.scopeDir(scope)
 	if err != nil {
 		return nil, totalLen, false, err
+	}
+	if offset >= totalLen || limit == 0 {
+		cache := newFrameFileCache(scope, dir)
+		defer cache.close()
+		verifyBuf := make([]byte, factVerifyChunkBytes)
+		if err := cache.verify(ref, verifyBuf); err != nil {
+			return nil, totalLen, false, err
+		}
+		return []byte{}, totalLen, true, nil
 	}
 	path := filepath.Join(dir, ref.fileKind.fileName())
 	data, err := readFileRange(path, ref.frameOffset, ref.frameLen)
@@ -1312,12 +1683,17 @@ func (s *fileFactStore) ReadSlice(ctx context.Context, scope durable.Scope, id e
 	if err != nil {
 		return nil, totalLen, false, err
 	}
-	return record.Body[offset:end], totalLen, true, nil
+	end := offset + limit
+	if end > totalLen || end < offset {
+		end = totalLen
+	}
+	return append([]byte(nil), record.Body[offset:end]...), totalLen, true, nil
 }
 
 // Scan filters the compact frame headers of query.Scope, orders matched
-// records by (Timestamp, ID), pages them with Offset and Limit, and reads
-// bodies only for matched records when HeadersOnly is false.
+// records by (Timestamp, ID), pages them with Offset and Limit, verifies the
+// trailing CRC32C and payload SHA-256 of matched frames when HeadersOnly is
+// true without keeping bodies, and reads bodies when HeadersOnly is false.
 func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1330,7 +1706,11 @@ func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 	if err := query.Validate(); err != nil {
 		return nil, err
 	}
-	state, err := s.loadScopeLocked(query.Scope)
+	state, freshActive, err := s.loadScopeLocked(query.Scope)
+	if err != nil {
+		return nil, err
+	}
+	freshHistory, err := s.ensureHistoryLoadedLocked(state)
 	if err != nil {
 		return nil, err
 	}
@@ -1361,19 +1741,29 @@ func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 	if query.Limit > 0 && query.Limit < len(matched) {
 		matched = matched[:query.Limit]
 	}
-	out := make([]durable.FactRecord, 0, len(matched))
-	if query.HeadersOnly {
-		for _, ref := range matched {
-			out = append(out, durable.FactRecord{Header: cloneFactHeader(ref.header)})
-		}
-		return out, nil
-	}
 	dir, _, err := s.scopeDir(query.Scope)
 	if err != nil {
 		return nil, err
 	}
 	cache := newFrameFileCache(query.Scope, dir)
 	defer cache.close()
+	out := make([]durable.FactRecord, 0, len(matched))
+	if query.HeadersOnly {
+		verifyBuf := make([]byte, factVerifyChunkBytes)
+		for _, ref := range matched {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			alreadyVerified := (ref.fileKind == factFileActive && freshActive) || (ref.fileKind == factFileHistory && freshHistory)
+			if !alreadyVerified {
+				if err := cache.verify(ref, verifyBuf); err != nil {
+					return nil, err
+				}
+			}
+			out = append(out, durable.FactRecord{Header: cloneFactHeader(ref.header)})
+		}
+		return out, nil
+	}
 	for _, ref := range matched {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1383,6 +1773,57 @@ func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 			return nil, err
 		}
 		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// ScanActiveHeaders returns verified headers from active.log without reading history.log.
+func (s *fileFactStore) ScanActiveHeaders(ctx context.Context, scope durable.Scope) ([]durable.FactRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, durable.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+	state, freshActive, err := s.loadScopeLocked(scope)
+	if err != nil {
+		return nil, err
+	}
+	matched := append([]*factFrameRef(nil), state.index.active...)
+	sort.Slice(matched, func(i, j int) bool {
+		a, b := matched[i].header, matched[j].header
+		if !a.Timestamp.Equal(b.Timestamp) {
+			return a.Timestamp.Before(b.Timestamp)
+		}
+		return a.ID < b.ID
+	})
+	dir, _, err := s.scopeDir(scope)
+	if err != nil {
+		return nil, err
+	}
+	var cache *frameFileCache
+	var verifyBuf []byte
+	if !freshActive {
+		cache = newFrameFileCache(scope, dir)
+		defer cache.close()
+		verifyBuf = make([]byte, factVerifyChunkBytes)
+	}
+	out := make([]durable.FactRecord, 0, len(matched))
+	for _, ref := range matched {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !freshActive {
+			if err := cache.verify(ref, verifyBuf); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, durable.FactRecord{Header: cloneFactHeader(ref.header)})
 	}
 	return out, nil
 }
@@ -1406,8 +1847,11 @@ func (s *fileFactStore) RotateToHistory(ctx context.Context, scope durable.Scope
 	if err := scope.Validate(); err != nil {
 		return durable.RotateResult{}, err
 	}
-	state, err := s.loadScopeLocked(scope)
+	state, _, err := s.loadScopeLocked(scope)
 	if err != nil {
+		return durable.RotateResult{}, err
+	}
+	if _, err := s.ensureHistoryLoadedLocked(state); err != nil {
 		return durable.RotateResult{}, err
 	}
 	idx := state.index
@@ -1476,6 +1920,13 @@ func (s *fileFactStore) RotateToHistory(ctx context.Context, scope durable.Scope
 	if state.historyStamp.exists {
 		baseHistorySize = state.historyStamp.size
 	}
+	intentPath := filepath.Join(dir, rotateIntentFileName)
+	if err := writeRotateIntent(dir, rotateIntent{
+		BaseHistorySize: baseHistorySize,
+		KeepFromSeq:     keepFromSeq,
+	}); err != nil {
+		return fail(err)
+	}
 	newHistorySize := baseHistorySize
 	if len(framesToAppend) > 0 {
 		histBuf := make([]byte, 0)
@@ -1484,6 +1935,10 @@ func (s *fileFactStore) RotateToHistory(ctx context.Context, scope durable.Scope
 		}
 		written, err := appendFileBytesSynced(dir, historyPath, histBuf)
 		if err != nil {
+			if curSize, exists, statErr := statLogSize(historyPath); statErr == nil && (!exists || curSize == baseHistorySize) {
+				_ = os.Remove(intentPath)
+				_ = syncDir(dir)
+			}
 			return fail(err)
 		}
 		newHistorySize = written
@@ -1500,6 +1955,12 @@ func (s *fileFactStore) RotateToHistory(ctx context.Context, scope durable.Scope
 	if err := os.Rename(tempPath, activePath); err != nil {
 		_ = os.Remove(tempPath)
 		return fail(fmt.Errorf("ledger: replace %s: %w", activePath, err))
+	}
+	if err := syncDir(dir); err != nil {
+		return fail(err)
+	}
+	if err := os.Remove(intentPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fail(err)
 	}
 	if err := syncDir(dir); err != nil {
 		return fail(err)

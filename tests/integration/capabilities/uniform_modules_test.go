@@ -12,6 +12,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/runtime/compress"
 	"github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
@@ -65,7 +66,7 @@ func TestUniformModulesRegistryComposesFlowAndValidatesParams(t *testing.T) {
 		t.Fatalf("register delivery: %v", err)
 	}
 	flow, err := registry.BuildAll(ctx, plugin.ModuleEnv{AgentID: "user"}, []plugin.MountSpec{
-		{Name: "compress", With: map[string]any{"context_window": 4096, "compress_threshold": 0.5, "keep_recent_tasks": 1}},
+		{Name: "compress"},
 		{Name: "delivery", With: map[string]any{"retry_limit": 2, "backoff_ms": 5}},
 	})
 	if err != nil {
@@ -100,42 +101,59 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	}
 	defer store.Close()
 	addr := event.Address{AgentID: "user", SessionID: "approval-session"}
-	book := approval.NewApprovalManager("", time.Minute, approval.WithRequiredTools("exec"), approval.WithApprovalStore(store))
+	cp := checkpoint.NewConsumer(store)
+	book := approval.NewApprovalManager("", time.Minute,
+		approval.WithRequiredTools("exec"),
+		approval.WithApprovalFactCommitter(cp.CommitFact),
+	)
+	if err := cp.Register(book); err != nil {
+		t.Fatalf("register approval consumer: %v", err)
+	}
 	call := func(args string) (plugin.Verdict, error) {
 		_, verdict, err := book.PreCall(ctx, plugin.CallPayload{Address: addr, CallID: "call-1", ToolName: "exec", Arguments: []byte(args)})
 		return verdict, err
 	}
 	holdArgs := `{"cmd":"ls"}`
 	verdict, err := call(holdArgs)
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref == "" {
-		t.Fatalf("first exec call = (%v, %v), want a hold with a reference", verdict, err)
+	if err != nil || verdict.Kind != plugin.VerdictHold {
+		t.Fatalf("first exec call = (%v, %v), want hold", verdict, err)
+	}
+	holdReq, err := book.RequestIn(ctx, addr, "hold-ls", "exec", []byte(holdArgs), "high", "approval.required", "call requires approval")
+	if err != nil {
+		t.Fatalf("RequestIn hold-ls: %v", err)
 	}
 	pending := book.Pending()
-	if len(pending) != 1 || pending[0].ID != verdict.Ref {
-		t.Fatalf("pending requests = %+v, want the held request %s", pending, verdict.Ref)
+	if len(pending) != 1 || pending[0].ID != holdReq.ID {
+		t.Fatalf("pending requests = %+v, want the held request %s", pending, holdReq.ID)
 	}
 	if _, err := book.Decide(pending[0].ID, approval.ApprovalApproved, "operator"); err != nil {
 		t.Fatalf("approve held request: %v", err)
 	}
-	verdict, err = call(holdArgs)
-	if err != nil || verdict.Kind != plugin.VerdictAllow {
-		t.Fatalf("approved exec call = (%v, %v), want allow", verdict, err)
+	if ruled := book.LookupIn(addr, "exec", approval.ArgsDigest([]byte(holdArgs))); ruled == nil || ruled.Status != approval.ApprovalApproved {
+		t.Fatalf("approved exec lookup = %+v, want approved", ruled)
 	}
 	denyArgs := `{"cmd":"rm"}`
 	verdict, err = call(denyArgs)
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref == "" {
-		t.Fatalf("second exec call = (%v, %v), want a hold", verdict, err)
+	if err != nil || verdict.Kind != plugin.VerdictHold {
+		t.Fatalf("second exec call = (%v, %v), want hold", verdict, err)
 	}
-	if _, err := book.Decide(verdict.Ref, approval.ApprovalDenied, "operator"); err != nil {
+	denyReq, err := book.RequestIn(ctx, addr, "hold-rm", "exec", []byte(denyArgs), "high", "approval.required", "call requires approval")
+	if err != nil {
+		t.Fatalf("RequestIn hold-rm: %v", err)
+	}
+	if _, err := book.Decide(denyReq.ID, approval.ApprovalDenied, "operator"); err != nil {
 		t.Fatalf("deny held request: %v", err)
 	}
-	verdict, err = call(denyArgs)
-	if err != nil || verdict.Kind != plugin.VerdictDeny {
-		t.Fatalf("denied exec call = (%v, %v), want deny", verdict, err)
+	if ruled := book.LookupIn(addr, "exec", approval.ArgsDigest([]byte(denyArgs))); ruled == nil || ruled.Status != approval.ApprovalDenied {
+		t.Fatalf("denied exec lookup = %+v, want denied", ruled)
 	}
+	reloadedCP := checkpoint.NewConsumer(store)
 	reloaded := approval.NewApprovalManager("", time.Minute, approval.WithRequiredTools("exec"))
-	if err := reloaded.BindStore(ctx, store); err != nil {
-		t.Fatalf("BindStore failed: %v", err)
+	if err := reloadedCP.Register(reloaded); err != nil {
+		t.Fatalf("register reloaded approval consumer: %v", err)
+	}
+	if err := reloadedCP.RestoreAll(ctx); err != nil {
+		t.Fatalf("RestoreAll failed: %v", err)
 	}
 	if ruled := reloaded.Lookup("exec", approval.ArgsDigest([]byte(holdArgs))); ruled == nil || ruled.Status != approval.ApprovalApproved {
 		t.Fatalf("reloaded approval lookup = %+v, want approved", ruled)

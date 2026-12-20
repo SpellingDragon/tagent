@@ -113,6 +113,10 @@ const (
 	// activeLogSwitchFileName names the temporary file one rotation writes the
 	// retained active frames into before it replaces active.log.
 	activeLogSwitchFileName = "active.log.switch"
+	// rotateIntentFileName names the manifest written before appending history.log during rotation.
+	rotateIntentFileName = "rotate.intent"
+	// rotateIntentTempFileName names the staging file atomically renamed to rotate.intent.
+	rotateIntentTempFileName = "rotate.intent.tmp"
 	// rootWriteLockFileName names the zero-byte marker carrying the root flock.
 	rootWriteLockFileName = ".write-lock"
 	// rangeEmptyPart is the directory name one empty address part is written as.

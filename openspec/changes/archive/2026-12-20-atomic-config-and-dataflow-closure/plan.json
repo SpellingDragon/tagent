@@ -1,0 +1,1860 @@
+{
+  "change": "atomic-config-and-dataflow-closure",
+  "why": "针对 main@8588185c 全仓对抗审计揭露的 15 项生产断路与全配置面拉网新揪出的 3 项线上断路（共 18 项缺陷与 9 项二义/幽灵配置冗余），以五域十叶一次彻底封口：第一，在 runtime/checkpoint 建立统一受围栏事实提交通道（原子完成 FactStore.Append 填回真实 Seq/PayloadSHA256、checkpoint.ApplyFact 水位与脏集推进及锁外单次 FactObserver 通知），为检查点帧引入单调世代盐根除 ABA 幂等吞帧复活，按确定性门槛接通 FactStore.RotateToHistory 热盘归档并回卷异步 StartFiler，补齐 HeadersOnly 帧尾 CRC32C 与 ReadSlice(limit=0) 校验及独立切片拷贝，并将 StoreSearcher 的 seenOrder Ghost 窗口扩至 >=2x maxEntries 根除 >maxEntries 锁步自踩踏；第二，彻底重梳原子化全可选配置面（不写即不用或回退 //go:embed 内建固定模板备用，写了按配置文件目录 baseDir 单次规范化为绝对路径且缺失必报错），消除双套 YAML 方言、幽灵字段（Refs/ParentID/TaskPolicy/Endpoint/MaxToolIterations/read_root）、api/document 单使用方中转包、Run.promptDir 二次拼接及 skill_dirs 错拼 prompt_dir，将 read_file 唯一收归支持 BaseDir+ReadRoots 的 tool/file 多根沙箱；第三，纯化 api/plugin 移除单模块 6 端口、10-bit PartitionID、ModuleEnv.Meta 与 4 个 MetaHold 前缀 私有常量，将 ComposePre 确立为 {Allow < Hold < Deny} 三值全序格折叠（100% 顺序无关），由执行核 Loop 经单一受围栏 ApprovalBook（Host.Approvals() 公开、durable.Session(addr) 隔离）统一结算单工具审批与批量风暴熔断并消除 governance 风险后门与双写审计；第四，补齐 rl 与 telemetry 双模块共享的 ModelObserver 回合观察契约与带 DecisionID/工具 Schema/采样配置的 RequestPayload，闭环 meditation 精确 AgentID 命名空间受权单通道消费、deliver_to 活跃会话投递、reflection 外部投递过滤与放电前幂等水位，修复 rl AttemptRecord/按 DecisionID 对齐/默认持久快照与排他目录锁、telemetry 嵌套 message 解码及 4 模块双通道重复折叠，并在 assembly 实现 mergePluginMounts 单次 BuildAll（context_window>0 自动激活 compress）、主/子采样与共享 MCP noCloseToolSet 借用全同构及先排空子任务后拍全脏 Scope 停机快照；第五，加固 check_dead_producers.py（单目录包边界、非导出函数禁 _test.go 自证与异包同名误救、导出符号跨包 import 限定与同包多接收者消歧）与 check_runtime_architecture.py（拦截非根子包陈旧 allow 边），更新白名单与指纹，将 examples/wechat-bot 与 cli-host 彻底迁移至原子化新配置并打通全部首日直译症状总锚由红转绿。",
+  "symptom": {
+    "user_quotes": [
+      {
+        "id": "S1",
+        "quote": "三大有状态消费者绕过检查点围栏裸调 store.Append + checkpointRecord 无盐内容哈希引发 ABA 吞帧，导致已结算投递/任务重启复活且冷启动零正文读取失效；StoreSearcher 双段 SLRU 在未缓存候选数 >= maxEntries + 1 时发生 seenOrder 锁步自踩踏，准入率恒为 0%；FactStore HeadersOnly 漏验 CRC32C、ReadSlice(limit=0) 跳校验钉死大数组、Append+Get 双倍 I/O，RotateToHistory 与 StartFiler 零生产调用"
+      },
+      {
+        "id": "S2",
+        "quote": "实际上预期的是所有数据都是可选的，指定了就用没有指定就不用，内建提供一些固定模板备用。配置这里可以重新梳理，确保没有二义性，保障充分原子化和精简，这次修改就改彻底（根治相对 prompt_dir 双拼崩溃/异地 CWD 0 提示词裸奔、skill_dirs 错拼 prompt_dir、context_window 装配断线零压缩、read_file 重名劫持破 file.read_roots 多根沙箱、动态子 Agent 误关全局共享 MCP 及主/子采样与配置非同构）"
+      },
+      {
+        "id": "S3",
+        "quote": "A 太复杂，甚至 A 可能还不够理想。有没有更干净优雅的办法？（根治顶层 approval + Agent 级 governance 因顺序锁死使 hold 100% 退化为硬拒绝、纯 YAML 挂载无公开审批句柄、governance 残留 Meta[risk] 降级后门与双写矛盾审计、以及 fuse.go 落入零地址 Framework 跨会话串单）"
+      },
+      {
+        "id": "S4",
+        "quote": "api/plugin 混入单使用方定制端口与 10-bit PartitionID 碰撞隐患；meditation deliver_to 100% 空转、反思输出误入外部投递死信、崩溃/停机窗口非幂等；rl.Module 无 AttemptRecord、缺 decision_id 引发跨轮次快照错位、默认无 swap_dir 请求正文随进程蒸发、多实例/跨重启写坏 seal.json；telemetry.LogObserver JSON 层级失配 100% 打空日志 + FactObserver 窗口重发/旁路漏发 + 4 模块双通道重复折叠"
+      },
+      {
+        "id": "S5",
+        "quote": "Run.Close 后台子 Agent 关闭次序倒置（晚于停机检查点与 closeFlows 且吞错）与恢复态脏会话停机检查点漏拍；delegate.go/delegate_port.go/fuse.go/diagnostics.go 级联删除未回卷且 check_dead_producers.py 把 _test.go 算作消费者漏检；max_calls_per_response 漏列白名单与指纹、architecture.json 存陈旧 allow 边及源码/示例配置伪断言注释残留"
+      }
+    ],
+    "anchor_test": {
+      "command": "go test ./tests/integration/host -run '^(TestSymptomFencedCommitNoABAResurrectionAndZeroBodyColdBoot|TestSymptomAtomicConfigSingleAnchorReadRootsAndBorrowedMCP|TestSymptomVerdictLatticeOrderIndependentHoldAndSessionFuse|TestSymptomMeditationDeliverToRLAttemptAndSinglePassTelemetry|TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain)$' -count=1 -v",
+      "test_cases": [
+        "TestSymptomFencedCommitNoABAResurrectionAndZeroBodyColdBoot",
+        "TestSymptomAtomicConfigSingleAnchorReadRootsAndBorrowedMCP",
+        "TestSymptomVerdictLatticeOrderIndependentHoldAndSessionFuse",
+        "TestSymptomMeditationDeliverToRLAttemptAndSinglePassTelemetry",
+        "TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain"
+      ],
+      "red_log": "acceptance/red/C10.txt"
+    },
+    "must_answer_no": {
+      "question": "全部 14 个叶任务与收尾门禁完成后，真实 YAML 宿主在异地 CWD 启动、跨 goroutine 并发提交任务/信箱事实同时拍取 CheckpointScope、RotateToHistory 半帧断电重启与冷启动惰性加载 history.log、投递/审批结算后停机重启（ABA 周期）与 ApprovalApproved 单次核销防重放、多根 file.read_roots 与 skill_dirs 下调用 read_file、动态子 Agent 借用共享 MCP Borrow 及按名调用已声明 Agent、顶层 approval 与 Agent 级 governance 组合触发 hold 并经公开句柄/在线网关实时通知裁决重入、长会话 context_window 自动压缩（含顶层 -compress 禁用继承）与 scopedConsumer 按 AgentID 隔离、meditation 免 send 工具受权正文投递 deliver_to 与成功后置放电水位、多 Agent 默认挂载 rl 按运行世代子目录隔离跨崩溃/优雅重启采集含生效 Sampling 的 AttemptRecord 与零覆写持久快照、telemetry 裁除幽灵 endpoint 并完整输出工具名与嵌套消息、assembly 真接线 Memory.Engine.Embedding（缺密钥拒启动）、StoreSearcher 超过 2x maxEntries+1 候选稳定准入、Run.Close 在已取消信号 ctx 下经独立有界 cleanupCtx 零吞错完成有序排空与停机快照/封口以及门禁无测试自证豁免上，是否还会重现任何一处并发死锁/竞态、断电锁死、快照覆写、生产断路、状态复活、双轨幽灵配置或空绿漏检？",
+      "answer": "不会——全局锁序统一为 checkpoint.scopeFence 在外与业务 mu 在内（MemoryRegistry.Apply 持锁读 map，预占位提交回滚彻底消除 AB-BA 死锁与 nonReentrantConsumer 补丁），RotateToHistory 借 rotate.intent 实现半帧断电 O(1) 自愈且冷启动惰性按需打开 history.log 消除双读，运行期达门槛自动快照轮转；StoreSearcher 采用频率素描准入根除 >=2x maxEntries+1 候选 0% 准入；配置面零幽灵字段（assembly 真接线 Memory.Engine -> memory/embedder.New 缺密钥拒启动，telemetry 物理移除未接线 endpoint），主/子 Agent 单 RoleSystem 同构且已声明目标不被父配置遮蔽，scopedConsumer 严格按 AgentID 隔离，skill_dirs 启动校验并自动纳入只读 ReadRoots，子 Agent MCP 走 Borrow 引用计数；ApprovalApproved 执行单次核销上链、Denied 受 TTL 过期约束、governance 经事件折叠对齐 hold 与非 hold 预算、wechat-bot 实时推送待审单并移除写锁冲突双进程 CLI；rl.Module 按递增世代子目录隔离根除崩溃拒启动与跨重启快照覆写且 sampledModel 透传生效采样，meditation 免 send 工具将非空结论受权投递至活跃业务会话且仅在成功后推进放电水位；Run.Close 先停后台写者再以独立有界 cleanupCtx 零吞错拍全脏 Scope 快照并封口。"
+    }
+  },
+  "adrs": [
+    {
+      "id": "ADR-01",
+      "title": "建立统一受围栏事实提交通道、单调世代盐检查点与 RotateToHistory 热盘归档闭环，扩充 SLRU Ghost 窗口根除锁步自踩踏",
+      "decision": "在 runtime/checkpoint.Consumer 建立统一受围栏提交口（同一 Scope 写围栏内原子完成 FactStore.Append 返回已分配 FactHeader{Seq, PayloadSHA256} -> ApplyFact 推进消费者水位与脏 Scope 集 -> 锁外对新帧单次触发 FactObserver），将 Loop、ApprovalManager、delivery.Consumer、state.DurableCommit 全部收归该提交口并消除 Append+Get 双倍 I/O；在 checkpointRecord 的 EventID 中引入单调递增快照世代序号根除 ABA 幂等吞帧，在快照推进 minCutSeq 达确定性门槛时调用 FactStore.RotateToHistory 归档旧帧并物理回卷 0 调用的异步 StartFiler；补齐 FactStore HeadersOnly 帧尾 CRC32C 与 ReadSlice(limit=0) 帧校验及独立切片拷贝；将 StoreSearcher 的 seenOrder Ghost 容量扩至 >= 2x maxEntries。",
+      "tradeoff": "禁止任何消费者绕过检查点协调器直接持有裸 FactStore 写入，换取在线事实、检查点水位与归档轮转的严格原子一致性、冷启动零业务正文读取及大候选集向量缓存稳定准入。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "维持各消费者独立调 store.Append 仅给 checkpointRecord 加随机时间戳",
+          "reason": "无法消除无锁 Append 与内存快照间的状态撕裂，且锁外追加的结算帧仍会使每个休眠会话冷启动被迫重读尾部正文"
+        },
+        {
+          "option": "删除 FactStore.RotateToHistory 将契约收缩为 5 角色",
+          "reason": "破坏 ADR-0008 冻结的 6 角色单层 FactStore 接口并使 active.log 失去向 history.log 归档的有界热盘能力"
+        }
+      ],
+      "leaves": [
+        "01-fenced-commit-ledger-and-slru#01.101",
+        "01-fenced-commit-ledger-and-slru#01.102"
+      ]
+    },
+    {
+      "id": "ADR-02",
+      "title": "全配置面原子化去二义性、单一 baseDir 加载期路径规范化、//go:embed 内建固定模板备用与 read_file 唯一归口 tool/file",
+      "decision": "确立配置三公理：①全数据项可选（省略即不启用外部约束，meditation/final_round/委派默认描述自动回退 resources/prompts 的 //go:embed 内建固定模板备用，亦可显式写 builtin:<name>）；②以配置文件目录 baseDir 为唯一锚点在加载期一次性将全部相对路径规范化为绝对路径（提示词类相对 resolve(baseDir, prompt_dir)，数据/沙箱类 skill_dirs/file.*/memory.path/rl.* 相对 baseDir），物理删除 Run.promptDir 二次拼接与 PromptFiles 静默吞错（显式指定的文件缺失或内联/文件同写互斥冲突立即拒启动）；③统一单一 Declaration 模型，物理删除 Refs/ParentID/TaskPolicy/ToolRef.Endpoint/MaxToolIterations/read_root 与单使用方包 api/document 及 r.hostDoc() 后门，tools 支持裸字符串宿主工具简写与 {agent: <id>} 委派简写，从 tool/knowledge 移除重复 ReadFileToolName 使 read_file 唯一归属 tool/file 多根沙箱。",
+      "tradeoff": "不兼容已废弃的冗余键（read_root/max_tool_iterations）与幽灵提示词静默跳过潜规则，换取零二义性原子配置面、任意 CWD 启动确定性与零外部文件开箱即跑能力。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "新增 system_prompt.optional_files 字段并保留 read_root 与两套 YAML 解码结构",
+          "reason": "在既有重叠结构上继续叠床架屋，保留了双套文件沙箱语义与 hostDoc 后门"
+        },
+        {
+          "option": "将 knowledge 读文件工具改名为 knowledge_read_file",
+          "reason": "破坏冻结提示词契约且未能消除单根与多根两套重复读文件工具实现"
+        }
+      ],
+      "leaves": [
+        "02-atomic-config-and-builtin-templates#02.201",
+        "02-atomic-config-and-builtin-templates#02.202",
+        "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+      ]
+    },
+    {
+      "id": "ADR-03",
+      "title": "确立 ComposePre {Allow < Hold < Deny} 三值全序格折叠与执行核单一受围栏 ApprovalBook 结算机制",
+      "decision": "遵循策略与机制正交分离：在管线层 api/plugin 物理删除 4 个 MetaHold 前缀 私有常量与 composeGuardedCall 包装，将 ComposePre 定义为 {Allow < Hold < Deny} 全序格折叠（Deny 立即短路否决；Hold 保留首个待审理由并继续执行后续钩子以拦截潜在 Deny 与完成载荷变换，全链无 Deny 则返回 VerdictHold），从数学上彻底消除插件挂载顺序耦合；在机制层由 Run 维护唯一受围栏持久化的 ApprovalManager（删除启动全扫 BindStore，经 Host.Approvals()/Run.Approvals() 直接公开），执行核 Loop 在单工具调用遇 VerdictHold 及 fuse.go 批量风暴熔断时统一向该 Agent 绑定的 ApprovalBook 在 durable.Session(inv.Address) 作用域内建单或解封重入，未挂载 approval 时 fail-closed 转 VerdictDeny，且拦截审计统一由 Loop.commitBlockedCall 单点落盘（删除 governance Meta[risk] 后门与双写审计缓冲）。",
+      "tradeoff": "改变 ComposePre 对 Hold 的早退短路行为（改为继续跑完纯无副作用 PreHook 链以确认无 Deny），换取零新接口槽位、零跨包私有常量、100% 插件顺序无关及重入调用不漏跑后序校验钩子。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "在 api/plugin.Flow 新增 HoldResolver 回调槽位在钩子中途建单",
+          "reason": "为单一审批配合关系在通用管线引入自证抽象（违背元规则二），且会在后续钩子本应 Deny 时提前建出无效垃圾审批单"
+        },
+        {
+          "option": "保留 VerdictAllow + MetaHoldRequested 伪装协议并在配置合并时硬编码将 approval 排到队尾",
+          "reason": "继续污染 api/plugin 顶层契约，且外部插件直接返回标准 plugin.Hold 仍无法获得审批建单支持"
+        }
+      ],
+      "leaves": [
+        "03-verdict-lattice-and-scoped-approval#03.301",
+        "03-verdict-lattice-and-scoped-approval#03.302",
+        "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+      ]
+    },
+    {
+      "id": "ADR-04",
+      "title": "纯化 api/plugin 移除单模块特权端口，建立 rl 与 telemetry 双模块共享 ModelObserver 并闭环 meditation 精确命名空间单通道消费",
+      "decision": "从 api/plugin.ModuleEnv 移除仅供 meditation 使用的 Lifecycle/Ready/QueryFacts/ReadFact/CommitFact/InjectInput/Meta 及 10-bit PartitionID 查询类型；在 api/plugin 补齐 RequestPayload 只读 DecisionID/工具声明/有效采样参数与通用模型回合完成观察契约 ModelObserver = PostHook[ModelObservation]，由 rl（生成完整 AttemptRecord、按 DecisionID 精确配对请求快照、默认 <baseDir>/rl/<agentID> 排他目录锁与持久快照落盘）与 telemetry（回合统计观察及修复 LogObserver 嵌套 message 解码）两个独立模块共同消费；meditation 改为构造期注入受宿主 spec.Memory.ReadNamespaces（精确 AgentID 校验，删除私设 with.read_namespaces）约束的受权依赖、接入真实活跃 Sessions 投递 deliver_to、通过通用非特性命名输入元标记抑制后台静默会话产生外部 delivery_owed（遵守 check_feature_boundary R3 严禁在 runtime/ 生产代码出现 reflection/meditation 字面量或标识符）、并在反思执行前落盘幂等放电/挂号水位；compress/delivery/governance/meditation 统一仅保留 StatefulConsumer 单通道折叠，移除冗余 FactObservers 双挂。",
+      "tradeoff": "重构 meditation 模块宿主注入方式并新增通用 ModelObserver 挂点，换取 api/plugin 严守元规则二/三、彻底根除 10-bit 哈希桶碰撞跨区越权读与四模块双通道重复折叠。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "保留 api/plugin.ModuleEnv 中的 6 个回调字段仅替换 PartitionID 类型",
+          "reason": "单使用方抽象仍滞留于顶层通用插件包，违反元规则二（结构不得自证）"
+        }
+      ],
+      "leaves": [
+        "03-verdict-lattice-and-scoped-approval#03.301",
+        "03-verdict-lattice-and-scoped-approval#03.302",
+        "04-three-hooks-modules-and-isomorphic-assembly#04.401",
+        "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+      ]
+    },
+    {
+      "id": "ADR-05",
+      "title": "配置层 mergePluginMounts 单次 BuildAll、context_window 自动挂载 compress、先排空后全脏 Scope 停机快照与无自证门禁封口",
+      "decision": "在 assembly 配置层按模块名合并顶层与 Agent 级 PluginMount（支持 -name 剔除、同名 with 覆盖、context_window>0 自动注入单通道 compress）后对每 Agent 执行单次 BuildAll，删除 combineFlows(runFlow, agentFlow) 与未读 DiagnosticSwitches；主/子 Agent 统一复用 withSampling 采样装饰器与按 Agent 生效的 MaxCallsPerResponse，修复动态 call_subagent 双系统提示词与父 Flow 遮蔽并为共享 MCP 包覆 noCloseToolSet；Run.Close 先校验 CloseRequest、先有界排空常驻循环与异步 subagentCloser（超期记入 DrainReport.Unsettled）再对 Framework 与全部脏/恢复活跃 Scope 拍停机检查点；加固 check_dead_producers.py（修复父目录吞并子包扫描、禁止非导出函数由 _test.go 自证或异包同名 token 误救、要求跨包导出消费者真实 import 目标包并按同包接收者类型消歧同名方法），令 check_runtime_architecture.py 拦截非 root_package 子包无真实生产 import 的陈旧 allow 边。",
+      "tradeoff": "门禁剥离非导出单测自证并做包导入与接收者消歧后对全仓无生产消费者的内部函数与死接收者方法零容忍，必须同步在对应叶物理回卷 checkpoint/delegate/meditation/exec 等全部历史残留死结构。",
+      "high_risk": false,
+      "rejected_alternatives": [
+        {
+          "option": "保持 check_dead_producers.py 将 _test.go 计入消费者以减少死代码清理工作量",
+          "reason": "单测自证使死生产者门禁形同虚设，违背元规则二与零空绿门禁要求"
+        }
+      ],
+      "leaves": [
+        "04-three-hooks-modules-and-isomorphic-assembly#04.402",
+        "05-gates-hosts-and-symptom-closure#05.501",
+        "05-gates-hosts-and-symptom-closure#05.502",
+        "06-concurrency-durability-and-e2e-closure#06.604"
+      ]
+    },
+    {
+      "id": "ADR-06",
+      "title": "确立 scopeFence 外置单一锁序与 rotate.intent 崩溃自愈、rl 运行世代隔离、单次核销审批、免 send 冥想受权投递、频率素描 SLRU 及 Memory.Engine 真接线",
+      "decision": "针对深度对抗审计揭示的并发锁序、跨重启持久性与端到端接线缺口做一次性根治：①全局锁序统一为 checkpoint.scopeFence 在外、消费者自身内存 mu 在内——MemoryRegistry.Apply 先持 r.mu 再读 r.tasks，Register/Advance/Complete 与 MemoryStore.Consume 采用短锁预占位（含并发上限与 ClaimCommitting 防重）-> 释锁调 CommitFact -> 失败回滚预占位（彻底移除 selfTaskCommitKey/nonReentrantConsumer 补丁）；②FactStore.RotateToHistory 通过轻量 rotate.intent 清单实现追加 history.log 半帧断电 O(1) 截断自愈（避免全量拷贝 history.log 写放大，无 intent 时仍严格报 ErrArchiveCorrupt），修复 scanLogHeaders 先 Close 后 truncateTail 句柄顺序，冷启动惰性按需加载 history.log 并绑定已验 fileStamp 消除 200% 双读，checkpoint 从磁盘帧头恢复 rotatedFloor 并接入运行期达门槛自动快照轮转；StoreSearcher 改用确定性频率素描准入与非互踢观察世代，根除 >=2x maxEntries+1 候选 0% 准入；③ApprovalManager 将 ApprovalApproved 改为单次核销（Consumed 上链）、Denied 纳入 TTL 过期、fuse 按含 DecisionID 的唯一 batch.id 建单并下沉每 Agent CallCap（含 Delta.ToolCalls），governance 改为 PreCall 只读查额 + Apply 事件驱动扣预算以对齐 hold 与非 hold，补齐流式 Delta 聚合；④rl.Module 在排他 capture.lock 下按递增运行世代子目录（gen-NNNNNN/）隔离记录、snapshots 与 seal.json（底层单代 NewFileCaptureWriter 仍严拒未封存残余），为 sampledModel 实现 EffectiveGenerationConfig；meditation 移除对已删 send 工具的提示词依赖，改为非空结论正文由模块按 deliver_to 受权白名单投递活跃业务会话（排除 reflection 自身）且仅在成功接纳消费后落盘 discharge 水位；⑤assembly 接通 spec.Memory.Engine -> memory/embedder.New（缺密钥或跨 Agent 引擎冲突拒启动），从 telemetry 物理裁除零接线幽灵参数 endpoint 并补读 Message.ToolName，修复单 RoleSystem、call_subagent 已声明目标继承优先级、多文件 PromptVersion 聚合、scopedConsumer 按 AgentID 过滤、MergePluginMounts 顶层 -compress 继承、WithApprovals 受围栏注册、skill_dirs 启动校验与 ReadRoots 并入、子 Agent MCP Borrow 引用计数、Run.Close 独立有界 cleanupCtx 与零吞错停机顺序，以及 wechat-bot 实时审批推送与移除双进程写锁冲突 CLI。",
+      "tradeoff": "为预占位提交、rotate.intent 清单、rl 世代子目录与审批单次核销增加少量显式持久状态转换，换取跨 goroutine 零死锁、SIGKILL 断电零锁死宿主、跨重启历史快照零覆写、大候选集向量缓存稳定准入与零幽灵配置端到端真闭环。",
+      "high_risk": true,
+      "rejected_alternatives": [
+        {
+          "option": "每次 RotateToHistory 将整个 history.log 全量拷贝至临时文件再原子 Rename",
+          "reason": "随历史累积产生 O(|history.log|) 磁盘写放大，而在 active.log 尚未切换前原帧本就完好在盘，32 字节 rotate.intent 清单即可实现 O(1) 崩溃截断自愈"
+        },
+        {
+          "option": "在 meditation 中重新向模型暴露全局跨会话 send 工具或在 telemetry 引入重型外部 OTLP Exporter 依赖",
+          "reason": "恢复全局 send 违背自动投递出口收敛原则且扩大越权攻击面，引入未登记外部 OTLP 依赖违反依赖债门禁；模块内受权正文路由与裁除幽灵 endpoint 更纯粹原子"
+        }
+      ],
+      "leaves": [
+        "06-concurrency-durability-and-e2e-closure#06.601",
+        "06-concurrency-durability-and-e2e-closure#06.602",
+        "06-concurrency-durability-and-e2e-closure#06.603",
+        "06-concurrency-durability-and-e2e-closure#06.604"
+      ]
+    }
+  ],
+  "architecture": {
+    "strict_edges": false,
+    "modules": [
+      {
+        "id": "memory_ledger",
+        "path_prefix": "memory/ledger",
+        "role": "单层 CRC32C 帧日志引擎：HeadersOnly 帧尾 CRC32C 校验、ReadSlice(limit=0) 强制校验与独立切片拷贝、新增 AppendCommitted 返回分配帧头（保持 Append 原签名）",
+        "op": "modify",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.101"
+        ],
+        "ports": [
+          {
+            "name": "VerifiedSingleLayerFactStore",
+            "signature": "OpenTier / OpenFactStore / Append / AppendCommitted / ReadSlice / Scan / RotateToHistory",
+            "symbols": [
+              "OpenTier",
+              "OpenFactStore",
+              "Append",
+              "AppendCommitted",
+              "ReadSlice",
+              "Scan",
+              "RotateToHistory"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "01-fenced-commit-ledger-and-slru#01.101"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "memory_search",
+        "path_prefix": "memory/search",
+        "role": "配备 >=2x maxEntries Ghost 观测窗口的抗锁步自踩踏双段 SLRU 混合检索器",
+        "op": "modify",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.101"
+        ],
+        "ports": [
+          {
+            "name": "GhostExpandedSLRUSearcher",
+            "signature": "StoreSearcher / NewStoreSearcher / SetMaxCachedVectors / Search",
+            "symbols": [
+              "StoreSearcher",
+              "NewStoreSearcher",
+              "SetMaxCachedVectors",
+              "Search"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "01-fenced-commit-ledger-and-slru#01.101"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runtime_checkpoint",
+        "path_prefix": "runtime/checkpoint",
+        "role": "统一受围栏事实提交协调器、单调世代盐检查点帧、全脏 Scope 追踪与 RotateToHistory 门槛轮转（回卷 StartFiler）",
+        "op": "modify",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.102"
+        ],
+        "ports": [
+          {
+            "name": "FencedCommitAndSaltedCheckpointPort",
+            "signature": "Consumer / NewConsumer / CommitFact / ApplyFact / CheckpointScope / RestoreScope / RestoreAll",
+            "symbols": [
+              "Consumer",
+              "NewConsumer",
+              "CommitFact",
+              "ApplyFact",
+              "CheckpointScope",
+              "RestoreScope",
+              "RestoreAll"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "01-fenced-commit-ledger-and-slru#01.102"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runtime_delivery",
+        "path_prefix": "runtime/delivery",
+        "role": "经统一受围栏提交通道原子落盘投递义务与结算事实的单通道 StatefulConsumer",
+        "op": "modify",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.102",
+          "04-three-hooks-modules-and-isomorphic-assembly#04.401"
+        ],
+        "ports": [
+          {
+            "name": "FencedDeliveryConsumerPort",
+            "signature": "Consumer / NewConsumer / NewModule / Deliver / RunDueRetries",
+            "symbols": [
+              "Consumer",
+              "NewConsumer",
+              "NewModule",
+              "Deliver",
+              "RunDueRetries"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "01-fenced-commit-ledger-and-slru#01.102"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "resources_prompts",
+        "path_prefix": "resources/prompts",
+        "role": "//go:embed 编译入库的内建只读固定备用提示词与描述模板库",
+        "op": "add",
+        "leaves": [
+          "02-atomic-config-and-builtin-templates#02.201"
+        ],
+        "ports": [
+          {
+            "name": "EmbeddedPromptTemplatesPort",
+            "signature": "Lookup / MustLookup / Names",
+            "symbols": [
+              "Lookup",
+              "MustLookup",
+              "Names"
+            ],
+            "op": "add",
+            "breaking": false,
+            "leaves": [
+              "02-atomic-config-and-builtin-templates#02.201"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "api_config",
+        "path_prefix": "api/config",
+        "role": "零幽灵字段的单一原子化组织声明、裸名/委派工具简写、全可选 PromptSpec/SkillDirs 与插件合并规则",
+        "op": "modify",
+        "leaves": [
+          "02-atomic-config-and-builtin-templates#02.201"
+        ],
+        "ports": [
+          {
+            "name": "AtomicDeclarationConfigPort",
+            "signature": "Declaration / AgentSpec / PromptSpec / ToolRef / PluginMount / LoadDeclaration / ParseDeclaration / MergePluginMounts / Fingerprint",
+            "symbols": [
+              "Declaration",
+              "AgentSpec",
+              "PromptSpec",
+              "ToolRef",
+              "PluginMount",
+              "LoadDeclaration",
+              "ParseDeclaration",
+              "MergePluginMounts",
+              "Fingerprint"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "02-atomic-config-and-builtin-templates#02.201"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "tool_file_and_knowledge",
+        "path_prefix": "tool",
+        "role": "唯一拥有 read_file 的多根沙箱 tool/file、纯技能检索加载 tool/knowledge 与共享 MCP 借用隔离 tool/subagent",
+        "op": "modify",
+        "leaves": [
+          "02-atomic-config-and-builtin-templates#02.202",
+          "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+        ],
+        "ports": [
+          {
+            "name": "UnifiedFileSandboxAndKnowledgePort",
+            "signature": "Names / New / SkillSearchToolName / SkillLoadToolName",
+            "symbols": [
+              "Names",
+              "New",
+              "SkillSearchToolName",
+              "SkillLoadToolName"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "02-atomic-config-and-builtin-templates#02.202"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "api_plugin",
+        "path_prefix": "api/plugin",
+        "role": "零单模块特权端口的纯净三挂点契约、{Allow < Hold < Deny} 全序格 ComposePre 与双模块共享 ModelObserver",
+        "op": "modify",
+        "leaves": [
+          "03-verdict-lattice-and-scoped-approval#03.301"
+        ],
+        "ports": [
+          {
+            "name": "PureVerdictLatticeAndThreeHooksPort",
+            "signature": "ComposePre / NewFlow / Verdict / RequestPayload / ModelObservation / ModelObserver / ModuleEnv / Bundle",
+            "symbols": [
+              "ComposePre",
+              "NewFlow",
+              "Verdict",
+              "RequestPayload",
+              "ModelObservation",
+              "ModelObserver",
+              "ModuleEnv",
+              "Bundle"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "03-verdict-lattice-and-scoped-approval#03.301"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runtime_approval",
+        "path_prefix": "runtime/task/approval",
+        "role": "接入统一受围栏提交、零 BindStore 全扫、按 durable.Session(addr) 隔离结算 VerdictHold 的唯一审批账本",
+        "op": "modify",
+        "leaves": [
+          "03-verdict-lattice-and-scoped-approval#03.302"
+        ],
+        "ports": [
+          {
+            "name": "FencedSessionScopedApprovalBook",
+            "signature": "ApprovalManager / NewApprovalManager / ResolveHold / RequestIn / LookupIn / Decide",
+            "symbols": [
+              "ApprovalManager",
+              "NewApprovalManager",
+              "ResolveHold",
+              "RequestIn",
+              "LookupIn",
+              "Decide"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "03-verdict-lattice-and-scoped-approval#03.302"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runtime_agent",
+        "path_prefix": "runtime/agent",
+        "role": "单点结算 VerdictHold 与会话级风暴熔断、触发 ModelObserver、过滤 reflection 外部投递并回卷死代码的同构执行核",
+        "op": "modify",
+        "leaves": [
+          "03-verdict-lattice-and-scoped-approval#03.302"
+        ],
+        "ports": [
+          {
+            "name": "IsomorphicKernelLoopPort",
+            "signature": "Loop / NewLoop / SetApprovalBook / StopResidentsWithin",
+            "symbols": [
+              "Loop",
+              "NewLoop",
+              "SetApprovalBook",
+              "StopResidentsWithin"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "03-verdict-lattice-and-scoped-approval#03.302"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "features_modules",
+        "path_prefix": "features",
+        "role": "纯三挂点自包含模块集：governance 纯策略裁决、meditation 精确命名空间受权投递、rl DecisionID 对齐录制与 telemetry 嵌套消息观测",
+        "op": "modify",
+        "leaves": [
+          "03-verdict-lattice-and-scoped-approval#03.302",
+          "04-three-hooks-modules-and-isomorphic-assembly#04.401"
+        ],
+        "ports": [
+          {
+            "name": "PureThreeHooksFeatureModulesPort",
+            "signature": "NewModule / NewLogObserver / DecodeModuleParams",
+            "symbols": [
+              "NewModule",
+              "NewLogObserver",
+              "DecodeModuleParams"
+            ],
+            "op": "modify",
+            "breaking": false,
+            "leaves": [
+              "04-three-hooks-modules-and-isomorphic-assembly#04.401"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "memory_embedder",
+        "path_prefix": "memory/embedder",
+        "role": "按 AgentSpec.Memory.Engine.Embedding 声明构造并校验密钥与维度的语义向量嵌入适配器",
+        "op": "keep",
+        "leaves": [
+          "06-concurrency-durability-and-e2e-closure#06.604"
+        ],
+        "ports": [
+          {
+            "name": "DeclaredProviderEmbedderPort",
+            "signature": "Embedder / New / Validate",
+            "symbols": [
+              "Embedder",
+              "New",
+              "Validate"
+            ],
+            "op": "keep",
+            "breaking": false,
+            "leaves": [
+              "06-concurrency-durability-and-e2e-closure#06.604"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "assembly",
+        "path_prefix": "assembly",
+        "role": "加载期单一 baseDir 路径规范化、Memory.Engine 嵌入装配、mergePluginMounts 单次 BuildAll、scopedConsumer AgentID 隔离、Host.Approvals() 公开句柄与独立 cleanupCtx 有序停机排空组合根",
+        "op": "modify",
+        "leaves": [
+          "04-three-hooks-modules-and-isomorphic-assembly#04.402",
+          "06-concurrency-durability-and-e2e-closure#06.604"
+        ],
+        "ports": [
+          {
+            "name": "AtomicStaticCompositionRootPort",
+            "signature": "Host / Boot / Approvals / Run / Assemble / Close",
+            "symbols": [
+              "Host",
+              "Boot",
+              "Approvals",
+              "Run",
+              "Assemble",
+              "Close"
+            ],
+            "op": "modify",
+            "breaking": true,
+            "leaves": [
+              "04-three-hooks-modules-and-isomorphic-assembly#04.402",
+              "06-concurrency-durability-and-e2e-closure#06.604"
+            ]
+          }
+        ]
+      }
+    ],
+    "edges": [
+      {
+        "from": "assembly",
+        "to": "memory_embedder",
+        "contract": "未显式注入 WithEmbedder 且单一 Agent 声明非零 Memory.Engine.Embedding 时调用 embedder.New 装配真实向量引擎，缺失 api_key_env 或跨 Agent 声明冲突在 Boot 期具名拒启动",
+        "reason": "兑现指定即生效、未指定走纯关键词检索的零幽灵配置承诺，激活 StoreSearcher 生产向量检索腿",
+        "op": "add",
+        "leaves": [
+          "06-concurrency-durability-and-e2e-closure#06.604"
+        ]
+      },
+      {
+        "from": "api_config",
+        "to": "resources_prompts",
+        "contract": "内置 builtin:<name> 模板校验与机制缺省回退读取编译入库的只读固定提示词模板表",
+        "reason": "兑现全配置项可选与内建固定模板备用，消除外部提示词文件缺失时的静默裸奔",
+        "op": "add",
+        "leaves": [
+          "02-atomic-config-and-builtin-templates#02.201"
+        ]
+      },
+      {
+        "from": "runtime_delivery",
+        "to": "runtime_checkpoint",
+        "contract": "通过注入的受围栏事实提交函数原子执行 FactStore.Append + ApplyFact，移除对裸 FactStore.Append 的直接旁路调用",
+        "reason": "根除无锁落盘与并发快照撕裂及锁外追加结算帧击穿冷启动零正文读取",
+        "op": "modify",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.102"
+        ]
+      },
+      {
+        "from": "runtime_agent",
+        "to": "runtime_approval",
+        "contract": "Loop 在 Flow.Call 返回 VerdictHold 及 fuse.go 批量熔断时统一经 ApprovalBook 在 durable.Session(inv.Address) 结算建单或已批准解封",
+        "reason": "将策略求值（ComposePre 全序格）与有状态审批账本机制彻底解耦，消除插件顺序依赖与跨会话串单",
+        "op": "modify",
+        "leaves": [
+          "03-verdict-lattice-and-scoped-approval#03.302"
+        ]
+      },
+      {
+        "from": "assembly",
+        "to": "api_plugin",
+        "contract": "先在配置层执行 MergePluginMounts（含 context_window 自动注入 compress）再对每 Agent 执行单次 Registry.BuildAll，移除 CombineFlows 双流拼接与单模块 ModuleEnv 特权回调",
+        "reason": "恢复 -plugin 禁用继承、消除同名双实例叠加、保留 Agent 级 DeliveryHooks 并还 api/plugin 纯粹通用契约",
+        "op": "modify",
+        "leaves": [
+          "03-verdict-lattice-and-scoped-approval#03.301",
+          "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+        ]
+      }
+    ],
+    "forbidden_edges": [
+      {
+        "from": "runtime_agent",
+        "to": "features_modules",
+        "reason": "执行核严禁导入或特判任何可选业务模块（governance/meditation/rl/telemetry）"
+      },
+      {
+        "from": "tool_file_and_knowledge",
+        "to": "features_modules",
+        "reason": "工具与子 Agent 层严禁反向依赖任何可选特性模块"
+      },
+      {
+        "from": "api_plugin",
+        "to": "runtime_approval",
+        "reason": "通用三挂点契约包严禁携带特定审批账本实现或私有跨插件标记"
+      },
+      {
+        "from": "api_config",
+        "to": "assembly",
+        "reason": "纯配置声明包严禁反向依赖静态组合根"
+      }
+    ],
+    "state_ownership": [
+      {
+        "id": "fenced_single_layer_fact_log",
+        "kind": "authority",
+        "carrier": "memory/ledger 受统一提交围栏保护的单层 CRC32C 帧日志 active.log 与只读封存归档 history.log",
+        "owner_module": "memory_ledger",
+        "op": "modify",
+        "derived_from": "-",
+        "invalidated_by": "Append 原子分配帧头落盘与 RotateToHistory 按检查点水位封存",
+        "rebuilt_by": "-",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.101",
+          "01-fenced-commit-ledger-and-slru#01.102"
+        ]
+      },
+      {
+        "id": "crc_verified_frame_header_index",
+        "kind": "projection",
+        "carrier": "memory/ledger 经帧尾 CRC32C 校验构建的有界 Scope 帧头偏移索引",
+        "owner_module": "memory_ledger",
+        "evidence_file": "memory/ledger/factstore.go",
+        "op": "modify",
+        "derived_from": "fenced_single_layer_fact_log",
+        "invalidated_by": "Append",
+        "rebuilt_by": "buildScopeIndex",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.101"
+        ]
+      },
+      {
+        "id": "ghost_expanded_slru_vector_cache",
+        "kind": "projection",
+        "carrier": "memory/search 具备 >=2x maxEntries seenOrder Ghost 窗口的双段 SLRU 向量嵌入缓存",
+        "owner_module": "memory_search",
+        "evidence_file": "memory/search/store_searcher.go",
+        "op": "modify",
+        "derived_from": "fenced_single_layer_fact_log#embeddings",
+        "invalidated_by": "SetMaxCachedVectors",
+        "rebuilt_by": "Search",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.101"
+        ]
+      },
+      {
+        "id": "salted_checkpoint_watermarks",
+        "kind": "projection",
+        "carrier": "runtime/checkpoint 带单调快照世代盐的 (consumer, scope) 水位切口与全脏 Scope 追踪集",
+        "owner_module": "runtime_checkpoint",
+        "evidence_file": "runtime/checkpoint/quiet.go",
+        "op": "modify",
+        "derived_from": "fenced_single_layer_fact_log#checkpoints",
+        "invalidated_by": "ApplyFact",
+        "rebuilt_by": "RestoreScope",
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.102"
+        ]
+      },
+      {
+        "id": "session_scoped_approval_book",
+        "kind": "projection",
+        "carrier": "runtime/task/approval 零 BindStore 全扫、严格归属 durable.Session(addr) 的审批状态账本",
+        "owner_module": "runtime_approval",
+        "evidence_file": "runtime/task/approval/approval.go",
+        "op": "modify",
+        "derived_from": "fenced_single_layer_fact_log#approvals",
+        "invalidated_by": "Apply",
+        "rebuilt_by": "Restore",
+        "leaves": [
+          "03-verdict-lattice-and-scoped-approval#03.302"
+        ]
+      },
+      {
+        "id": "meditation_energy_watermark_state",
+        "kind": "projection",
+        "carrier": "features/evolution/meditation 单通道 StatefulConsumer 折叠的冥想蓄能与放电前幂等水位状态",
+        "owner_module": "features_modules",
+        "evidence_file": "features/evolution/meditation/consumer.go",
+        "op": "modify",
+        "derived_from": "fenced_single_layer_fact_log#meditation",
+        "invalidated_by": "Apply",
+        "rebuilt_by": "Restore",
+        "leaves": [
+          "04-three-hooks-modules-and-isomorphic-assembly#04.401"
+        ]
+      }
+    ]
+  },
+  "core_logic": {
+    "sequences": [
+      {
+        "id": "SEQ-01",
+        "title": "单一 baseDir 配置规范化、mergePluginMounts 单次 BuildAll 与 {Allow < Hold < Deny} 全序格审批重入闭环",
+        "participants": [
+          "api_config",
+          "resources_prompts",
+          "assembly",
+          "api_plugin",
+          "runtime_agent",
+          "runtime_approval"
+        ],
+        "shared_prefix": [
+          {
+            "from": "assembly",
+            "to": "api_config",
+            "action": "Boot 以 baseDir=Dir(abs(configPath)) 解码唯一原子化 Schema，一次性规范化全部相对路径并决议 //go:embed 内建备用模板"
+          }
+        ],
+        "fork": {
+          "divergence_point": "分层插件合并构建与工具调用期策略裁决及审批建单/重入结算路径",
+          "guard_before": "Run.promptDir 二次拼接相对路径或静默吞掉 absent 提示词；顶层与 Agent 级分两次 BuildAll 后 CombineFlows 使 approval 先于 governance 运行，governance 伪装返回 VerdictAllow+MetaHoldRequested 在链尾 100% 被翻转为 VerdictDeny 且无公开审批句柄",
+          "guard_after": "加载期单点转绝对路径（缺失必报错、未写走内建备用）并由 MergePluginMounts（含 context_window 自动注入 compress）后执行单次 BuildAll；ComposePre 按 {Allow < Hold < Deny} 全序格顺序无关折叠，Loop 经 Host.Approvals() 唯一账本在 durable.Session(addr) 结算单工具与批量熔断",
+          "equivalence": "behavioral_change",
+          "branch_before": [
+            {
+              "from": "assembly",
+              "to": "api_plugin",
+              "action": "两次 BuildAll 硬拼成 [approval.PreCall, governance.PreCall]，丢弃 Agent 级 DeliveryHooks 且 -approval 禁用无效"
+            },
+            {
+              "from": "api_plugin",
+              "to": "runtime_agent",
+              "action": "governance 写私有 MetaHoldRequested 后被 composeGuardedCall 链尾误判为未挂载 approval 直接翻转成 VerdictDeny"
+            }
+          ],
+          "branch_after": [
+            {
+              "from": "assembly",
+              "to": "api_plugin",
+              "action": "MergePluginMounts 消减覆盖后单次 BuildAll 产出单条 Flow，并将 read_file 唯一绑定至 tool/file 多根沙箱、子 Agent MCP 包覆 noCloseToolSet"
+            },
+            {
+              "from": "api_plugin",
+              "to": "runtime_agent",
+              "action": "ComposePre 跑完无 Deny 钩子后返回一等 VerdictHold(reason, rule)"
+            },
+            {
+              "from": "runtime_agent",
+              "to": "runtime_approval",
+              "action": "Loop 在 Session(inv.Address) 受围栏建单返回带 Ref 的挂起回执（未挂 approval 则 fail-closed 转 Deny），外部经 Host.Approvals().Decide 批准后重入直接解封执行"
+            }
+          ]
+        },
+        "shared_suffix": [
+          {
+            "from": "runtime_agent",
+            "to": "assembly",
+            "action": "Loop.commitBlockedCall 单点落盘唯一一条风险等级一致的 TypeGovernance 审计事实"
+          }
+        ],
+        "leaves": [
+          "02-atomic-config-and-builtin-templates#02.201",
+          "02-atomic-config-and-builtin-templates#02.202",
+          "03-verdict-lattice-and-scoped-approval#03.301",
+          "03-verdict-lattice-and-scoped-approval#03.302",
+          "04-three-hooks-modules-and-isomorphic-assembly#04.402",
+          "06-concurrency-durability-and-e2e-closure#06.602",
+          "06-concurrency-durability-and-e2e-closure#06.604"
+        ]
+      },
+      {
+        "id": "SEQ-02",
+        "title": "受围栏单次事实提交观测、ModelObserver 双模块（rl + telemetry）回合采集与 meditation 命名空间受权投递",
+        "participants": [
+          "runtime_agent",
+          "runtime_checkpoint",
+          "memory_ledger",
+          "api_plugin",
+          "features_modules",
+          "runtime_delivery"
+        ],
+        "shared_prefix": [
+          {
+            "from": "runtime_agent",
+            "to": "api_plugin",
+            "action": "decideWith 生成 DecisionID 并连同工具声明快照、有效采样参数注入只读完备的 RequestPayload 执行 RequestHook"
+          }
+        ],
+        "fork": {
+          "divergence_point": "模型响应完成后的轨迹/遥测采集、事实提交围栏通知与 meditation 反思回合输出投递",
+          "guard_before": "无生产路径写 AttemptRecord 且缺 DecisionID 致取消后 FIFO 错位；delivery/approval/durable 裸调 store.Append 绕过围栏，4 模块双挂 Consumers+FactObservers 重复折叠；meditation Sessions 为 nil 致 deliver_to 空转且 reflection 输出误入外部投递死信",
+          "guard_after": "模型回合结束触发通用 ModelObserver 由 rl（按 DecisionID 对齐写 AttemptRecord 与持久快照）与 telemetry 共消费；一切持久写入经 checkpoint.CommitFact 原子分配帧头、单通道折叠 StatefulConsumer 并对新帧单次触发 FactObserver；meditation 受精确 AgentID 读授权约束、接通活跃 Sessions 且过滤 reflection 外部 delivery_owed",
+          "equivalence": "behavioral_change",
+          "branch_before": [
+            {
+              "from": "runtime_delivery",
+              "to": "memory_ledger",
+              "action": "无锁裸调 store.Append 落盘结算帧且不推进 CutSeq，无盐 ckp 哈希遇 ABA 状态回空被幂等静默丢弃"
+            },
+            {
+              "from": "features_modules",
+              "to": "runtime_delivery",
+              "action": "reflection 会话输出被打上 delivery_owed=1 发往外部虚构用户卡入死信，deliver_to 因 Sessions=nil 恒返回空串"
+            }
+          ],
+          "branch_after": [
+            {
+              "from": "runtime_agent",
+              "to": "features_modules",
+              "action": "触发 ModelObserver 同步交付原生响应、ToolCalls、Usage 与终态给 rl 与 telemetry（LogObserver 解包嵌套 message）"
+            },
+            {
+              "from": "runtime_checkpoint",
+              "to": "memory_ledger",
+              "action": "CommitFact 在 Scope 围栏内一次 Append 拿到真实 Seq/PayloadSHA256，推进单通道 StatefulConsumer 与脏集后锁外单次通知 FactObserver"
+            },
+            {
+              "from": "features_modules",
+              "to": "runtime_agent",
+              "action": "meditation 先落幂等放电水位再运行 reflection（零外部 delivery_owed），并将反思摘要经真实活跃 Sessions 投递至 deliver_to 目标"
+            }
+          ]
+        },
+        "shared_suffix": [
+          {
+            "from": "runtime_checkpoint",
+            "to": "memory_ledger",
+            "action": "检查点以带单调世代盐的 EventID 落盘最新切口，达到活跃帧门槛时调用 RotateToHistory 封存旧帧"
+          }
+        ],
+        "leaves": [
+          "01-fenced-commit-ledger-and-slru#01.101",
+          "01-fenced-commit-ledger-and-slru#01.102",
+          "03-verdict-lattice-and-scoped-approval#03.301",
+          "03-verdict-lattice-and-scoped-approval#03.302",
+          "04-three-hooks-modules-and-isomorphic-assembly#04.401",
+          "04-three-hooks-modules-and-isomorphic-assembly#04.402",
+          "06-concurrency-durability-and-e2e-closure#06.601",
+          "06-concurrency-durability-and-e2e-closure#06.603",
+          "06-concurrency-durability-and-e2e-closure#06.604"
+        ]
+      }
+    ],
+    "state_machines": [
+      {
+        "id": "SM-01",
+        "title": "受围栏事实提交、单调世代盐检查点轮转与先排空后全脏 Scope 停机生命周期状态机",
+        "states": [
+          "ColdBoot",
+          "FencedActive",
+          "Draining",
+          "CheckpointedSealed"
+        ],
+        "invariants": [
+          "全仓除 checkpoint.Consumer 统一受围栏提交口外裸调 FactStore.Append 的生产调用点严格为 0；每张检查点帧携带单调递增快照世代序号，ABA 状态往返绝不被幂等丢弃",
+          "冷启动阶段不执行 ApprovalManager.BindStore 全扫，HeadersOnly 扫描强制校验帧尾 CRC32C，已拍停机快照且无尾帧的休眠会话恢复期业务帧正文读取次数严格等于 0",
+          "Run.Close 必先在预算内排空常驻循环、异步 subagentCloser 与在途投递重试（未收束项记入 DrainReport.Unsettled），随后再对 Framework 及全部脏/恢复态变更 Scope 拍取停机检查点并封口模块（含 rl 排他目录锁释放与 seal.json 校验写入）"
+        ],
+        "transitions": [
+          {
+            "id": "T1_ZeroBodyColdRestore",
+            "from_state": "ColdBoot",
+            "to_state": "FencedActive",
+            "event": "Boot + RestoreAll",
+            "guard": "Boot 单点规范化路径并单次 BuildAll 模块，HeadersOnly 扫描通过帧尾 CRC32C 校验且各模块参数、提示词文件与读授权合法",
+            "action": "仅解码各 Scope 最新单调盐检查点帧恢复全部 StatefulConsumer（含 ApprovalManager/delivery/compress/meditation），仅当存在 Seq > minCutSeq 尾帧时按需读盘重放",
+            "op": "modify",
+            "failure_post": {
+              "disk": "遇帧尾 CRC32C 失配或缺失显式提示词文件时在写入任何新目录或截断归档前中止，磁盘字节零篡改",
+              "memory": "返回具名 ErrArchiveCorrupt / ErrPromptFileUnreadable / ErrUnknownConfigKey，已打开句柄逆序完整释放",
+              "retry": "修正配置或替换损坏存储根后再次 Boot 可确定性恢复"
+            },
+            "leaves": [
+              "01-fenced-commit-ledger-and-slru#01.101",
+              "01-fenced-commit-ledger-and-slru#01.102",
+              "02-atomic-config-and-builtin-templates#02.202",
+              "03-verdict-lattice-and-scoped-approval#03.302",
+              "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+            ]
+          },
+          {
+            "id": "T2_FencedCommitAndSaltedRotation",
+            "from_state": "FencedActive",
+            "to_state": "FencedActive",
+            "event": "CommitFact + Rotate",
+            "guard": "业务回合、投递结算、审批裁决、状态提交或冥想放电持有目标 Scope 围栏锁且存储未关闭",
+            "action": "原子执行 FactStore.Append 写回真实 Seq/PayloadSHA256、同步推进 StatefulConsumer 与脏 Scope 集、锁外对新落盘帧触发一次 FactObserver；CheckpointScope 以单调盐 EventID 落盘并在越过活跃帧门槛时调用 RotateToHistory",
+            "op": "modify",
+            "failure_post": {
+              "disk": "Append 或 RotateToHistory 临时文件重命名失败时原 active.log 与 history.log 保持完整可校验帧边界",
+              "memory": "失败提交不推进消费者内存水位亦不触发 FactObserver，已存在幂等帧重试不二次触发观察者",
+              "retry": "相同 EventID 与载荷幂等重提安全返回既有帧头，正文损坏帧在索引层已被 CRC32C 拦截绝不误判幂等成功"
+            },
+            "leaves": [
+              "01-fenced-commit-ledger-and-slru#01.101",
+              "01-fenced-commit-ledger-and-slru#01.102",
+              "03-verdict-lattice-and-scoped-approval#03.302",
+              "04-three-hooks-modules-and-isomorphic-assembly#04.401"
+            ]
+          },
+          {
+            "id": "T3_OrderedDrainBeforeShutdownCheckpoint",
+            "from_state": "FencedActive",
+            "to_state": "Draining",
+            "event": "Host.Close drain",
+            "guard": "调用 Host.Close / Run.Close(req) 且 CloseRequest.Resolve() 校验合法（非法参数显式返回错误不静默吞掉）",
+            "action": "置 closing 拒收新请求，在 deadline 内依次有界排空常驻会话循环、异步 subagentCloser 与在途投递重试（早于停机快照与 closeFlows），超时未收束子任务/投递/委托精确汇入 DrainReport.Unsettled",
+            "op": "modify",
+            "failure_post": {
+              "disk": "预算内自然收束的子任务与投递结算事实全部在停机快照前经围栏完整落盘",
+              "memory": "超时未停写入者在 DrainReport.Unsettled 具名列出并按截止时间有界返回，零死锁挂起",
+              "retry": "未结算义务保留在链上与最新快照内，新进程启动后可无缝接续"
+            },
+            "leaves": [
+              "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+            ]
+          },
+          {
+            "id": "T4_AllDirtyScopesCheckpointAndSeal",
+            "from_state": "Draining",
+            "to_state": "CheckpointedSealed",
+            "event": "Checkpoint + Seal",
+            "guard": "排空收束完毕，以独立有界 cleanupCtx 遍历 Framework() 与检查点协调器追踪的全部脏/已恢复变更 Scope",
+            "action": "写入带单调盐的最终检查点（即使 ABA 回到空态亦真实追加新快照帧推进 CutSeq 覆盖末尾结算帧），逆序关闭 Flows（rl 刷盘快照、写增量校验 seal.json 并释放目录锁）与 MCP/FactStore",
+            "op": "modify",
+            "failure_post": {
+              "disk": "全部已结算会话最新快照精确停在最终空待办态且 CutSeq 等于末帧序号，rl 快照正文与 seal.json 完整落盘",
+              "memory": "所有模块句柄、排他目录锁与 FactStore 互斥关闭，Use-After-Close 写入被具名拒绝",
+              "retry": "重启 Boot 时已结算投递/审批 0 复活，休眠会话 0 业务帧正文读取"
+            },
+            "leaves": [
+              "01-fenced-commit-ledger-and-slru#01.102",
+              "04-three-hooks-modules-and-isomorphic-assembly#04.401",
+              "04-three-hooks-modules-and-isomorphic-assembly#04.402",
+              "06-concurrency-durability-and-e2e-closure#06.601",
+              "06-concurrency-durability-and-e2e-closure#06.603",
+              "06-concurrency-durability-and-e2e-closure#06.604"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "contracts": [
+    {
+      "id": "C1",
+      "kind": "MUST",
+      "capability": "fenced-commit-ledger-and-slru",
+      "domain": "01-fenced-commit-ledger-and-slru",
+      "title": "FactStore HeadersOnly 强制帧尾 CRC32C 校验、ReadSlice(limit=0) 校验与独立拷贝及 StoreSearcher >=2x maxEntries Ghost 防自踩踏",
+      "when": "对正文损坏但帧头合法的日志执行 HeadersOnly 扫描或幂等重试 Append、调用 ReadSlice(limit=0 或正常子切片)，以及向 StoreSearcher 连续多轮检索 >= maxEntries + 1 条固定顺序未缓存候选",
+      "then": "HeadersOnly 与 ReadSlice(limit=0) 均检出损坏并报 durable.ErrArchiveCorrupt（绝不命中损坏帧幂等放行），ReadSlice 返回独立字节拷贝不钉死整帧底层数组，且 StoreSearcher 在第 2 轮完成候选准入使后续查询命中向量缓存",
+      "witness": "test",
+      "leaf": "01-fenced-commit-ledger-and-slru#01.101",
+      "test": "TestFactStoreHeadersCRCReadSliceCopyAndSLRUAdmissionAboveCapacity",
+      "command": "go test ./memory/ledger ./memory/search -run '^(TestFactStoreHeadersCRCReadSliceCopyAndSLRUAdmissionAboveCapacity|TestFactStoreRefusesCorruptBodyOnHeadersScanAndZeroLimitReadSlice)$' -count=1 -v",
+      "red_log": "acceptance/red/C1.txt",
+      "mutation": "acceptance/mutations/C1.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C2",
+      "kind": "MUST",
+      "capability": "fenced-commit-ledger-and-slru",
+      "domain": "01-fenced-commit-ledger-and-slru",
+      "title": "统一受围栏提交通道消除 Append+Get 双倍 I/O、单调世代盐根除检查点 ABA 吞帧复活并接通 RotateToHistory 回卷 StartFiler",
+      "when": "delivery.Consumer 与 state.DurableCommit 在同一 Scope 经历『空待办快照 -> 待办快照 -> 结算回空态停机快照 -> 重启冷恢复』ABA 周期，以及活跃帧超过归档门槛",
+      "then": "全部写入经 checkpoint.CommitFact 原子拿到真实 Seq/PayloadSHA256 并推进 CutSeq 与脏 Scope 集（零裸 store.Append 撕裂与零双倍 I/O），单调盐快照真实落盘使已结算投递重启 0 复活且休眠会话冷恢复 0 业务帧正文读取，达门槛自动触发 RotateToHistory 且异步 StartFiler 死代码已物理移除",
+      "witness": "test",
+      "leaf": "01-fenced-commit-ledger-and-slru#01.102",
+      "test": "TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate",
+      "command": "go test ./runtime/checkpoint ./runtime/delivery ./runtime/query ./runtime/state -run '^(TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate|TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure)$' -count=1 -v",
+      "red_log": "acceptance/red/C2.txt",
+      "mutation": "acceptance/mutations/C2.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C3",
+      "kind": "MUST",
+      "capability": "atomic-config-and-builtin-templates",
+      "domain": "02-atomic-config-and-builtin-templates",
+      "title": "单一原子化 Declaration 词表、裸名/委派工具简写、MergePluginMounts 消减规则与 //go:embed 内建固定模板库",
+      "when": "解码省略所有可选段的极简声明、使用裸工具名与 {agent: id} 委派简写、引用 builtin:<name> 内建模板、执行顶层与 Agent 级插件合并，或传入已删除的幽灵/重复键（refs/parent_id/task_policy/endpoint/max_tool_iterations）及互斥字段",
+      "then": "内建模板库可精确查找全部编译入库的标准模板，极简配置与简写语法无损归一化且 max_calls_per_response/skill_dirs 纳入唯一指纹，MergePluginMounts 正确处理 -name 剔除与同名 with 覆盖，一切已删冗余键与 prompt+prompt_file 同写冲突均以 ErrUnknownConfigKey 或具名配置错误拒绝",
+      "witness": "test",
+      "leaf": "02-atomic-config-and-builtin-templates#02.201",
+      "test": "TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge",
+      "command": "go test ./api/config ./resources/prompts -run '^(TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge|TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts)$' -count=1 -v",
+      "red_log": "acceptance/red/C3.txt",
+      "mutation": "acceptance/mutations/C3.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C4",
+      "kind": "MUST",
+      "capability": "atomic-config-and-builtin-templates",
+      "domain": "02-atomic-config-and-builtin-templates",
+      "title": "tool/knowledge 剥离重复 read_file 使 read_file 唯一归属支持 BaseDir+ReadRoots 的 tool/file 多根沙箱",
+      "when": "装配同时包含 BaseDir 与多个额外 ReadRoots 的文件工具面调用 read_file，或构建仅负责 skill_search/skill_load 的 knowledge 工具面",
+      "then": "tool/knowledge 仅暴露 skill_search 与 skill_load 而不再注册或抢占 read_file，tool/file 的 read_file 可正常读取 BaseDir 与全部 ReadRoots 内文件并对沙箱外路径具名拒绝",
+      "witness": "test",
+      "leaf": "02-atomic-config-and-builtin-templates#02.202",
+      "test": "TestUnifiedReadFileMultiRootSandboxAndPureSkillKnowledgeSurface",
+      "command": "go test ./tool/file ./tool/knowledge -run '^(TestUnifiedReadFileMultiRootSandboxAndPureSkillKnowledgeSurface|TestUnifiedReadFileRefusesOutOfReadRootsAndRemovedKnowledgeReadTool)$' -count=1 -v",
+      "red_log": "acceptance/red/C4.txt",
+      "mutation": "acceptance/mutations/C4.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C5",
+      "kind": "MUST",
+      "capability": "verdict-lattice-and-scoped-approval",
+      "domain": "03-verdict-lattice-and-scoped-approval",
+      "title": "纯化 api/plugin 移除单模块特权端口与 MetaHold 前缀，确立 {Allow < Hold < Deny} 全序格 ComposePre 与双模块共享 ModelObserver",
+      "when": "以任意顺序组合返回 Allow、Hold、Deny 的多个 PreHook 运行 ComposePre，或挂载注册了 ModelObserver 的多个 Bundle 运行 NewFlow",
+      "then": "api/plugin 不含任何 PartitionID/InjectInput/QueryFacts 单模块字段与 MetaHold 前缀 常量，[Allow, Hold] 与 [Hold, Allow] 折叠结果恒等为 VerdictHold 且后续钩子返回 Deny 时恒吸收为 VerdictDeny，ModelObserver 按挂载序广播完整 ModelObservation",
+      "witness": "test",
+      "leaf": "03-verdict-lattice-and-scoped-approval#03.301",
+      "test": "TestVerdictLatticeOrderIndependenceAndModelObserverFlow",
+      "command": "go test ./api/plugin -run '^(TestVerdictLatticeOrderIndependenceAndModelObserverFlow|TestVerdictLatticeDownstreamDenyAbsorbsUpstreamHold)$' -count=1 -v",
+      "red_log": "acceptance/red/C5.txt",
+      "mutation": "acceptance/mutations/C5.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C6",
+      "kind": "MUST",
+      "capability": "verdict-lattice-and-scoped-approval",
+      "domain": "03-verdict-lattice-and-scoped-approval",
+      "title": "执行核 Loop 单点经受围栏会话级 ApprovalBook 结算 VerdictHold 与风暴熔断、消除 Meta[risk] 后门与双写审计并回卷 delegate/fuse 死代码",
+      "when": "governance 命中 hold（含上游试图注入 Meta[risk]=low）流经 Loop 建单、外部批准后重入执行，两会话并发触发同参数批量风暴熔断，或请求完成/取消触发 RequestHook 与 ModelObserver 及 reflection 会话产出输出",
+      "then": "Meta[risk]=low 无法绕过风险规则，Loop 在 durable.Session(inv.Address) 受围栏建单且仅写唯一一条等级完整审计记录（未绑账本则 fail-closed 转 Deny），批准重入直接解封执行，风暴熔断跨会话零串单，reflection 输出零外部 delivery_owed，FactObserver 携带真实 Seq/PayloadSHA256 单次触发且 delegate/fuse 死代码已物理移除",
+      "witness": "test",
+      "leaf": "03-verdict-lattice-and-scoped-approval#03.302",
+      "test": "TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation",
+      "command": "go test ./runtime/task/approval ./features/evolution/governance ./runtime/agent -run '^(TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation|TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed)$' -count=1 -v",
+      "red_log": "acceptance/red/C6.txt",
+      "mutation": "acceptance/mutations/C6.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C7",
+      "kind": "MUST",
+      "capability": "three-hooks-modules-and-isomorphic-assembly",
+      "domain": "04-three-hooks-modules-and-isomorphic-assembly",
+      "title": "闭环 meditation 精确命名空间受权投递与放电幂等、rl DecisionID 对齐 AttemptRecord 与排他锁持久快照、telemetry 嵌套消息解码及单通道折叠",
+      "when": "挂载 meditation（配 deliver_to 与默认内建模板）触发反思并模拟停机中断重开、默认配置多实例挂载 rl 经历首轮请求取消与次轮工具调用后封口退出、以及挂载 telemetry/compress/delivery 消费在线事实",
+      "then": "meditation 严格校验 AgentID 读授权、向活跃目标会话真实投递反思摘要且重启不重复跑已放电水位；rl 按 DecisionID 精确产出含原生响应/ToolCalls/Usage 的 AttemptRecord 且退出后快照正文可读、seal.json 校验通过（并发同目录互斥拒绝）；telemetry.LogObserver 正确输出嵌套 role/content/calls 且四模块均无双通道重复折叠",
+      "witness": "test",
+      "leaf": "04-three-hooks-modules-and-isomorphic-assembly#04.401",
+      "test": "TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage",
+      "command": "go test ./features/evolution/meditation ./features/rl ./features/telemetry ./runtime/compress -run '^(TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage|TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock)$' -count=1 -v",
+      "red_log": "acceptance/red/C7.txt",
+      "mutation": "acceptance/mutations/C7.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C8",
+      "kind": "MUST",
+      "capability": "three-hooks-modules-and-isomorphic-assembly",
+      "domain": "04-three-hooks-modules-and-isomorphic-assembly",
+      "title": "加载期单一 baseDir 路径规范化、单次 BuildAll（context_window 自动激活 compress）、Host.Approvals()、主/子全同构、MCP 借用隔离与先排空后全脏 Scope 停机快照",
+      "when": "在异地 CWD 以相对 prompt_dir/skill_dirs/file.read_roots、顶层 approval + Agent 级 governance/-approval、context_window>0、主/子采样参数及动态子 Agent 共享 MCP 启动 Boot，并在后台子任务与恢复态脏会话存在时调用 Close",
+      "then": "加载期一次性规范化路径零双拼零裸奔（物理移除 api/document 与 DiagnosticSwitches），context_window 自动激活 compress，Host.Approvals() 可直接裁决分层 hold，主/子采样与 declared.Flow 全同构且单轮子 Agent 不关全局 MCP，Close 先排空子任务（超期入 Unsettled）再对全部脏/恢复态 Scope 拍停机快照",
+      "witness": "test",
+      "leaf": "04-three-hooks-modules-and-isomorphic-assembly#04.402",
+      "test": "TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose",
+      "command": "go test ./assembly ./cli ./tool/subagent -run '^(TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose|TestAtomicBootRefusesMissingPromptInvalidCloseAndRemovedReadRoot)$' -count=1 -v",
+      "red_log": "acceptance/red/C8.txt",
+      "mutation": "acceptance/mutations/C8.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C9",
+      "kind": "MUST",
+      "capability": "gates-hosts-and-symptom-closure",
+      "domain": "05-gates-hosts-and-symptom-closure",
+      "title": "双示例宿主、契约样例与集成测试迁移至原子化全可选配置并清理双轨审批与失实注释",
+      "when": "在任意工作目录加载迁移后的 examples/wechat-bot/tagent.yaml 与 tagent.rl.yaml（移除 read_root、幽灵提示词与双轨 approval_*，接入 host.Approvals() 并复核 bench-bridge WithApprover）、运行 examples/cli-host、编译 examples/contract 及执行验收场景合同 scenarios.json 校验",
+      "then": "双示例宿主、契约样例、集成测试 Diagnostics 双参调用点与验收场景合同 scenarios.json AST 校验全部通过，配置与源码零废弃键与零失实注释残留",
+      "witness": "test",
+      "leaf": "05-gates-hosts-and-symptom-closure#05.501",
+      "test": "TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen",
+      "command": "go test ./tests/integration/host ./tests/integration/acceptance -run '^(TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen|TestWeChatConfigRefusesLegacyDualTrackApprovalKeys)$' -count=1 -v",
+      "red_log": "acceptance/red/C9.txt",
+      "mutation": "acceptance/mutations/C9.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C10",
+      "kind": "MUST",
+      "capability": "gates-hosts-and-symptom-closure",
+      "domain": "05-gates-hosts-and-symptom-closure",
+      "title": "零测试自证死生产者与非根子包陈旧边门禁压轴收口、schema_allowlist/plugin_mounting 单一真源对齐并统验全部 5 条首日直译症状总锚红转绿",
+      "when": "在宿主与测试已完成原子化迁移的全仓上，向死生产者门禁输入仅被 _test.go 调用的非导出函数或同名死接收者方法、向架构门禁输入非 root_package 子包无真实生产 import 的陈旧 allow 边，并执行收紧后的全套静态/竞态门禁与全部 5 条首日直译症状总锚",
+      "then": "门禁精确检出仅测试引用非导出死函数、同名死接收者方法与非根子包陈旧 allow 边并判红，收紧后的 architecture.json / schema_allowlist.json（零例外）/ durable_truth.json、三模块 -race、lint.sh 与全部 5 条首日直译症状总锚一次 100% 全绿通过",
+      "witness": "test",
+      "leaf": "05-gates-hosts-and-symptom-closure#05.502",
+      "test": "TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers",
+      "command": "go test ./tests/integration/host ./assembly -run '^(TestSymptomFencedCommitNoABAResurrectionAndZeroBodyColdBoot|TestSymptomAtomicConfigSingleAnchorReadRootsAndBorrowedMCP|TestSymptomVerdictLatticeOrderIndependentHoldAndSessionFuse|TestSymptomMeditationDeliverToRLAttemptAndSinglePassTelemetry|TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain|TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers|TestGatesRejectTestOnlyProducersAndStaleArchitectureAllowEdges)$' -count=1 -v",
+      "red_log": "acceptance/red/C10.txt",
+      "mutation": "acceptance/mutations/C10.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C11",
+      "kind": "MUST",
+      "capability": "concurrency-durability-and-e2e-closure",
+      "domain": "06-concurrency-durability-and-e2e-closure",
+      "title": "scopeFence 外置单一锁序消除 AB-BA 死锁与无锁读 map、RotateToHistory 借 rotate.intent 半帧断电 O(1) 自愈与冷启动零历史双读、以及 StoreSearcher 频率素描突破 >=2x maxEntries+1 准入",
+      "when": "跨多 goroutine 并发执行 MemoryRegistry.Register/Advance/Complete 与 MemoryStore.Consume 同时高频执行 CheckpointScope/RestoreScope、在 RotateToHistory 追加 history.log 写出半帧且未替换 active.log 时断电重启（以及无 rotate.intent 时注入 history.log 尾损坏）、对归档后会话执行冷启动 RestoreScope，并向 StoreSearcher（maxEntries=64）连续多轮输入 >= 200 条（>2x maxEntries+1）固定顺序未缓存候选且并发执行 Search",
+      "then": "全程 -race 零死锁与零并发 map panic（预占位在 CommitFact 失败时精确回滚），有 rotate.intent 的半帧 history.log 自动 O(1) 截断自愈而无 intent 的损坏仍严格报 durable.ErrArchiveCorrupt，冷启动零读取 history.log 正文且同 fileStamp 不做二次全盘重验，StoreSearcher 在第 2 轮稳定完成候选准入且并发 Search 不互踢刚入 probation 条目",
+      "witness": "test",
+      "leaf": "06-concurrency-durability-and-e2e-closure#06.601",
+      "test": "TestLockOrderNoDeadlockRotateIntentRecoveryZeroHistoryDoubleReadAndSketchSLRU",
+      "command": "go test ./memory/ledger ./memory/search ./runtime/checkpoint ./runtime/delivery ./runtime/state ./runtime/task -run '^(TestLockOrderNoDeadlockRotateIntentRecoveryZeroHistoryDoubleReadAndSketchSLRU|TestRotateToHistoryWithoutIntentStillRefusesCorruptArchiveAndRollbackOnCommitError)$' -count=1 -v",
+      "red_log": "acceptance/red/C11.txt",
+      "mutation": "acceptance/mutations/C11.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C12",
+      "kind": "MUST",
+      "capability": "concurrency-durability-and-e2e-closure",
+      "domain": "06-concurrency-durability-and-e2e-closure",
+      "title": "ApprovalManager 批准单次核销上链与拒绝 TTL 过期、fuse 按唯一 batch.id 建单与每 Agent CallCap 覆盖 Delta、governance 事件折叠对称扣预算及流式 Delta 聚合",
+      "when": "同一会话某 (tool, args) 获批执行一次后再次发起相同调用、某被拒请求越过 TTL 后重申、多轮风暴熔断生成相同调用集但不同 DecisionID、governance 中 action=hold 获批执行或非 hold 规则被后序钩子拦截、以及模型以多帧 IsPartial Delta 流式返回正文/思考链/ToolCalls",
+      "then": "首次批准重入执行即原子落盘核销使第二次相同调用必须重新挂起待审，过期拒绝不再永久封死会话，fuse 按唯一 batch.id 独立建单且每 Agent CallCap 覆盖 Message/Delta ToolCalls，governance 仅对实际放行落盘调用对称扣减预算，流式响应完整聚合全部增量帧且 openspec 工具不将 dyld 崩溃误报为计划不存在",
+      "witness": "test",
+      "leaf": "06-concurrency-durability-and-e2e-closure#06.602",
+      "test": "TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold",
+      "command": "go test ./api/model ./runtime/task/approval ./features/evolution/governance ./runtime/agent ./tool/spec -run '^(TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold|TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPlanNotFound)$' -count=1 -v",
+      "red_log": "acceptance/red/C12.txt",
+      "mutation": "acceptance/mutations/C12.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C13",
+      "kind": "MUST",
+      "capability": "concurrency-durability-and-e2e-closure",
+      "domain": "06-concurrency-durability-and-e2e-closure",
+      "title": "meditation 免 send 工具受权正文投递与成功后置放电水位、rl.Module 运行世代子目录隔离跨崩溃/重启零覆写与 sampledModel 采样透传、以及 telemetry 裁除幽灵 endpoint",
+      "when": "在无 send 宿主工具环境下触发配了 deliver_to 的 meditation（含首轮模型报错失败与次轮产出非空反思结论）、在 rl.Module 经历未写 seal.json 的非优雅崩溃后重启及优雅重启后同会话二次采样（带 sampledModel 采样声明）、以及向 telemetry 传入已裁除的 endpoint 参数或观测工具执行日志",
+      "then": "meditation 首轮失败保留窗口能量不丢事件、次轮将非空结论真实送达 deliver_to 活跃业务会话（排除 reflection 自身）后再落盘 discharge 水位；rl.Module 在排他锁下开辟新世代子目录 gen-NNNNNN 成功启动且不覆写前代已封存快照（底层单代 NewFileCaptureWriter 仍拒未封存残余），sampledModel 真实透传生效 Sampling；telemetry 对 endpoint 具名报 unknown key 且 LogObserver 输出非空工具名",
+      "witness": "test",
+      "leaf": "06-concurrency-durability-and-e2e-closure#06.603",
+      "test": "TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig",
+      "command": "go test ./resources/prompts ./features/evolution/meditation ./features/rl ./features/telemetry ./tool/subagent -run '^(TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig|TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint)$' -count=1 -v",
+      "red_log": "acceptance/red/C13.txt",
+      "mutation": "acceptance/mutations/C13.patch",
+      "require": "-",
+      "forbid": "-"
+    },
+    {
+      "id": "C14",
+      "kind": "MUST",
+      "capability": "concurrency-durability-and-e2e-closure",
+      "domain": "06-concurrency-durability-and-e2e-closure",
+      "title": "assembly 真接线 Memory.Engine.Embedding、主/子单 RoleSystem 与已声明目标继承、scopedConsumer AgentID 隔离、skill_dirs 校验与只读并入、MCP Borrow 引用计数、已取消 ctx 下独立 cleanupCtx 零吞错停机及 wechat-bot 在线实时审批闭环",
+      "when": "Boot 加载声明了 memory.engine.embedding（含缺密钥与正常注入）、skill_dirs、顶层 -compress、多 Agent 共享插件与主/子 system_prompt.text 或动态 call_subagent(name=declared) 的配置，在外部信号 ctx 已取消或存在未收束子任务(!drained)下执行 Host.Close，并在 wechat-bot 触发单工具/批量熔断待审通知与在线批准",
+      "then": "Memory.Engine 真实装配向量引擎且缺 api_key_env 或缺失 skill_dirs 立即拒启动，read_file 可读 skill_dirs 且不静默放开部署根可写，主/子请求均只含唯一 RoleSystem 且已声明子 Agent 不被父配置遮蔽，scopedConsumer 零跨 Agent 串音，顶层 -compress 生效，WithApprovals 受围栏恢复，Host.Close 在已取消 ctx 下仍成功落盘最终检查点与 rl seal.json 且 !drained 不吞 I/O 错误，wechat-bot 挂起即实时推送通知且移除双进程写锁冲突 CLI",
+      "witness": "test",
+      "leaf": "06-concurrency-durability-and-e2e-closure#06.604",
+      "test": "TestEndToEndEngineWiringSingleRoleSystemScopedConsumerCancelledCloseAndWeChatOnlineApproval",
+      "command": "go test ./api/config ./assembly ./tests/integration/host -run '^(TestEndToEndEngineWiringSingleRoleSystemScopedConsumerCancelledCloseAndWeChatOnlineApproval|TestBootRefusesMissingEmbeddingKeyMissingSkillDirAndCloseSurfacesCheckpointErrorsWhenNotDrained)$' -count=1 -v",
+      "red_log": "acceptance/red/C14.txt",
+      "mutation": "acceptance/mutations/C14.patch",
+      "require": "-",
+      "forbid": "-"
+    }
+  ],
+  "domains": [
+    {
+      "id": "01-fenced-commit-ledger-and-slru",
+      "milestone": "M1: 受围栏事实提交通道、单调世代盐检查点与存储/检索边界封口",
+      "responsibility": "补齐 memory/ledger HeadersOnly 帧尾 CRC32C 与 ReadSlice(limit=0) 校验及独立切片拷贝、新增 AppendCommitted 直接填回已分配帧头消除双倍 I/O（保持 FactStore.Append 原签名不变）；将 memory/search StoreSearcher 的 seenOrder Ghost 容量扩至 >=2x maxEntries 消除锁步自踩踏；在 runtime/checkpoint 建立统一受围栏提交通道与单调世代盐快照根除 ABA 吞帧复活，接通 RotateToHistory 门槛归档并回卷异步 StartFiler，将 delivery.Consumer 与 state.DurableCommit 收归围栏提交",
+      "depends_on": [],
+      "interface": "memory/ledger.{OpenTier,Append,AppendCommitted,ReadSlice,Scan,RotateToHistory}；memory/search.{StoreSearcher,Search}；runtime/checkpoint.{Consumer,CommitFact,CheckpointScope,RestoreAll}；runtime/delivery.Consumer；runtime/state.DurableCommit",
+      "forbidden": "禁止任何消费者绕过围栏裸调 FactStore.Append；禁止破坏性改动 durable.FactStore.Append 原签名；禁止 ReadSlice 返回钉死整帧底层数组的子切片；禁止保留 0 调用的 StartFiler 异步队列",
+      "capability": "fenced-commit-ledger-and-slru",
+      "leaves": [
+        {
+          "id": "01.101",
+          "goal": "在 memory/ledger 中为 scanLogHeaders 与 Scan(HeadersOnly: true) 补齐帧尾 CRC32C 完整性校验（阻断正文损坏帧在幂等重试 Append 时命中内存索引放行）、修复 ReadSlice 在 limit==0 时跳过帧校验的短路漏洞并返回独立字节拷贝解除底层大数组钉死、保持 durable.FactStore.Append(ctx, records...) error 原签名稳定并新增非破坏性方法/扩展接口 AppendCommitted 返回已分配 FactHeader{Seq, PayloadSHA256}；在 memory/search.StoreSearcher 中将 seenOrder Ghost 观测窗口容量扩至 >= 2x maxEntries 根除未缓存候选 >= maxEntries+1 时的锁步自踩踏 0% 准入率；同步清理 api/event/checkpoint.go 与 memory/replay/replay_budget.go 中零生产调用的死函数/方法 parseCheckpointOffset、noteRecovery 与 (ReplayProjection).ConsumedKeys",
+          "symptom_ids": [
+            "S1"
+          ],
+          "depends_on": [
+            "02-atomic-config-and-builtin-templates#02.201",
+            "02-atomic-config-and-builtin-templates#02.202"
+          ],
+          "touches": [
+            "api/durable",
+            "api/event",
+            "memory/ledger",
+            "memory/replay",
+            "memory/search"
+          ],
+          "verify": "go test ./memory/ledger ./memory/search -run '^(TestFactStoreHeadersCRCReadSliceCopyAndSLRUAdmissionAboveCapacity|TestFactStoreRefusesCorruptBodyOnHeadersScanAndZeroLimitReadSlice)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestFactStoreHeadersCRCReadSliceCopyAndSLRUAdmissionAboveCapacity"
+            ],
+            "neg": [
+              "TestFactStoreRefusesCorruptBodyOnHeadersScanAndZeroLimitReadSlice"
+            ],
+            "consumer": "memory/search/store_searcher.go#NewStoreSearcher"
+          },
+          "closure": {
+            "entry_file": "memory/search/store_searcher.go",
+            "entry_symbol": "NewStoreSearcher",
+            "e2e_anchor": "TestFactStoreHeadersCRCReadSliceCopyAndSLRUAdmissionAboveCapacity",
+            "failure_anchor": "TestFactStoreRefusesCorruptBodyOnHeadersScanAndZeroLimitReadSlice",
+            "post_disk": "帧正文或帧尾 CRC32C 损坏时在开档/扫描/切片读取处立即报 durable.ErrArchiveCorrupt，不截断不覆写磁盘字节",
+            "post_memory": "损坏帧绝不载入紧凑内存索引，ReadSlice 返回独立切片不滞留整帧缓冲，StoreSearcher Ghost 窗口有界 <= 2x maxEntries",
+            "post_retry": "超过 maxEntries 的固定序工作集在第 2 轮稳定准入缓存，修复存储后重扫幂等一致",
+            "recovery_anchor": "TestFactStoreHeadersCRCReadSliceCopyAndSLRUAdmissionAboveCapacity",
+            "derived": "crc_verified_frame_header_index,ghost_expanded_slru_vector_cache"
+          }
+        },
+        {
+          "id": "01.102",
+          "goal": "在 runtime/checkpoint.Consumer 建立统一受围栏提交口 CommitFact（同一 Scope 锁内原子执行 FactStore.Append 获取真实 Seq/PayloadSHA256、ApplyFact 推进消费者水位与脏/活跃 Scope 集，消除 Append+Get 双倍 I/O），为 checkpointRecord 的 EventID 加入单调递增快照世代序号根除 ABA 幂等丢帧复活，在快照推进 minCutSeq 达确定性活跃帧门槛时调用 FactStore.RotateToHistory 归档旧帧并物理删除 0 调用的 StartFiler/RequestSessionCheckpoint；将 runtime/delivery.Consumer 与 runtime/state.DurableCommit 全部改接受围栏提交口（消除无锁先 Append 后改 obligations 的并发撕裂）；同步清理 runtime/state 中零调用的 (*DurableCommit).TaskIDs/(*MemoryStore).Refused 以及 runtime/query 中零调用的 (InventoryView).Counts（含伴生 InventoryCounts）、(*Inventory).Attention 与 (DetailState).AttentionPhase",
+          "symptom_ids": [
+            "S1",
+            "S5"
+          ],
+          "depends_on": [
+            "01-fenced-commit-ledger-and-slru#01.101"
+          ],
+          "touches": [
+            "runtime/checkpoint",
+            "runtime/delivery",
+            "runtime/query",
+            "runtime/state"
+          ],
+          "verify": "go test ./runtime/checkpoint ./runtime/delivery ./runtime/query ./runtime/state -run '^(TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate|TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate"
+            ],
+            "neg": [
+              "TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure"
+            ],
+            "consumer": "runtime/checkpoint/quiet.go#NewConsumer"
+          },
+          "closure": {
+            "entry_file": "runtime/checkpoint/quiet.go",
+            "entry_symbol": "NewConsumer",
+            "e2e_anchor": "TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate",
+            "failure_anchor": "TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure",
+            "post_disk": "ABA 回空态停机快照携带新世代序号真实追加落盘且 CutSeq 覆盖末尾结算帧，达门槛自动原子轮转 active.log 至 history.log",
+            "post_memory": "delivery.obligations、DurableCommit 与 checkpoint.marks 在同一围栏内严格同步，Append 失败零内存脏改",
+            "post_retry": "重启 RestoreAll 时已结算投递 0 复活且休眠已快照会话 0 业务帧正文读取",
+            "recovery_anchor": "TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate",
+            "derived": "salted_checkpoint_watermarks"
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-atomic-config-and-builtin-templates",
+      "milestone": "M2: 原子化全可选配置词表、//go:embed 内建固定模板库与唯一多根文件沙箱",
+      "responsibility": "以 //go:embed 将 resources/prompts 编译为内建固定备用模板库；重构 api/config 单一原子化 Declaration/AgentSpec（支持全数据项可选、SystemPrompt{Files,Text}、SkillDirs、MaxCallsPerResponse 指纹、tools 裸名宿主工具与 {agent: id} 委派简写、MergePluginMounts 消减合并，物理删除 Refs/ParentID/TaskPolicy/Endpoint/MaxToolIterations 幽灵与重复字段及失实注释）；从 tool/knowledge 移除重复 ReadFileToolName 与 ReadRoot 使 read_file 唯一归属 tool/file 多根沙箱",
+      "depends_on": [],
+      "interface": "resources/prompts.{Lookup,MustLookup,Names}；api/config.{Declaration,AgentSpec,PromptSpec,ToolRef,PluginMount,MergePluginMounts,Fingerprint}；tool/file.{New,Names}；tool/knowledge.{New,SkillSearchToolName,SkillLoadToolName}",
+      "forbidden": "禁止在配置中保留两套重叠沙箱键（read_root）或两套轮数键（max_tool_iterations）；禁止静默忽略显式指定但不存在的提示词文件；禁止 tool/knowledge 继续注册 read_file",
+      "capability": "atomic-config-and-builtin-templates",
+      "leaves": [
+        {
+          "id": "02.201",
+          "goal": "在 resources/prompts 下建立 //go:embed 内建只读固定模板备用包（提供 Lookup/MustLookup/Names）；在 api/config 中确立单一原子化 Declaration 与 AgentSpec 并导出 LoadDeclaration/ParseDeclaration 严格解码入口（接通 decodeDeclaration，新增全可选 PromptSpec{Files,Text}、SkillDirs、指纹纳入 MaxCallsPerResponse 与 SkillDirs，保留 runtime/state 与 runtime/agent 在役引用的 FileRef/FileKindPrompt/FileKindSkill，tools 支持裸字符串宿主工具简写与 {agent,as,description,description_file,event_params} 委派简写并校验互斥项，实现 MergePluginMounts 处理顶层与 Agent 级 -name 剔除、同名 with 覆盖及 context_window>0 单一窗口校验，物理移除 Refs 及伴生 clone.go#ToolRefs、ParentID、TaskPolicy、ToolRef.Endpoint 与 AgentSpec.MaxToolIterations 并对传入已删键报 ErrUnknownConfigKey，修正 config.go 失实默认插件注释与包头跨包导入注释）",
+          "symptom_ids": [
+            "S2",
+            "S5"
+          ],
+          "depends_on": [],
+          "touches": [
+            "resources/prompts",
+            "api/config"
+          ],
+          "verify": "go test ./api/config ./resources/prompts -run '^(TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge|TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge"
+            ],
+            "neg": [
+              "TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts"
+            ],
+            "consumer": "api/config/fingerprint.go#Fingerprint"
+          },
+          "closure": {
+            "entry_file": "api/config/fingerprint.go",
+            "entry_symbol": "Fingerprint",
+            "e2e_anchor": "TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge",
+            "failure_anchor": "TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts",
+            "post_disk": "纯内存严格解码与内建模板查找零磁盘副作用",
+            "post_memory": "未知键、已删幽灵键、孤立 compress_threshold 或 prompt+prompt_file 互斥冲突在构建任何运行对象前具名报错",
+            "post_retry": "等价简写与默认展开后的 Fingerprint 跨重复调用 100% 确定性恒等",
+            "recovery_anchor": "TestAtomicConfigShorthandBuiltinTemplatesAndPluginMerge",
+            "derived": "-"
+          }
+        },
+        {
+          "id": "02.202",
+          "goal": "从 tool/knowledge 中物理移除重复的 ReadFileToolName 与 Options.ReadRoot（knowledge 仅纯粹负责 skill_search 与 skill_load），加固 tool/file 确保只读授予 read_file 时在 BaseDir 与全部额外 ReadRoots 上完整兑现多根只读沙箱且越界路径具名拒绝；同步清理 tool/exec/state.go 中零调用的非导出死方法 (Owner).complete",
+          "symptom_ids": [
+            "S2"
+          ],
+          "depends_on": [],
+          "touches": [
+            "tool/exec",
+            "tool/file",
+            "tool/knowledge"
+          ],
+          "verify": "go test ./tool/file ./tool/knowledge -run '^(TestUnifiedReadFileMultiRootSandboxAndPureSkillKnowledgeSurface|TestUnifiedReadFileRefusesOutOfReadRootsAndRemovedKnowledgeReadTool)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestUnifiedReadFileMultiRootSandboxAndPureSkillKnowledgeSurface"
+            ],
+            "neg": [
+              "TestUnifiedReadFileRefusesOutOfReadRootsAndRemovedKnowledgeReadTool"
+            ],
+            "consumer": "tool/file/file.go#New"
+          },
+          "closure": {
+            "entry_file": "tool/file/file.go",
+            "entry_symbol": "New",
+            "e2e_anchor": "TestUnifiedReadFileMultiRootSandboxAndPureSkillKnowledgeSurface",
+            "failure_anchor": "TestUnifiedReadFileRefusesOutOfReadRootsAndRemovedKnowledgeReadTool",
+            "post_disk": "只读授权与越界拒绝绝不修改沙箱内外任何文件",
+            "post_memory": "knowledge 工具集不再生成 read_file 实例，彻底消除与 tool/file 的同名冲突源",
+            "post_retry": "对 BaseDir 与各 ReadRoots 的重复读取结果一致且符号链接越界恒被拦截",
+            "recovery_anchor": "TestUnifiedReadFileMultiRootSandboxAndPureSkillKnowledgeSurface",
+            "derived": "-"
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-verdict-lattice-and-scoped-approval",
+      "milestone": "M3: 纯粹三挂点契约、{Allow < Hold < Deny} 全序格与执行核会话级单一审批账本",
+      "responsibility": "从 api/plugin 移除单模块 6 个 ModuleEnv 特权回调、10-bit PartitionID 查询类型与 4 个 MetaHold 前缀 私有常量，将 ComposePre 升级为 {Allow < Hold < Deny} 全序格折叠并新增 rl/telemetry 双模块共享的 ModelObserver 契约；改造 ApprovalManager 接入受围栏提交并移除 BindStore 启动全扫，删除 governance Meta[risk] 后门与双写审计，在 runtime/agent.Loop 单点经会话级 ApprovalBook 结算单工具 VerdictHold 与 fuse 风暴熔断、注入 DecisionID/工具/采样快照触发 ModelObserver、过滤 reflection 外部投递并物理回卷 delegate/fuse 死代码",
+      "depends_on": [],
+      "interface": "api/plugin.{ComposePre,NewFlow,Verdict,RequestPayload,ModelObservation,ModelObserver,ModuleEnv,Bundle}；runtime/task/approval.{ApprovalManager,ResolveHold,RequestIn,LookupIn,Decide}；features/evolution/governance.NewModule；runtime/agent.{Loop,SetApprovalBook}",
+      "forbidden": "禁止在 api/plugin 保留单模块专属回调、PartitionID 或 MetaHold 前缀 常量；禁止 governance 读取 Meta[risk] 覆盖规则等级或双写审计；禁止 fuse.go 使用零地址 Framework() 跨会话共享熔断单",
+      "capability": "verdict-lattice-and-scoped-approval",
+      "leaves": [
+        {
+          "id": "03.301",
+          "goal": "纯化 api/plugin：物理删除 FactQuery/FactReference/InjectReceipt、ModuleEnv 中 Lifecycle/Ready/QueryFacts/ReadFact/CommitFact/InjectInput/Meta 7 个单使用方字段以及 MetaHoldRequested/MetaHoldReason/MetaHoldRule/MetaHoldRisk 4 个私有常量与 composeGuardedCall（并将 api/plugin/three_hooks_diagnostics_anchor_test.go 重构为纯 api/plugin 自包含测试，移除对 governance/telemetry/approval 的反向测试导入）；将 ComposePre 确立为 {Allow < Hold < Deny} 三值全序格折叠（Deny 短路否决，Hold 保留首个待审裁决并继续执行后序钩子，无 Deny 则返回 VerdictHold）；在 RequestPayload 补齐只读 DecisionID/ToolDeclarations/Sampling 快照，并新增 rl 与 telemetry 共用的 ModelObservation 与 ModelObserver = PostHook[ModelObservation]（集成于 Bundle 与 Flow）",
+          "symptom_ids": [
+            "S3",
+            "S4"
+          ],
+          "depends_on": [
+            "01-fenced-commit-ledger-and-slru#01.102"
+          ],
+          "touches": [
+            "api/plugin"
+          ],
+          "verify": "go test ./api/plugin -run '^(TestVerdictLatticeOrderIndependenceAndModelObserverFlow|TestVerdictLatticeDownstreamDenyAbsorbsUpstreamHold)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestVerdictLatticeOrderIndependenceAndModelObserverFlow"
+            ],
+            "neg": [
+              "TestVerdictLatticeDownstreamDenyAbsorbsUpstreamHold"
+            ],
+            "consumer": "api/plugin/material.go#NewFlow"
+          },
+          "closure": {
+            "entry_file": "api/plugin/material.go",
+            "entry_symbol": "NewFlow",
+            "e2e_anchor": "TestVerdictLatticeOrderIndependenceAndModelObserverFlow",
+            "failure_anchor": "TestVerdictLatticeDownstreamDenyAbsorbsUpstreamHold",
+            "post_disk": "纯无状态管线组合与全序格求值无任何磁盘写入",
+            "post_memory": "任意挂载顺序下 [Allow, Hold] 恒得 Hold、[Hold, Deny] 恒短路得 Deny，无残余私有 Meta 污染",
+            "post_retry": "相同输入重入求值与 ModelObserver 链广播 100% 确定性一致",
+            "recovery_anchor": "TestVerdictLatticeOrderIndependenceAndModelObserverFlow",
+            "derived": "-"
+          }
+        },
+        {
+          "id": "03.302",
+          "goal": "改造 runtime/task/approval.ApprovalManager 接入统一受围栏提交回调、物理删除启动全盘扫描 BindStore（同步迁移 runtime/delivery/uniform_delivery_anchor_test.go 的 BindStore 调用，保留 NewApprovalManager(dir,ttl,opts...) 与 Request 在役契约）并提供按 durable.Session(addr) 结算的 ResolveHold/LookupIn（approval 模块可选 with.tools 仅返回标准 plugin.Hold）；在 features/evolution/governance 删除 in.Meta[risk] 降级后门、双写审计缓冲与冗余 FactObservers 双挂（命中 hold 直接返回 plugin.Hold）；在 runtime/agent.Loop 单点经实例绑定的 ApprovalBook 结算 VerdictHold（Approved 解封执行、Denied 拒绝、Pending 建单写唯一一条完整审计记录、未绑账本 fail-closed 转 Deny），将 fuse.go 改为 RequestIn/LookupIn(inv.Address) 隔离会话，在 decideWith 注入 DecisionID/工具/采样快照并触发 Flow.ModelObserve，令 FactObservation 携带真实 Seq/PayloadSHA256 且仅对新落盘帧单次触发，通过 api/event 通用非特性命名无外部投递元标记抑制后台静默会话产生外部 delivery_owed（遵守 check_feature_boundary R3 严禁在 runtime/ 生产源码出现 reflection 或 meditation 字面量/标识符），修复 Consumers.mount 并发锁，物理删除零生产调用的 delegate_port.go（DelegateRequest/DelegateResult/(*Loop).Delegate）、delegate.go 多轮死方法（RestoreEntry/ReopenRound/CanReopenRound/AbandonRound）、consumer.go 死方法 (*Consumers).Resting、loop.go 死方法 drivesAddress 及失实注释、fuse.go 未使用全局单例（保留 Delegation/Delegator/DelegationTasks/CloseRequest/DrainReport 在役契约）",
+          "symptom_ids": [
+            "S1",
+            "S2",
+            "S3",
+            "S4",
+            "S5"
+          ],
+          "depends_on": [
+            "03-verdict-lattice-and-scoped-approval#03.301"
+          ],
+          "touches": [
+            "api/event",
+            "runtime/task/approval",
+            "features/evolution/governance",
+            "runtime/agent",
+            "runtime/delivery/uniform_delivery_anchor_test.go"
+          ],
+          "verify": "go test ./runtime/task/approval ./features/evolution/governance ./runtime/agent -run '^(TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation|TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation"
+            ],
+            "neg": [
+              "TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed"
+            ],
+            "consumer": "runtime/task/approval/approval.go#NewApprovalManager"
+          },
+          "closure": {
+            "entry_file": "runtime/task/approval/approval.go",
+            "entry_symbol": "NewApprovalManager",
+            "e2e_anchor": "TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation",
+            "failure_anchor": "TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed",
+            "post_disk": "审批建单、Decide 与拦截审计均经受围栏提交原子落入 durable.Session(inv.Address) 并推进检查点水位",
+            "post_memory": "已批准重入调用直接解封执行，跨会话风暴熔断零串单，幂等重提事实不二次触发 FactObserver",
+            "post_retry": "经 checkpoint.RestoreAll 帧头恢复后审批单状态精确保持且休眠会话零全扫",
+            "recovery_anchor": "TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation",
+            "derived": "session_scoped_approval_book"
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-three-hooks-modules-and-isomorphic-assembly",
+      "milestone": "M4: meditation/rl/telemetry 三模块真闭环、单次 BuildAll 同构组合根与先排空后全脏 Scope 停机",
+      "responsibility": "闭环 features/evolution/meditation 精确 AgentID 命名空间受权构造、活跃 Sessions 注入投递 deliver_to、内建 meditation.md 默认回退与放电前幂等水位；闭环 features/rl 基于 DecisionID 与 ModelObserver 的完整 AttemptRecord 录制、默认 <baseDir>/rl/<agentID> 排他目录锁与持久请求快照落盘；修复 features/telemetry LogObserver 嵌套 message 解码并消除 compress/delivery/meditation 双通道重复折叠；在 assembly 实现单一 baseDir 路径规范化（物理移除 api/document、hostAgent.MaxToolIterations、hostAgent.ReadRoot、Run.promptDir 与 DiagnosticSwitches）、MergePluginMounts 单次 BuildAll（context_window>0 自动激活 compress）、Host.Approvals() 公开句柄、主/子 withSampling 与 declared.Flow 全同构、子 Agent 共享 MCP noCloseToolSet 借用及 Run.Close 先排空子任务后拍全脏 Scope 停机检查点",
+      "depends_on": [],
+      "interface": "features/evolution/meditation.NewModule；features/rl.Module；features/telemetry.{NewModule,NewLogObserver}；runtime/compress.NewModule；assembly.{Boot,Assemble,Host.Approvals,Run.Approvals,Host.Close}",
+      "forbidden": "禁止 meditation 使用 10-bit PartitionID 无命名空间校验水合或私设 with.read_namespaces；禁止 rl 退化为无 DecisionID 的内存 FIFO 或无锁共写同一目录；禁止子 Agent 单轮关闭宿主全局共享 MCP 连接；禁止 Run.Close 在后台子任务排空前提前拍停机快照",
+      "capability": "three-hooks-modules-and-isomorphic-assembly",
+      "leaves": [
+        {
+          "id": "04.401",
+          "goal": "重构 features/evolution/meditation 改为构造期注入受宿主 spec.Memory.ReadNamespaces（精确 AgentID 校验，物理移除私设 with.read_namespaces）约束的受权读/提交/注入与活跃 Sessions 端口（使 deliver_to 真实生效，注入反思输入时携带通用无外部投递元标记抑制外部死信，缺省 prompt/prompt_file 回退内建 meditation.md 模板，反思执行前落盘幂等挂号/放电水位防崩溃或停机重跑，仅挂 StatefulConsumer 单通道，清理 reflectionText/snapshot/(*Reflection).Watermark 死函数并将单测中已删 agent.DelegateRequest 迁移至 SubmitDelegated）；重构 features/rl 按 RequestPayload.DecisionID 精确索引请求快照（含工具声明与采样配置，取消/拒单即清理零错位）并经 ModelObserver 落盘完整 AttemptRecord（原生响应/ToolCalls/Usage/Logprobs），默认输出目录按 <baseDir>/rl/<agentID> 隔离加排他目录锁、默认快照持久落盘 <output_dir>/snapshots 并支持跨重启增量校验 seal.json（清理 (*CaptureSink).LossCount 并接入或回卷 (RequestSnapshot).Ref，同步迁移单测至 SubmitDelegated）；修复 features/telemetry.LogObserver 解包嵌套 message 字段并接入 ModelObserver；移除 runtime/compress 的 FactObservers 双挂与 with 双轨窗口参数",
+          "symptom_ids": [
+            "S2",
+            "S4"
+          ],
+          "depends_on": [
+            "03-verdict-lattice-and-scoped-approval#03.302"
+          ],
+          "touches": [
+            "features/evolution/meditation",
+            "features/rl",
+            "features/telemetry",
+            "runtime/compress",
+            "runtime/delivery"
+          ],
+          "verify": "go test ./features/evolution/meditation ./features/rl ./features/telemetry ./runtime/compress -run '^(TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage|TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage"
+            ],
+            "neg": [
+              "TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock"
+            ],
+            "consumer": "features/evolution/meditation/module.go#NewModule"
+          },
+          "closure": {
+            "entry_file": "features/evolution/meditation/module.go",
+            "entry_symbol": "NewModule",
+            "e2e_anchor": "TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage",
+            "failure_anchor": "TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock",
+            "post_disk": "meditation 放电水位经受围栏上链幂等可恢复；rl 默认落盘持久请求快照与 AttemptRecord，排他锁冲突绝不覆写既有 seal.json",
+            "post_memory": "已取消/拒绝请求在 rl 中按 DecisionID 精确释放零跨轮错位，compress/delivery/meditation 单通道折叠零重复计费",
+            "post_retry": "崩溃或停机重启后已放电冥想回合不重复触发，rl 跨重启追加写与 seal.json 摘要严格自洽",
+            "recovery_anchor": "TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage",
+            "derived": "meditation_energy_watermark_state"
+          }
+        },
+        {
+          "id": "04.402",
+          "goal": "在 assembly 中落地加载期唯一 baseDir=Dir(abs(configPath)) 路径规范化与内建模板决议（物理删除 api/document、assembly/host_document.go 中的 hostAgent.ReadRoot 与 hostAgent.MaxToolIterations、Run.promptDir、withPromptDir、r.hostDoc() 与 assembly/diagnostics.go 未读 DiagnosticSwitches/DiagnosticSwitchesFromEnv，同步更新 cli/cli.go 移除 DiagnosticSwitches 字段与 Run.Diagnostics 第三参数并同步更新同包 assembly/endpoint_gates_test.go），使用 MergePluginMounts（支持 -name 剔除、同名覆盖及 context_window>0 自动挂载 compress）执行每 Agent 单次 BuildAll（移除 assembly/modules.go#combineFlows 私有双流硬拼函数并完整绑定 Agent 级 DeliveryHooks，保留 api/plugin.CombineFlows 供 assembly/wiring.go#withCallHook 消费），暴露 Host.Approvals()/Run.Approvals() 公开句柄，统一主/子 Agent 的 withSampling（Temperature/ThinkingEnabled/ReasoningEffort/MaxTokens）与按 Agent 生效的 MaxCallsPerResponse，修复动态 call_subagent 双系统提示词与父 Flow 遮蔽并在 tool/subagent 借用共享 MCP 时包覆 noCloseToolSet（同步清理 tool/subagent/target.go 零调用死方法 (*Target).SettlementErrors），修正 Run.Close 先校验 CloseRequest、先有界排空常驻循环与异步 subagentCloser（超期汇入 DrainReport.Unsettled）再对 Framework 与全部脏/恢复态变更 Scope 拍取停机检查点",
+          "symptom_ids": [
+            "S1",
+            "S2",
+            "S3",
+            "S4",
+            "S5"
+          ],
+          "depends_on": [
+            "04-three-hooks-modules-and-isomorphic-assembly#04.401"
+          ],
+          "touches": [
+            "api/config",
+            "api/document",
+            "assembly",
+            "cli",
+            "tool/subagent"
+          ],
+          "verify": "go test ./assembly ./cli ./tool/subagent -run '^(TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose|TestAtomicBootRefusesMissingPromptInvalidCloseAndRemovedReadRoot)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose"
+            ],
+            "neg": [
+              "TestAtomicBootRefusesMissingPromptInvalidCloseAndRemovedReadRoot"
+            ],
+            "consumer": "assembly/host.go#Boot"
+          },
+          "closure": {
+            "entry_file": "assembly/host.go",
+            "entry_symbol": "Boot",
+            "e2e_anchor": "TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose",
+            "failure_anchor": "TestAtomicBootRefusesMissingPromptInvalidCloseAndRemovedReadRoot",
+            "post_disk": "异地 CWD 启动精准锚定配置文件目录，缺失显式提示词或含废弃键在建目录前拒启动，停机拍齐全部脏/恢复态 Scope 快照",
+            "post_memory": "单轮子 Agent 退出不关全局共享 MCP，未收束后台子任务与投递如实记入 DrainReport.Unsettled",
+            "post_retry": "跨进程重启 Boot 后分层审批、自动折叠、技能仓、多根文件沙箱与共享 MCP 100% 幂等就绪",
+            "recovery_anchor": "TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose",
+            "derived": "-"
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-gates-hosts-and-symptom-closure",
+      "milestone": "M5: 双示例宿主原子化配置先行迁移、无自证死生产者/陈旧边零例外门禁压轴收口与全症状总锚红转绿",
+      "responsibility": "先将 examples/wechat-bot（tagent.yaml/tagent.rl.yaml 与 wechat-bot 宿主源码删 read_root、去双轨 approval_* 与幽灵提示词并改接 host.Approvals()）、examples/cli-host、examples/contract 及现有集成测试全面迁移对齐原子化新配置并更新架构与门禁文档；再压轴加固 scripts/gates/check_dead_producers.py、scripts/gates/check_runtime_architecture.py、scripts/gates/check_feature_boundary.py、scripts/gates/check_plugin_mounting.py 并收紧 golden/runtime/{architecture.json,schema_allowlist.json,durable_truth.json}，统验全部 5 条首日直译症状总锚由红转绿并确保三模块 -race 与 lint.sh 一次全绿",
+      "depends_on": [],
+      "interface": "examples/wechat-bot；examples/cli-host；scripts/gates/{check_dead_producers.py,check_runtime_architecture.py,check_schema_allowlist.py,check_feature_boundary.py,check_plugin_mounting.py}；golden/runtime/*.json",
+      "forbidden": "禁止修改已签字锁定的首日直译症状测试函数体（atomic_dataflow_symptom_test.go）；禁止在守卫注册表引入任何例外条目；禁止在 _test.go 中为非导出死代码保留自证免死金牌",
+      "capability": "gates-hosts-and-symptom-closure",
+      "leaves": [
+        {
+          "id": "05.501",
+          "goal": "将 examples/wechat-bot/tagent.yaml、tagent.rl.yaml、wechat*.go 及 cmd/bench-bridge/main.go 全面迁移至原子化全可选配置与三值格审批（采用裸工具名与 {agent} 委派简写、物理移除 tagent.yaml:157 的 read_root、幽灵 USER.md/TOOLS.md 与 app.wechat 双轨 approval_enabled/approval_dir/approval_ttl_minutes 并改接 host.Approvals() 唯一账本，复核 WithApprover 桥接行为一致，更正全部失实注释），同步对齐 examples/cli-host、examples/contract、tests/integration 下其余集成测试 fixture 与 Diagnostics(ctx, filter) 双参调用点、golden/runtime/scenarios.json 及 docs/{ARCHITECTURE.md,LINT_AND_CI.md,adr/0009-feature-endpoint-and-pure-three-hooks.md}、README.md（严禁改动已签字锁定的 tests/integration/host/atomic_dataflow_symptom_test.go）",
+          "symptom_ids": [
+            "S2",
+            "S3",
+            "S4",
+            "S5"
+          ],
+          "depends_on": [
+            "04-three-hooks-modules-and-isomorphic-assembly#04.402"
+          ],
+          "touches": [
+            "examples/wechat-bot",
+            "examples/cli-host",
+            "examples/contract",
+            "tests/integration",
+            "golden/runtime/scenarios.json",
+            "docs",
+            "README.md"
+          ],
+          "verify": "go test ./tests/integration/host ./tests/integration/acceptance -run '^(TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen|TestWeChatConfigRefusesLegacyDualTrackApprovalKeys)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen"
+            ],
+            "neg": [
+              "TestWeChatConfigRefusesLegacyDualTrackApprovalKeys"
+            ],
+            "consumer": "assembly/run.go#Assemble"
+          },
+          "closure": {
+            "entry_file": "assembly/run.go",
+            "entry_symbol": "Assemble",
+            "e2e_anchor": "TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen",
+            "failure_anchor": "TestWeChatConfigRefusesLegacyDualTrackApprovalKeys",
+            "post_disk": "双示例宿主配置在任意 CWD 下精确锚定自身目录，移除 read_root 且不创建任何幽灵目录或双轨审批账本",
+            "post_memory": "验收场景合同 scenarios.json AST 100% 匹配真实在场测试，契约样例与集成测试双参 Diagnostics 编译通过",
+            "post_retry": "重复启动双示例宿主测试与场景合同校验幂等全绿",
+            "recovery_anchor": "TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen",
+            "derived": "-"
+          }
+        },
+        {
+          "id": "05.502",
+          "goal": "在双示例宿主与测试已完成原子化迁移后压轴加固全套静态门禁与注册表：加固 scripts/gates/check_dead_producers.py（修复父目录扫描吞并子包的缺陷，严禁非导出函数由任何 _test.go 自证或异包同名 token 误救——必须从本包存活导出根/接口/文件级注册表在纯本包生产代码中可达，要求跨包导出消费者真实 import 目标包并按同包接收者类型消歧同名方法，内置识别或按规范登记 MarshalJSON/UnmarshalJSON/MarshalYAML/UnmarshalYAML/MarshalText/UnmarshalText/Error/String/Unwrap 及外部框架隐式接口方法，附正反自测）；加固 scripts/gates/check_runtime_architecture.py 对 golden/runtime/architecture.json 中非 root_package 子包无真实生产 import 对应的陈旧 allow 边判红并全量清零子包陈旧 allow 边（同步将 \"resources\" 移出 scope.exclude_dir_names，在 packages/edges 与 assembly.allow 注册表中移除已删 api/document、登记 resources/prompts 及 api/config/assembly/meditation 等指向 resources/prompts 的全部真实生产 allow 边）；同步适配 scripts/gates/{check_feature_boundary.py,check_plugin_mounting.py} 与 golden/runtime/architecture.json#mounting 对齐移除 assembly/host_document.go 后的单一真源 api/config 声明与 assembly 挂载路径；收紧 golden/runtime/schema_allowlist.json（加入 max_calls_per_response，移除 read_root 与 max_tool_iterations，保持 exceptions 为空）与 durable_truth.json（对齐 features/rl 排他目录锁持久化文件登记），在严禁改动已签字锁定的 tests/integration/host/atomic_dataflow_symptom_test.go 前提下统验全部 5 条首日直译症状总锚由红转绿并确保三模块 -race 与 lint.sh 一次全绿封顶",
+          "symptom_ids": [
+            "S1",
+            "S2",
+            "S3",
+            "S4",
+            "S5"
+          ],
+          "depends_on": [
+            "05-gates-hosts-and-symptom-closure#05.501"
+          ],
+          "touches": [
+            "scripts/gates",
+            "golden/runtime",
+            "assembly/atomic_gates_test.go",
+            "features/evolution/governance",
+            "features/evolution/meditation",
+            "features/rl",
+            "features/telemetry",
+            "memory/replay",
+            "memory/search",
+            "runtime/agent",
+            "runtime/query",
+            "runtime/state",
+            "runtime/task",
+            "tool/file",
+            "examples/wechat-bot/.gitignore"
+          ],
+          "verify": "go test ./tests/integration/host ./assembly -run '^(TestSymptomFencedCommitNoABAResurrectionAndZeroBodyColdBoot|TestSymptomAtomicConfigSingleAnchorReadRootsAndBorrowedMCP|TestSymptomVerdictLatticeOrderIndependentHoldAndSessionFuse|TestSymptomMeditationDeliverToRLAttemptAndSinglePassTelemetry|TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain|TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers|TestGatesRejectTestOnlyProducersAndStaleArchitectureAllowEdges)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestSymptomFencedCommitNoABAResurrectionAndZeroBodyColdBoot",
+              "TestSymptomAtomicConfigSingleAnchorReadRootsAndBorrowedMCP",
+              "TestSymptomVerdictLatticeOrderIndependentHoldAndSessionFuse",
+              "TestSymptomMeditationDeliverToRLAttemptAndSinglePassTelemetry",
+              "TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain",
+              "TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers"
+            ],
+            "neg": [
+              "TestGatesRejectTestOnlyProducersAndStaleArchitectureAllowEdges"
+            ],
+            "consumer": "scripts/gates/check_dead_producers.py#main"
+          },
+          "closure": {
+            "entry_file": "memory/search/store_searcher.go",
+            "entry_symbol": "NewStoreSearcher",
+            "e2e_anchor": "TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain",
+            "failure_anchor": "TestGatesRejectTestOnlyProducersAndStaleArchitectureAllowEdges",
+            "post_disk": "全部 32 处死生产者物理清零且门禁零例外注册表落盘一致，锁定首日症状锚零改动",
+            "post_memory": "StoreSearcher 超过 maxEntries 候选准入与全部静态门禁在内存态均无退化或假阳性",
+            "post_retry": "重复执行 lint.sh、全套静态门禁与 5 条首日直译症状总锚幂等 100% 全绿",
+            "recovery_anchor": "TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers",
+            "derived": "-"
+          }
+        }
+      ]
+    },
+    {
+      "id": "06-concurrency-durability-and-e2e-closure",
+      "milestone": "M6: 并发锁序统一、断电/跨重启持久自愈、免 send 受权投递与零幽灵配置端到端真闭环",
+      "responsibility": "以三路无交集并行叶加一路组合根压轴收口叶彻底根治深度对抗审计揭露的全部并发锁序、断电/重启持久性及端到端接线缺陷：统一 scopeFence->业务mu 全局锁序与预占位回滚并修复无锁读 map；实现 RotateToHistory 轻量 rotate.intent 半帧断电自愈、惰性按需加载 history.log 消除冷启动双读、运行期达门槛自动快照轮转及 StoreSearcher 频率素描突破 >=2x maxEntries+1 准入；升级 ApprovalManager 为单次核销与拒绝 TTL 过期、对齐 governance 事件折叠预算与每 Agent CallCap（含 Delta）及流式增量聚合；为 rl.Module 引入递增运行世代子目录隔离与 sampledModel 采样透传、为 meditation 实现免 send 工具受权正文投递与成功后置放电水位、从 telemetry 物理裁除幽灵 endpoint；在 assembly 真接线 Memory.Engine.Embedding、修复单 RoleSystem/已声明子 Agent 继承/多文件 PromptVersion/scopedConsumer AgentID 过滤/顶层 -compress/WithApprovals 围栏注册/skill_dirs 校验与 ReadRoots 并入/MCP Borrow 引用计数/Run.Close 独立有界 cleanupCtx 与零吞错停机顺序，并闭环 wechat-bot 实时审批推送与去写锁冲突 CLI",
+      "depends_on": [],
+      "interface": "runtime/checkpoint.CommitFact；memory/ledger.RotateToHistory；memory/search.StoreSearcher；runtime/task/approval.ApprovalManager；features/rl.{Module,NewFileCaptureWriter}；features/evolution/meditation.NewModule；memory/embedder.New；assembly.{Boot,Host.Close}",
+      "forbidden": "严禁修改已签字锁定的首日症状总锚 tests/integration/host/atomic_dataflow_symptom_test.go；严禁持 MemoryRegistry.mu 或 MemoryStore.mu 调用 CommitFact；严禁每次 RotateToHistory 全量拷贝整个 history.log；严禁恢复宿主全局 send 工具或保留未接线 telemetry.endpoint 幽灵字段",
+      "capability": "concurrency-durability-and-e2e-closure",
+      "leaves": [
+        {
+          "id": "06.601",
+          "goal": "统一全局锁序为 checkpoint.scopeFence 在外、消费者业务 mu 在内：修复 runtime/task/consumer.go#(*MemoryRegistry).Apply 先持 r.mu 再读 r.tasks 消除并发 map panic，将 MemoryRegistry.Register/Advance/Complete 与 runtime/state/mailbox.go#(*MemoryStore).Consume 改为短锁内存预占位（含并发上限、DedupKey 占用与 ClaimCommitting 防双发）-> 释放业务锁调用受围栏 CommitFact -> 失败短锁回滚预占位，并清理 runtime/state/binding.go 中零写方的 scopedToolFace 死分支与 runtime/delivery 单 obligation 并发重试互斥锁；修复 memory/ledger/factstore.go#scanLogHeaders 先 Close 后 truncateTail 句柄顺序错误、补齐 MemoryFactStore 载荷一致性检查，为 RotateToHistory 引入轻量 rotate.intent 清单实现追加 history.log 半帧断电（active.log 尚未切换前）O(1) 截断自愈而无 intent 的损坏仍严格报 durable.ErrArchiveCorrupt，将 history.log 改为按需惰性加载并绑定已验 fileStamp 消除冷启动 200% 双读与 ReadSlice(0,0) 重复整帧解码拷贝（保持外部篡改 bit-rot 必检出）；在 runtime/checkpoint/quiet.go 从磁盘帧头恢复 rotatedFloor 并在 CommitFact 累积未快照业务帧达门槛时自动触发本 Scope 检查点与轮转；将 memory/search.StoreSearcher 升级为确定性频率素描准入与非互踢并发检索观察，根除未缓存候选 >=2x maxEntries+1 时 0% 准入死线",
+          "symptom_ids": [
+            "S1",
+            "S5"
+          ],
+          "depends_on": [
+            "05-gates-hosts-and-symptom-closure#05.502"
+          ],
+          "touches": [
+            "memory/ledger",
+            "memory/search",
+            "runtime/checkpoint",
+            "runtime/delivery",
+            "runtime/state",
+            "runtime/task/admission.go",
+            "runtime/task/cancel.go",
+            "runtime/task/checkpoint.go",
+            "runtime/task/commit.go",
+            "runtime/task/consumer.go",
+            "runtime/task/delivery_fact.go",
+            "runtime/task/fact.go",
+            "runtime/task/handoff.go",
+            "runtime/task/hold.go",
+            "runtime/task/lifecycle.go",
+            "runtime/task/logical.go",
+            "runtime/task/manager.go",
+            "runtime/task/movement.go",
+            "runtime/task/progress.go",
+            "runtime/task/reactivate.go",
+            "runtime/task/registry.go",
+            "runtime/task/restore.go",
+            "runtime/task/spec.go",
+            "runtime/task/unsettled.go",
+            "runtime/task/wrapper.go",
+            "runtime/task/lock_order_closure_test.go",
+            "runtime/task/lifecycle_test.go",
+            "runtime/task/stateful_consumer_test.go"
+          ],
+          "verify": "go test ./memory/ledger ./memory/search ./runtime/checkpoint ./runtime/delivery ./runtime/state ./runtime/task -run '^(TestLockOrderNoDeadlockRotateIntentRecoveryZeroHistoryDoubleReadAndSketchSLRU|TestRotateToHistoryWithoutIntentStillRefusesCorruptArchiveAndRollbackOnCommitError)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestLockOrderNoDeadlockRotateIntentRecoveryZeroHistoryDoubleReadAndSketchSLRU"
+            ],
+            "neg": [
+              "TestRotateToHistoryWithoutIntentStillRefusesCorruptArchiveAndRollbackOnCommitError"
+            ],
+            "consumer": "runtime/checkpoint/quiet.go#CommitFact"
+          },
+          "closure": {
+            "entry_file": "runtime/checkpoint/quiet.go",
+            "entry_symbol": "CommitFact",
+            "e2e_anchor": "TestLockOrderNoDeadlockRotateIntentRecoveryZeroHistoryDoubleReadAndSketchSLRU",
+            "failure_anchor": "TestRotateToHistoryWithoutIntentStillRefusesCorruptArchiveAndRollbackOnCommitError",
+            "post_disk": "rotate.intent 保障追加 history.log 半途断电重启 O(1) 截断恢复原帧边界，运行期达门槛自动拍快照轮转且无 intent 的归档损坏仍报 ErrArchiveCorrupt",
+            "post_memory": "跨 goroutine 并发提交与 CheckpointScope 严格遵守 scopeFence->mu 零死锁零竞态，CommitFact 失败时预占位精确回滚，SLRU 在 >=2x maxEntries+1 候选下稳定准入",
+            "post_retry": "重启后 rotatedFloor 从帧头精确恢复零盲目重写，冷启动零读取已归档 history.log 正文",
+            "recovery_anchor": "TestLockOrderNoDeadlockRotateIntentRecoveryZeroHistoryDoubleReadAndSketchSLRU",
+            "derived": "crc_verified_frame_header_index,ghost_expanded_slru_vector_cache,salted_checkpoint_watermarks"
+          }
+        },
+        {
+          "id": "06.602",
+          "goal": "加固审批账本、裁决格预算与执行核流式/观察一致性：在 runtime/task/approval 将已批准单升级为单次核销（重入或批量放行消费后立即经围栏落盘 Consumed 状态阻止跨轮次/跨重启无限免审重放）、令 EffectiveStatus 对 ApprovalDenied 与未核销 ApprovalApproved 均施加 ExpiresMs TTL 过期释放、支持显式新建挂起通知钩子并修复 RequestIn/LookupIn 按含 DecisionID 的唯一 batch.id 精确建单与轮询（消除同调用集跨轮风暴串单）；在 runtime/agent 将 PreRequest 返回 VerdictHold 接入 ApprovalBook 会话级结算、下沉按 Agent 声明解析每回合 CallCap（在 fuse.go 同时覆盖 Message.ToolCalls 与 Delta.ToolCalls 并保持整批合批挂起语义）、修复外部输入落盘后触发 FactObserver 携带真实分配的 Header.Seq；在 features/evolution/governance 将窗口预算改为 PreCall 只读额度校验 + StatefulConsumer.Apply 事件驱动扣减以消除 action=hold 免扣预算与后序拦截白扣预算的不对称；在 api/model 与 runtime/agent.observeModelStream 补齐多帧流式 Delta 正文/思考链/ToolCalls 增量聚合；修复 tool/spec/openspec.go 避免将子进程 dyld/系统级 no such file 崩溃误导为 the plan was not found",
+          "symptom_ids": [
+            "S3",
+            "S4",
+            "S5"
+          ],
+          "depends_on": [
+            "05-gates-hosts-and-symptom-closure#05.502"
+          ],
+          "touches": [
+            "api/model",
+            "runtime/task/approval",
+            "features/evolution/governance",
+            "runtime/agent",
+            "tool/spec"
+          ],
+          "verify": "go test ./api/model ./runtime/task/approval ./features/evolution/governance ./runtime/agent ./tool/spec -run '^(TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold|TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPlanNotFound)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold"
+            ],
+            "neg": [
+              "TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPlanNotFound"
+            ],
+            "consumer": "runtime/task/approval/approval.go#ResolveHold"
+          },
+          "closure": {
+            "entry_file": "runtime/task/approval/approval.go",
+            "entry_symbol": "ResolveHold",
+            "e2e_anchor": "TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold",
+            "failure_anchor": "TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPlanNotFound",
+            "post_disk": "单工具与批量熔断批准被消费时原子追加核销事实落入 durable.Session(addr)，被拒单越过 TTL 自动失效不永久锁死会话",
+            "post_memory": "governance 仅对真实放行落盘的调用扣减窗口预算，流式多 chunk 增量完整折叠不丢前序正文与思考链",
+            "post_retry": "跨重启恢复后已核销批准单不可二次重放免审执行，新风暴批次按唯一 batch.id 独立待审",
+            "recovery_anchor": "TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold",
+            "derived": "session_scoped_approval_book"
+          }
+        },
+        {
+          "id": "06.603",
+          "goal": "闭环 meditation 免 send 受权投递与后置放电、rl 运行世代隔离与采样透传及 telemetry 幽灵参数裁除：更新 resources/prompts/meditation.md 移除失实的无定时器声明与已删 send 工具调用指令（确立无结论空输出、有结论直接输出精炼正文契约），在 features/evolution/meditation 实现非空反思结论按 deliver_to 受权白名单自动路由投递至活跃业务会话（严格过滤排除 reflection 自身且保持 reflection 会话无外部死信）并将 discharge 水位推进与能量清零后置至反思回合成功接纳消费之后（LLM 失败或取消保留能量可重试）；在 features/rl.Module 持顶层排他 capture.lock 下按递增运行世代子目录（gen-NNNNNN/，含独立 snapshots/ 与 seal.json）隔离每次运行生命周期（保持底层单代 NewFileCaptureWriter 对未封存残余严报 ErrWriterPriorSeal），根除崩溃未封存永久阻断下次启动与优雅重启序号归零覆写损坏前代快照，修复 DecisionRecord.InputEvents 观测顺序、并发锁保护及 PreRequest 被拒时的孤儿快照清理；在 tool/subagent/sampling.go 为 sampledModel 实现 EffectiveGenerationConfig 透传生效采样参数；在 features/telemetry 物理移除未接线的幽灵参数 endpoint（传入即报 unknown key）并在 LogObserver 补读解包后的 Message.ToolName",
+          "symptom_ids": [
+            "S2",
+            "S4"
+          ],
+          "depends_on": [
+            "05-gates-hosts-and-symptom-closure#05.502"
+          ],
+          "touches": [
+            "resources/prompts",
+            "features/evolution/meditation",
+            "features/rl",
+            "features/telemetry",
+            "tool/subagent"
+          ],
+          "verify": "go test ./resources/prompts ./features/evolution/meditation ./features/rl ./features/telemetry ./tool/subagent -run '^(TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig|TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig"
+            ],
+            "neg": [
+              "TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint"
+            ],
+            "consumer": "features/rl/writer.go#NewFileCaptureWriter"
+          },
+          "closure": {
+            "entry_file": "features/rl/writer.go",
+            "entry_symbol": "NewFileCaptureWriter",
+            "e2e_anchor": "TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig",
+            "failure_anchor": "TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTelemetryRejectsGhostEndpoint",
+            "post_disk": "rl 每次运行在排他锁下落入独立 gen-NNNNNN 子目录且绝不覆写前代 snapshots 与 seal.json，meditation 仅在反思成功消费后落盘 discharge 水位",
+            "post_memory": "sampledModel 真实透传生效采样参数至 RequestPayload，PreRequest 被拒零孤儿快照泄漏，telemetry 拒绝幽灵 endpoint 且完整打印工具名",
+            "post_retry": "非优雅崩溃未写 seal.json 或优雅重启后同会话再次采样均成功开辟新世代目录且前代封存样本 VerifySnapshot 100% 通过",
+            "recovery_anchor": "TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampledConfig",
+            "derived": "meditation_energy_watermark_state"
+          }
+        },
+        {
+          "id": "06.604",
+          "goal": "压轴收口组合根 assembly、api/config 插件合并、wechat-bot 在线审批闭环与全仓门禁：在 api/config/plugin_mount.go#MergePluginMounts 记录顶层 -compress 禁用防止被 context_window>0 强行加回；在 assembly 真接线 spec.Memory.Engine -> memory/embedder.New（未传 WithEmbedder 时装配真实嵌入器，缺失 api_key_env 或多 Agent 引擎冲突在 Boot 期具名拒启动）、移除 nonReentrantConsumer/selfTaskCommitKey 补丁、为 scopedConsumer 补齐 scope.AgentID 过滤并避免顶层 meditation 为无观察授权子 Agent 重复起冲突后台协程、确保编程式 WithApprovals 未挂插件时同样注册进受围栏 checkpoint.Consumer、消除主/子 system_prompt.text 与动态 prompt 覆盖的首尾双 RoleSystem、修复动态 call_subagent 命中已声明 Agent 时优先继承目标 Agent 配置而非被父调用者遮蔽、聚合多文件 PromptVersion 哈希、启动期校验显式 skill_dirs 存在并自动并入 buildFileTools 只读 ReadRoots（同时防止仅配 read_roots 时静默将整个部署根设为可写 BaseDir、锚定残余相对路径并拒绝普通宿主工具无效委派字段）、将子 Agent 共享 MCP 改为 mcpRegistry.Borrow 引用计数释放、令 ActiveSessions 基于含冷启动恢复会话的 trackedAddresses 且过滤反思自身会话、重构 Run.Close 先停后台模块写者与子任务再以独立于已取消信号 ctx 的有界 cleanupCtx 拍全脏 Scope 快照与 rl.Seal 且移除 && drained 吞错；在 examples/wechat-bot 接入待审单落盘即时异步推送通知（解除 fuse awaitBatch 死锁）、移除撞排他写锁的双进程 approve CLI 入口并确保三模块 -race 全绿；同步更新 golden/runtime/{architecture.json,durable_truth.json}、scripts/gates/check_assembly_symbols.py、docs/ARCHITECTURE.md，并在严禁修改已锁定 tests/integration/host/atomic_dataflow_symptom_test.go 前提下新增全链路高强度对抗回归测试验证全套不变量与 lint.sh 100% 全绿",
+          "symptom_ids": [
+            "S1",
+            "S2",
+            "S3",
+            "S4",
+            "S5"
+          ],
+          "depends_on": [
+            "06-concurrency-durability-and-e2e-closure#06.601",
+            "06-concurrency-durability-and-e2e-closure#06.602",
+            "06-concurrency-durability-and-e2e-closure#06.603"
+          ],
+          "touches": [
+            "api/config",
+            "assembly",
+            "examples/wechat-bot",
+            "examples/cli-host",
+            "tests/integration",
+            "scripts/gates",
+            "golden/runtime",
+            "docs"
+          ],
+          "verify": "go test ./api/config ./assembly ./tests/integration/host -run '^(TestEndToEndEngineWiringSingleRoleSystemScopedConsumerCancelledCloseAndWeChatOnlineApproval|TestBootRefusesMissingEmbeddingKeyMissingSkillDirAndCloseSurfacesCheckpointErrorsWhenNotDrained)$' -count=1 -v",
+          "anchors": {
+            "pos": [
+              "TestEndToEndEngineWiringSingleRoleSystemScopedConsumerCancelledCloseAndWeChatOnlineApproval"
+            ],
+            "neg": [
+              "TestBootRefusesMissingEmbeddingKeyMissingSkillDirAndCloseSurfacesCheckpointErrorsWhenNotDrained"
+            ],
+            "consumer": "assembly/host.go#Boot"
+          },
+          "closure": {
+            "entry_file": "assembly/host.go",
+            "entry_symbol": "Boot",
+            "e2e_anchor": "TestEndToEndEngineWiringSingleRoleSystemScopedConsumerCancelledCloseAndWeChatOnlineApproval",
+            "failure_anchor": "TestBootRefusesMissingEmbeddingKeyMissingSkillDirAndCloseSurfacesCheckpointErrorsWhenNotDrained",
+            "post_disk": "即使外部信号 ctx 已取消，Host.Close 仍经独立有界 cleanupCtx 完整落盘全部脏 Scope 最终检查点与 rl 世代 seal.json，锁定首日症状总锚零改动",
+            "post_memory": "Memory.Engine 真接线激活向量检索腿，主/子单 RoleSystem 同构，scopedConsumer 严格按 AgentID 隔离，MCP Borrow 引用计数闭环且 !drained 不吞任何 I/O 错误",
+            "post_retry": "跨进程崩溃/优雅重启、异地 CWD 启动、wechat-bot 在线审批与三模块全量 -race / lint.sh 100% 确定性全绿",
+            "recovery_anchor": "TestEndToEndEngineWiringSingleRoleSystemScopedConsumerCancelledCloseAndWeChatOnlineApproval",
+            "derived": "-"
+          }
+        }
+      ]
+    }
+  ],
+  "f_gates": {
+    "allowed_roots": [
+      "README.md",
+      "api",
+      "assembly",
+      "cli",
+      "docs",
+      "examples",
+      "features",
+      "golden",
+      "memory",
+      "openspec",
+      "resources",
+      "runtime",
+      "scripts",
+      "tests",
+      "tool"
+    ]
+  }
+}

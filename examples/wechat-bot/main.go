@@ -20,11 +20,7 @@ func main() {
 	cfg, err := loadWechatConfig(path)
 	dieIf(err, "Load config")
 
-	gateway := newApprovalGateway(cfg.Governance, cfg.App.Wechat.Approvers)
-	if handled, code := runApprovalCLI(gateway, os.Args[1:]); handled {
-		os.Exit(code)
-	}
-
+	gateway := newApprovalGateway(cfg.App.Wechat.Approvers)
 	app, err := newWechatApp(cfg, gateway)
 	dieIf(err, "Prepare the wechat channel")
 
@@ -38,6 +34,12 @@ func main() {
 	dieIf(err, "Boot the host")
 	defer app.close(host)
 
+	gateway.BindManager(host.Approvals())
+
+	if err := app.prepare(); err != nil {
+		app.close(host)
+		dieIf(err, "Prepare the wechat directories")
+	}
 	if err := app.bindWechat(ctx, host); err != nil {
 		app.close(host)
 		dieIf(err, "Bind the wechat channel")

@@ -1,6 +1,7 @@
 package meditation
 
 import (
+	"context"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -16,19 +17,15 @@ type SessionQuery interface {
 	ActiveSessions(agentID event.AgentID) []event.Address
 }
 
-// ReflectionDelivery is the delivery face one reflection turn reads its send calls
-// off: the declared deliver_to targets and the live-binding face each of them
-// resolves against.
-//
-// The reflection renders the sessions a target currently binds into the input it
-// injects, so the turn reads the exact agent and session pair a send call names
-// instead of guessing one. The delivery itself stays the turn's own decision: this
-// face only states where a body could go.
+// ReflectionDelivery configures authorized post-turn delivery of non-empty
+// reflection output to active sessions of the declared deliver_to targets.
 type ReflectionDelivery struct {
 	// Targets are the declared deliver_to agent names, in declaration order.
 	Targets []string
 	// Sessions resolves the live sessions one target binds.
 	Sessions SessionQuery
+	// CommitFact commits the delivered assistant output into each target session.
+	CommitFact func(ctx context.Context, scope event.Address, evt event.Event) (event.EventID, error)
 }
 
 // ReflectionLoop is the loop session one reflection reflects into: the observing
@@ -67,8 +64,7 @@ type ReflectionCadence struct {
 
 // ReflectionConfig is the assembly input of one reflecting agent's loop: the loop
 // session it reflects into, the face it observes and the bounds it reads it under,
-// its cadence, the static prompt its input carries and the delivery face its turn
-// reads send calls off.
+// its cadence, the static prompt its input carries and the authorized delivery face.
 //
 // The prompt is text the reflection renders without spending a model call.
 type ReflectionConfig struct {

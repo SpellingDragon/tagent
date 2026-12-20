@@ -1,18 +1,23 @@
 package config
 
-// Clone returns a deep copy of the declaration. Mutating the copy never changes
-// the original, and the copy owns its own raw document.
+// Clone returns a deep copy of the declaration. Mutating the copy does not
+// change the original, and the copy owns its own raw document.
 func (d *Declaration) Clone() *Declaration {
 	if d == nil {
 		return nil
 	}
 	out := &Declaration{
-		Entry:   d.Entry,
-		Agents:  cloneAgents(d.Agents),
-		Refs:    cloneToolRefs(d.Refs),
-		Plugins: clonePluginMounts(d.Plugins),
-		Servers: cloneServerSpecs(d.Servers),
-		Raw:     cloneRawMap(d.Raw),
+		Entry:                 d.Entry,
+		Provider:              d.Provider,
+		Model:                 d.Model,
+		PromptDir:             d.PromptDir,
+		Providers:             cloneProviderSpecs(d.Providers),
+		RequestTimeoutSeconds: d.RequestTimeoutSeconds,
+		Agents:                cloneAgents(d.Agents),
+		Plugins:               clonePluginMounts(d.Plugins),
+		Servers:               cloneServerSpecs(d.Servers),
+		App:                   cloneRawMap(d.App),
+		Raw:                   cloneRawMap(d.Raw),
 	}
 	return out
 }
@@ -23,16 +28,22 @@ func (d *Declaration) AgentSpecs() []AgentSpec {
 	return cloneAgents(d.Agents)
 }
 
-// ToolRefs returns the organization level references as a deep copy, so callers
-// may mutate the result without touching the declaration.
-func (d *Declaration) ToolRefs() []ToolRef {
-	return cloneToolRefs(d.Refs)
-}
-
 // RawDocument returns the decoded source document as a deep copy, so callers may
 // mutate the result without touching the declaration.
 func (d *Declaration) RawDocument() map[string]any {
 	return cloneRawMap(d.Raw)
+}
+
+// cloneProviderSpecs deep copies declared provider connections.
+func cloneProviderSpecs(in map[string]ProviderSpec) map[string]ProviderSpec {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]ProviderSpec, len(in))
+	for name, spec := range in {
+		out[name] = spec
+	}
+	return out
 }
 
 // cloneAgents deep copies a slice of agent specs.
@@ -50,6 +61,11 @@ func cloneAgents(in []AgentSpec) []AgentSpec {
 // cloneAgentSpec deep copies one agent spec.
 func cloneAgentSpec(in AgentSpec) AgentSpec {
 	out := in
+	out.SystemPrompt = PromptSpec{
+		Files: cloneStrings(in.SystemPrompt.Files),
+		Text:  in.SystemPrompt.Text,
+	}
+	out.SkillDirs = cloneStrings(in.SkillDirs)
 	out.Tools = cloneToolRefs(in.Tools)
 	out.Plugins = clonePluginMounts(in.Plugins)
 	out.Files = cloneFileRefs(in.Files)
@@ -61,7 +77,7 @@ func cloneAgentSpec(in AgentSpec) AgentSpec {
 }
 
 // cloneFloat64 deep copies one optional number, so a mutation through the copy
-// never reaches the declaration it was cloned from.
+// does not reach the declaration it was cloned from.
 func cloneFloat64(in *float64) *float64 {
 	if in == nil {
 		return nil
@@ -71,7 +87,7 @@ func cloneFloat64(in *float64) *float64 {
 }
 
 // cloneBool deep copies one optional switch, so a mutation through the copy
-// never reaches the declaration it was cloned from.
+// does not reach the declaration it was cloned from.
 func cloneBool(in *bool) *bool {
 	if in == nil {
 		return nil
@@ -101,6 +117,7 @@ func cloneToolRefs(in []ToolRef) []ToolRef {
 	for i := range in {
 		out[i] = in[i]
 		out[i].Params = cloneStringMap(in[i].Params)
+		out[i].EventParams = cloneStrings(in[i].EventParams)
 	}
 	return out
 }

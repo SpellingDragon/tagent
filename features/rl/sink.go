@@ -362,17 +362,6 @@ func (s *CaptureSink) WriteError() error {
 	return s.writeErr
 }
 
-// LossCount reports how many admitted records failed to reach storage on this
-// sink.
-func (s *CaptureSink) LossCount() int64 {
-	if s == nil {
-		return 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.counters.writeErrors
-}
-
 // admitLine admits one marshaled record line under the sink's three bounds and
 // reports the bound that refused it when it is not admitted. Every record kind
 // reaches the queue through this entry alone, so the per-record, in-flight and
@@ -473,11 +462,19 @@ func (s *CaptureSink) finish() {
 	if !sync.Synced {
 		reasons = append(reasons, fmt.Sprintf("no writer seal: the writer reported no sync: %s", sync.Reason))
 	}
+	records := ledger.Written
+	var fileRecords int64
+	for _, entry := range files {
+		fileRecords += entry.Records
+	}
+	if fileRecords > records {
+		records = fileRecords
+	}
 	manifest := CaptureManifest{
 		CaptureID: s.id,
 		Sealed:    sync.Synced && ledger.WriteErrors == 0,
 		Partial:   len(reasons) > 0,
-		Records:   ledger.Written,
+		Records:   records,
 		Dropped:   ledger.Dropped(),
 		InFlight:  ledger.InFlight,
 		Files:     files,

@@ -58,11 +58,11 @@ const (
 // cancelled and resumed. A registry carries a status transition on the commit
 // port, so a transition is stored before it becomes visible.
 //
-// The redline list (4 rules):
-// MUST store a transition on the commit port before it becomes visible.
-// MUST recognise a repeated mutation identity as the same mutation.
-// MUST NOT store a mutation identity that carries different content.
-// MUST NOT cancel other invocations of the same session when one task is cancelled.
+// Contract rules (4 items):
+// Stores a transition on the commit port before it becomes visible.
+// Recognises a repeated mutation identity as the same mutation.
+// Rejects a mutation identity that carries different content.
+// Cancels only the named task without affecting other invocations of the same session.
 type Registry interface {
 	// Register admits one task declaration and returns the admission receipt.
 	// Admission is not a result and does not clear the task's obligation.
@@ -153,11 +153,11 @@ type HandoffTarget struct {
 // the obligations it still holds, hands a task's future notifications to another
 // target, and flushes notifications whose obligations are still open.
 //
-// The redline list (4 rules):
-// MUST keep the obligation an admission opened until an outcome explicitly settles it.
-// MUST report each outstanding obligation by kind, with the reason a blocked one cannot proceed.
-// MUST NOT read a successful admission as a settled obligation.
-// MUST NOT re-resolve the target a committed notification froze at its transition.
+// Contract rules (4 items):
+// Keeps the obligation an admission opened until an outcome explicitly settles it.
+// Reports each outstanding obligation by kind, with the reason a blocked one cannot proceed.
+// Treats a successful admission separately from a settled obligation.
+// Keeps the target a committed notification froze at its transition without re-resolving it.
 type Manager interface {
 	// Admit accepts one task declaration and returns the admission receipt.
 	Admit(ctx context.Context, spec Spec) (AdmissionReceipt, error)

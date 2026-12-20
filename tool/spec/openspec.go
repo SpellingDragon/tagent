@@ -184,9 +184,27 @@ func hintFor(op Op, output string) string {
 		return "归档被拒：tasks.md 仍有未勾选项。先按证据逐项勾选再归档；若某步无法核实，向上级要证据，不要绕过这项检查"
 	case op == OpInstructions && strings.Contains(low, "artifact"):
 		return "instructions requires an artifact argument: proposal, specs, design, or tasks"
+	case isRuntimeLoadFailure(low):
+		return ""
 	case strings.Contains(low, "not found") || strings.Contains(low, "no such"):
 		return "the plan was not found; run op=list to see existing plan names"
 	default:
 		return ""
 	}
+}
+
+func isRuntimeLoadFailure(low string) bool {
+	for _, marker := range []string{
+		"dyld",
+		"library not loaded",
+		"no such file or directory",
+		"cannot open shared object",
+		"symbol not found",
+		"image not found",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
 }

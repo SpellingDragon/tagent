@@ -161,15 +161,6 @@ func (m *stateMachine) reset(a activation) {
 	m.persistLocked()
 }
 
-func (m *stateMachine) snapshot() EnergyState {
-	if m == nil {
-		return EnergyState{Charged: []string{}}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.state.clone()
-}
-
 func (m *stateMachine) syncFromStore() {
 	if m == nil || m.store == nil {
 		return

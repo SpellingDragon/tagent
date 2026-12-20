@@ -1,5 +1,4 @@
-// The knowledge surface over the deployment's own faces: the skill repository it
-// holds and the root its reads are confined to.
+// The knowledge surface over the deployment's skill repository.
 package knowledge
 
 import (
@@ -12,21 +11,17 @@ import (
 	"testing"
 
 	"trpc.group/trpc-go/trpc-agent-go/skill"
-
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// TestNewSurface keeps the assembled surface shaped the way the declaration and the prompt name it:
-// - a deployment wiring both faces gets the three tools in the fixed order
-// - a deployment wiring no skill repository gets no skill tool
-// - a deployment wiring no read root gets no read tool
+// TestNewSurface checks that New returns [skill_search, skill_load] when Skills is wired and an empty slice when Skills is nil.
 func TestNewSurface(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	repository := knowledgeRepository(t, dir)
 
-	t.Run("both faces wired", func(t *testing.T) {
-		surface, err := New(ctx, Options{Skills: repository, ReadRoot: dir})
+	t.Run("skills wired", func(t *testing.T) {
+		surface, err := New(ctx, Options{Skills: repository})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -34,52 +29,24 @@ func TestNewSurface(t *testing.T) {
 		for _, tool := range surface {
 			got = append(got, tool.Declaration().Name)
 		}
-		want := []string{SkillSearchToolName, SkillLoadToolName, ReadFileToolName}
+		want := []string{SkillSearchToolName, SkillLoadToolName}
 		if strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Fatalf("surface = %v, want %v", got, want)
 		}
 	})
 
 	t.Run("no skill repository", func(t *testing.T) {
-		surface, err := New(ctx, Options{ReadRoot: dir})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		for _, tool := range surface {
-			if name := tool.Declaration().Name; name == SkillSearchToolName || name == SkillLoadToolName {
-				t.Fatalf("surface carries %q beside no skill repository", name)
-			}
-		}
-	})
-
-	t.Run("no read root", func(t *testing.T) {
-		surface, err := New(ctx, Options{Skills: repository})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		for _, tool := range surface {
-			if name := tool.Declaration().Name; name == ReadFileToolName {
-				t.Fatalf("surface carries %q beside no read root", name)
-			}
-		}
-	})
-
-	t.Run("neither face", func(t *testing.T) {
 		surface, err := New(ctx, Options{})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
 		if len(surface) != 0 {
-			t.Fatalf("surface = %d tools, want none beside no face", len(surface))
+			t.Fatalf("surface = %d tools, want 0 beside no skill repository", len(surface))
 		}
 	})
 }
 
-// TestSkillSearch answers the shortlist the repository holds:
-// - a query matches the skill names and descriptions case-insensitively
-// - an empty query lists the repository in its own order
-// - the page bound defaults and clamps
-// - a surface assembled beside no repository refuses by name
+// TestSkillSearch checks case-insensitive matching, empty listing, limit clamping, and missing-repository refusal.
 func TestSkillSearch(t *testing.T) {
 	ctx := context.Background()
 	surface := knowledgeSurface(t, ctx)
@@ -121,9 +88,7 @@ func TestSkillSearch(t *testing.T) {
 	})
 }
 
-// TestSkillLoad puts one skill's body in context:
-// - the load answers the body of the skill the name selects
-// - a name the repository does not hold is refused
+// TestSkillLoad checks that skill_load answers the loaded receipt and refuses unknown skill names.
 func TestSkillLoad(t *testing.T) {
 	ctx := context.Background()
 	load := knowledgeSurface(t, ctx)[SkillLoadToolName]
@@ -141,35 +106,12 @@ func TestSkillLoad(t *testing.T) {
 	}
 }
 
-// TestReadFile reads inside the declared root:
-// - a relative path inside the root answers the file's text
-// - a surface assembled beside no root refuses by name
-func TestReadFile(t *testing.T) {
-	ctx := context.Background()
-	read := knowledgeSurface(t, ctx)[ReadFileToolName]
-
-	answer, err := read.Call(ctx, []byte(`{"file_name":"notes/deploy.md"}`))
-	if err != nil {
-		t.Fatalf("read_file(notes/deploy.md): %v", err)
-	}
-	if text := renderAnswer(t, answer); !strings.Contains(text, "deploy notes") {
-		t.Fatalf("read_file answered %q, want the file's text", text)
-	}
-}
-
-// knowledgeSurface assembles the three-tool surface over a temporary deployment:
-// two skills and one readable file.
+// knowledgeSurface assembles the two-tool skill surface over a temporary repository.
 func knowledgeSurface(t *testing.T, ctx context.Context) map[string]trpctool.CallableTool {
 	t.Helper()
 	dir := t.TempDir()
 	repository := knowledgeRepository(t, dir)
-	if err := os.MkdirAll(filepath.Join(dir, "notes"), 0o755); err != nil {
-		t.Fatalf("create the notes directory: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "notes", "deploy.md"), []byte("deploy notes\n"), 0o600); err != nil {
-		t.Fatalf("write the notes file: %v", err)
-	}
-	surface, err := New(ctx, Options{Skills: repository, ReadRoot: dir})
+	surface, err := New(ctx, Options{Skills: repository})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

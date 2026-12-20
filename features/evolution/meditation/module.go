@@ -13,7 +13,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/resources/prompts"
 )
 
 // DefaultInterval is the tick cadence used when no interval is declared.
@@ -43,11 +43,73 @@ type DiagnosticsSnapshot struct {
 	PoisonError     string
 }
 
-// Module is the standard parameterized meditation module.
-type Module struct{}
+// AgentPorts carries the host-authorized ports bound to one exact agent identity.
+type AgentPorts struct {
+	ReadNamespaces []string
+	Facts          ObservedFacts
+	Sessions       SessionQuery
+	CommitFact     func(ctx context.Context, scope event.Address, evt event.Event) (event.EventID, error)
+	InjectInput    func(ctx context.Context, target event.Address, evt event.Event) (ReflectionReceipt, error)
+	Lifecycle      context.Context
+	Ready          <-chan struct{}
+}
 
-// NewModule answers one meditation module.
-func NewModule() *Module { return &Module{} }
+// Option configures one meditation module at construction.
+type Option func(*Module)
+
+// WithPortsResolver registers the host lookup returning authorized ports for one agent identity.
+func WithPortsResolver(fn func(agent event.AgentID) (AgentPorts, bool)) Option {
+	return func(m *Module) {
+		if m != nil {
+			m.portsResolver = fn
+		}
+	}
+}
+
+// WithAgentPorts binds authorized ports for one exact agent identity.
+func WithAgentPorts(agent event.AgentID, ports AgentPorts) Option {
+	return func(m *Module) {
+		if m == nil {
+			return
+		}
+		if m.portsByAgent == nil {
+			m.portsByAgent = map[event.AgentID]AgentPorts{}
+		}
+		m.portsByAgent[agent] = ports
+	}
+}
+
+// Module is the standard parameterized meditation module.
+type Module struct {
+	portsResolver func(agent event.AgentID) (AgentPorts, bool)
+	portsByAgent  map[event.AgentID]AgentPorts
+}
+
+// NewModule answers one meditation module configured by options.
+func NewModule(opts ...Option) *Module {
+	m := &Module{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m
+}
+
+func (m *Module) resolvePorts(agent event.AgentID) (AgentPorts, bool) {
+	if m == nil {
+		return AgentPorts{}, false
+	}
+	if m.portsByAgent != nil {
+		if ports, ok := m.portsByAgent[agent]; ok {
+			return ports, true
+		}
+	}
+	if m.portsResolver != nil {
+		return m.portsResolver(agent)
+	}
+	return AgentPorts{}, false
+}
 
 // Name reports the registered module name.
 func (m *Module) Name() string { return ModuleName }
@@ -59,14 +121,9 @@ type moduleConfig struct {
 	PromptFile         string
 	DeliverTo          []string
 	ObservedNamespaces []string
-	ReadNamespaces     []string
 	Session            string
 	PageLimit          int
 	FactLimit          int
-}
-
-func defaultPrompt() string {
-	return "[reflection] reflect on the observed material since the last watermark."
 }
 
 type meditationRuntime struct {
@@ -197,56 +254,19 @@ func (g *replayableGate) SaveEnergy(energy EnergyState) error {
 	return g.consumer.Gate(g.scope).(energyStore).SaveEnergy(energy)
 }
 
-type envObservedFacts struct {
-	queryFacts func(ctx context.Context, query plugin.FactQuery) ([]plugin.FactReference, error)
-	readFact   func(ctx context.Context, id event.EventID) (event.Event, error)
-}
-
-func (f *envObservedFacts) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
-	query := plugin.FactQuery{
-		PartitionIDs: append([]int(nil), opts.PartitionIDs...),
-		Descending:   opts.OrderBy == memory.QueryOrderByDesc,
-		Limit:        opts.Limit,
-	}
-	if opts.StartTime > 0 {
-		query.StartTime = time.UnixMilli(opts.StartTime).UTC()
-	}
-	refs, err := f.queryFacts(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]memory.EventReference, 0, len(refs))
-	for _, ref := range refs {
-		out = append(out, memory.EventReference{
-			Key:         ref.ID,
-			PartitionID: ref.PartitionID,
-			Type:        ref.Type,
-			Timestamp:   ref.Timestamp.UnixMilli(),
-		})
-	}
-	return out, nil
-}
-
-func (f *envObservedFacts) CommittedFact(ctx context.Context, id event.EventID) (event.Event, error) {
-	return f.readFact(ctx, id)
-}
-
 type envReflectionInput struct {
 	target event.Address
-	inject func(ctx context.Context, target event.Address, evt event.Event) (plugin.InjectReceipt, error)
+	inject func(ctx context.Context, target event.Address, evt event.Event) (ReflectionReceipt, error)
 }
 
 func (i *envReflectionInput) InjectReflection(ctx context.Context, evt event.Event) (ReflectionReceipt, error) {
+	evt.Meta = event.WithSilentDelivery(evt.Meta)
 	receipt, err := i.inject(ctx, i.target, evt)
 	if err != nil {
 		return ReflectionReceipt{}, err
 	}
-	return ReflectionReceipt{
-		Key:     receipt.Key,
-		Outcome: mapInjectOutcome(receipt.Outcome),
-		At:      receipt.At,
-		Reason:  receipt.Reason,
-	}, nil
+	receipt.Outcome = mapInjectOutcome(string(receipt.Outcome))
+	return receipt, nil
 }
 
 func mapInjectOutcome(raw string) ReflectionOutcome {
@@ -275,22 +295,19 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	if agent == "" {
 		return plugin.Bundle{}, fmt.Errorf("%w: %w", ErrInvalidParams, ErrReflectionAgentUnnamed)
 	}
-	if _, err := ResolveObservationScope(agent, cfg.ObservedNamespaces, cfg.ReadNamespaces); err != nil {
-		return plugin.Bundle{}, fmt.Errorf("%w: %v", ErrInvalidParams, err)
+	ports, found := m.resolvePorts(event.AgentID(agent))
+	if !found && m != nil && (m.portsResolver != nil || len(m.portsByAgent) > 0) {
+		return plugin.Bundle{}, fmt.Errorf("%w: %w: agent %q has no authorized ports", ErrInvalidParams, ErrObservationScopeOutOfBounds, agent)
+	}
+	readNamespaces := ports.ReadNamespaces
+	if !found {
+		readNamespaces = []string{agent}
+	}
+	if _, err := ResolveObservationScope(agent, cfg.ObservedNamespaces, readNamespaces); err != nil {
+		return plugin.Bundle{}, fmt.Errorf("%w: %w", ErrInvalidParams, err)
 	}
 	consumer := NewConsumer()
 	reflectionAddr := event.Address{AgentID: event.AgentID(agent), SessionID: event.SessionID(cfg.Session)}
-	observer := func(ctx context.Context, observation plugin.FactObservation) error {
-		scope := observation.Scope
-		if observation.AgentID != "" || observation.SessionID != "" {
-			scope = event.Address{AgentID: observation.AgentID, SessionID: observation.SessionID}
-		}
-		record := observation.Record
-		if record.Timestamp.IsZero() {
-			record.Timestamp = time.Now()
-		}
-		return consumer.Apply(ctx, scope, record)
-	}
 	rt := &meditationRuntime{
 		agent:    agent,
 		session:  cfg.Session,
@@ -298,37 +315,33 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		consumer: consumer,
 	}
 	closeFn := func(context.Context) error { return nil }
-	if env.QueryFacts != nil && env.ReadFact != nil && env.InjectInput != nil {
+	if ports.Facts != nil && ports.InjectInput != nil {
 		gate := &replayableGate{
 			consumer:   consumer,
 			scope:      reflectionAddr,
-			commitFact: env.CommitFact,
-		}
-		facts := &envObservedFacts{
-			queryFacts: env.QueryFacts,
-			readFact:   env.ReadFact,
+			commitFact: ports.CommitFact,
 		}
 		input := &envReflectionInput{
 			target: reflectionAddr,
-			inject: env.InjectInput,
+			inject: ports.InjectInput,
 		}
 		reflection, err := NewReflection(ReflectionConfig{
 			Loop: ReflectionLoop{Agent: agent, Session: cfg.Session},
 			Face: ReflectionFace{
 				ObservedNamespaces: cfg.ObservedNamespaces,
-				ReadNamespaces:     cfg.ReadNamespaces,
+				ReadNamespaces:     readNamespaces,
 				PageLimit:          cfg.PageLimit,
 				FactLimit:          cfg.FactLimit,
 			},
 			Cadence:  ReflectionCadence{Interval: cfg.Interval, MinGap: cfg.MinGap},
 			Prompt:   cfg.Prompt,
-			Delivery: ReflectionDelivery{Targets: cfg.DeliverTo},
-		}, gate, facts, input)
+			Delivery: ReflectionDelivery{Targets: cfg.DeliverTo, Sessions: ports.Sessions, CommitFact: ports.CommitFact},
+		}, gate, ports.Facts, input)
 		if err != nil {
 			return plugin.Bundle{}, fmt.Errorf("%w: %v", ErrInvalidParams, err)
 		}
 		rt.wired = true
-		baseCtx := env.Lifecycle
+		baseCtx := ports.Lifecycle
 		if baseCtx == nil {
 			baseCtx = context.Background()
 		}
@@ -340,9 +353,9 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		}
 		go func() {
 			defer close(done)
-			if env.Ready != nil {
+			if ports.Ready != nil {
 				select {
-				case <-env.Ready:
+				case <-ports.Ready:
 				case <-loopCtx.Done():
 					return
 				}
@@ -382,11 +395,10 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		}
 	}
 	return plugin.Bundle{
-		Name:          ModuleName,
-		FactObservers: []plugin.FactObserver{plugin.FactObserver(observer)},
-		Consumers:     []plugin.StatefulConsumer{consumer},
-		Diagnostics:   rt.diagnostics,
-		Close:         closeFn,
+		Name:        ModuleName,
+		Consumers:   []plugin.StatefulConsumer{consumer},
+		Diagnostics: rt.diagnostics,
+		Close:       closeFn,
 	}, nil
 }
 
@@ -395,14 +407,14 @@ var _ plugin.Module = (*Module)(nil)
 func decodeModuleConfig(env plugin.ModuleEnv, params map[string]any) (moduleConfig, error) {
 	cfg := moduleConfig{
 		Interval: DefaultInterval,
-		Prompt:   defaultPrompt(),
+		Prompt:   prompts.MustLookup("meditation.md"),
 		Session:  DefaultSession,
 	}
 	if params == nil {
 		return cfg, nil
 	}
-	promptSeen := false
-	_ = promptSeen
+	promptInlineSeen := false
+	promptFileSeen := false
 	for key, value := range params {
 		switch key {
 		case "interval":
@@ -419,6 +431,16 @@ func decodeModuleConfig(env plugin.ModuleEnv, params map[string]any) (moduleConf
 				return moduleConfig{}, err
 			}
 			cfg.MinGap = d
+		case "prompt":
+			text, ok := value.(string)
+			if !ok {
+				return moduleConfig{}, fmt.Errorf("%w: prompt must be a string", ErrInvalidParams)
+			}
+			if strings.TrimSpace(text) == "" {
+				return moduleConfig{}, fmt.Errorf("%w: prompt cannot be empty", ErrInvalidParams)
+			}
+			cfg.Prompt = text
+			promptInlineSeen = true
 		case "prompt_file":
 			text, ok := value.(string)
 			if !ok {
@@ -434,7 +456,7 @@ func decodeModuleConfig(env plugin.ModuleEnv, params map[string]any) (moduleConf
 			}
 			cfg.PromptFile = trimmed
 			cfg.Prompt = body
-			promptSeen = true
+			promptFileSeen = true
 		case "deliver_to":
 			list, err := decodeStringList(value, "deliver_to")
 			if err != nil {
@@ -447,12 +469,6 @@ func decodeModuleConfig(env plugin.ModuleEnv, params map[string]any) (moduleConf
 				return moduleConfig{}, err
 			}
 			cfg.ObservedNamespaces = list
-		case "read_namespaces":
-			list, err := decodeStringList(value, "read_namespaces")
-			if err != nil {
-				return moduleConfig{}, err
-			}
-			cfg.ReadNamespaces = list
 		case "session":
 			text, ok := value.(string)
 			if !ok {
@@ -479,11 +495,20 @@ func decodeModuleConfig(env plugin.ModuleEnv, params map[string]any) (moduleConf
 			return moduleConfig{}, fmt.Errorf("%w: unknown key %q", ErrInvalidParams, key)
 		}
 	}
-	_ = promptSeen
+	if promptInlineSeen && promptFileSeen {
+		return moduleConfig{}, fmt.Errorf("%w: prompt and prompt_file are mutually exclusive", ErrInvalidParams)
+	}
 	return cfg, nil
 }
 
 func readPromptFile(env plugin.ModuleEnv, name string) (string, error) {
+	if builtinName, ok := prompts.ParseBuiltin(name); ok {
+		body, found := prompts.Lookup(builtinName)
+		if !found || strings.TrimSpace(body) == "" {
+			return "", fmt.Errorf("%w: builtin prompt_file %q not found", ErrInvalidParams, name)
+		}
+		return body, nil
+	}
 	path := name
 	if !filepath.IsAbs(path) {
 		base := strings.TrimSpace(env.PromptDir)

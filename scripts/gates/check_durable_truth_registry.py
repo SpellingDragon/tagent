@@ -496,7 +496,10 @@ def main(argv=None):
         if rel in declared_files:
             errors.append(
                 "F0 exemption {}: is also declared as a content-addressed artifact".format(rel))
-    for rel in sorted(digest_files & prefix_files):
+    durable_prefix_files = {
+        key[0] for key, entry in registry["prefixes"].items() if entry["owner"] != "non-truth"
+    }
+    for rel in sorted(digest_files & durable_prefix_files):
         if rel not in declared_files and rel not in registry["exempt"]:
             errors.append(
                 "F0 {}: mints a durable key namespace and computes a {} digest, but no "

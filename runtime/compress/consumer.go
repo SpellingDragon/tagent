@@ -108,14 +108,24 @@ func WithWindow(window FoldWindow) Option {
 	}
 }
 
+// WithWindowResolver attaches a host lookup supplying the fold window for one agent identity.
+func WithWindowResolver(fn func(event.AgentID) (FoldWindow, bool)) Option {
+	return func(c *Consumer) {
+		if c != nil {
+			c.windowResolver = fn
+		}
+	}
+}
+
 // Consumer is the compression stateful consumer over one single-layer fact store.
 type Consumer struct {
-	mu            sync.Mutex
-	store         durable.FactStore
-	now           func() time.Time
-	defaultWindow FoldWindow
-	windowed      bool
-	pending       map[event.Address][]pendingItem
+	mu             sync.Mutex
+	store          durable.FactStore
+	now            func() time.Time
+	defaultWindow  FoldWindow
+	windowed       bool
+	windowResolver func(event.AgentID) (FoldWindow, bool)
+	pending        map[event.Address][]pendingItem
 }
 
 var _ plugin.StatefulConsumer = (*Consumer)(nil)
@@ -310,15 +320,6 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 	default:
 		return nil
 	}
-}
-
-// Observe folds one post-commit compression observation into the queue.
-func (c *Consumer) Observe(ctx context.Context, fact plugin.FactObservation) error {
-	addr := fact.Scope
-	if !addr.IsComplete() && fact.AgentID != "" && fact.SessionID != "" {
-		addr = event.Address{AgentID: fact.AgentID, SessionID: fact.SessionID}
-	}
-	return c.Apply(ctx, addr, fact.Record)
 }
 
 // Snapshot answers the pending compression requests of scope as explicit JSON.

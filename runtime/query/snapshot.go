@@ -133,18 +133,8 @@ type DetailState struct {
 	NoticePhase NoticePhase
 	// attention carries the phase an attention object stands in: the question
 	// phase while nobody answered or cleared it and its validity has not run
-	// out, the expired phase beside a validity that ran out. It is read through
-	// AttentionPhase, so the phase an attention object is read in stays one
-	// reading of its state rather than one more field on the state vocabulary.
+	// out, the expired phase beside a validity that ran out.
 	attention AttentionPhase
-}
-
-// AttentionPhase answers the phase the attention object of this detail stands
-// in at the revision the detail was read at. A detail of another kind answers
-// the empty phase, so a reader telling one phase from another reads the phase
-// itself and never the presence of an entry.
-func (s DetailState) AttentionPhase() AttentionPhase {
-	return s.attention
 }
 
 // AgentState is the agent reading of one detail state: the three readings of

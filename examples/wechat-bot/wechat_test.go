@@ -756,8 +756,9 @@ func sharedDigestPrefixArgs(t *testing.T, width int) (first, second []byte, pref
 // TestApprovalGateway covers the approval book rulings, prefix matching and CLI entry.
 func TestApprovalGateway(t *testing.T) {
 	ctx := context.Background()
-	gateway := newApprovalGateway(governanceEntry{Enabled: true}, []string{"boss"})
-	manager := gateway.Manager()
+	gateway := newApprovalGateway([]string{"boss"})
+	manager := approval.NewApprovalManager("", 0)
+	gateway.BindManager(manager)
 	held, err := manager.Request(ctx, "req-unique", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held critical call")
 	if err != nil {
 		t.Fatalf("register the held call: %v", err)
@@ -806,19 +807,13 @@ func TestApprovalGateway(t *testing.T) {
 	cliArgs := []byte(`{"cmd":"pwd"}`)
 	req, err := manager.Request(ctx, "req-cli", "exec", cliArgs, "critical", "critical", "held")
 	if err != nil {
-		t.Fatalf("register for the CLI ruling: %v", err)
+		t.Fatalf("register for whitelist refusal check: %v", err)
 	}
-	if handled, code := runApprovalCLI(gateway, []string{"approve", shortDigest(req.ArgsDigest)}); !handled || code != 0 {
-		t.Fatalf("CLI ruling = (%v, %d), want it applied", handled, code)
+	if handled, _, err := gateway.Resolve("cli", "approve "+shortDigest(req.ArgsDigest)); !handled || !errors.Is(err, ErrApprovalNotApprover) {
+		t.Fatalf("non-whitelisted cli identity = (%v, %v), want ErrApprovalNotApprover", handled, err)
 	}
-	if ruled := manager.Lookup("exec", approval.ArgsDigest(cliArgs)); ruled == nil || ruled.ID != req.ID || ruled.Status != approval.ApprovalApproved {
-		t.Fatalf("lookup after the CLI ruling = %+v, want %s approved", ruled, req.ID)
-	}
-	if handled, _ := runApprovalCLI(gateway, []string{"chat"}); handled {
-		t.Fatal("a non-ruling CLI invocation was handled as a ruling")
-	}
-	if handled, code := runApprovalCLI(gateway, []string{"approve", "zzzz"}); !handled || code != 1 {
-		t.Fatalf("unknown CLI ruling = (%v, %d), want exit 1", handled, code)
+	if still := manager.Lookup("exec", approval.ArgsDigest(cliArgs)); still == nil || still.Status != approval.ApprovalPending {
+		t.Fatalf("lookup after refused cli ruling = %+v, want pending", still)
 	}
 }
 
@@ -1188,7 +1183,8 @@ func TestNoticeSymptomSceneRealOrDegraded(t *testing.T) {
 func TestRegisteredHandlersDriveTheChannel(t *testing.T) {
 	rig := newRoutingRig(t)
 	channel := newFakeChannel()
-	gateway := newApprovalGateway(governanceEntry{Enabled: true, Dir: t.TempDir()}, []string{"boss"})
+	gateway := newApprovalGateway([]string{"boss"})
+	gateway.BindManager(approval.NewApprovalManager("", 0))
 	cfg := WechatAppConfig{WorkspaceDir: t.TempDir()}
 	typing := bindChannel(rig.host, channel, cfg)
 	registerHandlers(rig.host, channel, gateway, cfg, typing)

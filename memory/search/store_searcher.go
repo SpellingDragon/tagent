@@ -53,37 +53,138 @@ type cursorToken struct {
 const defaultMaxCachedVectors = 1024
 
 // vectorCacheEntry holds one cached candidate embedding beside its event
-// identity, its durable scope, its candidate text SHA-256 digest and the search
-// epoch that last admitted or reused it. probation marks the entry in the
-// probation segment of the two-segment SLRU cache.
+// identity, its durable scope, and its candidate text SHA-256 digest. probation
+// marks the entry in the probation segment of the two-segment SLRU cache.
 type vectorCacheEntry struct {
 	key       event.EventID
 	scope     durable.Scope
 	digest    [32]byte
 	vector    []float32
 	probation bool
-	lastEpoch uint64
 }
 
-// seenEntry records the last search epoch a candidate key was observed missing
-// the vector cache, so a later epoch can tell a repeated candidate from a
-// one-time scan item.
-type seenEntry struct {
-	key   event.EventID
-	epoch uint64
+const (
+	sketchRows     = 4
+	sketchMinWidth = 1024
+	sketchMaxCount = 15
+)
+
+var sketchSeeds = [sketchRows]uint64{
+	0xcbf29ce484222325,
+	0x9e3779b97f4a7c15,
+	0xbf58476d1ce4e5b9,
+	0x94d049bb133111eb,
+}
+
+// frequencySketch tracks bounded 4-bit approximate access counts across four hash rows.
+type frequencySketch struct {
+	rows    [sketchRows][]byte
+	width   int
+	mask    uint64
+	size    int
+	resetAt int
+}
+
+// newFrequencySketch allocates a deterministic 4-bit count-min sketch scaled to maxEntries.
+func newFrequencySketch(maxEntries int) *frequencySketch {
+	target := sketchMinWidth
+	if maxEntries > 0 && maxEntries <= math.MaxInt/16 {
+		if want := maxEntries * 16; want > target {
+			target = want
+		}
+	}
+	width := sketchMinWidth
+	for width < target {
+		width <<= 1
+	}
+	byteLen := width >> 1
+	f := &frequencySketch{
+		width:   width,
+		mask:    uint64(width - 1),
+		resetAt: width * 4,
+	}
+	for row := 0; row < sketchRows; row++ {
+		f.rows[row] = make([]byte, byteLen)
+	}
+	return f
+}
+
+func (f *frequencySketch) index(row int, key event.EventID) int {
+	h := sketchSeeds[row]
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 0x100000001b3
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return int(h & f.mask)
+}
+
+func (f *frequencySketch) getSlot(row, idx int) uint8 {
+	b := f.rows[row][idx>>1]
+	if idx&1 == 0 {
+		return b & 0x0f
+	}
+	return b >> 4
+}
+
+func (f *frequencySketch) addSlot(row, idx int) {
+	pos := idx >> 1
+	b := f.rows[row][pos]
+	if idx&1 == 0 {
+		v := b & 0x0f
+		if v < sketchMaxCount {
+			f.rows[row][pos] = (b & 0xf0) | (v + 1)
+		}
+		return
+	}
+	v := b >> 4
+	if v < sketchMaxCount {
+		f.rows[row][pos] = (b & 0x0f) | ((v + 1) << 4)
+	}
+}
+
+func (f *frequencySketch) increment(key event.EventID) uint8 {
+	minVal := uint8(sketchMaxCount)
+	for row := 0; row < sketchRows; row++ {
+		idx := f.index(row, key)
+		f.addSlot(row, idx)
+		if v := f.getSlot(row, idx); v < minVal {
+			minVal = v
+		}
+	}
+	f.size++
+	if f.size >= f.resetAt {
+		f.reset()
+	}
+	return minVal
+}
+
+func (f *frequencySketch) estimate(key event.EventID) uint8 {
+	minVal := uint8(sketchMaxCount)
+	for row := 0; row < sketchRows; row++ {
+		if v := f.getSlot(row, f.index(row, key)); v < minVal {
+			minVal = v
+		}
+	}
+	return minVal
+}
+
+func (f *frequencySketch) reset() {
+	for row := 0; row < sketchRows; row++ {
+		buf := f.rows[row]
+		for i := range buf {
+			buf[i] = (buf[i] >> 1) & 0x77
+		}
+	}
+	f.size >>= 1
 }
 
 // scanResistantVectorCache maintains derived candidate embeddings under an
-// entry cap as a two-segment LRU. Newly admitted vectors enter the probation
-// segment; a probation hit promotes to protected, and when protected is at its
-// cap the coldest protected entry is demoted back to the probation head.
-// Overflow beyond maxEntries evicts from the probation tail, so cold protected
-// entries cannot pin the cache forever after a working-set shift. A scan miss
-// never directly evicts a protected entry: while capacity is available the
-// first candidates fill probation, and once full only a candidate observed in
-// an earlier search epoch can replace a cold probation entry. The durable store
-// stays the sole truth of event presence and text; this cache holds derived
-// vectors keyed by live event identity and current text digest.
+// entry cap as a two-segment LRU gated by a deterministic 4-bit frequency sketch.
 type scanResistantVectorCache struct {
 	maxEntries     int
 	protectedCap   int
@@ -92,9 +193,7 @@ type scanResistantVectorCache struct {
 	items          map[event.EventID]*list.Element
 	protected      int
 	probation      int
-	seen           map[event.EventID]*list.Element
-	seenOrder      *list.List
-	epoch          uint64
+	sketch         *frequencySketch
 }
 
 // newScanResistantVectorCache creates an empty bounded cache with maxEntries
@@ -108,8 +207,7 @@ func newScanResistantVectorCache(maxEntries int) *scanResistantVectorCache {
 		protectedOrder: list.New(),
 		probationOrder: list.New(),
 		items:          map[event.EventID]*list.Element{},
-		seen:           map[event.EventID]*list.Element{},
-		seenOrder:      list.New(),
+		sketch:         newFrequencySketch(maxEntries),
 	}
 	cache.setMaxEntries(maxEntries)
 	return cache
@@ -140,12 +238,10 @@ func (c *scanResistantVectorCache) setMaxEntries(maxEntries int) {
 	}
 	c.maxEntries = maxEntries
 	c.protectedCap = protectedCapacity(maxEntries)
+	if c.sketch == nil || (maxEntries <= math.MaxInt/16 && maxEntries*16 > c.sketch.width) {
+		c.sketch = newFrequencySketch(maxEntries)
+	}
 	c.trim()
-}
-
-// beginSearch advances the cache epoch at the start of one retrieval.
-func (c *scanResistantVectorCache) beginSearch() {
-	c.epoch++
 }
 
 // size reports how many vector entries the cache currently holds.
@@ -166,11 +262,7 @@ func (c *scanResistantVectorCache) snapshot() []vectorCacheEntry {
 	return out
 }
 
-// get returns a copy of the cached embedding for key when its text digest
-// matches, recording the current search epoch on the entry. A mismatched digest
-// removes the stale entry and reports a miss. A probation hit promotes to
-// protected and demotes the coldest protected entry back to probation when the
-// protected segment is full.
+// get returns a copy of the cached embedding for key when its text digest matches.
 func (c *scanResistantVectorCache) get(key event.EventID, digest [32]byte) ([]float32, bool) {
 	elem, held := c.items[key]
 	if !held {
@@ -181,7 +273,7 @@ func (c *scanResistantVectorCache) get(key event.EventID, digest [32]byte) ([]fl
 		c.removeElement(elem)
 		return nil, false
 	}
-	entry.lastEpoch = c.epoch
+	c.sketch.increment(key)
 	if entry.probation {
 		c.promote(elem)
 	} else {
@@ -190,37 +282,14 @@ func (c *scanResistantVectorCache) get(key event.EventID, digest [32]byte) ([]fl
 	return append([]float32(nil), entry.vector...), true
 }
 
-// observeMiss records that key missed the cache in the current search epoch and
-// reports whether the key had already been seen in an earlier search epoch.
-func (c *scanResistantVectorCache) observeMiss(key event.EventID) bool {
-	eligible := false
-	if elem, held := c.seen[key]; held {
-		seen := elem.Value.(*seenEntry)
-		eligible = seen.epoch < c.epoch
-		seen.epoch = c.epoch
-		c.seenOrder.MoveToBack(elem)
-	} else {
-		elem = c.seenOrder.PushBack(&seenEntry{key: key, epoch: c.epoch})
-		c.seen[key] = elem
-	}
-	for c.seenOrder.Len() > c.maxEntries {
-		front := c.seenOrder.Front()
-		if front == nil {
-			return eligible
-		}
-		old := front.Value.(*seenEntry)
-		c.seenOrder.Remove(front)
-		delete(c.seen, old.key)
-	}
-	return eligible
+// observeMiss increments key's estimated frequency in the sketch once per query.
+func (c *scanResistantVectorCache) observeMiss(key event.EventID) uint8 {
+	return c.sketch.increment(key)
 }
 
-// put inserts or refreshes key under scope, digest and vector. While capacity
-// is available a candidate is admitted to the probation head; once full, a
-// candidate observed in an earlier search epoch can replace a cold probation
-// entry, so a sequential scan over more candidates than capacity leaves the
-// protected working set intact.
-func (c *scanResistantVectorCache) put(key event.EventID, scope durable.Scope, digest [32]byte, vector []float32, eligible bool) bool {
+// put inserts or refreshes key under scope, digest and vector, comparing sketch
+// frequencies against the coldest probation entry once capacity is reached.
+func (c *scanResistantVectorCache) put(key event.EventID, scope durable.Scope, digest [32]byte, vector []float32, querySeen map[event.EventID]struct{}) bool {
 	if len(vector) == 0 || c.maxEntries <= 0 {
 		return false
 	}
@@ -230,7 +299,6 @@ func (c *scanResistantVectorCache) put(key event.EventID, scope durable.Scope, d
 		entry.scope = scope
 		entry.digest = digest
 		entry.vector = copied
-		entry.lastEpoch = c.epoch
 		if entry.probation {
 			c.probationOrder.MoveToFront(elem)
 		} else {
@@ -245,34 +313,29 @@ func (c *scanResistantVectorCache) put(key event.EventID, scope durable.Scope, d
 			digest:    digest,
 			vector:    copied,
 			probation: true,
-			lastEpoch: c.epoch,
 		})
-		c.forgetSeen(key)
 		return true
 	}
-	if !eligible {
+	tail := c.probationOrder.Back()
+	if tail == nil {
 		return false
 	}
-	var victim *list.Element
-	for elem := c.probationOrder.Back(); elem != nil; elem = elem.Prev() {
-		if elem.Value.(*vectorCacheEntry).lastEpoch < c.epoch {
-			victim = elem
-			break
-		}
-	}
-	if victim == nil {
+	victim := tail.Value.(*vectorCacheEntry)
+	candFreq := c.sketch.estimate(key)
+	victimFreq := c.sketch.estimate(victim.key)
+	_, sameQuery := querySeen[victim.key]
+	tieBreak := candFreq == victimFreq && candFreq >= 2 && !sameQuery
+	if candFreq < victimFreq || (candFreq == victimFreq && !tieBreak) {
 		return false
 	}
-	c.removeElement(victim)
+	c.removeElement(tail)
 	c.insertProbationFront(&vectorCacheEntry{
 		key:       key,
 		scope:     scope,
 		digest:    digest,
 		vector:    copied,
 		probation: true,
-		lastEpoch: c.epoch,
 	})
-	c.forgetSeen(key)
 	return true
 }
 
@@ -299,9 +362,7 @@ func (c *scanResistantVectorCache) promote(elem *list.Element) {
 	}
 }
 
-// demote moves one protected entry to the probation head, keeping its recency
-// epoch so a cold demoted entry can be replaced by an eligible miss or evicted
-// from the probation tail.
+// demote moves one protected entry to the probation head.
 func (c *scanResistantVectorCache) demote(elem *list.Element) {
 	entry := elem.Value.(*vectorCacheEntry)
 	if entry.probation {
@@ -314,12 +375,11 @@ func (c *scanResistantVectorCache) demote(elem *list.Element) {
 	c.probation++
 }
 
-// remove deletes key from the cached entries and the observed-miss set.
+// remove deletes key from the cached entries.
 func (c *scanResistantVectorCache) remove(key event.EventID) {
 	if elem, held := c.items[key]; held {
 		c.removeElement(elem)
 	}
-	c.forgetSeen(key)
 }
 
 // insertProbationFront adds one entry at the head of the probation segment.
@@ -343,17 +403,8 @@ func (c *scanResistantVectorCache) removeElement(elem *list.Element) {
 	delete(c.items, entry.key)
 }
 
-// forgetSeen drops key from the bounded observed-miss set when present.
-func (c *scanResistantVectorCache) forgetSeen(key event.EventID) {
-	if elem, held := c.seen[key]; held {
-		seen := elem.Value.(*seenEntry)
-		c.seenOrder.Remove(elem)
-		delete(c.seen, seen.key)
-	}
-}
-
-// trim enforces the capacity bound by evicting from the probation tail,
-// demotes protected overflow to probation and bounds the observed-miss set.
+// trim enforces the capacity bound by evicting from the probation tail and
+// demoting protected overflow to probation.
 func (c *scanResistantVectorCache) trim() {
 	for c.size() > c.maxEntries {
 		if tail := c.probationOrder.Back(); tail != nil {
@@ -372,15 +423,6 @@ func (c *scanResistantVectorCache) trim() {
 			break
 		}
 		c.demote(tail)
-	}
-	for c.seenOrder.Len() > c.maxEntries {
-		front := c.seenOrder.Front()
-		if front == nil {
-			break
-		}
-		old := front.Value.(*seenEntry)
-		c.seenOrder.Remove(front)
-		delete(c.seen, old.key)
 	}
 }
 
@@ -444,14 +486,6 @@ func (s *StoreSearcher) ensureVectorCacheLocked() {
 	}
 }
 
-// beginSearch advances the vector cache search epoch.
-func (s *StoreSearcher) beginSearch() {
-	s.mu.Lock()
-	s.ensureVectorCacheLocked()
-	s.vectors.beginSearch()
-	s.mu.Unlock()
-}
-
 // searchCandidate is one decoded candidate fact: the reference the query
 // answers and the summary and text the keyword and vector legs match beside the
 // scope that authorized its read.
@@ -499,7 +533,6 @@ func (s *StoreSearcher) Search(ctx context.Context, q Query) (Result, error) {
 	if len(scopes) == 0 {
 		return Result{Refs: []ledger.OriginalRef{}}, nil
 	}
-	s.beginSearch()
 	if err := s.pruneWithdrawnVectors(ctx, scopes); err != nil {
 		return Result{}, err
 	}
@@ -747,6 +780,7 @@ func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, strategy Strateg
 		score float64
 	}
 	hits := make([]scoredHit, 0, len(candidates))
+	querySeen := make(map[event.EventID]struct{}, len(candidates))
 	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -754,12 +788,15 @@ func (s *StoreSearcher) vectorLeg(ctx context.Context, q Query, strategy Strateg
 		digest := sha256.Sum256([]byte(candidate.text))
 		vector, cached := s.cachedVector(candidate.key, digest)
 		if !cached {
-			eligible := s.observeMiss(candidate.key)
+			if _, seen := querySeen[candidate.key]; !seen {
+				querySeen[candidate.key] = struct{}{}
+				s.observeMiss(candidate.key)
+			}
 			computed, embedErr := s.embedder.Embed(ctx, candidate.text)
 			if embedErr != nil || len(computed) == 0 {
 				continue
 			}
-			s.storeVector(candidate.key, candidate.scope, digest, computed, eligible)
+			s.storeVector(candidate.key, candidate.scope, digest, computed, querySeen)
 			vector = computed
 		}
 		score := cosine(queryVector, vector)
@@ -842,23 +879,22 @@ func (s *StoreSearcher) cachedVector(key event.EventID, digest [32]byte) ([]floa
 	return s.vectors.get(key, digest)
 }
 
-// observeMiss records one candidate miss in the current search epoch and
-// reports whether it had already been observed in an earlier epoch.
-func (s *StoreSearcher) observeMiss(key event.EventID) bool {
+// observeMiss records one candidate miss in the frequency sketch.
+func (s *StoreSearcher) observeMiss(key event.EventID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureVectorCacheLocked()
-	return s.vectors.observeMiss(key)
+	s.vectors.observeMiss(key)
 }
 
 // storeVector caches a defensive copy of vector under key, scope and text
 // digest inside the bounded scan-resistant cache.
-func (s *StoreSearcher) storeVector(key event.EventID, scope durable.Scope, digest [32]byte, vector []float32, eligible bool) {
+func (s *StoreSearcher) storeVector(key event.EventID, scope durable.Scope, digest [32]byte, vector []float32, querySeen map[event.EventID]struct{}) {
 	copied := append([]float32(nil), vector...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureVectorCacheLocked()
-	s.vectors.put(key, scope, digest, copied, eligible)
+	s.vectors.put(key, scope, digest, copied, querySeen)
 }
 
 // matchesKeyword reports whether the case-folded query substring appears in the

@@ -59,10 +59,9 @@ var ErrRequestNotAuthenticated = errors.New("tagent: the request subject is not 
 // request subject of every HTTP request authenticates at one gate ahead of the
 // route resolution, so no endpoint opens a bypass around it.
 type CLI struct {
-	run         *assembly.Run
-	scope       query.AuthorizationScope
-	credential  string
-	diagnostics assembly.DiagnosticSwitches
+	run        *assembly.Run
+	scope      query.AuthorizationScope
+	credential string
 }
 
 // NewCLI returns the thin command shell over one assembled run, reading under
@@ -161,12 +160,6 @@ func (c *CLI) start(ctx context.Context, args []string, stdout, stderr io.Writer
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	switches, err := assembly.DiagnosticSwitchesFromEnv()
-	if err != nil {
-		fmt.Fprintln(stderr, "tagent: start:", err)
-		return 2
-	}
-	c.diagnostics = switches
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
 		fmt.Fprintln(stderr, "tagent: start:", err)
@@ -263,7 +256,7 @@ func (c *CLI) handler() http.Handler {
 		json.NewEncoder(w).Encode(snapshot)
 	})
 	mux.HandleFunc("GET /diagnostics", func(w http.ResponseWriter, r *http.Request) {
-		report, err := c.run.Diagnostics(r.Context(), query.ListFilter{Scope: c.scope}, c.diagnostics)
+		report, err := c.run.Diagnostics(r.Context(), query.ListFilter{Scope: c.scope})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

@@ -20,12 +20,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
@@ -62,21 +64,6 @@ type FuseLimits struct {
 	CallCap int
 }
 
-// constructedFuses is the declaration a loop is constructed beside: the
-// composition root declares it once for the process, and an agent whose own
-// declaration differs replaces it through the setter below.
-var constructedFuses struct {
-	mu     sync.RWMutex
-	limits FuseLimits
-}
-
-// DefaultFuseLimits reports the declaration a loop is constructed beside.
-func DefaultFuseLimits() FuseLimits {
-	constructedFuses.mu.RLock()
-	defer constructedFuses.mu.RUnlock()
-	return constructedFuses.limits
-}
-
 // SetFuseLimits attaches the fuses this loop admits under: the declaration the
 // composition root reads off the agent specification, replaced whole so a
 // reload of the declaration never leaves half of a previous one in force.
@@ -86,47 +73,35 @@ func (l *Loop) SetFuseLimits(limits FuseLimits) {
 	l.fuses = limits
 }
 
-// fusesOf reports the declaration this loop admits under.
-func (l *Loop) fusesOf() FuseLimits {
+// SetAgentFuseLimits overrides the storm fuse declaration for one agent.
+func (l *Loop) SetAgentFuseLimits(agentID event.AgentID, limits FuseLimits) {
+	if l == nil || agentID == "" {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.agentFuses == nil {
+		l.agentFuses = map[event.AgentID]FuseLimits{}
+	}
+	l.agentFuses[agentID] = limits
+}
+
+// fusesOf reports the declaration this loop admits under for agentID.
+func (l *Loop) fusesOf(agentID event.AgentID) FuseLimits {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if limits, ok := l.agentFuses[agentID]; ok {
+		return limits
+	}
 	return l.fuses
 }
 
-// ApprovalBook is the narrow face one parked batch is registered and resolved
-// through: the registration an approver reads, and the read the wait polls for
-// its ruling. It is exactly the part of the approval channel the fuses use, so
-// the approval manager satisfies it as it stands and the execution core keeps
-// no second book of its own: the registration files one attention question and
-// the ruling is the answer it waits for, so a process that starts over the same
-// chain reads the same wait back.
-//
-// The redline list (4 rules):
-// MUST register one request per batch under the identity the fuse minted, and report the request as registered.
-// MUST read the ruling from the book the composition wired, never from a wait the fuse keeps itself.
-// MUST report the effective state of that request, so an expired request never reads as a standing approval.
-// MUST NOT answer a batch the book never filed: an unknown digest answers none, never a fabricated approval.
+// ApprovalBook is the session-scoped face through which single-call holds and
+// parked batches are registered and read back from the wired approval manager.
 type ApprovalBook interface {
-	// Request registers one pending approval request and reports it as stored.
-	Request(ctx context.Context, id, tool string, jsonArgs []byte, risk string, rule, reason string) (*approval.ApprovalRequest, error)
-	// Lookup reports the request one (tool, arguments) pair is read under with
-	// its effective status.
-	Lookup(tool, argsDigest string) *approval.ApprovalRequest
-}
-
-// constructedBook is the approval book a loop is constructed beside: a
-// composition root that wires the channel once declares it here, and a loop
-// whose own agent wires another replaces it through the setter below.
-var constructedBook struct {
-	mu   sync.RWMutex
-	book ApprovalBook
-}
-
-// DefaultApprovalBook reports the approval book a loop is constructed beside.
-func DefaultApprovalBook() ApprovalBook {
-	constructedBook.mu.RLock()
-	defer constructedBook.mu.RUnlock()
-	return constructedBook.book
+	ResolveHold(ctx context.Context, addr event.Address, tool string, args []byte, risk, rule, reason, ref string) (*approval.ApprovalRequest, error)
+	RequestIn(ctx context.Context, addr event.Address, id, tool string, args []byte, risk, rule, reason string) (*approval.ApprovalRequest, error)
+	LookupIn(addr event.Address, tool, argsDigest string) *approval.ApprovalRequest
 }
 
 // SetApprovalBook attaches the approval book this loop parks a batch through. A
@@ -153,10 +128,10 @@ type callRuling struct {
 }
 
 // rulingOf reads the ruling of one assembled request off the declaration of the
-// loop. The ruling is about the calls a response issues, never about the size of
-// the request it issued them in.
-func (l *Loop) rulingOf() callRuling {
-	return callRuling{cap: l.fusesOf().CallCap}
+// loop for agentID. The ruling is about the calls a response issues, never about
+// the size of the request it issued them in.
+func (l *Loop) rulingOf(agentID event.AgentID) callRuling {
+	return callRuling{cap: l.fusesOf(agentID).CallCap}
 }
 
 // fuseOver names the fuse that holds a response issuing the given number of
@@ -210,11 +185,10 @@ type parkedBatch struct {
 	reason string
 }
 
-// parkedBatchOf builds the one request a response over its limit is registered
-// as: one item per call in the order the response issued them, the count and the
-// cap the fuse ruled at, and the call identifiers listed beside the digest so the
-// approver can map the ruling back to the calls it answers.
-func parkedBatchOf(decision Decision, calls []model.ToolCall, ruling callRuling, fuse string) parkedBatch {
+// parkedBatchOf builds the one session-scoped request a response over its limit
+// is registered as, isolating batch identities across concurrent sessions that
+// happen to share the same decision identity.
+func parkedBatchOf(addr event.Address, decision Decision, calls []model.ToolCall, ruling callRuling, fuse string) parkedBatch {
 	items := make([]batchItem, 0, len(calls))
 	ids := make([]string, 0, len(calls))
 	for _, call := range calls {
@@ -234,8 +208,9 @@ func parkedBatchOf(decision Decision, calls []model.ToolCall, ruling callRuling,
 	if err != nil {
 		raw = []byte(fmt.Sprintf(`{"fuse":%q,"calls":%d}`, fuse, len(calls)))
 	}
+	sum := sha256.Sum256([]byte(string(addr.AgentID) + "\x00" + string(addr.SessionID) + "\x00" + string(decision.DecisionID)))
 	return parkedBatch{
-		id:     batchApprovalIDPrefix + string(decision.DecisionID),
+		id:     batchApprovalIDPrefix + hex.EncodeToString(sum[:8]) + "-" + string(decision.DecisionID),
 		rule:   fuse,
 		doc:    raw,
 		reason: fmt.Sprintf("%s holds this response: %d tool calls; none of them runs until an approver answers, and an approved batch runs them all in the order the response issued them; call ids: %s", ruling.hold(), len(calls), strings.Join(ids, ", ")),
@@ -272,23 +247,55 @@ const (
 // dispatch that parks the batch.
 //
 // - A registration the book reports as failed beside a request that stays registered is logged rather than returned: only a registration that reports no request at all leaves the batch unrunnable.
-func (l *Loop) awaitBatch(ctx context.Context, batch parkedBatch) (batchOutcome, string) {
+func (l *Loop) awaitBatch(ctx context.Context, addr event.Address, batch parkedBatch) (batchOutcome, string) {
 	book := l.bookOf()
 	if book == nil {
 		return batchUnwired, ""
 	}
-	req, err := book.Request(ctx, batch.id, batchApprovalTool, batch.doc, "", batch.rule, batch.reason)
+	req, err := book.RequestIn(ctx, addr, batch.id, batchApprovalTool, batch.doc, "", batch.rule, batch.reason)
 	if err != nil {
 		consumerDebug("tagent: consumer tool fuse registration failed approval=%s err=%v", batch.id, err)
 	}
 	if req == nil || req.ExpiresMs <= 0 {
 		return batchUnregistered, ""
 	}
+	byID, hasByID := book.(interface {
+		LookupByID(id string) *approval.ApprovalRequest
+	})
+	consumer, hasConsumer := book.(interface {
+		ConsumeApproved(ctx context.Context, addr event.Address, id string) (*approval.ApprovalRequest, error)
+	})
 	deadline := time.UnixMilli(req.ExpiresMs)
 	for {
-		if surfaced := book.Lookup(batchApprovalTool, req.ArgsDigest); surfaced != nil {
+		var surfaced *approval.ApprovalRequest
+		if hasByID {
+			surfaced = byID.LookupByID(batch.id)
+		} else {
+			surfaced = book.LookupIn(addr, batchApprovalTool, req.ArgsDigest)
+		}
+		if surfaced != nil && surfaced.ID == batch.id && surfaced.Address == addr {
 			switch surfaced.Status {
 			case approval.ApprovalApproved:
+				if hasConsumer {
+					consumed, consumeErr := consumer.ConsumeApproved(ctx, addr, batch.id)
+					if consumeErr != nil {
+						consumerDebug("tagent: consumer tool fuse consume failed approval=%s err=%v", batch.id, consumeErr)
+						return batchUnregistered, ""
+					}
+					if consumed == nil {
+						return batchUnregistered, ""
+					}
+					switch consumed.Status {
+					case approval.ApprovalApproved:
+						return batchApproved, consumed.DecidedBy
+					case approval.ApprovalDenied:
+						return batchDenied, consumed.DecidedBy
+					case approval.ApprovalExpired:
+						return batchExpired, ""
+					default:
+						return batchUnregistered, ""
+					}
+				}
 				return batchApproved, surfaced.DecidedBy
 			case approval.ApprovalDenied:
 				return batchDenied, surfaced.DecidedBy

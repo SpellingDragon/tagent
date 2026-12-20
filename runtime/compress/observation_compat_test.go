@@ -11,8 +11,8 @@ import (
 	"github.com/SpellingDragon/tagent/memory"
 )
 
-// TestCompressConsumerObservesCanonicalEventBodyFacts checks Observe decodes canonical request and product bodies.
-func TestCompressConsumerObservesCanonicalEventBodyFacts(t *testing.T) {
+// TestCompressConsumerAppliesCanonicalEventBodyFacts checks Apply decodes canonical request and product bodies.
+func TestCompressConsumerAppliesCanonicalEventBodyFacts(t *testing.T) {
 	ctx := context.Background()
 	consumer := NewConsumer(nil)
 	addr := event.Address{AgentID: "compress-agent", SessionID: "compress-session"}
@@ -40,25 +40,20 @@ func TestCompressConsumerObservesCanonicalEventBodyFacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encode(request): %v", err)
 	}
-	if err := consumer.Observe(ctx, plugin.FactObservation{
-		Scope:     addr,
-		AgentID:   addr.AgentID,
-		SessionID: addr.SessionID,
-		Record: plugin.CommittedFact{
-			ID:        requestEvent.Key,
-			Timestamp: requestEvent.Timestamp,
-			Type:      requestEvent.Type,
-			BodyLen:   int64(len(encodedRequest)),
-			Summary:   requestEvent.Meta[event.MetaKeyEventSummary],
-			Meta:      requestEvent.Meta,
-			Body:      encodedRequest,
-		},
+	if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+		ID:        requestEvent.Key,
+		Timestamp: requestEvent.Timestamp,
+		Type:      requestEvent.Type,
+		BodyLen:   int64(len(encodedRequest)),
+		Summary:   requestEvent.Meta[event.MetaKeyEventSummary],
+		Meta:      requestEvent.Meta,
+		Body:      encodedRequest,
 	}); err != nil {
-		t.Fatalf("Observe(request): %v", err)
+		t.Fatalf("Apply(request): %v", err)
 	}
 	pending := consumer.Pending(addr)
 	if len(pending) != 1 {
-		t.Fatalf("pending requests = %d, want 1 after observing the canonical request body", len(pending))
+		t.Fatalf("pending requests = %d, want 1 after applying the canonical request body", len(pending))
 	}
 	if pending[0].ID != request.ID || pending[0].Producer != request.Producer || pending[0].Subject != request.Subject || pending[0].Reason != "reason-text" {
 		t.Fatalf("pending request = %+v, want %+v with reason reason-text", pending[0], request)
@@ -90,23 +85,18 @@ func TestCompressConsumerObservesCanonicalEventBodyFacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encode(product): %v", err)
 	}
-	if err := consumer.Observe(ctx, plugin.FactObservation{
-		Scope:     addr,
-		AgentID:   addr.AgentID,
-		SessionID: addr.SessionID,
-		Record: plugin.CommittedFact{
-			ID:        productEvent.Key,
-			Timestamp: productEvent.Timestamp,
-			Type:      productEvent.Type,
-			BodyLen:   int64(len(encodedProduct)),
-			Summary:   productEvent.Meta[event.MetaKeyEventSummary],
-			Meta:      productEvent.Meta,
-			Body:      encodedProduct,
-		},
+	if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+		ID:        productEvent.Key,
+		Timestamp: productEvent.Timestamp,
+		Type:      productEvent.Type,
+		BodyLen:   int64(len(encodedProduct)),
+		Summary:   productEvent.Meta[event.MetaKeyEventSummary],
+		Meta:      productEvent.Meta,
+		Body:      encodedProduct,
 	}); err != nil {
-		t.Fatalf("Observe(product): %v", err)
+		t.Fatalf("Apply(product): %v", err)
 	}
 	if pending := consumer.Pending(addr); len(pending) != 0 {
-		t.Fatalf("pending requests = %d, want 0 after observing the canonical product body", len(pending))
+		t.Fatalf("pending requests = %d, want 0 after applying the canonical product body", len(pending))
 	}
 }

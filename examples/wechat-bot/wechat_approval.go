@@ -1,13 +1,12 @@
 // wechat_approval.go 是微信审批面：审批请求经微信下发、审批裁决按白名单解析，
-// 以及把治理策略适配到宿主每一次调用的准入席位。审批的传输是微信语义，裁决语义
-// 仍由核心的治理策略决定，应用侧只做接线。
+// 并绑定 assembly.Host.Approvals() 返回的宿主唯一受围栏审批账本。审批的传输是微信语义，
+// 裁决语义仍由核心的 approval 插件与治理策略决定，应用侧不自建第二份账本。
 package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,19 +15,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/log"
 )
 
-// governanceEntry 是文档治理段的读取形状：审批面只关心开关、执行等级、请求目录与有效期。
-type governanceEntry struct {
-	Enabled            bool   `yaml:"enabled"`
-	Enforcement        string `yaml:"enforcement"`
-	Dir                string `yaml:"dir"`
-	ApprovalTTLMinutes int    `yaml:"approval_ttl_minutes"`
-}
-
-// strict reports whether the section raises the gate to the refusing grade.
-func (g governanceEntry) strict() bool {
-	return strings.EqualFold(strings.TrimSpace(g.Enforcement), "strict")
-}
-
 // ErrApprovalNotApprover reports a message-channel ruling from a user outside
 // the approver whitelist: an empty whitelist refuses every message ruling.
 var ErrApprovalNotApprover = errors.New("wechat-bot: the sender is not in the approval whitelist")
@@ -36,6 +22,9 @@ var ErrApprovalNotApprover = errors.New("wechat-bot: the sender is not in the ap
 // ErrApprovalAmbiguous reports a ruling whose digest prefix names more than one
 // pending request: an ambiguous ruling is refused instead of applied to a guess.
 var ErrApprovalAmbiguous = errors.New("wechat-bot: the reply names more than one pending approval")
+
+// ErrApprovalDisabled reports a ruling attempted when the host mounts no approval plugin.
+var ErrApprovalDisabled = errors.New("wechat-bot: approval plugin is not mounted on this host")
 
 // minApprovalPrefix is the shortest digest prefix a ruling may name.
 const minApprovalPrefix = 4
@@ -47,31 +36,22 @@ type approvalSender interface {
 }
 
 // approvalGateway is the host-side approval face: it delivers one request to
-// every configured approver chat and resolves a reply against the manager, so a
-// ruling is bound to the arguments that were held.
+// every configured approver chat and resolves a reply against the host's single
+// bound ApprovalManager, so a ruling is bound to the arguments that were held.
 type approvalGateway struct {
-	manager   *approval.ApprovalManager
-	enabled   bool
-	strict    bool
 	approvers []string
 
-	mu     sync.RWMutex
-	sender approvalSender
+	mu       sync.RWMutex
+	manager  *approval.ApprovalManager
+	sender   approvalSender
+	notified map[string]bool
+	inflight map[string]bool
 }
 
-// newApprovalGateway returns the gateway of one governance section: the request
-// directory, the approval validity and the approver whitelist.
-func newApprovalGateway(gov governanceEntry, approvers []string) *approvalGateway {
-	dir := ""
-	if gov.Dir != "" {
-		dir = gov.Dir
-	}
-	ttl := time.Duration(gov.ApprovalTTLMinutes) * time.Minute
-	g := &approvalGateway{
-		manager: approval.NewApprovalManager(dir, ttl),
-		enabled: gov.Enabled,
-		strict:  gov.strict(),
-	}
+// newApprovalGateway returns the gateway carrying the configured approver whitelist.
+// The approval book itself is owned by assembly.Host and attached via BindManager.
+func newApprovalGateway(approvers []string) *approvalGateway {
+	g := &approvalGateway{}
 	for _, id := range approvers {
 		if id = strings.TrimSpace(id); id != "" {
 			g.approvers = append(g.approvers, id)
@@ -80,13 +60,28 @@ func newApprovalGateway(gov governanceEntry, approvers []string) *approvalGatewa
 	return g
 }
 
-// Manager reports the approval manager the execution policy reads its rulings
-// through.
-func (g *approvalGateway) Manager() *approval.ApprovalManager { return g.manager }
+// BindManager attaches the host's single approval manager (host.Approvals()).
+func (g *approvalGateway) BindManager(manager *approval.ApprovalManager) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.manager = manager
+	g.mu.Unlock()
+}
 
-// Enabled reports whether the host attaches the approval policy of this
-// governance section to the assembly.
-func (g *approvalGateway) Enabled() bool { return g != nil && g.enabled }
+// Manager reports the bound host approval manager, or nil when approval is not mounted.
+func (g *approvalGateway) Manager() *approval.ApprovalManager {
+	if g == nil {
+		return nil
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.manager
+}
+
+// Enabled reports whether the host mounted the approval plugin and bound its manager.
+func (g *approvalGateway) Enabled() bool { return g != nil && g.Manager() != nil }
 
 // SetSender binds the outbound channel the requests are announced over.
 func (g *approvalGateway) SetSender(sender approvalSender) {
@@ -111,8 +106,8 @@ func (g *approvalGateway) IsApprover(userID string) bool {
 }
 
 // Deliver offers one approval request to every configured approver chat. No
-// approver and no sender are named failures: the manager records them as
-// visible delivery gaps and the gate keeps waiting.
+// approver and no sender are named failures: the caller surfaces visible
+// delivery gaps instead of silently dropping the request.
 func (g *approvalGateway) Deliver(ctx context.Context, req approval.ApprovalRequest) error {
 	g.mu.RLock()
 	sender := g.sender
@@ -135,47 +130,132 @@ func (g *approvalGateway) Deliver(ctx context.Context, req approval.ApprovalRequ
 	return errors.Join(failures...)
 }
 
+// NotifyPending announces every pending approval request that has not yet been
+// delivered to the configured approver chats. Failed deliveries stay unmarked so
+// a later pass retries once the sender is ready, and settled IDs are pruned.
+func (g *approvalGateway) NotifyPending(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	manager := g.Manager()
+	if manager == nil {
+		return nil
+	}
+	pending := manager.Pending()
+	active := make(map[string]struct{}, len(pending))
+	for _, req := range pending {
+		active[req.ID] = struct{}{}
+	}
+	g.mu.Lock()
+	if g.notified == nil {
+		g.notified = make(map[string]bool)
+	}
+	if g.inflight == nil {
+		g.inflight = make(map[string]bool)
+	}
+	for id := range g.notified {
+		if _, ok := active[id]; !ok {
+			delete(g.notified, id)
+		}
+	}
+	var toSend []approval.ApprovalRequest
+	for _, req := range pending {
+		if g.notified[req.ID] || g.inflight[req.ID] {
+			continue
+		}
+		g.inflight[req.ID] = true
+		toSend = append(toSend, *req)
+	}
+	g.mu.Unlock()
+
+	var failures []error
+	for _, req := range toSend {
+		err := g.Deliver(ctx, req)
+		g.mu.Lock()
+		delete(g.inflight, req.ID)
+		if err == nil {
+			g.notified[req.ID] = true
+		}
+		g.mu.Unlock()
+		if err != nil {
+			log.Warnf("[approval] pending request %s was not delivered: %v", req.ID, err)
+			failures = append(failures, fmt.Errorf("%s: %w", req.ID, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// approvalNotifyInterval is the polling cadence for pushing newly persisted pending requests.
+const approvalNotifyInterval = 50 * time.Millisecond
+
+// StartNotifier polls for newly persisted pending approvals until ctx is cancelled.
+func (g *approvalGateway) StartNotifier(ctx context.Context) {
+	if g == nil || ctx == nil {
+		return
+	}
+	_ = g.NotifyPending(ctx)
+	ticker := time.NewTicker(approvalNotifyInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = g.NotifyPending(ctx)
+		}
+	}
+}
+
 // Resolve reads one ruling reply. It reports handled=false for a message that is
-// not a ruling, so the message continues as a chat turn. A ruling from outside
-// the whitelist, an ambiguous prefix and an unknown prefix are named refusals;
-// the manager decides the matched request under the digest it holds.
+// not a ruling, so the message continues as a chat turn. A disabled approval
+// plugin, a ruling from outside the whitelist, an ambiguous prefix and an
+// unknown prefix are named refusals; the bound host manager decides the matched
+// request under the digest it holds.
 func (g *approvalGateway) Resolve(from, text string) (handled bool, reply string, err error) {
 	status, prefix, ok := parseApprovalReply(text)
 	if !ok {
 		return false, "", nil
 	}
-	by := strings.TrimSpace(from)
-	if by != "cli" && !g.IsApprover(by) {
-		return true, "你没有审批权限（不在 app.wechat.approvers 白名单）。请由审批人经 CLI（wechat-bot approve <digest>）执行。", ErrApprovalNotApprover
+	manager := g.Manager()
+	if manager == nil {
+		return true, "审批模块未启用（请在 plugins 中挂载 approval）。", ErrApprovalDisabled
 	}
-	req, err := g.match(prefix)
+	by := strings.TrimSpace(from)
+	if !g.IsApprover(by) {
+		return true, "你没有审批权限（不在 app.wechat.approvers 白名单）。请由白名单内的审批人在微信中回复批准或拒绝。", ErrApprovalNotApprover
+	}
+	req, err := g.match(manager, prefix)
 	if err != nil {
 		log.Warnf("[approval] ruling from %s refused: %v", by, err)
 		return true, "审批失败: " + err.Error(), err
 	}
-	decided, err := g.manager.Decide(req.ID, status, "wechat:"+by)
+	decided, err := manager.Decide(req.ID, status, "wechat:"+by)
 	if err != nil {
 		log.Warnf("[approval] decide %s refused: %v", req.ID, err)
 		return true, "审批失败: " + err.Error(), err
 	}
 	log.Infof("[approval] request %s decided %s by %s (tool=%s)", decided.ID, decided.Status, by, decided.ToolName)
-	return true, fmt.Sprintf("审批已记录：%s %s（tool=%s, digest=%s）",
-		decided.ID, decided.Status, decided.ToolName, shortDigest(decided.ArgsDigest)), nil
+	note := ""
+	if decided.Status == approval.ApprovalApproved {
+		if decided.ToolName == "tagent:tool-call-batch" {
+			note = "；等待中的调用批次将继续执行"
+		} else {
+			note = "；请重发或继续该请求以单次核销执行"
+		}
+	}
+	return true, fmt.Sprintf("审批已记录：%s %s（tool=%s, digest=%s）%s",
+		decided.ID, decided.Status, decided.ToolName, shortDigest(decided.ArgsDigest), note), nil
 }
 
 // match reports the one pending request whose digest starts with the prefix. An
-// unknown prefix and an ambiguous prefix are refused by name. The pending set it
-// reads is the one presence the attention chain holds - the very set the
-// projection reads its approval questions from - so the face a person answers on
-// and the presence every other reader sees name the same questions, and the
-// ruling is bound by the digest only this channel keeps.
-func (g *approvalGateway) match(prefix string) (*approval.ApprovalRequest, error) {
+// unknown prefix and an ambiguous prefix are refused by name.
+func (g *approvalGateway) match(manager *approval.ApprovalManager, prefix string) (*approval.ApprovalRequest, error) {
 	prefix = strings.ToLower(strings.TrimSpace(prefix))
 	if len(prefix) < minApprovalPrefix {
 		return nil, fmt.Errorf("%w: 前缀至少 %d 位十六进制字符", approval.ErrApprovalNotFound, minApprovalPrefix)
 	}
 	var found []*approval.ApprovalRequest
-	for _, req := range g.manager.Pending() {
+	for _, req := range manager.Pending() {
 		if strings.HasPrefix(strings.ToLower(req.ArgsDigest), prefix) {
 			found = append(found, req)
 		}
@@ -214,19 +294,4 @@ func shortDigest(digest string) string {
 		return digest[:8]
 	}
 	return digest
-}
-
-// runApprovalCLI resolves one ruling typed on the command line, before the bot
-// logs in. The second return value is the process exit code.
-func runApprovalCLI(gateway *approvalGateway, args []string) (bool, int) {
-	if len(args) < 2 || (args[0] != "approve" && args[0] != "reject") {
-		return false, 0
-	}
-	_, reply, err := gateway.Resolve("cli", args[0]+" "+args[1])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "审批失败: %v\n", err)
-		return true, 1
-	}
-	fmt.Println(reply)
-	return true, 0
 }

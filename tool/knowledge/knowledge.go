@@ -1,9 +1,8 @@
-// Package knowledge is the model-facing tool surface of a knowledge agent: the
-// skill search over the deployment's skill repository, the skill load that puts
-// one skill's body in context, and the bounded file read inside one root. The
-// three tools own no repository and no file system of their own: the skill face
-// is the tRPC skill repository and the file face is the tRPC file tool set, so
-// this package only adapts them onto the declaration the model reads.
+// Package knowledge is the model-facing skill tool surface of a knowledge
+// agent: skill search over the deployment's skill repository and skill load
+// that puts one skill's body in context. The two tools own no repository of
+// their own: the skill face is the tRPC skill repository, so this package only
+// adapts it onto the declaration the model reads.
 package knowledge
 
 import (
@@ -14,22 +13,17 @@ import (
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/skill"
-	toolskill "trpc.group/trpc-go/trpc-agent-go/tool/skill"
-
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
-	toolfile "trpc.group/trpc-go/trpc-agent-go/tool/file"
+	toolskill "trpc.group/trpc-go/trpc-agent-go/tool/skill"
 )
 
-// SkillSearchToolName, SkillLoadToolName and ReadFileToolName are the tool
-// names the knowledge prompt and the declaration share. They are frozen: a
-// rename is a prompt change and a declaration change in one breath.
+// SkillSearchToolName and SkillLoadToolName are the tool names the knowledge
+// prompt and the declaration share.
 const (
 	// SkillSearchToolName is the name of the skill search tool.
 	SkillSearchToolName = "skill_search"
 	// SkillLoadToolName is the name of the skill load tool.
 	SkillLoadToolName = "skill_load"
-	// ReadFileToolName is the name of the bounded file read tool.
-	ReadFileToolName = "read_file"
 )
 
 // defaultSearchLimit and maxSearchLimit bound how many skills one search
@@ -42,13 +36,6 @@ const (
 // ErrSkillsMissing reports a surface assembled beside no skill repository: the
 // search and the load refuse by name instead of answering an empty list.
 var ErrSkillsMissing = errors.New("knowledge: the deployment wires no skill repository")
-
-// ErrReadRootMissing reports a surface assembled beside no read root.
-var ErrReadRootMissing = errors.New("knowledge: the deployment wires no read root")
-
-// ErrFileToolMissing reports a tRPC file tool set that carries no read_file
-// tool, so the declared name would answer nothing.
-var ErrFileToolMissing = errors.New("knowledge: the file tool set carries no read file tool")
 
 // LoadedSkill is one skill body a load tool fixed at a request boundary: the
 // name the load answered beside the body fixed with it.
@@ -65,76 +52,35 @@ type LoadedSkill struct {
 // has nothing to inject.
 type LoadSink func(name, body string)
 
-// Options fixes the faces one knowledge surface is assembled over: the skill
-// repository the deployment holds, the root the file read is confined to and
-// the sink the load publishes its bodies to.
+// Options configures the skill surface: the skill repository the deployment
+// holds and the sink the load tool publishes loaded bodies to.
 type Options struct {
-	// Skills is the deployment's skill repository; a surface beside none
-	// refuses the two skill tools by name.
+	// Skills is the deployment's skill repository; when nil, New returns an
+	// empty slice and no error.
 	Skills skill.Repository
-	// ReadRoot is the directory every file read is confined to; a surface
-	// beside none refuses the read by name.
-	ReadRoot string
 	// Sink receives the body of every skill the load tool loads. The host
 	// mounts the request-side ledger here; nil publishes no body, so a load
 	// answers its name-level receipt exactly as before.
 	Sink LoadSink
 }
 
-// New returns the knowledge surface over the faces the caller fixes, in a fixed
-// order: skill_search, skill_load, read_file. A face the deployment leaves
-// unwired contributes no tool, and a surface beside neither face returns none.
+// New returns the knowledge skill tools in order: skill_search, skill_load.
+// When opts.Skills is nil, it returns an empty slice with a nil error.
 func New(ctx context.Context, opts Options) ([]trpctool.CallableTool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := make([]trpctool.CallableTool, 0, 3)
-	if opts.Skills != nil {
-		out = append(out, &skillSearchTool{skills: opts.Skills})
-		out = append(out, &skillLoadTool{
+	if opts.Skills == nil {
+		return []trpctool.CallableTool{}, nil
+	}
+	return []trpctool.CallableTool{
+		&skillSearchTool{skills: opts.Skills},
+		&skillLoadTool{
 			inner:  toolskill.NewLoadTool(opts.Skills),
 			skills: opts.Skills,
 			sink:   opts.Sink,
-		})
-	}
-	if strings.TrimSpace(opts.ReadRoot) != "" {
-		read, err := readFileTool(ctx, opts.ReadRoot)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, read)
-	}
-	return out, nil
-}
-
-// readFileTool builds the read face of one deployment: the tRPC file tool set
-// over the declared root with every write and every wider search disabled, so
-// the knowledge agent reads and never rewrites what it reads.
-func readFileTool(ctx context.Context, root string) (trpctool.CallableTool, error) {
-	set, err := toolfile.NewToolSet(
-		toolfile.WithBaseDir(root),
-		toolfile.WithSaveFileEnabled(false),
-		toolfile.WithReplaceContentEnabled(false),
-		toolfile.WithListFileEnabled(false),
-		toolfile.WithSearchFileEnabled(false),
-		toolfile.WithSearchContentEnabled(false),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("knowledge: open the read root %q: %w", root, err)
-	}
-	defer func() { _ = set.Close() }()
-	for _, tool := range set.Tools(ctx) {
-		declaration := tool.Declaration()
-		if declaration == nil || declaration.Name != ReadFileToolName {
-			continue
-		}
-		callable, ok := tool.(trpctool.CallableTool)
-		if !ok {
-			return nil, fmt.Errorf("%w: %q", ErrFileToolMissing, ReadFileToolName)
-		}
-		return callable, nil
-	}
-	return nil, fmt.Errorf("%w: %q", ErrFileToolMissing, ReadFileToolName)
+		},
+	}, nil
 }
 
 // skillLoadTool is the load face of one skill repository: the framework load
@@ -157,8 +103,8 @@ func (t *skillLoadTool) Declaration() *trpctool.Declaration {
 
 // Call answers the load the framework tool answers and publishes the body it
 // fixed. The answer text stays exactly the framework "loaded: <name>" answer:
-// the body never travels through the result, it travels through the sink the
-// request boundary reads. A name the repository does not hold is refused by the
+// the body travels through the sink the request boundary reads rather than
+// through the result. A name the repository does not hold is refused by the
 // framework tool's own words, and no body is published.
 func (t *skillLoadTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	var in struct {

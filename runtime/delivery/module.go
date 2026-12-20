@@ -27,7 +27,7 @@ func BindFlow(flow *plugin.Flow) error {
 
 // Module is the standard plugin module registered under the delivery name. It
 // validates its build parameters and answers a bundle carrying the delivery
-// stateful consumer and its fact observer.
+// stateful consumer.
 type Module struct {
 	store  durable.FactStore
 	sender Sender
@@ -67,9 +67,8 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	}
 	consumer := NewHost(m.store, m.sender, opts...)
 	return plugin.Bundle{
-		Name:          ModuleName,
-		Consumers:     []plugin.StatefulConsumer{consumer},
-		FactObservers: []plugin.FactObserver{consumer.Observe},
+		Name:      ModuleName,
+		Consumers: []plugin.StatefulConsumer{consumer},
 	}, nil
 }
 

@@ -653,6 +653,7 @@ def check_implementation(report, policy, registry, adjacency, repo_root, injecte
     report.count("missing_required_packages", len(missing))
     edge_violations = 0
     external_imports = 0
+    actual_edges = {}
     for rel, record in scoped:
         source_pattern = resolvers.get(rel)
         allowed = set(adjacency.get(source_pattern, [])) if source_pattern else set()
@@ -668,10 +669,12 @@ def check_implementation(report, policy, registry, adjacency, repo_root, injecte
                 target_pattern = resolvers.get(target_rel)
                 if target_pattern is None or source_pattern is None:
                     continue
-                if target_pattern != source_pattern and target_pattern not in allowed:
-                    edge_violations += 1
-                    report.error("edge violation: {} ({}) imports {} ({}) not in allow list".format(
-                        rel, source_pattern, target_rel, target_pattern))
+                if target_pattern != source_pattern:
+                    actual_edges.setdefault(source_pattern, set()).add(target_pattern)
+                    if target_pattern not in allowed:
+                        edge_violations += 1
+                        report.error("edge violation: {} ({}) imports {} ({}) not in allow list".format(
+                            rel, source_pattern, target_rel, target_pattern))
             else:
                 external_imports += 1
                 # Third-party imports are only *reported*: naming a dependency is
@@ -681,7 +684,19 @@ def check_implementation(report, policy, registry, adjacency, repo_root, injecte
                 if known_prefixes and not imported.startswith(known_prefixes):
                     report.warn("external import {} from {} is not in known_prefixes "
                                 "(reported, not blocked)".format(imported, rel))
+    root_package = policy.get("root_package")
+    stale_allow_edges = 0
+    for source_pattern in sorted(matched_patterns):
+        if source_pattern == root_package:
+            continue
+        imported_targets = actual_edges.get(source_pattern, set())
+        for target_pattern in adjacency.get(source_pattern, []):
+            if target_pattern not in imported_targets:
+                stale_allow_edges += 1
+                report.error("stale allow edge: {} -> {} (not imported by production code)".format(
+                    source_pattern, target_pattern))
     report.count("edge_violations", edge_violations)
+    report.count("stale_allow_edges", stale_allow_edges)
     report.count("external_imports", external_imports)
     if ownership_ok:
         payload, failure = obtain_event_ownership(report, repo_root, golden_path,

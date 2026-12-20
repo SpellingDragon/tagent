@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
@@ -18,6 +19,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/search"
+	"github.com/SpellingDragon/tagent/resources/prompts"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	tagentexec "github.com/SpellingDragon/tagent/tool/exec"
 	tagentfile "github.com/SpellingDragon/tagent/tool/file"
@@ -38,31 +40,20 @@ type skillRepository struct {
 }
 
 // skillRepositoryOf opens the skill repository of one declared agent from its
-// declared skill roots and skill file references.
-func skillRepositoryOf(cfg *assemblyConfig, promptDir string, spec config.AgentSpec) (skillRepository, error) {
+// declared skill directories and skill file references, anchored at baseDir.
+func skillRepositoryOf(baseDir string, spec config.AgentSpec) (skillRepository, error) {
 	var roots []string
 	seen := map[string]bool{}
 	addRoot := func(dir string) {
-		dir = strings.TrimSpace(dir)
-		if dir == "" {
+		anchored := anchorPath(baseDir, dir)
+		if anchored == "" || seen[anchored] {
 			return
 		}
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(promptDir, dir)
-		}
-		dir = filepath.Clean(dir)
-		if seen[dir] {
-			return
-		}
-		seen[dir] = true
-		roots = append(roots, dir)
+		seen[anchored] = true
+		roots = append(roots, anchored)
 	}
-	if cfg != nil && cfg.doc != nil {
-		if agent, ok := cfg.doc.Agents[spec.ID]; ok {
-			for _, dir := range agent.SkillDirs {
-				addRoot(dir)
-			}
-		}
+	for _, dir := range spec.SkillDirs {
+		addRoot(dir)
 	}
 	for _, ref := range spec.Files {
 		if ref.Kind == config.FileKindSkill {
@@ -166,7 +157,7 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 			continue
 		}
 		switch ref.Name {
-		case knowledge.SkillSearchToolName, knowledge.SkillLoadToolName, knowledge.ReadFileToolName:
+		case knowledge.SkillSearchToolName, knowledge.SkillLoadToolName:
 			needsKnowledge = true
 		case specpkg.ToolName:
 			needsSpec = true
@@ -186,7 +177,7 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 
 	knowledgeTools := map[string]trpctool.Tool{}
 	if needsKnowledge {
-		built, err := buildKnowledgeTools(ctx, spec, repos[id], readRootOf(r, spec))
+		built, err := buildKnowledgeTools(ctx, spec, repos[id])
 		if err != nil {
 			return nil, err
 		}
@@ -224,7 +215,7 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 			continue
 		}
 		switch ref.Name {
-		case knowledge.SkillSearchToolName, knowledge.SkillLoadToolName, knowledge.ReadFileToolName:
+		case knowledge.SkillSearchToolName, knowledge.SkillLoadToolName:
 			tool, ok := knowledgeTools[ref.Name]
 			if !ok {
 				return nil, fmt.Errorf("%w: agent %q tool %q", ErrUnknownHostTool, spec.ID, ref.Name)
@@ -267,12 +258,12 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		}
 	}
 	if needsSubagent {
-		builder := r.builderFor(id, decl, agents, modelTable, byModelName, repos, next)
+		builder := r.builderFor(id, decl, agents, modelTable, byModelName, repos, next, false)
 		parentAssembly, err := r.assemblyOf(spec, repos[id])
 		if err != nil {
 			return nil, err
 		}
-		tool, err := subagent.NewTool(subagent.ToolOptions{
+		fallback, err := subagent.NewTool(subagent.ToolOptions{
 			Parent:     parentAssembly,
 			Builder:    builder,
 			Delegation: proxy,
@@ -281,8 +272,19 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		if err != nil {
 			return nil, err
 		}
-		r.fileClosers = append(r.fileClosers, subagentCloser{close: tool.Close})
-		appendToolUnique(&tools, tool)
+		wrapper := &declaredSubagentTool{
+			fallback:    fallback,
+			run:         r,
+			decl:        decl,
+			agents:      agents,
+			proxy:       proxy,
+			modelTable:  modelTable,
+			byModelName: byModelName,
+			repos:       repos,
+			declared:    map[event.AgentID]*subagent.Tool{},
+		}
+		r.subagentClosers = append(r.subagentClosers, subagentCloser{close: wrapper.Close})
+		appendToolUnique(&tools, wrapper)
 	}
 
 	r.toolsMu.Lock()
@@ -307,13 +309,6 @@ const subagentCloseTimeout = 2 * time.Second
 // subagentCloser adapts a subagent tool's Close to the run's closer ledger.
 type subagentCloser struct {
 	close func(context.Context) error
-}
-
-// Close closes the wrapped subagent tool inside the bounded budget.
-func (c subagentCloser) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), subagentCloseTimeout)
-	defer cancel()
-	return c.CloseContext(ctx)
 }
 
 // CloseContext closes the wrapped subagent tool inside the caller context.
@@ -376,10 +371,10 @@ func appendToolUnique(tools *[]trpctool.Tool, tool trpctool.Tool) {
 	*tools = append(*tools, tool)
 }
 
-// buildKnowledgeTools builds the knowledge surface of one agent and wraps its
-// skill_load tool with the instance ledger recorder.
-func buildKnowledgeTools(ctx context.Context, spec config.AgentSpec, repo skillRepository, readRoot string) (map[string]trpctool.Tool, error) {
-	opts := knowledge.Options{ReadRoot: readRoot}
+// buildKnowledgeTools builds the knowledge skill surface of one agent and wraps
+// skill_load with the instance ledger recorder.
+func buildKnowledgeTools(ctx context.Context, spec config.AgentSpec, repo skillRepository) (map[string]trpctool.Tool, error) {
+	opts := knowledge.Options{}
 	if repo.Repository != nil {
 		opts.Skills = repo.Repository
 	}
@@ -402,29 +397,6 @@ func buildKnowledgeTools(ctx context.Context, spec config.AgentSpec, repo skillR
 	return out, nil
 }
 
-// readRootOf reports the directory knowledge reads of one agent are confined to.
-func readRootOf(r *Run, spec config.AgentSpec) string {
-	if root := strings.TrimSpace(spec.File.BaseDir); root != "" {
-		return root
-	}
-	if r != nil && r.hostDoc() != nil {
-		if agent, ok := r.hostDoc().Agents[spec.ID]; ok {
-			if root := strings.TrimSpace(agent.ReadRoot); root != "" {
-				return root
-			}
-		}
-	}
-	return "."
-}
-
-// hostDoc exposes the host document of a Boot-assembled run.
-func (r *Run) hostDoc() *hostDocument {
-	if r == nil || r.cfg == nil {
-		return nil
-	}
-	return r.cfg.doc
-}
-
 // buildFileTools builds the declared file tool surface of one agent.
 func (r *Run) buildFileTools(ctx context.Context, spec config.AgentSpec) (map[string]trpctool.Tool, error) {
 	var granted []string
@@ -436,26 +408,39 @@ func (r *Run) buildFileTools(ctx context.Context, spec config.AgentSpec) (map[st
 		seen[ref.Name] = true
 		granted = append(granted, ref.Name)
 	}
-	base := strings.TrimSpace(spec.File.BaseDir)
-	if r.hostDoc() != nil {
-		if agent, ok := r.hostDoc().Agents[spec.ID]; ok && strings.TrimSpace(agent.File.BaseDir) != "" {
-			base = agent.File.BaseDir
+	baseDir := r.workDir
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = "."
+	}
+	readRoots := make([]string, 0, len(spec.File.ReadRoots)+len(spec.SkillDirs))
+	seenRoot := map[string]bool{}
+	addReadRoot := func(raw string) {
+		anchored := anchorPath(baseDir, raw)
+		if anchored == "" || seenRoot[anchored] {
+			return
 		}
+		seenRoot[anchored] = true
+		readRoots = append(readRoots, anchored)
 	}
-	if base == "" {
-		base = "."
-	}
-	readRoots := make([]string, 0, len(spec.File.ReadRoots))
 	for _, root := range spec.File.ReadRoots {
-		trimmed := strings.TrimSpace(root)
-		if trimmed == "" {
-			continue
+		addReadRoot(root)
+	}
+	for _, dir := range spec.SkillDirs {
+		addReadRoot(dir)
+	}
+	hasWrite := seen[tagentfile.SaveFileToolName] || seen[tagentfile.ReplaceContentToolName]
+	var base string
+	if strings.TrimSpace(spec.File.BaseDir) != "" {
+		base = anchorPath(baseDir, spec.File.BaseDir)
+	} else {
+		switch {
+		case hasWrite && len(spec.File.ReadRoots) > 0:
+			return nil, fmt.Errorf("%w: agent %q grants write file tools beside read_roots without file.base_dir", ErrDeclarationInvalid, spec.ID)
+		case !hasWrite && len(readRoots) > 0:
+			base = readRoots[0]
+		default:
+			base = anchorPath(baseDir, ".")
 		}
-		absolute, err := filepath.Abs(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("tagent: resolve the read root %q: %w", trimmed, err)
-		}
-		readRoots = append(readRoots, absolute)
 	}
 	surface, err := tagentfile.New(tagentfile.Options{BaseDir: base, ReadRoots: readRoots, Tools: granted})
 	if err != nil {
@@ -491,7 +476,13 @@ func (r *Run) buildRecallTools(spec config.AgentSpec) map[string]trpctool.Tool {
 
 // embedder answers the optional embedding binding of this assembly.
 func (r *Run) embedder() memory.Embedder {
-	if r == nil || r.cfg == nil {
+	if r == nil {
+		return nil
+	}
+	if r.emb != nil {
+		return r.emb
+	}
+	if r.cfg == nil {
 		return nil
 	}
 	return r.cfg.embedder
@@ -518,7 +509,7 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 	if _, err := r.buildAgentTools(ctx, decl, agents, targetSpec, proxy, modelTable, byModelName, repos, chain); err != nil {
 		return nil, err
 	}
-	builder := r.builderFor(targetID, decl, agents, modelTable, byModelName, repos, chain)
+	builder := r.builderFor(targetID, decl, agents, modelTable, byModelName, repos, chain, true)
 	assembly, err := r.assemblyOf(targetSpec, repos[targetID])
 	if err != nil {
 		return nil, err
@@ -529,7 +520,7 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 	}
 	targetTool, err := subagent.NewTarget(subagent.TargetOptions{
 		Name:            name,
-		Description:     targetDescription(name),
+		Description:     targetDescriptionOr(name, ref.Description),
 		DescriptionFile: strings.TrimSpace(ref.Params[subagent.ParamDescriptionFile]),
 		Assembly:        assembly,
 		Builder:         builder,
@@ -540,18 +531,17 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 	if err != nil {
 		return nil, err
 	}
-	r.fileClosers = append(r.fileClosers, subagentCloser{close: targetTool.Close})
+	r.subagentClosers = append(r.subagentClosers, subagentCloser{close: targetTool.Close})
 	return targetTool, nil
 }
 
-// builderFor builds the subagent builder of one target agent.
-func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents map[event.AgentID]NativeAgent, modelTable map[event.AgentID]model.Model, byModelName map[string]model.Model, repos map[event.AgentID]skillRepository, chain map[event.AgentID]bool) subagent.Builder {
+// builderFor builds the subagent builder; dynamic call_subagent leaves Flow nil so declared target or issuer flow applies.
+func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents map[event.AgentID]NativeAgent, modelTable map[event.AgentID]model.Model, byModelName map[string]model.Model, repos map[event.AgentID]skillRepository, chain map[event.AgentID]bool, bindTargetFlow bool) subagent.Builder {
 	targetSpec, _ := specOf(decl, agentID)
 	targetModel := modelTable[agentID]
 	repo := repos[agentID]
 	builder := subagent.Builder{
 		Facts: r.CommittedEvent,
-		Flow:  r.combinedFlows[agentID],
 		Model: func(_ context.Context, name string) (model.Model, error) {
 			if strings.TrimSpace(name) == "" {
 				return nil, subagent.ErrModelMissing
@@ -619,11 +609,14 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 		MCP: func(ctx context.Context, names []string) ([]trpctool.ToolSet, error) {
 			out := make([]trpctool.ToolSet, 0, len(names))
 			for _, name := range names {
-				set, ok := r.mcpRegistry.Get(ctx, name)
+				set, release, ok := r.mcpRegistry.Borrow(ctx, name)
 				if !ok {
-					return out, fmt.Errorf("%w: mcp %q", subagent.ErrMCPUnresolved, name)
+					for _, borrowed := range out {
+						_ = borrowed.Close()
+					}
+					return nil, fmt.Errorf("%w: mcp %q", subagent.ErrMCPUnresolved, name)
 				}
-				out = append(out, set)
+				out = append(out, &borrowedToolSet{inner: set, release: release})
 			}
 			return out, nil
 		},
@@ -633,11 +626,119 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 			return repo.Repository, nil
 		}
 	}
+	if bindTargetFlow {
+		builder.Flow = r.combinedFlows[agentID]
+	}
 	return builder
 }
 
-// assemblyOf builds the subagent assembly of one declared agent after validating
-// its declared prompt files.
+// borrowedToolSet returns one borrowed shared MCP reference to the registry on Close without closing the server.
+type borrowedToolSet struct {
+	inner   trpctool.ToolSet
+	release func()
+	once    sync.Once
+}
+
+func (s *borrowedToolSet) Tools(ctx context.Context) []trpctool.Tool { return s.inner.Tools(ctx) }
+func (s *borrowedToolSet) Name() string                              { return s.inner.Name() }
+func (s *borrowedToolSet) Close() error {
+	s.once.Do(func() {
+		if s.release != nil {
+			s.release()
+		}
+	})
+	return nil
+}
+
+// declaredSubagentTool routes dynamic call_subagent calls naming a declared agent to that agent's own assembly defaults.
+type declaredSubagentTool struct {
+	fallback    *subagent.Tool
+	run         *Run
+	decl        *config.Declaration
+	agents      map[event.AgentID]NativeAgent
+	proxy       *delegationProxy
+	modelTable  map[event.AgentID]model.Model
+	byModelName map[string]model.Model
+	repos       map[event.AgentID]skillRepository
+
+	mu       sync.Mutex
+	closed   bool
+	declared map[event.AgentID]*subagent.Tool
+}
+
+var _ trpctool.CallableTool = (*declaredSubagentTool)(nil)
+
+func (t *declaredSubagentTool) Declaration() *trpctool.Declaration {
+	return t.fallback.Declaration()
+}
+
+func (t *declaredSubagentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
+	var header struct {
+		Name       string `json:"name"`
+		AgentsFile string `json:"agents_file"`
+	}
+	if err := json.Unmarshal(jsonArgs, &header); err != nil || strings.TrimSpace(header.AgentsFile) != "" {
+		return t.fallback.Call(ctx, jsonArgs)
+	}
+	name := strings.TrimSpace(header.Name)
+	if name == "" {
+		return t.fallback.Call(ctx, jsonArgs)
+	}
+	targetID := event.AgentID(name)
+	targetSpec, ok := specOf(t.decl, targetID)
+	if !ok {
+		return t.fallback.Call(ctx, jsonArgs)
+	}
+	targetTool, err := t.toolFor(targetID, targetSpec)
+	if err != nil {
+		return t.fallback.Call(ctx, jsonArgs)
+	}
+	return targetTool.Call(ctx, jsonArgs)
+}
+
+func (t *declaredSubagentTool) toolFor(targetID event.AgentID, targetSpec config.AgentSpec) (*subagent.Tool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return t.fallback, nil
+	}
+	if existing, ok := t.declared[targetID]; ok {
+		return existing, nil
+	}
+	targetAssembly, err := t.run.assemblyOf(targetSpec, t.repos[targetID])
+	if err != nil {
+		return nil, err
+	}
+	targetBuilder := t.run.builderFor(targetID, t.decl, t.agents, t.modelTable, t.byModelName, t.repos, map[event.AgentID]bool{}, false)
+	created, err := subagent.NewTool(subagent.ToolOptions{
+		Parent:     targetAssembly,
+		Builder:    targetBuilder,
+		Delegation: t.proxy,
+		Lifecycle:  t.run.ctx,
+	})
+	if err != nil {
+		return nil, err
+	}
+	t.declared[targetID] = created
+	return created, nil
+}
+
+func (t *declaredSubagentTool) Close(ctx context.Context) error {
+	t.mu.Lock()
+	t.closed = true
+	extras := make([]*subagent.Tool, 0, len(t.declared))
+	for _, tool := range t.declared {
+		extras = append(extras, tool)
+	}
+	t.mu.Unlock()
+	errs := []error{t.fallback.Close(ctx)}
+	for _, tool := range extras {
+		errs = append(errs, tool.Close(ctx))
+	}
+	return errors.Join(errs...)
+}
+
+// assemblyOf builds the subagent assembly of one declared agent after validating its prompt sources.
 func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) (*subagent.Assembly, error) {
 	if err := r.checkPromptFiles(spec); err != nil {
 		return nil, err
@@ -650,6 +751,7 @@ func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) (*subagent
 		Temperature:     spec.Temperature,
 		ThinkingEnabled: spec.ThinkingEnabled,
 		ReasoningEffort: spec.ReasoningEffort,
+		MaxTokens:       spec.MaxTokens,
 	}
 	for _, ref := range spec.Tools {
 		if agentRef(ref) != "" {
@@ -664,29 +766,48 @@ func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) (*subagent
 		}
 		definition.Tools = append(definition.Tools, ref.Name)
 	}
+	var promptSource state.PromptSource
+	hasInline := r != nil && r.inlinePrompts != nil && r.inlinePrompts[event.AgentID(spec.ID)] != ""
+	if !hasInline && spec.SystemPrompt.Text == "" {
+		promptSource = state.PromptSource{Files: append([]config.FileRef(nil), spec.Files...)}
+	}
 	return &subagent.Assembly{
 		Definition:   definition,
-		PromptSource: state.PromptSource{Files: append([]config.FileRef(nil), spec.Files...)},
+		PromptSource: promptSource,
 	}, nil
 }
 
-// checkPromptFiles refuses an agent whose declared prompt files cannot be read,
-// resolving relative paths against the run prompt directory.
+// checkPromptFiles refuses an agent whose declared prompt files or builtin templates cannot be read.
 func (r *Run) checkPromptFiles(spec config.AgentSpec) error {
-	for _, ref := range spec.Files {
-		path := ref.Path
-		if !filepath.IsAbs(path) {
-			dir := ""
-			if r != nil {
-				dir = r.promptDir
-			}
-			path = filepath.Join(dir, filepath.FromSlash(path))
+	baseDir := ""
+	if r != nil {
+		if r.decl != nil && r.decl.PromptDir != "" {
+			baseDir = r.decl.PromptDir
+		} else {
+			baseDir = r.workDir
 		}
+	}
+	for _, ref := range spec.Files {
+		if name, isBuiltin := prompts.ParseBuiltin(ref.Path); isBuiltin {
+			if _, ok := prompts.Lookup(name); !ok {
+				return fmt.Errorf("%w: agent %q unknown builtin template %q", ErrPromptFileUnreadable, spec.ID, ref.Path)
+			}
+			continue
+		}
+		path := anchorPath(baseDir, ref.Path)
 		if _, err := os.ReadFile(path); err != nil {
 			return fmt.Errorf("%w: agent %q file %q: %w", ErrPromptFileUnreadable, spec.ID, ref.Path, err)
 		}
 	}
 	return nil
+}
+
+// targetDescriptionOr returns custom when non-empty, otherwise the default target description.
+func targetDescriptionOr(name, custom string) string {
+	if trimmed := strings.TrimSpace(custom); trimmed != "" {
+		return trimmed
+	}
+	return targetDescription(name)
 }
 
 // targetDescription renders the declared purpose of one agent target.

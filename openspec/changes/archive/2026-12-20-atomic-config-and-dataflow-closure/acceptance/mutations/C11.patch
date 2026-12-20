@@ -1,0 +1,14 @@
+--- a/runtime/checkpoint/quiet.go
++++ b/runtime/checkpoint/quiet.go
+@@ -420,11 +420,6 @@
+ 	if _, err := c.applyFactLocked(ctx, scope, addr, CommittedFactOf(fullRecord)); err != nil {
+ 		return item, err
+ 	}
+-	if item.Fresh {
+-		if err := c.maybeAutoCheckpointLocked(ctx, scope, addr); err != nil {
+-			return item, err
+-		}
+-	}
+ 	return item, nil
+ }
+ 

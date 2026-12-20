@@ -3,8 +3,9 @@
 Template for the personal context this deployment's entry agent reads as `USER.md`.
 Copy it to `USER.md` beside this file and edit — the copy stays out of version
 control (`resources/prompts/USER.md` is ignored on purpose), so one checkout per
-person carries one person's context. A checkout without `USER.md` still starts:
-the host skips a declared prompt file it does not carry and logs one info line.
+person carries one person's context. This file is only loaded after you copy it
+to `USER.md` and list it in `system_prompt.files`; any declared prompt file that
+is missing fails startup before channel directories are created.
 
 ## Who is talking
 

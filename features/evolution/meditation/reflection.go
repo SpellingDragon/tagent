@@ -2,6 +2,7 @@ package meditation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/memory"
 )
 
 // ErrReflectionAgentUnnamed reports a reflection assembled without the observing
@@ -60,8 +62,9 @@ const (
 type ReflectionOutcome string
 
 const (
-	// ReflectionConsumed reports a reflection turn that ran: the watermark
-	// advances to the moment the turn was injected at.
+	// ReflectionConsumed reports a reflection turn that ran: the pre-discharge
+	// watermark was already persisted when the tick fired, so settling clears the
+	// pending entry.
 	ReflectionConsumed ReflectionOutcome = "consumed"
 	// ReflectionDeferred reports a reflection turn that yielded to real input at
 	// either yield point: the watermark stays where it stands and the very same
@@ -92,9 +95,8 @@ type ReflectionReceipt struct {
 // agent's own partition, drives the observing agent's own loop session with it
 // and reports what became of that turn.
 //
-// The receipt is the only evidence that a reflection turn ran: a fire that was
-// only written never advances the watermark.
-// The receipt reports the outcome of the turn the injected input drove.
+// The receipt reports the outcome of the turn the injected input drove so the
+// pending marker clears once the turn finishes or defers.
 type ReflectionInput interface {
 	// InjectReflection commits one reflection input into the agent's own loop
 	// session and reports the outcome of its turn.
@@ -107,8 +109,8 @@ type ReflectionInput interface {
 type ReflectionInjection struct {
 	// Key is the committed identity of the injected fact.
 	Key event.EventID
-	// At is the injection moment, which is the watermark candidate a consumed
-	// turn advances the gate to.
+	// At is the injection moment persisted as the pre-discharge watermark when the
+	// tick fired.
 	At time.Time
 	// Event is the explicit input event as it was handed to the loop session.
 	Event event.Event
@@ -142,26 +144,25 @@ type TickOutcome struct {
 	Injection *ReflectionInjection
 }
 
-// pendingReflection is one injected reflection input awaiting its outcome: the
-// identity it committed under, its injection moment and the event it handed over.
+// pendingReflection tracks one injected reflection input awaiting settlement.
 type pendingReflection struct {
-	key   event.EventID
-	at    time.Time
-	event event.Event
+	key        event.EventID
+	at         time.Time
+	activation activation
+	meta       map[string]string
 }
 
 // Reflection is the reflection loop of one agent: it reads the authorized
-// observation face, decides whether a reflection is due, injects the input event
-// into the agent's own reflected session and advances the execution watermark when
-// that turn is consumed.
+// observation face, decides whether a reflection is due, injects the input
+// event into the agent's own reflection session, delivers non-empty output to
+// authorized active sessions, and persists the discharge watermark once the
+// turn is consumed.
 //
 // One mechanism covers every observation face: observing the agent's own
 // partition is self-maintenance and observing others' partitions is the
 // side-car meditation, and the action is the same explicit input in either
-// case. A fire only writes the input; the watermark moves when the turn is
-// consumed, to the injection moment, so every fact a yield window covered stays
-// inside the next window. A read the pass cannot complete keeps the gate closed
-// by name, and no fallback criterion is substituted for an unreachable chain.
+// case. Failed or deferred turns keep the accumulated energy and leave the
+// watermark unchanged for a later retry.
 type Reflection struct {
 	cfg   ReflectionConfig
 	scope ReflectionScope
@@ -197,11 +198,6 @@ func NewReflection(cfg ReflectionConfig, gate WatermarkGate, facts ObservedFacts
 	}, nil
 }
 
-// ObservedNamespaces reports the resolved observation face of this reflection.
-func (r *Reflection) ObservedNamespaces() []string {
-	return append([]string(nil), r.scope.Names...)
-}
-
 // Scope reports the resolved observation face, names and partitions together.
 func (r *Reflection) Scope() ReflectionScope {
 	return ReflectionScope{
@@ -209,57 +205,6 @@ func (r *Reflection) Scope() ReflectionScope {
 		Names:      append([]string(nil), r.scope.Names...),
 		Partitions: append([]int(nil), r.scope.Partitions...),
 	}
-}
-
-// FreshSince reports whether the observed face holds a fact recorded after since
-// that the freshness policy reads as new material.
-//
-// A face that cannot be read is reported as an error and never as "nothing
-// fresh": the fact chain is the judgment's only data face.
-func (r *Reflection) FreshSince(ctx context.Context, since time.Time) (bool, error) {
-	scan, err := observe(ctx, r.scope, r.facts, ObservationScanRequest{
-		Since:     since,
-		PageLimit: r.cfg.Face.PageLimit,
-		FactLimit: r.cfg.Face.FactLimit,
-	})
-	if err != nil {
-		return false, err
-	}
-	return scan.Verdict.Novelty, nil
-}
-
-// CommittedFact reads the fact one commit identity names through the observed
-// chain. It is the read the event-driven face starts from: the commit notice
-// carries an identity, and the fact itself is read back here.
-func (r *Reflection) CommittedFact(ctx context.Context, id event.EventID) (event.Event, error) {
-	if r.facts == nil {
-		return event.Event{}, ErrObservedFaceUnwired
-	}
-	return r.facts.CommittedFact(ctx, id)
-}
-
-// Watermark reports the execution watermark the gate holds, refusing by name
-// when no source is wired.
-func (r *Reflection) Watermark(ctx context.Context) (Watermark, error) {
-	return r.watermark(ctx)
-}
-
-// MinGap reports the floor between two consumed reflections this loop holds: the
-// window a pass is judged against, and the one an event-driven face holds a
-// suppressed pass open for.
-func (r *Reflection) MinGap() time.Duration {
-	return r.cfg.Cadence.MinGap
-}
-
-// Pending reports the identity of the reflection input awaiting its outcome, if
-// one is pending.
-func (r *Reflection) Pending() (event.EventID, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.pending == nil {
-		return "", false
-	}
-	return r.pending.key, true
 }
 
 // Tick runs one reflection tick at now: it establishes the execution watermark,
@@ -360,13 +305,16 @@ func (r *Reflection) watermark(ctx context.Context) (Watermark, error) {
 	return r.gate.Current(ctx)
 }
 
-// fire injects one explicit reflection input into the agent's own reflection
-// session and settles the outcome the loop side reported: a consumed turn advances the
-// watermark to the injection moment, a deferred turn leaves it where it stands,
-// and an in-flight turn keeps the input pending.
+// fire injects one explicit reflection input into the agent's reflection session
+// and settles the reported outcome: consumed turns deliver non-empty output,
+// persist the discharge watermark and reset accumulated energy; deferred turns
+// clear pending without advancing the watermark; in-flight turns stay pending.
 func (r *Reflection) fire(ctx context.Context, now time.Time, watermark Watermark, scan *ObservationScan, digest DigestSummary, activation activation) TickOutcome {
 	if r.input == nil {
 		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the loop-session injection face is not wired"}, Scan: scan, Digest: digest}
+	}
+	if r.gate == nil {
+		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: ErrWatermarkSourceUnwired.Error(), Cause: ErrWatermarkSourceUnwired}, Scan: scan, Digest: digest}
 	}
 	evt := r.reflectionEvent(now, watermark.Moment, digest, scan, activation)
 	receipt, err := r.input.InjectReflection(ctx, evt)
@@ -377,10 +325,9 @@ func (r *Reflection) fire(ctx context.Context, now time.Time, watermark Watermar
 		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: ErrReflectionInputUnkeyed.Error(), Cause: ErrReflectionInputUnkeyed}, Scan: scan, Digest: digest}
 	}
 	evt.Key = receipt.Key
-	r.machine.reset(activation)
 	injection := &ReflectionInjection{Key: receipt.Key, At: now, Event: evt, Digest: digest}
 	r.mu.Lock()
-	r.pending = &pendingReflection{key: receipt.Key, at: now, event: evt}
+	r.pending = &pendingReflection{key: receipt.Key, at: now, activation: activation, meta: evt.Meta}
 	r.mu.Unlock()
 	outcome := TickOutcome{Decision: TickDecision{Disposition: TickFired}, Injection: injection, Scan: scan, Digest: digest}
 	outcome.Decision.Reason = fmt.Sprintf("the reflection input %s was injected into %s", receipt.Key, r.addr.SessionID)
@@ -403,13 +350,11 @@ type dischargeAdvancer interface {
 	AdvanceWithMeta(ctx context.Context, moment time.Time, meta map[string]string) error
 }
 
-// NoteOutcome settles what became of the reflection input awaiting one.
+// NoteOutcome settles what became of the pending reflection input.
 //
-// A consumed turn advances the execution watermark to that input's injection
-// moment and clears the deferral tally; a deferred turn clears the pending input
-// and leaves the watermark in place; an in-flight turn keeps it pending. A report
-// naming an input other than the pending one, or arriving while none is pending, is
-// refused by name so a repeated report can never move the watermark again.
+// Consumed turns deliver authorized output, persist the discharge watermark and
+// reset energy; deferred turns clear pending while retaining energy and the
+// watermark; in-flight turns keep pending open.
 func (r *Reflection) NoteOutcome(ctx context.Context, receipt ReflectionReceipt) error {
 	r.mu.Lock()
 	pending := r.pending
@@ -432,18 +377,27 @@ func (r *Reflection) NoteOutcome(ctx context.Context, receipt ReflectionReceipt)
 		r.mu.Unlock()
 		return nil
 	case ReflectionConsumed:
-		if r.gate == nil {
-			return ErrWatermarkSourceUnwired
+		if err := r.deliverAuthorized(ctx, pending.key, pending.at, receipt.At); err != nil {
+			r.mu.Lock()
+			r.pending = nil
+			r.mu.Unlock()
+			return err
 		}
-		var err error
-		if advancer, ok := r.gate.(dischargeAdvancer); ok {
-			err = advancer.AdvanceWithMeta(ctx, pending.at, pending.event.Meta)
-		} else {
-			err = r.gate.Advance(ctx, pending.at)
+		if r.gate != nil {
+			var err error
+			if advancer, ok := r.gate.(dischargeAdvancer); ok {
+				err = advancer.AdvanceWithMeta(ctx, pending.at, pending.meta)
+			} else {
+				err = r.gate.Advance(ctx, pending.at)
+			}
+			if err != nil {
+				r.mu.Lock()
+				r.pending = nil
+				r.mu.Unlock()
+				return err
+			}
 		}
-		if err != nil {
-			return fmt.Errorf("evolution: advance the execution watermark: %w", err)
-		}
+		r.machine.reset(pending.activation)
 		r.mu.Lock()
 		r.pending = nil
 		r.mu.Unlock()
@@ -453,12 +407,115 @@ func (r *Reflection) NoteOutcome(ctx context.Context, receipt ReflectionReceipt)
 	}
 }
 
+func (r *Reflection) deliverAuthorized(ctx context.Context, key event.EventID, injectedAt, settledAt time.Time) error {
+	delivery := r.cfg.Delivery
+	if len(delivery.Targets) == 0 || delivery.Sessions == nil || delivery.CommitFact == nil {
+		return nil
+	}
+	summary, err := r.reflectionSummary(ctx, key, injectedAt)
+	if err != nil || summary == "" {
+		return err
+	}
+	deliveryAt := settledAt
+	if deliveryAt.IsZero() {
+		deliveryAt = injectedAt
+	}
+	seen := make(map[event.Address]bool)
+	var errs []error
+	for _, target := range delivery.Targets {
+		targetID := event.AgentID(target)
+		for _, addr := range delivery.Sessions.ActiveSessions(targetID) {
+			if !addr.IsComplete() || addr.AgentID != targetID {
+				continue
+			}
+			if addr == r.addr || string(addr.SessionID) == r.cfg.Loop.Session {
+				continue
+			}
+			if seen[addr] {
+				continue
+			}
+			seen[addr] = true
+			outEvt := event.Event{
+				Key:       event.EventID(fmt.Sprintf("meditation-deliver-%s-%s-%s", key, addr.AgentID, addr.SessionID)),
+				Type:      event.TypeAgentOutput,
+				Timestamp: deliveryAt,
+				Owner:     addr,
+				Source:    r.addr,
+				Target:    addr,
+				Message:   model.Message{Role: model.RoleAssistant, Content: summary},
+				Meta: map[string]string{
+					event.MetaKeyTriggerSource:            LineageReflection,
+					event.MetaPrefix + "delivery_owed":    "1",
+					event.MetaPrefix + "delivery_lineage": LineageReflection,
+				},
+			}
+			if _, err := delivery.CommitFact(ctx, addr, outEvt); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Reflection) reflectionSummary(ctx context.Context, key event.EventID, injectedAt time.Time) (string, error) {
+	if r.facts == nil || key == "" {
+		return "", nil
+	}
+	pageLimit := r.cfg.Face.PageLimit
+	if pageLimit <= 0 {
+		pageLimit = DefaultObservationPageLimit
+	}
+	refs, err := r.facts.QueryEvents(ctx, memory.QueryOptions{
+		PartitionIDs: []int{memory.PartitionIDFromName(string(r.addr.AgentID))},
+		EventTypes:   []string{event.TypeAgentOutput},
+		StartTime:    windowStart(injectedAt),
+		OrderBy:      memory.QueryOrderByDesc,
+		Limit:        pageLimit,
+	})
+	if err != nil {
+		return "", err
+	}
+	var fallback string
+	for _, ref := range refs {
+		fact, err := r.facts.CommittedFact(ctx, ref.Key)
+		if err != nil {
+			continue
+		}
+		if fact.Type != event.TypeAgentOutput || fact.Owner != r.addr {
+			continue
+		}
+		if raw := fact.Meta[event.MetaKeyInputEvents]; raw != "" {
+			if eventIDListContains(raw, key) {
+				return strings.TrimSpace(fact.Message.Content), nil
+			}
+			continue
+		}
+		if fallback == "" && !fact.Timestamp.Before(injectedAt) {
+			fallback = strings.TrimSpace(fact.Message.Content)
+		}
+	}
+	return fallback, nil
+}
+
+func eventIDListContains(raw string, target event.EventID) bool {
+	var ids []event.EventID
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return false
+	}
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
 // reflectionEvent builds the explicit input event one fired reflection injects: an
 // external input of the observing agent's own address, stamped with the reflection
 // lineage, whose body is the static prompt led by the digest of the very pass that
 // fired it.
 func (r *Reflection) reflectionEvent(now, since time.Time, digest DigestSummary, scan *ObservationScan, activation activation) event.Event {
-	meta := activationMeta(activation)
+	meta := event.WithSilentDelivery(activationMeta(activation))
 	meta[event.MetaKeyTriggerSource] = LineageReflection
 	return event.Event{
 		Type:      event.TypeExternalInput,
@@ -471,17 +528,9 @@ func (r *Reflection) reflectionEvent(now, since time.Time, digest DigestSummary,
 	}
 }
 
-// reflectionText renders the body of one reflection input: the injection moment,
-// the watermark the judgement started from, the digest of the pass, the sessions the
-// declared delivery targets currently bind and the static prompt. An empty section is
-// omitted, so a reflection with nothing to report carries no empty shell.
-func (r *Reflection) reflectionText(now, since time.Time, digest string) string {
-	return r.reflectionTextWithMaterial(now, since, digest, nil)
-}
-
-// reflectionTextWithMaterial renders the same input beside the committed bodies
-// of the pass: the plain reflectionText form carries no scan and therefore no
-// material section.
+// reflectionTextWithMaterial renders the input beside the committed bodies of
+// the pass: the injection moment, watermark, digest, material, declared
+// delivery targets and static prompt.
 func (r *Reflection) reflectionTextWithMaterial(now, since time.Time, digest string, scan *ObservationScan) string {
 	parts := []string{fmt.Sprintf("[reflection] a scheduled reflection input\n\nlast consumed reflection: %s\ninjected at: %s",
 		describeMoment(since), now.UTC().Format(time.RFC3339Nano))}
@@ -548,24 +597,21 @@ func materialText(scan *ObservationScan) string {
 	return strings.Join(lines, "\n")
 }
 
-// deliveryText renders the delivery face of one reflection input: every declared
-// deliver_to target beside the sessions it currently binds, so the reflection turn
-// reads the exact agent and session pair a send call names instead of guessing one.
-//
-// A target binding no session is reported as such rather than left out: an omitted
-// target would read as a quiet one, and the turn would deliver nowhere without ever
-// being told why. A reflection with no declared delivery face renders no section at
-// all, so a self-maintaining loop reports no delivery it never had.
+// deliveryText renders the authorized delivery targets and their live sessions,
+// excluding the reflection session itself.
 func (r *Reflection) deliveryText() string {
 	delivery := r.cfg.Delivery
 	if len(delivery.Targets) == 0 || delivery.Sessions == nil {
 		return ""
 	}
-	lines := []string{"delivery targets (issue one send per live session, naming the agent and the session exactly as listed):"}
+	lines := []string{"delivery targets (non-empty output is forwarded by the host to authorized live sessions listed below):"}
 	for _, target := range delivery.Targets {
 		bound := 0
 		for _, addr := range delivery.Sessions.ActiveSessions(event.AgentID(target)) {
 			if !addr.IsComplete() || addr.AgentID != event.AgentID(target) {
+				continue
+			}
+			if addr == r.addr || string(addr.SessionID) == r.cfg.Loop.Session {
 				continue
 			}
 			lines = append(lines, fmt.Sprintf("- agent %q, session %q", string(addr.AgentID), string(addr.SessionID)))
@@ -586,11 +632,3 @@ func describeMoment(moment time.Time) string {
 	}
 	return moment.UTC().Format(time.RFC3339Nano)
 }
-
-// ObservedNamespaces and FreshSince are the two methods the declared
-// observation-source face of the plugin layer names, so the loop satisfies that
-// face by structure while this package keeps to the packages it may import.
-var _ interface {
-	ObservedNamespaces() []string
-	FreshSince(ctx context.Context, since time.Time) (bool, error)
-} = (*Reflection)(nil)

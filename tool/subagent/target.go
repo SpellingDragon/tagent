@@ -120,14 +120,6 @@ func (t *Target) Close(ctx context.Context) error {
 	return t.faces.lifecycle.close(ctx)
 }
 
-// SettlementErrors reports the delegated settlement writes that failed.
-func (t *Target) SettlementErrors() []SettlementFailure {
-	if t == nil || t.faces.lifecycle == nil {
-		return nil
-	}
-	return t.faces.lifecycle.settlementErrorsSnapshot()
-}
-
 // Declaration implements the native callable tool port. The description is read
 // from the declared file at every read, so a rewritten file reaches the next
 // request's tool declaration without a reload; a file that cannot be read

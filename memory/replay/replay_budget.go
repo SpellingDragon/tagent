@@ -13,11 +13,8 @@ import (
 	"context"
 	"errors"
 	"math"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -49,8 +46,6 @@ const (
 	// noticeStatusFrame is the card frame the status is stated in: the room the
 	// status may take is what the bound leaves beside this frame and the ticket.
 	noticeStatusFrame = "[notice ] "
-	// recoveryHintBytes bounds the recovery hint entry text.
-	recoveryHintBytes = 200
 )
 
 var (
@@ -376,26 +371,6 @@ func cutBytes(text string, n int) string {
 	return text[:n]
 }
 
-// noteRecovery records the recovery hint one cold-start replay leaves behind,
-// so the first assembly after a rebuild tells the model the context it sees was
-// rebuilt and under which bound.
-func (p *ReplayProjection) noteRecovery(entries int, fallback bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	text := "recovery: replayed " + strconv.Itoa(entries) + " entries from the fact chain"
-	if fallback {
-		text += " under the bounded fallback"
-	}
-	hint := ProjectionEntry{
-		Key:     event.EventID("-recovery"),
-		Type:    ProjectionTypeRecoveryHint,
-		Summary: "recovery hint",
-		Content: boundedText(text, recoveryHintBytes),
-		Time:    time.Now(),
-	}
-	p.recovery = &hint
-}
-
 // Len returns how many entries the projection holds.
 func (p *ReplayProjection) Len() int {
 	p.mu.Lock()
@@ -418,24 +393,4 @@ func (p *ReplayProjection) Original(key event.EventID) (string, bool) {
 	defer p.mu.Unlock()
 	original, kept := p.originals[key]
 	return original, kept
-}
-
-// ConsumedKeys returns the reseeded consumed keys in order.
-func (p *ReplayProjection) ConsumedKeys() []event.EventID {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.consumedKeysLocked()
-}
-
-func (p *ReplayProjection) consumedKeysLocked() []event.EventID {
-	keys := make([]string, 0, len(p.consumed))
-	for key := range p.consumed {
-		keys = append(keys, string(key))
-	}
-	sort.Strings(keys)
-	out := make([]event.EventID, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, event.EventID(key))
-	}
-	return out
 }

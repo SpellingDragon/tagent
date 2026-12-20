@@ -340,7 +340,8 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	}}
 
 	decl := &config.Declaration{
-		Entry: "main",
+		Entry:     "main",
+		PromptDir: rootDir,
 		Agents: []config.AgentSpec{
 			{
 				ID:    "main",
@@ -368,16 +369,16 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 		event.AgentID("main"):      {Model: mainModel},
 		event.AgentID("action"):    {Model: actionModel},
 		event.AgentID("knowledge"): {Model: knowledgeModel},
-	}, withPromptDir(rootDir))
+	}, withWorkDir(rootDir))
 	if err != nil {
 		t.Fatalf("Assemble isomorphic subagent declaration: %v", err)
 	}
 	defer w4CloseRun(t, run)
-	if len(run.fileClosers) == 0 {
+	if len(run.subagentClosers) == 0 {
 		t.Error("assembled run carries no subagent lifecycle closer")
 	}
 
-	actionSpec, found := specOf(decl, event.AgentID("action"))
+	actionSpec, found := specOf(run.decl, event.AgentID("action"))
 	if !found {
 		t.Fatal("declared action spec missing")
 	}
@@ -388,8 +389,9 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	if actionAssembly.Instruction != "" {
 		t.Errorf("declared action assembly instruction = %q, want empty so no synthetic system fact leads the chain", actionAssembly.Instruction)
 	}
-	if len(actionAssembly.PromptSource.Files) != 1 || actionAssembly.PromptSource.Files[0].Path != actionPromptName {
-		t.Errorf("action assembly prompt source = %+v, want prompt file %q", actionAssembly.PromptSource, actionPromptName)
+	wantActionPrompt := filepath.Join(rootDir, actionPromptName)
+	if len(actionAssembly.PromptSource.Files) != 1 || actionAssembly.PromptSource.Files[0].Path != wantActionPrompt {
+		t.Errorf("action assembly prompt source = %+v, want prompt file %q", actionAssembly.PromptSource, wantActionPrompt)
 	}
 	if !w4HasName(actionAssembly.Tools, "exec") || !w4HasName(actionAssembly.Tools, "mcp_call") {
 		t.Errorf("action assembly tools = %v, want exec and mcp_call declared", actionAssembly.Tools)
@@ -474,9 +476,9 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	}
 	sum := sha256.Sum256([]byte(actionPromptText))
 	version := hex.EncodeToString(sum[:])
-	header := "file " + strconv.Quote(actionPromptName) + " kind=prompt version=" + version
+	header := "file " + strconv.Quote(wantActionPrompt) + " kind=prompt version=" + version
 	description := header + "\n" + actionPromptText
-	expectedFileFact := event.FileFactFor("action", actionPromptName, "prompt", version, description)
+	expectedFileFact := event.FileFactFor("action", wantActionPrompt, "prompt", version, description)
 	if committed, lookupErr := run.CommittedEvent(ctx, expectedFileFact.ID); lookupErr != nil || committed.Type != event.TypeFileFact {
 		t.Errorf("action prompt file_fact lookup = (%+v, %v), want committed file_fact %s", committed, lookupErr, expectedFileFact.ID)
 	}
@@ -503,7 +505,8 @@ func TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testi
 	const promptName = "missing_action_prompt.md"
 	const promptText = "action prompt after repair"
 	decl := &config.Declaration{
-		Entry: "main",
+		Entry:     "main",
+		PromptDir: rootDir,
 		Agents: []config.AgentSpec{
 			{
 				ID:    "main",
@@ -522,7 +525,7 @@ func TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testi
 	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
 		event.AgentID("main"):   {Model: missingMain},
 		event.AgentID("action"): {Model: missingAction},
-	}, withPromptDir(rootDir))
+	}, withWorkDir(rootDir))
 	if err == nil {
 		w4CloseRun(t, run)
 		t.Fatalf("Assemble accepted declared sub-agent with missing prompt file %q, want named refusal", promptName)
@@ -555,7 +558,7 @@ func TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testi
 	run2, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
 		event.AgentID("main"):   {Model: fixedMain},
 		event.AgentID("action"): {Model: fixedAction},
-	}, withPromptDir(rootDir))
+	}, withWorkDir(rootDir))
 	if err != nil {
 		t.Fatalf("Assemble after restoring prompt file: %v", err)
 	}
@@ -580,9 +583,10 @@ func TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testi
 	}, "repaired action output fact")
 	sum := sha256.Sum256([]byte(promptText))
 	version := hex.EncodeToString(sum[:])
-	header := "file " + strconv.Quote(promptName) + " kind=prompt version=" + version
+	wantPromptPath := filepath.Join(rootDir, promptName)
+	header := "file " + strconv.Quote(wantPromptPath) + " kind=prompt version=" + version
 	description := header + "\n" + promptText
-	expectedFileFact := event.FileFactFor("action", promptName, "prompt", version, description)
+	expectedFileFact := event.FileFactFor("action", wantPromptPath, "prompt", version, description)
 	if committed, lookupErr := run2.CommittedEvent(ctx, expectedFileFact.ID); lookupErr != nil || committed.Type != event.TypeFileFact {
 		t.Errorf("repaired prompt file_fact lookup = (%+v, %v), want committed file_fact %s", committed, lookupErr, expectedFileFact.ID)
 	}

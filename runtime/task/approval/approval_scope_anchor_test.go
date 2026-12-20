@@ -16,14 +16,7 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
 
-const (
-	holdMetaRequested = "tagent.approval.hold_requested"
-	holdMetaReason    = "tagent.approval.hold_reason"
-	holdMetaRule      = "tagent.approval.hold_rule"
-	holdMetaRisk      = "tagent.approval.hold_risk"
-)
-
-// TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting pins single-scope approval persistence, restart non-resurrection and delegated hold ticket minting.
+// TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting pins single-scope approval persistence, restart non-resurrection and ResolveHold ticket minting.
 func TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
@@ -160,27 +153,14 @@ func verifyGovernanceHoldTicketMinting(t *testing.T, ctx context.Context) {
 	sessionScope := durable.Session(addr)
 	args := []byte(`{"path":"secret.txt"}`)
 	digest := approval.ArgsDigest(args)
-	payload := plugin.CallPayload{
-		Address:   addr,
-		AgentID:   addr.AgentID,
-		CallID:    "call-hold-1",
-		ToolName:  "read_file",
-		Arguments: args,
-		Meta: map[string]string{
-			holdMetaRequested: "true",
-			holdMetaReason:    "manual check",
-			holdMetaRule:      "rule-read",
-			holdMetaRisk:      "high",
-		},
+	req, err := mgr.ResolveHold(ctx, addr, "read_file", args, "high", "rule-read", "manual check", "")
+	if err != nil || req == nil || req.ID == "" || req.Status != approval.ApprovalPending || req.Reason != "manual check" || req.RuleID != "rule-read" {
+		t.Fatalf("first ResolveHold = (%+v, %v), want pending with real id, reason and rule", req, err)
 	}
-	_, verdict, err := mgr.PreCall(ctx, payload)
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref == "" || verdict.Reason != "manual check" || verdict.Rule != "rule-read" {
-		t.Fatalf("first delegated hold verdict = (%+v, %v), want hold with real ref, reason and rule", verdict, err)
-	}
-	ref := verdict.Ref
+	ref := req.ID
 	records := scanApprovalRecords(t, ctx, store, sessionScope)
 	if len(records) != 1 {
-		t.Fatalf("session scope holds %d approval records after first delegated hold, want 1", len(records))
+		t.Fatalf("session scope holds %d approval records after first hold, want 1", len(records))
 	}
 	stored := decodeApprovalRecord(t, records[0])
 	if stored.ID != ref || stored.Status != approval.ApprovalPending || stored.ToolName != "read_file" ||
@@ -189,23 +169,15 @@ func verifyGovernanceHoldTicketMinting(t *testing.T, ctx context.Context) {
 		t.Fatalf("persisted hold ticket = %+v, want pending read_file ticket in session scope", stored)
 	}
 	if frameworkRecords := scanApprovalRecords(t, ctx, store, durable.Framework()); len(frameworkRecords) != 0 {
-		t.Fatalf("framework scope holds %d approval records for a delegated session hold, want 0", len(frameworkRecords))
+		t.Fatalf("framework scope holds %d approval records for a session hold, want 0", len(frameworkRecords))
 	}
 	if pending := mgr.Pending(); len(pending) != 1 || pending[0].ID != ref {
-		t.Fatalf("Pending() after first delegated hold = %+v, want single ticket %s", pending, ref)
+		t.Fatalf("Pending() after first hold = %+v, want single ticket %s", pending, ref)
 	}
 
-	reentry := payload
-	reentry.CallID = "call-hold-2"
-	reentry.Meta = map[string]string{
-		holdMetaRequested: "true",
-		holdMetaReason:    "manual check",
-		holdMetaRule:      "rule-read",
-		holdMetaRisk:      "high",
-	}
-	_, reentryVerdict, err := mgr.PreCall(ctx, reentry)
-	if err != nil || reentryVerdict.Kind != plugin.VerdictHold || reentryVerdict.Ref != ref {
-		t.Fatalf("re-entered delegated hold verdict = (%+v, %v), want idempotent hold ref %s", reentryVerdict, err, ref)
+	reentryReq, err := mgr.ResolveHold(ctx, addr, "read_file", args, "high", "rule-read", "manual check", "")
+	if err != nil || reentryReq == nil || reentryReq.Status != approval.ApprovalPending || reentryReq.ID != ref {
+		t.Fatalf("re-entered ResolveHold = (%+v, %v), want idempotent pending ref %s", reentryReq, err, ref)
 	}
 	if pending := mgr.Pending(); len(pending) != 1 || pending[0].ID != ref {
 		t.Fatalf("Pending() after re-entry = %+v, want single ticket %s", pending, ref)
@@ -215,123 +187,41 @@ func verifyGovernanceHoldTicketMinting(t *testing.T, ctx context.Context) {
 	}
 
 	if _, err := mgr.Decide(ref, approval.ApprovalApproved, "operator"); err != nil {
-		t.Fatalf("Decide approved delegated hold: %v", err)
+		t.Fatalf("Decide approved hold: %v", err)
 	}
-	callerMeta := map[string]string{
-		holdMetaRequested: "true",
-		holdMetaReason:    "manual check",
-		holdMetaRule:      "rule-read",
-		holdMetaRisk:      "high",
-	}
-	allowPayload := plugin.CallPayload{
-		Address:   addr,
-		AgentID:   addr.AgentID,
-		CallID:    "call-hold-3",
-		ToolName:  "read_file",
-		Arguments: args,
-		Meta:      callerMeta,
-	}
-	allowed, allowVerdict, err := mgr.PreCall(ctx, allowPayload)
-	if err != nil || allowVerdict.Kind != plugin.VerdictAllow {
-		t.Fatalf("approved delegated hold verdict = (%+v, %v), want allow", allowVerdict, err)
-	}
-	if _, present := allowed.Meta[holdMetaRequested]; present {
-		t.Fatalf("approved PreCall kept unconsumed hold marker in returned meta: %+v", allowed.Meta)
-	}
-	if allowed.Meta["approval.id"] != ref {
-		t.Fatalf("approved PreCall approval id = %q, want %q", allowed.Meta["approval.id"], ref)
-	}
-	if callerMeta[holdMetaRequested] != "true" {
-		t.Fatalf("PreCall mutated caller-owned meta map: %+v", callerMeta)
+	approvedReq, err := mgr.ResolveHold(ctx, addr, "read_file", args, "high", "rule-read", "manual check", "")
+	if err != nil || approvedReq == nil || approvedReq.Status != approval.ApprovalApproved || approvedReq.ID != ref {
+		t.Fatalf("approved ResolveHold = (%+v, %v), want approved %s", approvedReq, err, ref)
 	}
 	if pending := mgr.Pending(); len(pending) != 0 {
 		t.Fatalf("Pending() after approval = %+v, want empty", pending)
 	}
-
-	legacyMeta := map[string]string{holdMetaRequested: "false"}
-	legacyPayload := plugin.CallPayload{
-		Address:   addr,
-		AgentID:   addr.AgentID,
-		CallID:    "call-hold-4",
-		ToolName:  "read_file",
-		Arguments: args,
-		Meta:      legacyMeta,
-	}
-	legacyAllowed, legacyVerdict, err := mgr.PreCall(ctx, legacyPayload)
-	if err != nil || legacyVerdict.Kind != plugin.VerdictAllow {
-		t.Fatalf("approved call with stale marker verdict = (%+v, %v), want allow", legacyVerdict, err)
-	}
-	if _, present := legacyAllowed.Meta[holdMetaRequested]; present {
-		t.Fatalf("allowed call kept unconsumed hold marker in returned meta: %+v", legacyAllowed.Meta)
-	}
-	if legacyMeta[holdMetaRequested] != "false" {
-		t.Fatalf("PreCall mutated caller-owned legacy meta map: %+v", legacyMeta)
+	otherAddr := event.Address{AgentID: "agent-hold", SessionID: "session-other"}
+	if got := mgr.LookupIn(otherAddr, "read_file", digest); got != nil {
+		t.Fatalf("LookupIn(otherAddr) leaked %+v", got)
 	}
 
 	expiredArgs := []byte(`{"path":"out.txt"}`)
-	expiredPayload := plugin.CallPayload{
-		Address:   addr,
-		AgentID:   addr.AgentID,
-		CallID:    "call-hold-exp-1",
-		ToolName:  "write_file",
-		Arguments: expiredArgs,
-		Meta: map[string]string{
-			holdMetaRequested: "true",
-			holdMetaReason:    "expiring check",
-			holdMetaRule:      "rule-write",
-			holdMetaRisk:      "medium",
-		},
+	firstExpired, err := mgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
+	if err != nil || firstExpired == nil || firstExpired.ID == "" || firstExpired.Status != approval.ApprovalPending {
+		t.Fatalf("first write ResolveHold = (%+v, %v), want pending with id", firstExpired, err)
 	}
-	_, firstExpiredVerdict, err := mgr.PreCall(ctx, expiredPayload)
-	if err != nil || firstExpiredVerdict.Kind != plugin.VerdictHold || firstExpiredVerdict.Ref == "" {
-		t.Fatalf("first write hold verdict = (%+v, %v), want hold with ref", firstExpiredVerdict, err)
-	}
-	oldRef := firstExpiredVerdict.Ref
+	oldRef := firstExpired.ID
 	now = now.Add(2 * time.Hour)
-	renewedPayload := plugin.CallPayload{
-		Address:   addr,
-		AgentID:   addr.AgentID,
-		CallID:    "call-hold-exp-2",
-		ToolName:  "write_file",
-		Arguments: expiredArgs,
-		Meta: map[string]string{
-			holdMetaRequested: "true",
-			holdMetaReason:    "expiring check",
-			holdMetaRule:      "rule-write",
-			holdMetaRisk:      "medium",
-		},
+	renewed, err := mgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
+	if err != nil || renewed == nil || renewed.ID == "" || renewed.ID == oldRef || renewed.Status != approval.ApprovalPending {
+		t.Fatalf("renewed expired ResolveHold = (%+v, %v), want fresh pending id different from %s", renewed, err, oldRef)
 	}
-	_, renewedVerdict, err := mgr.PreCall(ctx, renewedPayload)
-	if err != nil || renewedVerdict.Kind != plugin.VerdictHold || renewedVerdict.Ref == "" || renewedVerdict.Ref == oldRef {
-		t.Fatalf("renewed expired hold verdict = (%+v, %v), want fresh hold ref different from %s", renewedVerdict, err, oldRef)
-	}
-	renewedRef := renewedVerdict.Ref
+	renewedRef := renewed.ID
 	if pending := mgr.Pending(); len(pending) != 1 || pending[0].ID != renewedRef {
 		t.Fatalf("Pending() after renewal = %+v, want single fresh ticket %s", pending, renewedRef)
 	}
-	if got := mgr.Lookup("write_file", approval.ArgsDigest(expiredArgs)); got == nil || got.ID != renewedRef || got.Status != approval.ApprovalPending {
-		t.Fatalf("renewed write lookup = %+v, want pending %s", got, renewedRef)
+	if got := mgr.LookupIn(addr, "write_file", approval.ArgsDigest(expiredArgs)); got == nil || got.ID != renewedRef || got.Status != approval.ApprovalPending {
+		t.Fatalf("renewed write LookupIn = %+v, want pending %s", got, renewedRef)
 	}
-	_, repeatedVerdict, err := mgr.PreCall(ctx, renewedPayload)
-	if err != nil || repeatedVerdict.Kind != plugin.VerdictHold || repeatedVerdict.Ref != renewedRef {
-		t.Fatalf("repeated renewed hold verdict = (%+v, %v), want ref %s", repeatedVerdict, err, renewedRef)
-	}
-
-	defaultPayload := plugin.CallPayload{
-		Address:   addr,
-		AgentID:   addr.AgentID,
-		CallID:    "call-hold-default",
-		ToolName:  "delete_file",
-		Arguments: []byte(`{"path":"gone.txt"}`),
-		Meta:      map[string]string{holdMetaRequested: "true"},
-	}
-	_, defaultVerdict, err := mgr.PreCall(ctx, defaultPayload)
-	if err != nil || defaultVerdict.Kind != plugin.VerdictHold || defaultVerdict.Ref == "" || strings.TrimSpace(defaultVerdict.Reason) == "" {
-		t.Fatalf("default delegated hold verdict = (%+v, %v), want hold with default reason and ref", defaultVerdict, err)
-	}
-	defaultTicket := mgr.Lookup("delete_file", approval.ArgsDigest([]byte(`{"path":"gone.txt"}`)))
-	if defaultTicket == nil || defaultTicket.ID != defaultVerdict.Ref || defaultTicket.RiskLevel != "high" {
-		t.Fatalf("default delegated hold ticket = %+v, want risk high ticket %s", defaultTicket, defaultVerdict.Ref)
+	repeated, err := mgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
+	if err != nil || repeated == nil || repeated.ID != renewedRef || repeated.Status != approval.ApprovalPending {
+		t.Fatalf("repeated renewed ResolveHold = (%+v, %v), want ref %s", repeated, err, renewedRef)
 	}
 }
 
@@ -542,21 +432,16 @@ func verifyInvalidBoundaryInputs(t *testing.T, ctx context.Context) {
 		Address:   partial,
 		ToolName:  "tool_partial",
 		Arguments: []byte(`{}`),
-		Meta:      map[string]string{holdMetaRequested: "true"},
 	}
 	_, partialVerdict, partialErr := mgr.PreCall(ctx, partialPayload)
 	if partialErr == nil || partialVerdict.Kind != plugin.VerdictDeny || !strings.Contains(strings.ToLower(partialErr.Error()), "address") {
 		t.Fatalf("PreCall partial address = (%+v, %v), want deny with address error", partialVerdict, partialErr)
 	}
-	emptyToolPayload := plugin.CallPayload{
-		Address:   addrA,
-		ToolName:  "   ",
-		Arguments: []byte(`{}`),
-		Meta:      map[string]string{holdMetaRequested: "true"},
+	if _, err := mgr.ResolveHold(ctx, partial, "tool_partial", []byte(`{}`), "high", "rule", "why", ""); err == nil || !strings.Contains(strings.ToLower(err.Error()), "address") {
+		t.Fatalf("ResolveHold partial address = %v, want address refusal", err)
 	}
-	_, emptyToolVerdict, emptyToolErr := mgr.PreCall(ctx, emptyToolPayload)
-	if !errors.Is(emptyToolErr, approval.ErrApprovalToolMissing) || emptyToolVerdict.Kind != plugin.VerdictDeny {
-		t.Fatalf("PreCall empty tool = (%+v, %v), want deny with ErrApprovalToolMissing", emptyToolVerdict, emptyToolErr)
+	if _, err := mgr.ResolveHold(ctx, addrA, "   ", []byte(`{}`), "high", "rule", "why", ""); !errors.Is(err, approval.ErrApprovalToolMissing) {
+		t.Fatalf("ResolveHold empty tool = %v, want ErrApprovalToolMissing", err)
 	}
 
 	crossArgs := []byte(`{"cross":1}`)
@@ -581,16 +466,15 @@ func verifyInvalidBoundaryInputs(t *testing.T, ctx context.Context) {
 		t.Fatalf("Apply mismatched scope polluted book: %+v", got)
 	}
 
-	payloadWithHoldRequested := plugin.CallPayload{
+	nilPayload := plugin.CallPayload{
 		Address:   addrA,
 		ToolName:  "tool_nil_manager",
 		Arguments: []byte(`{}`),
-		Meta:      map[string]string{holdMetaRequested: "true"},
 	}
 	var nilMgr *approval.ApprovalManager
-	out, verdict, err := nilMgr.PreCall(ctx, payloadWithHoldRequested)
-	if err != nil || !verdict.IsAllow() || out.Meta[holdMetaRequested] != "true" {
-		t.Fatalf("nil ApprovalManager PreCall = (%+v, %+v, %v), want allow preserving delegated hold marker", out, verdict, err)
+	_, verdict, err := nilMgr.PreCall(ctx, nilPayload)
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("nil ApprovalManager PreCall = (%+v, %v), want allow", verdict, err)
 	}
 }
 

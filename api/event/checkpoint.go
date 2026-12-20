@@ -177,31 +177,6 @@ func (o CheckpointOffset) String() string {
 	return strings.Join(parts, checkpointPairSeparator)
 }
 
-// parseCheckpointOffset reads one rendered watermark back: the sorted
-// partition:seq pairs the metadata entry states.
-func parseCheckpointOffset(rendered string) (CheckpointOffset, bool) {
-	if rendered == "" {
-		return CheckpointOffset{}, false
-	}
-	offset := CheckpointOffset{}
-	for _, pair := range strings.Split(rendered, checkpointPairSeparator) {
-		partition, seq, found := strings.Cut(pair, ":")
-		if !found {
-			return nil, false
-		}
-		at, err := strconv.Atoi(partition)
-		if err != nil {
-			return nil, false
-		}
-		value, err := strconv.ParseInt(seq, 10, 64)
-		if err != nil {
-			return nil, false
-		}
-		offset[at] = value
-	}
-	return offset, true
-}
-
 // checkpointPairSeparator separates the entries of the rendered watermark:
 // neither a partition number nor a consumer name carries it, so the list reads
 // back in its own order.

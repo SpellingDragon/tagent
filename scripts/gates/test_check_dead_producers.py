@@ -128,6 +128,16 @@ CONSUMERS = {
     ),
 }
 
+EXPORTED_TEST_CONSUMER = {
+    "alpha/exported_test.go": (
+        "package alpha\n"
+        "\n"
+        "import \"testing\"\n"
+        "\n"
+        "func TestExported(t *testing.T) { Exported() }\n"
+    ),
+}
+
 HELPER = {"alpha/helper.go": "package alpha\n\nfunc helper() {}\n"}
 
 SKELETON = {"alpha/skeleton_assert.go": "package alpha\n\nvar _ = helper\n"}
@@ -145,11 +155,65 @@ INTERFACE = {
         "type adapter struct{}\n"
         "\n"
         "func (a adapter) serve() {}\n"
+        "\n"
+        "func usePort(p port) { p.serve() }\n"
+        "\n"
+        "func init() { usePort(adapter{}) }\n"
     ),
 }
 
 CROSS_PACKAGE = {
     "beta/b.go": "package beta\n\nimport \"alpha\"\n\nfunc init() { alpha.Exported() }\n",
+}
+
+UNIMPORTED_CROSS_PACKAGE = {
+    "beta/b.go": "package beta\n\nfunc Exported() {}\n\nfunc init() { Exported() }\n",
+}
+
+FOREIGN_UNEXPORTED = {
+    "alpha/foreign.go": "package alpha\n\nfunc onlyForeign() {}\n",
+    "beta/b.go": "package beta\n\nimport \"alpha\"\n\nfunc onlyForeign() {}\n\nfunc init() { onlyForeign() }\n",
+}
+
+SAME_NAME_RECEIVERS = {
+    "alpha/receivers.go": (
+        "package alpha\n"
+        "\n"
+        "type liveRecv struct{}\n"
+        "func (l *liveRecv) Run() {}\n"
+        "\n"
+        "type deadRecv struct{}\n"
+        "func (d *deadRecv) Run() {}\n"
+        "\n"
+        "func init() { l := &liveRecv{}; l.Run() }\n"
+    ),
+}
+
+PARENT_CHILD = {
+    "parent/parent.go": "package parent\n\nfunc helper() {}\n\nfunc init() {}\n",
+    "parent/child/child.go": "package child\n\nfunc helper() {}\n\nfunc init() { helper() }\n",
+}
+
+IMPLICIT_METHODS = {
+    "alpha/implicit.go": (
+        "package alpha\n"
+        "\n"
+        "type LiveCodec struct{}\n"
+        "func (LiveCodec) MarshalJSON() ([]byte, error) { return nil, nil }\n"
+        "func (*LiveCodec) UnmarshalJSON([]byte) error { return nil }\n"
+        "func (LiveCodec) MarshalYAML() (any, error) { return nil, nil }\n"
+        "func (*LiveCodec) UnmarshalYAML(any) error { return nil }\n"
+        "func (LiveCodec) MarshalText() ([]byte, error) { return nil, nil }\n"
+        "func (*LiveCodec) UnmarshalText([]byte) error { return nil }\n"
+        "func (LiveCodec) Error() string { return \"\" }\n"
+        "func (LiveCodec) String() string { return \"\" }\n"
+        "func (LiveCodec) Unwrap() error { return nil }\n"
+        "\n"
+        "type DeadCodec struct{}\n"
+        "func (DeadCodec) String() string { return \"\" }\n"
+        "\n"
+        "func init() { _ = LiveCodec{} }\n"
+    ),
 }
 
 EXPORTED = {"alpha/exported.go": "package alpha\n\nfunc Exported() {}\n"}
@@ -166,7 +230,29 @@ def main():
     run("a family member is named by its own verdict, not only its entry point",
         "alpha/right has no consumer", with_files(CLUSTER))
 
-    run("a test call is a consumer", None, with_files(dict(HELPER, **CONSUMERS)))
+    run("a same-package test call cannot rescue an unexported helper",
+        "alpha/helper has no consumer", with_files(dict(HELPER, **CONSUMERS)))
+
+    run("a same-package test call can consume an exported symbol",
+        None, with_files(dict(EXPORTED, **EXPORTED_TEST_CONSUMER)))
+
+    run("an unimported foreign same-name token cannot rescue an exported symbol",
+        "alpha/Exported has no consumer", with_files(dict(EXPORTED, **UNIMPORTED_CROSS_PACKAGE)))
+
+    run("a foreign same-name token cannot rescue an unexported symbol",
+        "alpha/onlyForeign has no consumer", with_files(FOREIGN_UNEXPORTED))
+
+    run("a dead receiver sharing a method name with a live receiver is red",
+        "alpha/deadRecv.Run has no consumer", with_files(SAME_NAME_RECEIVERS))
+
+    run("parent package does not swallow child package symbols",
+        "parent/helper has no consumer",
+        PARENT_CHILD,
+        golden=registry(packages=["parent"]))
+
+    run("standard implicit interface methods pass on live receivers and fail on dead receivers",
+        "alpha/DeadCodec.String has no consumer",
+        with_files(IMPLICIT_METHODS))
 
     run("a skeleton assertion is not a consumer",
         "alpha/helper has no consumer", with_files(dict(HELPER, **SKELETON)))
@@ -174,9 +260,9 @@ def main():
     run("a mention in a comment is not a consumer",
         "alpha/helper has no consumer", with_files(COMMENT))
 
-    run("a name an interface declares is a consumer", None, with_files(INTERFACE))
+    run("a name an interface declares on a live receiver is a consumer", None, with_files(INTERFACE))
 
-    run("a call from another package is a consumer",
+    run("a call from another package with real import is a consumer",
         None, with_files(dict(EXPORTED, **CROSS_PACKAGE)))
 
     run("a reviewed exemption for an outside consumer is green", None,

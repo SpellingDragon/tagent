@@ -45,8 +45,11 @@ func TestMeditationSendsViaSendTool(t *testing.T) {
 				t.Fatalf("the reflection input carries no %q, want the live session the send call names:\n%s", want, text)
 			}
 		}
-		if !strings.Contains(text, "issue one send per live session") {
-			t.Fatalf("the reflection input names no send, want the delivery instruction:\n%s", text)
+		if !strings.Contains(text, "delivery targets (non-empty output is forwarded by the host") {
+			t.Fatalf("the reflection input missing authorized delivery note:\n%s", text)
+		}
+		if strings.Contains(text, "issue one send") {
+			t.Fatalf("the reflection input still mentions removed send tool:\n%s", text)
 		}
 	})
 
@@ -99,7 +102,7 @@ func reflectionMaterialOf(t *testing.T, delivery ReflectionDelivery) string {
 		t.Fatalf("assemble the reflection: %v", err)
 	}
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	return reflection.reflectionText(now, now.Add(-time.Hour), "digest: one pass")
+	return reflection.reflectionTextWithMaterial(now, now.Add(-time.Hour), "digest: one pass", nil)
 }
 
 // packageSources reads the non-test sources of this package, keyed by path, so an

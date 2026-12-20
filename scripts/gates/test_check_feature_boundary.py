@@ -50,29 +50,29 @@ func Work() {}
 
 BASE_SYMBOLS = ["RecallPort", "resolveKept", "validateKept"]
 
-# The two declaration surfaces the generic agent keys are read from. The fixture
-# spells both, so every case below proves the gate judged the fixture's own
-# declarations rather than a copy baked into the checker.
+# The single declaration surface the generic agent keys are read from:
+# api/config/decode.go's agentKeys cross-checked against api/config/config.go's AgentSpec.
 FIXTURE_AGENT_KEYS = """package config
 
 var agentKeys = []string{
-	"id", "model", "tools", "plugins", "memory",
+	"id", "provider", "model", "system_prompt", "tools", "plugins", "memory",
 	"max_tokens", "context_window", "keep_recent_tasks",
 }
 """
 
-FIXTURE_HOST_DOCUMENT = """package assembly
+FIXTURE_AGENT_SPEC = """package config
 
-type hostAgent struct {
-	Provider        string `yaml:"provider"`
-	Model           string `yaml:"model"`
-	SystemPrompt    hostPrompt `yaml:"system_prompt"`
-	Tools           []hostToolRef `yaml:"tools"`
-	SkillDirs       []string `yaml:"skill_dirs"`
-	ReadRoot        string `yaml:"read_root"`
-	Memory          config.MemorySpec `yaml:"memory"`
-	Plugins         []config.PluginMount `yaml:"plugins"`
-	KeepRecentTasks int `yaml:"keep_recent_tasks"`
+type AgentSpec struct {
+	ID              string
+	Provider        string
+	Model           string
+	SystemPrompt    PromptSpec
+	Tools           []ToolRef
+	Plugins         []PluginMount
+	Memory          MemorySpec
+	MaxTokens       int
+	ContextWindow   int
+	KeepRecentTasks int
 }
 """
 
@@ -93,11 +93,11 @@ def write_baseline(root, symbols):
     return path
 
 
-def build_fixture(root, host=None, assembly=None, runtime=None, symbols=None):
+def build_fixture(root, host=None, assembly=None, runtime=None, symbols=None, agent_keys=None, agent_spec=None):
     write(root, "examples/wechat-bot/tagent.yaml", CLEAN_HOST if host is None else host)
     write(root, "assembly/fixture.go", CLEAN_ASSEMBLY if assembly is None else assembly)
-    write(root, "assembly/host_document.go", FIXTURE_HOST_DOCUMENT)
-    write(root, "api/config/decode.go", FIXTURE_AGENT_KEYS)
+    write(root, "api/config/decode.go", FIXTURE_AGENT_KEYS if agent_keys is None else agent_keys)
+    write(root, "api/config/config.go", FIXTURE_AGENT_SPEC if agent_spec is None else agent_spec)
     write(root, "runtime/fixture.go", CLEAN_RUNTIME if runtime is None else runtime)
     return write_baseline(root, BASE_SYMBOLS if symbols is None else symbols)
 
@@ -127,10 +127,11 @@ def report(name, problems, output):
 
 
 def case(name, host=None, assembly=None, runtime=None, symbols=None,
-         expected_rc=0, contains=(), excludes=(), extra=None):
+         agent_keys=None, agent_spec=None, expected_rc=0, contains=(), excludes=(), extra=None):
     with tempfile.TemporaryDirectory() as root:
         baseline = build_fixture(root, host=host, assembly=assembly,
-                                 runtime=runtime, symbols=symbols)
+                                 runtime=runtime, symbols=symbols,
+                                 agent_keys=agent_keys, agent_spec=agent_spec)
         rc, output = run_checker(root, baseline, extra)
         problems = []
         if rc != expected_rc:
@@ -256,7 +257,12 @@ def case_write_baseline_refuses_golden():
 def main():
     case("clean fixture passes (generic keys, baseline symbols, comments only)",
          contains=["check_feature_boundary: ok", "r1 host_documents=1",
-                   "r2 go_files=2 symbols=3"])
+                   "r2 go_files=1 symbols=3"])
+
+    case("agentKeys entry missing from AgentSpec is rejected",
+         agent_keys=FIXTURE_AGENT_KEYS.replace('"keep_recent_tasks",', '"keep_recent_tasks", "orphan_key",'),
+         expected_rc=1,
+         contains=["absent from", "AgentSpec", "orphan_key"])
 
     bad_host = CLEAN_HOST.replace("    plugins:", "    fancy_feature: {}\n    plugins:")
     case("new feature-specific schema section is rejected",

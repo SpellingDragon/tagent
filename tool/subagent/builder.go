@@ -104,10 +104,14 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 	if err != nil {
 		return state.AgentBinding{}, err
 	}
+	promptSource := a.PromptSource
+	if strings.TrimSpace(a.Instruction) == "" {
+		promptSource = mergePromptSource(b.PromptSource, a.PromptSource)
+	}
 	bound := state.AgentBinding{
 		Model:        withSampling(model, a.Definition),
 		Flow:         b.Flow,
-		PromptSource: mergePromptSource(b.PromptSource, a.PromptSource),
+		PromptSource: promptSource,
 		FileSource:   b.FileSource,
 	}
 	if len(a.Tools) > 0 {

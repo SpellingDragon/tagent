@@ -43,15 +43,6 @@ func NewMemoryAdmission() *MemoryAdmission {
 	return &MemoryAdmission{tasks: map[DedupKey]event.TaskID{}}
 }
 
-// Admit returns the single receipt of one call admission. A fresh admission
-// registers taskID and keeps its obligation open; a repeated admission of the
-// same dedup key returns the task of the first admission as a dedup, which adds
-// no obligation. Admission is not a result, so the receipt reports only that the
-// call was admitted.
-func (m *MemoryAdmission) Admit(identity CallIdentity, taskID event.TaskID) AdmissionReceipt {
-	return m.AdmitKey(identity.DedupKey(), identity.CallID, taskID)
-}
-
 // AdmitKey returns the single receipt of one call admission resolved against a dedup
 // key the caller composed. A fresh admission registers taskID and keeps its obligation
 // open; a repeated admission of that key reports the task of the first admission as a

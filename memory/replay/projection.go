@@ -9,12 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -117,75 +114,6 @@ type EventChain interface {
 	ScanFrom(ctx context.Context, after event.EventID, limit int) ([]ChainFact, error)
 	// Fact returns the committed fact under key, and reports whether one is held.
 	Fact(ctx context.Context, key event.EventID) (ChainFact, bool, error)
-}
-
-// MemoryEventChain is the in-memory fact chain: the reference implementation of
-// the replay source, holding only what the process holds.
-type MemoryEventChain struct {
-	mu    sync.Mutex
-	facts map[event.EventID]ChainFact
-}
-
-var _ EventChain = (*MemoryEventChain)(nil)
-
-// Commit stores one fact of the chain. A repeat of the committed fact is
-// idempotent, and other content under the same key is refused.
-func (c *MemoryEventChain) Commit(ctx context.Context, fact ChainFact) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if fact.Key == "" {
-		return durable.ErrEventKeyRequired
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if prior, held := c.facts[fact.Key]; held {
-		if prior.Content != fact.Content || prior.Summary != fact.Summary || prior.Type != fact.Type {
-			return durable.ErrConflict
-		}
-		return nil
-	}
-	c.facts[fact.Key] = fact
-	return nil
-}
-
-// ScanFrom implements EventChain.ScanFrom: the chain is paged in EventKey write
-// order, which the canonical key encodes.
-func (c *MemoryEventChain) ScanFrom(ctx context.Context, after event.EventID, limit int) ([]ChainFact, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if limit < 1 {
-		return nil, ErrChainPageLimit
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	keys := make([]string, 0, len(c.facts))
-	for key := range c.facts {
-		if string(key) > string(after) {
-			keys = append(keys, string(key))
-		}
-	}
-	sort.Strings(keys)
-	if len(keys) > limit {
-		keys = keys[:limit]
-	}
-	out := make([]ChainFact, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, c.facts[event.EventID(key)])
-	}
-	return out, nil
-}
-
-// Fact implements EventChain.Fact.
-func (c *MemoryEventChain) Fact(ctx context.Context, key event.EventID) (ChainFact, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return ChainFact{}, false, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	fact, held := c.facts[key]
-	return fact, held, nil
 }
 
 // CompactionFact is the compaction payload one fold leaves on the fact chain:

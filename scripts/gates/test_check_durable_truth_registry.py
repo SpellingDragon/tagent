@@ -408,6 +408,26 @@ def main():
         contains=["check_durable_truth_registry: ok"],
     )
 
+    def add_non_truth_digest(root):
+        write(root, "runtime/agent/id.go",
+              "package agent\n\nimport \"crypto/sha256\"\n\n"
+              "const batchIDPrefix = \"approval-batch-\"\n\n"
+              "func mint(s string) [32]byte { return sha256.Sum256([]byte(batchIDPrefix + s)) }\n")
+
+    non_truth_digest_reg = registry()
+    non_truth_digest_reg["non_truth_prefixes"].append({
+        "file": "runtime/agent/id.go",
+        "name": "batchIDPrefix",
+        "value": "approval-batch-",
+        "reason": "in-memory identity prefix, not a durable namespace",
+    })
+    case(
+        "a non-truth prefix file computing a digest does not trigger F0",
+        data=non_truth_digest_reg,
+        setup=add_non_truth_digest,
+        contains=["check_durable_truth_registry: ok"],
+    )
+
     if FAILURES:
         print("test_check_durable_truth_registry: {} case(s) FAILED".format(len(FAILURES)))
         return 1

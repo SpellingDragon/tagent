@@ -1,0 +1,28 @@
+=== RUN   TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage
+    meditation_closure_test.go:98: meditation FactObservers = 1, want 0
+--- FAIL: TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage (0.03s)
+=== RUN   TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock
+    meditation_closure_test.go:229: with.read_namespaces error = <nil>, want ErrInvalidParams
+--- FAIL: TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/features/evolution/meditation	0.486s
+=== RUN   TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage
+    rl_closure_test.go:37: rl ModelObservers = 0, want 1
+--- FAIL: TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage (0.02s)
+=== RUN   TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock
+    rl_closure_test.go:280: concurrent rl Build error = <nil>, want ErrModuleOpen
+--- FAIL: TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock (0.01s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/features/rl	1.195s
+=== RUN   TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage
+    telemetry_closure_test.go:48: nested log lines = [tagent: turn start fact=evt-nested-1 agent=bot session=chat-1 payload=role=unknown content=empty calls=0], want role=user content=5B calls=1
+--- FAIL: TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/features/telemetry	0.934s
+=== RUN   TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage
+    compress_closure_test.go:24: compress FactObservers = 1, want 0
+--- FAIL: TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage (0.00s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/runtime/compress	0.693s
+FAIL
+EXIT=1

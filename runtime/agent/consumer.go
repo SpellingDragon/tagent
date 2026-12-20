@@ -210,52 +210,6 @@ func newConsumer(addr event.Address, loop *Loop, deliver SegmentDelivery) *Consu
 	}
 }
 
-// driveInvocation flies one explicit invocation on this consumer: the ready
-// facts of the invocation open the segment it names, the consumer runs the same
-// decision, harvest and seal path it runs for a resident address, and the caller
-// reads the turn the segment closed on. It is the whole body Loop.Drive keeps, so
-// the loop holds no second decision, harvest or seal path beside the Consumer.
-//
-// - The consumer is never mounted, so no wake can start a second segment beside the one this call flies.
-// - The capture is sealed once, when this face returns, exactly as the direct drive sealed its turn.
-// - The closed answer is read from the segment this consumer settled, never re-derived from the chain.
-// - A context that ends before the segment closes answers the named cancellation of the abandoned segment.
-func (c *Consumer) driveInvocation(ctx context.Context, inv Invocation) (turn Turn, err error) {
-	turn = Turn{InvocationID: inv.InvocationID, Terminal: model.KindUnknown}
-	started := time.Now()
-	consumerDebug("tagent: consumer drive start agent=%s session=%s invocation=%s ready=%d",
-		inv.Address.AgentID, inv.Address.SessionID, inv.InvocationID, len(inv.Ready))
-	defer func() {
-		consumerDebug("tagent: consumer drive end invocation=%s decisions=%d terminal=%s elapsed=%s failed=%t",
-			inv.InvocationID, turn.DecisionCount, turn.Terminal, time.Since(started).Round(time.Microsecond), err != nil)
-	}()
-	production := c.loop.beginWriter("drive:" + string(inv.InvocationID))
-	defer production()
-	c.openSegmentFor(ctx, inv.InvocationID, inv.Ready, inv.Ready, true)
-	c.consume(ctx)
-	answer, ok := c.closedAnswer()
-	if !ok {
-		c.abandonSegment()
-		answer, _ = c.closedAnswer()
-	}
-	turn = answer.Turn
-	if turn.InvocationID == "" {
-		turn.InvocationID = inv.InvocationID
-	}
-	return turn, answer.Err
-}
-
-// closedAnswer reports the answer of the last segment this consumer settled, or
-// none while no segment closed yet.
-func (c *Consumer) closedAnswer() (SegmentAnswer, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed == nil {
-		return SegmentAnswer{}, false
-	}
-	return *c.closed, true
-}
-
 // run is the resident loop: wait for a wake, consume everything that arrived,
 // wait again. A cancelled context ends the loop, and the segment it still flies
 // is closed by this loop before it returns (see abandonSegment), so a set that
@@ -1675,7 +1629,7 @@ func (cs *Consumers) Ensure(addr event.Address) *Consumer {
 		return nil
 	}
 	cs.RecycleIdle(time.Now())
-	return cs.loop.instanceFor(addr, cs, false)
+	return cs.loop.instanceFor(addr, cs, false, nil)
 }
 
 // lastOutputOf reports the identity of the last agent_output fact one chain
@@ -1697,7 +1651,7 @@ func lastOutputOf(facts []event.Event) event.EventID {
 // follows the whole batch (see Consumer.run).
 //
 // - The boot pass is queued before the instance is visible, so a close in that window reads a writer that owes a read.
-func (cs *Consumers) mountLocked(l *Loop, addr event.Address, cursor event.EventID, quiet bool) *Consumer {
+func (cs *Consumers) mountLocked(l *Loop, addr event.Address, cursor event.EventID, quiet bool, bound *state.AgentBinding) *Consumer {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	if cs.stopped {
@@ -1709,6 +1663,7 @@ func (cs *Consumers) mountLocked(l *Loop, addr event.Address, cursor event.Event
 	consumer := newConsumer(addr, l, cs.deliver)
 	consumer.set = cs
 	consumer.quiet = quiet
+	consumer.bound = bound
 	consumer.turnContext = cs.turnContext
 	consumer.progress = cs.progress
 	consumer.cursor = cursor
@@ -1755,17 +1710,7 @@ func (cs *Consumers) mount(addr event.Address, bound *state.AgentBinding) *Consu
 	if cs == nil || !addr.IsComplete() {
 		return nil
 	}
-	consumer := cs.loop.instanceFor(addr, cs, true)
-	if consumer == nil || bound == nil {
-		return consumer
-	}
-	consumer.mu.Lock()
-	consumer.bound = bound
-	consumer.mu.Unlock()
-	if cs.loop != nil {
-		cs.loop.rememberInstanceBinding(addr, bound)
-	}
-	return consumer
+	return cs.loop.instanceFor(addr, cs, true, bound)
 }
 
 // Wake signals the consumption loop of one address; an address beside no loop
@@ -1803,27 +1748,6 @@ func (cs *Consumers) wakeFact(addr event.Address, key event.EventID) {
 		consumer.Drive(key)
 	}
 	consumer.Wake()
-}
-
-// Resting reports whether every loop this set mounted stands between segments,
-// so the set writes nothing more at any of its addresses. A set this host mounts
-// nothing on reports resting: nothing of it flies.
-func (cs *Consumers) Resting() bool {
-	if cs == nil {
-		return true
-	}
-	cs.mu.Lock()
-	live := make([]*Consumer, 0, len(cs.live))
-	for _, consumer := range cs.live {
-		live = append(live, consumer)
-	}
-	cs.mu.Unlock()
-	for _, consumer := range live {
-		if !consumer.Resting() {
-			return false
-		}
-	}
-	return true
 }
 
 // Stop ends every consumption loop this set owns and answers only once each of

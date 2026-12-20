@@ -520,17 +520,6 @@ func ParseSnapshot(content []byte) (RequestSnapshot, error) {
 	return snapshot, nil
 }
 
-// Ref reports the readable reference to this snapshot under the named read
-// entry: the digest covers the exact bytes MarshalSnapshot writes, and a reader
-// rechecks it against what it reads back.
-func (s RequestSnapshot) Ref(snapshotID, readEntry string) (SnapshotRef, error) {
-	content, err := MarshalSnapshot(s)
-	if err != nil {
-		return SnapshotRef{}, err
-	}
-	return snapshotRef(content, snapshotID, readEntry), nil
-}
-
 // snapshotRef reports the reference to one already encoded snapshot: the digest
 // covers exactly the bytes the caller holds, so a fix that encoded the snapshot
 // to bound it never encodes it a second time to name it.

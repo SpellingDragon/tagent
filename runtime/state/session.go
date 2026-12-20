@@ -43,6 +43,8 @@ const (
 	ClaimClaimed
 	// ClaimConsumed is an input whose consumption has completed.
 	ClaimConsumed
+	// ClaimCommitting marks a claimed input whose durable consumption write is in flight.
+	ClaimCommitting
 )
 
 // ConsumeReceipt is the third mailbox time point: the receipt recorded when one

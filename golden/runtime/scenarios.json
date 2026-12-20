@@ -156,6 +156,28 @@
         "restart_continuity_preserved": true,
         "architecture_guards_green": true
       }
+    },
+    {
+      "id": "S09",
+      "title": "原子化全可选配置、受围栏提交无 ABA 复活、全序格裁决、双示例宿主迁移与全症状总锚闭环",
+      "task_ids": ["05.501"],
+      "test_package": "tests/integration/host",
+      "test_name": "TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen",
+      "status": "active",
+      "scope": "deterministic",
+      "anchor_tests": [
+        "tests/integration/host:TestWeChatConfigRefusesLegacyDualTrackApprovalKeys",
+        "tests/integration/host:TestSymptomFencedCommitNoABAResurrectionAndZeroBodyColdBoot",
+        "tests/integration/host:TestSymptomAtomicConfigSingleAnchorReadRootsAndBorrowedMCP",
+        "tests/integration/host:TestSymptomVerdictLatticeOrderIndependentHoldAndSessionFuse",
+        "tests/integration/host:TestSymptomMeditationDeliverToRLAttemptAndSinglePassTelemetry",
+        "tests/integration/host:TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain"
+      ],
+      "observations": {
+        "atomic_config_single_anchor": true,
+        "dual_track_approval_keys_refused": true,
+        "all_five_symptom_anchors_green": true
+      }
     }
   ]
 }

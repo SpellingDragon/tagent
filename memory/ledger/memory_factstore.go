@@ -43,6 +43,7 @@ func NewMemoryFactStore() *MemoryFactStore {
 }
 
 var _ durable.FactStore = (*MemoryFactStore)(nil)
+var _ durable.CommittedFactStore = (*MemoryFactStore)(nil)
 
 // scopeLocked answers one scope state, creating it on demand when create is
 // true. The caller holds the store lock.
@@ -69,24 +70,31 @@ func (m *MemoryFactStore) scopeLocked(scope durable.Scope, create bool) (*memory
 // validating, deduplicating, filling missing sequence numbers and payload
 // digests, and refusing a conflict before any record lands.
 func (m *MemoryFactStore) Append(ctx context.Context, records ...durable.FactRecord) error {
+	_, err := m.AppendCommitted(ctx, records...)
+	return err
+}
+
+// AppendCommitted commits records atomically into the in-memory active set and
+// returns the assigned header and freshness flag of every input record in order.
+func (m *MemoryFactStore) AppendCommitted(ctx context.Context, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
-		return durable.ErrClosed
+		return nil, durable.ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if len(records) == 0 {
-		return nil
+		return []durable.CommittedFact{}, nil
 	}
 	prepared, scope, err := prepareFactBatch(records)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	state, err := m.scopeLocked(scope, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	lookup := func(id event.EventID) (string, bool) {
 		if state == nil {
@@ -98,12 +106,29 @@ func (m *MemoryFactStore) Append(ctx context.Context, records ...durable.FactRec
 		}
 		return fact.header.PayloadSHA256, true
 	}
+	existingHeader := func(id event.EventID) (durable.FactHeader, bool) {
+		if state == nil {
+			return durable.FactHeader{}, false
+		}
+		fact, held := state.byID[id]
+		if !held {
+			return durable.FactHeader{}, false
+		}
+		return fact.header, true
+	}
+	if state != nil {
+		for _, rec := range prepared {
+			if fact, held := state.byID[rec.Header.ID]; held && !samePayloadCheck(fact.header, fact.body) {
+				return nil, fmt.Errorf("%w: fact %q fails its payload checksum", durable.ErrArchiveCorrupt, rec.Header.ID)
+			}
+		}
+	}
 	selected, err := selectFactBatch(prepared, lookup)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(selected) == 0 {
-		return nil
+		return committedBatchResult(prepared, nil, existingHeader)
 	}
 	currentMax := int64(0)
 	if state != nil {
@@ -111,20 +136,20 @@ func (m *MemoryFactStore) Append(ctx context.Context, records ...durable.FactRec
 	}
 	maxSeq, err := assignSequences(selected, currentMax)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sizes := make([]int64, len(selected))
 	for i, rec := range selected {
 		size, err := factFrameSize(rec)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		sizes[i] = size
 	}
 	if state == nil {
 		state, err = m.scopeLocked(scope, true)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for i, rec := range selected {
@@ -137,7 +162,7 @@ func (m *MemoryFactStore) Append(ctx context.Context, records ...durable.FactRec
 		state.active = append(state.active, fact)
 	}
 	state.maxSeq = maxSeq
-	return nil
+	return committedBatchResult(prepared, selected, existingHeader)
 }
 
 // Get reads one fact by identity within scope, verifying its payload SHA-256
@@ -214,6 +239,9 @@ func (m *MemoryFactStore) ReadSlice(ctx context.Context, scope durable.Scope, id
 		return nil, 0, false, nil
 	}
 	totalLen := fact.header.BodyLen
+	if !samePayloadCheck(fact.header, fact.body) {
+		return nil, totalLen, false, fmt.Errorf("%w: fact %q fails its payload checksum", durable.ErrArchiveCorrupt, id)
+	}
 	if offset >= totalLen || limit == 0 {
 		return []byte{}, totalLen, true, nil
 	}
@@ -291,6 +319,9 @@ func (m *MemoryFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]
 	}
 	out := make([]durable.FactRecord, 0, len(matched))
 	for _, fact := range matched {
+		if !samePayloadCheck(fact.header, fact.body) {
+			return nil, fmt.Errorf("%w: fact %q fails its payload checksum", durable.ErrArchiveCorrupt, fact.header.ID)
+		}
 		record := durable.FactRecord{Header: cloneFactHeader(fact.header)}
 		if !query.HeadersOnly {
 			record.Body = append([]byte(nil), fact.body...)

@@ -347,9 +347,6 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		approval.WithApprovalStore(spyStore),
 		approval.WithApprovalClock(clock),
 	)
-	if err := appr2.BindStore(ctx, spyStore); err != nil {
-		t.Fatalf("BindStore(approval): %v", err)
-	}
 	if err := del2.Restore(ctx, sessionA, []byte(`{"obligations":[{"id":"stale-delivery","state":"held.retrying","target":{"AgentID":"agent-a","SessionID":"session-main"},"content":"stale body","attempt":1,"retry_at_ms":1700000000001}]}`)); err != nil {
 		t.Fatalf("Restore(stale delivery): %v", err)
 	}
@@ -560,23 +557,24 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if err != nil {
 		t.Fatalf("delivery module Build: %v", err)
 	}
-	if delBundle.Name != "delivery" || len(delBundle.Consumers) != 1 || delBundle.Consumers[0].Name() != "delivery" || len(delBundle.FactObservers) != 1 {
-		t.Fatalf("delivery bundle = %+v, want named delivery consumer and observer", delBundle)
+	if delBundle.Name != "delivery" || len(delBundle.Consumers) != 1 || delBundle.Consumers[0].Name() != "delivery" || len(delBundle.FactObservers) != 0 {
+		t.Fatalf("delivery bundle = %+v, want named delivery consumer without fact observers", delBundle)
 	}
-	compModule := compress.NewModule(retryStore)
+	compModule := compress.NewModule(retryStore, compress.WithWindowResolver(func(id event.AgentID) (compress.FoldWindow, bool) {
+		if id == "agent-a" {
+			return compress.FoldWindow{ContextWindow: 4096, CompressThreshold: 0.5, KeepRecentTasks: 2}, true
+		}
+		return compress.FoldWindow{}, false
+	}))
 	if compModule.Name() != "compress" {
 		t.Fatalf("compress module name = %q, want compress", compModule.Name())
 	}
-	compBundle, err := compModule.Build(ctx, plugin.ModuleEnv{AgentID: "agent-a"}, map[string]any{
-		"context_window":     4096,
-		"compress_threshold": 0.5,
-		"keep_recent_tasks":  2,
-	})
+	compBundle, err := compModule.Build(ctx, plugin.ModuleEnv{AgentID: "agent-a"}, nil)
 	if err != nil {
 		t.Fatalf("compress module Build: %v", err)
 	}
-	if compBundle.Name != "compress" || len(compBundle.Consumers) != 1 || compBundle.Consumers[0].Name() != "compress" || len(compBundle.FactObservers) != 1 {
-		t.Fatalf("compress bundle = %+v, want named compress consumer and observer", compBundle)
+	if compBundle.Name != "compress" || len(compBundle.Consumers) != 1 || compBundle.Consumers[0].Name() != "compress" || len(compBundle.FactObservers) != 0 {
+		t.Fatalf("compress bundle = %+v, want named compress consumer without fact observers", compBundle)
 	}
 	registry := plugin.NewRegistry()
 	if err := registry.Register(delModule); err != nil {

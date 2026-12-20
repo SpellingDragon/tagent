@@ -50,10 +50,10 @@ func DecodeTaskRecord(body []byte) (TaskRecord, error) {
 // types only, so the state layer's binding owners satisfy it structurally and
 // no package edge is required in either direction.
 //
-// The redline list (3 rules):
-// MUST resolve the owner from the tool set the current binding holds for that owner.
-// MUST refuse a target the owner does not hold, by name.
-// MUST NOT resolve an owner from a top-level singleton or from a most-recent target.
+// Contract rules (3 items):
+// Resolves the owner from the tool set the current binding holds for that owner.
+// Refuses a target the owner does not hold, by name.
+// Avoids resolving an owner from a top-level singleton or from a most-recent target.
 type OwnerBinding interface {
 	// OwnerOf reports the owner that target belongs to under the current
 	// orchestration binding, within the tool set of the named owner. A target

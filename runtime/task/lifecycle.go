@@ -169,6 +169,12 @@ type MemoryRegistry struct {
 	// advances the sequence, so a judgment that spans several accounts reads the
 	// accounts' sequences together instead of a mechanism wired beside them.
 	*movement
+	// inflightAdmissions counts Register calls executing Declare/Commit outside mu.
+	inflightAdmissions int
+	// pendingDedup coordinates concurrent Register calls sharing one DedupKey.
+	pendingDedup map[DedupKey]chan struct{}
+	// inflightTasks serializes unlocked Commit calls per task identity.
+	inflightTasks map[event.TaskID]chan struct{}
 }
 
 // The registry satisfies the task registry port.
@@ -179,18 +185,53 @@ var _ Registry = (*MemoryRegistry)(nil)
 // registry reports it, so a change the commit did not store is never made visible.
 func NewMemoryRegistry(commit Commit, admission *MemoryAdmission, opts ...RegistryOption) *MemoryRegistry {
 	r := &MemoryRegistry{
-		commit:    commit,
-		admission: admission,
-		seq:       NewNoticeSequencer(),
-		tasks:     map[event.TaskID]*memoryTask{},
-		policy:    DefaultPolicy,
-		now:       time.Now,
-		movement:  newMovement(),
+		commit:        commit,
+		admission:     admission,
+		seq:           NewNoticeSequencer(),
+		tasks:         map[event.TaskID]*memoryTask{},
+		policy:        DefaultPolicy,
+		now:           time.Now,
+		movement:      newMovement(),
+		pendingDedup:  map[DedupKey]chan struct{}{},
+		inflightTasks: map[event.TaskID]chan struct{}{},
 	}
 	for _, opt := range opts {
 		opt(r)
 	}
 	return r
+}
+
+// lockTaskCommit serializes unlocked commit calls targeting taskID without blocking Apply.
+func (r *MemoryRegistry) lockTaskCommit(ctx context.Context, taskID event.TaskID) (func(), error) {
+	r.mu.Lock()
+	for {
+		if err := ctx.Err(); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+		if r.inflightTasks == nil {
+			r.inflightTasks = map[event.TaskID]chan struct{}{}
+		}
+		if ch, busy := r.inflightTasks[taskID]; busy {
+			r.mu.Unlock()
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			r.mu.Lock()
+			continue
+		}
+		ch := make(chan struct{})
+		r.inflightTasks[taskID] = ch
+		r.mu.Unlock()
+		return func() {
+			r.mu.Lock()
+			delete(r.inflightTasks, taskID)
+			close(ch)
+			r.mu.Unlock()
+		}, nil
+	}
 }
 
 // Register admits one task declaration and returns its admission receipt. A repeated
@@ -202,21 +243,47 @@ func NewMemoryRegistry(commit Commit, admission *MemoryAdmission, opts ...Regist
 // when the port offers one, so the stored chain of the task is self-contained and a
 // restore needs no external declaration.
 func (r *MemoryRegistry) Register(ctx context.Context, spec Spec) (AdmissionReceipt, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.pruneTerminalLocked(r.now())
-	if spec.DedupKey != "" {
-		if existing, ok := r.admission.Lookup(spec.DedupKey); ok {
-			return AdmissionReceipt{
-				CallID:   spec.CallID,
-				TaskID:   existing,
-				Accepted: true,
-				Kind:     AdmissionDedup,
-			}, nil
-		}
+	if err := ctx.Err(); err != nil {
+		return AdmissionReceipt{CallID: spec.CallID, Accepted: false, Kind: AdmissionRejected}, err
 	}
-	if r.limit > 0 && r.activeCountLocked() >= r.limit {
-		return AdmissionReceipt{CallID: spec.CallID, Accepted: false, Kind: AdmissionRejected}, ErrConcurrencyLimit
+	var dedupWait chan struct{}
+	r.mu.Lock()
+	for {
+		r.pruneTerminalLocked(r.now())
+		if spec.DedupKey != "" {
+			if existing, ok := r.admission.Lookup(spec.DedupKey); ok {
+				r.mu.Unlock()
+				return AdmissionReceipt{
+					CallID:   spec.CallID,
+					TaskID:   existing,
+					Accepted: true,
+					Kind:     AdmissionDedup,
+				}, nil
+			}
+			if r.pendingDedup == nil {
+				r.pendingDedup = map[DedupKey]chan struct{}{}
+			}
+			if wait, busy := r.pendingDedup[spec.DedupKey]; busy {
+				r.mu.Unlock()
+				select {
+				case <-wait:
+				case <-ctx.Done():
+					return AdmissionReceipt{CallID: spec.CallID, Accepted: false, Kind: AdmissionRejected}, ctx.Err()
+				}
+				r.mu.Lock()
+				continue
+			}
+		}
+		if r.limit > 0 && r.activeCountLocked() >= r.limit {
+			r.mu.Unlock()
+			return AdmissionReceipt{CallID: spec.CallID, Accepted: false, Kind: AdmissionRejected}, ErrConcurrencyLimit
+		}
+		r.inflightAdmissions++
+		if spec.DedupKey != "" {
+			dedupWait = make(chan struct{})
+			r.pendingDedup[spec.DedupKey] = dedupWait
+		}
+		break
 	}
 	admitted := r.now()
 	taskID := mintTaskID()
@@ -235,26 +302,74 @@ func (r *MemoryRegistry) Register(ctx context.Context, spec Spec) (AdmissionRece
 		ExpectedRevision: 0,
 		Status:           StatusAccepted,
 	}
-	if declarer, ok := r.commit.(specDeclarer); ok {
+	commit := r.commit
+	r.mu.Unlock()
+
+	releasePendingLocked := func() {
+		r.inflightAdmissions--
+		if dedupWait != nil {
+			delete(r.pendingDedup, spec.DedupKey)
+			close(dedupWait)
+		}
+	}
+
+	if declarer, ok := commit.(specDeclarer); ok {
 		if err := declarer.Declare(ctx, taskID, spec); err != nil {
+			r.mu.Lock()
+			releasePendingLocked()
+			r.mu.Unlock()
 			return AdmissionReceipt{CallID: spec.CallID, Accepted: false, Kind: AdmissionRejected}, err
 		}
 	}
-	result, applied, err := r.applyCommitLocked(ctx, entry, record)
+	result, err := commit.Commit(ctx, record)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if result != CommitCommitted {
+		releasePendingLocked()
 		if err == nil {
 			err = ErrCommitUncertain
 		}
 		return AdmissionReceipt{CallID: spec.CallID, Accepted: false, Kind: AdmissionRejected}, err
 	}
-	if applied {
+	existing, held := r.tasks[taskID]
+	if !held {
+		r.applyFactLocked(entry, record, r.now())
 		entry.obligations = append(entry.obligations, obligationEntry{
 			obligation: Obligation{Kind: ObligationAwaitingTool, TaskID: taskID},
 		})
+		r.tasks[taskID] = entry
+		r.noteActivity()
+	} else {
+		if existing.spec == (Spec{}) {
+			existing.spec = spec
+		}
+		if existing.admittedAt.IsZero() {
+			existing.admittedAt = admitted
+		}
+		if existing.changedAt.IsZero() {
+			existing.changedAt = admitted
+		}
+		if _, seen := existing.mutations[record.MutationID]; !seen {
+			r.applyFactLocked(existing, record, r.now())
+			existing.obligations = append(existing.obligations, obligationEntry{
+				obligation: Obligation{Kind: ObligationAwaitingTool, TaskID: taskID},
+			})
+			r.noteActivity()
+		}
 	}
-	receipt := r.admission.AdmitKey(spec.DedupKey, spec.CallID, taskID)
-	r.tasks[taskID] = entry
-	return receipt, nil
+	if spec.DedupKey != "" {
+		if registered, ok := r.admission.Lookup(spec.DedupKey); !ok || registered != taskID {
+			r.admission.AdmitKey(spec.DedupKey, spec.CallID, taskID)
+		}
+	}
+	releasePendingLocked()
+	return AdmissionReceipt{
+		CallID:   spec.CallID,
+		TaskID:   taskID,
+		Accepted: true,
+		Kind:     AdmissionFresh,
+	}, nil
 }
 
 // Lookup returns the declaration and status of the task with the given identity.
@@ -283,13 +398,19 @@ func (r *MemoryRegistry) Lookup(ctx context.Context, taskID event.TaskID) (Spec,
 // first, so the account a restart kept answers the refusal its terminal holds
 // instead of answering that the task is unknown.
 func (r *MemoryRegistry) Advance(ctx context.Context, taskID event.TaskID, to Status, mutation MutationID, outbox []Envelope) (CommitResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	entry, ok, err := r.hydrateLocked(ctx, taskID)
+	releaseTask, err := r.lockTaskCommit(ctx, taskID)
 	if err != nil {
 		return CommitNotCommitted, err
 	}
+	defer releaseTask()
+	r.mu.Lock()
+	entry, ok, err := r.hydrateLocked(ctx, taskID)
+	if err != nil {
+		r.mu.Unlock()
+		return CommitNotCommitted, err
+	}
 	if !ok {
+		r.mu.Unlock()
 		return CommitNotCommitted, ErrTaskNotFound
 	}
 	record := CommitRecord{
@@ -297,25 +418,41 @@ func (r *MemoryRegistry) Advance(ctx context.Context, taskID event.TaskID, to St
 		TaskID:           taskID,
 		ExpectedRevision: entry.revision,
 		Status:           to,
-		Outbox:           outbox,
+		Outbox:           slices.Clone(outbox),
 	}
 	if result, known, err := entry.repeatOf(record); known {
+		r.mu.Unlock()
 		return result, err
 	}
 	switch {
 	case to == StatusUnknown:
+		r.mu.Unlock()
 		return CommitNotCommitted, ErrStatusUnknown
 	case to == StatusAccepted:
+		r.mu.Unlock()
 		return CommitNotCommitted, ErrIllegalTransition
 	case isTerminal(entry.status):
+		r.mu.Unlock()
 		return CommitNotCommitted, ErrTerminalState
 	case to == StatusAwaitingApproval && !entersApprovalWait(entry.status):
+		r.mu.Unlock()
 		return CommitNotCommitted, ErrIllegalTransition
 	case entry.status == StatusAwaitingApproval && !leavesApprovalWait(to):
+		r.mu.Unlock()
 		return CommitNotCommitted, ErrIllegalTransition
 	}
-	result, _, err := r.applyCommitLocked(ctx, entry, record)
-	return result, err
+	commit := r.commit
+	r.mu.Unlock()
+	result, err := commit.Commit(ctx, record)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if result != CommitCommitted {
+		return result, err
+	}
+	if _, _, applyErr := r.finishCommitLocked(taskID, entry, record); applyErr != nil {
+		return CommitNotCommitted, applyErr
+	}
+	return CommitCommitted, nil
 }
 
 // Resume feeds one declared input into an existing task and re-enters the standard
@@ -332,16 +469,23 @@ func (r *MemoryRegistry) Advance(ctx context.Context, taskID event.TaskID, to St
 // no entry for is read back from its chain first, so a restart answers the refusal or
 // the re-entry that task's own status decides instead of answering that the task is unknown.
 func (r *MemoryRegistry) Resume(ctx context.Context, taskID event.TaskID, input event.Event) (AdmissionReceipt, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	entry, ok, err := r.hydrateLocked(ctx, taskID)
+	releaseTask, err := r.lockTaskCommit(ctx, taskID)
 	if err != nil {
 		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, err
 	}
+	defer releaseTask()
+	r.mu.Lock()
+	entry, ok, err := r.hydrateLocked(ctx, taskID)
+	if err != nil {
+		r.mu.Unlock()
+		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, err
+	}
 	if !ok {
+		r.mu.Unlock()
 		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, ErrTaskNotFound
 	}
 	if input.Key == "" {
+		r.mu.Unlock()
 		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, ErrInputMissing
 	}
 	mutation := MutationID("resume:" + string(taskID) + ":" + string(input.Key))
@@ -352,6 +496,7 @@ func (r *MemoryRegistry) Resume(ctx context.Context, taskID event.TaskID, input 
 		Status:           StatusRunning,
 	}
 	if result, known, err := entry.repeatOf(record); known {
+		r.mu.Unlock()
 		if result != CommitCommitted {
 			return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, err
 		}
@@ -359,16 +504,25 @@ func (r *MemoryRegistry) Resume(ctx context.Context, taskID event.TaskID, input 
 	}
 	switch entry.status {
 	case StatusRunning:
+		r.mu.Unlock()
 		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, ErrRoundInFlight
 	case StatusCancelled:
+		r.mu.Unlock()
 		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, ErrResumeCancelled
 	}
-	result, _, err := r.applyCommitLocked(ctx, entry, record)
+	commit := r.commit
+	r.mu.Unlock()
+	result, err := commit.Commit(ctx, record)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if result != CommitCommitted {
 		if err == nil {
 			err = ErrCommitUncertain
 		}
 		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, err
+	}
+	if _, _, applyErr := r.finishCommitLocked(taskID, entry, record); applyErr != nil {
+		return AdmissionReceipt{TaskID: taskID, Accepted: false, Kind: AdmissionRejected}, applyErr
 	}
 	return AdmissionReceipt{TaskID: taskID, Accepted: true, Kind: AdmissionFresh}, nil
 }
@@ -421,19 +575,23 @@ func (r *MemoryRegistry) applyFactLocked(entry *memoryTask, fact CommitRecord, s
 	}
 }
 
-// applyCommitLocked submits one record to the commit port and applies the stored
-// fact to the task through the rule a chain fold runs too (see applyFactLocked).
-// The applied fact is reported through the activity pulse once it is visible to
-// every reader, so a close waiting on the account re-reads it instead of polling
-// for it.
-func (r *MemoryRegistry) applyCommitLocked(ctx context.Context, entry *memoryTask, record CommitRecord) (CommitResult, bool, error) {
-	result, err := r.commit.Commit(ctx, record)
-	if result != CommitCommitted {
-		return result, false, err
+// finishCommitLocked idempotently folds one committed transition into the task
+// entry after the commit port returns outside the registry lock.
+func (r *MemoryRegistry) finishCommitLocked(taskID event.TaskID, fallback *memoryTask, record CommitRecord) (*memoryTask, bool, error) {
+	cur, held := r.tasks[taskID]
+	if !held {
+		cur = fallback
+		r.tasks[taskID] = cur
 	}
-	r.applyFactLocked(entry, record, r.now())
+	if prior, seen := cur.mutations[record.MutationID]; seen {
+		if prior.Status != replayedStatus(record.Status) || !slices.Equal(prior.Outbox, record.Outbox) {
+			return cur, false, ErrMutationConflict
+		}
+		return cur, false, nil
+	}
+	r.applyFactLocked(cur, record, r.now())
 	r.noteActivity()
-	return CommitCommitted, true, nil
+	return cur, true, nil
 }
 
 // noteActivity reports one applied fact through the attached pulse, or nothing
@@ -480,9 +638,9 @@ func (t *memoryTask) closeExecutionObligation(exitReason string) {
 	}
 }
 
-// activeCountLocked counts the tasks that hold no terminal fact yet.
+// activeCountLocked counts tasks without a terminal fact plus in-flight admissions.
 func (r *MemoryRegistry) activeCountLocked() int {
-	count := 0
+	count := r.inflightAdmissions
 	for _, entry := range r.tasks {
 		if !isTerminal(entry.status) {
 			count++

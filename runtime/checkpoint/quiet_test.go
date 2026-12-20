@@ -196,26 +196,3 @@ func TestEmptyScopeExplicitEmptyStateRoundTrip(t *testing.T) {
 		t.Fatalf("Watermark(x-consumer, framework) = (%+v, %v), want zero mark recorded", mark, ok)
 	}
 }
-
-func TestFilerLifecycle(t *testing.T) {
-	ctx := context.Background()
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
-
-	coordinator := checkpoint.NewConsumer(ledger.NewMemoryFactStore())
-	done := make(chan event.Address, 1)
-	coordinator.StartFiler(ctx, func(_ context.Context, got event.Address) error {
-		done <- got
-		return nil
-	}, nil)
-	coordinator.RequestSessionCheckpoint(event.Address{AgentID: "agent-a"})
-	coordinator.RequestSessionCheckpoint(addr)
-	select {
-	case got := <-done:
-		if got != addr {
-			t.Fatalf("filer filed %+v, want %+v", got, addr)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("filer timed out")
-	}
-	coordinator.StopFiler()
-}

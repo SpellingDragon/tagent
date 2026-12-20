@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -259,10 +257,6 @@ var (
 	// ErrDelegationCommitRefused reports a settle the commit port did not
 	// store: the task moves nowhere and the ledger reports no terminal.
 	ErrDelegationCommitRefused = errors.New("agent: the delegation settle was not committed")
-	// ErrDelegationNotSettled reports a reopen of a delegation whose round has
-	// not settled: only a settled round is followed by another one of the same
-	// task, so a round still in flight is refused by name beside no second round.
-	ErrDelegationNotSettled = errors.New("agent: the delegation has not settled, so no next round follows it")
 	// ErrDelegationUnwired reports a delegated round asked for while this ledger
 	// carries no resident loop, so nothing exists to run the execution site it
 	// names.
@@ -295,10 +289,6 @@ type delegationEntry struct {
 	pending  task.Status
 	booked   bool
 	admitted time.Time
-	// reopened is the terminal status the entry was moved out of by the last
-	// ReopenRound, so a round nothing served is put back at the outcome it
-	// reopened from instead of leaving the ledger reading a round in flight.
-	reopened task.Status
 }
 
 // Delegator is one agent's sub-agent delegation ledger. It owns the call
@@ -330,61 +320,6 @@ func NewDelegator(tasks DelegationTasks, bindings *state.Bindings, instance even
 		instance: instance,
 		entries:  map[event.TaskID]*delegationEntry{},
 	}
-}
-
-// RestoreEntry rebuilds the ledger entry of one delegation from the task it was
-// admitted as, so a process restarted over the same durable account re-enters a
-// delegated task through the round bookkeeping the process that served it held:
-// the invocation and return site the entry reports to, the call it was admitted
-// under and the terminal the task reached. The rebuilt entry books nothing and
-// holds no pin — the generation the admitting process borrowed is gone and no
-// round of this process is in flight — so the next ReopenRound moves it to the
-// round a reactivation opens exactly as a live settled entry would.
-//
-// Only a task the delegation face admitted is rebuilt: a task of another family
-// carries no delegation this ledger may reopen, and is refused by name. A task
-// the ledger already holds is left exactly as it is, because the live entry is
-// the one authority of its round. The rebuilt record carries the return site
-// alone: the execution site is the address the continuation rebuilds from the
-// declaration the delegated input travels with.
-func (d *Delegator) RestoreEntry(taskID event.TaskID, spec task.Spec, status task.Status) error {
-	if taskID == "" || spec.TriggerSource != event.LineageDelegation {
-		return fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
-	}
-	record := Delegation{
-		InvocationID:  spec.InvocationID,
-		CallID:        spec.CallID,
-		TaskID:        taskID,
-		Sites:         DelegationSites{Issuer: spec.Source},
-		TriggerSource: spec.TriggerSource,
-		Status:        status,
-	}
-	if decision, carried := decisionOfDedupKey(spec.DedupKey); carried {
-		record.DecisionID = decision
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, held := d.entries[taskID]; held {
-		return nil
-	}
-	d.entries[taskID] = &delegationEntry{
-		record: record,
-		seen:   map[noticeIdentity]bool{},
-	}
-	delegateDebug("tagent: delegation restored task=%s agent=%s status=%s", taskID, spec.Source.AgentID, delegationStatusName(status))
-	return nil
-}
-
-// decisionOfDedupKey reports the decision a delegated call was admitted under,
-// read from the admission identity the task carries: the identity is composed of
-// the instance, the invocation, the decision and the native call, so a rebuilt
-// entry recovers the decision the admission recorded instead of inventing one.
-func decisionOfDedupKey(key task.DedupKey) (event.DecisionID, bool) {
-	parts := strings.Split(string(key), "\x00")
-	if len(parts) != 4 || parts[2] == "" {
-		return "", false
-	}
-	return event.DecisionID(parts[2]), true
 }
 
 // Delegate admits one delegated call as a task and returns its admission
@@ -724,81 +659,6 @@ func (d *Delegator) Reconcile(ctx context.Context, taskID event.TaskID) (task.St
 	return entry.record.Status, nil
 }
 
-// ReopenRound moves the ledger entry of one delegation to the round its task was
-// reactivated into, so a task re-entered out of its settled outcome is served and
-// settled as the next round of the same task instead of a second terminal of the
-// round already landed.
-//
-// The round is the one the task state machine opened, taken from the reactivation
-// that opened it: the ledger never counts rounds of its own, so the notification a
-// re-entered round settles under keeps the identity the task carries. Only a
-// settled entry reopens; a round still in flight is refused by name beside no
-// second round, and the pre-registration the first round withdrew is booked again
-// because a round of the task is once more in flight.
-func (d *Delegator) ReopenRound(taskID event.TaskID, round int64) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[taskID]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
-	}
-	if !isTerminalStatus(entry.record.Status) {
-		return fmt.Errorf("%w: %s", ErrDelegationNotSettled, taskID)
-	}
-	entry.reopened = entry.record.Status
-	entry.record.Status = task.StatusRunning
-	entry.round = round
-	entry.pending = task.StatusUnknown
-	entry.admitted = time.Now()
-	if !entry.booked {
-		entry.booked = true
-		d.open++
-	}
-	delegateDebug("tagent: delegation reopened task=%s round=%d", taskID, round)
-	return nil
-}
-
-// CanReopenRound reports whether the ledger would reopen the entry of one
-// delegation, without moving it: the entry the ledger holds and the terminal it
-// stands at. A re-entry reads this before it opens the round of the task, so the
-// only mutation left to put back when the reopen itself is refused is the round
-// the task machine already opened.
-func (d *Delegator) CanReopenRound(taskID event.TaskID) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[taskID]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
-	}
-	if !isTerminalStatus(entry.record.Status) {
-		return fmt.Errorf("%w: %s", ErrDelegationNotSettled, taskID)
-	}
-	return nil
-}
-
-// AbandonRound withdraws the reopening of one round, because nothing served it:
-// the entry goes back to the terminal it reopened from, the terminal waiting to
-// land is forgotten and the pre-registration the reopen booked is withdrawn. A
-// ledger that is not holding that round is left as it is, so a rollback of a
-// round already settled moves nothing.
-func (d *Delegator) AbandonRound(taskID event.TaskID, round int64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[taskID]
-	if !ok || entry.round != round || isTerminalStatus(entry.record.Status) {
-		return
-	}
-	if entry.reopened != task.StatusUnknown {
-		entry.record.Status = entry.reopened
-	}
-	entry.pending = task.StatusUnknown
-	if entry.booked {
-		entry.booked = false
-		d.withdrawBookingLocked()
-	}
-	delegateDebug("tagent: delegation abandoned task=%s round=%d status=%s", taskID, round, delegationStatusName(entry.record.Status))
-}
-
 // land reports the pending terminal of one delegation once its obligations are
 // cleared. While any obligation is still open the terminal stays withheld and
 // the record stands where it was; when none is left, the terminal is recorded,
@@ -846,25 +706,6 @@ func (d *Delegator) land(ctx context.Context, taskID event.TaskID) error {
 	}
 	_ = ctx
 	return nil
-}
-
-// View reports the delegations one invocation issued, in the order their tasks
-// were admitted, each as a copy the caller may read freely: the call
-// association, the progress and the status the record stands at.
-func (d *Delegator) View(owner event.InvocationID) []Delegation {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	out := make([]Delegation, 0, len(d.entries))
-	for _, entry := range d.entries {
-		if entry.record.InvocationID != owner {
-			continue
-		}
-		record := entry.record
-		record.Progress = append([]task.Notice(nil), entry.record.Progress...)
-		out = append(out, record)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].TaskID < out[j].TaskID })
-	return out
 }
 
 // OwnerOf reports the invocation that issued the delegation a task was admitted

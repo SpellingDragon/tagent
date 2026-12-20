@@ -36,6 +36,8 @@ func (r *MemoryRegistry) Apply(ctx context.Context, scope event.Address, record 
 	if err != nil {
 		return fmt.Errorf("task: decode committed record %s: %w", record.ID, err)
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if scope.IsComplete() {
 		if link.Spec.Source != scope && link.Spec.Target != scope {
 			if existing, held := r.tasks[link.Fact.TaskID]; !held || (existing.spec.Source != scope && existing.spec.Target != scope) {
@@ -43,8 +45,6 @@ func (r *MemoryRegistry) Apply(ctx context.Context, scope event.Address, record 
 			}
 		}
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	_, err = r.foldLocked(link)
 	return err
 }

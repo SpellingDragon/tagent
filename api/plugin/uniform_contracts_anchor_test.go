@@ -633,7 +633,7 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 	if doc.Plugins[2].Name != "governance" || doc.Plugins[2].Disabled || len(doc.Plugins[2].With) != 1 {
 		t.Fatalf("parameterized mount = %+v, want enabled governance with params", doc.Plugins[2])
 	}
-	env := plugin.ModuleEnv{AgentID: "agent-a", WorkDir: "/work", PromptDir: "/prompts", Meta: map[string]any{"host": "anchor"}}
+	env := plugin.ModuleEnv{AgentID: "agent-a", WorkDir: "/work", PromptDir: "/prompts"}
 	builtFlow, err := registry.BuildAll(ctx, env, mountSpecs(doc.Plugins))
 	if err != nil {
 		t.Fatalf("registry.BuildAll = %v, want nil", err)
@@ -717,8 +717,26 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(hold) = %v, want nil", err)
 	}
 	_, verdict, err = holdFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-hold"})
-	if err != nil || verdict.Kind != plugin.VerdictHold || !verdict.IsBlocking() || verdict.Ref != "approval-9" || nextCalls != 0 {
-		t.Fatalf("hold chain = (verdict %+v, err %v, next %d), want hold with no later hook", verdict, err, nextCalls)
+	if err != nil || verdict.Kind != plugin.VerdictHold || !verdict.IsBlocking() || verdict.Ref != "approval-9" || nextCalls != 1 {
+		t.Fatalf("hold chain = (verdict %+v, err %v, next %d), want hold after running later allow hook", verdict, err, nextCalls)
+	}
+
+	nextCalls = 0
+	holdDenyFlow, err := plugin.NewFlow(plugin.Bundle{Name: "hold-deny", CallHooks: []plugin.CallHook{
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			return in, plugin.Hold("awaiting approval", "rule-hold", "approval-9"), nil
+		},
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			return in, plugin.Deny("denied after hold", "rule-deny"), nil
+		},
+		allowNextCall,
+	}})
+	if err != nil {
+		t.Fatalf("NewFlow(hold-deny) = %v, want nil", err)
+	}
+	_, verdict, err = holdDenyFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-hold-deny"})
+	if err != nil || verdict.Kind != plugin.VerdictDeny || !verdict.IsBlocking() || verdict.Rule != "rule-deny" || nextCalls != 0 {
+		t.Fatalf("hold-deny chain = (verdict %+v, err %v, next %d), want deny with trailing hook skipped", verdict, err, nextCalls)
 	}
 
 	nextCalls = 0
@@ -781,8 +799,8 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(request-fail) = %v, want nil", err)
 	}
 	_, verdict, err = requestFlow.Request(ctx, plugin.RequestPayload{AgentID: "agent-a"})
-	if err != nil || verdict.Kind != plugin.VerdictHold || requestNext != 0 {
-		t.Fatalf("request hold chain = (verdict %+v, err %v, next %d), want hold with no later hook", verdict, err, requestNext)
+	if err != nil || verdict.Kind != plugin.VerdictHold || requestNext != 1 {
+		t.Fatalf("request hold chain = (verdict %+v, err %v, next %d), want hold after running later allow hook", verdict, err, requestNext)
 	}
 
 	deliveryNext := 0

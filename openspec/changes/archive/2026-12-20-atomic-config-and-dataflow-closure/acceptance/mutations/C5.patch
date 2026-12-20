@@ -1,0 +1,16 @@
+--- a/api/plugin/hooks.go
++++ b/api/plugin/hooks.go
+@@ -164,12 +164,8 @@
+ 			switch verdict.Kind {
+ 			case VerdictAllow:
+ 				current = next
+ 			case VerdictHold:
+-				current = next
+-				if !hasHold {
+-					held = verdict
+-					hasHold = true
+-				}
++				return next, verdict, nil
+ 			case VerdictDeny:
+ 				return next, verdict, nil
+ 			default:

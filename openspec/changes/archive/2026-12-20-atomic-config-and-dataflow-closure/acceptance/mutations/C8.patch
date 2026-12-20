@@ -1,0 +1,11 @@
+--- a/assembly/host.go
++++ b/assembly/host.go
+@@ -99,7 +99,7 @@ func (h *Host) Approvals() *approval.ApprovalManager {
+ 	if h == nil || h.run == nil {
+ 		return nil
+ 	}
+-	return h.run.Approvals()
++	return nil
+ }
+ 
+ // EntryAgent reports the entry agent identity the document declares.

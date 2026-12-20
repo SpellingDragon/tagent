@@ -230,15 +230,11 @@ func TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid(t *testing.T) {
 	}
 
 	wechatPath := filepath.Join(repoRoot, "examples", "wechat-bot", "tagent.yaml")
-	wechatDoc, err := loadHostDocument(wechatPath)
+	wechatDecl, err := config.LoadDeclaration(wechatPath)
 	if err != nil {
-		t.Fatalf("loadHostDocument(%s) failed: %v", wechatPath, err)
+		t.Fatalf("config.LoadDeclaration(%s) failed: %v", wechatPath, err)
 	}
-	wechatDoc.PromptDir = filepath.Join(repoRoot, wechatDoc.PromptDir)
-	wechatDecl, err := wechatDoc.Declaration()
-	if err != nil {
-		t.Fatalf("wechat tagent.yaml Declaration() failed: %v", err)
-	}
+	wechatPromptDir := anchorPath(filepath.Dir(wechatPath), wechatDecl.PromptDir)
 	foundMeditation := false
 	for _, spec := range wechatDecl.Agents {
 		if spec.ID != "tagent" {
@@ -249,7 +245,7 @@ func TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid(t *testing.T) {
 				foundMeditation = true
 				bundle, buildErr := meditation.NewModule().Build(ctx, plugin.ModuleEnv{
 					AgentID:   "tagent",
-					PromptDir: wechatDoc.PromptDir,
+					PromptDir: wechatPromptDir,
 				}, mount.With)
 				if buildErr != nil {
 					t.Errorf("wechat tagent.yaml meditation plugin params invalid: %v", buildErr)
@@ -264,14 +260,9 @@ func TestEndpointGuardsZeroExceptionsAndWeChatConfigsStrictValid(t *testing.T) {
 	}
 
 	rlPath := filepath.Join(repoRoot, "examples", "wechat-bot", "tagent.rl.yaml")
-	rlDoc, err := loadHostDocument(rlPath)
+	rlDecl, err := config.LoadDeclaration(rlPath)
 	if err != nil {
-		t.Fatalf("loadHostDocument(%s) failed: %v", rlPath, err)
-	}
-	rlDoc.PromptDir = filepath.Join(repoRoot, rlDoc.PromptDir)
-	rlDecl, err := rlDoc.Declaration()
-	if err != nil {
-		t.Fatalf("wechat tagent.rl.yaml Declaration() failed: %v", err)
+		t.Fatalf("config.LoadDeclaration(%s) failed: %v", rlPath, err)
 	}
 	foundGovernance := false
 	for _, mount := range rlDecl.Plugins {
@@ -353,8 +344,8 @@ func TestEndpointGuardsRejectDanglingScenarioAnchorAndLegacySchemaException(t *t
 		if err := os.WriteFile(docPath, []byte(tc.body), 0o644); err != nil {
 			t.Fatalf("write %s yaml: %v", tc.label, err)
 		}
-		if _, err := loadHostDocument(docPath); !errors.Is(err, config.ErrUnknownConfigKey) {
-			t.Errorf("%s: loadHostDocument error = %v, want config.ErrUnknownConfigKey", tc.label, err)
+		if _, err := config.LoadDeclaration(docPath); !errors.Is(err, config.ErrUnknownConfigKey) {
+			t.Errorf("%s: config.LoadDeclaration error = %v, want config.ErrUnknownConfigKey", tc.label, err)
 		}
 	}
 

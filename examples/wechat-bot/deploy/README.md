@@ -5,7 +5,7 @@
 安全加固(非 root / 只读根 + 可写白名单 / 资源上限 / 崩溃自愈)与 docker-compose **对齐**。
 
 > 本指南配套 `deploy/tagent-wechat.service`(systemd 单元模板)。快速指引亦可执行 `./run.sh systemd`。
-> 这份部署实际接了什么、哪些变量**不被读取**,以根目录 README「装配面」与「待接线清单」为准。
+> 宿主装配面与配置契约详见 [../README.md](../README.md) 与 [../../../docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md)。
 
 ---
 
@@ -21,8 +21,7 @@ graph LR
         PL["tagent-mail-poller.service<br/>(可选) 邮件入站"] -->|POST /task 202| FACE
     end
     JOURNAL["journald<br/>journalctl -u tagent-wechat"] -.收日志.- UNIT
-    DATA --> MEM[".wechat-config 记忆与登录态"]
-    DATA --> GOV["data/governance 审批"]
+    DATA --> MEM[".wechat-config 单层 FactStore (记忆/审批) 与登录态"]
 ```
 
 HTTP 面是宿主自己装配的最小面(不依赖 `cli.NewCLI`):`/healthz` 答存活、`/task` 收一条注入,
@@ -36,7 +35,7 @@ HTTP 面是宿主自己装配的最小面(不依赖 `cli.NewCLI`):`/healthz` 答
 |------|--------|------|---------------------|
 | **go ≥ 1.24** | 硬性 | 构建二进制 | 官方 tarball（https://go.dev/dl/，推荐）或发行版 backports；`apt install golang-go` 在多数稳定版源中版本偏低，装后务必 `go version` 核对 ≥1.24 |
 | **curl** | 软性 | 健康探针 `/healthz` 与 `restart-*.sh` 的健康门 | `apt install curl` |
-| **node 22 + openspec** | 软性 | plan 子 agent 的 spec 工具后端(工具面未接线,保留供重接) | `apt install nodejs` + `npm i -g @fission-ai/openspec` |
+| **node 20/22 + openspec** | 软性 | `plan` 子 agent 的 `spec` 工具后端 CLI | `apt install nodejs` + `npm i -g @fission-ai/openspec` |
 
 > `./wizard.sh` 会自动检查以上依赖(硬缺失则中止,软缺失则降级告警)。
 > 持久化存储由内置日志引擎承载（`memory.type` 支持 `journal` / `localfile` 持久后端与 `memory` 内存后端，数据文件及建卷/Rename 后自动执行父目录 fsync 屏障，无需外部存储进程）。
@@ -99,25 +98,24 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 
 | 路径 | 内容 | 备份优先级 |
 |------|------|-----------|
-| `.wechat-config/` | 登录态 cursor、消息去重 `seen.json` 与记忆存储根 `.wechat-config/data/`（`journal` / `localfile`） | ★★★ 核心 |
-| `data/governance/` | 待批文件与审批状态(配置项 `governance.dir`) | ★★ |
-| `data/trajectories/` | LLM 调用轨迹 JSONL | ★ 可选 |
+| `.wechat-config/` | 登录态 cursor、消息去重 `seen.json` 与单层 `FactStore` 存储根 `.wechat-config/data/`（会话事实与 `approval` 等框架事实） | ★★★ 核心 |
+| `data/` | 可选 `rl` 插件轨迹目录（启用时按 `<agentID>/gen-NNNNNN/` 世代子目录隔离落盘） | ★ 可选 |
 | `.home/` | HOME(进程内配置文件) | ★ |
 | `workspace/` `.tagent-workspace/` | 微信附件/长文本落盘(可清理) | ☆ 临时 |
 
 **备份**:
 
 ```bash
-sudo -u tagent tar czf tagent-backup-$(date +%F).tgz .wechat-config data/governance
+sudo -u tagent tar czf tagent-backup-$(date +%F).tgz .wechat-config
 ```
 
 ### 个人上下文 `USER.md`
 
-entry agent 的系统提示词声明了 `AGENTS.md`/`SOUL.md`/`USER.md`/`TOOLS.md`。其中 `USER.md` 是
-**部署侧个人上下文**,不随仓库分发(仓库里只有模板 `resources/prompts/USER.md.example`):
-`cp resources/prompts/USER.md.example resources/prompts/USER.md` 后按实际情况填写即可。
-检出库不带它也能启动——宿主跳过一个 info 日志继续装配,`journalctl` 里会看到
-`declared prompt file absent, skipped`。
+当前 `tagent.yaml` 的 `entry` agent 默认仅声明随仓库存在的 `AGENTS.md` 与 `SOUL.md`。
+`USER.md` 是可选的**部署侧个人上下文**,不随仓库分发(仓库里只有模板 `resources/prompts/USER.md.example`):
+如需启用,请先 `cp resources/prompts/USER.md.example resources/prompts/USER.md` 并填写内容,
+再显式写入 `tagent.yaml` 的 `agents.tagent.system_prompt.files`。凡显式声明在 `system_prompt.files`
+中的提示词文件在加载期校验可读,缺失即在建目录前拒启动。
 
 ---
 
@@ -141,9 +139,9 @@ sudo -u tagent CGO_ENABLED=0 ./run.sh build
 sudo systemctl restart tagent-wechat
 ```
 
-**更新配置(热更)**:`tagent.yaml` 是编辑界面,进程按内容哈希轮询(500ms+1s 防抖)自动走宿主唯一的 `/reload` 发布入口,通常 2 秒内生效、无需 `restart`;内容不变的 `touch` 不触发。坏 YAML/治理拒绝/安装被拒时日志见 `config reload refused`、**运行中配置保持原代继续服务**,修好后再自动触发;storage/请求超时/观测面/治理规则/各 agent 的 host 工具·技能根·读根·文件面·执行面·记忆段·冥想段等只在 Boot 构造一次的消费者仍须 `systemctl restart`。热更只监视 `TAGENT_CONFIG` 指向的那一个文件,其引用正文(如 `read_root` 下文档)不在监视范围。
+**更新配置(静态装配)**:运行期热更(500ms+1s 轮询、`/reload`、`config reload refused`)已移除,`tagent.yaml` 或其引用的提示词/技能文件均在 Boot 期一次性装载校验;修改配置后须执行 `sudo systemctl restart tagent-wechat` 生效。文件工具沙箱根现统一由 `file.base_dir` 与 `file.read_roots` 声明。
 
-链是账:装载成功先提交 `config.declaration` 声明事实,发布尝试再落带 `result` 的发布事实(`published|unchanged|load-failed|governance-rejected|install-failed`),`/reload` 回执读账、安装失败不回成功。重启一致→**静默零发布**;文件较新→自动发布一次;链较新(文件被回滚)→以链为准并把"文件滞后"记入账,**不用陈旧文件覆盖链**(备份须含存储层,否则对账失去账本)。提示词正文仍由既有 FILE 事实面在请求边界投影,不受结构换代影响。
+重启时提示词正文由既有文件面在请求边界投影;存储、请求超时、观测面、插件挂载以及各 agent 的工具、技能根、文件面、执行面、记忆段与冥想段均在启动期静态构造。
 
 ---
 
@@ -174,7 +172,7 @@ sudo systemctl restart tagent-wechat
 | `/healthz` 回 401 | 设了 `TAGENT_RL_AUTH_TOKEN` 而探针没带 Bearer;`restart-*.sh` 会自动带上,手测需自行加 `-H` |
 | `/task` 回 503 | 宿主还没有任何会话投递过(注入没有会话身份);先发一条微信消息再注入 |
 | `/task` 回 401 | 异机来源且未配 `TAGENT_RL_AUTH_TOKEN`;或 token 与 mail-poller 侧不一致 |
-| `declared prompt file absent, skipped` | 缺 `resources/prompts/USER.md`(个人上下文,不随仓库分发);按 §四 从模板复制 |
+| `Prompt file missing` / 启动即退出 | 显式声明在 `system_prompt.files` 中的提示词文件缺失即在建目录前拒启动;核对 `prompt_dir` 与文件名(`USER.md.example` 仅在复制为 `USER.md` 并显式加入 `files` 后生效) |
 | OOM 被 kill 后重启 | `MemoryMax=1G` 触发;按机器内存上调 unit 的 `MemoryMax` 后 `daemon-reload && restart` |
 | 端口冲突 | `TAGENT_HTTP_PORT` 经 `.env` 或 unit `Environment=` 改 |
 

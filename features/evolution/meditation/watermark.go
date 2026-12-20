@@ -7,7 +7,7 @@ import (
 
 // Watermark is the execution watermark of the reflection loop.
 type Watermark struct {
-	// Moment is the moment the last consumed reflection turn advanced the
+	// Moment is the moment the last discharged reflection tick advanced the
 	// watermark to. Its zero value marks a start with no prior execution.
 	Moment time.Time
 }
@@ -18,7 +18,6 @@ type Watermark struct {
 type WatermarkGate interface {
 	// Current returns the current execution watermark.
 	Current(ctx context.Context) (Watermark, error)
-	// Advance moves the watermark to the moment a consumed reflection turn was
-	// injected at.
+	// Advance moves the watermark to the firing moment after a reflection turn is consumed.
 	Advance(ctx context.Context, moment time.Time) error
 }

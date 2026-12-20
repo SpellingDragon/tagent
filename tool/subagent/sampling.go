@@ -1,12 +1,6 @@
-// The sampling one sub-agent call names for the requests of its delegated turn:
-// the temperature, thinking switch and reasoning effort the call declares flow
-// onto every request that turn runs. The wrapper sits between the trpc agent
-// builder and the model the assembly resolves, so a parameter declared at the
-// call site reaches the provider even though the trpc model constructors accept
-// no per-call sampling of their own.
-//
-// A parameter the call does not name is never written as a zero, and a value a
-// request already carries is never overridden.
+// The sampling wrapper shared by host and sub-agent declarations: declared
+// temperature, thinking switch, reasoning effort and max token limits flow onto
+// requests that leave them unset without modifying the caller's request value.
 package subagent
 
 import (
@@ -16,51 +10,56 @@ import (
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// sampling is the sampling one sub-agent declaration names for its requests. A
-// nil pointer declares no value and leaves the model default standing; a
-// declared zero is the zero the call named.
-type sampling struct {
-	// temperature is the declared sampling temperature.
-	temperature *float64
-	// thinkingEnabled is the declared thinking switch.
-	thinkingEnabled *bool
-	// reasoningEffort is the declared reasoning effort; empty declares none.
-	reasoningEffort string
+// Sampling holds the optional sampling parameters injected onto model requests.
+type Sampling struct {
+	// Temperature is the declared sampling temperature; nil leaves the model default.
+	Temperature *float64
+	// ThinkingEnabled toggles extended reasoning; nil leaves the model default.
+	ThinkingEnabled *bool
+	// ReasoningEffort names the reasoning effort; empty leaves the model default.
+	ReasoningEffort string
+	// MaxTokens bounds generated output tokens when positive.
+	MaxTokens int
 }
 
 // samplingOf reads the sampling one definition declares.
-func samplingOf(d Definition) sampling {
-	return sampling{
-		temperature:     d.Temperature,
-		thinkingEnabled: d.ThinkingEnabled,
-		reasoningEffort: strings.TrimSpace(d.ReasoningEffort),
+func samplingOf(d Definition) Sampling {
+	return Sampling{
+		Temperature:     cloneFloat64(d.Temperature),
+		ThinkingEnabled: cloneBool(d.ThinkingEnabled),
+		ReasoningEffort: strings.TrimSpace(d.ReasoningEffort),
+		MaxTokens:       d.MaxTokens,
 	}
 }
 
-// isZero reports whether the declaration names no sampling at all, so the model
-// is built without a wrapper.
-func (s sampling) isZero() bool {
-	return s.temperature == nil && s.thinkingEnabled == nil && s.reasoningEffort == ""
+// isZero reports whether no sampling field is declared.
+func (s Sampling) isZero() bool {
+	return s.Temperature == nil && s.ThinkingEnabled == nil && strings.TrimSpace(s.ReasoningEffort) == "" && s.MaxTokens <= 0
 }
 
-// withSampling wraps one model with the sampling its sub-agent declaration
-// names. A declaration naming none keeps the model as it stands, so an
-// undeclared parameter adds no layer to the request path.
-func withSampling(inner trpcmodel.Model, d Definition) trpcmodel.Model {
-	params := samplingOf(d)
-	if inner == nil || params.isZero() {
+// WithSampling wraps inner so unset request fields receive the declared sampling.
+func WithSampling(inner trpcmodel.Model, s Sampling) trpcmodel.Model {
+	normalized := Sampling{
+		Temperature:     cloneFloat64(s.Temperature),
+		ThinkingEnabled: cloneBool(s.ThinkingEnabled),
+		ReasoningEffort: strings.TrimSpace(s.ReasoningEffort),
+		MaxTokens:       s.MaxTokens,
+	}
+	if inner == nil || normalized.isZero() {
 		return inner
 	}
-	return &sampledModel{inner: inner, params: params}
+	return &sampledModel{inner: inner, params: normalized}
 }
 
-// sampledModel injects the declared sampling into the requests that name none
-// and delegates the whole stream to the model it wraps.
+// withSampling wraps one model with the sampling its sub-agent declaration names.
+func withSampling(inner trpcmodel.Model, d Definition) trpcmodel.Model {
+	return WithSampling(inner, samplingOf(d))
+}
+
+// sampledModel injects declared sampling onto requests without mutating inputs.
 type sampledModel struct {
-	// inner is the model the delegated turn actually runs on.
-	inner trpcmodel.Model
-	// params is the sampling the call declared.
-	params sampling
+	inner  trpcmodel.Model
+	params Sampling
 }
 
 var (
@@ -68,21 +67,53 @@ var (
 	_ trpcmodel.IterModel = (*sampledModel)(nil)
 )
 
-// Info reports the descriptor of the wrapped model, so a model reference still
-// resolves by the provider's model name.
+// Info reports the descriptor of the wrapped model.
 func (m *sampledModel) Info() trpcmodel.Info {
 	return m.inner.Info()
 }
 
-// GenerateContent serves one request with the declared sampling filled in where
-// the request names none.
+// EffectiveGenerationConfig reports the generation configuration received by the wrapped model.
+func (m *sampledModel) EffectiveGenerationConfig(request *trpcmodel.Request) trpcmodel.GenerationConfig {
+	var cfg trpcmodel.GenerationConfig
+	if m != nil && m.inner != nil {
+		if reporting, ok := m.inner.(interface {
+			EffectiveGenerationConfig(*trpcmodel.Request) trpcmodel.GenerationConfig
+		}); ok {
+			cfg = reporting.EffectiveGenerationConfig(request)
+		} else if request != nil {
+			cfg = request.GenerationConfig
+		}
+	} else if request != nil {
+		cfg = request.GenerationConfig
+	}
+	if m == nil {
+		return cfg
+	}
+	if m.params.Temperature != nil && cfg.Temperature == nil {
+		value := *m.params.Temperature
+		cfg.Temperature = &value
+	}
+	if m.params.ThinkingEnabled != nil && cfg.ThinkingEnabled == nil {
+		value := *m.params.ThinkingEnabled
+		cfg.ThinkingEnabled = &value
+	}
+	if m.params.ReasoningEffort != "" && cfg.ReasoningEffort == nil {
+		value := m.params.ReasoningEffort
+		cfg.ReasoningEffort = &value
+	}
+	if m.params.MaxTokens > 0 && cfg.MaxTokens == nil {
+		value := m.params.MaxTokens
+		cfg.MaxTokens = &value
+	}
+	return cfg
+}
+
+// GenerateContent serves one request with declared sampling filled in where unset.
 func (m *sampledModel) GenerateContent(ctx context.Context, request *trpcmodel.Request) (<-chan *trpcmodel.Response, error) {
 	return m.inner.GenerateContent(ctx, m.decorate(request))
 }
 
-// GenerateContentIter serves one request in the caller goroutine, keeping the
-// iterator capability of the wrapped model rather than bridging it behind a
-// channel.
+// GenerateContentIter preserves iterator streaming while injecting declared sampling.
 func (m *sampledModel) GenerateContentIter(ctx context.Context, request *trpcmodel.Request) (trpcmodel.Seq[*trpcmodel.Response], error) {
 	if iterator, ok := m.inner.(trpcmodel.IterModel); ok {
 		return iterator.GenerateContentIter(ctx, m.decorate(request))
@@ -100,29 +131,32 @@ func (m *sampledModel) GenerateContentIter(ctx context.Context, request *trpcmod
 	}, nil
 }
 
-// decorate returns a copy of the request with the declared sampling filled in
-// where the request names none. The caller's request is never modified.
+// decorate returns a shallow copy of request with unset declared sampling populated.
 func (m *sampledModel) decorate(request *trpcmodel.Request) *trpcmodel.Request {
 	if request == nil {
 		return nil
 	}
 	out := *request
-	if m.params.temperature != nil && out.Temperature == nil {
-		value := *m.params.temperature
+	if m.params.Temperature != nil && out.Temperature == nil {
+		value := *m.params.Temperature
 		out.Temperature = &value
 	}
-	if m.params.thinkingEnabled != nil && out.ThinkingEnabled == nil {
-		value := *m.params.thinkingEnabled
+	if m.params.ThinkingEnabled != nil && out.ThinkingEnabled == nil {
+		value := *m.params.ThinkingEnabled
 		out.ThinkingEnabled = &value
 	}
-	if m.params.reasoningEffort != "" && out.ReasoningEffort == nil {
-		value := m.params.reasoningEffort
+	if m.params.ReasoningEffort != "" && out.ReasoningEffort == nil {
+		value := m.params.ReasoningEffort
 		out.ReasoningEffort = &value
+	}
+	if m.params.MaxTokens > 0 && out.GenerationConfig.MaxTokens == nil {
+		value := m.params.MaxTokens
+		out.GenerationConfig.MaxTokens = &value
 	}
 	return &out
 }
 
-// cloneFloat64 copies one declared number; nil stays nil.
+// cloneFloat64 copies one optional float; nil stays nil.
 func cloneFloat64(in *float64) *float64 {
 	if in == nil {
 		return nil
@@ -131,7 +165,7 @@ func cloneFloat64(in *float64) *float64 {
 	return &out
 }
 
-// cloneBool copies one declared switch; nil stays nil.
+// cloneBool copies one optional bool; nil stays nil.
 func cloneBool(in *bool) *bool {
 	if in == nil {
 		return nil

@@ -27,6 +27,11 @@ func pipeline(r *Run, declared []plugin.Module) []plugin.Module {
 	elements = append(elements, r.plugins...)
 	return elements
 }
+
+func wire(reg *plugin.Registry, top, agent []config.PluginMount, window int) {
+	merged, _ := config.MergePluginMounts(top, agent, window)
+	_, _ = reg.BuildAll(nil, nil, merged)
+}
 """
 
 ASSEMBLY_MEMBER = ASSEMBLY + """
@@ -139,7 +144,7 @@ var agentKeys = []string{
 }
 
 func decodeAgent() {
-	a.Plugins = nil
+	a.Plugins, err = pluginsField(source, path, fields["plugins"])
 }
 """
 
@@ -150,11 +155,24 @@ var agentKeys = []string{
 }
 
 func decodeAgent() {
-	a.Plugins = nil
+	a.Plugins, err = pluginsField(source, path, fields["plugins"])
 }
 """
 
+DECODE_WITHOUT_ASSIGN = """package config
+
+var agentKeys = []string{
+	"id", "model", "plugins",
+}
+
+func decodeAgent() {}
+"""
+
 CONFIG_SPEC = """package config
+
+type Declaration struct {
+	Plugins []PluginMount
+}
 
 type AgentSpec struct {
 	ID      string
@@ -164,8 +182,54 @@ type AgentSpec struct {
 
 CONFIG_SPEC_WITHOUT_PLUGINS = """package config
 
+type Declaration struct {
+	Plugins []PluginMount
+}
+
 type AgentSpec struct {
 	ID string
+}
+"""
+
+PLUGIN_MOUNT = """package config
+
+func MergePluginMounts(top, agent []PluginMount, contextWindow int) ([]PluginMount, error) {
+	return nil, nil
+}
+"""
+
+PLUGIN_MOUNT_EMPTY = """package config
+"""
+
+ASSEMBLY_NO_BUILD_ALL = """package assembly
+
+type Run struct {
+	plugins []plugin.Module
+}
+
+func pipeline(r *Run, declared []plugin.Module) []plugin.Module {
+	elements := append([]plugin.Module(nil), declared...)
+	elements = append(elements, r.plugins...)
+	return elements
+}
+
+func wire(top, agent []config.PluginMount, window int) {
+	_, _ = config.MergePluginMounts(top, agent, window)
+}
+"""
+
+ASSEMBLY_RETURN_CONSUMER = """package assembly
+
+func normalize(d *config.Declaration) (*config.Declaration, error) {
+	return d, nil
+}
+
+func useNormalized(d *config.Declaration) {
+	prepared, err := normalize(d)
+	_ = err
+	for _, mount := range prepared.Plugins {
+		_ = mount
+	}
 }
 """
 
@@ -231,9 +295,9 @@ def build_fixture(root, sources=None, exceptions=None, architecture=None, regist
         "scripts/gates/check_plugin_mounting.py": "#!/usr/bin/env python3\n",
         "assembly/fixture.go": ASSEMBLY,
         "assembly/modules.go": REGISTRY_IMPLEMENTATION,
-        "assembly/host_document.go": HOST_DOCUMENT,
         "api/config/decode.go": DECODE,
         "api/config/config.go": CONFIG_SPEC,
+        "api/config/plugin_mount.go": PLUGIN_MOUNT,
         "runtime/consumer.go": RUNTIME_CONSUMER,
     }
     if sources:
@@ -336,10 +400,14 @@ def main():
          exceptions=[exception("assembly/fixture.go", "r.compress")])
     case("decode surface missing the plugins key is rejected", expected_rc=1,
          contains=("R5b C1",), sources={"api/config/decode.go": DECODE_WITHOUT_KEY})
-    case("host dialect missing the plugins yaml key is rejected", expected_rc=1,
-         contains=("R5b C2",), sources={"assembly/host_document.go": HOST_DOCUMENT_NO_KEY})
-    case("mapping writing no Plugins into AgentSpec is rejected", expected_rc=1,
-         contains=("R5b C3",), sources={"assembly/host_document.go": HOST_DOCUMENT_NO_MAPPING})
+    case("decode missing pluginsField assignment into AgentSpec.Plugins is rejected", expected_rc=1,
+         contains=("R5b C3",), sources={"api/config/decode.go": DECODE_WITHOUT_ASSIGN})
+    case("missing MergePluginMounts declaration is rejected", expected_rc=1,
+         contains=("R5b C4", "MergePluginMounts"), sources={"api/config/plugin_mount.go": PLUGIN_MOUNT_EMPTY})
+    case("missing BuildAll consumption in assembly is rejected", expected_rc=1,
+         contains=("R5b C4", "BuildAll"), sources={"assembly/fixture.go": ASSEMBLY_NO_BUILD_ALL})
+    case("range over function-returned Declaration.Plugins is accepted", expected_rc=0,
+         sources={"runtime/consumer.go": None, "assembly/normalized.go": ASSEMBLY_RETURN_CONSUMER})
     case("no production consumer of Plugins is rejected", expected_rc=1,
          contains=("R5b C4",), sources={"runtime/consumer.go": None, "runtime/note.go": RUNTIME_CHANGE_NOTE})
     case("a module instance collection consumer is rejected", expected_rc=1,

@@ -1,0 +1,28 @@
+<!-- 只编排：本文件仅列域与收尾项；启动门：逻辑执行计划签字且首日红在档；波次=汇报分组，解锁=依赖入 main -->
+
+```mermaid
+graph TD
+  W0["W0: 逻辑计划签字与首日红"] --> W1["W1: 02-atomic-config-and-builtin-templates#02.201, 02-atomic-config-and-builtin-templates#02.202"]
+  W1 --> W2["W2: 01-fenced-commit-ledger-and-slru#01.101"]
+  W2 --> W3["W3: 01-fenced-commit-ledger-and-slru#01.102"]
+  W3 --> W4["W4: 03-verdict-lattice-and-scoped-approval#03.301"]
+  W4 --> W5["W5: 03-verdict-lattice-and-scoped-approval#03.302"]
+  W5 --> W6["W6: 04-three-hooks-modules-and-isomorphic-assembly#04.401"]
+  W6 --> W7["W7: 04-three-hooks-modules-and-isomorphic-assembly#04.402"]
+  W7 --> W8["W8: 05-gates-hosts-and-symptom-closure#05.501"]
+  W8 --> W9["W9: 05-gates-hosts-and-symptom-closure#05.502"]
+  W9 --> W10["W10: 06-concurrency-durability-and-e2e-closure#06.601, 06-concurrency-durability-and-e2e-closure#06.602, 06-concurrency-durability-and-e2e-closure#06.603"]
+  W10 --> W11["W11: 06-concurrency-durability-and-e2e-closure#06.604"]
+  W11 --> WF["F1-F4 收尾门禁"]
+```
+
+- [x] 01 域 changes/01-fenced-commit-ledger-and-slru/：补齐 memory/ledger HeadersOnly 帧尾 CRC32C 与 ReadSlice(limit=0) 校验及独立切片拷贝、新增 AppendCommitted 直接填回已分配帧头消除双倍 I/O（保持 FactStore.Append 原签名不变）；将 memory/search StoreSearcher 的 seenOrder Ghost 容量扩至 >=2x maxEntries 消除锁步自踩踏；在 runtime/checkpoint 建立统一受围栏提交通道与单调世代盐快照根除 ABA 吞帧复活，接通 RotateToHistory 门槛归档并回卷异步 StartFiler，将 delivery.Consumer 与 state.DurableCommit 收归围栏提交 —— 验证：bash scripts/validate.sh leaf status openspec/changes/atomic-config-and-dataflow-closure
+- [x] 02 域 changes/02-atomic-config-and-builtin-templates/：以 //go:embed 将 resources/prompts 编译为内建固定备用模板库；重构 api/config 单一原子化 Declaration/AgentSpec（支持全数据项可选、SystemPrompt{Files,Text}、SkillDirs、MaxCallsPerResponse 指纹、tools 裸名宿主工具与 {agent: id} 委派简写、MergePluginMounts 消减合并，物理删除 Refs/ParentID/TaskPolicy/Endpoint/MaxToolIterations 幽灵与重复字段及失实注释）；从 tool/knowledge 移除重复 ReadFileToolName 与 ReadRoot 使 read_file 唯一归属 tool/file 多根沙箱 —— 验证：bash scripts/validate.sh leaf status openspec/changes/atomic-config-and-dataflow-closure
+- [x] 03 域 changes/03-verdict-lattice-and-scoped-approval/：从 api/plugin 移除单模块 6 个 ModuleEnv 特权回调、10-bit PartitionID 查询类型与 4 个 MetaHold 前缀 私有常量，将 ComposePre 升级为 {Allow < Hold < Deny} 全序格折叠并新增 rl/telemetry 双模块共享的 ModelObserver 契约；改造 ApprovalManager 接入受围栏提交并移除 BindStore 启动全扫，删除 governance Meta[risk] 后门与双写审计，在 runtime/agent.Loop 单点经会话级 ApprovalBook 结算单工具 VerdictHold 与 fuse 风暴熔断、注入 DecisionID/工具/采样快照触发 ModelObserver、过滤 reflection 外部投递并物理回卷 delegate/fuse 死代码 —— 验证：bash scripts/validate.sh leaf status openspec/changes/atomic-config-and-dataflow-closure
+- [x] 04 域 changes/04-three-hooks-modules-and-isomorphic-assembly/：闭环 features/evolution/meditation 精确 AgentID 命名空间受权构造、活跃 Sessions 注入投递 deliver_to、内建 meditation.md 默认回退与放电前幂等水位；闭环 features/rl 基于 DecisionID 与 ModelObserver 的完整 AttemptRecord 录制、默认 <baseDir>/rl/<agentID> 排他目录锁与持久请求快照落盘；修复 features/telemetry LogObserver 嵌套 message 解码并消除 compress/delivery/meditation 双通道重复折叠；在 assembly 实现单一 baseDir 路径规范化（物理移除 api/document、hostAgent.MaxToolIterations、hostAgent.ReadRoot、Run.promptDir 与 DiagnosticSwitches）、MergePluginMounts 单次 BuildAll（context_window>0 自动激活 compress）、Host.Approvals() 公开句柄、主/子 withSampling 与 declared.Flow 全同构、子 Agent 共享 MCP noCloseToolSet 借用及 Run.Close 先排空子任务后拍全脏 Scope 停机检查点 —— 验证：bash scripts/validate.sh leaf status openspec/changes/atomic-config-and-dataflow-closure
+- [x] 05 域 changes/05-gates-hosts-and-symptom-closure/：先将 examples/wechat-bot（tagent.yaml/tagent.rl.yaml 与 wechat-bot 宿主源码删 read_root、去双轨 approval_* 与幽灵提示词并改接 host.Approvals()）、examples/cli-host、examples/contract 及现有集成测试全面迁移对齐原子化新配置并更新架构与门禁文档；再压轴加固 scripts/gates/check_dead_producers.py、scripts/gates/check_runtime_architecture.py、scripts/gates/check_feature_boundary.py、scripts/gates/check_plugin_mounting.py 并收紧 golden/runtime/{architecture.json,schema_allowlist.json,durable_truth.json}，统验全部 5 条首日直译症状总锚由红转绿并确保三模块 -race 与 lint.sh 一次全绿 —— 验证：bash scripts/validate.sh leaf status openspec/changes/atomic-config-and-dataflow-closure
+- [x] 06 域 changes/06-concurrency-durability-and-e2e-closure/：以三路无交集并行叶加一路组合根压轴收口叶彻底根治深度对抗审计揭露的全部并发锁序、断电/重启持久性及端到端接线缺陷：统一 scopeFence->业务mu 全局锁序与预占位回滚并修复无锁读 map；实现 RotateToHistory 轻量 rotate.intent 半帧断电自愈、惰性按需加载 history.log 消除冷启动双读、运行期达门槛自动快照轮转及 StoreSearcher 频率素描突破 >=2x maxEntries+1 准入；升级 ApprovalManager 为单次核销与拒绝 TTL 过期、对齐 governance 事件折叠预算与每 Agent CallCap（含 Delta）及流式增量聚合；为 rl.Module 引入递增运行世代子目录隔离与 sampledModel 采样透传、为 meditation 实现免 send 工具受权正文投递与成功后置放电水位、从 telemetry 物理裁除幽灵 endpoint；在 assembly 真接线 Memory.Engine.Embedding、修复单 RoleSystem/已声明子 Agent 继承/多文件 PromptVersion/scopedConsumer AgentID 过滤/顶层 -compress/WithApprovals 围栏注册/skill_dirs 校验与 ReadRoots 并入/MCP Borrow 引用计数/Run.Close 独立有界 cleanupCtx 与零吞错停机顺序，并闭环 wechat-bot 实时审批推送与去写锁冲突 CLI —— 验证：bash scripts/validate.sh leaf status openspec/changes/atomic-config-and-dataflow-closure
+- [x] F1 基线外零改动：写面仅允许 README.md, api, assembly, cli, docs, examples, features, golden, memory, openspec, resources, runtime, scripts, tests, tool —— 验证：test -z "$(git diff --name-only HEAD -- . ':!README.md' ':!api' ':!assembly' ':!cli' ':!docs' ':!examples' ':!features' ':!golden' ':!memory' ':!openspec' ':!resources' ':!runtime' ':!scripts' ':!tests' ':!tool')"
+- [x] F2 全量门禁：结构审查与见证校验全绿 —— 验证：bash scripts/validate.sh review openspec/changes/atomic-config-and-dataflow-closure && bash scripts/validate.sh witness openspec/changes/atomic-config-and-dataflow-closure
+- [x] F3 DoD 逐条：直译锚转绿、承诺表与独立验证放行 —— 验证：bash scripts/validate.sh claims openspec/changes/atomic-config-and-dataflow-closure f && bash scripts/validate.sh verify openspec/changes/atomic-config-and-dataflow-closure f
+- [ ] F4 归档待裁：生成完成导览并停于法定停点待用户明示 —— 验证：bash scripts/validate.sh review openspec/changes/atomic-config-and-dataflow-closure

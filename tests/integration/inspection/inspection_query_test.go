@@ -68,12 +68,12 @@ func TestQuerySnapshotScopesAndDiagnostics(t *testing.T) {
 	if len(empty.Details) != 0 {
 		t.Fatalf("Query with empty scope returned %d details, want 0", len(empty.Details))
 	}
-	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: scope}, assembly.DiagnosticSwitches{Telemetry: true})
+	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: scope})
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}
-	if report.Instance == "" || !report.Switches.Telemetry {
-		t.Fatalf("Diagnostics identity/switches = (%q, %+v), want instance and telemetry switch", report.Instance, report.Switches)
+	if report.Instance == "" {
+		t.Fatalf("Diagnostics instance is empty")
 	}
 	if report.Modules == nil {
 		t.Fatalf("Diagnostics Modules map is nil, want non-nil map")

@@ -1,16 +1,16 @@
 // Package config defines the pure declaration layer of the runtime: the
 // organization declaration read from a configuration source, together with the
-// agent, tool and file references that declaration names.
+// agent, tool, prompt and file references that declaration names.
 //
-// The package is a leaf and depends only on the Go standard library; it never
-// imports another tagent package. It describes data and holds no live objects
-// (no model, tool or plugin instances, no connections, no locks). Turning a
-// Declaration into live bindings belongs to the composition root and to the
-// state owner, not here.
+// The package depends only on the Go standard library, gopkg.in/yaml.v3 and the
+// embedded template leaf resources/prompts; it imports no runtime or assembly
+// package. It describes data and holds no live objects (no model, tool or
+// plugin instances, no connections, no locks). Turning a Declaration into live
+// bindings belongs to the composition root and to the state owner, not here.
 //
 //   - config.go states the declaration vocabulary every host shares;
 //   - decode.go maps a decoded source tree onto it, rejecting every key the surface does not name;
-//   - source.go decodes the source syntax, while defaults.go, clone.go and fingerprint.go hold the default pass, the deep copy and the content fingerprint.
+//   - source.go decodes the source syntax, while defaults.go, clone.go, plugin_mount.go and fingerprint.go hold the default pass, deep copy, mount merge and content fingerprint.
 package config
 
 import "time"
@@ -19,29 +19,58 @@ import "time"
 // configuration source.
 //
 // A Declaration describes an organization in terms of data only: the entry
-// agent, the declared agent graph and the references those agents use.
+// agent, optional provider and prompt defaults, the declared agent graph,
+// plugin mounts, MCP servers and optional host application section.
 // Applying defaults and normalizing content happens in the decode path that
 // produces it.
 type Declaration struct {
 	// Entry is the name of the entry agent that receives application input.
 	Entry string
+	// Provider names the default provider alias when an agent names none.
+	Provider string
+	// Model names the default model when an agent names none.
+	Model string
+	// PromptDir names the base directory for relative prompt paths.
+	PromptDir string
+	// Providers declares named provider connections keyed by provider alias.
+	Providers map[string]ProviderSpec
+	// RequestTimeoutSeconds sets the default request timeout in seconds.
+	RequestTimeoutSeconds int
 	// Agents lists the declared agents in declaration order.
 	Agents []AgentSpec
-	// Refs lists organization level references (tools, sub-agent delegation
-	// targets and remote endpoints) that are not owned by a single agent.
-	Refs []ToolRef
 	// Plugins lists the plugin mounts the organization declares at the top
 	// level: each entry names a registered module beside its optional disabled
 	// switch and its with parameters.
 	Plugins []PluginMount
 	// Servers declares the MCP servers the organization binds by name: each
-	// entry fixes the transport, the endpoint and the environment variable
+	// entry sets the transport, the endpoint and the environment variable
 	// holding the key. An empty map binds no server, so the MCP gateways
 	// answer the named empty state instead of reaching anything.
 	Servers map[string]MCPServerSpec
+	// App holds host-specific application configuration untouched by this layer.
+	App map[string]any
 	// Raw is the decoded source document before defaults and normalization are
 	// applied.
 	Raw map[string]any
+}
+
+// ProviderSpec names one provider connection entry in a declaration.
+type ProviderSpec struct {
+	// Provider names the protocol adapter, such as openai.
+	Provider string `yaml:"provider"`
+	// APIEndpoint overrides the default endpoint for this connection.
+	APIEndpoint string `yaml:"api_endpoint"`
+	// APIKeyEnv names the environment variable holding the API key.
+	APIKeyEnv string `yaml:"api_key_env"`
+}
+
+// PromptSpec holds an agent system prompt as ordered file references or inline
+// text. Setting both files and text in one block is rejected at decode time.
+type PromptSpec struct {
+	// Files lists prompt file paths or builtin:<name> references in order.
+	Files []string `yaml:"files"`
+	// Text carries an inline system prompt string.
+	Text string `yaml:"text"`
 }
 
 // AgentSpec is the declaration of a single agent inside an organization: the
@@ -52,26 +81,28 @@ type Declaration struct {
 type AgentSpec struct {
 	// ID identifies the agent within its declaration.
 	ID string
-	// ParentID names the declaring parent agent and is empty for the entry agent.
-	ParentID string
+	// Provider names the provider alias this agent uses, overriding the top-level default.
+	Provider string
 	// Model references the model the agent uses. The reference is a name that
 	// the composition root resolves; this package never resolves it.
 	Model string
-	// Tools lists the agent's tool, sub-agent and remote references. The list
-	// is the configured face, the most the agent may ever see: the face a
-	// request carries is a subset of it, the full list by default, and the host
-	// narrows it at run time without republishing the binding.
+	// SystemPrompt declares the agent system prompt as ordered files or inline text.
+	SystemPrompt PromptSpec
+	// SkillDirs lists skill directories made available to this agent.
+	SkillDirs []string
+	// Tools lists the agent's tool and sub-agent references. The list is the
+	// configured face, the most the agent may see: the face a request carries
+	// is a subset of it, the full list by default, and the host narrows it at
+	// run time without republishing the binding.
 	Tools []ToolRef
 	// Plugins lists the agent's plugin mounts: a bare name mounts the plugin,
 	// a "-" prefix disables it, and the mapping form names the module beside
-	// its disabled switch and its with parameters. An empty list mounts every
-	// builtin plugin, so a declaration that customizes one plugin never drops
-	// the others silently.
+	// its disabled switch and its with parameters. An empty list adds no
+	// business plugin mounts of its own; MergePluginMounts combines top-level
+	// and agent mounts and injects compress when context_window is positive
+	// unless disabled with "-compress".
 	Plugins []PluginMount
-	// TaskPolicy references the task policy applied to the agent's tasks.
-	TaskPolicy string
-	// Files lists the prompt and skill files the agent is assembled from, in
-	// assembly order.
+	// Files lists resolved prompt and skill files supplied to runtime state.
 	Files []FileRef
 	// FinalRound is the watchdog budget the invocations of this agent run
 	// under. Every field of the zero budget is zero, which places no bound on
@@ -79,23 +110,18 @@ type AgentSpec struct {
 	FinalRound FinalRoundSpec
 	// CompressThreshold is the share of the context window the replayed
 	// projection may fill before the age fold runs, as a ratio of the window.
-	// Zero reads the declaration default of 0.8, so a declaration naming only
-	// context_window still folds before its projection overflows the window.
+	// Zero reads the declaration default of 0.8 when context_window is positive.
 	CompressThreshold float64
 	// KeepRecentTasks is the number of recent task turns the age fold keeps
 	// whole while it folds the older ones. Zero reads the declaration default
-	// of 2.
+	// of 2 when context_window is positive.
 	KeepRecentTasks int
 	// ContextWindow is the session context size this agent presents, in tokens:
 	// the capacity the declaration names for that session context. It is the
 	// fold denominator — the projection may fill ContextWindow × CompressThreshold
 	// before the age fold runs — and the assembly bound the request presents its
-	// projected material under, so history past it degrades to tickets. Fixed
-	// prompt and tool declarations stand outside it, and the request is sent
-	// whole: nothing budgets the request against this capacity, and the output
-	// limit is never reserved from it. Zero declares no capacity, so nothing
-	// degrades and no fold is due; an agent declaring a memory tier names a
-	// positive window, because a chain folding under none grows without bound.
+	// projected material under, so history past it degrades to tickets. Zero
+	// declares no capacity, so nothing degrades and no fold is due.
 	ContextWindow int
 	// Temperature is the sampling temperature every request of this agent
 	// carries. Nil declares no temperature, so the model default stands; a
@@ -111,20 +137,12 @@ type AgentSpec struct {
 	ReasoningEffort string
 	// MaxTokens is the output limit every request of this agent carries: the
 	// most tokens the model may generate, served as the provider's
-	// GenerationConfig.MaxTokens. It bounds the answer alone and is never
-	// reserved from ContextWindow, the session input capacity. Zero declares no
-	// limit, so the model default stands. This is the API-universal max_tokens,
-	// distinct from ContextWindow, the session capacity the declaration names.
+	// GenerationConfig.MaxTokens. It bounds the answer alone and is distinct
+	// from ContextWindow, the session input capacity.
 	MaxTokens int
-	// MaxToolIterations bounds the tool-calling rounds one invocation of this
-	// agent may take. Zero declares no bound of its own, which leaves the
-	// watchdog budget of the final round section as the only round bound.
-	MaxToolIterations int
 	// MaxCallsPerResponse bounds the tool calls one model response may admit.
 	// A response above the bound parks its whole batch on the approval book as
-	// one request: nothing executes until a human approves it (approved runs
-	// the batch whole, refused runs nothing), so a degraded response can never
-	// flood the chain. Zero declares no bound of its own.
+	// one request. Zero declares no bound of its own.
 	MaxCallsPerResponse int
 
 	// Memory is the memory section this agent declares: the storage tier its
@@ -144,11 +162,7 @@ type AgentSpec struct {
 
 // MemorySpec is the memory declaration of one agent: the storage tier its facts
 // persist through, the namespaces it is authorized to read across partitions,
-// the semantic engine its recall vocabulary generates its embeddings with, and
-// the archive face the tier's segments move under.
-//
-// The tier is a type and a root, both required together; an engine beside no
-// tier names no durable chain for query-time candidates to read.
+// and the semantic engine its recall vocabulary generates its embeddings with.
 type MemorySpec struct {
 	// Type names the storage tier kind, or is empty for no tier.
 	Type string `yaml:"type"`
@@ -164,8 +178,6 @@ type MemorySpec struct {
 
 // EngineSpec is the semantic engine behind one memory declaration: the
 // retrieval backend and the embedding connection the vector leg embeds through.
-// The leg bounds and the fusion rank constant are mechanism constants, not
-// declaration knobs.
 type EngineSpec struct {
 	// Backend names the retrieval backend.
 	Backend string `yaml:"backend"`
@@ -210,15 +222,15 @@ type ExecSpec struct {
 }
 
 // MonitorSpec is one monitor rhythm: the cadence the run is observed at, the
-// span it must stay unchanged to count as stable, the span an interactive run
-// must stay unchanged to count as stable and the span after which a silent run
+// span it stays unchanged to count as stable, the span an interactive run
+// stays unchanged to count as stable and the span after which a silent run
 // is suspected dead. Every zero field takes the runtime default.
 type MonitorSpec struct {
 	// Interval is the observation cadence.
 	Interval time.Duration `yaml:"interval"`
-	// StableDuration is the span a run must stay unchanged to count as stable.
+	// StableDuration is the span a run stays unchanged to count as stable.
 	StableDuration time.Duration `yaml:"stable_duration"`
-	// InteractiveStableDuration is the span an interactive run must stay
+	// InteractiveStableDuration is the span an interactive run stays
 	// unchanged to count as stable.
 	InteractiveStableDuration time.Duration `yaml:"interactive_stable_duration"`
 	// FakeDeadDuration is the span after which a silent run is suspected dead.
@@ -239,9 +251,7 @@ type MCPServerSpec struct {
 // FinalRoundSpec is the declaration of one agent's watchdog budget: how many
 // tool rounds one invocation may run and how long it may spend before its next
 // decision becomes the closing round, the instruction that round carries and
-// the timeout it runs under. The zero budget places no bound on any invocation,
-// so a declaration that names no budget leaves every drive exactly as it runs
-// beside no budget at all.
+// the timeout it runs under.
 type FinalRoundSpec struct {
 	// MaxRounds bounds the tool rounds one invocation may run; 0 removes the
 	// bound.
@@ -253,8 +263,11 @@ type FinalRoundSpec struct {
 	// runtime default timeout.
 	TimeoutSeconds float64
 	// Prompt is the closing instruction handed to the model; "" takes the
-	// runtime default instruction.
+	// runtime default instruction or PromptFile.
 	Prompt string
+	// PromptFile references a prompt file or builtin:<name> template for the
+	// closing round. Setting both Prompt and PromptFile is rejected at decode time.
+	PromptFile string
 }
 
 // isZero reports whether the budget places no bound at all: every field is the
@@ -263,16 +276,30 @@ func (s FinalRoundSpec) isZero() bool {
 	return s == FinalRoundSpec{}
 }
 
-// ToolRef is a declaration-time reference to a tool, to a sub-agent delegation
-// target, or to a remote endpoint.
+// isZero reports whether the prompt carries neither files nor inline text.
+func (s PromptSpec) isZero() bool {
+	return len(s.Files) == 0 && s.Text == ""
+}
+
+// ToolRef is a declaration-time reference to a tool or a sub-agent delegation
+// target.
 type ToolRef struct {
-	// Name is the referenced name as written in the declaration.
+	// Kind classifies the reference as "tool" or "agent".
+	Kind string
+	// ID is the alias or tool identifier exposed to the model.
+	ID string
+	// Name is the normalized tool or delegation name exposed to the model.
 	Name string
+	// Agent names the target agent when Kind is "agent".
+	Agent string
 	// Params holds the reference's declaration-time parameters.
 	Params map[string]string
-	// Endpoint is the remote target of a remote-only reference and is empty for
-	// a locally resolvable reference.
-	Endpoint string
+	// Description holds inline tool description text.
+	Description string
+	// DescriptionFile names a file or builtin:<name> template holding the description.
+	DescriptionFile string
+	// EventParams lists call arguments forwarded as event references.
+	EventParams []string
 }
 
 // FileRef references a prompt or skill file whose content is read at request

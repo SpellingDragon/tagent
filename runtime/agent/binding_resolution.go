@@ -141,16 +141,12 @@ func (l *Loop) flowForAgent(agentID event.AgentID) *plugin.Flow {
 	return nil
 }
 
-// rememberInstanceBinding records the flow and prompt version one mounted
-// consumer lends to its address. The record is bounded with FIFO eviction, so
-// late facts of forgotten addresses stay readable without growing the loop
-// forever.
-func (l *Loop) rememberInstanceBinding(addr event.Address, bound *state.AgentBinding) {
+// rememberInstanceBindingLocked records the flow and prompt version one mounted
+// consumer lends to its address. The caller holds l.mu.
+func (l *Loop) rememberInstanceBindingLocked(addr event.Address, bound *state.AgentBinding) {
 	if l == nil || bound == nil || !addr.IsComplete() {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.instanceBindings == nil {
 		l.instanceBindings = map[event.Address]instanceBinding{}
 	}

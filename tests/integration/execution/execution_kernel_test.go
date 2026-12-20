@@ -71,6 +71,9 @@ func TestAssembledLoopGovernanceDeniesToolBeforeExecution(t *testing.T) {
 	}))
 	defer server.Close()
 	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "skills"), 0o755); err != nil {
+		t.Fatalf("mkdir skills: %v", err)
+	}
 	body := "entry: user\n" +
 		"provider: local\n" +
 		"model: model-entry\n" +

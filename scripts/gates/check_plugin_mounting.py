@@ -17,15 +17,15 @@ never a resolution. A registered exception that names no matching mount is stale
 and rejected.
 
 R5b declaration liveness. The plugins declaration is live only when all four
-hold: C1 the declaration surface accepts the key (api/config/decode.go
-agentKeys); C2 the host document dialect declares the key
-(assembly/host_document.go hostAgent); C3 the mapping writes it into the agent
-spec (host_document.go config.AgentSpec literal carrying Plugins); C4 production
-code iterates the declared names: the range subject's field must resolve to the
-declared mount element (PluginMount), while an unresolved subject or a module
-instance collection ([]plugin.Module) fails closed. The config package's own
-encode/decode, clone and fingerprint mapping and a change note carrying
-reflect.DeepEqual are not consumers.
+hold over the single declaration source (api/config): C1 the declaration surface
+accepts the key (api/config/decode.go agentKeys); C2 api/config/config.go
+AgentSpec declares Plugins []PluginMount; C3 api/config/decode.go assigns the
+decoded pluginsField result into AgentSpec.Plugins; C4 api/config/plugin_mount.go
+declares MergePluginMounts and production code in assembly/ consumes and
+iterates the declared names (range <expr>.Plugins resolving to PluginMount,
+never []plugin.Module), calls MergePluginMounts, and feeds the merged result
+into BuildAll. The config package's own encode/decode, clone and fingerprint
+mapping and a change note carrying reflect.DeepEqual are not consumers.
 
 Registration. golden/runtime/architecture.json carries the mounting invariant:
 three SHALL clauses, the gate entry, and the declaration key anchored to the
@@ -54,7 +54,7 @@ GOLDEN_LABEL = "golden/runtime/architecture.json"
 SCOPE_DIR = "assembly"
 DECLARATION_FILE = "api/config/decode.go"
 SPEC_FILE = "api/config/config.go"
-HOST_DOCUMENT_FILE = "assembly/host_document.go"
+PLUGIN_MOUNT_FILE = "api/config/plugin_mount.go"
 DECLARATION_KEY = "plugins"
 INVARIANT_COUNT = 3
 PRODUCT_DIRS = (
@@ -127,10 +127,19 @@ LITERAL_ASSIGN_RE = re.compile(
 )
 AGENT_KEYS_BLOCK = re.compile(r"var agentKeys = \[\]string\{(.*?)\n\}", re.S)
 QUOTED_KEY = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
-HOST_AGENT_BLOCK = re.compile(r"^type hostAgent struct \{(.*?)^\}", re.S | re.M)
-YAML_TAG = re.compile(r'yaml:"([a-z_]+)"')
 AGENT_SPEC_BLOCK = re.compile(r"^type AgentSpec struct \{(.*?)^\}", re.S | re.M)
-SPEC_LITERAL_RE = re.compile(r"config\.AgentSpec\{")
+PLUGINS_FIELD_RE = re.compile(r"\bPlugins\s+\[\](?:config\.)?PluginMount\b")
+DECODE_PLUGINS_ASSIGN_RE = re.compile(
+    r"\.Plugins(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*=\s*pluginsField\("
+)
+MERGE_DECL_RE = re.compile(r"\bfunc\s+MergePluginMounts\s*\(")
+MERGE_CALL_RE = re.compile(r"\bMergePluginMounts\s*\(")
+BUILD_ALL_CALL_RE = re.compile(r"\.BuildAll\s*\(")
+CALL_ASSIGN_RE = re.compile(
+    r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_]*)*)"
+    r"[ \t]*:?=[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(",
+    re.M,
+)
 RANGE_PLUGINS_RE = re.compile(
     r"\brange[ \t]+([A-Za-z_][A-Za-z0-9_.]*)[ \t]*\.Plugins\b"
 )
@@ -268,7 +277,61 @@ def pairs_of_group(group):
     return pairs
 
 
-def declared_types(code):
+def func_return_types(code):
+    results = {}
+    for match in FUNC_DECL_RE.finditer(code):
+        position = match.end()
+        while position < len(code) and code[position] in " \t\n":
+            position += 1
+        if position < len(code) and code[position] == "(":
+            close_at = matching_close(code, position)
+            if close_at is None:
+                continue
+            position = close_at + 1
+            while position < len(code) and code[position] in " \t\n":
+                position += 1
+        name = IDENT_PREFIX_RE.match(code, position)
+        if name is None:
+            continue
+        fn_name = name.group(0)
+        position = name.end()
+        while position < len(code) and code[position] in " \t\n":
+            position += 1
+        if position >= len(code) or code[position] != "(":
+            continue
+        close_at = matching_close(code, position)
+        if close_at is None:
+            continue
+        position = close_at + 1
+        while position < len(code) and code[position] in " \t":
+            position += 1
+        if position >= len(code) or code[position] in "{\n":
+            continue
+        if code[position] == "(":
+            ret_close = matching_close(code, position)
+            if ret_close is None:
+                continue
+            raw_rets = split_top_level(code[position + 1:ret_close])
+            parsed = []
+            for part in raw_rets:
+                tokens = part.split()
+                if tokens:
+                    parsed.append(unqualified(tokens[-1]))
+            if parsed:
+                results.setdefault(fn_name, parsed)
+        else:
+            brace_at = code.find("{", position)
+            newline_at = code.find("\n", position)
+            end_at = brace_at if brace_at >= 0 and (newline_at < 0 or brace_at < newline_at) else newline_at
+            if end_at is None or end_at < 0:
+                continue
+            tokens = code[position:end_at].split()
+            if tokens:
+                results.setdefault(fn_name, [unqualified(tokens[-1])])
+    return results
+
+
+def declared_types(code, func_returns=None):
     types = {}
     for name, type_name in parameter_pairs(code):
         types.setdefault(name, set()).add(unqualified(type_name))
@@ -276,6 +339,15 @@ def declared_types(code):
         types.setdefault(match.group(1), set()).add(unqualified(match.group(2)))
     for match in LITERAL_ASSIGN_RE.finditer(code):
         types.setdefault(match.group(1), set()).add(unqualified(match.group(2)))
+    if func_returns:
+        for match in CALL_ASSIGN_RE.finditer(code):
+            lhs = [part.strip() for part in match.group(1).split(",")]
+            rets = func_returns.get(match.group(2))
+            if not rets:
+                continue
+            for name, ret_type in zip(lhs, rets):
+                if name != "_" and IDENT_RE.match(name) and ret_type:
+                    types.setdefault(name, set()).add(ret_type)
     for match in RANGE_AGENTS_RE.finditer(code):
         var_name, base = match.group(1), match.group(2)
         candidates = types.get(base)
@@ -446,54 +518,61 @@ def declaration_liveness(root):
     errors, agent_keys = [], []
 
     decode_path = os.path.join(root, DECLARATION_FILE)
+    decode_source = ""
     if not os.path.isfile(decode_path):
         errors.append("R5b C1 {}: does not exist".format(DECLARATION_FILE))
     else:
-        block = AGENT_KEYS_BLOCK.search(lib.strip_go_comments(lib.read_text(decode_path)))
+        decode_source = lib.strip_go_comments(lib.read_text(decode_path))
+        block = AGENT_KEYS_BLOCK.search(decode_source)
         if block is None:
             errors.append("R5b C1 {}: the agentKeys block is missing".format(DECLARATION_FILE))
         else:
             agent_keys = QUOTED_KEY.findall(block.group(1))
             if DECLARATION_KEY not in agent_keys:
                 errors.append("R5b C1 {}: agentKeys does not accept {!r}, so the declaration has no key".format(DECLARATION_FILE, DECLARATION_KEY))
+        if not DECODE_PLUGINS_ASSIGN_RE.search(decode_source):
+            errors.append("R5b C3 {}: decodeAgent does not assign pluginsField(...) into AgentSpec.Plugins".format(DECLARATION_FILE))
 
-    host_source = ""
-    if not os.path.isfile(os.path.join(root, HOST_DOCUMENT_FILE)):
-        errors.append("R5b C2 {}: does not exist".format(HOST_DOCUMENT_FILE))
+    spec_path = os.path.join(root, SPEC_FILE)
+    if not os.path.isfile(spec_path):
+        errors.append("R5b C2 {}: does not exist".format(SPEC_FILE))
     else:
-        host_source = lib.strip_go_comments(lib.read_text(os.path.join(root, HOST_DOCUMENT_FILE)))
-        dialect = HOST_AGENT_BLOCK.search(host_source)
-        if dialect is None:
-            errors.append("R5b C2 {}: the hostAgent dialect is missing".format(HOST_DOCUMENT_FILE))
-        elif DECLARATION_KEY not in YAML_TAG.findall(dialect.group(1)):
-            errors.append('R5b C2 {}: hostAgent has no yaml:"{}" field, so a declared key has no host-dialect home'.format(HOST_DOCUMENT_FILE, DECLARATION_KEY))
-        if "entry.Plugins" not in host_source and ".Plugins" not in host_source:
-            errors.append("R5b C3 {}: hostAgent plugins field is never mapped into the declaration".format(HOST_DOCUMENT_FILE))
-        mapped = False
-        field = DECLARATION_KEY.capitalize()
-        for literal in SPEC_LITERAL_RE.finditer(host_source):
-            literal_open = literal.end() - 1
-            literal_close = matching_close(host_source, literal_open)
-            if literal_close is None:
-                continue
-            if re.search(r"\b" + field + r"\s*:", host_source[literal_open:literal_close]):
-                mapped = True
-                break
-        if not mapped:
-            errors.append("R5b C3 {}: the mapping writes no {} into config.AgentSpec, so the declaration never reaches the spec".format(HOST_DOCUMENT_FILE, field))
+        spec_source = lib.strip_go_comments(lib.read_text(spec_path))
+        spec_block = AGENT_SPEC_BLOCK.search(spec_source)
+        if spec_block is None:
+            errors.append("R5b C2 {}: the AgentSpec struct is missing".format(SPEC_FILE))
+        elif not PLUGINS_FIELD_RE.search(spec_block.group(1)):
+            errors.append("R5b C2 {}: AgentSpec does not declare Plugins []PluginMount".format(SPEC_FILE))
+
+    merge_path = os.path.join(root, PLUGIN_MOUNT_FILE)
+    if not os.path.isfile(merge_path):
+        errors.append("R5b C4 {}: does not exist".format(PLUGIN_MOUNT_FILE))
+    else:
+        merge_source = lib.strip_go_comments(lib.read_text(merge_path))
+        if not MERGE_DECL_RE.search(merge_source):
+            errors.append("R5b C4 {}: MergePluginMounts is not declared".format(PLUGIN_MOUNT_FILE))
 
     consumers, rejected = [], []
-    fields, sources = {}, []
+    fields, sources, func_returns = {}, [], {}
     for path in lib.go_files(root, list(PRODUCT_DIRS)):
         code = lib.strip_go_comments(lib.read_text(path))
         sources.append((lib.rel_path(root, path), code))
         for type_name, mapping in struct_field_elements(code).items():
             fields.setdefault(type_name, {}).update(mapping)
+        for fn_name, rets in func_return_types(code).items():
+            func_returns.setdefault(fn_name, rets)
+    assembly_merges = False
+    assembly_builds = False
     field = DECLARATION_KEY.capitalize()
     for rel, code in sources:
+        if rel.startswith(SCOPE_DIR + "/"):
+            if MERGE_CALL_RE.search(code):
+                assembly_merges = True
+            if BUILD_ALL_CALL_RE.search(code):
+                assembly_builds = True
         if rel.startswith("api/config/"):
             continue
-        types = declared_types(code)
+        types = declared_types(code, func_returns)
         for number, line in enumerate(code.splitlines(), 1):
             if CHANGE_NOTE_MARKER in line:
                 continue
@@ -509,6 +588,10 @@ def declaration_liveness(root):
                 rejected.append((where, subject, "reads a {} field, a module instance collection".format(element)))
             else:
                 consumers.append(where)
+    if not assembly_merges:
+        errors.append("R5b C4 {}/: no production code calls MergePluginMounts".format(SCOPE_DIR))
+    if not assembly_builds:
+        errors.append("R5b C4 {}/: no production code calls registry.BuildAll".format(SCOPE_DIR))
     if not consumers:
         errors.append("R5b C4: no production code iterates the declared names (range <expr>.Plugins); the declaration is a dead field")
     for where, subject, why in rejected:

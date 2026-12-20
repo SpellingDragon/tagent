@@ -871,7 +871,10 @@ func TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded(t *testing.T) {
 			t.Errorf("slow request tail system = %q, want %q", got, wantTail)
 		}
 	}
-	if loop.drivesAddress(slowSite) {
+	loop.mu.Lock()
+	_, slowHeld := loop.instances[slowSite]
+	loop.mu.Unlock()
+	if slowHeld {
 		t.Errorf("slow resident instance remained registered after the bounded drain")
 	}
 

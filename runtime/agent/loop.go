@@ -19,6 +19,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/view"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
+	"github.com/SpellingDragon/tagent/runtime/task/approval"
 
 	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
@@ -72,6 +73,9 @@ type FactCommit func(evt event.Event) (event.EventID, error)
 // land the fact under the range the caller states, deriving none from the address it carries.
 // report a refused commit beside no identity, so the caller decides what a fact that never landed means.
 type FactCommitScoped func(evt event.Event, scope durable.Scope) (event.EventID, error)
+
+// FactCommitter commits one event in the stated scope and returns its assigned header and freshness.
+type FactCommitter func(ctx context.Context, evt event.Event, scope durable.Scope) (durable.CommittedFact, error)
 
 // FactPipelines assembles the ordered plugin pipeline of one agent, so the
 // After pass of a fact the loop commits outside a dispatch — the ready input of
@@ -184,6 +188,7 @@ type Loop struct {
 	history   HistoryFace
 	commit    FactCommit
 	scoped    FactCommitScoped
+	committer FactCommitter
 	pipelines FactPipelines
 	notices   NoticeFeed
 	present   PresentationSink
@@ -200,8 +205,7 @@ type Loop struct {
 	// its own stopped bit is the permanent terminal marker.
 	consumers *Consumers
 	// instances names the one consumption instance of each address this loop drives,
-	// whoever mounted it. Uniqueness is read here rather than from a set's own map, so
-	// a loop that carries two sets still drives one instance per address.
+	// whoever mounted it.
 	instances map[event.Address]*Consumer
 	flight    map[event.Address]modelFlight
 	observed  map[event.EventID]struct{}
@@ -220,7 +224,8 @@ type Loop struct {
 	// per-response call cap, which a drive that declares one for itself
 	// replaces. A cap at zero is the fuse off, so a loop beside no declaration
 	// admits exactly what it admitted before the fuse existed.
-	fuses FuseLimits
+	fuses      FuseLimits
+	agentFuses map[event.AgentID]FuseLimits
 	// book is the approval face a fuse parks a batch through. A loop beside no
 	// book refuses a parked batch whole instead of truncating it, so a storm is
 	// never cut down to a limit nobody approved.
@@ -245,24 +250,10 @@ func NewLoop(bindings *state.Bindings, slots *state.Occupancy, instance event.In
 		flight:           map[event.Address]modelFlight{},
 		observed:         map[event.EventID]struct{}{},
 		instanceBindings: map[event.Address]instanceBinding{},
-		fuses:            DefaultFuseLimits(),
-		book:             DefaultApprovalBook(),
+		fuses:            FuseLimits{},
+		book:             nil,
 		writers:          newWriters(),
 	}
-}
-
-// drive runs one explicit invocation on the Consumer of its address: the
-// invocation's ready facts are handed to that consumer as the segment it opens
-// on, the consumer flies the segment, and drive answers the turn the segment
-// closed on. The loop keeps no second decision, harvest or seal path: every
-// round, every paired result and every sealed turn belong to the Consumer, so
-// this face is a submission beside a wait and nothing else.
-// - The consumer is assembled for this invocation and never mounted, so no wake opens a second segment beside the one this call flies.
-// - The turn is the closed segment's own immutable result, never a value re-derived from the chain after the segment ended.
-func (l *Loop) drive(ctx context.Context, inv Invocation) (Turn, error) {
-	consumer := newConsumer(inv.Address, l, nil)
-	consumer.explicit = true
-	return consumer.driveInvocation(ctx, inv)
 }
 
 // consumerDebug renders one line of the consumer face at DEBUG: the drive's start
@@ -512,6 +503,23 @@ func (l *Loop) observeFact(ctx context.Context, inv Invocation, evt event.Event)
 	if observed {
 		return
 	}
+	var seq int64
+	var payloadSHA256 string
+	l.mu.Lock()
+	history := l.history
+	l.mu.Unlock()
+	if reader, ok := history.(interface {
+		SessionFactHeader(addr event.Address, id event.EventID) (durable.FactHeader, bool)
+	}); ok {
+		if hdr, found := reader.SessionFactHeader(inv.Address, evt.Key); found {
+			seq = hdr.Seq
+			payloadSHA256 = hdr.PayloadSHA256
+		}
+	}
+	if seq != 0 || payloadSHA256 != "" {
+		l.observeOnceWithHeader(ctx, inv.Address.AgentID, evt, seq, payloadSHA256)
+		return
+	}
 	l.observeOnce(ctx, inv.Address.AgentID, evt)
 }
 
@@ -635,7 +643,7 @@ func (l *Loop) commitOutput(ctx context.Context, inv Invocation, decision Decisi
 		outputMetaTrigger:        trigger,
 		outputMetaDecisionCount:  strconv.Itoa(decisionCount),
 	}
-	if carriesDeliverableBody(assistantOf(outcome)) {
+	if carriesDeliverableBody(assistantOf(outcome)) && !isSilentInvocation(inv) {
 		meta[outputMetaDeliveryOwed] = "1"
 		meta[outputMetaDeliveryTargetAgent] = string(inv.Address.AgentID)
 		meta[outputMetaDeliveryTargetSession] = string(inv.Address.SessionID)
@@ -670,6 +678,16 @@ func carriesDeliverableBody(msg model.Message) bool {
 		return false
 	}
 	return strings.TrimSpace(msg.Content) != ""
+}
+
+// isSilentInvocation reports whether any ready input event suppresses outbound delivery obligations.
+func isSilentInvocation(inv Invocation) bool {
+	for _, evt := range inv.Ready {
+		if event.IsSilentDelivery(evt) {
+			return true
+		}
+	}
+	return false
 }
 
 // closingTurnOf reports the stable closing fields of one range's turn: the
@@ -764,8 +782,26 @@ func (l *Loop) commitFactKey(ctx context.Context, agentID event.AgentID, evt eve
 // committed fact stands there to observe.
 func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt event.Event, scope durable.Scope) (event.EventID, error) {
 	l.mu.Lock()
-	commit, scoped := l.commit, l.scoped
+	commit, scoped, committer := l.commit, l.scoped, l.committer
 	l.mu.Unlock()
+	if committer != nil {
+		committed, err := committer(ctx, evt, scope)
+		if err != nil {
+			return "", err
+		}
+		if committed.Header.ID == "" {
+			return "", nil
+		}
+		if !committed.Fresh {
+			return committed.Header.ID, nil
+		}
+		evt.Key = committed.Header.ID
+		if !committed.Header.Timestamp.IsZero() {
+			evt.Timestamp = committed.Header.Timestamp
+		}
+		l.observeOnceWithHeader(ctx, agentID, evt, committed.Header.Seq, committed.Header.PayloadSHA256)
+		return committed.Header.ID, nil
+	}
 	var key event.EventID
 	var err error
 	if scope.IsZero() {
@@ -786,7 +822,7 @@ func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt
 		return "", nil
 	}
 	evt.Key = key
-	l.observeOnce(ctx, agentID, evt)
+	l.observeOnceWithHeader(ctx, agentID, evt, 0, "")
 	return key, nil
 }
 
@@ -800,6 +836,10 @@ func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt
 // declared or ad-hoc sub-agent observes through the flow its resident
 // consumer carries even when its agent identity is absent from the static table.
 func (l *Loop) observeOnce(ctx context.Context, agentID event.AgentID, evt event.Event) {
+	l.observeOnceWithHeader(ctx, agentID, evt, 0, "")
+}
+
+func (l *Loop) observeOnceWithHeader(ctx context.Context, agentID event.AgentID, evt event.Event, seq int64, payloadSHA256 string) {
 	if evt.Key == "" {
 		return
 	}
@@ -864,7 +904,7 @@ func (l *Loop) observeOnce(ctx context.Context, agentID event.AgentID, evt event
 			promptVersion = binding.PromptSource.Version
 		}
 	}
-	observation := l.factObservationOf(agentID, evt, promptVersion)
+	observation := l.factObservationOfWithHeader(agentID, evt, promptVersion, seq, payloadSHA256)
 	if err := flow.Observe(ctx, observation); err != nil {
 		l.noteRecordingLoss("fact-observer", string(evt.Key), err)
 		l.publish(view.Presentation{Fact: evt.Key, Gaps: []view.ObservationGap{{
@@ -894,12 +934,7 @@ func (l *Loop) rememberObservedLocked(key event.EventID) {
 	l.observedNext = (l.observedNext + 1) % observedWindow
 }
 
-// factObservationOf builds the plugin FactObservation one committed event
-// presents to the PostHook observers. The scope keeps the owner address when
-// complete and falls back to target then source otherwise, and the body is the
-// canonical committed event body the compression consumer and the query face
-// decode.
-func (l *Loop) factObservationOf(agentID event.AgentID, evt event.Event, promptVersion string) plugin.FactObservation {
+func (l *Loop) factObservationOfWithHeader(agentID event.AgentID, evt event.Event, promptVersion string, seq int64, payloadSHA256 string) plugin.FactObservation {
 	scope := evt.Owner
 	if !scope.IsComplete() {
 		if evt.Target.IsComplete() {
@@ -917,16 +952,22 @@ func (l *Loop) factObservationOf(agentID event.AgentID, evt event.Event, promptV
 		observedAgent = scope.AgentID
 	}
 	body := eventBodyOf(evt)
+	if payloadSHA256 == "" && len(body) > 0 {
+		sum := sha256.Sum256(body)
+		payloadSHA256 = hex.EncodeToString(sum[:])
+	}
 	return plugin.FactObservation{
 		Scope: scope,
 		Record: plugin.CommittedFact{
-			ID:        evt.Key,
-			Timestamp: evt.Timestamp,
-			Type:      evt.Type,
-			BodyLen:   int64(len(body)),
-			Summary:   evt.Meta[event.MetaKeyEventSummary],
-			Meta:      meta,
-			Body:      body,
+			ID:            evt.Key,
+			Seq:           seq,
+			Timestamp:     evt.Timestamp,
+			Type:          evt.Type,
+			PayloadSHA256: payloadSHA256,
+			BodyLen:       int64(len(body)),
+			Summary:       evt.Meta[event.MetaKeyEventSummary],
+			Meta:          meta,
+			Body:          body,
 		},
 		AgentID:       observedAgent,
 		SessionID:     scope.SessionID,
@@ -1000,15 +1041,11 @@ func (l *Loop) SetFactCommit(commit FactCommit) {
 	l.commit = commit
 }
 
-// SetFactCommitScoped attaches the commit face the loop files the facts of a
-// caller-stated range through, so a producer outside a dispatch lands its fact
-// in the one ledger and is observed back as it committed. A nil face keeps that
-// entry committing nothing. The setter is separate from the constructor so the
-// declared construction shape of the loop stays as it is.
-func (l *Loop) SetFactCommitScoped(commit FactCommitScoped) {
+// SetFactCommitter attaches the commit face that answers assigned headers and freshness.
+func (l *Loop) SetFactCommitter(fn FactCommitter) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.scoped = commit
+	l.committer = fn
 }
 
 // SetNoticeFeed attaches the incremental read face the drive reads the progress
@@ -1102,7 +1139,7 @@ func (l *Loop) requestBoundary(ctx context.Context, inv Invocation, binding stat
 // projection's assembly limit, the transcript behind them and the dynamic
 // section the request closes with. The request leaves whole: the assembly
 // bound trims the projection it presents, never the request it belongs to.
-func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding state.AgentBinding, round decisionRound, transcript []model.Message, tools map[string]trpctool.Tool, toolOrder []string) (BoundaryView, model.Request, error) {
+func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding state.AgentBinding, decisionID event.DecisionID, round decisionRound, transcript []model.Message, tools map[string]trpctool.Tool, toolOrder []string) (BoundaryView, model.Request, error) {
 	view, err := l.requestBoundary(ctx, inv, binding, round.final)
 	if err != nil {
 		return BoundaryView{}, model.Request{}, err
@@ -1124,25 +1161,52 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 		version = view.PromptVersion
 	}
 	mergedSkills := mergeSkillNames(view.VisibleSkills, skillNames)
+	modelName := ""
 	meta := map[string]string{"prompt_version": version}
 	if binding.Model != nil {
-		if modelName := strings.TrimSpace(binding.Model.Info().Name); modelName != "" {
+		modelName = strings.TrimSpace(binding.Model.Info().Name)
+		if modelName != "" {
 			meta["model"] = modelName
 		}
 	}
 	if len(mergedSkills) > 0 {
 		meta["visible_skills"] = strings.Join(mergedSkills, ",")
 	}
+	toolDecls := make([]*trpctool.Declaration, 0, len(toolOrder))
+	for _, name := range toolOrder {
+		if tool := tools[name]; tool != nil {
+			if decl := tool.Declaration(); decl != nil {
+				toolDecls = append(toolDecls, decl)
+			}
+		}
+	}
+	sampling := withEffectiveConfig(model.Request{}, binding.Model).GenerationConfig
 	payload, verdict, err := l.AssembleRequest(ctx, AssembleRequest{
-		Address:       inv.Address,
-		Binding:       binding,
-		Messages:      base,
-		DynamicSystem: segments,
-		Tools:         toolOrder,
-		Meta:          meta,
+		Address:          inv.Address,
+		DecisionID:       decisionID,
+		Model:            modelName,
+		Binding:          binding,
+		Messages:         base,
+		DynamicSystem:    segments,
+		Tools:            toolOrder,
+		ToolDeclarations: toolDecls,
+		Sampling:         sampling,
+		Meta:             meta,
 	})
 	if err != nil {
 		return BoundaryView{}, model.Request{}, fmt.Errorf("tagent: assemble the request: %w", err)
+	}
+	if verdict.Kind == plugin.VerdictHold {
+		verdict = l.resolveRequestHold(ctx, inv, payload, verdict)
+		if !verdict.IsAllow() {
+			if auditErr := l.commitBlockedRequest(ctx, inv, decisionID, verdict); auditErr != nil {
+				return BoundaryView{}, model.Request{}, fmt.Errorf("%w: %v", ErrRequestRefused, auditErr)
+			}
+			if verdict.Ref != "" {
+				return BoundaryView{}, model.Request{}, fmt.Errorf("%w: %s ref=%q", ErrRequestRefused, verdict.String(), verdict.Ref)
+			}
+			return BoundaryView{}, model.Request{}, fmt.Errorf("%w: %s", ErrRequestRefused, verdict.String())
+		}
 	}
 	if !verdict.IsAllow() {
 		return BoundaryView{}, model.Request{}, fmt.Errorf("%w: %s", ErrRequestRefused, verdict.String())
@@ -1317,7 +1381,7 @@ func (l *Loop) StopResidentsWithin(deadline time.Time) []string {
 // - A loop beside no driving set mounts through whichever set asks first, exactly as a set assembled over a loop by a test or an embedder always could.
 // - The chain is read for the cursor of a fresh instance outside the registry lock, so the mount never reads the chain under the lock it answers the registry by.
 // - A quiet mount marks a fresh instance for a delegated batch: see Consumers.mount.
-func (l *Loop) instanceFor(addr event.Address, cs *Consumers, quiet bool) *Consumer {
+func (l *Loop) instanceFor(addr event.Address, cs *Consumers, quiet bool, bound *state.AgentBinding) *Consumer {
 	l.mu.Lock()
 	if cs == nil {
 		l.mu.Unlock()
@@ -1331,6 +1395,18 @@ func (l *Loop) instanceFor(addr event.Address, cs *Consumers, quiet bool) *Consu
 		return nil
 	}
 	if instance, held := l.instances[addr]; held {
+		if bound != nil {
+			instance.mu.Lock()
+			needsRemember := false
+			if instance.bound == nil {
+				instance.bound = bound
+				needsRemember = true
+			}
+			instance.mu.Unlock()
+			if needsRemember {
+				l.rememberInstanceBindingLocked(addr, bound)
+			}
+		}
 		l.mu.Unlock()
 		return instance
 	}
@@ -1346,16 +1422,31 @@ func (l *Loop) instanceFor(addr event.Address, cs *Consumers, quiet bool) *Consu
 		return nil
 	}
 	if instance, held := l.instances[addr]; held {
+		if bound != nil {
+			instance.mu.Lock()
+			needsRemember := false
+			if instance.bound == nil {
+				instance.bound = bound
+				needsRemember = true
+			}
+			instance.mu.Unlock()
+			if needsRemember {
+				l.rememberInstanceBindingLocked(addr, bound)
+			}
+		}
 		return instance
 	}
 	if l.consumers != cs {
 		return nil
 	}
-	instance := cs.mountLocked(l, addr, cursor, quiet)
+	instance := cs.mountLocked(l, addr, cursor, quiet, bound)
 	if instance == nil {
 		return nil
 	}
 	l.instances[addr] = instance
+	if bound != nil {
+		l.rememberInstanceBindingLocked(addr, bound)
+	}
 	return instance
 }
 
@@ -1400,15 +1491,6 @@ func (l *Loop) forgetInstancesOf(cs *Consumers) {
 	}
 }
 
-// drivesAddress reports whether one address carries a consumption instance this loop
-// drives, whoever mounted it.
-func (l *Loop) drivesAddress(addr event.Address) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	_, held := l.instances[addr]
-	return held
-}
-
 // DelegatedInput is what one delegated turn hands the resident instance of its
 // execution site: the site, the binding its decisions run on, the instruction it runs
 // under, the materials the task reads from and the request it starts from.
@@ -1434,15 +1516,6 @@ type DelegatedInput struct {
 	// instead of holding a second durable copy of it in process memory. It is
 	// framework metadata, not a face of the input, so it stays unexported.
 	declaration []byte
-}
-
-// WithDeclaration stamps the resolved declaration of one delegated turn onto the
-// input, so the task fact that closes its batch carries the assembly a re-entry
-// after a restart serves the next round on. The body stays opaque here: the
-// caller that assembled the declaration owns its vocabulary.
-func (in DelegatedInput) WithDeclaration(declaration []byte) DelegatedInput {
-	in.declaration = append([]byte(nil), declaration...)
-	return in
 }
 
 // DelegatedAnswer is the outcome of one delegated round as its execution site reported
@@ -1743,7 +1816,6 @@ func (l *Loop) publish(presentation view.Presentation) {
 // a background task and holds no slot.
 // - One decision boundary is one observable model attempt: a retry hidden below this boundary never mints a second attempt identity.
 // - The model view is fixed before the request starts and is never rebuilt from the options of a finished call.
-// - The safe request snapshot is fixed through the attached capture before the model entry is called and observes the request without editing it; a refused fix is counted as a recording loss.
 // - The model entry error is presented with failure polarity through the same reduction: a synthesized failure response is reduced like any stream, so the terminal judgement stays in the model package alone.
 // - The model decision reached its terminal: the session slot is free again while the admitted tools run as background tasks.
 // - The handle is released once the work the decision set in motion has ended, never because a newer generation was published meanwhile.
@@ -1787,13 +1859,13 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 			callable[name] = native
 		}
 	}
-	_, req, err := l.assembledRequest(ctx, inv, binding, round, transcript, tools, toolOrder)
+	outView, req, err := l.assembledRequest(ctx, inv, binding, decisionID, round, transcript, tools, toolOrder)
 	if err != nil {
 		_ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID)
 		return Decision{}, model.Outcome{}, nil, nil, err
 	}
 	req = withEffectiveConfig(req, binding.Model)
-	ruling := l.rulingOf()
+	ruling := l.rulingOf(inv.Address.AgentID)
 
 	production := l.beginWriter("model:" + string(decisionID))
 	var productionOnce, vacateOnce sync.Once
@@ -1801,11 +1873,60 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 	defer stopProduction()
 	vacateSlot := func() { vacateOnce.Do(func() { _ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID) }) }
 	defer vacateSlot()
+	started := time.Now()
 	stream, entryErr := binding.Model.GenerateContent(ctx, &req)
 	if entryErr != nil {
 		stream = failedStream(entryErr)
 	}
+	observeModel := binding.Flow != nil && binding.Flow.ModelObserve != nil
+	var stopObserve func() (int, string, model.Response)
+	if observeModel {
+		stream, stopObserve = observeModelStream(ctx, stream)
+	}
 	outcome := model.ReduceChannel(ctx, stream, nil)
+	if observeModel {
+		responsesCount, servedModel, lastResp := stopObserve()
+		observedResp := lastResp
+		if outcome.Body != nil {
+			observedResp = *outcome.Body
+			if outcome.Body.Model != "" {
+				servedModel = outcome.Body.Model
+			}
+		}
+		if responsesCount == 0 && len(outcome.Trace) > 0 {
+			responsesCount = len(outcome.Trace)
+		}
+		modelName := ""
+		if binding.Model != nil {
+			modelName = strings.TrimSpace(binding.Model.Info().Name)
+		}
+		errText := ""
+		if cause := outcome.Cause(); cause != nil {
+			errText = cause.Error()
+		} else if outcome.Kind == model.KindCancelled && ctx.Err() != nil {
+			errText = ctx.Err().Error()
+		}
+		if obsErr := binding.Flow.ModelObserve(context.WithoutCancel(ctx), plugin.ModelObservation{
+			Address:       inv.Address,
+			AgentID:       inv.Address.AgentID,
+			InvocationID:  inv.InvocationID,
+			EpisodeID:     episodeOfReady(inv.Ready),
+			DecisionID:    decisionID,
+			AttemptID:     event.AttemptID("attempt-" + string(decisionID)),
+			Model:         modelName,
+			ModelVersion:  servedModel,
+			PromptVersion: outView.PromptVersion,
+			Response:      observedResp,
+			Usage:         outcome.Usage,
+			Terminal:      outcome.Kind.String(),
+			Error:         errText,
+			Responses:     responsesCount,
+			Latency:       time.Since(started),
+			Timestamp:     time.Now().UTC(),
+		}); obsErr != nil {
+			l.noteRecordingLoss("model-observer", string(decisionID), obsErr)
+		}
+	}
 	stopProduction()
 	consumerDebug("tagent: consumer decision invocation=%s decision=%s terminal=%s calls=%d closing=%t",
 		inv.InvocationID, decisionID, outcome.Kind, len(callsOf(outcome)), round.final)
@@ -1905,8 +2026,8 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 	var notice []model.Message
 	whole := false
 	if fuse := ruling.fuseOver(len(calls)); fuse != "" {
-		batch := parkedBatchOf(decision, calls, ruling, fuse)
-		outcome, by := l.awaitBatch(ctx, batch)
+		batch := parkedBatchOf(inv.Address, decision, calls, ruling, fuse)
+		outcome, by := l.awaitBatch(ctx, inv.Address, batch)
 		consumerDebug("tagent: consumer tool fuse invocation=%s decision=%s fuse=%s calls=%d cap=%d ruling=%s approval=%s",
 			inv.InvocationID, decision.DecisionID, fuse, len(calls), ruling.cap, outcome, batch.id)
 		if outcome != batchApproved {
@@ -1936,6 +2057,9 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 		if flow != nil {
 			payload, verdict, hookErr = flow.Call(ctx, payload)
 		}
+		if hookErr == nil && verdict.Kind == plugin.VerdictHold {
+			payload, verdict = l.resolveHoldVerdict(ctx, inv.Address, call, payload, verdict)
+		}
 		if hookErr != nil || !verdict.IsAllow() {
 			text := blockedCallText(verdict, hookErr)
 			if err := l.commitBlockedCall(ctx, inv, decision, call, payload, verdict, hookErr, text); err != nil {
@@ -1943,6 +2067,11 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 			}
 			receipts = append(receipts, paired(call.ID, call.Function.Name, text))
 			continue
+		}
+		if payload.Meta["governance.audit"] == "true" {
+			if err := l.commitAuditCall(ctx, inv, decision, call, payload); err != nil {
+				return nil, nil, err
+			}
 		}
 		name := payload.ToolName
 		if name == "" {
@@ -1989,7 +2118,7 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 			receipts = append(receipts, paired(call.ID, name, "tagent: the call is parked awaiting approval"))
 		default:
 			text := answerText(callErr, answer)
-			if err := l.commitToolResult(ctx, inv, decision, call.ID, name, text, callErr); err != nil {
+			if err := l.commitToolResult(ctx, inv, decision, call.ID, name, text, callErr, verdictLevelOf(payload.Meta, verdict.Meta)); err != nil {
 				return nil, nil, err
 			}
 			if name == "skill_load" && callErr == nil {
@@ -2047,14 +2176,31 @@ func (l *Loop) commitBlockedCall(ctx context.Context, inv Invocation, decision D
 	if kind == "" {
 		kind = plugin.VerdictDeny
 	}
+	subtype := "denial"
+	if kind == plugin.VerdictHold {
+		subtype = "approval"
+	}
+	toolName := payload.ToolName
+	if toolName == "" {
+		toolName = call.Function.Name
+	}
+	level := verdictLevelOf(payload.Meta, verdict.Meta)
 	meta := map[string]string{
 		event.MetaKeyEventSummary: text,
+		"subtype":                 subtype,
+		"tool":                    toolName,
+		"rule_id":                 verdict.Rule,
+		"reason":                  verdict.Reason,
 		"governance.verdict":      string(kind),
 		"governance.reason":       verdict.Reason,
 		"governance.rule":         verdict.Rule,
 		"governance.ref":          verdict.Ref,
-		"governance.tool":         payload.ToolName,
+		"governance.tool":         toolName,
 		"governance.call_id":      call.ID,
+	}
+	if level != "" {
+		meta["level"] = level
+		meta["governance.level"] = level
 	}
 	if hookErr != nil {
 		meta["governance.error"] = hookErr.Error()
@@ -2067,7 +2213,7 @@ func (l *Loop) commitBlockedCall(ctx context.Context, inv Invocation, decision D
 		Message: model.Message{
 			Role:     model.RoleTool,
 			ToolID:   call.ID,
-			ToolName: payload.ToolName,
+			ToolName: toolName,
 			Content:  text,
 		},
 		Meta:         meta,
@@ -2083,12 +2229,317 @@ func (l *Loop) commitBlockedCall(ctx context.Context, inv Invocation, decision D
 	return err
 }
 
+// commitAuditCall records one allowed call that requested governance auditing.
+func (l *Loop) commitAuditCall(ctx context.Context, inv Invocation, decision Decision, call model.ToolCall, payload plugin.CallPayload) error {
+	toolName := payload.ToolName
+	if toolName == "" {
+		toolName = call.Function.Name
+	}
+	level := verdictLevelOf(payload.Meta, nil)
+	rule := payload.Meta["governance.rule"]
+	reason := payload.Meta["governance.reason"]
+	meta := map[string]string{
+		event.MetaKeyEventSummary: "governance audit: " + toolName,
+		"subtype":                 "audit",
+		"tool":                    toolName,
+		"rule_id":                 rule,
+		"reason":                  reason,
+		"governance.verdict":      string(plugin.VerdictAllow),
+		"governance.tool":         toolName,
+		"governance.rule":         rule,
+		"governance.reason":       reason,
+		"governance.call_id":      call.ID,
+	}
+	if level != "" {
+		meta["level"] = level
+		meta["governance.level"] = level
+	}
+	key := event.EventID(fmt.Sprintf("governance-audit-%s-%s-%s", inv.InvocationID, decision.DecisionID, call.ID))
+	evt := event.Event{
+		Key:          key,
+		Type:         event.TypeGovernance,
+		Timestamp:    time.Now(),
+		Message:      model.Message{Role: model.RoleTool, ToolID: call.ID, ToolName: toolName, Content: meta[event.MetaKeyEventSummary]},
+		Meta:         meta,
+		Owner:        inv.Address,
+		Source:       inv.Address,
+		Target:       inv.Address,
+		InvocationID: inv.InvocationID,
+		InstanceID:   l.instance,
+		DecisionID:   decision.DecisionID,
+		CallID:       call.ID,
+	}
+	_, err := l.commitFactKey(ctx, inv.Address.AgentID, evt)
+	return err
+}
+
+func (l *Loop) resolveHoldVerdict(ctx context.Context, addr event.Address, call model.ToolCall, payload plugin.CallPayload, verdict plugin.Verdict) (plugin.CallPayload, plugin.Verdict) {
+	book := l.bookOf()
+	if book == nil {
+		reason := verdict.Reason
+		if reason == "" {
+			reason = "call held for approval without an approval book wired"
+		}
+		rule := verdict.Rule
+		if rule == "" {
+			rule = "approval.unwired"
+		}
+		return payload, withVerdictMeta(plugin.Deny(reason, rule), verdict.Meta)
+	}
+	name := payload.ToolName
+	if name == "" {
+		name = call.Function.Name
+	}
+	risk := verdictLevelOf(payload.Meta, verdict.Meta)
+	req, err := book.ResolveHold(ctx, addr, name, payload.Arguments, risk, verdict.Rule, verdict.Reason, verdict.Ref)
+	if err != nil {
+		return payload, withVerdictMeta(plugin.Deny(err.Error(), "approval.error"), verdict.Meta)
+	}
+	if req == nil {
+		return payload, withVerdictMeta(plugin.Deny("approval book returned no request", "approval.error"), verdict.Meta)
+	}
+	switch req.Status {
+	case approval.ApprovalApproved:
+		meta := make(map[string]string, len(payload.Meta)+1)
+		for k, v := range payload.Meta {
+			meta[k] = v
+		}
+		meta["approval.id"] = req.ID
+		payload.Meta = meta
+		return payload, plugin.Allow()
+	case approval.ApprovalDenied:
+		reason := req.Reason
+		if reason == "" {
+			reason = verdict.Reason
+		}
+		rule := req.RuleID
+		if rule == "" {
+			rule = verdict.Rule
+		}
+		return payload, withVerdictMeta(plugin.Deny(reason, rule), verdict.Meta)
+	case approval.ApprovalExpired:
+		return payload, withVerdictMeta(plugin.Deny("approval request expired", "approval.expired"), verdict.Meta)
+	case approval.ApprovalPending:
+		reason := verdict.Reason
+		if reason == "" {
+			reason = req.Reason
+		}
+		rule := verdict.Rule
+		if rule == "" {
+			rule = req.RuleID
+		}
+		return payload, withVerdictMeta(plugin.Hold(reason, rule, req.ID), verdict.Meta)
+	default:
+		return payload, withVerdictMeta(plugin.Deny("approval request carries no known status", "approval.error"), verdict.Meta)
+	}
+}
+
+func verdictLevelOf(payloadMeta, verdictMeta map[string]string) string {
+	if level := payloadMeta["governance.level"]; level != "" {
+		return level
+	}
+	return verdictMeta["governance.level"]
+}
+
+func withVerdictMeta(verdict plugin.Verdict, meta map[string]string) plugin.Verdict {
+	if len(meta) == 0 {
+		return verdict
+	}
+	copied := make(map[string]string, len(meta))
+	for k, v := range meta {
+		copied[k] = v
+	}
+	verdict.Meta = copied
+	return verdict
+}
+
+func (l *Loop) resolveRequestHold(ctx context.Context, inv Invocation, payload plugin.RequestPayload, verdict plugin.Verdict) plugin.Verdict {
+	book := l.bookOf()
+	if book == nil {
+		reason := verdict.Reason
+		if reason == "" {
+			reason = "request held for approval without an approval book wired"
+		}
+		rule := verdict.Rule
+		if rule == "" {
+			rule = "approval.unwired"
+		}
+		return withVerdictMeta(plugin.Deny(reason, rule), verdict.Meta)
+	}
+	lastUser := ""
+	for i := len(payload.Messages) - 1; i >= 0; i-- {
+		if payload.Messages[i].Role == model.RoleUser {
+			lastUser = payload.Messages[i].Content
+			break
+		}
+	}
+	rawReq, err := json.Marshal(struct {
+		Model         string   `json:"model"`
+		LastUser      string   `json:"last_user,omitempty"`
+		DynamicSystem []string `json:"dynamic_system,omitempty"`
+		Tools         []string `json:"tools,omitempty"`
+	}{
+		Model:         payload.Model,
+		LastUser:      lastUser,
+		DynamicSystem: payload.DynamicSystem,
+		Tools:         payload.Tools,
+	})
+	if err != nil {
+		return withVerdictMeta(plugin.Deny(err.Error(), "approval.error"), verdict.Meta)
+	}
+	req, resolveErr := book.ResolveHold(ctx, inv.Address, "model.request", rawReq, verdict.Meta["governance.level"], verdict.Rule, verdict.Reason, verdict.Ref)
+	if resolveErr != nil {
+		return withVerdictMeta(plugin.Deny(resolveErr.Error(), "approval.error"), verdict.Meta)
+	}
+	if req == nil {
+		return withVerdictMeta(plugin.Deny("approval book returned no request", "approval.error"), verdict.Meta)
+	}
+	switch req.Status {
+	case approval.ApprovalApproved:
+		return plugin.Allow()
+	case approval.ApprovalPending:
+		reason := verdict.Reason
+		if reason == "" {
+			reason = req.Reason
+		}
+		rule := verdict.Rule
+		if rule == "" {
+			rule = req.RuleID
+		}
+		return withVerdictMeta(plugin.Hold(reason, rule, req.ID), verdict.Meta)
+	case approval.ApprovalDenied:
+		reason := req.Reason
+		if reason == "" {
+			reason = verdict.Reason
+		}
+		rule := req.RuleID
+		if rule == "" {
+			rule = verdict.Rule
+		}
+		return withVerdictMeta(plugin.Deny(reason, rule), verdict.Meta)
+	case approval.ApprovalExpired:
+		return withVerdictMeta(plugin.Deny("approval request expired", "approval.expired"), verdict.Meta)
+	default:
+		return withVerdictMeta(plugin.Deny("approval request carries no known status", "approval.error"), verdict.Meta)
+	}
+}
+
+func (l *Loop) commitBlockedRequest(ctx context.Context, inv Invocation, decisionID event.DecisionID, verdict plugin.Verdict) error {
+	kind := verdict.Kind
+	if kind == "" {
+		kind = plugin.VerdictDeny
+	}
+	subtype := "denial"
+	if kind == plugin.VerdictHold {
+		subtype = "approval"
+	}
+	level := verdictLevelOf(nil, verdict.Meta)
+	meta := map[string]string{
+		event.MetaKeyEventSummary: verdict.String(),
+		"subtype":                 subtype,
+		"tool":                    "model.request",
+		"rule_id":                 verdict.Rule,
+		"reason":                  verdict.Reason,
+		"governance.verdict":      string(kind),
+		"governance.reason":       verdict.Reason,
+		"governance.rule":         verdict.Rule,
+		"governance.ref":          verdict.Ref,
+		"governance.tool":         "model.request",
+	}
+	if level != "" {
+		meta["level"] = level
+		meta["governance.level"] = level
+	}
+	evt := event.Event{
+		Key:          event.EventID(fmt.Sprintf("governance-req-%s-%s", inv.InvocationID, decisionID)),
+		Type:         event.TypeGovernance,
+		Timestamp:    time.Now(),
+		Message:      model.Message{Role: model.RoleSystem, Content: verdict.String()},
+		Meta:         meta,
+		Owner:        inv.Address,
+		Source:       inv.Address,
+		Target:       inv.Address,
+		InvocationID: inv.InvocationID,
+		InstanceID:   l.instance,
+		DecisionID:   decisionID,
+	}
+	_, err := l.commitFactKey(ctx, inv.Address.AgentID, evt)
+	return err
+}
+
+func observeModelStream(ctx context.Context, stream <-chan *model.Response) (<-chan *model.Response, func() (int, string, model.Response)) {
+	out := make(chan *model.Response)
+	var mu sync.Mutex
+	var count int
+	var servedModel string
+	var lastResp model.Response
+	var hasResp bool
+	reducer := model.NewReducer(nil)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(out)
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case resp, ok := <-stream:
+				if !ok {
+					return
+				}
+				if resp != nil {
+					mu.Lock()
+					count++
+					if resp.Model != "" {
+						servedModel = resp.Model
+					}
+					lastResp = *resp
+					hasResp = true
+					reducer.Observe(resp)
+					mu.Unlock()
+				}
+				select {
+				case out <- resp:
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	stop := func() (int, string, model.Response) {
+		close(done)
+		wg.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if !hasResp {
+			return count, servedModel, model.Response{}
+		}
+		if reduced := reducer.Outcome(); reduced.Body != nil {
+			return count, servedModel, *reduced.Body
+		}
+		return count, servedModel, lastResp
+	}
+	return out, stop
+}
+
 // commitToolResult lands the result fact of one executed raw tool call through
 // the kernel commit face. The fact carries the paired tool message byte for
 // byte, so a replay and a PostHook read the same result.
-func (l *Loop) commitToolResult(ctx context.Context, inv Invocation, decision Decision, callID, toolName, content string, callErr error) error {
+func (l *Loop) commitToolResult(ctx context.Context, inv Invocation, decision Decision, callID, toolName, content string, callErr error, level string) error {
 	key := event.EventID(fmt.Sprintf("tool-result-%s-%s", decision.DecisionID, callID))
-	meta := map[string]string{event.MetaKeyEventSummary: content}
+	meta := map[string]string{
+		event.MetaKeyEventSummary: content,
+		"tool":                    toolName,
+	}
+	if level != "" {
+		meta["governance.level"] = level
+	}
 	if callErr != nil {
 		meta["tool_error"] = callErr.Error()
 	}

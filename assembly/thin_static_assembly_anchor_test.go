@@ -193,10 +193,6 @@ agents:
     model: thin-worker
     context_window: 32000
     skill_dirs: [%q]
-    plugins:
-      - name: compress
-        with:
-          context_window: 32000
     tools:
       - { kind: tool, id: skill_load }
 `, root, apiURL+"/v1", storageRoot, filepath.Join(root, "skills"))

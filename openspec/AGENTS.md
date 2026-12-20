@@ -2,7 +2,7 @@
 
 自 [ADR-0008](../docs/adr/0008-static-assembly-and-uniform-contracts.md) 起，本仓库不再维护 `openspec/specs/` 长期主规格副本，架构与行为真源统一为：
 
-- 架构裁决：`docs/adr/0001..0008.md` 与 `docs/ARCHITECTURE.md`
+- 架构裁决：`docs/adr/0001..0009.md` 与 `docs/ARCHITECTURE.md`
 - 机械守卫与契约注册表：`golden/runtime/*.json` 与 `scripts/lint.sh`
 - 行为测试：各包单测与 `tests/integration/...`
 

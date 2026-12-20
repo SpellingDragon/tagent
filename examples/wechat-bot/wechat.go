@@ -1,6 +1,6 @@
 // wechat.go 是微信宿主的适配文件：SDK 生命周期、收发、路由、去重、send 端口、审批与启动通知
 // 都是微信协议语义的一部分。装配（声明→agents→models→工具面→storage→meditation→注入面）
-// 一律走 assembly.Boot；应用侧只填 Boot 留出的两个端口：出站消息面与审批面。
+// 一律走 assembly.Boot；应用侧向 Boot 提供出站消息端口，审批账本由 approval 插件挂载并经 host.Approvals() 绑定。
 package main
 
 import (
@@ -101,11 +101,8 @@ type WechatAppConfig struct {
 	WorkspaceDir    string `yaml:"workspace_dir" json:"workspace_dir"`
 	// OpsSession declares the chat identity the two startup notices are delivered
 	// to; empty means this host's own ops session (see opsSessionAddress).
-	OpsSession         string   `yaml:"ops_session" json:"ops_session,omitempty"`
-	Approvers          []string `yaml:"approvers" json:"approvers,omitempty"`
-	ApprovalEnabled    bool     `yaml:"approval_enabled" json:"approval_enabled,omitempty"`
-	ApprovalDir        string   `yaml:"approval_dir" json:"approval_dir,omitempty"`
-	ApprovalTTLMinutes int      `yaml:"approval_ttl_minutes" json:"approval_ttl_minutes,omitempty"`
+	OpsSession string   `yaml:"ops_session" json:"ops_session,omitempty"`
+	Approvers  []string `yaml:"approvers" json:"approvers,omitempty"`
 }
 
 // EnsureDirs creates the directories the channel and the workspace need.
@@ -126,22 +123,27 @@ func (c *WechatAppConfig) EnsureDirs() error {
 }
 
 // wechatConfig is the application-side view of the one configuration source: the
-// entry agent, the approval section derived from the wechat section and the
-// WeChat section. Everything else is read by assembly.Boot, which refuses an
-// unknown key before anything starts.
+// entry agent and the WeChat section. Everything else (including plugins such
+// as approval) is read by assembly.Boot, which refuses an unknown key before
+// anything starts.
 type wechatConfig struct {
-	Entry      string          `yaml:"entry"`
-	Governance governanceEntry `yaml:"-"`
-	App        struct {
+	Entry string `yaml:"entry"`
+	App   struct {
 		Wechat WechatAppConfig `yaml:"wechat"`
 	} `yaml:"app"`
 }
 
 // loadWechatConfig reads the sections this application owns. The whole document
 // is decoded by Boot; here only the WeChat section is read strictly, so a
-// misspelt channel key refuses the startup instead of running on a default.
+// misspelt channel key or a retired dual-track approval key refuses the startup
+// instead of running on a default.
 func loadWechatConfig(path string) (wechatConfig, error) {
-	raw, err := os.ReadFile(path)
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return wechatConfig{}, fmt.Errorf("wechat-bot: resolve %s: %w", path, err)
+	}
+	baseDir := filepath.Dir(absPath)
+	raw, err := os.ReadFile(absPath)
 	if err != nil {
 		return wechatConfig{}, fmt.Errorf("wechat-bot: read %s: %w", path, err)
 	}
@@ -160,11 +162,6 @@ func loadWechatConfig(path string) (wechatConfig, error) {
 		}
 		cfg.App.Wechat = section
 	}
-	cfg.Governance = governanceEntry{
-		Enabled:            cfg.App.Wechat.ApprovalEnabled,
-		Dir:                cfg.App.Wechat.ApprovalDir,
-		ApprovalTTLMinutes: cfg.App.Wechat.ApprovalTTLMinutes,
-	}
 	if cfg.App.Wechat.ConfigDir == "" {
 		cfg.App.Wechat.ConfigDir = ".wechat-config"
 	}
@@ -174,10 +171,23 @@ func loadWechatConfig(path string) (wechatConfig, error) {
 	if cfg.App.Wechat.ContextTokenDir == "" {
 		cfg.App.Wechat.ContextTokenDir = ".wechat-context-tokens"
 	}
+	cfg.App.Wechat.ConfigDir = anchorConfigPath(baseDir, cfg.App.Wechat.ConfigDir)
+	cfg.App.Wechat.TokenFile = anchorConfigPath(baseDir, cfg.App.Wechat.TokenFile)
+	cfg.App.Wechat.ContextTokenDir = anchorConfigPath(baseDir, cfg.App.Wechat.ContextTokenDir)
 	if workspace := os.Getenv("TAGENT_WECHAT_WORKSPACE_DIR"); workspace != "" {
 		cfg.App.Wechat.WorkspaceDir = workspace
+	} else {
+		cfg.App.Wechat.WorkspaceDir = anchorConfigPath(baseDir, cfg.App.Wechat.WorkspaceDir)
 	}
 	return cfg, nil
+}
+
+// anchorConfigPath resolves a non-empty relative path against the config file directory.
+func anchorConfigPath(baseDir, target string) string {
+	if target == "" || filepath.IsAbs(target) {
+		return target
+	}
+	return filepath.Join(baseDir, target)
 }
 
 // strictWechatSection decodes the application section with unknown keys refused.
@@ -219,12 +229,13 @@ func dieIf(err error, what string) {
 // runtime itself (models, tools, storage, meditation, injection face) belongs to
 // assembly.Host.
 type hostRuntime struct {
-	invoke invokeFunc
-	router *SessionRouter
-	inbox  *internalInbox
-	sender *hostSender
-	seen   *SeenStore
-	gates  sync.Map
+	invoke  invokeFunc
+	router  *SessionRouter
+	inbox   *internalInbox
+	sender  *hostSender
+	seen    *SeenStore
+	gateway *approvalGateway
+	gates   sync.Map
 }
 
 // invokeFunc drives one admitted delivery through the assembled host and reports
@@ -304,6 +315,8 @@ func (h *hostRuntime) drive(ctx context.Context, addr event.Address, source stri
 		h.inbox.Release(input.ids)
 		return errors.New("wechat-bot: the host runtime is not bound")
 	}
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	go h.gateway.StartNotifier(watchCtx)
 	failed, err := h.invoke(ctx, assembly.InvokeRequest{
 		InvocationID:  h.router.NextInvocation(addr),
 		Address:       addr,
@@ -311,11 +324,14 @@ func (h *hostRuntime) drive(ctx context.Context, addr event.Address, source stri
 		Input:         input.msgs,
 		InputMeta:     input.meta(),
 	})
+	watchCancel()
 	if err != nil {
 		h.inbox.Release(input.ids)
+		_ = h.gateway.NotifyPending(ctx)
 		return err
 	}
 	h.inbox.Confirm(input.ids)
+	_ = h.gateway.NotifyPending(ctx)
 	if failed {
 		log.Debugf("[host] the turn of %s ended failed; the failure notice is delivered by the host", addr.SessionID)
 	}
@@ -824,7 +840,7 @@ type sendRequest struct {
 	content       string
 }
 
-// hostSender 承载宿主唯一的出网发送通路：Boot 的回合交付与 send 工具都汇合于 Send，
+// hostSender 承载宿主唯一的出网发送通路：Boot 的回合交付汇合于 Send，
 // typing 清理、长文分片、附件投递、失败回执一条不漏。
 type hostSender struct {
 	bot          wechatOutbound
@@ -1281,6 +1297,7 @@ func newWechatBot(cfg WechatAppConfig) *wechat.Bot {
 		wechat.WithLogger(logger),
 		wechat.WithCursorStore(cursorStore),
 		wechat.WithTokenFile(cfg.TokenFile),
+		wechat.WithContextTokenDir(cfg.ContextTokenDir),
 	)
 }
 
@@ -1397,39 +1414,44 @@ type wechatApp struct {
 	typing  *sync.Map
 }
 
-// newWechatApp prepares the application side before Boot: the channel instance,
-// the outbound port, the session router and the dedup store.
+// newWechatApp prepares the in-memory application wiring before Boot so a
+// rejected Boot creates no channel directories on disk.
 func newWechatApp(cfg wechatConfig, gateway *approvalGateway) (*wechatApp, error) {
-	if err := cfg.App.Wechat.EnsureDirs(); err != nil {
-		return nil, err
-	}
 	router, err := NewSessionRouter(event.AgentID(cfg.Entry), sessionPrefixOf(cfg.Entry))
 	if err != nil {
 		return nil, err
 	}
-	inbox, err := newInternalInbox(filepath.Join(cfg.App.Wechat.ConfigDir, noticeInboxDir))
-	if err != nil {
-		return nil, err
-	}
-	app := &wechatApp{cfg: cfg, bot: newWechatBot(cfg.App.Wechat), gateway: gateway}
+	app := &wechatApp{cfg: cfg, gateway: gateway}
 	app.host = &hostRuntime{
-		router: router,
-		inbox:  inbox,
-		sender: &hostSender{router: router, typingActive: &sync.Map{}, inj: inbox, workspaceDir: cfg.App.Wechat.WorkspaceDir},
-		seen:   NewSeenStore(cfg.App.Wechat.ConfigDir, slog.Default()),
+		router:  router,
+		gateway: gateway,
+		sender:  &hostSender{router: router, typingActive: &sync.Map{}, workspaceDir: cfg.App.Wechat.WorkspaceDir},
 	}
 	return app, nil
 }
 
-// options reports the ports this application fills on the host.
+// prepare creates channel directories and opens durable stores after Boot succeeds.
+func (a *wechatApp) prepare() error {
+	if err := a.cfg.App.Wechat.EnsureDirs(); err != nil {
+		return err
+	}
+	inbox, err := newInternalInbox(filepath.Join(a.cfg.App.Wechat.ConfigDir, noticeInboxDir))
+	if err != nil {
+		return err
+	}
+	seen := NewSeenStore(a.cfg.App.Wechat.ConfigDir, slog.Default())
+	a.host.inbox = inbox
+	a.host.sender.inj = inbox
+	a.host.seen = seen
+	return nil
+}
+
+// options reports the ports this application fills on the host. The approval
+// book itself is owned by assembly.Boot when tagent.yaml mounts the approval plugin.
 func (a *wechatApp) options() []assembly.HostOption {
-	options := []assembly.HostOption{
+	return []assembly.HostOption{
 		assembly.WithSender(a.host.sender),
 	}
-	if a.gateway != nil {
-		options = append(options, assembly.WithApprovals(a.gateway.Manager()))
-	}
-	return options
 }
 
 // noticeWiring reports the fixed target and the scene face of the two startup
@@ -1448,6 +1470,9 @@ func (a *wechatApp) noticeWiring(host *assembly.Host) (noticeOps, tailQuerier) {
 // logs in, the one outbound path and the inbound hooks are bound, and the
 // one-shot startup notices wait beside them.
 func (a *wechatApp) bindWechat(ctx context.Context, host *assembly.Host) error {
+	if a.bot == nil {
+		a.bot = newWechatBot(a.cfg.App.Wechat)
+	}
 	a.host.invoke = func(ctx context.Context, req assembly.InvokeRequest) (bool, error) {
 		turn, err := host.Invoke(ctx, req)
 		if err != nil {
@@ -1455,10 +1480,13 @@ func (a *wechatApp) bindWechat(ctx context.Context, host *assembly.Host) error {
 		}
 		return turn.Terminal == tagentmodel.KindFailed, nil
 	}
+	a.gateway.BindManager(host.Approvals())
 	a.gateway.SetSender(a.bot)
 	if err := login(ctx, a.bot); err != nil {
 		return err
 	}
+	_ = a.gateway.NotifyPending(ctx)
+	go a.gateway.StartNotifier(ctx)
 	a.typing = bindChannel(a.host, a.bot, a.cfg.App.Wechat)
 	registerHandlers(a.host, a.bot, a.gateway, a.cfg.App.Wechat, a.typing)
 	ops, scene := a.noticeWiring(host)

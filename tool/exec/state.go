@@ -26,13 +26,6 @@ type Owner struct {
 	TaskID event.TaskID
 }
 
-// complete reports whether the owner names a deliverable range: an incomplete
-// address or an empty task names no consumer, so the event is still observed
-// but no follow-up turn is driven from it.
-func (o Owner) complete() bool {
-	return o.Address.IsComplete() && o.TaskID != ""
-}
-
 // OwnerResolver reports the responsibility range one execution call belongs to
 // at the moment the call runs. A call beside no resolvable frame answers false
 // and is tracked without an owner.

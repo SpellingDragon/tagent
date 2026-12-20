@@ -59,9 +59,7 @@ func TestAcceptanceScenarioContractAndStaticUniformTurn(t *testing.T) {
 		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"plugins:\n" +
 		"  - delivery\n" +
-		"  - name: compress\n" +
-		"    with:\n" +
-		"      context_window: 32000\n" +
+		"  - compress\n" +
 		"  - approval\n" +
 		"  - name: governance\n" +
 		"    with:\n" +
@@ -74,6 +72,7 @@ func TestAcceptanceScenarioContractAndStaticUniformTurn(t *testing.T) {
 		"      output_dir: " + filepath.Join(root, "rl") + "\n" +
 		"agents:\n" +
 		"  user:\n" +
+		"    context_window: 32000\n" +
 		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
 	path := filepath.Join(root, "tagent.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
@@ -101,7 +100,7 @@ func TestAcceptanceScenarioContractAndStaticUniformTurn(t *testing.T) {
 	if len(sender.sent) == 0 || !strings.Contains(sender.sent[0], "acceptance-ok") {
 		t.Fatalf("delivered = %+v, want acceptance-ok", sender.sent)
 	}
-	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}}, assembly.DiagnosticSwitches{Training: true, Telemetry: true})
+	report, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}})
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}

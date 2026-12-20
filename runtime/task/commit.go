@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sort"
 	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -75,11 +74,11 @@ const (
 // registry takes this port at the transition and submits the status change and
 // its pending notifications as one record.
 //
-// The redline list (4 rules):
-// MUST store the status change and its pending notifications as one self-contained record, at the transition.
-// MUST answer committed, known-not-committed and uncertain as three separate values.
-// MUST NOT make a status or a notification visible before its record is committed.
-// MUST NOT repeat a side effect of an uncertain commit before that commit is reconciled.
+// Contract rules (4 items):
+// Stores the status change and its pending notifications as one self-contained record, at the transition.
+// Reports committed, known-not-committed and uncertain as three separate values.
+// Exposes a status or notification only after its record is committed.
+// Reconciles an uncertain commit before repeating any side effect of it.
 type Commit interface {
 	// Commit stores one record and reports the commit outcome. A committed
 	// record may be made visible; an uncertain record is reconciled before any
@@ -236,29 +235,4 @@ func (m *MemoryCommit) Revision(taskID event.TaskID) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.revisions[taskID]
-}
-
-// Outbox returns the notifications one task still owes delivery, each paired
-// with its delivery-layer state. A commit never moves a delivery state, so an
-// idempotent repeat of a committed record leaves its notifications owed.
-func (m *MemoryCommit) Outbox(taskID event.TaskID) []OutboxNotice {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var owed []OutboxNotice
-	for key, entry := range m.owed {
-		if key.task == taskID {
-			owed = append(owed, entry)
-		}
-	}
-	sort.Slice(owed, func(i, j int) bool {
-		left, right := owed[i].Notice.Notice, owed[j].Notice.Notice
-		if left.Round != right.Round {
-			return left.Round < right.Round
-		}
-		if left.Kind != right.Kind {
-			return left.Kind < right.Kind
-		}
-		return left.Seq < right.Seq
-	})
-	return owed
 }

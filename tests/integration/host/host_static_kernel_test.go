@@ -121,7 +121,7 @@ func TestHostStaticKernelBootInvokePersistAndClose(t *testing.T) {
 	if len(active) != 1 || active[0] != addr {
 		t.Fatalf("ActiveSessions = %+v, want [%+v]", active, addr)
 	}
-	diag, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}}, assembly.DiagnosticSwitches{})
+	diag, err := host.Run().Diagnostics(ctx, query.ListFilter{Scope: query.AuthorizationScope{Agents: []event.AgentID{"user"}, Sessions: []event.Address{addr}}})
 	if err != nil {
 		t.Fatalf("Diagnostics failed: %v", err)
 	}
@@ -231,9 +231,9 @@ func TestHostBootsParameterizedModulesAndStoresDurably(t *testing.T) {
 	defer cancel()
 	provider := newScriptedProvider(t)
 	root := t.TempDir()
-	extra := "plugins:\n" +
-		"  - name: compress\n" +
-		"    with: { context_window: 32000 }\n" +
+	extra := "    context_window: 32000\n" +
+		"plugins:\n" +
+		"  - compress\n" +
 		"  - name: approval\n" +
 		"    with: { ttl: 5m }\n" +
 		"  - name: governance\n" +

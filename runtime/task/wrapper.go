@@ -112,12 +112,6 @@ func WithMailbox(sink NoticeSink) WrapOption {
 	return func(w *Wrapper) { w.mailbox = sink }
 }
 
-// WithApprover attaches the approval decision a wrapped call is admitted under. A
-// wrapper with no approver admits every call for execution.
-func WithApprover(approve Approver) WrapOption {
-	return func(w *Wrapper) { w.approve = approve }
-}
-
 // Wrapper is the registration wrapper of one native tool: it admits each call
 // through the task manager and answers that call with its single receipt, while
 // the tool's own outcome returns later as an independent notification. It

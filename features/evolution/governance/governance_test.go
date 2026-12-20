@@ -32,8 +32,8 @@ func TestGovernanceRiskRulesDecodeAndGrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build risk rules = %v", err)
 	}
-	if len(bundle.CallHooks) != 1 || len(bundle.Consumers) != 1 || len(bundle.FactObservers) != 1 {
-		t.Fatalf("bundle = %+v, want one call hook, consumer and fact observer", bundle)
+	if len(bundle.CallHooks) != 1 || len(bundle.Consumers) != 1 || len(bundle.FactObservers) != 0 {
+		t.Fatalf("bundle = %+v, want one call hook, one consumer and zero fact observers", bundle)
 	}
 
 	params, err := decodeParams(map[string]any{
@@ -100,33 +100,67 @@ func TestGovernanceCallHookRulesBudgetAndAudit(t *testing.T) {
 	if err != nil || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "governance.risk_rule" || !verdict.IsBlocking() {
 		t.Fatalf("critical call verdict = (%+v, %v), want deny", verdict, err)
 	}
+	consumer := bundle.Consumers[0].(*Consumer)
 	_, verdict, err = hook(ctx, plugin.CallPayload{Address: addr, ToolName: "send", CallID: "call-2"})
 	if err != nil || !verdict.IsAllow() {
 		t.Fatalf("first high call verdict = (%+v, %v), want allow with audit", verdict, err)
+	}
+	if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+		ID:        "act-2",
+		Timestamp: now,
+		Type:      event.TypeActionCommand,
+		Meta:      map[string]string{"tool": "send", "governance.level": string(RiskHigh)},
+	}); err != nil {
+		t.Fatalf("consumer.Apply(act-2) = %v", err)
 	}
 	_, verdict, err = hook(ctx, plugin.CallPayload{Address: addr, ToolName: "send", CallID: "call-3"})
 	if err != nil || verdict.Kind != plugin.VerdictDeny || !verdict.IsBlocking() {
 		t.Fatalf("second high call verdict = (%+v, %v), want budget deny", verdict, err)
 	}
-	heldPayload, verdict, err := hook(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4"})
-	if err != nil || !verdict.IsAllow() {
-		t.Fatalf("hold rule single hook verdict = (%+v, %v), want allow delegating ticket minting", verdict, err)
+	_, verdict, err = hook(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4-exhausted"})
+	if err != nil || verdict.Kind != plugin.VerdictDeny || verdict.Reason != budgetGateReason {
+		t.Fatalf("hold rule after budget exhaustion = (%+v, %v), want budget deny", verdict, err)
 	}
-	if heldPayload.Meta[plugin.MetaHoldRequested] != "true" ||
-		heldPayload.Meta[plugin.MetaHoldReason] != "needs human" ||
-		heldPayload.Meta[plugin.MetaHoldRule] != "governance.risk_rule" ||
-		heldPayload.Meta[plugin.MetaHoldRisk] != string(RiskHigh) {
-		t.Fatalf("hold rule delegated meta = %+v, want all four MetaHold keys", heldPayload.Meta)
+	unspentBundle, err := module.Build(ctx, plugin.ModuleEnv{AgentID: "worker"}, map[string]any{
+		"risk_rules": []any{
+			map[string]any{"tool": "hold_tool", "level": "high", "action": "hold", "reason": "needs human"},
+		},
+		"budget": map[string]any{"max_high_risk": 1, "window": "1h", "bucket_count": 4},
+	})
+	if err != nil {
+		t.Fatalf("Build unspent = %v", err)
 	}
-	flowWithoutApprover, err := plugin.NewFlow(bundle)
+	unspentHook := unspentBundle.CallHooks[0]
+	heldPayload, verdict, err := unspentHook(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4"})
+	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Rule != "governance.risk_rule" || verdict.Reason != "needs human" {
+		t.Fatalf("hold rule single hook verdict = (%+v, %v), want native hold verdict", verdict, err)
+	}
+	if heldPayload.Meta["governance.level"] != string(RiskHigh) || verdict.Meta["governance.level"] != string(RiskHigh) {
+		t.Fatalf("hold rule level meta = (payload=%+v verdict=%+v), want high", heldPayload.Meta, verdict.Meta)
+	}
+	flow, err := plugin.NewFlow(bundle)
+	if err != nil {
+		t.Fatalf("NewFlow(bundle) = %v", err)
+	}
+	unspentFlow, err := plugin.NewFlow(unspentBundle)
 	if err != nil {
 		t.Fatalf("NewFlow(governance) = %v", err)
 	}
-	_, unwiredVerdict, err := flowWithoutApprover.Call(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4-unwired"})
-	if err != nil || unwiredVerdict.Kind != plugin.VerdictDeny || !unwiredVerdict.IsBlocking() || unwiredVerdict.Rule != "governance.risk_rule" || unwiredVerdict.Reason != "needs human" {
-		t.Fatalf("flow without approver verdict = (%+v, %v), want fail-closed deny", unwiredVerdict, err)
+	_, flowHoldVerdict, err := unspentFlow.Call(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4-flow"})
+	if err != nil || flowHoldVerdict.Kind != plugin.VerdictHold || flowHoldVerdict.Rule != "governance.risk_rule" || flowHoldVerdict.Reason != "needs human" {
+		t.Fatalf("flow verdict = (%+v, %v), want native hold verdict", flowHoldVerdict, err)
 	}
-	diagMap, err := flowWithoutApprover.Diagnostics(ctx)
+	for _, fact := range []plugin.CommittedFact{
+		{ID: "gov-1", Timestamp: now, Type: event.TypeGovernance, Meta: map[string]string{"governance.verdict": string(plugin.VerdictDeny), "governance.level": string(RiskCritical), "governance.tool": "skill_load", "governance.rule": "governance.risk_rule", "governance.reason": criticalGateReason}},
+		{ID: "gov-2", Timestamp: now, Type: event.TypeGovernance, Meta: map[string]string{"governance.verdict": string(plugin.VerdictAllow), "governance.level": string(RiskHigh), "governance.tool": "send", "governance.rule": "governance.risk_rule", "governance.reason": "risk rule audit"}},
+		{ID: "gov-3", Timestamp: now, Type: event.TypeGovernance, Meta: map[string]string{"governance.verdict": string(plugin.VerdictDeny), "governance.level": string(RiskHigh), "governance.tool": "send", "governance.rule": "governance.risk_rule", "governance.reason": budgetGateReason}},
+		{ID: "gov-4", Timestamp: now, Type: event.TypeGovernance, Meta: map[string]string{"governance.verdict": string(plugin.VerdictHold), "governance.level": string(RiskHigh), "governance.tool": "hold_tool", "governance.rule": "governance.risk_rule", "governance.reason": "needs human"}},
+	} {
+		if err := consumer.Apply(ctx, addr, fact); err != nil {
+			t.Fatalf("consumer.Apply(%s) = %v", fact.ID, err)
+		}
+	}
+	diagMap, err := flow.Diagnostics(ctx)
 	if err != nil {
 		t.Fatalf("Diagnostics = %v", err)
 	}
@@ -139,7 +173,6 @@ func TestGovernanceCallHookRulesBudgetAndAudit(t *testing.T) {
 		t.Fatalf("low call verdict = (%+v, %v), want allow", verdict, err)
 	}
 
-	consumer := bundle.Consumers[0].(*Consumer)
 	records := consumer.Records(addr)
 	if len(records) < 4 {
 		t.Fatalf("audit records = %+v, want denial, audit and approval records", records)
@@ -230,5 +263,130 @@ func TestGovernanceModuleInvalidParamsWriteNothing(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("invalid Build wrote entries %v, want none", entries)
+	}
+}
+
+// TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed checks risk override rejection, native hold verdicts, and single-channel consumer folding.
+func TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	module := NewModule()
+	bundle, err := module.Build(ctx, plugin.ModuleEnv{AgentID: "worker"}, map[string]any{
+		"risk_rules": []any{
+			map[string]any{"tool": "critical_deny_op", "level": "critical", "rule": "rule.critical.deny", "reason": "deny critical"},
+			map[string]any{"tool": "danger_hold_op", "level": "critical", "action": "hold", "rule": "rule.critical.hold", "reason": "hold critical"},
+			map[string]any{"tool": "high_hold_op", "level": "high", "action": "hold", "rule": "rule.high.hold", "reason": "hold high"},
+			map[string]any{"tool": "high_audit_op", "level": "high", "action": "audit", "rule": "rule.high.audit", "reason": "audit high"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build = %v", err)
+	}
+	if len(bundle.FactObservers) != 0 {
+		t.Fatalf("FactObservers len = %d, want 0", len(bundle.FactObservers))
+	}
+	if len(bundle.CallHooks) != 1 || len(bundle.Consumers) != 1 {
+		t.Fatalf("bundle hooks=%d consumers=%d, want 1 each", len(bundle.CallHooks), len(bundle.Consumers))
+	}
+	hook := bundle.CallHooks[0]
+	consumer := bundle.Consumers[0].(*Consumer)
+	addr := event.Address{AgentID: "worker", SessionID: "sess-neg"}
+
+	_, denyVerdict, err := hook(ctx, plugin.CallPayload{
+		Address:  addr,
+		ToolName: "critical_deny_op",
+		CallID:   "c-deny",
+		Meta:     map[string]string{"risk": "low"},
+	})
+	if err != nil || denyVerdict.Kind != plugin.VerdictDeny || denyVerdict.Rule != "rule.critical.deny" {
+		t.Errorf("critical_deny_op with Meta[risk]=low = (%+v, %v), want deny rule.critical.deny", denyVerdict, err)
+	}
+	if got := denyVerdict.Meta["governance.level"]; got != string(RiskCritical) {
+		t.Errorf("critical_deny_op verdict level = %q, want critical", got)
+	}
+
+	for _, tc := range []struct {
+		tool  string
+		level RiskLevel
+		rule  string
+	}{
+		{tool: "danger_hold_op", level: RiskCritical, rule: "rule.critical.hold"},
+		{tool: "high_hold_op", level: RiskHigh, rule: "rule.high.hold"},
+	} {
+		heldPayload, holdVerdict, holdErr := hook(ctx, plugin.CallPayload{
+			Address:  addr,
+			ToolName: tc.tool,
+			CallID:   "c-" + tc.tool,
+			Meta:     map[string]string{"risk": "low"},
+		})
+		if holdErr != nil || holdVerdict.Kind != plugin.VerdictHold || holdVerdict.Rule != tc.rule {
+			t.Errorf("%s with Meta[risk]=low = (%+v, %v), want native VerdictHold %s", tc.tool, holdVerdict, holdErr, tc.rule)
+		}
+		if got := holdVerdict.Meta["governance.level"]; got != string(tc.level) {
+			t.Errorf("%s verdict governance.level = %q, want %s", tc.tool, got, tc.level)
+		}
+		if got := heldPayload.Meta["governance.level"]; got != string(tc.level) {
+			t.Errorf("%s payload governance.level = %q, want %s", tc.tool, got, tc.level)
+		}
+		if _, leaked := heldPayload.Meta["tagent.approval.hold_requested"]; leaked {
+			t.Errorf("%s leaked deprecated hold_requested marker", tc.tool)
+		}
+	}
+
+	auditPayload, auditVerdict, err := hook(ctx, plugin.CallPayload{
+		Address:  addr,
+		ToolName: "high_audit_op",
+		CallID:   "c-audit",
+		Meta:     map[string]string{"risk": "low"},
+	})
+	if err != nil || auditVerdict.Kind != plugin.VerdictAllow {
+		t.Errorf("high_audit_op = (%+v, %v), want allow", auditVerdict, err)
+	}
+	if auditPayload.Meta["governance.audit"] != "true" || auditPayload.Meta["governance.level"] != string(RiskHigh) {
+		t.Errorf("high_audit_op meta = %+v, want governance.audit=true and governance.level=high", auditPayload.Meta)
+	}
+	if got := consumer.Records(addr); len(got) != 0 {
+		t.Errorf("consumer.Records before committed facts = %d, want 0", len(got))
+	}
+
+	now := time.Unix(1700000000, 0).UTC()
+	facts := []struct {
+		id      event.EventID
+		verdict string
+		level   string
+		tool    string
+		rule    string
+		reason  string
+		wantSub string
+	}{
+		{"gov-hold-1", string(plugin.VerdictHold), "critical", "danger_hold_op", "rule.critical.hold", "hold critical", SubtypeApproval},
+		{"gov-deny-1", string(plugin.VerdictDeny), "critical", "critical_deny_op", "rule.critical.deny", "deny critical", SubtypeDenial},
+		{"gov-allow-1", string(plugin.VerdictAllow), "high", "high_audit_op", "rule.high.audit", "audit high", SubtypeAudit},
+	}
+	for _, f := range facts {
+		if applyErr := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        f.id,
+			Seq:       1,
+			Timestamp: now,
+			Type:      event.TypeGovernance,
+			Meta: map[string]string{
+				"governance.verdict": f.verdict,
+				"governance.level":   f.level,
+				"governance.tool":    f.tool,
+				"governance.rule":    f.rule,
+				"governance.reason":  f.reason,
+			},
+		}); applyErr != nil {
+			t.Fatalf("consumer.Apply(%s) = %v", f.id, applyErr)
+		}
+	}
+	folded := consumer.Records(addr)
+	if len(folded) != len(facts) {
+		t.Fatalf("folded records len = %d, want %d (%+v)", len(folded), len(facts), folded)
+	}
+	for i, f := range facts {
+		rec := folded[i]
+		if rec.FactID != string(f.id) || rec.Subtype != f.wantSub || string(rec.Level) != f.level || rec.ToolName != f.tool || rec.RuleID != f.rule || rec.Reason != f.reason {
+			t.Errorf("folded[%d] = %+v, want fact=%s subtype=%s level=%s tool=%s rule=%s reason=%s", i, rec, f.id, f.wantSub, f.level, f.tool, f.rule, f.reason)
+		}
 	}
 }

@@ -2,68 +2,12 @@ package assembly
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"os"
 	"sort"
-	"strings"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
-
-// DiagnosticSubsystem names one diagnostic face of the host.
-type DiagnosticSubsystem string
-
-// SubsystemReflection names the reflection face; the sibling constants name the other diagnostic faces.
-const (
-	// SubsystemReflection names the reflection and self-evolution face.
-	SubsystemReflection DiagnosticSubsystem = "reflection"
-	// SubsystemTraining names the training record face.
-	SubsystemTraining DiagnosticSubsystem = "training"
-	// SubsystemTelemetry names the post-commit observation face.
-	SubsystemTelemetry DiagnosticSubsystem = "telemetry"
-)
-
-// DiagnosticSwitchEnv names the environment variable the host reads the
-// diagnostic switches from.
-const DiagnosticSwitchEnv = "TAGENT_DIAGNOSTICS"
-
-// ErrDiagnosticSwitchUnknown reports a diagnostic switch naming no subsystem.
-var ErrDiagnosticSwitchUnknown = errors.New("tagent: the diagnostic switch names no subsystem of this host")
-
-// DiagnosticSwitches names the diagnostic faces the host was started with.
-type DiagnosticSwitches struct {
-	// Reflection opens the reflection and self-evolution face.
-	Reflection bool
-	// Training opens the training record face.
-	Training bool
-	// Telemetry opens the post-commit observation face.
-	Telemetry bool
-}
-
-// DiagnosticSwitchesFromEnv reads the diagnostic switches from the environment.
-func DiagnosticSwitchesFromEnv() (DiagnosticSwitches, error) {
-	var switches DiagnosticSwitches
-	for _, token := range strings.Split(os.Getenv(DiagnosticSwitchEnv), ",") {
-		token = strings.TrimSpace(token)
-		if token == "" {
-			continue
-		}
-		switch DiagnosticSubsystem(strings.ToLower(token)) {
-		case SubsystemReflection:
-			switches.Reflection = true
-		case SubsystemTraining:
-			switches.Training = true
-		case SubsystemTelemetry:
-			switches.Telemetry = true
-		default:
-			return DiagnosticSwitches{}, fmt.Errorf("%w: %q", ErrDiagnosticSwitchUnknown, token)
-		}
-	}
-	return switches, nil
-}
 
 // DiagnosticRecovery is one restored task of the startup fold.
 type DiagnosticRecovery struct {
@@ -101,8 +45,6 @@ type DiagnosticLifecycle struct {
 type DiagnosticReport struct {
 	// Instance is the identity of the assembled runtime.
 	Instance event.InstanceID
-	// Switches are the diagnostic switches the reading was taken with.
-	Switches DiagnosticSwitches
 	// Query is the unified runtime map.
 	Query query.Snapshot
 	// Modules holds read-only diagnostics reported by mounted plugin flows.
@@ -111,9 +53,8 @@ type DiagnosticReport struct {
 	Lifecycle DiagnosticLifecycle
 }
 
-// Diagnostics reads every diagnostic face of this run under the caller's
-// authorization scope.
-func (r *Run) Diagnostics(ctx context.Context, filter query.ListFilter, switches DiagnosticSwitches) (DiagnosticReport, error) {
+// Diagnostics reads every diagnostic face of this run under the caller's authorization scope.
+func (r *Run) Diagnostics(ctx context.Context, filter query.ListFilter) (DiagnosticReport, error) {
 	snapshot, err := r.Query(ctx, filter)
 	if err != nil {
 		return DiagnosticReport{}, err
@@ -122,43 +63,31 @@ func (r *Run) Diagnostics(ctx context.Context, filter query.ListFilter, switches
 	if err != nil {
 		return DiagnosticReport{}, err
 	}
-	report := DiagnosticReport{
+	return DiagnosticReport{
 		Instance:  r.instance,
-		Switches:  switches,
 		Query:     snapshot,
 		Modules:   modules,
 		Lifecycle: r.lifecycleFace(),
-	}
-	return report, nil
+	}, nil
 }
 
-// moduleDiagnostics aggregates read-only diagnostics from the run-level and
-// per-agent flows in declaration order.
+// moduleDiagnostics aggregates read-only diagnostics from per-agent combined flows in declaration order.
 func (r *Run) moduleDiagnostics(ctx context.Context) (map[string]any, error) {
 	out := map[string]any{}
 	if r == nil {
 		return out, nil
 	}
-	if r.runFlow != nil {
-		readings, err := r.runFlow.Diagnostics(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for name, reading := range readings {
-			out[name] = reading
-		}
-	}
 	var ids []event.AgentID
 	if r.decl != nil {
 		ids = agentIDsInOrder(r.decl.Agents)
 	} else {
-		for id := range r.agentFlows {
+		for id := range r.combinedFlows {
 			ids = append(ids, id)
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	}
 	for _, id := range ids {
-		flow := r.agentFlows[id]
+		flow := r.combinedFlows[id]
 		if flow == nil {
 			continue
 		}

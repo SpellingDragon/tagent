@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
@@ -66,17 +65,17 @@ func NewPolicy(cfg PolicyConfig) (*Policy, error) {
 	if clock == nil {
 		clock = time.Now
 	}
+	consumer := newConsumer(budgetCfg, clock)
+	consumer.rules = rules
+	consumer.defaultRisk = defaultRisk
 	return &Policy{
 		rules:       rules,
 		defaultRisk: defaultRisk,
 		agentName:   strings.TrimSpace(cfg.AgentName),
 		clock:       clock,
-		consumer:    newConsumer(budgetCfg, clock),
+		consumer:    consumer,
 	}, nil
 }
-
-// Name reports the policy identity.
-func (p *Policy) Name() string { return ModuleName }
 
 // Consumer answers the governance stateful consumer the bundle carries.
 func (p *Policy) Consumer() *Consumer {
@@ -84,13 +83,6 @@ func (p *Policy) Consumer() *Consumer {
 		return nil
 	}
 	return p.consumer
-}
-
-// CallHook answers the standard PreHook[CallPayload] face of the policy.
-func (p *Policy) CallHook() plugin.CallHook {
-	return func(ctx context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
-		return p.PreCall(ctx, in)
-	}
 }
 
 // PreCall grades and rules one tool call before its side effect.
@@ -105,9 +97,6 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 	level := p.defaultRisk
 	if matched {
 		level = rule.Level
-	}
-	if override, ok := parseStrictRiskLevel(strings.TrimSpace(in.Meta["risk"])); ok {
-		level = override
 	}
 	ruleID := ""
 	reason := ""
@@ -125,8 +114,7 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 			if reason == "" {
 				reason = criticalGateReason
 			}
-			p.record(scope, SubtypeApproval, in, level, ruleID, reason)
-			return withHoldRequestMeta(annotated, reason, ruleID, level), plugin.Allow(), nil
+			return annotated, withVerdictLevel(plugin.Hold(reason, ruleID, ""), level), nil
 		}
 		if action == "allow" || action == "audit" || action == "record" || action == "warn" {
 			action = "deny"
@@ -134,30 +122,26 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 		if reason == "" {
 			reason = criticalGateReason
 		}
-		p.record(scope, SubtypeDenial, in, level, ruleID, reason)
-		return annotated, plugin.Deny(reason, ruleID), nil
+		return annotated, withVerdictLevel(plugin.Deny(reason, ruleID), level), nil
 	}
 
 	if action == "deny" {
 		if reason == "" {
 			reason = "risk rule refused the call"
 		}
-		p.record(scope, SubtypeDenial, in, level, ruleID, reason)
-		return annotated, plugin.Deny(reason, ruleID), nil
+		return annotated, withVerdictLevel(plugin.Deny(reason, ruleID), level), nil
+	}
+
+	if (level == RiskHigh || level == RiskMedium) && p.consumer != nil {
+		if err := p.consumer.canAdmit(scope, level); err != nil {
+			return annotated, withVerdictLevel(plugin.Deny(budgetGateReason, ruleID), level), nil
+		}
 	}
 	if action == "hold" {
 		if reason == "" {
 			reason = "risk rule held the call for approval"
 		}
-		p.record(scope, SubtypeApproval, in, level, ruleID, reason)
-		return withHoldRequestMeta(annotated, reason, ruleID, level), plugin.Allow(), nil
-	}
-
-	if (level == RiskHigh || level == RiskMedium) && p.consumer != nil {
-		if err := p.consumer.admit(scope, level); err != nil {
-			p.record(scope, SubtypeDenial, in, level, ruleID, budgetGateReason)
-			return annotated, plugin.Deny(budgetGateReason, ruleID), nil
-		}
+		return annotated, withVerdictLevel(plugin.Hold(reason, ruleID, ""), level), nil
 	}
 
 	audit := false
@@ -173,13 +157,19 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 		if reason == "" {
 			reason = "risk rule audit"
 		}
-		p.record(scope, SubtypeAudit, in, level, ruleID, reason)
+		annotated.Meta["governance.audit"] = "true"
+		annotated.Meta["governance.reason"] = reason
 	}
 	return annotated, plugin.Allow(), nil
 }
 
+func withVerdictLevel(verdict plugin.Verdict, level RiskLevel) plugin.Verdict {
+	verdict.Meta = map[string]string{"governance.level": string(level)}
+	return verdict
+}
+
 func withGovernanceMeta(in plugin.CallPayload, level RiskLevel, ruleID, action string) plugin.CallPayload {
-	meta := make(map[string]string, len(in.Meta)+7)
+	meta := make(map[string]string, len(in.Meta)+5)
 	for k, v := range in.Meta {
 		meta[k] = v
 	}
@@ -191,14 +181,6 @@ func withGovernanceMeta(in plugin.CallPayload, level RiskLevel, ruleID, action s
 		meta["governance.action"] = action
 	}
 	in.Meta = meta
-	return in
-}
-
-func withHoldRequestMeta(in plugin.CallPayload, reason, ruleID string, level RiskLevel) plugin.CallPayload {
-	in.Meta[plugin.MetaHoldRequested] = "true"
-	in.Meta[plugin.MetaHoldReason] = reason
-	in.Meta[plugin.MetaHoldRule] = ruleID
-	in.Meta[plugin.MetaHoldRisk] = string(level)
 	return in
 }
 
@@ -217,45 +199,4 @@ func (p *Policy) Diagnostics(ctx context.Context) (DiagnosticsSnapshot, error) {
 		AuditCount:    audits,
 		Scopes:        scopes,
 	}, nil
-}
-
-func (p *Policy) record(scope event.Address, subtype string, in plugin.CallPayload, level RiskLevel, ruleID, reason string) {
-	if p == nil || p.consumer == nil {
-		return
-	}
-	record := DenialRecord{
-		Subtype:    subtype,
-		ToolName:   in.ToolName,
-		Level:      level,
-		RuleID:     ruleID,
-		Reason:     reason,
-		ArgsDigest: argsDigest(in.Arguments),
-		AgentName:  p.agentName,
-		Timestamp:  p.clock().UnixMilli(),
-	}
-	if in.CallID != "" {
-		record.FactID = "call:" + in.CallID
-	}
-	p.consumer.appendAudit(scope, record)
-}
-
-// Observe records committed governance facts into the consumer audit list.
-func (p *Policy) Observe(ctx context.Context, observation plugin.FactObservation) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if p == nil || p.consumer == nil {
-		return nil
-	}
-	record := observation.Record
-	copied := record
-	if copied.Timestamp.IsZero() {
-		copied.Timestamp = time.Now()
-	}
-	scope := observation.Scope
-	if observation.AgentID != "" || observation.SessionID != "" {
-		scope = event.Address{AgentID: observation.AgentID, SessionID: observation.SessionID}
-	}
-	p.consumer.observe(scope, copied)
-	return nil
 }

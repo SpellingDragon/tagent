@@ -1,0 +1,39 @@
+=== RUN   TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen
+    atomic_hosts_and_scenarios_test.go:182: tagent.yaml still contains retired app.wechat.approval_enabled
+    atomic_hosts_and_scenarios_test.go:182: tagent.yaml still contains retired app.wechat.approval_dir
+    atomic_hosts_and_scenarios_test.go:182: tagent.yaml still contains retired app.wechat.approval_ttl_minutes
+    atomic_hosts_and_scenarios_test.go:182: tagent.yaml agent "knowledge" still contains retired read_root
+    atomic_hosts_and_scenarios_test.go:185: config.LoadDeclaration(tagent.yaml) failed: config: /Users/pengweiye/Documents/codes/tagent/examples/wechat-bot/tagent.yaml:157: agents.knowledge.read_root: unknown field
+    atomic_hosts_and_scenarios_test.go:194: assembly.Boot(tagent.rl.yaml) from unrelated CWD failed: tagent: the declared prompt file cannot be read: agent "tagent" file "USER.md": open /Users/pengweiye/Documents/codes/tagent/examples/wechat-bot/resources/prompts/USER.md: no such file or directory
+2026-12-20T01:51:00+08:00	[34mINFO[0m	model/observe.go:78	tagent: model response model=unnamed terminal=completed prompt_tokens=0 completion_tokens=0 total_tokens=0 responses=1 latency_ms=1
+--- FAIL: TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen (0.05s)
+=== RUN   TestWeChatConfigRefusesLegacyDualTrackApprovalKeys
+=== RUN   TestWeChatConfigRefusesLegacyDualTrackApprovalKeys/read_root
+=== RUN   TestWeChatConfigRefusesLegacyDualTrackApprovalKeys/max_tool_iterations
+=== RUN   TestWeChatConfigRefusesLegacyDualTrackApprovalKeys/wechat_app_dual_track_keys
+    atomic_hosts_and_scenarios_test.go:278: wechat-bot refusal test failed: exit status 1
+        === RUN   TestWeChatAppConfigRefusesLegacyApprovalKeys
+        === RUN   TestWeChatAppConfigRefusesLegacyApprovalKeys/approval_enabled
+            static_host_test.go:138: loadWechatConfig accepted retired key approval_enabled
+        === RUN   TestWeChatAppConfigRefusesLegacyApprovalKeys/approval_dir
+            static_host_test.go:138: loadWechatConfig accepted retired key approval_dir
+        === RUN   TestWeChatAppConfigRefusesLegacyApprovalKeys/approval_ttl_minutes
+            static_host_test.go:138: loadWechatConfig accepted retired key approval_ttl_minutes
+        --- FAIL: TestWeChatAppConfigRefusesLegacyApprovalKeys (0.01s)
+            --- FAIL: TestWeChatAppConfigRefusesLegacyApprovalKeys/approval_enabled (0.00s)
+            --- FAIL: TestWeChatAppConfigRefusesLegacyApprovalKeys/approval_dir (0.00s)
+            --- FAIL: TestWeChatAppConfigRefusesLegacyApprovalKeys/approval_ttl_minutes (0.00s)
+        FAIL
+        FAIL	wechat-bot	0.301s
+        FAIL
+--- FAIL: TestWeChatConfigRefusesLegacyDualTrackApprovalKeys (1.15s)
+    --- PASS: TestWeChatConfigRefusesLegacyDualTrackApprovalKeys/read_root (0.00s)
+    --- PASS: TestWeChatConfigRefusesLegacyDualTrackApprovalKeys/max_tool_iterations (0.00s)
+    --- FAIL: TestWeChatConfigRefusesLegacyDualTrackApprovalKeys/wechat_app_dual_track_keys (1.14s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/tests/integration/host	1.496s
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/tests/integration/acceptance	0.560s [no tests to run]
+FAIL
+EXIT=1

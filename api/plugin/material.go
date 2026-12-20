@@ -9,15 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
-)
-
-const (
-	defaultUnwiredHoldReason = "call held for approval without an approval module mounted"
-	defaultUnwiredHoldRule   = "approval.unwired"
 )
 
 type diagnosticEntry struct {
@@ -26,24 +20,26 @@ type diagnosticEntry struct {
 }
 
 // Flow is the composed pipeline one set of module bundles answers: the chained
-// hooks of the request, call and delivery stages, the chained post-commit
-// observer, the stateful consumers, the module tools, the optional module
-// diagnostics and a Close that runs the bundle close functions in reverse build
-// order once.
+// hooks of the request, call and delivery stages, the chained post-commit and
+// model observers, the stateful consumers, the module tools, the optional
+// module diagnostics and a Close that runs the bundle close functions in
+// reverse build order once.
 type Flow struct {
-	Request   RequestHook
-	Call      CallHook
-	Delivery  DeliveryHook
-	Observe   FactObserver
-	Consumers []StatefulConsumer
-	Tools     []trpctool.Tool
+	Request      RequestHook
+	Call         CallHook
+	Delivery     DeliveryHook
+	Observe      FactObserver
+	ModelObserve ModelObserver
+	Consumers    []StatefulConsumer
+	Tools        []trpctool.Tool
 
-	composed      bool
-	requestHooks  []RequestHook
-	callHooks     []CallHook
-	deliveryHooks []DeliveryHook
-	observers     []FactObserver
-	diagnostics   []diagnosticEntry
+	composed       bool
+	requestHooks   []RequestHook
+	callHooks      []CallHook
+	deliveryHooks  []DeliveryHook
+	observers      []FactObserver
+	modelObservers []ModelObserver
+	diagnostics    []diagnosticEntry
 
 	once     sync.Once
 	closers  []func(context.Context) error
@@ -53,44 +49,21 @@ type Flow struct {
 // Pipeline names the composed flow under the domain interface vocabulary.
 type Pipeline = Flow
 
-// composeGuardedCall chains call hooks and turns any unconsumed delegated hold
-// marker into a fail-closed denial at the tail of the call pipeline.
-func composeGuardedCall(hooks ...CallHook) CallHook {
-	composed := ComposePre(hooks...)
-	return func(ctx context.Context, in CallPayload) (CallPayload, Verdict, error) {
-		out, verdict, err := composed(ctx, in)
-		if err != nil {
-			return out, verdict, err
-		}
-		if verdict.Kind == VerdictAllow && out.Meta[MetaHoldRequested] == "true" {
-			reason := strings.TrimSpace(out.Meta[MetaHoldReason])
-			if reason == "" {
-				reason = defaultUnwiredHoldReason
-			}
-			rule := strings.TrimSpace(out.Meta[MetaHoldRule])
-			if rule == "" {
-				rule = defaultUnwiredHoldRule
-			}
-			return out, Deny(reason, rule), nil
-		}
-		return out, verdict, nil
-	}
-}
-
 // NewFlow composes the bundles into one flow in bundle order. An empty bundle
 // name, a duplicate bundle name, a nil hook and a nil consumer each refuse the
 // flow by name; when any check fails no flow is returned.
 func NewFlow(bundles ...Bundle) (*Flow, error) {
 	names := make(map[string]bool, len(bundles))
 	var (
-		requestHooks  []RequestHook
-		callHooks     []CallHook
-		deliveryHooks []DeliveryHook
-		observers     []FactObserver
-		consumers     []StatefulConsumer
-		tools         []trpctool.Tool
-		diagnostics   []diagnosticEntry
-		closers       []func(context.Context) error
+		requestHooks   []RequestHook
+		callHooks      []CallHook
+		deliveryHooks  []DeliveryHook
+		observers      []FactObserver
+		modelObservers []ModelObserver
+		consumers      []StatefulConsumer
+		tools          []trpctool.Tool
+		diagnostics    []diagnosticEntry
+		closers        []func(context.Context) error
 	)
 	for i, bundle := range bundles {
 		if bundle.Name == "" {
@@ -124,6 +97,12 @@ func NewFlow(bundles ...Bundle) (*Flow, error) {
 			}
 			observers = append(observers, hook)
 		}
+		for j, hook := range bundle.ModelObservers {
+			if hook == nil {
+				return nil, fmt.Errorf("%w: bundle %q model observer %d", ErrHookNil, bundle.Name, j)
+			}
+			modelObservers = append(modelObservers, hook)
+		}
 		for j, consumer := range bundle.Consumers {
 			if consumer == nil {
 				return nil, fmt.Errorf("%w: bundle %q consumer %d", ErrInvalidBundle, bundle.Name, j)
@@ -144,37 +123,40 @@ func NewFlow(bundles ...Bundle) (*Flow, error) {
 		}
 	}
 	flow := &Flow{
-		Request:       ComposePre(requestHooks...),
-		Call:          composeGuardedCall(callHooks...),
-		Delivery:      ComposePre(deliveryHooks...),
-		Observe:       ComposePost(observers...),
-		Consumers:     consumers,
-		Tools:         tools,
-		composed:      true,
-		requestHooks:  requestHooks,
-		callHooks:     callHooks,
-		deliveryHooks: deliveryHooks,
-		observers:     observers,
-		diagnostics:   diagnostics,
-		closers:       closers,
+		Request:        ComposePre(requestHooks...),
+		Call:           ComposePre(callHooks...),
+		Delivery:       ComposePre(deliveryHooks...),
+		Observe:        ComposePost(observers...),
+		ModelObserve:   ComposePost(modelObservers...),
+		Consumers:      consumers,
+		Tools:          tools,
+		composed:       true,
+		requestHooks:   requestHooks,
+		callHooks:      callHooks,
+		deliveryHooks:  deliveryHooks,
+		observers:      observers,
+		modelObservers: modelObservers,
+		diagnostics:    diagnostics,
+		closers:        closers,
 	}
 	return flow, nil
 }
 
-// CombineFlows joins multiple flows in order into one pipeline with a single
-// tail call guard, merged diagnostics and combined closers.
+// CombineFlows joins multiple flows in order into one pipeline with merged
+// hooks, observers, diagnostics and combined closers.
 func CombineFlows(flows ...*Flow) *Flow {
 	var (
-		nonNil        int
-		requestHooks  []RequestHook
-		callHooks     []CallHook
-		deliveryHooks []DeliveryHook
-		observers     []FactObserver
-		consumers     []StatefulConsumer
-		tools         []trpctool.Tool
-		diagnostics   []diagnosticEntry
-		diagIndex     = map[string]int{}
-		closers       []func(context.Context) error
+		nonNil         int
+		requestHooks   []RequestHook
+		callHooks      []CallHook
+		deliveryHooks  []DeliveryHook
+		observers      []FactObserver
+		modelObservers []ModelObserver
+		consumers      []StatefulConsumer
+		tools          []trpctool.Tool
+		diagnostics    []diagnosticEntry
+		diagIndex      = map[string]int{}
+		closers        []func(context.Context) error
 	)
 	for _, flow := range flows {
 		if flow == nil {
@@ -186,6 +168,7 @@ func CombineFlows(flows ...*Flow) *Flow {
 			callHooks = append(callHooks, flow.callHooks...)
 			deliveryHooks = append(deliveryHooks, flow.deliveryHooks...)
 			observers = append(observers, flow.observers...)
+			modelObservers = append(modelObservers, flow.modelObservers...)
 		} else {
 			if len(flow.requestHooks) > 0 {
 				requestHooks = append(requestHooks, flow.requestHooks...)
@@ -207,6 +190,11 @@ func CombineFlows(flows ...*Flow) *Flow {
 			} else if flow.Observe != nil {
 				observers = append(observers, flow.Observe)
 			}
+			if len(flow.modelObservers) > 0 {
+				modelObservers = append(modelObservers, flow.modelObservers...)
+			} else if flow.ModelObserve != nil {
+				modelObservers = append(modelObservers, flow.ModelObserve)
+			}
 		}
 		consumers = append(consumers, flow.Consumers...)
 		tools = append(tools, flow.Tools...)
@@ -227,19 +215,21 @@ func CombineFlows(flows ...*Flow) *Flow {
 		return nil
 	}
 	return &Flow{
-		Request:       ComposePre(requestHooks...),
-		Call:          composeGuardedCall(callHooks...),
-		Delivery:      ComposePre(deliveryHooks...),
-		Observe:       ComposePost(observers...),
-		Consumers:     slices.Clone(consumers),
-		Tools:         slices.Clone(tools),
-		composed:      true,
-		requestHooks:  slices.Clone(requestHooks),
-		callHooks:     slices.Clone(callHooks),
-		deliveryHooks: slices.Clone(deliveryHooks),
-		observers:     slices.Clone(observers),
-		diagnostics:   slices.Clone(diagnostics),
-		closers:       slices.Clone(closers),
+		Request:        ComposePre(requestHooks...),
+		Call:           ComposePre(callHooks...),
+		Delivery:       ComposePre(deliveryHooks...),
+		Observe:        ComposePost(observers...),
+		ModelObserve:   ComposePost(modelObservers...),
+		Consumers:      slices.Clone(consumers),
+		Tools:          slices.Clone(tools),
+		composed:       true,
+		requestHooks:   slices.Clone(requestHooks),
+		callHooks:      slices.Clone(callHooks),
+		deliveryHooks:  slices.Clone(deliveryHooks),
+		observers:      slices.Clone(observers),
+		modelObservers: slices.Clone(modelObservers),
+		diagnostics:    slices.Clone(diagnostics),
+		closers:        slices.Clone(closers),
 	}
 }
 

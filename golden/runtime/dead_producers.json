@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "reason": "The product packages the scan reads, and the reviewed exemptions check_dead_producers.py grants: an exemption records a producer whose consumer sits outside this repository and implements an interface declared by a dependency, so no in-tree reference can spell the call. An entry matching no dead producer is rejected as stale.",
+  "reason": "The product packages the scan reads, and the reviewed exemptions check_dead_producers.py grants: standard implicit interface methods (MarshalJSON/UnmarshalJSON/MarshalYAML/UnmarshalYAML/MarshalText/UnmarshalText/Error/String/Unwrap) on live receivers are built in, leaving zero exemptions.",
   "packages": [
     "assembly",
     "api",
@@ -8,14 +8,9 @@
     "memory",
     "features",
     "tool",
+    "resources",
     "internal",
     "cli"
   ],
-  "exemptions": [
-    {
-      "package": "features/rl",
-      "producer": "UnmarshalJSON",
-      "reason": "Line.UnmarshalJSON, Lineage.UnmarshalJSON and LogprobsState.UnmarshalJSON implement encoding/json.Unmarshaler: encoding/json calls them for every value decoded from the wire, so the consumer is the decoder and the call is never spelled by name."
-    }
-  ]
+  "exemptions": []
 }

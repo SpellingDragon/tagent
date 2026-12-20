@@ -72,20 +72,28 @@ func (r *MemoryRegistry) Cancel(ctx context.Context, taskID event.TaskID) error 
 // instead of answering that the task is unknown.
 func (m *MemoryManager) RecordStop(ctx context.Context, evidence StopEvidence) error {
 	registry := m.registry
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	entry, ok, err := registry.hydrateLocked(ctx, evidence.TaskID)
+	releaseTask, err := registry.lockTaskCommit(ctx, evidence.TaskID)
 	if err != nil {
 		return err
 	}
+	defer releaseTask()
+	registry.mu.Lock()
+	entry, ok, err := registry.hydrateLocked(ctx, evidence.TaskID)
+	if err != nil {
+		registry.mu.Unlock()
+		return err
+	}
 	if !ok {
+		registry.mu.Unlock()
 		return ErrTaskNotFound
 	}
 	entry.stops = append(entry.stops, evidence)
 	if !evidence.Stopped {
+		registry.mu.Unlock()
 		return nil
 	}
 	if !entry.cancelRequested {
+		registry.mu.Unlock()
 		return ErrCancelNotRequested
 	}
 	notice := Notice{
@@ -102,20 +110,29 @@ func (m *MemoryManager) RecordStop(ctx context.Context, evidence StopEvidence) e
 		Outbox:           []Envelope{entry.envelope(notice)},
 	}
 	if result, known, err := entry.repeatOf(record); known {
+		registry.mu.Unlock()
 		if result != CommitCommitted {
 			return err
 		}
 		return nil
 	}
-	result, applied, err := registry.applyCommitLocked(ctx, entry, record)
+	commit := registry.commit
+	registry.mu.Unlock()
+	result, err := commit.Commit(ctx, record)
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
 	if result != CommitCommitted {
 		if err == nil {
 			err = ErrCommitUncertain
 		}
 		return err
 	}
-	if applied {
-		entry.closeExecutionObligation(evidence.Reason)
+	cur, applied, applyErr := registry.finishCommitLocked(evidence.TaskID, entry, record)
+	if applyErr != nil {
+		return applyErr
+	}
+	if applied || (evidence.Reason != "" && cur.exitReason == "") {
+		cur.closeExecutionObligation(evidence.Reason)
 	}
 	return nil
 }

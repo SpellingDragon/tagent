@@ -95,16 +95,23 @@ func (m *MemoryManager) Obligations(ctx context.Context, taskID event.TaskID) (O
 // restart records the move beside the record the chain holds instead of
 // answering that the task is unknown.
 func (m *MemoryManager) Handoff(ctx context.Context, taskID event.TaskID, target HandoffTarget) error {
-	m.registry.mu.Lock()
-	defer m.registry.mu.Unlock()
-	entry, ok, err := m.registry.hydrateLocked(ctx, taskID)
+	releaseTask, err := m.registry.lockTaskCommit(ctx, taskID)
 	if err != nil {
 		return err
 	}
+	defer releaseTask()
+	m.registry.mu.Lock()
+	entry, ok, err := m.registry.hydrateLocked(ctx, taskID)
+	if err != nil {
+		m.registry.mu.Unlock()
+		return err
+	}
 	if !ok {
+		m.registry.mu.Unlock()
 		return ErrTaskNotFound
 	}
 	if entry.handoff != nil && *entry.handoff == target {
+		m.registry.mu.Unlock()
 		return nil
 	}
 	slot := 0
@@ -115,6 +122,7 @@ func (m *MemoryManager) Handoff(ctx context.Context, taskID event.TaskID, target
 	}
 	mutation, err := handoffMutation(slot+1, target)
 	if err != nil {
+		m.registry.mu.Unlock()
 		return err
 	}
 	record := CommitRecord{
@@ -125,19 +133,26 @@ func (m *MemoryManager) Handoff(ctx context.Context, taskID event.TaskID, target
 	}
 	if result, known, err := entry.repeatOf(record); known {
 		if result != CommitCommitted {
+			m.registry.mu.Unlock()
 			return err
 		}
 		entry.applyHandoff(taskID, target)
+		m.registry.mu.Unlock()
 		return nil
 	}
-	result, _, err := m.registry.applyCommitLocked(ctx, entry, record)
+	commit := m.registry.commit
+	m.registry.mu.Unlock()
+	result, err := commit.Commit(ctx, record)
+	m.registry.mu.Lock()
+	defer m.registry.mu.Unlock()
 	if result != CommitCommitted {
 		if err == nil {
 			err = ErrCommitUncertain
 		}
 		return err
 	}
-	return nil
+	_, _, applyErr := m.registry.finishCommitLocked(taskID, entry, record)
+	return applyErr
 }
 
 // Flush delivers the notifications of a task whose obligations are still open, each

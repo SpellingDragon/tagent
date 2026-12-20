@@ -8,6 +8,7 @@ import (
 	"time"
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
+	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
@@ -22,14 +23,19 @@ type PreHook[T any] func(ctx context.Context, in T) (T, Verdict, error)
 type PostHook[T any] func(ctx context.Context, fact T) error
 
 // RequestPayload is the request assembly a RequestHook transforms before the
-// model request is built.
+// model request is built, carrying read-only snapshot fields for the decision,
+// model, tool declarations and sampling configuration.
 type RequestPayload struct {
-	Address       event.Address
-	AgentID       event.AgentID
-	Messages      []trpcmodel.Message
-	DynamicSystem []string
-	Tools         []string
-	Meta          map[string]string
+	Address          event.Address
+	AgentID          event.AgentID
+	DecisionID       event.DecisionID
+	Model            string
+	Messages         []trpcmodel.Message
+	DynamicSystem    []string
+	Tools            []string
+	ToolDeclarations []*trpctool.Declaration
+	Sampling         trpcmodel.GenerationConfig
+	Meta             map[string]string
 }
 
 // CallPayload is the tool call a CallHook transforms and rules over before the
@@ -43,18 +49,6 @@ type CallPayload struct {
 	TriggerSource string
 	Meta          map[string]string
 }
-
-const (
-	// MetaHoldRequested marks a call whose approval ticket minting is delegated
-	// to a downstream approval hook when set to "true".
-	MetaHoldRequested = "tagent.approval.hold_requested"
-	// MetaHoldReason carries the hold reason forwarded to the approval ticket.
-	MetaHoldReason = "tagent.approval.hold_reason"
-	// MetaHoldRule carries the matched rule identity forwarded to the approval ticket.
-	MetaHoldRule = "tagent.approval.hold_rule"
-	// MetaHoldRisk carries the risk grade forwarded to the approval ticket.
-	MetaHoldRisk = "tagent.approval.hold_risk"
-)
 
 // DeliveryPayload is the outbound delivery a DeliveryHook transforms and rules
 // over before it reaches a channel.
@@ -108,6 +102,30 @@ type DeliveryHook = PreHook[DeliveryPayload]
 // FactObserver observes one committed fact after its commit.
 type FactObserver = PostHook[FactObservation]
 
+// ModelObservation is the post-model observation a ModelObserver receives after
+// a model decision call completes.
+type ModelObservation struct {
+	Address       event.Address
+	AgentID       event.AgentID
+	InvocationID  event.InvocationID
+	EpisodeID     event.EpisodeID
+	DecisionID    event.DecisionID
+	AttemptID     event.AttemptID
+	Model         string
+	ModelVersion  string
+	PromptVersion string
+	Response      trpcmodel.Response
+	Usage         trpcmodel.Usage
+	Terminal      string
+	Error         string
+	Responses     int
+	Latency       time.Duration
+	Timestamp     time.Time
+}
+
+// ModelObserver observes one model decision call after it completes.
+type ModelObserver = PostHook[ModelObservation]
+
 // StatefulConsumer folds committed facts of one scope into recoverable state
 // and answers the checkpoint payload of that scope. Snapshot answers an
 // explicit empty non-nil payload when the consumer owes nothing for the scope,
@@ -119,16 +137,20 @@ type StatefulConsumer interface {
 	Restore(ctx context.Context, scope event.Address, data []byte) error
 }
 
-// ComposePre chains pre-hooks in declared order. Each hook receives the value
-// the previous hook answered. A nil hook, a hook error, a Deny, a Hold or a
-// verdict kind outside the three declared kinds stops the chain immediately:
-// no later hook runs. A hook error and an unknown verdict kind answer a
-// blocking verdict beside a wrapped error; a Hold and a Deny answer their own
-// verdict.
+// ComposePre chains pre-hooks in declared order under the total order
+// {Allow < Hold < Deny}. Each hook receives the value the previous hook
+// answered. A Hold records the first pending hold verdict and lets later hooks
+// keep running so payload transforms complete and a later Deny, error, nil hook
+// or unknown verdict kind still takes precedence. A nil hook, a hook error, a
+// Deny or a verdict kind outside the three declared kinds stops the chain
+// immediately: no later hook runs. When the chain completes without a Deny or
+// error, a recorded Hold is returned; otherwise Allow is returned.
 func ComposePre[T any](hooks ...PreHook[T]) PreHook[T] {
 	chain := slices.Clone(hooks)
 	return func(ctx context.Context, in T) (T, Verdict, error) {
 		current := in
+		var held Verdict
+		hasHold := false
 		for i, hook := range chain {
 			if hook == nil {
 				return current, Deny(fmt.Sprintf("pre-hook %d is nil", i), "fail-closed"), fmt.Errorf("%w: index %d", ErrHookNil, i)
@@ -142,11 +164,20 @@ func ComposePre[T any](hooks ...PreHook[T]) PreHook[T] {
 			switch verdict.Kind {
 			case VerdictAllow:
 				current = next
-			case VerdictHold, VerdictDeny:
+			case VerdictHold:
+				current = next
+				if !hasHold {
+					held = verdict
+					hasHold = true
+				}
+			case VerdictDeny:
 				return next, verdict, nil
 			default:
 				return current, Deny(fmt.Sprintf("pre-hook %d answered verdict kind %q", i, verdict.Kind), "fail-closed"), fmt.Errorf("%w: %q", ErrInvalidVerdict, verdict.Kind)
 			}
+		}
+		if hasHold {
+			return current, held, nil
 		}
 		return current, Allow(), nil
 	}

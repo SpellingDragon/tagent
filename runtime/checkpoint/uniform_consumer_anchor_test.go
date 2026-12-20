@@ -661,11 +661,12 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 	if err != nil {
 		t.Fatalf("second rewrite CheckpointScope(session C) = %v", err)
 	}
-	if againC.Header.ID != cpC2.Header.ID {
-		t.Fatalf("repeated explicit-empty checkpoint ID = %q, want %q", againC.Header.ID, cpC2.Header.ID)
+	if againC.Header.ID == cpC2.Header.ID || againC.Header.Seq <= cpC2.Header.Seq {
+		t.Fatalf("repeated explicit-empty checkpoint did not advance generation salt: first=(%q,seq=%d) second=(%q,seq=%d)",
+			cpC2.Header.ID, cpC2.Header.Seq, againC.Header.ID, againC.Header.Seq)
 	}
-	if got := len(checkpointRecordsOf(t, store, scopeC)); got != afterC {
-		t.Fatalf("repeated explicit-empty checkpoint write changed count from %d to %d", afterC, got)
+	if got := len(checkpointRecordsOf(t, store, scopeC)); got != afterC+1 {
+		t.Fatalf("repeated explicit-empty checkpoint write changed count from %d to %d, want %d", afterC, got, afterC+1)
 	}
 
 	if err := store.Close(); err != nil {

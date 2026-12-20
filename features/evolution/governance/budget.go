@@ -82,6 +82,29 @@ func NewBudgetManager(cfg BudgetConfig, opts ...BudgetOption) *BudgetManager {
 	return b
 }
 
+// Check reports whether the window budget currently has capacity for level without incrementing usage.
+func (b *BudgetManager) Check(level RiskLevel) error {
+	if b == nil || (level != RiskHigh && level != RiskMedium) {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollLocked()
+
+	limit := b.cfg.MaxMediumRisk
+	if level == RiskHigh {
+		limit = b.cfg.MaxHighRisk
+	}
+	var total int64
+	for _, c := range b.buckets[level] {
+		total += c
+	}
+	if total >= int64(limit) {
+		return ErrBudgetExhausted
+	}
+	return nil
+}
+
 // Admit rules on one operation of the given grade and counts it when admitted.
 func (b *BudgetManager) Admit(level RiskLevel) error {
 	if b == nil || (level != RiskHigh && level != RiskMedium) {

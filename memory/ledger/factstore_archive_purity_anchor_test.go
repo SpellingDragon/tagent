@@ -456,18 +456,14 @@ func verifyCorruptSliceRefusals(t *testing.T, ctx context.Context, base time.Tim
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	headers, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
-	if err != nil || len(headers) != 3 {
-		t.Fatalf("headers-only Scan = (%d, %v), want 3 header records", len(headers), err)
+	if _, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("headers-only Scan(damaged CRC frame) = %v, want ErrArchiveCorrupt", err)
 	}
 	body, _, held, err := store.ReadSlice(ctx, scope, "corrupt-2", 0, 4)
 	if !errors.Is(err, durable.ErrArchiveCorrupt) || held {
 		t.Errorf("ReadSlice(damaged CRC frame) = (%q, ok=%v, err=%v), want ErrArchiveCorrupt refusal", body, held, err)
 	}
-	good, total, held, err := store.ReadSlice(ctx, scope, "corrupt-1", 0, 4)
-	if err != nil || !held || total != 8 || string(good) != "body" {
-		t.Errorf("ReadSlice(intact frame) = (%q, %d, %v, %v), want body over 8", good, total, held, err)
-	}
+	assertLedgerLogUnchanged(t, activePath, corrupted, "damaged CRC active.log")
 	_ = store.Close()
 
 	root, scope, activePath, frames = buildCleanFactRoot(t, ctx)
@@ -485,13 +481,13 @@ func verifyCorruptSliceRefusals(t *testing.T, ctx context.Context, base time.Tim
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	headers, err = store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
-	if err != nil || len(headers) != 3 {
-		t.Fatalf("headers-only Scan = (%d, %v), want 3 header records", len(headers), err)
+	if _, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("headers-only Scan(damaged payload checksum frame) = %v, want ErrArchiveCorrupt", err)
 	}
 	body, _, held, err = store.ReadSlice(ctx, scope, "corrupt-2", 0, 3)
 	if !errors.Is(err, durable.ErrArchiveCorrupt) || held {
 		t.Errorf("ReadSlice(damaged payload checksum frame) = (%q, ok=%v, err=%v), want ErrArchiveCorrupt refusal", body, held, err)
 	}
+	assertLedgerLogUnchanged(t, activePath, corrupted, "damaged payload checksum active.log")
 	_ = store.Close()
 }

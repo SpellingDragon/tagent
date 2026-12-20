@@ -1,22 +1,20 @@
 # ============================================================================
 # tagent WeChat Bot 配置文件 (Single Source of Truth)
 # ============================================================================
-# 解码纪律:loadHostDocument 走 api/config 的 strict 面(DecodeStrict)。
+# 解码纪律:assembly.Boot 走 api/config 的 strict 解码(config.LoadDeclaration)。
 #   **未知键拒启动**:任何 schema 未声明的键都会以「文件名:行号:字段路径: unknown field」
-#   拒绝启动,而不会被静默忽略。因此本文件只出现宿主真正读取的键。
-#   schema 见 host.go 的 hostDocument;写进本文件的键必须已被该结构读取,
-#   未支持的键以行首「待接线」注释登记,不写进 YAML。新增键须先接 schema。
-#   ⚠️ 两种工具引用:kind: tool 是宿主直接贡献的实例(send/recall_*/skill_*/spec/file 七件);
-#   `- { kind: agent, agent: <id> }` 是委派——声明即授权:被引用 agent 必须在本文件
-#   声明,模型只看得见名为该 id 的委派工具(工具面按被引用 agent 自己的 tools[] 建),
-#   引用未声明 agent 一律拒启动。`description_file` 热载工具描述,`event_params` 列出
-#   的调用参数其值随 handoff refs 交给子 agent。
+#   拒绝启动,而不会被静默忽略。因此本文件只出现单一 api/config Schema 读取的键。
+#   两种工具简写:裸字符串是宿主直接贡献的工具(如 read_file/skill_search/exec/mcp_call);
+#   `- { agent: <id>, ... }` 是委派——声明即授权:被引用 agent 必须在本文件声明,
+#   模型只看得见名为该 id 的委派工具(工具面按被引用 agent 自己的 tools[] 建),
+#   引用未声明 agent 一律拒启动。`description_file` 读取工具描述文件(加载期校验可读),
+#   `event_params` 列出的调用参数其值随 handoff refs 交给子 agent。
 #
-# 分层:tagent YAML(agent 定义) · providers(连接注册表)。
+# 分层:tagent YAML(agent 定义) · providers(连接注册表) · plugins(统一模块挂载)。
 # 敏感信息(API Key)一律经环境变量注入,不写此文件。
 #
 # 编排约定(消除冗余,语义等价):
-#   · 全局 provider/model 为默认值 —— agent 省略即回退全局(见 host.go modelName),
+#   · 全局 provider/model 为默认值 —— agent 省略即回退全局,
 #     仅 plan 覆盖 model、knowledge 覆盖 provider+model。改全局默认即改全体,无需逐 agent 重复。
 # ============================================================================
 
@@ -53,23 +51,23 @@ mcp_servers:
     api_key_env: ZAI_API_KEY
 
 # ===== 记忆面(共享持久存储 + 语义引擎)=====
-# 存储不再有顶层 storage 段:它由各 agent 的 memory 段声明,宿主把全体声明归并成
-# 一个 tier + 一个 engine(hostDocument.memorySettings)——同一份存储被两种引擎读会答出
-# 两种结果,所以只有一处声明引擎、其余处只声明存储与读授权;声明不一致一律拒启动。
+# 存储由各 agent 的 memory 段声明,assembly 把全体声明归并成单一存储层 +
+# 单一语义引擎——同一份存储被两种引擎读会答出两种结果,所以只有一处声明引擎、
+# 其余处只声明存储与读授权;声明不一致一律拒启动。
 #   · type/path:journal 的存储根;.wechat-config/data 是当前在用的根,
-#     指向它即接回跨重启的历史知识(legacy body 由 DecodeEventBody 兼容)。
-#     每会话一份活动 WAL(sessions/<agent>/<session>/journal.log)与历史日志,
+#     指向它即接回跨重启的历史知识。
+#     每会话一份活动 WAL(sessions/<agent>/<session>/active.log)与历史日志(history.log),
 #     框架范围一份独立 WAL;旧共享布局(kv/、journal/segments/、shard_*.json)
 #     一律具名拒开且不迁移、不清空——把各 agent 的 memory.path 指到一个新目录。
-#   · read_namespaces:跨分区读授权(recall.New 的授权面);自身命名空间恒在授权内,
-#     这里列出的名字追加到它之后。不声明则不跨区。
+#   · read_namespaces:跨分区读授权;自身命名空间恒在授权内,这里列出的名字追加到它之后。
 #   · engine:语义引擎,embedding 经 trpc knowledge/embedder/openai 真调用;
-#     两腿上限与融合秩常数是机制常量(不在声明面),api_key_env 指向的变量缺失时
-#     具名拒启动(embedding key is not set)。
+#     api_key_env 指向的变量缺失时具名拒启动。
 
 # ===== 插件挂载(统一 Module 注册表)=====
 plugins:
-  - approval
+  - name: approval
+    with:
+      ttl: 30m
 
 # ===== Agent 配置 =====
 entry: tagent
@@ -79,38 +77,30 @@ agents:
   # ---- 顶层主 Agent(微信助手)----
   tagent:
     # provider/model 省略 → 回退全局(zhipu / glm-5.3-flash)
-    # USER.md 是部署侧个人上下文,不随仓库分发(见 .gitignore 与 USER.md.example)。
-    # 检出库不带它时,宿主按 skip-missing 契约跳过一个 info 日志继续装配;
-    # 部署方把 USER.md 放进 prompt_dir 即被加载。
+    # 仅声明随仓库真实存在的提示词文件(加载期校验可读;缺失即拒启动)。
+    # 部署方若需追加个人上下文文件,可参考 USER.md.example 放入 prompt_dir 后再写入此处。
     system_prompt:
-      files: [AGENTS.md, SOUL.md, USER.md]
-    # 送达面:业务正文只经自动投递出口落地(D4);入口工具面不声明 send——
-    # 冻结症状锚 G-A 要求入口回合不持有跨会话写面,教训入己记忆走事实链。
-    # 反思会话(tagent-session:tagent:reflection)的 send 由宿主按 meditation 声明
-    # 授予、由运行时按会话隔离:入口与反思会话共享同一 agent 的工具绑定,
-    # 只有该反思会话的请求面保留 send,其他会话一律过滤。
-    # 委派面:knowledge/recall/plan/action 声明为 agent 引用——模型看到名为 knowledge/recall/plan/action
-    # 的工具,工具面是被委派 agent 自己的 tools[](file/exec 在 action、recall 在 recall),
-    # 冥想整理轮因此天然具备 file 读/exec 受限执行/recall 三种能力,零新机制。
+      files: [AGENTS.md, SOUL.md]
+    # 送达面:业务正文经自动投递出口落地,不再向模型暴露 send 工具。
+    # 委派面:knowledge/recall/plan/action 采用 `{ agent: <id>, ... }` 委派简写——
+    # 模型看到名为 knowledge/recall/plan/action 的工具,工具面是被委派 agent 自己的 tools[]。
     tools:
-      - { kind: agent, agent: knowledge, description_file: knowledge_backend.md }
-      - { kind: agent, agent: recall, event_params: [event_keys] }
-      - { kind: agent, agent: plan, description_file: plan_tool_desc.md }
-      - { kind: agent, agent: action, description_file: action_tool_desc.md }
-    # 会话上下文大小:context_window 是该 agent 可见的 session 上下文(折叠阈值＝
-    # context_window × compress_threshold,投影装配上限＝context_window)。它按实测
-    # 固定提示与工具声明的 token 估算取模型窗口(128000)留余量的值——固定提示与工具
-    # 声明在它之外,总请求仍须落在模型窗口内。compress_threshold(缺省0.8)/
-    # keep_recent_tasks(缺省2)不写即走默认。
+      - { agent: knowledge, description_file: knowledge_backend.md }
+      - { agent: recall, event_params: [event_keys] }
+      - { agent: plan, description_file: plan_tool_desc.md }
+      - { agent: action, description_file: action_tool_desc.md }
+    # 会话上下文大小:context_window 是该 agent 可见的 session 上下文;
+    # 声明正数 context_window 时 assembly 自动为该 agent 挂载 compress 模块
+    # (除非显式以 `-compress` 禁用)。compress_threshold(缺省0.8)/keep_recent_tasks(缺省2)走默认。
     context_window: 110000
-    # 看门狗收尾轮(声明即 opt-in;不声明=无界,与未接此键时完全一致):
-    # 第 24 个工具轮或跑满 3300 秒后,下一决策转为收尾轮——请求尾部追加收尾指令,
-    # 该轮走 120 秒短超时,发起的工具调用一律不受理并配好回执,回答本轮已产出的东西。
+    # 看门狗收尾轮(声明即启用;不声明=无界):
+    # 达 max_rounds(2400) 或 budget_seconds(33000s) 后下一决策转为收尾轮,
+    # 请求尾部追加内置收尾指令,该轮走 120 秒短超时并拒收新工具调用。
     final_round:
       max_rounds: 2400
       budget_seconds: 33000
       timeout_seconds: 120
-    # 记忆面:本 agent 是共享 tier 的声明处(见文件头的记忆面说明),也是语义引擎的唯一声明处。
+    # 记忆面:本 agent 是共享存储层与语义引擎的声明处。
     memory:
       type: journal
       path: .wechat-config/data
@@ -124,8 +114,7 @@ agents:
           dimensions: 512
     # 冥想(自察缺省,ADR 0003 / ADR 0005 / ADR 0009):经标准 plugins: 声明参数化挂载,
     # 主语=本 agent 自身,反思回合跑在专属反思会话(reflection),经验卡片落本分区与本会话链——
-    # 用户业务会话零污染,同一 agent 的全分区真实内容可读,教训由 recall 拉取并按 deliver_to 通知。
-    # 触发是链上可重放状态机(ADR 0003):interval 是调度节奏,min_gap 是两次已消费反思的最小间隔;
+    # 触发是链上可重放状态机:interval 是调度节奏,min_gap 是两次已消费反思的最小间隔;
     # observed_namespaces 缺省=自身分区(自察);显式列他人分区须落在 read_namespaces 授权内。
     plugins:
       - name: meditation
@@ -134,9 +123,8 @@ agents:
           min_gap: 2h
           prompt_file: meditation.md
           deliver_to: [tagent]
-    # 已接线的模型参数(不写走模型默认): temperature / thinking_enabled /
-    #   reasoning_effort / max_tokens(输出限,经 decorate 发 provider) / max_tool_iterations(映射看门狗轮数)
-    # 待接线: task_terminal_ttl / task_default_ttl
+    # 可选模型参数(不写走模型默认): temperature / thinking_enabled /
+    #   reasoning_effort / max_tokens / max_calls_per_response
 
   # ---- Knowledge:知识获取 & 翻译子 Agent ----
   knowledge:
@@ -147,21 +135,20 @@ agents:
     # 思考参数:是否思考与强度按 agent 独立声明(请求级注入,未声明走模型默认)。
     thinking_enabled: true
     reasoning_effort: high
-    # 看门狗收尾轮:本 agent 自己的预算(声明即生效,不再只读 entry)。
+    # 看门狗收尾轮:本 agent 自己的预算(声明即生效)。
     final_round:
       max_rounds: 50
       timeout_seconds: 1200
-    # 知识面:skill_dirs 是技能仓根,read_root 限定 read_file 的沙箱根。
-    # 三工具复用 trpc skill/file 面(skill_search/skill_load/read_file),不自行造轮。
+    # 知识面:skill_dirs 是技能仓根,file.base_dir 限定 read_file 的相对路径沙箱根。
     skill_dirs: [skills]
-    read_root: .
-    # web 检索:经 MCP 网关调顶层 mcp_servers 的 web-search-prime(智谱搜索)。
+    file:
+      base_dir: .
+    # web 检索发现面:仅授 mcp_discover 发现顶层 mcp_servers 元数据(不授 mcp_call;只读查询)。
     tools:
-      - { kind: tool, id: skill_search }
-      - { kind: tool, id: skill_load }
-      - { kind: tool, id: read_file }
-      - { kind: tool, id: mcp_discover }
-    # 待接线:memory / compress_threshold / memory_query
+      - skill_search
+      - skill_load
+      - read_file
+      - mcp_discover
 
   # ---- Recall:记忆检索子 Agent ----
   recall:
@@ -171,32 +158,27 @@ agents:
     thinking_enabled: false
     final_round:
       max_rounds: 50
-      timeout_seconds: 1200      # 本目录自带(工具名按本部署的声明书写:recall_query/recall_get/recall_recent/recall_trace)
+      timeout_seconds: 1200
     # 记忆读面:声明即授权(不声明的 agent 看不见该工具);四工具经 tool/recall 装配,
-    # 读面由宿主注入(hostRecallSeam):Searcher 走装配后的 Run.Recall,Table 直读
-    # 持久事件链,Originals 走 storage 的 scoped 原始层,Embedder 由宿主绑定,而 Trace
-    # 沿同一条链按需推导父边(不维护独立 relation 账本)。不声明 storage 时读面为空,
-    # 调用即具名拒绝(recall: the deployment wires no read face)。
+    # 读取单层 FactStore、按需推导父边。不声明存储时读面为空,调用即具名拒绝。
     tools:
-      - { kind: tool, id: recall_query }
-      - { kind: tool, id: recall_get }
-      - { kind: tool, id: recall_recent }
-      - { kind: tool, id: recall_trace }
-    # 记忆面:与 tagent 同一 tier(归并校验);read_namespaces 把 tagent 分区追加进读授权,
+      - recall_query
+      - recall_get
+      - recall_recent
+      - recall_trace
+    # 记忆面:与 tagent 同一存储层(归并校验);read_namespaces 把 tagent 分区追加进读授权,
     # 于是 recall_query 能在自身分区之外检索业务分区的历史。
-    # 会话上下文大小:声明 memory tier 的 agent 必须声明正数 context_window(未声明则不折叠,
-    # 热窗无限增长);此处同样是模型窗口(128000)留余量后的 agent 可见 session 上下文。
+    # 声明正数 context_window 时 assembly 自动为该 agent 挂载 compress 模块。
     context_window: 110000
     memory:
       type: journal
       path: .wechat-config/data
       read_namespaces: [tagent]
-    # 待接线:max_tool_iterations / compress_threshold / reasoning_effort
 
   # ---- Action:执行中枢(调度 file/exec/mcp)----
   action:
     system_prompt:
-      files: [action_agent.md]      # 本目录自带(工具名按本部署的声明书写:file 工具/exec_run·exec_release/mcp_call)
+      files: [action_agent.md]
     # 文件面:base_dir 是全部相对路径的沙箱根,read_roots 追加只读根;
     # tools[] 列出的 file 工具即授权,未列出的不进入模型请求。
     file:
@@ -210,42 +192,39 @@ agents:
     # 工具面:七件 file 工具与 exec/mcp 网关均由核心按声明装配;exec 声明一项即授予
     # exec_run 与 exec_release 两件,MCP 网关读顶层 mcp_servers 的活注册表。
     tools:
-      - { kind: tool, id: read_file }
-      - { kind: tool, id: list_file }
-      - { kind: tool, id: search_file }
-      - { kind: tool, id: search_content }
-      - { kind: tool, id: read_multiple_files }
-      - { kind: tool, id: save_file }
-      - { kind: tool, id: replace_content }
-      - { kind: tool, id: exec }
-      - { kind: tool, id: mcp_call }
-    # 待接线:memory / max_tool_iterations / compress_threshold /
-    #         temperature / thinking_enabled / reasoning_effort
+      - read_file
+      - list_file
+      - search_file
+      - search_content
+      - read_multiple_files
+      - save_file
+      - replace_content
+      - exec
+      - mcp_call
 
   # ---- Plan:工作计划管理子 Agent(计划后端 CLI,无通用 shell 逃逸面)----
   plan:
-    provider: zhipu                      # 显式覆盖:全局 provider 可被改动,wiring 空 provider 时按全局回退→模型会被发给错误端点→400,故 plan 恒显式声明
+    provider: zhipu                      # 显式覆盖:全局 provider 可被改动,空 provider 回退全局可能导致端点不匹配
     model: glm-5.3                       # 覆盖全局 flash(plan 需更强推理)
     system_prompt:
       files: [plan_agent.md]
-    # 文件面:写根＝计划后端交出的工作区根(核心语义,配置不命名实现目录);此处只声明
-    # 读根:"."＝部署根,绝对路径可读;相对路径仍落在工作区内,写不出工作区。
+    # 文件面:写根为计划后端交出的工作区根;read_roots: ["."] 允许只读部署根。
     file:
+      base_dir: openspec
       read_roots: ["."]
     tools:
       # spec 工具:闭集操作(init/new/status/validate/archive/instructions/list),
       # 后端为计划后端 CLI(argv 直调,无 shell);计划文件本身经 file 面读写。
-      - { kind: tool, id: spec }
-      - { kind: tool, id: save_file }
-      - { kind: tool, id: read_file }
-      - { kind: tool, id: read_multiple_files }
-      - { kind: tool, id: list_file }
-      - { kind: tool, id: search_file }
-      - { kind: tool, id: search_content }
-      - { kind: tool, id: replace_content }
-    # 待接线:thinking_enabled / max_tool_iterations / compress_threshold / temperature
+      - spec
+      - save_file
+      - read_file
+      - read_multiple_files
+      - list_file
+      - search_file
+      - search_content
+      - replace_content
 
-# ===== 应用专属配置(各应用自行反序列化)=====
+# ===== 应用专属配置(各应用自行严格反序列化)=====
 app:
   wechat:
     config_dir: ".wechat-config"
@@ -253,7 +232,4 @@ app:
     context_token_dir: ".wechat-context-tokens"
     workspace_dir: ".tagent-workspace"   # 入站附件/长文本落盘(容器内 TAGENT_WECHAT_WORKSPACE_DIR 覆盖)
     # ops_session: "wxid_owner"          # 启动通知(重启恢复通报/系统告警)的固定目标会话;空=宿主运维会址 <session-prefix>ops
-    # approvers: ["wxid_owner"]          # critical 操作的消息批准白名单;空=消息批准关闭,只经 CLI 批准
-    approval_enabled: true          # 开启审批面(消息裁决与 CLI 裁决共读同一审批台账)
-    approval_dir: ""                # 审批台账经单层 FactStore 持久化;空取工单默认根
-    approval_ttl_minutes: 30        # 审批有效期;缺省时由 approval 包取自身默认
+    # approvers: ["wxid_owner"]          # 审批消息裁决白名单;审批开关与 TTL 统一由顶层 plugins: [approval] 声明

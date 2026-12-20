@@ -112,8 +112,7 @@ func benchmarkToolRefs(raw any) []any {
 	refs := make([]any, 0, 8)
 	entries, _ := raw.([]any)
 	for _, entry := range entries {
-		fields, _ := entry.(map[string]any)
-		id, _ := fields["id"].(string)
+		id := toolRefName(entry)
 		switch id {
 		case "", "mcp_call", "mcp_discover":
 			continue
@@ -127,8 +126,7 @@ func benchmarkToolRefs(raw any) []any {
 func toolNames(refs []any) []string {
 	names := make([]string, 0, len(refs)+1)
 	for _, entry := range refs {
-		fields, _ := entry.(map[string]any)
-		id, _ := fields["id"].(string)
+		id := toolRefName(entry)
 		if id == "exec" {
 			names = append(names, "exec_run", "exec_release")
 			continue
@@ -138,4 +136,20 @@ func toolNames(refs []any) []string {
 		}
 	}
 	return names
+}
+
+// toolRefName reads the tool name from either a bare string shorthand or a mapping entry.
+func toolRefName(entry any) string {
+	switch value := entry.(type) {
+	case string:
+		return value
+	case map[string]any:
+		if id, _ := value["id"].(string); id != "" {
+			return id
+		}
+		if name, _ := value["name"].(string); name != "" {
+			return name
+		}
+	}
+	return ""
 }

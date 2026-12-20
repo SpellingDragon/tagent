@@ -19,6 +19,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
+	"github.com/SpellingDragon/tagent/runtime/task/approval"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -453,6 +454,7 @@ func TestLoopDispatchEnforcesKernelGovernanceSinglePostHookAndTailSystem(t *test
 	loopA := NewLoop(bindingsA, state.NewOccupancy(), "instance-a", nil)
 	loopA.SetHistory(chainA)
 	loopA.SetFactCommit(chainA.commit)
+	loopA.SetApprovalBook(approval.NewApprovalManager("", time.Hour))
 	t.Cleanup(loopA.StopResidents)
 
 	mainReady := []event.Event{{
@@ -524,13 +526,15 @@ func TestLoopDispatchEnforcesKernelGovernanceSinglePostHookAndTailSystem(t *test
 		raw := tool.(*c7RawTool)
 		workerToolsByName[raw.name] = raw
 	}
-	delegated, err := loopA.Delegate(ctx, DelegateRequest{
-		Site:          workerAddr,
-		Issuer:        mainAddr,
-		InvocationID:  "inv-main-1",
-		Request:       "run worker",
-		Instruction:   "worker instruction",
-		TriggerSource: event.LineageDelegation,
+	workerBinding, err := bindingsA.Get(workerAddr.AgentID)
+	if err != nil {
+		t.Fatalf("get worker binding: %v", err)
+	}
+	delegated, err := loopA.SubmitDelegated(ctx, DelegatedInput{
+		Site:        workerAddr,
+		Binding:     workerBinding,
+		Request:     "run worker",
+		Instruction: "worker instruction",
 	})
 	if err != nil {
 		t.Fatalf("delegate failed: %v", err)
@@ -824,9 +828,13 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 		t.Fatalf("negative main trailing RoleSystem = %q, want the prompt marker", got)
 	}
 
-	delegated, err := loop.Delegate(ctx, DelegateRequest{
+	negWorkerBinding, err := bindings.Get(workerAddr.AgentID)
+	if err != nil {
+		t.Fatalf("get negative worker binding: %v", err)
+	}
+	delegated, err := loop.SubmitDelegated(ctx, DelegatedInput{
 		Site:        workerAddr,
-		Issuer:      mainAddr,
+		Binding:     negWorkerBinding,
 		Request:     "run negative worker",
 		Instruction: "hold all",
 	})

@@ -214,9 +214,9 @@ func TestArchitectureGuardsRejectBypassAndRemovedLegacyConfig(t *testing.T) {
 
 	provider := newScriptedProvider(t)
 	root := t.TempDir()
-	extra := "plugins:\n" +
-		"  - name: compress\n" +
-		"    with: { context_window: 32000 }\n" +
+	extra := "    context_window: 32000\n" +
+		"plugins:\n" +
+		"  - compress\n" +
 		"  - name: approval\n" +
 		"    with: { ttl: 5m }\n" +
 		"  - name: governance\n" +

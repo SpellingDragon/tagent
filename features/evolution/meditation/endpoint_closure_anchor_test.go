@@ -41,8 +41,7 @@ func TestMeditationModuleDrivesReplayableReflectionAndRLCapturesViaThreeHooks(t 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	medMod := meditation.NewModule()
-	verifyMeditationModuleReplayableReflection(t, ctx, medMod)
+	verifyMeditationModuleReplayableReflection(t, ctx)
 	verifyRLModulePureThreeHooksCapture(t, ctx)
 	verifyEndpointClosureImportBoundaries(t)
 }
@@ -150,12 +149,12 @@ func (h *diskMeditationHarness) commitEvent(ctx context.Context, addr event.Addr
 	return evt.Key, nil
 }
 
-func (h *diskMeditationHarness) queryFacts(ctx context.Context, query plugin.FactQuery) ([]plugin.FactReference, error) {
+func (h *diskMeditationHarness) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
 	allowed := map[int]bool{}
-	for _, pid := range query.PartitionIDs {
+	for _, pid := range opts.PartitionIDs {
 		allowed[pid] = true
 	}
-	var refs []plugin.FactReference
+	var refs []memory.EventReference
 	for _, scope := range []durable.Scope{h.userScope, h.reflectionScope} {
 		records, err := h.store.Scan(ctx, durable.ScanQuery{Scope: scope})
 		if err != nil {
@@ -171,30 +170,30 @@ func (h *diskMeditationHarness) queryFacts(ctx context.Context, query plugin.Fac
 			if len(allowed) > 0 && !allowed[pid] {
 				continue
 			}
-			if !query.StartTime.IsZero() && rec.Header.Timestamp.Before(query.StartTime) {
+			if opts.StartTime > 0 && rec.Header.Timestamp.UnixMilli() < opts.StartTime {
 				continue
 			}
-			refs = append(refs, plugin.FactReference{
-				ID:          rec.Header.ID,
+			refs = append(refs, memory.EventReference{
+				Key:         rec.Header.ID,
 				PartitionID: pid,
 				Type:        rec.Header.Type,
-				Timestamp:   rec.Header.Timestamp,
+				Timestamp:   rec.Header.Timestamp.UnixMilli(),
 			})
 		}
 	}
 	sort.SliceStable(refs, func(i, j int) bool {
-		if query.Descending {
-			return refs[i].Timestamp.After(refs[j].Timestamp)
+		if opts.OrderBy == memory.QueryOrderByDesc {
+			return refs[i].Timestamp > refs[j].Timestamp
 		}
-		return refs[i].Timestamp.Before(refs[j].Timestamp)
+		return refs[i].Timestamp < refs[j].Timestamp
 	})
-	if query.Limit > 0 && len(refs) > query.Limit {
-		refs = refs[:query.Limit]
+	if opts.Limit > 0 && len(refs) > opts.Limit {
+		refs = refs[:opts.Limit]
 	}
 	return refs, nil
 }
 
-func (h *diskMeditationHarness) readFact(ctx context.Context, id event.EventID) (event.Event, error) {
+func (h *diskMeditationHarness) CommittedFact(ctx context.Context, id event.EventID) (event.Event, error) {
 	for _, scope := range []durable.Scope{h.userScope, h.reflectionScope} {
 		rec, found, err := h.store.Get(ctx, scope, id)
 		if err != nil {
@@ -212,18 +211,18 @@ func (h *diskMeditationHarness) readFact(ctx context.Context, id event.EventID) 
 	return event.Event{}, fmt.Errorf("fact %q not found", id)
 }
 
-func (h *diskMeditationHarness) injectInput(ctx context.Context, target event.Address, evt event.Event) (plugin.InjectReceipt, error) {
+func (h *diskMeditationHarness) injectInput(ctx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
 	id, err := h.commitEvent(ctx, target, evt)
 	if err != nil {
-		return plugin.InjectReceipt{}, err
+		return meditation.ReflectionReceipt{}, err
 	}
 	evt.Key = id
 	h.mu.Lock()
 	h.injected = append(h.injected, evt)
 	h.mu.Unlock()
-	return plugin.InjectReceipt{
+	return meditation.ReflectionReceipt{
 		Key:     id,
-		Outcome: string(meditation.ReflectionConsumed),
+		Outcome: meditation.ReflectionConsumed,
 		At:      evt.Timestamp,
 	}, nil
 }
@@ -283,7 +282,7 @@ func readRLDiagnostics(t *testing.T, ctx context.Context, flow *plugin.Flow) rl.
 	return snap
 }
 
-func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Context, medMod *meditation.Module) {
+func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Context) {
 	t.Helper()
 	root := t.TempDir()
 	promptDir := filepath.Join(root, "prompts")
@@ -306,7 +305,14 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 
 	ready := make(chan struct{})
 	reg := plugin.NewRegistry()
-	if err := reg.Register(medMod); err != nil {
+	if err := reg.Register(meditation.NewModule(meditation.WithAgentPorts("worker", meditation.AgentPorts{
+		ReadNamespaces: []string{"worker"},
+		Facts:          harness,
+		CommitFact:     harness.commitEvent,
+		InjectInput:    harness.injectInput,
+		Lifecycle:      ctx,
+		Ready:          ready,
+	}))); err != nil {
 		t.Fatalf("Register(meditation): %v", err)
 	}
 	mount := []plugin.MountSpec{{
@@ -319,15 +325,9 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 		},
 	}}
 	env := plugin.ModuleEnv{
-		AgentID:     "worker",
-		WorkDir:     root,
-		PromptDir:   promptDir,
-		Lifecycle:   ctx,
-		Ready:       ready,
-		QueryFacts:  harness.queryFacts,
-		ReadFact:    harness.readFact,
-		CommitFact:  harness.commitEvent,
-		InjectInput: harness.injectInput,
+		AgentID:   "worker",
+		WorkDir:   root,
+		PromptDir: promptDir,
 	}
 	flow, err := reg.BuildAll(ctx, env, mount)
 	if err != nil {
@@ -419,18 +419,23 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 
 	harness2 := newDiskMeditationHarness(t, reopened, "worker", userAddr, reflectionAddr)
 	ready2 := make(chan struct{})
-	env2 := plugin.ModuleEnv{
-		AgentID:     "worker",
-		WorkDir:     root,
-		PromptDir:   promptDir,
-		Lifecycle:   ctx,
-		Ready:       ready2,
-		QueryFacts:  harness2.queryFacts,
-		ReadFact:    harness2.readFact,
-		CommitFact:  harness2.commitEvent,
-		InjectInput: harness2.injectInput,
+	reg2 := plugin.NewRegistry()
+	if err := reg2.Register(meditation.NewModule(meditation.WithAgentPorts("worker", meditation.AgentPorts{
+		ReadNamespaces: []string{"worker"},
+		Facts:          harness2,
+		CommitFact:     harness2.commitEvent,
+		InjectInput:    harness2.injectInput,
+		Lifecycle:      ctx,
+		Ready:          ready2,
+	}))); err != nil {
+		t.Fatalf("second Register(meditation): %v", err)
 	}
-	flow2, err := reg.BuildAll(ctx, env2, mount)
+	env2 := plugin.ModuleEnv{
+		AgentID:   "worker",
+		WorkDir:   root,
+		PromptDir: promptDir,
+	}
+	flow2, err := reg2.BuildAll(ctx, env2, mount)
 	if err != nil {
 		t.Fatalf("second BuildAll(meditation): %v", err)
 	}
@@ -609,13 +614,15 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 		t.Fatalf("main turn = (%+v, %v), want completed with 2 decisions", mainAnswer.Turn, err)
 	}
 
-	delegated, err := loop.Delegate(ctx, agent.DelegateRequest{
-		Site:          workerAddr,
-		Issuer:        mainAddr,
-		InvocationID:  "inv-three-hooks-worker",
-		Request:       "run worker",
-		Instruction:   "worker instruction",
-		TriggerSource: event.LineageDelegation,
+	workerBinding, err := bindings.Get(workerAddr.AgentID)
+	if err != nil {
+		t.Fatalf("bindings.Get(worker): %v", err)
+	}
+	delegated, err := loop.SubmitDelegated(ctx, agent.DelegatedInput{
+		Site:        workerAddr,
+		Binding:     workerBinding,
+		Request:     "run worker",
+		Instruction: "worker instruction",
 	})
 	if err != nil || delegated.Status != task.StatusSettled || delegated.Body != "worker-done" {
 		t.Fatalf("delegated turn = (%+v, %v), want settled worker-done", delegated, err)
@@ -654,8 +661,8 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 	}
 
 	rlDiag := readRLDiagnostics(t, ctx, flow)
-	if rlDiag.CaptureID != "cap-three-hooks" || rlDiag.OutputDir != captureDir || rlDiag.Snapshots < 5 || rlDiag.Decisions < 5 || rlDiag.Observations == 0 || rlDiag.Losses != 0 {
-		t.Fatalf("rl diagnostics before close = %+v, want >=5 snapshots, >=5 decisions, observations>0 and 0 losses", rlDiag)
+	if rlDiag.CaptureID != "cap-three-hooks" || filepath.Dir(rlDiag.OutputDir) != captureDir || filepath.Base(rlDiag.OutputDir) != "gen-000001" || rlDiag.Snapshots < 5 || rlDiag.Decisions < 5 || rlDiag.Observations == 0 || rlDiag.Losses != 0 {
+		t.Fatalf("rl diagnostics before close = %+v, want generation dir under %s with >=5 snapshots, >=5 decisions, observations>0 and 0 losses", rlDiag, captureDir)
 	}
 
 	if err := flow.Close(ctx); err != nil {
@@ -666,14 +673,14 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 		t.Fatalf("rl diagnostics after close = %+v, want Sealed=true Partial=false", rlClosedDiag)
 	}
 
-	manifest, err := rl.ReadCaptureSeal(captureDir)
+	manifest, err := rl.ReadCaptureSeal(rlDiag.OutputDir)
 	if err != nil {
 		t.Fatalf("ReadCaptureSeal: %v", err)
 	}
 	if !manifest.Sealed || manifest.Partial || manifest.Dropped != 0 {
 		t.Fatalf("manifest = %+v, want sealed non-partial with 0 dropped", manifest)
 	}
-	lines := readThreeHooksRLLines(t, filepath.Join(captureDir, rl.SinkRecordsFile))
+	lines := readThreeHooksRLLines(t, filepath.Join(rlDiag.OutputDir, rl.SinkRecordsFile))
 	decisions := map[event.DecisionID]rl.DecisionRecord{}
 	var (
 		mainObs   int
@@ -712,7 +719,7 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 			t.Fatalf("decision %q missing SnapshotRef in ModelView: %+v", id, rec.ModelView)
 		}
 		sum := sha256.Sum256([]byte(rec.ModelView.Snapshot.SnapshotID))
-		swapPath := filepath.Join(swapDir, "snapshot-"+hex.EncodeToString(sum[:])+".json")
+		swapPath := filepath.Join(swapDir, filepath.Base(rlDiag.OutputDir), "snapshot-"+hex.EncodeToString(sum[:])+".json")
 		raw, readErr := os.ReadFile(swapPath)
 		if readErr != nil {
 			t.Fatalf("read swapped snapshot for %q (%s): %v", id, swapPath, readErr)
@@ -821,18 +828,19 @@ func verifyMeditationCorruptStatePoisoned(t *testing.T, ctx context.Context) {
 
 	ready := make(chan struct{})
 	reg := plugin.NewRegistry()
-	if err := reg.Register(meditation.NewModule()); err != nil {
+	if err := reg.Register(meditation.NewModule(meditation.WithAgentPorts("worker", meditation.AgentPorts{
+		ReadNamespaces: []string{"worker"},
+		Facts:          harness,
+		CommitFact:     harness.commitEvent,
+		InjectInput:    harness.injectInput,
+		Lifecycle:      ctx,
+		Ready:          ready,
+	}))); err != nil {
 		t.Fatalf("Register(meditation): %v", err)
 	}
 	env := plugin.ModuleEnv{
-		AgentID:     "worker",
-		WorkDir:     root,
-		Lifecycle:   ctx,
-		Ready:       ready,
-		QueryFacts:  harness.queryFacts,
-		ReadFact:    harness.readFact,
-		CommitFact:  harness.commitEvent,
-		InjectInput: harness.injectInput,
+		AgentID: "worker",
+		WorkDir: root,
 	}
 	flow, err := reg.BuildAll(ctx, env, []plugin.MountSpec{{
 		Name: meditation.ModuleName,
@@ -938,10 +946,11 @@ func verifyRLInvalidParamsAndWriteFailureRefused(t *testing.T, ctx context.Conte
 	if err != nil {
 		t.Fatalf("BuildAll(rl readonly): %v", err)
 	}
-	if err := os.Chmod(roDir, 0o555); err != nil {
+	roGenDir := readRLDiagnostics(t, ctx, flow).OutputDir
+	if err := os.Chmod(roGenDir, 0o555); err != nil {
 		t.Fatalf("chmod readonly: %v", err)
 	}
-	defer func() { _ = os.Chmod(roDir, 0o755) }()
+	defer func() { _ = os.Chmod(roGenDir, 0o755) }()
 
 	addr := event.Address{AgentID: "worker", SessionID: "sess-ro"}
 	_, verdict, err := flow.Request(ctx, plugin.RequestPayload{

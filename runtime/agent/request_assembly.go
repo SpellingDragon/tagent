@@ -11,6 +11,8 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
+
+	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // RequestChain is the causal chain identity one assembled request belongs to: the
@@ -168,6 +170,10 @@ var ErrRequestRefused = errors.New("agent: the request hook refused the request"
 type AssembleRequest struct {
 	// Address is the session address the request runs for.
 	Address event.Address
+	// DecisionID identifies the decision this assembled request belongs to.
+	DecisionID event.DecisionID
+	// Model names the declared model serving this decision.
+	Model string
 	// Binding is the agent binding the round executes on.
 	Binding state.AgentBinding
 	// Messages is the base message list before the trailing dynamic system
@@ -178,6 +184,10 @@ type AssembleRequest struct {
 	DynamicSystem []string
 	// Tools lists the visible tool names in request order.
 	Tools []string
+	// ToolDeclarations carries the read-only tool declarations in request order.
+	ToolDeclarations []*trpctool.Declaration
+	// Sampling carries the effective generation configuration for this request.
+	Sampling model.GenerationConfig
 	// Meta carries auxiliary request metadata the hooks may read or extend.
 	Meta map[string]string
 }
@@ -191,12 +201,16 @@ func (l *Loop) AssembleRequest(ctx context.Context, in AssembleRequest) (plugin.
 		meta[key] = value
 	}
 	payload := plugin.RequestPayload{
-		Address:       in.Address,
-		AgentID:       in.Address.AgentID,
-		Messages:      append([]model.Message(nil), in.Messages...),
-		DynamicSystem: append([]string(nil), in.DynamicSystem...),
-		Tools:         append([]string(nil), in.Tools...),
-		Meta:          meta,
+		Address:          in.Address,
+		AgentID:          in.Address.AgentID,
+		DecisionID:       in.DecisionID,
+		Model:            in.Model,
+		Messages:         append([]model.Message(nil), in.Messages...),
+		DynamicSystem:    append([]string(nil), in.DynamicSystem...),
+		Tools:            append([]string(nil), in.Tools...),
+		ToolDeclarations: append([]*trpctool.Declaration(nil), in.ToolDeclarations...),
+		Sampling:         in.Sampling,
+		Meta:             meta,
 	}
 	if in.Binding.Flow == nil {
 		return payload, plugin.Allow(), nil

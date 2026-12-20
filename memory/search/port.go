@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/durable"
-	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
@@ -135,29 +134,6 @@ func (q Query) PageLimit() int {
 		return q.Limit
 	}
 	return DefaultLimit
-}
-
-// QueryOptions returns the QueryEvents filter this retrieval maps onto: the one query semantics of
-// the memory read face, never a second one beside it.
-//
-// - The mapping is thin on purpose: the time axis is carried across as Unix milliseconds (Since and Until become the inclusive window, a zero bound staying open) and Types as the event-type restriction unchanged.
-// - Text, the retrieval content of the query, is carried as the keyword leg, which is what a free-text query is served by; the vector leg embeds candidates through the same mapped options.
-// - The page is carried as the Limit of the query window, and the order is fixed to newest-first because recall serves the time arrow the compaction keeps: the newer event is recalled before the older one.
-// - The partition scope is deliberately not carried: an authorized read receives its partition set injected into the mapped options by the read seam, so this method never widens a query to partitions its caller is not authorized for.
-func (q Query) QueryOptions() memory.QueryOptions {
-	opts := memory.QueryOptions{
-		EventTypes: append([]string(nil), q.Types...),
-		Keyword:    q.Text,
-		Limit:      q.PageLimit(),
-		OrderBy:    memory.QueryOrderByDesc,
-	}
-	if !q.Since.IsZero() {
-		opts.StartTime = q.Since.UnixMilli()
-	}
-	if !q.Until.IsZero() {
-		opts.EndTime = q.Until.UnixMilli()
-	}
-	return opts
 }
 
 // Result is the reference set one retrieval returned: the references the query

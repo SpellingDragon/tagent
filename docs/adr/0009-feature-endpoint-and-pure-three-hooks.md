@@ -51,3 +51,13 @@
 - **正面**：核心包实现彻底的零特权三挂点闭环与主/子执行核 100% 同构；持久化、检查点、审批与停机排空全部收敛为可机检不变量；四大守卫表归零例外且验收合同带 AST 真源校验，阻断文档或测试漂移导致的空绿。
 - **代价**：不提供旧配置节（`meditation`/`governance`/`telemetry`/`storage`）向后兼容，调用方须一次性迁移至标准 `plugins:` 与 `agents.<id>.memory`；内核不内置多轮子 Agent 续接状态机或专用录制通道。
 - **边界**：ADR-0001..0008 原样保留；未来若确需新增非三挂点突破，仍须严格遵守 ADR-0006 突破登记协议（ADR + 明确裁定 + 带审期注册表条目）。
+
+## Amendments（atomic-config-and-dataflow-closure）
+
+以下演进项取代上文初版实现细节（历史原文保留以供溯源）：
+
+1. **单一原子化全可选 `api/config` 与真接线校验**：物理删除 `api/document`；`api/config` 统一承接 `builtin:<name>` 内建嵌入模板（`resources/prompts`）、裸宿主工具名与 `{ agent: <id>, ... }` 委派简写、`MergePluginMounts` 消减（含顶层 `-compress` 禁用继承）与正数 `context_window` 自动启用零参数 `compress`、加载期单一 `baseDir` 锚定、缺失提示词或 `skill_dirs` 拒启动（`skill_dirs` 自动纳入只读 `ReadRoots`），并在 `assembly` 真接线 `memory.engine.embedding -> memory/embedder.New`（缺密钥或跨 Agent 冲突拒启动）；物理删除 `read_root`、`max_tool_iterations` 与未接线幽灵参数 `telemetry.endpoint`。
+2. **受围栏单一提交口、全局单向锁序、轮转断电自愈与频率素描 SLRU**：确立 `checkpoint.scopeFence -> 业务 mu` 全局单向锁序（短锁预占位/锁外 `CommitFact`/失败回滚，消除跨 goroutine AB-BA 死锁）；`checkpointRecord` `EventID` 引入单调快照世代序号根除 ABA 吞帧，运行期达门槛自动快照并调用 `RotateToHistory`（借轻量 `rotate.intent` 实现半帧断电 $O(1)$ 截断自愈，冷启动按需惰性加载 `history.log`）；`StoreSearcher` 升级为 4-bit Count-Min Sketch 频率素描准入突破 `>= 2*maxEntries + 1` 候选死线。
+3. **`{Allow < Hold < Deny}` 全序格、单次核销审批与对称治理预算**：以顺序无关的全序格取代 `CallPayload.Meta` 私有待审协议；宿主经 `Host.Approvals()` 暴露唯一会话级审批账本（批准单消费即落盘 `ApprovalConsumed` 单次核销，拒绝与逾期单受 TTL 过期释放，`fuse` 按唯一 `batch.id` 与每 Agent `SetAgentFuseLimits` 建单）；`governance` 改为 `PreCall` 只读查额配合 `Apply` 事件折叠对称扣减预算；`examples/wechat-bot` 移除 `app.wechat.approval_*` 双轨键与写锁冲突双进程 `approve` CLI，收敛至守护进程在线实时通知与白名单审批；`Run.Diagnostics(ctx, filter)` 收敛为双参签名。
+4. **`ModelObserver`、`rl` 世代子目录隔离、免 `send` 冥想受权投递与独立 `cleanupCtx` 停机**：新增 `ModelObserver` 供 `rl`（排他锁下 `gen-NNNNNN/` 运行世代子目录隔离与 `sampledModel.EffectiveGenerationConfig` 采样透传）与 `telemetry` 单通道观测；`meditation` 经 `WithPortsResolver` 按精确 `AgentID` 受权消费，免 `send` 工具将非空结论受权投递至 `deliver_to` 活跃业务会话（排除 `reflection` 自身）并在成功消费后推进 `discharge` 水位；`scopedConsumer` 严格按 `AgentID` 隔离状态，主/子单 `RoleSystem` 同构且动态按名调用已声明 Agent 不被父配置遮蔽；`borrowedToolSet` 经 `ServerRegistry.Borrow` 引用计数保护共享 MCP 借用；`Run.Close` 先停后台写者与排空子任务，再以独立有界 `cleanupCtx` 零吞错落盘 `Framework` 与全脏 `Scope` 检查点及模块封口。
+

@@ -44,10 +44,10 @@ git config core.hooksPath scripts/hooks
 | `guards` | `check_schema_allowlist.py` | `golden/runtime/schema_allowlist.json` | ADR-0006 R1：agent 配置只允许通用配置节，特性专属节须经正式突破协议登记 |
 | `guards` | `check_assembly_symbols.py` | `golden/runtime/assembly_symbols.json` | ADR-0006 R2：`assembly/` 不得新增 `resolve<Feature>`/`validate<Feature>`/`<feature>Port` 特性专属路径 |
 | `guards` | `check_durable_truth_registry.py` | `golden/runtime/durable_truth.json` | ADR-0006 R3：新增持久存储或持久键前缀必须登记在统一真相表中，禁止私设旁路账本 |
-| `guards` | `check_plugin_mounting.py` | `golden/runtime/plugin_mounts.json`、`architecture.json` | ADR-0006 R5：模块集合只允许在 `assembly/modules.go` 登记，`plugins:` 声明必须有真实生产消费者 |
-| `guards` | `check_dead_producers.py` | `golden/runtime/dead_producers.json` | 产品包中不存在无消费方的悬空生产函数（仅外部接口回调允许显式豁免，过期豁免判红） |
+| `guards` | `check_plugin_mounting.py` | `golden/runtime/plugin_mounts.json`、`architecture.json` | ADR-0006 R5：模块集合只允许在 `assembly/modules.go` 登记，`plugins:` 声明必须有真实生产消费者（单一真源归位 `api/config`） |
+| `guards` | `check_dead_producers.py` | `golden/runtime/dead_producers.json` | 产品包中不存在无消费方的悬空生产函数（非导出函数严禁由 `*_test.go` 自证，跨包消费者须真实 import 目标包并按同包接收者消歧；仅外部接口回调允许显式豁免，过期豁免判红） |
 | `guards` | `test_race_check.sh`、`test_verify_restart_prefix.py` | 内置正反样例 | 保证竞态门禁与重启前缀校验器自身不会把编译失败、空跑或截断误判为绿 |
-| `contracts` | `check_runtime_architecture.py` | `golden/runtime/architecture.json` | 校验包 DAG 无环、无通配符豁免、所有一方产品包均已登记且无越界 import |
+| `contracts` | `check_runtime_architecture.py` | `golden/runtime/architecture.json` | 校验包 DAG 无环、无通配符豁免、所有一方产品包（含 `resources/prompts`，已移除 `api/document`）均已登记且无越界 import 或陈旧 allow 边 |
 | `contracts` | `codetools event-ownership --check` | `golden/runtime/architecture.json`（`event_ownership`） | 基于 `go/types` 对象身份核验通知身份、邮箱时点与消费记账的直接调用归属面 |
 | `ci` | `test_ci_workflows.py` | `.github/workflows/ci.yml` | 防止旧工作流回流、必跑任务被加跳过条件、或 `ci-required` 聚合门失效 |
 

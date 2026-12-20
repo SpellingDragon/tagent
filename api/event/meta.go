@@ -104,6 +104,9 @@ const (
 	// it. A receipt that stands at delivery or at a sent body carries no category,
 	// so the entry is read as the reason word of a refusal and of nothing else.
 	MetaKeyDeliveryDenial = "delivery.denial"
+	// MetaKeyDeliverySilent marks an internal session input whose resulting
+	// agent_output declares no external delivery obligation when set to "1".
+	MetaKeyDeliverySilent = "delivery.silent"
 
 	// MetaKeyAttentionKind names the kind a question is asked under: approval,
 	// notice or summary, an absent entry reading as approval.
@@ -125,6 +128,21 @@ const (
 // prefix is forwarded verbatim, and a pass-through key is never read as a
 // business field.
 const MetaPrefix = "meta_"
+
+// IsSilentDelivery reports whether an input event suppresses outbound delivery obligations.
+func IsSilentDelivery(evt Event) bool {
+	return evt.Meta[MetaKeyDeliverySilent] == "1"
+}
+
+// WithSilentDelivery returns a cloned metadata map marked with MetaKeyDeliverySilent set to "1".
+func WithSilentDelivery(meta map[string]string) map[string]string {
+	out := make(map[string]string, len(meta)+1)
+	for key, value := range meta {
+		out[key] = value
+	}
+	out[MetaKeyDeliverySilent] = "1"
+	return out
+}
 
 // NoticeMeta is the pair a notice fact states: the kind of the notification it
 // reports and the task it reports on. The two entries are read and written as

@@ -126,9 +126,6 @@ type attemptRecorder interface {
 	// recordAttempt stages one attempt record behind the sync barrier, and a
 	// repeated record of the same content stages no second pair.
 	recordAttempt(ctx context.Context, notice task.Notice, attempt SettleAttempt) error
-	// attemptOf reports the attempt record of one notification and whether the
-	// log holds one at all; a record the log could not reach is named.
-	attemptOf(ctx context.Context, notice task.Notice) (SettleAttempt, bool, error)
 }
 
 // Rejection is the durable feedback fact of one notification a target refused:
@@ -151,9 +148,6 @@ type rejectionRecorder interface {
 	// recordRejection stages one refusal behind the sync barrier, and a repeated
 	// refusal of the same notification stages no second one.
 	recordRejection(ctx context.Context, rejection Rejection) error
-	// refusalOf reports the refusal of one notification and whether the log
-	// holds one at all.
-	refusalOf(notice task.Notice) (Rejection, bool)
 	// refusals reports every refusal the log holds.
 	refusals() []Rejection
 }
@@ -193,14 +187,16 @@ var ErrSeatRefused = errors.New("state: the task checkpoint states an account th
 // DurableCommit holds no wrapper, binding or lease: the log it stores through is
 // supplied at construction and nothing an earlier run captured is revived.
 type DurableCommit struct {
-	mu        sync.Mutex
-	store     durable.FactStore
-	uncertain task.UncertainProbe
-	revisions map[event.TaskID]int64
-	facts     map[event.TaskID][]task.CommitRecord
-	specs     map[event.TaskID]task.Spec
-	mutations map[mutationKey]task.CommitRecord
-	owed      map[noticeKey]task.OutboxNotice
+	writeMu    sync.Mutex
+	mu         sync.Mutex
+	store      durable.FactStore
+	commitFact func(context.Context, durable.FactRecord) (durable.CommittedFact, error)
+	uncertain  task.UncertainProbe
+	revisions  map[event.TaskID]int64
+	facts      map[event.TaskID][]task.CommitRecord
+	specs      map[event.TaskID]task.Spec
+	mutations  map[mutationKey]task.CommitRecord
+	owed       map[noticeKey]task.OutboxNotice
 	// consumed is the receipt of each logical consumption a notification completed,
 	// beside the committed fact the notice pointed at: the receipt is what answers
 	// the delivery, and the fact identity is content the checkpoint states beside it.
@@ -310,12 +306,19 @@ func (d *DurableCommit) taskScope(taskID event.TaskID) durable.Scope {
 	return durable.Framework()
 }
 
-// appendRecord stores one task ledger record in scope behind the store's own
-// durable append barrier. The record identity is the logical key, so a repeated
-// write of the same content stays idempotent and other content answers a
-// conflict.
-func (d *DurableCommit) appendRecord(ctx context.Context, scope durable.Scope, key string, body []byte) error {
-	if d == nil || d.store == nil {
+// BindFactCommitter attaches the fenced commit function used to persist task ledger records.
+func (d *DurableCommit) BindFactCommitter(commit func(context.Context, durable.FactRecord) (durable.CommittedFact, error)) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.commitFact = commit
+	d.mu.Unlock()
+}
+
+// appendRecordWith stores one task ledger record through commit when bound or AppendCommitted otherwise.
+func (d *DurableCommit) appendRecordWith(ctx context.Context, commit func(context.Context, durable.FactRecord) (durable.CommittedFact, error), scope durable.Scope, key string, body []byte) error {
+	if d == nil || (commit == nil && d.store == nil) {
 		return ErrFactStoreMissing
 	}
 	if err := scope.Validate(); err != nil {
@@ -332,7 +335,12 @@ func (d *DurableCommit) appendRecord(ctx context.Context, scope durable.Scope, k
 		},
 		Body: append([]byte(nil), body...),
 	}
-	return d.store.Append(ctx, record)
+	if commit != nil {
+		_, err := commit(ctx, record)
+		return err
+	}
+	_, err := ledger.AppendCommitted(ctx, d.store, record)
+	return err
 }
 
 // scopeList answers every scope the attached store exposes. A store that
@@ -973,7 +981,10 @@ func (d *DurableCommit) writeIndexLocked(ctx context.Context, taskID event.TaskI
 	if err != nil {
 		return err
 	}
-	return d.appendRecord(ctx, durable.Framework(), sourcePrefix+string(taskID), body)
+	commit := d.commitFact
+	d.mu.Unlock()
+	defer d.mu.Lock()
+	return d.appendRecordWith(ctx, commit, durable.Framework(), sourcePrefix+string(taskID), body)
 }
 
 // readSessionTaskLocked reads one task's own families inside one session, and
@@ -1156,72 +1167,39 @@ func (d *DurableCommit) recordAttempt(ctx context.Context, notice task.Notice, a
 	if d == nil {
 		return nil
 	}
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if notice.TaskID == "" {
+		d.mu.Unlock()
 		return ErrNoticeIdentityMissing
 	}
 	key := noticeKeyOf(notice)
 	if held, done := d.attempts[key]; done && held == attempt {
+		d.mu.Unlock()
 		return nil
 	}
 	body, err := json.Marshal(attemptRecord{TaskID: notice.TaskID, Round: notice.Round,
 		Kind: notice.Kind, Seq: notice.Seq, Attempt: attempt})
 	if err != nil {
+		d.mu.Unlock()
 		durableError("tagent: durable attempt encode failed task=%s notice=%s err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
-	if err := d.appendRecord(ctx, d.taskScope(notice.TaskID), attemptKey(notice), body); err != nil {
+	scope := d.taskScope(notice.TaskID)
+	commit := d.commitFact
+	d.mu.Unlock()
+	if err := d.appendRecordWith(ctx, commit, scope, attemptKey(notice), body); err != nil {
 		durableError("tagent: durable attempt write failed task=%s notice=%s err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
+	d.mu.Lock()
 	d.attempts[key] = attempt
 	d.holdReceiptLocked(key)
+	d.mu.Unlock()
 	return nil
-}
-
-// attemptOf reports the attempt record of one notification, and whether the
-// commit holds one at all: no record means no turn ever started for the
-// notification, and a record beside an empty terminal means the turn started
-// and has not reported a terminal yet.
-//
-// A notification whose task this account never seated is read back by its own
-// attempt key, for the reason settled reads the receipt keys: the turn a stopped
-// process drove landed on the log beside a task that finished before the cut, and
-// the attempt is the fence a restart closes that entry beside instead of driving
-// the notification a second time. A record the read could not reach — a refused
-// scan, bytes no reader decodes — is reported by name instead of answered as no
-// attempt: the pump records a second attempt and drives the turn again on that
-// answer, and one notification may start one turn however often a process reads
-// the account.
-func (d *DurableCommit) attemptOf(ctx context.Context, notice task.Notice) (SettleAttempt, bool, error) {
-	if d == nil {
-		return SettleAttempt{}, false, nil
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	key := noticeKeyOf(notice)
-	if attempt, held := d.attempts[key]; held {
-		return attempt, true, nil
-	}
-	if !d.unseatedTaskLocked(notice) {
-		return SettleAttempt{}, false, nil
-	}
-	scope, known := d.receiptScopeLocked(notice)
-	body, held, err := d.readReceiptLocked(ctx, notice, attemptKey(notice), scope, known)
-	if err != nil || !held {
-		return SettleAttempt{}, false, err
-	}
-	var record attemptRecord
-	if err := json.Unmarshal(body, &record); err != nil {
-		durableError("tagent: durable attempt read failed task=%s notice=%s err=%v",
-			notice.TaskID, notice.FactKey(), err)
-		return SettleAttempt{}, false, fmt.Errorf("tagent: read the attempt record of task %s notice %s: %w",
-			notice.TaskID, notice.FactKey(), err)
-	}
-	return record.Attempt, true, nil
 }
 
 // unseatedTaskLocked reports whether one notification belongs to a task this
@@ -1266,30 +1244,39 @@ func (d *DurableCommit) recordConsumption(ctx context.Context, notice task.Notic
 	if d == nil {
 		return nil
 	}
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if notice.TaskID == "" {
+		d.mu.Unlock()
 		return ErrNoticeIdentityMissing
 	}
 	key := noticeKeyOf(notice)
 	if _, done := d.consumed[key]; done {
+		d.mu.Unlock()
 		return nil
 	}
 	body, err := json.Marshal(consumeRecord{TaskID: notice.TaskID, Round: notice.Round,
 		Kind: notice.Kind, Seq: notice.Seq, Event: notice.Event})
 	if err != nil {
+		d.mu.Unlock()
 		durableError("tagent: durable consumption encode failed task=%s notice=%s err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
-	if err := d.appendRecord(ctx, d.taskScope(notice.TaskID), consumeKey(notice), body); err != nil {
+	scope := d.taskScope(notice.TaskID)
+	commit := d.commitFact
+	d.mu.Unlock()
+	if err := d.appendRecordWith(ctx, commit, scope, consumeKey(notice), body); err != nil {
 		durableError("tagent: durable consumption write failed task=%s notice=%s result=unconsumed err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
+	d.mu.Lock()
 	d.consumed[key] = notice.Event
 	d.holdReceiptLocked(key)
 	delete(d.owed, key)
+	d.mu.Unlock()
 	return nil
 }
 
@@ -1304,43 +1291,40 @@ func (d *DurableCommit) recordRejection(ctx context.Context, rejection Rejection
 	if d == nil {
 		return nil
 	}
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	notice := rejection.Notice
 	if notice.TaskID == "" {
+		d.mu.Unlock()
 		return ErrNoticeIdentityMissing
 	}
 	key := noticeKeyOf(notice)
 	if _, done := d.rejected[key]; done {
+		d.mu.Unlock()
 		return nil
 	}
 	body, err := json.Marshal(rejection)
 	if err != nil {
+		d.mu.Unlock()
 		durableError("tagent: durable refusal encode failed task=%s notice=%s err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
-	if err := d.appendRecord(ctx, d.taskScope(notice.TaskID), rejectKey(notice), body); err != nil {
+	scope := d.taskScope(notice.TaskID)
+	commit := d.commitFact
+	d.mu.Unlock()
+	if err := d.appendRecordWith(ctx, commit, scope, rejectKey(notice), body); err != nil {
 		durableError("tagent: durable refusal write failed task=%s notice=%s result=owed err=%v",
 			notice.TaskID, notice.FactKey(), err)
 		return err
 	}
+	d.mu.Lock()
 	d.rejected[key] = rejection
 	d.holdReceiptLocked(key)
 	delete(d.owed, key)
+	d.mu.Unlock()
 	return nil
-}
-
-// refusalOf reports the refusal one notification carries, and whether the log
-// holds one at all: a notification with no refusal is still owed its delivery.
-func (d *DurableCommit) refusalOf(notice task.Notice) (Rejection, bool) {
-	if d == nil {
-		return Rejection{}, false
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	rejection, held := d.rejected[noticeKeyOf(notice)]
-	return rejection, held
 }
 
 // refusals reports every refusal the commit holds, in the stable task, round,
@@ -1383,38 +1367,46 @@ func (d *DurableCommit) refusals() []Rejection {
 // sync barrier before the commit reports it committed, so a barrier that fails
 // reports an uncertain outcome instead of a durable success.
 func (d *DurableCommit) Commit(ctx context.Context, record task.CommitRecord) (task.CommitResult, error) {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if record.MutationID == "" {
+		d.mu.Unlock()
 		return task.CommitNotCommitted, task.ErrMutationMissing
 	}
 	key := mutationKey{task: record.TaskID, mutation: record.MutationID}
 	if prior, ok := d.mutations[key]; ok {
+		d.mu.Unlock()
 		if !sameRecord(prior, record) {
 			return task.CommitNotCommitted, task.ErrMutationConflict
 		}
 		return task.CommitCommitted, nil
 	}
 	if d.uncertain != nil && d.uncertain(record) {
+		d.mu.Unlock()
 		return task.CommitUncertain, nil
 	}
 	if current := d.revisions[record.TaskID]; current != record.ExpectedRevision {
+		d.mu.Unlock()
 		return task.CommitNotCommitted, task.ErrRevisionConflict
 	}
 	body, err := task.EncodeTaskRecord(task.TaskRecord{Spec: d.specs[record.TaskID], Fact: record})
 	if err != nil {
+		d.mu.Unlock()
 		durableError("tagent: durable commit encode failed task=%s mutation=%s err=%v", record.TaskID, record.MutationID, err)
 		return task.CommitNotCommitted, err
 	}
-	if err := d.appendRecord(ctx, d.taskScope(record.TaskID), factKey(record.TaskID, record.MutationID), body); err != nil {
+	scope := d.taskScope(record.TaskID)
+	commit := d.commitFact
+	d.mu.Unlock()
+	if err := d.appendRecordWith(ctx, commit, scope, factKey(record.TaskID, record.MutationID), body); err != nil {
 		durableError("tagent: durable commit write failed task=%s mutation=%s result=uncommitted err=%v",
 			record.TaskID, record.MutationID, err)
 		return task.CommitNotCommitted, err
 	}
-	d.revisions[record.TaskID] = record.ExpectedRevision + 1
-	d.facts[record.TaskID] = append(d.facts[record.TaskID], record)
-	d.mutations[key] = record
-	d.oweLocked(record)
+	d.mu.Lock()
+	d.applyRecordLocked(record)
+	d.mu.Unlock()
 	return task.CommitCommitted, nil
 }
 
@@ -1438,24 +1430,32 @@ func (d *DurableCommit) Commit(ctx context.Context, record task.CommitRecord) (t
 // answered a declaration the session does not hold.
 //   - The declaration is durable and the index is its cache: the task is admitted, and the read that needs the source repairs the entry
 func (d *DurableCommit) Declare(ctx context.Context, taskID event.TaskID, spec task.Spec) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if prior, ok := d.specs[taskID]; ok && prior != spec {
+		d.mu.Unlock()
 		return ErrSpecConflict
 	}
 	if !spec.Source.IsComplete() {
+		d.mu.Unlock()
 		return fmt.Errorf("%w: task %s names agent %q session %q",
 			ErrSpecSourceMissing, taskID, spec.Source.AgentID, spec.Source.SessionID)
 	}
 	body, err := json.Marshal(spec)
 	if err != nil {
+		d.mu.Unlock()
 		durableError("tagent: durable declare encode failed task=%s err=%v", taskID, err)
 		return err
 	}
-	if err := d.appendRecord(ctx, durable.Session(spec.Source), specPrefix+string(taskID), body); err != nil {
+	commit := d.commitFact
+	d.mu.Unlock()
+	if err := d.appendRecordWith(ctx, commit, durable.Session(spec.Source), specPrefix+string(taskID), body); err != nil {
 		durableError("tagent: durable declare write failed task=%s result=undeclared err=%v", taskID, err)
 		return err
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.specs[taskID] = spec
 	d.learnSourceLocked(taskID, spec.Source)
 	d.forgetUnknownLocked(taskID)
@@ -1463,23 +1463,6 @@ func (d *DurableCommit) Declare(ctx context.Context, taskID event.TaskID, spec t
 		durableWarn("tagent: the task source index entry did not land task=%s, the next read repairs it err=%v", taskID, err)
 	}
 	return nil
-}
-
-// Accept advances the delivery state of one notification to accepted. This is
-// the only advance there is: a commit never moves a delivery, and an idempotent
-// commit repeat leaves every notification owed and pending. A notification the
-// commit holds no obligation for is refused by name.
-func (d *DurableCommit) Accept(ctx context.Context, notice task.Notice) (task.DeliveryAcceptance, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	key := noticeKey{task: notice.TaskID, round: notice.Round, kind: notice.Kind, seq: notice.Seq}
-	entry, ok := d.owed[key]
-	if !ok {
-		return task.DeliveryPending, ErrNoticeNotOwed
-	}
-	entry.Delivery = task.DeliveryAccepted
-	d.owed[key] = entry
-	return task.DeliveryAccepted, nil
 }
 
 // Facts returns the records the commit stored for one task, in commit order.
@@ -1545,28 +1528,6 @@ func (d *DurableCommit) OwedNotices() []task.OutboxNotice {
 		return left.Seq < right.Seq
 	})
 	return owed
-}
-
-// TaskIDs returns every task this account holds, in identity order: the tasks a
-// checkpoint stated beside the tasks the storage committed past its cut. The set
-// is the open work of the account and costs no read of its own, so a boot asks it
-// to name the chains it must fold and no chain of a task that finished before the
-// cut appears in the answer. The whole history behind that account is
-// HistoryTaskIDs, which is the read of a caller that asks for it.
-func (d *DurableCommit) TaskIDs() []event.TaskID {
-	if d == nil {
-		return nil
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	ids := make([]event.TaskID, 0, len(d.facts))
-	for taskID := range d.facts {
-		ids = append(ids, taskID)
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		return ids[i] < ids[j]
-	})
-	return ids
 }
 
 // HistoryTaskIDs reports every task identity the log holds a fact for, across the

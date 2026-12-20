@@ -1,0 +1,27 @@
+=== RUN   TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose
+    atomic_closure_anchor_test.go:492: Boot from unrelated CWD failed: tagent: config: /var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose3298041865/001/tagent.yaml: yaml: yaml: unmarshal errors:
+          line 37: cannot unmarshal !!str `read_file` into assembly.hostToolRef
+          line 38: cannot unmarshal !!str `skill_s...` into assembly.hostToolRef
+          line 39: cannot unmarshal !!str `call_su...` into assembly.hostToolRef
+          line 40: cannot unmarshal !!str `mcp_call` into assembly.hostToolRef
+          line 61: cannot unmarshal !!str `read_file` into assembly.hostToolRef
+--- FAIL: TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose (0.00s)
+=== RUN   TestAtomicBootRefusesMissingPromptInvalidCloseAndRemovedReadRoot
+    atomic_closure_anchor_test.go:751: Boot with missing prompt error = <nil>, want ErrPromptFileUnreadable wrapping os.ErrNotExist
+    atomic_closure_anchor_test.go:754: Boot created storage dir /var/folders/6x/nhts7g654qd9_91w1c6m2zym0000gn/T/TestAtomicBootRefusesMissingPromptInvalidCloseAndRemovedReadRoot2984982914/001/data despite missing prompt refusal
+    atomic_closure_anchor_test.go:785: Boot with removed key read_root error = <nil>, want config.ErrUnknownConfigKey
+    atomic_closure_anchor_test.go:785: Boot with removed key max_tool_iterations error = <nil>, want config.ErrUnknownConfigKey
+    atomic_closure_anchor_test.go:813: Quiesce with empty CloseRequest error = <nil>, want ErrCloseTimeoutMissing
+    atomic_closure_anchor_test.go:817: Run.Close with conflicting CloseRequest error = <nil>, want ErrCloseTimeoutConflict
+    atomic_closure_anchor_test.go:825: Invoke after invalid CloseRequest = ({InvocationID: DecisionCount:0 Terminal:unknown Failure: FinalRound:}, tagent: the host is closed), want completed turn
+--- FAIL: TestAtomicBootRefusesMissingPromptInvalidCloseAndRemovedReadRoot (0.05s)
+FAIL
+FAIL	github.com/SpellingDragon/tagent/assembly	0.515s
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/cli	0.721s [no tests to run]
+testing: warning: no tests to run
+PASS
+ok  	github.com/SpellingDragon/tagent/tool/subagent	0.967s [no tests to run]
+FAIL
+EXIT=1

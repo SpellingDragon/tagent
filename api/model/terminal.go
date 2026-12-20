@@ -242,6 +242,19 @@ func (r *Reducer) Observe(resp *Response) Item {
 	if r.standing() {
 		return r.observeLate(resp, sig)
 	}
+	if resp != nil && resp.Error == nil {
+		r.fold.accumulateDelta(resp)
+		if !resp.IsPartial && resp.Done && r.fold.hasAnyDelta() && !resp.IsValidContent() {
+			merged := r.fold.mergeBody(resp)
+			if merged.IsValidContent() {
+				r.fold.body = merged
+				r.kind, r.set, r.partial = KindCompleted, true, false
+				item := Item{Signal: SignalValidTerminal, Kind: KindCompleted, Dispatchable: merged.IsToolCallResponse()}
+				r.trace = append(r.trace, item)
+				return item
+			}
+		}
+	}
 	kind, err := terminalKind(resp)
 	item := Item{Signal: sig, Kind: kind, Err: err}
 	switch sig {
@@ -251,9 +264,15 @@ func (r *Reducer) Observe(resp *Response) Item {
 		r.fold.retain(resp)
 		r.kind, r.set, r.partial = kind, true, true
 	default:
-		r.fold.retain(resp)
+		if sig == SignalValidTerminal && r.fold.hasAnyDelta() {
+			merged := r.fold.mergeBody(resp)
+			r.fold.body = merged
+			item.Dispatchable = merged.IsToolCallResponse()
+		} else {
+			r.fold.retain(resp)
+			item.Dispatchable = sig == SignalValidTerminal && resp.IsToolCallResponse()
+		}
 		r.kind, r.set, r.partial = kind, true, false
-		item.Dispatchable = sig == SignalValidTerminal && resp.IsToolCallResponse()
 	}
 	if resp == nil {
 		r.alert(AlertNilResponse, "nil response observed in stream")

@@ -77,18 +77,21 @@ def ownership_report(policy, **overrides):
     return payload
 
 
-def go_list_stream(policy, omit=(), extra_imports=None):
+def go_list_stream(policy, omit=(), extra_imports=None, drop_imports=None):
     """Build a fake `go list -deps -json` stream for every registered package."""
     root = policy["root_package"]
+    edge_map = {edge["from"]: list(edge.get("allow", [])) for edge in policy.get("edges", [])}
     records = []
     registered = patterns(policy)
     for pattern in registered:
         if pattern in omit:
             continue
-        imports = []
         if pattern == root:
             imports = [import_path(other) for other in registered
                        if other != root and other not in omit]
+        else:
+            imports = [import_path(other) for other in edge_map.get(pattern, [])
+                       if other in registered and other not in omit]
         records.append({
             "ImportPath": import_path(pattern),
             "Name": pattern.split("/")[-1].replace(".", "tagent"),
@@ -99,8 +102,12 @@ def go_list_stream(policy, omit=(), extra_imports=None):
         })
     for record in records:
         key = record["ImportPath"]
+        items = set(record["Imports"])
         if extra_imports and key in extra_imports:
-            record["Imports"] = sorted(record["Imports"] + extra_imports[key])
+            items.update(extra_imports[key])
+        if drop_imports and key in drop_imports:
+            items.difference_update(drop_imports[key])
+        record["Imports"] = sorted(items)
     return "\n".join(json.dumps(record) for record in records)
 
 
@@ -465,6 +472,19 @@ class ImplementationTest(unittest.TestCase):
         code, out, _ = self.run_impl(text)
         self.assertNotEqual(code, 0)
         self.assertIn("edge violation", out)
+
+    def test_stale_allow_edge_on_non_root_package_is_rejected(self):
+        target = next(
+            target
+            for edge in self.policy["edges"]
+            if edge["from"] == "runtime/agent"
+            for target in edge["allow"]
+        )
+        text = go_list_stream(self.policy, drop_imports={
+            import_path("runtime/agent"): [import_path(target)]})
+        code, out, _ = self.run_impl(text)
+        self.assertNotEqual(code, 0)
+        self.assertIn("stale allow edge: runtime/agent -> {}".format(target), out)
 
     def test_host_shell_back_edge_to_root_is_allowed(self):
         # Consumer anchor: the real cli package imports the composition root. That

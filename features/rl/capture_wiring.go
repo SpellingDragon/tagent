@@ -229,16 +229,6 @@ func (c *TrajectoryCapture) WriteError() error {
 	return c.sink.WriteError()
 }
 
-// LossCount reports how many admitted records failed to reach storage on this
-// capture's sink; a write failure increments it at once and never leaves the
-// loss out of the account.
-func (c *TrajectoryCapture) LossCount() int64 {
-	if c == nil || c.sink == nil {
-		return 0
-	}
-	return c.Ledger().WriteErrors
-}
-
 // RecordDecision writes one decision record line through the capture's bounded
 // sink and returns the writer's answer: a refused admission or a refused write
 // is reported as a named error instead of being dropped silently.
@@ -285,6 +275,36 @@ func (c *TrajectoryCapture) keep(decisionID event.DecisionID, ref SnapshotRef, s
 	return swapErr
 }
 
+// discardSnapshot removes an unconsumed snapshot from memory and the swap store.
+func (c *TrajectoryCapture) discardSnapshot(ref SnapshotRef) {
+	if c == nil || ref.SnapshotID == "" {
+		return
+	}
+	c.mu.Lock()
+	if _, held := c.snapshots[ref.SnapshotID]; held {
+		delete(c.snapshots, ref.SnapshotID)
+	}
+	for i := len(c.fixed) - 1; i >= 0; i-- {
+		if c.fixed[i].ref.SnapshotID == ref.SnapshotID {
+			if c.resident >= c.fixed[i].size {
+				c.resident -= c.fixed[i].size
+			} else {
+				c.resident = 0
+			}
+			c.fixed = append(c.fixed[:i], c.fixed[i+1:]...)
+			if i < c.evictFrom {
+				c.evictFrom--
+			}
+			break
+		}
+	}
+	swapDir := c.swapDir
+	c.mu.Unlock()
+	if swapDir != "" {
+		_ = os.Remove(filepath.Join(swapDir, swapFileName(ref.SnapshotID)))
+	}
+}
+
 // evictLocked swaps the oldest resident snapshots out until one snapshot of the
 // given size fits the budget, and keeps releasing down to the low-water mark
 // once a release is owed: a set pinned at the very boundary swaps out one view
@@ -327,7 +347,11 @@ func (c *TrajectoryCapture) swapOutLocked(entry fixedSnapshot) error {
 	if !held {
 		return nil
 	}
-	if err := writeSwapFile(c.swapDir, entry.ref, snapshot); err != nil {
+	content, err := MarshalSnapshot(snapshot)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrCaptureSwapFailed, entry.ref.SnapshotID, err)
+	}
+	if err := writeSwapFile(c.swapDir, entry.ref, content); err != nil {
 		return err
 	}
 	delete(c.snapshots, entry.ref.SnapshotID)
@@ -477,15 +501,15 @@ var _ Capture = (*scopedCapture)(nil)
 // the decision records: the reference names the kept snapshot, its digest and
 // the read entry it is read back through, and the parameters digest names the
 // generation configuration the request actually carried. The snapshot is encoded
-// once, so the bytes that bound the resident set are the bytes the reference
-// digests.
+// once, so the bytes written to the swap store and bounding the resident set are
+// the bytes the reference digests.
 //
 // The request is observed and never edited, and a view is never rebuilt from
 // the options of a finished call. The evidence of the request lands on the
 // capture's bounded queue under the reference this fix returns, so an export
 // reads the request back through that reference instead of reconstructing it. A
-// snapshot the capture could not swap out stays resident and the overrun is
-// reported by name rather than swallowed.
+// failure writing the snapshot to the configured swap store is returned as
+// ErrCaptureSwapFailed.
 func (s *scopedCapture) Snapshot(ctx context.Context, req model.Request) (ModelViewRef, error) {
 	if err := ctx.Err(); err != nil {
 		return ModelViewRef{}, err
@@ -499,10 +523,17 @@ func (s *scopedCapture) Snapshot(ctx context.Context, req model.Request) (ModelV
 		return ModelViewRef{}, err
 	}
 	ref := snapshotRef(content, s.owner.nextSnapshotID(s.decisionID), "capture/"+s.owner.id+"/"+string(s.decisionID))
+	if s.owner.swapDir != "" {
+		if err := writeSwapFile(s.owner.swapDir, ref, content); err != nil {
+			return ModelViewRef{}, err
+		}
+	}
 	if err := s.owner.keep(s.decisionID, ref, snapshot, int64(len(content))+snapshotResidentOverhead); err != nil {
+		s.owner.discardSnapshot(ref)
 		return ModelViewRef{}, err
 	}
 	if err := s.owner.recordEvidence(ctx, RequestEvidenceRecord{DecisionID: s.decisionID, Snapshot: ref}); err != nil {
+		s.owner.discardSnapshot(ref)
 		return ModelViewRef{}, err
 	}
 	view := s.view
@@ -560,15 +591,11 @@ func swapFileName(snapshotID string) string {
 	return "snapshot-" + hex.EncodeToString(sum[:]) + ".json"
 }
 
-// writeSwapFile writes one snapshot into the swap store: the bytes written are
-// the bytes MarshalSnapshot encodes, so reading it back rechecks exactly the
-// digest the reference carries. A write that fails is reported by name and never
-// counted as a swap out.
-func writeSwapFile(dir string, ref SnapshotRef, snapshot RequestSnapshot) error {
-	content, err := MarshalSnapshot(snapshot)
-	if err != nil {
-		return fmt.Errorf("%w: %s: %v", ErrCaptureSwapFailed, ref.SnapshotID, err)
-	}
+// writeSwapFile writes one already-encoded snapshot into the swap store: the
+// caller passes MarshalSnapshot output so reading it back rechecks the digest
+// the reference carries without encoding twice. A write that fails is reported
+// by name and never counted as a swap out.
+func writeSwapFile(dir string, ref SnapshotRef, content []byte) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrCaptureSwapFailed, ref.SnapshotID, err)
 	}

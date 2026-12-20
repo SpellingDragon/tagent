@@ -220,15 +220,6 @@ func (r *ToolResources) keepView(key string, load SkillLoad) {
 	r.views[key] = load
 }
 
-// SkillLoad reports the load state one skill left in the state owner and
-// whether any load of it was recorded.
-func (r *ToolResources) SkillLoad(name string) (SkillLoad, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	load, ok := r.loads[name]
-	return load, ok
-}
-
 // SkillLoads reports every recorded skill load state in skill-name order.
 func (r *ToolResources) SkillLoads() []SkillLoad {
 	r.mu.Lock()
