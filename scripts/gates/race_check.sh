@@ -35,6 +35,7 @@ failed_events = []
 race_lines = []
 raw_errors = []
 pkg_outputs = {}
+test_outputs = {}
 
 with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
     for line in fh:
@@ -55,6 +56,8 @@ with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
         if pkg:
             packages.add(pkg)
             pkg_outputs.setdefault(pkg, []).append(output)
+            if test and output:
+                test_outputs.setdefault((pkg, test), []).append(output)
         if output and "DATA RACE" in output:
             race_lines.append(f"{pkg} {test}: {output.rstrip()}".strip())
         if action == "pass" and test:
@@ -78,6 +81,15 @@ if reasons:
         sys.stderr.write(f"  {line}\n")
     for line in race_lines[:20]:
         sys.stderr.write(f"  RACE: {line}\n")
+    seen_tests = set()
+    for pkg, test in failed_events:
+        if not test or (pkg, test) in seen_tests:
+            continue
+        seen_tests.add((pkg, test))
+        sys.stderr.write(f"  --- failing test {pkg} :: {test} ---\n")
+        for chunk in test_outputs.get((pkg, test), [])[-80:]:
+            if chunk:
+                sys.stderr.write(f"    {chunk}")
     seen_pkgs = set()
     for pkg, test in failed_events:
         if pkg in seen_pkgs:

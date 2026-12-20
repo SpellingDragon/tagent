@@ -117,6 +117,7 @@ func writeIsolatedWeChatBootCopy(t *testing.T, wechatDir, srcYAML string) string
 		doc["prompt_dir"] = filepath.Join(wechatDir, filepath.FromSlash(promptDir))
 	}
 	isolatedDataDir := filepath.Join(t.TempDir(), "data")
+	isolatedFileBaseRoot := filepath.Join(t.TempDir(), "file-base")
 	if agents, ok := doc["agents"].(map[string]any); ok {
 		for _, entry := range agents {
 			spec, ok := entry.(map[string]any)
@@ -135,7 +136,16 @@ func writeIsolatedWeChatBootCopy(t *testing.T, wechatDir, srcYAML string) string
 			}
 			if fileMap, ok := spec["file"].(map[string]any); ok {
 				if baseDir, ok := fileMap["base_dir"].(string); ok && baseDir != "" && !filepath.IsAbs(baseDir) {
-					fileMap["base_dir"] = filepath.Join(wechatDir, filepath.FromSlash(baseDir))
+					rel := filepath.Clean(filepath.FromSlash(baseDir))
+					if rel == "." {
+						fileMap["base_dir"] = wechatDir
+					} else {
+						isolatedBase := filepath.Join(isolatedFileBaseRoot, rel)
+						if err := os.MkdirAll(isolatedBase, 0o755); err != nil {
+							t.Fatalf("mkdir isolated file.base_dir %s: %v", isolatedBase, err)
+						}
+						fileMap["base_dir"] = isolatedBase
+					}
 				}
 				if roots, ok := fileMap["read_roots"].([]any); ok {
 					for i, item := range roots {

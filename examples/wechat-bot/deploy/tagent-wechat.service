@@ -60,9 +60,10 @@ ProtectKernelTunables=true        # 禁改内核参数(/proc/sys 等只读)
 ProtectKernelModules=true         # 禁加载内核模块
 ProtectControlGroups=true         # cgroup 只读
 RestrictSUIDSGID=true             # 禁创建 SUID/SGID 文件
-# 可写白名单(ProtectSystem=strict 下仅此列可写)——登录态/审批数据/轨迹/附件暂存/HOME
+# 可写白名单(ProtectSystem=strict 下仅此列可写)——登录态与事实账本/轨迹/计划工作区/附件暂存/HOME
 ReadWritePaths=/opt/tagent/wechat-bot/.wechat-config \
                /opt/tagent/wechat-bot/data \
+               /opt/tagent/wechat-bot/openspec \
                /opt/tagent/wechat-bot/workspace \
                /opt/tagent/wechat-bot/.tagent-workspace \
                /opt/tagent/wechat-bot/.home
