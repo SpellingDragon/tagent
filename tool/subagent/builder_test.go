@@ -227,4 +227,31 @@ func TestBuilderBindNamesEveryRefusal(t *testing.T) {
 	if plain.Flow != nil {
 		t.Fatalf("bound flow = %p, want nil so the target or issuer flow inherits", plain.Flow)
 	}
+	if plain.Tools != nil {
+		t.Fatalf("unset tools bind = %#v, want nil so omitted tools remain unset", plain.Tools)
+	}
+	zeroToolsCalled := false
+	zeroToolsBuilder := modelOnly
+	zeroToolsBuilder.Tools = func(context.Context, []string) ([]trpctool.Tool, error) {
+		zeroToolsCalled = true
+		return nil, errors.New("tools resolver must not be called for empty tools")
+	}
+	zeroBound, err := zeroToolsBuilder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Tools: []string{}}})
+	if err != nil {
+		t.Fatalf("bind with empty tools = %v", err)
+	}
+	if zeroToolsCalled || zeroBound.Tools == nil || len(zeroBound.Tools) != 0 {
+		t.Fatalf("empty tools bind called=%v tools=%#v, want non-nil empty slice", zeroToolsCalled, zeroBound.Tools)
+	}
+	nilResolvedBuilder := modelOnly
+	nilResolvedBuilder.Tools = func(context.Context, []string) ([]trpctool.Tool, error) {
+		return nil, nil
+	}
+	nilResolvedBound, err := nilResolvedBuilder.Bind(ctx, &Assembly{Definition: Definition{Name: "reviewer", Model: "model-reviewer", Tools: []string{"read"}}})
+	if err != nil {
+		t.Fatalf("bind with nil resolved tools = %v", err)
+	}
+	if nilResolvedBound.Tools == nil || len(nilResolvedBound.Tools) != 0 {
+		t.Fatalf("nil resolved tools bind = %#v, want non-nil empty slice", nilResolvedBound.Tools)
+	}
 }

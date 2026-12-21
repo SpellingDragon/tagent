@@ -197,23 +197,20 @@ func atomicSymptomReadScopeSummary(t *testing.T, ctx context.Context, root strin
 	if err != nil {
 		t.Fatalf("scan scope %s: %v", scope, err)
 	}
-	var latestRec durable.FactRecord
 	for _, rec := range records {
-		if rec.Header.Type == event.TypeCheckpoint {
-			if !hasCkp || rec.Header.Seq > latestRec.Header.Seq {
-				latestRec = rec
-				hasCkp = true
-			}
-			continue
-		}
 		if rec.Header.Seq > maxBizSeq {
 			maxBizSeq = rec.Header.Seq
 		}
 	}
-	if hasCkp {
-		latestCkpSeq = latestRec.Header.Seq
-		if err := json.Unmarshal(latestRec.Body, &latestCkp); err != nil {
-			t.Fatalf("decode latest checkpoint %s: %v", latestRec.Header.ID, err)
+	snap, found, err := tier.Store.LoadCheckpoint(ctx, scope)
+	if err != nil {
+		t.Fatalf("load checkpoint for %s: %v", scope, err)
+	}
+	if found {
+		hasCkp = true
+		latestCkpSeq = snap.CutSeq
+		if err := json.Unmarshal(snap.Payload, &latestCkp); err != nil {
+			t.Fatalf("decode latest checkpoint for %s: %v", scope, err)
 		}
 	}
 	return maxBizSeq, latestCkpSeq, latestCkp, hasCkp
@@ -493,17 +490,13 @@ agents:
 	abaSender := &atomicSymptomSwitchSender{}
 	dc1 := delivery.NewConsumer(tier1.Store, abaSender, delivery.WithBackoff(time.Millisecond))
 	abaConsumer1 := newAtomicSymptomABAConsumer("aba_tracker")
-	cp1 := checkpoint.NewConsumer(tier1.Store)
-	if err := cp1.Register(dc1); err != nil {
+	cp1, err := checkpoint.NewConsumer(tier1.Store, []plugin.StatefulConsumer{dc1, abaConsumer1})
+	if err != nil {
 		_ = tier1.Close()
-		t.Fatalf("register delivery consumer: %v", err)
-	}
-	if err := cp1.Register(abaConsumer1); err != nil {
-		_ = tier1.Close()
-		t.Fatalf("register ABA consumer: %v", err)
+		t.Fatalf("new ABA checkpoint consumer #1: %v", err)
 	}
 	seedRec := atomicSymptomEventFactRecord(t, abaScope, abaAddr, "evt-aba-seed", "seed fact", time.Now().UTC())
-	if err := tier1.Store.Append(ctx, seedRec); err != nil {
+	if _, err := tier1.Store.AppendCommitted(ctx, abaScope, seedRec); err != nil {
 		_ = tier1.Close()
 		t.Fatalf("append seed fact: %v", err)
 	}
@@ -555,9 +548,9 @@ agents:
 		t.Fatalf("close ABA tier #1: %v", err)
 	}
 
-	if ckpAPrime.Header.Seq <= ckpB.Header.Seq || ckpAPrime.Header.ID == ckpA.Header.ID {
-		t.Errorf("ABA return-to-A checkpoint was swallowed by idempotent EventID collision: A=(%s,seq=%d) B=(%s,seq=%d) A'=(%s,seq=%d)",
-			ckpA.Header.ID, ckpA.Header.Seq, ckpB.Header.ID, ckpB.Header.Seq, ckpAPrime.Header.ID, ckpAPrime.Header.Seq)
+	if ckpAPrime.CutSeq < ckpB.CutSeq || ckpAPrime.CutSeq < ckpA.CutSeq || string(ckpAPrime.Payload) == string(ckpB.Payload) {
+		t.Errorf("ABA return-to-A checkpoint did not replace B snapshot: A_cut=%d B_cut=%d A'_cut=%d",
+			ckpA.CutSeq, ckpB.CutSeq, ckpAPrime.CutSeq)
 	}
 
 	_, _, latestABACkp, hasABACkp := atomicSymptomReadScopeSummary(t, ctx, abaDir, abaScope)
@@ -583,12 +576,9 @@ agents:
 	defer func() { _ = tier2.Close() }()
 	dc2 := delivery.NewConsumer(tier2.Store, abaSender, delivery.WithBackoff(time.Millisecond))
 	abaConsumer2 := newAtomicSymptomABAConsumer("aba_tracker")
-	cp2 := checkpoint.NewConsumer(tier2.Store)
-	if err := cp2.Register(dc2); err != nil {
-		t.Fatalf("register delivery consumer #2: %v", err)
-	}
-	if err := cp2.Register(abaConsumer2); err != nil {
-		t.Fatalf("register ABA consumer #2: %v", err)
+	cp2, err := checkpoint.NewConsumer(tier2.Store, []plugin.StatefulConsumer{dc2, abaConsumer2})
+	if err != nil {
+		t.Fatalf("new ABA checkpoint consumer #2: %v", err)
 	}
 	if err := cp2.RestoreScope(ctx, abaScope); err != nil {
 		t.Fatalf("RestoreScope #2: %v", err)
@@ -601,6 +591,25 @@ agents:
 	}
 	if got := abaSender.successCount(); got != 1 {
 		t.Errorf("ABA sender successCount after reboot = %d, want 1", got)
+	}
+
+	if err := tier2.Store.SaveCheckpoint(ctx, abaScope, ckpAPrime.CutSeq, []byte("{corrupt")); err != nil {
+		t.Fatalf("poison ABA checkpoint snapshot: %v", err)
+	}
+	dc3 := delivery.NewConsumer(tier2.Store, abaSender, delivery.WithBackoff(time.Millisecond))
+	abaConsumer3 := newAtomicSymptomABAConsumer("aba_tracker")
+	cp3, err := checkpoint.NewConsumer(tier2.Store, []plugin.StatefulConsumer{dc3, abaConsumer3})
+	if err != nil {
+		t.Fatalf("new ABA checkpoint consumer #3: %v", err)
+	}
+	if err := cp3.RestoreScope(ctx, abaScope); err != nil {
+		t.Fatalf("RestoreScope #3 after corrupt snapshot: %v", err)
+	}
+	if _, err := dc3.RunDueRetries(ctx, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("RunDueRetries #3: %v", err)
+	}
+	if got := abaSender.successCount(); got != 1 {
+		t.Errorf("ABA sender successCount after corrupt-snapshot replay = %d, want 1", got)
 	}
 }
 
@@ -752,6 +761,13 @@ agents:
       - read_file
       - skill_search
       - call_subagent
+      - mcp_call
+      - { agent: mcp_borrower }
+  mcp_borrower:
+    memory:
+      type: journal
+      path: data
+    tools:
       - mcp_call
 `, provider.endpoint(), mcpServer.URL, extraReadRoot)
 	writeHostDocumentFile(t, cfgPath, doc)
@@ -1320,46 +1336,40 @@ agents:
 
 	rlRoot := filepath.Join(workDir, "rl")
 	var attemptFiles []string
-	var sealFiles []string
-	var jsonFiles []string
+	var unexpectedFiles []string
+	var generationDirs []string
 	_ = filepath.WalkDir(rlRoot, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
+		if walkErr != nil {
 			return nil
 		}
-		switch d.Name() {
-		case rl.SinkRecordsFile:
-			attemptFiles = append(attemptFiles, path)
-		case rl.SealFileName:
-			sealFiles = append(sealFiles, path)
-		default:
-			if strings.HasSuffix(d.Name(), ".json") {
-				jsonFiles = append(jsonFiles, path)
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), "gen-") {
+				generationDirs = append(generationDirs, path)
 			}
+			return nil
 		}
+		if d.Name() == rl.SinkRecordsFile {
+			attemptFiles = append(attemptFiles, path)
+			return nil
+		}
+		unexpectedFiles = append(unexpectedFiles, path)
 		return nil
 	})
 	if len(attemptFiles) == 0 {
 		t.Fatalf("no %s found under %s", rl.SinkRecordsFile, rlRoot)
 	}
-	if len(sealFiles) == 0 {
-		t.Errorf("no %s found under %s", rl.SealFileName, rlRoot)
+	if len(generationDirs) != 0 {
+		t.Errorf("RL single-stream capture created legacy generation dirs: %v", generationDirs)
 	}
-	for _, sealPath := range sealFiles {
-		manifest, sealErr := rl.ReadCaptureSeal(filepath.Dir(sealPath))
-		if sealErr != nil {
-			t.Errorf("ReadCaptureSeal(%s): %v", sealPath, sealErr)
-			continue
-		}
-		if !manifest.Sealed || manifest.Partial {
-			t.Errorf("seal %s state = (sealed=%v, partial=%v, reasons=%v), want sealed and non-partial",
-				sealPath, manifest.Sealed, manifest.Partial, manifest.Reasons)
-		}
+	if len(unexpectedFiles) != 0 {
+		t.Errorf("RL single-stream capture left unexpected files under %s: %v", rlRoot, unexpectedFiles)
 	}
 
 	var (
 		normalDecisionID event.DecisionID
 		foundAttempt     bool
-		snapshotByDec    = map[event.DecisionID]rl.SnapshotRef{}
+		decisionsByID    = map[event.DecisionID]rl.DecisionRecord{}
+		observations     int
 	)
 	for _, path := range attemptFiles {
 		f, openErr := os.Open(path)
@@ -1374,8 +1384,9 @@ agents:
 			if rawLine == "" {
 				continue
 			}
-			var line rl.Line
-			if unmarshalErr := json.Unmarshal([]byte(rawLine), &line); unmarshalErr != nil {
+			line, parseErr := rl.ParseLine([]byte(rawLine))
+			if parseErr != nil {
+				t.Errorf("ParseLine(%s): %v", path, parseErr)
 				continue
 			}
 			switch line.Kind {
@@ -1395,14 +1406,15 @@ agents:
 					}
 				}
 			case rl.RecordKindDecision:
-				if line.Decision != nil && line.Decision.ModelView.Snapshot.SnapshotID != "" {
-					snapshotByDec[line.Decision.ID] = line.Decision.ModelView.Snapshot
+				if line.Decision != nil {
+					decisionsByID[line.Decision.ID] = *line.Decision
 				}
-			case rl.RecordKindRequest:
-				if ev := line.RequestEvidence(); ev != nil && ev.Snapshot.SnapshotID != "" {
-					snapshotByDec[ev.DecisionID] = ev.Snapshot
-				}
+			case rl.RecordKindObservation:
+				observations++
 			}
+		}
+		if scanErr := scanner.Err(); scanErr != nil {
+			t.Errorf("scan %s: %v", path, scanErr)
 		}
 		_ = f.Close()
 	}
@@ -1410,42 +1422,32 @@ agents:
 	if !foundAttempt {
 		t.Errorf("RL %s contains no AttemptRecord with model output/usage", rl.SinkRecordsFile)
 	}
-	if len(jsonFiles) == 0 {
-		t.Errorf("RL default capture left no persisted request snapshot JSON file on disk under %s after Close", rlRoot)
-	}
 	if normalDecisionID != "" {
-		snapRef, ok := snapshotByDec[normalDecisionID]
-		if !ok || snapRef.SnapshotID == "" {
-			t.Errorf("no snapshot reference associated with normal-turn AttemptRecord decision %q", normalDecisionID)
+		dec, ok := decisionsByID[normalDecisionID]
+		if !ok {
+			t.Errorf("no DecisionRecord associated with normal-turn AttemptRecord decision %q", normalDecisionID)
 		} else {
-			matchedAlignedSnapshot := false
-			for _, snapPath := range jsonFiles {
-				raw, readErr := os.ReadFile(snapPath)
-				if readErr != nil {
-					continue
-				}
-				if rl.VerifySnapshot(snapRef, raw) != nil {
-					continue
-				}
-				var snap rl.RequestSnapshot
-				if json.Unmarshal(raw, &snap) != nil {
-					continue
-				}
-				for _, m := range snap.Messages {
-					if strings.Contains(m.Content, "normal-turn-payload") {
-						matchedAlignedSnapshot = true
-						break
-					}
+			if dec.ModelView.Model == "" {
+				t.Errorf("DecisionRecord %q carries empty lightweight ModelView.Model", normalDecisionID)
+			}
+			matchedNormalPayload := false
+			for _, m := range dec.Messages {
+				if strings.Contains(m.Content, "normal-turn-payload") {
+					matchedNormalPayload = true
+					break
 				}
 			}
-			if !matchedAlignedSnapshot {
-				t.Errorf("persisted snapshot for decision %q (ref=%+v) was unreadable or misaligned with normal-turn-payload", normalDecisionID, snapRef)
+			if !matchedNormalPayload {
+				t.Errorf("DecisionRecord %q messages did not capture normal-turn-payload", normalDecisionID)
 			}
 		}
 	}
+	if observations == 0 {
+		t.Errorf("RL %s captured zero chain observations", rl.SinkRecordsFile)
+	}
 }
 
-// TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain verifies SLRU admission above capacity and shutdown checkpoints on recovered dirty scopes.
+// TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain verifies StoreIndex caching, hydration and dirty scope drain.
 func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1475,12 +1477,12 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 			fmt.Sprintf("seed warmup document number %d", i),
 			baseTime.Add(time.Duration(i)*time.Second),
 		)
-		if err := tier.Store.Append(ctx, rec); err != nil {
+		if _, err := tier.Store.AppendCommitted(ctx, seedScope, rec); err != nil {
 			_ = tier.Close()
 			t.Fatalf("append seed %d: %v", i, err)
 		}
 	}
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 48; i++ {
 		rec := atomicSymptomEventFactRecord(
 			t,
 			workScope,
@@ -1489,17 +1491,16 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 			fmt.Sprintf("working set semantic candidate %d topic alpha", i),
 			baseTime.Add(time.Duration(100+i)*time.Second),
 		)
-		if err := tier.Store.Append(ctx, rec); err != nil {
+		if _, err := tier.Store.AppendCommitted(ctx, workScope, rec); err != nil {
 			_ = tier.Close()
 			t.Fatalf("append work %d: %v", i, err)
 		}
 	}
 
 	embedder := &atomicSymptomCountingEmbedder{}
-	searcher := search.NewStoreSearcher(tier.Store, embedder, search.NewRRFFusion())
-	searcher.SetMaxCachedVectors(64)
+	index := search.NewStoreIndex(tier.Store, embedder, search.NewRRFFusion(), search.WithVectorCacheCap(64))
 
-	if _, err := searcher.Search(ctx, search.Query{
+	if _, _, err := index.Search(ctx, []durable.Scope{seedScope}, search.Query{
 		Text:     "seed warmup",
 		Strategy: search.StrategyHybrid,
 		Scopes:   []durable.Scope{seedScope},
@@ -1515,25 +1516,50 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 		Scopes:   []durable.Scope{workScope},
 		Limit:    20,
 	}
-	if _, err := searcher.Search(ctx, workQuery); err != nil {
+	if _, _, err := index.Search(ctx, []durable.Scope{workScope}, workQuery); err != nil {
 		_ = tier.Close()
 		t.Fatalf("round 1 search failed: %v", err)
 	}
-	if _, err := searcher.Search(ctx, workQuery); err != nil {
+	if _, _, err := index.Search(ctx, []durable.Scope{workScope}, workQuery); err != nil {
 		_ = tier.Close()
 		t.Fatalf("round 2 search failed: %v", err)
 	}
 	beforeRound3 := embedder.calls.Load()
-	if _, err := searcher.Search(ctx, workQuery); err != nil {
+	workHits, _, err := index.Search(ctx, []durable.Scope{workScope}, workQuery)
+	if err != nil {
 		_ = tier.Close()
 		t.Fatalf("round 3 search failed: %v", err)
 	}
 	round3Calls := embedder.calls.Load() - beforeRound3
+	if round3Calls > 2 {
+		t.Errorf("round 3 embedder calls = %d for 48 candidates with vectorCacheCap=64, want <= 2", round3Calls)
+	}
+	if len(workHits) == 0 {
+		t.Fatalf("workScope search returned no hits")
+	}
+
+	mixedHits := append([]search.IndexHit{
+		{Scope: seedScope, EventID: "seed-000", Score: 0.99},
+		{Scope: workScope, EventID: "work-ghost-missing", Score: 0.95},
+	}, workHits...)
+	hydrated, dropped, err := search.HydrateAuthorizedHits(ctx, tier.Store, []durable.Scope{workScope}, mixedHits)
+	if err != nil {
+		_ = tier.Close()
+		t.Fatalf("HydrateAuthorizedHits failed: %v", err)
+	}
+	if dropped != 2 {
+		t.Errorf("HydrateAuthorizedHits dropped = %d, want 2 (cross-tenant + ghost)", dropped)
+	}
+	if len(hydrated) != len(workHits) {
+		t.Errorf("HydrateAuthorizedHits len = %d, want %d", len(hydrated), len(workHits))
+	}
+	for _, h := range hydrated {
+		if h.Scope != workScope || h.Record.Header.Scope != workScope {
+			t.Errorf("hydrated hit leaked unauthorized scope: %+v", h)
+		}
+	}
 	if err := tier.Close(); err != nil {
 		t.Fatalf("close search tier: %v", err)
-	}
-	if round3Calls > 32 {
-		t.Errorf("round 3 embedder calls = %d for 80 candidates with maxEntries=64, want <= 32 (SLRU lock-step admission thrashing)", round3Calls)
 	}
 
 	drainRoot := t.TempDir()

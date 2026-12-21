@@ -1,6 +1,6 @@
 # tagent Lint 与 CI 契约
 
-本仓库的本地门禁与 GitHub Actions CI 共用同一套脚本入口，不维护两份规则，也不引入文档行数或代码形状计数棘轮（见 [ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md)）。
+本仓库的本地门禁与 GitHub Actions CI 共用同一套脚本入口，不维护两份规则，也不引入文档行数或代码形状计数棘轮（见 [ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md) 与 [ADR-0010](adr/0010-minimal-open-kernel.md)）。
 
 ## 1. 常用本地命令
 
@@ -41,15 +41,17 @@ git config core.hooksPath scripts/hooks
 | `policy` | `scripts/codetools`（`name-check`、`tracked-hygiene` 等） | `scripts/codetools/hygiene.go` | 禁止批次编号测试名；禁止提交空文件、运行期产物、未登记顶层目录与被 `.gitignore` 屏蔽的 Go 源码 |
 | `policy` | 事件体前缀解析扫描 | 生产 Go 源码 | 生产代码禁止对 `.Content`/`.Summary`/`Meta[` 使用 `HasPrefix`/`TrimPrefix`/`strings.Split` 做文本协议解析 |
 | `guards` | `check_feature_boundary.py` | `api/config/decode.go`、`golden/runtime/assembly_symbols.json` | ADR-0006 R1/R2/R3：`runtime/` 生产代码不得出现 `meditation`/`reflection` 特性分支 |
-| `guards` | `check_schema_allowlist.py` | `golden/runtime/schema_allowlist.json` | ADR-0006 R1：agent 配置只允许通用配置节，特性专属节须经正式突破协议登记 |
-| `guards` | `check_assembly_symbols.py` | `golden/runtime/assembly_symbols.json` | ADR-0006 R2：`assembly/` 不得新增 `resolve<Feature>`/`validate<Feature>`/`<feature>Port` 特性专属路径 |
-| `guards` | `check_durable_truth_registry.py` | `golden/runtime/durable_truth.json` | ADR-0006 R3：新增持久存储或持久键前缀必须登记在统一真相表中，禁止私设旁路账本 |
-| `guards` | `check_plugin_mounting.py` | `golden/runtime/plugin_mounts.json`、`architecture.json` | ADR-0006 R5：模块集合只允许在 `assembly/modules.go` 登记，`plugins:` 声明必须有真实生产消费者（单一真源归位 `api/config`） |
+| `guards` | `check_schema_allowlist.py` | `golden/runtime/schema_allowlist.json` | ADR-0006 R1 / ADR-0010：agent 配置只允许通用配置节（顶层 `compress_threshold` / `keep_recent_tasks` 收拢至 `compress` 插件 `with` 参数），特性专属节须经正式突破协议登记 |
+| `guards` | `check_assembly_symbols.py` | `golden/runtime/assembly_symbols.json` | ADR-0006 R2 / ADR-0010：`assembly/` 不得新增 `resolve<Feature>`/`validate<Feature>`/`<feature>Port` 或 `WithPortsResolver`/`WithWindowResolver` 等模块专属后门 |
+| `guards` | `check_durable_truth_registry.py` | `golden/runtime/durable_truth.json` | ADR-0006 R3 / ADR-0010：新增持久存储或持久键前缀必须登记在统一真相表中，守护 `Session(Source)` 单账本异步 `task` 与纯派生可丢弃快照，禁止私设旁路账本 |
+| `guards` | `check_plugin_mounting.py` | `golden/runtime/plugin_mounts.json`、`architecture.json` | ADR-0006 R5 / ADR-0010：模块集合只允许在 `assembly/modules.go` 登记，内置模块仅经公开 `ModuleEnv{Facts, Waker, ContextWindow}` 与 `plugins:` 声明平权挂载 |
 | `guards` | `check_dead_producers.py` | `golden/runtime/dead_producers.json` | 产品包中不存在无消费方的悬空生产函数（非导出函数严禁由 `*_test.go` 自证，跨包消费者须真实 import 目标包并按同包接收者消歧；仅外部接口回调允许显式豁免，过期豁免判红） |
 | `guards` | `test_race_check.sh`、`test_verify_restart_prefix.py` | 内置正反样例 | 保证竞态门禁与重启前缀校验器自身不会把编译失败、空跑或截断误判为绿 |
-| `contracts` | `check_runtime_architecture.py` | `golden/runtime/architecture.json` | 校验包 DAG 无环、无通配符豁免、所有一方产品包（含 `resources/prompts`，已移除 `api/document`）均已登记且无越界 import 或陈旧 allow 边 |
+| `contracts` | `check_runtime_architecture.py` | `golden/runtime/architecture.json` | 校验包 DAG 无环、无通配符豁免、所有一方产品包（含 `resources/prompts`，已移除 `api/document`，ADR-0010 实施期同步收敛 `features/rl/sample` 等旧重型包）均已登记且无越界 import 或陈旧 allow 边 |
 | `contracts` | `codetools event-ownership --check` | `golden/runtime/architecture.json`（`event_ownership`） | 基于 `go/types` 对象身份核验通知身份、邮箱时点与消费记账的直接调用归属面 |
 | `ci` | `test_ci_workflows.py` | `.github/workflows/ci.yml` | 防止旧工作流回流、必跑任务被加跳过条件、或 `ci-required` 聚合门失效 |
+
+> ADR-0010 开放底座准入契约：内置与外部七方法 `api/durable.FactStore`（含 `ListScopes`、`SaveCheckpoint`、`LoadCheckpoint`）经 `GuardFactStore` 包裹，并以公开黑盒套件 `durabletest.VerifyFactStore` 作为适配器准入验真标准；派生检索 `memory/search.MemoryIndex` 统一经 `HydrateAuthorizedHits` 二次核验水合。
 
 ### ADR-0006 突破登记协议
 

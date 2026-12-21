@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/SpellingDragon/tagent/api/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -84,6 +85,13 @@ func TestDeclaredToolsAndBuildHostDocument(t *testing.T) {
 		if name == "mcp_call" || name == "mcp_discover" {
 			t.Errorf("host document kept MCP tool %q", name)
 		}
+	}
+	hostPath := filepath.Join(t.TempDir(), "host.yaml")
+	if err := os.WriteFile(hostPath, encoded, 0o644); err != nil {
+		t.Fatalf("write host document: %v", err)
+	}
+	if _, err := config.LoadDeclaration(hostPath); err != nil {
+		t.Fatalf("config.LoadDeclaration(bench host.yaml) failed: %v", err)
 	}
 }
 

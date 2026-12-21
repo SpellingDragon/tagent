@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -19,8 +20,24 @@ import (
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/runtime/state"
+	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
+
+func mustNewCheckpointConsumer(t *testing.T, store durable.FactStore, consumers ...plugin.StatefulConsumer) *checkpoint.Consumer {
+	t.Helper()
+	cp, err := checkpoint.NewConsumer(store, consumers)
+	if err != nil {
+		t.Fatalf("checkpoint.NewConsumer: %v", err)
+	}
+	return cp
+}
+
+func approvalCommitFunc(cp *checkpoint.Consumer) func(context.Context, durable.FactRecord) (durable.CommittedFact, error) {
+	return func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
+		return cp.CommitFact(ctx, record.Header.Scope, record)
+	}
+}
 
 type c6Tool struct {
 	name  string
@@ -117,7 +134,7 @@ func (c *c6StoreChain) commit(ctx context.Context, evt event.Event, scope durabl
 		},
 		Body: body,
 	}
-	committed, err := c.cp.CommitFact(ctx, rec)
+	committed, err := c.cp.CommitFact(ctx, target, rec)
 	if err != nil {
 		return durable.CommittedFact{}, err
 	}
@@ -246,13 +263,13 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 	}
 	defer func() { _ = tier.Close() }()
 
-	cp := checkpoint.NewConsumer(tier.Store)
+	cp := mustNewCheckpointConsumer(t, tier.Store)
 	now := time.Now().UTC()
 	mgr := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
 	if err := cp.Register(mgr); err != nil {
 		t.Fatalf("Register approval manager: %v", err)
 	}
-	mgr.BindFactCommitter(cp.CommitFact)
+	mgr.BindFactCommitter(approvalCommitFunc(cp))
 
 	probeAddrA := event.Address{AgentID: "main", SessionID: "probe-a"}
 	probeAddrB := event.Address{AgentID: "main", SessionID: "probe-b"}
@@ -565,7 +582,7 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 	}
 
 	unwiredLoop := NewLoop(bindings, state.NewOccupancy(), "inst-unwired", nil)
-	unwiredChain := newC6StoreChain(checkpoint.NewConsumer(tier.Store), tier.Store)
+	unwiredChain := newC6StoreChain(mustNewCheckpointConsumer(t, tier.Store), tier.Store)
 	unwiredLoop.SetHistory(unwiredChain)
 	unwiredLoop.SetFactCommitter(unwiredChain.commit)
 	addrUnwired := event.Address{AgentID: "main", SessionID: "session-unwired"}
@@ -794,7 +811,7 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 		t.Fatalf("CheckpointScope(session-a): %v", err)
 	}
 
-	restoredCP := checkpoint.NewConsumer(tier.Store)
+	restoredCP := mustNewCheckpointConsumer(t, tier.Store)
 	restoredMgr := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
 	if err := restoredCP.Register(restoredMgr); err != nil {
 		t.Fatalf("Register restored approval manager: %v", err)
@@ -822,5 +839,186 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 		if pending.ID == reqA.ID || pending.ID == reqDeny.ID || pending.ID == batchA.ID || pending.ID == batchB.ID {
 			t.Fatalf("decided request resurrected as pending after RestoreAll: %+v", pending)
 		}
+	}
+}
+
+type asyncReceiptTool struct {
+	name    string
+	receipt task.AdmissionReceipt
+	calls   atomic.Int64
+	onCall  func(ctx context.Context, receipt task.AdmissionReceipt)
+}
+
+func (t *asyncReceiptTool) Declaration() *trpctool.Declaration {
+	return &trpctool.Declaration{Name: t.name, Description: t.name}
+}
+
+func (t *asyncReceiptTool) Call(ctx context.Context, _ []byte) (any, error) {
+	t.calls.Add(1)
+	if t.onCall != nil {
+		t.onCall(ctx, t.receipt)
+	}
+	return t.receipt, nil
+}
+
+// TestGovernanceBudgetSymmetrySyncAndAsyncAdmission verifies symmetric governance accounting across sync and async calls.
+//   - mixed synchronous and asynchronous calls count together against FuseLimits.CallCap
+//   - synchronous tool results and AdmissionFresh asynchronous receipts each commit one TypeActionCommand fact carrying governance.level and tool
+//   - AdmissionDedup does not emit a duplicate TypeActionCommand charge
+//   - async AdmissionFresh receipts leave evt.TaskID empty and content redacted as "ok"
+func TestGovernanceBudgetSymmetrySyncAndAsyncAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addr := event.Address{AgentID: "main", SessionID: "budget-sym"}
+	syncTool := &c6Tool{name: "sync_op"}
+	asyncFresh := &asyncReceiptTool{
+		name:    "async_fresh",
+		receipt: task.AdmissionReceipt{CallID: "c-async-fresh", TaskID: "task-fresh-1", Accepted: true, Kind: task.AdmissionFresh},
+	}
+	asyncDedup := &asyncReceiptTool{
+		name:    "async_dedup",
+		receipt: task.AdmissionReceipt{CallID: "c-async-dedup", TaskID: "task-fresh-1", Accepted: true, Kind: task.AdmissionDedup},
+	}
+
+	flow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "sym-gov",
+		CallHooks: []plugin.CallHook{
+			func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+				meta := map[string]string{}
+				for k, v := range in.Meta {
+					meta[k] = v
+				}
+				meta["governance.level"] = "high"
+				in.Meta = meta
+				return in, plugin.Allow(), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow: %v", err)
+	}
+	mixedCalls := []model.ToolCall{
+		{ID: "c-sync", Function: model.FunctionDefinitionParam{Name: "sync_op", Arguments: []byte(`{}`)}},
+		{ID: "c-async-fresh", Function: model.FunctionDefinitionParam{Name: "async_fresh", Arguments: []byte(`{}`)}},
+		{ID: "c-async-dedup", Function: model.FunctionDefinitionParam{Name: "async_dedup", Arguments: []byte(`{}`)}},
+	}
+	m := &c6Model{
+		name:          "sym-model",
+		servedVersion: "sym-v1",
+		decide: func(req *model.Request) model.Message {
+			if c6HasToolResult(req.Messages, "c-sync") {
+				return model.Message{Role: model.RoleAssistant, Content: "done"}
+			}
+			return model.Message{Role: model.RoleAssistant, ToolCalls: mixedCalls}
+		},
+	}
+	bindings, err := state.NewBindings(map[event.AgentID]state.AgentBinding{
+		"main": {Model: m, Tools: []trpctool.Tool{syncTool, asyncFresh, asyncDedup}, Flow: flow},
+	})
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+
+	fusedLoop := NewLoop(bindings, state.NewOccupancy(), "inst-fuse-sym", nil)
+	fusedLoop.SetFuseLimits(FuseLimits{CallCap: 2})
+	if _, err := fusedLoop.drive(ctx, Invocation{
+		InvocationID: "inv-fuse-sym",
+		Address:      addr,
+		Instance:     "inst-fuse-sym",
+		Ready: []event.Event{{
+			Key: "in-fuse-sym", Type: event.TypeExternalInput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "run mixed"},
+		}},
+	}); err != nil {
+		t.Fatalf("fusedLoop.drive: %v", err)
+	}
+	if syncTool.calls.Load() != 0 || asyncFresh.calls.Load() != 0 || asyncDedup.calls.Load() != 0 {
+		t.Fatalf("CallCap=2 allowed mixed calls to bypass fuse: sync=%d fresh=%d dedup=%d",
+			syncTool.calls.Load(), asyncFresh.calls.Load(), asyncDedup.calls.Load())
+	}
+
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-budget-sym", nil)
+	asyncFresh.onCall = func(callCtx context.Context, receipt task.AdmissionReceipt) {
+		if frame, ok := task.CallFrameFrom(callCtx); ok {
+			_ = loop.Backflow(frame.Identity.InvocationID, task.Notice{
+				TaskID: receipt.TaskID,
+				Round:  1,
+				Kind:   task.NoticeSettled,
+				Event:  "evt-async-done",
+			})
+		}
+	}
+	var mu sync.Mutex
+	var committed []event.Event
+	loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+		mu.Lock()
+		committed = append(committed, evt)
+		mu.Unlock()
+		return evt.Key, nil
+	})
+	if _, err := loop.drive(ctx, Invocation{
+		InvocationID: "inv-budget-sym",
+		Address:      addr,
+		Instance:     "inst-budget-sym",
+		Ready: []event.Event{{
+			Key: "in-budget-sym", Type: event.TypeExternalInput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "run mixed"},
+		}},
+	}); err != nil {
+		t.Fatalf("loop.drive: %v", err)
+	}
+
+	mu.Lock()
+	var actionFacts []event.Event
+	for _, evt := range committed {
+		if evt.Type == event.TypeActionCommand {
+			actionFacts = append(actionFacts, evt)
+		}
+	}
+	mu.Unlock()
+	if len(actionFacts) != 2 {
+		t.Fatalf("TypeActionCommand facts = %d, want 2 (sync_op + async_fresh only): %+v", len(actionFacts), actionFacts)
+	}
+	seenTools := map[string]event.Event{}
+	for _, fact := range actionFacts {
+		if fact.Meta["governance.level"] != "high" {
+			t.Fatalf("action fact %s missing governance.level=high: %+v", fact.Meta["tool"], fact.Meta)
+		}
+		seenTools[fact.Meta["tool"]] = fact
+	}
+	if _, ok := seenTools["sync_op"]; !ok {
+		t.Fatalf("missing TypeActionCommand fact for sync_op")
+	}
+	asyncFact, ok := seenTools["async_fresh"]
+	if !ok {
+		t.Fatalf("missing TypeActionCommand fact for async_fresh admission")
+	}
+	if asyncFact.TaskID != "" || asyncFact.Message.Content != task.AdmissionReceiptText {
+		t.Fatalf("async_fresh action fact = (task=%q, content=%q), want (empty, %q)",
+			asyncFact.TaskID, asyncFact.Message.Content, task.AdmissionReceiptText)
+	}
+
+	asyncFresh.onCall = nil
+	failLoop := NewLoop(bindings, state.NewOccupancy(), "inst-budget-fail", nil)
+	commitErr := errors.New("budget fact write failed")
+	failLoop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+		if evt.Type == event.TypeActionCommand && evt.Meta["tool"] == "async_fresh" {
+			return "", commitErr
+		}
+		return evt.Key, nil
+	})
+	if _, err := failLoop.drive(ctx, Invocation{
+		InvocationID: "inv-budget-fail",
+		Address:      addr,
+		Instance:     "inst-budget-fail",
+		Ready: []event.Event{{
+			Key: "in-budget-fail", Type: event.TypeExternalInput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "run fail"},
+		}},
+	}); !errors.Is(err, commitErr) {
+		t.Fatalf("failLoop.drive error = %v, want %v", err, commitErr)
 	}
 }

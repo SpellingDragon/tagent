@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/durable"
+	"github.com/SpellingDragon/tagent/api/durable/durabletest"
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -80,8 +81,8 @@ func buildCleanFactRoot(t *testing.T, ctx context.Context) (root string, scope d
 		testFactRecord(scope, "corrupt-2", "agent_output", base.Add(time.Second), []byte("body-two"), "two"),
 		testFactRecord(scope, "corrupt-3", "agent_input", base.Add(2*time.Second), []byte("body-three"), "three"),
 	}
-	if err := store.Append(ctx, records...); err != nil {
-		t.Fatalf("append clean facts: %v", err)
+	if _, err := store.AppendCommitted(ctx, scope, records...); err != nil {
+		t.Fatalf("AppendCommitted clean facts: %v", err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close clean store: %v", err)
@@ -99,22 +100,68 @@ func buildCleanFactRoot(t *testing.T, ctx context.Context) (root string, scope d
 	return root, scope, activePath, frames
 }
 
-// TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan checks all six FactStore roles end to end with zero history rescan.
+func openLedgerContractStore(t *testing.T, cfg StorageConfig, guarded bool) (durable.FactStore, func()) {
+	t.Helper()
+	store, err := OpenFactStore(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("OpenFactStore(%+v): %v", cfg, err)
+	}
+	if guarded {
+		store = durable.GuardFactStore(store)
+	}
+	return store, func() {
+		_ = store.Close()
+	}
+}
+
+// TestLedgerFactStoresPassDurableContract runs durabletest.VerifyFactStore over memory, journal and localfile tiers with and without GuardFactStore.
+func TestLedgerFactStoresPassDurableContract(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		durabletest.VerifyFactStore(t, func() (durable.FactStore, func()) {
+			return openLedgerContractStore(t, StorageConfig{Type: StorageMemory}, false)
+		})
+	})
+	t.Run("journal", func(t *testing.T) {
+		durabletest.VerifyFactStore(t, func() (durable.FactStore, func()) {
+			return openLedgerContractStore(t, StorageConfig{Type: StorageJournal, Root: t.TempDir(), WriteRights: true}, false)
+		})
+	})
+	t.Run("localfile", func(t *testing.T) {
+		durabletest.VerifyFactStore(t, func() (durable.FactStore, func()) {
+			return openLedgerContractStore(t, StorageConfig{Type: StorageLocalFile, Root: t.TempDir()}, false)
+		})
+	})
+	t.Run("guarded-memory", func(t *testing.T) {
+		durabletest.VerifyFactStore(t, func() (durable.FactStore, func()) {
+			return openLedgerContractStore(t, StorageConfig{Type: StorageMemory}, true)
+		})
+	})
+	t.Run("guarded-journal", func(t *testing.T) {
+		durabletest.VerifyFactStore(t, func() (durable.FactStore, func()) {
+			return openLedgerContractStore(t, StorageConfig{Type: StorageJournal, Root: t.TempDir(), WriteRights: true}, true)
+		})
+	})
+	t.Run("guarded-localfile", func(t *testing.T) {
+		durabletest.VerifyFactStore(t, func() (durable.FactStore, func()) {
+			return openLedgerContractStore(t, StorageConfig{Type: StorageLocalFile, Root: t.TempDir()}, true)
+		})
+	})
+}
+
+// TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan checks the seven FactStore roles end to end over active.log and checkpoint.json.
 // - Retired double-layer engine files and fields are gone.
 // - Unknown tier names and a missing root are refused by name.
 // - Exclusive root write lock refuses a second writer while admitting a reader.
-// - Point reads auto-fill sequence, body length and payload digest.
-// - Metadata returned to a caller is an independent copy.
-// - Idempotent repeat of the same batch writes no second frame.
+// - AppendCommitted auto-fills sequence, body length and payload digest and flags freshness.
+// - Metadata and checkpoint payloads returned to a caller are independent copies.
+// - Idempotent repeat of the same batch returns Fresh false and writes no second frame.
 // - Scope scans filter, order and page over headers.
 // - Sibling scopes and the framework range stay apart.
-// - Single-layer directory layout creates no retired journal directory.
-// - Rotation moves older frames into history.log and syncs the scope directory.
+// - Single-layer directory layout holds active.log and checkpoint.json without history or rotation files.
+// - Corrupt checkpoint.json returns ErrArchiveCorrupt without harming fact reads.
 // - Close is idempotent, releases the root lock, and later calls answer ErrClosed.
-// - Hidden history.log: appends use the in-memory header index without rescanning.
-// - A corrupt sleeping sibling scope is untouched while another scope scans.
-// - Scope listing and watermarks stat files without opening sleeping scope logs.
-// - The in-memory tier answers the same six roles over the same vocabulary.
+// - A corrupt sleeping sibling scope is untouched while another scope scans or lists scopes.
+// - The in-memory tier answers the same seven roles over the same contract.
 func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T) {
 	ctx := context.Background()
 
@@ -192,11 +239,11 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	if err != nil {
 		t.Fatalf("read-only OpenFactStore beside writer: %v", err)
 	}
-	if err := reader.Append(ctx, testFactRecord(durable.Framework(), "reader-refused", "config", time.Now(), []byte("x"), "x")); !errors.Is(err, durable.ErrReadWithoutWriteRights) {
-		t.Errorf("read-only Append error = %v, want durable.ErrReadWithoutWriteRights", err)
+	if _, err := reader.AppendCommitted(ctx, durable.Framework(), testFactRecord(durable.Framework(), "reader-refused", "config", time.Now(), []byte("x"), "x")); !errors.Is(err, durable.ErrReadWithoutWriteRights) {
+		t.Errorf("read-only AppendCommitted error = %v, want durable.ErrReadWithoutWriteRights", err)
 	}
-	if _, err := reader.RotateToHistory(ctx, durable.Framework(), 1); !errors.Is(err, durable.ErrReadWithoutWriteRights) {
-		t.Errorf("read-only RotateToHistory error = %v, want durable.ErrReadWithoutWriteRights", err)
+	if err := reader.SaveCheckpoint(ctx, durable.Framework(), 1, []byte("cp")); !errors.Is(err, durable.ErrReadWithoutWriteRights) {
+		t.Errorf("read-only SaveCheckpoint error = %v, want durable.ErrReadWithoutWriteRights", err)
 	}
 
 	scopeA := durable.Session(event.Address{AgentID: "agent-a", SessionID: "session-alpha"})
@@ -212,15 +259,25 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	recA2 := testFactRecord(scopeA, "fact-a-2", "external_input", base.Add(time.Second), bigBody, "second-big")
 	recA3 := testFactRecord(scopeA, "fact-a-3", "agent_output", base.Add(2*time.Second), mediumA3, "third")
 	batchA := []durable.FactRecord{recA1, recA2, recA3}
-	if err := tier.Store.Append(ctx, batchA...); err != nil {
-		t.Fatalf("Append(scopeA batch): %v", err)
+	committedA, err := tier.Store.AppendCommitted(ctx, scopeA, batchA...)
+	if err != nil {
+		t.Fatalf("AppendCommitted(scopeA batch): %v", err)
 	}
-	if err := tier.Store.Append(ctx); err != nil {
-		t.Errorf("Append(empty batch) = %v, want nil", err)
+	if len(committedA) != 3 {
+		t.Fatalf("AppendCommitted(scopeA batch) len = %d, want 3", len(committedA))
+	}
+	for i, item := range committedA {
+		if !item.Fresh || item.Header.Seq != int64(i+1) {
+			t.Errorf("committedA[%d] = %+v, want fresh seq %d", i, item, i+1)
+		}
+	}
+	if empty, err := tier.Store.AppendCommitted(ctx, scopeA); err != nil || len(empty) != 0 {
+		t.Errorf("AppendCommitted(empty batch) = (%v, %v), want empty nil error", empty, err)
 	}
 
 	dirA := filepath.Join(root, filepath.FromSlash(SessionRangeKey(event.Address{AgentID: "agent-a", SessionID: "session-alpha"})))
 	activePathA := filepath.Join(dirA, activeLogFileName)
+	checkpointPathA := filepath.Join(dirA, checkpointFileName)
 
 	gotA1, ok, err := tier.Store.Get(ctx, scopeA, "fact-a-1")
 	if err != nil || !ok {
@@ -262,11 +319,17 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	}
 
 	sizeBeforeRepeat := fileSizeOf(t, activePathA)
-	if err := tier.Store.Append(ctx, batchA...); err != nil {
-		t.Fatalf("idempotent Append(batchA): %v", err)
+	replayedA, err := tier.Store.AppendCommitted(ctx, scopeA, batchA...)
+	if err != nil {
+		t.Fatalf("idempotent AppendCommitted(batchA): %v", err)
+	}
+	for i, item := range replayedA {
+		if item.Fresh || item.Header.Seq != int64(i+1) {
+			t.Errorf("replayedA[%d] = %+v, want non-fresh seq %d", i, item, i+1)
+		}
 	}
 	if got := fileSizeOf(t, activePathA); got != sizeBeforeRepeat {
-		t.Errorf("idempotent Append changed active.log size %d -> %d", sizeBeforeRepeat, got)
+		t.Errorf("idempotent AppendCommitted changed active.log size %d -> %d", sizeBeforeRepeat, got)
 	}
 	headersA, err := tier.Store.Scan(ctx, durable.ScanQuery{Scope: scopeA, HeadersOnly: true})
 	if err != nil || len(headersA) != 3 {
@@ -284,31 +347,6 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 		}
 	}
 
-	// Byte-range direct read over the oversized body.
-	const sliceOffset = 1000
-	const sliceLimit = 4096
-	slice, totalLen, sliceOK, err := tier.Store.ReadSlice(ctx, scopeA, "fact-a-2", sliceOffset, sliceLimit)
-	if err != nil || !sliceOK || totalLen != int64(len(bigBody)) {
-		t.Fatalf("ReadSlice(fact-a-2) = (ok=%v, total=%d, err=%v), want ok total %d", sliceOK, totalLen, err, len(bigBody))
-	}
-	if !bytes.Equal(slice, bigBody[sliceOffset:sliceOffset+sliceLimit]) {
-		t.Errorf("ReadSlice(fact-a-2) returned a mismatched byte range")
-	}
-	tailLen := 10
-	tail, totalLen, sliceOK, err := tier.Store.ReadSlice(ctx, scopeA, "fact-a-2", int64(len(bigBody)-tailLen), 100)
-	if err != nil || !sliceOK || totalLen != int64(len(bigBody)) || !bytes.Equal(tail, bigBody[len(bigBody)-tailLen:]) {
-		t.Errorf("ReadSlice(tail) = (len=%d, total=%d, ok=%v, err=%v), want the last %d bytes", len(tail), totalLen, sliceOK, err, tailLen)
-	}
-	pastEnd, totalLen, sliceOK, err := tier.Store.ReadSlice(ctx, scopeA, "fact-a-2", int64(len(bigBody))+50, 10)
-	if err != nil || !sliceOK || totalLen != int64(len(bigBody)) || len(pastEnd) != 0 {
-		t.Errorf("ReadSlice(past end) = (len=%d, total=%d, ok=%v, err=%v), want empty slice with total", len(pastEnd), totalLen, sliceOK, err)
-	}
-	if _, _, _, err := tier.Store.ReadSlice(ctx, scopeA, "fact-a-2", -1, 10); err == nil {
-		t.Errorf("ReadSlice(negative offset) = nil error, want refusal")
-	}
-	if _, _, ok, err := tier.Store.ReadSlice(ctx, scopeA, "missing-fact", 0, 10); err != nil || ok {
-		t.Errorf("ReadSlice(missing-fact) = (ok=%v, err=%v), want absent", ok, err)
-	}
 	gotA2, ok, err := tier.Store.Get(ctx, scopeA, "fact-a-2")
 	if err != nil || !ok || !bytes.Equal(gotA2.Body, bigBody) {
 		t.Errorf("Get(fact-a-2) big body mismatch: ok=%v err=%v len=%d", ok, err, len(gotA2.Body))
@@ -357,14 +395,14 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	recB1 := testFactRecord(scopeB, "fact-b-1", "agent_output", base.Add(500*time.Millisecond), []byte("beta"), "beta")
 	recC1 := testFactRecord(scopeC, "fact-c-1", "agent_output", base.Add(700*time.Millisecond), []byte("gamma"), "gamma")
 	recF1 := testFactRecord(framework, "fact-framework-1", "config", base, []byte("framework"), "framework")
-	if err := tier.Store.Append(ctx, recB1); err != nil {
-		t.Fatalf("Append(scopeB): %v", err)
+	if _, err := tier.Store.AppendCommitted(ctx, scopeB, recB1); err != nil {
+		t.Fatalf("AppendCommitted(scopeB): %v", err)
 	}
-	if err := tier.Store.Append(ctx, recC1); err != nil {
-		t.Fatalf("Append(scopeC): %v", err)
+	if _, err := tier.Store.AppendCommitted(ctx, scopeC, recC1); err != nil {
+		t.Fatalf("AppendCommitted(scopeC): %v", err)
 	}
-	if err := tier.Store.Append(ctx, recF1); err != nil {
-		t.Fatalf("Append(framework): %v", err)
+	if _, err := tier.Store.AppendCommitted(ctx, framework, recF1); err != nil {
+		t.Fatalf("AppendCommitted(framework): %v", err)
 	}
 	scanB, err := tier.Store.Scan(ctx, durable.ScanQuery{Scope: scopeB, HeadersOnly: true})
 	if err != nil || len(scanB) != 1 || scanB[0].Header.ID != "fact-b-1" {
@@ -390,40 +428,30 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 		}
 	}
 
-	rotated, err := tier.Store.RotateToHistory(ctx, scopeA, 2)
-	if err != nil {
-		t.Fatalf("RotateToHistory(scopeA, 2): %v", err)
+	if err := tier.Store.SaveCheckpoint(ctx, scopeA, 2, []byte("cp-alpha-2")); err != nil {
+		t.Fatalf("SaveCheckpoint(scopeA, 2): %v", err)
 	}
-	if rotated.Scope != scopeA || rotated.Archived != 1 || rotated.Remaining != 2 {
-		t.Errorf("RotateToHistory result = %+v, want scopeA archived 1 remaining 2", rotated)
+	if got := fileSizeOf(t, activePathA); got != sizeBeforeRepeat {
+		t.Errorf("SaveCheckpoint altered active.log size %d -> %d", sizeBeforeRepeat, got)
 	}
-	historyPathA := filepath.Join(dirA, historyLogFileName)
-	if rotated.ActiveBytes != fileSizeOf(t, activePathA) {
-		t.Errorf("RotateToHistory ActiveBytes = %d, active.log size = %d", rotated.ActiveBytes, fileSizeOf(t, activePathA))
+	snap, ok, err := tier.Store.LoadCheckpoint(ctx, scopeA)
+	if err != nil || !ok || snap.CutSeq != 2 || string(snap.Payload) != "cp-alpha-2" {
+		t.Fatalf("LoadCheckpoint(scopeA) = (%+v, %v, %v), want cut 2 payload cp-alpha-2", snap, ok, err)
 	}
-	if rotated.HistoryBytes != fileSizeOf(t, historyPathA) || rotated.HistoryBytes <= 0 {
-		t.Errorf("RotateToHistory HistoryBytes = %d, history.log size = %d", rotated.HistoryBytes, fileSizeOf(t, historyPathA))
+	snap.Payload[0] = 'X'
+	snapAgain, ok, err := tier.Store.LoadCheckpoint(ctx, scopeA)
+	if err != nil || !ok || string(snapAgain.Payload) != "cp-alpha-2" {
+		t.Errorf("checkpoint payload mutated by caller: (%+v, %v, %v)", snapAgain, ok, err)
 	}
-	if _, err := os.Stat(filepath.Join(dirA, activeLogSwitchFileName)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("rotation left active.log.switch behind (err=%v)", err)
-	}
-	for id, want := range map[event.EventID][]byte{
-		"fact-a-1": smallA1,
-		"fact-a-2": bigBody,
-		"fact-a-3": mediumA3,
-	} {
-		rec, held, err := tier.Store.Get(ctx, scopeA, id)
-		if err != nil || !held || !bytes.Equal(rec.Body, want) {
-			t.Errorf("after rotation Get(%s) = (held=%v, err=%v, len=%d), want %d bytes", id, held, err, len(rec.Body), len(want))
+	for _, absent := range []string{"history.log", "rotate.intent", "active.log.switch", checkpointTempFileName} {
+		if _, err := os.Stat(filepath.Join(dirA, absent)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("retired or temporary file %s exists in %s (err=%v)", absent, dirA, err)
 		}
 	}
-	rotatedAgain, err := tier.Store.RotateToHistory(ctx, scopeA, 2)
-	if err != nil || rotatedAgain.Archived != 0 || rotatedAgain.Remaining != 2 ||
-		rotatedAgain.ActiveBytes != rotated.ActiveBytes || rotatedAgain.HistoryBytes != rotated.HistoryBytes {
-		t.Errorf("repeated RotateToHistory = (%+v, %v), want no-op with unchanged bytes", rotatedAgain, err)
+	if err := tier.Store.SaveCheckpoint(ctx, scopeA, 3, []byte("cp-alpha-3")); err != nil {
+		t.Fatalf("SaveCheckpoint(scopeA, 3): %v", err)
 	}
 
-	// Append more frames and rotate a large history beside one active frame.
 	var bigRecords []durable.FactRecord
 	for i := 0; i < 4; i++ {
 		body := bytes.Repeat([]byte{byte('a' + i)}, 64*1024)
@@ -436,23 +464,31 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 			fmt.Sprintf("bulk-%d", i),
 		))
 	}
-	if err := tier.Store.Append(ctx, bigRecords...); err != nil {
-		t.Fatalf("Append(big records): %v", err)
+	bigCommitted, err := tier.Store.AppendCommitted(ctx, scopeA, bigRecords...)
+	if err != nil {
+		t.Fatalf("AppendCommitted(big records): %v", err)
+	}
+	if len(bigCommitted) != 4 || bigCommitted[0].Header.Seq != 4 || bigCommitted[3].Header.Seq != 7 {
+		t.Errorf("bigCommitted = %+v, want seqs 4..7", bigCommitted)
 	}
 	allHeaders, err := tier.Store.Scan(ctx, durable.ScanQuery{Scope: scopeA, HeadersOnly: true})
 	if err != nil || len(allHeaders) != 7 {
 		t.Fatalf("Scan(scopeA headers after big append) = (%d, %v), want 7", len(allHeaders), err)
 	}
-	keepFrom := allHeaders[len(allHeaders)-1].Header.Seq
-	bigRotated, err := tier.Store.RotateToHistory(ctx, scopeA, keepFrom)
-	if err != nil {
-		t.Fatalf("RotateToHistory(big history): %v", err)
+	if fileSizeOf(t, activePathA) < 256<<10 {
+		t.Errorf("active.log size = %d, want at least 256 KiB after bulk appends", fileSizeOf(t, activePathA))
 	}
-	if bigRotated.Remaining != 1 || bigRotated.Archived != 5 {
-		t.Errorf("big RotateToHistory = %+v, want archived 5 remaining 1", bigRotated)
+	if err := os.WriteFile(checkpointPathA, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatalf("write corrupt checkpoint.json: %v", err)
 	}
-	if bigRotated.HistoryBytes != fileSizeOf(t, historyPathA) || bigRotated.HistoryBytes < 256<<10 {
-		t.Errorf("big history.log size = %d (result %d), want the large history file", fileSizeOf(t, historyPathA), bigRotated.HistoryBytes)
+	if _, _, err := tier.Store.LoadCheckpoint(ctx, scopeA); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("LoadCheckpoint(corrupt) error = %v, want ErrArchiveCorrupt", err)
+	}
+	if stillGood, ok, err := tier.Store.Get(ctx, scopeA, "fact-a-1"); err != nil || !ok || !bytes.Equal(stillGood.Body, smallA1) {
+		t.Errorf("fact Get after corrupt checkpoint = (%q, %v, %v), want intact fact-a-1", stillGood.Body, ok, err)
+	}
+	if err := tier.Store.SaveCheckpoint(ctx, scopeA, 7, []byte("cp-alpha-7")); err != nil {
+		t.Fatalf("SaveCheckpoint(scopeA, 7): %v", err)
 	}
 
 	if err := tier.Close(); err != nil {
@@ -461,20 +497,23 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	if err := tier.Close(); err != nil {
 		t.Errorf("second Close(tier) = %v, want nil", err)
 	}
-	if err := tier.Store.Append(ctx, testFactRecord(scopeA, "after-close", "agent_output", base, []byte("x"), "x")); !errors.Is(err, durable.ErrClosed) {
-		t.Errorf("Append after Close = %v, want ErrClosed", err)
+	if _, err := tier.Store.AppendCommitted(ctx, scopeA, testFactRecord(scopeA, "after-close", "agent_output", base, []byte("x"), "x")); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("AppendCommitted after Close = %v, want ErrClosed", err)
 	}
 	if _, _, err := tier.Store.Get(ctx, scopeA, "fact-a-1"); !errors.Is(err, durable.ErrClosed) {
 		t.Errorf("Get after Close = %v, want ErrClosed", err)
 	}
-	if _, _, _, err := tier.Store.ReadSlice(ctx, scopeA, "fact-a-2", 0, 10); !errors.Is(err, durable.ErrClosed) {
-		t.Errorf("ReadSlice after Close = %v, want ErrClosed", err)
-	}
 	if _, err := tier.Store.Scan(ctx, durable.ScanQuery{Scope: scopeA}); !errors.Is(err, durable.ErrClosed) {
 		t.Errorf("Scan after Close = %v, want ErrClosed", err)
 	}
-	if _, err := tier.Store.RotateToHistory(ctx, scopeA, 1); !errors.Is(err, durable.ErrClosed) {
-		t.Errorf("RotateToHistory after Close = %v, want ErrClosed", err)
+	if _, err := tier.Store.ListScopes(ctx); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("ListScopes after Close = %v, want ErrClosed", err)
+	}
+	if err := tier.Store.SaveCheckpoint(ctx, scopeA, 8, []byte("x")); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("SaveCheckpoint after Close = %v, want ErrClosed", err)
+	}
+	if _, _, err := tier.Store.LoadCheckpoint(ctx, scopeA); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("LoadCheckpoint after Close = %v, want ErrClosed", err)
 	}
 	if err := reader.Close(); err != nil {
 		t.Fatalf("Close(reader): %v", err)
@@ -489,37 +528,14 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	if err != nil || len(afterReopen) != 7 {
 		t.Fatalf("reopened Scan(scopeA headers) = (%d, %v), want 7", len(afterReopen), err)
 	}
-	if got := fileSizeOf(t, historyPathA); got < 256<<10 {
-		t.Fatalf("history.log size = %d after reopen, want the large history log", got)
+	reopenedCP, ok, err := reopened.LoadCheckpoint(ctx, scopeA)
+	if err != nil || !ok || reopenedCP.CutSeq != 7 || string(reopenedCP.Payload) != "cp-alpha-7" {
+		t.Fatalf("reopened LoadCheckpoint = (%+v, %v, %v), want cut 7 payload cp-alpha-7", reopenedCP, ok, err)
 	}
-
-	hiddenHistoryPath := historyPathA + ".hidden"
-	if err := os.Rename(historyPathA, hiddenHistoryPath); err != nil {
-		t.Fatalf("hide history.log: %v", err)
-	}
-	recNew := testFactRecord(scopeA, "fact-a-new", "agent_output", base.Add(10*time.Second), []byte("post-rotate-new"), "new")
-	if err := reopened.Append(ctx, recNew); err != nil {
-		t.Fatalf("Append(fact-a-new) with history.log hidden = %v, want success through the header index", err)
-	}
-	gotNew, ok, err := reopened.Get(ctx, scopeA, "fact-a-new")
-	if err != nil || !ok || string(gotNew.Body) != "post-rotate-new" {
-		t.Errorf("Get(fact-a-new) = (ok=%v, err=%v, body=%q), want new fact readable from active.log", ok, err, gotNew.Body)
-	}
-	if err := os.Rename(hiddenHistoryPath, historyPathA); err != nil {
-		t.Fatalf("restore history.log: %v", err)
-	}
-	archivedA1, ok, err := reopened.Get(ctx, scopeA, "fact-a-1")
-	if err != nil || !ok || string(archivedA1.Body) != string(smallA1) {
-		t.Errorf("Get(fact-a-1) from restored history.log = (ok=%v, err=%v), want archived bytes", ok, err)
-	}
-	allAfterAppend, err := reopened.Scan(ctx, durable.ScanQuery{Scope: scopeA})
-	if err != nil || len(allAfterAppend) != 8 {
-		t.Errorf("Scan(scopeA full after append) = (%d, %v), want 8 records", len(allAfterAppend), err)
-	}
-
 	if err := reopenedTier.Close(); err != nil {
 		t.Fatalf("Close(reopened tier): %v", err)
 	}
+
 	dirC := filepath.Join(root, filepath.FromSlash(SessionRangeKey(event.Address{AgentID: "agent-a", SessionID: "session-gamma"})))
 	activePathC := filepath.Join(dirC, activeLogFileName)
 	corruptC, err := os.ReadFile(activePathC)
@@ -535,7 +551,7 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 		t.Fatalf("OpenTier with a corrupt sleeping scope: %v", err)
 	}
 	sleepingSafe, err := guardedTier.Store.Scan(ctx, durable.ScanQuery{Scope: scopeA, HeadersOnly: true})
-	if err != nil || len(sleepingSafe) != 8 {
+	if err != nil || len(sleepingSafe) != 7 {
 		t.Errorf("Scan(scopeA) touched or failed on sleeping corrupt sibling: (%d, %v)", len(sleepingSafe), err)
 	}
 	if _, _, err := guardedTier.Store.Get(ctx, scopeC, "fact-c-1"); !errors.Is(err, durable.ErrArchiveCorrupt) {
@@ -565,26 +581,6 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 			t.Errorf("ListScopes missed scopes %v", wantScopes)
 		}
 	}
-	marks, err := StatSessionWatermarks(guardedTier)
-	if err != nil {
-		t.Fatalf("StatSessionWatermarks: %v", err)
-	}
-	alphaKey := "sessions/agent-a/session-alpha"
-	betaKey := "sessions/agent-a/session-beta"
-	gammaKey := "sessions/agent-a/session-gamma"
-	alphaMark, held := marks[alphaKey]
-	if !held || alphaMark[0] != fileSizeOf(t, activePathA) || alphaMark[1] != fileSizeOf(t, historyPathA) {
-		t.Errorf("watermark alpha = (%v, held=%v), want [%d %d]", alphaMark, held, fileSizeOf(t, activePathA), fileSizeOf(t, historyPathA))
-	}
-	activePathB := filepath.Join(root, filepath.FromSlash(SessionRangeKey(event.Address{AgentID: "agent-a", SessionID: "session-beta"})), activeLogFileName)
-	betaMark, held := marks[betaKey]
-	if !held || betaMark[0] != fileSizeOf(t, activePathB) || betaMark[1] != 0 {
-		t.Errorf("watermark beta = (%v, held=%v), want [%d 0]", betaMark, held, fileSizeOf(t, activePathB))
-	}
-	gammaMark, held := marks[gammaKey]
-	if !held || gammaMark[0] != int64(len(corruptC)) || gammaMark[1] != 0 {
-		t.Errorf("watermark gamma = (%v, held=%v), want [%d 0]", gammaMark, held, len(corruptC))
-	}
 	if err := guardedTier.Close(); err != nil {
 		t.Fatalf("Close(guarded tier): %v", err)
 	}
@@ -599,26 +595,24 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	memA := testFactRecord(scopeA, "mem-a-1", "agent_output", base, []byte("mem-one"), "mem-one")
 	memB := testFactRecord(scopeA, "mem-a-2", "external_input", base.Add(time.Second), bigBody, "mem-two")
 	memF := testFactRecord(framework, "mem-f-1", "config", base, []byte("mem-framework"), "mem-f")
-	if err := memStore.Append(ctx, memA, memB); err != nil {
-		t.Fatalf("memory Append(memA, memB): %v", err)
+	memCommitted, err := memStore.AppendCommitted(ctx, scopeA, memA, memB)
+	if err != nil || len(memCommitted) != 2 || !memCommitted[0].Fresh || memCommitted[1].Header.Seq != 2 {
+		t.Fatalf("memory AppendCommitted(memA, memB) = (%+v, %v), want two fresh records", memCommitted, err)
 	}
-	if err := memStore.Append(ctx, memF); err != nil {
-		t.Fatalf("memory Append(memF): %v", err)
+	if _, err := memStore.AppendCommitted(ctx, framework, memF); err != nil {
+		t.Fatalf("memory AppendCommitted(memF): %v", err)
 	}
-	if err := memStore.Append(ctx, memA, memB); err != nil {
-		t.Errorf("memory idempotent Append = %v, want nil", err)
+	memReplay, err := memStore.AppendCommitted(ctx, scopeA, memA, memB)
+	if err != nil || len(memReplay) != 2 || memReplay[0].Fresh || memReplay[1].Fresh {
+		t.Errorf("memory idempotent AppendCommitted = (%+v, %v), want two non-fresh records", memReplay, err)
 	}
 	memConflict := testFactRecord(scopeA, "mem-a-1", "agent_output", base, []byte("other-bytes"), "conflict")
-	if err := memStore.Append(ctx, memConflict); !errors.Is(err, durable.ErrConflict) {
-		t.Errorf("memory conflict Append = %v, want durable.ErrConflict", err)
+	if _, err := memStore.AppendCommitted(ctx, scopeA, memConflict); !errors.Is(err, durable.ErrConflict) {
+		t.Errorf("memory conflict AppendCommitted = %v, want durable.ErrConflict", err)
 	}
 	memGot, ok, err := memStore.Get(ctx, scopeA, "mem-a-1")
 	if err != nil || !ok || string(memGot.Body) != "mem-one" || memGot.Header.PayloadSHA256 != payloadSHA256([]byte("mem-one")) {
 		t.Errorf("memory Get(mem-a-1) = (ok=%v, err=%v, body=%q), want mem-one with checksum", ok, err, memGot.Body)
-	}
-	memSlice, memTotal, memOK, err := memStore.ReadSlice(ctx, scopeA, "mem-a-2", sliceOffset, sliceLimit)
-	if err != nil || !memOK || memTotal != int64(len(bigBody)) || !bytes.Equal(memSlice, bigBody[sliceOffset:sliceOffset+sliceLimit]) {
-		t.Errorf("memory ReadSlice = (len=%d, total=%d, ok=%v, err=%v), want the byte range", len(memSlice), memTotal, memOK, err)
 	}
 	memHeaders, err := memStore.Scan(ctx, durable.ScanQuery{Scope: scopeA, HeadersOnly: true})
 	if err != nil || len(memHeaders) != 2 || memHeaders[0].Body != nil {
@@ -628,14 +622,14 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	if err != nil || len(memFull) != 2 || !bytes.Equal(memFull[1].Body, bigBody) {
 		t.Errorf("memory Scan(full) = (%d, %v), want 2 records with bodies", len(memFull), err)
 	}
-	memRotated, err := memStore.RotateToHistory(ctx, scopeA, 2)
-	if err != nil || memRotated.Archived != 1 || memRotated.Remaining != 1 || memRotated.HistoryBytes <= 0 || memRotated.ActiveBytes <= 0 {
-		t.Errorf("memory RotateToHistory = (%+v, %v), want 1 archived and 1 remaining", memRotated, err)
+	if err := memStore.SaveCheckpoint(ctx, scopeA, 2, []byte("mem-cp")); err != nil {
+		t.Errorf("memory SaveCheckpoint = %v, want nil", err)
 	}
-	memLister, ok := memStore.(ScopeLister)
-	if !ok {
-		t.Errorf("MemoryFactStore does not implement ScopeLister")
-	} else if memScopes, err := memLister.ListScopes(ctx); err != nil || len(memScopes) != 2 {
+	memCP, ok, err := memStore.LoadCheckpoint(ctx, scopeA)
+	if err != nil || !ok || memCP.CutSeq != 2 || string(memCP.Payload) != "mem-cp" {
+		t.Errorf("memory LoadCheckpoint = (%+v, %v, %v), want cut 2 payload mem-cp", memCP, ok, err)
+	}
+	if memScopes, err := memStore.ListScopes(ctx); err != nil || len(memScopes) != 2 {
 		t.Errorf("memory ListScopes = (%v, %v), want scopeA and framework", memScopes, err)
 	}
 	if err := memStore.Close(); err != nil {
@@ -647,8 +641,17 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	if _, _, err := memStore.Get(ctx, scopeA, "mem-a-1"); !errors.Is(err, durable.ErrClosed) {
 		t.Errorf("memory Get after Close = %v, want ErrClosed", err)
 	}
-	if err := memStore.Append(ctx, memA); !errors.Is(err, durable.ErrClosed) {
-		t.Errorf("memory Append after Close = %v, want ErrClosed", err)
+	if _, err := memStore.AppendCommitted(ctx, scopeA, memA); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("memory AppendCommitted after Close = %v, want ErrClosed", err)
+	}
+	if _, err := memStore.ListScopes(ctx); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("memory ListScopes after Close = %v, want ErrClosed", err)
+	}
+	if err := memStore.SaveCheckpoint(ctx, scopeA, 2, []byte("x")); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("memory SaveCheckpoint after Close = %v, want ErrClosed", err)
+	}
+	if _, _, err := memStore.LoadCheckpoint(ctx, scopeA); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("memory LoadCheckpoint after Close = %v, want ErrClosed", err)
 	}
 
 	memTier, err := OpenTier(ctx, StorageConfig{Type: StorageMemory})
@@ -672,7 +675,7 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 // - A frame length below the minimum frame size is refused too.
 // - A damaged CRC32C byte in one body answers ErrArchiveCorrupt on read.
 // - A damaged JSON header in the middle answers ErrArchiveCorrupt without truncation.
-// - A torn tail is ignored by a read-only view and truncated by a write-rights view.
+// - A torn tail answers ErrArchiveCorrupt on both read-only and write-rights views without truncation.
 func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncating(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
@@ -685,23 +688,23 @@ func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncati
 		t.Fatalf("open conflict store: %v", err)
 	}
 	original := testFactRecord(conflictScope, "conflict-fact", "agent_output", base, []byte("v1"), "v1")
-	if err := conflictStore.Append(ctx, original); err != nil {
-		t.Fatalf("Append(original): %v", err)
+	if _, err := conflictStore.AppendCommitted(ctx, conflictScope, original); err != nil {
+		t.Fatalf("AppendCommitted(original): %v", err)
 	}
 	conflictActivePath := filepath.Join(conflictRoot, filepath.FromSlash(SessionRangeKey(conflictAddr)), activeLogFileName)
 	sizeAfterOriginal := fileSizeOf(t, conflictActivePath)
-	if err := conflictStore.Append(ctx, original); err != nil {
-		t.Errorf("idempotent Append(original) = %v, want nil", err)
+	if replayed, err := conflictStore.AppendCommitted(ctx, conflictScope, original); err != nil || len(replayed) != 1 || replayed[0].Fresh {
+		t.Errorf("idempotent AppendCommitted(original) = (%+v, %v), want one non-fresh record", replayed, err)
 	}
 	conflicting := testFactRecord(conflictScope, "conflict-fact", "agent_output", base, []byte("v2"), "v2")
-	if err := conflictStore.Append(ctx, conflicting); !errors.Is(err, durable.ErrConflict) {
-		t.Errorf("conflicting Append = %v, want durable.ErrConflict", err)
+	if _, err := conflictStore.AppendCommitted(ctx, conflictScope, conflicting); !errors.Is(err, durable.ErrConflict) {
+		t.Errorf("conflicting AppendCommitted = %v, want durable.ErrConflict", err)
 	}
 	if got := fileSizeOf(t, conflictActivePath); got != sizeAfterOriginal {
 		t.Errorf("conflict append changed active.log size %d -> %d", sizeAfterOriginal, got)
 	}
 	freshFact := testFactRecord(conflictScope, "fresh-fact", "agent_output", base.Add(time.Second), []byte("fresh"), "fresh")
-	if err := conflictStore.Append(ctx, freshFact, conflicting); !errors.Is(err, durable.ErrConflict) {
+	if _, err := conflictStore.AppendCommitted(ctx, conflictScope, freshFact, conflicting); !errors.Is(err, durable.ErrConflict) {
 		t.Errorf("batch with conflict = %v, want durable.ErrConflict", err)
 	}
 	if got := fileSizeOf(t, conflictActivePath); got != sizeAfterOriginal {
@@ -714,8 +717,8 @@ func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncati
 		Header: durable.FactHeader{Scope: conflictScope, Timestamp: base, Type: "agent_output"},
 		Body:   []byte("missing-id"),
 	}
-	if err := conflictStore.Append(ctx, invalidRecord); !errors.Is(err, durable.ErrEventKeyRequired) {
-		t.Errorf("invalid record Append = %v, want durable.ErrEventKeyRequired", err)
+	if _, err := conflictStore.AppendCommitted(ctx, conflictScope, invalidRecord); !errors.Is(err, durable.ErrEventKeyRequired) {
+		t.Errorf("invalid record AppendCommitted = %v, want durable.ErrEventKeyRequired", err)
 	}
 	if got := fileSizeOf(t, conflictActivePath); got != sizeAfterOriginal {
 		t.Errorf("invalid record append changed active.log size %d -> %d", sizeAfterOriginal, got)
@@ -731,20 +734,23 @@ func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncati
 	if err := conflictStore.Close(); err != nil {
 		t.Errorf("second Close(conflict store) = %v, want nil", err)
 	}
-	if err := conflictStore.Append(ctx, testFactRecord(conflictScope, "after-close", "agent_output", base, []byte("x"), "x")); !errors.Is(err, durable.ErrClosed) {
-		t.Errorf("closed Append = %v, want ErrClosed", err)
+	if _, err := conflictStore.AppendCommitted(ctx, conflictScope, testFactRecord(conflictScope, "after-close", "agent_output", base, []byte("x"), "x")); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("closed AppendCommitted = %v, want ErrClosed", err)
 	}
 	if _, _, err := conflictStore.Get(ctx, conflictScope, "conflict-fact"); !errors.Is(err, durable.ErrClosed) {
 		t.Errorf("closed Get = %v, want ErrClosed", err)
 	}
-	if _, _, _, err := conflictStore.ReadSlice(ctx, conflictScope, "conflict-fact", 0, 1); !errors.Is(err, durable.ErrClosed) {
-		t.Errorf("closed ReadSlice = %v, want ErrClosed", err)
-	}
 	if _, err := conflictStore.Scan(ctx, durable.ScanQuery{Scope: conflictScope}); !errors.Is(err, durable.ErrClosed) {
 		t.Errorf("closed Scan = %v, want ErrClosed", err)
 	}
-	if _, err := conflictStore.RotateToHistory(ctx, conflictScope, 1); !errors.Is(err, durable.ErrClosed) {
-		t.Errorf("closed RotateToHistory = %v, want ErrClosed", err)
+	if _, err := conflictStore.ListScopes(ctx); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("closed ListScopes = %v, want ErrClosed", err)
+	}
+	if err := conflictStore.SaveCheckpoint(ctx, conflictScope, 1, []byte("cp")); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("closed SaveCheckpoint = %v, want ErrClosed", err)
+	}
+	if _, _, err := conflictStore.LoadCheckpoint(ctx, conflictScope); !errors.Is(err, durable.ErrClosed) {
+		t.Errorf("closed LoadCheckpoint = %v, want ErrClosed", err)
 	}
 
 	for _, legacyName := range []string{"journal", "kv", "segments", "shard_0.json"} {
@@ -925,24 +931,22 @@ func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncati
 	if err != nil {
 		t.Fatalf("open read-only torn-tail store: %v", err)
 	}
-	readHeaderScan, err := tailReader.Scan(ctx, durable.ScanQuery{Scope: scopeTail, HeadersOnly: true})
-	if err != nil || len(readHeaderScan) != 3 {
-		t.Errorf("read-only torn-tail Scan = (%d, %v), want 3 complete frames", len(readHeaderScan), err)
+	if _, err := tailReader.Scan(ctx, durable.ScanQuery{Scope: scopeTail, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("read-only torn-tail Scan error = %v, want durable.ErrArchiveCorrupt", err)
 	}
-	if got := fileSizeOf(t, activeTail); got != int64(len(torn)) {
-		t.Errorf("read-only open truncated torn tail from %d to %d", len(torn), got)
+	if after, readErr := os.ReadFile(activeTail); readErr != nil || !bytes.Equal(after, torn) {
+		t.Errorf("read-only open altered torn tail (len=%d want=%d err=%v)", len(after), len(torn), readErr)
 	}
 	_ = tailReader.Close()
 	tailWriter, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: rootTail, WriteRights: true})
 	if err != nil {
 		t.Fatalf("open write-rights torn-tail store: %v", err)
 	}
-	writeHeaderScan, err := tailWriter.Scan(ctx, durable.ScanQuery{Scope: scopeTail, HeadersOnly: true})
-	if err != nil || len(writeHeaderScan) != 3 {
-		t.Errorf("write-rights torn-tail Scan = (%d, %v), want 3 complete frames", len(writeHeaderScan), err)
+	if _, err := tailWriter.Scan(ctx, durable.ScanQuery{Scope: scopeTail, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("write-rights torn-tail Scan error = %v, want durable.ErrArchiveCorrupt", err)
 	}
-	if got := fileSizeOf(t, activeTail); got != int64(len(cleanTail)) {
-		t.Errorf("write-rights open truncated torn tail to %d, want clean size %d", got, len(cleanTail))
+	if after, readErr := os.ReadFile(activeTail); readErr != nil || !bytes.Equal(after, torn) {
+		t.Errorf("write-rights open altered torn tail (len=%d want=%d err=%v)", len(after), len(torn), readErr)
 	}
 	_ = tailWriter.Close()
 }

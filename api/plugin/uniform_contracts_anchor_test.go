@@ -217,59 +217,99 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 	if storeType.Kind() != reflect.Interface {
 		t.Fatalf("durable.FactStore kind = %v, want interface", storeType.Kind())
 	}
-	if storeType.NumMethod() != 6 {
-		t.Fatalf("durable.FactStore methods = %d, want the six storage roles", storeType.NumMethod())
+	if storeType.NumMethod() != 7 {
+		t.Fatalf("durable.FactStore methods = %d, want the seven storage roles", storeType.NumMethod())
 	}
 	var methodNames []string
 	for i := 0; i < storeType.NumMethod(); i++ {
 		methodNames = append(methodNames, storeType.Method(i).Name)
 	}
 	sort.Strings(methodNames)
-	wantMethods := []string{"Append", "Close", "Get", "ReadSlice", "RotateToHistory", "Scan"}
+	wantMethods := []string{"AppendCommitted", "Close", "Get", "ListScopes", "LoadCheckpoint", "SaveCheckpoint", "Scan"}
 	if strings.Join(methodNames, ",") != strings.Join(wantMethods, ",") {
 		t.Fatalf("durable.FactStore methods = %v, want %v", methodNames, wantMethods)
 	}
+	for _, removed := range []string{"RotateToHistory", "ReadSlice"} {
+		if _, found := storeType.MethodByName(removed); found {
+			t.Fatalf("durable.FactStore still declares retired method %s", removed)
+		}
+	}
 	ctxType := reflect.TypeOf((*context.Context)(nil)).Elem()
 	errType := reflect.TypeOf((*error)(nil)).Elem()
+	bytesType := reflect.TypeOf([]byte(nil))
 	scopeType := reflect.TypeOf(durable.Scope{})
 	eventIDType := reflect.TypeOf(event.EventID(""))
 	recordType := reflect.TypeOf(durable.FactRecord{})
 	scanQueryType := reflect.TypeOf(durable.ScanQuery{})
-	rotateType := reflect.TypeOf(durable.RotateResult{})
-	appendMethod, _ := storeType.MethodByName("Append")
-	if appendMethod.Type.NumIn() != 2 || !appendMethod.Type.IsVariadic() || appendMethod.Type.In(0) != ctxType || appendMethod.Type.In(1) != reflect.TypeOf([]durable.FactRecord(nil)) || appendMethod.Type.Out(0) != errType {
-		t.Fatalf("durable.FactStore.Append signature = %v, want func(context.Context, ...durable.FactRecord) error", appendMethod.Type)
+	committedType := reflect.TypeOf(durable.CommittedFact{})
+	checkpointType := reflect.TypeOf(durable.CheckpointSnapshot{})
+	appendMethod, _ := storeType.MethodByName("AppendCommitted")
+	if appendMethod.Type.NumIn() != 3 || !appendMethod.Type.IsVariadic() || appendMethod.Type.In(0) != ctxType || appendMethod.Type.In(1) != scopeType || appendMethod.Type.In(2) != reflect.TypeOf([]durable.FactRecord(nil)) || appendMethod.Type.NumOut() != 2 || appendMethod.Type.Out(0) != reflect.TypeOf([]durable.CommittedFact(nil)) || appendMethod.Type.Out(1) != errType {
+		t.Fatalf("durable.FactStore.AppendCommitted signature = %v, want func(context.Context, durable.Scope, ...durable.FactRecord) ([]durable.CommittedFact, error)", appendMethod.Type)
 	}
 	getMethod, _ := storeType.MethodByName("Get")
 	if getMethod.Type.NumIn() != 3 || getMethod.Type.In(0) != ctxType || getMethod.Type.In(1) != scopeType || getMethod.Type.In(2) != eventIDType || getMethod.Type.NumOut() != 3 || getMethod.Type.Out(0) != recordType || getMethod.Type.Out(1).Kind() != reflect.Bool || getMethod.Type.Out(2) != errType {
 		t.Fatalf("durable.FactStore.Get signature = %v, want (FactRecord, bool, error) over (Scope, EventID)", getMethod.Type)
 	}
-	sliceMethod, _ := storeType.MethodByName("ReadSlice")
-	if sliceMethod.Type.NumIn() != 5 || sliceMethod.Type.In(3).Kind() != reflect.Int64 || sliceMethod.Type.In(4).Kind() != reflect.Int64 || sliceMethod.Type.NumOut() != 4 || sliceMethod.Type.Out(0) != reflect.TypeOf([]byte(nil)) || sliceMethod.Type.Out(1).Kind() != reflect.Int64 || sliceMethod.Type.Out(2).Kind() != reflect.Bool || sliceMethod.Type.Out(3) != errType {
-		t.Fatalf("durable.FactStore.ReadSlice signature = %v, want ([]byte, int64, bool, error) over (Scope, EventID, offset, limit)", sliceMethod.Type)
-	}
 	scanMethod, _ := storeType.MethodByName("Scan")
 	if scanMethod.Type.NumIn() != 2 || scanMethod.Type.In(0) != ctxType || scanMethod.Type.In(1) != scanQueryType || scanMethod.Type.NumOut() != 2 || scanMethod.Type.Out(0) != reflect.TypeOf([]durable.FactRecord(nil)) || scanMethod.Type.Out(1) != errType {
 		t.Fatalf("durable.FactStore.Scan signature = %v, want ([]FactRecord, error) over ScanQuery", scanMethod.Type)
 	}
-	rotateMethod, _ := storeType.MethodByName("RotateToHistory")
-	if rotateMethod.Type.NumIn() != 3 || rotateMethod.Type.In(1) != scopeType || rotateMethod.Type.In(2).Kind() != reflect.Int64 || rotateMethod.Type.NumOut() != 2 || rotateMethod.Type.Out(0) != rotateType || rotateMethod.Type.Out(1) != errType {
-		t.Fatalf("durable.FactStore.RotateToHistory signature = %v, want (RotateResult, error) over (Scope, keepFromSeq)", rotateMethod.Type)
+	listScopesMethod, _ := storeType.MethodByName("ListScopes")
+	if listScopesMethod.Type.NumIn() != 1 || listScopesMethod.Type.In(0) != ctxType || listScopesMethod.Type.NumOut() != 2 || listScopesMethod.Type.Out(0) != reflect.TypeOf([]durable.Scope(nil)) || listScopesMethod.Type.Out(1) != errType {
+		t.Fatalf("durable.FactStore.ListScopes signature = %v, want func(context.Context) ([]durable.Scope, error)", listScopesMethod.Type)
+	}
+	saveCheckpointMethod, _ := storeType.MethodByName("SaveCheckpoint")
+	if saveCheckpointMethod.Type.NumIn() != 4 || saveCheckpointMethod.Type.In(0) != ctxType || saveCheckpointMethod.Type.In(1) != scopeType || saveCheckpointMethod.Type.In(2).Kind() != reflect.Int64 || saveCheckpointMethod.Type.In(3) != bytesType || saveCheckpointMethod.Type.NumOut() != 1 || saveCheckpointMethod.Type.Out(0) != errType {
+		t.Fatalf("durable.FactStore.SaveCheckpoint signature = %v, want func(context.Context, durable.Scope, int64, []byte) error", saveCheckpointMethod.Type)
+	}
+	loadCheckpointMethod, _ := storeType.MethodByName("LoadCheckpoint")
+	if loadCheckpointMethod.Type.NumIn() != 2 || loadCheckpointMethod.Type.In(0) != ctxType || loadCheckpointMethod.Type.In(1) != scopeType || loadCheckpointMethod.Type.NumOut() != 3 || loadCheckpointMethod.Type.Out(0) != checkpointType || loadCheckpointMethod.Type.Out(1).Kind() != reflect.Bool || loadCheckpointMethod.Type.Out(2) != errType {
+		t.Fatalf("durable.FactStore.LoadCheckpoint signature = %v, want func(context.Context, durable.Scope) (durable.CheckpointSnapshot, bool, error)", loadCheckpointMethod.Type)
 	}
 	closeMethod, _ := storeType.MethodByName("Close")
 	if closeMethod.Type.NumIn() != 0 || closeMethod.Type.NumOut() != 1 || closeMethod.Type.Out(0) != errType {
 		t.Fatalf("durable.FactStore.Close signature = %v, want func() error", closeMethod.Type)
+	}
+	guardType := reflect.TypeOf(durable.GuardFactStore)
+	if guardType.NumIn() != 1 || guardType.In(0) != storeType || guardType.NumOut() != 1 || guardType.Out(0) != storeType {
+		t.Fatalf("durable.GuardFactStore signature = %v, want func(durable.FactStore) durable.FactStore", guardType)
+	}
+	committedHeaderField, hasCommittedHeader := committedType.FieldByName("Header")
+	if !hasCommittedHeader || committedHeaderField.Type != reflect.TypeOf(durable.FactHeader{}) {
+		t.Fatalf("durable.CommittedFact.Header = (%v, %v), want durable.FactHeader", committedHeaderField.Type, hasCommittedHeader)
+	}
+	committedFreshField, hasCommittedFresh := committedType.FieldByName("Fresh")
+	if !hasCommittedFresh || committedFreshField.Type.Kind() != reflect.Bool {
+		t.Fatalf("durable.CommittedFact.Fresh = (%v, %v), want bool", committedFreshField.Type, hasCommittedFresh)
+	}
+	cutSeqField, hasCutSeq := checkpointType.FieldByName("CutSeq")
+	if !hasCutSeq || cutSeqField.Type.Kind() != reflect.Int64 {
+		t.Fatalf("durable.CheckpointSnapshot.CutSeq = (%v, %v), want int64", cutSeqField.Type, hasCutSeq)
+	}
+	payloadField, hasPayload := checkpointType.FieldByName("Payload")
+	if !hasPayload || payloadField.Type != bytesType {
+		t.Fatalf("durable.CheckpointSnapshot.Payload = (%v, %v), want []byte", payloadField.Type, hasPayload)
 	}
 	headerField, hasHeader := recordType.FieldByName("Header")
 	if !hasHeader || headerField.Type != reflect.TypeOf(durable.FactHeader{}) {
 		t.Fatalf("durable.FactRecord.Header = (%v, %v), want durable.FactHeader", headerField.Type, hasHeader)
 	}
 	bodyField, hasBody := recordType.FieldByName("Body")
-	if !hasBody || bodyField.Type != reflect.TypeOf([]byte(nil)) {
+	if !hasBody || bodyField.Type != bytesType {
 		t.Fatalf("durable.FactRecord.Body = (%v, %v), want []byte", bodyField.Type, hasBody)
 	}
+	durableDecls := parsePackage(t, filepath.Join("..", "durable"))
+	if !durableDecls.funcs["GuardFactStore"] {
+		t.Fatalf("api/durable does not export GuardFactStore")
+	}
+	for _, retired := range []string{"RotateResult", "CommittedFactStore", "FactLog"} {
+		if durableDecls.types[retired] != nil {
+			t.Fatalf("api/durable still declares retired type %s", retired)
+		}
+	}
 	for _, name := range []string{"ErrArchiveCorrupt", "ErrConflict", "ErrRootWriteLocked", "ErrJournalLegacyLayout", "ErrClosed", "ErrInvalidScope", "ErrEventKeyRequired", "ErrReadWithoutWriteRights"} {
-		if !parsePackage(t, filepath.Join("..", "durable")).values[name] {
+		if !durableDecls.values[name] {
 			t.Fatalf("api/durable does not declare named error %s", name)
 		}
 	}
@@ -409,8 +449,7 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 				in.Meta = map[string]string{}
 			}
 			callOrder = append(callOrder, "alpha")
-			in.ToolName = "skill_load"
-			in.Arguments = []byte(`{"skill":"a"}`)
+			in.Arguments = []byte(`{"path":"notes.md"}`)
 			in.Meta["stage"] = "alpha"
 			return in, plugin.Allow(), nil
 		}},
@@ -452,7 +491,7 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 			return in, plugin.Allow(), nil
 		}},
 		CallHooks: []plugin.CallHook{func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
-			if in.ToolName != "skill_load" || string(in.Arguments) != `{"skill":"a"}` || in.Meta["stage"] != "alpha" {
+			if in.ToolName != "read_file" || string(in.Arguments) != `{"path":"notes.md"}` || in.Meta["stage"] != "alpha" {
 				return in, plugin.Deny("call transform missing", "compose-order"), nil
 			}
 			callOrder = append(callOrder, "beta")
@@ -498,7 +537,7 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 		t.Fatalf("request payload = %+v, want chained dynamic system and trace", requestPayload)
 	}
 	called, verdict, err := flow.Call(ctx, plugin.CallPayload{Address: address, AgentID: "agent-a", CallID: "call-1", ToolName: "read_file", Arguments: []byte(`{}`), Meta: map[string]string{}})
-	if err != nil || !verdict.IsAllow() || called.ToolName != "skill_load" || called.Meta["stage"] != "beta" {
+	if err != nil || !verdict.IsAllow() || called.ToolName != "read_file" || string(called.Arguments) != `{"path":"notes.md"}` || called.Meta["stage"] != "beta" {
 		t.Fatalf("flow.Call = (%+v, %+v, %v), want transformed allow", called, verdict, err)
 	}
 	if strings.Join(callOrder, ",") != "alpha,beta" {
@@ -633,7 +672,80 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 	if doc.Plugins[2].Name != "governance" || doc.Plugins[2].Disabled || len(doc.Plugins[2].With) != 1 {
 		t.Fatalf("parameterized mount = %+v, want enabled governance with params", doc.Plugins[2])
 	}
-	env := plugin.ModuleEnv{AgentID: "agent-a", WorkDir: "/work", PromptDir: "/prompts"}
+	envType := reflect.TypeOf(plugin.ModuleEnv{})
+	wantEnvFields := map[string]reflect.Type{
+		"AgentID":       reflect.TypeOf(event.AgentID("")),
+		"WorkDir":       reflect.TypeOf(""),
+		"PromptDir":     reflect.TypeOf(""),
+		"Facts":         reflect.TypeOf((*plugin.ScopedFactReader)(nil)).Elem(),
+		"Waker":         reflect.TypeOf((*plugin.ScopedWaker)(nil)).Elem(),
+		"ContextWindow": reflect.TypeOf(0),
+	}
+	if envType.Kind() != reflect.Struct || envType.NumField() != len(wantEnvFields) {
+		t.Fatalf("plugin.ModuleEnv fields = %d, want %d scoped capability fields", envType.NumField(), len(wantEnvFields))
+	}
+	for name, wantType := range wantEnvFields {
+		field, ok := envType.FieldByName(name)
+		if !ok || field.Type != wantType {
+			t.Fatalf("plugin.ModuleEnv.%s = (%v, %v), want %v", name, field.Type, ok, wantType)
+		}
+	}
+	factReaderType := reflect.TypeOf((*plugin.ScopedFactReader)(nil)).Elem()
+	if factReaderType.Kind() != reflect.Interface || factReaderType.NumMethod() != 3 {
+		t.Fatalf("plugin.ScopedFactReader = (%v, %d methods), want interface with 3 methods", factReaderType.Kind(), factReaderType.NumMethod())
+	}
+	agentIDType := reflect.TypeOf(event.AgentID(""))
+	addressType := reflect.TypeOf(event.Address{})
+	committedFactType := reflect.TypeOf(plugin.CommittedFact{})
+	listSessionsMethod, ok := factReaderType.MethodByName("ListSessions")
+	if !ok || listSessionsMethod.Type.NumIn() != 2 || listSessionsMethod.Type.In(0) != ctxType || listSessionsMethod.Type.In(1) != agentIDType || listSessionsMethod.Type.NumOut() != 2 || listSessionsMethod.Type.Out(0) != reflect.TypeOf([]event.Address(nil)) || listSessionsMethod.Type.Out(1) != errType {
+		t.Fatalf("plugin.ScopedFactReader.ListSessions signature = %v (ok=%v), want func(context.Context, event.AgentID) ([]event.Address, error)", listSessionsMethod.Type, ok)
+	}
+	scopedGetMethod, ok := factReaderType.MethodByName("Get")
+	if !ok || scopedGetMethod.Type.NumIn() != 3 || scopedGetMethod.Type.In(0) != ctxType || scopedGetMethod.Type.In(1) != addressType || scopedGetMethod.Type.In(2) != eventIDType || scopedGetMethod.Type.NumOut() != 3 || scopedGetMethod.Type.Out(0) != committedFactType || scopedGetMethod.Type.Out(1).Kind() != reflect.Bool || scopedGetMethod.Type.Out(2) != errType {
+		t.Fatalf("plugin.ScopedFactReader.Get signature = %v (ok=%v), want func(context.Context, event.Address, event.EventID) (plugin.CommittedFact, bool, error)", scopedGetMethod.Type, ok)
+	}
+	scopedScanMethod, ok := factReaderType.MethodByName("Scan")
+	if !ok || scopedScanMethod.Type.NumIn() != 3 || scopedScanMethod.Type.In(0) != ctxType || scopedScanMethod.Type.In(1) != addressType || scopedScanMethod.Type.In(2) != reflect.TypeOf(plugin.FactFilter{}) || scopedScanMethod.Type.NumOut() != 2 || scopedScanMethod.Type.Out(0) != reflect.TypeOf([]plugin.CommittedFact(nil)) || scopedScanMethod.Type.Out(1) != errType {
+		t.Fatalf("plugin.ScopedFactReader.Scan signature = %v (ok=%v), want func(context.Context, event.Address, plugin.FactFilter) ([]plugin.CommittedFact, error)", scopedScanMethod.Type, ok)
+	}
+	wakerType := reflect.TypeOf((*plugin.ScopedWaker)(nil)).Elem()
+	if wakerType.Kind() != reflect.Interface || wakerType.NumMethod() != 2 {
+		t.Fatalf("plugin.ScopedWaker = (%v, %d methods), want interface with 2 methods", wakerType.Kind(), wakerType.NumMethod())
+	}
+	waitReadyMethod, ok := wakerType.MethodByName("WaitReady")
+	if !ok || waitReadyMethod.Type.NumIn() != 1 || waitReadyMethod.Type.In(0) != ctxType || waitReadyMethod.Type.NumOut() != 1 || waitReadyMethod.Type.Out(0) != errType {
+		t.Fatalf("plugin.ScopedWaker.WaitReady signature = %v (ok=%v), want func(context.Context) error", waitReadyMethod.Type, ok)
+	}
+	wakeMethod, ok := wakerType.MethodByName("Wake")
+	if !ok || wakeMethod.Type.NumIn() != 2 || wakeMethod.Type.In(0) != ctxType || wakeMethod.Type.In(1) != reflect.TypeOf(plugin.WakeInput{}) || wakeMethod.Type.NumOut() != 1 || wakeMethod.Type.Out(0) != errType {
+		t.Fatalf("plugin.ScopedWaker.Wake signature = %v (ok=%v), want func(context.Context, plugin.WakeInput) error", wakeMethod.Type, ok)
+	}
+	pluginEntries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read api/plugin: %v", err)
+	}
+	importFset := token.NewFileSet()
+	for _, entry := range pluginEntries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(importFset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse imports of %s: %v", name, err)
+		}
+		for _, spec := range parsed.Imports {
+			imp := strings.Trim(spec.Path.Value, `"`)
+			if strings.HasPrefix(imp, "github.com/SpellingDragon/tagent/") && imp != "github.com/SpellingDragon/tagent/api/event" {
+				t.Fatalf("api/plugin/%s imports forbidden repository package %q", name, imp)
+			}
+			if strings.HasPrefix(imp, "trpc.group/") && imp != "trpc.group/trpc-go/trpc-agent-go/model" && imp != "trpc.group/trpc-go/trpc-agent-go/tool" {
+				t.Fatalf("api/plugin/%s imports non-leaf trpc package %q", name, imp)
+			}
+		}
+	}
+	env := plugin.ModuleEnv{AgentID: "agent-a", WorkDir: "/work", PromptDir: "/prompts", ContextWindow: 128000}
 	builtFlow, err := registry.BuildAll(ctx, env, mountSpecs(doc.Plugins))
 	if err != nil {
 		t.Fatalf("registry.BuildAll = %v, want nil", err)
@@ -641,10 +753,10 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 	if compressBuilt {
 		t.Fatalf("disabled compress mount was built, want skipped")
 	}
-	if auditEnv.AgentID != "agent-a" || auditEnv.WorkDir != "/work" || auditEnv.PromptDir != "/prompts" {
+	if auditEnv.AgentID != "agent-a" || auditEnv.WorkDir != "/work" || auditEnv.PromptDir != "/prompts" || auditEnv.ContextWindow != 128000 {
 		t.Fatalf("audit module env = %+v, want the mount environment", auditEnv)
 	}
-	if governanceEnv.AgentID != "agent-a" || governanceEnv.PromptDir != "/prompts" {
+	if governanceEnv.AgentID != "agent-a" || governanceEnv.PromptDir != "/prompts" || governanceEnv.ContextWindow != 128000 {
 		t.Fatalf("governance module env = %+v, want the mount environment", governanceEnv)
 	}
 	rules, ok := governanceParams["risk_rules"].([]any)
@@ -674,13 +786,22 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 			t.Fatalf("api/plugin still declares retired type %s", retired)
 		}
 	}
-	for _, name := range []string{"Verdict", "Module", "Bundle", "Pipeline", "NewFlow", "PreHook", "PostHook", "RequestHook", "CallHook", "DeliveryHook", "FactObserver", "StatefulConsumer"} {
+	for _, name := range []string{"Verdict", "Module", "ModuleEnv", "ScopedFactReader", "ScopedWaker", "Bundle", "Pipeline", "NewFlow", "PreHook", "PostHook", "RequestHook", "CallHook", "DeliveryHook", "FactObserver", "StatefulConsumer"} {
 		if pluginDecls.types[name] == nil && !pluginDecls.funcs[name] {
 			t.Fatalf("api/plugin is missing %s", name)
 		}
 	}
-	if durableDecls := parsePackage(t, filepath.Join("..", "durable")); durableDecls.types["FactLog"] != nil {
-		t.Fatalf("api/durable still declares the retired FactLog interface")
+	if !pluginDecls.values["ErrIdentityMutated"] {
+		t.Fatalf("api/plugin is missing ErrIdentityMutated")
+	}
+	durableDecls := parsePackage(t, filepath.Join("..", "durable"))
+	for _, retired := range []string{"FactLog", "RotateResult", "CommittedFactStore"} {
+		if durableDecls.types[retired] != nil {
+			t.Fatalf("api/durable still declares the retired %s type", retired)
+		}
+	}
+	if !durableDecls.funcs["GuardFactStore"] {
+		t.Fatalf("api/durable is missing GuardFactStore")
 	}
 	configDecls := parsePackage(t, filepath.Join("..", "config"))
 	if configDecls.types["PluginMount"] == nil || !configDecls.funcs["DecodeStrict"] {
@@ -801,6 +922,41 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 	_, verdict, err = requestFlow.Request(ctx, plugin.RequestPayload{AgentID: "agent-a"})
 	if err != nil || verdict.Kind != plugin.VerdictHold || requestNext != 1 {
 		t.Fatalf("request hold chain = (verdict %+v, err %v, next %d), want hold after running later allow hook", verdict, err, requestNext)
+	}
+
+	nextCalls = 0
+	callMutateFlow, err := plugin.NewFlow(plugin.Bundle{Name: "call-mutate-identity", CallHooks: []plugin.CallHook{
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.ToolName = "skill_load"
+			return in, plugin.Allow(), nil
+		},
+		allowNextCall,
+	}})
+	if err != nil {
+		t.Fatalf("NewFlow(call-mutate-identity) = %v, want nil", err)
+	}
+	mutatedCall, verdict, err := callMutateFlow.Call(ctx, plugin.CallPayload{Address: event.Address{AgentID: "agent-a", SessionID: "s-1"}, AgentID: "agent-a", CallID: "c-mutate", ToolName: "read_file"})
+	if !errors.Is(err, plugin.ErrIdentityMutated) || !verdict.IsBlocking() || verdict.Kind != plugin.VerdictDeny || nextCalls != 0 || mutatedCall.ToolName != "read_file" {
+		t.Fatalf("call identity mutation chain = (payload %+v, verdict %+v, err %v, next %d), want fail-closed Deny wrapping ErrIdentityMutated", mutatedCall, verdict, err, nextCalls)
+	}
+
+	requestNext = 0
+	reqMutateFlow, err := plugin.NewFlow(plugin.Bundle{Name: "request-mutate-identity", RequestHooks: []plugin.RequestHook{
+		func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+			in.AgentID = "agent-b"
+			return in, plugin.Allow(), nil
+		},
+		func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+			requestNext++
+			return in, plugin.Allow(), nil
+		},
+	}})
+	if err != nil {
+		t.Fatalf("NewFlow(request-mutate-identity) = %v, want nil", err)
+	}
+	mutatedReq, verdict, err := reqMutateFlow.Request(ctx, plugin.RequestPayload{Address: event.Address{AgentID: "agent-a", SessionID: "s-1"}, AgentID: "agent-a", DecisionID: "dec-1"})
+	if !errors.Is(err, plugin.ErrIdentityMutated) || !verdict.IsBlocking() || verdict.Kind != plugin.VerdictDeny || requestNext != 0 || mutatedReq.AgentID != "agent-a" {
+		t.Fatalf("request identity mutation chain = (payload %+v, verdict %+v, err %v, next %d), want fail-closed Deny wrapping ErrIdentityMutated", mutatedReq, verdict, err, requestNext)
 	}
 
 	deliveryNext := 0

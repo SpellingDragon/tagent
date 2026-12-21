@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +23,49 @@ import (
 	"github.com/SpellingDragon/tagent/features/rl"
 )
 
-// TestRLDecisionAlignedCaptureAttemptRecordAndPriorSeal pins per-agent dir, aligned snapshots, attempts, persistence, and restart seals.
-func TestRLDecisionAlignedCaptureAttemptRecordAndPriorSeal(t *testing.T) {
+// TestRLDecodeModuleParamsRejectsSwapDirAndNegativeBounds checks parameter decoding and required output dir enforcement.
+// - output_dir, capture_id, max_record_bytes and max_bytes decode cleanly
+// - swap_dir, unknown keys, wrong types and negative bounds fail with ErrModuleParams
+// - Build without output_dir and WorkDir fails with ErrModuleParams
+func TestRLDecodeModuleParamsRejectsSwapDirAndNegativeBounds(t *testing.T) {
+	valid, err := rl.DecodeModuleParams(map[string]any{
+		"output_dir":       "/tmp/rl-out",
+		"capture_id":       "cap-1",
+		"max_record_bytes": 4096,
+		"max_bytes":        1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("valid DecodeModuleParams failed: %v", err)
+	}
+	if valid.OutputDir != "/tmp/rl-out" || valid.CaptureID != "cap-1" || valid.MaxRecordBytes != 4096 || valid.MaxBytes != 1<<20 {
+		t.Fatalf("decoded params = %+v, want expected values", valid)
+	}
+	invalid := []map[string]any{
+		{"swap_dir": "/tmp/swap"},
+		{"unknown": true},
+		{"output_dir": 123},
+		{"capture_id": 123},
+		{"max_record_bytes": -1},
+		{"max_bytes": -5},
+		{"max_record_bytes": "100"},
+	}
+	for i, params := range invalid {
+		if _, err := rl.DecodeModuleParams(params); !errors.Is(err, rl.ErrModuleParams) {
+			t.Fatalf("case %d (%v): err = %v, want ErrModuleParams", i, params, err)
+		}
+	}
+	if _, err := rl.Module.Build(context.Background(), plugin.ModuleEnv{AgentID: "bot"}, nil); !errors.Is(err, rl.ErrModuleParams) {
+		t.Fatalf("Build without output_dir/WorkDir err = %v, want ErrModuleParams", err)
+	}
+}
+
+// TestRLThreeHookStreamAndDirectoryPurity verifies the three-hook bundle emits aligned self-contained JSONL lines without seal, lock or generation files.
+// - Build defaults to WorkDir/rl/<agent> and appends into attempts.jsonl
+// - RequestHook, ModelObserver and FactObserver emit ParseLine-valid decision, attempt and observation lines
+// - emitted records carry input events, sampling, tools, messages and model response
+// - pre-existing dirty files in output_dir never block subsequent Build calls
+// - output_dir holds no seal.json, capture.lock, gen- or snapshots artifacts
+func TestRLThreeHookStreamAndDirectoryPurity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -32,9 +75,9 @@ func TestRLDecisionAlignedCaptureAttemptRecordAndPriorSeal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first rl Build failed: %v", err)
 	}
-	if len(bundle1.ModelObservers) != 1 {
+	if len(bundle1.RequestHooks) != 1 || len(bundle1.ModelObservers) != 1 || len(bundle1.FactObservers) != 1 {
 		_ = bundle1.Close(ctx)
-		t.Fatalf("rl ModelObservers = %d, want 1", len(bundle1.ModelObservers))
+		t.Fatalf("unexpected bundle hook counts: req=%d model=%d fact=%d", len(bundle1.RequestHooks), len(bundle1.ModelObservers), len(bundle1.FactObservers))
 	}
 	flow1, err := plugin.NewFlow(bundle1)
 	if err != nil {
@@ -43,344 +86,212 @@ func TestRLDecisionAlignedCaptureAttemptRecordAndPriorSeal(t *testing.T) {
 	}
 
 	addr := event.Address{AgentID: "bot", SessionID: "chat-1"}
-	tempVal := 0.25
-	decl := &trpctool.Declaration{Name: "lookup", Description: "lookup fact"}
+	temp := 0.3
+	maxTokens := 128
+	thinking := true
+	effort := "high"
+	decl := &trpctool.Declaration{
+		Name:        "lookup",
+		Description: "lookup fact",
+		InputSchema: &trpctool.Schema{Type: "object"},
+	}
+	inEventsRaw, _ := json.Marshal([]event.EventID{"evt-in-1", "evt-in-2", "evt-in-1"})
 	if _, _, err := flow1.Request(ctx, plugin.RequestPayload{
 		Address:          addr,
 		AgentID:          "bot",
-		DecisionID:       "dec-canceled-1",
+		DecisionID:       "dec-1",
 		Model:            "model-trio",
-		Messages:         []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "canceled-turn-payload"}},
+		Messages:         []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "hello world"}},
+		DynamicSystem:    []string{"dynamic rule"},
 		Tools:            []string{"lookup"},
 		ToolDeclarations: []*trpctool.Declaration{decl},
-		Sampling:         trpcmodel.GenerationConfig{Temperature: &tempVal},
-		Meta:             map[string]string{"prompt_version": "pv-1"},
+		Sampling: trpcmodel.GenerationConfig{
+			Temperature:     &temp,
+			MaxTokens:       &maxTokens,
+			ThinkingEnabled: &thinking,
+			ReasoningEffort: &effort,
+		},
+		Meta: map[string]string{
+			"prompt_version":         "pv-1",
+			event.MetaKeyInputEvents: string(inEventsRaw),
+		},
 	}); err != nil {
-		t.Fatalf("request 1 failed: %v", err)
-	}
-	if err := flow1.ModelObserve(ctx, plugin.ModelObservation{
-		Address:    addr,
-		AgentID:    "bot",
-		DecisionID: "dec-canceled-1",
-		Model:      "model-trio",
-		Terminal:   "cancelled",
-		Error:      "aborted before completion",
-		Timestamp:  time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("model observe 1 failed: %v", err)
-	}
-
-	if _, _, err := flow1.Request(ctx, plugin.RequestPayload{
-		Address:          addr,
-		AgentID:          "bot",
-		DecisionID:       "dec-normal-2",
-		Model:            "model-trio",
-		Messages:         []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "normal-turn-payload"}},
-		Tools:            []string{"lookup"},
-		ToolDeclarations: []*trpctool.Declaration{decl},
-		Sampling:         trpcmodel.GenerationConfig{Temperature: &tempVal},
-		Meta:             map[string]string{"prompt_version": "pv-1"},
-	}); err != nil {
-		t.Fatalf("request 2 failed: %v", err)
+		t.Fatalf("Request failed: %v", err)
 	}
 	if err := flow1.ModelObserve(ctx, plugin.ModelObservation{
 		Address:      addr,
 		AgentID:      "bot",
+		InvocationID: "inv-1",
 		EpisodeID:    "ep-1",
-		DecisionID:   "dec-normal-2",
-		AttemptID:    "att-normal-2",
+		DecisionID:   "dec-1",
+		AttemptID:    "att-1",
 		Model:        "model-trio",
 		ModelVersion: "model-trio-v1",
 		Response: trpcmodel.Response{
 			Model: "model-trio-v1",
 			Choices: []trpcmodel.Choice{{
-				Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "normal-turn-reply"},
+				Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "reply-1"},
 			}},
 		},
-		Usage:     trpcmodel.Usage{PromptTokens: 14, CompletionTokens: 9, TotalTokens: 23},
+		Usage:     trpcmodel.Usage{PromptTokens: 12, CompletionTokens: 8, TotalTokens: 20},
 		Terminal:  "completed",
+		Latency:   15 * time.Millisecond,
 		Timestamp: time.Now().UTC(),
 	}); err != nil {
-		t.Fatalf("model observe 2 failed: %v", err)
+		t.Fatalf("ModelObserve failed: %v", err)
 	}
 	if err := flow1.Observe(ctx, plugin.FactObservation{
 		Scope:         addr,
 		AgentID:       "bot",
 		SessionID:     "chat-1",
-		DecisionID:    "dec-normal-2",
+		DecisionID:    "dec-1",
 		PromptVersion: "pv-1",
 		Record: plugin.CommittedFact{
-			ID:        "fact-normal-2",
-			Type:      event.TypeAgentOutput,
-			Timestamp: time.Now().UTC(),
+			ID:            "fact-1",
+			Seq:           3,
+			Type:          event.TypeAgentOutput,
+			PayloadSHA256: "deadbeef",
+			Timestamp:     time.Now().UTC(),
 		},
 	}); err != nil {
-		t.Fatalf("fact observe 2 failed: %v", err)
+		t.Fatalf("Observe failed: %v", err)
+	}
+	rawDiag, err := bundle1.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics failed: %v", err)
+	}
+	diag := rawDiag.(rl.DiagnosticsSnapshot)
+	if diag.Decisions != 1 || diag.Attempts != 1 || diag.Observations != 1 || diag.Written != 3 || diag.Losses != 0 {
+		t.Fatalf("diagnostics = %+v, want 1 decision, 1 attempt, 1 observation, 3 written, 0 losses", diag)
 	}
 	if err := flow1.Close(ctx); err != nil {
-		t.Fatalf("first flow Close failed: %v", err)
+		t.Fatalf("Close 1 failed: %v", err)
 	}
 
 	expectedDir := filepath.Join(workDir, "rl", "bot")
-	gen1Dir := filepath.Join(expectedDir, "gen-000001")
-	if _, err := os.Stat(filepath.Join(gen1Dir, rl.SinkRecordsFile)); err != nil {
-		t.Fatalf("expected generation 1 per-agent records at %s: %v", gen1Dir, err)
+	streamPath := filepath.Join(expectedDir, rl.SinkRecordsFile)
+	if err := os.WriteFile(filepath.Join(expectedDir, "stale.tmp"), []byte("residue"), 0o644); err != nil {
+		t.Fatalf("seed stale file: %v", err)
 	}
-
 	bundle2, err := rl.Module.Build(ctx, env, nil)
 	if err != nil {
-		t.Fatalf("second rl Build after Close failed: %v", err)
+		t.Fatalf("second rl Build with existing files failed: %v", err)
 	}
 	flow2, err := plugin.NewFlow(bundle2)
 	if err != nil {
 		_ = bundle2.Close(ctx)
-		t.Fatalf("second NewFlow: %v", err)
-	}
-	if _, _, err := flow2.Request(ctx, plugin.RequestPayload{
-		Address:    addr,
-		AgentID:    "bot",
-		DecisionID: "dec-restart-3",
-		Model:      "model-trio",
-		Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "restart-turn-payload"}},
-	}); err != nil {
-		t.Fatalf("request 3 failed: %v", err)
+		t.Fatalf("NewFlow 2: %v", err)
 	}
 	if err := flow2.ModelObserve(ctx, plugin.ModelObservation{
 		Address:    addr,
 		AgentID:    "bot",
-		DecisionID: "dec-restart-3",
+		DecisionID: "dec-2",
 		Model:      "model-trio",
 		Response: trpcmodel.Response{
-			Model: "model-trio",
 			Choices: []trpcmodel.Choice{{
-				Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "restart-turn-reply"},
+				Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "reply-2"},
 			}},
 		},
-		Usage:     trpcmodel.Usage{PromptTokens: 4, CompletionTokens: 3, TotalTokens: 7},
+		Usage:     trpcmodel.Usage{TotalTokens: 5},
 		Terminal:  "completed",
 		Timestamp: time.Now().UTC(),
 	}); err != nil {
-		t.Fatalf("model observe 3 failed: %v", err)
+		t.Fatalf("ModelObserve 2 failed: %v", err)
 	}
 	if err := flow2.Close(ctx); err != nil {
-		t.Fatalf("second flow Close failed: %v", err)
+		t.Fatalf("Close 2 failed: %v", err)
 	}
 
-	gen2Dir := filepath.Join(expectedDir, "gen-000002")
-	manifest1, err := rl.ReadCaptureSeal(gen1Dir)
-	if err != nil {
-		t.Fatalf("ReadCaptureSeal gen1: %v", err)
-	}
-	if !manifest1.Sealed || manifest1.Partial {
-		t.Fatalf("gen1 manifest = %+v, want sealed non-partial", manifest1)
-	}
-	manifest, err := rl.ReadCaptureSeal(gen2Dir)
-	if err != nil {
-		t.Fatalf("ReadCaptureSeal gen2 after restart: %v", err)
-	}
-	if !manifest.Sealed || manifest.Partial {
-		t.Fatalf("gen2 manifest after restart = %+v, want sealed non-partial", manifest)
-	}
-
-	f, err := os.Open(filepath.Join(gen1Dir, rl.SinkRecordsFile))
-	if err != nil {
-		t.Fatalf("open gen1 records file: %v", err)
-	}
-	defer func() { _ = f.Close() }()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	var (
-		decisions = map[event.DecisionID]int{}
-		snapByDec = map[event.DecisionID]rl.SnapshotRef{}
-		normalAtt *rl.AttemptRecord
-		gen1Lines int64
-	)
-	for scanner.Scan() {
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
-		gen1Lines++
-		var line rl.Line
-		if err := json.Unmarshal([]byte(raw), &line); err != nil {
-			t.Fatalf("unmarshal line: %v", err)
-		}
+	assertPureRLDirectory(t, expectedDir)
+	lines := readParsedLines(t, streamPath)
+	var decOne *rl.DecisionRecord
+	var attOne *rl.AttemptRecord
+	var obsOne *rl.ChainObservationRecord
+	var decTwoSeen bool
+	for _, line := range lines {
 		switch line.Kind {
 		case rl.RecordKindDecision:
-			if line.Decision != nil {
-				decisions[line.Decision.ID]++
-				if line.Decision.ModelView.Snapshot.SnapshotID != "" {
-					snapByDec[line.Decision.ID] = line.Decision.ModelView.Snapshot
-				}
+			if line.Decision != nil && line.Decision.ID == "dec-1" {
+				cp := *line.Decision
+				decOne = &cp
+			}
+			if line.Decision != nil && line.Decision.ID == "dec-2" {
+				decTwoSeen = true
 			}
 		case rl.RecordKindAttempt:
-			if line.Attempt != nil && line.Attempt.DecisionID == "dec-normal-2" {
+			if line.Attempt != nil && line.Attempt.DecisionID == "dec-1" {
 				cp := *line.Attempt
-				normalAtt = &cp
+				attOne = &cp
+			}
+		case rl.RecordKindObservation:
+			if line.Observation() != nil && line.Observation().DecisionID == "dec-1" {
+				cp := *line.Observation()
+				obsOne = &cp
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("scan records file: %v", err)
+	if decOne == nil || attOne == nil || obsOne == nil || !decTwoSeen {
+		t.Fatalf("missing expected lines: dec1=%v att1=%v obs1=%v dec2=%v", decOne != nil, attOne != nil, obsOne != nil, decTwoSeen)
 	}
-	if decisions["dec-normal-2"] != 1 {
-		t.Fatalf("decision record count for dec-normal-2 = %d, want 1", decisions["dec-normal-2"])
+	if len(decOne.InputEvents) != 2 || decOne.InputEvents[0] != "evt-in-1" || decOne.InputEvents[1] != "evt-in-2" {
+		t.Fatalf("decOne.InputEvents = %v, want deduplicated [evt-in-1 evt-in-2]", decOne.InputEvents)
 	}
-	if normalAtt == nil || normalAtt.Terminal != model.KindCompleted || normalAtt.Usage.TotalTokens != 23 {
-		t.Fatalf("normal AttemptRecord = %+v, want completed with TotalTokens=23", normalAtt)
+	if attOne.Sampling == nil || attOne.Sampling.Temperature == nil || *attOne.Sampling.Temperature != 0.3 || attOne.Sampling.ThinkingEnabled == nil || !*attOne.Sampling.ThinkingEnabled || attOne.Sampling.ReasoningEffort == nil || *attOne.Sampling.ReasoningEffort != "high" || attOne.Sampling.MaxTokens == nil || *attOne.Sampling.MaxTokens != 128 {
+		t.Fatalf("attOne.Sampling = %+v, want aligned sampling fields", attOne.Sampling)
 	}
-	snapRef := snapByDec["dec-normal-2"]
-	if snapRef.SnapshotID == "" {
-		t.Fatalf("missing snapshot ref for dec-normal-2")
+	if len(attOne.Tools) != 1 || attOne.Tools[0].Name != "lookup" || len(attOne.Tools[0].InputSchema) == 0 {
+		t.Fatalf("attOne.Tools = %+v, want lookup with schema", attOne.Tools)
 	}
-
-	var jsonFiles []string
-	_ = filepath.WalkDir(filepath.Join(gen1Dir, "snapshots"), func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".json") {
-			jsonFiles = append(jsonFiles, path)
-		}
-		return nil
-	})
-	if len(jsonFiles) == 0 {
-		t.Fatalf("no persisted snapshot json files under %s", filepath.Join(gen1Dir, "snapshots"))
+	if len(attOne.Messages) != 2 || attOne.Messages[0].Content != "hello world" || attOne.Messages[1].Role != model.RoleSystem || attOne.Messages[1].Content != "dynamic rule" {
+		t.Fatalf("attOne.Messages = %+v, want user message plus dynamic system message", attOne.Messages)
 	}
-	matched := false
-	for _, snapPath := range jsonFiles {
-		raw, readErr := os.ReadFile(snapPath)
-		if readErr != nil || rl.VerifySnapshot(snapRef, raw) != nil {
-			continue
-		}
-		var snap rl.RequestSnapshot
-		if json.Unmarshal(raw, &snap) != nil {
-			continue
-		}
-		if len(snap.Messages) > 0 && strings.Contains(snap.Messages[0].Content, "normal-turn-payload") && len(snap.ToolSchemas) == 1 && strings.Contains(string(snap.Parameters), "0.25") {
-			matched = true
-			break
-		}
+	if attOne.Terminal != model.KindCompleted || attOne.Usage.TotalTokens != 20 || len(attOne.Response.Choices) != 1 || attOne.Response.Choices[0].Message.Content != "reply-1" {
+		t.Fatalf("attOne response fields mismatch: %+v", attOne)
 	}
-	if !matched {
-		t.Fatalf("snapshot for dec-normal-2 missing aligned payload, tool schema, or sampling params")
-	}
-	var fileRecords int64
-	for _, entry := range manifest1.Files {
-		if entry.Name == rl.SinkRecordsFile {
-			fileRecords = entry.Records
-		}
-	}
-	if fileRecords != gen1Lines {
-		t.Fatalf("gen1 seal records count = %d, want %d lines", fileRecords, gen1Lines)
-	}
-	if manifest1.Records != gen1Lines {
-		t.Fatalf("gen1 manifest.Records = %d, want %d lines", manifest1.Records, gen1Lines)
+	if obsOne.Scope != addr || obsOne.EventID != "fact-1" || obsOne.Seq != 3 || obsOne.Type != event.TypeAgentOutput || obsOne.PayloadSHA256 != "deadbeef" {
+		t.Fatalf("obsOne = %+v, want aligned scope, event id, seq, type and sha256", obsOne)
 	}
 }
 
-// TestRLRefusesConcurrentDirLockAndUnsealedResidue verifies exclusive directory locking and refusal of unsealed or tampered prior capture state.
-func TestRLRefusesConcurrentDirLockAndUnsealedResidue(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	env := plugin.ModuleEnv{AgentID: "bot", WorkDir: dir}
-	outDir := filepath.Join(dir, "shared-rl")
-	first, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": outDir})
-	if err != nil {
-		t.Fatalf("first Build failed: %v", err)
-	}
-	defer func() { _ = first.Close(ctx) }()
-
-	if _, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": outDir}); !errors.Is(err, rl.ErrModuleOpen) {
-		t.Fatalf("concurrent rl Build error = %v, want ErrModuleOpen", err)
-	}
-	if err := first.Close(ctx); err != nil {
-		t.Fatalf("first Close failed: %v", err)
-	}
-	reopened, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": outDir})
-	if err != nil {
-		t.Fatalf("reopen Build after Close failed: %v", err)
-	}
-	if err := reopened.Close(ctx); err != nil {
-		t.Fatalf("reopen Close failed: %v", err)
-	}
-
-	unsealedDir := filepath.Join(dir, "unsealed-rl")
-	if err := os.MkdirAll(unsealedDir, 0o755); err != nil {
-		t.Fatalf("mkdir unsealedDir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(unsealedDir, rl.SinkRecordsFile), []byte(`{"kind":"decision"}`+"\n"), 0o600); err != nil {
-		t.Fatalf("seed unsealed attempts.jsonl: %v", err)
-	}
-	if _, err := rl.NewFileCaptureWriter(unsealedDir, 4); !errors.Is(err, rl.ErrWriterPriorSeal) {
-		t.Fatalf("NewFileCaptureWriter on unsealed residue = %v, want ErrWriterPriorSeal", err)
-	}
-	isolatedBundle, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": unsealedDir})
-	if err != nil {
-		t.Fatalf("Module.Build on root with flat unsealed residue should open fresh generation: %v", err)
-	}
-	if err := isolatedBundle.Close(ctx); err != nil {
-		t.Fatalf("close isolated bundle: %v", err)
-	}
-
-	crashDir := filepath.Join(dir, "crash-after-seal")
-	sealedBundle, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": crashDir})
-	if err != nil {
-		t.Fatalf("initial sealed Build failed: %v", err)
-	}
-	sealedFlow, err := plugin.NewFlow(sealedBundle)
-	if err != nil {
-		_ = sealedBundle.Close(ctx)
-		t.Fatalf("NewFlow sealedBundle: %v", err)
-	}
-	if err := sealedFlow.ModelObserve(ctx, plugin.ModelObservation{
-		Address:    event.Address{AgentID: "bot", SessionID: "chat-1"},
-		AgentID:    "bot",
-		DecisionID: "dec-sealed-1",
-		Model:      "model-trio",
-		Terminal:   "completed",
-		Usage:      trpcmodel.Usage{TotalTokens: 3},
-		Timestamp:  time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("ModelObserve sealed-1: %v", err)
-	}
-	if err := sealedFlow.Close(ctx); err != nil {
-		t.Fatalf("close sealedBundle: %v", err)
-	}
-	crashGen1 := filepath.Join(crashDir, "gen-000001")
-	crashedWriter, err := rl.NewFileCaptureWriter(crashGen1, 4)
-	if err != nil {
-		t.Fatalf("second NewFileCaptureWriter failed: %v", err)
-	}
-	if err := crashedWriter.Append(rl.SinkRecordsFile, []byte(`{"kind":"decision","crashed":true}`)); err != nil {
-		_ = crashedWriter.Close()
-		t.Fatalf("append crashed line: %v", err)
-	}
-	if err := crashedWriter.Close(); err != nil {
-		t.Fatalf("release lock without sealing: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(crashGen1, rl.SealFileName)); err != nil {
-		t.Fatalf("prior seal.json missing after unsealed crash: %v", err)
-	}
-	if _, err := rl.NewFileCaptureWriter(crashGen1, 4); !errors.Is(err, rl.ErrWriterPriorSeal) {
-		t.Fatalf("third NewFileCaptureWriter after crash residue = %v, want ErrWriterPriorSeal", err)
-	}
-	nextGenBundle, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": crashDir})
-	if err != nil {
-		t.Fatalf("third Module.Build after crash residue should open next generation: %v", err)
-	}
-	if err := nextGenBundle.Close(ctx); err != nil {
-		t.Fatalf("close next generation bundle: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(crashDir, "gen-000002", rl.SealFileName)); err != nil {
-		t.Fatalf("expected sealed gen-000002 after restart: %v", err)
-	}
+type testSink struct {
+	mu      sync.Mutex
+	lines   []rl.Line
+	emitErr error
+	closed  int
 }
 
-// TestRLCancelledResponseFrameStillPersistsAndClearsFixedView verifies cancelled turns carrying response data persist under WithoutCancel without spurious errors.
-func TestRLCancelledResponseFrameStillPersistsAndClearsFixedView(t *testing.T) {
+func (s *testSink) Emit(_ context.Context, line rl.Line) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.emitErr != nil {
+		return s.emitErr
+	}
+	s.lines = append(s.lines, line)
+	return nil
+}
+
+func (s *testSink) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed++
+	return nil
+}
+
+// TestRLCancelledFramesAndCustomSinkLossAccounting checks cancelled frame persistence, bounded view eviction and open Sink injection with loss accounting.
+// - empty cancelled observations discard their buffered view without emitting records
+// - cancelled observations carrying partial responses still emit under WithoutCancel
+// - NewModuleWithSink routes lines to custom sinks, rejects nil sinks, and counts emit failures and oversized records in Losses without panicking
+// - buffering over 512 pending requests evicts only the oldest entries
+func TestRLCancelledFramesAndCustomSinkLossAccounting(t *testing.T) {
 	ctx := context.Background()
-	outDir := filepath.Join(t.TempDir(), "cancelled-frame")
-	bundle, err := rl.Module.Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, map[string]any{"output_dir": outDir})
+	if _, err := rl.NewModuleWithSink(nil).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil); !errors.Is(err, rl.ErrModuleOpen) {
+		t.Fatalf("NewModuleWithSink(nil) err = %v, want ErrModuleOpen", err)
+	}
+
+	sink := &testSink{}
+	bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, map[string]any{"capture_id": "custom-cap"})
 	if err != nil {
-		t.Fatalf("Build failed: %v", err)
+		t.Fatalf("NewModuleWithSink Build failed: %v", err)
 	}
 	flow, err := plugin.NewFlow(bundle)
 	if err != nil {
@@ -391,22 +302,37 @@ func TestRLCancelledResponseFrameStillPersistsAndClearsFixedView(t *testing.T) {
 	if _, _, err := flow.Request(ctx, plugin.RequestPayload{
 		Address:    addr,
 		AgentID:    "bot",
-		DecisionID: "dec-cancel-with-resp",
-		Model:      "model-trio",
-		Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "partial-cancel-payload"}},
+		DecisionID: "dec-empty-cancel",
+		Model:      "model-x",
+		Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "discard"}},
 	}); err != nil {
-		t.Fatalf("Request failed: %v", err)
+		t.Fatalf("Request empty cancel: %v", err)
+	}
+	if err := flow.ModelObserve(ctx, plugin.ModelObservation{
+		Address:    addr,
+		AgentID:    "bot",
+		DecisionID: "dec-empty-cancel",
+		Terminal:   "cancelled",
+	}); err != nil {
+		t.Fatalf("ModelObserve empty cancel: %v", err)
+	}
+	if _, _, err := flow.Request(ctx, plugin.RequestPayload{
+		Address:    addr,
+		AgentID:    "bot",
+		DecisionID: "dec-partial-cancel",
+		Model:      "model-x",
+		Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "keep-me"}},
+	}); err != nil {
+		t.Fatalf("Request partial cancel: %v", err)
 	}
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	if err := flow.ModelObserve(canceledCtx, plugin.ModelObservation{
 		Address:    addr,
 		AgentID:    "bot",
-		DecisionID: "dec-cancel-with-resp",
-		Model:      "model-trio",
+		DecisionID: "dec-partial-cancel",
 		Terminal:   "cancelled",
 		Response: trpcmodel.Response{
-			Model: "model-trio-v1",
 			Choices: []trpcmodel.Choice{{
 				Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "partial"},
 			}},
@@ -414,16 +340,139 @@ func TestRLCancelledResponseFrameStillPersistsAndClearsFixedView(t *testing.T) {
 		Usage:     trpcmodel.Usage{TotalTokens: 2},
 		Timestamp: time.Now().UTC(),
 	}); err != nil {
-		t.Fatalf("ModelObserve with cancelled ctx and response failed: %v", err)
+		t.Fatalf("ModelObserve partial cancel failed: %v", err)
+	}
+	for i := 0; i < 600; i++ {
+		if _, _, err := flow.Request(ctx, plugin.RequestPayload{
+			Address:    addr,
+			AgentID:    "bot",
+			DecisionID: event.DecisionID("dec-fifo-" + strconv.Itoa(i)),
+			Model:      "model-fifo",
+			Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "msg-" + strconv.Itoa(i)}},
+		}); err != nil {
+			t.Fatalf("Request fifo %d: %v", i, err)
+		}
+	}
+	if err := flow.ModelObserve(ctx, plugin.ModelObservation{
+		Address:    addr,
+		AgentID:    "bot",
+		DecisionID: "dec-fifo-0",
+		Terminal:   "completed",
+		Usage:      trpcmodel.Usage{TotalTokens: 1},
+	}); err != nil {
+		t.Fatalf("ModelObserve fifo-0: %v", err)
+	}
+	if err := flow.ModelObserve(ctx, plugin.ModelObservation{
+		Address:    addr,
+		AgentID:    "bot",
+		DecisionID: "dec-fifo-599",
+		Terminal:   "completed",
+		Usage:      trpcmodel.Usage{TotalTokens: 1},
+	}); err != nil {
+		t.Fatalf("ModelObserve fifo-599: %v", err)
+	}
+	sink.mu.Lock()
+	var sawPartial, fifo0HasMsg, fifo599HasMsg bool
+	for _, line := range sink.lines {
+		if line.Kind == rl.RecordKindAttempt && line.Attempt != nil {
+			if line.Attempt.DecisionID == "dec-empty-cancel" {
+				t.Fatalf("empty cancel emitted attempt line: %+v", line.Attempt)
+			}
+			if line.Attempt.DecisionID == "dec-partial-cancel" && len(line.Attempt.Messages) == 1 && line.Attempt.Messages[0].Content == "keep-me" {
+				sawPartial = true
+			}
+			if line.Attempt.DecisionID == "dec-fifo-0" && len(line.Attempt.Messages) > 0 {
+				fifo0HasMsg = true
+			}
+			if line.Attempt.DecisionID == "dec-fifo-599" && len(line.Attempt.Messages) == 1 && line.Attempt.Messages[0].Content == "msg-599" {
+				fifo599HasMsg = true
+			}
+		}
+	}
+	sink.mu.Unlock()
+	if !sawPartial || fifo0HasMsg || !fifo599HasMsg {
+		t.Fatalf("state mismatch: sawPartial=%t fifo0HasMsg=%t fifo599HasMsg=%t", sawPartial, fifo0HasMsg, fifo599HasMsg)
 	}
 	if err := flow.Close(ctx); err != nil {
-		t.Fatalf("Close failed: %v", err)
+		t.Fatalf("Close custom sink flow: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(outDir, "gen-000001", rl.SinkRecordsFile))
+	if sink.closed != 1 {
+		t.Fatalf("sink close count = %d, want 1", sink.closed)
+	}
+
+	failDir := t.TempDir()
+	failBundle, err := rl.Module.Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, map[string]any{
+		"output_dir":       failDir,
+		"max_record_bytes": 32,
+	})
 	if err != nil {
-		t.Fatalf("read records: %v", err)
+		t.Fatalf("Build small max_record_bytes failed: %v", err)
 	}
-	if !strings.Contains(string(data), "dec-cancel-with-resp") {
-		t.Fatalf("cancelled frame with response missing from %s:\n%s", rl.SinkRecordsFile, string(data))
+	defer func() { _ = failBundle.Close(ctx) }()
+	failFlow, err := plugin.NewFlow(failBundle)
+	if err != nil {
+		t.Fatalf("NewFlow failBundle: %v", err)
 	}
+	obsErr := failFlow.Observe(ctx, plugin.FactObservation{
+		Scope:      addr,
+		AgentID:    "bot",
+		SessionID:  "chat-cancel",
+		DecisionID: "dec-too-big",
+		Record:     plugin.CommittedFact{ID: "evt-big", Type: event.TypeAgentOutput, Timestamp: time.Now().UTC()},
+	})
+	if !errors.Is(obsErr, rl.ErrCaptureRefused) {
+		t.Fatalf("oversized Observe err = %v, want ErrCaptureRefused", obsErr)
+	}
+	rawDiag, err := failBundle.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics failBundle: %v", err)
+	}
+	diag := rawDiag.(rl.DiagnosticsSnapshot)
+	if diag.Losses == 0 || diag.LastLoss == "" {
+		t.Fatalf("failBundle diagnostics = %+v, want non-zero Losses and LastLoss", diag)
+	}
+}
+
+func assertPureRLDirectory(t *testing.T, dir string) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		base := d.Name()
+		if base == "seal.json" || base == "capture.lock" || base == "snapshots" || strings.HasPrefix(base, "gen-") {
+			t.Fatalf("retired RL artifact created at %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(%s): %v", dir, err)
+	}
+}
+
+func readParsedLines(t *testing.T, path string) []rl.Line {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var out []rl.Line
+	for scanner.Scan() {
+		raw := strings.TrimSpace(scanner.Text())
+		if raw == "" {
+			continue
+		}
+		line, err := rl.ParseLine([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseLine(%s): %v", raw, err)
+		}
+		out = append(out, line)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan %s: %v", path, err)
+	}
+	return out
 }

@@ -3,524 +3,246 @@ package task
 import (
 	"context"
 	"errors"
-	"github.com/SpellingDragon/tagent/api/event"
 	"strings"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// invariantTaskAddress is the explicit address the invariants' tasks are declared from and delivered to.
-var invariantTaskAddress = event.Address{AgentID: "agent-a", SessionID: "session-a"}
+// TestTaskFactCodecRoundTripAndValidation verifies encoding, decoding, and validation of the three task fact transitions.
+// - EncodeAdmittedFact fills an empty spec.TaskID and rejects missing source or mismatched IDs
+// - EncodeSettledFact accepts every terminal status including StatusInterrupted with "interrupted" in JSON
+// - EncodeSettledFact refuses non-terminal statuses with ErrIllegalTransition
+// - DecodeTaskFact rejects corrupt JSON, missing identity, unknown transitions, and mismatched status names
+func TestTaskFactCodecRoundTripAndValidation(t *testing.T) {
+	source := event.Address{AgentID: "main", SessionID: "s-1"}
+	target := event.Address{AgentID: "worker", SessionID: "s-w1"}
 
-// TestLifecycleStateMachineInvariants pins the transition refusals and the obligation ledger of one task.
-// - a terminal fact is recorded once, and every later transition is refused without storing a second fact
-// - an undeterminable status, a re-admission and a wait that re-enters itself are each refused by name
-// - a repeated mutation identity stores no second fact and adds no second obligation
-// - an admission past the concurrency limit is refused and leaves the admitted tasks untouched
-// - a running round and a cancelled task each refuse a resumed input by name
-// - a repeated resume declaration opens no second round and adds no obligation
-// - a dedup admission adds no obligation, and a settled task keeps its delivery obligation alone
-func TestLifecycleStateMachineInvariants(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("a terminal fact is recorded once and moves no more", func(t *testing.T) {
-		registry, commit := invariantRegistry(t)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("move the task under way = (%v, %v), want a committed change", result, err)
-		}
-		settled := []Envelope{invariantEnvelope(taskID, NoticeSettled, 0)}
-		if result, err := registry.Advance(ctx, taskID, StatusSettled, "settled", settled); err != nil || result != CommitCommitted {
-			t.Fatalf("settle the task = (%v, %v), want a committed change", result, err)
-		}
-		stored := len(commit.Facts(taskID))
-		if _, err := registry.Advance(ctx, taskID, StatusFailed, "failed", nil); !errors.Is(err, ErrTerminalState) {
-			t.Fatalf("a transition beside a terminal fact = %v, want %v", err, ErrTerminalState)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusSettled, "settled-again", settled); !errors.Is(err, ErrTerminalState) {
-			t.Fatalf("a second terminal fact = %v, want %v", err, ErrTerminalState)
-		}
-		if got := len(commit.Facts(taskID)); got != stored {
-			t.Fatalf("facts after the refused transitions = %d, want the stored ones alone", got)
-		}
-		if _, status, err := registry.Lookup(ctx, taskID); err != nil || status != StatusSettled {
-			t.Fatalf("status after the refused transitions = (%v, %v), want the settled fact", status, err)
-		}
+	admittedBytes, err := EncodeAdmittedFact("task-crash-1", Spec{
+		CallID: "call-1",
+		Source: source,
+		Target: target,
 	})
-
-	t.Run("an undeterminable status and a re-admission are refused by name", func(t *testing.T) {
-		registry, commit := invariantRegistry(t)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		stored := len(commit.Facts(taskID))
-		if _, err := registry.Advance(ctx, taskID, StatusUnknown, "unknown", nil); !errors.Is(err, ErrStatusUnknown) {
-			t.Fatalf("a transition to an undeterminable status = %v, want %v", err, ErrStatusUnknown)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusAccepted, "admitted-again", nil); !errors.Is(err, ErrIllegalTransition) {
-			t.Fatalf("a transition back to admission = %v, want %v", err, ErrIllegalTransition)
-		}
-		if got := len(commit.Facts(taskID)); got != stored {
-			t.Fatalf("facts after the refused transitions = %d, want the stored one alone", got)
-		}
-	})
-
-	t.Run("the approval wait is entered and left only from the statuses that allow it", func(t *testing.T) {
-		registry, _ := invariantRegistry(t)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusAwaitingApproval, "park", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("park the admitted call in the wait = (%v, %v), want a committed change", result, err)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusAwaitingApproval, "park-again", nil); !errors.Is(err, ErrIllegalTransition) {
-			t.Fatalf("re-entering the wait = %v, want %v", err, ErrIllegalTransition)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusRunning, "continue", nil); err != nil {
-			t.Fatalf("leave the wait under way: %v", err)
-		}
-	})
-
-	t.Run("a repeated mutation identity stores no second fact", func(t *testing.T) {
-		registry, commit := invariantRegistry(t)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("move the task under way = (%v, %v), want a committed change", result, err)
-		}
-		stored := len(commit.Facts(taskID))
-		revision := commit.Revision(taskID)
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("repeat the mutation = (%v, %v), want the stored fact reported again", result, err)
-		}
-		if got := len(commit.Facts(taskID)); got != stored {
-			t.Fatalf("facts after a repeated mutation = %d, want the stored ones alone", got)
-		}
-		if got := commit.Revision(taskID); got != revision {
-			t.Fatalf("revision after a repeated mutation = %d, want it unmoved", got)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusSettled, "running", nil); !errors.Is(err, ErrMutationConflict) {
-			t.Fatalf("one mutation identity beside another status = %v, want %v", err, ErrMutationConflict)
-		}
-	})
-
-	t.Run("an admission past the concurrency limit is refused and leaves the admitted tasks untouched", func(t *testing.T) {
-		commit := NewMemoryCommit(nil)
-		registry := NewMemoryRegistry(commit, NewMemoryAdmission(), WithConcurrencyLimit(1))
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		receipt, err := registry.Register(ctx, invariantTaskSpec("call-2", "dedup-2"))
-		if !errors.Is(err, ErrConcurrencyLimit) {
-			t.Fatalf("an admission past the limit = %v, want %v", err, ErrConcurrencyLimit)
-		}
-		if receipt.Accepted {
-			t.Fatalf("an admission past the limit = %+v, want it not accepted", receipt)
-		}
-		dedup, err := registry.Register(ctx, invariantTaskSpec("call-1", "dedup-1"))
-		if err != nil || dedup.Kind != AdmissionDedup || dedup.TaskID != taskID {
-			t.Fatalf("a dedup admission at the limit = (%+v, %v), want the admitted task reported", dedup, err)
-		}
-		if _, status, err := registry.Lookup(ctx, taskID); err != nil || status != StatusAccepted {
-			t.Fatalf("status of the admitted task = (%v, %v), want admission untouched", status, err)
-		}
-		if got := len(commit.Facts(taskID)); got != 1 {
-			t.Fatalf("facts of the admitted task = %d, want its admission alone", got)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusSettled, "settled", nil); err != nil {
-			t.Fatalf("settle the admitted task: %v", err)
-		}
-		if receipt, err := registry.Register(ctx, invariantTaskSpec("call-3", "dedup-3")); err != nil || receipt.Kind != AdmissionFresh {
-			t.Fatalf("admission after the limit cleared = (%+v, %v), want a fresh admission", receipt, err)
-		}
-	})
-
-	t.Run("a running round and a cancelled task each refuse a resumed input by name", func(t *testing.T) {
-		registry, _ := invariantRegistry(t)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if _, err := registry.Resume(ctx, taskID, event.Event{}); !errors.Is(err, ErrInputMissing) {
-			t.Fatalf("a resume carrying no input = %v, want %v", err, ErrInputMissing)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil {
-			t.Fatalf("move the task under way: %v", err)
-		}
-		if _, err := registry.Resume(ctx, taskID, event.Event{Key: "input-1"}); !errors.Is(err, ErrRoundInFlight) {
-			t.Fatalf("a resume beside a round under way = %v, want %v", err, ErrRoundInFlight)
-		}
-		if _, err := registry.Advance(ctx, taskID, StatusCancelled, "cancelled", nil); err != nil {
-			t.Fatalf("cancel the task: %v", err)
-		}
-		if _, err := registry.Resume(ctx, taskID, event.Event{Key: "input-2"}); !errors.Is(err, ErrResumeCancelled) {
-			t.Fatalf("a resume of a cancelled task = %v, want %v", err, ErrResumeCancelled)
-		}
-	})
-
-	t.Run("a repeated resume declaration opens no second round", func(t *testing.T) {
-		registry, commit := invariantRegistry(t)
-		manager := NewMemoryManager(registry, nil)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		opened := invariantObligationCount(t, manager, taskID)
-		if receipt, err := registry.Resume(ctx, taskID, event.Event{Key: "input-1"}); err != nil || receipt.Kind != AdmissionFresh {
-			t.Fatalf("resume the task under a declared input = (%+v, %v), want a fresh admission", receipt, err)
-		}
-		if got := invariantObligationCount(t, manager, taskID); got != opened+1 {
-			t.Fatalf("obligations after the resume = %d, want the resumed round's one beside %d", got, opened)
-		}
-		envelope, err := registry.IssueNotice(ctx, taskID, NoticeAccepted, "fact-1")
-		if err != nil {
-			t.Fatalf("issue a notification of the resumed round: %v", err)
-		}
-		if got := envelope.Notice.Round; got != 2 {
-			t.Fatalf("round of the resumed notification = %d, want the resumed round", got)
-		}
-		revision := commit.Revision(taskID)
-		if receipt, err := registry.Resume(ctx, taskID, event.Event{Key: "input-1"}); err != nil || receipt.Kind != AdmissionFresh {
-			t.Fatalf("repeat the resume declaration = (%+v, %v), want the stored fact reported", receipt, err)
-		}
-		if got := invariantObligationCount(t, manager, taskID); got != opened+1 {
-			t.Fatalf("obligations after a repeated resume = %d, want no second one", got)
-		}
-		if got := commit.Revision(taskID); got != revision {
-			t.Fatalf("revision after a repeated resume = %d, want it unmoved", got)
-		}
-		again, err := registry.IssueNotice(ctx, taskID, NoticeAccepted, "fact-2")
-		if err != nil {
-			t.Fatalf("issue a second notification: %v", err)
-		}
-		if got := again.Notice.Round; got != 2 {
-			t.Fatalf("round of the notification issued after a repeated resume = %d, want no third round", got)
-		}
-	})
-
-	t.Run("a dedup admission adds no obligation and a settled task keeps its delivery obligation alone", func(t *testing.T) {
-		registry, _ := invariantRegistry(t)
-		manager := NewMemoryManager(registry, nil)
-		first, err := registry.Register(ctx, invariantTaskSpec("call-1", "dedup-1"))
-		if err != nil || first.Kind != AdmissionFresh {
-			t.Fatalf("admit the task = (%+v, %v), want a fresh admission", first, err)
-		}
-		held, err := manager.Obligations(ctx, first.TaskID)
-		if err != nil {
-			t.Fatalf("read the obligations of the admitted task: %v", err)
-		}
-		if held.Count != 1 || len(held.Open) != 1 || held.Open[0].Kind != ObligationAwaitingTool {
-			t.Fatalf("obligations of the admitted task = %+v, want the admission's own one", held)
-		}
-		dedup, err := registry.Register(ctx, invariantTaskSpec("call-1", "dedup-1"))
-		if err != nil || dedup.Kind != AdmissionDedup || dedup.TaskID != first.TaskID {
-			t.Fatalf("repeat the admission = (%+v, %v), want the admitted task reported as a dedup", dedup, err)
-		}
-		if got, err := manager.Obligations(ctx, first.TaskID); err != nil || got.Count != 1 {
-			t.Fatalf("obligations after a dedup admission = (%+v, %v), want no second obligation", got, err)
-		}
-		envelope := invariantEnvelope(first.TaskID, NoticeSettled, 0)
-		if _, err := registry.Advance(ctx, first.TaskID, StatusSettled, "settled", []Envelope{envelope}); err != nil {
-			t.Fatalf("settle the task beside its notification: %v", err)
-		}
-		settled, err := manager.Obligations(ctx, first.TaskID)
-		if err != nil {
-			t.Fatalf("read the obligations of the settled task: %v", err)
-		}
-		if settled.Count != 1 || len(settled.Open) != 1 {
-			t.Fatalf("obligations of the settled task = %+v, want the delivery obligation alone", settled)
-		}
-		if got := settled.Open[0]; got.Kind != ObligationAwaitingDelivery || got.Notice != envelope.Notice {
-			t.Fatalf("obligation of the settled task = %+v, want the committed notification's delivery", got)
-		}
-	})
-}
-
-// invariantRegistry returns one registry over a fresh in-memory commit.
-func invariantRegistry(t *testing.T) (*MemoryRegistry, *MemoryCommit) {
-	t.Helper()
-	commit := NewMemoryCommit(nil)
-	return NewMemoryRegistry(commit, NewMemoryAdmission()), commit
-}
-
-// invariantTaskSpec builds one task declaration of an explicitly named call.
-func invariantTaskSpec(callID, dedup string) Spec {
-	return Spec{
-		CallID:       callID,
-		DedupKey:     DedupKey(dedup),
-		InvocationID: "invocation-1",
-		InstanceID:   "instance-a",
-		Description:  "one admitted call",
-		Source:       invariantTaskAddress,
-		Target:       invariantTaskAddress,
-		Execution:    Serialization("session-serialized"),
-	}
-}
-
-// invariantRegister admits one fresh task and returns the identity the registry assigned.
-func invariantRegister(t *testing.T, registry *MemoryRegistry, callID, dedup string) event.TaskID {
-	t.Helper()
-	receipt, err := registry.Register(context.Background(), invariantTaskSpec(callID, dedup))
 	if err != nil {
-		t.Fatalf("admit the task of %s: %v", callID, err)
+		t.Fatalf("EncodeAdmittedFact: %v", err)
 	}
-	if receipt.Kind != AdmissionFresh {
-		t.Fatalf("admission of %s = %+v, want a fresh admission", callID, receipt)
-	}
-	return receipt.TaskID
-}
-
-// invariantEnvelope builds one notification of the named task with the routing the declaration froze.
-func invariantEnvelope(taskID event.TaskID, kind NoticeKind, seq int64) Envelope {
-	return Envelope{
-		Notice:         Notice{TaskID: taskID, Round: 1, Kind: kind, Seq: seq, Event: "fact-1"},
-		Target:         invariantTaskAddress,
-		Source:         invariantTaskAddress,
-		TargetInstance: "instance-a",
-	}
-}
-
-// invariantObligationCount reports the obligations the manager still holds for one task.
-func invariantObligationCount(t *testing.T, manager *MemoryManager, taskID event.TaskID) int {
-	t.Helper()
-	held, err := manager.Obligations(context.Background(), taskID)
+	admitted, err := DecodeTaskFact(admittedBytes)
 	if err != nil {
-		t.Fatalf("read the obligations of %s: %v", taskID, err)
+		t.Fatalf("DecodeTaskFact(admitted): %v", err)
 	}
-	return held.Count
+	if admitted.Transition != TransitionAdmitted || admitted.TaskID != "task-crash-1" || admitted.Spec.TaskID != "task-crash-1" || admitted.Status != StatusAccepted {
+		t.Fatalf("decoded admitted = %+v, want admitted task-crash-1 accepted", admitted)
+	}
+	if _, err := EncodeAdmittedFact("", Spec{Source: source}); err == nil {
+		t.Fatalf("EncodeAdmittedFact accepted empty taskID")
+	}
+	if _, err := EncodeAdmittedFact("task-a", Spec{TaskID: "task-b", Source: source}); err == nil {
+		t.Fatalf("EncodeAdmittedFact accepted mismatched spec.TaskID")
+	}
+	if _, err := EncodeAdmittedFact("task-a", Spec{}); !errors.Is(err, ErrSpecMissing) {
+		t.Fatalf("EncodeAdmittedFact without source = %v, want ErrSpecMissing", err)
+	}
+
+	terminals := []Status{StatusSettled, StatusFailed, StatusCancelled, StatusInterrupted}
+	for _, st := range terminals {
+		raw, encErr := EncodeSettledFact("task-crash-1", st, "summary", "evt-res")
+		if encErr != nil {
+			t.Fatalf("EncodeSettledFact(%s): %v", st, encErr)
+		}
+		if st == StatusInterrupted && !strings.Contains(string(raw), "interrupted") {
+			t.Fatalf("encoded interrupted fact %s does not contain \"interrupted\"", raw)
+		}
+		got, decErr := DecodeTaskFact(raw)
+		if decErr != nil {
+			t.Fatalf("DecodeTaskFact(%s): %v", st, decErr)
+		}
+		if got.Transition != TransitionSettled || got.Status != st || got.StatusName != st.String() || got.ResultText != "summary" || got.ResultEvent != "evt-res" {
+			t.Fatalf("decoded settled(%s) = %+v", st, got)
+		}
+	}
+	for _, st := range []Status{StatusUnknown, StatusAccepted, StatusRunning, statusProgressRetired, StatusAwaitingApproval} {
+		if _, err := EncodeSettledFact("task-x", st, "", ""); !errors.Is(err, ErrIllegalTransition) {
+			t.Fatalf("EncodeSettledFact(%d) = %v, want ErrIllegalTransition", st, err)
+		}
+	}
+
+	nameOnly, err := DecodeTaskFact([]byte(`{"transition":"settled","task_id":"task-name","status_name":"interrupted"}`))
+	if err != nil || nameOnly.Status != StatusInterrupted {
+		t.Fatalf("DecodeTaskFact(status_name only) = (%+v, %v), want StatusInterrupted", nameOnly, err)
+	}
+
+	consumedBytes, err := EncodeConsumedFact("task-crash-1", "evt-reflow")
+	if err != nil {
+		t.Fatalf("EncodeConsumedFact: %v", err)
+	}
+	consumed, err := DecodeTaskFact(consumedBytes)
+	if err != nil || consumed.Transition != TransitionConsumed || consumed.ConsumedEvent != "evt-reflow" {
+		t.Fatalf("DecodeTaskFact(consumed) = (%+v, %v)", consumed, err)
+	}
+	if _, err := EncodeConsumedFact("", "evt-reflow"); err == nil {
+		t.Fatalf("EncodeConsumedFact accepted empty taskID")
+	}
+
+	invalidPayloads := []string{
+		`{bad`,
+		`{"transition":"admitted"}`,
+		`{"transition":"bogus","task_id":"task-1"}`,
+		`{"transition":"settled","task_id":"task-1","status":1,"status_name":"accepted"}`,
+		`{"transition":"settled","task_id":"task-1","status":4,"status_name":"interrupted"}`,
+		`{"transition":"settled","task_id":"task-1","status_name":"nonexistent"}`,
+	}
+	for _, payload := range invalidPayloads {
+		if _, err := DecodeTaskFact([]byte(payload)); err == nil {
+			t.Fatalf("DecodeTaskFact(%s) succeeded, want error", payload)
+		}
+	}
 }
 
-// TestReentryRefusalAndStaleSignals pins the refusal face of a re-entry and the round-local life of the detector's verdict.
-// - a round still in flight refuses the re-entry by name and leaves the task as it stands
-// - a round reported as suspected is still a round in flight: the observation never opens a re-entry of its own
-// - the named refusals guide the caller to the way out (wait for the terminal, relaunch or re-spawn)
-// - the verdict the detector read over the round before is not carried into the new round
-// - the new round is classified by its own silence, so its suspicion is its own and arrives only when its own threshold passes
-func TestReentryRefusalAndStaleSignals(t *testing.T) {
+// TestSingleLedgerLifecycleAndInvalidTransitions verifies the three-stage fold, idempotency, queries, concurrency limits, and expiry sweeping.
+// - admitted tasks appear in UnsettledTasks and transition cleanly to every terminal status
+// - terminal tasks appear in PendingReflow ordered by LastSeq and disappear once consumed
+// - duplicate admitted, terminal, and consumed facts are idempotent and never regress state
+// - consuming a non-terminal task returns ErrIllegalTransition and orphan settled facts are ignored
+// - concurrency limit counts only non-terminal tasks and SweepExpired drops only expired consumed terminals
+func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 	ctx := context.Background()
+	addr := event.Address{AgentID: "main", SessionID: "s-life"}
+	otherAddr := event.Address{AgentID: "other", SessionID: "s-other"}
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
-	t.Run("rejects_inflight_reentry", func(t *testing.T) {
-		registry, commit := invariantRegistry(t)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("move the task under way = (%v, %v), want a committed change", result, err)
-		}
-		stored := len(commit.Facts(taskID))
-		if _, err := registry.Reactivate(ctx, taskID); !errors.Is(err, ErrRoundInFlight) {
-			t.Fatalf("re-entering a task whose round is in flight = %v, want %v", err, ErrRoundInFlight)
-		}
-		if _, status, err := registry.Lookup(ctx, taskID); err != nil || status != StatusRunning {
-			t.Fatalf("status after the refused re-entry = (%v, %v), want the round already running", status, err)
-		}
-		if got := len(commit.Facts(taskID)); got != stored {
-			t.Fatalf("facts after the refused re-entry = %d, want the stored ones alone", got)
-		}
-		if result, err := registry.Advance(ctx, taskID, StatusSettled, "settled", []Envelope{invariantEnvelope(taskID, NoticeSettled, 0)}); err != nil || result != CommitCommitted {
-			t.Fatalf("settle the round = (%v, %v), want a committed change", result, err)
-		}
-		if round, err := registry.Reactivate(ctx, taskID); err != nil || round != 2 {
-			t.Fatalf("re-entering the task once its round settled = (%d, %v), want the second round", round, err)
-		}
-	})
+	reg := NewMemoryRegistry(WithConcurrencyLimit(2), WithTerminalTTL(time.Hour))
 
-	t.Run("a suspected round is still a round in flight", func(t *testing.T) {
-		registry := logicalRegistry(logicalThresholds).registry
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("move the task under way = (%v, %v), want a committed change", result, err)
-		}
-		probe := time.Now().Add(logicalThresholds.SuspectAfter + logicalMargin)
-		if got, err := registry.Logical(ctx, taskID, probe); err != nil || got != LogicalSuspect {
-			t.Fatalf("logical status of the silent round = (%q, %v), want %q", got, err, LogicalSuspect)
-		}
-		if _, err := registry.Reactivate(ctx, taskID); !errors.Is(err, ErrRoundInFlight) {
-			t.Fatalf("re-entering a suspected round = %v, want %v", err, ErrRoundInFlight)
-		}
-		if _, status, err := registry.Lookup(ctx, taskID); err != nil || status != StatusRunning {
-			t.Fatalf("status after the refused re-entry = (%v, %v), want the round the observation never moved", status, err)
-		}
-	})
+	if _, err := reg.Status(ctx, "missing"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("Status(missing) = %v, want ErrTaskNotFound", err)
+	}
+	if StatusInterrupted.String() != "interrupted" || !StatusInterrupted.IsTerminal() {
+		t.Fatalf("StatusInterrupted metadata = (%q, %v), want (\"interrupted\", true)", StatusInterrupted.String(), StatusInterrupted.IsTerminal())
+	}
+	if statusProgressRetired.isStorable() || StatusUnknown.isStorable() {
+		t.Fatalf("retired or unknown status reported storable")
+	}
 
-	t.Run("the named refusals guide the caller", func(t *testing.T) {
-		for _, one := range []struct {
-			err     error
-			guides  string
-			subject string
-		}{
-			{ErrReactivationFailed, "relaunch", "a failed task"},
-			{ErrReactivationCancelled, "re-spawn", "a cancelled task"},
-			{ErrRoundInFlight, "in flight", "a round under way"},
-		} {
-			if !strings.Contains(one.err.Error(), one.guides) {
-				t.Fatalf("the refusal of %s = %q, want it to name %q", one.subject, one.err.Error(), one.guides)
-			}
-		}
-	})
-
-	t.Run("stale_signal_ignored", func(t *testing.T) {
-		registry := logicalRegistry(logicalThresholds).registry
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("move the task under way = (%v, %v), want a committed change", result, err)
-		}
-		probe := time.Now().Add(logicalThresholds.SuspectAfter + logicalMargin)
-		if changes := registry.Watch(ctx, probe); len(changes) != 1 || changes[0].To != LogicalSuspect {
-			t.Fatalf("changes the old round was reported under = %+v, want the one suspected verdict", changes)
-		}
-		if result, err := registry.Advance(ctx, taskID, StatusSettled, "settled", []Envelope{invariantEnvelope(taskID, NoticeSettled, 0)}); err != nil || result != CommitCommitted {
-			t.Fatalf("settle the round = (%v, %v), want a committed change", result, err)
-		}
-		if _, err := registry.Reactivate(ctx, taskID); err != nil {
-			t.Fatalf("re-enter the settled task: %v", err)
-		}
-		if changes := registry.Watch(ctx, time.Now()); len(changes) != 0 {
-			t.Fatalf("changes the new round was reported under = %+v, want none: the old round's verdict belongs to the round it was read over", changes)
-		}
-		if got, err := registry.Logical(ctx, taskID, time.Now()); err != nil || got != LogicalActive {
-			t.Fatalf("logical status of the new round = (%q, %v), want %q", got, err, LogicalActive)
-		}
-	})
-
-	t.Run("the new round is classified by its own silence", func(t *testing.T) {
-		registry := logicalRegistry(logicalThresholds).registry
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("move the task under way = (%v, %v), want a committed change", result, err)
-		}
-		if changes := registry.Watch(ctx, time.Now().Add(logicalThresholds.SuspectAfter+logicalMargin)); len(changes) != 1 {
-			t.Fatalf("changes the old round was reported under = %+v, want the one suspected verdict", changes)
-		}
-		if result, err := registry.Advance(ctx, taskID, StatusSettled, "settled", []Envelope{invariantEnvelope(taskID, NoticeSettled, 0)}); err != nil || result != CommitCommitted {
-			t.Fatalf("settle the round = (%v, %v), want a committed change", result, err)
-		}
-		if _, err := registry.Reactivate(ctx, taskID); err != nil {
-			t.Fatalf("re-enter the settled task: %v", err)
-		}
-		if changes := registry.Watch(ctx, time.Now()); len(changes) != 0 {
-			t.Fatalf("changes at the opening of the new round = %+v, want none", changes)
-		}
-		if changes := registry.Watch(ctx, time.Now().Add(logicalThresholds.SuspectAfter+logicalMargin)); len(changes) != 1 || changes[0].To != LogicalSuspect {
-			t.Fatalf("changes the new round reached on its own = %+v, want the one suspected verdict of the new round", changes)
-		}
-	})
-}
-
-// TestTerminalTTLPrunesTheAccount pins the terminal TTL of one registry: task_terminal_ttl read as the bound of the in-memory account, never of the fact chain.
-// - a terminal record older than the bound is dropped by a sweep, and a call naming it answers ErrTaskNotFound
-// - a terminal record inside the bound is kept, and a task in flight is never dropped however long it stands
-// - an admission sweeps beside the record it adds, so an account that keeps admitting stays bounded
-// - a task whose record was pruned is admitted fresh again instead of answering the record that left
-// - a registry built beside no bound keeps every record it ever admitted
-func TestTerminalTTLPrunesTheAccount(t *testing.T) {
-	ctx := context.Background()
-	const ttl = time.Hour
-	start := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
-
-	t.Run("a_terminal_record_past_its_bound_is_dropped", func(t *testing.T) {
-		registry, _, clock := ttlRegistry(t, ttl, start)
-		taskID := ttlSettled(t, registry, "call-1", "dedup-1")
-		clock.advance(ttl / 2)
-		if dropped := registry.PruneTerminal(clock.now()); dropped != 0 {
-			t.Fatalf("records dropped inside the bound = %d, want none", dropped)
-		}
-		if _, _, err := registry.Lookup(ctx, taskID); err != nil {
-			t.Fatalf("lookup of a terminal task inside its bound = %v, want the record it keeps", err)
-		}
-		clock.advance(ttl)
-		if dropped := registry.PruneTerminal(clock.now()); dropped != 1 {
-			t.Fatalf("records dropped past the bound = %d, want the one terminal record", dropped)
-		}
-		if _, _, err := registry.Lookup(ctx, taskID); !errors.Is(err, ErrTaskNotFound) {
-			t.Fatalf("lookup of a pruned task = %v, want %v", err, ErrTaskNotFound)
-		}
-		if err := registry.Reentrant(ctx, taskID); !errors.Is(err, ErrTaskNotFound) {
-			t.Fatalf("re-entry of a pruned task = %v, want %v", err, ErrTaskNotFound)
-		}
-	})
-
-	t.Run("a_round_in_flight_is_never_dropped", func(t *testing.T) {
-		registry, _, clock := ttlRegistry(t, ttl, start)
-		taskID := invariantRegister(t, registry, "call-1", "dedup-1")
-		if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-			t.Fatalf("move the task under way = (%v, %v), want a committed change", result, err)
-		}
-		clock.advance(10 * ttl)
-		if dropped := registry.PruneTerminal(clock.now()); dropped != 0 {
-			t.Fatalf("records dropped beside a round in flight = %d, want none", dropped)
-		}
-		if _, status, err := registry.Lookup(ctx, taskID); err != nil || status != StatusRunning {
-			t.Fatalf("the round in flight after the sweep = (%v, %v), want the round it stands in", status, err)
-		}
-	})
-
-	t.Run("an_admission_sweeps_beside_the_record_it_adds", func(t *testing.T) {
-		registry, _, clock := ttlRegistry(t, ttl, start)
-		first := ttlSettled(t, registry, "call-1", "dedup-1")
-		clock.advance(2 * ttl)
-		second := invariantRegister(t, registry, "call-2", "dedup-2")
-		if _, _, err := registry.Lookup(ctx, first); !errors.Is(err, ErrTaskNotFound) {
-			t.Fatalf("lookup of the settled task after the next admission = %v, want %v", err, ErrTaskNotFound)
-		}
-		if _, status, err := registry.Lookup(ctx, second); err != nil || status != StatusAccepted {
-			t.Fatalf("the task the admission added = (%v, %v), want the accepted task it registered", status, err)
-		}
-	})
-
-	t.Run("a_pruned_task_is_admitted_fresh_again", func(t *testing.T) {
-		registry, _, clock := ttlRegistry(t, ttl, start)
-		first := ttlSettled(t, registry, "call-1", "dedup-1")
-		clock.advance(2 * ttl)
-		registry.PruneTerminal(clock.now())
-		receipt, err := registry.Register(ctx, invariantTaskSpec("call-1", "dedup-1"))
+	mustApply := func(scope event.Address, id event.EventID, seq int64, stamp time.Time, body []byte) {
+		t.Helper()
+		err := reg.Apply(ctx, scope, plugin.CommittedFact{
+			ID:        id,
+			Seq:       seq,
+			Timestamp: stamp,
+			Type:      TaskRecordFactType,
+			Body:      body,
+		})
 		if err != nil {
-			t.Fatalf("admit the pruned call again: %v", err)
+			t.Fatalf("Apply(%s): %v", id, err)
 		}
-		if receipt.Kind != AdmissionFresh || receipt.TaskID == first {
-			t.Fatalf("admission of the pruned call = %+v, want a fresh admission: the dedup index holds no record that left the account", receipt)
-		}
-	})
-
-	t.Run("a_registry_beside_no_bound_keeps_every_record", func(t *testing.T) {
-		registry, _, clock := ttlRegistry(t, 0, start)
-		taskID := ttlSettled(t, registry, "call-1", "dedup-1")
-		clock.advance(100 * ttl)
-		if dropped := registry.PruneTerminal(clock.now()); dropped != 0 {
-			t.Fatalf("records dropped beside no bound = %d, want none", dropped)
-		}
-		if _, status, err := registry.Lookup(ctx, taskID); err != nil || status != StatusSettled {
-			t.Fatalf("the settled task beside no bound = (%v, %v), want the terminal it holds", status, err)
-		}
-	})
-}
-
-// ttlClock is the clock one registry of the bounds is read under: the check moves it instead of
-// waiting for a real hour to pass.
-type ttlClock struct {
-	mu sync.Mutex
-	at time.Time
-}
-
-// now reports the instant this clock stands at.
-func (c *ttlClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.at
-}
-
-// advance moves the clock by one interval.
-func (c *ttlClock) advance(by time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.at = c.at.Add(by)
-}
-
-// ttlRegistry returns a registry read under its own clock and bounded by the named terminal TTL.
-func ttlRegistry(t *testing.T, ttl time.Duration, start time.Time) (*MemoryRegistry, *MemoryCommit, *ttlClock) {
-	t.Helper()
-	clock := &ttlClock{at: start}
-	commit := NewMemoryCommit(nil)
-	registry := NewMemoryRegistry(commit, NewMemoryAdmission(), WithClock(clock.now), WithTerminalTTL(ttl))
-	return registry, commit, clock
-}
-
-// ttlSettled admits one task and settles it, so the check starts from the terminal a sweep reads.
-func ttlSettled(t *testing.T, registry *MemoryRegistry, callID, dedup string) event.TaskID {
-	t.Helper()
-	ctx := context.Background()
-	taskID := invariantRegister(t, registry, callID, dedup)
-	if result, err := registry.Advance(ctx, taskID, StatusRunning, "running", nil); err != nil || result != CommitCommitted {
-		t.Fatalf("move the task of %s under way = (%v, %v), want a committed change", callID, result, err)
 	}
-	if result, err := registry.Advance(ctx, taskID, StatusSettled, "settled", []Envelope{invariantEnvelope(taskID, NoticeSettled, 0)}); err != nil || result != CommitCommitted {
-		t.Fatalf("settle the task of %s = (%v, %v), want a committed change", callID, result, err)
+
+	admit := func(scope event.Address, taskID event.TaskID, seq int64, stamp time.Time) {
+		t.Helper()
+		raw, err := EncodeAdmittedFact(taskID, Spec{TaskID: taskID, Source: scope})
+		if err != nil {
+			t.Fatalf("EncodeAdmittedFact(%s): %v", taskID, err)
+		}
+		mustApply(scope, event.EventID("admit-"+taskID), seq, stamp, raw)
 	}
-	return taskID
+	settle := func(scope event.Address, taskID event.TaskID, st Status, seq int64, stamp time.Time) {
+		t.Helper()
+		raw, err := EncodeSettledFact(taskID, st, "done-"+st.String(), event.EventID("res-"+taskID))
+		if err != nil {
+			t.Fatalf("EncodeSettledFact(%s): %v", taskID, err)
+		}
+		mustApply(scope, event.EventID("settle-"+string(taskID)+"-"+st.String()), seq, stamp, raw)
+	}
+	consume := func(scope event.Address, taskID event.TaskID, seq int64, stamp time.Time) {
+		t.Helper()
+		raw, err := EncodeConsumedFact(taskID, event.EventID("reflow-"+taskID))
+		if err != nil {
+			t.Fatalf("EncodeConsumedFact(%s): %v", taskID, err)
+		}
+		mustApply(scope, event.EventID("consume-"+taskID), seq, stamp, raw)
+	}
+
+	settle(addr, "orphan", StatusFailed, 1, base)
+	if _, ok := reg.Get("orphan"); ok {
+		t.Fatalf("orphan settled fact created an entry")
+	}
+
+	admit(addr, "t1", 2, base)
+	admit(addr, "t2", 3, base.Add(time.Second))
+	admit(otherAddr, "t-other", 4, base.Add(2*time.Second))
+
+	if err := reg.CheckConcurrencyLimit(addr); !errors.Is(err, ErrConcurrencyLimit) {
+		t.Fatalf("CheckConcurrencyLimit(addr) = %v, want ErrConcurrencyLimit", err)
+	}
+	if err := reg.CheckConcurrencyLimit(otherAddr); err != nil {
+		t.Fatalf("CheckConcurrencyLimit(otherAddr) = %v, want nil", err)
+	}
+	if got := len(reg.UnsettledTasks()); got != 3 {
+		t.Fatalf("UnsettledTasks() = %d, want 3", got)
+	}
+	if got := len(reg.UnsettledTasks(addr)); got != 2 {
+		t.Fatalf("UnsettledTasks(addr) = %d, want 2", got)
+	}
+	if got := len(reg.UnsettledTasks(event.Address{})); got != 3 {
+		t.Fatalf("UnsettledTasks(zero) = %d, want 3", got)
+	}
+
+	badConsume, err := EncodeConsumedFact("t1", "evt-bad")
+	if err != nil {
+		t.Fatalf("EncodeConsumedFact: %v", err)
+	}
+	err = reg.Apply(ctx, addr, plugin.CommittedFact{
+		ID: "bad-consume", Seq: 5, Timestamp: base.Add(3 * time.Second),
+		Type: TaskRecordFactType, Body: badConsume,
+	})
+	if !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("consuming non-terminal task = %v, want ErrIllegalTransition", err)
+	}
+
+	settle(addr, "t2", StatusInterrupted, 6, base.Add(4*time.Second))
+	settle(addr, "t1", StatusSettled, 7, base.Add(5*time.Second))
+	settle(addr, "t1", StatusFailed, 8, base.Add(6*time.Second))
+	admit(addr, "t1", 9, base.Add(7*time.Second))
+
+	if err := reg.CheckConcurrencyLimit(addr); err != nil {
+		t.Fatalf("CheckConcurrencyLimit after settling = %v, want nil", err)
+	}
+	st, err := reg.Status(ctx, "t1")
+	if err != nil || st != StatusSettled {
+		t.Fatalf("Status(t1) = (%v, %v), want StatusSettled", st, err)
+	}
+	pending := reg.PendingReflow(addr)
+	if len(pending) != 2 || pending[0].TaskID != "t2" || pending[1].TaskID != "t1" {
+		t.Fatalf("PendingReflow(addr) = %+v, want [t2, t1] ordered by LastSeq", pending)
+	}
+
+	consume(addr, "t2", 10, base.Add(10*time.Second))
+	consume(addr, "t2", 11, base.Add(11*time.Second))
+	pending = reg.PendingReflow(addr)
+	if len(pending) != 1 || pending[0].TaskID != "t1" {
+		t.Fatalf("PendingReflow after consuming t2 = %+v, want [t1]", pending)
+	}
+
+	if removed := reg.SweepExpired(base.Add(30 * time.Minute)); removed != 0 {
+		t.Fatalf("SweepExpired(30m) = %d, want 0", removed)
+	}
+	if removed := reg.SweepExpired(base.Add(2 * time.Hour)); removed != 1 {
+		t.Fatalf("SweepExpired(2h) = %d, want 1 (consumed t2 only)", removed)
+	}
+	if _, ok := reg.Get("t2"); ok {
+		t.Fatalf("expired consumed task t2 still present")
+	}
+	if _, ok := reg.Get("t1"); !ok {
+		t.Fatalf("unconsumed terminal task t1 was swept")
+	}
+	if _, ok := reg.Get("t-other"); !ok {
+		t.Fatalf("active task t-other was swept")
+	}
+	if got := len(reg.SessionTasks(addr)); got != 1 {
+		t.Fatalf("SessionTasks(addr) = %d, want 1", got)
+	}
+	if got := len(reg.AllTasks()); got != 2 {
+		t.Fatalf("AllTasks() = %d, want 2", got)
+	}
 }

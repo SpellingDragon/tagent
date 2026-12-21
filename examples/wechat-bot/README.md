@@ -2,7 +2,7 @@
 
 独立 Go module 常驻微信机器人宿主，演示如何通过静态组合根入口 `assembly.Boot` 装配多 Agent 编排、参数化 `plugins:` 模块、单层 `FactStore` 持久化与真实消息通道（入站去重、媒体/长文本落盘、显式会址投递、审批闸与重启恢复通报）。
 
-> 部署指南（裸机 systemd / 容器）见 [deploy/README.md](deploy/README.md)；核心架构与 Lint/CI 契约见 [../../docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)、[../../docs/LINT_AND_CI.md](../../docs/LINT_AND_CI.md) 与 [../../docs/adr/0008-static-assembly-and-uniform-contracts.md](../../docs/adr/0008-static-assembly-and-uniform-contracts.md)。
+> 部署指南（裸机 systemd / 容器）见 [deploy/README.md](deploy/README.md)；核心架构与 Lint/CI 契约见 [../../docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)、[../../docs/LINT_AND_CI.md](../../docs/LINT_AND_CI.md)、[../../docs/adr/0008-static-assembly-and-uniform-contracts.md](../../docs/adr/0008-static-assembly-and-uniform-contracts.md) 与 [../../docs/adr/0010-minimal-open-kernel.md](../../docs/adr/0010-minimal-open-kernel.md)。
 
 ## 快速开始
 
@@ -14,12 +14,12 @@ cd examples/wechat-bot
 
 需要 Go `>= 1.24.1`（以及 `tmux` 用于 `exec` 异步工具与烟雾测试），并在 `.env` 中配置 `tagent.yaml` 所引用的模型 provider 密钥（如 `ZAI_API_KEY`、`DEEPSEEK_API_KEY`）。
 
-## 静态装配与配置纪律（ADR-0008）
+## 静态装配与配置纪律（ADR-0008 / ADR-0010）
 
-- **一次性静态启动**：`main.go` 经 `assembly.Boot(path, app.options()...)` 按 `api/config` strict 规则解码 `tagent.yaml` 并构建不可变绑定表；未知配置键或已废弃键（如 `reload`、`config_watch`、`archive`、`retention_windows`）在创建工作目录前直接拒启。
-- **配置变更方式**：不再提供运行期热更新或文件监听；修改 `tagent.yaml` 或提示词后通过 `./run.sh restart` / `systemctl restart tagent-wechat` 优雅排空重启生效。
-- **参数化插件挂载**：能力模块（如 `approval`、`delivery`、`compress`、`governance`、`meditation`、`telemetry`、`rl`）统一在 `tagent.yaml` 的 `plugins:` 节声明并由 `assembly/modules.go` 统一注册表解析。
-- **单层持久存储**：数据根目录使用 `memory/ledger` 单层帧日志（`sessions/<agent>/<session>/active.log` + `history.log`）；如指向旧版共享日志布局，启动会以 `ledger.ErrJournalLegacyLayout` 具名拒绝，请配置全新数据目录。
+- **一次性静态启动**：`main.go` 经 `assembly.Boot(path, app.options()...)` 按 `api/config` strict 规则解码 `tagent.yaml` 并构建不可变绑定表；未知配置键或已退场键（如 `reload`、`config_watch`、`archive`、`retention_windows`、Agent 顶层 `compress_threshold`/`keep_recent_tasks`）在创建工作目录前直接拒启。
+- **配置变更方式**：不再提供运行期热更新或文件监听；修改 `tagent.yaml`（含 `plugins:` 中 `compress` 的 `with.compress_threshold`/`with.keep_recent_tasks`）或提示词后，通过 `./run.sh restart` / `systemctl restart tagent-wechat` 优雅排空重启生效。
+- **参数化插件挂载**：能力模块（如 `approval`、`delivery`、`compress`、`governance`、`meditation`、`telemetry`、`rl`）统一在 `tagent.yaml` 的 `plugins:` 节声明并由 `assembly/modules.go` 统一注册表解析；其中 `compress` 经 `with` 接收 `compress_threshold` / `keep_recent_tasks`，`rl` 经 `with.output_dir` 写单流追加 JSONL。
+- **单层持久存储**：数据根目录使用 `memory/ledger` 单一追加帧日志 `FactStore`（每个 Scope 目录 `framework/` 与 `sessions/<agent>/<session>/` 下持 `active.log` 权威帧日志与 `checkpoint.json` 派生检查点）；如指向旧版共享日志布局，启动会以 `ledger.ErrJournalLegacyLayout` 具名拒绝，请配置全新数据目录。
 
 ## Agent 与工具编排（`tagent.yaml`）
 
@@ -27,7 +27,7 @@ cd examples/wechat-bot
 |---|---|---|
 | `tagent` | 入口主 Agent：接收消息、编排委派、自动投递回复 | `{agent: <id>}` 委派（`knowledge`/`recall`/`plan`/`action`） |
 | `knowledge` | 知识获取与检索 | `skill_search`、`skill_load`、`read_file`、`mcp_discover` |
-| `recall` | 跨会话记忆召回 | `recall_query`、`recall_get`、`recall_recent`、`recall_trace` |
+| `recall` | 跨会话记忆召回 | `recall_query`、`recall_get`、`recall_recent` |
 | `action` | 文件与命令执行 | 文件工具集、`exec`、`mcp_call` |
 | `plan` | 计划拆解与规格管理 | `spec` + 文件工具集 |
 

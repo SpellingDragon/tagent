@@ -69,16 +69,24 @@ func TestOneKeyFilesUnderOneScope(t *testing.T) {
 		},
 		Body: body,
 	}
-	if err := store.Append(ctx, committed); err != nil {
+	committedBatch, err := store.AppendCommitted(ctx, scope, committed)
+	if err != nil {
 		t.Fatalf("commit the first record: %v", err)
 	}
-	if err := store.Append(ctx, committed); err != nil {
+	if len(committedBatch) != 1 || !committedBatch[0].Fresh || committedBatch[0].Header.Seq != 1 {
+		t.Fatalf("first AppendCommitted = %+v, want one fresh record at seq 1", committedBatch)
+	}
+	replayedBatch, err := store.AppendCommitted(ctx, scope, committed)
+	if err != nil {
 		t.Fatalf("repeat the committed record: %v", err)
+	}
+	if len(replayedBatch) != 1 || replayedBatch[0].Fresh || replayedBatch[0].Header.Seq != 1 {
+		t.Fatalf("repeated AppendCommitted = %+v, want one idempotent record at seq 1", replayedBatch)
 	}
 	conflict := committed
 	conflict.Body = []byte(`{"probe":"two"}`)
 	conflict.Header.BodyLen = int64(len(conflict.Body))
-	if err := store.Append(ctx, conflict); !errors.Is(err, durable.ErrConflict) {
+	if _, err := store.AppendCommitted(ctx, scope, conflict); !errors.Is(err, durable.ErrConflict) {
 		t.Fatalf("committing the same key with other bytes = %v, want durable.ErrConflict", err)
 	}
 	stored, held, err := store.Get(ctx, scope, "ea01")
@@ -91,8 +99,12 @@ func TestOneKeyFilesUnderOneScope(t *testing.T) {
 	otherScope := durable.Session(event.Address{AgentID: "agent-b", SessionID: "session-other"})
 	other := committed
 	other.Header.Scope = otherScope
-	if err := store.Append(ctx, other); err != nil {
+	otherBatch, err := store.AppendCommitted(ctx, otherScope, other)
+	if err != nil {
 		t.Fatalf("same key in another scope: %v", err)
+	}
+	if len(otherBatch) != 1 || !otherBatch[0].Fresh || otherBatch[0].Header.Seq != 1 {
+		t.Fatalf("other scope AppendCommitted = %+v, want one fresh record at seq 1", otherBatch)
 	}
 	if _, held, err := store.Get(ctx, otherScope, "ea01"); err != nil || !held {
 		t.Fatalf("read of the sibling scope key = (held %v, %v), want it held", held, err)

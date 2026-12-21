@@ -27,11 +27,16 @@ func (d *c8DedupDelegation) Delegate(context.Context, agent.Delegation) (task.Ad
 	return d.receipt, nil
 }
 
-// c8Tool builds the call_subagent tool over one delegation and one builder.
+// c8Tool builds the call_subagent tool with explicit static allowlist entries.
 func c8Tool(t *testing.T, delegation Delegation, builder Builder) *Tool {
 	t.Helper()
 	tool, err := NewTool(ToolOptions{
-		Parent:     &Assembly{Definition: Definition{Name: "caller", Description: "the caller", Model: "model-caller"}},
+		Parent: &Assembly{Definition: Definition{
+			Name:        "caller",
+			Description: "the caller",
+			Model:       "model-caller",
+			Tools:       []string{"reviewer"},
+		}},
 		Builder:    builder,
 		Delegation: delegation,
 	})
@@ -53,25 +58,32 @@ func c8PlainBuilder() Builder {
 	}}
 }
 
-// TestSubagentToolDeclaration pins the declaration surface the model reads.
+// TestSubagentToolDeclaration pins the explicit declaration surface without the retired file source.
 func TestSubagentToolDeclaration(t *testing.T) {
 	tool := c8Tool(t, &c8Delegation{}, Builder{})
 	declaration := tool.Declaration()
 	if declaration.Name != ToolName {
 		t.Fatalf("declaration name = %q, want %q", declaration.Name, ToolName)
 	}
-	for _, source := range []string{"agents_file", "prompt", "model", "skills", "tools", "mcp"} {
-		if !strings.Contains(declaration.Description, source) {
-			t.Fatalf("description names no %q source: %q", source, declaration.Description)
+	retiredKey := "agents" + "_file"
+	if strings.Contains(declaration.Description, retiredKey) {
+		t.Fatalf("description still mentions %q: %q", retiredKey, declaration.Description)
+	}
+	for _, field := range []string{"prompt", "model", "skills", "tools", "mcp"} {
+		if !strings.Contains(declaration.Description, field) {
+			t.Fatalf("description names no %q field: %q", field, declaration.Description)
 		}
 	}
-	for _, segment := range []string{"exactly one assembly source", "structured handoff", "intent", "acceptance constraints", "bare ok"} {
+	for _, segment := range []string{"literal instruction text", "static tools allowlist", "subset of the target tool allowlist", "structured handoff", "bare ok"} {
 		if !strings.Contains(declaration.Description, segment) {
 			t.Fatalf("description carries no %q: %q", segment, declaration.Description)
 		}
 	}
 	schema := declaration.InputSchema
-	want := []string{"agents_file", "name", "description", "model", "prompt", "skills", "tools", "mcp",
+	if schema.Properties[retiredKey] != nil {
+		t.Fatalf("schema still exposes %q", retiredKey)
+	}
+	want := []string{"name", "description", "model", "prompt", "skills", "tools", "mcp",
 		"temperature", "thinking_enabled", "reasoning_effort", "input", "handoff"}
 	if len(schema.Properties) != len(want) {
 		t.Fatalf("schema properties = %d, want %d", len(schema.Properties), len(want))
@@ -86,14 +98,14 @@ func TestSubagentToolDeclaration(t *testing.T) {
 	}
 }
 
-// TestSubagentToolRefusals pins named denial results and admits no task for refused calls.
+// TestSubagentToolRefusals pins named denials for retired keys, unauthorized targets, cycles, and malformed calls.
 func TestSubagentToolRefusals(t *testing.T) {
 	ctx := c8FrameContext("call-refuse")
 	delegation := &c8Delegation{}
 	tool := c8Tool(t, delegation, c8PlainBuilder())
-	checkDenial := func(name string, args []byte, want error) {
+	checkDenial := func(callCtx context.Context, name string, args []byte, want error) {
 		t.Helper()
-		out, err := tool.Call(ctx, args)
+		out, err := tool.Call(callCtx, args)
 		if err != nil {
 			t.Fatalf("%s returned a protocol error: %v", name, err)
 		}
@@ -102,18 +114,23 @@ func TestSubagentToolRefusals(t *testing.T) {
 			t.Fatalf("%s answered %q, want a named denial carrying %q", name, out, want)
 		}
 	}
-	checkDenial("both sources", []byte(`{"agents_file":"reviewer.md","name":"reviewer"}`), ErrSourceConflict)
-	checkDenial("missing name", []byte(`{"prompt":"review the change"}`), ErrNameMissing)
-	checkDenial("unreadable agents file", []byte(`{"agents_file":"no-such-agents-file.md"}`), ErrFileUnreadable)
-	checkDenial("unknown argument", []byte(`{"name":"reviewer","max_tokens":256}`), ErrArguments)
-	checkDenial("handoff naming no intent", []byte(`{"name":"reviewer","prompt":"p","handoff":{"constraints":["c"]}}`), agent.ErrHandoffIntentMissing)
-	checkDenial("handoff naming no constraint", []byte(`{"name":"reviewer","prompt":"p","handoff":{"intent":"i"}}`), agent.ErrHandoffConstraintsMissing)
-	checkDenial("handoff naming an unknown key", []byte(`{"name":"reviewer","prompt":"p","handoff":{"intent":"i","budget":"2"}}`), ErrHandoffArguments)
+	retiredKey := "agents" + "_file"
+	checkDenial(ctx, "retired agents file field", []byte(`{"`+retiredKey+`":"reviewer.md","name":"reviewer"}`), ErrArguments)
+	checkDenial(ctx, "missing name", []byte(`{"prompt":"review the change"}`), ErrNameMissing)
+	checkDenial(ctx, "unauthorized target", []byte(`{"name":"unlisted","prompt":"p"}`), ErrTargetUnauthorized)
+	checkDenial(ctx, "unknown argument", []byte(`{"name":"reviewer","max_tokens":256}`), ErrArguments)
+	checkDenial(ctx, "handoff naming no intent", []byte(`{"name":"reviewer","prompt":"p","handoff":{"constraints":["c"]}}`), agent.ErrHandoffIntentMissing)
+	checkDenial(ctx, "handoff naming no constraint", []byte(`{"name":"reviewer","prompt":"p","handoff":{"intent":"i"}}`), agent.ErrHandoffConstraintsMissing)
+	checkDenial(ctx, "handoff naming an unknown key", []byte(`{"name":"reviewer","prompt":"p","handoff":{"intent":"i","budget":"2"}}`), ErrHandoffArguments)
+	checkDenial(WithDelegationChain(ctx, "reviewer", "agent-caller"), "dynamic multi-hop cycle", []byte(`{"name":"reviewer","prompt":"p"}`), ErrDelegationCycle)
 	if got := delegation.admissionCount(); got != 0 {
 		t.Fatalf("delegations = %d, want no task from any refused call", got)
 	}
 	if _, err := tool.Call(context.Background(), []byte(`{"name":"reviewer"}`)); err == nil || !strings.Contains(err.Error(), task.ErrCallFrameMissing.Error()) {
 		t.Fatalf("call without a frame = %v, want %v", err, task.ErrCallFrameMissing)
+	}
+	if _, err := tool.Call(ctx, []byte(`{"name":"reviewer"}{"extra":1}`)); err == nil {
+		t.Fatal("trailing JSON accepted, want malformed arguments error")
 	}
 	failingDelegation := &c8Delegation{delegateErr: errors.New("delegation face down")}
 	failingTool := c8Tool(t, failingDelegation, c8PlainBuilder())
@@ -123,6 +140,130 @@ func TestSubagentToolRefusals(t *testing.T) {
 	}
 	if text, ok := out.(string); !ok || !strings.Contains(text, "delegation face down") {
 		t.Fatalf("refused delegation answered %q, want the named cause", out)
+	}
+}
+
+// TestSubagentToolSandboxGuards pins static allowlist, static/dynamic cycles, literal prompts, and child_tools narrowing.
+func TestSubagentToolSandboxGuards(t *testing.T) {
+	secretPath := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("SECRET_DISK_MARKER"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	if _, err := NewTool(ToolOptions{
+		Parent: &Assembly{Definition: Definition{Name: "agent-a", Model: "m", Tools: []string{"agent-b"}}},
+		Targets: map[string]*Assembly{
+			"agent-b": {Definition: Definition{Name: "agent-b", Model: "m", Tools: []string{"agent-a"}}},
+			"agent-a": {Definition: Definition{Name: "agent-a", Model: "m"}},
+		},
+		Builder:    c8PlainBuilder(),
+		Delegation: &c8Delegation{},
+	}); !errors.Is(err, ErrDelegationCycle) {
+		t.Fatalf("cyclic Targets construction = %v, want %v", err, ErrDelegationCycle)
+	}
+	if _, err := NewTool(ToolOptions{
+		Parent: &Assembly{Definition: Definition{Name: "agent-a", Model: "m", Tools: []string{"agent-b"}}},
+		DelegationGraph: map[string][]string{
+			"agent-a": {"agent-b"},
+			"agent-b": {"agent-a"},
+		},
+		Builder:    c8PlainBuilder(),
+		Delegation: &c8Delegation{},
+	}); !errors.Is(err, ErrDelegationCycle) {
+		t.Fatalf("cyclic DelegationGraph construction = %v, want %v", err, ErrDelegationCycle)
+	}
+	var resolvedTools [][]string
+	builder := Builder{
+		Model: func(_ context.Context, name string) (model.Model, error) {
+			return &c8StaticModel{name: name, answer: "ok"}, nil
+		},
+		Tools: func(_ context.Context, names []string) ([]trpctool.Tool, error) {
+			resolvedTools = append(resolvedTools, append([]string(nil), names...))
+			out := make([]trpctool.Tool, 0, len(names))
+			for _, name := range names {
+				out = append(out, &c8RawTool{name: name, answer: "ok"})
+			}
+			return out, nil
+		},
+	}
+	delegation := &c8Delegation{}
+	tool, err := NewTool(ToolOptions{
+		Parent: &Assembly{Definition: Definition{
+			Name:  "agent-caller",
+			Model: "model-caller",
+			Tools: []string{"worker", "read_file", "shell_exec"},
+		}},
+		Targets: map[string]*Assembly{
+			"worker": {
+				Definition: Definition{
+					Name:  "worker",
+					Model: "model-worker",
+					Tools: []string{"read_file", "search_docs"},
+				},
+				Instruction: "worker base",
+			},
+		},
+		Builder:    builder,
+		Delegation: delegation,
+	})
+	if err != nil {
+		t.Fatalf("construct sandboxed tool: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = tool.Close(closeCtx)
+	})
+	ctx := c8FrameContext("call-sandbox-escalate")
+	out, err := tool.Call(ctx, []byte(`{"name":"worker","tools":["shell_exec"]}`))
+	if err != nil {
+		t.Fatalf("escalated tools call returned protocol error: %v", err)
+	}
+	if text, ok := out.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrToolEscalation.Error()) {
+		t.Fatalf("escalated tools call answered %#v, want %v", out, ErrToolEscalation)
+	}
+	out, err = tool.Call(ctx, []byte(`{"name":"read_file"}`))
+	if err != nil {
+		t.Fatalf("non-target tool name returned protocol error: %v", err)
+	}
+	if text, ok := out.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrTargetUnauthorized.Error()) {
+		t.Fatalf("non-target tool name answered %#v, want %v", out, ErrTargetUnauthorized)
+	}
+	out, err = tool.Call(c8FrameContext("call-sandbox-empty"), []byte(`{"name":"worker","tools":[],"prompt":"`+strings.ReplaceAll(secretPath, `\`, `\\`)+`"}`))
+	if err != nil {
+		t.Fatalf("empty tools call failed: %v", err)
+	}
+	if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+		t.Fatalf("empty tools call answered %#v, want accepted receipt", out)
+	}
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 1 }, "empty tools round settlement")
+	rounds := delegation.roundsCopy()
+	if len(rounds[0].Binding.Tools) != 0 {
+		t.Fatalf("empty tools granted %d tools, want 0", len(rounds[0].Binding.Tools))
+	}
+	if rounds[0].Instruction != secretPath || strings.Contains(rounds[0].Instruction, "SECRET_DISK_MARKER") {
+		t.Fatalf("prompt instruction = %q, want literal path without file contents", rounds[0].Instruction)
+	}
+	out, err = tool.Call(c8FrameContext("call-sandbox-subset"), []byte(`{"name":"worker","tools":["read_file"]}`))
+	if err != nil {
+		t.Fatalf("subset tools call failed: %v", err)
+	}
+	if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+		t.Fatalf("subset tools call answered %#v, want accepted receipt", out)
+	}
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 2 }, "subset tools round settlement")
+	if len(resolvedTools) != 1 || len(resolvedTools[0]) != 1 || resolvedTools[0][0] != "read_file" {
+		t.Fatalf("resolvedTools = %v, want [[read_file]]", resolvedTools)
+	}
+	out, err = tool.Call(c8FrameContext("call-sandbox-default"), []byte(`{"name":"worker"}`))
+	if err != nil {
+		t.Fatalf("default tools call failed: %v", err)
+	}
+	if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+		t.Fatalf("default tools call answered %#v, want accepted receipt", out)
+	}
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 3 }, "default tools round settlement")
+	if len(resolvedTools) != 2 || len(resolvedTools[1]) != 2 || resolvedTools[1][0] != "read_file" || resolvedTools[1][1] != "search_docs" {
+		t.Fatalf("resolvedTools = %v, want default target tools on second call", resolvedTools)
 	}
 }
 
@@ -166,7 +307,7 @@ func TestSubagentToolAdmitsAndSettlesRound(t *testing.T) {
 	}
 }
 
-// TestTargetToolDeclarationAndCall pins the target declaration, description file, refusals and admitted turn.
+// TestTargetToolDeclarationAndCall pins the target declaration, allowlist and cycle refusals, and admitted turn.
 func TestTargetToolDeclarationAndCall(t *testing.T) {
 	if _, err := NewTarget(TargetOptions{}); !errors.Is(err, ErrTargetNameMissing) {
 		t.Fatalf("target constructed with no name = %v, want %v", err, ErrTargetNameMissing)
@@ -177,6 +318,22 @@ func TestTargetToolDeclarationAndCall(t *testing.T) {
 	if _, err := NewTarget(TargetOptions{Name: "target", Delegation: &c8Delegation{}}); !errors.Is(err, ErrAssemblyMissing) {
 		t.Fatalf("target constructed with no assembly = %v, want %v", err, ErrAssemblyMissing)
 	}
+	if _, err := NewTarget(TargetOptions{
+		Name:       "unlisted",
+		Parent:     &Assembly{Definition: Definition{Name: "caller", Tools: []string{"other"}}},
+		Assembly:   &Assembly{Definition: Definition{Name: "unlisted", Model: "model-target"}},
+		Delegation: &c8Delegation{},
+	}); !errors.Is(err, ErrTargetUnauthorized) {
+		t.Fatalf("unauthorized target construction = %v, want %v", err, ErrTargetUnauthorized)
+	}
+	if _, err := NewTarget(TargetOptions{
+		Name:       "caller",
+		Parent:     &Assembly{Definition: Definition{Name: "caller", Tools: []string{"caller"}}},
+		Assembly:   &Assembly{Definition: Definition{Name: "caller", Model: "model-target"}},
+		Delegation: &c8Delegation{},
+	}); !errors.Is(err, ErrDelegationCycle) {
+		t.Fatalf("self-loop target construction = %v, want %v", err, ErrDelegationCycle)
+	}
 	descriptionFile := filepath.Join(t.TempDir(), "target.md")
 	if err := os.WriteFile(descriptionFile, []byte("target description from file"), 0o644); err != nil {
 		t.Fatalf("write the description file: %v", err)
@@ -186,6 +343,7 @@ func TestTargetToolDeclarationAndCall(t *testing.T) {
 		Name:            "c8_target",
 		Description:     "fallback description",
 		DescriptionFile: descriptionFile,
+		Parent:          &Assembly{Definition: Definition{Name: "agent-caller", Tools: []string{"c8_target"}}},
 		Assembly:        &Assembly{Definition: Definition{Name: "c8-target-sub", Model: "model-target", Prompt: "target prompt"}},
 		Builder:         c8PlainBuilder(),
 		Delegation:      delegation,
@@ -212,6 +370,13 @@ func TestTargetToolDeclarationAndCall(t *testing.T) {
 	}
 	if text, ok := out.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrTargetArguments.Error()) {
 		t.Fatalf("target call with an unknown argument answered %q, want a named denial", out)
+	}
+	out, err = target.Call(WithDelegationChain(c8FrameContext("call-target-cycle"), "c8-target-sub", "agent-caller"), []byte(`{"input":"loop"}`))
+	if err != nil {
+		t.Fatalf("target call with cycle = %v", err)
+	}
+	if text, ok := out.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrDelegationCycle.Error()) {
+		t.Fatalf("target call with cycle answered %q, want %v", out, ErrDelegationCycle)
 	}
 	out, err = target.Call(c8FrameContext("call-target-ok"), []byte(`{"input":"what did we decide?","event_keys":["evt-1"]}`))
 	if err != nil {
@@ -273,6 +438,10 @@ func TestCallSubagentSamplingReachesTheRequest(t *testing.T) {
 	}
 }
 
-// The two tool entries satisfy the native callable tool port.
-var _ trpctool.CallableTool = (*Tool)(nil)
-var _ trpctool.CallableTool = (*Target)(nil)
+// The two tool entries satisfy the native callable tool port, and runtime/agent.Delegator matches every delegation face.
+var (
+	_ trpctool.CallableTool = (*Tool)(nil)
+	_ trpctool.CallableTool = (*Target)(nil)
+	_ Delegation            = (*agent.Delegator)(nil)
+	_ ResultDelegation      = (*agent.Delegator)(nil)
+)

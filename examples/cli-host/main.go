@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,10 +23,9 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	openaimodel "trpc.group/trpc-go/trpc-agent-go/model/openai"
-
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 // mockModelName is the model reference the credential-free path resolves to.
@@ -66,19 +66,34 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	rt, err := assemble(ctx, cfg)
+	rt, closeStore, err := assemble(ctx, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "cli-host: assemble: %v\n", err)
 		return 1
 	}
+	storeClosed := false
+	closeOwnedStore := func() error {
+		if storeClosed || closeStore == nil {
+			return nil
+		}
+		storeClosed = true
+		return closeStore()
+	}
+	defer func() {
+		_ = closeOwnedStore()
+	}()
+	addr := event.Address{
+		AgentID:   event.AgentID(cfg.agentID),
+		SessionID: event.SessionID(cfg.sessionID),
+	}
+	existing := rt.SessionFacts(addr)
 	session := &cliSession{
-		addr: event.Address{
-			AgentID:   event.AgentID(cfg.agentID),
-			SessionID: event.SessionID(cfg.sessionID),
-		},
-		out:     stdout,
-		err:     stderr,
-		timeout: cfg.timeout,
+		addr:      addr,
+		out:       stdout,
+		err:       stderr,
+		timeout:   cfg.timeout,
+		seq:       nextInvocationSeq(existing),
+		delivered: len(existing),
 	}
 
 	if strings.TrimSpace(cfg.input) != "" {
@@ -95,6 +110,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "cli-host: close: %v\n", err)
 		return 1
 	}
+	if err := closeOwnedStore(); err != nil {
+		fmt.Fprintf(stderr, "cli-host: close store: %v\n", err)
+		return 1
+	}
 	return 0
 }
 
@@ -105,7 +124,7 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 	fs := flag.NewFlagSet("cli-host", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&cfg.input, "c", "", "one-shot input; when empty, lines are read from stdin")
-	fs.StringVar(&cfg.dataDir, "data", "", "optional durable data directory (journal storage tier)")
+	fs.StringVar(&cfg.dataDir, "data", "", "optional durable data directory (single-layer local_file FactStore)")
 	fs.StringVar(&cfg.modelName, "model", envOr("TAGENT_MODEL", mockModelName), "model name; \"mock\" needs no credentials")
 	fs.StringVar(&cfg.baseURL, "base-url", envOr("TAGENT_BASE_URL", ""), "OpenAI-compatible endpoint of a real model")
 	fs.StringVar(&cfg.keyEnv, "api-key-env", envOr("TAGENT_API_KEY_ENV", "OPENAI_API_KEY"), "environment variable holding the real model key")
@@ -136,25 +155,44 @@ func parseFlags(args []string, stderr io.Writer) (cliConfig, error) {
 
 // assemble builds the one runtime this process runs: the declaration and the
 // native model behind it, assembled through the sole public assembly entry.
-func assemble(ctx context.Context, cfg cliConfig) (*assembly.Run, error) {
+// When cfg.dataDir is set, it opens a single-layer local_file FactStore and
+// attaches it through assembly.WithFactStore, returning its closer so the host
+// releases the store lock after Run.Close drains.
+func assemble(ctx context.Context, cfg cliConfig, extraOpts ...assembly.Option) (*assembly.Run, func() error, error) {
 	native, err := newNativeModel(cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	decl := &config.Declaration{
 		Entry:  cfg.agentID,
 		Agents: []config.AgentSpec{{ID: cfg.agentID, Model: cfg.modelName}},
 	}
-	var opts []assembly.Option
+	var (
+		opts       []assembly.Option
+		closeStore func() error
+	)
 	if cfg.dataDir != "" {
-		opts = append(opts, assembly.WithStorage(ledger.StorageConfig{
-			Type: ledger.StorageJournal,
+		store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
+			Type: ledger.StorageLocalFile,
 			Root: cfg.dataDir,
-		}))
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		closeStore = store.Close
+		opts = append(opts, assembly.WithFactStore(store))
 	}
-	return assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
+	opts = append(opts, extraOpts...)
+	rt, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
 		event.AgentID(cfg.agentID): {Model: native},
 	}, opts...)
+	if err != nil {
+		if closeStore != nil {
+			_ = closeStore()
+		}
+		return nil, nil, err
+	}
+	return rt, closeStore, nil
 }
 
 // newNativeModel constructs the model the declared agent runs against: the
@@ -327,4 +365,20 @@ func envOr(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// nextInvocationSeq returns the highest numeric suffix of existing cli-<n>
+// invocation identities so restarted runs continue monotonically without colliding.
+func nextInvocationSeq(facts []event.Event) int {
+	maxSeq := 0
+	for _, fact := range facts {
+		raw, ok := strings.CutPrefix(string(fact.InvocationID), "cli-")
+		if !ok {
+			continue
+		}
+		if n, err := strconv.Atoi(raw); err == nil && n > maxSeq {
+			maxSeq = n
+		}
+	}
+	return maxSeq
 }

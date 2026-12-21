@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -17,12 +16,10 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/resources/prompts"
 	"github.com/SpellingDragon/tagent/runtime/agent"
-	"github.com/SpellingDragon/tagent/runtime/compress"
+	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
@@ -35,215 +32,370 @@ const eventFormat = "tagent.event.v1"
 // runEventCacheLimit bounds the in-process event cache so long runs stay memory bounded.
 const runEventCacheLimit = 4096
 
-// moduleEnv builds the base runtime directories handed to plugin modules at startup.
+// moduleEnv builds the base runtime directories, context window, and statically
+// authorized capability handles handed to plugin modules at startup.
 func (r *Run) moduleEnv(agentID event.AgentID) plugin.ModuleEnv {
 	promptDir := r.workDir
 	if r.decl != nil && r.decl.PromptDir != "" {
 		promptDir = r.decl.PromptDir
 	}
+	spec, hasSpec := specOf(r.decl, agentID)
+	contextWindow := 0
+	var readNamespaces []string
+	if hasSpec {
+		contextWindow = spec.ContextWindow
+		readNamespaces = spec.Memory.ReadNamespaces
+	}
+	allowedRead := make(map[event.AgentID]bool)
+	for _, ns := range memory.PartitionsOf(string(agentID), readNamespaces) {
+		allowedRead[event.AgentID(ns)] = true
+	}
+	allowedWake := map[event.AgentID]bool{agentID: true}
+	if r.wakeTargets != nil {
+		for target, permitted := range r.wakeTargets[agentID] {
+			if permitted {
+				allowedWake[target] = true
+			}
+		}
+	}
 	return plugin.ModuleEnv{
-		AgentID:   agentID,
-		WorkDir:   r.workDir,
-		PromptDir: promptDir,
+		AgentID:       agentID,
+		WorkDir:       r.workDir,
+		PromptDir:     promptDir,
+		ContextWindow: contextWindow,
+		Facts:         &scopedFactReader{run: r, allowed: allowedRead},
+		Waker:         &scopedWaker{run: r, allowed: allowedWake},
 	}
 }
 
-// foldWindowOf returns the declared fold window for one agent when context_window is positive.
-func (r *Run) foldWindowOf(agentID event.AgentID) (compress.FoldWindow, bool) {
-	if r == nil || r.decl == nil {
-		return compress.FoldWindow{}, false
+// wakeTargetsOf resolves each agent's static wake allowlist: itself plus any
+// declared agent named in an enabled meditation mount's deliver_to parameter.
+func wakeTargetsOf(decl *config.Declaration, mergedByAgent map[event.AgentID][]config.PluginMount) map[event.AgentID]map[event.AgentID]bool {
+	declared := make(map[event.AgentID]bool, len(decl.Agents))
+	for _, spec := range decl.Agents {
+		declared[event.AgentID(spec.ID)] = true
 	}
-	spec, ok := specOf(r.decl, agentID)
-	if !ok || spec.ContextWindow <= 0 {
-		return compress.FoldWindow{}, false
-	}
-	threshold := spec.CompressThreshold
-	if threshold <= 0 {
-		threshold = config.DefaultCompressThreshold
-	}
-	keep := spec.KeepRecentTasks
-	if keep <= 0 {
-		keep = config.DefaultKeepRecentTasks
-	}
-	return compress.FoldWindow{
-		ContextWindow:     spec.ContextWindow,
-		CompressThreshold: threshold,
-		KeepRecentTasks:   keep,
-	}, true
-}
-
-// meditationPortsOf builds the host-authorized ports bound to one exact agent identity.
-func (r *Run) meditationPortsOf(agentID event.AgentID) (meditation.AgentPorts, bool) {
-	if r == nil || r.decl == nil {
-		return meditation.AgentPorts{}, false
-	}
-	spec, ok := specOf(r.decl, agentID)
-	if !ok {
-		return meditation.AgentPorts{}, false
-	}
-	namespaces := memory.PartitionsOf(spec.ID, spec.Memory.ReadNamespaces)
-	allowedAgents := make(map[event.AgentID]bool, len(namespaces))
-	for _, ns := range namespaces {
-		allowedAgents[event.AgentID(ns)] = true
-	}
-	return meditation.AgentPorts{
-		ReadNamespaces: namespaces,
-		Facts:          &meditationFacts{run: r, allowedAgents: allowedAgents},
-		Sessions:       r,
-		CommitFact:     r.commitFactForModule,
-		InjectInput:    r.injectInputForModule,
-		Lifecycle:      r.ctx,
-		Ready:          r.ready,
-	}, true
-}
-
-// meditationFacts adapts the run's fact store and read index to meditation.ObservedFacts.
-type meditationFacts struct {
-	run           *Run
-	allowedAgents map[event.AgentID]bool
-}
-
-// QueryEvents scans only the authorized agent identities and partitions requested by opts.
-func (m *meditationFacts) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := opts.Validate(); err != nil {
-		return nil, err
-	}
-	if m == nil || m.run == nil || m.run.store == nil {
-		return nil, ErrHostStorageMissing
-	}
-	partitions := opts.ResolvePartitions()
-	if len(partitions) == 0 {
-		return []memory.EventReference{}, nil
-	}
-	allowed := make(map[int]bool, len(partitions))
-	for _, part := range partitions {
-		allowed[part] = true
-	}
-	keyword := strings.ToLower(strings.TrimSpace(opts.Keyword))
-	matched := make([]memory.EventReference, 0)
-	for _, addr := range m.run.trackedAddresses(ctx) {
-		if !m.allowedAgents[addr.AgentID] {
-			continue
-		}
-		partID := memory.PartitionIDFromName(string(addr.AgentID))
-		if !allowed[partID] {
-			continue
-		}
-		records, err := m.run.store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(addr)})
-		if err != nil {
-			return nil, err
-		}
-		for _, rec := range records {
-			if rec.Header.Type == event.TypeCheckpoint {
+	out := make(map[event.AgentID]map[event.AgentID]bool, len(decl.Agents))
+	for _, spec := range decl.Agents {
+		id := event.AgentID(spec.ID)
+		allowed := map[event.AgentID]bool{id: true}
+		for _, mount := range mergedByAgent[id] {
+			if mount.Disabled || strings.TrimSpace(mount.Name) != moduleMeditation {
 				continue
 			}
-			ref := memory.EventReference{
-				Key:         rec.Header.ID,
-				PartitionID: partID,
-				Type:        rec.Header.Type,
-				Summary:     rec.Header.Summary,
-				Timestamp:   rec.Header.Timestamp.UnixMilli(),
-			}
-			if !opts.MatchesReference(ref) {
-				continue
-			}
-			if keyword != "" {
-				haystack := strings.ToLower(ref.Summary)
-				if !strings.Contains(haystack, keyword) {
-					if evt, ok := eventOfRecord(rec); !ok || !strings.Contains(strings.ToLower(evt.Message.Content), keyword) {
-						continue
-					}
+			for _, target := range stringListParam(mount.With["deliver_to"]) {
+				targetID := event.AgentID(target)
+				if declared[targetID] {
+					allowed[targetID] = true
 				}
 			}
-			matched = append(matched, ref)
 		}
+		out[id] = allowed
 	}
-	return opts.OrderAndPage(matched), nil
+	return out
 }
 
-// CommittedFact returns the committed event for id when owned by an authorized agent.
-func (m *meditationFacts) CommittedFact(ctx context.Context, id event.EventID) (event.Event, error) {
-	if m == nil || m.run == nil {
-		return event.Event{}, ErrHostClosed
+// stringListParam extracts trimmed non-empty strings from a []string or []any mount parameter.
+func stringListParam(raw any) []string {
+	switch values := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(values))
+		for _, v := range values {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, v := range values {
+			if text, ok := v.(string); ok {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
 	}
-	evt, err := m.run.CommittedEvent(ctx, id)
+}
+
+// cloneMeta shallow-copies a string metadata map.
+func cloneMeta(src map[string]string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// scopedFactReader restricts read-only fact access to an agent's static namespace allowlist.
+type scopedFactReader struct {
+	run     *Run
+	allowed map[event.AgentID]bool
+}
+
+var _ plugin.ScopedFactReader = (*scopedFactReader)(nil)
+
+// ListSessions enumerates non-reflection session addresses owned by an authorized agent.
+func (s *scopedFactReader) ListSessions(ctx context.Context, agentID event.AgentID) ([]event.Address, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s == nil || s.run == nil || s.run.store == nil {
+		return nil, ErrHostStorageMissing
+	}
+	if !s.allowed[agentID] {
+		return nil, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, agentID)
+	}
+	return s.run.activeSessions(ctx, agentID), nil
+}
+
+// Get reads one committed fact when its session belongs to an authorized agent.
+func (s *scopedFactReader) Get(ctx context.Context, session event.Address, id event.EventID) (plugin.CommittedFact, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return plugin.CommittedFact{}, false, err
+	}
+	if s == nil || s.run == nil || s.run.store == nil {
+		return plugin.CommittedFact{}, false, ErrHostStorageMissing
+	}
+	if !s.allowed[session.AgentID] {
+		return plugin.CommittedFact{}, false, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, session.AgentID)
+	}
+	if !session.IsComplete() {
+		return plugin.CommittedFact{}, false, durable.ErrScopeIncomplete
+	}
+	rec, ok, err := s.run.store.Get(ctx, durable.Session(session), id)
+	if err != nil || !ok {
+		return plugin.CommittedFact{}, ok, err
+	}
+	return checkpoint.CommittedFactOf(rec), true, nil
+}
+
+// Scan reads committed facts in one authorized session matching filter.
+func (s *scopedFactReader) Scan(ctx context.Context, session event.Address, filter plugin.FactFilter) ([]plugin.CommittedFact, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s == nil || s.run == nil || s.run.store == nil {
+		return nil, ErrHostStorageMissing
+	}
+	if !s.allowed[session.AgentID] {
+		return nil, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, session.AgentID)
+	}
+	if !session.IsComplete() {
+		return nil, durable.ErrScopeIncomplete
+	}
+	records, err := s.run.store.Scan(ctx, durable.ScanQuery{
+		Scope:       durable.Session(session),
+		Types:       append([]string(nil), filter.Types...),
+		Since:       filter.Since,
+		Until:       filter.Until,
+		Offset:      filter.Offset,
+		Limit:       filter.Limit,
+		HeadersOnly: filter.HeadersOnly,
+	})
 	if err != nil {
-		return event.Event{}, err
+		return nil, err
 	}
-	if evt.Owner.AgentID == "" || !m.allowedAgents[evt.Owner.AgentID] {
-		return event.Event{}, fmt.Errorf("%w: %s", ErrCommittedFactMissing, id)
+	out := make([]plugin.CommittedFact, 0, len(records))
+	for _, rec := range records {
+		out = append(out, checkpoint.CommittedFactOf(rec))
 	}
-	return evt, nil
+	return out, nil
 }
 
-// commitFactForModule commits one module-authored fact into its explicit scope.
-func (r *Run) commitFactForModule(ctx context.Context, addr event.Address, evt event.Event) (event.EventID, error) {
-	scope := durable.Framework()
-	if addr.IsComplete() {
-		scope = durable.Session(addr)
-		if evt.Owner == (event.Address{}) {
-			evt.Owner = addr
-		}
-	}
-	return r.commitEvent(ctx, evt, scope)
+// scopedWaker waits for host readiness and routes wakes for authorized agents through Run.Invoke.
+type scopedWaker struct {
+	run     *Run
+	allowed map[event.AgentID]bool
 }
 
-// injectInputForModule commits an injected input into target and awaits its consumption.
-func (r *Run) injectInputForModule(ctx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
-	if r == nil || r.loop == nil || r.bindings == nil || r.isClosing() {
-		return meditation.ReflectionReceipt{}, ErrHostClosed
+var _ plugin.ScopedWaker = (*scopedWaker)(nil)
+
+// WaitReady blocks until the host finishes startup recovery or closes.
+func (w *scopedWaker) WaitReady(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || w.run == nil {
+		return ErrHostClosed
+	}
+	select {
+	case <-w.run.ready:
+		return nil
+	case <-w.run.ctx.Done():
+		return w.run.ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Wake drives one governed invocation on an authorized target session through Run.Invoke.
+func (w *scopedWaker) Wake(ctx context.Context, req plugin.WakeInput) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || w.run == nil {
+		return ErrHostClosed
+	}
+	if !req.Target.IsComplete() {
+		return fmt.Errorf("%w: wake target address is incomplete", plugin.ErrScopeUnauthorized)
+	}
+	if !w.allowed[req.Target.AgentID] {
+		return fmt.Errorf("%w: wake target agent %q", plugin.ErrScopeUnauthorized, req.Target.AgentID)
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return ErrHostInputMissing
+	}
+	var inputMeta []map[string]string
+	if len(req.Meta) > 0 {
+		inputMeta = []map[string]string{cloneMeta(req.Meta)}
+	}
+	_, err := w.run.Invoke(ctx, InvokeRequest{
+		Address:       req.Target,
+		TriggerSource: req.TriggerSource,
+		Input:         []model.Message{{Role: model.RoleUser, Content: req.Prompt}},
+		InputMeta:     inputMeta,
+	})
+	return err
+}
+
+// indexCommittedFact forwards each fresh committed fact into the configured MemoryIndex.
+func (r *Run) indexCommittedFact(ctx context.Context, obs plugin.FactObservation) error {
+	if r == nil || r.memIndex == nil {
+		return nil
+	}
+	scope, err := checkpoint.ScopeOfAddress(obs.Scope)
+	if err != nil {
+		return err
+	}
+	rec := durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:            obs.Record.ID,
+			Scope:         scope,
+			Seq:           obs.Record.Seq,
+			Timestamp:     obs.Record.Timestamp,
+			Type:          obs.Record.Type,
+			PayloadSHA256: obs.Record.PayloadSHA256,
+			BodyLen:       obs.Record.BodyLen,
+			Summary:       obs.Record.Summary,
+			Meta:          cloneMeta(obs.Record.Meta),
+		},
+		Body: append([]byte(nil), obs.Record.Body...),
+	}
+	return r.memIndex.Index(ctx, scope, rec)
+}
+
+// commitTaskFact persists one encoded task lifecycle fact on Session(source) via checkpoint.CommitFact.
+func (r *Run) commitTaskFact(ctx context.Context, source event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+	if r == nil || r.store == nil {
+		return plugin.CommittedFact{}, ErrHostStorageMissing
 	}
 	if err := ctx.Err(); err != nil {
-		return meditation.ReflectionReceipt{}, err
+		return plugin.CommittedFact{}, err
 	}
-	if !target.IsComplete() {
-		return meditation.ReflectionReceipt{}, ErrHostAddressMissing
+	if !source.IsComplete() {
+		return plugin.CommittedFact{}, task.ErrSpecMissing
 	}
-	if _, err := r.bindings.Get(target.AgentID); err != nil {
-		return meditation.ReflectionReceipt{}, fmt.Errorf("%w: %q", ErrHostAgentUndeclared, target.AgentID)
+	scope := durable.Session(source)
+	sum := sha256.Sum256(body)
+	record := durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:            id,
+			Scope:         scope,
+			Timestamp:     time.Now().UTC(),
+			Type:          factType,
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+			BodyLen:       int64(len(body)),
+			Summary:       factType + " " + string(id),
+			Meta:          map[string]string{},
+		},
+		Body: append([]byte(nil), body...),
 	}
-	if err := r.establish(ctx, target); err != nil {
-		return meditation.ReflectionReceipt{}, err
-	}
-	evt.Owner = target
-	evt.Source = target
-	evt.Target = target
-	if evt.Type == "" {
-		evt.Type = event.TypeExternalInput
-	}
-	if evt.Timestamp.IsZero() {
-		evt.Timestamp = time.Now().UTC()
-	}
-	if evt.InstanceID == "" {
-		evt.InstanceID = r.instance
-	}
-	if evt.InvocationID == "" {
-		evt.InvocationID = event.InvocationID(fmt.Sprintf("%s#inject-%d", target.SessionID, r.invSeq.Add(1)))
-	}
-	if evt.Key == "" {
-		evt.Key = event.EventID(fmt.Sprintf("input-%s", evt.InvocationID))
-	}
-	key, err := r.commitEvent(ctx, evt, durable.Session(target))
-	if err != nil {
-		return meditation.ReflectionReceipt{}, err
-	}
-	if r.isClosing() {
-		return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: "host closing"}, nil
-	}
-	consumer := r.loop.WakeAddress(target)
-	if consumer == nil {
-		return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: "host closing"}, nil
-	}
-	if _, err := consumer.WaitAnswer(ctx, []event.EventID{key}); err != nil {
-		if r.isClosing() || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: err.Error()}, nil
+	var (
+		committed durable.CommittedFact
+		err       error
+	)
+	if r.checkpoint != nil {
+		committed, err = r.checkpoint.CommitFact(ctx, scope, record)
+		if err != nil {
+			return plugin.CommittedFact{}, err
 		}
-		return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionDeferred, At: time.Now().UTC(), Reason: err.Error()}, err
+	} else {
+		results, appendErr := r.store.AppendCommitted(ctx, scope, record)
+		if appendErr != nil {
+			return plugin.CommittedFact{}, appendErr
+		}
+		if len(results) != 1 {
+			return plugin.CommittedFact{}, fmt.Errorf("tagent: append returned %d facts, want 1", len(results))
+		}
+		committed = results[0]
 	}
-	return meditation.ReflectionReceipt{Key: key, Outcome: meditation.ReflectionConsumed, At: time.Now().UTC()}, nil
+	record.Header = committed.Header
+	r.mu.Lock()
+	if r.sites == nil {
+		r.sites = map[event.Address]struct{}{}
+	}
+	r.sites[source] = struct{}{}
+	r.mu.Unlock()
+	if committed.Fresh && factType == task.TaskRecordFactType && r.loop != nil && !r.isClosing() {
+		if fact, decodeErr := task.DecodeTaskFact(body); decodeErr == nil && fact.Transition == task.TransitionSettled {
+			r.loop.WakeAddress(source)
+		}
+	}
+	return checkpoint.CommittedFactOf(record), nil
+}
+
+// settleInterruptedTasks appends TaskSettled(StatusInterrupted) for every non-terminal task restored on cold boot.
+func (r *Run) settleInterruptedTasks(ctx context.Context) error {
+	if r == nil || r.taskRegistry == nil || r.checkpoint == nil {
+		return nil
+	}
+	unsettled := r.taskRegistry.UnsettledTasks()
+	for _, entry := range unsettled {
+		if !entry.Spec.Source.IsComplete() {
+			return fmt.Errorf("%w: unsettled task %s has incomplete source %v", task.ErrSpecMissing, entry.TaskID, entry.Spec.Source)
+		}
+		reason := "interrupted by host cold restart"
+		body, err := task.EncodeSettledFact(entry.TaskID, task.StatusInterrupted, reason, "")
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(body)
+		scope := durable.Session(entry.Spec.Source)
+		record := durable.FactRecord{
+			Header: durable.FactHeader{
+				ID:            event.EventID("task-settled-" + string(entry.TaskID)),
+				Scope:         scope,
+				Timestamp:     time.Now().UTC(),
+				Type:          task.TaskRecordFactType,
+				PayloadSHA256: hex.EncodeToString(sum[:]),
+				BodyLen:       int64(len(body)),
+				Summary:       "task " + string(entry.TaskID) + " " + reason,
+				Meta:          map[string]string{event.MetaKeyTaskID: string(entry.TaskID)},
+			},
+			Body: body,
+		}
+		if _, err := r.checkpoint.CommitFact(ctx, scope, record); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		r.sites[entry.Spec.Source] = struct{}{}
+		r.recoveredTasks = append(r.recoveredTasks, DiagnosticRecovery{
+			TaskID:    entry.TaskID,
+			Owner:     entry.Spec.Source.AgentID,
+			Status:    task.StatusInterrupted,
+			Recovered: true,
+			Refusal:   reason,
+		})
+		r.mu.Unlock()
+	}
+	return nil
 }
 
 // delegationProxy forwards the subagent delegation face to the ledger built
@@ -293,71 +445,6 @@ func (p *delegationProxy) SubmitBeside(ctx context.Context, in agent.DelegatedIn
 		return agent.DelegatedAnswer{}, agent.ErrDelegationUnwired
 	}
 	return p.delegate.SubmitBeside(ctx, in, started)
-}
-
-// taskDelegation joins the task registry transition face with the manager's
-// admission, obligation and flush faces into one DelegationTasks port.
-type taskDelegation struct {
-	run      *Run
-	registry *task.MemoryRegistry
-	manager  *task.MemoryManager
-}
-
-var _ agent.DelegationTasks = (*taskDelegation)(nil)
-
-type taskFlushPlanKey struct{}
-
-type stagedTaskNotice struct {
-	ctx context.Context
-	env task.Envelope
-}
-
-type taskFlushOutcome struct {
-	outcome task.DeliveryAcceptance
-	err     error
-}
-
-type taskFlushPlan struct {
-	collect  bool
-	pending  []stagedTaskNotice
-	outcomes map[string]taskFlushOutcome
-}
-
-// Admit admits one delegated call through the task manager.
-func (t *taskDelegation) Admit(ctx context.Context, spec task.Spec) (task.AdmissionReceipt, error) {
-	return t.manager.Admit(ctx, spec)
-}
-
-// Advance moves one task transition through the registry commit port.
-func (t *taskDelegation) Advance(ctx context.Context, taskID event.TaskID, to task.Status, mutation task.MutationID, outbox []task.Envelope) (task.CommitResult, error) {
-	return t.registry.Advance(ctx, taskID, to, mutation, outbox)
-}
-
-// Obligations reports the obligations the manager still holds for one task.
-func (t *taskDelegation) Obligations(ctx context.Context, taskID event.TaskID) (task.Obligations, error) {
-	return t.manager.Obligations(ctx, taskID)
-}
-
-// Flush stages open notifications under the registry lock, delivers them outside that lock to preserve the durable write lock order, and replays their outcomes.
-func (t *taskDelegation) Flush(ctx context.Context, taskID event.TaskID) error {
-	if t.run == nil {
-		return t.manager.Flush(ctx, taskID)
-	}
-	plan := &taskFlushPlan{collect: true}
-	plannedCtx := context.WithValue(ctx, taskFlushPlanKey{}, plan)
-	if err := t.manager.Flush(plannedCtx, taskID); err != nil {
-		return err
-	}
-	if len(plan.pending) == 0 {
-		return nil
-	}
-	plan.collect = false
-	plan.outcomes = make(map[string]taskFlushOutcome, len(plan.pending))
-	for _, item := range plan.pending {
-		outcome, err := t.run.deliverTaskNoticeNow(item.ctx, item.env)
-		plan.outcomes[item.env.Notice.FactKey()] = taskFlushOutcome{outcome: outcome, err: err}
-	}
-	return t.manager.Flush(plannedCtx, taskID)
 }
 
 // commitEvent lands one event through the checkpoint fenced commit channel and returns its assigned key.
@@ -420,12 +507,12 @@ func (r *Run) commitEventRecord(ctx context.Context, evt event.Event, scope dura
 	}
 	var committed durable.CommittedFact
 	if r.checkpoint != nil {
-		committed, err = r.checkpoint.CommitFact(ctx, record)
+		committed, err = r.checkpoint.CommitFact(ctx, scope, record)
 		if err != nil {
 			return durable.CommittedFact{}, err
 		}
 	} else {
-		results, appendErr := ledger.AppendCommitted(ctx, r.store, record)
+		results, appendErr := r.store.AppendCommitted(ctx, scope, record)
 		if appendErr != nil {
 			return durable.CommittedFact{}, appendErr
 		}
@@ -524,10 +611,10 @@ func (r *Run) lookupFact(id event.EventID) (model.Message, bool) {
 	return evt.Message, true
 }
 
-// eventOfRecord decodes one fact record as an event; task, checkpoint and
-// settlement records decode as no event body.
+// eventOfRecord decodes one fact record as an event; task and non-event
+// records decode as no event body.
 func eventOfRecord(rec durable.FactRecord) (event.Event, bool) {
-	if rec.Header.Type == event.TypeCheckpoint {
+	if rec.Header.Type == task.TaskRecordFactType {
 		return event.Event{}, false
 	}
 	body, err := memory.DecodeEventBody(rec.Body)
@@ -587,11 +674,10 @@ func (r *Run) sessionEvents(addr event.Address) []event.Event {
 
 // matchingScopes answers the session scopes matching a partial address.
 func (r *Run) matchingScopes(addr event.Address) []durable.Scope {
-	lister, ok := r.store.(ledger.ScopeLister)
-	if !ok {
+	if r == nil || r.store == nil {
 		return nil
 	}
-	scopes, err := lister.ListScopes(context.Background())
+	scopes, err := r.store.ListScopes(context.Background())
 	if err != nil {
 		return nil
 	}
@@ -777,89 +863,6 @@ func (r *Run) triggerDelivery(ctx context.Context, evt event.Event) {
 	_, _ = r.deliveryConsumer.Deliver(ctx, obligation, payload)
 }
 
-// deliverTaskNotice defers delivery when called under a taskFlushPlan so mailbox durability commits run outside the registry mutex.
-func (r *Run) deliverTaskNotice(ctx context.Context, env task.Envelope) (task.DeliveryAcceptance, error) {
-	if plan, ok := ctx.Value(taskFlushPlanKey{}).(*taskFlushPlan); ok && plan != nil {
-		if plan.collect {
-			plan.pending = append(plan.pending, stagedTaskNotice{ctx: ctx, env: env})
-			return task.DeliveryPending, nil
-		}
-		if res, decided := plan.outcomes[env.Notice.FactKey()]; decided {
-			return res.outcome, res.err
-		}
-		return task.DeliveryPending, nil
-	}
-	return r.deliverTaskNoticeNow(ctx, env)
-}
-
-// deliverTaskNoticeNow accepts one task notification into the mailbox, hands its settled result back to the issuing invocation range, and consumes the mailbox entry once backflow lands.
-func (r *Run) deliverTaskNoticeNow(ctx context.Context, env task.Envelope) (task.DeliveryAcceptance, error) {
-	if r == nil || r.mailbox == nil || r.loop == nil {
-		return task.DeliveryRejected, ErrHostClosed
-	}
-	notice := env.Notice
-	if notice.TaskID == "" {
-		return task.DeliveryRejected, task.ErrTaskNotFound
-	}
-	if err := r.mailbox.TrackDelivery(ctx, notice.TaskID, task.HandoffTarget{
-		Target:         env.Target,
-		TargetInstance: env.TargetInstance,
-	}); err != nil {
-		return task.DeliveryRejected, err
-	}
-	seat, err := r.mailbox.AcceptNoticeClaimed(ctx, notice)
-	if err != nil {
-		switch {
-		case errors.Is(err, state.ErrClaimSettled):
-			return task.DeliveryAccepted, nil
-		case errors.Is(err, state.ErrClaimConflict):
-			return task.DeliveryPending, nil
-		default:
-			return task.DeliveryRejected, err
-		}
-	}
-	if r.delegator != nil {
-		_ = r.delegator.Observe(ctx, notice)
-	}
-	if notice.Event == "" {
-		body := strings.TrimSpace(notice.Text)
-		if body == "" {
-			body = "tagent: task " + string(notice.TaskID) + " " + string(notice.Kind)
-		}
-		key := event.EventID(fmt.Sprintf("notice-result-%s-%d-%s-%d", notice.TaskID, notice.Round, notice.Kind, notice.Seq))
-		notice.Event = key
-		r.rememberEvent(event.Event{
-			Key:       key,
-			Type:      event.TypeActionCommand,
-			Timestamp: time.Now(),
-			Message:   model.Message{Role: model.RoleAssistant, Content: body},
-			Owner:     env.Target,
-		})
-	}
-	invocation := r.invocationOfTask(ctx, notice.TaskID)
-	if err := r.loop.Backflow(invocation, notice); err != nil {
-		_ = r.mailbox.Release(ctx, seat.Address, seat.Instance, seat.AcceptSeq)
-		return task.DeliveryPending, err
-	}
-	if err := r.mailbox.Consume(ctx, seat.Address, seat.Instance, seat.AcceptSeq); err != nil {
-		return task.DeliveryPending, err
-	}
-	return task.DeliveryAccepted, nil
-}
-
-// invocationOfTask reads the responsibility range one task was admitted under
-// from the durable admission material.
-func (r *Run) invocationOfTask(ctx context.Context, taskID event.TaskID) event.InvocationID {
-	if r == nil || r.durableCommit == nil {
-		return ""
-	}
-	records, err := r.durableCommit.Records(ctx, taskID)
-	if err != nil || len(records) == 0 {
-		return ""
-	}
-	return records[0].Spec.InvocationID
-}
-
 // deliveryPending reports whether the delivery account still owes one address.
 func (r *Run) deliveryPending(addr event.Address) bool {
 	if r == nil || r.deliveryConsumer == nil || !addr.IsComplete() {
@@ -976,16 +979,10 @@ func (q runReading) Sites(ctx context.Context) ([]query.SiteReading, error) {
 	addresses := q.run.trackedAddresses(ctx)
 	out := make([]query.SiteReading, 0, len(addresses))
 	for _, addr := range addresses {
-		if err := q.run.authority.GrantRead(ctx, q.run.inspector, addr); err != nil {
-			return nil, err
-		}
-		site, err := q.run.mailbox.Site(ctx, q.run.inspector, addr, q.run.instance)
-		if err != nil {
-			continue
-		}
 		invocation, decision, held := q.run.loop.InFlightModel(addr)
 		out = append(out, query.SiteReading{
-			Session:    *site,
+			Address:    addr,
+			Instance:   q.run.instance,
 			Invocation: invocation,
 			Decision:   decision,
 			Held:       held,
@@ -994,32 +991,20 @@ func (q runReading) Sites(ctx context.Context) ([]query.SiteReading, error) {
 	return out, nil
 }
 
-// Tasks reports every task the durable account ever admitted beside the
-// obligations its manager still holds and the notifications still owed.
-func (q runReading) Tasks(ctx context.Context) ([]query.TaskReading, error) {
-	if q.run == nil || q.run.durableCommit == nil {
+// Tasks reports every task held by the single-ledger task registry.
+func (q runReading) Tasks(_ context.Context) ([]query.TaskReading, error) {
+	if q.run == nil || q.run.taskRegistry == nil {
 		return nil, ErrHostClosed
 	}
-	ids, err := q.run.durableCommit.HistoryTaskIDs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]query.TaskReading, 0, len(ids))
-	for _, id := range ids {
-		spec, status, err := q.run.taskRegistry.Lookup(ctx, id)
-		if err != nil {
-			continue
-		}
-		obligations, err := q.run.taskManager.Obligations(ctx, id)
-		if err != nil {
-			continue
-		}
+	entries := q.run.taskRegistry.AllTasks()
+	out := make([]query.TaskReading, 0, len(entries))
+	for _, entry := range entries {
 		out = append(out, query.TaskReading{
-			TaskID:      id,
-			Spec:        spec,
-			Status:      status,
-			Obligations: obligations,
-			Outbox:      q.run.durableCommit.Outbox(id),
+			TaskID:      entry.TaskID,
+			Spec:        entry.Spec,
+			Status:      entry.Status,
+			Consumed:    entry.Consumed,
+			ResultEvent: entry.ResultEvent,
 		})
 	}
 	return out, nil

@@ -1,2 +1,0 @@
-structure	authority	invalidated_by	rebuilt_by	evidence_file
-session_scoped_approval_book	fenced_single_layer_fact_log#approvals	Apply	Restore	runtime/task/approval/approval.go

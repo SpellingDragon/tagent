@@ -64,6 +64,23 @@ func TestDeliveryFactOfIsOneFactForBothWriteFaces(t *testing.T) {
 			t.Fatalf("the delivery fact body = %q, want the task, the kind and the result text the notification carries", body)
 		}
 	})
+
+	t.Run("interrupted notification renders a distinct delivery fact", func(t *testing.T) {
+		interrupted := Notice{
+			TaskID: notice.TaskID, Round: notice.Round, Kind: NoticeInterrupted, Seq: 1,
+			Text: "process restarted",
+		}
+		if interrupted.FactType() != string(NoticeInterrupted) {
+			t.Fatalf("interrupted FactType = %q, want %q", interrupted.FactType(), NoticeInterrupted)
+		}
+		if DeliveryFactKey(interrupted) == DeliveryFactKey(notice) {
+			t.Fatalf("interrupted delivery key matched settled delivery key %q", DeliveryFactKey(notice))
+		}
+		fact := DeliveryFactOf(interrupted, addr, instance, "invocation-recovery")
+		if !containsAll(fact.Message.Content, string(interrupted.TaskID), "interrupted", "process restarted") {
+			t.Fatalf("interrupted delivery body = %q, want task id, interrupted kind and text", fact.Message.Content)
+		}
+	})
 }
 
 // sameDeliveryFact reports whether two renderings state one fact: the type, the

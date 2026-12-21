@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
@@ -201,30 +202,183 @@ type UnsettledObligation struct {
 	Reason string
 }
 
-// DelegationTasks is the task face the ledger settles its delegations through:
-// the admission of one delegated call, the transition that carries its
-// notifications beside the settle, the obligations that still owe a settle or
-// a delivery, and the flush that delivers one task's notifications.
+// DelegationTasks admits, settles, consumes, and queries delegated tasks on the
+// originating session's single fact ledger.
 //
-// The redline list (4 rules):
-// MUST report the obligation a fresh admission added, and keep it until real settlement.
-// MUST commit a transition beside its pending notifications before the settle is reported.
-// MUST NOT count a dedup or a refused admission as an obligation, nor withdraw one already booked.
-// MUST NOT treat an offered notification as delivered before the target accepts it.
+//   - A fresh admission persists TaskAdmitted on Session(spec.Source); duplicate dedup keys return the original receipt without writing another fact.
+//   - Settlement persists TaskSettled with a terminal status on Session(source) before in-memory state advances.
+//   - PendingReflow returns settled unconsumed tasks owned by source, including crash-recovery StatusInterrupted entries, until Consume persists TaskConsumed.
 type DelegationTasks interface {
-	// Admit admits one delegated call as a task. A repeated admission of the same
-	// dedup key reports the task of the first admission as a dedup and adds no
-	// obligation.
+	// Admit admits one delegated call under its Spec on Session(spec.Source).
 	Admit(ctx context.Context, spec task.Spec) (task.AdmissionReceipt, error)
-	// Advance moves one task to the next status and submits the change beside its
-	// pending notifications to the commit port first.
-	Advance(ctx context.Context, taskID event.TaskID, to task.Status, mutation task.MutationID, outbox []task.Envelope) (task.CommitResult, error)
-	// Obligations reports the obligations the task still owes, each classified
-	// by the wait it is in.
-	Obligations(ctx context.Context, taskID event.TaskID) (task.Obligations, error)
-	// Flush delivers the notifications of one task whose obligations are still
-	// open. Only an acceptance the target states explicitly clears one.
-	Flush(ctx context.Context, taskID event.TaskID) error
+	// Settle records a terminal status for taskID on Session(source).
+	Settle(ctx context.Context, source event.Address, taskID event.TaskID, status task.Status, resultText string, resultEvent event.EventID) error
+	// PendingReflow returns terminal tasks owned by source not yet consumed.
+	PendingReflow(source event.Address) []task.TaskEntry
+	// Consume marks a settled task as consumed on Session(source).
+	Consume(ctx context.Context, source event.Address, taskID event.TaskID, consumedEvent event.EventID) error
+	// UnsettledTasks returns admitted tasks not yet in a terminal status.
+	UnsettledTasks(source ...event.Address) []task.TaskEntry
+}
+
+// TaskFactCommitter appends one encoded task lifecycle fact to the originating
+// session's single fact ledger and returns the committed fact metadata.
+type TaskFactCommitter func(ctx context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error)
+
+// LedgerTasks implements DelegationTasks over a single-ledger MemoryRegistry,
+// an in-memory dedup table, and the originating session's fact committer.
+type LedgerTasks struct {
+	mu        sync.Mutex
+	seq       uint64
+	registry  *task.MemoryRegistry
+	admission *task.MemoryAdmission
+	commit    TaskFactCommitter
+}
+
+var _ DelegationTasks = (*LedgerTasks)(nil)
+
+// NewLedgerTasks constructs a single-ledger DelegationTasks adapter.
+func NewLedgerTasks(registry *task.MemoryRegistry, admission *task.MemoryAdmission, commit TaskFactCommitter) *LedgerTasks {
+	if admission == nil {
+		admission = task.NewMemoryAdmission()
+	}
+	return &LedgerTasks{
+		registry:  registry,
+		admission: admission,
+		commit:    commit,
+	}
+}
+
+// commitTaskFact appends one encoded task lifecycle fact and folds it into the
+// originating session's single-ledger registry.
+func (l *LedgerTasks) commitTaskFact(ctx context.Context, source event.Address, factID event.EventID, body []byte) error {
+	committed, err := l.commit(ctx, source, factID, task.TaskRecordFactType, body)
+	if err != nil {
+		return err
+	}
+	if committed.ID == "" {
+		committed.ID = factID
+	}
+	if committed.Type == "" {
+		committed.Type = task.TaskRecordFactType
+	}
+	if len(committed.Body) == 0 {
+		committed.Body = body
+	}
+	return l.registry.Apply(ctx, source, committed)
+}
+
+// Admit checks deduplication and concurrency limits, commits TaskAdmitted on
+// Session(spec.Source), and folds the committed record into the registry.
+func (l *LedgerTasks) Admit(ctx context.Context, spec task.Spec) (task.AdmissionReceipt, error) {
+	if l == nil || l.commit == nil || l.registry == nil {
+		return task.AdmissionReceipt{}, ErrDelegationCommitRefused
+	}
+	if !spec.Source.IsComplete() {
+		return task.AdmissionReceipt{}, task.ErrSpecMissing
+	}
+	if spec.DedupKey != "" {
+		if existing, ok := l.admission.Lookup(spec.DedupKey); ok {
+			return task.AdmissionReceipt{
+				CallID:   spec.CallID,
+				TaskID:   existing,
+				Accepted: true,
+				Kind:     task.AdmissionDedup,
+			}, nil
+		}
+	}
+	if err := l.registry.CheckConcurrencyLimit(spec.Source); err != nil {
+		return task.AdmissionReceipt{}, err
+	}
+	taskID := spec.TaskID
+	if taskID == "" {
+		l.mu.Lock()
+		l.seq++
+		seq := l.seq
+		l.mu.Unlock()
+		taskID = event.TaskID(fmt.Sprintf("task-%s-%s-%d", spec.Source.SessionID, spec.CallID, seq))
+	}
+	receipt := l.admission.AdmitKey(spec.DedupKey, spec.CallID, taskID)
+	if receipt.Kind != task.AdmissionFresh {
+		return receipt, nil
+	}
+	spec.TaskID = taskID
+	body, err := task.EncodeAdmittedFact(taskID, spec)
+	if err != nil {
+		l.admission.Forget(taskID)
+		return task.AdmissionReceipt{}, err
+	}
+	if err := l.commitTaskFact(ctx, spec.Source, event.EventID("task-admitted-"+string(taskID)), body); err != nil {
+		l.admission.Forget(taskID)
+		return task.AdmissionReceipt{}, err
+	}
+	return receipt, nil
+}
+
+// Settle commits TaskSettled with a terminal status on Session(source) and folds
+// it into the registry.
+func (l *LedgerTasks) Settle(ctx context.Context, source event.Address, taskID event.TaskID, status task.Status, resultText string, resultEvent event.EventID) error {
+	if l == nil || l.commit == nil || l.registry == nil {
+		return ErrDelegationCommitRefused
+	}
+	if !status.IsTerminal() {
+		return fmt.Errorf("%w: %v", ErrDelegationNotTerminal, status)
+	}
+	if entry, ok := l.registry.Get(taskID); ok {
+		if !source.IsComplete() {
+			source = entry.Spec.Source
+		}
+		if entry.Status.IsTerminal() {
+			return nil
+		}
+	}
+	if !source.IsComplete() {
+		return task.ErrTaskNotFound
+	}
+	body, err := task.EncodeSettledFact(taskID, status, resultText, resultEvent)
+	if err != nil {
+		return err
+	}
+	return l.commitTaskFact(ctx, source, event.EventID("task-settled-"+string(taskID)), body)
+}
+
+// PendingReflow returns terminal tasks owned by source that have not yet been consumed.
+func (l *LedgerTasks) PendingReflow(source event.Address) []task.TaskEntry {
+	if l == nil || l.registry == nil {
+		return nil
+	}
+	return l.registry.PendingReflow(source)
+}
+
+// Consume commits TaskConsumed on Session(source) and folds it into the registry.
+func (l *LedgerTasks) Consume(ctx context.Context, source event.Address, taskID event.TaskID, consumedEvent event.EventID) error {
+	if l == nil || l.commit == nil || l.registry == nil {
+		return ErrDelegationCommitRefused
+	}
+	if entry, ok := l.registry.Get(taskID); ok {
+		if !source.IsComplete() {
+			source = entry.Spec.Source
+		}
+		if entry.Consumed {
+			return nil
+		}
+	}
+	if !source.IsComplete() {
+		return task.ErrTaskNotFound
+	}
+	body, err := task.EncodeConsumedFact(taskID, consumedEvent)
+	if err != nil {
+		return err
+	}
+	return l.commitTaskFact(ctx, source, event.EventID("task-consumed-"+string(taskID)), body)
+}
+
+// UnsettledTasks returns admitted tasks whose status is not terminal.
+func (l *LedgerTasks) UnsettledTasks(source ...event.Address) []task.TaskEntry {
+	if l == nil || l.registry == nil {
+		return nil
+	}
+	return l.registry.UnsettledTasks(source...)
 }
 
 // ErrDelegationIdentityMissing, ErrDelegationAddressIncomplete,
@@ -278,41 +432,29 @@ func identityOf(notice task.Notice) noticeIdentity {
 	return noticeIdentity{task: notice.TaskID, round: notice.Round, kind: notice.Kind, seq: notice.Seq}
 }
 
-// delegationEntry is the ledger entry of one admitted delegation: the record
-// the caller reads, the pin that keeps the initiating generation held for the
-// whole delegated turn, the notification identities already recorded, and the
-// terminal waiting for the task's obligations to clear before it is reported.
+// delegationEntry holds the call association and local notification log of one
+// admitted delegation while the single task ledger owns its lifecycle state.
 type delegationEntry struct {
 	record   Delegation
 	round    int64
 	seen     map[noticeIdentity]bool
-	pending  task.Status
-	booked   bool
 	admitted time.Time
 }
 
-// Delegator is one agent's sub-agent delegation ledger. It owns the call
-// association, the progress and the terminal bookkeeping of every delegated
-// call; the delegated turn itself runs on the borrowing face it hands out.
-//
-// The ledger never holds its own lock while it calls the task face or the
-// state owner, and the Observe entry touches neither: a delivery runs while the
-// manager holds its registry, so an observation may only record the fact.
+// Delegator is one agent's sub-agent delegation ledger. It binds call
+// associations to the single-ledger DelegationTasks port and forwards delegated
+// turns to its resident Loop.
 type Delegator struct {
 	mu       sync.Mutex
 	tasks    DelegationTasks
 	bindings *state.Bindings
 	instance event.InstanceID
 	entries  map[event.TaskID]*delegationEntry
-	open     int
-	// resident is the loop whose instances run the delegated turns this ledger
-	// admits. A ledger beside no resident loop admits and settles calls exactly
-	// as it does, and refuses a round it is asked to run by name.
 	resident *Loop
 }
 
-// NewDelegator returns an empty delegation ledger over the task face and the
-// state owner's borrowing face, scoped to one runtime instance.
+// NewDelegator returns an empty delegation ledger over the single-ledger task
+// face and the state owner's borrowing face, scoped to one runtime instance.
 func NewDelegator(tasks DelegationTasks, bindings *state.Bindings, instance event.InstanceID) *Delegator {
 	return &Delegator{
 		tasks:    tasks,
@@ -322,20 +464,19 @@ func NewDelegator(tasks DelegationTasks, bindings *state.Bindings, instance even
 	}
 }
 
-// Delegate admits one delegated call as a task and returns its admission
-// receipt. The call identity and the application-selected target are required;
-// the ledger neither invents a session nor accepts an incomplete target. The
-// execution site the call runs in and the responsibility scope it reports back
-// to are two places, so a call running in a site of its own still returns its
-// notifications to the invocation that issued it.
+// PendingReflow returns settled unconsumed tasks owned by source.
+func (d *Delegator) PendingReflow(source event.Address) []task.TaskEntry {
+	if d == nil || d.tasks == nil {
+		return nil
+	}
+	return d.tasks.PendingReflow(source)
+}
+
+// Delegate admits one delegated call as a task on Session(issuer) and returns
+// its admission receipt.
 //
-// The delivery reconciliation barrier of the call is booked before the call is
-// spawned, and the initiating generation is pinned beside it: a fresh admission
-// keeps both until its terminal lands, while a dedup or a refused admission
-// withdraws only this admission's booking and pin — the obligations that already
-// exist are untouched.
-// - The pin binds the application-selected target at the generation the initiating reference names, taken before the spawn: a publication landing mid-call never retargets the turn.
-// - A dedup added no obligation: only this admission's pre-registration is withdrawn, and the obligations of the first admission stay untouched.
+//   - A repeated admission of the same dedup key returns the original receipt without recording a duplicate task.
+//   - A refused or failed admission leaves no local entry behind.
 func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.AdmissionReceipt, error) {
 	if req.InvocationID == "" || req.DecisionID == "" || req.CallID == "" {
 		delegateDebug("tagent: delegation refused result=unnamed call=%q agent=%q", req.CallID, req.Sites.Target.AgentID)
@@ -353,9 +494,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		delegateDebug("tagent: delegation refused result=issuer call=%s agent=%s", req.CallID, issuer.AgentID)
 		return task.AdmissionReceipt{}, ErrDelegationIssuerIncomplete
 	}
-	d.mu.Lock()
-	d.open++
-	d.mu.Unlock()
 
 	receipt, err := d.tasks.Admit(ctx, task.Spec{
 		CallID: req.CallID,
@@ -374,7 +512,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		Execution:     executionSerialization,
 	})
 	if err != nil || !receipt.Accepted {
-		d.withdrawBooking()
 		if err != nil {
 			delegateDebug("tagent: delegation refused result=admission call=%s agent=%s err=%v", req.CallID, issuer.AgentID, err)
 			return receipt, err
@@ -383,7 +520,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		return receipt, ErrDelegationAdmissionRefused
 	}
 	if receipt.Kind != task.AdmissionFresh {
-		d.withdrawBooking()
 		delegateDebug("tagent: delegation admitted result=dedup task=%s agent=%s call=%s", receipt.TaskID, issuer.AgentID, req.CallID)
 		return receipt, nil
 	}
@@ -397,7 +533,6 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		record:   record,
 		round:    1,
 		seen:     map[noticeIdentity]bool{},
-		booked:   true,
 		admitted: time.Now(),
 	}
 	d.mu.Unlock()
@@ -487,13 +622,8 @@ func (d *Delegator) bindingLookup(site event.Address) (state.AgentBinding, event
 	return state.AgentBinding{}, "", false
 }
 
-// Observe records one notification of an admitted delegation into the progress
-// of the call it belongs to. A repeated delivery under the same stable identity
-// records no second fact, and a terminal notification waits for the task's
-// obligations to clear before it is reported.
-//
-// Observe touches no face but this ledger's own state: it may run while the
-// manager holds its registry during a delivery.
+// Observe records one notification of an admitted delegation into the local
+// progress log. A repeated delivery under the same identity records no second entry.
 func (d *Delegator) Observe(_ context.Context, notice task.Notice) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -509,17 +639,19 @@ func (d *Delegator) Observe(_ context.Context, notice task.Notice) error {
 	entry.record.Progress = append(entry.record.Progress, notice)
 	switch notice.Kind {
 	case task.NoticeSettled:
-		d.pendLocked(entry, task.StatusSettled)
+		entry.record.Status = task.StatusSettled
 	case task.NoticeFailed:
-		d.pendLocked(entry, task.StatusFailed)
+		entry.record.Status = task.StatusFailed
 	case task.NoticeCancelled:
-		d.pendLocked(entry, task.StatusCancelled)
+		entry.record.Status = task.StatusCancelled
+	case task.NoticeInterrupted:
+		entry.record.Status = task.StatusInterrupted
 	case task.NoticeProgress:
-		if entry.pending == task.StatusUnknown {
+		if !entry.record.Status.IsTerminal() {
 			entry.record.Status = task.StatusRunning
 		}
 	case task.NoticeAccepted:
-		if entry.pending == task.StatusUnknown {
+		if !entry.record.Status.IsTerminal() {
 			entry.record.Status = task.StatusAccepted
 		}
 	}
@@ -564,9 +696,8 @@ func settleNoticeTextOf(text string) string {
 	return text[:cut] + "\n[truncated: the result body exceeds the notification bound]"
 }
 
-// complete is the shared body of Complete and CompleteWithResult: the terminal
-// status decides the notification kind, and the text is carried under the
-// notification identity exactly as the status and the fact reference are.
+// complete commits the terminal TaskSettled fact on Session(issuer) before
+// updating local bookkeeping and emitting the settled INFO line.
 func (d *Delegator) complete(ctx context.Context, taskID event.TaskID, status task.Status, fact event.EventID, text string) (task.Notice, error) {
 	var kind task.NoticeKind
 	switch status {
@@ -576,6 +707,8 @@ func (d *Delegator) complete(ctx context.Context, taskID event.TaskID, status ta
 		kind = task.NoticeFailed
 	case task.StatusCancelled:
 		kind = task.NoticeCancelled
+	case task.StatusInterrupted:
+		kind = task.NoticeInterrupted
 	default:
 		delegateDebug("tagent: delegation refused result=status task=%s status=%s", taskID, delegationStatusName(status))
 		return task.Notice{}, fmt.Errorf("%w: %v", ErrDelegationNotTerminal, status)
@@ -587,197 +720,81 @@ func (d *Delegator) complete(ctx context.Context, taskID event.TaskID, status ta
 		delegateDebug("tagent: delegation refused result=unknown task=%s", taskID)
 		return task.Notice{}, fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
 	}
-	if entry.pending != task.StatusUnknown || isTerminalStatus(entry.record.Status) {
+	if isTerminalStatus(entry.record.Status) {
 		standing := entry.record.Status
 		d.mu.Unlock()
 		delegateDebug("tagent: delegation refused result=terminal task=%s status=%s", taskID, delegationStatusName(standing))
 		return task.Notice{}, fmt.Errorf("%w: %s", ErrDelegationTerminal, taskID)
 	}
-	notice := task.Notice{TaskID: taskID, Round: entry.round, Kind: kind, Seq: 0, Event: fact, Text: settleNoticeTextOf(text)}
-	envelope := task.Envelope{
-		Notice:         notice,
-		Target:         entry.record.Sites.Issuer,
-		Source:         entry.record.Sites.Issuer,
-		TargetInstance: d.instance,
-	}
-	mutation := task.MutationID(fmt.Sprintf("settle:%s:%d", taskID, entry.round))
+	issuer := entry.record.Sites.Issuer
+	bounded := settleNoticeTextOf(text)
+	notice := task.Notice{TaskID: taskID, Round: entry.round, Kind: kind, Seq: 0, Event: fact, Text: bounded}
 	d.mu.Unlock()
 
-	result, err := d.tasks.Advance(ctx, taskID, status, mutation, []task.Envelope{envelope})
-	if err != nil {
-		delegateDebug("tagent: delegation refused result=advance task=%s err=%v", taskID, err)
+	if err := d.tasks.Settle(ctx, issuer, taskID, status, bounded, fact); err != nil {
+		delegateDebug("tagent: delegation refused result=settle task=%s err=%v", taskID, err)
 		return task.Notice{}, err
-	}
-	if result != task.CommitCommitted {
-		delegateDebug("tagent: delegation refused result=commit task=%s outcome=%v", taskID, result)
-		return task.Notice{}, fmt.Errorf("%w: %v", ErrDelegationCommitRefused, result)
 	}
 	d.mu.Lock()
 	if !entry.seen[identityOf(notice)] {
 		entry.seen[identityOf(notice)] = true
 		entry.record.Progress = append(entry.record.Progress, notice)
 	}
-	d.pendLocked(entry, status)
+	entry.record.Status = status
+	agentID := entry.record.Sites.Issuer.AgentID
+	elapsed := time.Since(entry.admitted)
 	d.mu.Unlock()
 
-	if err := d.tasks.Flush(ctx, taskID); err != nil {
-		delegateDebug("tagent: delegation settle withheld task=%s err=%v", taskID, err)
-		return notice, err
-	}
-	if err := d.land(ctx, taskID); err != nil {
-		return notice, err
-	}
-	if !d.terminalReported(taskID) {
-		delegateDebug("tagent: delegation settle withheld task=%s status=%s", taskID, delegationStatusName(status))
-	}
+	delegateInfo("tagent: delegation settled task=%s agent=%s status=%s elapsed=%s",
+		taskID, agentID, delegationStatusName(status), elapsed.Round(time.Microsecond))
 	return notice, nil
 }
 
-// terminalReported reports whether the record of one delegation already stands
-// at a terminal status, so a settle that landed is told apart from one the open
-// obligations still withhold.
-func (d *Delegator) terminalReported(taskID event.TaskID) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[taskID]
-	return ok && isTerminalStatus(entry.record.Status)
-}
-
-// Reconcile attempts the landing of one delegation again and reports the status
-// the record stands at afterwards: the entry an earlier settle left pending
-// lands here once every obligation has cleared.
+// Reconcile synchronizes one delegation entry from the single task ledger and
+// returns its current status.
 func (d *Delegator) Reconcile(ctx context.Context, taskID event.TaskID) (task.Status, error) {
-	if err := d.land(ctx, taskID); err != nil {
+	if err := ctx.Err(); err != nil {
 		return task.StatusUnknown, err
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[taskID]
-	if !ok {
-		return task.StatusUnknown, fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
-	}
-	return entry.record.Status, nil
-}
-
-// land reports the pending terminal of one delegation once its obligations are
-// cleared. While any obligation is still open the terminal stays withheld and
-// the record stands where it was; when none is left, the terminal is recorded,
-// the delivery reconciliation barrier is closed and the initiating generation
-// is released. The terminal that lands here is the one line the delegation face
-// writes at INFO, from the settle of the caller and from a later reconcile
-// alike: it carries the task, the agent that issued the call and the elapsed
-// life of the call.
-func (d *Delegator) land(ctx context.Context, taskID event.TaskID) error {
 	d.mu.Lock()
 	entry, ok := d.entries[taskID]
 	if !ok {
 		d.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
+		return task.StatusUnknown, fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
 	}
-	pending := entry.pending
+	issuer := entry.record.Sites.Issuer
+	status := entry.record.Status
 	d.mu.Unlock()
-	if pending == task.StatusUnknown {
-		return nil
-	}
-	open, err := d.tasks.Obligations(ctx, taskID)
-	if err != nil {
-		return err
-	}
-	if open.Count > 0 {
-		return nil
-	}
-	d.mu.Lock()
-	landed := task.StatusUnknown
-	if entry.pending != task.StatusUnknown {
-		entry.record.Status = entry.pending
-		landed = entry.pending
-		entry.pending = task.StatusUnknown
-		if entry.booked {
-			entry.booked = false
-			d.withdrawBookingLocked()
+	if !status.IsTerminal() && d.tasks != nil {
+		for _, pending := range d.tasks.PendingReflow(issuer) {
+			if pending.TaskID == taskID {
+				d.mu.Lock()
+				entry.record.Status = pending.Status
+				status = pending.Status
+				d.mu.Unlock()
+				break
+			}
 		}
 	}
-	agentID := entry.record.Sites.Issuer.AgentID
-	elapsed := time.Since(entry.admitted)
-	d.mu.Unlock()
-	if landed != task.StatusUnknown {
-		delegateInfo("tagent: delegation settled task=%s agent=%s status=%s elapsed=%s",
-			taskID, agentID, delegationStatusName(landed), elapsed.Round(time.Microsecond))
-	}
-	_ = ctx
-	return nil
+	return status, nil
 }
 
-// OwnerOf reports the invocation that issued the delegation a task was admitted
-// as, so a notification of a multi-level task always finds the owner that
-// issued its call and never a neighbour.
-func (d *Delegator) OwnerOf(taskID event.TaskID) (event.InvocationID, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[taskID]
-	if !ok {
-		return "", false
-	}
-	return entry.record.InvocationID, true
-}
-
-// Pending reports how many admitted delegations this ledger still books: each
-// fresh admission books one before the spawn and keeps it until its terminal
-// lands, while a dedup or a refused admission books none.
+// Pending reports the number of unsettled admitted tasks on the single task ledger.
 func (d *Delegator) Pending() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.open
-}
-
-// pendLocked marks the terminal one notification carries as waiting for the
-// task's obligations to clear; the record never moves to a terminal before that.
-func (d *Delegator) pendLocked(entry *delegationEntry, status task.Status) {
-	if entry.pending == task.StatusUnknown && !isTerminalStatus(entry.record.Status) {
-		entry.pending = status
+	if d == nil || d.tasks == nil {
+		return 0
 	}
-}
-
-// withdrawBooking withdraws one admission's pre-registration from the delivery
-// reconciliation barrier count.
-func (d *Delegator) withdrawBooking() {
-	d.mu.Lock()
-	d.withdrawBookingLocked()
-	d.mu.Unlock()
-}
-
-// withdrawBookingLocked withdraws one admission's pre-registration while the
-// ledger lock is already held.
-func (d *Delegator) withdrawBookingLocked() {
-	if d.open > 0 {
-		d.open--
-	}
+	return len(d.tasks.UnsettledTasks())
 }
 
 // isTerminalStatus reports whether one status is a terminal outcome.
 func isTerminalStatus(status task.Status) bool {
-	return status == task.StatusSettled || status == task.StatusFailed || status == task.StatusCancelled
+	return status.IsTerminal()
 }
 
-// delegationStatusName renders one task status as the name an observation line
-// carries, so a line names the phase it reports instead of an ordinal.
+// delegationStatusName renders one task status as its canonical lowercase name.
 func delegationStatusName(status task.Status) string {
-	switch status {
-	case task.StatusAccepted:
-		return "accepted"
-	case task.StatusRunning:
-		return "running"
-	case task.StatusSettled:
-		return "settled"
-	case task.StatusFailed:
-		return "failed"
-	case task.StatusCancelled:
-		return "cancelled"
-	case task.StatusAwaitingApproval:
-		return "awaiting_approval"
-	default:
-		return "unknown"
-	}
+	return status.String()
 }
 
 // delegateDebug renders one line of the delegation face at DEBUG.

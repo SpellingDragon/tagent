@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
@@ -37,16 +38,57 @@ var ErrInvalidBundle = errors.New("plugin: invalid bundle")
 // ErrDuplicateBundle reports two bundles carrying one name.
 var ErrDuplicateBundle = errors.New("plugin: bundle declared twice")
 
+// ErrScopeUnauthorized reports a fact read or wake request whose target scope
+// lies outside the agent's static authorization boundary.
+var ErrScopeUnauthorized = errors.New("plugin: target scope outside static authorization")
+
 // DiagnosticsFunc answers a read-only diagnostic reading for one mounted module.
 type DiagnosticsFunc func(ctx context.Context) (any, error)
 
-// ModuleEnv is the small set of base dependencies the composition root hands
-// every module at startup: the agent the module is mounted for and the working
-// and prompt directories of that agent.
+// FactFilter narrows a read-only fact scan within one authorized session address.
+type FactFilter struct {
+	Types       []string
+	Since       time.Time
+	Until       time.Time
+	Offset      int
+	Limit       int
+	HeadersOnly bool
+}
+
+// ScopedFactReader grants read-only access to facts within the static
+// authorization boundary (self + memory.read_namespaces) of one mounted agent.
+type ScopedFactReader interface {
+	ListSessions(ctx context.Context, agentID event.AgentID) ([]event.Address, error)
+	Get(ctx context.Context, session event.Address, id event.EventID) (CommittedFact, bool, error)
+	Scan(ctx context.Context, session event.Address, filter FactFilter) ([]CommittedFact, error)
+}
+
+// WakeInput carries one governed wake request routed through the target agent's full Loop.
+type WakeInput struct {
+	Target        event.Address
+	Prompt        string
+	TriggerSource string
+	Meta          map[string]string
+}
+
+// ScopedWaker waits for host readiness and wakes an authorized session
+// (self + deliver_to) through the full governed agent Loop.
+type ScopedWaker interface {
+	WaitReady(ctx context.Context) error
+	Wake(ctx context.Context, req WakeInput) error
+}
+
+// ModuleEnv is the set of base dependencies and statically scoped capability
+// handles the composition root hands every module at startup: the agent the
+// module is mounted for, its working and prompt directories, its context window
+// size, and its read-only fact reader and governed waker.
 type ModuleEnv struct {
-	AgentID   event.AgentID
-	WorkDir   string
-	PromptDir string
+	AgentID       event.AgentID
+	WorkDir       string
+	PromptDir     string
+	ContextWindow int
+	Facts         ScopedFactReader
+	Waker         ScopedWaker
 }
 
 // Bundle is the capability set one module Build answers: the hooks of the three

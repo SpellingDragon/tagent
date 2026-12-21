@@ -2,17 +2,19 @@ package subagent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-// TestExplicitParamsAssembly pins inheritance: an undeclared field takes the parent's and a declared one overrides it.
-// - description, model, instruction and name lists are inherited when undeclared
-// - a declared field overrides the parent's field of the same name
-// - an explicitly empty list clears the parent's list instead of inheriting it
-// - a prompt file is read into the instruction and an unreadable one is refused by name
-// - both sources, no source and a missing name are refused by name
+// TestExplicitParamsAssembly pins inheritance, literal prompt handling, tool narrowing, and static graph cycle checks.
+//   - description, model, instruction and name lists are inherited when undeclared
+//   - a declared subset overrides the parent's field of the same name
+//   - an explicitly empty list clears the parent's list instead of inheriting it
+//   - a path-shaped prompt is kept verbatim as literal text without reading disk
+//   - tools outside the parent allowlist are refused with ErrToolEscalation
+//   - missing source and missing name are refused by name
 func TestExplicitParamsAssembly(t *testing.T) {
 	ctx := context.Background()
 
@@ -32,7 +34,7 @@ func TestExplicitParamsAssembly(t *testing.T) {
 			t.Fatalf("instruction = %q, want the parent instruction", got.Instruction)
 		}
 		requireNames(t, "skills", got.Skills, []string{"p-skill"})
-		requireNames(t, "tools", got.Tools, []string{"p-tool"})
+		requireNames(t, "tools", got.Tools, []string{"p-tool", "c-tool"})
 		requireNames(t, "mcp", got.MCP, []string{"p-mcp"})
 		got.Skills[0] = "changed"
 		if parent.Skills[0] != "p-skill" {
@@ -40,7 +42,7 @@ func TestExplicitParamsAssembly(t *testing.T) {
 		}
 	})
 
-	t.Run("declared fields override the parent", func(t *testing.T) {
+	t.Run("declared fields override the parent within allowlist", func(t *testing.T) {
 		src := Source{Explicit: &Definition{
 			Name:        "child",
 			Description: "child description",
@@ -77,35 +79,28 @@ func TestExplicitParamsAssembly(t *testing.T) {
 		requireNames(t, "mcp", got.MCP, []string{"p-mcp"})
 	})
 
-	t.Run("a prompt file is read into the instruction", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "prompt.md")
-		if err := os.WriteFile(path, []byte("Review the change.\n"), 0o600); err != nil {
-			t.Fatalf("write prompt file = %v, want a readable file", err)
+	t.Run("path-shaped prompts stay literal text without reading disk", func(t *testing.T) {
+		secretPath := filepath.Join(t.TempDir(), "secret.md")
+		if err := os.WriteFile(secretPath, []byte("TOP_SECRET_DISK_CONTENT"), 0o600); err != nil {
+			t.Fatalf("write secret file = %v", err)
 		}
-		got, err := Assemble(ctx, nil, Source{Explicit: &Definition{Name: "child", Prompt: path}})
-		if err != nil {
-			t.Fatalf("assemble = %v, want the prompt file text", err)
-		}
-		if got.Instruction != "Review the change." {
-			t.Fatalf("instruction = %q, want the prompt file text", got.Instruction)
-		}
-	})
-
-	t.Run("an unreadable prompt file is refused", func(t *testing.T) {
-		src := Source{Explicit: &Definition{Name: "child", Prompt: filepath.Join(t.TempDir(), "missing.md")}}
-		got, err := Assemble(ctx, parentAssembly(), src)
-		requireRefusal(t, err, ErrFileUnreadable)
-		if got != nil {
-			t.Fatalf("assembly = %+v, want none from a refused prompt", got)
+		for _, prompt := range []string{"./secret.md", "../etc/passwd", "/etc/hosts", secretPath} {
+			got, err := Assemble(ctx, nil, Source{Explicit: &Definition{Name: "child", Prompt: prompt}})
+			if err != nil {
+				t.Fatalf("assemble literal prompt %q = %v", prompt, err)
+			}
+			if got.Instruction != prompt {
+				t.Fatalf("instruction = %q, want literal %q without disk read", got.Instruction, prompt)
+			}
 		}
 	})
 
-	t.Run("both sources are refused", func(t *testing.T) {
-		src := Source{AgentsFile: "reviewer.md", Explicit: &Definition{Name: "child"}}
+	t.Run("tools outside parent allowlist are refused", func(t *testing.T) {
+		src := Source{Explicit: &Definition{Name: "child", Tools: []string{"p-tool", "escalated-tool"}}}
 		got, err := Assemble(ctx, parentAssembly(), src)
-		requireRefusal(t, err, ErrSourceConflict)
+		requireRefusal(t, err, ErrToolEscalation)
 		if got != nil {
-			t.Fatalf("assembly = %+v, want none from two sources", got)
+			t.Fatalf("assembly = %+v, want none from escalated tools", got)
 		}
 	})
 
@@ -126,6 +121,25 @@ func TestExplicitParamsAssembly(t *testing.T) {
 	})
 }
 
+// TestValidateDelegationGraph detects self-loops and multi-hop cycles deterministically.
+func TestValidateDelegationGraph(t *testing.T) {
+	if err := ValidateDelegationGraph(map[string][]string{
+		"a": {"b", "c"},
+		"b": {"d"},
+		"c": {"d"},
+	}); err != nil {
+		t.Fatalf("acyclic graph rejected: %v", err)
+	}
+	requireRefusal(t, ValidateDelegationGraph(map[string][]string{
+		"a": {"a"},
+	}), ErrDelegationCycle)
+	requireRefusal(t, ValidateDelegationGraph(map[string][]string{
+		"a": {"b"},
+		"b": {"c"},
+		"c": {"a"},
+	}), ErrDelegationCycle)
+}
+
 // parentAssembly returns the parent every inheritance case resolves against.
 func parentAssembly() *Assembly {
 	return &Assembly{
@@ -134,9 +148,30 @@ func parentAssembly() *Assembly {
 			Description: "parent description",
 			Model:       "parent-model",
 			Skills:      []string{"p-skill"},
-			Tools:       []string{"p-tool"},
+			Tools:       []string{"p-tool", "c-tool"},
 			MCP:         []string{"p-mcp"},
 		},
 		Instruction: "parent instruction",
+	}
+}
+
+// requireRefusal fails unless err unwraps to want.
+func requireRefusal(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatalf("refusal = %v, want %v", err, want)
+	}
+}
+
+// requireNames fails unless got holds exactly the names want lists in order.
+func requireNames(t *testing.T, field string, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s = %v, want %v", field, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s = %v, want %v", field, got, want)
+		}
 	}
 }

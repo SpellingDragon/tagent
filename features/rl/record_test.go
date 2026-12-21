@@ -1,221 +1,179 @@
 package rl
 
 import (
+	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
-	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// TestSampleIdentityAnnex pins that one annex line carries the attempt id and bench task id together, so one sample aggregates under that pair.
-// - the annex line is the versioned RecordKindAnnex line, read back through Annex
-// - both identities are written on every annex line, not just the first
-// - two annex lines of one sample stay two lines after the seal (append-only)
-// - the sealed manifest and loss ledger account the annex lines like every other record kind
-func TestSampleIdentityAnnex(t *testing.T) {
-	sink, dir := annexTestSink(t, SinkConfig{})
+// TestFileSinkAppendIdempotentCloseAndBounds verifies FileSink appends cleanly without locks or seals, enforces size bounds and closes idempotently.
+// - negative record bounds and empty paths are rejected at construction
+// - pre-existing directory contents and dirty lines do not block opening or appending
+// - concurrent Emit calls produce complete parseable JSONL lines with no extra metadata files
+// - oversized records and writes after idempotent Close return ErrCaptureRefused
+func TestFileSinkAppendIdempotentCloseAndBounds(t *testing.T) {
 	ctx := context.Background()
-	acceptance := AnnexRecord{
-		AttemptID:   event.AttemptID("attempt:sample-1"),
-		TaskID:      "bench:qa-1",
-		Verdict:     "pass",
-		RuleVersion: "acceptance/v1",
-		Artifacts:   []string{"artifact:bench:qa-1/answer.txt"},
+	if _, err := NewFileSink(filepath.Join(t.TempDir(), SinkRecordsFile), -1); !errors.Is(err, ErrNegativeBound) {
+		t.Fatalf("negative bound err = %v, want ErrNegativeBound", err)
 	}
-	incomplete := AnnexRecord{
-		AttemptID:   acceptance.AttemptID,
-		TaskID:      acceptance.TaskID,
-		Verdict:     "incomplete",
-		RuleVersion: "gate/v1",
-	}
-	if err := sink.RecordAnnex(ctx, acceptance); err != nil {
-		t.Fatalf("record the acceptance annex: %v", err)
-	}
-	if err := sink.RecordAnnex(ctx, incomplete); err != nil {
-		t.Fatalf("append the incomplete verdict: %v", err)
-	}
-	manifest, err := sink.Seal(ctx)
-	if err != nil {
-		t.Fatalf("seal the capture: %v", err)
-	}
-	if !manifest.Sealed || manifest.Partial || manifest.Records != 2 || manifest.Dropped != 0 {
-		t.Fatalf("manifest = %+v, want two accounted annex records and no loss", manifest)
-	}
-	if ledger := sink.Ledger(); ledger.Admitted != 2 || ledger.Written != 2 || ledger.Dropped() != 0 {
-		t.Fatalf("ledger = %+v, want two admitted and written annex records", ledger)
-	}
-	records := readAnnexRecords(t, dir)
-	if len(records) != 2 {
-		t.Fatalf("annex records = %d, want the two appended lines kept", len(records))
-	}
-	bySample := map[string][]AnnexRecord{}
-	for i, record := range records {
-		if record.AttemptID != acceptance.AttemptID {
-			t.Fatalf("annex[%d].AttemptID = %q, want %q", i, record.AttemptID, acceptance.AttemptID)
-		}
-		if record.TaskID != acceptance.TaskID {
-			t.Fatalf("annex[%d].TaskID = %q, want the bench task id %q", i, record.TaskID, acceptance.TaskID)
-		}
-		key := string(record.AttemptID) + "|" + record.TaskID
-		bySample[key] = append(bySample[key], record)
-	}
-	grouped := bySample[string(acceptance.AttemptID)+"|"+acceptance.TaskID]
-	if len(grouped) != 2 {
-		t.Fatalf("one sample identity aggregates %d annex records, want 2", len(grouped))
-	}
-	if grouped[0].Verdict != "pass" || grouped[1].Verdict != "incomplete" {
-		t.Fatalf("verdicts = %q, %q, want the appended verdict beside the preserved acceptance verdict", grouped[0].Verdict, grouped[1].Verdict)
-	}
-}
-
-// TestAcceptanceVerdictInAnnex pins the annex write path for a verdict and the loss account of a refused annex.
-// - the verdict, rule version and artifact references survive into the stored line
-// - both sample identities are written on the line
-// - a refused annex is counted in the ledger and the sealed manifest
-func TestAcceptanceVerdictInAnnex(t *testing.T) {
-	ctx := context.Background()
-	sink, dir := annexTestSink(t, SinkConfig{})
-	record := AnnexRecord{
-		AttemptID:   event.AttemptID("attempt:sample-verdict"),
-		TaskID:      "bench:file-2",
-		Verdict:     "fail",
-		RuleVersion: "acceptance/v1",
-		Artifacts:   []string{"artifact:bench:file-2/report.md", "artifact:bench:file-2/stdout.txt"},
-	}
-	if err := sink.RecordAnnex(ctx, record); err != nil {
-		t.Fatalf("record the acceptance verdict: %v", err)
-	}
-	manifest, err := sink.Seal(ctx)
-	if err != nil {
-		t.Fatalf("seal the capture: %v", err)
-	}
-	if manifest.Records != 1 || manifest.Dropped != 0 {
-		t.Fatalf("manifest = %+v, want the annex counted as one written record", manifest)
-	}
-	records := readAnnexRecords(t, dir)
-	if len(records) != 1 {
-		t.Fatalf("annex records = %d, want 1", len(records))
-	}
-	got := records[0]
-	if got.Verdict != record.Verdict || got.RuleVersion != record.RuleVersion {
-		t.Fatalf("annex verdict = (%q, %q), want (%q, %q)", got.Verdict, got.RuleVersion, record.Verdict, record.RuleVersion)
-	}
-	if !reflect.DeepEqual(got.Artifacts, record.Artifacts) {
-		t.Fatalf("annex artifacts = %v, want %v", got.Artifacts, record.Artifacts)
-	}
-	if got.AttemptID != record.AttemptID || got.TaskID != record.TaskID {
-		t.Fatalf("annex identity = (%q, %q), want (%q, %q)", got.AttemptID, got.TaskID, record.AttemptID, record.TaskID)
+	if _, err := NewFileSink("   ", 0); !errors.Is(err, ErrModuleParams) {
+		t.Fatalf("empty path err = %v, want ErrModuleParams", err)
 	}
 
-	refused, _ := annexTestSink(t, SinkConfig{MaxRecordBytes: 8})
-	if err := refused.RecordAnnex(ctx, record); !errors.Is(err, ErrCaptureRefused) {
-		t.Fatalf("annex above the per-record bound = %v, want ErrCaptureRefused", err)
-	}
-	if ledger := refused.Ledger(); ledger.DroppedRecordSize != 1 || ledger.Dropped() != 1 {
-		t.Fatalf("refused annex ledger = %+v, want one loss under the per-record bound", ledger)
-	}
-	refusedManifest, err := refused.Seal(ctx)
-	if err != nil {
-		t.Fatalf("seal the refusing capture: %v", err)
-	}
-	if refusedManifest.Dropped != 1 || !refusedManifest.Partial {
-		t.Fatalf("refused annex manifest = %+v, want the refused annex counted in the seal", refusedManifest)
-	}
-}
-
-// TestAnnexRoundtrip pins the annex payload through MarshalLine and ParseLine, including the unexported field on the line.
-// - the stored line keeps the payload in the unexported annex field, read through Annex()
-// - the parsed annex matches the record's verdict, rule version and artifact references
-func TestAnnexRoundtrip(t *testing.T) {
-	record := AnnexRecord{
-		AttemptID:   event.AttemptID("attempt:roundtrip"),
-		TaskID:      "bench:exec-3",
-		Verdict:     "pass",
-		RuleVersion: "acceptance/v1",
-		Artifacts:   []string{"artifact:bench:exec-3/exit-code", "artifact:bench:exec-3/stderr.txt"},
-	}
-	line := NewAnnexLine(record)
-	if line.Kind != RecordKindAnnex || line.Annex() == nil {
-		t.Fatalf("built annex line = (%q, %v), want kind %q with an annex payload", line.Kind, line.Annex(), RecordKindAnnex)
-	}
-	data, err := MarshalLine(line)
-	if err != nil {
-		t.Fatalf("marshal the annex line: %v", err)
-	}
-	if !strings.Contains(string(data), `"annex"`) {
-		t.Fatalf("annex line = %s, want the payload under the annex key", data)
-	}
-	parsed, err := ParseLine(data)
-	if err != nil {
-		t.Fatalf("parse the annex line: %v", err)
-	}
-	if parsed.Kind != RecordKindAnnex || parsed.Annex() == nil {
-		t.Fatalf("parsed line = (%q, %v), want kind %q with an annex payload", parsed.Kind, parsed.Annex(), RecordKindAnnex)
-	}
-	if got := *parsed.Annex(); !reflect.DeepEqual(got, record) {
-		t.Fatalf("parsed annex = %+v, want %+v", got, record)
-	}
-	plain, err := json.Marshal(line)
-	if err != nil {
-		t.Fatalf("marshal the line through encoding/json: %v", err)
-	}
-	var decoded Line
-	if err := json.Unmarshal(plain, &decoded); err != nil {
-		t.Fatalf("unmarshal the line through encoding/json: %v", err)
-	}
-	if decoded.Annex() == nil || !reflect.DeepEqual(*decoded.Annex(), record) {
-		t.Fatalf("encoding/json roundtrip annex = %+v, want %+v", decoded.Annex(), record)
-	}
-	identityFree := `{"schema":"tagent.record.v1","kind":"annex","annex":{"attempt_id":"","task_id":"bench:exec-3","verdict":"pass"}}`
-	if _, err := ParseLine([]byte(identityFree)); !errors.Is(err, ErrAnnexIdentityMissing) {
-		t.Fatalf("identity-free annex line = %v, want ErrAnnexIdentityMissing", err)
-	}
-}
-
-// annexTestSink opens one real capture writer and sink under a temporary
-// directory, so the tests read the annex lines back from storage rather than
-// from an in-memory answer.
-func annexTestSink(t *testing.T, cfg SinkConfig) (*CaptureSink, string) {
-	t.Helper()
 	dir := t.TempDir()
-	writer, err := NewFileCaptureWriter(dir, 4)
-	if err != nil {
-		t.Fatalf("open the capture writer: %v", err)
+	path := filepath.Join(dir, SinkRecordsFile)
+	if err := os.WriteFile(path, []byte("{\"prior\":true}\n"), 0o644); err != nil {
+		t.Fatalf("seed prior file: %v", err)
 	}
-	sink, err := NewCaptureSink("cap:annex", cfg, writer)
+	sink, err := NewFileSink(path, 4096)
 	if err != nil {
-		t.Fatalf("open the capture sink: %v", err)
+		t.Fatalf("NewFileSink on existing dir failed: %v", err)
 	}
-	return sink, dir
+
+	const writers = 8
+	const perWriter = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers*perWriter)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				line := NewDecisionLine(DecisionRecord{
+					ID:        event.DecisionID("dec-" + strconv.Itoa(worker) + "-" + strconv.Itoa(i)),
+					Model:     "model-a",
+					Timestamp: time.Now().UTC(),
+				})
+				if emitErr := sink.Emit(ctx, line); emitErr != nil {
+					errCh <- emitErr
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for emitErr := range errCh {
+		t.Fatalf("concurrent Emit failed: %v", emitErr)
+	}
+
+	oversized := NewAttemptLine(AttemptRecord{
+		ID:         "att-big",
+		DecisionID: "dec-big",
+		Error:      strings.Repeat("x", 5000),
+		Timestamp:  time.Now().UTC(),
+	})
+	if err := sink.Emit(ctx, oversized); !errors.Is(err, ErrCaptureRefused) {
+		t.Fatalf("oversized Emit err = %v, want ErrCaptureRefused", err)
+	}
+
+	if err := sink.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if err := sink.Emit(ctx, NewDecisionLine(DecisionRecord{ID: "after-close"})); !errors.Is(err, ErrCaptureRefused) {
+		t.Fatalf("Emit after Close err = %v, want ErrCaptureRefused", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != SinkRecordsFile {
+		t.Fatalf("output dir entries = %v, want only %s", entries, SinkRecordsFile)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open records: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(f)
+	lineIdx := 0
+	parsed := 0
+	for scanner.Scan() {
+		raw := scanner.Text()
+		if lineIdx == 0 {
+			if raw != "{\"prior\":true}" {
+				t.Fatalf("first line = %q, want preserved prior line", raw)
+			}
+		} else {
+			if _, err := ParseLine([]byte(raw)); err != nil {
+				t.Fatalf("line %d failed ParseLine: %v (%s)", lineIdx, err, raw)
+			}
+			parsed++
+		}
+		lineIdx++
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan records: %v", err)
+	}
+	if parsed != writers*perWriter {
+		t.Fatalf("parsed lines = %d, want %d", parsed, writers*perWriter)
+	}
 }
 
-// readAnnexRecords reads the sealed record file back and returns the annex
-// payloads in write order, refusing any line that is not an annex line.
-func readAnnexRecords(t *testing.T, dir string) []AnnexRecord {
-	t.Helper()
-	content, err := os.ReadFile(filepath.Join(dir, SinkRecordsFile))
+// TestModuleProductionImportsStayLeafOnly verifies production files depend only on leaf contracts and contain no retired capture machinery markers.
+// - production Go files avoid api/durable, memory/* and runtime/* imports
+// - production Go files omit gen-%06d, seal.json, capture.lock and swap_dir markers
+func TestModuleProductionImportsStayLeafOnly(t *testing.T) {
+	entries, err := os.ReadDir(".")
 	if err != nil {
-		t.Fatalf("read the sealed record file: %v", err)
+		t.Fatalf("ReadDir: %v", err)
 	}
-	var records []AnnexRecord
-	for _, raw := range strings.Split(strings.TrimSpace(string(content)), "\n") {
-		if raw == "" {
+	fset := token.NewFileSet()
+	forbiddenPrefixes := []string{
+		"github.com/SpellingDragon/tagent/api/durable",
+		"github.com/SpellingDragon/tagent/memory",
+		"github.com/SpellingDragon/tagent/runtime",
+	}
+	forbiddenMarkers := []string{"gen-%06d", "seal.json", "capture.lock", "swap_dir"}
+	checked := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		line, err := ParseLine([]byte(raw))
+		checked++
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
 		if err != nil {
-			t.Fatalf("parse the sealed line %q: %v", raw, err)
+			t.Fatalf("parse imports of %s: %v", name, err)
 		}
-		if line.Kind != RecordKindAnnex || line.Annex() == nil {
-			t.Fatalf("sealed line kind = %q, want an annex line", line.Kind)
+		for _, imp := range file.Imports {
+			unquoted, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("unquote import in %s: %v", name, err)
+			}
+			for _, prefix := range forbiddenPrefixes {
+				if unquoted == prefix || strings.HasPrefix(unquoted, prefix+"/") {
+					t.Fatalf("production file %s imports forbidden package %s", name, unquoted)
+				}
+			}
 		}
-		records = append(records, *line.Annex())
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		text := string(raw)
+		for _, marker := range forbiddenMarkers {
+			if strings.Contains(text, marker) {
+				t.Fatalf("production file %s retains retired marker %s", name, fmt.Sprintf("%q", marker))
+			}
+		}
 	}
-	return records
+	if checked == 0 {
+		t.Fatal("checked zero production Go files in features/rl")
+	}
 }

@@ -32,16 +32,16 @@ func TestEventOwnership(t *testing.T) {
 	t.Run("negative_forbidden_call_is_rejected", func(t *testing.T) {
 		files := baseFixtureFiles()
 		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"],
-			"\tif err := r.store.TrackDelivery(ctx, notice); err != nil {\n\t\treturn err\n\t}",
-			"\tif err := r.store.TrackDelivery(ctx, notice); err != nil {\n\t\treturn err\n\t}\n\tif err := r.store.Claim(ctx, notice); err != nil {\n\t\treturn err\n\t}", 1)
+			"\tr.triggerDelivery(ctx, \"out\")",
+			"\t_, _ = r.tasks.Admit(ctx, task.Spec{TaskID: \"t1\"})\n\tr.triggerDelivery(ctx, \"out\")", 1)
 		fixture := newOwnershipFixture(t, files, nil)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code == 0 || report.OK {
-			t.Fatalf("a host claiming a notification must fail the gate: %+v", report.Counts)
+			t.Fatalf("a host admitting a task directly must fail the gate: %+v", report.Counts)
 		}
 		finding := findViolation(report, "forbidden")
-		if finding == nil || finding.Symbol != "mailbox.claim" || finding.Owner != "host" {
-			t.Fatalf("expected forbidden mailbox.claim for host, got %+v", report.Violations)
+		if finding == nil || finding.Symbol != "ledger.admit" || finding.Owner != "host" {
+			t.Fatalf("expected forbidden ledger.admit for host, got %+v", report.Violations)
 		}
 	})
 
@@ -56,7 +56,7 @@ func TestEventOwnership(t *testing.T) {
 			}
 			kept := make([]string, 0, len(table.Owners[index].Forbidden))
 			for _, id := range table.Owners[index].Forbidden {
-				if id != "consume.feed-notices-from" {
+				if id != "ledger.consume" {
 					kept = append(kept, id)
 				}
 			}
@@ -64,24 +64,23 @@ func TestEventOwnership(t *testing.T) {
 		}
 		files := baseFixtureFiles()
 		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"],
-			"\tloop  *agent.Loop", "\tloop  *agent.Loop\n\tfeed  agent.NoticeFeed", 1)
-		files["assembly/run.go"] = strings.Replace(files["assembly/run.go"],
-			"\t_ = r.store.Release(ctx, seat)", "\t_, _, _ = r.feed.NoticesFrom(\"chain\", 0)\n\t_ = r.store.Release(ctx, seat)", 1)
+			"\tr.triggerDelivery(ctx, \"out\")",
+			"\t_ = r.tasks.Consume(ctx, \"src\", \"t1\", \"e1\")\n\tr.triggerDelivery(ctx, \"out\")", 1)
 		fixture := newOwnershipFixture(t, files, table)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code == 0 || report.OK {
 			t.Fatalf("an edge the table never ruled on must fail: %+v", report.Counts)
 		}
 		finding := findViolation(report, "unregistered")
-		if finding == nil || finding.Symbol != "consume.feed-notices-from" || finding.Owner != "host" {
-			t.Fatalf("expected unregistered consume.feed-notices-from for host, got %+v", report.Violations)
+		if finding == nil || finding.Symbol != "ledger.consume" || finding.Owner != "host" {
+			t.Fatalf("expected unregistered ledger.consume for host, got %+v", report.Violations)
 		}
 	})
 
 	t.Run("unowned_call_site_is_rejected", func(t *testing.T) {
 		files := baseFixtureFiles()
-		files["runtime/orphan/orphan.go"] = "package orphan\n\nimport (\n\t\"context\"\n\n\t\"" + fixtureModule + "/runtime/state\"\n)\n\n" +
-			"func drain(store *state.MemoryStore) error {\n\treturn store.Consume(context.Background(), state.WorkSeat{})\n}\n"
+		files["runtime/orphan/orphan.go"] = "package orphan\n\nimport (\n\t\"context\"\n\n\t\"" + fixtureModule + "/runtime/agent\"\n)\n\n" +
+			"func drain(tasks agent.DelegationTasks) error {\n\treturn tasks.Consume(context.Background(), \"src\", \"t1\", \"e1\")\n}\n"
 		fixture := newOwnershipFixture(t, files, nil)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code == 0 || report.OK {
@@ -94,17 +93,17 @@ func TestEventOwnership(t *testing.T) {
 
 	t.Run("same_name_non_target_is_not_misjudged", func(t *testing.T) {
 		files := baseFixtureFiles()
-		files["assembly/misc.go"] = "package assembly\n\nimport \"context\"\n\n" +
-			"type AnchorStore struct{}\n\nfunc (a *AnchorStore) Advance(ctx context.Context, moment int) error { return nil }\n\n" +
+		files["assembly/misc.go"] = "package assembly\n\n" +
+			"type Budget struct{}\n\nfunc (b *Budget) Admit(level int) error { return nil }\n\n" +
 			"type toolbox struct{ sink func(string) }\n\n" +
-			"func drive(anchor *AnchorStore, box toolbox) error {\n\tbox.sink(\"material\")\n\treturn anchor.Advance(context.Background(), 1)\n}\n"
+			"func drive(budget *Budget, box toolbox) error {\n\tbox.sink(\"material\")\n\treturn budget.Admit(1)\n}\n"
 		fixture := newOwnershipFixture(t, files, nil)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code != 0 || !report.OK {
 			t.Fatalf("same-name calls with another signature are not frozen targets: %+v", report.Violations)
 		}
 		if report.Counts.SameNameNonTarget < 1 {
-			t.Fatalf("expected both same-name calls counted as non-targets, got %+v", report.Counts)
+			t.Fatalf("expected same-name non-target call counted, got %+v", report.Counts)
 		}
 	})
 
@@ -115,12 +114,11 @@ func TestEventOwnership(t *testing.T) {
 			t.Fatalf("baseline fixture must pass: %+v", baseline.Violations)
 		}
 		files := baseFixtureFiles()
-		files["runtime/state/indirect.go"] = "package state\n\nimport (\n\t\"context\"\n\t\"reflect\"\n\n\t\"" +
-			fixtureModule + "/runtime/task\"\n)\n\n" +
-			"type Mailbox interface {\n\tConsume(ctx context.Context, notice task.Notice) error\n}\n\n" +
-			"func drain(box Mailbox, notice task.Notice) error {\n\treturn box.Consume(context.Background(), notice)\n}\n\n" +
-			"func reflectDrain(store *MemoryStore) reflect.Value {\n\treturn reflect.ValueOf(store).MethodByName(\"Consume\")\n}\n\n" +
-			"func consumeCallback(store *MemoryStore) func(context.Context, WorkSeat) error {\n\treturn store.Consume\n}\n"
+		files["runtime/agent/indirect.go"] = "package agent\n\nimport (\n\t\"context\"\n\t\"reflect\"\n)\n\n" +
+			"type OtherConsumer interface {\n\tConsume(ctx context.Context, key string) error\n}\n\n" +
+			"func drain(c OtherConsumer) error {\n\treturn c.Consume(context.Background(), \"k\")\n}\n\n" +
+			"func reflectDrain(tasks *LedgerTasks) reflect.Value {\n\treturn reflect.ValueOf(tasks).MethodByName(\"Consume\")\n}\n\n" +
+			"func consumeCallback(tasks *LedgerTasks) func(context.Context, string, string, string) error {\n\treturn tasks.Consume\n}\n"
 		fixture := newOwnershipFixture(t, files, nil)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
 		if code != 0 || !report.OK {
@@ -146,8 +144,8 @@ func TestEventOwnership(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		table.Symbols = append(table.Symbols, ownershipSymbol{ID: "mailbox.retire", Pkg: "runtime/state",
-			Receivers: []string{"MemoryStore"}, Method: "Retire", Role: "mailbox-time-point",
+		table.Symbols = append(table.Symbols, ownershipSymbol{ID: "ledger.retire", Pkg: "runtime/agent",
+			Receivers: []string{"LedgerTasks"}, Method: "Retire", Role: "logical-consumption-booking",
 			Reason: "fixture: a frozen symbol the tree does not declare"})
 		fixture := newOwnershipFixture(t, baseFixtureFiles(), table)
 		report, code := executeEventOwnership(ownershipOptions{Golden: fixture.golden, RepoRoot: fixture.root})
@@ -239,90 +237,110 @@ func baseFixtureFiles() map[string]string {
 		"go.mod": "module " + fixtureModule + "\n\ngo 1.21\n",
 		"runtime/task/task.go": `package task
 
-import "context"
+type Spec struct {
+	TaskID string
+	Source string
+}
+
+type TaskEntry struct {
+	TaskID string
+	Spec   Spec
+}
 
 type Notice struct {
 	TaskID string
-	Round  int64
-	Kind   string
-	Seq    int64
-}
-
-type Envelope struct {
-	Notice Notice
 }
 
 type MemoryRegistry struct{}
 
-func (r *MemoryRegistry) IssueNotice(ctx context.Context, taskID string, kind string) (Envelope, error) {
-	return Envelope{}, nil
+func NewMemoryRegistry() *MemoryRegistry { return &MemoryRegistry{} }
+
+func EncodeAdmittedFact(taskID string, spec Spec) ([]byte, error) { return nil, nil }
+
+func EncodeSettledFact(taskID string, status string, text string, ev string) ([]byte, error) {
+	return nil, nil
 }
 
-func (r *MemoryRegistry) Advance(ctx context.Context, taskID string, envelope Envelope) error {
-	return nil
-}
+func EncodeConsumedFact(taskID string, ev string) ([]byte, error) { return nil, nil }
 
-type Wrapper struct {
-	registry *MemoryRegistry
-}
+func (r *MemoryRegistry) PendingReflow(source string) []TaskEntry { return nil }
 
-func (w *Wrapper) execute(ctx context.Context, taskID string) {
-	_, _ = w.registry.IssueNotice(ctx, taskID, "settled")
-	_ = w.registry.Advance(ctx, taskID, Envelope{})
-}
+func (r *MemoryRegistry) UnsettledTasks(source ...string) []TaskEntry { return nil }
 `,
 		"runtime/state/state.go": `package state
+
+type Occupancy struct{}
+
+func (o *Occupancy) Occupy(addr, instance, invocation, decision string) error { return nil }
+
+func (o *Occupancy) Vacate(addr, instance, invocation string) error { return nil }
+`,
+		"runtime/agent/agent.go": `package agent
 
 import (
 	"context"
 
+	"` + fixtureModule + `/runtime/state"
 	"` + fixtureModule + `/runtime/task"
 )
 
-type WorkSeat struct {
-	Address   string
-	Instance  string
-	AcceptSeq int64
+type TaskFactCommitter func(ctx context.Context, source, id, factType string, body []byte) error
+
+type DelegationTasks interface {
+	Admit(ctx context.Context, spec task.Spec) (string, error)
+	Settle(ctx context.Context, source, taskID, status, text, ev string) error
+	PendingReflow(source string) []task.TaskEntry
+	Consume(ctx context.Context, source, taskID, ev string) error
+	UnsettledTasks(source ...string) []task.TaskEntry
 }
 
-type MemoryStore struct{}
-
-func (m *MemoryStore) TrackDelivery(ctx context.Context, notice task.Notice) error { return nil }
-
-func (m *MemoryStore) AcceptNotice(ctx context.Context, notice task.Notice) error { return nil }
-
-func (m *MemoryStore) AcceptNoticeClaimed(ctx context.Context, notice task.Notice) (WorkSeat, error) {
-	return WorkSeat{}, nil
+type LedgerTasks struct {
+	registry *task.MemoryRegistry
+	commit   TaskFactCommitter
 }
 
-func (m *MemoryStore) Claim(ctx context.Context, notice task.Notice) error { return nil }
-
-func (m *MemoryStore) Consume(ctx context.Context, seat WorkSeat) error { return nil }
-
-func (m *MemoryStore) Reclaim(ctx context.Context, notice task.Notice) error { return nil }
-
-func (m *MemoryStore) Release(ctx context.Context, seat WorkSeat) error { return nil }
-`,
-		"runtime/agent/agent.go": `package agent
-
-import "` + fixtureModule + `/runtime/task"
-
-type NoticeView struct {
-	Key string
+func NewLedgerTasks(reg *task.MemoryRegistry, commit TaskFactCommitter) *LedgerTasks {
+	return &LedgerTasks{registry: reg, commit: commit}
 }
 
-type NoticeFeed interface {
-	NoticeBoundary(chain string) (int, bool)
-	NoticesFrom(chain string, cursor int) ([]NoticeView, int, bool)
+func (l *LedgerTasks) Admit(ctx context.Context, spec task.Spec) (string, error) {
+	_, _ = task.EncodeAdmittedFact(spec.TaskID, spec)
+	return spec.TaskID, nil
 }
 
-type Loop struct{}
+func (l *LedgerTasks) Settle(ctx context.Context, source, taskID, status, text, ev string) error {
+	_, _ = task.EncodeSettledFact(taskID, status, text, ev)
+	return nil
+}
 
-func (l *Loop) Backflow(notice task.Notice) {}
+func (l *LedgerTasks) PendingReflow(source string) []task.TaskEntry {
+	return l.registry.PendingReflow(source)
+}
 
-func (l *Loop) read(feed NoticeFeed) {
-	_, _ = feed.NoticeBoundary("chain")
-	_, _, _ = feed.NoticesFrom("chain", 0)
+func (l *LedgerTasks) Consume(ctx context.Context, source, taskID, ev string) error {
+	_, _ = task.EncodeConsumedFact(taskID, ev)
+	return nil
+}
+
+func (l *LedgerTasks) UnsettledTasks(source ...string) []task.TaskEntry {
+	return l.registry.UnsettledTasks(source...)
+}
+
+type Loop struct {
+	slots  *state.Occupancy
+	ledger DelegationTasks
+}
+
+func (l *Loop) Backflow(invocationID string, notice task.Notice) error { return nil }
+
+func (l *Loop) step(ctx context.Context, source string) {
+	_ = l.slots.Occupy(source, "inst", "inv", "dec")
+	_, _ = l.ledger.Admit(ctx, task.Spec{TaskID: "t1", Source: source})
+	_ = l.ledger.Settle(ctx, source, "t1", "settled", "ok", "e1")
+	_ = l.ledger.PendingReflow(source)
+	_ = l.ledger.Consume(ctx, source, "t1", "e2")
+	_ = l.ledger.UnsettledTasks(source)
+	_ = l.slots.Vacate(source, "inst", "inv")
 }
 `,
 		"assembly/run.go": `package assembly
@@ -331,38 +349,37 @@ import (
 	"context"
 
 	"` + fixtureModule + `/runtime/agent"
-	"` + fixtureModule + `/runtime/state"
 	"` + fixtureModule + `/runtime/task"
 )
 
 type Run struct {
-	store *state.MemoryStore
+	reg   *task.MemoryRegistry
+	tasks agent.DelegationTasks
 	loop  *agent.Loop
 }
 
-func (r *Run) triggerDelivery(ctx context.Context, notice task.Notice) {
-	_ = r.store.TrackDelivery(ctx, notice)
+func (r *Run) commitTaskFact(ctx context.Context, source, id, factType string, body []byte) error {
+	return nil
 }
 
-func (r *Run) deliverTaskNotice(ctx context.Context, notice task.Notice) error {
-	if err := r.store.TrackDelivery(ctx, notice); err != nil {
+func (r *Run) settleInterruptedTasks(ctx context.Context) error {
+	for _, entry := range r.reg.UnsettledTasks() {
+		_, _ = task.EncodeSettledFact(entry.TaskID, "interrupted", "restart", "")
+	}
+	return nil
+}
+
+func (r *Run) triggerDelivery(ctx context.Context, evt string) {}
+
+func assemble(ctx context.Context, r *Run) error {
+	r.reg = task.NewMemoryRegistry()
+	r.tasks = agent.NewLedgerTasks(r.reg, r.commitTaskFact)
+	if err := r.settleInterruptedTasks(ctx); err != nil {
 		return err
 	}
-	seat, err := r.store.AcceptNoticeClaimed(ctx, notice)
-	if err != nil {
-		return err
-	}
-	r.loop.Backflow(notice)
-	_ = r.store.Release(ctx, seat)
-	return r.store.Consume(ctx, seat)
-}
-
-func assemble(r *Run, register func(func(context.Context, task.Notice) error)) {
-	register(r.deliverTaskNotice)
-}
-
-func dispatch(r *Run, notice task.Notice) {
-	r.triggerDelivery(context.Background(), notice)
+	_ = r.loop.Backflow("inv", task.Notice{TaskID: "t1"})
+	r.triggerDelivery(ctx, "out")
+	return nil
 }
 `,
 	}

@@ -290,7 +290,6 @@ var agentKeys = []string{
 	"final_round", "memory", "file", "exec", "plugins",
 	"temperature", "thinking_enabled", "reasoning_effort",
 	"max_tokens", "max_calls_per_response", "context_window",
-	"compress_threshold", "keep_recent_tasks",
 }
 
 // decodeAgent maps one agent mapping onto an agent spec. Sequence items permit
@@ -336,22 +335,8 @@ func decodeAgent(source, path string, n *sourceNode, allowID bool) (*AgentSpec, 
 	if a.FinalRound, err = finalRoundField(source, joinField(path, "final_round"), fields["final_round"]); err != nil {
 		return nil, err
 	}
-	if a.CompressThreshold, err = ratioField(source, joinField(path, "compress_threshold"), fields["compress_threshold"]); err != nil {
-		return nil, err
-	}
-	if a.KeepRecentTasks, err = countField(source, joinField(path, "keep_recent_tasks"), fields["keep_recent_tasks"]); err != nil {
-		return nil, err
-	}
 	if a.ContextWindow, err = countField(source, joinField(path, "context_window"), fields["context_window"]); err != nil {
 		return nil, err
-	}
-	if a.ContextWindow <= 0 {
-		if !isAbsent(fields["compress_threshold"]) {
-			return nil, &decodeError{source: source, line: entryLine(fields["compress_threshold"]), field: joinField(path, "compress_threshold"), reason: "requires positive context_window"}
-		}
-		if !isAbsent(fields["keep_recent_tasks"]) {
-			return nil, &decodeError{source: source, line: entryLine(fields["keep_recent_tasks"]), field: joinField(path, "keep_recent_tasks"), reason: "requires positive context_window"}
-		}
 	}
 	if a.Temperature, err = optionalFloatField(source, joinField(path, "temperature"), fields["temperature"]); err != nil {
 		return nil, err
@@ -643,21 +628,6 @@ func countField(source, field string, e *sourceEntry) (int, error) {
 		return 0, &decodeError{source: source, line: entryLine(e), field: field, reason: "expected a whole number"}
 	}
 	return int(value), nil
-}
-
-// ratioField reads one optional ratio in (0, 1].
-func ratioField(source, field string, e *sourceEntry) (float64, error) {
-	if isAbsent(e) {
-		return 0, nil
-	}
-	value, err := numberNode(source, field, e.value)
-	if err != nil {
-		return 0, err
-	}
-	if value <= 0 || value > 1 {
-		return 0, &decodeError{source: source, line: entryLine(e), field: field, reason: "expected a ratio greater than zero and at most one"}
-	}
-	return value, nil
 }
 
 // durationField reads one optional Go duration string.

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "change": "kernel-nirvana-and-uniform-contracts",
-  "description": "ADR-0008 静态装配与统一度量衡契约的确定性验收场景合同，覆盖单层 FactStore、同构执行核、二维有状态消费者恢复、参数化 Module 注册表与双宿主端到端闭环。",
+  "change": "minimal-open-kernel",
+  "description": "ADR-0008/0010 极简开放内核与单账本契约的确定性验收场景合同，覆盖单层 FactStore、可丢弃加速检查点、同构执行核、二维有状态消费者恢复、参数化 Module 注册表、开放端口与双宿主端到端闭环。",
   "scopes": {
     "labels": [
       "deterministic"
@@ -31,20 +31,21 @@
     },
     {
       "id": "S02",
-      "title": "6 角色单层 FactStore：CRC32C 帧日志写入、扫描、落盘同步、中部损坏零截断与轮转留存",
-      "task_ids": ["03.301", "03.302"],
+      "title": "6 角色单层 FactStore：CRC32C 帧日志写入、扫描、落盘同步、中部损坏零截断与可丢弃加速检查点",
+      "task_ids": ["03.301", "03.302", "05.6"],
       "test_package": "tests/integration/history",
       "test_name": "TestSingleLayerFactStoreLifecycleAndRefusals",
       "status": "active",
       "scope": "deterministic",
       "anchor_tests": [
-        "tests/integration/retention:TestFactStoreRetentionRotationAndWatermarks",
-        "memory/ledger:TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan"
+        "memory/ledger:TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan",
+        "runtime/checkpoint:TestRestoreFallsBackOnCorruptOrOutOfRangeSnapshots",
+        "runtime/checkpoint:TestBestEffortAutoCheckpointFailurePreservesCommittedFact"
       ],
       "observations": {
         "single_layer_frame_log": true,
         "mid_corrupt_not_truncated": true,
-        "retention_watermark_honored": true
+        "discardable_checkpoint_fallback_and_nonfatal_write": true
       }
     },
     {
@@ -74,7 +75,7 @@
       "status": "active",
       "scope": "deterministic",
       "anchor_tests": [
-        "tests/integration/state:TestDurableCommitAndMailboxEstablish",
+        "tests/integration/state:TestSingleLedgerTaskConsumerAndSiteRegistry",
         "runtime/checkpoint:TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState"
       ],
       "observations": {
@@ -171,7 +172,10 @@
         "tests/integration/host:TestSymptomAtomicConfigSingleAnchorReadRootsAndBorrowedMCP",
         "tests/integration/host:TestSymptomVerdictLatticeOrderIndependentHoldAndSessionFuse",
         "tests/integration/host:TestSymptomMeditationDeliverToRLAttemptAndSinglePassTelemetry",
-        "tests/integration/host:TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain"
+        "tests/integration/host:TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain",
+        "tests/integration/host:TestColdRestartSettlesUnsettledTaskAndReflowsNextTurn",
+        "tests/integration/host:TestOpenPortsGuardFactStoreAndHydrateAuthorizedMemoryIndex",
+        "tests/integration/host:TestDefaultSandboxGrantsZeroWriteToolsAndCompressPluginParamsWork"
       ],
       "observations": {
         "atomic_config_single_anchor": true,

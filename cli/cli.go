@@ -1,9 +1,9 @@
 // Package cli is the host shell beside the composition root: the thin command
 // shell (invoke/query/start) over one assembled run, and the host face a host
-// process drives that run through. The shell sits above package tagent and never
-// below it — the runtime imports nothing from here — so a host that embeds the
-// assembled run directly drops this package whole instead of carrying a second
-// runtime beside the one Assemble returned.
+// process drives that run through. The shell sits above package assembly and
+// never below it — the runtime imports nothing from here — so a host that
+// embeds the assembled run directly drops this package whole instead of
+// carrying a second runtime beside the one Assemble returned.
 package cli
 
 import (
@@ -151,8 +151,8 @@ func (c *CLI) query(ctx context.Context, args []string, stdout, stderr io.Writer
 // start runs the host HTTP service on the port the environment names and keeps
 // the run's own close on the way out: the standard library's server is held by
 // this shell, a cancellation of the context or a termination signal stops it,
-// and the close drains through the SDK close entry. The shell runs no
-// uncontrolled goroutine beside the server's own accept loop.
+// and the close drains through the assembled run's close entry. The shell runs
+// no uncontrolled goroutine beside the server's own accept loop.
 func (c *CLI) start(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("start", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -177,11 +177,11 @@ func (c *CLI) start(ctx context.Context, args []string, stdout, stderr io.Writer
 
 // Serve runs the host HTTP service on the given listener until the context is
 // cancelled or the process is asked to terminate, then closes the run through
-// the SDK close entry and reports its outcome. The server is held here (not by
-// the SDK), so a host embeds the same handler under its own server instead of
-// getting a second one from the runtime. The connection shutdown and the run's
-// close read one budget each, so a drain that spent its shutdown span never
-// hands the close an expired context.
+// the assembled run's close entry and reports its outcome. The server is held
+// here (not by the runtime), so a host embeds the same handler under its own
+// server instead of getting a second one from the runtime. The connection
+// shutdown and the run's close read one budget each, so a drain that spent its
+// shutdown span never hands the close an expired context.
 func (c *CLI) Serve(ctx context.Context, listener net.Listener) error {
 	server := &http.Server{Handler: c.handler()}
 	served := make(chan error, 1)

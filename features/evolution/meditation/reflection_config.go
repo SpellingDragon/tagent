@@ -1,7 +1,6 @@
 package meditation
 
 import (
-	"context"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -24,8 +23,6 @@ type ReflectionDelivery struct {
 	Targets []string
 	// Sessions resolves the live sessions one target binds.
 	Sessions SessionQuery
-	// CommitFact commits the delivered assistant output into each target session.
-	CommitFact func(ctx context.Context, scope event.Address, evt event.Event) (event.EventID, error)
 }
 
 // ReflectionLoop is the loop session one reflection reflects into: the observing

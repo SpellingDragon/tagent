@@ -2,14 +2,16 @@
 // ledger writes through and reads back. One Scope names the range a fact
 // belongs to — the framework range global consumers fold, or one complete
 // (agent, session) range — one FactRecord carries the compact header beside its
-// body bytes, and FactStore answers the six storage roles over that vocabulary:
-// atomic batch append, identity point read, byte-range slice read, scope scan,
-// active-to-history rotation and close. The package is a leaf over api/event and
-// depends on the standard library alone.
+// body bytes, and FactStore answers the seven storage roles over that
+// vocabulary: committed batch append, identity point read, scope scan, scope
+// enumeration, checkpoint save and load, and close. The package is a leaf over
+// api/event and depends on the standard library alone.
 package durable
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -69,8 +71,8 @@ var ErrScopeOwnerMismatch = fmt.Errorf("%w: the fact states another range than i
 var ErrScopeIncomplete = fmt.Errorf("%w: the write names an incomplete session scope", ErrInvalidScope)
 
 // ErrArchiveCorrupt reports stored bytes that contradict their frame or their
-// stated checksum: a history file or active log whose frame cannot be trusted is
-// named instead of being read as a fact or silently truncated.
+// stated checksum: a fact record whose framing, scope, identity, or digest
+// cannot be trusted is named instead of being accepted or silently truncated.
 var ErrArchiveCorrupt = errors.New("durable: the archive is corrupt")
 
 // ErrConflict reports an append of one fact identity with different content:
@@ -227,43 +229,11 @@ func (q ScanQuery) Validate() error {
 	return nil
 }
 
-// RotateResult reports what one active-to-history rotation moved beside what it
-// kept: the records archived into history, the records remaining active and the
-// byte sizes of both files after the barrier.
-type RotateResult struct {
-	Scope        Scope
-	Archived     int
-	Remaining    int
-	ActiveBytes  int64
-	HistoryBytes int64
-}
-
-// FactStore is the single scoped fact storage contract of the kernel: the six
-// storage roles every ledger, search index and recovery path reads and writes
-// through, all over the same Scope and FactRecord vocabulary.
-//
-//   - Append commits one batch atomically under the exclusive write lock; a repeated identity with identical content is idempotent and other content answers ErrConflict;
-//   - Get reads one fact by identity and verifies its SHA-256, answering a corrupt frame as ErrArchiveCorrupt;
-//   - ReadSlice reads one byte range of a stored body without decoding the whole body, naming the total length beside the slice;
-//   - Scan filters the frame headers of one Scope, reading a body only for matched records and never touching sleeping sibling scopes;
-//   - RotateToHistory moves the records below keepFromSeq to the history log behind a full-path fsync barrier;
-//   - Close releases handles and the exclusive directory lock, idempotently; later reads and writes answer ErrClosed.
-type FactStore interface {
-	// Append commits the records atomically as one durable batch.
-	Append(ctx context.Context, records ...FactRecord) error
-	// Get reads one fact by identity within scope, verifying its checksum.
-	Get(ctx context.Context, scope Scope, id event.EventID) (FactRecord, bool, error)
-	// ReadSlice reads up to limit bytes starting at offset from the body of one
-	// fact, naming the total body length and whether the fact exists.
-	ReadSlice(ctx context.Context, scope Scope, id event.EventID, offset, limit int64) (body []byte, totalLen int64, ok bool, err error)
-	// Scan answers the records of query.Scope matching the query filters.
-	Scan(ctx context.Context, query ScanQuery) ([]FactRecord, error)
-	// RotateToHistory moves records with Seq below keepFromSeq from the active
-	// log into the history log and reports the counts and file sizes after the
-	// fsync barrier.
-	RotateToHistory(ctx context.Context, scope Scope, keepFromSeq int64) (RotateResult, error)
-	// Close releases the store handles and the exclusive directory lock.
-	Close() error
+// CheckpointSnapshot pairs one derived checkpoint payload with the highest fact
+// sequence number folded into it.
+type CheckpointSnapshot struct {
+	CutSeq  int64
+	Payload []byte
 }
 
 // CommittedFact pairs one committed record header with whether this call wrote a
@@ -273,29 +243,316 @@ type CommittedFact struct {
 	Fresh  bool
 }
 
-// CommittedFactStore extends FactStore with an atomic append that answers the
-// assigned headers and freshness flags of every input record in order.
-type CommittedFactStore interface {
-	FactStore
-	AppendCommitted(ctx context.Context, records ...FactRecord) ([]CommittedFact, error)
+// FactStore is the single scoped fact storage contract of the kernel: seven
+// storage roles sharing the same Scope and FactRecord vocabulary so facts and
+// checkpoints can live behind one backend port.
+//
+//   - AppendCommitted commits one batch atomically within scope and returns the assigned headers and freshness flags in input order; a repeated identity with identical content is idempotent and other content answers ErrConflict;
+//   - Get reads one fact by identity within scope and verifies its checksum, answering a corrupt record as ErrArchiveCorrupt;
+//   - Scan filters the headers of one Scope, reading bodies only for matched records when HeadersOnly is false;
+//   - ListScopes enumerates the scopes currently held by the store;
+//   - SaveCheckpoint stores one derived checkpoint payload at cutSeq for scope;
+//   - LoadCheckpoint reads the derived checkpoint snapshot for scope, reporting whether one exists;
+//   - Close releases store handles idempotently; later operations answer ErrClosed.
+type FactStore interface {
+	// AppendCommitted commits records atomically within scope and returns the
+	// committed header and freshness flag of each input record in order.
+	AppendCommitted(ctx context.Context, scope Scope, records ...FactRecord) ([]CommittedFact, error)
+	// Get reads one fact by identity within scope, verifying its checksum.
+	Get(ctx context.Context, scope Scope, id event.EventID) (FactRecord, bool, error)
+	// Scan answers the records of query.Scope matching the query filters.
+	Scan(ctx context.Context, query ScanQuery) ([]FactRecord, error)
+	// ListScopes enumerates the scopes currently stored.
+	ListScopes(ctx context.Context) ([]Scope, error)
+	// SaveCheckpoint persists the derived checkpoint payload at cutSeq for scope.
+	SaveCheckpoint(ctx context.Context, scope Scope, cutSeq int64, payload []byte) error
+	// LoadCheckpoint loads the derived checkpoint snapshot for scope.
+	LoadCheckpoint(ctx context.Context, scope Scope) (CheckpointSnapshot, bool, error)
+	// Close releases the store handles and locks.
+	Close() error
 }
 
 // FactReader is the read-only capability of a FactStore, for consumers that
-// read facts without the right to append or rotate.
+// read facts without mutating the store.
 type FactReader interface {
 	Get(ctx context.Context, scope Scope, id event.EventID) (FactRecord, bool, error)
-	ReadSlice(ctx context.Context, scope Scope, id event.EventID, offset, limit int64) (body []byte, totalLen int64, ok bool, err error)
 	Scan(ctx context.Context, query ScanQuery) ([]FactRecord, error)
 }
 
-// FactWriter is the mutating capability of a FactStore, for callers that append
-// and rotate facts without reading them back.
-type FactWriter interface {
-	Append(ctx context.Context, records ...FactRecord) error
-	RotateToHistory(ctx context.Context, scope Scope, keepFromSeq int64) (RotateResult, error)
+var _ FactReader = FactStore(nil)
+
+var errNilFactStore = errors.New("durable: fact store is nil")
+
+type guardedFactStore struct {
+	inner FactStore
 }
 
-var (
-	_ FactReader = FactStore(nil)
-	_ FactWriter = FactStore(nil)
-)
+// GuardFactStore wraps inner with inbound record validation, SHA-256 digest
+// binding, defensive copying, and outbound scope and integrity verification.
+// Wrapping an already guarded store returns it unchanged.
+func GuardFactStore(inner FactStore) FactStore {
+	if inner == nil {
+		return &guardedFactStore{}
+	}
+	if guarded, ok := inner.(*guardedFactStore); ok {
+		if guarded == nil {
+			return &guardedFactStore{}
+		}
+		return guarded
+	}
+	return &guardedFactStore{inner: inner}
+}
+
+func (g *guardedFactStore) AppendCommitted(ctx context.Context, scope Scope, records ...FactRecord) ([]CommittedFact, error) {
+	if g.inner == nil {
+		return nil, errNilFactStore
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+
+	prepared := make([]FactRecord, len(records))
+	expectedSHA := make([]string, len(records))
+	for i, rec := range records {
+		if rec.Header.Scope.IsZero() {
+			rec.Header.Scope = scope
+		} else if rec.Header.Scope != scope {
+			return nil, fmt.Errorf("%w: record %q scope %s does not match target %s",
+				ErrScopeOwnerMismatch, rec.Header.ID, rec.Header.Scope, scope)
+		}
+		if err := rec.Validate(); err != nil {
+			return nil, err
+		}
+		hexSum := payloadSHA256(rec.Body)
+		if rec.Header.PayloadSHA256 != "" && rec.Header.PayloadSHA256 != hexSum {
+			return nil, fmt.Errorf("durable: record %q payload sha256 %q disagrees with body %q: %w",
+				rec.Header.ID, rec.Header.PayloadSHA256, hexSum, ErrArchiveCorrupt)
+		}
+		rec.Header.PayloadSHA256 = hexSum
+		rec.Body = cloneBytes(rec.Body)
+		rec.Header.Meta = cloneMeta(rec.Header.Meta)
+		prepared[i] = rec
+		expectedSHA[i] = hexSum
+	}
+
+	committed, err := g.inner.AppendCommitted(ctx, scope, prepared...)
+	if err != nil {
+		return nil, err
+	}
+	if len(committed) != len(prepared) {
+		return nil, fmt.Errorf("durable: append returned %d committed facts for %d inputs: %w",
+			len(committed), len(prepared), ErrArchiveCorrupt)
+	}
+
+	out := make([]CommittedFact, len(committed))
+	var prevSeq int64
+	for i, c := range committed {
+		if c.Header.Scope != scope {
+			return nil, fmt.Errorf("durable: committed record %q returned scope %s, want %s: %w",
+				prepared[i].Header.ID, c.Header.Scope, scope, ErrArchiveCorrupt)
+		}
+		if c.Header.ID != prepared[i].Header.ID {
+			return nil, fmt.Errorf("durable: committed record %d returned id %q, want %q: %w",
+				i, c.Header.ID, prepared[i].Header.ID, ErrArchiveCorrupt)
+		}
+		if c.Header.Seq < 1 {
+			return nil, fmt.Errorf("durable: committed record %q returned invalid seq %d: %w",
+				c.Header.ID, c.Header.Seq, ErrArchiveCorrupt)
+		}
+		if i > 0 && c.Header.Seq <= prevSeq {
+			return nil, fmt.Errorf("durable: committed record %q returned non-increasing seq %d after %d: %w",
+				c.Header.ID, c.Header.Seq, prevSeq, ErrArchiveCorrupt)
+		}
+		if c.Header.PayloadSHA256 != expectedSHA[i] {
+			return nil, fmt.Errorf("durable: committed record %q returned payload sha256 %q, want %q: %w",
+				c.Header.ID, c.Header.PayloadSHA256, expectedSHA[i], ErrArchiveCorrupt)
+		}
+		prevSeq = c.Header.Seq
+		c.Header.Meta = cloneMeta(c.Header.Meta)
+		out[i] = c
+	}
+	return out, nil
+}
+
+func (g *guardedFactStore) Get(ctx context.Context, scope Scope, id event.EventID) (FactRecord, bool, error) {
+	if g.inner == nil {
+		return FactRecord{}, false, errNilFactStore
+	}
+	if err := ctx.Err(); err != nil {
+		return FactRecord{}, false, err
+	}
+	if err := scope.Validate(); err != nil {
+		return FactRecord{}, false, err
+	}
+	if id == "" {
+		return FactRecord{}, false, ErrEventKeyRequired
+	}
+
+	rec, ok, err := g.inner.Get(ctx, scope, id)
+	if err != nil || !ok {
+		return rec, ok, err
+	}
+	if rec.Header.Scope != scope {
+		return FactRecord{}, false, fmt.Errorf("durable: get %q returned scope %s, want %s: %w",
+			id, rec.Header.Scope, scope, ErrArchiveCorrupt)
+	}
+	if rec.Header.ID != id {
+		return FactRecord{}, false, fmt.Errorf("durable: get %q returned id %q: %w",
+			id, rec.Header.ID, ErrArchiveCorrupt)
+	}
+	if err := verifyBodyIntegrity(rec); err != nil {
+		return FactRecord{}, false, fmt.Errorf("durable: get %q failed integrity check: %w", id, err)
+	}
+	rec.Body = cloneBytes(rec.Body)
+	rec.Header.Meta = cloneMeta(rec.Header.Meta)
+	return rec, true, nil
+}
+
+func (g *guardedFactStore) Scan(ctx context.Context, query ScanQuery) ([]FactRecord, error) {
+	if g.inner == nil {
+		return nil, errNilFactStore
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := query.Validate(); err != nil {
+		return nil, err
+	}
+
+	recs, err := g.inner.Scan(ctx, query)
+	if err != nil || recs == nil {
+		return recs, err
+	}
+
+	out := make([]FactRecord, len(recs))
+	for i, rec := range recs {
+		if rec.Header.Scope != query.Scope {
+			return nil, fmt.Errorf("durable: scan record %q returned scope %s, want %s: %w",
+				rec.Header.ID, rec.Header.Scope, query.Scope, ErrArchiveCorrupt)
+		}
+		if rec.Header.PayloadSHA256 == "" {
+			return nil, fmt.Errorf("durable: scan record %q missing payload sha256: %w",
+				rec.Header.ID, ErrArchiveCorrupt)
+		}
+		if !query.HeadersOnly {
+			if err := verifyBodyIntegrity(rec); err != nil {
+				return nil, fmt.Errorf("durable: scan record %q failed integrity check: %w", rec.Header.ID, err)
+			}
+			rec.Body = cloneBytes(rec.Body)
+		}
+		rec.Header.Meta = cloneMeta(rec.Header.Meta)
+		out[i] = rec
+	}
+	return out, nil
+}
+
+func (g *guardedFactStore) ListScopes(ctx context.Context) ([]Scope, error) {
+	if g.inner == nil {
+		return nil, errNilFactStore
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	scopes, err := g.inner.ListScopes(ctx)
+	if err != nil || scopes == nil {
+		return scopes, err
+	}
+
+	out := make([]Scope, len(scopes))
+	for i, scope := range scopes {
+		if err := scope.Validate(); err != nil {
+			return nil, fmt.Errorf("durable: list scopes returned invalid scope %s: %w", scope, err)
+		}
+		out[i] = scope
+	}
+	return out, nil
+}
+
+func (g *guardedFactStore) SaveCheckpoint(ctx context.Context, scope Scope, cutSeq int64, payload []byte) error {
+	if g.inner == nil {
+		return errNilFactStore
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if cutSeq < 0 {
+		return fmt.Errorf("durable: checkpoint cutSeq %d is negative", cutSeq)
+	}
+	return g.inner.SaveCheckpoint(ctx, scope, cutSeq, cloneBytes(payload))
+}
+
+func (g *guardedFactStore) LoadCheckpoint(ctx context.Context, scope Scope) (CheckpointSnapshot, bool, error) {
+	if g.inner == nil {
+		return CheckpointSnapshot{}, false, errNilFactStore
+	}
+	if err := ctx.Err(); err != nil {
+		return CheckpointSnapshot{}, false, err
+	}
+	if err := scope.Validate(); err != nil {
+		return CheckpointSnapshot{}, false, err
+	}
+
+	snap, ok, err := g.inner.LoadCheckpoint(ctx, scope)
+	if err != nil || !ok {
+		return snap, ok, err
+	}
+	snap.Payload = cloneBytes(snap.Payload)
+	return snap, true, nil
+}
+
+func (g *guardedFactStore) Close() error {
+	if g.inner == nil {
+		return errNilFactStore
+	}
+	return g.inner.Close()
+}
+
+func verifyBodyIntegrity(rec FactRecord) error {
+	if rec.Header.BodyLen < 0 || int64(len(rec.Body)) != rec.Header.BodyLen {
+		return fmt.Errorf("body length %d disagrees with header length %d: %w",
+			len(rec.Body), rec.Header.BodyLen, ErrArchiveCorrupt)
+	}
+	if rec.Header.PayloadSHA256 == "" {
+		return fmt.Errorf("missing payload sha256: %w", ErrArchiveCorrupt)
+	}
+	if got := payloadSHA256(rec.Body); got != rec.Header.PayloadSHA256 {
+		return fmt.Errorf("payload sha256 %q disagrees with header %q: %w",
+			got, rec.Header.PayloadSHA256, ErrArchiveCorrupt)
+	}
+	return nil
+}
+
+func payloadSHA256(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+func cloneBytes(src []byte) []byte {
+	if src == nil {
+		return nil
+	}
+	dst := make([]byte, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func cloneMeta(src map[string]string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}

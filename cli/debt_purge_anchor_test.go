@@ -3,6 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -11,8 +14,17 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
+	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/assembly"
+	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/query"
+	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
 func TestNonADRDocsAndShapeRatchetsPurgedWithADR0008Present(t *testing.T) {
@@ -49,12 +61,32 @@ func TestNonADRDocsAndShapeRatchetsPurgedWithADR0008Present(t *testing.T) {
 		"docs/adr/0005-reflection-subject-is-the-host-itself.md",
 		"docs/adr/0006-three-hooks-is-the-core-iteration-principle.md",
 		"docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md",
+		"docs/adr/0008-static-assembly-and-uniform-contracts.md",
+		"docs/adr/0009-feature-endpoint-and-pure-three-hooks.md",
+		"docs/adr/0010-minimal-open-kernel.md",
 		"README.md",
 		"tool/spec/spec.go",
 		"examples/wechat-bot/resources/prompts",
 	} {
 		if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(requiredRel))); err != nil {
 			t.Errorf("required artifact %s is missing: %v", requiredRel, err)
+		}
+	}
+
+	adr0010Path := filepath.Join(repoRoot, "docs", "adr", "0010-minimal-open-kernel.md")
+	adr0010Raw, err := os.ReadFile(adr0010Path)
+	if err != nil {
+		t.Fatalf("read %s: %v", adr0010Path, err)
+	}
+	adr0010 := string(adr0010Raw)
+	for _, token := range []string{
+		"ADR-0010",
+		"FactStore",
+		"MemoryIndex",
+		"ModuleEnv",
+	} {
+		if !strings.Contains(adr0010, token) {
+			t.Errorf("ADR-0010 does not state %q", token)
 		}
 	}
 
@@ -90,9 +122,10 @@ func TestNonADRDocsAndShapeRatchetsPurgedWithADR0008Present(t *testing.T) {
 	archiveDir := filepath.Join(repoRoot, "openspec", "changes", "archive")
 	if archiveEntries, err := os.ReadDir(archiveDir); err == nil {
 		for _, entry := range archiveEntries {
-			if entry.Name() < "2026-12-17-kernel-nirvana-and-uniform-contracts" {
-				t.Errorf("retired pre-nirvana archive %s still exists under openspec/changes/archive", entry.Name())
+			if entry.Name() == ".DS_Store" {
+				continue
 			}
+			t.Errorf("retired archive entry %s still exists under openspec/changes/archive", entry.Name())
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("read %s: %v", archiveDir, err)
@@ -228,4 +261,199 @@ func TestCLIRunRejectsInvalidConfigCleanlyAfterPurge(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated diagnostic status = %d, want 401", rec.Code)
 	}
+}
+
+// stubEchoModel echoes the latest user message as one completed response.
+type stubEchoModel struct{}
+
+// GenerateContent returns one completed assistant response echoing the input.
+func (stubEchoModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reply := "echo"
+	if req != nil {
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == model.RoleUser {
+				reply = "echo: " + req.Messages[i].Content
+				break
+			}
+		}
+	}
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{
+		Choices: []model.Choice{{Message: model.Message{Role: model.RoleAssistant, Content: reply}}},
+		Done:    true,
+	}
+	close(ch)
+	return ch, nil
+}
+
+// Info reports the descriptor of stubEchoModel.
+func (stubEchoModel) Info() model.Info {
+	return model.Info{Name: "stub-echo"}
+}
+
+// TestCLIQueryAndHTTPReadSurfaceWithOpenFactStore verifies CLI query and GET /query JSON output against a WithFactStore run.
+func TestCLIQueryAndHTTPReadSurfaceWithOpenFactStore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	addr := event.Address{AgentID: "assistant", SessionID: "cli-query-session"}
+	scope := durable.Session(addr)
+	taskID := event.TaskID("cli-query-task")
+
+	memStore := ledger.NewMemoryFactStore()
+	defer func() {
+		if err := memStore.Close(); err != nil {
+			t.Errorf("close host-owned memory store: %v", err)
+		}
+	}()
+
+	admittedBody, err := task.EncodeAdmittedFact(taskID, task.Spec{
+		TaskID: taskID,
+		CallID: "call-seed",
+		Source: addr,
+		Target: addr,
+	})
+	if err != nil {
+		t.Fatalf("EncodeAdmittedFact failed: %v", err)
+	}
+	sum := sha256.Sum256(admittedBody)
+	if _, err := memStore.AppendCommitted(ctx, scope, durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:            "evt-cli-query-task-admitted",
+			Scope:         scope,
+			Timestamp:     time.Now().UTC(),
+			Type:          task.TaskRecordFactType,
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+			BodyLen:       int64(len(admittedBody)),
+			Summary:       "seeded single-ledger task",
+			Meta:          map[string]string{event.MetaKeyTaskID: string(taskID)},
+		},
+		Body: admittedBody,
+	}); err != nil {
+		t.Fatalf("seed single-ledger task fact failed: %v", err)
+	}
+
+	decl := &config.Declaration{
+		Entry:  string(addr.AgentID),
+		Agents: []config.AgentSpec{{ID: string(addr.AgentID), Model: "stub-echo"}},
+	}
+	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
+		addr.AgentID: {Model: stubEchoModel{}},
+	}, assembly.WithFactStore(memStore))
+	if err != nil {
+		t.Fatalf("assembly.Assemble with WithFactStore failed: %v", err)
+	}
+	defer func() {
+		report, closeErr := run.Close(context.Background(), agent.CloseRequest{
+			Address:  addr,
+			Deadline: time.Now().Add(5 * time.Second),
+		})
+		if closeErr != nil {
+			t.Errorf("run.Close failed: %v", closeErr)
+		}
+		if !report.Drained {
+			t.Errorf("run.Close drained = false, unsettled = %+v", report.Unsettled)
+		}
+	}()
+
+	const token = "cli-query-bearer-token"
+	authScope := query.AuthorizationScope{
+		Agents:   []event.AgentID{addr.AgentID},
+		Sessions: []event.Address{addr},
+	}
+	shell := NewCLI(run, authScope, WithRequestCredential(token))
+
+	var preQueryOut, preQueryErr bytes.Buffer
+	if code := shell.Main(ctx, []string{"query", "-kind", string(query.ObjectTask)}, &preQueryOut, &preQueryErr); code != 0 {
+		t.Fatalf("CLI pre-invoke query exit = %d, stderr = %s", code, preQueryErr.String())
+	}
+	var preSnap query.Snapshot
+	if err := json.Unmarshal(preQueryOut.Bytes(), &preSnap); err != nil {
+		t.Fatalf("decode pre-invoke snapshot failed: %v", err)
+	}
+	if len(preSnap.Details) != 1 ||
+		preSnap.Details[0].Ref.TaskID != taskID ||
+		preSnap.Details[0].State.Task.Status != task.StatusInterrupted ||
+		preSnap.Details[0].State.Task.Consumed {
+		t.Fatalf("pre-invoke task Details = %+v, want unconsumed interrupted task %s", preSnap.Details, taskID)
+	}
+
+	var invokeOut, invokeErr bytes.Buffer
+	if code := shell.Main(ctx, []string{
+		"invoke",
+		"-agent", string(addr.AgentID),
+		"-session", string(addr.SessionID),
+		"-invocation", "inv-cli-query",
+		"-text", "hello snapshot",
+	}, &invokeOut, &invokeErr); code != 0 {
+		t.Fatalf("CLI invoke exit = %d, stderr = %s", code, invokeErr.String())
+	}
+
+	assertSnapshot := func(label string, raw []byte) {
+		t.Helper()
+		var snap query.Snapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatalf("%s: decode query.Snapshot JSON failed: %v (raw=%s)", label, err, string(raw))
+		}
+		if snap.Revision == 0 {
+			t.Fatalf("%s: Revision = 0, want positive revision", label)
+		}
+		if len(snap.Watermarks) == 0 {
+			t.Fatalf("%s: Watermarks empty, want per-source watermarks", label)
+		}
+		var sawAgent, sawSession, sawTask bool
+		for _, detail := range snap.Details {
+			switch detail.Ref.Kind {
+			case query.ObjectAgent:
+				if detail.Ref.Address.AgentID == addr.AgentID && detail.State.Agent.Configured && detail.State.Agent.Resident {
+					sawAgent = true
+				}
+			case query.ObjectSession:
+				if detail.Ref.Address == addr {
+					sawSession = true
+				}
+			case query.ObjectTask:
+				if detail.Ref.TaskID == taskID && detail.State.Task.Status == task.StatusInterrupted && detail.State.Task.Consumed {
+					sawTask = true
+				}
+			}
+		}
+		if !sawAgent || !sawSession || !sawTask {
+			t.Fatalf("%s: snapshot missing expected dimensions: agent=%v session=%v task=%v details=%+v",
+				label, sawAgent, sawSession, sawTask, snap.Details)
+		}
+	}
+
+	var queryOut, queryErr bytes.Buffer
+	if code := shell.Main(ctx, []string{"query"}, &queryOut, &queryErr); code != 0 {
+		t.Fatalf("CLI query exit = %d, stderr = %s", code, queryErr.String())
+	}
+	assertSnapshot("cli query", queryOut.Bytes())
+
+	var taskOut, taskErr bytes.Buffer
+	if code := shell.Main(ctx, []string{"query", "-kind", string(query.ObjectTask)}, &taskOut, &taskErr); code != 0 {
+		t.Fatalf("CLI query -kind task exit = %d, stderr = %s", code, taskErr.String())
+	}
+	var taskSnap query.Snapshot
+	if err := json.Unmarshal(taskOut.Bytes(), &taskSnap); err != nil {
+		t.Fatalf("decode task-filtered snapshot failed: %v", err)
+	}
+	if len(taskSnap.Details) != 1 || taskSnap.Details[0].Ref.Kind != query.ObjectTask || taskSnap.Details[0].Ref.TaskID != taskID {
+		t.Fatalf("task-filtered Details = %+v, want single task %s", taskSnap.Details, taskID)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/query", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	shell.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /query status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("GET /query Content-Type = %q, want application/json", ct)
+	}
+	assertSnapshot("GET /query", rec.Body.Bytes())
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory/ledger"
@@ -101,10 +102,15 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	}
 	defer store.Close()
 	addr := event.Address{AgentID: "user", SessionID: "approval-session"}
-	cp := checkpoint.NewConsumer(store)
+	cp, err := checkpoint.NewConsumer(store, nil)
+	if err != nil {
+		t.Fatalf("new checkpoint consumer: %v", err)
+	}
 	book := approval.NewApprovalManager("", time.Minute,
 		approval.WithRequiredTools("exec"),
-		approval.WithApprovalFactCommitter(cp.CommitFact),
+		approval.WithApprovalFactCommitter(func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
+			return cp.CommitFact(ctx, record.Header.Scope, record)
+		}),
 	)
 	if err := cp.Register(book); err != nil {
 		t.Fatalf("register approval consumer: %v", err)
@@ -147,10 +153,10 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	if ruled := book.LookupIn(addr, "exec", approval.ArgsDigest([]byte(denyArgs))); ruled == nil || ruled.Status != approval.ApprovalDenied {
 		t.Fatalf("denied exec lookup = %+v, want denied", ruled)
 	}
-	reloadedCP := checkpoint.NewConsumer(store)
 	reloaded := approval.NewApprovalManager("", time.Minute, approval.WithRequiredTools("exec"))
-	if err := reloadedCP.Register(reloaded); err != nil {
-		t.Fatalf("register reloaded approval consumer: %v", err)
+	reloadedCP, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{reloaded})
+	if err != nil {
+		t.Fatalf("new reloaded checkpoint consumer: %v", err)
 	}
 	if err := reloadedCP.RestoreAll(ctx); err != nil {
 		t.Fatalf("RestoreAll failed: %v", err)

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
+	"fmt"
 	"testing"
 	"time"
 
@@ -12,61 +12,24 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// traceStub answers one parent or one named error for the parentOf tests.
-type traceStub struct {
-	parent event.EventID
-	err    error
-}
-
-// GetParent returns the configured answer.
-func (s traceStub) GetParent(event.EventID) (event.EventID, error) { return s.parent, s.err }
-
-// TestParentOfNamesRelationError pins parent failures apart from no parent.
-func TestParentOfNamesRelationError(t *testing.T) {
-	ctx := context.Background()
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
-	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
-	facts := newRecallTestFacts()
-	facts.add(t, addr, "child", event.TypeExternalInput, at, "ask", "the child event")
-	facts.add(t, addr, "child-parent", event.TypeExternalInput, at.Add(time.Second), "parent", "the parent event")
-
-	tool := &getTool{base: newBase(Reads{Facts: facts, Trace: traceStub{err: errors.New("parent read failed")}}, []string{"agent-a"})}
-	item, err := tool.parentOf(ctx, "child")
-	if item != nil || err == nil {
-		t.Fatalf("the failing trace returned item=%v err=%v, want the failure named", item, err)
-	}
-	if !strings.Contains(err.Error(), "parent read failed") {
-		t.Fatalf("the failing trace answered %v, want the cause it carried", err)
-	}
-	tool.reads.Trace = traceStub{parent: ""}
-	item, err = tool.parentOf(ctx, "child")
-	if item != nil || err != nil {
-		t.Fatalf("the empty parent returned item=%v err=%v, want no parent and no failure", item, err)
-	}
-	facts.failGetOn("child-parent", durable.ErrArchiveCorrupt)
-	tool.reads.Trace = traceStub{parent: "child-parent"}
-	item, err = tool.parentOf(ctx, "child")
-	if item != nil || !errors.Is(err, durable.ErrArchiveCorrupt) {
-		t.Fatalf("the corrupt parent returned item=%v err=%v, want the corruption named", item, err)
-	}
-}
-
-// TestRecallReasonFoundConsistent pins the answer vocabulary: an answer that served text carries no reason, whatever else the read had to report.
+// TestRecallReasonFoundConsistent pins answer consistency across full, sliced, and past-EOF reads.
 func TestRecallReasonFoundConsistent(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
 	facts := newRecallTestFacts()
-	for i, key := range []event.EventID{"served", "parented", "orphaned"} {
-		facts.add(t, addr, key, event.TypeExternalInput, at.Add(time.Duration(i)*time.Second), "ask", "the served text of "+string(key)+"\n")
-	}
-	tool := &getTool{base: newBase(Reads{Facts: facts, Trace: traceStub{}}, []string{"agent-a"})}
+	raw := facts.add(t, addr, "served", event.TypeExternalInput, at, "ask", "the served text of served\n")
+	tool := &getTool{base: newBase(Reads{Facts: facts}, []string{"agent-a"})}
 	for _, call := range []struct {
-		name string
-		args string
+		name      string
+		args      string
+		wantEOF   bool
+		wantTrunc bool
+		wantBody  string
 	}{
-		{name: "served text alone", args: `{"key":"served"}`},
-		{name: "served text beside no parent", args: `{"key":"orphaned","include_parent":true}`},
+		{name: "full read", args: `{"key":"served"}`, wantEOF: true, wantTrunc: false, wantBody: string(raw)},
+		{name: "prefix slice", args: `{"key":"served","offset":0,"max_bytes":10}`, wantEOF: false, wantTrunc: true, wantBody: string(raw[:10])},
+		{name: "past end offset", args: fmt.Sprintf(`{"key":"served","offset":%d,"max_bytes":10}`, len(raw)+5), wantEOF: true, wantTrunc: false, wantBody: ""},
 	} {
 		answered, err := tool.Call(ctx, []byte(call.args))
 		if err != nil {
@@ -76,15 +39,32 @@ func TestRecallReasonFoundConsistent(t *testing.T) {
 		if err := json.Unmarshal([]byte(answered.(string)), &answer); err != nil {
 			t.Fatalf("%s answered undecodable text: %v", call.name, err)
 		}
-		if !answer.Found {
-			t.Fatalf("%s answered found=false, want the served text reported", call.name)
+		if !answer.Found || answer.Reason != "" {
+			t.Fatalf("%s answered found=%t reason=%q, want found=true and empty reason", call.name, answer.Found, answer.Reason)
 		}
-		if answer.Reason != "" {
-			t.Fatalf("%s answered found=true beside reason=%q, want the two never contradicting", call.name, answer.Reason)
+		if answer.TotalLen != int64(len(raw)) || answer.EOF != call.wantEOF || answer.Truncated != call.wantTrunc || answer.Body != call.wantBody {
+			t.Fatalf("%s answered %+v, want total=%d eof=%t truncated=%t body=%q", call.name, answer, len(raw), call.wantEOF, call.wantTrunc, call.wantBody)
 		}
 	}
-	tool.reads.Trace = traceStub{err: errors.New("parent read failed")}
-	if answered, err := tool.Call(ctx, []byte(`{"key":"parented","include_parent":true}`)); err == nil {
-		t.Fatalf("the failing parent read answered %v, want the failure named", answered)
+}
+
+// TestRecallGetRejectsUnknownAndTrailingArgsAndPropagatesCorrupt verifies strict decoding and error transparency.
+func TestRecallGetRejectsUnknownAndTrailingArgsAndPropagatesCorrupt(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	facts := newRecallTestFacts()
+	facts.add(t, addr, "parented", event.TypeExternalInput, at, "ask", "the served text")
+	tool := &getTool{base: newBase(Reads{Facts: facts}, []string{"agent-a"})}
+	unknown := fmt.Sprintf(`{"key":"parented",%q:true}`, retiredParentField)
+	if answered, err := tool.Call(ctx, []byte(unknown)); err == nil {
+		t.Fatalf("recall_get accepted unknown field %q and answered %v", retiredParentField, answered)
+	}
+	if answered, err := tool.Call(ctx, []byte(`{"key":"parented"}{"extra":1}`)); err == nil {
+		t.Fatalf("recall_get accepted trailing JSON and answered %v", answered)
+	}
+	facts.failGetOn("parented", durable.ErrArchiveCorrupt)
+	if _, err := tool.Call(ctx, []byte(`{"key":"parented"}`)); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("recall_get under archive failure returned %v, want %v", err, durable.ErrArchiveCorrupt)
 	}
 }

@@ -152,6 +152,28 @@ func w4TranscriptCalled(messages []model.Message, name string) bool {
 	return false
 }
 
+// w4TranscriptCalledID reports whether the transcript carries a call with callID.
+func w4TranscriptCalledID(messages []model.Message, callID string) bool {
+	for _, msg := range messages {
+		for _, call := range msg.ToolCalls {
+			if call.ID == callID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// w4ToolResult reports the tool message content for callID when present.
+func w4ToolResult(messages []model.Message, callID string) (string, bool) {
+	for _, msg := range messages {
+		if msg.Role == model.RoleTool && msg.ToolID == callID {
+			return msg.Content, true
+		}
+	}
+	return "", false
+}
+
 // w4TranscriptCarries reports whether any message content contains marker.
 func w4TranscriptCarries(messages []model.Message, marker string) bool {
 	for _, msg := range messages {
@@ -195,7 +217,7 @@ func w4HasName(names []string, target string) bool {
 // w4Wait waits until cond reports true or the deadline expires.
 func w4Wait(t *testing.T, cond func() bool, what string) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -318,16 +340,15 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	}
 
 	mainModel := &w4Model{name: "model-main", step: func(_ int, req model.Request) model.Message {
-		if w4TranscriptCarries(req.Messages, "run dynamic probe") {
-			return model.Message{Role: model.RoleAssistant, Content: "dynamic-done"}
-		}
 		switch {
 		case !w4TranscriptCalled(req.Messages, "action"):
 			return w4ToolCall("call-action", "action", `{"input":"run action probe"}`)
 		case !w4TranscriptCalled(req.Messages, "knowledge"):
 			return w4ToolCall("call-knowledge", "knowledge", `{"input":"run knowledge probe"}`)
-		case !w4TranscriptCalled(req.Messages, "call_subagent"):
-			return w4ToolCall("call-dynamic", "call_subagent", `{"name":"dynamic","description":"dynamic helper","prompt":"dynamic instruction","input":"run dynamic probe"}`)
+		case !w4TranscriptCalledID(req.Messages, "call-dynamic-denied"):
+			return w4ToolCall("call-dynamic-denied", "call_subagent", `{"name":"dynamic","description":"dynamic helper","prompt":"dynamic instruction","input":"run dynamic probe"}`)
+		case !w4TranscriptCalledID(req.Messages, "call-knowledge-narrowed"):
+			return w4ToolCall("call-knowledge-narrowed", "call_subagent", `{"name":"knowledge","description":"narrowed helper","prompt":"narrowed instruction","tools":[],"input":"run narrowed probe"}`)
 		default:
 			return model.Message{Role: model.RoleAssistant, Content: "main-done"}
 		}
@@ -335,7 +356,10 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	actionModel := &w4Model{name: "model-action", step: func(int, model.Request) model.Message {
 		return model.Message{Role: model.RoleAssistant, Content: "action-done"}
 	}}
-	knowledgeModel := &w4Model{name: "model-knowledge", step: func(int, model.Request) model.Message {
+	knowledgeModel := &w4Model{name: "model-knowledge", step: func(_ int, req model.Request) model.Message {
+		if w4TranscriptCarries(req.Messages, "run narrowed probe") {
+			return model.Message{Role: model.RoleAssistant, Content: "narrowed-done"}
+		}
 		return model.Message{Role: model.RoleAssistant, Content: "knowledge-done"}
 	}}
 
@@ -435,24 +459,26 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 		t.Fatalf("main turn terminal = %v, want completed", turn.Terminal)
 	}
 	w4Wait(t, func() bool { return len(actionModel.requestSnapshots()) >= 1 }, "action subagent model request")
-	w4Wait(t, func() bool { return len(knowledgeModel.requestSnapshots()) >= 1 }, "knowledge subagent model request")
-	w4Wait(t, func() bool {
-		for _, req := range mainModel.requestSnapshots() {
-			if w4TranscriptCarries(req.Messages, "run dynamic probe") {
-				return true
-			}
-		}
-		return false
-	}, "dynamic subagent model request")
+	w4Wait(t, func() bool { return len(knowledgeModel.requestSnapshots()) >= 2 }, "knowledge static and narrowed subagent model requests")
 	w4Wait(t, func() bool {
 		return w4HasFactType(run.SessionFacts(event.Address{AgentID: "action"}), event.TypeAgentOutput)
 	}, "action agent output fact")
 	w4Wait(t, func() bool {
-		return w4HasFactType(run.SessionFacts(event.Address{AgentID: "knowledge"}), event.TypeAgentOutput)
-	}, "knowledge agent output fact")
-	w4Wait(t, func() bool {
-		return w4HasFactType(run.SessionFacts(event.Address{AgentID: "dynamic"}), event.TypeAgentOutput)
-	}, "dynamic agent output fact")
+		facts := run.SessionFacts(event.Address{AgentID: "knowledge"})
+		hasStatic, hasNarrowed := false, false
+		for _, fact := range facts {
+			if fact.Type != event.TypeAgentOutput {
+				continue
+			}
+			if fact.Message.Content == "knowledge-done" {
+				hasStatic = true
+			}
+			if fact.Message.Content == "narrowed-done" {
+				hasNarrowed = true
+			}
+		}
+		return hasStatic && hasNarrowed
+	}, "knowledge static and narrowed output facts")
 
 	actionReq := actionModel.requestSnapshots()[0]
 	actionTools := w4ToolMenu(actionReq)
@@ -462,10 +488,34 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	if !strings.Contains(w4LastSystem(actionReq.Messages), actionPromptText) {
 		t.Errorf("action request trailing system = %q, want prompt text %q", w4LastSystem(actionReq.Messages), actionPromptText)
 	}
-	knowledgeReq := knowledgeModel.requestSnapshots()[0]
-	knowledgeTools := w4ToolMenu(knowledgeReq)
+	var staticKnowledgeReq, narrowedKnowledgeReq model.Request
+	sawStaticKnowledge, sawNarrowedKnowledge := false, false
+	for _, req := range knowledgeModel.requestSnapshots() {
+		if w4TranscriptCarries(req.Messages, "run narrowed probe") {
+			narrowedKnowledgeReq = req
+			sawNarrowedKnowledge = true
+			continue
+		}
+		if w4TranscriptCarries(req.Messages, "run knowledge probe") {
+			staticKnowledgeReq = req
+			sawStaticKnowledge = true
+		}
+	}
+	if !sawStaticKnowledge {
+		t.Fatal("static knowledge subagent model request was not recorded")
+	}
+	knowledgeTools := w4ToolMenu(staticKnowledgeReq)
 	if !w4HasName(knowledgeTools, "mcp_discover") {
 		t.Errorf("knowledge subagent tools = %v, want mcp_discover present", knowledgeTools)
+	}
+	if !sawNarrowedKnowledge {
+		t.Fatal("narrowed knowledge subagent model request was not recorded")
+	}
+	if narrowedTools := w4ToolMenu(narrowedKnowledgeReq); len(narrowedTools) != 0 {
+		t.Errorf("narrowed knowledge subagent tools = %v, want empty set for tools:[]", narrowedTools)
+	}
+	if !w4TranscriptCarries(narrowedKnowledgeReq.Messages, "narrowed instruction") {
+		t.Errorf("narrowed knowledge subagent request misses literal prompt instruction")
 	}
 
 	actionFacts := run.SessionFacts(event.Address{AgentID: "action"})
@@ -482,18 +532,24 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	if committed, lookupErr := run.CommittedEvent(ctx, expectedFileFact.ID); lookupErr != nil || committed.Type != event.TypeFileFact {
 		t.Errorf("action prompt file_fact lookup = (%+v, %v), want committed file_fact %s", committed, lookupErr, expectedFileFact.ID)
 	}
-	dynamicFound := false
+
+	sawDynamicDenied := false
 	for _, req := range mainModel.requestSnapshots() {
 		if w4TranscriptCarries(req.Messages, "run dynamic probe") {
-			dynamicFound = true
-			if !w4TranscriptCarries(req.Messages, "dynamic instruction") {
-				t.Errorf("dynamic subagent request misses the inline prompt instruction")
+			t.Errorf("unauthorized dynamic subagent unexpectedly triggered a model request")
+		}
+		if res, ok := w4ToolResult(req.Messages, "call-dynamic-denied"); ok {
+			sawDynamicDenied = true
+			if !strings.Contains(res, "[call_subagent_denied]") || !strings.Contains(res, "dynamic") {
+				t.Errorf("unauthorized dynamic call_subagent result = %q, want [call_subagent_denied] naming dynamic", res)
 			}
-			break
 		}
 	}
-	if !dynamicFound {
-		t.Error("dynamic subagent model request was not recorded")
+	if !sawDynamicDenied {
+		t.Error("main transcript missing tool result for unauthorized dynamic call_subagent")
+	}
+	if dynamicFacts := run.SessionFacts(event.Address{AgentID: "dynamic"}); len(dynamicFacts) != 0 {
+		t.Errorf("unauthorized dynamic session committed %d facts, want 0", len(dynamicFacts))
 	}
 }
 

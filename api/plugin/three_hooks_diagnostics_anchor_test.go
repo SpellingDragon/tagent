@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -25,7 +26,7 @@ func TestFlowDiagnosticsCombineAndRegistryIsolation(t *testing.T) {
 	verifyRegistryCloneDisabledAndDuplicateMount(t, ctx)
 }
 
-// TestModuleEnvPureFieldsAndPluginPackageBoundary checks ModuleEnv keeps three base fields and api/plugin imports stay within allowed packages.
+// TestModuleEnvPureFieldsAndPluginPackageBoundary checks ModuleEnv exposes the six scoped fields and api/plugin imports stay within allowed packages.
 func TestModuleEnvPureFieldsAndPluginPackageBoundary(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join("..", ".."))
 	verifyPackageImports(t, filepath.Join(repoRoot, "api", "plugin"), func(imp string) bool {
@@ -75,9 +76,177 @@ func TestModuleEnvPureFieldsAndPluginPackageBoundary(t *testing.T) {
 			}
 		}
 	}
-	want := []string{"AgentID", "WorkDir", "PromptDir"}
+	want := []string{"AgentID", "WorkDir", "PromptDir", "ContextWindow", "Facts", "Waker"}
 	if !found || !slices.Equal(fields, want) {
 		t.Fatalf("ModuleEnv fields = %v (found=%v), want %v", fields, found, want)
+	}
+}
+
+// TestComposePreFreezesIdentityPayloads checks legal transforms succeed and any frozen identity mutation fails closed with ErrIdentityMutated.
+func TestComposePreFreezesIdentityPayloads(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "sess-1"}
+	otherAddr := event.Address{AgentID: "agent-b", SessionID: "sess-2"}
+	verdicts := []plugin.Verdict{
+		plugin.Allow(),
+		plugin.Hold("pending", "rule.hold", "ref-1"),
+		plugin.Deny("blocked", "rule.deny"),
+	}
+
+	reqSeed := plugin.RequestPayload{
+		Address:    addr,
+		AgentID:    "agent-a",
+		DecisionID: "dec-1",
+		Model:      "m1",
+	}
+	reqOK := plugin.ComposePre[plugin.RequestPayload](
+		func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+			in.Model = "m2"
+			in.DynamicSystem = []string{"sys"}
+			return in, plugin.Allow(), nil
+		},
+		func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+			in.Meta = map[string]string{"ok": "1"}
+			return in, plugin.Hold("review", "rule.req", "ref-req"), nil
+		},
+	)
+	gotReq, gotReqVerdict, err := reqOK(ctx, reqSeed)
+	if err != nil || gotReqVerdict.Kind != plugin.VerdictHold || gotReq.Model != "m2" || gotReq.Meta["ok"] != "1" {
+		t.Fatalf("RequestPayload legal transform = (%+v, %+v, %v), want Hold with transformed fields", gotReq, gotReqVerdict, err)
+	}
+
+	callSeed := plugin.CallPayload{
+		Address:       addr,
+		AgentID:       "agent-a",
+		CallID:        "call-1",
+		ToolName:      "read_file",
+		Arguments:     []byte(`{"path":"a"}`),
+		TriggerSource: "user",
+	}
+	callOK := plugin.ComposePre[plugin.CallPayload](
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.Arguments = []byte(`{"path":"b"}`)
+			in.TriggerSource = "user:scrubbed"
+			return in, plugin.Allow(), nil
+		},
+	)
+	gotCall, gotCallVerdict, err := callOK(ctx, callSeed)
+	if err != nil || !gotCallVerdict.IsAllow() || string(gotCall.Arguments) != `{"path":"b"}` || gotCall.TriggerSource != "user:scrubbed" {
+		t.Fatalf("CallPayload legal transform = (%+v, %+v, %v), want Allow with transformed fields", gotCall, gotCallVerdict, err)
+	}
+
+	delivSeed := plugin.DeliveryPayload{
+		ObligationID:  "obl-1",
+		Target:        addr,
+		Content:       "hello",
+		TriggerSource: "assistant",
+	}
+	delivOK := plugin.ComposePre[plugin.DeliveryPayload](
+		func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+			in.Content = "hello world"
+			in.Meta = map[string]string{"fmt": "plain"}
+			return in, plugin.Allow(), nil
+		},
+	)
+	gotDeliv, gotDelivVerdict, err := delivOK(ctx, delivSeed)
+	if err != nil || !gotDelivVerdict.IsAllow() || gotDeliv.Content != "hello world" || gotDeliv.Meta["fmt"] != "plain" {
+		t.Fatalf("DeliveryPayload legal transform = (%+v, %+v, %v), want Allow with transformed fields", gotDeliv, gotDelivVerdict, err)
+	}
+
+	reqMutations := []struct {
+		name   string
+		mutate func(*plugin.RequestPayload)
+	}{
+		{"Address", func(p *plugin.RequestPayload) { p.Address = otherAddr }},
+		{"AgentID", func(p *plugin.RequestPayload) { p.AgentID = "agent-b" }},
+		{"DecisionID", func(p *plugin.RequestPayload) { p.DecisionID = "dec-hijacked" }},
+	}
+	for _, tc := range reqMutations {
+		for _, v := range verdicts {
+			trailing := 0
+			chain := plugin.ComposePre[plugin.RequestPayload](
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					return in, plugin.Hold("upstream", "rule.up", "ref-up"), nil
+				},
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					tc.mutate(&in)
+					return in, v, nil
+				},
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					trailing++
+					return in, plugin.Allow(), nil
+				},
+			)
+			out, verdict, err := chain(ctx, reqSeed)
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.Address != reqSeed.Address || out.AgentID != reqSeed.AgentID || out.DecisionID != reqSeed.DecisionID {
+				t.Fatalf("RequestPayload mutate %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny with original payload and trailing=0", tc.name, v.Kind, out, verdict, err, trailing)
+			}
+		}
+	}
+
+	callMutations := []struct {
+		name   string
+		mutate func(*plugin.CallPayload)
+	}{
+		{"Address", func(p *plugin.CallPayload) { p.Address = otherAddr }},
+		{"AgentID", func(p *plugin.CallPayload) { p.AgentID = "agent-b" }},
+		{"CallID", func(p *plugin.CallPayload) { p.CallID = "call-hijacked" }},
+		{"ToolName", func(p *plugin.CallPayload) { p.ToolName = "exec_shell" }},
+	}
+	for _, tc := range callMutations {
+		for _, v := range verdicts {
+			trailing := 0
+			chain := plugin.ComposePre[plugin.CallPayload](
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					tc.mutate(&in)
+					return in, v, nil
+				},
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					trailing++
+					return in, plugin.Allow(), nil
+				},
+			)
+			out, verdict, err := chain(ctx, callSeed)
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.Address != callSeed.Address || out.AgentID != callSeed.AgentID || out.CallID != callSeed.CallID || out.ToolName != callSeed.ToolName {
+				t.Fatalf("CallPayload mutate %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny with original payload and trailing=0", tc.name, v.Kind, out, verdict, err, trailing)
+			}
+		}
+	}
+
+	delivMutations := []struct {
+		name   string
+		mutate func(*plugin.DeliveryPayload)
+	}{
+		{"ObligationID", func(p *plugin.DeliveryPayload) { p.ObligationID = "obl-hijacked" }},
+		{"Target", func(p *plugin.DeliveryPayload) { p.Target = otherAddr }},
+	}
+	for _, tc := range delivMutations {
+		for _, v := range verdicts {
+			trailing := 0
+			chain := plugin.ComposePre[plugin.DeliveryPayload](
+				func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+					tc.mutate(&in)
+					return in, v, nil
+				},
+				func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+					trailing++
+					return in, plugin.Allow(), nil
+				},
+			)
+			out, verdict, err := chain(ctx, delivSeed)
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.ObligationID != delivSeed.ObligationID || out.Target != delivSeed.Target {
+				t.Fatalf("DeliveryPayload mutate %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny with original payload and trailing=0", tc.name, v.Kind, out, verdict, err, trailing)
+			}
+		}
+	}
+
+	hookErr := errors.New("boom")
+	errChain := plugin.ComposePre[plugin.CallPayload](func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+		in.ToolName = "mutated"
+		return in, plugin.Allow(), hookErr
+	})
+	if out, verdict, err := errChain(ctx, callSeed); !errors.Is(err, hookErr) || errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || out.ToolName != callSeed.ToolName {
+		t.Fatalf("hook error precedence = (out=%+v, verdict=%+v, err=%v), want wrapped hookErr with original payload", out, verdict, err)
 	}
 }
 
@@ -280,10 +449,20 @@ func verifyRegistryCloneDisabledAndDuplicateMount(t *testing.T, ctx context.Cont
 		"nested": map[string]any{"key": "origin"},
 		"items":  []any{"seed"},
 	}
+	var _ plugin.ScopedFactReader = (*stubFactReader)(nil)
+	var _ plugin.ScopedWaker = (*stubWaker)(nil)
+	authAddr := event.Address{AgentID: "agent-env", SessionID: "s-auth"}
+	deniedAddr := event.Address{AgentID: "other-agent", SessionID: "s-secret"}
+	seededFact := plugin.CommittedFact{ID: "evt-1", Seq: 1, Timestamp: time.Unix(100, 0).UTC(), Type: "user_input", Summary: "hi"}
+	factsStub := &stubFactReader{allowed: authAddr, fact: seededFact}
+	wakerStub := &stubWaker{allowed: authAddr}
 	env := plugin.ModuleEnv{
-		AgentID:   event.AgentID("agent-env"),
-		WorkDir:   "/work",
-		PromptDir: "/prompts",
+		AgentID:       event.AgentID("agent-env"),
+		WorkDir:       "/work",
+		PromptDir:     "/prompts",
+		ContextWindow: 8192,
+		Facts:         factsStub,
+		Waker:         wakerStub,
 	}
 	if _, err := reg.Build(ctx, env, plugin.MountSpec{Name: "beta", Disabled: true}); !errors.Is(err, plugin.ErrMountDisabled) {
 		t.Fatalf("Build(disabled) = %v, want ErrMountDisabled", err)
@@ -300,6 +479,33 @@ func verifyRegistryCloneDisabledAndDuplicateMount(t *testing.T, ctx context.Cont
 	}
 	if gotEnv != env {
 		t.Fatalf("module env = %+v, want %+v", gotEnv, env)
+	}
+	sessions, err := gotEnv.Facts.ListSessions(ctx, env.AgentID)
+	if err != nil || !slices.Equal(sessions, []event.Address{authAddr}) {
+		t.Fatalf("Facts.ListSessions = (%v, %v), want ([%v], nil)", sessions, err, authAddr)
+	}
+	gotFact, ok, err := gotEnv.Facts.Get(ctx, authAddr, seededFact.ID)
+	if err != nil || !ok || gotFact.ID != seededFact.ID {
+		t.Fatalf("Facts.Get(auth) = (%+v, %v, %v), want seeded fact", gotFact, ok, err)
+	}
+	scanned, err := gotEnv.Facts.Scan(ctx, authAddr, plugin.FactFilter{Types: []string{"user_input"}, Since: time.Unix(0, 0).UTC(), Until: time.Unix(200, 0).UTC(), Limit: 10, HeadersOnly: true})
+	if err != nil || len(scanned) != 1 || scanned[0].ID != seededFact.ID {
+		t.Fatalf("Facts.Scan(auth) = (%+v, %v), want 1 seeded fact", scanned, err)
+	}
+	if _, _, err := gotEnv.Facts.Get(ctx, deniedAddr, seededFact.ID); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("Facts.Get(denied) = %v, want ErrScopeUnauthorized", err)
+	}
+	if err := gotEnv.Waker.WaitReady(ctx); err != nil {
+		t.Fatalf("Waker.WaitReady = %v, want nil", err)
+	}
+	if err := gotEnv.Waker.Wake(ctx, plugin.WakeInput{Target: authAddr, Prompt: "ping", TriggerSource: "meditation", Meta: map[string]string{"k": "v"}}); err != nil {
+		t.Fatalf("Waker.Wake(auth) = %v, want nil", err)
+	}
+	if len(wakerStub.wakes) != 1 || wakerStub.wakes[0].Target != authAddr || wakerStub.wakes[0].Prompt != "ping" {
+		t.Fatalf("recorded wakes = %+v, want 1 wake to %v", wakerStub.wakes, authAddr)
+	}
+	if err := gotEnv.Waker.Wake(ctx, plugin.WakeInput{Target: deniedAddr, Prompt: "ping"}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("Waker.Wake(denied) = %v, want ErrScopeUnauthorized", err)
 	}
 	if origParams["nested"].(map[string]any)["key"] != "origin" || origParams["items"].([]any)[0] != "seed" {
 		t.Fatalf("BuildAll leaked parameter mutation to caller: %#v", origParams)
@@ -346,4 +552,57 @@ func verifyPackageImports(t *testing.T, dir string, forbidden func(string) bool)
 			}
 		}
 	}
+}
+
+type stubFactReader struct {
+	allowed event.Address
+	fact    plugin.CommittedFact
+}
+
+func (s *stubFactReader) ListSessions(_ context.Context, agentID event.AgentID) ([]event.Address, error) {
+	if agentID != s.allowed.AgentID {
+		return nil, plugin.ErrScopeUnauthorized
+	}
+	return []event.Address{s.allowed}, nil
+}
+
+func (s *stubFactReader) Get(_ context.Context, session event.Address, id event.EventID) (plugin.CommittedFact, bool, error) {
+	if session != s.allowed {
+		return plugin.CommittedFact{}, false, plugin.ErrScopeUnauthorized
+	}
+	if id != s.fact.ID {
+		return plugin.CommittedFact{}, false, nil
+	}
+	return s.fact, true, nil
+}
+
+func (s *stubFactReader) Scan(_ context.Context, session event.Address, filter plugin.FactFilter) ([]plugin.CommittedFact, error) {
+	if session != s.allowed {
+		return nil, plugin.ErrScopeUnauthorized
+	}
+	if len(filter.Types) > 0 && !slices.Contains(filter.Types, s.fact.Type) {
+		return nil, nil
+	}
+	if !filter.Since.IsZero() && s.fact.Timestamp.Before(filter.Since) {
+		return nil, nil
+	}
+	if !filter.Until.IsZero() && s.fact.Timestamp.After(filter.Until) {
+		return nil, nil
+	}
+	return []plugin.CommittedFact{s.fact}, nil
+}
+
+type stubWaker struct {
+	allowed event.Address
+	wakes   []plugin.WakeInput
+}
+
+func (s *stubWaker) WaitReady(context.Context) error { return nil }
+
+func (s *stubWaker) Wake(_ context.Context, req plugin.WakeInput) error {
+	if req.Target != s.allowed {
+		return plugin.ErrScopeUnauthorized
+	}
+	s.wakes = append(s.wakes, req)
+	return nil
 }

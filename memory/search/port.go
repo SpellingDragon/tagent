@@ -1,13 +1,9 @@
-// Package search is the retrieval port of the memory side: it names the
-// authorized scope a recall query may read in, returns the reference set a
-// query hit, and fuses the vector leg and the keyword leg into that one set.
+// Package search declares the derived retrieval index contract, authorized hit
+// hydration, and hybrid fusion rules for memory recall.
 //
-// The port speaks references, not facts. The index behind it is a derived,
-// replaceable structure, so a hit names the stored original and the text stays
-// behind the original store: the index is never the source of truth, and a hit
-// is never served as a second copy of the text. The package declares the port
-// and carries the fusion rule beside it; the store-backed searcher is the
-// implementation a runtime wires the port to.
+// The index stores derived references and optional embeddings only; the durable
+// FactStore remains the sole source of truth, and candidate hits are verified
+// against authorizedScopes and re-read from the store before delivery.
 package search
 
 import (
@@ -16,104 +12,79 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/durable"
+	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 // ErrQueryTextMissing reports a retrieval request that carries no retrieval
-// content: a retrieval runs for the text it names, so a query without text is
-// refused by name rather than answered as a listing of everything its filters
-// admit. Listing is not a degraded retrieval form; a caller that wants a
-// listing names it on a path made for listing.
+// text. Empty text is refused rather than degraded into a filter-only listing.
 var ErrQueryTextMissing = errors.New("search: the query carries no retrieval text")
 
-// DefaultLimit is the page bound a query with a non-positive Limit runs under.
-// A zero Limit is not "no bound": it falls back to this bound, so every page is
-// finite and an oversized match set is consumed page by page through the
-// continuation cursor rather than returned whole. Neither the recall protocol
-// nor the evaluation report names a number (the protocol defers to the engine
-// clamp), so 20 stands as the small conservative default declared here; it is
-// aligned with that clamp when one exists and never silently raised.
+// ErrStoreUnwired reports a retrieval or hydration call made without a backing
+// fact reader.
+var ErrStoreUnwired = errors.New("search: the store is not wired")
+
+// DefaultLimit is the page bound applied when Query.Limit is non-positive, so
+// every retrieval page stays finite.
 const DefaultLimit = 20
 
-// Cursor is the continuation token of a paginated retrieval: the opaque mark a
-// page hands out for the page after it.
-//
-// A cursor is not a key and carries no authority. It is bound to the query that
-// produced it — the same retrieval text and the same filters — and callers
-// treat it as opaque: they do not construct one, and the only source of one is
-// the NextCursor of the previous page's Result. The zero cursor asks for the
-// first page, and it is never read as an unknown page.
+// Cursor is the opaque continuation token returned by Search for the next page
+// of the same query and authorized scope set. The zero cursor requests the
+// first page.
 type Cursor string
 
-// Searcher is the authorized-scope query port: it answers one recall query
-// inside the scope the caller is authorized to read and returns the references
-// the query hit.
-//
-// The redline list (4 rules):
-// MUST answer inside the authorized scope the caller holds.
-// MUST treat an empty authorized set as authorizing no partition.
-// MUST NOT widen to the whole store when the authorized set is empty.
-// MUST NOT answer an unauthorized read as a hit.
-type Searcher interface {
-	// Search returns the reference set of q, ranked by the retrieval rule the
-	// query runs under and bounded by the page the query asks for.
-	Search(ctx context.Context, q Query) (Result, error)
+// IndexHit is one derived candidate reference returned by MemoryIndex.Search.
+// It carries no authoritative body text.
+type IndexHit struct {
+	Scope   durable.Scope
+	EventID event.EventID
+	Score   float64
 }
 
-// Query is one retrieval request: the authorized read scope it may run in and
-// the time, type and relation filters that narrow that scope.
-//
-// A filter only narrows what the scope already admits and never widens it, and
-// the scope itself is default-nothing rather than a fallback to the whole
-// store.
+// HydratedHit pairs one authorized, re-read authoritative FactRecord with the
+// retrieval score of its candidate hit.
+type HydratedHit struct {
+	Scope  durable.Scope
+	Score  float64
+	Record durable.FactRecord
+}
+
+// MemoryIndex is the read-write derived retrieval port: Index updates derived
+// state after durable commits, and Search returns reference hits bounded to
+// authorizedScopes.
+type MemoryIndex interface {
+	Index(ctx context.Context, scope durable.Scope, fact durable.FactRecord) error
+	Search(ctx context.Context, authorizedScopes []durable.Scope, q Query) ([]IndexHit, Cursor, error)
+}
+
+// FactPointReader reads one authoritative fact record by scope and identity.
+type FactPointReader interface {
+	Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error)
+}
+
+// Query specifies retrieval text, fusion strategy, pagination cursor, optional
+// narrowing filters, and page limit.
 type Query struct {
-	// Text is the retrieval content of the query: the question whose answers
-	// the retrieval runs for. Two queries naming different Text are different
-	// retrievals even under identical filters, so the content is carried
-	// explicitly rather than inferred from the scope the query runs in. An
-	// empty Text is not a listing request: it is a retrieval without content
-	// and is refused by name with ErrQueryTextMissing (see Validate), the same
-	// way an empty Partitions set authorizes nothing instead of everything.
+	// Text is the retrieval question. Empty text is refused by Validate.
 	Text string
-	// Strategy names the retrieval rule the query runs under, one of the
-	// strategy constants of this package: the keyword leg alone, the vector
-	// leg alone, or the fusion of both. The zero Strategy names no rule and
-	// leaves the choice to the port the query runs on.
+	// Strategy selects the fusion rule. Empty defaults to StrategyHybrid.
 	Strategy Strategy
-	// Cursor is the continuation token of the page this query asks for: the
-	// opaque mark the previous page handed out. The zero cursor asks for the
-	// first page, and a cursor is only ever carried forward from a Result, never
-	// constructed or guessed.
+	// Cursor resumes a previous page for the same query terms and scopes.
 	Cursor Cursor
-	// Partitions is the authorized partition set this query may read, named by
-	// the stable partition names of the memory side. An empty set authorizes
-	// nothing and is never read as every partition.
-	Partitions []string
-	// Scopes is the exact durable scope set this query may read beside the
-	// named partitions. Both authorization fields form one union: an empty union
-	// authorizes no scope at all, a scope failing its own validation is refused
-	// by name, and the framework scope is read only when it is named here.
+	// Scopes optionally narrows authorizedScopes to a subset. It never widens
+	// access beyond the authorizedScopes argument passed to Search.
 	Scopes []durable.Scope
-	// Types restricts the query to the given frozen event types; it is empty
-	// when no type restriction applies.
+	// Types restricts hits to the listed frozen event types when non-empty.
 	Types []string
-	// Since and Until bound the query to the events recorded inside that
-	// window. A zero Since leaves the lower bound open, and a zero Until the
-	// upper one.
+	// Since and Until bound event timestamps inclusively when non-zero.
 	Since time.Time
 	Until time.Time
-	// Limit caps how many references one page carries, so an oversized match
-	// set is consumed page by page rather than whole. A non-positive Limit is
-	// not "no bound": it runs under DefaultLimit (see PageLimit), so every page
-	// stays finite.
+	// Limit caps hits per page; non-positive values fall back to DefaultLimit.
 	Limit int
 }
 
-// Validate returns the named refusal that rejects this query before it runs,
-// or nil when the query may run. A query whose Text is empty is refused by
-// name: retrieval runs for content, and an empty Text is refused rather than
-// degraded into a filter-only listing. A scope carried in Scopes that fails its
-// own validation is likewise refused by name instead of being dropped.
+// Validate checks that retrieval text is present and every narrowing scope in
+// Scopes is valid.
 func (q Query) Validate() error {
 	if q.Text == "" {
 		return ErrQueryTextMissing
@@ -126,9 +97,7 @@ func (q Query) Validate() error {
 	return nil
 }
 
-// PageLimit returns the page bound this query runs under: the Limit it carries
-// when that is positive, and DefaultLimit otherwise, so a zero Limit never
-// resolves to an unbounded page.
+// PageLimit returns Limit when positive, and DefaultLimit otherwise.
 func (q Query) PageLimit() int {
 	if q.Limit > 0 {
 		return q.Limit
@@ -136,22 +105,79 @@ func (q Query) PageLimit() int {
 	return DefaultLimit
 }
 
-// Result is the reference set one retrieval returned: the references the query
-// hit, ordered from the best hit down.
-//
-// It carries references, not text. The index that produced it is not the source
-// of truth, so the caller reads the text behind a hit through the original path
-// and a hit is never served as a second copy of it. An empty set is a legal
-// answer: both a miss and a scope that authorizes nothing produce one.
+// Result holds the ordered reference list returned by Fusion.
 type Result struct {
-	// Refs is the reference set of the result, ordered from the best hit to the
-	// worst.
-	Refs []ledger.OriginalRef
-	// NextCursor is the continuation token for the page after this result: the
-	// zero cursor means this is the last page and no page follows, never an
-	// unknown one. A cursor is opaque and is only carried back unchanged in the
-	// Cursor of the next query, under the same retrieval text and filters; it
-	// carries no authority of its own, so the scope of the query carrying it
-	// still governs what the next page may read.
+	Refs       []ledger.OriginalRef
 	NextCursor Cursor
+}
+
+type hitKey struct {
+	scope durable.Scope
+	id    event.EventID
+}
+
+// HydrateAuthorizedHits verifies each candidate hit against authorizedScopes
+// before reading authoritative records through reader.Get. Unauthorized,
+// invalid, missing, corrupt, or header-mismatched hits are dropped and counted;
+// duplicate (Scope, EventID) pairs keep their first occurrence.
+func HydrateAuthorizedHits(
+	ctx context.Context,
+	reader FactPointReader,
+	authorizedScopes []durable.Scope,
+	hits []IndexHit,
+) ([]HydratedHit, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if reader == nil {
+		return nil, 0, ErrStoreUnwired
+	}
+
+	authorized := make(map[durable.Scope]struct{}, len(authorizedScopes))
+	for _, scope := range authorizedScopes {
+		if scope.Validate() == nil {
+			authorized[scope] = struct{}{}
+		}
+	}
+
+	hydrated := make([]HydratedHit, 0, len(hits))
+	seen := make(map[hitKey]struct{}, len(hits))
+	dropped := 0
+	for _, hit := range hits {
+		if err := ctx.Err(); err != nil {
+			return nil, dropped, err
+		}
+		if hit.Scope.Validate() != nil || hit.EventID == "" {
+			dropped++
+			continue
+		}
+		if _, allowed := authorized[hit.Scope]; !allowed {
+			dropped++
+			continue
+		}
+		key := hitKey{scope: hit.Scope, id: hit.EventID}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		rec, ok, err := reader.Get(ctx, hit.Scope, hit.EventID)
+		if err != nil {
+			if errors.Is(err, durable.ErrArchiveCorrupt) {
+				dropped++
+				continue
+			}
+			return nil, dropped, err
+		}
+		if !ok || rec.Header.Scope != hit.Scope || rec.Header.ID != hit.EventID {
+			dropped++
+			continue
+		}
+		hydrated = append(hydrated, HydratedHit{
+			Scope:  hit.Scope,
+			Score:  hit.Score,
+			Record: rec,
+		})
+	}
+	return hydrated, dropped, nil
 }

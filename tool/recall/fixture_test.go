@@ -2,6 +2,8 @@ package recall
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -9,9 +11,14 @@ import (
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/memory/search"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
+)
+
+const (
+	retiredTraceTool   = "recall" + "_trace"
+	retiredParentField = "include" + "_parent"
 )
 
 // findTool returns the one callable tool of the given declared name.
@@ -26,33 +33,35 @@ func findTool(t *testing.T, tools []trpctool.CallableTool, name string) trpctool
 	return nil
 }
 
-// recallTestFacts is the single-layer fact reader the recall tests drive: one
-// MemoryFactStore behind call counters and injectable failures, so the tests
-// observe the exact Get / Scan / ReadSlice reads the tools pay.
+// recallTestFacts is an in-memory FactReader with call counters, scope-header
+// override, and injectable failures for recall unit tests.
 type recallTestFacts struct {
-	mu             sync.Mutex
-	store          *ledger.MemoryFactStore
-	failGet        map[event.EventID]error
-	failReadSlice  map[event.EventID]error
-	failScan       error
-	getCalls       map[event.EventID]int
-	readSliceCalls map[event.EventID]int
-	scanCalls      int
+	mu              sync.Mutex
+	scopes          map[durable.Scope]map[event.EventID]durable.FactRecord
+	seq             map[durable.Scope]int64
+	failGet         map[event.EventID]error
+	failScan        error
+	failListScopes  error
+	overrideScope   map[event.EventID]durable.Scope
+	getCalls        map[event.EventID]int
+	getByScope      map[durable.Scope]int
+	scanCalls       int
+	listScopesCalls int
 }
 
-// newRecallTestFacts returns an empty single-layer fact reader.
+// newRecallTestFacts returns an empty in-memory FactReader test double.
 func newRecallTestFacts() *recallTestFacts {
 	return &recallTestFacts{
-		store:          ledger.NewMemoryFactStore(),
-		failGet:        map[event.EventID]error{},
-		failReadSlice:  map[event.EventID]error{},
-		getCalls:       map[event.EventID]int{},
-		readSliceCalls: map[event.EventID]int{},
+		scopes:        map[durable.Scope]map[event.EventID]durable.FactRecord{},
+		seq:           map[durable.Scope]int64{},
+		failGet:       map[event.EventID]error{},
+		overrideScope: map[event.EventID]durable.Scope{},
+		getCalls:      map[event.EventID]int{},
+		getByScope:    map[durable.Scope]int{},
 	}
 }
 
-// add commits one event body under its complete session scope and answers the
-// stored body bytes.
+// add commits one encoded EventBody under its session scope and returns its raw body bytes.
 func (f *recallTestFacts) add(t *testing.T, addr event.Address, key event.EventID, typ string, at time.Time, summary, content string) []byte {
 	t.Helper()
 	evt := event.Event{
@@ -73,10 +82,11 @@ func (f *recallTestFacts) add(t *testing.T, addr event.Address, key event.EventI
 	if err != nil {
 		t.Fatalf("encode the event body of %s: %v", key, err)
 	}
+	scope := durable.Session(addr)
 	record := durable.FactRecord{
 		Header: durable.FactHeader{
 			ID:        key,
-			Scope:     durable.Session(addr),
+			Scope:     scope,
 			Timestamp: at,
 			Type:      typ,
 			Summary:   summary,
@@ -84,80 +94,216 @@ func (f *recallTestFacts) add(t *testing.T, addr event.Address, key event.EventI
 		},
 		Body: encoded,
 	}
-	if err := f.store.Append(context.Background(), record); err != nil {
-		t.Fatalf("append the event %s: %v", key, err)
-	}
+	f.addRaw(scope, record)
 	return encoded
 }
 
-// Get forwards one identity read from the in-memory store behind the injected
-// failures and call counters.
+// addRaw stores one raw FactRecord under scope with a monotonic sequence number.
+func (f *recallTestFacts) addRaw(scope durable.Scope, record durable.FactRecord) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	bucket, ok := f.scopes[scope]
+	if !ok {
+		bucket = map[event.EventID]durable.FactRecord{}
+		f.scopes[scope] = bucket
+	}
+	f.seq[scope]++
+	record.Header.Scope = scope
+	record.Header.Seq = f.seq[scope]
+	bucket[record.Header.ID] = cloneFactRecord(record)
+}
+
+// Get returns one record inside scope behind injected failures and call counters.
 func (f *recallTestFacts) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return durable.FactRecord{}, false, err
+	}
 	f.mu.Lock()
 	f.getCalls[id]++
+	f.getByScope[scope]++
 	fail := f.failGet[id]
+	override, hasOverride := f.overrideScope[id]
+	bucket := f.scopes[scope]
+	record, held := bucket[id]
 	f.mu.Unlock()
 	if fail != nil {
 		return durable.FactRecord{}, false, fail
 	}
-	return f.store.Get(ctx, scope, id)
-}
-
-// ReadSlice forwards one byte-range read from the in-memory store behind the
-// injected failures and call counters.
-func (f *recallTestFacts) ReadSlice(ctx context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
-	f.mu.Lock()
-	f.readSliceCalls[id]++
-	fail := f.failReadSlice[id]
-	f.mu.Unlock()
-	if fail != nil {
-		return nil, 0, false, fail
+	if !held {
+		return durable.FactRecord{}, false, nil
 	}
-	return f.store.ReadSlice(ctx, scope, id, offset, limit)
+	out := cloneFactRecord(record)
+	if hasOverride {
+		out.Header.Scope = override
+	}
+	return out, true, nil
 }
 
-// Scan forwards one scope scan from the in-memory store behind the injected
-// failure and scan counter.
+// Scan returns matching records in query.Scope behind the injected failure and scan counter.
 func (f *recallTestFacts) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := query.Validate(); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	f.scanCalls++
 	fail := f.failScan
+	bucket := f.scopes[query.Scope]
+	out := make([]durable.FactRecord, 0, len(bucket))
+	for _, record := range bucket {
+		if len(query.Types) > 0 && !containsType(query.Types, record.Header.Type) {
+			continue
+		}
+		if !query.Since.IsZero() && record.Header.Timestamp.Before(query.Since) {
+			continue
+		}
+		if !query.Until.IsZero() && record.Header.Timestamp.After(query.Until) {
+			continue
+		}
+		out = append(out, cloneFactRecord(record))
+	}
 	f.mu.Unlock()
 	if fail != nil {
 		return nil, fail
 	}
-	return f.store.Scan(ctx, query)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Header.Seq < out[j].Header.Seq
+	})
+	if query.Offset > 0 {
+		if query.Offset >= len(out) {
+			return []durable.FactRecord{}, nil
+		}
+		out = out[query.Offset:]
+	}
+	if query.Limit > 0 && query.Limit < len(out) {
+		out = out[:query.Limit]
+	}
+	return out, nil
 }
 
-// ListScopes reports the scopes the in-memory store holds.
+// ListScopes enumerates stored scopes behind the injected failure and counter.
 func (f *recallTestFacts) ListScopes(ctx context.Context) ([]durable.Scope, error) {
-	return f.store.ListScopes(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.listScopesCalls++
+	fail := f.failListScopes
+	out := make([]durable.Scope, 0, len(f.scopes))
+	for scope := range f.scopes {
+		out = append(out, scope)
+	}
+	f.mu.Unlock()
+	if fail != nil {
+		return nil, fail
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].String() < out[j].String()
+	})
+	return out, nil
 }
 
-// gets reports how many Get reads the facts face paid for one key.
+// gets reports how many Get calls targeted key.
 func (f *recallTestFacts) gets(key event.EventID) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.getCalls[key]
 }
 
-// scans reports how many Scan reads the facts face paid.
+// getsInScope reports how many Get calls targeted scope.
+func (f *recallTestFacts) getsInScope(scope durable.Scope) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getByScope[scope]
+}
+
+// scans reports how many Scan calls were served.
 func (f *recallTestFacts) scans() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.scanCalls
 }
 
-// slices reports how many ReadSlice reads the facts face paid for one key.
-func (f *recallTestFacts) slices(key event.EventID) int {
+// listScopesCount reports how many ListScopes calls were served.
+func (f *recallTestFacts) listScopesCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.readSliceCalls[key]
+	return f.listScopesCalls
 }
 
-// failGetOn makes the identity read of one key answer the given failure.
+// failGetOn configures the error answered by Get for key.
 func (f *recallTestFacts) failGetOn(key event.EventID, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failGet[key] = err
+}
+
+// stubMemoryIndex returns caller-supplied hits and records Search invocations.
+type stubMemoryIndex struct {
+	mu     sync.Mutex
+	hits   []search.IndexHit
+	cursor search.Cursor
+	err    error
+	calls  int
+	scopes [][]durable.Scope
+}
+
+// Index satisfies search.MemoryIndex without storing derived state.
+func (s *stubMemoryIndex) Index(context.Context, durable.Scope, durable.FactRecord) error {
+	return nil
+}
+
+// Search records authorizedScopes and returns the configured hits and cursor.
+func (s *stubMemoryIndex) Search(_ context.Context, authorizedScopes []durable.Scope, _ search.Query) ([]search.IndexHit, search.Cursor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	s.scopes = append(s.scopes, append([]durable.Scope(nil), authorizedScopes...))
+	if s.err != nil {
+		return nil, "", s.err
+	}
+	return append([]search.IndexHit(nil), s.hits...), s.cursor, nil
+}
+
+// searchCalls reports how many times Search was invoked.
+func (s *stubMemoryIndex) searchCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// findCollidingAgentID deterministically finds a distinct agent name whose
+// partition hash matches base.
+func findCollidingAgentID(t *testing.T, base string) string {
+	t.Helper()
+	want := memory.PartitionIDFromName(base)
+	for i := 0; i < 100000; i++ {
+		candidate := fmt.Sprintf("peer-%d", i)
+		if candidate != base && memory.PartitionIDFromName(candidate) == want {
+			return candidate
+		}
+	}
+	t.Fatalf("no partition hash collision found for %q", base)
+	return ""
+}
+
+// cloneFactRecord copies body bytes so callers cannot mutate stored records.
+func cloneFactRecord(record durable.FactRecord) durable.FactRecord {
+	out := record
+	if record.Body != nil {
+		out.Body = append([]byte(nil), record.Body...)
+	}
+	return out
+}
+
+// containsType reports whether typ appears in types.
+func containsType(types []string, typ string) bool {
+	for _, candidate := range types {
+		if candidate == typ {
+			return true
+		}
+	}
+	return false
 }

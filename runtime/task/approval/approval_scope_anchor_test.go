@@ -19,7 +19,7 @@ import (
 // TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting pins single-scope approval persistence, restart non-resurrection and ResolveHold ticket minting.
 func TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting(t *testing.T) {
 	ctx := context.Background()
-	store := ledger.NewMemoryFactStore()
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	now := time.Unix(10100, 0)
 	clock := func() time.Time { return now }
 	mgr := approval.NewApprovalManager("", time.Hour,
@@ -294,7 +294,7 @@ func verifyInvalidRestoresLeaveBookUntouched(t *testing.T, ctx context.Context) 
 		"missing tool":     `{"requests":[{"id":"approval-missing-tool","args_digest":"dd","status":"pending","address":{"AgentID":"agent-a","SessionID":"session-a"}}]}`,
 		"missing digest":   `{"requests":[{"id":"approval-missing-digest","tool":"missing_tool","args_digest":"","status":"pending","address":{"AgentID":"agent-a","SessionID":"session-a"}}]}`,
 		"missing status":   `{"requests":[{"id":"approval-missing-status","tool":"missing_tool","args_digest":"dd","address":{"AgentID":"agent-a","SessionID":"session-a"}}]}`,
-		"missing requests": `{}`,
+		"missing requests": `{"other":1}`,
 		"partial address":  `{"requests":[{"id":"approval-partial-addr","tool":"missing_tool","args_digest":"dd","status":"pending","address":{"AgentID":"agent-a"}}]}`,
 		"foreign scope":    `{"requests":[{"id":"approval-foreign","tool":"missing_tool","args_digest":"dd","status":"pending","address":{"AgentID":"agent-b","SessionID":"session-b"}}]}`,
 	}
@@ -349,6 +349,18 @@ func verifyRestoreReplacesOnlyTargetScope(t *testing.T, ctx context.Context) {
 	}
 	if err := mgr.Restore(ctx, addrA, snapA); err != nil {
 		t.Fatalf("Restore A snapshot: %v", err)
+	}
+	if err := mgr.Restore(ctx, addrA, []byte(`{}`)); err != nil {
+		t.Fatalf("reset Restore A with {}: %v", err)
+	}
+	if got := mgr.Lookup("tool_a", approval.ArgsDigest(argsA)); got != nil {
+		t.Fatalf("reset Restore A left scope A request %+v", got)
+	}
+	if got := mgr.Lookup("tool_b", approval.ArgsDigest(argsB)); got == nil || got.ID != "approval-b" {
+		t.Fatalf("reset Restore A cleared scope B request: %+v", got)
+	}
+	if err := mgr.Restore(ctx, addrA, snapA); err != nil {
+		t.Fatalf("re-Restore A snapshot after reset: %v", err)
 	}
 	if got := mgr.Lookup("tool_a", approval.ArgsDigest(argsA)); got == nil || got.ID != "approval-a" {
 		t.Fatalf("Restore A snapshot did not restore approval-a: %+v", got)

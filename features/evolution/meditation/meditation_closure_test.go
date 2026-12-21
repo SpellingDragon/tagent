@@ -8,83 +8,66 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/resources/prompts"
-	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 )
 
-type closureSessionQuery map[event.AgentID][]event.Address
-
-func (q closureSessionQuery) ActiveSessions(agentID event.AgentID) []event.Address {
-	return q[agentID]
-}
-
-// TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage pins deliver_to, silent meta, builtin prompt, pre-discharge, and single consumer.
+// TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage pins meditation module delivery and output-driven watermark behavior.
+// - reflection wakes carry silent metadata, builtin prompt text, and active delivery targets
+// - watermark advances only when committed reflection output arrives at the consumer
+// - restarting after {} reset and replay from sequence one avoids re-running history
 func TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	root := t.TempDir()
-	store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
-		Type:        ledger.StorageJournal,
-		Root:        root + "/store",
-		WriteRights: true,
-	})
-	if err != nil {
-		t.Fatalf("open fact store: %v", err)
-	}
-	defer func() { _ = store.Close() }()
-
 	userAddr := event.Address{AgentID: "bot", SessionID: "chat-1"}
 	reflectionAddr := event.Address{AgentID: "bot", SessionID: "reflection"}
-	harness := newDiskMeditationHarness(t, store, "bot", userAddr, reflectionAddr)
-	sessions := closureSessionQuery{"bot": {userAddr}}
+	harness := newMeditationEnvHarness("bot", userAddr, reflectionAddr)
 
 	var (
 		mu             sync.Mutex
 		order          []string
-		injectedEvents []event.Event
+		wakeInputs     []plugin.WakeInput
+		deliverInputs  []plugin.WakeInput
+		emitOutputFlag = false
 	)
-	ready := make(chan struct{})
-	commitFn := func(cbCtx context.Context, addr event.Address, evt event.Event) (event.EventID, error) {
-		if evt.Type == meditation.EventTypeDischarge {
-			mu.Lock()
-			order = append(order, "discharge")
-			mu.Unlock()
-		}
-		return harness.commitEvent(cbCtx, addr, evt)
-	}
-	injectFn := func(inCtx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
+	harness.wakeFn = func(wCtx context.Context, req plugin.WakeInput) error {
 		mu.Lock()
-		order = append(order, "inject")
-		injectedEvents = append(injectedEvents, evt)
-		mu.Unlock()
-		id, err := harness.commitEvent(inCtx, target, evt)
-		if err != nil {
-			return meditation.ReflectionReceipt{}, err
+		if req.Target == reflectionAddr {
+			order = append(order, "wake-reflection")
+			wakeInputs = append(wakeInputs, req)
+			shouldEmit := emitOutputFlag
+			mu.Unlock()
+			if !shouldEmit {
+				_, err := harness.commitEvent(wCtx, reflectionAddr, event.Event{
+					Type:      event.TypeExternalInput,
+					Timestamp: time.Now().UTC(),
+					Owner:     reflectionAddr,
+					Source:    reflectionAddr,
+					Target:    reflectionAddr,
+					Message:   model.Message{Role: model.RoleUser, Content: req.Prompt},
+					Meta:      req.Meta,
+				})
+				return err
+			}
+			return harness.emitReflectionTurn(wCtx, req, "closure-reflection-summary")
 		}
-		return meditation.ReflectionReceipt{
-			Key:     id,
-			Outcome: meditation.ReflectionConsumed,
-			At:      evt.Timestamp,
-		}, nil
+		order = append(order, "wake-deliver")
+		deliverInputs = append(deliverInputs, req)
+		mu.Unlock()
+		return nil
 	}
 
-	mod := meditation.NewModule(meditation.WithAgentPorts("bot", meditation.AgentPorts{
-		ReadNamespaces: []string{"bot"},
-		Facts:          harness,
-		Sessions:       sessions,
-		CommitFact:     commitFn,
-		InjectInput:    injectFn,
-		Lifecycle:      ctx,
-		Ready:          ready,
-	}))
-	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root}, map[string]any{
+	bundle, err := meditation.NewModule().Build(ctx, plugin.ModuleEnv{
+		AgentID: "bot",
+		WorkDir: root,
+		Facts:   harness,
+		Waker:   harness,
+	}, map[string]any{
 		"interval":   "5ms",
 		"min_gap":    "0s",
 		"deliver_to": []any{"bot"},
@@ -101,8 +84,8 @@ func TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage(t 
 		t.Fatalf("meditation Consumers = %d, want 1", len(bundle.Consumers))
 	}
 	medConsumer := bundle.Consumers[0]
-	harness.onCommit = func(cbCtx context.Context, addr event.Address, rec durable.FactRecord) error {
-		return medConsumer.Apply(cbCtx, addr, checkpoint.CommittedFactOf(rec))
+	harness.onCommit = func(cbCtx context.Context, addr event.Address, rec plugin.CommittedFact) error {
+		return medConsumer.Apply(cbCtx, addr, rec)
 	}
 
 	if _, err := harness.commitEvent(ctx, userAddr, event.Event{
@@ -118,78 +101,94 @@ func TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage(t 
 		t.Fatalf("commit external event: %v", err)
 	}
 
-	close(ready)
+	close(harness.ready)
 	deadline := time.Now().Add(time.Second)
 	for {
 		mu.Lock()
-		n := len(injectedEvents)
-		ordLen := len(order)
+		n := len(wakeInputs)
 		mu.Unlock()
-		if (n > 0 && ordLen >= 2) || !time.Now().Before(deadline) {
+		if n > 0 || !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rawBefore, err := medConsumer.Snapshot(ctx, reflectionAddr)
+	if err != nil {
+		t.Fatalf("snapshot before reflection output: %v", err)
+	}
+	if !strings.Contains(string(rawBefore), `"watermark":"0001-01-01T00:00:00Z"`) {
+		t.Fatalf("watermark advanced before committed reflection output: %s", rawBefore)
+	}
+
+	mu.Lock()
+	emitOutputFlag = true
+	mu.Unlock()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		nDel := len(deliverInputs)
+		mu.Unlock()
+		if nDel > 0 || !time.Now().Before(deadline) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 
 	mu.Lock()
-	gotEvents := append([]event.Event(nil), injectedEvents...)
+	gotWakes := append([]plugin.WakeInput(nil), wakeInputs...)
+	gotDelivers := append([]plugin.WakeInput(nil), deliverInputs...)
 	gotOrder := append([]string(nil), order...)
 	mu.Unlock()
-	if len(gotEvents) != 1 {
-		t.Fatalf("injected reflections = %d, want 1", len(gotEvents))
+	if len(gotWakes) == 0 {
+		t.Fatalf("wakes = 0, want at least 1")
 	}
-	injected := gotEvents[0]
-	if !strings.Contains(injected.Message.Content, "delivery targets") || !strings.Contains(injected.Message.Content, "chat-1") {
-		t.Fatalf("reflection content missing active delivery target chat-1:\n%s", injected.Message.Content)
+	waked := gotWakes[0]
+	if !strings.Contains(waked.Prompt, "delivery targets") || !strings.Contains(waked.Prompt, "chat-1") {
+		t.Fatalf("reflection prompt missing active delivery target chat-1:\n%s", waked.Prompt)
 	}
-	if !event.IsSilentDelivery(injected) {
-		t.Fatalf("reflection event meta = %+v, want %s=1", injected.Meta, event.MetaKeyDeliverySilent)
+	if waked.Meta[event.MetaKeyDeliverySilent] != "1" {
+		t.Fatalf("reflection wake meta = %+v, want %s=1", waked.Meta, event.MetaKeyDeliverySilent)
 	}
 	builtinBody := prompts.MustLookup("meditation.md")
 	snippet := strings.TrimSpace(strings.Split(builtinBody, "\n")[0])
-	if !strings.Contains(injected.Message.Content, snippet) {
-		t.Fatalf("reflection content missing builtin meditation.md text %q:\n%s", snippet, injected.Message.Content)
+	if !strings.Contains(waked.Prompt, snippet) {
+		t.Fatalf("reflection prompt missing builtin meditation.md text %q:\n%s", snippet, waked.Prompt)
 	}
-	if len(gotOrder) < 2 || gotOrder[0] != "inject" || gotOrder[1] != "discharge" {
-		t.Fatalf("inject/discharge order = %v, want [inject discharge]", gotOrder)
+	if len(gotDelivers) != 1 || gotDelivers[0].Target != userAddr || gotDelivers[0].Prompt != "closure-reflection-summary" {
+		t.Fatalf("deliver wakes = %+v, want single wake to %v with summary", gotDelivers, userAddr)
+	}
+	if gotOrder[0] != "wake-reflection" || gotOrder[len(gotOrder)-1] != "wake-deliver" {
+		t.Fatalf("wake order = %v, want wake-reflection before wake-deliver", gotOrder)
 	}
 
 	if err := bundle.Close(ctx); err != nil {
 		t.Fatalf("close first bundle: %v", err)
 	}
 
-	reflRecords, err := store.Scan(ctx, durable.ScanQuery{Scope: harness.reflectionScope})
-	if err != nil {
-		t.Fatalf("scan reflection scope: %v", err)
+	harness2 := newMeditationEnvHarness("bot", userAddr, reflectionAddr)
+	harness2.factsByScope = map[event.Address][]plugin.CommittedFact{
+		userAddr:       harness.recordsOf(userAddr),
+		reflectionAddr: harness.recordsOf(reflectionAddr),
 	}
-	dischargeCount := 0
-	for _, rec := range reflRecords {
-		if rec.Header.Type == meditation.EventTypeDischarge {
-			dischargeCount++
-		}
+	harness2.nextSeq = map[event.Address]int64{
+		userAddr:       int64(len(harness2.factsByScope[userAddr])),
+		reflectionAddr: int64(len(harness2.factsByScope[reflectionAddr])),
 	}
-	if dischargeCount != 1 {
-		t.Fatalf("persisted discharge records = %d, want 1 after consumed shutdown", dischargeCount)
-	}
-
-	ready2 := make(chan struct{})
-	var secondInjected int
+	var secondWakes int
 	var secondMu sync.Mutex
-	mod2 := meditation.NewModule(meditation.WithAgentPorts("bot", meditation.AgentPorts{
-		ReadNamespaces: []string{"bot"},
-		Facts:          harness,
-		Sessions:       sessions,
-		CommitFact:     harness.commitEvent,
-		InjectInput: func(inCtx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
-			secondMu.Lock()
-			secondInjected++
-			secondMu.Unlock()
-			return meditation.ReflectionReceipt{Key: "refl-2", Outcome: meditation.ReflectionConsumed, At: evt.Timestamp}, nil
-		},
-		Lifecycle: ctx,
-		Ready:     ready2,
-	}))
-	bundle2, err := mod2.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root}, map[string]any{
+	harness2.wakeFn = func(context.Context, plugin.WakeInput) error {
+		secondMu.Lock()
+		secondWakes++
+		secondMu.Unlock()
+		return nil
+	}
+	bundle2, err := meditation.NewModule().Build(ctx, plugin.ModuleEnv{
+		AgentID: "bot",
+		WorkDir: root,
+		Facts:   harness2,
+		Waker:   harness2,
+	}, map[string]any{
 		"interval":   "5ms",
 		"min_gap":    "0s",
 		"deliver_to": []any{"bot"},
@@ -198,46 +197,43 @@ func TestMeditationDeliverToRLDecisionAlignedCaptureAndTelemetryNestedMessage(t 
 		t.Fatalf("second meditation Build failed: %v", err)
 	}
 	defer func() { _ = bundle2.Close(ctx) }()
-	for _, rec := range reflRecords {
-		if err := bundle2.Consumers[0].Apply(ctx, reflectionAddr, checkpoint.CommittedFactOf(rec)); err != nil {
-			t.Fatalf("replay apply: %v", err)
-		}
+	if err := bundle2.Consumers[0].Restore(ctx, reflectionAddr, []byte("{}")); err != nil {
+		t.Fatalf("restore reset payload {}: %v", err)
 	}
-	close(ready2)
+	if err := harness2.replayAll(ctx, bundle2.Consumers[0]); err != nil {
+		t.Fatalf("replayAll: %v", err)
+	}
+	close(harness2.ready)
 	time.Sleep(40 * time.Millisecond)
 	secondMu.Lock()
-	gotSecond := secondInjected
+	gotSecond := secondWakes
 	secondMu.Unlock()
 	if gotSecond != 0 {
 		t.Fatalf("restarted meditation re-ran old history %d times, want 0", gotSecond)
 	}
 }
 
-// TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock pins rejected read_namespaces, unregistered agents, and out-of-bounds namespaces.
+// TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock pins rejected read_namespaces, unauthorized agents, and out-of-bounds namespaces.
 func TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 
-	mod := meditation.NewModule(meditation.WithPortsResolver(func(agent event.AgentID) (meditation.AgentPorts, bool) {
-		if agent == "bot" {
-			return meditation.AgentPorts{ReadNamespaces: []string{"bot"}}, true
-		}
-		return meditation.AgentPorts{}, false
-	}))
-	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root}, map[string]any{
+	harness := newMeditationEnvHarness("bot")
+	mod := meditation.NewModule()
+	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root, Facts: harness}, map[string]any{
 		"read_namespaces": []any{"other"},
 	}); !errors.Is(err, meditation.ErrInvalidParams) {
 		t.Fatalf("with.read_namespaces error = %v, want ErrInvalidParams", err)
 	}
-	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root}, map[string]any{
+	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root, Facts: harness}, map[string]any{
 		"observed_namespaces": []any{"secret"},
 	}); !errors.Is(err, meditation.ErrInvalidParams) || !errors.Is(err, meditation.ErrObservationScopeOutOfBounds) {
 		t.Fatalf("unauthorized observed_namespaces error = %v, want ErrInvalidParams and ErrObservationScopeOutOfBounds", err)
 	}
-	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "stranger", WorkDir: root}, nil); !errors.Is(err, meditation.ErrInvalidParams) || !errors.Is(err, meditation.ErrObservationScopeOutOfBounds) {
-		t.Fatalf("unregistered agent error = %v, want ErrInvalidParams and ErrObservationScopeOutOfBounds", err)
+	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "stranger", WorkDir: root, Facts: harness}, nil); !errors.Is(err, meditation.ErrInvalidParams) || !errors.Is(err, meditation.ErrObservationScopeOutOfBounds) {
+		t.Fatalf("unauthorized agent error = %v, want ErrInvalidParams and ErrObservationScopeOutOfBounds", err)
 	}
-	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root}, map[string]any{
+	if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", WorkDir: root, Facts: harness}, map[string]any{
 		"prompt":      "inline prompt",
 		"prompt_file": "builtin:meditation.md",
 	}); !errors.Is(err, meditation.ErrInvalidParams) {

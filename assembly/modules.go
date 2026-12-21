@@ -66,19 +66,15 @@ func buildModuleRegistry(store durable.FactStore, sender delivery.Sender, r *Run
 		}
 	}
 	var approvals *approval.ApprovalManager
-	var compressOpts []compress.Option
-	var meditationOpts []meditation.Option
 	if r != nil {
 		approvals = r.approvals
-		compressOpts = append(compressOpts, compress.WithWindowResolver(r.foldWindowOf))
-		meditationOpts = append(meditationOpts, meditation.WithPortsResolver(r.meditationPortsOf))
 	}
 	modules := []plugin.Module{
 		deliveryModule,
-		compress.NewModule(store, compressOpts...),
+		compress.NewModule(store),
 		approvalModule(store, approvals),
 		governance.NewModule(),
-		meditationModule(meditationOpts, r),
+		meditationModule(r),
 		telemetry.NewModule(),
 		sharedRLModule(),
 	}
@@ -129,7 +125,7 @@ func sharedDeliveryModule(store durable.FactStore, sender delivery.Sender) plugi
 	}
 }
 
-// sharedRLModule anchors explicit output_dir and swap_dir to env.WorkDir and reuses one bundle per explicit directory.
+// sharedRLModule anchors explicit output_dir to env.WorkDir and reuses one bundle per explicit directory.
 func sharedRLModule() plugin.ModuleFunc {
 	var (
 		mu    sync.Mutex
@@ -139,11 +135,6 @@ func sharedRLModule() plugin.ModuleFunc {
 		ModuleName: moduleRL,
 		BuildFunc: func(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
 			cloned := cloneParamMap(params)
-			if rawSwap, hasSwap := cloned["swap_dir"].(string); hasSwap && rawSwap != "" {
-				if absSwap := anchorPath(env.WorkDir, rawSwap); absSwap != "" {
-					cloned["swap_dir"] = absSwap
-				}
-			}
 			rawDir, hasDir := cloned["output_dir"].(string)
 			if !hasDir || rawDir == "" {
 				return rl.Module.Build(ctx, env, cloned)
@@ -281,8 +272,8 @@ func mountSpecs(mounts []config.PluginMount) []plugin.MountSpec {
 }
 
 // meditationModule wraps meditation so its background goroutine stops cleanly before final checkpoints run.
-func meditationModule(opts []meditation.Option, r *Run) plugin.ModuleFunc {
-	base := meditation.NewModule(opts...)
+func meditationModule(r *Run) plugin.ModuleFunc {
+	base := meditation.NewModule()
 	return plugin.ModuleFunc{
 		ModuleName: moduleMeditation,
 		BuildFunc: func(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {

@@ -3,6 +3,9 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -314,6 +317,433 @@ func (r *getOnlyRegistry) Names(context.Context) []string {
 func (r *getOnlyRegistry) Add(context.Context, string, trpctool.ToolSet) error { return nil }
 
 func (r *getOnlyRegistry) Remove(context.Context, string) error { return nil }
+
+// TestServerRegistryZeroValueLazyInit verifies safe zero-value registry operations.
+func TestServerRegistryZeroValueLazyInit(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("zero value serves reads and lazily initializes on add", func(t *testing.T) {
+		var registry ServerRegistry
+		if _, ok := registry.Get(ctx, "missing"); ok {
+			t.Fatalf("get on zero-value registry reported a tool set")
+		}
+		if got := registry.List(ctx); len(got) != 0 {
+			t.Fatalf("list on zero-value registry = %v, want empty", got)
+		}
+		if got := registry.Names(ctx); len(got) != 0 {
+			t.Fatalf("names on zero-value registry = %v, want empty", got)
+		}
+		if _, _, ok := registry.Borrow(ctx, "missing"); ok {
+			t.Fatalf("borrow on zero-value registry reported a tool set")
+		}
+		if err := registry.Remove(ctx, "missing"); !errors.Is(err, ErrServerUnknown) {
+			t.Fatalf("remove on zero-value registry = %v, want ErrServerUnknown", err)
+		}
+
+		closeErr := errors.New("zero-value lazy close error")
+		toolset := &fakeToolSet{name: "lazy", closeErr: closeErr}
+		if err := registry.Add(ctx, "lazy", toolset); err != nil {
+			t.Fatalf("add on zero-value registry = %v", err)
+		}
+		if held, ok := registry.Get(ctx, "lazy"); !ok || held != toolset {
+			t.Fatalf("get after lazy add = (%v, %v), want registered tool set", held, ok)
+		}
+		if names := registry.Names(ctx); len(names) != 1 || names[0] != "lazy" {
+			t.Fatalf("names after lazy add = %v, want [lazy]", names)
+		}
+		if sets := registry.List(ctx); len(sets) != 1 || sets[0] != toolset {
+			t.Fatalf("list after lazy add = %v, want [lazy]", sets)
+		}
+		held, release, ok := registry.Borrow(ctx, "lazy")
+		if !ok || held != toolset {
+			t.Fatalf("borrow after lazy add = (%v, %v), want registered tool set", held, ok)
+		}
+		release()
+		if err := registry.Close(); !errors.Is(err, closeErr) {
+			t.Fatalf("close on zero-value registry = %v, want %v", err, closeErr)
+		}
+		if got := toolset.closeCount(); got != 1 {
+			t.Fatalf("close count = %d, want 1", got)
+		}
+	})
+
+	t.Run("zero value close prevents subsequent add", func(t *testing.T) {
+		var registry ServerRegistry
+		if err := registry.Close(); err != nil {
+			t.Fatalf("close on empty zero-value registry = %v, want nil", err)
+		}
+		if err := registry.Add(ctx, "late", &fakeToolSet{name: "late"}); !errors.Is(err, ErrRegistryClosed) {
+			t.Fatalf("add after zero-value close = %v, want ErrRegistryClosed", err)
+		}
+	})
+}
+
+// TestServerRegistryConcurrentLifecycleRaceAndCloseLedger verifies race-free lifecycle ops.
+//   - Exercises concurrent Add, Borrow, Get, List, Names, Remove, and Close calls.
+//   - Verifies close-error ledger integrity when ToolSet.Close fails under -race.
+func TestServerRegistryConcurrentLifecycleRaceAndCloseLedger(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("close and concurrent deferred release do not race or duplicate errors", func(t *testing.T) {
+		for round := 0; round < 200; round++ {
+			registry := NewServerRegistry()
+			errDeferred := errors.New("deferred close error")
+			errPending := errors.New("pending close error")
+			deferred := &fakeToolSet{name: "deferred", closeErr: errDeferred}
+			pending := &fakeToolSet{name: "pending", closeErr: errPending}
+			clean := &fakeToolSet{name: "clean"}
+
+			if err := registry.Add(ctx, "deferred", deferred); err != nil {
+				t.Fatalf("round %d add deferred = %v", round, err)
+			}
+			if err := registry.Add(ctx, "pending", pending); err != nil {
+				t.Fatalf("round %d add pending = %v", round, err)
+			}
+			if err := registry.Add(ctx, "clean", clean); err != nil {
+				t.Fatalf("round %d add clean = %v", round, err)
+			}
+
+			_, releaseDeferred, ok := registry.Borrow(ctx, "deferred")
+			if !ok {
+				t.Fatalf("round %d borrow deferred failed", round)
+			}
+			if err := registry.Remove(ctx, "deferred"); err != nil {
+				t.Fatalf("round %d remove deferred = %v", round, err)
+			}
+			if got := deferred.closeCount(); got != 0 {
+				t.Fatalf("round %d deferred closed while borrowed: %d", round, got)
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < 4; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					releaseDeferred()
+				}()
+			}
+			for i := 0; i < 4; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					if err := registry.Close(); err != nil {
+						assertUniqueErrors(t, err, map[error]bool{
+							errDeferred: true,
+							errPending:  true,
+						})
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+
+			if deferred.closeCount() != 1 || pending.closeCount() != 1 || clean.closeCount() != 1 {
+				t.Fatalf("round %d close counts = (%d, %d, %d), want (1, 1, 1)",
+					round, deferred.closeCount(), pending.closeCount(), clean.closeCount())
+			}
+			finalErr := registry.Close()
+			assertExactUniqueErrors(t, finalErr, []error{errDeferred, errPending})
+		}
+	})
+
+	t.Run("remove ledger and multiple pending close errors stay ordered and unique", func(t *testing.T) {
+		registry := NewServerRegistry()
+		errRemoved := errors.New("removed close error")
+		errAlpha := errors.New("alpha close error")
+		errGamma := errors.New("gamma close error")
+
+		removed := &fakeToolSet{name: "r0", closeErr: errRemoved}
+		alpha := &fakeToolSet{name: "alpha", closeErr: errAlpha}
+		beta := &fakeToolSet{name: "beta"}
+		gamma := &fakeToolSet{name: "gamma", closeErr: errGamma}
+
+		if err := registry.Add(ctx, "r0", removed); err != nil {
+			t.Fatalf("add r0 = %v", err)
+		}
+		if err := registry.Remove(ctx, "r0"); !errors.Is(err, errRemoved) {
+			t.Fatalf("remove r0 = %v, want %v", err, errRemoved)
+		}
+		for _, item := range []struct {
+			name string
+			set  *fakeToolSet
+		}{{"gamma", gamma}, {"beta", beta}, {"alpha", alpha}} {
+			if err := registry.Add(ctx, item.name, item.set); err != nil {
+				t.Fatalf("add %s = %v", item.name, err)
+			}
+		}
+
+		gotErr := registry.Close()
+		assertExactUniqueErrors(t, gotErr, []error{errRemoved, errAlpha, errGamma})
+		leaves := leafErrors(gotErr)
+		if len(leaves) != 3 || leaves[0] != errRemoved || leaves[1] != errAlpha || leaves[2] != errGamma {
+			t.Fatalf("close ledger leaves = %v, want [errRemoved errAlpha errGamma]", leaves)
+		}
+		again := registry.Close()
+		assertExactUniqueErrors(t, again, []error{errRemoved, errAlpha, errGamma})
+	})
+
+	t.Run("re-add under same name isolates deferred borrow error", func(t *testing.T) {
+		registry := NewServerRegistry()
+		errV1 := errors.New("v1 close error")
+		errV2 := errors.New("v2 close error")
+		v1 := &fakeToolSet{name: "svc-v1", closeErr: errV1}
+		v2 := &fakeToolSet{name: "svc-v2", closeErr: errV2}
+
+		if err := registry.Add(ctx, "svc", v1); err != nil {
+			t.Fatalf("add v1 = %v", err)
+		}
+		heldV1, releaseV1, ok := registry.Borrow(ctx, "svc")
+		if !ok || heldV1 != v1 {
+			t.Fatalf("borrow v1 = (%v, %v), want v1", heldV1, ok)
+		}
+		if err := registry.Remove(ctx, "svc"); err != nil {
+			t.Fatalf("remove v1 = %v", err)
+		}
+		if err := registry.Add(ctx, "svc", v2); err != nil {
+			t.Fatalf("add v2 = %v", err)
+		}
+		if got := v1.closeCount(); got != 0 {
+			t.Fatalf("v1 closed before borrow released: %d", got)
+		}
+		if held, ok := registry.Get(ctx, "svc"); !ok || held != v2 {
+			t.Fatalf("get svc = (%v, %v), want v2", held, ok)
+		}
+		firstClose := registry.Close()
+		assertExactUniqueErrors(t, firstClose, []error{errV2})
+		if v1.closeCount() != 0 || v2.closeCount() != 1 {
+			t.Fatalf("close counts before v1 release = (%d, %d), want (0, 1)", v1.closeCount(), v2.closeCount())
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				releaseV1()
+			}()
+		}
+		wg.Wait()
+		if v1.closeCount() != 1 || v2.closeCount() != 1 {
+			t.Fatalf("close counts after v1 release = (%d, %d), want (1, 1)", v1.closeCount(), v2.closeCount())
+		}
+		assertExactUniqueErrors(t, registry.Close(), []error{errV1, errV2})
+	})
+
+	t.Run("heavy mixed concurrent operations preserve invariants", func(t *testing.T) {
+		registry := NewServerRegistry()
+		const (
+			slots      = 6
+			workers    = 12
+			iterations = 120
+		)
+		names := make([]string, slots)
+		for i := 0; i < slots; i++ {
+			names[i] = fmt.Sprintf("srv-%02d", i)
+		}
+
+		var (
+			stateMu      sync.Mutex
+			registered   []*fakeToolSet
+			rejected     []*fakeToolSet
+			possibleErrs = map[error]bool{}
+			requiredErrs = map[error]bool{}
+			idSeq        atomic.Int64
+		)
+
+		start := make(chan struct{})
+		closeTrigger := make(chan struct{})
+		var closeOnce sync.Once
+		var wg sync.WaitGroup
+
+		for w := 0; w < workers; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for iter := 0; iter < iterations; iter++ {
+					if w == 0 && iter == iterations/2 {
+						closeOnce.Do(func() { close(closeTrigger) })
+					}
+					name := names[(w+iter)%slots]
+					switch (w + iter) % 5 {
+					case 0:
+						id := idSeq.Add(1)
+						var closeErr error
+						if id%2 == 0 {
+							closeErr = fmt.Errorf("close failure %d", id)
+						}
+						ts := &fakeToolSet{name: fmt.Sprintf("%s#%d", name, id), closeErr: closeErr}
+						if closeErr != nil {
+							stateMu.Lock()
+							possibleErrs[closeErr] = true
+							stateMu.Unlock()
+						}
+						err := registry.Add(ctx, name, ts)
+						stateMu.Lock()
+						if err == nil {
+							registered = append(registered, ts)
+							if closeErr != nil {
+								requiredErrs[closeErr] = true
+							}
+						} else {
+							rejected = append(rejected, ts)
+							if !errors.Is(err, ErrServerExists) && !errors.Is(err, ErrRegistryClosed) {
+								t.Errorf("unexpected add error: %v", err)
+							}
+						}
+						stateMu.Unlock()
+					case 1:
+						held, release, ok := registry.Borrow(ctx, name)
+						if ok {
+							ts := held.(*fakeToolSet)
+							if got := ts.closeCount(); got != 0 {
+								t.Errorf("toolset %s closed immediately after borrow: %d", ts.name, got)
+							}
+							runtime.Gosched()
+							if got := ts.closeCount(); got != 0 {
+								t.Errorf("toolset %s closed while borrow still active: %d", ts.name, got)
+							}
+							// Call the same release concurrently multiple times.
+							var relWG sync.WaitGroup
+							for r := 0; r < 3; r++ {
+								relWG.Add(1)
+								go func() {
+									defer relWG.Done()
+									release()
+								}()
+							}
+							relWG.Wait()
+						}
+					case 2:
+						_, _ = registry.Get(ctx, name)
+						gotNames := registry.Names(ctx)
+						if !sort.StringsAreSorted(gotNames) {
+							t.Errorf("names not sorted ascending: %v", gotNames)
+						}
+						_ = registry.List(ctx)
+					case 3:
+						if err := registry.Remove(ctx, name); err != nil && !errors.Is(err, ErrServerUnknown) {
+							stateMu.Lock()
+							allowed := possibleErrs[err]
+							stateMu.Unlock()
+							if !allowed {
+								t.Errorf("unexpected remove error: %v", err)
+							}
+						}
+					case 4:
+						held, release, ok := registry.Borrow(ctx, name)
+						if ok {
+							ts := held.(*fakeToolSet)
+							if got := ts.closeCount(); got != 0 {
+								t.Errorf("toolset %s closed before release: %d", ts.name, got)
+							}
+							release()
+						}
+					}
+				}
+			}()
+		}
+
+		for c := 0; c < 6; c++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-closeTrigger
+				for k := 0; k < 5; k++ {
+					err := registry.Close()
+					if err != nil {
+						stateMu.Lock()
+						assertUniqueErrors(t, err, possibleErrs)
+						stateMu.Unlock()
+					}
+					runtime.Gosched()
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		finalErr := registry.Close()
+		wantList := make([]error, 0, len(requiredErrs))
+		for err := range requiredErrs {
+			wantList = append(wantList, err)
+		}
+		assertExactUniqueErrors(t, finalErr, wantList)
+
+		for _, ts := range registered {
+			if got := ts.closeCount(); got != 1 {
+				t.Fatalf("registered toolset %s closed %d times, want 1", ts.name, got)
+			}
+		}
+		for _, ts := range rejected {
+			if got := ts.closeCount(); got != 0 {
+				t.Fatalf("rejected toolset %s closed %d times, want 0", ts.name, got)
+			}
+		}
+		if names := registry.Names(ctx); len(names) != 0 {
+			t.Fatalf("names after final close = %v, want empty", names)
+		}
+		if sets := registry.List(ctx); len(sets) != 0 {
+			t.Fatalf("list after final close = %v, want empty", sets)
+		}
+	})
+}
+
+func leafErrors(err error) []error {
+	if err == nil {
+		return nil
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		var out []error
+		for _, inner := range multi.Unwrap() {
+			out = append(out, leafErrors(inner)...)
+		}
+		return out
+	}
+	return []error{err}
+}
+
+func assertUniqueErrors(t *testing.T, err error, allowed map[error]bool) {
+	t.Helper()
+	seen := map[error]int{}
+	for _, leaf := range leafErrors(err) {
+		if !allowed[leaf] {
+			t.Errorf("unexpected error in close ledger: %v", leaf)
+		}
+		seen[leaf]++
+		if seen[leaf] > 1 {
+			t.Errorf("duplicate error instance in close ledger: %v (count=%d)", leaf, seen[leaf])
+		}
+	}
+}
+
+func assertExactUniqueErrors(t *testing.T, err error, want []error) {
+	t.Helper()
+	leaves := leafErrors(err)
+	seen := map[error]int{}
+	wantSet := make(map[error]bool, len(want))
+	for _, w := range want {
+		wantSet[w] = true
+	}
+	for _, leaf := range leaves {
+		if !wantSet[leaf] {
+			t.Fatalf("unexpected error in close ledger: %v (all=%v)", leaf, leaves)
+		}
+		seen[leaf]++
+		if seen[leaf] > 1 {
+			t.Fatalf("duplicate error instance in close ledger: %v (count=%d, all=%v)", leaf, seen[leaf], leaves)
+		}
+	}
+	for _, w := range want {
+		if seen[w] != 1 {
+			t.Fatalf("missing expected error %v in close ledger (all=%v)", w, leaves)
+		}
+	}
+}
 
 var (
 	_ Registry         = (*ServerRegistry)(nil)

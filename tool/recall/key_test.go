@@ -27,7 +27,6 @@ func keyReadFixture(t *testing.T, keys ...event.EventID) *getTool {
 	}
 	return &getTool{base: newBase(Reads{
 		Facts: facts,
-		Trace: traceStub{},
 	}, []string{"agent-a"})}
 }
 

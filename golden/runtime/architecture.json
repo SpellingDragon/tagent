@@ -28,10 +28,10 @@
       "assembly/modules.go"
     ]
   },
-  "change": "kernel-nirvana-and-uniform-contracts",
+  "change": "minimal-open-kernel",
   "module_path": "github.com/SpellingDragon/tagent",
   "root_package": "assembly",
-  "description": "静态装配与统一度量衡契约（ADR-0008）的一方包依赖与事件归属结构政策。只登记显式允许的一方差包与包间边，未登记包、越界 import 与通配豁免一律阻断。",
+  "description": "极简开放内核与单账本契约（ADR-0008/0010）的一方包依赖与事件归属结构政策。只登记显式允许的一方差包与包间边，未登记包、越界 import 与通配豁免一律阻断。",
   "scope": {
     "exclude_dir_names": [
       "scripts",
@@ -73,6 +73,12 @@
       "role": "durable-facts",
       "required": true,
       "reason": "单层 FactStore 的 Scope/FactStore/FactHeader/FactRecord/ScanQuery 契约面：只引 api/event 的事实身份，是唯一持久真相。"
+    },
+    {
+      "pattern": "api/durable/durabletest",
+      "role": "contract-suite",
+      "required": true,
+      "reason": "durable.FactStore 公共黑盒契约测试套件：只引 api/durable 与 api/event，供宿主及外部实现验证 ADR-0010 单层账本与可丢弃检查点语义，不依赖具体实现或运行时。"
     },
     {
       "pattern": "api/config",
@@ -151,13 +157,7 @@
       "pattern": "features/rl",
       "role": "training-data",
       "required": true,
-      "reason": "训练轨迹采集、导出与样本模块（统一 Module/Flow 观察器与写入器）；不依赖组合根、热更机制或旧观察旁路。"
-    },
-    {
-      "pattern": "features/rl/sample",
-      "role": "training-sample",
-      "required": true,
-      "reason": "训练样本闭环（boundary-closure 07）：请求回读证明、独立验收器与 Seal 前样本资格门；复用 06.1a 的 bench 根包判定任务产物，不依赖执行器/runner，根包 features/rl 保持 data-and-ports。"
+      "reason": "训练轨迹采集模块（统一 Module/Flow 观察器与单流 JSONL 写入器 FileSink）；不依赖组合根、热更机制或旧观察旁路。"
     },
     {
       "pattern": "runtime/query",
@@ -300,6 +300,7 @@
         "cli",
         "api/event",
         "api/durable",
+        "api/durable/durabletest",
         "api/config",
         "runtime/state",
         "runtime/agent",
@@ -313,7 +314,6 @@
         "runtime/task/approval",
         "api/model",
         "features/rl",
-        "features/rl/sample",
         "runtime/query",
         "tool/exec",
         "tool/file",
@@ -338,12 +338,11 @@
         "resources/prompts"
       ],
       "forbidden": [],
-      "reason": "组合根是唯一装配与发布点，必须显式列出全部自有包（禁止用通配；event 亦显式，以便有新增时强制复核；view 自 fact-loop-convergence 03.3 起显式登记；memory/ledger、memory/replay、evolution/meditation 随 package-restructure 01.1/02.1/02.2 显式登记；governance/telemetry/task/approval 随 package-zero-debt 终审反转显式登记；cli 随终审第五弹显式登记）。"
+      "reason": "组合根是唯一装配与发布点，必须显式列出全部自有包（禁止用通配；event 亦显式，以便有新增时强制复核；api/durable/durabletest 随 ADR-0010 显式登记，已删包 features/rl/sample 已移除）。"
     },
     {
       "from": "runtime/compress",
       "allow": [
-        "api/config",
         "api/durable",
         "api/event",
         "api/plugin",
@@ -354,35 +353,33 @@
         "assembly",
         "cli"
       ],
-      "reason": "压缩与折叠执行引擎：读配置默认阈值、事件/模型/插件契约、replay 投影折叠计划、ledger 存储事实与 state 会话材料，绝不反向依赖组合根或宿主壳。"
+      "reason": "压缩与折叠执行引擎：通过 compress 插件 with 参数消费阈值与保留窗口，依赖耐久/事件/插件契约与 memory/replay 折叠计划，绝不反向依赖组合根、宿主壳或 api/config。"
     },
     {
       "from": "runtime/delivery",
       "allow": [
         "api/durable",
         "api/event",
-        "api/plugin",
-        "memory/ledger"
+        "api/plugin"
       ],
       "forbidden": [
         "assembly",
         "cli"
       ],
-      "reason": "交付与结算引擎：读耐久事实日志、事件/模型/插件契约、ledger 存储事实、agent 回合终态与 state 会话材料，绝不反向依赖组合根或宿主壳。"
+      "reason": "交付与结算引擎：只通过 api/durable、api/event、api/plugin 抽象契约操作耐久事实与交付裁决，不直接耦合 memory/ledger 具体实现，绝不反向依赖组合根或宿主壳。"
     },
     {
       "from": "runtime/checkpoint",
       "allow": [
         "api/durable",
         "api/event",
-        "api/plugin",
-        "memory/ledger"
+        "api/plugin"
       ],
       "forbidden": [
         "assembly",
         "cli"
       ],
-      "reason": "检查点与恢复协调引擎：读耐久事实、事件与投影载体、ledger 段存储以及 state/task/approval 恢复切片接缝，绝不反向依赖组合根或宿主壳。"
+      "reason": "检查点与恢复协调引擎：只依赖 api/durable、api/event、api/plugin 抽象契约管理围栏提交、可丢弃加速检查点与状态消费者恢复，不耦合 memory/ledger 具体实现，绝不反向依赖组合根或宿主壳。"
     },
     {
       "from": "cli",
@@ -435,6 +432,23 @@
       "reason": "事实的耐久写读面以 api/event 的完整 (agent, session) 地址表达写入范围（recovery-coverage-and-archive-costs D1：Scope 只有 Session(addr)/Framework() 两值，范围与 Ref.Owner 一致性由其校验），因此只多引 event 这一纯叶子词汇；其余一方包仍不引——三本账与其实现者两向无需包边（runtime-recovery-ideal 10.R8）。"
     },
     {
+      "from": "api/durable/durabletest",
+      "allow": [
+        "api/durable",
+        "api/event"
+      ],
+      "forbidden": [
+        "assembly",
+        "cli",
+        "memory/ledger",
+        "runtime/agent",
+        "runtime/state",
+        "runtime/task",
+        "features/rl"
+      ],
+      "reason": "公开 FactStore 契约测试套件只依赖 api/durable 与 api/event 抽象接口与身份词汇，不依赖具体存储实现或运行时包。"
+    },
+    {
       "from": "api/view",
       "allow": [
         "api/event"
@@ -484,18 +498,15 @@
       "from": "runtime/state",
       "allow": [
         "api/config",
-        "api/durable",
         "api/event",
         "api/model",
-        "api/plugin",
-        "memory/ledger",
-        "runtime/task"
+        "api/plugin"
       ],
       "forbidden": [
         "runtime/agent",
         "features/rl"
       ],
-      "reason": "state 实现 task 通知出口（contracts §4 mailbox 幂等接纳 + R1 装配序 store→manager）；state→task 边经主编排者批准加入（apply 骨架层 C，2026-10-13）。"
+      "reason": "静态不可变绑定表、执行槽位占有 Occupancy、技能加载与只读授权边界的持有者；ADR-0010 后不再直接持有耐久任务账本或引用 api/durable、memory/ledger、runtime/task。"
     },
     {
       "from": "runtime/agent",
@@ -595,7 +606,6 @@
         "api/event",
         "api/model",
         "api/plugin",
-        "memory",
         "resources/prompts"
       ],
       "forbidden": [
@@ -603,7 +613,7 @@
         "runtime/state",
         "features/rl"
       ],
-      "reason": "冥想消费 event 的压缩请求词汇、memory 的请求日志与 replay 的 folding 载荷，保留与守卫类型直接引 memory/ledger 的声明（不复制语义、不经根转发）；反思回路按 model 的面重建自己的循环会话输入，观察面读巩固唤醒的触发源戳；Driver 以 api/plugin 的插件端口入流（与提交后观测插件同模式），故 api/plugin 在允许面；deliver 工具的回执按 task.CallFrame 构造动作身份（event-consumption-integrity 02.2 replay_identity 锚，G2/G9 裁定落地），类型级依赖 runtime/task 在允许面；不依赖执行器/状态容器/训练。"
+      "reason": "冥想模块只通过 api/event、api/model、api/plugin 与 resources/prompts 运行反思观察与交付，不依赖根 memory、执行器、状态容器或训练。"
     },
     {
       "from": "api/plugin",
@@ -687,30 +697,19 @@
         "runtime/state",
         "assembly"
       ],
-      "reason": "训练轨迹采集、导出与样本模块（统一 Module/Flow 观察器与写入器）；不依赖组合根、热更机制或旧观察旁路。"
-    },
-    {
-      "from": "features/rl/sample",
-      "allow": [
-        "api/event",
-        "api/model",
-        "bench",
-        "features/rl"
-      ],
-      "reason": "样本子包消费父包 rl 的记录/快照/封账面，复用 bench 根包的任务与验收器导出（features/rl/sample→bench，非 features/rl→bench）；只读任务产物，不依赖 runner 或执行器。"
+      "reason": "训练轨迹采集模块（统一 Module/Flow 观察器与单流 JSONL 写入器 FileSink）；不依赖组合根、热更机制或旧观察旁路。"
     },
     {
       "from": "runtime/query",
       "allow": [
         "api/event",
-        "runtime/state",
         "runtime/task"
       ],
       "forbidden": [
         "runtime/agent",
         "features/rl"
       ],
-      "reason": "只读投影：读 event 事实与 state/task/memory/plugin 只读端口，不写、不依赖执行器/训练/自演进；定向避免与执行器成环。"
+      "reason": "只读投影：读 event 事实与 task 只读端口，不依赖 runtime/state、执行器、训练或自演进；定向避免与执行器成环。"
     },
     {
       "from": "tool/exec",
@@ -799,10 +798,9 @@
         "api/durable",
         "api/event",
         "memory",
-        "memory/ledger",
         "memory/search"
       ],
-      "reason": "工具面只读记忆域的既有读面（观测表/原文读路径/父链/检索端口）与事件身份，自己既不持存储也不做检索。"
+      "reason": "工具面只读记忆域的抽象读面（durable FactStore / memory / memory/search）与事件身份，不直接耦合 memory/ledger 具体实现。"
     },
     {
       "from": "tool/knowledge",
@@ -850,118 +848,138 @@
   },
   "event_ownership": {
     "schema_version": 1,
-    "frozen_by": "openspec/changes/kernel-nirvana-and-uniform-contracts/acceptance/closure.tsv",
-    "statement": "通知身份（TaskID/Round/Kind/Seq）只由 runtime/task 层生产；邮箱时点只由 runtime/state 的邮箱实现登记；装配根只登记路由、受理/消费通知并提交终态交付事实，不复制第二份消费状态。本表冻结的是可解析的直接调用点，未登记或解析不到的调用点一律报出。",
+    "frozen_by": "docs/adr/0010-minimal-open-kernel.md",
+    "statement": "ADR-0010 单账本内核的直接调用归属表：任务事实编码与纯内存折叠注册表由 runtime/task 声明；会话单槽决策占有由 runtime/state 持有；单账本委派受理、结算、未消费回流读取与消费确认由 runtime/agent 驱动；组合根 assembly 只负责构造注册表/适配器、冷启动中断结算与触发交付，不越界直接受理或消费任务。本表冻结的是可解析的直接调用点，未登记或解析不到的调用点一律报出。",
     "symbols": [
       {
-        "id": "notice.issue",
+        "id": "task.encode-admitted",
+        "pkg": "runtime/task",
+        "func": "EncodeAdmittedFact",
+        "role": "notice-identity-production",
+        "reason": "单账本 TaskAdmitted 事实载荷的唯一编码口。"
+      },
+      {
+        "id": "task.encode-settled",
+        "pkg": "runtime/task",
+        "func": "EncodeSettledFact",
+        "role": "notice-identity-production",
+        "reason": "单账本 TaskSettled 终态事实载荷的唯一编码口。"
+      },
+      {
+        "id": "task.encode-consumed",
+        "pkg": "runtime/task",
+        "func": "EncodeConsumedFact",
+        "role": "logical-consumption-booking",
+        "reason": "单账本 TaskConsumed 回流消费事实载荷的唯一编码口。"
+      },
+      {
+        "id": "task.registry-new",
+        "pkg": "runtime/task",
+        "func": "NewMemoryRegistry",
+        "role": "notice-identity-production",
+        "reason": "纯内存任务折叠消费者 MemoryRegistry 的唯一构造口。"
+      },
+      {
+        "id": "task.registry-pending-reflow",
         "pkg": "runtime/task",
         "receivers": [
           "MemoryRegistry"
         ],
-        "method": "IssueNotice",
-        "role": "notice-identity-production",
-        "reason": "通知身份的唯一铸造口。"
+        "method": "PendingReflow",
+        "role": "logical-consumption-read",
+        "reason": "按来源会话只读查询已结算但尚未消费的待回流任务。"
       },
       {
-        "id": "notice.advance",
+        "id": "task.registry-unsettled",
         "pkg": "runtime/task",
         "receivers": [
           "MemoryRegistry"
         ],
-        "method": "Advance",
-        "role": "notice-identity-production",
-        "reason": "状态迁移与其待发通知在同一提交里落地。"
+        "method": "UnsettledTasks",
+        "role": "logical-consumption-read",
+        "reason": "只读查询尚未到达终态的已受理任务（供冷启动中断结算与诊断计数）。"
       },
       {
-        "id": "notice.execute",
-        "pkg": "runtime/task",
-        "receivers": [
-          "Wrapper"
-        ],
-        "method": "execute",
-        "role": "notice-identity-production",
-        "reason": "工具结果在这里构造 Notice 并交注入的 mailbox 端口。"
-      },
-      {
-        "id": "mailbox.track-delivery",
+        "id": "state.occupancy-occupy",
         "pkg": "runtime/state",
         "receivers": [
-          "MemoryStore"
+          "Occupancy"
         ],
-        "method": "TrackDelivery",
-        "role": "delivery-route",
-        "reason": "登记任务通知的未来路由，只写路由不写消费状态。"
-      },
-      {
-        "id": "mailbox.accept-notice",
-        "pkg": "runtime/state",
-        "receivers": [
-          "MemoryStore"
-        ],
-        "method": "AcceptNotice",
+        "method": "Occupy",
         "role": "mailbox-time-point",
-        "reason": "按身份幂等受理通知，落 state 自己的账。"
+        "reason": "会话单决策槽位占有：保证同一会话站点同时至多一个有效模型决策在途。"
       },
       {
-        "id": "mailbox.accept-notice-claimed",
+        "id": "state.occupancy-vacate",
         "pkg": "runtime/state",
         "receivers": [
-          "MemoryStore"
+          "Occupancy"
         ],
-        "method": "AcceptNoticeClaimed",
+        "method": "Vacate",
         "role": "mailbox-time-point",
-        "reason": "受理并返回领取席位，供随动路径继续消费。"
+        "reason": "释放当前 invocation 持有的会话决策槽位。"
       },
       {
-        "id": "mailbox.claim",
-        "pkg": "runtime/state",
+        "id": "ledger.new",
+        "pkg": "runtime/agent",
+        "func": "NewLedgerTasks",
+        "role": "logical-consumption-booking",
+        "reason": "将纯内存 MemoryRegistry、去重表与宿主提交回调绑定为单账本 DelegationTasks 适配器。"
+      },
+      {
+        "id": "ledger.admit",
+        "pkg": "runtime/agent",
         "receivers": [
-          "MemoryStore"
+          "DelegationTasks",
+          "LedgerTasks"
         ],
-        "method": "Claim",
-        "role": "mailbox-time-point",
-        "reason": "领取是逻辑消费的第一步，不得提前确认。"
+        "method": "Admit",
+        "role": "logical-consumption-booking",
+        "reason": "执行器单账本任务受理：去重与并发上限检查后在来源会话提交 TaskAdmitted。"
       },
       {
-        "id": "mailbox.consume",
-        "pkg": "runtime/state",
+        "id": "ledger.settle",
+        "pkg": "runtime/agent",
         "receivers": [
-          "MemoryStore"
+          "DelegationTasks",
+          "LedgerTasks"
+        ],
+        "method": "Settle",
+        "role": "logical-consumption-booking",
+        "reason": "执行器单账本任务终态结算：向来源会话提交 TaskSettled。"
+      },
+      {
+        "id": "ledger.pending-reflow",
+        "pkg": "runtime/agent",
+        "receivers": [
+          "DelegationTasks",
+          "LedgerTasks"
+        ],
+        "method": "PendingReflow",
+        "role": "logical-consumption-read",
+        "reason": "执行器回合前读出来源会话所有待回流终态任务（含冷启动 interrupted）。"
+      },
+      {
+        "id": "ledger.consume",
+        "pkg": "runtime/agent",
+        "receivers": [
+          "DelegationTasks",
+          "LedgerTasks"
         ],
         "method": "Consume",
-        "role": "mailbox-time-point",
-        "reason": "消费完成并写消费回执，已确认不得重做。"
+        "role": "logical-consumption-booking",
+        "reason": "父会话消费回流后提交 TaskConsumed 事实并折叠入单账本。"
       },
       {
-        "id": "mailbox.release",
-        "pkg": "runtime/state",
-        "receivers": [
-          "MemoryStore"
-        ],
-        "method": "Release",
-        "role": "mailbox-time-point",
-        "reason": "回灌失败时释放已受理项，不写入已结算消费。"
-      },
-      {
-        "id": "consume.feed-boundary",
+        "id": "ledger.unsettled",
         "pkg": "runtime/agent",
         "receivers": [
-          "NoticeFeed"
+          "DelegationTasks",
+          "LedgerTasks"
         ],
-        "method": "NoticeBoundary",
+        "method": "UnsettledTasks",
         "role": "logical-consumption-read",
-        "reason": "通知投影的只读边界。"
-      },
-      {
-        "id": "consume.feed-notices-from",
-        "pkg": "runtime/agent",
-        "receivers": [
-          "NoticeFeed"
-        ],
-        "method": "NoticesFrom",
-        "role": "logical-consumption-read",
-        "reason": "通知投影的只读增量读。"
+        "reason": "查询单账本中仍未结算的在途委派任务。"
       },
       {
         "id": "consume.backflow",
@@ -971,7 +989,7 @@
         ],
         "method": "Backflow",
         "role": "logical-consumption-read",
-        "reason": "把已记账的通知回灌发起 invocation 的下一决策。"
+        "reason": "把已结算任务通知回灌发起 invocation 的下一决策。"
       },
       {
         "id": "host.trigger-delivery",
@@ -984,14 +1002,24 @@
         "reason": "提交输出事实后经统一交付消费者触发投递。"
       },
       {
-        "id": "host.deliver-task-notice",
+        "id": "host.settle-interrupted",
         "pkg": "assembly",
         "receivers": [
           "Run"
         ],
-        "method": "deliverTaskNotice",
+        "method": "settleInterruptedTasks",
         "role": "delivery",
-        "reason": "任务通知投递口：登记路由、受理通知并提交终态交付事实，不代签消费。"
+        "reason": "宿主冷启动恢复后扫描所有未终态任务并原子提交 StatusInterrupted 终态事实。"
+      },
+      {
+        "id": "host.commit-task-fact",
+        "pkg": "assembly",
+        "receivers": [
+          "Run"
+        ],
+        "method": "commitTaskFact",
+        "role": "delivery-route",
+        "reason": "宿主受围栏任务事实提交端口：经 checkpoint.CommitFact 落盘并在终态提交后唤醒来源会话。"
       }
     ],
     "owners": [
@@ -1001,21 +1029,28 @@
           "runtime/task"
         ],
         "allowed": [
-          "notice.issue",
-          "notice.advance",
-          "notice.execute"
+          "task.encode-admitted",
+          "task.encode-settled",
+          "task.encode-consumed",
+          "task.registry-new",
+          "task.registry-pending-reflow",
+          "task.registry-unsettled"
         ],
         "forbidden": [
-          "mailbox.track-delivery",
-          "mailbox.accept-notice",
-          "mailbox.accept-notice-claimed",
-          "mailbox.claim",
-          "mailbox.consume",
-          "mailbox.release",
+          "state.occupancy-occupy",
+          "state.occupancy-vacate",
+          "ledger.new",
+          "ledger.admit",
+          "ledger.settle",
+          "ledger.pending-reflow",
+          "ledger.consume",
+          "ledger.unsettled",
+          "consume.backflow",
           "host.trigger-delivery",
-          "host.deliver-task-notice"
+          "host.settle-interrupted",
+          "host.commit-task-fact"
         ],
-        "reason": "通知身份与 outbox 提交由 task 层生产；生产者不自行领取、消费或投递。"
+        "reason": "任务域只定义事实编码与纯内存折叠投影，不操作执行槽位、不驱动委派账本、不触发宿主投递。"
       },
       {
         "id": "runtime/state",
@@ -1023,24 +1058,28 @@
           "runtime/state"
         ],
         "allowed": [
-          "mailbox.track-delivery",
-          "mailbox.accept-notice",
-          "mailbox.accept-notice-claimed",
-          "mailbox.claim",
-          "mailbox.consume",
-          "mailbox.release"
+          "state.occupancy-occupy",
+          "state.occupancy-vacate"
         ],
         "forbidden": [
-          "notice.issue",
-          "notice.advance",
-          "notice.execute",
-          "consume.feed-boundary",
-          "consume.feed-notices-from",
+          "task.encode-admitted",
+          "task.encode-settled",
+          "task.encode-consumed",
+          "task.registry-new",
+          "task.registry-pending-reflow",
+          "task.registry-unsettled",
+          "ledger.new",
+          "ledger.admit",
+          "ledger.settle",
+          "ledger.pending-reflow",
+          "ledger.consume",
+          "ledger.unsettled",
           "consume.backflow",
           "host.trigger-delivery",
-          "host.deliver-task-notice"
+          "host.settle-interrupted",
+          "host.commit-task-fact"
         ],
-        "reason": "邮箱只实现受理/领取/消费/重领/释放时点；它不铸造通知身份、不驱动回合。"
+        "reason": "状态域只维护静态绑定、只读授权与会话决策槽位 Occupancy，不铸造任务事实、不驱动执行或投递。"
       },
       {
         "id": "runtime/agent",
@@ -1048,24 +1087,28 @@
           "runtime/agent"
         ],
         "allowed": [
-          "consume.feed-boundary",
-          "consume.feed-notices-from",
+          "task.encode-admitted",
+          "task.encode-settled",
+          "task.encode-consumed",
+          "task.registry-pending-reflow",
+          "task.registry-unsettled",
+          "state.occupancy-occupy",
+          "state.occupancy-vacate",
+          "ledger.new",
+          "ledger.admit",
+          "ledger.settle",
+          "ledger.pending-reflow",
+          "ledger.consume",
+          "ledger.unsettled",
           "consume.backflow"
         ],
         "forbidden": [
-          "mailbox.track-delivery",
-          "mailbox.accept-notice",
-          "mailbox.accept-notice-claimed",
-          "mailbox.claim",
-          "mailbox.consume",
-          "mailbox.release",
-          "notice.issue",
-          "notice.advance",
-          "notice.execute",
+          "task.registry-new",
           "host.trigger-delivery",
-          "host.deliver-task-notice"
+          "host.settle-interrupted",
+          "host.commit-task-fact"
         ],
-        "reason": "执行器只读通知投影并回灌自己的 invocation；它不经邮箱做第二份消费记账。"
+        "reason": "执行器经单账本适配器完成任务受理、结算、待回流读取、消费确认与会话槽位占有，不直接构造宿主注册表或触发宿主交付。"
       },
       {
         "id": "host",
@@ -1073,24 +1116,28 @@
           "assembly"
         ],
         "allowed": [
-          "mailbox.track-delivery",
-          "mailbox.accept-notice",
-          "mailbox.accept-notice-claimed",
-          "mailbox.consume",
-          "mailbox.release",
+          "task.registry-new",
+          "task.encode-settled",
+          "task.registry-unsettled",
+          "ledger.new",
           "consume.backflow",
           "host.trigger-delivery",
-          "host.deliver-task-notice",
-          "notice.advance"
+          "host.settle-interrupted",
+          "host.commit-task-fact"
         ],
         "forbidden": [
-          "mailbox.claim",
-          "notice.issue",
-          "notice.execute",
-          "consume.feed-boundary",
-          "consume.feed-notices-from"
+          "task.encode-admitted",
+          "task.encode-consumed",
+          "task.registry-pending-reflow",
+          "state.occupancy-occupy",
+          "state.occupancy-vacate",
+          "ledger.admit",
+          "ledger.settle",
+          "ledger.pending-reflow",
+          "ledger.consume",
+          "ledger.unsettled"
         ],
-        "reason": "宿主只登记路由、受理并提交终态交付事实，不复制第二份消费状态。"
+        "reason": "宿主装配根只装配单账本消费者与适配器、执行冷启动中断结算并触发交付，不直接受理/消费任务或操作执行槽位。"
       }
     ]
   }

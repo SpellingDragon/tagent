@@ -234,7 +234,7 @@ agents:
 	}
 }
 
-// TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts checks unknown keys, mutual exclusions, bad builtins, and orphan fold fields.
+// TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts checks unknown keys, mutual exclusions, and bad builtins.
 func TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts(t *testing.T) {
 	ghostCases := []struct {
 		name string
@@ -247,6 +247,10 @@ func TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts(t *testi
 		{name: "max_tool_iterations", body: "entry: main\nagents:\n  main:\n    max_tool_iterations: 4\n"},
 		{name: "read_root", body: "entry: main\nagents:\n  main:\n    read_root: /tmp\n"},
 		{name: "map_agent_id", body: "entry: main\nagents:\n  main:\n    id: main\n"},
+		{name: "compress_threshold", body: "entry: main\nagents:\n  main:\n    compress_threshold: 0.8\n"},
+		{name: "keep_recent_tasks", body: "entry: main\nagents:\n  main:\n    keep_recent_tasks: 2\n"},
+		{name: "compress_threshold_with_window", body: "entry: main\nagents:\n  main:\n    context_window: 4096\n    compress_threshold: 0.8\n"},
+		{name: "keep_recent_tasks_with_window", body: "entry: main\nagents:\n  main:\n    context_window: 4096\n    keep_recent_tasks: 2\n"},
 	}
 	for _, tc := range ghostCases {
 		_, err := config.ParseDeclaration("ghost.yaml", []byte(tc.body))
@@ -309,16 +313,6 @@ func TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts(t *testi
 			name:    "unknown_builtin_tool_description",
 			body:    "entry: main\nagents:\n  main:\n    tools:\n      - agent: worker\n        description_file: builtin:no_such_template\n  worker: {}\n",
 			wantSub: "no_such_template",
-		},
-		{
-			name:    "orphan_compress_threshold",
-			body:    "entry: main\nagents:\n  main:\n    compress_threshold: 0.8\n",
-			wantSub: "context_window",
-		},
-		{
-			name:    "orphan_keep_recent_tasks",
-			body:    "entry: main\nagents:\n  main:\n    keep_recent_tasks: 2\n",
-			wantSub: "context_window",
 		},
 	}
 	for _, tc := range invalidCases {

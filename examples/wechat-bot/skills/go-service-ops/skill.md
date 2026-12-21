@@ -72,19 +72,14 @@ TV/设备扫码登录通用流程：`gen`（拿 URL+authCode → 渲染二维码
 - 文件含密钥时**不整读进上下文**：用 python yaml 只做非空校验，输出 `SET/EMPTY + 长度`
 - 警惕代码把 DSN/密码打进日志（会被日志轮转备份扩散）
 
-## 模式五：配置热加载边界（org-hotreload）
+## 模式五：静态装配与配置变更（ADR-0008 / ADR-0010）
 
-tagent.yaml 改动自动热加载，但**生效范围有边界**（2026-10-05 实证）：
+`tagent.yaml` 与插件参数遵循一次性静态装配纪律，运行期不提供热更新通道：
 
-- **热应用通道**：常驻拓扑 agent（entry + 声明式子 agent，如 wechat-bot 的 tagent/knowledge/plan）的数值参数——`max_tokens`、`compress_threshold`、`keep_recent_tasks`、`task_terminal_ttl`、`task_default_ttl`。文件保存后秒级生效，日志 `[org-hotreload] agent "X" hot params applied: threshold=… maxTokens=…` 为准。
-- **不在通道内**：内建工具型 agent（recall/action，由 `tool/*_agent.go` factory 构造）——参数构建时定型，热应用不覆盖，**需换装重启生效**。
-- **必须重启的变更**：memory 段、entry 身份、模型/provider、system_prompt、tools 清单（指纹内的结构性字段，命中即拒热更并提示 RESTART required）。
-- **验证姿势**：改完等 ~40s，`grep 'hot params applied' logs/*.log | tail`；数值变更还会记入回滚环（`numeric-only full apply recorded`），改坏可还原。
-- **凭据强度（2026-10-06 外部评审教训）**：注释级探针（改注释让 mtime 变）只触发"同值重应用"——`hot params applied` 里的值与旧值相同，证明管道在跑但**不证明变更值被消费**。值级验证必须真改数值（如 keep_recent_tasks 1→5），以日志出现新值（keepRecent=5）为凭据。
-- **验证走被测路径（总原则，吸收多案例）**：旁路信号不算凭据——注释探针（未走"值变更"路径）、同值重放（未走"新值消费"路径）、出站邮件误当入站测试（环路声明验证必须等真实入站邮件走 poller→POST 全链，自己发出的信不构成测试载荷）。三条同族：验证的作用点必须在被测路径上，旁路证据只证明管道活着，不证明语义生效。
-
-- **探针闭环**：验证用临时值**用完即还原**（改回原值 + git status 干净），配置面不留探针残留——曾因忘还原被用户抓到。
-- **坑**：factory 构造不透传 `compress_threshold`（ToolAgentFactoryConfig 无此字段），即便重启，recall/action 的阈值也是框架默认——改它无效，属已知边界非配置错误。
+- **静态解析与冻结**：全部配置（全局项、各 agent 声明、提示词文件与 `plugins:` 挂载及其 `with` 参数，含 `compress` 插件的 `with.compress_threshold` 与 `with.keep_recent_tasks`）均在进程启动时由 `assembly.Boot` 经 `api/config` strict 解码一次性校验并冻结为不可变绑定；未知字段或非法插件参数在打开工作目录前直接拒启。
+- **配置变更生效路径**：修改 `tagent.yaml`（包括调整 `compress` 插件的 `with.compress_threshold` / `with.keep_recent_tasks`、增减插件挂载、调整模型/提示词/工具清单或存储路径）后，一律通过优雅排空重启服务（如 `./run.sh restart` 或 `systemctl restart tagent-wechat`）使新配置生效。
+- **验证走被测路径**：旁路信号不算凭据——仅改注释、同值重放或自发回环测试均不证明新参数被真实消费；变更后须完成重启并在真实启动日志与目标业务路径上读回生效结果。
+- **探针闭环**：运维排查期间若临时调整过配置参数，验证完毕后须立即还原原值并确认工作区配置面干净，不留探针残留。
 
 ## 模式六：时间戳取证纪律（时区坑三次实证）
 

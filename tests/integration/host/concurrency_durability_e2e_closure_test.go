@@ -152,20 +152,9 @@ func c14LatestCheckpointSlices(t *testing.T, ctx context.Context, root string, s
 		t.Fatalf("open read-only store %s: %v", root, err)
 	}
 	defer func() { _ = store.Close() }()
-	records, err := store.Scan(ctx, durable.ScanQuery{Scope: scope})
+	snap, found, err := store.LoadCheckpoint(ctx, scope)
 	if err != nil {
-		t.Fatalf("scan scope %s: %v", scope, err)
-	}
-	var latest durable.FactRecord
-	found := false
-	for _, rec := range records {
-		if rec.Header.Type != event.TypeCheckpoint {
-			continue
-		}
-		if !found || rec.Header.Seq >= latest.Header.Seq {
-			latest = rec
-			found = true
-		}
+		t.Fatalf("load checkpoint %s: %v", scope, err)
 	}
 	if !found {
 		return nil
@@ -173,7 +162,7 @@ func c14LatestCheckpointSlices(t *testing.T, ctx context.Context, root string, s
 	var env struct {
 		Slices map[string]json.RawMessage `json:"slices"`
 	}
-	if err := json.Unmarshal(latest.Body, &env); err != nil {
+	if err := json.Unmarshal(snap.Payload, &env); err != nil {
 		t.Fatalf("unmarshal checkpoint envelope %s: %v", scope, err)
 	}
 	return env.Slices
@@ -510,9 +499,30 @@ agents:
 		if err := host.Close(cancelledCtx); err != nil {
 			t.Fatalf("Host.Close(cancelledCtx) failed: %v", err)
 		}
-		sealPath := filepath.Join(workDir, "rl", "tagent", "gen-000001", rl.SealFileName)
-		if _, err := os.Stat(sealPath); err != nil {
-			t.Errorf("expected RL seal at %s after cancelled Close: %v", sealPath, err)
+		rlAgentDir := filepath.Join(workDir, "rl", "tagent")
+		rlStreamPath := filepath.Join(rlAgentDir, rl.SinkRecordsFile)
+		rlRaw, err := os.ReadFile(rlStreamPath)
+		if err != nil {
+			t.Errorf("expected single RL JSONL stream at %s after cancelled Close: %v", rlStreamPath, err)
+		} else if len(strings.TrimSpace(string(rlRaw))) == 0 {
+			t.Errorf("RL JSONL stream at %s is empty after cancelled Close", rlStreamPath)
+		} else {
+			for _, rawLine := range strings.Split(strings.TrimSpace(string(rlRaw)), "\n") {
+				if strings.TrimSpace(rawLine) == "" {
+					continue
+				}
+				if _, parseErr := rl.ParseLine([]byte(rawLine)); parseErr != nil {
+					t.Errorf("RL JSONL line corrupt after cancelled Close: %v", parseErr)
+					break
+				}
+			}
+		}
+		if entries, readErr := os.ReadDir(rlAgentDir); readErr == nil {
+			for _, ent := range entries {
+				if ent.Name() != rl.SinkRecordsFile {
+					t.Errorf("unexpected artifact %q in RL single-stream directory %s", ent.Name(), rlAgentDir)
+				}
+			}
 		}
 		mainSlices := c14LatestCheckpointSlices(t, ctx, dataDir, durable.Session(mainAddr))
 		if mainSlices == nil {
@@ -605,9 +615,10 @@ agents:
 		if err := h1.Close(ctx); err != nil {
 			t.Fatalf("pv Close #1: %v", err)
 		}
-		v1 := c14ReadRLPromptVersions(t, filepath.Join(pvDir, "rl", "tagent", "gen-000001"))
+		rlDir := filepath.Join(pvDir, "rl", "tagent")
+		v1 := c14ReadRLPromptVersions(t, rlDir)
 		if len(v1) == 0 {
-			t.Fatalf("no prompt_version recorded in RL gen-000001")
+			t.Fatalf("no prompt_version recorded in RL stream after first boot")
 		}
 		if err := os.WriteFile(bPath, []byte("PROMPT-B-v2-changed"), 0o644); err != nil {
 			t.Fatal(err)
@@ -622,12 +633,18 @@ agents:
 		if err := h2.Close(ctx); err != nil {
 			t.Fatalf("pv Close #2: %v", err)
 		}
-		v2 := c14ReadRLPromptVersions(t, filepath.Join(pvDir, "rl", "tagent", "gen-000002"))
-		if len(v2) == 0 {
-			t.Fatalf("no prompt_version recorded in RL gen-000002")
+		allVersions := c14ReadRLPromptVersions(t, rlDir)
+		if len(allVersions) <= len(v1) {
+			t.Fatalf("no additional prompt_version appended to RL stream after second boot: before=%d after=%d", len(v1), len(allVersions))
 		}
+		v2 := allVersions[len(v1):]
 		if v1[0] == v2[0] {
 			t.Errorf("PromptVersion unchanged after modifying second prompt file b.md: v1=%q v2=%q", v1[0], v2[0])
+		}
+		if entries, readErr := os.ReadDir(rlDir); readErr == nil {
+			if len(entries) != 1 || entries[0].Name() != rl.SinkRecordsFile {
+				t.Errorf("RL directory %s entries = %+v, want single stream %s", rlDir, entries, rl.SinkRecordsFile)
+			}
 		}
 	}
 
@@ -813,12 +830,12 @@ agents:
 			}
 		})
 
-		fwLog := filepath.Join(dataDir, "framework", "active.log")
-		if err := os.RemoveAll(fwLog); err != nil {
-			t.Fatalf("remove %s: %v", fwLog, err)
+		fwCheckpoint := filepath.Join(dataDir, "framework", "checkpoint.json")
+		if err := os.RemoveAll(fwCheckpoint); err != nil {
+			t.Fatalf("remove %s: %v", fwCheckpoint, err)
 		}
-		if err := os.MkdirAll(fwLog, 0o755); err != nil {
-			t.Fatalf("mkdir obstruction %s: %v", fwLog, err)
+		if err := os.MkdirAll(fwCheckpoint, 0o755); err != nil {
+			t.Fatalf("mkdir obstruction %s: %v", fwCheckpoint, err)
 		}
 
 		shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

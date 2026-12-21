@@ -549,16 +549,81 @@ func TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration(t *testing.T) {
 	}
 }
 
-// TestFoldKeysReadTheDeclaration pins that a declared context window and its two fold settings are read as declared.
-func TestFoldKeysReadTheDeclaration(t *testing.T) {
-	body := "entry: main\nagents:\n  - id: main\n    context_window: 4096\n    compress_threshold: 0.5\n    keep_recent_tasks: 3\n"
-	decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))
+// TestCompressSettingsLiveUnderPluginWith pins that compress settings live under plugins[].with.
+//
+// - top-level compress_threshold and keep_recent_tasks are rejected as unknown agent keys
+// - plugins[].with preserves both settings and participates in the declaration fingerprint
+func TestCompressSettingsLiveUnderPluginWith(t *testing.T) {
+	topLevelCases := []struct {
+		name string
+		key  string
+		body string
+	}{
+		{
+			name: "top_level_compress_threshold",
+			key:  "compress_threshold",
+			body: "entry: main\nagents:\n  - id: main\n    context_window: 4096\n    compress_threshold: 0.8\n",
+		},
+		{
+			name: "top_level_keep_recent_tasks",
+			key:  "keep_recent_tasks",
+			body: "entry: main\nagents:\n  - id: main\n    context_window: 4096\n    keep_recent_tasks: 2\n",
+		},
+	}
+	for _, tc := range topLevelCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", tc.body))
+			if !errors.Is(err, ErrUnknownConfigKey) {
+				t.Fatalf("decodeConfigFile(%s) error = %v, want ErrUnknownConfigKey", tc.key, err)
+			}
+			if !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("decodeConfigFile(%s) error = %v, want key name in message", tc.key, err)
+			}
+		})
+	}
+
+	pluginBody := "entry: main\nagents:\n  - id: main\n    context_window: 4096\n    plugins:\n      - name: compress\n        with:\n          compress_threshold: 0.75\n          keep_recent_tasks: 2\n"
+	decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", pluginBody))
 	if err != nil {
-		t.Fatalf("decodeConfigFile over a declared context window = %v, want the window read", err)
+		t.Fatalf("decodeConfigFile over compress plugin with params = %v, want success", err)
 	}
 	agent := decl.Agents[0]
-	if agent.ContextWindow != 4096 || agent.CompressThreshold != 0.5 || agent.KeepRecentTasks != 3 {
-		t.Fatalf("fold settings = window %d, threshold %v, recent %d, want the declared 4096, 0.5 and 3", agent.ContextWindow, agent.CompressThreshold, agent.KeepRecentTasks)
+	if agent.ContextWindow != 4096 {
+		t.Fatalf("context_window = %d, want 4096", agent.ContextWindow)
+	}
+	if len(agent.Plugins) != 1 || agent.Plugins[0].Name != "compress" {
+		t.Fatalf("plugins = %+v, want single compress plugin mount", agent.Plugins)
+	}
+	gotThreshold, ok := agent.Plugins[0].With["compress_threshold"].(float64)
+	if !ok || gotThreshold != 0.75 {
+		t.Fatalf("plugins[0].with.compress_threshold = %#v, want float64(0.75)", agent.Plugins[0].With["compress_threshold"])
+	}
+	gotKeep, ok := agent.Plugins[0].With["keep_recent_tasks"].(int64)
+	if !ok || gotKeep != 2 {
+		t.Fatalf("plugins[0].with.keep_recent_tasks = %#v, want int64(2)", agent.Plugins[0].With["keep_recent_tasks"])
+	}
+
+	fpBase, err := Fingerprint(*decl)
+	if err != nil {
+		t.Fatalf("Fingerprint(base) = %v", err)
+	}
+	thresholdChanged := decl.Clone()
+	thresholdChanged.Agents[0].Plugins[0].With["compress_threshold"] = 0.5
+	fpThreshold, err := Fingerprint(*thresholdChanged)
+	if err != nil {
+		t.Fatalf("Fingerprint(threshold changed) = %v", err)
+	}
+	if fpThreshold == fpBase {
+		t.Fatalf("changing plugins[].with.compress_threshold did not change fingerprint %q", fpBase)
+	}
+	keepChanged := decl.Clone()
+	keepChanged.Agents[0].Plugins[0].With["keep_recent_tasks"] = int64(3)
+	fpKeep, err := Fingerprint(*keepChanged)
+	if err != nil {
+		t.Fatalf("Fingerprint(keep changed) = %v", err)
+	}
+	if fpKeep == fpBase {
+		t.Fatalf("changing plugins[].with.keep_recent_tasks did not change fingerprint %q", fpBase)
 	}
 }
 

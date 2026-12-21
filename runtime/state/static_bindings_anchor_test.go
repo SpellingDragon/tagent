@@ -380,3 +380,92 @@ func TestStaticBindingsRefuseUnknownAgentAndNilEntry(t *testing.T) {
 		t.Fatalf("nil table Len/AgentIDs = (%d, %v), want (0, nil)", nilBindings.Len(), nilBindings.AgentIDs())
 	}
 }
+
+func TestSkillLedgerIsolatedPerBindingsInstance(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	entries := map[event.AgentID]state.AgentBinding{
+		addr.AgentID: {Model: &anchorStubModel{name: "m"}},
+	}
+	left, err := state.NewBindings(entries)
+	if err != nil {
+		t.Fatalf("NewBindings left: %v", err)
+	}
+	right, err := state.NewBindings(entries)
+	if err != nil {
+		t.Fatalf("NewBindings right: %v", err)
+	}
+	if err := left.SkillLedger().Record(addr, state.LoadedSkill{Name: "runbook", Body: "LEFT_BODY"}); err != nil {
+		t.Fatalf("left Record: %v", err)
+	}
+	if _, ok := left.SkillLedger().Get(addr, "runbook"); !ok {
+		t.Fatalf("left ledger misses its recorded skill")
+	}
+	if _, ok := right.SkillLedger().Get(addr, "runbook"); ok {
+		t.Fatalf("right ledger observed the skill of an independent Bindings instance")
+	}
+	skills := left.SkillLedger().SkillsFor(addr)
+	if len(skills) != 1 || skills[0].Body != "LEFT_BODY" {
+		t.Fatalf("SkillsFor = %+v, want the recorded skill", skills)
+	}
+	ctx := state.WithSkillLedger(context.Background(), right.SkillLedger(), addr)
+	if err := state.RecordLoadedSkill(ctx, state.LoadedSkill{Name: "second", Body: "RIGHT_BODY"}); err != nil {
+		t.Fatalf("RecordLoadedSkill: %v", err)
+	}
+	if names := right.SkillLedger().Names(addr); len(names) != 1 || names[0] != "second" {
+		t.Fatalf("right ledger names = %v, want [second]", names)
+	}
+	if err := state.RecordLoadedSkill(context.Background(), state.LoadedSkill{Name: "none"}); err == nil {
+		t.Fatalf("RecordLoadedSkill without a carried ledger succeeded, want an error")
+	}
+}
+
+func TestADR0010SingleLedgerTaskAccountsPurged(t *testing.T) {
+	root := repoRootForStaticBindings(t)
+	retired := []string{
+		"runtime/state/durable.go",
+		"runtime/state/mailbox.go",
+		"runtime/state/mailbox_checkpoint.go",
+		"runtime/state/memory.go",
+		"runtime/state/session.go",
+		"runtime/state/store.go",
+		"runtime/state/stateful_consumer_test.go",
+	}
+	for _, rel := range retired {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err == nil {
+			t.Errorf("retired task account file %s still exists", rel)
+		}
+	}
+
+	forbiddenImports := map[string]struct{}{
+		"github.com/SpellingDragon/tagent/api/durable":   {},
+		"github.com/SpellingDragon/tagent/memory/ledger": {},
+		"github.com/SpellingDragon/tagent/runtime/task":  {},
+	}
+	forbiddenSymbols := map[string]struct{}{
+		"DurableCommit": {},
+		"MemoryStore":   {},
+		"WorkSeat":      {},
+		"AcceptSeq":     {},
+	}
+	walkGoFiles(t, root, "runtime/state", true, func(rel string, file *ast.File) {
+		for _, imp := range file.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if _, forbidden := forbiddenImports[path]; forbidden {
+				t.Errorf("%s still imports forbidden package %s", rel, path)
+			}
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			ident, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if _, forbidden := forbiddenSymbols[ident.Name]; forbidden {
+				t.Errorf("%s still references retired identifier %s", rel, ident.Name)
+			}
+			return true
+		})
+	})
+}

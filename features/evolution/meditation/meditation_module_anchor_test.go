@@ -19,10 +19,153 @@ import (
 	"github.com/SpellingDragon/tagent/features/evolution/governance"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/features/telemetry"
-	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 )
+
+type anchorMemoryFactStore struct {
+	mu          sync.Mutex
+	closed      bool
+	records     map[durable.Scope][]durable.FactRecord
+	nextSeq     map[durable.Scope]int64
+	checkpoints map[durable.Scope]durable.CheckpointSnapshot
+}
+
+func newAnchorMemoryFactStore() *anchorMemoryFactStore {
+	return &anchorMemoryFactStore{
+		records:     map[durable.Scope][]durable.FactRecord{},
+		nextSeq:     map[durable.Scope]int64{},
+		checkpoints: map[durable.Scope]durable.CheckpointSnapshot{},
+	}
+}
+
+func (s *anchorMemoryFactStore) AppendCommitted(_ context.Context, scope durable.Scope, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, durable.ErrClosed
+	}
+	out := make([]durable.CommittedFact, 0, len(records))
+	for _, rec := range records {
+		existing := false
+		for _, prev := range s.records[scope] {
+			if prev.Header.ID == rec.Header.ID {
+				out = append(out, durable.CommittedFact{Header: prev.Header, Fresh: false})
+				existing = true
+				break
+			}
+		}
+		if existing {
+			continue
+		}
+		s.nextSeq[scope]++
+		rec.Header.Seq = s.nextSeq[scope]
+		s.records[scope] = append(s.records[scope], rec)
+		out = append(out, durable.CommittedFact{Header: rec.Header, Fresh: true})
+	}
+	return out, nil
+}
+
+func (s *anchorMemoryFactStore) Get(_ context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return durable.FactRecord{}, false, durable.ErrClosed
+	}
+	for _, rec := range s.records[scope] {
+		if rec.Header.ID == id {
+			return rec, true, nil
+		}
+	}
+	return durable.FactRecord{}, false, nil
+}
+
+func (s *anchorMemoryFactStore) Scan(_ context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, durable.ErrClosed
+	}
+	var out []durable.FactRecord
+	for _, rec := range s.records[query.Scope] {
+		if !query.Since.IsZero() && rec.Header.Timestamp.Before(query.Since) {
+			continue
+		}
+		if !query.Until.IsZero() && rec.Header.Timestamp.After(query.Until) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	if query.Limit > 0 && len(out) > query.Limit {
+		out = out[:query.Limit]
+	}
+	return out, nil
+}
+
+func (s *anchorMemoryFactStore) ListScopes(_ context.Context) ([]durable.Scope, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, durable.ErrClosed
+	}
+	out := make([]durable.Scope, 0, len(s.records))
+	for scope := range s.records {
+		out = append(out, scope)
+	}
+	return out, nil
+}
+
+func (s *anchorMemoryFactStore) SaveCheckpoint(_ context.Context, scope durable.Scope, cutSeq int64, payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return durable.ErrClosed
+	}
+	s.checkpoints[scope] = durable.CheckpointSnapshot{
+		CutSeq:  cutSeq,
+		Payload: append([]byte(nil), payload...),
+	}
+	return nil
+}
+
+func (s *anchorMemoryFactStore) LoadCheckpoint(_ context.Context, scope durable.Scope) (durable.CheckpointSnapshot, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return durable.CheckpointSnapshot{}, false, durable.ErrClosed
+	}
+	snap, ok := s.checkpoints[scope]
+	return snap, ok, nil
+}
+
+func (s *anchorMemoryFactStore) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *anchorMemoryFactStore) reopen() durable.FactStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clone := &anchorMemoryFactStore{
+		records:     make(map[durable.Scope][]durable.FactRecord, len(s.records)),
+		nextSeq:     make(map[durable.Scope]int64, len(s.nextSeq)),
+		checkpoints: make(map[durable.Scope]durable.CheckpointSnapshot, len(s.checkpoints)),
+	}
+	for k, v := range s.records {
+		clone.records[k] = append([]durable.FactRecord(nil), v...)
+	}
+	for k, v := range s.nextSeq {
+		clone.nextSeq[k] = v
+	}
+	for k, v := range s.checkpoints {
+		clone.checkpoints[k] = durable.CheckpointSnapshot{
+			CutSeq:  v.CutSeq,
+			Payload: append([]byte(nil), v.Payload...),
+		}
+	}
+	return durable.GuardFactStore(clone)
+}
 
 type anchorTelemetrySink struct {
 	mu       sync.Mutex
@@ -43,13 +186,13 @@ func (s *anchorTelemetrySink) snapshot() []plugin.FactObservation {
 }
 
 type anchorObservedFacts struct {
-	mu        sync.Mutex
-	partition int
-	held      []event.Event
+	mu    sync.Mutex
+	agent event.AgentID
+	held  []event.Event
 }
 
 func newAnchorObservedFacts(agent string) *anchorObservedFacts {
-	return &anchorObservedFacts{partition: memory.PartitionIDFromName(agent)}
+	return &anchorObservedFacts{agent: event.AgentID(agent)}
 }
 
 func (f *anchorObservedFacts) add(evt event.Event) {
@@ -58,38 +201,71 @@ func (f *anchorObservedFacts) add(evt event.Event) {
 	f.mu.Unlock()
 }
 
-func (f *anchorObservedFacts) QueryEvents(_ context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
+func (f *anchorObservedFacts) ListSessions(_ context.Context, agentID event.AgentID) ([]event.Address, error) {
+	if agentID != f.agent {
+		return nil, plugin.ErrScopeUnauthorized
+	}
+	return []event.Address{{AgentID: f.agent, SessionID: "chat-1"}}, nil
+}
+
+func (f *anchorObservedFacts) Get(_ context.Context, session event.Address, id event.EventID) (plugin.CommittedFact, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	refs := make([]memory.EventReference, 0, len(f.held))
+	if session.AgentID != f.agent {
+		return plugin.CommittedFact{}, false, plugin.ErrScopeUnauthorized
+	}
+	for i, fact := range f.held {
+		if fact.Key == id {
+			body, err := json.Marshal(fact)
+			if err != nil {
+				return plugin.CommittedFact{}, false, err
+			}
+			return plugin.CommittedFact{
+				ID:        fact.Key,
+				Seq:       int64(i + 1),
+				Timestamp: fact.Timestamp,
+				Type:      fact.Type,
+				BodyLen:   int64(len(body)),
+				Summary:   fact.Meta[event.MetaKeyEventSummary],
+				Meta:      fact.Meta,
+				Body:      body,
+			}, true, nil
+		}
+	}
+	return plugin.CommittedFact{}, false, errors.New("anchor: no committed fact behind reference")
+}
+
+func (f *anchorObservedFacts) Scan(_ context.Context, session event.Address, filter plugin.FactFilter) ([]plugin.CommittedFact, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if session.AgentID != f.agent {
+		return nil, plugin.ErrScopeUnauthorized
+	}
+	out := make([]plugin.CommittedFact, 0, len(f.held))
 	for i := len(f.held) - 1; i >= 0; i-- {
 		fact := f.held[i]
-		if fact.Timestamp.UnixMilli() < opts.StartTime {
+		if !filter.Since.IsZero() && fact.Timestamp.Before(filter.Since) {
 			continue
 		}
-		refs = append(refs, memory.EventReference{
-			Key:         fact.Key,
-			PartitionID: f.partition,
-			Type:        fact.Type,
-			Summary:     fact.Meta[event.MetaKeyEventSummary],
-			Timestamp:   fact.Timestamp.UnixMilli(),
+		body, err := json.Marshal(fact)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, plugin.CommittedFact{
+			ID:        fact.Key,
+			Seq:       int64(i + 1),
+			Timestamp: fact.Timestamp,
+			Type:      fact.Type,
+			BodyLen:   int64(len(body)),
+			Summary:   fact.Meta[event.MetaKeyEventSummary],
+			Meta:      fact.Meta,
+			Body:      body,
 		})
-		if opts.Limit > 0 && len(refs) >= opts.Limit {
+		if filter.Limit > 0 && len(out) >= filter.Limit {
 			break
 		}
 	}
-	return refs, nil
-}
-
-func (f *anchorObservedFacts) CommittedFact(_ context.Context, id event.EventID) (event.Event, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, fact := range f.held {
-		if fact.Key == id {
-			return fact, nil
-		}
-	}
-	return event.Event{}, errors.New("anchor: no committed fact behind reference")
+	return out, nil
 }
 
 type anchorReflectionInput struct {
@@ -133,10 +309,6 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	}
 	if err := os.WriteFile(filepath.Join(promptDir, "med.md"), []byte("reflect carefully\n"), 0o644); err != nil {
 		t.Fatalf("write prompt file: %v", err)
-	}
-	storageRoot := filepath.Join(root, "storage")
-	if err := os.MkdirAll(storageRoot, 0o755); err != nil {
-		t.Fatalf("create storage root: %v", err)
 	}
 
 	sink := &anchorTelemetrySink{}
@@ -241,16 +413,11 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		t.Fatal("meditation module bundle carries no *meditation.Consumer")
 	}
 
-	storeCfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: storageRoot, WriteRights: true}
-	store, err := ledger.OpenFactStore(ctx, storeCfg)
+	rawStore := newAnchorMemoryFactStore()
+	store := durable.GuardFactStore(rawStore)
+	coordinator, err := checkpoint.NewConsumer(store, flow.Consumers)
 	if err != nil {
-		t.Fatalf("open fact store: %v", err)
-	}
-	coordinator := checkpoint.NewConsumer(store)
-	for _, consumer := range flow.Consumers {
-		if err := coordinator.Register(consumer); err != nil {
-			t.Fatalf("register consumer %q: %v", consumer.Name(), err)
-		}
+		t.Fatalf("checkpoint.NewConsumer: %v", err)
 	}
 	scope, err := checkpoint.ScopeOfAddress(addr)
 	if err != nil {
@@ -270,7 +437,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		},
 		Body: bodyA,
 	}
-	if err := store.Append(ctx, recA); err != nil {
+	if _, err := store.AppendCommitted(ctx, scope, recA); err != nil {
 		t.Fatalf("append fact A: %v", err)
 	}
 	storedA, found, err := store.Get(ctx, scope, "med-fact-a")
@@ -332,7 +499,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		},
 		Body: bodyB,
 	}
-	if err := store.Append(ctx, recB); err != nil {
+	if _, err := store.AppendCommitted(ctx, scope, recB); err != nil {
 		t.Fatalf("append fact B: %v", err)
 	}
 	storedB, found, err := store.Get(ctx, scope, "med-fact-b")
@@ -356,12 +523,12 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if len(bytes.TrimSpace(beforeSnapshot)) == 0 || !json.Valid(beforeSnapshot) || bytes.Equal(bytes.TrimSpace(beforeSnapshot), []byte("null")) {
 		t.Fatalf("Snapshot before checkpoint = %q, want explicit JSON", beforeSnapshot)
 	}
-	checkpointRecord, err := coordinator.CheckpointScope(ctx, scope)
+	checkpointSnap, err := coordinator.CheckpointScope(ctx, scope)
 	if err != nil {
 		t.Fatalf("CheckpointScope = %v", err)
 	}
-	if checkpointRecord.Header.Type != event.TypeCheckpoint {
-		t.Fatalf("checkpoint record type = %q, want %q", checkpointRecord.Header.Type, event.TypeCheckpoint)
+	if checkpointSnap.CutSeq <= 0 || len(bytes.TrimSpace(checkpointSnap.Payload)) == 0 {
+		t.Fatalf("checkpoint snapshot = %+v, want CutSeq>0 and non-empty payload", checkpointSnap)
 	}
 	var governanceConsumer plugin.StatefulConsumer
 	for _, consumer := range flow.Consumers {
@@ -380,20 +547,15 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		t.Fatalf("close store: %v", err)
 	}
 
-	reopened, err := ledger.OpenFactStore(ctx, storeCfg)
-	if err != nil {
-		t.Fatalf("reopen fact store: %v", err)
-	}
+	reopened := rawStore.reopen()
 	t.Cleanup(func() { _ = reopened.Close() })
 	flow2, err := registry.BuildAll(ctx, env, mounts)
 	if err != nil {
 		t.Fatalf("second BuildAll feature modules = %v", err)
 	}
-	coordinator2 := checkpoint.NewConsumer(reopened)
-	for _, consumer := range flow2.Consumers {
-		if err := coordinator2.Register(consumer); err != nil {
-			t.Fatalf("register restarted consumer %q: %v", consumer.Name(), err)
-		}
+	coordinator2, err := checkpoint.NewConsumer(reopened, flow2.Consumers)
+	if err != nil {
+		t.Fatalf("second checkpoint.NewConsumer: %v", err)
 	}
 	if err := coordinator2.RestoreAll(ctx); err != nil {
 		t.Fatalf("RestoreAll = %v", err)

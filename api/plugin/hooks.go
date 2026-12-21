@@ -13,6 +13,10 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
+// ErrIdentityMutated reports a pre-hook that altered a frozen identity field on
+// RequestPayload, CallPayload, or DeliveryPayload.
+var ErrIdentityMutated = errors.New("plugin: pre-hook mutated frozen identity")
+
 // PreHook transforms one input before its side effect and answers the ruling
 // over whether the pass continues. A later hook receives the value an earlier
 // hook answered.
@@ -127,9 +131,11 @@ type ModelObservation struct {
 type ModelObserver = PostHook[ModelObservation]
 
 // StatefulConsumer folds committed facts of one scope into recoverable state
-// and answers the checkpoint payload of that scope. Snapshot answers an
-// explicit empty non-nil payload when the consumer owes nothing for the scope,
-// and Restore replaces the whole state of that scope with the stored payload.
+// and answers the checkpoint payload of that scope. Apply, Snapshot, and
+// Restore operate purely in memory on derived state and must not call back into
+// the underlying fact store to write. Snapshot answers an explicit empty
+// non-nil payload when the consumer owes nothing for the scope, and Restore
+// replaces the whole state of that scope with the stored payload.
 type StatefulConsumer interface {
 	Name() string
 	Apply(ctx context.Context, scope event.Address, record CommittedFact) error
@@ -141,7 +147,10 @@ type StatefulConsumer interface {
 // {Allow < Hold < Deny}. Each hook receives the value the previous hook
 // answered. A Hold records the first pending hold verdict and lets later hooks
 // keep running so payload transforms complete and a later Deny, error, nil hook
-// or unknown verdict kind still takes precedence. A nil hook, a hook error, a
+// or unknown verdict kind still takes precedence. After every non-error hook
+// return, frozen identity fields on RequestPayload, CallPayload, and
+// DeliveryPayload are verified; any mutation fails closed immediately with
+// ErrIdentityMutated regardless of verdict kind. A nil hook, a hook error, a
 // Deny or a verdict kind outside the three declared kinds stops the chain
 // immediately: no later hook runs. When the chain completes without a Deny or
 // error, a recorded Hold is returned; otherwise Allow is returned.
@@ -160,6 +169,9 @@ func ComposePre[T any](hooks ...PreHook[T]) PreHook[T] {
 				denied := Deny(err.Error(), "error")
 				denied.Meta = verdict.Meta
 				return current, denied, fmt.Errorf("plugin: pre-hook %d: %w", i, err)
+			}
+			if identityMutated(current, next) {
+				return current, Deny(fmt.Sprintf("pre-hook %d mutated frozen identity", i), "identity-mutated"), fmt.Errorf("plugin: pre-hook %d: %w", i, ErrIdentityMutated)
 			}
 			switch verdict.Kind {
 			case VerdictAllow:
@@ -180,6 +192,22 @@ func ComposePre[T any](hooks ...PreHook[T]) PreHook[T] {
 			return current, held, nil
 		}
 		return current, Allow(), nil
+	}
+}
+
+func identityMutated[T any](before, after T) bool {
+	switch prev := any(before).(type) {
+	case RequestPayload:
+		next, ok := any(after).(RequestPayload)
+		return !ok || prev.Address != next.Address || prev.AgentID != next.AgentID || prev.DecisionID != next.DecisionID
+	case CallPayload:
+		next, ok := any(after).(CallPayload)
+		return !ok || prev.Address != next.Address || prev.AgentID != next.AgentID || prev.CallID != next.CallID || prev.ToolName != next.ToolName
+	case DeliveryPayload:
+		next, ok := any(after).(DeliveryPayload)
+		return !ok || prev.ObligationID != next.ObligationID || prev.Target != next.Target
+	default:
+		return false
 	}
 }
 

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,12 +14,13 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
 
 func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	ctx := context.Background()
-	store := ledger.NewMemoryFactStore()
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	address := event.Address{AgentID: "agent-a", SessionID: "session-a"}
@@ -227,5 +231,144 @@ func TestApprovalFrameworkRequestStaysInFrameworkScope(t *testing.T) {
 	}
 	if got := restored.Lookup("global_tool", approval.ArgsDigest(args)); got == nil || got.ID != "approval-framework" {
 		t.Fatalf("restored framework lookup = %+v, want approval-framework", got)
+	}
+}
+
+func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	rawStore, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
+		Type:        ledger.StorageJournal,
+		Root:        root,
+		WriteRights: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenFactStore(write): %v", err)
+	}
+	store := durable.GuardFactStore(rawStore)
+	now := time.Unix(12000, 0)
+	clock := func() time.Time { return now }
+	addr := event.Address{AgentID: "agent-cp", SessionID: "session-cp"}
+	scope := durable.Session(addr)
+
+	mgr := approval.NewApprovalManager("", time.Hour,
+		approval.WithApprovalStore(store),
+		approval.WithApprovalClock(clock),
+	)
+	args := []byte(`{"path":"/tmp/x"}`)
+	if _, err := mgr.RequestIn(ctx, addr, "approval-cp-1", "write_file", args, "high", "rule-cp", "review"); err != nil {
+		_ = store.Close()
+		t.Fatalf("RequestIn: %v", err)
+	}
+	if _, err := mgr.Decide("approval-cp-1", approval.ApprovalApproved, "ops"); err != nil {
+		_ = store.Close()
+		t.Fatalf("Decide: %v", err)
+	}
+	cp, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{mgr})
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("checkpoint.NewConsumer: %v", err)
+	}
+	if err := cp.RestoreScope(ctx, scope); err != nil {
+		_ = store.Close()
+		t.Fatalf("RestoreScope replay: %v", err)
+	}
+	if _, err := cp.CheckpointScope(ctx, scope); err != nil {
+		_ = store.Close()
+		t.Fatalf("CheckpointScope: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close store #1: %v", err)
+	}
+
+	raw2, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
+		Type:        ledger.StorageJournal,
+		Root:        root,
+		WriteRights: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenFactStore(reopen): %v", err)
+	}
+	store2 := durable.GuardFactStore(raw2)
+	mgr2 := approval.NewApprovalManager("", time.Hour,
+		approval.WithApprovalStore(store2),
+		approval.WithApprovalClock(clock),
+	)
+	cp2, err := checkpoint.NewConsumer(store2, []plugin.StatefulConsumer{mgr2})
+	if err != nil {
+		_ = store2.Close()
+		t.Fatalf("checkpoint.NewConsumer #2: %v", err)
+	}
+	if err := cp2.RestoreAll(ctx); err != nil {
+		_ = store2.Close()
+		t.Fatalf("RestoreAll: %v", err)
+	}
+	got := mgr2.LookupIn(addr, "write_file", approval.ArgsDigest(args))
+	if got == nil || got.ID != "approval-cp-1" || got.Status != approval.ApprovalApproved {
+		_ = store2.Close()
+		t.Fatalf("LookupIn after RestoreAll = %+v, want approved approval-cp-1", got)
+	}
+	if err := store2.Close(); err != nil {
+		t.Fatalf("Close store #2: %v", err)
+	}
+
+	var checkpointFiles []string
+	var activeLogs []string
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		switch filepath.Base(path) {
+		case "checkpoint.json":
+			checkpointFiles = append(checkpointFiles, path)
+		case "active.log":
+			activeLogs = append(activeLogs, path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDir(%s): %v", root, err)
+	}
+	if len(activeLogs) != 1 || len(checkpointFiles) != 1 {
+		t.Fatalf("single-layer files = (active=%v, checkpoint=%v), want 1 each", activeLogs, checkpointFiles)
+	}
+	if err := os.WriteFile(checkpointFiles[0], []byte("{corrupt checkpoint"), 0o600); err != nil {
+		t.Fatalf("corrupt checkpoint.json: %v", err)
+	}
+
+	raw3, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
+		Type:        ledger.StorageJournal,
+		Root:        root,
+		WriteRights: false,
+	})
+	if err != nil {
+		t.Fatalf("OpenFactStore(corrupt): %v", err)
+	}
+	defer func() { _ = raw3.Close() }()
+	store3 := durable.GuardFactStore(raw3)
+	mgr3 := approval.NewApprovalManager("", time.Hour,
+		approval.WithApprovalStore(store3),
+		approval.WithApprovalClock(clock),
+	)
+	staleArgs := []byte(`{"stale":1}`)
+	staleSnap := []byte(`{"requests":[{"id":"approval-stale","tool":"stale_tool","args_digest":"` + approval.ArgsDigest(staleArgs) + `","status":"pending","address":{"AgentID":"agent-cp","SessionID":"session-cp"}}]}`)
+	if err := mgr3.Restore(ctx, addr, staleSnap); err != nil {
+		t.Fatalf("seed stale request before corrupt replay: %v", err)
+	}
+	cp3, err := checkpoint.NewConsumer(store3, []plugin.StatefulConsumer{mgr3})
+	if err != nil {
+		t.Fatalf("checkpoint.NewConsumer #3: %v", err)
+	}
+	if err := cp3.RestoreScope(ctx, scope); err != nil {
+		t.Fatalf("RestoreScope after corrupt checkpoint: %v", err)
+	}
+	if leaked := mgr3.LookupIn(addr, "stale_tool", approval.ArgsDigest(staleArgs)); leaked != nil {
+		t.Fatalf("corrupt checkpoint reset left stale entry: %+v", leaked)
+	}
+	replayed := mgr3.LookupIn(addr, "write_file", approval.ArgsDigest(args))
+	if replayed == nil || replayed.ID != "approval-cp-1" || replayed.Status != approval.ApprovalApproved {
+		t.Fatalf("LookupIn after corrupt replay = %+v, want approved approval-cp-1", replayed)
 	}
 }

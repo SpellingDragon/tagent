@@ -1,176 +1,128 @@
 package task
 
 import (
-	"context"
+	"errors"
+	"sync"
+	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// Notice is the stable identity of one notification a task intends to deliver. A
-// repeated delivery of the same identity does not record a second fact, and a
-// retry keeps the original identity.
+// Notice is the stable identity of one task notification delivered back to the
+// originating session.
 type Notice struct {
 	// TaskID is the task the notification belongs to.
 	TaskID event.TaskID
-	// Round is the execution round the notification belongs to; one round may
-	// produce several notifications.
+	// Round is the execution round the notification belongs to.
 	Round int64
 	// Kind is the notification category within the round.
 	Kind NoticeKind
-	// Seq is the stable sequence number of the notification within its kind, so
-	// repeated transport of one notification collapses to a single delivery.
+	// Seq is the stable sequence number of the notification within its kind.
 	Seq int64
-	// Event is the identity of the already-committed fact this notification
-	// points at. A consumer restores the input through that fact, while the
-	// notification's own identity stays TaskID+Round+Kind+Seq and the fact
-	// reference never replaces it.
+	// Event is the identity of the committed fact the notification points at.
 	Event event.EventID
-	// Text is the result material a terminal notification carries beside its
-	// identity: the body the settled call produced, bounded by the settle that
-	// carries it. It is not part of the notification identity — FactKey reads
-	// TaskID+Round+Kind+Seq alone — so a retry carrying the same body keeps the
-	// fact key of the first delivery.
+	// Text is the optional result material carried beside a terminal notification.
 	Text string
 }
 
-// NoticeKind identifies the category of a notification within an execution
-// round.
-//
-// A round may produce an accepted, a progress and a settled notification, and a
-// terminal round carries its polarity as a failed or a cancelled one; the
-// category is part of each notification's own identity and a retry keeps it.
+// NoticeKind identifies the category of a task notification.
 type NoticeKind string
 
 const (
-	// NoticeAccepted reports that the round admitted the input it carries.
+	// NoticeAccepted reports that the task was admitted.
 	NoticeAccepted NoticeKind = "accepted"
-	// NoticeProgress reports in-flight progress of a running round.
+	// NoticeProgress reports in-flight progress of a running task.
 	NoticeProgress NoticeKind = "progress"
-	// NoticeSettled reports the terminal outcome the round settled on.
+	// NoticeSettled reports a task that settled successfully.
 	NoticeSettled NoticeKind = "settled"
-	// NoticeFailed reports a round whose execution ended in failure.
+	// NoticeFailed reports a task whose execution ended in failure.
 	NoticeFailed NoticeKind = "failed"
-	// NoticeCancelled reports a round cancelled by its caller.
+	// NoticeCancelled reports a task cancelled by its caller.
 	NoticeCancelled NoticeKind = "cancelled"
+	// NoticeInterrupted reports a task settled as interrupted on crash recovery.
+	NoticeInterrupted NoticeKind = "interrupted"
 )
 
-// Registry is the task table through which a task is registered, looked up,
-// cancelled and resumed. A registry carries a status transition on the commit
-// port, so a transition is stored before it becomes visible.
-//
-// Contract rules (4 items):
-// Stores a transition on the commit port before it becomes visible.
-// Recognises a repeated mutation identity as the same mutation.
-// Rejects a mutation identity that carries different content.
-// Cancels only the named task without affecting other invocations of the same session.
-type Registry interface {
-	// Register admits one task declaration and returns the admission receipt.
-	// Admission is not a result and does not clear the task's obligation.
-	Register(ctx context.Context, spec Spec) (AdmissionReceipt, error)
+// ErrTaskNotFound reports a task identity the registry holds no record of.
+var ErrTaskNotFound = errors.New("task: no task with that identity")
 
-	// Lookup returns the declaration and status of the task with the given
-	// identity.
-	Lookup(ctx context.Context, taskID event.TaskID) (Spec, Status, error)
+// ErrConcurrencyLimit reports an admission exceeding the configured active-task cap.
+var ErrConcurrencyLimit = errors.New("task: the concurrency limit is reached")
 
-	// Cancel requests cancellation of the named task only; it does not cancel
-	// other invocations of the same session.
-	Cancel(ctx context.Context, taskID event.TaskID) error
+// ErrTerminalState reports an attempt to move a task that already holds a terminal status.
+var ErrTerminalState = errors.New("task: the task already holds its terminal fact")
 
-	// Resume feeds new input into an existing task and re-enters the task's
-	// standard lifecycle under the same task identity.
-	Resume(ctx context.Context, taskID event.TaskID, input event.Event) (AdmissionReceipt, error)
+// ErrStatusUnknown reports an attempt to record StatusUnknown on a task.
+var ErrStatusUnknown = errors.New("task: the unknown status is never recorded")
+
+// ErrIllegalTransition reports a lifecycle transition outside the task state machine.
+var ErrIllegalTransition = errors.New("task: the status change is outside the state machine")
+
+// ErrSpecMissing reports an admission fact carrying no complete owning Source address.
+var ErrSpecMissing = errors.New("task: the admission fact carries no owning source address")
+
+// DefaultTerminalTTL is the default retention duration for consumed terminal task entries.
+const DefaultTerminalTTL = 2 * time.Hour
+
+// TaskEntry is a read-only value snapshot of one task owned by Spec.Source.
+type TaskEntry struct {
+	// TaskID identifies the task.
+	TaskID event.TaskID `json:"task_id"`
+	// Spec is the admission declaration whose Source uniquely owns this entry.
+	Spec Spec `json:"spec"`
+	// Status is the current lifecycle status of the task.
+	Status Status `json:"status"`
+	// ResultText holds optional terminal result text from TransitionSettled.
+	ResultText string `json:"result_text,omitempty"`
+	// ResultEvent holds the optional result event identity from TransitionSettled.
+	ResultEvent event.EventID `json:"result_event,omitempty"`
+	// Consumed reports whether the originating session has consumed the reflow.
+	Consumed bool `json:"consumed,omitempty"`
+	// ConsumedEvent holds the optional reflow event identity from TransitionConsumed.
+	ConsumedEvent event.EventID `json:"consumed_event,omitempty"`
+	// AdmittedAt records the timestamp of the admitted fact.
+	AdmittedAt time.Time `json:"admitted_at,omitzero"`
+	// SettledAt records the timestamp of the settled fact.
+	SettledAt time.Time `json:"settled_at,omitzero"`
+	// ConsumedAt records the timestamp of the consumed fact.
+	ConsumedAt time.Time `json:"consumed_at,omitzero"`
+	// LastSeq records the highest committed fact sequence folded for this task.
+	LastSeq int64 `json:"last_seq,omitempty"`
 }
 
-// Obligations classifies the obligations a manager still holds for a task. An
-// obligation stays open from admission until it is explicitly cleared, so a
-// successful admission keeps its pre-registered obligation open.
-type Obligations struct {
-	// Count is the number of obligations still open.
-	Count int
-	// Owner is the invocation that owns the open obligations.
-	Owner event.InvocationID
-	// Blocked lists the obligations that cannot proceed, each with its reason.
-	Blocked []BlockedObligation
-	// ExitReason is the reason an obligation ended without settlement; it is
-	// empty while no obligation has exited.
-	ExitReason string
-	// Logical is the logical status the task is read under at the instant of the
-	// report: the silence its recorded state has stood in, beside the status the
-	// machine holds. It states which silence the task is in and moves nothing.
-	Logical LogicalStatus
-	// Open lists the obligations still open as the classified detail, one entry
-	// per obligation with the class it waits in.
-	Open []Obligation
+// RegistryOption configures a MemoryRegistry at construction.
+type RegistryOption func(*MemoryRegistry)
+
+// WithConcurrencyLimit caps the number of non-terminal tasks allowed per source session.
+func WithConcurrencyLimit(limit int) RegistryOption {
+	return func(r *MemoryRegistry) { r.limit = limit }
 }
 
-// ObligationKind classifies one open obligation by the wait it is held under.
-type ObligationKind string
-
-const (
-	// ObligationAwaitingTool is an obligation whose task has not settled: the
-	// admission that opened it stays owed until an outcome is explicitly settled.
-	ObligationAwaitingTool ObligationKind = "awaiting-tool"
-	// ObligationAwaitingDelivery is an obligation whose committed notification has
-	// no acceptance from its target yet.
-	ObligationAwaitingDelivery ObligationKind = "awaiting-delivery"
-	// ObligationHandedOff is an obligation whose notification moves to the target
-	// instance an explicit handoff named.
-	ObligationHandedOff ObligationKind = "handed-off"
-)
-
-// Obligation is one obligation a manager still holds: the class it waits in beside
-// the task and the notification it points at.
-type Obligation struct {
-	// Kind is the class the obligation waits in.
-	Kind ObligationKind
-	// TaskID is the task the obligation belongs to.
-	TaskID event.TaskID
-	// Notice is the notification the obligation points at; its zero value marks an
-	// obligation that points at the task itself.
-	Notice Notice
+// WithTerminalTTL bounds how long consumed terminal entries stay in memory during SweepExpired.
+func WithTerminalTTL(ttl time.Duration) RegistryOption {
+	return func(r *MemoryRegistry) { r.terminalTTL = ttl }
 }
 
-// BlockedObligation is one obligation that cannot proceed, paired with the
-// reason it is blocked.
-type BlockedObligation struct {
-	// Notice is the identity of the notification whose obligation is blocked.
-	Notice Notice
-	// Reason is the readable reason the obligation cannot proceed.
-	Reason string
+// MemoryRegistry is a pure in-memory task state projection implementing
+// plugin.StatefulConsumer. Every TaskEntry belongs exclusively to its
+// Spec.Source session address; no cross-session target index or store handle
+// is held.
+type MemoryRegistry struct {
+	mu          sync.RWMutex
+	limit       int
+	terminalTTL time.Duration
+	tasks       map[event.Address]map[event.TaskID]TaskEntry
 }
 
-// HandoffTarget names where a task's future notifications are delivered after an
-// explicit handoff: the receiving address and the target instance. The source
-// instance and the target instance are kept apart.
-type HandoffTarget struct {
-	// Target is the address future notifications are delivered to.
-	Target event.Address
-	// TargetInstance is the instance that receives the future notifications.
-	TargetInstance event.InstanceID
-}
-
-// Manager is the task admission and settlement face: it admits a task, reports
-// the obligations it still holds, hands a task's future notifications to another
-// target, and flushes notifications whose obligations are still open.
-//
-// Contract rules (4 items):
-// Keeps the obligation an admission opened until an outcome explicitly settles it.
-// Reports each outstanding obligation by kind, with the reason a blocked one cannot proceed.
-// Treats a successful admission separately from a settled obligation.
-// Keeps the target a committed notification froze at its transition without re-resolving it.
-type Manager interface {
-	// Admit accepts one task declaration and returns the admission receipt.
-	Admit(ctx context.Context, spec Spec) (AdmissionReceipt, error)
-
-	// Obligations reports the manager's outstanding obligations for a task,
-	// classified by kind.
-	Obligations(ctx context.Context, taskID event.TaskID) (Obligations, error)
-
-	// Handoff moves a task's future notifications to the target address and
-	// target instance, keeping the source and target instances distinct.
-	Handoff(ctx context.Context, taskID event.TaskID, target HandoffTarget) error
-
-	// Flush delivers the notifications of a task whose obligations are still
-	// open.
-	Flush(ctx context.Context, taskID event.TaskID) error
+// NewMemoryRegistry constructs an empty pure in-memory MemoryRegistry.
+func NewMemoryRegistry(opts ...RegistryOption) *MemoryRegistry {
+	r := &MemoryRegistry{
+		tasks: make(map[event.Address]map[event.TaskID]TaskEntry),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
 }

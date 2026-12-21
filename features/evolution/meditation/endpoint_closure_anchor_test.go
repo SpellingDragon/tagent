@@ -2,8 +2,6 @@ package meditation_test
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,16 +19,12 @@ import (
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
-	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/features/rl"
-	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
-	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
@@ -56,196 +49,278 @@ func TestMeditationAndRLModulesRefuseInvalidParamsAndCorruptWatermark(t *testing
 	verifyRLInvalidParamsAndWriteFailureRefused(t, ctx)
 }
 
-type diskMeditationHarness struct {
-	store           durable.FactStore
-	agent           event.AgentID
-	userScope       durable.Scope
-	reflectionScope durable.Scope
-
-	mu       sync.Mutex
-	seq      int64
-	injected []event.Event
-	onCommit func(ctx context.Context, addr event.Address, rec durable.FactRecord) error
+type meditationEnvHarness struct {
+	mu             sync.Mutex
+	authorizedRead map[event.AgentID]bool
+	authorizedWake map[event.AgentID]bool
+	sessions       map[event.AgentID][]event.Address
+	factsByScope   map[event.Address][]plugin.CommittedFact
+	nextSeq        map[event.Address]int64
+	idSeq          int64
+	ready          chan struct{}
+	readyErr       error
+	wakes          []plugin.WakeInput
+	onCommit       func(ctx context.Context, addr event.Address, rec plugin.CommittedFact) error
+	wakeFn         func(ctx context.Context, req plugin.WakeInput) error
 }
 
-func newDiskMeditationHarness(t *testing.T, store durable.FactStore, agentID event.AgentID, userAddr, reflectionAddr event.Address) *diskMeditationHarness {
-	t.Helper()
-	userScope, err := checkpoint.ScopeOfAddress(userAddr)
-	if err != nil {
-		t.Fatalf("ScopeOfAddress(user): %v", err)
+func newMeditationEnvHarness(agentID event.AgentID, sessions ...event.Address) *meditationEnvHarness {
+	h := &meditationEnvHarness{
+		authorizedRead: map[event.AgentID]bool{agentID: true},
+		authorizedWake: map[event.AgentID]bool{agentID: true},
+		sessions:       map[event.AgentID][]event.Address{},
+		factsByScope:   map[event.Address][]plugin.CommittedFact{},
+		nextSeq:        map[event.Address]int64{},
+		ready:          make(chan struct{}),
 	}
-	reflScope, err := checkpoint.ScopeOfAddress(reflectionAddr)
-	if err != nil {
-		t.Fatalf("ScopeOfAddress(reflection): %v", err)
+	for _, addr := range sessions {
+		h.registerSession(addr)
 	}
-	return &diskMeditationHarness{
-		store:           store,
-		agent:           agentID,
-		userScope:       userScope,
-		reflectionScope: reflScope,
-	}
+	return h
 }
 
-func (h *diskMeditationHarness) nextID(prefix string) event.EventID {
+func (h *meditationEnvHarness) registerSession(addr event.Address) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.seq++
-	return event.EventID(fmt.Sprintf("%s-%d", prefix, h.seq))
+	for _, existing := range h.sessions[addr.AgentID] {
+		if existing == addr {
+			return
+		}
+	}
+	h.sessions[addr.AgentID] = append(h.sessions[addr.AgentID], addr)
 }
 
-func (h *diskMeditationHarness) commitEvent(ctx context.Context, addr event.Address, evt event.Event) (event.EventID, error) {
-	scope, err := checkpoint.ScopeOfAddress(addr)
-	if err != nil {
-		return "", err
-	}
-	if err := scope.Matches(evt.Owner); err != nil {
-		return "", err
-	}
+func (h *meditationEnvHarness) commitEvent(ctx context.Context, addr event.Address, evt event.Event) (plugin.CommittedFact, error) {
+	h.mu.Lock()
 	if evt.Key == "" {
-		evt.Key = h.nextID("fact")
+		h.idSeq++
+		evt.Key = event.EventID(fmt.Sprintf("fact-%d", h.idSeq))
 	}
 	if evt.Timestamp.IsZero() {
 		evt.Timestamp = time.Now().UTC()
 	}
-	meta := make(map[string]string, len(evt.Meta)+1)
+	if evt.Owner.IsZero() {
+		evt.Owner = addr
+	}
+	body, err := json.Marshal(evt)
+	if err != nil {
+		h.mu.Unlock()
+		return plugin.CommittedFact{}, err
+	}
+	h.nextSeq[addr]++
+	meta := make(map[string]string, len(evt.Meta))
 	for k, v := range evt.Meta {
 		meta[k] = v
 	}
-	if _, ok := meta[event.MetaKeyPartitionID]; !ok {
-		meta[event.MetaKeyPartitionID] = strconv.Itoa(memory.PartitionIDFromName(string(addr.AgentID)))
+	rec := plugin.CommittedFact{
+		ID:        evt.Key,
+		Seq:       h.nextSeq[addr],
+		Timestamp: evt.Timestamp,
+		Type:      evt.Type,
+		BodyLen:   int64(len(body)),
+		Summary:   meta[event.MetaKeyEventSummary],
+		Meta:      meta,
+		Body:      body,
 	}
-	evt.Meta = meta
-	body, err := json.Marshal(evt)
-	if err != nil {
-		return "", err
+	h.factsByScope[addr] = append(h.factsByScope[addr], rec)
+	exists := false
+	for _, s := range h.sessions[addr.AgentID] {
+		if s == addr {
+			exists = true
+			break
+		}
 	}
-	rec := durable.FactRecord{
-		Header: durable.FactHeader{
-			ID:        evt.Key,
-			Scope:     scope,
-			Timestamp: evt.Timestamp,
-			Type:      evt.Type,
-			BodyLen:   int64(len(body)),
-			Summary:   evt.Meta[event.MetaKeyEventSummary],
-			Meta:      meta,
-		},
-		Body: body,
+	if !exists {
+		h.sessions[addr.AgentID] = append(h.sessions[addr.AgentID], addr)
 	}
-	if err := h.store.Append(ctx, rec); err != nil {
-		return "", err
-	}
-	stored, found, err := h.store.Get(ctx, scope, evt.Key)
-	if err != nil || !found {
-		return "", fmt.Errorf("reload committed fact %q: found=%v err=%v", evt.Key, found, err)
-	}
-	h.mu.Lock()
 	cb := h.onCommit
 	h.mu.Unlock()
 	if cb != nil {
-		if err := cb(ctx, addr, stored); err != nil {
-			return "", err
+		if err := cb(ctx, addr, rec); err != nil {
+			return plugin.CommittedFact{}, err
 		}
 	}
-	return evt.Key, nil
+	return rec, nil
 }
 
-func (h *diskMeditationHarness) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
-	allowed := map[int]bool{}
-	for _, pid := range opts.PartitionIDs {
-		allowed[pid] = true
-	}
-	var refs []memory.EventReference
-	for _, scope := range []durable.Scope{h.userScope, h.reflectionScope} {
-		records, err := h.store.Scan(ctx, durable.ScanQuery{Scope: scope})
-		if err != nil {
-			return nil, err
-		}
-		for _, rec := range records {
-			pid := memory.PartitionIDFromName(string(h.agent))
-			if raw, ok := rec.Header.Meta[event.MetaKeyPartitionID]; ok {
-				if parsed, convErr := strconv.Atoi(raw); convErr == nil {
-					pid = parsed
-				}
-			}
-			if len(allowed) > 0 && !allowed[pid] {
-				continue
-			}
-			if opts.StartTime > 0 && rec.Header.Timestamp.UnixMilli() < opts.StartTime {
-				continue
-			}
-			refs = append(refs, memory.EventReference{
-				Key:         rec.Header.ID,
-				PartitionID: pid,
-				Type:        rec.Header.Type,
-				Timestamp:   rec.Header.Timestamp.UnixMilli(),
-			})
-		}
-	}
-	sort.SliceStable(refs, func(i, j int) bool {
-		if opts.OrderBy == memory.QueryOrderByDesc {
-			return refs[i].Timestamp > refs[j].Timestamp
-		}
-		return refs[i].Timestamp < refs[j].Timestamp
-	})
-	if opts.Limit > 0 && len(refs) > opts.Limit {
-		refs = refs[:opts.Limit]
-	}
-	return refs, nil
-}
-
-func (h *diskMeditationHarness) CommittedFact(ctx context.Context, id event.EventID) (event.Event, error) {
-	for _, scope := range []durable.Scope{h.userScope, h.reflectionScope} {
-		rec, found, err := h.store.Get(ctx, scope, id)
-		if err != nil {
-			return event.Event{}, err
-		}
-		if !found {
-			continue
-		}
-		var evt event.Event
-		if err := json.Unmarshal(rec.Body, &evt); err != nil {
-			return event.Event{}, err
-		}
-		return evt, nil
-	}
-	return event.Event{}, fmt.Errorf("fact %q not found", id)
-}
-
-func (h *diskMeditationHarness) injectInput(ctx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
-	id, err := h.commitEvent(ctx, target, evt)
-	if err != nil {
-		return meditation.ReflectionReceipt{}, err
-	}
-	evt.Key = id
-	h.mu.Lock()
-	h.injected = append(h.injected, evt)
-	h.mu.Unlock()
-	return meditation.ReflectionReceipt{
-		Key:     id,
-		Outcome: meditation.ReflectionConsumed,
-		At:      evt.Timestamp,
-	}, nil
-}
-
-func (h *diskMeditationHarness) injectedCount() int {
+func (h *meditationEnvHarness) ListSessions(_ context.Context, agentID event.AgentID) ([]event.Address, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return len(h.injected)
+	if !h.authorizedRead[agentID] {
+		return nil, plugin.ErrScopeUnauthorized
+	}
+	out := append([]event.Address(nil), h.sessions[agentID]...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].SessionID < out[j].SessionID
+	})
+	return out, nil
 }
 
-func (h *diskMeditationHarness) allStoredRecords(ctx context.Context) ([]durable.FactRecord, error) {
-	var all []durable.FactRecord
-	for _, scope := range []durable.Scope{h.userScope, h.reflectionScope} {
-		records, err := h.store.Scan(ctx, durable.ScanQuery{Scope: scope})
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, records...)
+func (h *meditationEnvHarness) Get(_ context.Context, session event.Address, id event.EventID) (plugin.CommittedFact, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.authorizedRead[session.AgentID] {
+		return plugin.CommittedFact{}, false, plugin.ErrScopeUnauthorized
 	}
-	sort.SliceStable(all, func(i, j int) bool {
-		return all[i].Header.Timestamp.Before(all[j].Header.Timestamp)
+	for _, rec := range h.factsByScope[session] {
+		if rec.ID == id {
+			return rec, true, nil
+		}
+	}
+	return plugin.CommittedFact{}, false, nil
+}
+
+func (h *meditationEnvHarness) Scan(_ context.Context, session event.Address, filter plugin.FactFilter) ([]plugin.CommittedFact, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.authorizedRead[session.AgentID] {
+		return nil, plugin.ErrScopeUnauthorized
+	}
+	typeSet := make(map[string]bool, len(filter.Types))
+	for _, typ := range filter.Types {
+		typeSet[typ] = true
+	}
+	var out []plugin.CommittedFact
+	for _, rec := range h.factsByScope[session] {
+		if len(typeSet) > 0 && !typeSet[rec.Type] {
+			continue
+		}
+		if !filter.Since.IsZero() && rec.Timestamp.Before(filter.Since) {
+			continue
+		}
+		if !filter.Until.IsZero() && rec.Timestamp.After(filter.Until) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	if filter.Offset > 0 {
+		if filter.Offset >= len(out) {
+			return nil, nil
+		}
+		out = out[filter.Offset:]
+	}
+	if filter.Limit > 0 && len(out) > filter.Limit {
+		out = out[:filter.Limit]
+	}
+	return out, nil
+}
+
+func (h *meditationEnvHarness) WaitReady(ctx context.Context) error {
+	h.mu.Lock()
+	ready := h.ready
+	readyErr := h.readyErr
+	h.mu.Unlock()
+	if readyErr != nil {
+		return readyErr
+	}
+	if ready == nil {
+		return ctx.Err()
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *meditationEnvHarness) Wake(ctx context.Context, req plugin.WakeInput) error {
+	h.mu.Lock()
+	if !h.authorizedWake[req.Target.AgentID] {
+		h.mu.Unlock()
+		return plugin.ErrScopeUnauthorized
+	}
+	h.wakes = append(h.wakes, req)
+	fn := h.wakeFn
+	h.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return nil
+}
+
+func (h *meditationEnvHarness) wakeSnapshot() []plugin.WakeInput {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]plugin.WakeInput(nil), h.wakes...)
+}
+
+func (h *meditationEnvHarness) recordsOf(addr event.Address) []plugin.CommittedFact {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := append([]plugin.CommittedFact(nil), h.factsByScope[addr]...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Seq < out[j].Seq
 	})
-	return all, nil
+	return out
+}
+
+func (h *meditationEnvHarness) replayAll(ctx context.Context, consumer plugin.StatefulConsumer) error {
+	h.mu.Lock()
+	scopes := make([]event.Address, 0, len(h.factsByScope))
+	for scope := range h.factsByScope {
+		scopes = append(scopes, scope)
+	}
+	sort.SliceStable(scopes, func(i, j int) bool {
+		if scopes[i].AgentID != scopes[j].AgentID {
+			return scopes[i].AgentID < scopes[j].AgentID
+		}
+		return scopes[i].SessionID < scopes[j].SessionID
+	})
+	copied := make(map[event.Address][]plugin.CommittedFact, len(scopes))
+	for _, scope := range scopes {
+		recs := append([]plugin.CommittedFact(nil), h.factsByScope[scope]...)
+		sort.SliceStable(recs, func(i, j int) bool {
+			return recs[i].Seq < recs[j].Seq
+		})
+		copied[scope] = recs
+	}
+	h.mu.Unlock()
+	for _, scope := range scopes {
+		for _, rec := range copied[scope] {
+			if err := consumer.Apply(ctx, scope, rec); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (h *meditationEnvHarness) emitReflectionTurn(ctx context.Context, req plugin.WakeInput, outputText string) error {
+	inputAt := time.Now().UTC()
+	inputMeta := map[string]string{
+		event.MetaKeyTriggerSource: meditation.LineageReflection,
+	}
+	for k, v := range req.Meta {
+		inputMeta[k] = v
+	}
+	if _, err := h.commitEvent(ctx, req.Target, event.Event{
+		Type:      event.TypeExternalInput,
+		Timestamp: inputAt,
+		Owner:     req.Target,
+		Source:    req.Target,
+		Target:    req.Target,
+		Message:   model.Message{Role: model.RoleUser, Content: req.Prompt},
+		Meta:      inputMeta,
+	}); err != nil {
+		return err
+	}
+	outMeta := map[string]string{
+		event.MetaKeyTriggerSource: meditation.LineageReflection,
+	}
+	if wm := req.Meta[meditation.MetaKeyWatermark]; wm != "" {
+		outMeta[meditation.MetaKeyWatermark] = wm
+	}
+	_, err := h.commitEvent(ctx, req.Target, event.Event{
+		Type:      event.TypeAgentOutput,
+		Timestamp: inputAt.Add(time.Millisecond),
+		Owner:     req.Target,
+		Source:    req.Target,
+		Target:    req.Target,
+		Message:   model.Message{Role: model.RoleAssistant, Content: outputText},
+		Meta:      outMeta,
+	})
+	return err
 }
 
 func readMeditationDiagnostics(t *testing.T, ctx context.Context, flow *plugin.Flow) meditation.DiagnosticsSnapshot {
@@ -292,27 +367,13 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 	if err := os.WriteFile(filepath.Join(promptDir, "reflect.md"), []byte("reflect on observed history\n"), 0o644); err != nil {
 		t.Fatalf("write prompt file: %v", err)
 	}
-	storeRoot := filepath.Join(root, "store")
-	storeCfg := ledger.StorageConfig{Type: ledger.StorageJournal, Root: storeRoot, WriteRights: true}
-	store, err := ledger.OpenFactStore(ctx, storeCfg)
-	if err != nil {
-		t.Fatalf("OpenFactStore: %v", err)
-	}
 
 	userAddr := event.Address{AgentID: "worker", SessionID: "session-user"}
 	reflectionAddr := event.Address{AgentID: "worker", SessionID: "reflection"}
-	harness := newDiskMeditationHarness(t, store, "worker", userAddr, reflectionAddr)
+	harness := newMeditationEnvHarness("worker", userAddr, reflectionAddr)
 
-	ready := make(chan struct{})
 	reg := plugin.NewRegistry()
-	if err := reg.Register(meditation.NewModule(meditation.WithAgentPorts("worker", meditation.AgentPorts{
-		ReadNamespaces: []string{"worker"},
-		Facts:          harness,
-		CommitFact:     harness.commitEvent,
-		InjectInput:    harness.injectInput,
-		Lifecycle:      ctx,
-		Ready:          ready,
-	}))); err != nil {
+	if err := reg.Register(meditation.NewModule()); err != nil {
 		t.Fatalf("Register(meditation): %v", err)
 	}
 	mount := []plugin.MountSpec{{
@@ -328,6 +389,8 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 		AgentID:   "worker",
 		WorkDir:   root,
 		PromptDir: promptDir,
+		Facts:     harness,
+		Waker:     harness,
 	}
 	flow, err := reg.BuildAll(ctx, env, mount)
 	if err != nil {
@@ -339,8 +402,14 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 	if medConsumer == nil {
 		t.Fatal("meditation bundle carries no *meditation.Consumer")
 	}
-	harness.onCommit = func(cbCtx context.Context, addr event.Address, rec durable.FactRecord) error {
-		return medConsumer.Apply(cbCtx, addr, checkpoint.CommittedFactOf(rec))
+	harness.onCommit = func(cbCtx context.Context, addr event.Address, rec plugin.CommittedFact) error {
+		return medConsumer.Apply(cbCtx, addr, rec)
+	}
+	harness.wakeFn = func(wakeCtx context.Context, req plugin.WakeInput) error {
+		if req.Target != reflectionAddr {
+			return plugin.ErrScopeUnauthorized
+		}
+		return harness.emitReflectionTurn(wakeCtx, req, "first-reflection-output")
 	}
 
 	firstAt := time.Now().UTC().Add(-10 * time.Millisecond)
@@ -358,7 +427,7 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 	}
 
 	time.Sleep(35 * time.Millisecond)
-	if got := harness.injectedCount(); got != 0 {
+	if got := len(harness.wakeSnapshot()); got != 0 {
 		t.Fatalf("meditation fired %d times before Ready closed, want 0", got)
 	}
 	preReadyDiag := readMeditationDiagnostics(t, ctx, flow)
@@ -366,34 +435,36 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 		t.Fatalf("pre-Ready diagnostics = %+v, want Wired=true Running=false Ticks=0", preReadyDiag)
 	}
 
-	close(ready)
+	close(harness.ready)
 	deadline := time.Now().Add(500 * time.Millisecond)
-	for harness.injectedCount() == 0 && time.Now().Before(deadline) {
+	for len(harness.wakeSnapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := harness.injectedCount(); got != 1 {
-		t.Fatalf("meditation injected %d reflections after Ready closed, want 1", got)
+	wakes := harness.wakeSnapshot()
+	if len(wakes) != 1 {
+		t.Fatalf("meditation issued %d wakes after Ready closed, want 1", len(wakes))
+	}
+	if wakes[0].Target != reflectionAddr || wakes[0].TriggerSource != meditation.LineageReflection {
+		t.Fatalf("wake = %+v, want target=%v trigger=%q", wakes[0], reflectionAddr, meditation.LineageReflection)
+	}
+	rawWM := wakes[0].Meta[meditation.MetaKeyWatermark]
+	if rawWM == "" {
+		t.Fatalf("wake meta = %+v, want %s", wakes[0].Meta, meditation.MetaKeyWatermark)
+	}
+	firedWM, err := time.Parse(time.RFC3339Nano, rawWM)
+	if err != nil {
+		t.Fatalf("parse wake watermark %q: %v", rawWM, err)
 	}
 
-	reflRecords, err := store.Scan(ctx, durable.ScanQuery{Scope: harness.reflectionScope})
-	if err != nil {
-		t.Fatalf("scan reflection scope: %v", err)
-	}
-	var dischargeRec *durable.FactRecord
+	var outputRec *plugin.CommittedFact
+	reflRecords := harness.recordsOf(reflectionAddr)
 	for i := range reflRecords {
-		if reflRecords[i].Header.Type == meditation.EventTypeDischarge {
-			dischargeRec = &reflRecords[i]
+		if reflRecords[i].Type == event.TypeAgentOutput {
+			outputRec = &reflRecords[i]
 		}
 	}
-	if dischargeRec == nil {
-		t.Fatalf("reflection scope records = %+v, want persisted %s fact", reflRecords, meditation.EventTypeDischarge)
-	}
-	if dischargeRec.Header.Meta[meditation.MetaKeyWatermark] == "" || dischargeRec.Header.Meta[meditation.MetaKeyActivationRule] == "" {
-		t.Fatalf("discharge meta = %+v, want watermark and activation.rule", dischargeRec.Header.Meta)
-	}
-	firedWM, err := time.Parse(time.RFC3339Nano, dischargeRec.Header.Meta[meditation.MetaKeyWatermark])
-	if err != nil {
-		t.Fatalf("parse persisted watermark %q: %v", dischargeRec.Header.Meta[meditation.MetaKeyWatermark], err)
+	if outputRec == nil {
+		t.Fatalf("reflection records = %+v, want committed %s fact", reflRecords, event.TypeAgentOutput)
 	}
 
 	firedDiag := readMeditationDiagnostics(t, ctx, flow)
@@ -401,39 +472,43 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 		t.Fatalf("fired meditation diagnostics = %+v, want Wired=true Watermark!=0 Fired>=1 Ticks>=1 Poisoned=false", firedDiag)
 	}
 	if !firedDiag.Watermark.Equal(firedWM) {
-		t.Fatalf("diagnostics watermark = %s, want persisted discharge watermark %s", firedDiag.Watermark, firedWM)
+		t.Fatalf("diagnostics watermark = %s, want committed reflection watermark %s", firedDiag.Watermark, firedWM)
+	}
+	if firedDiag.Charges != 0 {
+		t.Fatalf("diagnostics charges = %d, want 0 after committed reflection output", firedDiag.Charges)
 	}
 
 	if err := flow.Close(ctx); err != nil {
 		t.Fatalf("close first meditation flow: %v", err)
 	}
-	if err := store.Close(); err != nil {
-		t.Fatalf("close first fact store: %v", err)
+	afterCloseDiag := readMeditationDiagnostics(t, ctx, flow)
+	if afterCloseDiag.Running {
+		t.Fatalf("meditation still Running after Close: %+v", afterCloseDiag)
 	}
 
-	reopened, err := ledger.OpenFactStore(ctx, storeCfg)
-	if err != nil {
-		t.Fatalf("reopen fact store: %v", err)
+	harness2 := newMeditationEnvHarness("worker", userAddr, reflectionAddr)
+	harness2.factsByScope = map[event.Address][]plugin.CommittedFact{
+		userAddr:       harness.recordsOf(userAddr),
+		reflectionAddr: harness.recordsOf(reflectionAddr),
 	}
-	defer func() { _ = reopened.Close() }()
+	harness2.nextSeq = map[event.Address]int64{
+		userAddr:       int64(len(harness2.factsByScope[userAddr])),
+		reflectionAddr: int64(len(harness2.factsByScope[reflectionAddr])),
+	}
+	harness2.wakeFn = func(wakeCtx context.Context, req plugin.WakeInput) error {
+		return harness2.emitReflectionTurn(wakeCtx, req, "second-reflection-output")
+	}
 
-	harness2 := newDiskMeditationHarness(t, reopened, "worker", userAddr, reflectionAddr)
-	ready2 := make(chan struct{})
 	reg2 := plugin.NewRegistry()
-	if err := reg2.Register(meditation.NewModule(meditation.WithAgentPorts("worker", meditation.AgentPorts{
-		ReadNamespaces: []string{"worker"},
-		Facts:          harness2,
-		CommitFact:     harness2.commitEvent,
-		InjectInput:    harness2.injectInput,
-		Lifecycle:      ctx,
-		Ready:          ready2,
-	}))); err != nil {
+	if err := reg2.Register(meditation.NewModule()); err != nil {
 		t.Fatalf("second Register(meditation): %v", err)
 	}
 	env2 := plugin.ModuleEnv{
 		AgentID:   "worker",
 		WorkDir:   root,
 		PromptDir: promptDir,
+		Facts:     harness2,
+		Waker:     harness2,
 	}
 	flow2, err := reg2.BuildAll(ctx, env2, mount)
 	if err != nil {
@@ -445,14 +520,11 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 	if medConsumer2 == nil {
 		t.Fatal("restarted meditation bundle carries no *meditation.Consumer")
 	}
-	replayed, err := harness2.allStoredRecords(ctx)
-	if err != nil {
-		t.Fatalf("scan stored records for replay: %v", err)
+	if err := medConsumer2.Restore(ctx, reflectionAddr, []byte("{}")); err != nil {
+		t.Fatalf("Restore reset payload {}: %v", err)
 	}
-	for _, rec := range replayed {
-		if err := medConsumer2.Apply(ctx, reflectionAddr, checkpoint.CommittedFactOf(rec)); err != nil {
-			t.Fatalf("replay Apply(%s): %v", rec.Header.ID, err)
-		}
+	if err := harness2.replayAll(ctx, medConsumer2); err != nil {
+		t.Fatalf("replayAll after reset: %v", err)
 	}
 	replayedState, err := medConsumer2.State(reflectionAddr)
 	if err != nil {
@@ -461,13 +533,13 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 	if !replayedState.Watermark.Equal(firedWM) || replayedState.Energy.Charges != 0 {
 		t.Fatalf("replayed reflection state = %+v, want watermark %s and 0 charges", replayedState, firedWM)
 	}
-	harness2.onCommit = func(cbCtx context.Context, addr event.Address, rec durable.FactRecord) error {
-		return medConsumer2.Apply(cbCtx, addr, checkpoint.CommittedFactOf(rec))
+	harness2.onCommit = func(cbCtx context.Context, addr event.Address, rec plugin.CommittedFact) error {
+		return medConsumer2.Apply(cbCtx, addr, rec)
 	}
 
-	close(ready2)
+	close(harness2.ready)
 	time.Sleep(40 * time.Millisecond)
-	if got := harness2.injectedCount(); got != 0 {
+	if got := len(harness2.wakeSnapshot()); got != 0 {
 		t.Fatalf("restarted meditation re-reflected old history %d times, want 0", got)
 	}
 
@@ -486,11 +558,11 @@ func verifyMeditationModuleReplayableReflection(t *testing.T, ctx context.Contex
 	}
 
 	deadline2 := time.Now().Add(500 * time.Millisecond)
-	for harness2.injectedCount() == 0 && time.Now().Before(deadline2) {
+	for len(harness2.wakeSnapshot()) == 0 && time.Now().Before(deadline2) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := harness2.injectedCount(); got != 1 {
-		t.Fatalf("restarted meditation injected %d reflections for new fact, want 1", got)
+	if got := len(harness2.wakeSnapshot()); got != 1 {
+		t.Fatalf("restarted meditation issued %d wakes for new fact, want 1", got)
 	}
 	if err := flow2.Close(ctx); err != nil {
 		t.Fatalf("close restarted meditation flow: %v", err)
@@ -501,7 +573,6 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 	t.Helper()
 	root := t.TempDir()
 	captureDir := filepath.Join(root, "rl-out")
-	swapDir := filepath.Join(root, "rl-swap")
 	mainAddr := event.Address{AgentID: "main-agent", SessionID: "main-session"}
 	workerAddr := event.Address{AgentID: "worker-agent", SessionID: "worker-session"}
 
@@ -513,7 +584,6 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 		Name: rl.ModuleName,
 		With: map[string]any{
 			"output_dir": captureDir,
-			"swap_dir":   swapDir,
 			"capture_id": "cap-three-hooks",
 		},
 	}
@@ -661,24 +731,12 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 	}
 
 	rlDiag := readRLDiagnostics(t, ctx, flow)
-	if rlDiag.CaptureID != "cap-three-hooks" || filepath.Dir(rlDiag.OutputDir) != captureDir || filepath.Base(rlDiag.OutputDir) != "gen-000001" || rlDiag.Snapshots < 5 || rlDiag.Decisions < 5 || rlDiag.Observations == 0 || rlDiag.Losses != 0 {
-		t.Fatalf("rl diagnostics before close = %+v, want generation dir under %s with >=5 snapshots, >=5 decisions, observations>0 and 0 losses", rlDiag, captureDir)
+	if rlDiag.CaptureID != "cap-three-hooks" || rlDiag.OutputDir != captureDir || rlDiag.Decisions < 5 || rlDiag.Observations == 0 || rlDiag.Losses != 0 {
+		t.Fatalf("rl diagnostics before close = %+v, want dir %s with >=5 decisions, observations>0 and 0 losses", rlDiag, captureDir)
 	}
 
 	if err := flow.Close(ctx); err != nil {
 		t.Fatalf("flow.Close(rl): %v", err)
-	}
-	rlClosedDiag := readRLDiagnostics(t, ctx, flow)
-	if !rlClosedDiag.Sealed || rlClosedDiag.Partial {
-		t.Fatalf("rl diagnostics after close = %+v, want Sealed=true Partial=false", rlClosedDiag)
-	}
-
-	manifest, err := rl.ReadCaptureSeal(rlDiag.OutputDir)
-	if err != nil {
-		t.Fatalf("ReadCaptureSeal: %v", err)
-	}
-	if !manifest.Sealed || manifest.Partial || manifest.Dropped != 0 {
-		t.Fatalf("manifest = %+v, want sealed non-partial with 0 dropped", manifest)
 	}
 	lines := readThreeHooksRLLines(t, filepath.Join(rlDiag.OutputDir, rl.SinkRecordsFile))
 	decisions := map[event.DecisionID]rl.DecisionRecord{}
@@ -715,21 +773,8 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 		t.Fatalf("explicit decision record = %+v, want model=explicit-model and 2 visible skills", explicitDec)
 	}
 	for id, rec := range decisions {
-		if rec.ModelView.Snapshot.SnapshotID == "" || rec.ModelView.Snapshot.Digest == "" {
-			t.Fatalf("decision %q missing SnapshotRef in ModelView: %+v", id, rec.ModelView)
-		}
-		sum := sha256.Sum256([]byte(rec.ModelView.Snapshot.SnapshotID))
-		swapPath := filepath.Join(swapDir, filepath.Base(rlDiag.OutputDir), "snapshot-"+hex.EncodeToString(sum[:])+".json")
-		raw, readErr := os.ReadFile(swapPath)
-		if readErr != nil {
-			t.Fatalf("read swapped snapshot for %q (%s): %v", id, swapPath, readErr)
-		}
-		if verifyErr := rl.VerifySnapshot(rec.ModelView.Snapshot, raw); verifyErr != nil {
-			t.Fatalf("VerifySnapshot(%q): %v", id, verifyErr)
-		}
-		snap, parseErr := rl.ParseSnapshot(raw)
-		if parseErr != nil || len(snap.Messages) == 0 {
-			t.Fatalf("ParseSnapshot(%q) = (%+v, %v), want non-empty messages", id, snap, parseErr)
+		if len(rec.Messages) == 0 {
+			t.Fatalf("decision %q missing inline Messages: %+v", id, rec)
 		}
 	}
 }
@@ -749,6 +794,8 @@ func verifyEndpointClosureImportBoundaries(t *testing.T) {
 		"github.com/SpellingDragon/tagent/runtime/state",
 		"github.com/SpellingDragon/tagent/features/rl",
 		"github.com/SpellingDragon/tagent/assembly",
+		"github.com/SpellingDragon/tagent/memory",
+		"github.com/SpellingDragon/tagent/memory/",
 	})
 	checkForbiddenImports(t, rlDir, []string{
 		"github.com/SpellingDragon/tagent/runtime/agent",
@@ -789,11 +836,24 @@ func checkForbiddenImports(t *testing.T, dir string, forbidden []string) {
 func verifyMeditationInvalidParamsRefused(t *testing.T, ctx context.Context) {
 	t.Helper()
 	root := t.TempDir()
+	promptDir := filepath.Join(root, "prompts")
+	if err := os.MkdirAll(promptDir, 0o755); err != nil {
+		t.Fatalf("create prompt dir: %v", err)
+	}
+	outsideFile := filepath.Join(root, "outside.md")
+	if err := os.WriteFile(outsideFile, []byte("escaped prompt\n"), 0o644); err != nil {
+		t.Fatalf("write outside prompt: %v", err)
+	}
+	linkPath := filepath.Join(promptDir, "escape-link.md")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatalf("create escape symlink: %v", err)
+	}
 	reg := plugin.NewRegistry()
 	if err := reg.Register(meditation.NewModule()); err != nil {
 		t.Fatalf("Register(meditation): %v", err)
 	}
-	env := plugin.ModuleEnv{AgentID: "worker", WorkDir: root, PromptDir: root}
+	harness := newMeditationEnvHarness("worker")
+	env := plugin.ModuleEnv{AgentID: "worker", WorkDir: root, PromptDir: promptDir, Facts: harness}
 	cases := []struct {
 		env    plugin.ModuleEnv
 		params map[string]any
@@ -802,7 +862,11 @@ func verifyMeditationInvalidParamsRefused(t *testing.T, ctx context.Context) {
 		{env: env, params: map[string]any{"interval": "-5ms"}},
 		{env: env, params: map[string]any{"min_gap": "-1ms"}},
 		{env: env, params: map[string]any{"prompt_file": "missing.md"}},
+		{env: env, params: map[string]any{"prompt_file": "../outside.md"}},
+		{env: env, params: map[string]any{"prompt_file": outsideFile}},
+		{env: env, params: map[string]any{"prompt_file": "escape-link.md"}},
 		{env: env, params: map[string]any{"observed_namespaces": []string{"other-agent"}}},
+		{env: plugin.ModuleEnv{AgentID: "worker", WorkDir: root, PromptDir: promptDir}, params: map[string]any{"observed_namespaces": []string{"other-agent"}}},
 		{env: plugin.ModuleEnv{WorkDir: root}, params: map[string]any{"interval": "5ms"}},
 	}
 	for _, tc := range cases {
@@ -810,37 +874,27 @@ func verifyMeditationInvalidParamsRefused(t *testing.T, ctx context.Context) {
 			t.Fatalf("meditation Build(%+v) = %v, want ErrInvalidParams", tc.params, err)
 		}
 	}
+	if _, err := reg.Build(ctx, env, plugin.MountSpec{Name: meditation.ModuleName, With: map[string]any{"observed_namespaces": []string{"other-agent"}}}); !errors.Is(err, meditation.ErrObservationScopeOutOfBounds) {
+		t.Fatalf("unauthorized observed_namespaces error = %v, want ErrObservationScopeOutOfBounds", err)
+	}
 }
 
 func verifyMeditationCorruptStatePoisoned(t *testing.T, ctx context.Context) {
 	t.Helper()
 	root := t.TempDir()
-	storeRoot := filepath.Join(root, "store")
-	store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{Type: ledger.StorageJournal, Root: storeRoot, WriteRights: true})
-	if err != nil {
-		t.Fatalf("OpenFactStore: %v", err)
-	}
-	defer func() { _ = store.Close() }()
-
 	userAddr := event.Address{AgentID: "worker", SessionID: "session-user"}
 	reflectionAddr := event.Address{AgentID: "worker", SessionID: "reflection"}
-	harness := newDiskMeditationHarness(t, store, "worker", userAddr, reflectionAddr)
+	harness := newMeditationEnvHarness("worker", userAddr, reflectionAddr)
 
-	ready := make(chan struct{})
 	reg := plugin.NewRegistry()
-	if err := reg.Register(meditation.NewModule(meditation.WithAgentPorts("worker", meditation.AgentPorts{
-		ReadNamespaces: []string{"worker"},
-		Facts:          harness,
-		CommitFact:     harness.commitEvent,
-		InjectInput:    harness.injectInput,
-		Lifecycle:      ctx,
-		Ready:          ready,
-	}))); err != nil {
+	if err := reg.Register(meditation.NewModule()); err != nil {
 		t.Fatalf("Register(meditation): %v", err)
 	}
 	env := plugin.ModuleEnv{
 		AgentID: "worker",
 		WorkDir: root,
+		Facts:   harness,
+		Waker:   harness,
 	}
 	flow, err := reg.BuildAll(ctx, env, []plugin.MountSpec{{
 		Name: meditation.ModuleName,
@@ -895,14 +949,21 @@ func verifyMeditationCorruptStatePoisoned(t *testing.T, ctx context.Context) {
 		t.Fatalf("commit fact while poisoned: %v", err)
 	}
 
-	close(ready)
+	close(harness.ready)
 	time.Sleep(35 * time.Millisecond)
-	if got := harness.injectedCount(); got != 0 {
+	if got := len(harness.wakeSnapshot()); got != 0 {
 		t.Fatalf("poisoned meditation fired %d times, want 0", got)
 	}
 	poisonDiag := readMeditationDiagnostics(t, ctx, flow)
 	if !poisonDiag.Poisoned || poisonDiag.PoisonError == "" || poisonDiag.Fired != 0 {
 		t.Fatalf("poisoned meditation diagnostics = %+v, want Poisoned=true PoisonError!=empty Fired=0", poisonDiag)
+	}
+	if err := medConsumer.Restore(ctx, reflectionAddr, []byte("{}")); err != nil {
+		t.Fatalf("Restore reset payload {} failed: %v", err)
+	}
+	clearedDiag := readMeditationDiagnostics(t, ctx, flow)
+	if clearedDiag.Poisoned || clearedDiag.PoisonError != "" {
+		t.Fatalf("diagnostics after {} reset = %+v, want Poisoned=false", clearedDiag)
 	}
 	if err := flow.Close(ctx); err != nil {
 		t.Fatalf("close poisoned meditation flow: %v", err)
@@ -935,25 +996,19 @@ func verifyRLInvalidParamsAndWriteFailureRefused(t *testing.T, ctx context.Conte
 		}
 	}
 
-	roDir := filepath.Join(t.TempDir(), "readonly-rl")
-	if err := os.MkdirAll(roDir, 0o755); err != nil {
-		t.Fatalf("create readonly-rl dir: %v", err)
-	}
-	flow, err := reg.BuildAll(ctx, validEnv, []plugin.MountSpec{{
-		Name: rl.ModuleName,
-		With: map[string]any{"output_dir": roDir, "capture_id": "cap-readonly"},
-	}})
+	failBundle, err := rl.NewModuleWithSink(&c13FailingSink{err: rl.ErrCaptureRefused}).Build(ctx, validEnv, map[string]any{"capture_id": "cap-fail"})
 	if err != nil {
-		t.Fatalf("BuildAll(rl readonly): %v", err)
+		t.Fatalf("rl.NewModuleWithSink Build: %v", err)
 	}
-	roGenDir := readRLDiagnostics(t, ctx, flow).OutputDir
-	if err := os.Chmod(roGenDir, 0o555); err != nil {
-		t.Fatalf("chmod readonly: %v", err)
+	failFlow, err := plugin.NewFlow(failBundle)
+	if err != nil {
+		_ = failBundle.Close(ctx)
+		t.Fatalf("NewFlow(rl fail): %v", err)
 	}
-	defer func() { _ = os.Chmod(roGenDir, 0o755) }()
+	defer func() { _ = failFlow.Close(ctx) }()
 
 	addr := event.Address{AgentID: "worker", SessionID: "sess-ro"}
-	_, verdict, err := flow.Request(ctx, plugin.RequestPayload{
+	_, verdict, err := failFlow.Request(ctx, plugin.RequestPayload{
 		Address:  addr,
 		AgentID:  addr.AgentID,
 		Messages: []model.Message{{Role: model.RoleUser, Content: "hello"}},
@@ -961,9 +1016,9 @@ func verifyRLInvalidParamsAndWriteFailureRefused(t *testing.T, ctx context.Conte
 		Meta:     map[string]string{"prompt_version": "pv-ro"},
 	})
 	if err != nil || !verdict.IsAllow() {
-		t.Fatalf("rl RequestHook under read-only dir = (%+v, %v), want Allow without blocking inference", verdict, err)
+		t.Fatalf("rl RequestHook under failing sink = (%+v, %v), want Allow without blocking inference", verdict, err)
 	}
-	obsErr := flow.Observe(ctx, plugin.FactObservation{
+	obsErr := failFlow.Observe(ctx, plugin.FactObservation{
 		Scope:         addr,
 		AgentID:       addr.AgentID,
 		SessionID:     addr.SessionID,
@@ -975,22 +1030,12 @@ func verifyRLInvalidParamsAndWriteFailureRefused(t *testing.T, ctx context.Conte
 			Timestamp: time.Now().UTC(),
 		},
 	})
-	if obsErr == nil {
-		t.Fatal("rl Observe under read-only output_dir = nil, want write error surfaced")
+	if !errors.Is(obsErr, rl.ErrCaptureRefused) {
+		t.Fatalf("rl Observe under failing sink = %v, want ErrCaptureRefused", obsErr)
 	}
-	lossDiag := readRLDiagnostics(t, ctx, flow)
+	lossDiag := readRLDiagnostics(t, ctx, failFlow)
 	if lossDiag.Losses == 0 || lossDiag.LastLoss == "" {
 		t.Fatalf("rl diagnostics on write failure = %+v, want Losses>0 and LastLoss!=empty", lossDiag)
-	}
-	if closeErr := flow.Close(ctx); !errors.Is(closeErr, rl.ErrCaptureSeal) {
-		t.Fatalf("flow.Close(rl readonly) = %v, want ErrCaptureSeal", closeErr)
-	}
-	if _, statErr := os.Stat(filepath.Join(roDir, rl.SealFileName)); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("seal file state after write failure = %v, want no seal persisted", statErr)
-	}
-	closedDiag := readRLDiagnostics(t, ctx, flow)
-	if closedDiag.Sealed || !closedDiag.Partial || closedDiag.Losses == 0 {
-		t.Fatalf("rl diagnostics after failed close = %+v, want Sealed=false Partial=true Losses>0", closedDiag)
 	}
 }
 

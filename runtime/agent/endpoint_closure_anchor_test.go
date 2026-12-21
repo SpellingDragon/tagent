@@ -187,31 +187,83 @@ func w3CloneMeta(in map[string]string) map[string]string {
 }
 
 type w3Tasks struct {
-	mu   sync.Mutex
-	next int
+	mu      sync.Mutex
+	next    int
+	entries map[event.TaskID]task.TaskEntry
 }
 
 func (t *w3Tasks) Admit(_ context.Context, spec task.Spec) (task.AdmissionReceipt, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.next++
+	id := event.TaskID(fmt.Sprintf("w3-task-%d", t.next))
+	spec.TaskID = id
+	if t.entries == nil {
+		t.entries = map[event.TaskID]task.TaskEntry{}
+	}
+	t.entries[id] = task.TaskEntry{TaskID: id, Spec: spec, Status: task.StatusAccepted}
 	return task.AdmissionReceipt{
 		CallID:   spec.CallID,
-		TaskID:   event.TaskID(fmt.Sprintf("w3-task-%d", t.next)),
+		TaskID:   id,
 		Accepted: true,
 		Kind:     task.AdmissionFresh,
 	}, nil
 }
 
-func (t *w3Tasks) Advance(context.Context, event.TaskID, task.Status, task.MutationID, []task.Envelope) (task.CommitResult, error) {
-	return task.CommitUncertain, nil
+func (t *w3Tasks) Settle(_ context.Context, _ event.Address, taskID event.TaskID, status task.Status, resultText string, resultEvent event.EventID) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.entries[taskID]
+	if !ok {
+		return task.ErrTaskNotFound
+	}
+	entry.Status = status
+	entry.ResultText = resultText
+	entry.ResultEvent = resultEvent
+	t.entries[taskID] = entry
+	return nil
 }
 
-func (t *w3Tasks) Obligations(context.Context, event.TaskID) (task.Obligations, error) {
-	return task.Obligations{}, nil
+func (t *w3Tasks) PendingReflow(source event.Address) []task.TaskEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []task.TaskEntry
+	for _, entry := range t.entries {
+		if entry.Spec.Source == source && entry.Status.IsTerminal() && !entry.Consumed {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
-func (t *w3Tasks) Flush(context.Context, event.TaskID) error { return nil }
+func (t *w3Tasks) Consume(_ context.Context, _ event.Address, taskID event.TaskID, consumedEvent event.EventID) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.entries[taskID]
+	if !ok {
+		return task.ErrTaskNotFound
+	}
+	entry.Consumed = true
+	entry.ConsumedEvent = consumedEvent
+	t.entries[taskID] = entry
+	return nil
+}
+
+func (t *w3Tasks) UnsettledTasks(source ...event.Address) []task.TaskEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []task.TaskEntry
+	hasFilter := len(source) > 0 && source[0] != (event.Address{})
+	for _, entry := range t.entries {
+		if hasFilter && entry.Spec.Source != source[0] {
+			continue
+		}
+		if !entry.Status.IsTerminal() {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
 
 type w3Hooks struct {
 	mu             sync.Mutex

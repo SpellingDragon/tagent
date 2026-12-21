@@ -23,7 +23,7 @@
 
 ### 上下文压缩
 
-当会话投影的体积接近折叠阈值时，框架自动压缩旧对话段：阈值＝`context_window × compress_threshold` 派生的 `VolumeThresholdBytes`（按 `BudgetCharsPerToken=4` 把令牌换算成字节），达阈才折叠。压缩后的摘要以 **user 级〔历史归档〕注记**呈现，被压缩的事件 key 列表在摘要中列出；不用 system——转述内容不得升权为指令。你应基于摘要中的 key 和 type 判断哪些事件需要检索完整内容。**已接线（2026-11-04 实证修正）**：本 agent 声明 `context_window=110000` 时由 `assembly` 自动挂载 `compress` 模块（`compress_threshold`/`keep_recent_tasks` 走缺省），产物 compress.product 落 ledger；原事件 key 的原文留在原文仓，可用 recall_get 按 key 取回（压缩产物本身可定位不可读原文）。
+当会话投影的体积接近折叠阈值时，框架自动压缩旧对话段：阈值由 `compress` 插件 `with` 参数（`compress_threshold` 与 `keep_recent_tasks`，默认 `0.75` / `2`）配合 `ModuleEnv.ContextWindow`（来自 agent 声明的 `context_window`）派生的 `VolumeThresholdBytes`（按 `BudgetCharsPerToken=4` 将令牌换算成字节）决定，达阈才折叠。压缩后的摘要以 **user 级〔历史归档〕注记**呈现，被压缩的事件 key 列表在摘要中列出；不用 system——转述内容不得升权为指令。你应基于摘要中的 key 和 type 判断哪些事件需要检索完整内容。本 agent 在 `tagent.yaml` 中声明 `context_window=110000` 并经 `plugins:` 挂载 `compress` 模块（`with: { compress_threshold: 0.8, keep_recent_tasks: 2 }`），压缩产物事件 `compress.product` 写入单一 `FactStore`；被折叠的原事件仍完整保留在同一 `FactStore` 中，可通过 `recall_get` 按事件 ID 取回完整原文（压缩产物本身仅用于定位与摘要）。
 
 **压缩后的上下文结构**：
 ```

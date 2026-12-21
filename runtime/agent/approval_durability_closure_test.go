@@ -90,14 +90,14 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	}
 	defer func() { _ = tier.Close() }()
 
-	cp := checkpoint.NewConsumer(tier.Store)
-	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	cp := mustNewCheckpointConsumer(t, tier.Store)
+	now := time.Now().UTC().Truncate(time.Second)
 	clock := func() time.Time { return now }
 	mgr := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(clock))
 	if err := cp.Register(mgr); err != nil {
 		t.Fatalf("Register approval manager: %v", err)
 	}
-	mgr.BindFactCommitter(cp.CommitFact)
+	mgr.BindFactCommitter(approvalCommitFunc(cp))
 
 	addr := event.Address{AgentID: "main", SessionID: "c12-one-time"}
 	args := []byte(`{"target":"prod"}`)
@@ -182,13 +182,7 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	loop.SetFactCommitter(chain.commit)
 	loop.SetApprovalBook(mgr)
 	loop.SetFuseLimits(FuseLimits{CallCap: 2})
-	agentFuseSetter, hasAgentFuse := any(loop).(interface {
-		SetAgentFuseLimits(agentID event.AgentID, limits FuseLimits)
-	})
-	if !hasAgentFuse {
-		t.Fatalf("Loop does not expose SetAgentFuseLimits")
-	}
-	agentFuseSetter.SetAgentFuseLimits("loose", FuseLimits{CallCap: 4})
+	loop.SetAgentFuseLimits("loose", FuseLimits{CallCap: 4})
 
 	burstAddr := event.Address{AgentID: "main", SessionID: "c12-burst"}
 	done1 := make(chan error, 1)
@@ -367,7 +361,7 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 		t.Fatalf("governance Build: %v", err)
 	}
 	govConsumer := govBundle.Consumers[0].(*governance.Consumer)
-	govCP := checkpoint.NewConsumer(tier.Store)
+	govCP := mustNewCheckpointConsumer(t, tier.Store)
 	if err := govCP.Register(mgr); err != nil {
 		t.Fatalf("govCP Register mgr: %v", err)
 	}

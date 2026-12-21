@@ -5,24 +5,34 @@ import (
 	"testing"
 )
 
-// TestFoldDefaultsFollowTheContextWindow pins that a declaration naming only its context window takes the fold defaults.
+// TestContextWindowLeavesTopLevelDefaultsEmpty pins that context_window leaves top-level defaults empty.
 //
-//   - an agent naming no fold setting reads the declaration share and the declared recent count
-//   - an agent naming no window takes neither: no fold is due under a window it never declared
-func TestFoldDefaultsFollowTheContextWindow(t *testing.T) {
+// - context_window alone does not synthesize plugin mounts or retired top-level fold fields
+// - an omitted file kind still defaults to prompt
+func TestContextWindowLeavesTopLevelDefaultsEmpty(t *testing.T) {
 	body := "entry: main\nagents:\n  - id: main\n    context_window: 4096\n  - id: bare\n"
 	decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))
 	if err != nil {
-		t.Fatalf("decodeConfigFile over an undeclared threshold = %v, want the defaults read", err)
+		t.Fatalf("decodeConfigFile over context_window = %v, want success", err)
 	}
-	folded := decl.Agents[0]
-	if folded.CompressThreshold != DefaultCompressThreshold || folded.KeepRecentTasks != DefaultKeepRecentTasks {
-		t.Fatalf("fold settings = threshold %v, recent %d, want the declaration defaults %v and %d",
-			folded.CompressThreshold, folded.KeepRecentTasks, DefaultCompressThreshold, DefaultKeepRecentTasks)
+	if decl.Agents[0].ContextWindow != 4096 {
+		t.Fatalf("context_window = %d, want 4096", decl.Agents[0].ContextWindow)
 	}
-	bare := decl.Agents[1]
-	if bare.CompressThreshold != 0 || bare.KeepRecentTasks != 0 {
-		t.Fatalf("fold settings beside no window = threshold %v, recent %d, want both left at zero",
-			bare.CompressThreshold, bare.KeepRecentTasks)
+	if decl.Agents[0].Plugins != nil {
+		t.Fatalf("plugins = %+v, want nil (defaults pass must not synthesize plugin mounts)", decl.Agents[0].Plugins)
+	}
+	if decl.Agents[1].ContextWindow != 0 {
+		t.Fatalf("bare context_window = %d, want 0", decl.Agents[1].ContextWindow)
+	}
+
+	withFile := &Declaration{
+		Entry: "main",
+		Agents: []AgentSpec{
+			{ID: "main", Files: []FileRef{{Path: "PROMPT.md"}}},
+		},
+	}
+	applyDefaults(withFile)
+	if got := withFile.Agents[0].Files[0].Kind; got != FileKindPrompt {
+		t.Fatalf("defaulted file kind = %q, want %q", got, FileKindPrompt)
 	}
 }

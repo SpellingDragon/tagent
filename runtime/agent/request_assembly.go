@@ -261,12 +261,66 @@ func (l *Loop) dynamicRequestMaterial(ctx context.Context, addr event.Address, b
 	return segments, version, skillNames, nil
 }
 
+// collapseSystemMessages moves every RoleSystem message out of messages and
+// prepends unique non-empty system bodies before dynamic segments so one
+// request always emits a single trailing RoleSystem message.
+func collapseSystemMessages(messages []model.Message, segments []string) ([]model.Message, []string) {
+	hasSystem := false
+	for _, msg := range messages {
+		if msg.Role == model.RoleSystem {
+			hasSystem = true
+			break
+		}
+	}
+	if !hasSystem {
+		return append([]model.Message(nil), messages...), append([]string(nil), segments...)
+	}
+	clean := make([]model.Message, 0, len(messages))
+	collected := make([]string, 0, len(segments)+1)
+	seen := make(map[string]bool, len(segments)+1)
+	for _, msg := range messages {
+		if msg.Role != model.RoleSystem {
+			clean = append(clean, msg)
+			continue
+		}
+		if trimmed := strings.TrimSpace(msg.Content); trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			collected = append(collected, trimmed)
+		}
+	}
+	for _, segment := range segments {
+		if trimmed := strings.TrimSpace(segment); trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			collected = append(collected, trimmed)
+		}
+	}
+	return clean, collected
+}
+
+// stripSystemMessages removes RoleSystem messages before transcript storage so
+// persisted session history never retains stale dynamic system prompts.
+func stripSystemMessages(messages []model.Message) []model.Message {
+	if len(messages) == 0 {
+		return nil
+	}
+	out := make([]model.Message, 0, len(messages))
+	for _, msg := range messages {
+		if msg.Role == model.RoleSystem {
+			continue
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
 // joinDynamicSystem renders the trailing dynamic segments as the one RoleSystem
 // message body.
 func joinDynamicSystem(segments []string) string {
 	parts := make([]string, 0, len(segments))
+	seen := make(map[string]bool, len(segments))
 	for _, segment := range segments {
-		if trimmed := strings.TrimSpace(segment); trimmed != "" {
+		if trimmed := strings.TrimSpace(segment); trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
 			parts = append(parts, trimmed)
 		}
 	}

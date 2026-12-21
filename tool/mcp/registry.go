@@ -128,6 +128,9 @@ func (r *ServerRegistry) Add(_ context.Context, name string, toolset trpctool.To
 	if _, ok := r.entries[name]; ok {
 		return fmt.Errorf("%w: %q", ErrServerExists, name)
 	}
+	if r.entries == nil {
+		r.entries = map[string]*registryEntry{}
+	}
 	r.entries[name] = &registryEntry{name: name, toolset: toolset}
 	return nil
 }
@@ -206,7 +209,8 @@ func (r *ServerRegistry) Close() error {
 	}
 	r.closed = true
 	var pending []trpctool.ToolSet
-	for name, entry := range r.entries {
+	for _, name := range r.sortedNames() {
+		entry := r.entries[name]
 		delete(r.entries, name)
 		entry.unlisted = true
 		if entry.refs == 0 && !entry.closed {
@@ -215,19 +219,24 @@ func (r *ServerRegistry) Close() error {
 		}
 	}
 	r.mu.Unlock()
-	err := r.closeErr
 	for _, toolset := range pending {
-		err = errors.Join(err, r.recordClose(toolset.Close()))
+		_ = r.recordClose(toolset.Close())
 	}
+	r.mu.Lock()
+	err := r.closeErr
+	r.mu.Unlock()
 	return err
 }
 
 // recordClose keeps one release error on the close ledger and reports it back
 // to the caller that performed the release.
 func (r *ServerRegistry) recordClose(err error) error {
+	if err == nil {
+		return nil
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.closeErr = errors.Join(r.closeErr, err)
+	r.mu.Unlock()
 	return err
 }
 

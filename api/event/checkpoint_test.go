@@ -1,69 +1,105 @@
 package event
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
 	"testing"
-
-	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
-// TestCheckpointOffsetReadsBackItsRendering pins the sorted partition:seq watermark rendering.
-func TestCheckpointOffsetReadsBackItsRendering(t *testing.T) {
-	offset := CheckpointOffset{2: 7, 1: 3}
-	rendered := offset.String()
-	if rendered != "1:3,2:7" {
-		t.Fatalf("the rendered watermark = %q, want the sorted partition:seq pairs", rendered)
+func TestCheckpointSliceJSONRoundTrip(t *testing.T) {
+	original := CheckpointSlice{
+		Name:          "projection",
+		Payload:       json.RawMessage(`{"sessions":["s1","s2"],"count":2}`),
+		RequiredFacts: []EventID{"evt-1", "evt-2"},
+	}
+
+	raw, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("marshal CheckpointSlice: %v", err)
+	}
+
+	var decoded CheckpointSlice
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal CheckpointSlice: %v", err)
+	}
+
+	if decoded.Name != original.Name {
+		t.Fatalf("Name = %q, want %q", decoded.Name, original.Name)
+	}
+	if !bytes.Equal(decoded.Payload, original.Payload) {
+		t.Fatalf("Payload = %s, want %s", decoded.Payload, original.Payload)
+	}
+	if !reflect.DeepEqual(decoded.RequiredFacts, original.RequiredFacts) {
+		t.Fatalf("RequiredFacts = %v, want %v", decoded.RequiredFacts, original.RequiredFacts)
 	}
 }
 
-// TestCheckpointKeyNamesThePartition pins the spelling of the fact key.
-// - the key names the partition beside the sequence slot, so two partitions standing at one slot name two facts
-// - two slots of one partition name two keys
-// - the key never equals the slot-only spelling a cut filed before the partition was named carries
-func TestCheckpointKeyNamesThePartition(t *testing.T) {
-	if got := CheckpointKey(7, 9); got != "checkpoint:7:9" {
-		t.Fatalf("CheckpointKey(7, 9) = %q, want the partition beside the slot it names", got)
+func TestCheckpointSliceRequiredFactsOmitEmpty(t *testing.T) {
+	cases := []struct {
+		name  string
+		slice CheckpointSlice
+	}{
+		{
+			name: "nil required facts",
+			slice: CheckpointSlice{
+				Name:    "delivery",
+				Payload: json.RawMessage(`{}`),
+			},
+		},
+		{
+			name: "empty required facts",
+			slice: CheckpointSlice{
+				Name:          "delivery",
+				Payload:       json.RawMessage(`{}`),
+				RequiredFacts: []EventID{},
+			},
+		},
 	}
-	if CheckpointKey(7, 9) == CheckpointKey(8, 9) {
-		t.Fatal("two partitions standing at seq 9 name one key, so the cut of the second partition is refused as a key conflict")
-	}
-	if CheckpointKey(7, 9) == CheckpointKey(7, 10) {
-		t.Fatal("two slots of one partition name one key, so the later cut is refused as a key conflict")
-	}
-	if CheckpointKey(7, 9) == checkpointKeyPrefix+"9" {
-		t.Fatal("the partition-scoped key equals the slot-only key an earlier cut was filed under, so the two collide in the global fact index")
-	}
-}
 
-// TestCheckpointOfReadsBackTheKeyItWasFiledUnder pins the family read against the spelling of the key it was filed under.
-//   - the frozen type answers the checkpoint, and the key it was filed under is the key it reads back as
-//   - a cut filed under the slot-only spelling is still readable beside the partition-scoped ones
-func TestCheckpointOfReadsBackTheKeyItWasFiledUnder(t *testing.T) {
-	offset := CheckpointOffset{7: 9}
-	slices := []CheckpointSlice{{Name: "projection", Payload: json.RawMessage(`{"sessions":[]}`)}}
-	for _, key := range []string{checkpointKeyPrefix + "9", CheckpointKey(7, 9)} {
-		checkpoint, err := CheckpointFor(offset, slices)
-		if err != nil {
-			t.Fatalf("state the checkpoint: %v", err)
-		}
-		checkpoint.Key = key
-		payload, err := CheckpointPayloadOf(checkpoint)
-		if err != nil {
-			t.Fatalf("render the checkpoint payload: %v", err)
-		}
-		back, stated := CheckpointOf(Event{
-			Key:     EventID(key),
-			Type:    TypeCheckpoint,
-			Message: model.Message{Content: string(payload)},
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.slice)
+			if err != nil {
+				t.Fatalf("marshal CheckpointSlice: %v", err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatalf("unmarshal JSON fields: %v", err)
+			}
+			if _, exists := fields["required_facts"]; exists {
+				t.Fatalf("encoded JSON %s unexpectedly contains required_facts", raw)
+			}
+
+			var decoded CheckpointSlice
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal CheckpointSlice: %v", err)
+			}
+			if len(decoded.RequiredFacts) != 0 {
+				t.Fatalf("decoded RequiredFacts = %v, want empty", decoded.RequiredFacts)
+			}
 		})
-		if !stated {
-			t.Fatalf("the fact %s states no readable checkpoint, want the family read by its frozen type", key)
-		}
-		if back.Key != key {
-			t.Fatalf("the checkpoint reads back under %q, want the key %q it was filed under", back.Key, key)
-		}
-		if back.FactType() != TypeCheckpoint {
-			t.Fatalf("the checkpoint reads back as %q, want the frozen checkpoint type", back.FactType())
-		}
+	}
+}
+
+func TestCheckpointSliceZeroValueRoundTrip(t *testing.T) {
+	var zero CheckpointSlice
+	raw, err := json.Marshal(zero)
+	if err != nil {
+		t.Fatalf("marshal zero CheckpointSlice: %v", err)
+	}
+
+	var decoded CheckpointSlice
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal zero CheckpointSlice: %v", err)
+	}
+	if decoded.Name != "" {
+		t.Fatalf("Name = %q, want empty", decoded.Name)
+	}
+	if decoded.RequiredFacts != nil {
+		t.Fatalf("RequiredFacts = %v, want nil", decoded.RequiredFacts)
+	}
+	if !bytes.Equal(decoded.Payload, json.RawMessage("null")) {
+		t.Fatalf("Payload = %s, want null", decoded.Payload)
 	}
 }

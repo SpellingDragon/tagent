@@ -2,6 +2,8 @@ package assembly
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,14 +25,21 @@ import (
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/evolution/governance"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/features/telemetry"
+	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/memory/embedder"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/memory/search"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/query"
+	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
+	tagentfile "github.com/SpellingDragon/tagent/tool/file"
+	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 type anchorWireRequest struct {
@@ -442,16 +451,8 @@ agents:
 		t.Fatalf("reopen store read-only after Quiesce: %v", err)
 	}
 	hasCheckpoint := func(scope durable.Scope) bool {
-		records, scanErr := tier.Store.Scan(ctx, durable.ScanQuery{Scope: scope})
-		if scanErr != nil {
-			return false
-		}
-		for _, rec := range records {
-			if rec.Header.Type == event.TypeCheckpoint {
-				return true
-			}
-		}
-		return false
+		snap, ok, loadErr := tier.Store.LoadCheckpoint(ctx, scope)
+		return loadErr == nil && ok && len(snap.Payload) > 0
 	}
 	if !hasCheckpoint(durable.Framework()) {
 		t.Errorf("shutdown checkpoint missing for durable.Framework()")
@@ -734,5 +735,537 @@ agents:
 	err := config.DecodeStrict("meditation.yaml", []byte("entry: main\nagents:\n  - id: main\n    model: m1\n    meditation:\n      enabled: true\n"), &decl)
 	if !errors.Is(err, config.ErrUnknownConfigKey) {
 		t.Errorf("config.DecodeStrict on agent meditation = %v, want ErrUnknownConfigKey", err)
+	}
+}
+
+type forgingFactStore struct {
+	inner durable.FactStore
+
+	mu          sync.Mutex
+	tamperScope *durable.Scope
+	getCalls    map[durable.Scope]int
+}
+
+func newForgingFactStore(inner durable.FactStore) *forgingFactStore {
+	return &forgingFactStore{
+		inner:    inner,
+		getCalls: map[durable.Scope]int{},
+	}
+}
+
+func (s *forgingFactStore) AppendCommitted(ctx context.Context, scope durable.Scope, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
+	return s.inner.AppendCommitted(ctx, scope, records...)
+}
+
+func (s *forgingFactStore) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	s.mu.Lock()
+	s.getCalls[scope]++
+	tamper := s.tamperScope
+	s.mu.Unlock()
+	rec, ok, err := s.inner.Get(ctx, scope, id)
+	if err != nil || !ok {
+		return rec, ok, err
+	}
+	if tamper != nil {
+		rec.Header.Scope = *tamper
+	}
+	return rec, true, nil
+}
+
+func (s *forgingFactStore) Scan(ctx context.Context, q durable.ScanQuery) ([]durable.FactRecord, error) {
+	recs, err := s.inner.Scan(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	tamper := s.tamperScope
+	s.mu.Unlock()
+	if tamper != nil {
+		for i := range recs {
+			recs[i].Header.Scope = *tamper
+		}
+	}
+	return recs, nil
+}
+
+func (s *forgingFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error) {
+	return s.inner.ListScopes(ctx)
+}
+
+func (s *forgingFactStore) SaveCheckpoint(ctx context.Context, scope durable.Scope, cutSeq int64, payload []byte) error {
+	return s.inner.SaveCheckpoint(ctx, scope, cutSeq, payload)
+}
+
+func (s *forgingFactStore) LoadCheckpoint(ctx context.Context, scope durable.Scope) (durable.CheckpointSnapshot, bool, error) {
+	return s.inner.LoadCheckpoint(ctx, scope)
+}
+
+func (s *forgingFactStore) Close() error {
+	return s.inner.Close()
+}
+
+func (s *forgingFactStore) getCallCount(scope durable.Scope) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getCalls[scope]
+}
+
+type forgingMemoryIndex struct {
+	mu      sync.Mutex
+	indexed []event.EventID
+	hits    []search.IndexHit
+}
+
+func (idx *forgingMemoryIndex) Index(_ context.Context, _ durable.Scope, fact durable.FactRecord) error {
+	idx.mu.Lock()
+	idx.indexed = append(idx.indexed, fact.Header.ID)
+	idx.mu.Unlock()
+	return nil
+}
+
+func (idx *forgingMemoryIndex) Search(_ context.Context, _ []durable.Scope, _ search.Query) ([]search.IndexHit, search.Cursor, error) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	return append([]search.IndexHit(nil), idx.hits...), "", nil
+}
+
+func (idx *forgingMemoryIndex) indexedCount() int {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	return len(idx.indexed)
+}
+
+func makeRawEventRecord(t *testing.T, addr event.Address, id event.EventID, content string) durable.FactRecord {
+	t.Helper()
+	evt := event.Event{
+		Key:       id,
+		Type:      event.TypeExternalInput,
+		Timestamp: time.Now().UTC(),
+		Message:   model.Message{Role: model.RoleUser, Content: content},
+		Owner:     addr,
+		Source:    addr,
+		Target:    addr,
+	}
+	body, err := memory.BodyFromEvent(evt, eventFormat)
+	if err != nil {
+		t.Fatalf("build event body %s: %v", id, err)
+	}
+	encoded, err := body.Encode()
+	if err != nil {
+		t.Fatalf("encode event body %s: %v", id, err)
+	}
+	sum := sha256.Sum256(encoded)
+	return durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:            id,
+			Scope:         durable.Session(addr),
+			Timestamp:     evt.Timestamp,
+			Type:          evt.Type,
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+			BodyLen:       int64(len(encoded)),
+			Summary:       content,
+			Meta:          map[string]string{},
+		},
+		Body: encoded,
+	}
+}
+
+// TestWithFactStoreGuardsCrossScopeTamperFailClosed verifies WithFactStore wraps caller stores with durable.GuardFactStore.
+func TestWithFactStoreGuardsCrossScopeTamperFailClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	forged := newForgingFactStore(ledger.NewMemoryFactStore())
+	decl := &config.Declaration{
+		Entry:  "main",
+		Agents: []config.AgentSpec{{ID: "main", Model: "surface-model"}},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"main": {Model: surfaceModel{}},
+	}, WithFactStore(forged))
+	if err != nil {
+		t.Fatalf("Assemble with custom FactStore failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+	})
+
+	mainAddr := event.Address{AgentID: "main", SessionID: "s-main"}
+	otherScope := durable.Session(event.Address{AgentID: "other", SessionID: "s-other"})
+	rec := makeRawEventRecord(t, mainAddr, "evt-guard-1", "legit-fact")
+	if _, err := run.store.AppendCommitted(ctx, durable.Session(mainAddr), rec); err != nil {
+		t.Fatalf("AppendCommitted legit fact failed: %v", err)
+	}
+
+	forged.mu.Lock()
+	forged.tamperScope = &otherScope
+	forged.mu.Unlock()
+
+	if _, _, err := run.moduleEnv("main").Facts.Get(ctx, mainAddr, "evt-guard-1"); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("Facts.Get on cross-scope tampered record err = %v, want durable.ErrArchiveCorrupt", err)
+	}
+	if _, err := run.moduleEnv("main").Facts.Scan(ctx, mainAddr, plugin.FactFilter{}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("Facts.Scan on cross-scope tampered record err = %v, want durable.ErrArchiveCorrupt", err)
+	}
+}
+
+// TestWithMemoryIndexHydratesAuthorizedHitsWithoutCrossTenantLeak verifies recall drops forged cross-tenant and ghost hits.
+func TestWithMemoryIndexHydratesAuthorizedHitsWithoutCrossTenantLeak(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	baseStore := newForgingFactStore(ledger.NewMemoryFactStore())
+	mainAddr := event.Address{AgentID: "main", SessionID: "s-main"}
+	secretAddr := event.Address{AgentID: "secret", SessionID: "s-secret"}
+	mainScope := durable.Session(mainAddr)
+	secretScope := durable.Session(secretAddr)
+
+	mainRec := makeRawEventRecord(t, mainAddr, "evt-main-visible", "MAIN_VISIBLE_TOKEN")
+	secretRec := makeRawEventRecord(t, secretAddr, "evt-secret-hidden", "TOP_SECRET_TENANT_TOKEN")
+	if _, err := baseStore.AppendCommitted(ctx, mainScope, mainRec); err != nil {
+		t.Fatalf("append main fact: %v", err)
+	}
+	if _, err := baseStore.AppendCommitted(ctx, secretScope, secretRec); err != nil {
+		t.Fatalf("append secret fact: %v", err)
+	}
+
+	idx := &forgingMemoryIndex{
+		hits: []search.IndexHit{
+			{Scope: secretScope, EventID: "evt-secret-hidden", Score: 0.99},
+			{Scope: mainScope, EventID: "evt-ghost-missing", Score: 0.85},
+			{Scope: mainScope, EventID: "evt-main-visible", Score: 0.75},
+		},
+	}
+	decl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{
+			{
+				ID:    "main",
+				Model: "surface-model",
+				Tools: []config.ToolRef{{Name: "recall_query"}},
+			},
+			{
+				ID:    "secret",
+				Model: "surface-model",
+			},
+		},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"main":   {Model: surfaceModel{}},
+		"secret": {Model: surfaceModel{}},
+	}, WithFactStore(baseStore), WithMemoryIndex(idx))
+	if err != nil {
+		t.Fatalf("Assemble with MemoryIndex failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+	})
+
+	if _, err := run.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-idx-probe",
+		Address:      mainAddr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "seed index"}},
+	}); err != nil {
+		t.Fatalf("Invoke seed index failed: %v", err)
+	}
+	if idx.indexedCount() == 0 {
+		t.Errorf("MemoryIndex.Index received 0 committed facts after Invoke")
+	}
+
+	binding, err := run.bindings.Get("main")
+	if err != nil {
+		t.Fatalf("bindings.Get(main): %v", err)
+	}
+	var queryTool trpctool.CallableTool
+	for _, tool := range binding.Tools {
+		if decl := tool.Declaration(); decl != nil && decl.Name == "recall_query" {
+			if callable, ok := tool.(trpctool.CallableTool); ok {
+				queryTool = callable
+				break
+			}
+		}
+	}
+	if queryTool == nil {
+		t.Fatalf("main binding missing callable recall_query tool")
+	}
+	rawAns, err := queryTool.Call(ctx, []byte(`{"text":"token"}`))
+	if err != nil {
+		t.Fatalf("recall_query Call failed: %v", err)
+	}
+	encoded, err := json.Marshal(rawAns)
+	if err != nil {
+		t.Fatalf("marshal recall_query answer: %v", err)
+	}
+	text := string(encoded)
+	if !strings.Contains(text, "evt-main-visible") {
+		t.Errorf("recall_query answer = %s, want authorized evt-main-visible", text)
+	}
+	if strings.Contains(text, "evt-secret-hidden") || strings.Contains(text, "TOP_SECRET_TENANT_TOKEN") {
+		t.Errorf("recall_query leaked cross-tenant hit: %s", text)
+	}
+	if strings.Contains(text, "evt-ghost-missing") {
+		t.Errorf("recall_query retained ghost hit: %s", text)
+	}
+	if got := baseStore.getCallCount(secretScope); got != 0 {
+		t.Errorf("unauthorized secret scope Get count = %d, want 0", got)
+	}
+}
+
+// TestColdRestartSettlesInterruptedTaskAndReportsRecovery verifies cold boot settles unsettled tasks as StatusInterrupted.
+func TestColdRestartSettlesInterruptedTaskAndReportsRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	storeDir := t.TempDir()
+	sourceAddr := event.Address{AgentID: "main", SessionID: "s-crash"}
+	scope := durable.Session(sourceAddr)
+	taskID := event.TaskID("task-orphan-1")
+
+	tier, err := ledger.OpenTier(ctx, ledger.StorageConfig{Type: ledger.StorageJournal, Root: storeDir, WriteRights: true})
+	if err != nil {
+		t.Fatalf("OpenTier seed failed: %v", err)
+	}
+	admittedBody, err := task.EncodeAdmittedFact(taskID, task.Spec{
+		TaskID: taskID,
+		CallID: "call-orphan",
+		Source: sourceAddr,
+		Target: sourceAddr,
+	})
+	if err != nil {
+		_ = tier.Close()
+		t.Fatalf("EncodeAdmittedFact failed: %v", err)
+	}
+	sum := sha256.Sum256(admittedBody)
+	if _, err := tier.Store.AppendCommitted(ctx, scope, durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:            "evt-admitted-orphan-1",
+			Scope:         scope,
+			Timestamp:     time.Now().UTC(),
+			Type:          task.TaskRecordFactType,
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+			BodyLen:       int64(len(admittedBody)),
+			Summary:       "orphan admitted task",
+			Meta:          map[string]string{event.MetaKeyTaskID: string(taskID)},
+		},
+		Body: admittedBody,
+	}); err != nil {
+		_ = tier.Close()
+		t.Fatalf("seed TaskAdmitted failed: %v", err)
+	}
+	if err := tier.Close(); err != nil {
+		t.Fatalf("close seed tier: %v", err)
+	}
+
+	decl := &config.Declaration{
+		Entry:  "main",
+		Agents: []config.AgentSpec{{ID: "main", Model: "surface-model"}},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"main": {Model: surfaceModel{}},
+	}, WithStorage(ledger.StorageConfig{Type: ledger.StorageJournal, Root: storeDir}))
+	if err != nil {
+		t.Fatalf("Assemble cold restart failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+	})
+
+	diag, err := run.Diagnostics(ctx, query.ListFilter{
+		Scope: query.AuthorizationScope{Agents: []event.AgentID{"main"}, Sessions: []event.Address{sourceAddr}},
+	})
+	if err != nil {
+		t.Fatalf("Diagnostics failed: %v", err)
+	}
+	foundRecovered := false
+	for _, rec := range diag.Lifecycle.Recovered {
+		if rec.TaskID == taskID && rec.Status == task.StatusInterrupted && rec.Recovered {
+			foundRecovered = true
+			break
+		}
+	}
+	if !foundRecovered {
+		t.Errorf("Lifecycle.Recovered = %+v, want %s StatusInterrupted Recovered=true", diag.Lifecycle.Recovered, taskID)
+	}
+	foundPending := false
+	for _, entry := range run.taskRegistry.PendingReflow(sourceAddr) {
+		if entry.TaskID == taskID && entry.Status == task.StatusInterrupted {
+			foundPending = true
+			break
+		}
+	}
+	if !foundPending {
+		t.Errorf("PendingReflow(%v) = %+v, want %s StatusInterrupted", sourceAddr, run.taskRegistry.PendingReflow(sourceAddr), taskID)
+	}
+
+	records, err := run.store.Scan(ctx, durable.ScanQuery{Scope: scope, Types: []string{task.TaskRecordFactType}})
+	if err != nil {
+		t.Fatalf("Scan task facts failed: %v", err)
+	}
+	foundSettledFact := false
+	for _, rec := range records {
+		fact, decodeErr := task.DecodeTaskFact(rec.Body)
+		if decodeErr == nil && fact.Transition == task.TransitionSettled && fact.TaskID == taskID && fact.Status == task.StatusInterrupted {
+			foundSettledFact = true
+			break
+		}
+	}
+	if !foundSettledFact {
+		t.Errorf("durable task records missing TaskSettled(StatusInterrupted) for %s", taskID)
+	}
+}
+
+// TestModuleEnvWiresCompressMeditationRLWithoutBackdoors verifies standard modules assemble solely through ModuleEnv.
+func TestModuleEnvWiresCompressMeditationRLWithoutBackdoors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	modulesSrc, err := os.ReadFile("modules.go")
+	if err != nil {
+		t.Fatalf("read modules.go: %v", err)
+	}
+	for _, retired := range []string{"WithPorts" + "Resolver", "WithWindow" + "Resolver"} {
+		if strings.Contains(string(modulesSrc), retired) {
+			t.Errorf("assembly/modules.go still references retired backdoor %s", retired)
+		}
+	}
+
+	root := t.TempDir()
+	rlDir := filepath.Join(root, "rl")
+	if err := os.WriteFile(filepath.Join(root, "reflect.md"), []byte("reflect once"), 0o644); err != nil {
+		t.Fatalf("write reflect.md: %v", err)
+	}
+	decl := &config.Declaration{
+		Entry:     "main",
+		PromptDir: root,
+		Agents: []config.AgentSpec{
+			{
+				ID:            "main",
+				Model:         "surface-model",
+				ContextWindow: 16384,
+				Plugins: []config.PluginMount{
+					{Name: "compress", With: map[string]any{"compress_threshold": 0.75, "keep_recent_tasks": 2}},
+					{Name: "meditation", With: map[string]any{"interval": "10m", "min_gap": "30m", "prompt_file": "reflect.md", "deliver_to": []string{"main"}}},
+					{Name: "rl", With: map[string]any{"output_dir": rlDir}},
+				},
+			},
+			{
+				ID:    "other",
+				Model: "surface-model",
+			},
+		},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"main":  {Model: surfaceModel{}},
+		"other": {Model: surfaceModel{}},
+	}, withWorkDir(root))
+	if err != nil {
+		t.Fatalf("Assemble with compress/meditation/rl failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+	})
+
+	env := run.moduleEnv("main")
+	if env.ContextWindow != 16384 {
+		t.Errorf("ModuleEnv.ContextWindow = %d, want 16384", env.ContextWindow)
+	}
+	if env.Facts == nil || env.Waker == nil {
+		t.Fatalf("ModuleEnv missing Facts (%v) or Waker (%v)", env.Facts != nil, env.Waker != nil)
+	}
+	if _, err := env.Facts.ListSessions(ctx, "other"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("Facts.ListSessions(other) err = %v, want ErrScopeUnauthorized", err)
+	}
+	if err := env.Waker.Wake(ctx, plugin.WakeInput{Target: event.Address{AgentID: "other", SessionID: "s1"}, Prompt: "hi"}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("Waker.Wake(other) err = %v, want ErrScopeUnauthorized", err)
+	}
+
+	diag, err := run.Diagnostics(ctx, query.ListFilter{
+		Scope: query.AuthorizationScope{Agents: []event.AgentID{"main"}},
+	})
+	if err != nil {
+		t.Fatalf("Diagnostics failed: %v", err)
+	}
+	if medDiag, ok := diag.Modules["meditation"].(meditation.DiagnosticsSnapshot); !ok || !medDiag.Wired {
+		t.Errorf("meditation diagnostics = %#v, want Wired=true", diag.Modules["meditation"])
+	}
+	if _, ok := diag.Modules["rl"].(rl.DiagnosticsSnapshot); !ok {
+		t.Errorf("rl diagnostics = %#v, want rl.DiagnosticsSnapshot", diag.Modules["rl"])
+	}
+}
+
+// TestEmbedderForInheritsTopLevelProviders verifies embedding settings inherit APIKeyEnv and APIEndpoint from decl.Providers.
+func TestEmbedderForInheritsTopLevelProviders(t *testing.T) {
+	decl := &config.Declaration{
+		Entry: "main",
+		Providers: map[string]config.ProviderSpec{
+			"shared": {
+				Provider:    "openai",
+				APIEndpoint: "http://127.0.0.1:1/v1",
+				APIKeyEnv:   "TAGENT_TEST_EMBED_KEY",
+			},
+		},
+		Agents: []config.AgentSpec{
+			{
+				ID:    "main",
+				Model: "m1",
+				Memory: config.MemorySpec{
+					Engine: config.EngineSpec{
+						Backend: "hybrid",
+						Embedding: config.EmbeddingSpec{
+							Provider:   "shared",
+							Model:      "text-embedding-3-small",
+							Dimensions: 8,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Setenv("TAGENT_TEST_EMBED_KEY", "")
+	if _, err := embedderFor(decl, nil); !errors.Is(err, embedder.ErrEmbeddingKey) {
+		t.Errorf("embedderFor with unset inherited key err = %v, want embedder.ErrEmbeddingKey", err)
+	}
+
+	t.Setenv("TAGENT_TEST_EMBED_KEY", "sk-test")
+	emb, err := embedderFor(decl, nil)
+	if err != nil || emb == nil {
+		t.Fatalf("embedderFor with inherited provider = (%v, %v), want non-nil embedder", emb, err)
+	}
+
+	badDecl := decl.Clone()
+	badDecl.Agents[0].Memory.Engine.Embedding.Provider = "unknown-provider"
+	if _, err := embedderFor(badDecl, nil); !errors.Is(err, embedder.ErrEmbeddingDeclaration) {
+		t.Errorf("embedderFor with unknown provider err = %v, want embedder.ErrEmbeddingDeclaration", err)
+	}
+}
+
+// TestFileWriteToolsRequireExplicitBaseDir verifies save_file and replace_content fail closed without file.base_dir.
+func TestFileWriteToolsRequireExplicitBaseDir(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, toolName := range []string{tagentfile.SaveFileToolName, tagentfile.ReplaceContentToolName} {
+		decl := &config.Declaration{
+			Entry: "main",
+			Agents: []config.AgentSpec{
+				{
+					ID:    "main",
+					Model: "surface-model",
+					Tools: []config.ToolRef{{Name: toolName}},
+				},
+			},
+		}
+		run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+			"main": {Model: surfaceModel{}},
+		}, withWorkDir(t.TempDir()))
+		if err == nil {
+			_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+			t.Errorf("%s without file.base_dir succeeded, want ErrWriteRequiresBaseDir", toolName)
+			continue
+		}
+		if !errors.Is(err, ErrDeclarationInvalid) || !errors.Is(err, tagentfile.ErrWriteRequiresBaseDir) {
+			t.Errorf("%s without file.base_dir err = %v, want ErrDeclarationInvalid wrapping ErrWriteRequiresBaseDir", toolName, err)
+		}
 	}
 }

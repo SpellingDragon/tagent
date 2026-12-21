@@ -18,10 +18,8 @@ import (
 // ModuleName is the registered module name of the meditation module.
 const ModuleName = "meditation"
 
-// EventTypeDischarge is the committed fact type recording a reflection discharge and watermark advance.
-const EventTypeDischarge = "meditation.discharge"
-
-// MetaKeyWatermark names the RFC3339Nano watermark timestamp carried by a discharge fact.
+// MetaKeyWatermark names the RFC3339Nano candidate watermark timestamp carried
+// on reflection wake metadata and committed reflection output facts.
 const MetaKeyWatermark = "meditation.watermark"
 
 const stateVersion = 1
@@ -56,13 +54,31 @@ type scopeState struct {
 
 // Consumer is the standard stateful consumer of the meditation module.
 type Consumer struct {
-	mu     sync.Mutex
-	scopes map[event.Address]*scopeState
+	mu             sync.Mutex
+	reflectionAddr event.Address
+	scopes         map[event.Address]*scopeState
 }
 
 // NewConsumer answers an empty meditation consumer.
 func NewConsumer() *Consumer {
 	return &Consumer{scopes: map[event.Address]*scopeState{}}
+}
+
+func newScopedConsumer(reflectionAddr event.Address) *Consumer {
+	return &Consumer{
+		reflectionAddr: reflectionAddr,
+		scopes:         map[event.Address]*scopeState{},
+	}
+}
+
+func (c *Consumer) isReflectionOutputLocked(scope event.Address, record plugin.CommittedFact) bool {
+	if record.Type != event.TypeAgentOutput {
+		return false
+	}
+	if c.reflectionAddr.IsComplete() {
+		return scope == c.reflectionAddr
+	}
+	return record.Meta[event.MetaKeyTriggerSource] == LineageReflection || strings.TrimSpace(record.Meta[MetaKeyWatermark]) != ""
 }
 
 // Name reports the consumer name the checkpoint coordinator keys it under.
@@ -97,10 +113,7 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 	if st.poisoned != nil {
 		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
 	}
-	if record.Type == event.TypeCheckpoint {
-		return nil
-	}
-	if record.Type == EventTypeDischarge {
+	if c.isReflectionOutputLocked(scope, record) {
 		wm := record.Timestamp
 		if raw := strings.TrimSpace(record.Meta[MetaKeyWatermark]); raw != "" {
 			if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
@@ -127,6 +140,9 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 		if !activeAt.IsZero() && (st.state.Energy.LastActiveAt.IsZero() || activeAt.After(st.state.Energy.LastActiveAt)) {
 			st.state.Energy.LastActiveAt = activeAt
 		}
+		return nil
+	}
+	if record.Meta[event.MetaKeyDeliverySilent] == "1" {
 		return nil
 	}
 	stamp := record.Meta[event.MetaKeyTriggerSource]
@@ -261,13 +277,23 @@ func decodeState(data []byte) (State, error) {
 	return state, nil
 }
 
-// Restore replaces the whole state of one scope with the stored payload. A
-// corrupt payload is refused by name and leaves the reflection gate closed.
+// Restore replaces the whole state of one scope with the stored payload. An
+// explicit empty object resets the scope cleanly for replay from sequence one,
+// while any other corrupt payload is refused by name and closes the gate.
 func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if c == nil {
+		return nil
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("{}")) {
+		c.mu.Lock()
+		if c.scopes == nil {
+			c.scopes = map[event.Address]*scopeState{}
+		}
+		c.scopes[scope] = &scopeState{state: emptyState()}
+		c.mu.Unlock()
 		return nil
 	}
 	state, err := decodeState(data)

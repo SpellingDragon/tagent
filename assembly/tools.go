@@ -166,7 +166,7 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		case subagent.CallSubagentRef:
 			needsSubagent = true
 		case "mcp_call", "mcp_discover":
-		case recall.QueryToolName, recall.GetToolName, recall.RecentToolName, recall.TraceToolName:
+		case recall.QueryToolName, recall.GetToolName, recall.RecentToolName:
 			needsRecall = true
 		default:
 			if isFileToolName(ref.Name) {
@@ -239,7 +239,7 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 				return nil, fmt.Errorf("%w: %s", ErrUnknownHostTool, ref.Name)
 			}
 			appendToolUnique(&tools, r.mcpGateways.DiscoverTool())
-		case recall.QueryToolName, recall.GetToolName, recall.RecentToolName, recall.TraceToolName:
+		case recall.QueryToolName, recall.GetToolName, recall.RecentToolName:
 			tool, ok := recallTools[ref.Name]
 			if !ok {
 				return nil, fmt.Errorf("%w: agent %q tool %q", ErrUnknownHostTool, spec.ID, ref.Name)
@@ -263,17 +263,27 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		if err != nil {
 			return nil, err
 		}
+		targets, err := r.targetAssembliesOf(decl, spec, repos)
+		if err != nil {
+			return nil, err
+		}
+		graph := delegationGraphOf(decl)
 		fallback, err := subagent.NewTool(subagent.ToolOptions{
-			Parent:     parentAssembly,
-			Builder:    builder,
-			Delegation: proxy,
-			Lifecycle:  r.ctx,
+			Parent:          parentAssembly,
+			Targets:         targets,
+			DelegationGraph: graph,
+			Builder:         builder,
+			Delegation:      proxy,
+			Lifecycle:       r.ctx,
 		})
 		if err != nil {
 			return nil, err
 		}
 		wrapper := &declaredSubagentTool{
 			fallback:    fallback,
+			parent:      parentAssembly,
+			targets:     targets,
+			graph:       graph,
 			run:         r,
 			decl:        decl,
 			agents:      agents,
@@ -432,15 +442,8 @@ func (r *Run) buildFileTools(ctx context.Context, spec config.AgentSpec) (map[st
 	var base string
 	if strings.TrimSpace(spec.File.BaseDir) != "" {
 		base = anchorPath(baseDir, spec.File.BaseDir)
-	} else {
-		switch {
-		case hasWrite && len(spec.File.ReadRoots) > 0:
-			return nil, fmt.Errorf("%w: agent %q grants write file tools beside read_roots without file.base_dir", ErrDeclarationInvalid, spec.ID)
-		case !hasWrite && len(readRoots) > 0:
-			base = readRoots[0]
-		default:
-			base = anchorPath(baseDir, ".")
-		}
+	} else if hasWrite {
+		return nil, fmt.Errorf("%w: agent %q: %w", ErrDeclarationInvalid, spec.ID, tagentfile.ErrWriteRequiresBaseDir)
 	}
 	surface, err := tagentfile.New(tagentfile.Options{BaseDir: base, ReadRoots: readRoots, Tools: granted})
 	if err != nil {
@@ -458,11 +461,13 @@ func (r *Run) buildFileTools(ctx context.Context, spec config.AgentSpec) (map[st
 
 // buildRecallTools builds the recall surface of one declared agent.
 func (r *Run) buildRecallTools(spec config.AgentSpec) map[string]trpctool.Tool {
-	searcher := search.NewStoreSearcher(r.store, r.embedder(), search.NewRRFFusion())
+	memIndex := r.memIndex
+	if memIndex == nil && r.store != nil {
+		memIndex = search.NewStoreIndex(r.store, r.embedder(), search.NewRRFFusion())
+	}
 	reads := recall.Reads{
-		Searcher: searcher,
-		Embedder: r.embedder(),
-		Facts:    r.store,
+		Index: memIndex,
+		Facts: r.store,
 	}
 	partitions := memory.PartitionsOf(spec.ID, spec.Memory.ReadNamespaces)
 	out := map[string]trpctool.Tool{}
@@ -514,6 +519,14 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 	if err != nil {
 		return nil, err
 	}
+	callerSpec, hasCaller := specOf(decl, caller)
+	var parentAssembly *subagent.Assembly
+	if hasCaller {
+		parentAssembly, err = r.assemblyOf(callerSpec, repos[caller])
+		if err != nil {
+			return nil, err
+		}
+	}
 	name := strings.TrimSpace(ref.Name)
 	if name == "" {
 		name = target
@@ -522,7 +535,9 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 		Name:            name,
 		Description:     targetDescriptionOr(name, ref.Description),
 		DescriptionFile: strings.TrimSpace(ref.Params[subagent.ParamDescriptionFile]),
+		Parent:          parentAssembly,
 		Assembly:        assembly,
+		DelegationGraph: delegationGraphOf(decl),
 		Builder:         builder,
 		Delegation:      proxy,
 		EventParams:     splitList(ref.Params[subagent.ParamEventParams]),
@@ -650,9 +665,61 @@ func (s *borrowedToolSet) Close() error {
 	return nil
 }
 
-// declaredSubagentTool routes dynamic call_subagent calls naming a declared agent to that agent's own assembly defaults.
+// delegationGraphOf returns the static agent-to-agent delegation edges declared by decl.
+func delegationGraphOf(decl *config.Declaration) map[string][]string {
+	if decl == nil || len(decl.Agents) == 0 {
+		return nil
+	}
+	graph := make(map[string][]string, len(decl.Agents))
+	for _, spec := range decl.Agents {
+		seen := map[string]bool{}
+		for _, ref := range spec.Tools {
+			target := agentRef(ref)
+			if target == "" || seen[target] {
+				continue
+			}
+			seen[target] = true
+			graph[spec.ID] = append(graph[spec.ID], target)
+		}
+	}
+	return graph
+}
+
+// targetAssembliesOf resolves every declared agent reference in spec.Tools to its target assembly.
+func (r *Run) targetAssembliesOf(decl *config.Declaration, spec config.AgentSpec, repos map[event.AgentID]skillRepository) (map[string]*subagent.Assembly, error) {
+	var targets map[string]*subagent.Assembly
+	for _, ref := range spec.Tools {
+		target := agentRef(ref)
+		if target == "" {
+			continue
+		}
+		targetID := event.AgentID(target)
+		targetSpec, ok := specOf(decl, targetID)
+		if !ok {
+			return nil, fmt.Errorf("%w: %q referenced by %q", ErrUnknownAgentReference, target, spec.ID)
+		}
+		asm, err := r.assemblyOf(targetSpec, repos[targetID])
+		if err != nil {
+			return nil, err
+		}
+		alias := strings.TrimSpace(ref.Name)
+		if alias == "" {
+			alias = target
+		}
+		if targets == nil {
+			targets = map[string]*subagent.Assembly{}
+		}
+		targets[alias] = asm
+	}
+	return targets, nil
+}
+
+// declaredSubagentTool routes dynamic call_subagent calls naming an authorized declared agent to that agent's own assembly defaults.
 type declaredSubagentTool struct {
 	fallback    *subagent.Tool
+	parent      *subagent.Assembly
+	targets     map[string]*subagent.Assembly
+	graph       map[string][]string
 	run         *Run
 	decl        *config.Declaration
 	agents      map[event.AgentID]NativeAgent
@@ -674,17 +741,20 @@ func (t *declaredSubagentTool) Declaration() *trpctool.Declaration {
 
 func (t *declaredSubagentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	var header struct {
-		Name       string `json:"name"`
-		AgentsFile string `json:"agents_file"`
+		Name string `json:"name"`
 	}
-	if err := json.Unmarshal(jsonArgs, &header); err != nil || strings.TrimSpace(header.AgentsFile) != "" {
+	if err := json.Unmarshal(jsonArgs, &header); err != nil {
 		return t.fallback.Call(ctx, jsonArgs)
 	}
 	name := strings.TrimSpace(header.Name)
 	if name == "" {
 		return t.fallback.Call(ctx, jsonArgs)
 	}
-	targetID := event.AgentID(name)
+	targetAsm, authorized := t.targets[name]
+	if !authorized || targetAsm == nil {
+		return t.fallback.Call(ctx, jsonArgs)
+	}
+	targetID := event.AgentID(strings.TrimSpace(targetAsm.Name))
 	targetSpec, ok := specOf(t.decl, targetID)
 	if !ok {
 		return t.fallback.Call(ctx, jsonArgs)
@@ -696,7 +766,7 @@ func (t *declaredSubagentTool) Call(ctx context.Context, jsonArgs []byte) (any, 
 	return targetTool.Call(ctx, jsonArgs)
 }
 
-func (t *declaredSubagentTool) toolFor(targetID event.AgentID, targetSpec config.AgentSpec) (*subagent.Tool, error) {
+func (t *declaredSubagentTool) toolFor(targetID event.AgentID, _ config.AgentSpec) (*subagent.Tool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -705,16 +775,14 @@ func (t *declaredSubagentTool) toolFor(targetID event.AgentID, targetSpec config
 	if existing, ok := t.declared[targetID]; ok {
 		return existing, nil
 	}
-	targetAssembly, err := t.run.assemblyOf(targetSpec, t.repos[targetID])
-	if err != nil {
-		return nil, err
-	}
 	targetBuilder := t.run.builderFor(targetID, t.decl, t.agents, t.modelTable, t.byModelName, t.repos, map[event.AgentID]bool{}, false)
 	created, err := subagent.NewTool(subagent.ToolOptions{
-		Parent:     targetAssembly,
-		Builder:    targetBuilder,
-		Delegation: t.proxy,
-		Lifecycle:  t.run.ctx,
+		Parent:          t.parent,
+		Targets:         t.targets,
+		DelegationGraph: t.graph,
+		Builder:         targetBuilder,
+		Delegation:      t.proxy,
+		Lifecycle:       t.run.ctx,
 	})
 	if err != nil {
 		return nil, err

@@ -4,5 +4,5 @@
 // A task is data, not a test: the JSON fixtures under bench/tasks/ declare the
 // prompts, the required capability set, the setup files, the verifier and one
 // positive/negative example pair. The exported Task and Verifier surface is
-// importable (features/rl/sample reuses it) and never depends on a runner.
+// importable and never depends on a runner.
 package bench

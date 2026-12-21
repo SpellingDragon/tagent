@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "adr": "docs/adr/0006-three-hooks-is-the-core-iteration-principle.md",
-  "user_ruling": "kernel-feature-endpoint-closure 05.502",
+  "user_ruling": "minimal-open-kernel 05.6",
   "review_by": "2027-12-31",
-  "reason": "The generic agent sections are the sole shared declaration vocabulary; every feature mounts through plugins: and zero feature-specific schema exceptions remain.",
-  "note": "ADR 0006 R1 & ADR 0009: agent declarations may use only these generic sections. Feature-specific sections are red unless an exception below carries reason + ADR + user ruling + review deadline. Zero exceptions remain after migrating meditation and governance to standard plugins: mounts.",
+  "reason": "The generic agent sections are the sole shared declaration vocabulary; every feature mounts through plugins: (including compress with threshold/keep_recent_tasks parameters) and zero feature-specific schema exceptions remain.",
+  "note": "ADR 0006 R1, ADR 0009 & ADR 0010: agent declarations may use only these 16 generic sections. compress_threshold and keep_recent_tasks moved into the compress plugin's with: parameters. Feature-specific sections are red unless an exception below carries reason + ADR + user ruling + review deadline.",
   "generic_keys": [
     "provider",
     "model",
@@ -21,9 +21,7 @@
     "reasoning_effort",
     "max_tokens",
     "max_calls_per_response",
-    "context_window",
-    "compress_threshold",
-    "keep_recent_tasks"
+    "context_window"
   ],
   "exceptions": []
 }

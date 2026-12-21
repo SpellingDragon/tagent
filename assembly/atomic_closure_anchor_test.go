@@ -507,6 +507,7 @@ agents:
       - call_subagent
       - mcp_call
       - { kind: agent, agent: helper }
+      - { kind: agent, agent: dyn_mcp }
     plugins:
       - name: governance
         with:
@@ -527,6 +528,12 @@ agents:
         - extra_ro
     tools:
       - read_file
+    plugins:
+      - -approval
+  dyn_mcp:
+    memory:
+      type: journal
+      path: data
     plugins:
       - -approval
 `, provider.server.URL+"/v1", mcpServer.URL)
@@ -738,12 +745,16 @@ agents:
 		t.Fatalf("open read-only tier after host #2 close: %v", err)
 	}
 	recs, err := tier.Store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(dirtyAddr), HeadersOnly: true})
+	snap, hasSnap, snapErr := tier.Store.LoadCheckpoint(ctx, durable.Session(dirtyAddr))
 	_ = tier.Close()
 	if err != nil {
 		t.Fatalf("scan dirty session headers: %v", err)
 	}
-	if len(recs) == 0 || recs[len(recs)-1].Header.Type != event.TypeCheckpoint {
-		t.Errorf("dirty session tail after Decide-only Close = %+v, want trailing checkpoint", recs)
+	if snapErr != nil {
+		t.Fatalf("load dirty session checkpoint: %v", snapErr)
+	}
+	if len(recs) == 0 || !hasSnap || len(snap.Payload) == 0 || snap.CutSeq < recs[len(recs)-1].Header.Seq {
+		t.Errorf("dirty session checkpoint after Decide-only Close = (has=%v cut=%d recs=%d), want checkpoint covering tail seq", hasSnap, snap.CutSeq, len(recs))
 	}
 
 	host3, err := assembly.Boot(cfgPath, assembly.WithSender(&atomicProbeSender{}))
@@ -772,6 +783,11 @@ agents:
       path: data
     tools:
       - call_subagent
+      - { kind: agent, agent: slow_worker }
+  slow_worker:
+    memory:
+      type: journal
+      path: data
 `, provider.server.URL+"/v1")
 	if err := os.WriteFile(slowCfg, []byte(slowDoc), 0o644); err != nil {
 		t.Fatalf("write slow tagent.yaml: %v", err)

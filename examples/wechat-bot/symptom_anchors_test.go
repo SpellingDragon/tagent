@@ -11,9 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
+	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
@@ -173,5 +175,86 @@ func TestLocalSmokeSymptomBootDeployed(t *testing.T) {
 	}
 	if err := host.Close(ctx); err != nil {
 		t.Fatalf("Close failed: %v", err)
+	}
+}
+
+// TestLocalSmokeSymptomNoRecallTraceTool checks the host refuses a declaration naming recall_trace.
+func TestLocalSmokeSymptomNoRecallTraceTool(t *testing.T) {
+	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
+	root := t.TempDir()
+	body := "entry: user\n" +
+		"provider: local\n" +
+		"model: model-entry\n" +
+		"providers:\n" +
+		"  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+		"agents:\n" +
+		"  user:\n" +
+		"    tools:\n" +
+		"      - recall_trace\n"
+	path := filepath.Join(root, "tagent.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := assembly.Boot(path); !errors.Is(err, assembly.ErrUnknownHostTool) {
+		t.Fatalf("Boot with recall_trace error = %v, want ErrUnknownHostTool", err)
+	}
+}
+
+// TestLocalSmokeSymptomNoTopLevelCompressParams checks strict decoding and Boot refuse compress parameters on agent blocks.
+func TestLocalSmokeSymptomNoTopLevelCompressParams(t *testing.T) {
+	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
+	cases := []struct {
+		name string
+		line string
+	}{
+		{name: "compress_threshold", line: "    compress_threshold: 0.8\n"},
+		{name: "keep_recent_tasks", line: "    keep_recent_tasks: 2\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			body := "entry: user\n" +
+				"provider: local\n" +
+				"model: model-entry\n" +
+				"providers:\n" +
+				"  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+				"agents:\n" +
+				"  user:\n" +
+				tc.line
+			path := filepath.Join(root, "tagent.yaml")
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			if _, err := config.LoadDeclaration(path); !errors.Is(err, config.ErrUnknownConfigKey) {
+				t.Fatalf("LoadDeclaration(%s) error = %v, want config.ErrUnknownConfigKey", tc.name, err)
+			}
+			if _, err := assembly.Boot(path); !errors.Is(err, config.ErrUnknownConfigKey) {
+				t.Fatalf("Boot(%s) error = %v, want config.ErrUnknownConfigKey", tc.name, err)
+			}
+		})
+	}
+}
+
+// TestLocalSmokeSymptomRejectsRLSwapDir checks Boot refuses the unknown swap_dir parameter on the rl plugin.
+func TestLocalSmokeSymptomRejectsRLSwapDir(t *testing.T) {
+	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
+	root := t.TempDir()
+	body := "entry: user\n" +
+		"provider: local\n" +
+		"model: model-entry\n" +
+		"providers:\n" +
+		"  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+		"plugins:\n" +
+		"  - name: rl\n" +
+		"    with:\n" +
+		"      swap_dir: " + filepath.Join(root, "swap") + "\n" +
+		"agents:\n" +
+		"  user: {}\n"
+	path := filepath.Join(root, "tagent.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := assembly.Boot(path); !errors.Is(err, rl.ErrModuleParams) {
+		t.Fatalf("Boot with rl swap_dir error = %v, want rl.ErrModuleParams", err)
 	}
 }

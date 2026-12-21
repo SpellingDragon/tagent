@@ -25,7 +25,7 @@ func inheritDeclaredBinding(binding, declared state.AgentBinding) state.AgentBin
 	if binding.Flow == nil {
 		binding.Flow = declared.Flow
 	}
-	if len(binding.Tools) == 0 {
+	if binding.Tools == nil {
 		binding.Tools = declared.Tools
 	}
 	binding.PromptSource = inheritPromptSource(binding.PromptSource, declared.PromptSource)

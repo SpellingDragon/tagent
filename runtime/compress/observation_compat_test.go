@@ -5,11 +5,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
 )
+
+type stubFactStore struct {
+	durable.FactStore
+}
 
 // TestCompressConsumerAppliesCanonicalEventBodyFacts checks Apply decodes canonical request and product bodies.
 func TestCompressConsumerAppliesCanonicalEventBodyFacts(t *testing.T) {
@@ -98,5 +103,72 @@ func TestCompressConsumerAppliesCanonicalEventBodyFacts(t *testing.T) {
 	}
 	if pending := consumer.Pending(addr); len(pending) != 0 {
 		t.Fatalf("pending requests = %d, want 0 after applying the canonical product body", len(pending))
+	}
+}
+
+// TestCompressModuleBuildSetsWindowedState verifies Module.Build marks consumer windowed from ModuleEnv and params.
+func TestCompressModuleBuildSetsWindowedState(t *testing.T) {
+	ctx := context.Background()
+	mod := NewModule(stubFactStore{})
+	emptyBundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+	if err != nil {
+		t.Fatalf("Build(empty): %v", err)
+	}
+	emptyConsumer := emptyBundle.Consumers[0].(*Consumer)
+	if emptyConsumer.windowed || emptyConsumer.defaultWindow != (FoldWindow{}) {
+		t.Fatalf("empty consumer = (windowed=%v, window=%+v), want (false, zero)", emptyConsumer.windowed, emptyConsumer.defaultWindow)
+	}
+
+	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot", ContextWindow: 8192}, map[string]any{
+		"compress_threshold": 0.75,
+		"keep_recent_tasks":  2,
+	})
+	if err != nil {
+		t.Fatalf("Build(windowed): %v", err)
+	}
+	consumer := bundle.Consumers[0].(*Consumer)
+	want := FoldWindow{ContextWindow: 8192, CompressThreshold: 0.75, KeepRecentTasks: 2}
+	if !consumer.windowed || consumer.defaultWindow != want {
+		t.Fatalf("windowed consumer = (windowed=%v, window=%+v), want (true, %+v)", consumer.windowed, consumer.defaultWindow, want)
+	}
+}
+
+// TestCompressApplyDoesNotCrossScopes verifies a product fact in one scope does not clear another scope's request.
+func TestCompressApplyDoesNotCrossScopes(t *testing.T) {
+	ctx := context.Background()
+	consumer := NewConsumer(nil)
+	scopeA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	scopeB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	req := event.CompressRequestFor(ProducerName, "subject-shared", "reason")
+	consumer.Record(scopeA, req, FoldWindow{ContextWindow: 1024})
+	consumer.Record(scopeB, req, FoldWindow{ContextWindow: 1024})
+
+	product := event.CompressProductFor(req.ID, ProducerName, "fold-a", []event.EventID{"evt-a"}, "summary-a")
+	productEvent := ProductEvent(scopeA, product, at)
+	productBody, err := memory.BodyFromEvent(productEvent, "tagent.event.v1")
+	if err != nil {
+		t.Fatalf("BodyFromEvent(product): %v", err)
+	}
+	encoded, err := productBody.Encode()
+	if err != nil {
+		t.Fatalf("Encode(product): %v", err)
+	}
+	if err := consumer.Apply(ctx, scopeA, plugin.CommittedFact{
+		ID:        productEvent.Key,
+		Timestamp: productEvent.Timestamp,
+		Type:      productEvent.Type,
+		BodyLen:   int64(len(encoded)),
+		Summary:   productEvent.Meta[event.MetaKeyEventSummary],
+		Meta:      productEvent.Meta,
+		Body:      encoded,
+	}); err != nil {
+		t.Fatalf("Apply(product): %v", err)
+	}
+	if got := consumer.Pending(scopeA); len(got) != 0 {
+		t.Fatalf("scopeA pending = %+v, want none", got)
+	}
+	if got := consumer.Pending(scopeB); len(got) != 1 || got[0].ID != req.ID {
+		t.Fatalf("scopeB pending = %+v, want [%s]", got, req.ID)
 	}
 }

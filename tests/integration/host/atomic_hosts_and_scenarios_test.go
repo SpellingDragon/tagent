@@ -263,6 +263,9 @@ func TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen(t *testing.T) {
 	}
 
 	scenariosPath := filepath.Join(repo, "golden", "runtime", "scenarios.json")
+	if os.Getenv(acceptance.ContractEnvVar) != "" {
+		scenariosPath = acceptance.ContractPath()
+	}
 	if _, err := acceptance.LoadScenarioContract(scenariosPath); err != nil {
 		t.Errorf("acceptance.LoadScenarioContract(%s) failed: %v", scenariosPath, err)
 	}
@@ -284,6 +287,14 @@ func TestWeChatConfigRefusesLegacyDualTrackApprovalKeys(t *testing.T) {
 		{
 			name: "max_tool_iterations",
 			body: "entry: user\nprovider: local\nmodel: m\nproviders:\n  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\nagents:\n  user:\n    max_tool_iterations: 5\n",
+		},
+		{
+			name: "compress_threshold",
+			body: "entry: user\nprovider: local\nmodel: m\nproviders:\n  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\nagents:\n  user:\n    context_window: 4096\n    compress_threshold: 0.75\n",
+		},
+		{
+			name: "keep_recent_tasks",
+			body: "entry: user\nprovider: local\nmodel: m\nproviders:\n  local: { provider: openai, api_endpoint: \"http://127.0.0.1:1/v1\", api_key_env: TAGENT_TEST_API_KEY }\nagents:\n  user:\n    context_window: 4096\n    keep_recent_tasks: 2\n",
 		},
 	} {
 		path := filepath.Join(t.TempDir(), tc.name+".yaml")

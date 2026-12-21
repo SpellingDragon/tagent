@@ -56,23 +56,23 @@ FIXTURE_AGENT_KEYS = """package config
 
 var agentKeys = []string{
 	"id", "provider", "model", "system_prompt", "tools", "plugins", "memory",
-	"max_tokens", "context_window", "keep_recent_tasks",
+	"max_tokens", "context_window", "max_calls_per_response",
 }
 """
 
 FIXTURE_AGENT_SPEC = """package config
 
 type AgentSpec struct {
-	ID              string
-	Provider        string
-	Model           string
-	SystemPrompt    PromptSpec
-	Tools           []ToolRef
-	Plugins         []PluginMount
-	Memory          MemorySpec
-	MaxTokens       int
-	ContextWindow   int
-	KeepRecentTasks int
+	ID                  string
+	Provider            string
+	Model               string
+	SystemPrompt        PromptSpec
+	Tools               []ToolRef
+	Plugins             []PluginMount
+	Memory              MemorySpec
+	MaxTokens           int
+	ContextWindow       int
+	MaxCallsPerResponse int
 }
 """
 
@@ -260,7 +260,7 @@ def main():
                    "r2 go_files=1 symbols=3"])
 
     case("agentKeys entry missing from AgentSpec is rejected",
-         agent_keys=FIXTURE_AGENT_KEYS.replace('"keep_recent_tasks",', '"keep_recent_tasks", "orphan_key",'),
+         agent_keys=FIXTURE_AGENT_KEYS.replace('"max_calls_per_response",', '"max_calls_per_response", "orphan_key",'),
          expected_rc=1,
          contains=["absent from", "AgentSpec", "orphan_key"])
 
@@ -282,7 +282,7 @@ def main():
     # the declarations carry is never read as a feature section (positive), and a
     # sequence-shaped agents block reaches the same verdict as a mapping (negative).
     case("a declared key the copy had fallen behind on is not a feature section",
-         host="agents:\n  alpha:\n    model: fixture\n    keep_recent_tasks: 2\n",
+         host="agents:\n  alpha:\n    model: fixture\n    max_calls_per_response: 4\n",
          expected_rc=0, contains=["check_feature_boundary: ok"])
 
     case("list-style agents are scanned and a feature section is rejected",
@@ -291,7 +291,7 @@ def main():
          contains=["fancy_feature", "R1", "under agents.alpha"])
 
     case("list-style agents with declared keys only pass",
-         host="agents:\n  - id: alpha\n    model: fixture\n    keep_recent_tasks: 2\n",
+         host="agents:\n  - id: alpha\n    model: fixture\n    max_calls_per_response: 4\n",
          expected_rc=0, contains=["check_feature_boundary: ok"])
 
     case("list-style item with its marker alone on the line is scanned",

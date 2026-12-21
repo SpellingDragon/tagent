@@ -108,24 +108,14 @@ func WithWindow(window FoldWindow) Option {
 	}
 }
 
-// WithWindowResolver attaches a host lookup supplying the fold window for one agent identity.
-func WithWindowResolver(fn func(event.AgentID) (FoldWindow, bool)) Option {
-	return func(c *Consumer) {
-		if c != nil {
-			c.windowResolver = fn
-		}
-	}
-}
-
 // Consumer is the compression stateful consumer over one single-layer fact store.
 type Consumer struct {
-	mu             sync.Mutex
-	store          durable.FactStore
-	now            func() time.Time
-	defaultWindow  FoldWindow
-	windowed       bool
-	windowResolver func(event.AgentID) (FoldWindow, bool)
-	pending        map[event.Address][]pendingItem
+	mu            sync.Mutex
+	store         durable.FactStore
+	now           func() time.Time
+	defaultWindow FoldWindow
+	windowed      bool
+	pending       map[event.Address][]pendingItem
 }
 
 var _ plugin.StatefulConsumer = (*Consumer)(nil)
@@ -202,12 +192,20 @@ func (c *Consumer) Record(addr event.Address, request event.CompressRequest, win
 
 // Answer removes one answered request from the pending queue.
 func (c *Consumer) Answer(requestID event.EventID) bool {
+	return c.answerInScope(event.Address{}, requestID)
+}
+
+// answerInScope removes one answered request matching scope from the pending queue.
+func (c *Consumer) answerInScope(scope event.Address, requestID event.EventID) bool {
 	if c == nil || requestID == "" {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for addr, filed := range c.pending {
+		if !scopeMatchesAddress(scope, addr) {
+			continue
+		}
 		for at, item := range filed {
 			if item.request.ID != requestID {
 				continue
@@ -301,12 +299,16 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 		if addr.SessionID == "" {
 			return nil
 		}
+		at := evt.Timestamp
+		if at.IsZero() {
+			at = record.Timestamp
+		}
 		request := event.CompressRequest{
 			ID:       evt.Key,
 			Producer: evt.Meta[MetaKeyProducer],
 			Subject:  evt.Meta[MetaKeySubject],
 			Reason:   evt.Meta[event.MetaKeyEventSummary],
-			At:       evt.Timestamp,
+			At:       at,
 		}
 		c.Record(addr, request, c.Window())
 		return nil
@@ -315,7 +317,13 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 		if !ok {
 			return fmt.Errorf("%w: fact %q carries no decodable compress product", ErrCorruptRecord, record.ID)
 		}
-		c.NoteProduct(product)
+		targetScope := scope
+		if !targetScope.IsComplete() {
+			if addr := addressOf(evt); addr.IsComplete() {
+				targetScope = addr
+			}
+		}
+		c.answerInScope(targetScope, product.Answers.Request)
 		return nil
 	default:
 		return nil

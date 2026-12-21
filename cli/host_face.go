@@ -28,8 +28,8 @@ type HostBridge interface {
 	// AdmitInbound converts one inbound host message into an explicit-address
 	// delivery at addr and returns the invocation that owns the admitted input.
 	//
-	// The address is required: the message is admitted to the mailbox of the named
-	// session, and no default or most-recent session is substituted for it.
+	// The address is required: the message is admitted to the named session, and
+	// no default or most-recent session is substituted for it.
 	AdmitInbound(ctx context.Context, addr event.Address, message model.Message) (event.InvocationID, error)
 
 	// ConsumeReceipt consumes the outcome a host reports for one outbound delivery

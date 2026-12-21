@@ -3,7 +3,8 @@
 # ============================================================================
 # 说明:本文件保留为可装载的最小参数基线(挂载 governance 治理闸),
 #   TAGENT_CONFIG=tagent.rl.yaml ./run.sh 可直接读它启动;按需采集轨迹时在 plugins:
-#   中追加 `- name: rl` 即可经三挂点标准模块启用(不再需要特权采集通道)。
+#   中追加 `- name: rl` 并按需配置 `with: { output_dir: ... }`,经三挂点标准模块
+#   向单流追加 JSONL 写入观测记录(不切分世代目录)。
 #
 # 解码纪律:与 tagent.yaml 走同一个 api/config strict 解码(未知键与缺失提示词文件拒启动)。
 #
@@ -49,7 +50,6 @@ agents:
       - recall_query
       - recall_get
       - recall_recent
-      - recall_trace
 
   action:
     system_prompt:
@@ -74,7 +74,9 @@ app:
     workspace_dir: ".tagent-workspace"
     # approvers: ["wxid_owner"]
 
-# 说明:本基线仅声明最小字段。memory/context_window/compress_threshold/temperature/
-#   thinking_enabled/reasoning_effort/max_tokens/max_calls_per_response 以及
-#   plugins(approval/compress/delivery/meditation/rl/telemetry)均已在 api/config 与
-#   assembly 中接线,按需在对应 agent 或顶层声明即可启用。
+# 说明:本基线仅声明最小字段。Agent 级参数(memory/context_window/temperature/
+#   thinking_enabled/reasoning_effort/max_tokens/max_calls_per_response)与
+#   插件挂载(plugins: approval/compress/delivery/meditation/rl/telemetry)均已在
+#   api/config 与 assembly 中接线;压缩参数(compress_threshold/keep_recent_tasks)
+#   统一归入 compress 插件 with 参数(非 Agent 顶层字段),rl 插件仅经 with.output_dir
+#   写入单流追加 JSONL。

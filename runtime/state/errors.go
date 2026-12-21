@@ -10,7 +10,18 @@
 package state
 
 import (
+	"errors"
 	"fmt"
+)
+
+var (
+	// ErrIncompleteAddress reports an address that does not name both an agent
+	// and a session, so no site and no target can hang on it.
+	ErrIncompleteAddress = errors.New("state: address does not name both an agent and a session")
+	// ErrInstanceMissing reports a site operation that carries no instance
+	// identity, so the instance that owns the site cannot be told apart from
+	// another one.
+	ErrInstanceMissing = errors.New("state: operation carries no instance identity")
 )
 
 // Cause is one link of a failure's cause chain: the source file the failure

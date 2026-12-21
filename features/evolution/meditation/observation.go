@@ -2,13 +2,14 @@ package meditation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"sort"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
 // LineageReflection is the trigger-source stamp a reflection input carries: the
@@ -34,34 +35,16 @@ var ErrObservedFaceUnwired = errors.New("evolution: the observed fact-chain read
 // default.
 var ErrWatermarkSourceUnwired = errors.New("evolution: the execution watermark source is not wired")
 
-// ObservedFacts is the read-only fact-chain face the reflection judgment runs on:
-// the conditional retrieval the authorization-scoped query answers through, beside
-// the committed-fact read that hydrates one reference into the fact it names.
-//
-// A query answers references only, which carry no trigger source, so the judgment
-// hydrates the newest references one by one and stops at its first hit. Both
-// calls are reads: a pass never writes the chain it observes.
-// A query answers references only and hydrates each through its committed fact read.
-type ObservedFacts interface {
-	// QueryEvents returns the references matching opts.
-	QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error)
-	// CommittedFact returns the committed fact the identity names; an identity
-	// with no committed fact behind it is an error, never an empty fact.
-	CommittedFact(ctx context.Context, id event.EventID) (event.Event, error)
-}
+// ObservedFacts is the scoped read-only fact face the reflection judgment runs on.
+type ObservedFacts = plugin.ScopedFactReader
 
-// PartitionActivity is one observed partition's tally in a pass: how much of the
-// reference page belongs to it and how the hydrated sample splits by lineage.
+// PartitionActivity is one observed agent namespace's tally in a pass.
 type PartitionActivity struct {
-	// Name is the namespace name the partition was resolved from.
+	// Name is the exact authorized agent namespace name.
 	Name string
-	// Partition is the storage partition the name resolves to.
-	Partition int
-	// References counts this partition's entries on the reference page, which
-	// the read face answers without any hydration.
+	// References counts this namespace's entries in the scanned window.
 	References int
-	// External counts hydrated facts the freshness policy reads as new
-	// material: the freshness evidence.
+	// External counts hydrated facts the freshness policy reads as new material.
 	External int
 	// SelfManaged counts hydrated facts the freshness policy reads as
 	// self-managed, unknown attribution included.
@@ -182,37 +165,17 @@ type ObservationScanRequest struct {
 	FactLimit int
 }
 
-// windowStart encodes a watermark onto the inclusive millisecond lower bound of
-// the read face; observe filters timestamps strictly after Watermark.
-func windowStart(since time.Time) int64 {
-	if since.IsZero() {
-		return 0
-	}
-	return since.UnixMilli()
+type scopedRecord struct {
+	agent event.AgentID
+	addr  event.Address
+	fact  plugin.CommittedFact
 }
 
-// partitionOf reads the partition a hydrated fact was filed under, falling back
-// to the partition its reference named when the fact carries no readable one.
-func partitionOf(fact event.Event, fallback int) int {
-	if raw, held := fact.Meta[event.MetaKeyPartitionID]; held {
-		if parsed, err := strconv.Atoi(raw); err == nil {
-			return parsed
-		}
-	}
-	return fallback
-}
-
-// observe runs one pass over the observed face: the authorization-scoped query
-// answers the reference page, the tally splits that page by partition, and the
-// hydration walk reads the newest references until the first fact the freshness
-// policy reads as new material, so the judgment costs one page read and at most
-// one page of hydrations.
-//
-// A read failure is returned by name and never reinterpreted as an empty face or
-// as a fresh one: the gate that consumes this pass stays closed and there is no
-// second criterion to fall back to. A reference that cannot be hydrated is counted
-// and skipped, and never counted as freshness.
-func observe(ctx context.Context, scope ReflectionScope, facts ObservedFacts, req ObservationScanRequest) (*ObservationScan, error) {
+// observe runs one pass over the authorized agent namespaces via ScopedFactReader:
+// it lists authorized sessions per namespace, excludes reflectionAddr, scans
+// incremental facts strictly newer than watermark, drops checkpoint and silent
+// records, prioritizes negative feedback, and stops at the newest novel fact.
+func observe(ctx context.Context, scope ReflectionScope, reflectionAddr event.Address, facts ObservedFacts, req ObservationScanRequest) (*ObservationScan, error) {
 	if facts == nil {
 		return nil, ErrObservedFaceUnwired
 	}
@@ -225,49 +188,97 @@ func observe(ctx context.Context, scope ReflectionScope, facts ObservedFacts, re
 		factLimit = DefaultDigestFactLimit
 	}
 	scan := &ObservationScan{Watermark: req.Since, Partitions: make([]PartitionActivity, 0, len(scope.Names))}
-	for i, name := range scope.Names {
-		scan.Partitions = append(scan.Partitions, PartitionActivity{Name: name, Partition: scope.Partitions[i]})
+	for _, name := range scope.Names {
+		scan.Partitions = append(scan.Partitions, PartitionActivity{Name: string(name)})
 	}
-	refs, err := facts.QueryEvents(ctx, memory.QueryOptions{
-		PartitionIDs: append([]int(nil), scope.Partitions...),
-		StartTime:    windowStart(req.Since),
-		OrderBy:      memory.QueryOrderByDesc,
-		Limit:        pageLimit,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("evolution: query the observed face: %w", err)
-	}
-	scan.Counts.ReferenceTotal = len(refs)
-	for _, ref := range refs {
-		for i := range scan.Partitions {
-			if scan.Partitions[i].Partition == ref.PartitionID {
-				scan.Partitions[i].References++
-				break
+	var collected []scopedRecord
+	seenSessions := make(map[event.Address]bool)
+	for _, agentID := range scope.Names {
+		sessions, err := facts.ListSessions(ctx, agentID)
+		if err != nil {
+			return nil, fmt.Errorf("evolution: list sessions for %q: %w", agentID, err)
+		}
+		sort.SliceStable(sessions, func(i, j int) bool {
+			return sessions[i].SessionID < sessions[j].SessionID
+		})
+		for _, addr := range sessions {
+			if !addr.IsComplete() || addr.AgentID != agentID {
+				scan.Counts.Foreign++
+				continue
+			}
+			if !reflectionAddr.IsZero() && addr == reflectionAddr {
+				continue
+			}
+			if seenSessions[addr] {
+				continue
+			}
+			seenSessions[addr] = true
+			records, err := facts.Scan(ctx, addr, plugin.FactFilter{
+				Since: req.Since,
+				Limit: pageLimit,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("evolution: scan observed session %s/%s: %w", addr.AgentID, addr.SessionID, err)
+			}
+			for _, rec := range records {
+				if !scan.Watermark.IsZero() && !rec.Timestamp.After(scan.Watermark) {
+					continue
+				}
+				if rec.Meta[event.MetaKeyDeliverySilent] == "1" {
+					continue
+				}
+				collected = append(collected, scopedRecord{agent: agentID, addr: addr, fact: rec})
 			}
 		}
 	}
-	hydrated := make(map[event.EventID]event.Event, len(refs))
-	unreadable := make(map[event.EventID]bool)
-	hydrate := func(ref memory.EventReference) (event.Event, bool) {
-		if fact, ok := hydrated[ref.Key]; ok {
-			return fact, true
+	sort.SliceStable(collected, func(i, j int) bool {
+		if !collected[i].fact.Timestamp.Equal(collected[j].fact.Timestamp) {
+			return collected[i].fact.Timestamp.After(collected[j].fact.Timestamp)
 		}
-		if unreadable[ref.Key] {
-			return event.Event{}, false
+		if collected[i].fact.Seq != collected[j].fact.Seq {
+			return collected[i].fact.Seq > collected[j].fact.Seq
 		}
-		fact, err := facts.CommittedFact(ctx, ref.Key)
-		if err != nil {
-			unreadable[ref.Key] = true
-			return event.Event{}, false
-		}
-		hydrated[ref.Key] = fact
-		return fact, true
+		return collected[i].fact.ID > collected[j].fact.ID
+	})
+	if len(collected) > pageLimit {
+		collected = collected[:pageLimit]
 	}
-	for _, ref := range refs {
-		if ref.Type != event.TypeFeedback {
+	scan.Counts.ReferenceTotal = len(collected)
+	for _, entry := range collected {
+		if at, onFace := namespaceIndexOf(scan, entry.agent); onFace {
+			scan.Partitions[at].References++
+		}
+	}
+	hydrated := make(map[event.EventID]event.Event, len(collected))
+	bodies := make(map[event.EventID]string, len(collected))
+	unreadable := make(map[event.EventID]bool)
+	hydrate := func(entry scopedRecord) (event.Event, string, bool) {
+		key := entry.fact.ID
+		if fact, ok := hydrated[key]; ok {
+			return fact, bodies[key], true
+		}
+		if unreadable[key] {
+			return event.Event{}, "", false
+		}
+		rec := entry.fact
+		if len(rec.Body) == 0 && rec.BodyLen > 0 {
+			loaded, found, err := facts.Get(ctx, entry.addr, rec.ID)
+			if err != nil || !found {
+				unreadable[key] = true
+				return event.Event{}, "", false
+			}
+			rec = loaded
+		}
+		evt, body := decodeCommittedEvent(rec)
+		hydrated[key] = evt
+		bodies[key] = body
+		return evt, body, true
+	}
+	for _, entry := range collected {
+		if entry.fact.Type != event.TypeFeedback {
 			continue
 		}
-		fact, ok := hydrate(ref)
+		fact, body, ok := hydrate(entry)
 		if !ok {
 			continue
 		}
@@ -277,43 +288,41 @@ func observe(ctx context.Context, scope ReflectionScope, facts ObservedFacts, re
 		if !negativeFeedback(fact) {
 			continue
 		}
-		partition := partitionOf(fact, ref.PartitionID)
-		at, onFace := partitionIndexOf(scan, partition)
+		at, onFace := namespaceIndexOf(scan, entry.agent)
 		if !onFace {
 			continue
 		}
-		scan.negatives = append(scan.negatives, scannedFact(ref, fact, scan.Partitions[at].Name))
+		scan.negatives = append(scan.negatives, scannedFact(entry.fact, fact, body, scan.Partitions[at].Name))
 		if len(scan.negatives) >= DefaultDigestFactLimit {
 			break
 		}
 	}
-	for _, ref := range refs {
+	for _, entry := range collected {
 		if len(scan.Facts) >= factLimit {
 			break
 		}
-		fact, ok := hydrate(ref)
+		fact, body, ok := hydrate(entry)
 		if !ok {
-			if !unreadable[ref.Key] {
+			if !unreadable[entry.fact.ID] {
 				continue
 			}
-			delete(unreadable, ref.Key)
+			delete(unreadable, entry.fact.ID)
 			scan.Counts.Unreadable++
 			continue
 		}
 		if !scan.Watermark.IsZero() && !fact.Timestamp.After(scan.Watermark) {
 			continue
 		}
-		partition := partitionOf(fact, ref.PartitionID)
-		at, onFace := partitionIndexOf(scan, partition)
+		at, onFace := namespaceIndexOf(scan, entry.agent)
 		if !onFace {
 			scan.Counts.Foreign++
 			continue
 		}
 		stamp := fact.Meta[event.MetaKeyTriggerSource]
 		novel := NoveltyPolicy{}.Novel(fact)
-		entry := scannedFact(ref, fact, scan.Partitions[at].Name)
+		scanned := scannedFact(entry.fact, fact, body, scan.Partitions[at].Name)
 		scan.Counts.HydratedTotal++
-		scan.Facts = append(scan.Facts, entry)
+		scan.Facts = append(scan.Facts, scanned)
 		if !novel {
 			scan.Partitions[at].SelfManaged++
 			if stamp == "" {
@@ -322,7 +331,7 @@ func observe(ctx context.Context, scope ReflectionScope, facts ObservedFacts, re
 			continue
 		}
 		scan.Partitions[at].External++
-		recent := entry
+		recent := scanned
 		scan.Verdict.Recent = &recent
 		scan.Verdict.Novelty = true
 		break
@@ -330,18 +339,52 @@ func observe(ctx context.Context, scope ReflectionScope, facts ObservedFacts, re
 	return scan, nil
 }
 
+// decodeCommittedEvent converts one committed fact into an event and its display body.
+func decodeCommittedEvent(rec plugin.CommittedFact) (event.Event, string) {
+	evt := event.Event{
+		Key:       rec.ID,
+		Type:      rec.Type,
+		Timestamp: rec.Timestamp,
+		Meta:      rec.Meta,
+	}
+	if len(rec.Body) == 0 {
+		return evt, ""
+	}
+	var decoded event.Event
+	if err := json.Unmarshal(rec.Body, &decoded); err == nil && (decoded.Type != "" || decoded.Key != "" || decoded.Message.Content != "" || decoded.Message.Role != "") {
+		if decoded.Key == "" {
+			decoded.Key = rec.ID
+		}
+		if decoded.Type == "" {
+			decoded.Type = rec.Type
+		}
+		if decoded.Timestamp.IsZero() {
+			decoded.Timestamp = rec.Timestamp
+		}
+		if len(decoded.Meta) == 0 {
+			decoded.Meta = rec.Meta
+		}
+		return decoded, decoded.Message.Content
+	}
+	return evt, string(rec.Body)
+}
+
 // scannedFact renders one hydrated fact into the pass's bounded evidence.
-func scannedFact(ref memory.EventReference, fact event.Event, partition string) ScannedFact {
+func scannedFact(rec plugin.CommittedFact, fact event.Event, body string, namespace string) ScannedFact {
 	stamp := fact.Meta[event.MetaKeyTriggerSource]
+	summary := fact.Meta[event.MetaKeyEventSummary]
+	if summary == "" {
+		summary = rec.Summary
+	}
 	return ScannedFact{
-		Identity: FactIdentity{Key: ref.Key, Partition: partition},
+		Identity: FactIdentity{Key: rec.ID, Partition: namespace},
 		Content: FactContent{
 			Type:      fact.Type,
-			Summary:   fact.Meta[event.MetaKeyEventSummary],
+			Summary:   summary,
 			Timestamp: fact.Timestamp,
 		},
 		Attribution: FactAttribution{Lineage: stamp, SelfManaged: SelfManagedLineage(stamp)},
-		body:        truncateBody(fact.Message.Content),
+		body:        truncateBody(body),
 		request:     fact.Meta[MetaKeyActivationRequest] != "",
 		negative:    negativeFeedback(fact),
 	}
@@ -388,10 +431,11 @@ func negativeFeedback(fact event.Event) bool {
 	return false
 }
 
-// partitionIndexOf locates a tally line by storage partition.
-func partitionIndexOf(scan *ObservationScan, partition int) (int, bool) {
+// namespaceIndexOf locates a tally line by exact agent namespace.
+func namespaceIndexOf(scan *ObservationScan, agent event.AgentID) (int, bool) {
+	target := string(agent)
 	for i := range scan.Partitions {
-		if scan.Partitions[i].Partition == partition {
+		if scan.Partitions[i].Name == target {
 			return i, true
 		}
 	}

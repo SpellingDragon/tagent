@@ -5,12 +5,10 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/agent"
 )
 
-// ExampleHandoffEnvelope renders one cross-agent handoff in structured form: the
-// envelope names the task, the acceptance constraints, the grants, the pending
-// decisions and the refs, validates itself and renders the external-context block a
-// delegated turn reads in front of its natural-language request. The remote channel
-// carries the same record as one data part, so a data part read back names the same
-// fields and is held to the same validation.
+// ExampleHandoffEnvelope renders one cross-agent handoff in structured form:
+// the envelope names the intent, acceptance constraints, grants, pending
+// decisions and fact refs, validates itself, renders ExternalContext for local
+// handoffs, and round-trips through DataPart and FromDataPart for remote calls.
 func ExampleHandoffEnvelope() {
 	envelope := agent.HandoffEnvelope{
 		Intent:           "review the change",

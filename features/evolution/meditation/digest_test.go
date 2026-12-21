@@ -75,7 +75,7 @@ func digestScan(facts int) *ObservationScan {
 	}
 	for i := 0; i < 10; i++ {
 		scan.Partitions = append(scan.Partitions, PartitionActivity{
-			Name: fmt.Sprintf("p%d", i), Partition: i, References: i, External: i, SelfManaged: 1,
+			Name: fmt.Sprintf("p%d", i), References: i, External: i, SelfManaged: 1,
 		})
 	}
 	for i := 0; i < facts; i++ {

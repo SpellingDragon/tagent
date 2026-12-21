@@ -46,7 +46,6 @@ var hostToolIDs = append(append([]string{
 	recall.QueryToolName,
 	recall.GetToolName,
 	recall.RecentToolName,
-	recall.TraceToolName,
 	knowledge.SkillSearchToolName,
 	knowledge.SkillLoadToolName,
 	spec.ToolName,

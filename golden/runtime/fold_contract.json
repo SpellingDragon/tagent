@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "adr": "docs/adr/0006-three-hooks-is-the-core-iteration-principle.md",
-  "user_ruling": "restart-recovery-optimization r31/r33/r36；hot-update-and-purity-closure 13 域 r49（有界＋收敛，替换严格 fold²==fold）",
-  "reason": "这条契约记录段龄规则本身：年龄阶梯（诊断读）、世代递推的带归属、带与动作的映射、产物形状、体积阈值因子；golden 向量 golden/runtime/fold_plan_golden.json 由 memory/replay 的 TestFoldPlanGolden 逐字段比对，四条 mutation 证明改规则会被抓到。",
+  "adr": "docs/adr/0010-minimal-open-kernel.md",
+  "user_ruling": "restart-recovery-optimization r31/r33/r36；hot-update-and-purity-closure 13 域 r49（有界＋收敛，替换严格 fold²==fold）；ADR-0010 05.6（compress_threshold 与 keep_recent_tasks 收口至 compress 插件 with 参数，默认规则不变）",
+  "reason": "这条契约记录段龄规则本身：年龄阶梯（诊断读）、世代递推的带归属、带与动作的映射、产物形状、体积阈值因子（由 compress 插件 with 参数配置，未配置时取以下默认值）；golden 向量 golden/runtime/fold_plan_golden.json 由 memory/replay 的 TestFoldPlanGolden 逐字段比对，四条 mutation 证明改规则会被抓到。",
   "golden_test": "memory/replay/age_plan_test.go#TestFoldPlanGolden",
   "golden_vector": "golden/runtime/fold_plan_golden.json",
   "mutations": [

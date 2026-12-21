@@ -3,96 +3,78 @@ package agentexample
 import (
 	"context"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// delegationLedger is the canonical task face of the delegation ledger: it admits one
-// delegated call, advances it beside the notifications that transition owes, reports the
-// obligations still open and delivers them.
-type delegationLedger struct {
-	status map[event.TaskID]task.Status
-	owed   map[event.TaskID][]task.Envelope
-}
-
-func newDelegationLedger() *delegationLedger {
-	return &delegationLedger{
-		status: map[event.TaskID]task.Status{},
-		owed:   map[event.TaskID][]task.Envelope{},
-	}
-}
-
-// Admit admits one delegated call as a task and reports the receipt of that admission.
-func (l *delegationLedger) Admit(_ context.Context, spec task.Spec) (task.AdmissionReceipt, error) {
-	id := event.TaskID("task-" + spec.CallID)
-	l.status[id] = task.StatusAccepted
-	return task.AdmissionReceipt{
-		CallID:   spec.CallID,
-		TaskID:   id,
-		Accepted: true,
-		Kind:     task.AdmissionFresh,
-	}, nil
-}
-
-// Advance moves one task to the next status and books the notifications it still owes.
-func (l *delegationLedger) Advance(_ context.Context, taskID event.TaskID, to task.Status, _ task.MutationID, outbox []task.Envelope) (task.CommitResult, error) {
-	if _, ok := l.status[taskID]; !ok {
-		return task.CommitNotCommitted, task.ErrTaskNotFound
-	}
-	l.status[taskID] = to
-	l.owed[taskID] = append(l.owed[taskID], outbox...)
-	return task.CommitCommitted, nil
-}
-
-// Obligations reports the obligations the task still owes, each beside the wait it is in.
-func (l *delegationLedger) Obligations(_ context.Context, taskID event.TaskID) (task.Obligations, error) {
-	open := make([]task.Obligation, 0, len(l.owed[taskID]))
-	for _, envelope := range l.owed[taskID] {
-		open = append(open, task.Obligation{
-			Kind:   task.ObligationAwaitingDelivery,
-			TaskID: taskID,
-			Notice: envelope.Notice,
-		})
-	}
-	return task.Obligations{Count: len(open), Open: open}, nil
-}
-
-// Flush delivers the notifications of one task; only an acceptance clears one.
-func (l *delegationLedger) Flush(_ context.Context, taskID event.TaskID) error {
-	delete(l.owed, taskID)
-	return nil
-}
-
-var _ agent.DelegationTasks = newDelegationLedger()
-
-// ExampleDelegationTasks admits one delegated call, settles it beside its notification
-// and reports that the obligation cleared only once it was delivered.
+// ExampleDelegationTasks drives the single-ledger DelegationTasks contract
+// through Admit, UnsettledTasks, Settle, PendingReflow and Consume on the
+// originating session's fact store.
 func ExampleDelegationTasks() {
 	ctx := context.Background()
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
+	committer := func(ctx context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		sessionScope := durable.Session(scope)
+		committed, err := store.AppendCommitted(ctx, sessionScope, durable.FactRecord{
+			Header: durable.FactHeader{
+				ID:      id,
+				Scope:   sessionScope,
+				Type:    factType,
+				BodyLen: int64(len(body)),
+			},
+			Body: body,
+		})
+		if err != nil {
+			return plugin.CommittedFact{}, err
+		}
+		header := committed[0].Header
+		return plugin.CommittedFact{
+			ID:            header.ID,
+			Seq:           header.Seq,
+			Timestamp:     header.Timestamp,
+			Type:          header.Type,
+			PayloadSHA256: header.PayloadSHA256,
+			BodyLen:       header.BodyLen,
+			Body:          body,
+		}, nil
+	}
+
+	var tasks agent.DelegationTasks = agent.NewLedgerTasks(
+		task.NewMemoryRegistry(),
+		task.NewMemoryAdmission(),
+		committer,
+	)
+	source := event.Address{AgentID: "assistant", SessionID: "session-1"}
 	target := event.Address{AgentID: "worker", SessionID: "session-2"}
-	ledger := newDelegationLedger()
-	receipt, err := ledger.Admit(ctx, task.Spec{
+	receipt, err := tasks.Admit(ctx, task.Spec{
 		CallID:       "call-1",
 		DedupKey:     "instance-1/inv-1/decision-1/call-1",
 		InvocationID: "inv-1",
+		Source:       source,
 		Target:       target,
 	})
 	if err != nil {
 		return
 	}
-	notice := task.Notice{TaskID: receipt.TaskID, Round: 1, Kind: task.NoticeSettled}
-	if _, err := ledger.Advance(ctx, receipt.TaskID, task.StatusSettled, "mutation-1", []task.Envelope{
-		{Notice: notice, Target: target},
-	}); err != nil {
+	unsettled := tasks.UnsettledTasks(source)
+	if len(unsettled) != 1 {
 		return
 	}
-	owed, err := ledger.Obligations(ctx, receipt.TaskID)
-	if err != nil {
+	if err := tasks.Settle(ctx, source, receipt.TaskID, task.StatusSettled, "done", "event-result-1"); err != nil {
 		return
 	}
-	if err := ledger.Flush(ctx, receipt.TaskID); err != nil {
+	pending := tasks.PendingReflow(source)
+	if len(pending) != 1 {
 		return
 	}
-	_ = owed.Count
+	if err := tasks.Consume(ctx, source, receipt.TaskID, "event-consumed-1"); err != nil {
+		return
+	}
+	if len(tasks.PendingReflow(source)) != 0 {
+		return
+	}
 }

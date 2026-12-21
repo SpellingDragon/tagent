@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ import (
 // testEmbedder counts Embed calls per text and answers deterministic vectors.
 type testEmbedder struct {
 	mu            sync.Mutex
-	searcher      **StoreSearcher
+	index         **StoreIndex
 	lockViolation bool
 	calls         map[string]int
 	vectors       map[string][]float32
@@ -65,13 +64,13 @@ func (e *testEmbedder) sawLockViolation() bool {
 }
 
 func (e *testEmbedder) Embed(_ context.Context, text string) ([]float32, error) {
-	if e.searcher != nil && *e.searcher != nil {
-		if !(*e.searcher).mu.TryLock() {
+	if e.index != nil && *e.index != nil {
+		if !(*e.index).mu.TryLock() {
 			e.mu.Lock()
 			e.lockViolation = true
 			e.mu.Unlock()
 		} else {
-			(*e.searcher).mu.Unlock()
+			(*e.index).mu.Unlock()
 		}
 	}
 	e.mu.Lock()
@@ -86,8 +85,6 @@ func (e *testEmbedder) Embed(_ context.Context, text string) ([]float32, error) 
 	return []float32{1, float32(len([]rune(text))%13) * 0.01}, nil
 }
 
-// anchorEventRecord builds one EventBody fact record filed under a session
-// scope.
 func anchorEventRecord(t *testing.T, scope durable.Scope, key event.EventID, typ string, at time.Time, summary, content string) durable.FactRecord {
 	t.Helper()
 	addr, session := scope.Address()
@@ -123,68 +120,31 @@ func anchorEventRecord(t *testing.T, scope durable.Scope, key event.EventID, typ
 	}
 }
 
-// anchorFoldTurnRecords lays four closed turns out under one session scope:
-// every turn carries an input, process detail and an output closing it.
-func anchorFoldTurnRecords(t *testing.T, scope durable.Scope, base time.Time) []durable.FactRecord {
+func mustAppend(t *testing.T, store *ledger.MemoryFactStore, scope durable.Scope, records ...durable.FactRecord) {
 	t.Helper()
-	var records []durable.FactRecord
-	for turn := 0; turn < 4; turn++ {
-		start := base.Add(time.Duration(turn*10) * time.Minute)
-		prefix := fmt.Sprintf("fold-%d", turn)
-		records = append(records,
-			anchorEventRecord(t, scope, event.EventID(prefix+"-in"), event.TypeExternalInput, start, "input "+prefix, strings.Repeat("输入 material ", 20)),
-			anchorEventRecord(t, scope, event.EventID(prefix+"-plan"), event.TypeThinkingPlan, start.Add(time.Minute), "plan "+prefix, strings.Repeat("思考 detail ", 20)),
-			anchorEventRecord(t, scope, event.EventID(prefix+"-cmd"), event.TypeActionCommand, start.Add(2*time.Minute), "call "+prefix, strings.Repeat("工具 output ", 20)),
-			anchorEventRecord(t, scope, event.EventID(prefix+"-out"), event.TypeAgentOutput, start.Add(3*time.Minute), "output "+prefix, strings.Repeat("回答 answer ", 20)),
-		)
+	if _, err := store.AppendCommitted(context.Background(), scope, records...); err != nil {
+		t.Fatalf("AppendCommitted(%s): %v", scope, err)
 	}
-	return records
 }
 
-// storeFingerprint renders every committed record of the given scopes into one
-// comparable text so a read-only path can be checked for zero writes.
-func storeFingerprint(t *testing.T, store *ledger.MemoryFactStore, scopes []durable.Scope) string {
-	t.Helper()
-	ordered := append([]durable.Scope(nil), scopes...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].String() < ordered[j].String() })
-	var out strings.Builder
-	for _, scope := range ordered {
-		records, err := store.Scan(context.Background(), durable.ScanQuery{Scope: scope})
-		if err != nil {
-			t.Fatalf("fingerprint scan of %s: %v", scope, err)
-		}
-		for _, record := range records {
-			fmt.Fprintf(&out, "%s|%s|%d|%s|%d|%s\n",
-				scope.String(), record.Header.ID, record.Header.Seq,
-				record.Header.PayloadSHA256, record.Header.BodyLen, string(record.Body))
-		}
-	}
-	return out.String()
-}
-
-// countingFactReader wraps a read face and counts scans, body deliveries and
-// point reads while supporting a withdrawal view over the same records.
+// countingFactReader wraps a FactScanReader and records scan, point-read, and
+// body-delivery counts while supporting record withdrawal.
 type countingFactReader struct {
-	inner      durable.FactReader
-	lister     ledger.ScopeLister
+	inner      FactScanReader
 	mu         sync.Mutex
 	scans      int
 	scanScopes map[string]int
 	gets       int
-	readSlices int
+	getScopes  map[durable.Scope]int
 	bodyCounts map[event.EventID]int
 	withheld   map[event.EventID]bool
 }
 
-func newCountingFactReader(store *ledger.MemoryFactStore) *countingFactReader {
-	return newCountingFactReaderOf(store, store)
-}
-
-func newCountingFactReaderOf(inner durable.FactReader, lister ledger.ScopeLister) *countingFactReader {
+func newCountingFactReader(store FactScanReader) *countingFactReader {
 	return &countingFactReader{
-		inner:      inner,
-		lister:     lister,
+		inner:      store,
 		scanScopes: map[string]int{},
+		getScopes:  map[durable.Scope]int{},
 		bodyCounts: map[event.EventID]int{},
 		withheld:   map[event.EventID]bool{},
 	}
@@ -194,6 +154,7 @@ func (r *countingFactReader) Get(ctx context.Context, scope durable.Scope, id ev
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.gets++
+	r.getScopes[scope]++
 	if r.withheld[id] {
 		return durable.FactRecord{}, false, nil
 	}
@@ -202,20 +163,6 @@ func (r *countingFactReader) Get(ctx context.Context, scope durable.Scope, id ev
 		r.bodyCounts[id]++
 	}
 	return record, held, err
-}
-
-func (r *countingFactReader) ReadSlice(ctx context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.readSlices++
-	if r.withheld[id] {
-		return nil, 0, false, nil
-	}
-	body, total, held, err := r.inner.ReadSlice(ctx, scope, id, offset, limit)
-	if err == nil && held && len(body) > 0 {
-		r.bodyCounts[id]++
-	}
-	return body, total, held, err
 }
 
 func (r *countingFactReader) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
@@ -241,10 +188,7 @@ func (r *countingFactReader) Scan(ctx context.Context, query durable.ScanQuery) 
 }
 
 func (r *countingFactReader) ListScopes(ctx context.Context) ([]durable.Scope, error) {
-	if r.lister == nil {
-		return nil, errors.New("no scope lister wired")
-	}
-	return r.lister.ListScopes(ctx)
+	return r.inner.ListScopes(ctx)
 }
 
 func (r *countingFactReader) withdraw(id event.EventID) {
@@ -253,14 +197,14 @@ func (r *countingFactReader) withdraw(id event.EventID) {
 	r.withheld[id] = true
 }
 
-func (r *countingFactReader) snapshot() (scans, gets, readSlices int, bodies map[event.EventID]int) {
+func (r *countingFactReader) snapshot() (scans, gets int, bodies map[event.EventID]int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	bodies = make(map[event.EventID]int, len(r.bodyCounts))
 	for key, count := range r.bodyCounts {
 		bodies[key] = count
 	}
-	return r.scans, r.gets, r.readSlices, bodies
+	return r.scans, r.gets, bodies
 }
 
 func (r *countingFactReader) scanCount() int {
@@ -269,10 +213,16 @@ func (r *countingFactReader) scanCount() int {
 	return r.scans
 }
 
-func (r *countingFactReader) scanCountOf(scope durable.Scope) int {
+func (r *countingFactReader) getCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.scanScopes[scope.String()]
+	return r.gets
+}
+
+func (r *countingFactReader) getCountOf(scope durable.Scope) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.getScopes[scope]
 }
 
 func (r *countingFactReader) bodyCount(id event.EventID) int {
@@ -281,14 +231,7 @@ func (r *countingFactReader) bodyCount(id event.EventID) int {
 	return r.bodyCounts[id]
 }
 
-// bareFactReader exposes only the read methods of a FactReader, hiding any
-// ScopeLister implementation of the wrapped store.
-type bareFactReader struct {
-	durable.FactReader
-}
-
-// scriptedFactReader is a readable record table whose bodies the test may
-// replace under one identity, modelling a changed body digest.
+// scriptedFactReader holds mutable records for one scope to model digest changes.
 type scriptedFactReader struct {
 	mu      sync.Mutex
 	scope   durable.Scope
@@ -357,59 +300,79 @@ func (r *scriptedFactReader) Get(_ context.Context, scope durable.Scope, id even
 	return durable.FactRecord{Header: record.Header, Body: append([]byte(nil), record.Body...)}, true, nil
 }
 
-func (r *scriptedFactReader) ReadSlice(_ context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if scope != r.scope {
-		return nil, 0, false, nil
-	}
-	record, held := r.records[id]
-	if !held {
-		return nil, 0, false, nil
-	}
-	total := int64(len(record.Body))
-	if offset >= total || limit == 0 {
-		return []byte{}, total, true, nil
-	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-	return append([]byte(nil), record.Body[offset:end]...), total, true, nil
+func (r *scriptedFactReader) ListScopes(_ context.Context) ([]durable.Scope, error) {
+	return []durable.Scope{r.scope}, nil
 }
 
-// cachedKeysOf reports the event identities the searcher's vector cache holds.
-func cachedKeysOf(searcher *StoreSearcher) []event.EventID {
-	entries := searcher.vectors.snapshot()
-	keys := make([]event.EventID, 0, len(entries))
-	for _, entry := range entries {
-		keys = append(keys, entry.key)
+type faultInjectingPointReader struct {
+	inner     FactPointReader
+	mu        sync.Mutex
+	calls     map[durable.Scope]int
+	idCalls   map[event.EventID]int
+	errs      map[event.EventID]error
+	overrides map[event.EventID]durable.FactRecord
+}
+
+func (f *faultInjectingPointReader) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	f.mu.Lock()
+	f.calls[scope]++
+	f.idCalls[id]++
+	err := f.errs[id]
+	override, hasOverride := f.overrides[id]
+	f.mu.Unlock()
+	if err != nil {
+		return durable.FactRecord{}, false, err
+	}
+	if hasOverride {
+		return override, true, nil
+	}
+	return f.inner.Get(ctx, scope, id)
+}
+
+func (c *boundedVectorCache) size() int {
+	return len(c.items)
+}
+
+func cachedVectorCount(index *StoreIndex) int {
+	index.mu.Lock()
+	defer index.mu.Unlock()
+	if index.vectors == nil {
+		return 0
+	}
+	return len(index.vectors.items)
+}
+
+func cachedKeysOf(index *StoreIndex) []event.EventID {
+	index.mu.Lock()
+	defer index.mu.Unlock()
+	if index.vectors == nil {
+		return nil
+	}
+	keys := make([]event.EventID, 0, len(index.vectors.items))
+	for elem := index.vectors.order.Front(); elem != nil; elem = elem.Next() {
+		keys = append(keys, elem.Value.(*vectorCacheEntry).key.id)
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 	return keys
 }
 
-// carriesKey reports whether the reference set holds one event key.
-func carriesKey(refs []ledger.OriginalRef, key event.EventID) bool {
-	for _, ref := range refs {
-		if ref.Key == key {
+func carriesHitKey(hits []IndexHit, key event.EventID) bool {
+	for _, hit := range hits {
+		if hit.EventID == key {
 			return true
 		}
 	}
 	return false
 }
 
-// keysOf names the event keys of one reference set, for a failure message.
-func keysOf(refs []ledger.OriginalRef) []event.EventID {
-	out := make([]event.EventID, 0, len(refs))
-	for _, ref := range refs {
-		out = append(out, ref.Key)
+func hitKeysOf(hits []IndexHit) []event.EventID {
+	out := make([]event.EventID, 0, len(hits))
+	for _, hit := range hits {
+		out = append(out, hit.EventID)
 	}
 	return out
 }
 
-// rankOf reports where one reference sits in a fused set, or the length of the
-// set when it is absent.
 func rankOf(refs []ledger.OriginalRef, ref ledger.OriginalRef) int {
 	for i, candidate := range refs {
 		if candidate == ref {
@@ -419,13 +382,185 @@ func rankOf(refs []ledger.OriginalRef, ref ledger.OriginalRef) int {
 	return len(refs)
 }
 
-// TestRetrievalTuningDerived pins the retrieval rules as the mechanism's own.
-//   - the constructor derives both leg bounds from DefaultLimit
-//   - the fusion runs under the canonical RRFRankConstant
-//   - the searcher carries no independent write of either bound
-//   - a page Limit above DefaultLimit extends both legs to the requested window
-//   - one hybrid Search scans each authorized scope exactly once
-func TestRetrievalTuningDerived(t *testing.T) {
+// TestHydrateAuthorizedHitsDropsUnauthorizedCorruptAndMissing verifies whitelist enforcement, deduplication, corrupt/missing filtering, and fatal errors.
+func TestHydrateAuthorizedHitsDropsUnauthorizedCorruptAndMissing(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	allowed := durable.Session(event.Address{AgentID: "agent-a", SessionID: "s1"})
+	denied := durable.Session(event.Address{AgentID: "agent-b", SessionID: "s2"})
+	base := time.UnixMilli(1000)
+
+	validRec := anchorEventRecord(t, allowed, "evt-ok", event.TypeAgentOutput, base, "ok", "authorized body")
+	corruptRec := anchorEventRecord(t, allowed, "evt-corrupt", event.TypeAgentOutput, base.Add(time.Millisecond), "bad", "corrupt body")
+	mismatchRec := anchorEventRecord(t, allowed, "evt-mismatch", event.TypeAgentOutput, base.Add(2*time.Millisecond), "mismatch", "mismatch body")
+	secretRec := anchorEventRecord(t, denied, "evt-secret", event.TypeAgentOutput, base.Add(3*time.Millisecond), "secret", "secret body")
+	mustAppend(t, store, allowed, validRec, corruptRec, mismatchRec)
+	mustAppend(t, store, denied, secretRec)
+
+	wrongHeader := validRec
+	wrongHeader.Header.Scope = denied
+	reader := &faultInjectingPointReader{
+		inner:   store,
+		calls:   map[durable.Scope]int{},
+		idCalls: map[event.EventID]int{},
+		errs: map[event.EventID]error{
+			"evt-corrupt": durable.ErrArchiveCorrupt,
+		},
+		overrides: map[event.EventID]durable.FactRecord{
+			"evt-mismatch": wrongHeader,
+		},
+	}
+
+	hits := []IndexHit{
+		{Scope: denied, EventID: "evt-secret", Score: 0.99},
+		{Scope: durable.Scope{}, EventID: "evt-zero-scope", Score: 0.95},
+		{Scope: allowed, EventID: "", Score: 0.90},
+		{Scope: allowed, EventID: "evt-ok", Score: 0.80},
+		{Scope: allowed, EventID: "evt-ok", Score: 0.70},
+		{Scope: allowed, EventID: "evt-corrupt", Score: 0.60},
+		{Scope: allowed, EventID: "evt-missing", Score: 0.50},
+		{Scope: allowed, EventID: "evt-mismatch", Score: 0.40},
+	}
+
+	hydrated, dropped, err := HydrateAuthorizedHits(ctx, reader, []durable.Scope{allowed}, hits)
+	if err != nil {
+		t.Fatalf("HydrateAuthorizedHits: %v", err)
+	}
+	if dropped != 6 {
+		t.Fatalf("dropped = %d, want 6", dropped)
+	}
+	if len(hydrated) != 1 {
+		t.Fatalf("hydrated len = %d, want 1", len(hydrated))
+	}
+	if hydrated[0].Scope != allowed || hydrated[0].Record.Header.ID != "evt-ok" || hydrated[0].Score != 0.80 {
+		t.Fatalf("hydrated[0] = %+v, want allowed evt-ok with first score 0.80", hydrated[0])
+	}
+	if reader.calls[denied] != 0 {
+		t.Fatalf("unauthorized scope Get calls = %d, want 0", reader.calls[denied])
+	}
+	if reader.idCalls["evt-ok"] != 1 {
+		t.Fatalf("duplicate evt-ok Get calls = %d, want 1", reader.idCalls["evt-ok"])
+	}
+
+	zeroHydrated, zeroDropped, err := HydrateAuthorizedHits(ctx, reader, nil, []IndexHit{
+		{Scope: allowed, EventID: "evt-ok", Score: 1.0},
+	})
+	if err != nil {
+		t.Fatalf("empty authorized HydrateAuthorizedHits: %v", err)
+	}
+	if len(zeroHydrated) != 0 || zeroDropped != 1 {
+		t.Fatalf("empty authorized = (%d, %d), want (0, 1)", len(zeroHydrated), zeroDropped)
+	}
+	if reader.idCalls["evt-ok"] != 1 {
+		t.Fatalf("empty authorized triggered Get call, total = %d", reader.idCalls["evt-ok"])
+	}
+
+	if _, _, err := HydrateAuthorizedHits(ctx, nil, []durable.Scope{allowed}, hits); !errors.Is(err, ErrStoreUnwired) {
+		t.Fatalf("nil reader error = %v, want ErrStoreUnwired", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := HydrateAuthorizedHits(canceled, reader, []durable.Scope{allowed}, hits); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx error = %v, want context.Canceled", err)
+	}
+
+	closedReader := &faultInjectingPointReader{
+		inner:   store,
+		calls:   map[durable.Scope]int{},
+		idCalls: map[event.EventID]int{},
+		errs:    map[event.EventID]error{"evt-ok": durable.ErrClosed},
+	}
+	if _, _, err := HydrateAuthorizedHits(ctx, closedReader, []durable.Scope{allowed}, []IndexHit{
+		{Scope: allowed, EventID: "evt-ok", Score: 1.0},
+	}); !errors.Is(err, durable.ErrClosed) {
+		t.Fatalf("ErrClosed reader error = %v, want durable.ErrClosed", err)
+	}
+}
+
+// TestStoreIndexIncrementalIndexAndAuthorizedNarrowing verifies Index warmup, bounded windows, default-deny authorization, and narrowing.
+func TestStoreIndexIncrementalIndexAndAuthorizedNarrowing(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	allowed := durable.Session(event.Address{AgentID: "agent-a", SessionID: "s1"})
+	denied := durable.Session(event.Address{AgentID: "agent-b", SessionID: "s2"})
+	base := time.UnixMilli(1000)
+
+	var records []durable.FactRecord
+	for i := 0; i < 6; i++ {
+		key := event.EventID(fmt.Sprintf("win-%02d", i))
+		text := fmt.Sprintf("window topic %02d", i)
+		records = append(records, anchorEventRecord(t, allowed, key, event.TypeAgentOutput, base.Add(time.Duration(i)*time.Millisecond), text, text))
+	}
+	secret := anchorEventRecord(t, denied, "secret-00", event.TypeAgentOutput, base.Add(10*time.Millisecond), "window topic secret", "window topic secret")
+	mustAppend(t, store, allowed, records...)
+	mustAppend(t, store, denied, secret)
+
+	reader := newCountingFactReader(store)
+	emb := newTestEmbedder()
+	idx := NewStoreIndex(reader, emb, nil, WithCandidateWindow(3), WithVectorCacheCap(8))
+
+	if err := idx.Index(ctx, allowed, records[5]); err != nil {
+		t.Fatalf("Index valid record: %v", err)
+	}
+	if got := emb.count("window topic 05"); got != 1 {
+		t.Fatalf("Index Embed calls for win-05 = %d, want 1", got)
+	}
+	nonEvent := durable.FactRecord{
+		Header: durable.FactHeader{ID: "raw-1", Scope: allowed, Timestamp: base},
+		Body:   []byte("not-json"),
+	}
+	if err := idx.Index(ctx, allowed, nonEvent); err != nil {
+		t.Fatalf("Index non-event body returned error: %v", err)
+	}
+	if err := idx.Index(ctx, durable.Scope{}, records[0]); !errors.Is(err, durable.ErrScopeMissing) {
+		t.Fatalf("Index invalid scope error = %v, want ErrScopeMissing", err)
+	}
+	if err := idx.Index(ctx, denied, records[0]); !errors.Is(err, durable.ErrScopeOwnerMismatch) {
+		t.Fatalf("Index mismatched scope error = %v, want ErrScopeOwnerMismatch", err)
+	}
+
+	emptyHits, emptyCursor, err := idx.Search(ctx, nil, Query{Text: "window", Limit: 10})
+	if err != nil || len(emptyHits) != 0 || emptyCursor != "" {
+		t.Fatalf("empty authorized Search = (%v, %q, %v), want empty", emptyHits, emptyCursor, err)
+	}
+	if got := reader.scanCount(); got != 0 {
+		t.Fatalf("empty authorized Search scanned %d times, want 0", got)
+	}
+
+	narrowHits, _, err := idx.Search(ctx, []durable.Scope{allowed}, Query{
+		Text:   "window",
+		Scopes: []durable.Scope{denied},
+		Limit:  10,
+	})
+	if err != nil || len(narrowHits) != 0 {
+		t.Fatalf("disjoint narrowing Search = (%v, %v), want empty", narrowHits, err)
+	}
+	if _, _, err := idx.Search(ctx, []durable.Scope{{}}, Query{Text: "window"}); !errors.Is(err, durable.ErrScopeMissing) {
+		t.Fatalf("invalid authorized scope error = %v, want ErrScopeMissing", err)
+	}
+
+	hits, _, err := idx.Search(ctx, []durable.Scope{allowed}, Query{Text: "window", Strategy: StrategyHybrid, Limit: 10})
+	if err != nil {
+		t.Fatalf("bounded window Search: %v", err)
+	}
+	if len(hits) != 3 {
+		t.Fatalf("bounded window hits = %v, want 3 newest records", hitKeysOf(hits))
+	}
+	for _, want := range []event.EventID{"win-03", "win-04", "win-05"} {
+		if !carriesHitKey(hits, want) {
+			t.Fatalf("bounded window hits = %v, missing %s", hitKeysOf(hits), want)
+		}
+	}
+	if carriesHitKey(hits, "win-00") || carriesHitKey(hits, "secret-00") {
+		t.Fatalf("bounded window leaked old or unauthorized hit: %v", hitKeysOf(hits))
+	}
+	if got := emb.count("window topic 05"); got != 1 {
+		t.Fatalf("pre-warmed win-05 Embed calls after Search = %d, want 1", got)
+	}
+}
+
+// TestStoreIndexBoundedCandidateWindowAndDerivedBounds pins derived leg bounds, canonical RRF constant, and single-scan execution.
+func TestStoreIndexBoundedCandidateWindowAndDerivedBounds(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
 	scope := durable.Session(event.Address{AgentID: "agent-tune", SessionID: "session-tune"})
@@ -433,53 +568,49 @@ func TestRetrievalTuningDerived(t *testing.T) {
 	base := time.UnixMilli(1000)
 	for i := 0; i < 25; i++ {
 		key := event.EventID(fmt.Sprintf("evt-tune-%02d", i))
-		text := "x item"
-		records = append(records, anchorEventRecord(t, scope, key, event.TypeAgentOutput, base.Add(time.Duration(i)*time.Millisecond), "x item", text))
+		records = append(records, anchorEventRecord(t, scope, key, event.TypeAgentOutput, base.Add(time.Duration(i)*time.Millisecond), "x item", "x item"))
 	}
-	if err := store.Append(ctx, records...); err != nil {
-		t.Fatalf("append tuning records: %v", err)
-	}
+	mustAppend(t, store, scope, records...)
 	reader := newCountingFactReader(store)
 	emb := newTestEmbedder()
-	searcher := NewStoreSearcher(reader, emb, nil)
+	idx := NewStoreIndex(reader, emb, nil)
 
-	if searcher.keywordTopK != DefaultLimit || searcher.vectorTopK != DefaultLimit {
-		t.Fatalf("leg bounds = keyword %d vector %d, want the mechanism bound %d on both",
-			searcher.keywordTopK, searcher.vectorTopK, DefaultLimit)
+	if idx.keywordTopK != DefaultLimit || idx.vectorTopK != DefaultLimit {
+		t.Fatalf("leg bounds = keyword %d vector %d, want %d on both", idx.keywordTopK, idx.vectorTopK, DefaultLimit)
 	}
-	if _, held := reflect.TypeOf(searcher).MethodByName("SetRetrievalTuning"); held {
-		t.Fatal("the searcher carries an independent write of the retrieval bounds, want them derived from the mechanism constants")
+	if _, held := reflect.TypeOf(idx).MethodByName("SetRetrievalTuning"); held {
+		t.Fatal("StoreIndex exposes SetRetrievalTuning, want derived mechanism bounds")
 	}
-	rrf, fusionHeld := searcher.fusion.(RRFFusion)
+	rrf, fusionHeld := idx.fusion.(RRFFusion)
 	if !fusionHeld || rrf.K != RRFRankConstant {
-		t.Fatalf("fusion = %#v, want the reciprocal rank fusion under the canonical constant %d", searcher.fusion, RRFRankConstant)
+		t.Fatalf("fusion = %#v, want RRFFusion with K=%d", idx.fusion, RRFRankConstant)
 	}
-	hybridRes, err := searcher.Search(ctx, Query{Text: "x", Partitions: []string{"agent-tune"}, Limit: 25})
+	hybridHits, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "x", Limit: 25})
 	if err != nil {
-		t.Fatalf("search under the derived bounds: %v", err)
+		t.Fatalf("hybrid Search: %v", err)
 	}
 	if got := reader.scanCount(); got != 1 {
-		t.Fatalf("hybrid Scan count = %d, want 1 single scan", got)
+		t.Fatalf("hybrid Scan count = %d, want 1", got)
 	}
-	if len(hybridRes.Refs) != 25 {
-		t.Fatalf("hybrid result count = %d, want the requested page 25: legs extend with offset+limit instead of stopping at DefaultLimit %d", len(hybridRes.Refs), DefaultLimit)
+	if len(hybridHits) != 25 {
+		t.Fatalf("hybrid hits = %d, want 25", len(hybridHits))
 	}
 	queryEmbeds := emb.count("x")
 	if queryEmbeds != 1 {
 		t.Fatalf("query Embed calls = %d, want 1", queryEmbeds)
 	}
-	if _, err := searcher.Search(ctx, Query{Text: "x", Partitions: []string{"agent-tune"}, Strategy: StrategyKeywordOnly, Limit: 5}); err != nil {
-		t.Fatalf("keyword-only search under derived bounds: %v", err)
+	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "x", Strategy: StrategyKeywordOnly, Limit: 5}); err != nil {
+		t.Fatalf("keyword-only Search: %v", err)
 	}
 	if got := emb.count("x"); got != queryEmbeds {
-		t.Fatalf("keyword-only Search embedded the query, call count %d -> %d", queryEmbeds, got)
+		t.Fatalf("keyword-only Search embedded query: %d -> %d", queryEmbeds, got)
 	}
 	if got := reader.scanCount(); got != 2 {
 		t.Fatalf("Scan count after keyword-only Search = %d, want 2", got)
 	}
 }
 
-// TestReciprocalRankUsesTheDeclaredConstant pins the rank constant as an argument of the fusion rule.
+// TestReciprocalRankUsesTheDeclaredConstant pins the rank constant behavior.
 func TestReciprocalRankUsesTheDeclaredConstant(t *testing.T) {
 	vector := make([]ledger.OriginalRef, 0, 10)
 	for i := 0; i < 10; i++ {
@@ -497,58 +628,53 @@ func TestReciprocalRankUsesTheDeclaredConstant(t *testing.T) {
 	small := reciprocalRank(vector, keyword, 1)
 	top := ledger.OriginalRef{Key: "top"}
 	if rankOf(canonical.Refs, both) >= rankOf(canonical.Refs, top) {
-		t.Fatalf("canonical fusion ranked %q at %d and %q at %d, want the reference both legs carry ahead",
+		t.Fatalf("canonical fusion ranked %q at %d and %q at %d, want both ahead",
 			both.Key, rankOf(canonical.Refs, both), top.Key, rankOf(canonical.Refs, top))
 	}
 	if rankOf(small.Refs, both) <= rankOf(small.Refs, top) {
-		t.Fatalf("rank constant 1 ranked %q at %d and %q at %d, want the keyword leg's top ahead",
+		t.Fatalf("rank constant 1 ranked %q at %d and %q at %d, want top ahead",
 			both.Key, rankOf(small.Refs, both), top.Key, rankOf(small.Refs, top))
 	}
 }
 
-// TestVectorCandidateCompleteness pins whole-candidate scoring: the mechanism bound cuts the best hits after the scoring.
-//   - the vector leg scores every candidate, so the old relevant record a synonym query shares no word with is recalled
-//   - a query with no retrieval text keeps its named refusal
+// TestVectorCandidateCompleteness verifies synonym recall and empty-text refusal.
 func TestVectorCandidateCompleteness(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
 	scope := durable.Session(event.Address{AgentID: "agent-c", SessionID: "session-c"})
 	base := time.UnixMilli(100)
 	records := []durable.FactRecord{
-		anchorEventRecord(t, scope, "new-no-vector", event.TypeAgentOutput, base.Add(3*time.Millisecond), "新记录", "另一条没有向量的新记录"),
-		anchorEventRecord(t, scope, "new-unrelated", event.TypeAgentOutput, base.Add(2*time.Millisecond), "新记录", "不相关的新记录"),
-		anchorEventRecord(t, scope, "old-relevant", event.TypeAgentOutput, base.Add(time.Millisecond), "旧记录", "部署失败回滚"),
+		anchorEventRecord(t, scope, "new-no-vector", event.TypeAgentOutput, base.Add(3*time.Millisecond), "new", "another unrelated entry"),
+		anchorEventRecord(t, scope, "new-unrelated", event.TypeAgentOutput, base.Add(2*time.Millisecond), "new", "unrelated entry"),
+		anchorEventRecord(t, scope, "old-relevant", event.TypeAgentOutput, base.Add(time.Millisecond), "old", "deployment rollback"),
 	}
-	if err := store.Append(ctx, records...); err != nil {
-		t.Fatalf("append completeness records: %v", err)
-	}
+	mustAppend(t, store, scope, records...)
 	emb := newTestEmbedder()
-	emb.setVector("上线出问题撤回了", []float32{1, 0})
-	emb.setVector("部署失败回滚", []float32{1, 0})
-	emb.setVector("不相关的新记录", []float32{0, 1})
-	emb.setVector("另一条没有向量的新记录", []float32{0, 1})
+	emb.setVector("rollout reverted", []float32{1, 0})
+	emb.setVector("deployment rollback", []float32{1, 0})
+	emb.setVector("unrelated entry", []float32{0, 1})
+	emb.setVector("another unrelated entry", []float32{0, 1})
 	reader := newCountingFactReader(store)
-	searcher := NewStoreSearcher(reader, emb, nil)
-	query := Query{Text: "上线出问题撤回了", Partitions: []string{"agent-c"}, Limit: 10}
+	idx := NewStoreIndex(reader, emb, nil)
 
-	result, err := searcher.Search(ctx, query)
+	hits, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "rollout reverted", Limit: 10})
 	if err != nil {
-		t.Fatalf("search: %v", err)
+		t.Fatalf("Search: %v", err)
 	}
-	if !carriesKey(result.Refs, "old-relevant") {
-		t.Fatalf("scored candidates = %v, want the old relevant record recalled", keysOf(result.Refs))
+	if !carriesHitKey(hits, "old-relevant") {
+		t.Fatalf("hits = %v, want old-relevant recalled", hitKeysOf(hits))
 	}
 	scansBefore := reader.scanCount()
-	if _, err := searcher.Search(ctx, Query{Partitions: []string{"agent-c"}}); !errors.Is(err, ErrQueryTextMissing) {
-		t.Fatalf("query without text answered %v, want the named refusal %v", err, ErrQueryTextMissing)
+	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{}); !errors.Is(err, ErrQueryTextMissing) {
+		t.Fatalf("empty text error = %v, want ErrQueryTextMissing", err)
 	}
 	if reader.scanCount() != scansBefore {
-		t.Fatalf("query without text scanned the store, want no scan")
+		t.Fatal("empty text query scanned the store")
 	}
 }
 
-// TestStoreSearcherCapacityConfigAndFailureIsolation checks cache capacity configuration and failure isolation.
-func TestStoreSearcherCapacityConfigAndFailureIsolation(t *testing.T) {
+// TestStoreIndexCapacityConfigAndFailureIsolation checks fixed-cap caching, zero-cap disabling, and embed failure isolation.
+func TestStoreIndexCapacityConfigAndFailureIsolation(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
 	scope := durable.Session(event.Address{AgentID: "agent-cap", SessionID: "session-cap"})
@@ -558,98 +684,87 @@ func TestStoreSearcherCapacityConfigAndFailureIsolation(t *testing.T) {
 		anchorEventRecord(t, scope, "e2", event.TypeAgentOutput, base.Add(100*time.Millisecond), "topic beta", "topic beta"),
 		anchorEventRecord(t, scope, "e3", event.TypeAgentOutput, base.Add(200*time.Millisecond), "topic gamma", "topic gamma"),
 	}
-	if err := store.Append(ctx, records...); err != nil {
-		t.Fatalf("append capacity records: %v", err)
-	}
+	mustAppend(t, store, scope, records...)
 	reader := newCountingFactReader(store)
 	emb := newTestEmbedder()
-	searcher := NewStoreSearcher(reader, emb, nil)
-	searcher.SetMaxCachedVectors(2)
-	query := Query{Text: "topic", Partitions: []string{"agent-cap"}, Strategy: StrategyHybrid, Limit: 10}
-	first, err := searcher.Search(ctx, query)
+	idx := NewStoreIndex(reader, emb, nil, WithVectorCacheCap(2))
+	query := Query{Text: "topic", Strategy: StrategyHybrid, Limit: 10}
+	first, _, err := idx.Search(ctx, []durable.Scope{scope}, query)
 	if err != nil {
 		t.Fatalf("first Search: %v", err)
 	}
-	if len(first.Refs) != 3 {
-		t.Fatalf("first Search refs = %d, want 3", len(first.Refs))
+	if len(first) != 3 {
+		t.Fatalf("first Search hits = %d, want 3", len(first))
 	}
-	if got := searcher.vectors.size(); got != 2 {
-		t.Fatalf("cache size after first Search = %d, want capacity 2", got)
+	if got := cachedVectorCount(idx); got != 2 {
+		t.Fatalf("cache size = %d, want 2", got)
 	}
-	if _, err := searcher.Search(ctx, query); err != nil {
+	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, query); err != nil {
 		t.Fatalf("second Search: %v", err)
 	}
 	if got := emb.count("topic alpha"); got != 2 {
-		t.Fatalf("uncached candidate Embed calls = %d, want 2", got)
+		t.Fatalf("cached alpha Embed calls = %d, want 2", got)
 	}
-	if got := emb.count("topic beta"); got != 1 {
-		t.Fatalf("cached candidate beta Embed calls = %d, want 1", got)
+	if got := emb.count("topic beta"); got != 2 {
+		t.Fatalf("evicted beta Embed calls = %d, want 2", got)
 	}
-	if got := emb.count("topic gamma"); got != 1 {
-		t.Fatalf("cached candidate gamma Embed calls = %d, want 1", got)
+
+	disabledEmb := newTestEmbedder()
+	disabled := NewStoreIndex(reader, disabledEmb, nil, WithVectorCacheCap(0))
+	if _, _, err := disabled.Search(ctx, []durable.Scope{scope}, query); err != nil {
+		t.Fatalf("zero-cap Search: %v", err)
 	}
-	searcher.SetMaxCachedVectors(1)
-	if got := searcher.vectors.size(); got > 1 {
-		t.Fatalf("cache size after shrink to 1 = %d, want <= 1", got)
+	if got := cachedVectorCount(disabled); got != 0 {
+		t.Fatalf("zero-cap cache size = %d, want 0", got)
 	}
-	searcher.SetMaxCachedVectors(0)
-	if searcher.vectors.maxEntries != defaultMaxCachedVectors {
-		t.Fatalf("maxEntries after non-positive reset = %d, want %d", searcher.vectors.maxEntries, defaultMaxCachedVectors)
-	}
-	baseline := NewStoreSearcher(reader, newTestEmbedder(), nil)
-	want, err := baseline.Search(ctx, query)
+	baseline := NewStoreIndex(reader, newTestEmbedder(), nil)
+	want, _, err := baseline.Search(ctx, []durable.Scope{scope}, query)
 	if err != nil {
 		t.Fatalf("baseline Search: %v", err)
 	}
-	got, err := searcher.Search(ctx, query)
+	got, _, err := idx.Search(ctx, []durable.Scope{scope}, query)
 	if err != nil {
 		t.Fatalf("reloaded Search: %v", err)
 	}
-	if !reflect.DeepEqual(keysOf(got.Refs), keysOf(want.Refs)) {
-		t.Fatalf("reloaded order = %v, want %v", keysOf(got.Refs), keysOf(want.Refs))
+	if !reflect.DeepEqual(hitKeysOf(got), hitKeysOf(want)) {
+		t.Fatalf("order = %v, want %v", hitKeysOf(got), hitKeysOf(want))
 	}
 
 	failStore := ledger.NewMemoryFactStore()
 	failScope := durable.Session(event.Address{AgentID: "agent-fail", SessionID: "session-fail"})
-	failRecords := []durable.FactRecord{
+	mustAppend(t, failStore, failScope,
 		anchorEventRecord(t, failScope, "e-ok", event.TypeAgentOutput, base, "needle keep", "needle keep"),
 		anchorEventRecord(t, failScope, "e-fail", event.TypeAgentOutput, base.Add(time.Millisecond), "needle bad", "needle bad"),
-	}
-	if err := failStore.Append(ctx, failRecords...); err != nil {
-		t.Fatalf("append fail records: %v", err)
-	}
+	)
 	failReader := newCountingFactReader(failStore)
 	failEmb := newTestEmbedder()
 	failEmb.setFail("needle bad", true)
-	failSearcher := NewStoreSearcher(failReader, failEmb, nil)
-	failQuery := Query{Text: "needle", Partitions: []string{"agent-fail"}, Strategy: StrategyHybrid, Limit: 10}
-	failRes, err := failSearcher.Search(ctx, failQuery)
+	failIdx := NewStoreIndex(failReader, failEmb, nil)
+	failQuery := Query{Text: "needle", Strategy: StrategyHybrid, Limit: 10}
+	failHits, _, err := failIdx.Search(ctx, []durable.Scope{failScope}, failQuery)
 	if err != nil {
-		t.Fatalf("Search with partial candidate embed failure: %v", err)
+		t.Fatalf("partial embed failure Search: %v", err)
 	}
-	if !carriesKey(failRes.Refs, "e-fail") || !carriesKey(failRes.Refs, "e-ok") {
-		t.Fatalf("partial embed failure refs = %v, want both keyword hit e-fail and e-ok", keysOf(failRes.Refs))
+	if !carriesHitKey(failHits, "e-fail") || !carriesHitKey(failHits, "e-ok") {
+		t.Fatalf("partial failure hits = %v, want e-fail and e-ok", hitKeysOf(failHits))
 	}
-	if got := failSearcher.vectors.size(); got != 1 {
-		t.Fatalf("cache size after one candidate failure = %d, want 1", got)
-	}
-	if keys := cachedKeysOf(failSearcher); len(keys) != 1 || keys[0] != "e-ok" {
-		t.Fatalf("cache after candidate failure = %v, want only e-ok", keys)
+	if keys := cachedKeysOf(failIdx); len(keys) != 1 || keys[0] != "e-ok" {
+		t.Fatalf("cache keys = %v, want [e-ok]", keys)
 	}
 	failEmb.setFail("needle bad", false)
-	if _, err := failSearcher.Search(ctx, failQuery); err != nil {
-		t.Fatalf("Search after embedder recovery: %v", err)
+	if _, _, err := failIdx.Search(ctx, []durable.Scope{failScope}, failQuery); err != nil {
+		t.Fatalf("Search after recovery: %v", err)
 	}
-	if got := failSearcher.vectors.size(); got != 2 {
-		t.Fatalf("cache size after embedder recovery = %d, want 2", got)
-	}
-	if got := failEmb.count("needle bad"); got != 2 {
-		t.Fatalf("recovered candidate Embed calls = %d, want 2", got)
-	}
-	if _, err := failSearcher.Search(ctx, failQuery); err != nil {
-		t.Fatalf("Search after recovery warmup: %v", err)
+	if got := cachedVectorCount(failIdx); got != 2 {
+		t.Fatalf("cache size after recovery = %d, want 2", got)
 	}
 	if got := failEmb.count("needle bad"); got != 2 {
-		t.Fatalf("cached recovered candidate Embed calls = %d, want 2", got)
+		t.Fatalf("recovered Embed calls = %d, want 2", got)
+	}
+	if _, _, err := failIdx.Search(ctx, []durable.Scope{failScope}, failQuery); err != nil {
+		t.Fatalf("Search after warmup: %v", err)
+	}
+	if got := failEmb.count("needle bad"); got != 2 {
+		t.Fatalf("cached recovered Embed calls = %d, want 2", got)
 	}
 }

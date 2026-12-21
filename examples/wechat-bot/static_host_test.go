@@ -8,14 +8,17 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	tagentmodel "github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
+	"gopkg.in/yaml.v3"
 )
 
 // TestWechatStaticHostBootsAndDelivers checks the static host boot, outbound delivery and approval options of the WeChat app.
@@ -513,4 +516,225 @@ func TestWeChatOnlineApprovalDuringBlockedFuseCall(t *testing.T) {
 	waitFor(t, "fuse approved reply delivered", func() bool {
 		return channel.has("text", "chat-f", "fuse-approved-ok")
 	})
+}
+
+// TestWechatProductionConfigsStrictDecodeAndBoot checks strict declaration decoding and sandboxed Boot for tagent.yaml and tagent.rl.yaml.
+func TestWechatProductionConfigsStrictDecodeAndBoot(t *testing.T) {
+	for _, envKey := range []string{
+		"ZAI_API_KEY",
+		"DEEPSEEK_API_KEY",
+		"MOONSHOT_API_KEY",
+		"TENCENT_HY_API_KEY",
+		"TENCENT_API_KEY",
+		"GOOGLE_API_KEY",
+	} {
+		t.Setenv(envKey, "test-key")
+	}
+
+	wantRecallTools := []string{"recall_query", "recall_get", "recall_recent"}
+
+	prodDecl, err := config.LoadDeclaration("tagent.yaml")
+	if err != nil {
+		t.Fatalf("config.LoadDeclaration(tagent.yaml) failed: %v", err)
+	}
+	var sawTagentCompress, sawTagentMeditation, sawRecallCompress, sawRecallAgent bool
+	for _, spec := range prodDecl.Agents {
+		switch spec.ID {
+		case "tagent":
+			for _, mount := range spec.Plugins {
+				if mount.Disabled {
+					continue
+				}
+				switch mount.Name {
+				case "meditation":
+					sawTagentMeditation = true
+				case "compress":
+					sawTagentCompress = true
+					assertCompressMountParams(t, "tagent.yaml:agents.tagent", mount.With, 0.8, 2)
+				}
+			}
+		case "recall":
+			sawRecallAgent = true
+			gotTools := make([]string, 0, len(spec.Tools))
+			for _, ref := range spec.Tools {
+				gotTools = append(gotTools, ref.Name)
+			}
+			if !reflect.DeepEqual(gotTools, wantRecallTools) {
+				t.Fatalf("tagent.yaml agents.recall.tools = %v, want %v", gotTools, wantRecallTools)
+			}
+			for _, mount := range spec.Plugins {
+				if !mount.Disabled && mount.Name == "compress" {
+					sawRecallCompress = true
+					assertCompressMountParams(t, "tagent.yaml:agents.recall", mount.With, 0.8, 2)
+				}
+			}
+		}
+	}
+	if !sawTagentMeditation {
+		t.Fatal("tagent.yaml agents.tagent.plugins missing enabled meditation mount")
+	}
+	if !sawTagentCompress {
+		t.Fatal("tagent.yaml agents.tagent.plugins missing enabled compress mount")
+	}
+	if !sawRecallAgent || !sawRecallCompress {
+		t.Fatalf("tagent.yaml recall agent check failed (agent=%v, compress=%v)", sawRecallAgent, sawRecallCompress)
+	}
+
+	rlDecl, err := config.LoadDeclaration("tagent.rl.yaml")
+	if err != nil {
+		t.Fatalf("config.LoadDeclaration(tagent.rl.yaml) failed: %v", err)
+	}
+	sawGovernance := false
+	for _, mount := range rlDecl.Plugins {
+		if !mount.Disabled && mount.Name == "governance" {
+			sawGovernance = true
+		}
+	}
+	if !sawGovernance {
+		t.Fatal("tagent.rl.yaml top-level plugins missing enabled governance mount")
+	}
+	sawRLRecall := false
+	for _, spec := range rlDecl.Agents {
+		if spec.ID != "recall" {
+			continue
+		}
+		sawRLRecall = true
+		gotTools := make([]string, 0, len(spec.Tools))
+		for _, ref := range spec.Tools {
+			gotTools = append(gotTools, ref.Name)
+		}
+		if !reflect.DeepEqual(gotTools, wantRecallTools) {
+			t.Fatalf("tagent.rl.yaml agents.recall.tools = %v, want %v", gotTools, wantRecallTools)
+		}
+	}
+	if !sawRLRecall {
+		t.Fatal("tagent.rl.yaml missing recall agent declaration")
+	}
+
+	bootProductionConfigInSandbox(t, "tagent.yaml")
+	bootProductionConfigInSandbox(t, "tagent.rl.yaml")
+}
+
+func assertCompressMountParams(t *testing.T, label string, with map[string]any, wantThreshold float64, wantKeep int64) {
+	t.Helper()
+	gotThreshold, ok := with["compress_threshold"].(float64)
+	if !ok || gotThreshold != wantThreshold {
+		t.Fatalf("%s compress.with.compress_threshold = %#v (%T), want %v", label, with["compress_threshold"], with["compress_threshold"], wantThreshold)
+	}
+	var gotKeep int64
+	switch v := with["keep_recent_tasks"].(type) {
+	case int:
+		gotKeep = int64(v)
+	case int64:
+		gotKeep = v
+	default:
+		t.Fatalf("%s compress.with.keep_recent_tasks = %#v (%T), want %d", label, with["keep_recent_tasks"], with["keep_recent_tasks"], wantKeep)
+	}
+	if gotKeep != wantKeep {
+		t.Fatalf("%s compress.with.keep_recent_tasks = %d, want %d", label, gotKeep, wantKeep)
+	}
+}
+
+func bootProductionConfigInSandbox(t *testing.T, srcPath string) {
+	t.Helper()
+	absWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", srcPath, err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal %s: %v", srcPath, err)
+	}
+	sandbox := t.TempDir()
+	anchor := func(rel string) string {
+		if rel == "" || filepath.IsAbs(rel) {
+			return rel
+		}
+		return filepath.Join(absWD, rel)
+	}
+	if promptDir, ok := doc["prompt_dir"].(string); ok && promptDir != "" {
+		doc["prompt_dir"] = anchor(promptDir)
+	}
+	if agents, ok := doc["agents"].(map[string]any); ok {
+		sandboxData := filepath.Join(sandbox, "data")
+		for _, entry := range agents {
+			spec, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			if dirs, ok := spec["skill_dirs"].([]any); ok {
+				anchored := make([]any, 0, len(dirs))
+				for _, item := range dirs {
+					if s, ok := item.(string); ok {
+						anchored = append(anchored, anchor(s))
+					} else {
+						anchored = append(anchored, item)
+					}
+				}
+				spec["skill_dirs"] = anchored
+			}
+			if fileSpec, ok := spec["file"].(map[string]any); ok {
+				if baseDir, ok := fileSpec["base_dir"].(string); ok && baseDir != "" && !filepath.IsAbs(baseDir) {
+					rel := filepath.Clean(filepath.FromSlash(baseDir))
+					if rel == "." {
+						fileSpec["base_dir"] = absWD
+					} else {
+						isolatedBase := filepath.Join(sandbox, "file-base", rel)
+						if err := os.MkdirAll(isolatedBase, 0o755); err != nil {
+							t.Fatalf("mkdir isolated file.base_dir %s: %v", isolatedBase, err)
+						}
+						fileSpec["base_dir"] = isolatedBase
+					}
+				}
+				if roots, ok := fileSpec["read_roots"].([]any); ok {
+					anchored := make([]any, 0, len(roots))
+					for _, item := range roots {
+						if s, ok := item.(string); ok {
+							anchored = append(anchored, anchor(s))
+						} else {
+							anchored = append(anchored, item)
+						}
+					}
+					fileSpec["read_roots"] = anchored
+				}
+			}
+			if memSpec, ok := spec["memory"].(map[string]any); ok {
+				if _, hasPath := memSpec["path"]; hasPath {
+					memSpec["path"] = sandboxData
+				}
+			}
+		}
+	}
+	if appSection, ok := doc["app"].(map[string]any); ok {
+		if wechatSection, ok := appSection["wechat"].(map[string]any); ok {
+			wechatSection["config_dir"] = filepath.Join(sandbox, "wx-config")
+			wechatSection["context_token_dir"] = filepath.Join(sandbox, "wx-tokens")
+			wechatSection["workspace_dir"] = filepath.Join(sandbox, "wx-workspace")
+		}
+	}
+
+	encoded, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal sandbox %s: %v", srcPath, err)
+	}
+	if strings.Contains(string(encoded), ".wechat-config") {
+		t.Fatalf("sandbox copy of %s still references .wechat-config", srcPath)
+	}
+	cfgPath := filepath.Join(sandbox, filepath.Base(srcPath))
+	if err := os.WriteFile(cfgPath, encoded, 0o644); err != nil {
+		t.Fatalf("write sandbox %s: %v", srcPath, err)
+	}
+	host, err := assembly.Boot(cfgPath)
+	if err != nil {
+		t.Fatalf("assembly.Boot(%s sandbox) failed: %v", srcPath, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := host.Close(ctx); err != nil {
+		t.Fatalf("host.Close(%s sandbox) failed: %v", srcPath, err)
+	}
 }

@@ -1,7 +1,6 @@
-// Package recall is the model-facing recall surface of the memory axis: the
-// four tools a recall agent calls — a retrieval query, an exact read of one
-// event, the recent page and the causal chain — each answering what the memory
-// side already holds rather than a retrieval of its own.
+// Package recall is the model-facing recall surface of the memory axis: three
+// tools for semantic retrieval, exact event reads, and recent event paging over
+// the durable fact ledger.
 //
 // The tools consume the read faces one runtime wires; they own no store and
 // keep no copy of an event. A face a deployment leaves unwired refuses the tool
@@ -10,9 +9,11 @@
 package recall
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
@@ -21,10 +22,8 @@ import (
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// QueryToolName, GetToolName, RecentToolName and TraceToolName are the
-// vocabulary both the prompt and the declaration spell, so a recall agent
-// calling a name it was told about reaches the tool that answers it. They are
-// frozen: a rename is a prompt change and a declaration change in one breath.
+// QueryToolName, GetToolName and RecentToolName are the frozen tool names
+// shared by prompts and declarations.
 const (
 	// QueryToolName is the name of the semantic retrieval tool.
 	QueryToolName = "recall_query"
@@ -32,23 +31,13 @@ const (
 	GetToolName = "recall_get"
 	// RecentToolName is the name of the recent page tool.
 	RecentToolName = "recall_recent"
-	// TraceToolName is the name of the causal chain tool.
-	TraceToolName = "recall_trace"
 )
 
-// maxPage is the page bound the retrieval and the recent page clamp to, so one
-// call never turns into an unbounded walk of the store.
+// maxPage is the page bound retrieval and recent paging clamp to, so one call
+// never turns into an unbounded walk of the store.
 const maxPage = 100
 
-// defaultTraceSteps and maxTraceSteps bound one causal walk: the steps a call
-// runs under when it names none, and the ceiling a call is clamped to.
-const (
-	defaultTraceSteps = 20
-	maxTraceSteps     = 50
-)
-
-// defaultReadBytes and maxReadBytes bound the bytes one exact read answers
-// with: a read of an original is not a corpus.
+// defaultReadBytes and maxReadBytes bound the bytes one exact read returns.
 const (
 	defaultReadBytes int64 = 8 << 10
 	maxReadBytes     int64 = 32 << 10
@@ -63,92 +52,88 @@ var ErrRecallUnwired = errors.New("recall: the deployment wires no read face for
 // key could be read out of the argument, so no event is addressed.
 var ErrRecallKey = errors.New("recall: the call names no event key")
 
-// ErrRecallMissing reports a causal walk whose first key the read face does not
-// hold: the chain starts at an event nothing answers for, so there is no link
-// to follow and no part to return.
-var ErrRecallMissing = errors.New("recall: the read face holds no such event")
-
 // reasonMissing and reasonOutOfScope name why an answer serves no text for a
-// key: the read face holds no such event, or the event is stored under a
-// partition outside the granted set.
+// key: the read face holds no such event, or the event lies outside the granted
+// agent scopes.
 const (
 	reasonMissing    = "missing"
 	reasonOutOfScope = "out_of_scope"
 )
 
-// Reads is the read face the four tools consume: the retrieval port, the
-// embedding capability of this deployment, the single-layer fact read face the
-// events are stored in, and the parent reader.
-//
-// A field left nil is a deployment that wires nothing there, and the tool that
-// needs it refuses by name with ErrRecallUnwired.
+// FactReader is the read-only durable fact contract consumed by recall tools.
+// durable.FactStore satisfies this interface directly.
+type FactReader interface {
+	Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error)
+	Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error)
+	ListScopes(ctx context.Context) ([]durable.Scope, error)
+}
+
+var _ FactReader = durable.FactStore(nil)
+
+// Reads is the read face the three recall tools consume.
+//   - Index is the derived retrieval port answering candidate reference hits bounded to authorized scopes.
+//   - Facts enumerates durable scopes, reads authoritative records, and scans recent events.
 type Reads struct {
-	// Searcher answers one retrieval query inside the granted partitions.
-	Searcher search.Searcher
-	// Embedder is the embedding capability of this deployment: nil runs no
-	// semantic retrieval at all, and the retrieval tool refuses by name.
-	Embedder memory.Embedder
-	// Facts is the single-layer durable fact read face the events live in: one
-	// scoped FactReader answers the identity read (Get), the byte-range direct
-	// read (ReadSlice) and the scope scan (Scan), and its ScopeLister resolves
-	// the granted partitions to durable scopes.
-	Facts durable.FactReader
-	// Trace answers the parent link of one event, derived by the bound reader.
-	Trace interface {
-		GetParent(event.EventID) (event.EventID, error)
-	}
+	// Index answers candidate reference hits over authorized durable scopes.
+	Index search.MemoryIndex
+	// Facts backs scope enumeration, authoritative point reads, and recent scans.
+	Facts FactReader
 }
 
-// base is what the four tools share: the read face and the partitions the
-// caller granted them. The granted set is fixed at construction, so no argument
-// of any call can widen what these tools may read.
+// base holds the wired read faces and the exact agent allowlist fixed at
+// construction, so no tool argument can widen what these tools may read.
 type base struct {
-	reads  Reads
-	names  []string
-	ids    []int
-	scoped map[int]bool
+	reads   Reads
+	names   []string
+	granted map[string]struct{}
 }
 
-// newBase fixes the granted partition set of one tool family: the names the
-// answer reports and the identifiers the references are checked against.
-func newBase(reads Reads, partitions []string) base {
-	names := append([]string(nil), partitions...)
-	ids := make([]int, 0, len(names))
-	scoped := make(map[int]bool, len(names))
-	for _, name := range names {
-		id := memory.PartitionIDFromName(name)
-		if scoped[id] {
+// newBase captures the granted agent allowlist in declaration order without
+// duplicates or blank entries.
+func newBase(reads Reads, granted []string) base {
+	names := make([]string, 0, len(granted))
+	allow := make(map[string]struct{}, len(granted))
+	for _, raw := range granted {
+		name := strings.TrimSpace(raw)
+		if name == "" {
 			continue
 		}
-		scoped[id] = true
-		ids = append(ids, id)
+		if _, dup := allow[name]; dup {
+			continue
+		}
+		allow[name] = struct{}{}
+		names = append(names, name)
 	}
-	return base{reads: reads, names: names, ids: ids, scoped: scoped}
+	return base{reads: reads, names: names, granted: allow}
 }
 
-// admits reports whether one reference partition lies inside the granted set.
-// An empty set admits nothing.
-func (b base) admits(partition int) bool { return b.scoped[partition] }
+// admitsScope reports whether a durable session scope belongs to an exact
+// granted AgentID. Framework scopes, zero scopes, and an empty allowlist are
+// never admitted.
+func (b base) admitsScope(scope durable.Scope) bool {
+	addr, session := scope.Address()
+	if !session {
+		return false
+	}
+	_, allowed := b.granted[string(addr.AgentID)]
+	return allowed
+}
 
-// New returns the four recall tools over one read face, in a fixed order:
-// recall_query, recall_get, recall_recent, recall_trace. The partitions are the
-// authorization this caller grants; an empty set grants nothing, and the tools
-// answer that no event is inside their scope rather than reading the store.
-func New(reads Reads, partitions []string) []trpctool.CallableTool {
-	b := newBase(reads, partitions)
+// New returns the three recall tools over one read face in a fixed order:
+// recall_query, recall_get, recall_recent. The granted list names the exact
+// AgentID values this caller may read; an empty list grants zero scopes.
+func New(reads Reads, granted []string) []trpctool.CallableTool {
+	b := newBase(reads, granted)
 	return []trpctool.CallableTool{
 		&queryTool{base: b},
 		&getTool{base: b},
 		&recentTool{base: b},
-		&traceTool{base: b},
 	}
 }
 
-// eventItem is one event as every tool of this package answers it: the ticket
-// the caller can hand back, the small rendering of the event, and the partition
-// the reference is filed under.
+// eventItem is one event reference rendered in a recall answer.
 type eventItem struct {
-	// Key is the canonical identity of the event, in its hex form.
+	// Key is the canonical identity of the event.
 	Key event.EventID `json:"key"`
 	// Type is the frozen event type of the event.
 	Type string `json:"type"`
@@ -156,7 +141,7 @@ type eventItem struct {
 	Summary string `json:"summary"`
 	// Time is the event time in Unix milliseconds.
 	Time int64 `json:"time"`
-	// Partition is the partition the event is filed under.
+	// Partition is the optional numeric partition field retained for wire compatibility.
 	Partition int `json:"partition"`
 }
 
@@ -171,14 +156,12 @@ func itemOf(ref memory.EventReference) eventItem {
 	}
 }
 
-// unwired refuses one tool of this package whose read face the deployment left
-// unwired, naming both the tool and the missing capability.
+// unwired refuses one tool whose read face the deployment left unwired.
 func unwired(tool string) error {
 	return fmt.Errorf("%s: %w", tool, ErrRecallUnwired)
 }
 
-// encode renders one answer as the JSON text a tool call returns, so the caller
-// reads the same field names whatever tool answered it.
+// encode renders one answer as the JSON text a tool call returns.
 func encode(tool string, answer any) (any, error) {
 	body, err := json.Marshal(answer)
 	if err != nil {

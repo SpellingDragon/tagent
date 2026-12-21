@@ -1,6 +1,6 @@
-// The retrieval tool of the recall surface: one query runs through the
-// retrieval port inside the granted partitions, and every hit is answered as
-// the reference the chain states for that event, never as a copy of its text.
+// The retrieval tool of the recall surface: one query runs through MemoryIndex
+// inside the exact authorized durable scopes, and every candidate hit is
+// verified and hydrated through search.HydrateAuthorizedHits before delivery.
 package recall
 
 import (
@@ -31,12 +31,12 @@ type queryArgs struct {
 	Cursor string `json:"cursor"`
 }
 
-// queryAnswer is the answer of one retrieval call: the page the query answered
-// with, the scope it ran in and how many hits the table could not render.
+// queryAnswer is the answer of one retrieval call: the hydrated page, the
+// granted scope names, and how many candidate hits hydration dropped.
 type queryAnswer struct {
 	// Tool is the name of the tool that answered.
 	Tool string `json:"tool"`
-	// Partitions is the granted partition set the query ran in.
+	// Partitions is the granted agent name set the query ran in.
 	Partitions []string `json:"partitions"`
 	// Since is the lower time bound the query ran under, in Unix milliseconds.
 	Since int64 `json:"since,omitempty"`
@@ -46,8 +46,7 @@ type queryAnswer struct {
 	Count int `json:"count"`
 	// Items is the reference set of the page, best hit first.
 	Items []eventItem `json:"items"`
-	// Dropped is how many hits the table held no reference for, or held
-	// outside the granted partitions, and therefore did not render.
+	// Dropped is how many candidate hits failed authorization, integrity, or lookup checks.
 	Dropped int `json:"dropped"`
 	// NextCursor is the continuation token of the page after this one.
 	NextCursor string `json:"next_cursor,omitempty"`
@@ -62,7 +61,7 @@ func (t *queryTool) Declaration() *trpctool.Declaration {
 		Name: QueryToolName,
 		Description: "按语义检索已落地的记忆事件：手里只有模糊线索（“上次聊到部署那次”）时用它。" +
 			"结果只含引用（事件键、类型、摘要、时间），原文用 recall_get 按事件键读取；" +
-			"时间范围用 Unix 毫秒；可读分区由宿主授予，不由参数指定。",
+			"时间范围用 Unix 毫秒；可读范围由宿主授予，不由参数指定。",
 		InputSchema: &trpctool.Schema{
 			Type: "object",
 			Properties: map[string]*trpctool.Schema{
@@ -97,12 +96,12 @@ func (t *queryTool) Declaration() *trpctool.Declaration {
 	}
 }
 
-// Call runs one retrieval through the port and answers the page it hit. A
-// deployment wiring no retrieval port or no embedding capability is refused by
-// name instead of being answered through a narrower rule the caller did not
-// ask for.
+// Call runs one retrieval over the exact authorized durable scopes through
+// MemoryIndex and re-verifies every candidate hit through
+// search.HydrateAuthorizedHits against FactReader. An empty authorized scope
+// set returns zero hits without calling the index.
 func (t *queryTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
-	if t.reads.Embedder == nil || t.reads.Searcher == nil || t.reads.Facts == nil {
+	if t.reads.Facts == nil || t.reads.Index == nil {
 		return nil, unwired(QueryToolName)
 	}
 	var args queryArgs
@@ -113,7 +112,7 @@ func (t *queryTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if err := query.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", QueryToolName, err)
 	}
-	result, err := t.reads.Searcher.Search(ctx, query)
+	authorizedScopes, err := t.authorizedScopes(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", QueryToolName, err)
 	}
@@ -122,35 +121,45 @@ func (t *queryTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		Partitions: t.names,
 		Since:      args.Since,
 		Until:      args.Until,
-		Items:      make([]eventItem, 0, len(result.Refs)),
-		NextCursor: string(result.NextCursor),
+		Items:      []eventItem{},
 	}
-	for _, ref := range result.Refs {
-		hit, held, _, err := t.lookupEvent(ctx, ref.Key)
+	if len(authorizedScopes) == 0 {
+		return encode(QueryToolName, answer)
+	}
+	hits, nextCursor, err := t.reads.Index.Search(ctx, authorizedScopes, query)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", QueryToolName, err)
+	}
+	hydrated, dropped, err := search.HydrateAuthorizedHits(ctx, t.reads.Facts, authorizedScopes, hits)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", QueryToolName, err)
+	}
+	answer.Items = make([]eventItem, 0, len(hydrated))
+	answer.Dropped = dropped
+	answer.NextCursor = string(nextCursor)
+	for _, hit := range hydrated {
+		body, visible, err := decodeAuthorizedRecord(hit.Scope, hit.Record)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", QueryToolName, err)
 		}
-		if !held || !t.admits(hit.partition) {
+		if !visible {
 			answer.Dropped++
 			continue
 		}
-		answer.Items = append(answer.Items, itemOf(hit.reference()))
+		answer.Items = append(answer.Items, itemOf(referenceOf(hit.Record.Header, body)))
 	}
 	answer.Count = len(answer.Items)
 	return encode(QueryToolName, answer)
 }
 
-// query maps one call onto the retrieval request it runs: the retrieval content,
-// the granted partition set, the filters and the page, under the fusion rule
-// that answers a query through both legs.
+// query maps one call onto the search.Query executed over authorized scopes.
 func (t *queryTool) query(args queryArgs) search.Query {
 	query := search.Query{
-		Text:       strings.TrimSpace(args.Text),
-		Strategy:   search.StrategyHybrid,
-		Cursor:     search.Cursor(args.Cursor),
-		Partitions: t.names,
-		Types:      args.Types,
-		Limit:      clampPage(args.Limit),
+		Text:     strings.TrimSpace(args.Text),
+		Strategy: search.StrategyHybrid,
+		Cursor:   search.Cursor(args.Cursor),
+		Types:    args.Types,
+		Limit:    clampPage(args.Limit),
 	}
 	if args.Since > 0 {
 		query.Since = time.UnixMilli(args.Since)

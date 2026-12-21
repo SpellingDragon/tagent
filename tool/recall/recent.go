@@ -1,6 +1,5 @@
-// The recent page tool of the recall surface: the newest events of the granted
-// partitions, on the same declarative query semantics the memory read face
-// states, newest first and cut to one page.
+// The recent page tool of the recall surface: the newest events of the exact
+// granted agent scopes, ordered newest first and cut to one page.
 package recall
 
 import (
@@ -26,12 +25,12 @@ type recentArgs struct {
 }
 
 // recentAnswer is the answer of one recent page: the events the page carries in
-// newest-first order, the scope it ran in, and whether more events stand behind
-// it than the page could carry.
+// newest-first order, the granted scope names, and whether more events stand
+// behind it than the page could carry.
 type recentAnswer struct {
 	// Tool is the name of the tool that answered.
 	Tool string `json:"tool"`
-	// Partitions is the granted partition set the page ran in.
+	// Partitions is the granted agent name set the page ran in.
 	Partitions []string `json:"partitions"`
 	// Since is the lower time bound the page ran under, in Unix milliseconds.
 	Since int64 `json:"since,omitempty"`
@@ -80,9 +79,8 @@ func (t *recentTool) Declaration() *trpctool.Declaration {
 	}
 }
 
-// Call answers the newest events of the granted partitions. The page asks for
-// one event beyond its bound, so a full page reports whether more events stand
-// behind it instead of guessing from a page it cannot see past.
+// Call answers the newest events of the exact granted agent scopes. It asks
+// for one event beyond the page bound so truncation is observed directly.
 func (t *recentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if t.reads.Facts == nil {
 		return nil, unwired(RecentToolName)
@@ -91,14 +89,17 @@ func (t *recentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if err := json.Unmarshal(jsonArgs, &args); err != nil {
 		return nil, fmt.Errorf("%s: malformed arguments: %w", RecentToolName, err)
 	}
+	authorizedScopes, err := t.authorizedScopes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", RecentToolName, err)
+	}
 	limit := clampPage(args.Limit)
-	refs, err := t.queryEvents(ctx, memory.QueryOptions{
-		PartitionIDs: t.ids,
-		EventTypes:   args.Types,
-		StartTime:    args.Since,
-		EndTime:      args.Until,
-		Limit:        limit + 1,
-		OrderBy:      memory.QueryOrderByDesc,
+	refs, err := t.recentEvents(ctx, authorizedScopes, memory.QueryOptions{
+		EventTypes: args.Types,
+		StartTime:  args.Since,
+		EndTime:    args.Until,
+		Limit:      limit + 1,
+		OrderBy:    memory.QueryOrderByDesc,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", RecentToolName, err)
@@ -115,9 +116,6 @@ func (t *recentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		refs = refs[:limit]
 	}
 	for _, ref := range refs {
-		if !t.admits(ref.PartitionID) {
-			continue
-		}
 		answer.Items = append(answer.Items, itemOf(ref))
 	}
 	answer.Count = len(answer.Items)

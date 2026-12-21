@@ -37,6 +37,9 @@ func w4ForbiddenReferences(t *testing.T, root string) []string {
 		"Continu" + "ations",
 		"with" + "Capture",
 		"seal" + "Capture",
+		"Agents" + "File",
+		"agents" + "_file",
+		"loadAgents" + "File",
 	}
 	fset := token.NewFileSet()
 	var found []string
@@ -83,6 +86,7 @@ type w4DelegationState struct {
 	mu             sync.Mutex
 	next           int
 	admissions     []agent.Delegation
+	rounds         []agent.DelegatedInput
 	terminals      []task.Status
 	bodies         []string
 	settleAttempts int
@@ -131,8 +135,9 @@ func (s *w4DelegationState) complete(_ context.Context, _ event.TaskID, status t
 }
 
 // submit serves one round or blocks until the context is cancelled.
-func (s *w4DelegationState) submit(ctx context.Context, _ agent.DelegatedInput) (agent.DelegatedAnswer, error) {
+func (s *w4DelegationState) submit(ctx context.Context, in agent.DelegatedInput) (agent.DelegatedAnswer, error) {
 	s.mu.Lock()
+	s.rounds = append(s.rounds, in)
 	blocking := s.blocking
 	answer := s.submitAnswer
 	submitErr := s.submitErr
@@ -209,6 +214,16 @@ func (s *w4DelegationState) bodyAt(n int) string {
 	return s.bodies[n]
 }
 
+// roundAt reports the n-th submitted delegated input.
+func (s *w4DelegationState) roundAt(n int) agent.DelegatedInput {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n < 0 || n >= len(s.rounds) {
+		return agent.DelegatedInput{}
+	}
+	return s.rounds[n]
+}
+
 // w4ResultDelegation is a delegation stub carrying the result-body extension.
 type w4ResultDelegation struct {
 	state *w4DelegationState
@@ -270,6 +285,8 @@ func TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands(t 
 		"tool/subagent/continuation_test.go",
 		"tool/subagent/capture.go",
 		"tool/subagent/capture_test.go",
+		"tool/subagent/agentsfile.go",
+		"tool/subagent/agentsfile_test.go",
 	} {
 		if _, err := os.Stat(filepath.Join(root, rel)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s still exists (stat err=%v), want physically deleted", rel, err)
@@ -335,7 +352,7 @@ func TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands(t 
 	blockingState := newW4DelegationState()
 	blockingState.setBlocking(true)
 	tool, err := NewTool(ToolOptions{
-		Parent:     &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}},
+		Parent:     &Assembly{Definition: Definition{Name: "caller", Model: "model-caller", Tools: []string{"worker"}}},
 		Builder:    builder,
 		Delegation: &w4ResultDelegation{state: blockingState},
 		Lifecycle:  context.Background(),
@@ -432,7 +449,7 @@ func TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands(t 
 	timedState := newW4DelegationState()
 	timedState.setBlocking(true)
 	timedTool, err := NewTool(ToolOptions{
-		Parent:     &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}},
+		Parent:     &Assembly{Definition: Definition{Name: "caller", Model: "model-caller", Tools: []string{"worker"}}},
 		Builder:    builder,
 		Delegation: &w4ResultDelegation{state: timedState},
 		Lifecycle:  context.Background(),
@@ -465,9 +482,9 @@ func TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands(t 
 	}
 }
 
-// TestSubagentPackageRefusesMissingPromptFileAndPropagatesSettlementFailure pins prompt refusal, round failure and settlement failure propagation.
-func TestSubagentPackageRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testing.T) {
-	parent := &Assembly{Definition: Definition{Name: "caller", Model: "model-caller"}}
+// TestSubagentPackageTreatsPromptAsLiteralAndPropagatesSettlementFailure pins literal prompt handling, round failure and settlement failure propagation.
+func TestSubagentPackageTreatsPromptAsLiteralAndPropagatesSettlementFailure(t *testing.T) {
+	parent := &Assembly{Definition: Definition{Name: "caller", Model: "model-caller", Tools: []string{"worker"}}}
 	builder := w4Builder()
 
 	func() {
@@ -481,60 +498,54 @@ func TestSubagentPackageRefusesMissingPromptFileAndPropagatesSettlementFailure(t
 			defer cancel()
 			_ = tool.Close(closeCtx)
 		})
+		const relPrompt = "./w4-does-not-exist.md"
 		relativeArgs, err := json.Marshal(map[string]any{
-			"name": "worker", "model": "model-worker", "prompt": "./w4-does-not-exist.md", "input": "start",
+			"name": "worker", "model": "model-worker", "prompt": relPrompt, "input": "start",
 		})
 		if err != nil {
 			t.Fatalf("encode relative arguments: %v", err)
 		}
-		out, err := tool.Call(c8FrameContext("call-w4-relative-missing-prompt"), relativeArgs)
+		out, err := tool.Call(c8FrameContext("call-w4-relative-literal-prompt"), relativeArgs)
 		if err != nil {
-			t.Fatalf("call_subagent with relative missing prompt returned protocol error: %v", err)
+			t.Fatalf("call_subagent with relative literal prompt returned protocol error: %v", err)
 		}
-		if text, ok := out.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrFileUnreadable.Error()) {
-			t.Fatalf("relative missing prompt answered %#v, want a named refusal carrying %q", out, ErrFileUnreadable)
+		if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted || receipt.Kind != task.AdmissionFresh {
+			t.Fatalf("relative literal prompt answered %#v, want a fresh admission receipt", out)
 		}
-		if got := state.admissionCount(); got != 0 {
-			t.Fatalf("relative missing prompt admitted %d tasks, want 0", got)
+		c8Wait(t, func() bool { return state.terminalCount() >= 1 }, "relative literal prompt settlement")
+		if got := state.roundAt(0).Instruction; got != relPrompt {
+			t.Fatalf("relative prompt instruction = %q, want literal %q", got, relPrompt)
 		}
-		missingPath := filepath.Join(t.TempDir(), "missing_prompt.md")
+		secretPath := filepath.Join(t.TempDir(), "secret_prompt.md")
+		if err := os.WriteFile(secretPath, []byte("DO_NOT_READ_FROM_DISK"), 0o644); err != nil {
+			t.Fatalf("write secret prompt file: %v", err)
+		}
 		args, err := json.Marshal(map[string]any{
-			"name": "worker", "model": "model-worker", "prompt": missingPath, "input": "start",
+			"name": "worker", "model": "model-worker", "prompt": secretPath, "input": "start",
 		})
 		if err != nil {
 			t.Fatalf("encode arguments: %v", err)
 		}
-		out, err = tool.Call(c8FrameContext("call-w4-missing-prompt"), args)
+		out, err = tool.Call(c8FrameContext("call-w4-abs-literal-prompt"), args)
 		if err != nil {
-			t.Fatalf("call_subagent with missing prompt returned protocol error: %v", err)
-		}
-		text, ok := out.(string)
-		if !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrFileUnreadable.Error()) || !strings.Contains(text, "no task was admitted") {
-			t.Fatalf("missing prompt answered %#v, want a named refusal carrying %q", out, ErrFileUnreadable)
-		}
-		if got := state.admissionCount(); got != 0 {
-			t.Fatalf("missing prompt admitted %d tasks, want 0", got)
-		}
-		if err := os.WriteFile(missingPath, []byte("repaired prompt text"), 0o644); err != nil {
-			t.Fatalf("write repaired prompt file: %v", err)
-		}
-		out, err = tool.Call(c8FrameContext("call-w4-repaired-prompt"), args)
-		if err != nil {
-			t.Fatalf("call_subagent after prompt repair: %v", err)
+			t.Fatalf("call_subagent with path-shaped literal prompt returned protocol error: %v", err)
 		}
 		receipt, ok := out.(task.AdmissionReceipt)
 		if !ok || !receipt.Accepted || receipt.Kind != task.AdmissionFresh {
-			t.Fatalf("repaired prompt answered %#v, want a fresh admission receipt", out)
+			t.Fatalf("path-shaped literal prompt answered %#v, want a fresh admission receipt", out)
 		}
-		c8Wait(t, func() bool { return state.terminalCount() >= 1 }, "repaired prompt round settlement")
-		if got := state.terminalAt(0); got != task.StatusSettled {
-			t.Errorf("repaired prompt terminal = %v, want settled", got)
+		c8Wait(t, func() bool { return state.terminalCount() >= 2 }, "path-shaped literal prompt settlement")
+		if got := state.roundAt(1).Instruction; got != secretPath || strings.Contains(got, "DO_NOT_READ_FROM_DISK") {
+			t.Fatalf("path-shaped prompt instruction = %q, want literal path without disk content", got)
 		}
-		if got := state.bodyAt(0); got != "w4-settled" {
-			t.Errorf("repaired prompt body = %q, want the round result", got)
+		if got := state.terminalAt(1); got != task.StatusSettled {
+			t.Errorf("literal prompt terminal = %v, want settled", got)
 		}
-		if got := state.admissionCount(); got != 1 {
-			t.Errorf("repaired prompt admissions = %d, want 1", got)
+		if got := state.bodyAt(1); got != "w4-settled" {
+			t.Errorf("literal prompt body = %q, want the round result", got)
+		}
+		if got := state.admissionCount(); got != 2 {
+			t.Errorf("literal prompt admissions = %d, want 2", got)
 		}
 	}()
 

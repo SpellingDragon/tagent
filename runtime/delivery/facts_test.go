@@ -32,7 +32,7 @@ func TestDeliveryStateHelpersAndSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("BackoffWait sequence = (%v, %v, %v)", w0, w1, w2)
 	}
 
-	store := ledger.NewMemoryFactStore()
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-unit"}
 	fixed := time.UnixMilli(1700000000000).UTC()
 	consumer := delivery.NewConsumer(store, newSendSpy(0), delivery.WithClock(func() time.Time { return fixed }), delivery.WithBackoff(10*time.Millisecond))
@@ -46,6 +46,15 @@ func TestDeliveryStateHelpersAndSnapshotRoundTrip(t *testing.T) {
 	payload := []byte(`{"obligations":[{"id":"obl-unit","state":"held.retrying","target":{"AgentID":"agent-a","SessionID":"session-unit"},"content":"body","attempt":1,"retry_at_ms":1700000000010}]}`)
 	if err := consumer.Restore(ctx, addr, payload); err != nil {
 		t.Fatalf("Restore(payload): %v", err)
+	}
+	if err := consumer.Restore(ctx, addr, []byte(`{}`)); err != nil {
+		t.Fatalf("Restore({}): %v", err)
+	}
+	if got := consumer.Obligations(); len(got) != 0 {
+		t.Fatalf("Obligations after {} Restore = %+v, want none", got)
+	}
+	if err := consumer.Restore(ctx, addr, payload); err != nil {
+		t.Fatalf("Restore(payload again): %v", err)
 	}
 	if got := consumer.Obligations(); len(got) != 1 || got[0].ID != "obl-unit" {
 		t.Fatalf("Obligations after Restore = %+v, want obl-unit", got)

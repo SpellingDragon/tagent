@@ -85,8 +85,6 @@ type canonicalAgentCore struct {
 	Plugins             []canonicalPluginMount `json:"plugins"`
 	Files               []canonicalFileRef     `json:"files"`
 	FinalRound          *canonicalFinalRound   `json:"final_round,omitempty"`
-	CompressThreshold   float64                `json:"compress_threshold,omitempty"`
-	KeepRecentTasks     int                    `json:"keep_recent_tasks,omitempty"`
 	ContextWindow       int                    `json:"context_window"`
 	Temperature         *float64               `json:"temperature,omitempty"`
 	ThinkingEnabled     *bool                  `json:"thinking_enabled,omitempty"`
@@ -231,8 +229,6 @@ func canonicalAgents(in []AgentSpec) []canonicalAgent {
 				Plugins:             canonicalPluginMounts(a.Plugins),
 				Files:               canonicalFileRefs(a.Files),
 				FinalRound:          canonicalFinalRoundOf(a.FinalRound),
-				CompressThreshold:   a.CompressThreshold,
-				KeepRecentTasks:     a.KeepRecentTasks,
 				ContextWindow:       a.ContextWindow,
 				Temperature:         a.Temperature,
 				ThinkingEnabled:     a.ThinkingEnabled,

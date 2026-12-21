@@ -6,10 +6,12 @@
 package file
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,6 +58,18 @@ var ErrDuplicateTool = errors.New("file: the declaration names the same file too
 // base_directory.
 var ErrPathOutsideSandbox = errors.New("file: path is outside base_directory and configured read-only roots")
 
+// ErrWriteRequiresBaseDir reports a request to mount or invoke a file write
+// tool without an explicit base directory.
+var ErrWriteRequiresBaseDir = errors.New("file: write tools require an explicit base directory")
+
+// ErrInvalidArgs reports malformed, non-object, unknown-field, or trailing tool
+// argument JSON rejected before invoking the underlying tool.
+var ErrInvalidArgs = errors.New("file: invalid tool arguments")
+
+// ErrInvalidResult reports a tool result that cannot be marshaled or decoded as
+// a single JSON object during outbound sandbox verification.
+var ErrInvalidResult = errors.New("file: invalid tool result")
+
 // Names returns the seven tool names in declaration order.
 func Names() []string {
 	return []string{
@@ -72,14 +86,16 @@ func Names() []string {
 // Options configures one file surface: the directory relative paths resolve
 // under, additional read-only roots for absolute reads, and the granted tools.
 type Options struct {
-	// BaseDir is the directory every relative path resolves under; an empty
-	// directory means the current directory.
+	// BaseDir is the explicit directory relative paths and writes resolve under.
+	// When empty, the surface never falls back to "."; write tools are omitted
+	// from the default set and refused if explicitly requested in Tools.
 	BaseDir string
 	// ReadRoots are additional existing directories an absolute read may name;
 	// writes stay restricted to BaseDir.
 	ReadRoots []string
 	// Tools selects the granted tools in declaration order; an empty list
-	// grants all seven in Names order.
+	// grants all seven in Names order when BaseDir is set, or the read-only
+	// tools when BaseDir is empty (zero tools if ReadRoots is also empty).
 	Tools []string
 }
 
@@ -92,14 +108,22 @@ type Surface struct {
 	tools   []trpctool.Tool
 }
 
-// New assembles the file surface the options specify. Missing base directories
-// or read roots are refused at assembly time rather than at first call.
+// Tools assembles the file surface for opts and returns its guarded tools.
+func Tools(opts Options) ([]trpctool.Tool, error) {
+	surface, err := New(opts)
+	if err != nil {
+		return nil, err
+	}
+	return surface.Tools(context.Background()), nil
+}
+
+// New assembles the file surface the options specify. Missing base directories,
+// invalid read roots, and write tools declared without an explicit base
+// directory are refused at assembly time rather than at first call.
 func New(opts Options) (*Surface, error) {
 	base := strings.TrimSpace(opts.BaseDir)
-	if base == "" {
-		base = "."
-	}
-	granted, err := selectTools(opts.Tools)
+	hasBaseDir := base != ""
+	granted, err := selectTools(opts.Tools, hasBaseDir)
 	if err != nil {
 		return nil, err
 	}
@@ -107,19 +131,32 @@ func New(opts Options) (*Surface, error) {
 	if err != nil {
 		return nil, err
 	}
-	inner, err := trpcfile.NewToolSet(
-		trpcfile.WithBaseDir(base),
+	if !hasBaseDir && len(readRoots) == 0 {
+		return &Surface{name: "file", tools: []trpctool.Tool{}}, nil
+	}
+	innerBase := base
+	var realBase string
+	innerOpts := []trpcfile.Option{
 		trpcfile.WithReadOnlyDirs(readRoots...),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("file: open the base directory %q: %w", base, err)
 	}
-	realBase, err := canonicalDir(base)
-	if err != nil {
-		_ = inner.Close()
-		return nil, fmt.Errorf("file: open the base directory %q: %w", base, err)
+	if hasBaseDir {
+		realBase, err = canonicalDir(base)
+		if err != nil {
+			return nil, fmt.Errorf("file: open the base directory %q: %w", base, err)
+		}
+	} else {
+		innerBase = readRoots[0]
+		innerOpts = append(innerOpts,
+			trpcfile.WithSaveFileEnabled(false),
+			trpcfile.WithReplaceContentEnabled(false),
+		)
 	}
-	guard := newSandbox(realBase, readRoots)
+	innerOpts = append(innerOpts, trpcfile.WithBaseDir(innerBase))
+	inner, err := trpcfile.NewToolSet(innerOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("file: open the base directory %q: %w", innerBase, err)
+	}
+	guard := newSandbox(realBase, readRoots, hasBaseDir)
 	carried := make(map[string]trpctool.Tool, len(granted))
 	for _, tool := range inner.Tools(context.Background()) {
 		carried[declaredName(tool)] = tool
@@ -133,7 +170,11 @@ func New(opts Options) (*Surface, error) {
 		}
 		tools = append(tools, guard.wrap(name, tool))
 	}
-	return &Surface{baseDir: base, name: inner.Name(), inner: inner, tools: tools}, nil
+	surfaceBase := ""
+	if hasBaseDir {
+		surfaceBase = base
+	}
+	return &Surface{baseDir: surfaceBase, name: inner.Name(), inner: inner, tools: tools}, nil
 }
 
 // sandbox tracks the canonical base directory and read-only roots used to
@@ -141,16 +182,22 @@ func New(opts Options) (*Surface, error) {
 type sandbox struct {
 	realBase     string
 	readRoots    []string
+	hasBaseDir   bool
 	hasInputsDir bool
 }
 
 // newSandbox constructs a sandbox bound to canonical directory paths.
-func newSandbox(realBase string, readRoots []string) *sandbox {
-	info, err := os.Stat(filepath.Join(realBase, inputsDirName))
+func newSandbox(realBase string, readRoots []string, hasBaseDir bool) *sandbox {
+	hasInputsDir := false
+	if hasBaseDir {
+		info, err := os.Stat(filepath.Join(realBase, inputsDirName))
+		hasInputsDir = err == nil && info.IsDir()
+	}
 	return &sandbox{
 		realBase:     realBase,
 		readRoots:    readRoots,
-		hasInputsDir: err == nil && info.IsDir(),
+		hasBaseDir:   hasBaseDir,
+		hasInputsDir: hasInputsDir,
 	}
 }
 
@@ -201,13 +248,23 @@ func (t *guardedTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 			return nil, err
 		}
 		return result, nil
-	case SaveFileToolName, ReplaceContentToolName:
-		if err := t.sandbox.checkWriteFileArgs(jsonArgs); err != nil {
+	case SaveFileToolName:
+		if err := t.sandbox.checkSaveFileArgs(jsonArgs); err != nil {
 			return nil, err
 		}
 		return t.inner.Call(ctx, jsonArgs)
-	case ListFileToolName, SearchFileToolName:
-		if err := t.sandbox.checkBaseDirArgs(jsonArgs); err != nil {
+	case ReplaceContentToolName:
+		if err := t.sandbox.checkReplaceContentArgs(jsonArgs); err != nil {
+			return nil, err
+		}
+		return t.inner.Call(ctx, jsonArgs)
+	case ListFileToolName:
+		if err := t.sandbox.checkListFileArgs(jsonArgs); err != nil {
+			return nil, err
+		}
+		return t.inner.Call(ctx, jsonArgs)
+	case SearchFileToolName:
+		if err := t.sandbox.checkSearchFileArgs(jsonArgs); err != nil {
 			return nil, err
 		}
 		return t.inner.Call(ctx, jsonArgs)
@@ -224,39 +281,113 @@ func (t *guardedTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		}
 		return result, nil
 	default:
-		return t.inner.Call(ctx, jsonArgs)
+		return nil, fmt.Errorf("%w: %q", ErrUnknownTool, t.name)
 	}
 }
 
-// checkReadFileArgs validates the target path of read_file.
+// decodeStrictObject decodes one JSON object into dst, rejecting empty input,
+// non-objects, unknown fields, type mismatches, and trailing tokens.
+func decodeStrictObject(raw []byte, dst any) error {
+	return decodeObject(raw, dst, true, ErrInvalidArgs)
+}
+
+// decodeJSONObject decodes one JSON object into dst, rejecting empty input,
+// non-objects, type mismatches, and trailing tokens while tolerating additional
+// output fields from the underlying tool implementation.
+func decodeJSONObject(raw []byte, dst any, sentinel error) error {
+	return decodeObject(raw, dst, false, sentinel)
+}
+
+// decodeObject performs strict single-object JSON decoding with the given
+// unknown-field policy and error sentinel.
+func decodeObject(raw []byte, dst any, disallowUnknown bool, sentinel error) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("%w: empty JSON input", sentinel)
+	}
+	if trimmed[0] != '{' {
+		return fmt.Errorf("%w: expected JSON object", sentinel)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if disallowUnknown {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: %v", sentinel, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("%w: trailing JSON token", sentinel)
+		}
+		return fmt.Errorf("%w: trailing input: %v", sentinel, err)
+	}
+	return nil
+}
+
+// checkReadFileArgs validates the JSON shape and target path of read_file.
 func (s *sandbox) checkReadFileArgs(jsonArgs []byte) error {
 	var args struct {
-		FileName string `json:"file_name"`
+		FileName  string `json:"file_name"`
+		StartLine *int   `json:"start_line,omitempty"`
+		NumLines  *int   `json:"num_lines,omitempty"`
 	}
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
-		return nil
+	if err := decodeStrictObject(jsonArgs, &args); err != nil {
+		return err
 	}
 	return s.checkReadPath(args.FileName)
 }
 
-// checkWriteFileArgs validates the target path of save_file or replace_content.
-func (s *sandbox) checkWriteFileArgs(jsonArgs []byte) error {
+// checkSaveFileArgs validates the JSON shape and target path of save_file.
+func (s *sandbox) checkSaveFileArgs(jsonArgs []byte) error {
 	var args struct {
-		FileName string `json:"file_name"`
+		FileName  string `json:"file_name"`
+		Contents  string `json:"contents"`
+		Overwrite bool   `json:"overwrite"`
 	}
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
-		return nil
+	if err := decodeStrictObject(jsonArgs, &args); err != nil {
+		return err
 	}
 	return s.checkWritePath(args.FileName)
 }
 
-// checkBaseDirArgs validates the directory path of list_file or search_file.
-func (s *sandbox) checkBaseDirArgs(jsonArgs []byte) error {
+// checkReplaceContentArgs validates the JSON shape and target path of
+// replace_content.
+func (s *sandbox) checkReplaceContentArgs(jsonArgs []byte) error {
 	var args struct {
-		Path string `json:"path"`
+		FileName        string `json:"file_name"`
+		OldString       string `json:"old_string"`
+		NewString       string `json:"new_string"`
+		NumReplacements int    `json:"num_replacements,omitempty"`
 	}
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
-		return nil
+	if err := decodeStrictObject(jsonArgs, &args); err != nil {
+		return err
+	}
+	return s.checkWritePath(args.FileName)
+}
+
+// checkListFileArgs validates the JSON shape and directory path of list_file.
+func (s *sandbox) checkListFileArgs(jsonArgs []byte) error {
+	var args struct {
+		Path     string `json:"path"`
+		WithSize bool   `json:"with_size"`
+	}
+	if err := decodeStrictObject(jsonArgs, &args); err != nil {
+		return err
+	}
+	return s.checkBaseDirPath(args.Path)
+}
+
+// checkSearchFileArgs validates the JSON shape and directory path of
+// search_file.
+func (s *sandbox) checkSearchFileArgs(jsonArgs []byte) error {
+	var args struct {
+		Path          string `json:"path"`
+		Pattern       string `json:"pattern"`
+		CaseSensitive bool   `json:"case_sensitive"`
+	}
+	if err := decodeStrictObject(jsonArgs, &args); err != nil {
+		return err
 	}
 	return s.checkBaseDirPath(args.Path)
 }
@@ -265,14 +396,21 @@ func (s *sandbox) checkBaseDirArgs(jsonArgs []byte) error {
 // prefixes in read_multiple_files requests.
 func (s *sandbox) checkReadMultipleArgs(jsonArgs []byte) error {
 	var args struct {
-		Patterns []string `json:"patterns"`
+		Patterns      []string `json:"patterns"`
+		CaseSensitive bool     `json:"case_sensitive"`
 	}
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
-		return nil
+	if err := decodeStrictObject(jsonArgs, &args); err != nil {
+		return err
 	}
 	for _, pattern := range args.Patterns {
 		trimmed := strings.TrimSpace(pattern)
-		if trimmed == "" || isRemoteRef(trimmed) {
+		if isRemoteRef(trimmed) {
+			continue
+		}
+		if trimmed == "" {
+			if !s.hasBaseDir {
+				return fmt.Errorf("%w: empty pattern requires an explicit base_directory", ErrPathOutsideSandbox)
+			}
 			continue
 		}
 		if !hasGlob(trimmed) {
@@ -286,6 +424,9 @@ func (s *sandbox) checkReadMultipleArgs(jsonArgs []byte) error {
 		}
 		if strings.Contains(trimmed, "..") {
 			return fmt.Errorf("%w: '..' traversal is not allowed: %q", ErrPathOutsideSandbox, pattern)
+		}
+		if !s.hasBaseDir {
+			return fmt.Errorf("%w: glob pattern requires an explicit base_directory: %q", ErrPathOutsideSandbox, pattern)
 		}
 		if prefix := staticGlobPrefix(trimmed); prefix != "" {
 			if err := s.checkReadPath(prefix); err != nil {
@@ -302,15 +443,15 @@ func (s *sandbox) checkReadMultipleArgs(jsonArgs []byte) error {
 func (s *sandbox) verifyReadMultipleResult(result any) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
-		return nil
+		return fmt.Errorf("%w: marshal read_multiple_files result: %v", ErrInvalidResult, err)
 	}
 	var payload struct {
 		Files []struct {
 			FileName string `json:"file_name"`
 		} `json:"files"`
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil
+	if err := decodeJSONObject(raw, &payload, ErrInvalidResult); err != nil {
+		return err
 	}
 	for _, entry := range payload.Files {
 		if err := s.checkReadPath(entry.FileName); err != nil {
@@ -324,11 +465,14 @@ func (s *sandbox) verifyReadMultipleResult(result any) error {
 // of search_content requests.
 func (s *sandbox) checkSearchContentArgs(jsonArgs []byte) error {
 	var args struct {
-		Path        string `json:"path"`
-		FilePattern string `json:"file_pattern"`
+		Path                 string `json:"path"`
+		FilePattern          string `json:"file_pattern"`
+		FileCaseSensitive    bool   `json:"file_case_sensitive"`
+		ContentPattern       string `json:"content_pattern"`
+		ContentCaseSensitive bool   `json:"content_case_sensitive"`
 	}
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
-		return nil
+	if err := decodeStrictObject(jsonArgs, &args); err != nil {
+		return err
 	}
 	if err := s.checkBaseDirPath(args.Path); err != nil {
 		return err
@@ -350,15 +494,15 @@ func (s *sandbox) checkSearchContentArgs(jsonArgs []byte) error {
 func (s *sandbox) verifySearchContentResult(result any) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
-		return nil
+		return fmt.Errorf("%w: marshal search_content result: %v", ErrInvalidResult, err)
 	}
 	var payload struct {
 		FileMatches []struct {
 			FilePath string `json:"file_path"`
 		} `json:"file_matches"`
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil
+	if err := decodeJSONObject(raw, &payload, ErrInvalidResult); err != nil {
+		return err
 	}
 	for _, entry := range payload.FileMatches {
 		if err := s.checkBaseDirPath(entry.FilePath); err != nil {
@@ -372,7 +516,13 @@ func (s *sandbox) verifySearchContentResult(result any) error {
 // base_directory or any configured read-only root.
 func (s *sandbox) checkReadPath(raw string) error {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || isRemoteRef(trimmed) {
+	if isRemoteRef(trimmed) {
+		return nil
+	}
+	if trimmed == "" {
+		if !s.hasBaseDir {
+			return fmt.Errorf("%w: empty path requires an explicit base_directory", ErrPathOutsideSandbox)
+		}
 		return nil
 	}
 	if filepath.IsAbs(trimmed) {
@@ -387,6 +537,9 @@ func (s *sandbox) checkReadPath(raw string) error {
 			return fmt.Errorf("%w: %q", ErrPathOutsideSandbox, raw)
 		}
 		return nil
+	}
+	if !s.hasBaseDir {
+		return fmt.Errorf("%w: relative path requires an explicit base_directory: %q", ErrPathOutsideSandbox, raw)
 	}
 	norm := s.normalizeInputsAlias(trimmed)
 	if filepath.IsAbs(norm) {
@@ -408,6 +561,9 @@ func (s *sandbox) checkReadPath(raw string) error {
 // checkWritePath restricts local writes and edits to canonical targets inside
 // base_directory, excluding read-only roots and symlink escapes.
 func (s *sandbox) checkWritePath(raw string) error {
+	if !s.hasBaseDir {
+		return fmt.Errorf("%w: %q", ErrWriteRequiresBaseDir, raw)
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || isRemoteRef(trimmed) {
 		return nil
@@ -436,7 +592,13 @@ func (s *sandbox) checkWritePath(raw string) error {
 // locations under base_directory.
 func (s *sandbox) checkBaseDirPath(raw string) error {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || isRemoteRef(trimmed) {
+	if isRemoteRef(trimmed) {
+		return nil
+	}
+	if !s.hasBaseDir {
+		return fmt.Errorf("%w: base_directory is not configured: %q", ErrPathOutsideSandbox, raw)
+	}
+	if trimmed == "" {
 		return nil
 	}
 	if filepath.IsAbs(trimmed) {
@@ -632,10 +794,15 @@ func staticGlobPrefix(pattern string) string {
 }
 
 // selectTools resolves the granted names: no declaration grants all seven in
-// Names order, and a written declaration grants its entries in its own order.
-func selectTools(declared []string) ([]string, error) {
+// Names order when hasBaseDir is true, or only the read-only tools when
+// hasBaseDir is false. A written declaration grants its entries in its own
+// order and refuses write tools when hasBaseDir is false.
+func selectTools(declared []string, hasBaseDir bool) ([]string, error) {
 	if len(declared) == 0 {
-		return Names(), nil
+		if hasBaseDir {
+			return Names(), nil
+		}
+		return readOnlyNames(), nil
 	}
 	granted := make([]string, 0, len(declared))
 	seen := make(map[string]bool, len(declared))
@@ -647,10 +814,30 @@ func selectTools(declared []string) ([]string, error) {
 		if seen[name] {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicateTool, name)
 		}
+		if !hasBaseDir && isWriteTool(name) {
+			return nil, fmt.Errorf("%w: %q", ErrWriteRequiresBaseDir, name)
+		}
 		seen[name] = true
 		granted = append(granted, name)
 	}
 	return granted, nil
+}
+
+// isWriteTool reports whether name mutates files on disk.
+func isWriteTool(name string) bool {
+	return name == SaveFileToolName || name == ReplaceContentToolName
+}
+
+// readOnlyNames returns the non-mutating tool names in Names order.
+func readOnlyNames() []string {
+	all := Names()
+	out := make([]string, 0, len(all))
+	for _, name := range all {
+		if !isWriteTool(name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // known reports whether one name belongs to the seven tool names.
@@ -680,6 +867,9 @@ func (s *Surface) Tools(context.Context) []trpctool.Tool {
 // Close implements the tool set interface: the surface holds no resource the
 // native tool set does not already release.
 func (s *Surface) Close() error {
+	if s.inner == nil {
+		return nil
+	}
 	return s.inner.Close()
 }
 

@@ -7,10 +7,12 @@
 package subagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -69,6 +71,12 @@ type TargetOptions struct {
 	// cancellation cancels the rounds, and nil leaves the tool with its own
 	// background lifetime closed by Close.
 	Lifecycle context.Context
+	// Parent is the optional caller assembly whose static tools allowlist and
+	// identity are checked against this target.
+	Parent *Assembly
+	// DelegationGraph is the optional static delegation graph validated for cycles
+	// at construction time.
+	DelegationGraph map[string][]string
 	// OnSettlementError observes one delegated settlement write that failed.
 	OnSettlementError func(event.TaskID, error)
 }
@@ -79,6 +87,7 @@ type Target struct {
 	name            string
 	description     string
 	descriptionFile string
+	parent          *Assembly
 	assembly        *Assembly
 	builder         Builder
 	faces           delegationFaces
@@ -100,11 +109,29 @@ func NewTarget(opts TargetOptions) (*Target, error) {
 	if opts.Assembly == nil {
 		return nil, ErrAssemblyMissing
 	}
+	parent := cloneAssembly(opts.Parent)
+	assembly := cloneAssembly(opts.Assembly)
+	targetID := targetNodeID(opts.Name, assembly)
+	if len(opts.DelegationGraph) > 0 {
+		if err := ValidateDelegationGraph(opts.DelegationGraph); err != nil {
+			return nil, err
+		}
+	}
+	if parent != nil {
+		parentID := strings.TrimSpace(parent.Name)
+		if parentID != "" && (parentID == targetID || parentID == strings.TrimSpace(opts.Name)) {
+			return nil, fmt.Errorf("%w: %s -> %s", ErrDelegationCycle, parentID, targetID)
+		}
+		if !targetAuthorized(parent, opts.Name) && !targetAuthorized(parent, targetID) {
+			return nil, fmt.Errorf("%w: %q", ErrTargetUnauthorized, opts.Name)
+		}
+	}
 	return &Target{
 		name:            opts.Name,
 		description:     opts.Description,
 		descriptionFile: opts.DescriptionFile,
-		assembly:        opts.Assembly,
+		parent:          parent,
+		assembly:        assembly,
 		builder:         opts.Builder,
 		faces:           newDelegationFaces(opts.Delegation, opts.Lifecycle, opts.OnSettlementError),
 		params:          append([]string(nil), opts.EventParams...),
@@ -169,9 +196,9 @@ func (t *Target) purpose() string {
 	return t.description
 }
 
-// Call implements the native callable tool port: it reads one call's declared
-// arguments, builds the handoff the declared event params feed, admits one turn
-// of the target as a task and answers with the receipt of that admission.
+// Call implements the native callable tool port: it checks the optional static
+// parent allowlist and dynamic cycle guard, parses declared arguments, and
+// admits one turn of the target as a task.
 func (t *Target) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	frame, ok := task.CallFrameFrom(ctx)
 	if !ok {
@@ -180,12 +207,20 @@ func (t *Target) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if err := t.faces.lifecycle.accepting(); err != nil {
 		return t.denied(err), nil
 	}
+	targetID := targetNodeID(t.name, t.assembly)
+	if t.parent != nil && !targetAuthorized(t.parent, t.name) && !targetAuthorized(t.parent, targetID) {
+		return t.denied(fmt.Errorf("%w: %q", ErrTargetUnauthorized, t.name)), nil
+	}
+	nextCtx, err := checkDynamicCycle(ctx, string(frame.Address.AgentID), targetID)
+	if err != nil {
+		return t.denied(err), nil
+	}
 	args, err := t.parseArgs(jsonArgs)
 	if err != nil {
 		return t.denied(err), nil
 	}
 	envelope := t.envelope(args)
-	receipt, err := t.faces.admit(ctx, t.builder, frame, t.assembly, args.Input, args.refs(), envelope)
+	receipt, err := t.faces.admit(nextCtx, t.builder, frame, t.assembly, args.Input, args.refs(), envelope)
 	if err != nil {
 		return t.denied(err), nil
 	}
@@ -205,11 +240,19 @@ type targetArgs struct {
 }
 
 // parseArgs reads one call's arguments against the key set this tool declares:
-// a key outside it is refused by name, and the declared event params are read
-// as the reference lists they name.
+// a key outside it is refused by name, trailing JSON tokens are rejected, and
+// declared event params are read as reference lists.
 func (t *Target) parseArgs(jsonArgs []byte) (targetArgs, error) {
 	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(jsonArgs, &probe); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(jsonArgs))
+	if err := dec.Decode(&probe); err != nil {
+		return targetArgs{}, fmt.Errorf("%s: malformed arguments: %w", t.name, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return targetArgs{}, fmt.Errorf("%s: malformed arguments: unexpected trailing JSON value", t.name)
+		}
 		return targetArgs{}, fmt.Errorf("%s: malformed arguments: %w", t.name, err)
 	}
 	declared := map[string]bool{"input": true, "handoff": true}
@@ -232,12 +275,14 @@ func (t *Target) parseArgs(jsonArgs []byte) (targetArgs, error) {
 			return targetArgs{}, fmt.Errorf("%s: malformed input: %w", t.name, err)
 		}
 	}
-	if raw, ok := probe["handoff"]; ok && string(raw) != "null" {
+	if raw, ok := probe["handoff"]; ok && string(bytes.TrimSpace(raw)) != "null" {
 		if err := checkHandoffKeys(raw); err != nil {
 			return targetArgs{}, err
 		}
 		var handoff handoffArgs
-		if err := json.Unmarshal(raw, &handoff); err != nil {
+		handoffDec := json.NewDecoder(bytes.NewReader(raw))
+		handoffDec.DisallowUnknownFields()
+		if err := handoffDec.Decode(&handoff); err != nil {
 			return targetArgs{}, fmt.Errorf("%s: malformed handoff: %w", t.name, err)
 		}
 		args.Handoff = &handoff

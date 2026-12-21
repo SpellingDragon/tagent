@@ -1,12 +1,19 @@
 package compress
 
 import (
-	"github.com/SpellingDragon/tagent/api/config"
+	"math"
+
 	"github.com/SpellingDragon/tagent/memory/replay"
 )
 
-// SettlementEntryType names delivery settlement entries excluded from fold volume accounting.
-const SettlementEntryType = "delivery.settlement"
+const (
+	// DefaultCompressThreshold is the default share of a context window that triggers an age fold.
+	DefaultCompressThreshold = 0.75
+	// DefaultKeepRecentTasks is the default number of recent task turns an age fold keeps whole.
+	DefaultKeepRecentTasks = 2
+	// SettlementEntryType names delivery settlement entries excluded from fold volume accounting.
+	SettlementEntryType = "delivery.settlement"
+)
 
 // FoldWindow is the context window and fold policy one session chain registered under.
 type FoldWindow struct {
@@ -18,13 +25,13 @@ type FoldWindow struct {
 	KeepRecentTasks int `json:"keep_recent_tasks,omitempty"`
 }
 
-// Normalized fills unset or out-of-range fold shares and recent-turn counts from declaration defaults.
+// Normalized fills unset or out-of-range fold shares and recent-turn counts from package defaults.
 func (w FoldWindow) Normalized() FoldWindow {
-	if w.CompressThreshold <= 0 || w.CompressThreshold > 1 {
-		w.CompressThreshold = config.DefaultCompressThreshold
+	if math.IsNaN(w.CompressThreshold) || math.IsInf(w.CompressThreshold, 0) || w.CompressThreshold <= 0 || w.CompressThreshold > 1 {
+		w.CompressThreshold = DefaultCompressThreshold
 	}
 	if w.KeepRecentTasks <= 0 {
-		w.KeepRecentTasks = config.DefaultKeepRecentTasks
+		w.KeepRecentTasks = DefaultKeepRecentTasks
 	}
 	return w
 }

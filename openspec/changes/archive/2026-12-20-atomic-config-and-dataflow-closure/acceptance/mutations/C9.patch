@@ -1,9 +1,0 @@
---- a/examples/wechat-bot/tagent.yaml
-+++ b/examples/wechat-bot/tagent.yaml
-@@ -230,5 +230,6 @@ app:
-     token_file: "token.json"
-     context_token_dir: ".wechat-context-tokens"
-     workspace_dir: ".tagent-workspace"   # 入站附件/长文本落盘(容器内 TAGENT_WECHAT_WORKSPACE_DIR 覆盖)
-+    approval_enabled: true
-     # ops_session: "wxid_owner"          # 启动通知(重启恢复通报/系统告警)的固定目标会话;空=宿主运维会址 <session-prefix>ops
-     # approvers: ["wxid_owner"]          # 审批消息裁决白名单;审批开关与 TTL 统一由顶层 plugins: [approval] 声明

@@ -70,11 +70,7 @@ func (s *scanSpyStore) Scan(ctx context.Context, query durable.ScanQuery) ([]dur
 }
 
 func (s *scanSpyStore) ListScopes(ctx context.Context) ([]durable.Scope, error) {
-	lister, ok := s.FactStore.(ledger.ScopeLister)
-	if !ok {
-		return nil, checkpoint.ErrScopeListerUnsupported
-	}
-	return lister.ListScopes(ctx)
+	return s.FactStore.ListScopes(ctx)
 }
 
 func (s *scanSpyStore) reset() {
@@ -130,7 +126,7 @@ func appendEventFact(t *testing.T, ctx context.Context, store durable.FactStore,
 		},
 		Body: encoded,
 	}
-	if err := store.Append(ctx, rec); err != nil {
+	if _, err := store.AppendCommitted(ctx, scope, rec); err != nil {
 		t.Fatalf("append event fact %s: %v", evt.Key, err)
 	}
 	stored, ok, err := store.Get(ctx, scope, evt.Key)
@@ -157,13 +153,13 @@ func settlementRecordsByObligation(t *testing.T, ctx context.Context, store dura
 	return out
 }
 
-func checkpointSlicesOf(t *testing.T, rec durable.FactRecord) map[string]json.RawMessage {
+func checkpointSlicesOf(t *testing.T, snap durable.CheckpointSnapshot) map[string]json.RawMessage {
 	t.Helper()
 	var env struct {
 		Slices map[string]json.RawMessage `json:"slices"`
 	}
-	if err := json.Unmarshal(rec.Body, &env); err != nil {
-		t.Fatalf("decode checkpoint %s: %v", rec.Header.ID, err)
+	if err := json.Unmarshal(snap.Payload, &env); err != nil {
+		t.Fatalf("decode checkpoint at seq %d: %v", snap.CutSeq, err)
 	}
 	return env.Slices
 }
@@ -171,7 +167,7 @@ func checkpointSlicesOf(t *testing.T, rec durable.FactRecord) map[string]json.Ra
 func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrection(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
+	rawStore, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
 		Type:        ledger.StorageJournal,
 		Root:        root,
 		WriteRights: true,
@@ -179,6 +175,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if err != nil {
 		t.Fatalf("OpenFactStore(write): %v", err)
 	}
+	store := durable.GuardFactStore(rawStore)
 
 	sessionA := event.Address{AgentID: "agent-a", SessionID: "session-main"}
 	scopeA, err := checkpoint.ScopeOfAddress(sessionA)
@@ -199,11 +196,9 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
-	cp1 := checkpoint.NewConsumer(store)
-	for _, consumer := range []plugin.StatefulConsumer{del1, comp1, appr1} {
-		if err := cp1.Register(consumer); err != nil {
-			t.Fatalf("Register(%s): %v", consumer.Name(), err)
-		}
+	cp1, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{del1, comp1, appr1})
+	if err != nil {
+		t.Fatalf("checkpoint.NewConsumer(cp1): %v", err)
 	}
 
 	req := event.CompressRequestFor("test.producer", "subject-main", "age fold due")
@@ -366,11 +361,9 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("stale approval state was not seated")
 	}
 
-	reloaded := checkpoint.NewConsumer(spyStore)
-	for _, consumer := range []plugin.StatefulConsumer{del2, comp2, appr2} {
-		if err := reloaded.Register(consumer); err != nil {
-			t.Fatalf("reloaded Register(%s): %v", consumer.Name(), err)
-		}
+	reloaded, err := checkpoint.NewConsumer(spyStore, []plugin.StatefulConsumer{del2, comp2, appr2})
+	if err != nil {
+		t.Fatalf("checkpoint.NewConsumer(reloaded): %v", err)
 	}
 	spyStore.reset()
 	if err := reloaded.RestoreScope(ctx, scopeA); err != nil {
@@ -445,7 +438,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("snapshots triggered store scans: %+v", got)
 	}
 
-	retryStore := ledger.NewMemoryFactStore()
+	retryStore := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	sessionR := event.Address{AgentID: "agent-a", SessionID: "session-retry"}
 	scopeR, err := checkpoint.ScopeOfAddress(sessionR)
 	if err != nil {
@@ -471,16 +464,16 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	}); outcome != delivery.OutcomeSent || senderR1.Count() != 2 {
 		t.Fatalf("live sent execute = (%d, %q, sends=%d)", outcome, cause, senderR1.Count())
 	}
-	cr1 := checkpoint.NewConsumer(retryStore)
-	if err := cr1.Register(dr1); err != nil {
-		t.Fatalf("cr1 Register: %v", err)
+	cr1, err := checkpoint.NewConsumer(retryStore, []plugin.StatefulConsumer{dr1})
+	if err != nil {
+		t.Fatalf("checkpoint.NewConsumer(cr1): %v", err)
 	}
 	oldRetryCP, err := cr1.CheckpointScope(ctx, scopeR)
 	if err != nil {
 		t.Fatalf("CheckpointScope(retry): %v", err)
 	}
-	if !strings.Contains(string(oldRetryCP.Body), "obl-live-retry") {
-		t.Fatalf("retry checkpoint misses unsettled retrying obligation: %s", oldRetryCP.Body)
+	if !strings.Contains(string(oldRetryCP.Payload), "obl-live-retry") {
+		t.Fatalf("retry checkpoint misses unsettled retrying obligation: %s", oldRetryCP.Payload)
 	}
 	retrySlices := checkpointSlicesOf(t, oldRetryCP)
 	if strings.Contains(string(retrySlices["delivery"]), "obl-live-sent") {
@@ -493,9 +486,9 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		delivery.WithClock(clock),
 		delivery.WithBackoff(10*time.Millisecond),
 	)
-	cr2 := checkpoint.NewConsumer(retryStore)
-	if err := cr2.Register(dr2); err != nil {
-		t.Fatalf("cr2 Register: %v", err)
+	cr2, err := checkpoint.NewConsumer(retryStore, []plugin.StatefulConsumer{dr2})
+	if err != nil {
+		t.Fatalf("checkpoint.NewConsumer(cr2): %v", err)
 	}
 	if err := cr2.RestoreScope(ctx, scopeR); err != nil {
 		t.Fatalf("RestoreScope(retry): %v", err)
@@ -560,16 +553,13 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if delBundle.Name != "delivery" || len(delBundle.Consumers) != 1 || delBundle.Consumers[0].Name() != "delivery" || len(delBundle.FactObservers) != 0 {
 		t.Fatalf("delivery bundle = %+v, want named delivery consumer without fact observers", delBundle)
 	}
-	compModule := compress.NewModule(retryStore, compress.WithWindowResolver(func(id event.AgentID) (compress.FoldWindow, bool) {
-		if id == "agent-a" {
-			return compress.FoldWindow{ContextWindow: 4096, CompressThreshold: 0.5, KeepRecentTasks: 2}, true
-		}
-		return compress.FoldWindow{}, false
-	}))
+	compModule := compress.NewModule(retryStore)
 	if compModule.Name() != "compress" {
 		t.Fatalf("compress module name = %q, want compress", compModule.Name())
 	}
-	compBundle, err := compModule.Build(ctx, plugin.ModuleEnv{AgentID: "agent-a"}, nil)
+	compEnv := plugin.ModuleEnv{AgentID: "agent-a", ContextWindow: 4096}
+	compParams := map[string]any{"compress_threshold": 0.5, "keep_recent_tasks": 2}
+	compBundle, err := compModule.Build(ctx, compEnv, compParams)
 	if err != nil {
 		t.Fatalf("compress module Build: %v", err)
 	}
@@ -583,7 +573,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if err := registry.Register(compModule); err != nil {
 		t.Fatalf("Register(compress module): %v", err)
 	}
-	flow, err := registry.BuildAll(ctx, plugin.ModuleEnv{AgentID: "agent-a"}, []plugin.MountSpec{{Name: "delivery"}, {Name: "compress"}})
+	flow, err := registry.BuildAll(ctx, compEnv, []plugin.MountSpec{{Name: "delivery"}, {Name: "compress", With: compParams}})
 	if err != nil {
 		t.Fatalf("BuildAll(delivery, compress): %v", err)
 	}
@@ -598,7 +588,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 
 func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) {
 	ctx := context.Background()
-	store := ledger.NewMemoryFactStore()
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	sessionA := event.Address{AgentID: "agent-a", SessionID: "session-closed"}
 	scopeA, err := checkpoint.ScopeOfAddress(sessionA)
 	if err != nil {

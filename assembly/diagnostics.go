@@ -111,11 +111,16 @@ func (r *Run) moduleDiagnostics(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
-// lifecycleFace reports whether the run is closing and the open delegations.
+// lifecycleFace reports whether the run is closing, recovered tasks and open delegations.
 func (r *Run) lifecycleFace() DiagnosticLifecycle {
+	r.mu.Lock()
+	recovered := make([]DiagnosticRecovery, len(r.recoveredTasks))
+	copy(recovered, r.recoveredTasks)
+	closing := r.closing || r.closed
+	r.mu.Unlock()
 	reading := DiagnosticLifecycle{
-		Closing:   r.isClosing(),
-		Recovered: []DiagnosticRecovery{},
+		Closing:   closing,
+		Recovered: recovered,
 	}
 	if r.delegator != nil {
 		reading.Reconciliation = DiagnosticReconciliation{Wired: true, Booked: r.delegator.Pending()}

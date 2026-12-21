@@ -3,11 +3,9 @@ package query
 import (
 	"context"
 	"errors"
-	"sort"
 	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
@@ -19,122 +17,46 @@ type Revision uint64
 // Snapshot is one bounded, immutable view of the projection: the revision the
 // view was read at and the detail entries it contains.
 //
-// The view is bounded and immutable once read, and every count the projection
-// reports is derived from these detail entries rather than pre-aggregated beside
-// them, so a host page, a model and a training reader all read the same derived
-// numbers from the same entries. The view reports the source revision it read
-// and never claims one atomic snapshot across every backend. The snapshot
-// objects of one view stay inside the single-snapshot budget: when the filtered
-// view cannot fit it, Truncated names what the budget left out beside the
-// entries held here instead of dropping anything in silence.
+// Every count derived by callers comes from Details rather than pre-aggregated
+// totals. When the filtered view cannot fit the single-snapshot budget,
+// Truncated names what the budget left out.
 type Snapshot struct {
 	// Revision is the snapshot revision every detail entry of this view shares.
 	Revision Revision
-	// Watermarks reports one watermark per source the view read from, so a
-	// source that lags the snapshot revision is named beside it instead of
-	// being hidden behind the single revision, and no reading claims one
-	// atomic read across every backend.
+	// Watermarks reports one watermark per source the view read from.
 	Watermarks []SourceWatermark
 	// Details lists one entry per object in the filtered view.
 	Details []Detail
 	// Truncated names the part of the filtered view the snapshot budget left
-	// out beside the entries held here: the zero value reports a complete view
-	// and a non-zero one names how much the budget omitted, so a bounded view
-	// is never read as the complete one.
+	// out beside the entries held here.
 	Truncated SnapshotTruncation
 }
 
-// Detail is the projected description of one object: its state and the
-// obligations of it that cannot proceed, each with the party that advances that
-// obligation and the state of its own advance.
+// Detail is the projected description of one object: its identity reference and
+// its kind-specific state reading.
 type Detail struct {
 	// Ref names the object this detail describes.
 	Ref ObjectRef
 	// State is the state of the object as the projection read it.
 	State DetailState
-	// Blocked lists the obligations of the object that cannot proceed, each as
-	// its own advancement entry: its own advancer and its own advance state, so
-	// an object that waits on a storage reconciliation and on a notice replay at
-	// once is explained by two entries and never by one shared advancer.
-	Blocked []ObligationProgress
 }
 
-// ObligationProgress is one blocked obligation of an object together with the
-// party that advances that obligation and the state of its own advance.
-//
-// Advancement is strictly per obligation: one obligation moves forward on its
-// own and never carries its siblings with it, no read ever advances or skips a
-// set of obligations in one batch, and every obligation keeps its own advancer
-// and its own state so the advancement of the object is readable obligation by
-// obligation instead of as one shared step.
-type ObligationProgress struct {
-	// Obligation is the blocked obligation as its owner reports it.
-	Obligation task.BlockedObligation
-	// Advancer names the party that moves this obligation forward: the
-	// executor, notification transport or storage action this obligation alone
-	// waits on.
-	Advancer Advancer
-	// State is how far the advance of this obligation has got.
-	State AdvanceState
-}
-
-// AdvanceState is the advancement state of one blocked obligation as the
-// projection reads it. The vocabulary answers "how far has this obligation's
-// own advance got" and nothing else: it never reports the advance of one
-// obligation as the advance of its siblings, and the zero value carries no
-// advancement reading at all and is never read as settled.
-type AdvanceState string
-
-const (
-	// AdvanceWaiting names an obligation whose advancer is named but has not
-	// been observed moving it yet: the obligation stays blocked on that party.
-	AdvanceWaiting AdvanceState = "waiting"
-	// AdvanceMoving names an obligation whose named advancer is acting on it
-	// right now; the action covers this obligation alone.
-	AdvanceMoving AdvanceState = "moving"
-	// AdvanceSettled names an obligation the named advancer has moved forward
-	// on its own: its siblings keep their own states and the object stays
-	// blocked as long as any obligation of it is unsettled.
-	AdvanceSettled AdvanceState = "settled"
-)
-
-// Advancer names the next party that can move one blocked obligation forward:
-// the executor, notification transport or storage action the projection
-// identifies as the one that will advance that obligation.
-type Advancer string
-
-// DetailState is the state of one object as the projection reads it. The
-// reading is per kind and carries every real reading of that kind instead of
-// compressing them into one aggregate value: an agent reads as its three
-// readings beside each other — configured, resident and busy are three
-// independent readings one agent may carry all at once — a session reads as
-// its mailbox readings, an invocation reads as the decision currently holding
-// its execution slot, a task reads as its own task status, a notice reads as
-// its delivery phase and an attention reads as the phase the question stands
-// in. Only the fields belonging to the kind of the object carry a reading; every
-// other field stays zero and is never read as a second vocabulary for that
-// kind. The states are kept apart and never collapse into one aggregate
-// "running" reading.
+// DetailState is the state of one object as the projection reads it. Each kind
+// populates its own field while the other fields stay zero:
+//   - Agent holds the configured, resident and busy readings of an agent
+//   - Session holds the execution-slot residency and occupancy of a session site
+//   - Decision holds the active decision of an in-flight invocation
+//   - Task holds the native status, reflow consumption flag and result event of a task
 type DetailState struct {
-	// Agent carries the three readings of an agent object, kept apart: the
-	// same agent may be configured, resident and busy at once and no reading
-	// is derived from another.
+	// Agent carries the three readings of an agent object, kept apart.
 	Agent AgentState
-	// Session carries the mailbox readings of a session object.
+	// Session carries the occupancy reading of a session site.
 	Session SessionState
-	// Decision carries the decision that currently holds the execution slot
-	// of an invocation object; the zero value reports no slot held for it.
+	// Decision carries the decision currently holding the execution slot of an
+	// invocation object; the zero value reports no slot held for it.
 	Decision event.DecisionID
-	// TaskStatus carries the native status of a task object in the very
-	// vocabulary its owner records it in; no second status vocabulary is
-	// introduced beside it.
-	TaskStatus task.Status
-	// NoticePhase carries the delivery phase of a notice object.
-	NoticePhase NoticePhase
-	// attention carries the phase an attention object stands in: the question
-	// phase while nobody answered or cleared it and its validity has not run
-	// out, the expired phase beside a validity that ran out.
-	attention AttentionPhase
+	// Task carries the single-ledger task reading in its native vocabulary.
+	Task TaskState
 }
 
 // AgentState is the agent reading of one detail state: the three readings of
@@ -149,97 +71,61 @@ type AgentState struct {
 	Busy bool
 }
 
-// SessionState is the session reading of one detail state: how far the
-// acceptance, the claim and the consumption of the site's accepted inputs have
-// advanced. Every field is read from the site's own state.Session:
-//   - Accepted is the length of the session mailbox
-//   - Claimed counts the mailbox entries whose Claim is past state.ClaimPending
-//   - Completed counts the mailbox entries whose Receipt.Completed is set
-//   - Consumed is the session's own consumption position
-//
-// The four readings describe one site, and none of them is derived from another.
+// SessionState is the session reading of one detail state: the execution slot
+// held on the tracked session site.
 type SessionState struct {
-	// Accepted counts the inputs the site accepted into its mailbox.
-	Accepted int
-	// Claimed counts the accepted inputs an executor claimed at least once,
-	// consumed ones included.
-	Claimed int
-	// Completed counts the accepted inputs whose consumption completed.
-	Completed int
-	// Consumed is the site's own consumption position: the longest contiguous
-	// completed prefix of the acceptance sequences.
-	Consumed state.AcceptSeq
+	// Invocation names the invocation holding the site's execution slot; it is
+	// empty when nobody holds the slot.
+	Invocation event.InvocationID
+	// Decision names the decision holding the site's execution slot; it is
+	// empty when nobody holds the slot.
+	Decision event.DecisionID
+	// Held reports whether anyone holds the site's execution slot at all.
+	Held bool
 }
 
-// DetailRetired is the named anchor of one fully consumed notification: the
-// delivery reached its consumed phase and the notification receives nothing
-// further. The anchor reads that one phase of a notice and nothing else — a
-// settled task beside it keeps its own task status reading and a closed
-// invocation keeps its own decision reading, so the two are never collapsed
-// into one shared label.
-var DetailRetired = DetailState{NoticePhase: NoticePhaseConsumed}
+// TaskState is the task reading of one detail state: the single-ledger status,
+// reflow consumption flag and settled result event identity.
+type TaskState struct {
+	// Status carries the native status of the task.
+	Status task.Status
+	// Consumed reports whether the originating session consumed the task's reflow.
+	Consumed bool
+	// ResultEvent names the result event recorded when the task settled.
+	ResultEvent event.EventID
+}
 
 // ErrDetailOutsideScope and ErrDetailAbsent are the named refusals of the
-// bounded read service beside the cursor refusals already declared: an object
-// outside the authorization scope of the read and an object the bounded
-// snapshot does not hold each answer by name rather than as an empty page.
-// Both are exercised through Projection.Detail by the negative example of this
-// package's contract examples.
+// bounded read service beside the cursor refusals already declared.
 var (
 	// ErrDetailOutsideScope refuses a detail read of an object outside the
-	// authorization scope of the read it is presented under. The refusal is
-	// named so an authorization boundary is told apart from a missing object,
-	// and it reports no detail of the object it refuses.
+	// authorization scope of the read it is presented under.
 	ErrDetailOutsideScope = errors.New("query: the object lies outside the authorization scope of the read")
 	// ErrDetailAbsent refuses a detail read of an object the bounded snapshot at
-	// the presented revision does not hold under the presented filter: the
-	// object is inside the scope of the read but its detail is not part of the
-	// filtered view.
+	// the presented revision does not hold under the presented filter.
 	ErrDetailAbsent = errors.New("query: the bounded snapshot at this revision holds no such object")
 )
 
-// AdvancerNoticeTransport names the notification transport and its replay as
-// the party that advances a blocked notification obligation: the obligation
-// waits on the delivery or the replay of the notification it names. The named
-// advancer stays per obligation, and the projection reports this one for the
-// delivery obligations the task owners record; other advancers are named
-// beside the obligations they advance.
-const AdvancerNoticeTransport Advancer = "notice-transport"
-
 // DetailSource is the frozen detail source of one reading: the stable identity
 // order of the runtime objects beside the snapshot object of one identity,
-// materialized one object at a time. One request materializes the snapshot
-// objects it serves — a page serves its own entries — and never the whole set
-// before serving one page, so the single-snapshot object and byte budget bounds
-// what one read holds. The source is frozen beside its reading: it answers with
-// the content of that one gathering while the owners advance underneath. An
-// identity is read by the identity fields its kind names, so two references
-// naming one object answer with one entry (see ObjectRef).
+// materialized one object at a time.
 // 红线清单（4 条）：
 // MUST 在一次 Freeze 的读数内固定内容，owner 前进不改写已冻结的身份序与明细
 // MUST 按需物化单个对象，绝不为服务一页而先物化整个集合
 // MUST NOT 以空明细冒充未持有的身份：持有性由具名 bool 回答
 // MUST NOT 跨 revision 混用身份序与明细
 type DetailSource interface {
-	// Order returns the stable identity order of every object the frozen
-	// reading holds, a copy of its own: kinds in their declared sequence —
-	// agent, session, invocation, task, notice — and inside one kind by
-	// the identity fields of that kind. No content field takes part, so a changed
-	// state never moves an object, and the pages of one reading concatenate into
-	// exactly this sequence.
+	// Order returns a copy of the stable identity order of every object the
+	// frozen reading holds: agent, session, invocation, task, and inside one
+	// kind by the identity fields of that kind.
 	Order() []ObjectRef
 	// DetailOf materializes the snapshot object of one identity and reports
 	// whether the frozen reading holds that identity at all.
 	DetailOf(ref ObjectRef) (Detail, bool)
 }
 
-// ReadingSource freezes one immutable reading of the owners: one gathering of
-// the runtime inventory and the per-source watermarks read at that same moment,
-// kept stable together, so the snapshot, the pages and the details of one
-// revision all describe the same frozen content beside the positions of the
-// sources they were read from. The production source reads the read-only
-// inventory; a counting source beside it counts the snapshot objects a request
-// materializes.
+// ReadingSource freezes one immutable reading of the owners alongside the
+// per-source watermarks read at that same gathering.
 //
 // 红线清单（4 条）：
 // MUST 一次 Freeze 只取一次读数，明细与水位归属同一个 revision
@@ -253,41 +139,18 @@ type ReadingSource interface {
 	Freeze(ctx context.Context) (DetailSource, []SourceWatermark, error)
 }
 
-// reading is one bounded, immutable reading of the projection: the revision it
-// was taken at, the per-source watermarks beside it and the frozen detail
-// source it serves from. A reading is fixed at construction and never re-read:
-// the snapshot, the pages and the details of that revision all describe the same
-// frozen content while the owners keep advancing underneath. The snapshot
-// objects of one reading are materialized on demand and within the budget of
-// the read asking for them, so one read never materializes the whole set before
-// it serves one page. The increments between two readings are derived on demand
-// per subscription, so one frozen reading is never rewritten into a
-// consumer-specific stream.
+// reading is one bounded, immutable reading of the projection.
 type reading struct {
-	// revision is the bounded snapshot revision this reading is anchored to.
-	revision Revision
-	// watermarks are the per-source watermarks read beside the detail.
+	revision   Revision
 	watermarks []SourceWatermark
-	// order is the stable identity order every page and snapshot of this
-	// reading follows.
-	order []ObjectRef
-	// source materializes the snapshot objects of this reading's identities.
-	source DetailSource
+	order      []ObjectRef
+	source     DetailSource
 }
 
 // Projection is the bounded snapshot service over the read-only inventory: it
 // takes one immutable reading of the owners at a time, keeps a bounded window
 // of recent readings under monotonically increasing snapshot revisions, and
-// serves the snapshot, the pages, the details and the subscription increments
-// of those revisions.
-//
-// The projection records nothing and grants no authorization of its own: every
-// read is filtered by the authorization scope it is presented under, an object
-// outside that scope is excluded rather than rewritten, and every count a
-// caller reports stays derived from the detail entries it received. The window
-// is bounded in revisions and not in wall-clock time: a read whose revision has
-// left the window is refused as ErrCursorWindowExpired and is never served
-// from an expired view.
+// serves snapshots, pages and details of those revisions.
 type Projection struct {
 	mu       sync.Mutex
 	src      ReadingSource
@@ -297,21 +160,16 @@ type Projection struct {
 	next     Revision
 }
 
-// NewProjection returns the bounded snapshot service over one inventory: how
-// many recent readings stay servable. A window below one is held at one
-// reading, so every projection keeps at least its newest reading servable. The
-// service reads under the DefaultBudget, so an inventory of any size still
-// answers with a bounded, named view instead of an unbounded one.
+// NewProjection returns the bounded snapshot service over one inventory using
+// DefaultBudget. A window below one is held at one reading.
 func NewProjection(inv *Inventory, window int) *Projection {
 	return NewBoundedProjection(NewInventorySource(inv), window, DefaultBudget)
 }
 
 // NewBoundedProjection returns the bounded snapshot service over one frozen
-// reading source under the single-snapshot budget named: the source the
-// readings and their per-source watermarks are frozen from, how many recent
-// readings stay servable and what one snapshot read may materialize. A window
-// below one is held at one reading and a Budget with both bounds zero reads the
-// complete view.
+// reading source under the single-snapshot budget named. A window below one is
+// held at one reading and a Budget with both bounds zero reads the complete
+// view.
 func NewBoundedProjection(src ReadingSource, window int, budget Budget) *Projection {
 	if window < 1 {
 		window = 1
@@ -325,9 +183,7 @@ func NewBoundedProjection(src ReadingSource, window int, budget Budget) *Project
 }
 
 // read takes one fresh bounded reading of the owners and freezes it as the
-// next snapshot revision. Every snapshot read goes through here, so the list,
-// the detail and the pages of one revision share one reading and no revision is
-// read twice into different content.
+// next snapshot revision.
 func (p *Projection) read(ctx context.Context) (*reading, error) {
 	frozen, watermarks, err := p.src.Freeze(ctx)
 	if err != nil {
@@ -353,8 +209,7 @@ func (p *Projection) read(ctx context.Context) (*reading, error) {
 
 // retained returns the frozen reading one revision describes, or refuses the
 // read as ErrCursorWindowExpired once that revision has left the bounded
-// window. The zero revision and a revision that was never taken are refused
-// the same way: no read is served from a view that does not exist.
+// window.
 func (p *Projection) retained(at Revision) (*reading, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -367,16 +222,7 @@ func (p *Projection) retained(at Revision) (*reading, error) {
 }
 
 // Snapshot takes one fresh bounded reading and answers with its immutable,
-// filtered view beside the cursor bound to it: the revision the view was read
-// at, one watermark per source and the detail entries the presented filter
-// keeps inside the single-snapshot budget. The view is fixed once read — later
-// source changes never reach it — and every count derived from its detail
-// entries is derived from these entries. The read materializes one snapshot
-// object at a time and holds the filtered view inside the budget it is built
-// under: what the budget left out is named in Truncated beside the entries
-// held here instead of being dropped in silence. The returned cursor continues
-// that revision and nothing else: carrying it never widens the scope it was
-// minted under.
+// filtered view beside the cursor bound to it.
 func (p *Projection) Snapshot(ctx context.Context, filter ListFilter) (Snapshot, Cursor, error) {
 	r, err := p.read(ctx)
 	if err != nil {
@@ -393,24 +239,9 @@ func (p *Projection) Snapshot(ctx context.Context, filter ListFilter) (Snapshot,
 }
 
 // List serves one page of the filtered detail sequence of the bounded snapshot
-// at the presented revision, continued by the presented cursor. The sequence
-// is the stable identity order of that one revision: while the underlying
-// sources advance underneath, every page of one read describes the same frozen
-// entries, so paging never duplicates and never skips an entry. The zero after
-// starts at the first entry and any later page is continued from the identity
-// of the last entry of the page before it; limit is the largest page to return
-// and a non-positive limit returns an empty page. The page is walked out of
-// the same bounded view the snapshot reports — the same budget boundary in the
-// same stable identity order — so the pages of one read concatenate into
-// exactly its snapshot details, one page materializes its own entries instead
-// of the whole view first, and a page larger than the object bound of the
-// snapshot budget is refused as ErrSnapshotBudgetExceeded instead of being
-// answered with a silently shortened one.
-//
-// A cursor presented at another revision, under another authorization scope or
-// under another filter is refused by name, and a revision that has left the
-// bounded window is refused as ErrCursorWindowExpired rather than misaligned
-// into a page of another view.
+// at the presented revision, continued by the presented cursor. A non-positive
+// limit returns an empty page, and a limit above the object budget returns
+// ErrSnapshotBudgetExceeded.
 func (p *Projection) List(at Revision, cursor Cursor, filter ListFilter, after ObjectRef, limit int) ([]Detail, error) {
 	r, err := p.retained(at)
 	if err != nil {
@@ -431,15 +262,9 @@ func (p *Projection) List(at Revision, cursor Cursor, filter ListFilter, after O
 
 // Detail serves one object of the bounded snapshot at the presented revision,
 // continued by the presented cursor under the same authorization scope and
-// filter the cursor was minted with, so a snapshot, its pages and its detail
-// reads all describe one revision. The reference carries the identity fields
-// of the object's kind; the detail answered is the frozen entry of that
-// revision.
-//
-// An object outside the authorization scope of the read is refused as
-// ErrDetailOutsideScope and an object the filtered view does not hold is
-// refused as ErrDetailAbsent, so an authorization boundary is never disguised
-// as a missing object.
+// filter the cursor was minted with. An object outside the authorization scope
+// is refused as ErrDetailOutsideScope and an object absent from the filtered
+// view is refused as ErrDetailAbsent.
 func (p *Projection) Detail(at Revision, cursor Cursor, filter ListFilter, ref ObjectRef) (Detail, error) {
 	r, err := p.retained(at)
 	if err != nil {
@@ -458,28 +283,18 @@ func (p *Projection) Detail(at Revision, cursor Cursor, filter ListFilter, ref O
 	if !detailAllowed(filter, stored) {
 		return Detail{}, ErrDetailAbsent
 	}
-	return cloneDetail(stored), nil
+	return stored, nil
 }
 
 // refID is the comparable identity one detail entry merges under across the
-// owners that record it. The identity fields match the kind of the object: an
-// agent by its agent identity, a session by its site address and instance, an
-// invocation by its invocation identity, a task by its task identity, a
-// notification by the stable notification identity and an attention question by
-// its kind, target and lineage. Everything else a reference or a detail carries
-// is content beside that identity: a changed state field or a changed reason
-// keeps its identity and is explained as one named upsert rather than as a new
-// object and a vanished one.
+// four runtime dimensions: agent by AgentID, session by Address and InstanceID,
+// invocation by InvocationID and task by TaskID.
 type refID struct {
-	kind          ObjectKind
-	addr          event.Address
-	instance      event.InstanceID
-	invocation    event.InvocationID
-	task          event.TaskID
-	notice        noticeID
-	attentionKind string
-	target        string
-	lineage       string
+	kind       ObjectKind
+	addr       event.Address
+	instance   event.InstanceID
+	invocation event.InvocationID
+	task       event.TaskID
 }
 
 // refIDOf returns the identity one reference names.
@@ -495,15 +310,11 @@ func refIDOf(ref ObjectRef) refID {
 		id.invocation = ref.InvocationID
 	case ObjectTask:
 		id.task = ref.TaskID
-	case ObjectNotice:
-		id.notice = noticeIDOf(ref.Notice)
-	case ObjectAttention:
-		id.attentionKind, id.target, id.lineage = attentionKeyOf(ref.attention)
 	}
 	return id
 }
 
-// kindRank orders the object kinds into one stable sequence.
+// kindRank orders the four object kinds into one stable sequence.
 func kindRank(kind ObjectKind) int {
 	switch kind {
 	case ObjectAgent:
@@ -514,18 +325,12 @@ func kindRank(kind ObjectKind) int {
 		return 2
 	case ObjectTask:
 		return 3
-	case ObjectNotice:
-		return 4
-	case ObjectAttention:
-		return 5
 	}
-	return 6
+	return 4
 }
 
 // refIDLess orders two identities into one total order: object kinds first,
-// then the identity fields of that kind. Every list the projection answers with
-// is sorted in this order, so the pages of one revision are one stable
-// sequence whatever order the owners list in.
+// then the identity fields of that kind.
 func refIDLess(a, b refID) bool {
 	if a.kind != b.kind {
 		return kindRank(a.kind) < kindRank(b.kind)
@@ -539,19 +344,6 @@ func refIDLess(a, b refID) bool {
 		return a.invocation < b.invocation
 	case ObjectTask:
 		return a.task < b.task
-	case ObjectNotice:
-		if a.notice.task != b.notice.task {
-			return a.notice.task < b.notice.task
-		}
-		if a.notice.round != b.notice.round {
-			return a.notice.round < b.notice.round
-		}
-		if a.notice.kind != b.notice.kind {
-			return a.notice.kind < b.notice.kind
-		}
-		return a.notice.seq < b.notice.seq
-	case ObjectAttention:
-		return attentionRefLess(a, b)
 	}
 	return false
 }
@@ -561,8 +353,7 @@ func refLess(a, b ObjectRef) bool {
 	return refIDLess(refIDOf(a), refIDOf(b))
 }
 
-// agentDetailOf projects one agent entry into its snapshot object: the three
-// agent readings beside each other, never added into one aggregate label.
+// agentDetailOf projects one agent entry into its snapshot object.
 func agentDetailOf(entry AgentEntry) Detail {
 	return Detail{
 		Ref: ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: entry.AgentID}},
@@ -574,23 +365,20 @@ func agentDetailOf(entry AgentEntry) Detail {
 	}
 }
 
-// sessionDetailOf projects one session entry into its snapshot object: the
-// mailbox readings of the site as its owner records them.
+// sessionDetailOf projects one session entry into its snapshot object.
 func sessionDetailOf(entry SessionEntry) Detail {
 	return Detail{
 		Ref: ObjectRef{Kind: ObjectSession, Address: entry.Address, InstanceID: entry.Instance},
 		State: DetailState{Session: SessionState{
-			Accepted:  entry.Accepted,
-			Claimed:   entry.Claimed,
-			Completed: entry.Completed,
-			Consumed:  entry.Consumed,
+			Invocation: entry.Invocation,
+			Decision:   entry.Decision,
+			Held:       entry.Held,
 		}},
 	}
 }
 
-// invocationDetailOf projects one invocation entry into its snapshot object:
-// the decision currently holding the site's execution slot for the
-// responsibility range.
+// invocationDetailOf projects one in-flight invocation entry into its snapshot
+// object.
 func invocationDetailOf(entry InvocationEntry) Detail {
 	return Detail{
 		Ref:   ObjectRef{Kind: ObjectInvocation, Address: entry.Address, InstanceID: entry.Instance, InvocationID: entry.InvocationID},
@@ -598,67 +386,23 @@ func invocationDetailOf(entry InvocationEntry) Detail {
 	}
 }
 
-// taskDetailOf projects one task entry into its snapshot object: the native
-// task status beside the blocked obligations of its manager, each kept as its
-// own advancement entry.
+// taskDetailOf projects one single-ledger task entry into its snapshot object.
 func taskDetailOf(entry TaskEntry) Detail {
 	return Detail{
-		Ref:     ObjectRef{Kind: ObjectTask, Address: entry.Spec.Source, InstanceID: entry.Spec.InstanceID, TaskID: entry.TaskID},
-		State:   DetailState{TaskStatus: entry.Status},
-		Blocked: blockedOf(entry.Obligations.Blocked),
+		Ref: ObjectRef{Kind: ObjectTask, Address: entry.Spec.Source, InstanceID: entry.Spec.InstanceID, TaskID: entry.TaskID},
+		State: DetailState{Task: TaskState{
+			Status:      entry.Status,
+			Consumed:    entry.Consumed,
+			ResultEvent: entry.ResultEvent,
+		}},
 	}
-}
-
-// noticeDetailOf projects one notification entry into its snapshot object: the
-// delivery phase it stands in beside the blocked records pointing at it.
-func noticeDetailOf(entry NoticeEntry) Detail {
-	return Detail{
-		Ref:     ObjectRef{Kind: ObjectNotice, Address: entry.Target, InstanceID: entry.TargetInstance, Notice: entry.Notice},
-		State:   DetailState{NoticePhase: entry.Phase},
-		Blocked: blockedOf(entry.Blocked),
-	}
-}
-
-// blockedOf projects the blocked records of one object into its per-obligation
-// advancement entries, one entry per obligation with its own advancer and its
-// own advance state. The delivery obligations the task owners record wait on
-// the notification transport, so their advancer is named as such and each
-// entry stays as waiting as its owner reports it; the entries are ordered by
-// the notification identities they name so the blocked list of one object is
-// one stable sequence.
-func blockedOf(records []task.BlockedObligation) []ObligationProgress {
-	if len(records) == 0 {
-		return nil
-	}
-	out := make([]ObligationProgress, 0, len(records))
-	for _, record := range records {
-		out = append(out, ObligationProgress{Obligation: record, Advancer: AdvancerNoticeTransport, State: AdvanceWaiting})
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if noticeLess(out[i].Obligation.Notice, out[j].Obligation.Notice) {
-			return true
-		}
-		if noticeLess(out[j].Obligation.Notice, out[i].Obligation.Notice) {
-			return false
-		}
-		return out[i].Obligation.Reason < out[j].Obligation.Reason
-	})
-	return out
 }
 
 // scopeCovers reports whether the authorization scope covers the object the
-// reference names. The scope is applied before every dimension filter and is
-// never widened by a read: an empty scope covers nothing, an agent-level entry
-// covers that agent and the sessions it runs, and a session-level entry covers
-// that exact session. An attention question that names the session it was put
-// to is scoped to that session exactly as every other object is, so a
-// session-scoped read keeps the questions of its own session and drops the ones
-// another session holds; a question whose target names no session is covered by
-// any non-empty scope, and an agent or session narrowing of the filter drops
-// such an addressless question beside every addressless object.
+// reference names. An empty scope and a zero-address object are always refused.
 func scopeCovers(scope AuthorizationScope, ref ObjectRef) bool {
 	if ref.Address.IsZero() {
-		return ref.Kind == ObjectAttention && (len(scope.Agents) > 0 || len(scope.Sessions) > 0)
+		return false
 	}
 	for _, id := range scope.Agents {
 		if id == ref.Address.AgentID {
@@ -674,10 +418,7 @@ func scopeCovers(scope AuthorizationScope, ref ObjectRef) bool {
 }
 
 // refAllowed reports whether the authorization scope and the reference
-// dimensions of the filter keep the object the reference names. The scope is
-// applied first, and each active dimension list only ever narrows the view
-// further; an addressless attention question drops out of an agent or session
-// narrowing the same way every addressless object does.
+// dimensions of the filter keep the object the reference names.
 func refAllowed(filter ListFilter, ref ObjectRef) bool {
 	if !scopeCovers(filter.Scope, ref) {
 		return false
@@ -695,11 +436,7 @@ func refAllowed(filter ListFilter, ref ObjectRef) bool {
 }
 
 // statesAllow reports whether the state dimension of the filter keeps one
-// detail state. A state list is applied after the authorization scope and the
-// reference dimensions and only ever narrows the view further. One named state
-// is a complete reading of one kind — every reading field of that kind filled
-// in — and keeps exactly the entries that read the same, so a narrowed view is
-// as precise as the reading it names and never an aggregate label.
+// detail state.
 func statesAllow(filter ListFilter, state DetailState) bool {
 	if len(filter.States) == 0 {
 		return true
@@ -744,27 +481,9 @@ func kindListed(list []ObjectKind, kind ObjectKind) bool {
 	return false
 }
 
-// walkBounded materializes the bounded filtered view of one frozen reading:
-// the detail entries the presented filter keeps inside the single-snapshot
-// budget, in the stable identity order of the reading, beside what the budget
-// left out. The walk applies the authorization scope and the reference
-// dimensions of the filter before anything is materialized, so an unauthorized
-// identity is never read and never counted; it then materializes one snapshot
-// object at a time and checks the object bound before it builds the next one,
-// so the objects one walk materializes never exceed the object bound, and an
-// entry whose size would carry the held bytes beyond the byte bound is the
-// named boundary of the view — that entry and every identity after it stay
-// out of the view and are counted in the truncation instead of being held or
-// dropped in silence.
-//
-// A positive limit serves one page: the walk collects the entries after the
-// presented identity until the page is full and stops there, so one page
-// materializes its own entries instead of the whole view. The walk is
-// deterministic — one reading, filter and budget always stop at the same
-// boundary in the same order — so the pages of one read concatenate into
-// exactly the detail entries of its snapshot, and the truncation is reported
-// for the complete view only: a full page names its own boundary by
-// pagination.
+// walkBounded materializes the bounded filtered view of one frozen reading in
+// stable identity order, applying the authorization scope and reference
+// dimensions before materializing any object.
 func walkBounded(r *reading, filter ListFilter, budget Budget, after ObjectRef, limit int) ([]Detail, SnapshotTruncation) {
 	collects := func(ref ObjectRef) bool {
 		if refIDOf(after) == (refID{}) {
@@ -816,7 +535,7 @@ func walkBounded(r *reading, filter ListFilter, budget Budget, after ObjectRef, 
 		}
 		held += size
 		if page {
-			kept = append(kept, cloneDetail(d))
+			kept = append(kept, d)
 		}
 	}
 	return kept, trunc
@@ -827,47 +546,23 @@ const (
 	wordBytes = 8
 	// detailBaseBytes is the fixed base of one snapshot object beside its fields.
 	detailBaseBytes = 64
-	// blockedEntryBytes is the fixed base of one blocked record beside its fields.
-	blockedEntryBytes = 64
+	// fixedFieldWords counts Kind, the three Agent flags, Session.Held, Task.Status and Task.Consumed.
+	fixedFieldWords = 7
 )
 
-// DetailBytes estimates the number of bytes one snapshot object holds: the
-// identity fields, the state readings and the blocked records of the entry,
-// each string by its own length and every other field by one machine word
-// beside the fixed base of the entry and of its blocked records. The estimate
-// is deterministic — the same entry always reads the same size — so the byte
-// bound of a budget names the same boundary on every run and in every page.
+// DetailBytes estimates the number of bytes one snapshot object holds in a
+// deterministic way so byte budgets stop at the same boundary on every run.
 func DetailBytes(d Detail) int {
 	total := detailBaseBytes
 	total += len(d.Ref.Address.AgentID) + len(d.Ref.Address.SessionID)
 	total += len(d.Ref.InstanceID) + len(d.Ref.InvocationID) + len(d.Ref.TaskID)
-	total += len(d.Ref.Notice.TaskID) + len(d.Ref.Notice.Kind) + len(d.Ref.Notice.Event)
-	total += len(d.Ref.attention.Kind) + len(d.Ref.attention.Target) + len(d.Ref.attention.Lineage)
-	total += 3 * wordBytes
-	total += 4 * wordBytes
-	total += len(d.State.Decision) + wordBytes + len(d.State.NoticePhase)
-	total += len(d.State.attention)
-	for _, b := range d.Blocked {
-		total += blockedEntryBytes
-		total += len(b.Obligation.Notice.TaskID) + len(b.Obligation.Notice.Kind) + len(b.Obligation.Notice.Event)
-		total += len(b.Obligation.Reason) + len(b.Advancer) + len(b.State)
-		total += 2 * wordBytes
-	}
+	total += len(d.State.Session.Invocation) + len(d.State.Session.Decision)
+	total += len(d.State.Decision) + len(d.State.Task.ResultEvent)
+	total += fixedFieldWords * wordBytes
 	return total
 }
 
-// cloneDetail copies one detail entry, blocked records included, so the frozen
-// reading and every later read are unreachable through it.
-func cloneDetail(d Detail) Detail {
-	out := d
-	if len(d.Blocked) > 0 {
-		out.Blocked = append([]ObligationProgress(nil), d.Blocked...)
-	}
-	return out
-}
-
-// cloneWatermarks copies the per-source watermarks of one reading, so the
-// frozen reading and every later read are unreachable through a returned list.
+// cloneWatermarks copies the per-source watermarks of one reading.
 func cloneWatermarks(marks []SourceWatermark) []SourceWatermark {
 	return append([]SourceWatermark(nil), marks...)
 }

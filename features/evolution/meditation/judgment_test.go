@@ -4,12 +4,13 @@ package meditation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
 // TestNoveltyPolicyJudgesFreshnessInTheDomain pins the domain's freshness vocabulary: only awaited-interaction stamps open the gate.
@@ -115,7 +116,7 @@ func TestObserveJudgesNoveltyFromTheEventItself(t *testing.T) {
 	since := time.Unix(0, 0)
 
 	t.Run("the first host-facing fact is the newest new material", func(t *testing.T) {
-		scan, err := observe(ctx, judgmentScope(), &judgmentFacts{held: []event.Event{
+		scan, err := observe(ctx, judgmentScope(), event.Address{}, &judgmentFacts{held: []event.Event{
 			judgmentFact("internal", "", since.Add(3*time.Minute)),
 			judgmentFact("reflection", LineageReflection, since.Add(2*time.Minute)),
 			judgmentFact("host", "user", since.Add(time.Minute)),
@@ -141,7 +142,7 @@ func TestObserveJudgesNoveltyFromTheEventItself(t *testing.T) {
 	})
 
 	t.Run("internal and unstamped traffic holds the gate closed", func(t *testing.T) {
-		scan, err := observe(ctx, judgmentScope(), &judgmentFacts{held: []event.Event{
+		scan, err := observe(ctx, judgmentScope(), event.Address{}, &judgmentFacts{held: []event.Event{
 			judgmentFact("unstamped", "", since.Add(4*time.Minute)),
 			judgmentFact("reflection", LineageReflection, since.Add(3*time.Minute)),
 			judgmentFact("hint", "consolidation_hint", since.Add(2*time.Minute)),
@@ -164,7 +165,7 @@ func TestObserveJudgesNoveltyFromTheEventItself(t *testing.T) {
 
 // TestObserveRefusesAnUnwiredFace pins the zero behavior of an unwired read face: no pass and the refusal by name.
 func TestObserveRefusesAnUnwiredFace(t *testing.T) {
-	scan, err := observe(context.Background(), judgmentScope(), nil, ObservationScanRequest{})
+	scan, err := observe(context.Background(), judgmentScope(), event.Address{}, nil, ObservationScanRequest{})
 	if !errors.Is(err, ErrObservedFaceUnwired) {
 		t.Fatalf("observe without a face = %v, want %v", err, ErrObservedFaceUnwired)
 	}
@@ -173,12 +174,11 @@ func TestObserveRefusesAnUnwiredFace(t *testing.T) {
 	}
 }
 
-// judgmentScope is the one-partition observation face the judgment tests read.
+// judgmentScope is the single-namespace observation face the judgment tests read.
 func judgmentScope() ReflectionScope {
 	return ReflectionScope{
-		Own:        "meditator",
-		Names:      []string{"tagent"},
-		Partitions: []int{memory.PartitionIDFromName("tagent")},
+		Own:   "meditator",
+		Names: []event.AgentID{"tagent"},
 	}
 }
 
@@ -192,31 +192,61 @@ func judgmentFact(key event.EventID, stamp string, at time.Time) event.Event {
 	return event.Event{Key: key, Type: "answer", Timestamp: at, Meta: meta}
 }
 
-// judgmentFacts is the fact-chain face of the judgment tests: it answers the held
-// facts in declaration order and refuses an identity it does not hold.
+// judgmentFacts is the scoped read face of the judgment tests.
 type judgmentFacts struct {
 	held []event.Event
 }
 
-// QueryEvents answers one reference per held fact, in declaration order.
-func (f *judgmentFacts) QueryEvents(context.Context, memory.QueryOptions) ([]memory.EventReference, error) {
-	refs := make([]memory.EventReference, 0, len(f.held))
-	for _, fact := range f.held {
-		refs = append(refs, memory.EventReference{
-			Key:         fact.Key,
-			PartitionID: memory.PartitionIDFromName("tagent"),
-			Timestamp:   fact.Timestamp.UnixMilli(),
-		})
+// ListSessions returns the single synthetic session for tagent.
+func (f *judgmentFacts) ListSessions(_ context.Context, agentID event.AgentID) ([]event.Address, error) {
+	if agentID != "tagent" {
+		return nil, plugin.ErrScopeUnauthorized
 	}
-	return refs, nil
+	return []event.Address{{AgentID: "tagent", SessionID: "chat-1"}}, nil
 }
 
-// CommittedFact answers the held fact the identity names.
-func (f *judgmentFacts) CommittedFact(_ context.Context, id event.EventID) (event.Event, error) {
-	for _, fact := range f.held {
+// Get answers one held fact by identity.
+func (f *judgmentFacts) Get(_ context.Context, _ event.Address, id event.EventID) (plugin.CommittedFact, bool, error) {
+	for i, fact := range f.held {
 		if fact.Key == id {
-			return fact, nil
+			body, err := json.Marshal(fact)
+			if err != nil {
+				return plugin.CommittedFact{}, false, err
+			}
+			return plugin.CommittedFact{
+				ID:        fact.Key,
+				Seq:       int64(i + 1),
+				Timestamp: fact.Timestamp,
+				Type:      fact.Type,
+				BodyLen:   int64(len(body)),
+				Meta:      fact.Meta,
+				Body:      body,
+			}, true, nil
 		}
 	}
-	return event.Event{}, errors.New("judgment test: no committed fact behind the reference")
+	return plugin.CommittedFact{}, false, errors.New("judgment test: no committed fact behind the reference")
+}
+
+// Scan answers all held facts as committed records.
+func (f *judgmentFacts) Scan(_ context.Context, session event.Address, _ plugin.FactFilter) ([]plugin.CommittedFact, error) {
+	if session.AgentID != "tagent" {
+		return nil, plugin.ErrScopeUnauthorized
+	}
+	out := make([]plugin.CommittedFact, 0, len(f.held))
+	for i, fact := range f.held {
+		body, err := json.Marshal(fact)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, plugin.CommittedFact{
+			ID:        fact.Key,
+			Seq:       int64(i + 1),
+			Timestamp: fact.Timestamp,
+			Type:      fact.Type,
+			BodyLen:   int64(len(body)),
+			Meta:      fact.Meta,
+			Body:      body,
+		})
+	}
+	return out, nil
 }

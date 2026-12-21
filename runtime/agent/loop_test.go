@@ -685,71 +685,12 @@ func invariantCarries(msgs []model.Message, content string) bool {
 	return false
 }
 
-// invariantNoticeFeed is the notice read face of one session chain: the notice
-// facts the chain committed in chain order, the ended-material boundary the reads
-// start from, and the cursors the reads reached.
-type invariantNoticeFeed struct {
-	mu       sync.Mutex
-	boundary int
-	entries  []NoticeView
-	cursors  []int
-}
-
-// newInvariantNoticeFeed returns a chain carrying no notice and ending at the
-// given boundary.
-func newInvariantNoticeFeed(boundary int) *invariantNoticeFeed {
-	return &invariantNoticeFeed{boundary: boundary}
-}
-
-// NoticeBoundary reports the fixed ended-material boundary of this chain.
-func (f *invariantNoticeFeed) NoticeBoundary(RequestChain) (int, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.boundary, true
-}
-
-// NoticesFrom reports the notice facts appended after the cursor under the given
-// identity prefix, beside the position the read reached.
-func (f *invariantNoticeFeed) NoticesFrom(_ RequestChain, prefix event.EventID, cursor int) ([]NoticeView, int, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if cursor < 0 {
-		cursor = 0
-	}
-	if cursor > len(f.entries) {
-		cursor = len(f.entries)
-	}
-	f.cursors = append(f.cursors, cursor)
-	var out []NoticeView
-	for _, entry := range f.entries[cursor:] {
-		if strings.HasPrefix(string(entry.Key), string(prefix)) {
-			out = append(out, entry)
-		}
-	}
-	return out, len(f.entries), true
-}
-
-// append records one notice fact this chain committed.
-func (f *invariantNoticeFeed) append(view NoticeView) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.entries = append(f.entries, view)
-}
-
-// readCursors reports the cursors the reads of this chain started at.
-func (f *invariantNoticeFeed) readCursors() []int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]int(nil), f.cursors...)
-}
-
-// invariantCommitFace records the facts a loop commits and appends the material
-// of a committed notice to the chain beside it, so the chain a range reads is the
-// chain it committed.
+// invariantCommitFace records the facts a loop commits and serves them back
+// through HistoryFace so tests exercise the single causal fact chain directly.
 type invariantCommitFace struct {
-	mu     sync.Mutex
-	events []event.Event
-	feed   *invariantNoticeFeed
+	mu      sync.Mutex
+	events  []event.Event
+	history map[event.Address][]model.Message
 }
 
 // commit records one committed fact and reports the identity it committed under.
@@ -760,9 +701,6 @@ func (c *invariantCommitFace) commit(evt event.Event) (event.EventID, error) {
 		evt.Key = event.EventID(fmt.Sprintf("minted-%d", len(c.events)+1))
 	}
 	c.events = append(c.events, evt)
-	if c.feed != nil && evt.Type == event.TypeFeedback {
-		c.feed.append(NoticeView{Key: evt.Key, Text: evt.Message.Content})
-	}
 	return evt.Key, nil
 }
 
@@ -773,21 +711,50 @@ func (c *invariantCommitFace) list() []event.Event {
 	return append([]event.Event(nil), c.events...)
 }
 
+// SessionHistory reports accumulated history messages for addr.
+func (c *invariantCommitFace) SessionHistory(addr event.Address) []model.Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]model.Message(nil), c.history[addr]...)
+}
+
+// CommitHistory appends transcript messages for addr.
+func (c *invariantCommitFace) CommitHistory(addr event.Address, msgs []model.Message) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.history == nil {
+		c.history = map[event.Address][]model.Message{}
+	}
+	c.history[addr] = append(c.history[addr], msgs...)
+}
+
+// SessionFacts reports committed facts for addr in commit order.
+func (c *invariantCommitFace) SessionFacts(addr event.Address) []event.Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []event.Event
+	for _, evt := range c.events {
+		if evt.Owner == addr || evt.Owner == (event.Address{}) {
+			out = append(out, evt)
+		}
+	}
+	return out
+}
+
 // TestBackflowNotificationLanes pins the lanes one notification of a call is admitted into.
-// - a progress notification commits as a notice fact of its range, answers no call, and no decision reads it
-// - the range reads no progress projection at its round head, and nothing lands in the intake beside the fact
-// - a range beside no chain commits nothing for a report it cannot address, and settles nothing
-// - a settled notification still pairs its result with the call
-// - a notification that is neither progress nor terminal leaves the range exactly as it stands
+//   - a progress notification commits as a notice fact of its range, answers no call, and no decision reads it
+//   - the range reads no progress projection at its round head, and nothing lands in the intake beside the fact
+//   - a range beside no chain commits nothing for a report it cannot address, and settles nothing
+//   - a settled notification still pairs its result with the call
+//   - a notification that is neither progress nor terminal leaves the range exactly as it stands
 func TestBackflowNotificationLanes(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("progress_commits_fact_without_model_material", func(t *testing.T) {
 		behaviour := newInvariantLoopModel("answer-progress", nil)
 		loop, _, _ := invariantLoop(t, behaviour)
-		feed := newInvariantNoticeFeed(0)
-		commits := &invariantCommitFace{feed: feed}
-		loop.SetNoticeFeed(feed)
+		commits := &invariantCommitFace{}
+		loop.SetHistory(commits)
 		loop.SetFactCommit(commits.commit)
 		loop.intakeFor("invocation-progress").setAddress(invariantLoopAddress)
 		notice := task.Notice{TaskID: "task-progress", Round: 2, Kind: task.NoticeProgress, Seq: 0, Event: "fact-progress"}
@@ -851,15 +818,13 @@ func TestBackflowNotificationLanes(t *testing.T) {
 		if note.Role != model.RoleUser || note.ToolID != "" || note.ToolName != "" {
 			t.Fatalf("progress note = %+v, want the recorded report that answers no call", note)
 		}
-		if cursors := feed.readCursors(); len(cursors) == 0 {
-			t.Fatalf("notice reads = %v, want the terminal read face to run beside the progress report", cursors)
-		}
 	})
 
 	t.Run("unaddressed_progress_commits_nothing", func(t *testing.T) {
 		behaviour := newInvariantLoopModel("answer-cache", nil)
 		loop, _, _ := invariantLoop(t, behaviour)
-		commits := &invariantCommitFace{feed: newInvariantNoticeFeed(0)}
+		commits := &invariantCommitFace{}
+		loop.SetHistory(commits)
 		loop.SetFactCommit(commits.commit)
 		notice := task.Notice{TaskID: "task-cache", Round: 1, Kind: task.NoticeProgress, Seq: 0, Event: "fact-cache"}
 		loop.Backflow("invocation-cache", notice)
@@ -867,7 +832,7 @@ func TestBackflowNotificationLanes(t *testing.T) {
 		if facts := commits.list(); len(facts) != 0 {
 			t.Fatalf("committed facts = %d, want no fact for a report beside no addressed range", len(facts))
 		}
-		if notes := loop.terminalNotes(Invocation{InvocationID: "invocation-cache", Address: invariantLoopAddress}); len(notes) != 0 {
+		if notes := loop.terminalNotes(ctx, Invocation{InvocationID: "invocation-cache", Address: invariantLoopAddress}); len(notes) != 0 {
 			t.Fatalf("terminal notes = %+v, want nothing to read beside no fact", notes)
 		}
 
@@ -918,7 +883,7 @@ func TestBackflowNotificationLanes(t *testing.T) {
 		if parked != 0 || waits != 0 {
 			t.Fatalf("intake beside an accepted notification = (%d parked, %d waits), want the intake untouched", parked, waits)
 		}
-		if notes := loop.terminalNotes(Invocation{InvocationID: "invocation-accepted", Address: invariantLoopAddress}); len(notes) != 0 {
+		if notes := loop.terminalNotes(ctx, Invocation{InvocationID: "invocation-accepted", Address: invariantLoopAddress}); len(notes) != 0 {
 			t.Fatalf("notification cache beside an accepted notification = %+v, want it empty", notes)
 		}
 
@@ -953,7 +918,7 @@ func TestQuietProgressNotice(t *testing.T) {
 
 	t.Run("progress_fact_committed", func(t *testing.T) {
 		loop, _, _ := invariantLoop(t, newInvariantLoopModel("answer-quiet-fact", nil))
-		ledger := newQuietNoticeLedger(nil)
+		ledger := newQuietNoticeLedger()
 		loop.SetFactCommit(ledger.commit)
 		loop.intakeFor("invocation-quiet-fact").setAddress(invariantLoopAddress)
 
@@ -996,9 +961,8 @@ func TestQuietProgressNotice(t *testing.T) {
 	t.Run("progress_absent_from_next_request", func(t *testing.T) {
 		behaviour := newInvariantLoopModel("answer-quiet-absent", nil)
 		loop, _, _ := invariantLoop(t, behaviour)
-		feed := newInvariantNoticeFeed(0)
-		ledger := newQuietNoticeLedger(feed)
-		loop.SetNoticeFeed(feed)
+		ledger := newQuietNoticeLedger()
+		loop.SetHistory(ledger)
 		loop.SetFactCommit(ledger.commit)
 		in := loop.intakeFor("invocation-quiet-absent")
 		in.setAddress(invariantLoopAddress)
@@ -1030,9 +994,6 @@ func TestQuietProgressNotice(t *testing.T) {
 		if len(requests[0]) != 1 || requests[0][0].Content != "hello" {
 			t.Fatalf("first request messages = %+v, want the ready input alone beside the fact the report committed", requests[0])
 		}
-		if cursors := feed.readCursors(); len(cursors) == 0 {
-			t.Fatalf("notice reads = %v, want the terminal read face to run beside the progress report", cursors)
-		}
 		in.mu.Lock()
 		parked, waits := len(in.settled[notice.TaskID]), len(in.waiters[notice.TaskID])
 		in.mu.Unlock()
@@ -1044,9 +1005,8 @@ func TestQuietProgressNotice(t *testing.T) {
 	t.Run("zero_round_progress_is_material", func(t *testing.T) {
 		behaviour := newInvariantLoopModel("answer-quiet-observation", nil)
 		loop, _, _ := invariantLoop(t, behaviour)
-		feed := newInvariantNoticeFeed(0)
-		ledger := newQuietNoticeLedger(feed)
-		loop.SetNoticeFeed(feed)
+		ledger := newQuietNoticeLedger()
+		loop.SetHistory(ledger)
 		loop.SetFactCommit(ledger.commit)
 		in := loop.intakeFor("invocation-quiet-observation")
 		in.setAddress(invariantLoopAddress)
@@ -1080,9 +1040,8 @@ func TestQuietProgressNotice(t *testing.T) {
 	t.Run("terminal_notification_reaches_the_next_request", func(t *testing.T) {
 		behaviour := newInvariantLoopModel("answer-quiet-terminal", nil)
 		loop, _, _ := invariantLoop(t, behaviour)
-		feed := newInvariantNoticeFeed(0)
-		ledger := newQuietNoticeLedger(feed)
-		loop.SetNoticeFeed(feed)
+		ledger := newQuietNoticeLedger()
+		loop.SetHistory(ledger)
 		loop.SetFactCommit(ledger.commit)
 		in := loop.intakeFor("invocation-quiet-terminal")
 		in.setAddress(invariantLoopAddress)
@@ -1121,22 +1080,19 @@ func TestQuietProgressNotice(t *testing.T) {
 	})
 }
 
-// quietNoticeLedger is the commit face the quiet notice cases commit through: one
-// record per identity — an event already published is not committed twice — beside
-// the deliveries it was asked to commit and the chain it appends the material of
-// a committed notice to.
+// quietNoticeLedger records committed facts once per identity and exposes them
+// directly through HistoryFace.
 type quietNoticeLedger struct {
 	mu       sync.Mutex
 	attempts []event.EventID
 	order    []event.EventID
 	events   map[event.EventID]event.Event
-	feed     *invariantNoticeFeed
+	history  map[event.Address][]model.Message
 }
 
-// newQuietNoticeLedger returns an empty ledger beside the chain it appends the
-// material of a committed notice to.
-func newQuietNoticeLedger(feed *invariantNoticeFeed) *quietNoticeLedger {
-	return &quietNoticeLedger{events: map[event.EventID]event.Event{}, feed: feed}
+// newQuietNoticeLedger returns an empty ledger backed by the single fact list.
+func newQuietNoticeLedger() *quietNoticeLedger {
+	return &quietNoticeLedger{events: map[event.EventID]event.Event{}}
 }
 
 // commit records one fact under its identity and reports it back: a delivery of an
@@ -1154,10 +1110,38 @@ func (l *quietNoticeLedger) commit(evt event.Event) (event.EventID, error) {
 	}
 	l.events[evt.Key] = evt
 	l.order = append(l.order, evt.Key)
-	if l.feed != nil && evt.Type == event.TypeFeedback {
-		l.feed.append(NoticeView{Key: evt.Key, Text: evt.Message.Content})
-	}
 	return evt.Key, nil
+}
+
+// SessionHistory reports accumulated history messages for addr.
+func (l *quietNoticeLedger) SessionHistory(addr event.Address) []model.Message {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]model.Message(nil), l.history[addr]...)
+}
+
+// CommitHistory appends transcript messages for addr.
+func (l *quietNoticeLedger) CommitHistory(addr event.Address, msgs []model.Message) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.history == nil {
+		l.history = map[event.Address][]model.Message{}
+	}
+	l.history[addr] = append(l.history[addr], msgs...)
+}
+
+// SessionFacts reports committed facts for addr in commit order.
+func (l *quietNoticeLedger) SessionFacts(addr event.Address) []event.Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]event.Event, 0, len(l.order))
+	for _, key := range l.order {
+		evt := l.events[key]
+		if evt.Owner == addr || evt.Owner == (event.Address{}) {
+			out = append(out, evt)
+		}
+	}
+	return out
 }
 
 // list reports the facts the ledger holds in commit order.

@@ -1,5 +1,5 @@
-// assemble resolves one sub-agent declaration against its parent into the plain
-// data the subagent builder binds.
+// assemble resolves one explicit sub-agent declaration against its base
+// assembly with literal prompt handling and monotonic tool narrowing.
 package subagent
 
 import (
@@ -17,19 +17,24 @@ import (
 type Assembly struct {
 	// Definition is the declaration every field was resolved from.
 	Definition
-	// Instruction is the prompt text the sub-agent runs on.
+	// Instruction is the literal prompt text the sub-agent runs on.
 	Instruction string
 	// PromptSource is the structural prompt source of the sub-agent: the declared
 	// files read at every request boundary by the binding the turn runs on.
 	PromptSource state.PromptSource
 }
 
-// Assemble resolves one declaration against its parent: a declared field overrides
-// the parent's field of the same name and an undeclared field inherits it.
-//
-// Name is never inherited, a definition without one is refused, and a refused
-// declaration returns no assembly.
+// Assemble resolves one explicit declaration against parent: undeclared fields
+// inherit parent values, Prompt is kept verbatim as literal text, an empty
+// Tools slice clears all tools, and non-empty Tools must be a subset of
+// parent.Tools when parent is non-nil.
 func Assemble(ctx context.Context, parent *Assembly, src Source) (*Assembly, error) {
+	return assembleWithBase(ctx, parent, "", src)
+}
+
+// assembleWithBase resolves src against base, enforcing child_tools subset of
+// base.Tools when base is non-nil and optionally pinning the resolved Name.
+func assembleWithBase(ctx context.Context, base *Assembly, pinnedName string, src Source) (*Assembly, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -37,70 +42,60 @@ func Assemble(ctx context.Context, parent *Assembly, src Source) (*Assembly, err
 	if err != nil {
 		return nil, err
 	}
-	a := &Assembly{Definition: *def}
-	if err := resolveInstruction(a); err != nil {
-		return nil, err
+	if pinnedName != "" {
+		def.Name = pinnedName
 	}
-	inherit(a, parent)
+	if base != nil && len(def.Tools) > 0 {
+		if err := enforceToolSubset(def.Tools, base.Tools); err != nil {
+			return nil, err
+		}
+	}
+	a := &Assembly{Definition: *def}
+	if a.Prompt != "" {
+		a.Instruction = a.Prompt
+	}
+	inherit(a, base)
 	return a, nil
 }
 
-// resolveInstruction settles the instruction a declared prompt carries: a resolved
-// prompt is already text and every other one is read as text or as a file reference.
-func resolveInstruction(a *Assembly) error {
-	if a.Prompt == "" {
-		return nil
-	}
-	if a.promptText {
-		a.Instruction = a.Prompt
-		return nil
-	}
-	text, err := readPrompt(explicitLabel, "", a.Prompt)
-	if err != nil {
-		return err
-	}
-	a.Instruction = text
-	return nil
-}
-
-// inherit fills every field the declaration left unset from the parent assembly.
-func inherit(a *Assembly, parent *Assembly) {
-	if parent == nil {
+// inherit fills every field the declaration left unset from base.
+func inherit(a *Assembly, base *Assembly) {
+	if base == nil {
 		return
 	}
 	if a.Description == "" {
-		a.Description = parent.Description
+		a.Description = base.Description
 	}
 	if a.Model == "" {
-		a.Model = parent.Model
+		a.Model = base.Model
 	}
 	if a.Skills == nil {
-		a.Skills = cloneStrings(parent.Skills)
+		a.Skills = cloneStrings(base.Skills)
 	}
 	if a.Tools == nil {
-		a.Tools = cloneStrings(parent.Tools)
+		a.Tools = cloneStrings(base.Tools)
 	}
 	if a.MCP == nil {
-		a.MCP = cloneStrings(parent.MCP)
+		a.MCP = cloneStrings(base.MCP)
 	}
 	if a.Temperature == nil {
-		a.Temperature = cloneFloat64(parent.Temperature)
+		a.Temperature = cloneFloat64(base.Temperature)
 	}
 	if a.ThinkingEnabled == nil {
-		a.ThinkingEnabled = cloneBool(parent.ThinkingEnabled)
+		a.ThinkingEnabled = cloneBool(base.ThinkingEnabled)
 	}
 	if a.ReasoningEffort == "" {
-		a.ReasoningEffort = parent.ReasoningEffort
+		a.ReasoningEffort = base.ReasoningEffort
 	}
 	if a.MaxTokens <= 0 {
-		a.MaxTokens = parent.MaxTokens
+		a.MaxTokens = base.MaxTokens
 	}
 	if a.Instruction == "" {
-		a.Instruction = parent.Instruction
+		a.Instruction = base.Instruction
 	}
 	if a.Instruction == "" && len(a.PromptSource.Files) == 0 {
-		a.PromptSource.Root = parent.PromptSource.Root
-		a.PromptSource.Files = slices.Clone(parent.PromptSource.Files)
-		a.PromptSource.Version = parent.PromptSource.Version
+		a.PromptSource.Root = base.PromptSource.Root
+		a.PromptSource.Files = slices.Clone(base.PromptSource.Files)
+		a.PromptSource.Version = base.PromptSource.Version
 	}
 }

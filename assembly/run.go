@@ -23,6 +23,7 @@ import (
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/embedder"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/memory/search"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/runtime/delivery"
@@ -88,12 +89,14 @@ type Option = HostOption
 
 // assemblyConfig carries the options one assembly is built with.
 type assemblyConfig struct {
-	hostSender MessageSender
-	approver   task.Approver
-	approvals  *approval.ApprovalManager
-	storage    *ledger.StorageConfig
-	embedder   memory.Embedder
-	workDir    string
+	hostSender  MessageSender
+	approver    task.Approver
+	approvals   *approval.ApprovalManager
+	storage     *ledger.StorageConfig
+	factStore   durable.FactStore
+	memoryIndex search.MemoryIndex
+	embedder    memory.Embedder
+	workDir     string
 }
 
 // WithSender attaches the outbound message face every turn output is delivered through.
@@ -115,6 +118,16 @@ func WithApprovals(approvals *approval.ApprovalManager) HostOption {
 // WithStorage opens the named storage tier for this assembly.
 func WithStorage(cfg ledger.StorageConfig) HostOption {
 	return func(c *assemblyConfig) { c.storage = &cfg }
+}
+
+// WithFactStore attaches a caller-owned FactStore; assembly wraps it with durable.GuardFactStore.
+func WithFactStore(store durable.FactStore) HostOption {
+	return func(c *assemblyConfig) { c.factStore = store }
+}
+
+// WithMemoryIndex attaches a caller-owned MemoryIndex used for incremental indexing and recall queries.
+func WithMemoryIndex(index search.MemoryIndex) HostOption {
+	return func(c *assemblyConfig) { c.memoryIndex = index }
 }
 
 // WithEmbedder attaches the embedding binding the recall retrieval calls.
@@ -152,26 +165,26 @@ type Run struct {
 	decl     *config.Declaration
 	workDir  string
 
-	cfg           *assemblyConfig
-	store         durable.FactStore
-	tier          *ledger.Tier
-	authority     *state.Authority
-	inspector     state.Subject
-	mailbox       *state.MemoryStore
-	durableCommit *state.DurableCommit
-	taskRegistry  *task.MemoryRegistry
-	taskManager   *task.MemoryManager
-	delegator     *agent.Delegator
-	checkpoint    *checkpoint.Consumer
-	bindings      *state.Bindings
-	loop          *agent.Loop
-	consumers     *agent.Consumers
-	slots         *state.Occupancy
+	cfg          *assemblyConfig
+	store        durable.FactStore
+	memIndex     search.MemoryIndex
+	tier         *ledger.Tier
+	ownsStore    bool
+	taskRegistry *task.MemoryRegistry
+	taskLedger   *agent.LedgerTasks
+	delegator    *agent.Delegator
+	checkpoint   *checkpoint.Consumer
+	bindings     *state.Bindings
+	loop         *agent.Loop
+	consumers    *agent.Consumers
+	slots        *state.Occupancy
 
 	approvals          *approval.ApprovalManager
 	approvalAgents     map[event.AgentID]bool
 	deliveryAgents     map[event.AgentID]bool
+	wakeTargets        map[event.AgentID]map[event.AgentID]bool
 	reflectionSessions map[event.Address]bool
+	recoveredTasks     []DiagnosticRecovery
 	emb                memory.Embedder
 	inlinePrompts      map[event.AgentID]string
 	flows              []*plugin.Flow
@@ -342,21 +355,37 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	if err != nil {
 		return nil, err
 	}
-	storageCfg, err := storageConfigOf(prepared, cfg)
-	if err != nil {
-		return nil, err
+	var (
+		rawStore  durable.FactStore
+		tier      *ledger.Tier
+		ownsStore bool
+		cleanup   = func() {}
+	)
+	if cfg.factStore != nil {
+		rawStore = cfg.factStore
+	} else {
+		storageCfg, storageErr := storageConfigOf(prepared, cfg)
+		if storageErr != nil {
+			return nil, storageErr
+		}
+		tier, storageErr = ledger.OpenTier(ctx, storageCfg)
+		if storageErr != nil {
+			return nil, storageErr
+		}
+		ownsStore = true
+		cleanup = func() {
+			_ = tier.Close()
+		}
+		rawStore = tier.Store
 	}
-	tier, err := ledger.OpenTier(ctx, storageCfg)
-	if err != nil {
-		return nil, err
-	}
-	cleanup := func() {
-		_ = tier.Close()
-	}
-	store := tier.Store
-	if store == nil {
+	if rawStore == nil {
 		cleanup()
 		return nil, ErrHostStorageMissing
+	}
+	store := durable.GuardFactStore(rawStore)
+	memIndex := cfg.memoryIndex
+	if memIndex == nil {
+		memIndex = search.NewStoreIndex(store, emb, search.NewRRFFusion())
 	}
 
 	approvals, err := sharedApprovalManager(store, cfg.approvals, mergedByAgent, ids)
@@ -374,13 +403,14 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		decl:               prepared,
 		workDir:            baseDir,
 		store:              store,
+		memIndex:           memIndex,
 		tier:               tier,
-		authority:          state.NewAuthority(),
-		inspector:          state.Subject("tagent.inspector"),
+		ownsStore:          ownsStore,
 		slots:              state.NewOccupancy(),
 		approvals:          approvals,
 		approvalAgents:     approvalAgents,
 		deliveryAgents:     deliveryAgents,
+		wakeTargets:        wakeTargetsOf(prepared, mergedByAgent),
 		reflectionSessions: reflectionSessions,
 		emb:                emb,
 		inlinePrompts:      inlinePrompts,
@@ -400,9 +430,8 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		}
 	}()
 
-	r.durableCommit = state.NewEmptyDurableCommit(store, nil)
-	r.mailbox = state.NewMemoryStore(r.authority, r.durableCommit)
-	r.taskRegistry = task.NewMemoryRegistry(r.durableCommit, task.NewMemoryAdmission())
+	r.taskRegistry = task.NewMemoryRegistry()
+	r.taskLedger = agent.NewLedgerTasks(r.taskRegistry, task.NewMemoryAdmission(), r.commitTaskFact)
 
 	var sender delivery.Sender
 	if cfg.hostSender != nil {
@@ -422,18 +451,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		r.flows = append(r.flows, flow)
 	}
 
-	cp := checkpoint.NewConsumer(store)
-	coreConsumers := []plugin.StatefulConsumer{
-		r.durableCommit,
-		state.NewMailboxConsumer(r.mailbox),
-		r.taskRegistry,
-	}
-	for _, consumer := range coreConsumers {
-		if err := cp.Register(consumer); err != nil {
-			return nil, err
-		}
-	}
-	r.durableCommit.BindFactCommitter(cp.CommitFact)
+	allConsumers := []plugin.StatefulConsumer{r.taskRegistry}
 	seenSingleton := map[string]bool{}
 	for _, id := range ids {
 		flow := r.combinedFlows[id]
@@ -447,25 +465,36 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 					continue
 				}
 				seenSingleton[name] = true
-				if err := cp.Register(consumer); err != nil {
-					return nil, err
-				}
+				allConsumers = append(allConsumers, consumer)
 				continue
 			}
-			wrapped := &scopedConsumer{name: name + "@" + string(id), agentID: id, inner: consumer}
-			if err := cp.Register(wrapped); err != nil {
-				return nil, err
-			}
+			allConsumers = append(allConsumers, &scopedConsumer{name: name + "@" + string(id), agentID: id, inner: consumer})
 		}
 	}
 	if r.approvals != nil && !seenSingleton[moduleApproval] {
 		seenSingleton[moduleApproval] = true
-		if err := cp.Register(r.approvals); err != nil {
-			return nil, err
-		}
+		allConsumers = append(allConsumers, r.approvals)
+	}
+	cp, err := checkpoint.NewConsumer(store, allConsumers, checkpoint.WithFactObservers(r.indexCommittedFact))
+	if err != nil {
+		return nil, err
 	}
 	r.checkpoint = cp
+	type factCommitterBinder interface {
+		BindFactCommitter(func(context.Context, durable.FactRecord) (durable.CommittedFact, error))
+	}
+	fencedCommit := func(commitCtx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
+		return cp.CommitFact(commitCtx, record.Header.Scope, record)
+	}
+	for _, consumer := range allConsumers {
+		if binder, ok := consumer.(factCommitterBinder); ok {
+			binder.BindFactCommitter(fencedCommit)
+		}
+	}
 	if err := cp.RestoreAll(ctx); err != nil {
+		return nil, err
+	}
+	if err := r.settleInterruptedTasks(ctx); err != nil {
 		return nil, err
 	}
 
@@ -484,12 +513,12 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	r.bindings = bindings
 	r.bindDeliveryFlow()
 
-	r.taskManager = task.NewMemoryManager(r.taskRegistry, nil, task.WithEnvelopeDeliverer(r.deliverTaskNotice))
-	delegator := agent.NewDelegator(&taskDelegation{run: r, registry: r.taskRegistry, manager: r.taskManager}, bindings, r.instance)
+	delegator := agent.NewDelegator(r.taskLedger, bindings, r.instance)
 	r.delegator = delegator
 	proxy.delegate = delegator
 	loop := agent.NewLoop(bindings, r.slots, r.instance, r.lookupFact)
 	r.loop = loop
+	loop.SetTaskLedger(r.taskLedger)
 	loop.SetHistory(r)
 	loop.SetRequestFace(r.requestBoundary)
 	loop.SetFactCommitter(r.commitEventRecord)
@@ -621,16 +650,10 @@ func (r *Run) isClosing() bool {
 	return r.closing || r.closed
 }
 
-// establish creates the session site for one explicit address.
-func (r *Run) establish(ctx context.Context, addr event.Address) error {
+// establish records the session site for one explicit address.
+func (r *Run) establish(_ context.Context, addr event.Address) error {
 	if !addr.IsComplete() {
 		return ErrHostAddressMissing
-	}
-	if err := r.authority.GrantRead(ctx, r.inspector, addr); err != nil {
-		return err
-	}
-	if _, err := r.mailbox.Establish(ctx, addr, r.instance); err != nil {
-		return err
 	}
 	r.mu.Lock()
 	r.sites[addr] = struct{}{}
@@ -825,7 +848,7 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 				errs = append(errs, mcpErr)
 			}
 		}
-		if r.tier != nil {
+		if r.ownsStore && r.tier != nil {
 			if tierErr := r.tier.Close(); tierErr != nil {
 				errs = append(errs, tierErr)
 			}
@@ -964,7 +987,12 @@ func (r *Run) SessionFacts(addr event.Address) []event.Event {
 
 // ActiveSessions returns the tracked and persisted business session addresses, excluding reflection sessions.
 func (r *Run) ActiveSessions(agentID event.AgentID) []event.Address {
-	addrs := r.trackedAddresses(context.Background())
+	return r.activeSessions(context.Background(), agentID)
+}
+
+// activeSessions returns tracked and persisted non-reflection session addresses under ctx.
+func (r *Run) activeSessions(ctx context.Context, agentID event.AgentID) []event.Address {
+	addrs := r.trackedAddresses(ctx)
 	out := make([]event.Address, 0, len(addrs))
 	for _, addr := range addrs {
 		if agentID != "" && addr.AgentID != agentID {
@@ -1023,7 +1051,10 @@ func embedderFor(decl *config.Declaration, cfg *assemblyConfig) (memory.Embedder
 		}
 		return nil, nil
 	}
-	return embedder.New(chosen.Embedding)
+	if err := embedder.Validate(chosen.Embedding, decl.Providers); err != nil {
+		return nil, err
+	}
+	return embedder.New(chosen.Embedding, decl.Providers)
 }
 
 // withoutMount returns mounts without any entry matching name.
@@ -1098,8 +1129,8 @@ func (r *Run) trackedAddresses(ctx context.Context) []event.Address {
 		out = append(out, addr)
 	}
 	r.mu.Unlock()
-	if lister, ok := r.store.(ledger.ScopeLister); ok {
-		if scopes, err := lister.ListScopes(ctx); err == nil {
+	if r.store != nil {
+		if scopes, err := r.store.ListScopes(ctx); err == nil {
 			for _, scope := range scopes {
 				if addr, isSession := scope.Address(); isSession && !seen[addr] {
 					seen[addr] = true

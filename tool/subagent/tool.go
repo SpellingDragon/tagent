@@ -1,14 +1,16 @@
-// call_subagent is the model-visible face of one sub-agent call: the declaration names
-// the two assembly sources, and a call resolves one of them into an assembly, admits the
-// assembled call as a task through the delegation face and answers with that admission's
-// receipt.
+// call_subagent is the model-visible face of one explicit sub-agent delegation:
+// a call validates the static target allowlist, delegation cycle guards, and
+// monotonic tool narrowing, admits the turn as a task, and answers with its
+// admission receipt.
 package subagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -107,13 +109,28 @@ type startedPipeline interface {
 	SubmitBeside(ctx context.Context, in agent.DelegatedInput, started func(error)) (agent.DelegatedAnswer, error)
 }
 
-// ToolOptions is what the composition root fixes when it registers the tool: the parent
-// assembly inheritance reads, the builder the delegated turn runs on and the delegation
-// face the call is admitted through.
+var (
+	_ Delegation        = (*agent.Delegator)(nil)
+	_ ResultDelegation  = (*agent.Delegator)(nil)
+	_ delegatedPipeline = (*agent.Delegator)(nil)
+	_ startedPipeline   = (*agent.Delegator)(nil)
+)
+
+// ToolOptions is what the composition root fixes when it registers the tool: the
+// parent assembly whose static tools allowlist governs delegation, optional
+// declared target assemblies, optional static delegation graph, the builder, and
+// the delegation face.
 type ToolOptions struct {
-	// Parent is the assembly an assembled sub-agent inherits undeclared fields from;
-	// nil means no inheritance.
+	// Parent is the caller assembly whose static tools list authorizes delegation
+	// targets and supplies fallback defaults when Targets is unset.
 	Parent *Assembly
+	// Targets maps static authorized target names to their declared assemblies.
+	// When non-empty, delegated names must exist in both Parent.Tools and Targets,
+	// and dynamic tools are narrowed against the matched target assembly.
+	Targets map[string]*Assembly
+	// DelegationGraph is the optional static delegation graph validated for cycles
+	// at construction time alongside edges derived from Parent and Targets.
+	DelegationGraph map[string][]string
 	// Builder turns one assembly into the live agent the delegated turn runs on.
 	Builder Builder
 	// Delegation is the task face the call is admitted through.
@@ -126,10 +143,11 @@ type ToolOptions struct {
 	OnSettlementError func(event.TaskID, error)
 }
 
-// Tool is the call_subagent tool: one declaration naming both assembly sources, and a
-// call that assembles one sub-agent, admits it as a task and answers with its receipt.
+// Tool is the call_subagent tool enforcing static target allowlist, cycle
+// detection, and monotonic tool narrowing over explicit sub-agent calls.
 type Tool struct {
 	parent  *Assembly
+	targets map[string]*Assembly
 	builder Builder
 	faces   delegationFaces
 }
@@ -299,14 +317,31 @@ func (l *delegationLifecycle) settlementErrorsSnapshot() []SettlementFailure {
 // The tool satisfies the native callable tool port.
 var _ trpctool.CallableTool = (*Tool)(nil)
 
-// NewTool returns the call_subagent tool over the delegation face and lifecycle the
-// caller fixes.
+// NewTool returns the call_subagent tool after cloning static guards and
+// validating the static delegation graph for cycles.
 func NewTool(opts ToolOptions) (*Tool, error) {
 	if opts.Delegation == nil {
 		return nil, ErrDelegationMissing
 	}
+	parent := cloneAssembly(opts.Parent)
+	var targets map[string]*Assembly
+	if len(opts.Targets) > 0 {
+		targets = make(map[string]*Assembly, len(opts.Targets))
+		for rawName, asm := range opts.Targets {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				continue
+			}
+			targets[name] = cloneAssembly(asm)
+		}
+	}
+	graph := buildStaticDelegationGraph(parent, targets, opts.DelegationGraph)
+	if err := ValidateDelegationGraph(graph); err != nil {
+		return nil, err
+	}
 	return &Tool{
-		parent:  opts.Parent,
+		parent:  parent,
+		targets: targets,
 		builder: opts.Builder,
 		faces:   newDelegationFaces(opts.Delegation, opts.Lifecycle, opts.OnSettlementError),
 	}, nil
@@ -329,41 +364,36 @@ func (t *Tool) SettlementErrors() []SettlementFailure {
 	return t.faces.lifecycle.settlementErrorsSnapshot()
 }
 
-// Declaration implements the native callable tool port. The description states the two
-// mutually exclusive assembly sources, which is the contract the model reads.
+// Declaration implements the native callable tool port using only explicit
+// parameters constrained by the parent static allowlist and monotonic tool
+// narrowing.
 func (t *Tool) Declaration() *trpctool.Declaration {
 	return &trpctool.Declaration{
 		Name: ToolName,
 		Description: "delegate one sub-agent call as an asynchronous task and answer with its admission receipt: " +
 			"the receipt is a bare ok; the terminal of that task arrives as a notification in a follow-up turn of this session. " +
-			"exactly one assembly source is given, and a call naming both is refused: " +
-			"agents_file names a markdown agents file whose --- frontmatter declares name/description/model/prompt/skills/tools/mcp and whose body is the prompt, " +
-			"while the explicit source declares prompt/model/skills/tools/mcp (and name/description) directly, " +
-			"beside the optional sampling of temperature/thinking_enabled/reasoning_effort that its model requests carry; " +
-			"a field either source leaves undeclared inherits the caller's own value, and sampling left undeclared is not injected at all. " +
+			"only explicit parameters (name/description/prompt/model/skills/tools/mcp and optional sampling temperature/thinking_enabled/reasoning_effort) are accepted; " +
+			"name must appear in the parent static tools allowlist, delegation cycles are rejected, and prompt is strictly literal instruction text with no disk reads. " +
+			"tools must be a subset of the target tool allowlist (passing [] grants zero tools); undeclared fields inherit the resolved target or parent defaults, and undeclared sampling is omitted. " +
 			"a call may declare a structured handoff beside the request: the intent it serves, the acceptance constraints its result is held to, " +
 			"the decisions it may not take on its own and the stored facts it starts from, while its grants are the tool, skill and MCP references the assembled sub-agent declares. " +
-			"every refusal - both sources at once, an unreadable file, a missing name, a model or a reference list that cannot be resolved, a refused delegation, " +
+			"every refusal - an unknown field, an unauthorized target, a delegation cycle, tool escalation, a missing name, an unresolvable model or reference list, a refused delegation, " +
 			"a handoff naming no intent or no acceptance constraint - " +
 			"answers " + deniedMarker + " beside no task.",
 		InputSchema: &trpctool.Schema{
 			Type: "object",
 			Properties: map[string]*trpctool.Schema{
-				"agents_file": {
-					Type:        "string",
-					Description: "the agents file to assemble: a markdown file whose frontmatter declares the sub-agent; mutually exclusive with the explicit parameters",
-				},
 				"name": {
 					Type:        "string",
-					Description: "the sub-agent name; required by the explicit source and read from the frontmatter by the agents file source",
+					Description: "the authorized sub-agent name listed in the parent static tools allowlist",
 				},
 				"description": {
 					Type:        "string",
-					Description: "what the sub-agent does, for the explicit source",
+					Description: "what the sub-agent does",
 				},
 				"prompt": {
 					Type:        "string",
-					Description: "the instruction of the sub-agent: prompt text, or a file reference opening with ./, ../ or /",
+					Description: "the literal instruction text of the sub-agent; never read as a file path",
 				},
 				"model": {
 					Type:        "string",
@@ -377,7 +407,7 @@ func (t *Tool) Declaration() *trpctool.Declaration {
 				"tools": {
 					Type:        "array",
 					Items:       &trpctool.Schema{Type: "string"},
-					Description: "the tool references the sub-agent may call",
+					Description: "the tool references the sub-agent may call; must be a subset of target tools, and [] grants zero tools",
 				},
 				"mcp": {
 					Type:        "array",
@@ -406,14 +436,40 @@ func (t *Tool) Declaration() *trpctool.Declaration {
 	}
 }
 
-// Call implements the native callable tool port: it resolves exactly one assembly source,
-// admits the assembled sub-agent as a task and answers with the receipt of that admission.
-// The delegated turn runs beside the admission, and its outcome returns as the terminal
-// notification of the task that the session which issued the call receives.
-//
-//   - a refusal of the arguments, the assembly or the delegation answers as one named
-//     result text beside no task, so the turn continues;
-//   - err is reserved for the protocol fault of a call carrying no admission identity.
+// withoutTool returns a copy of names excluding drop and CallSubagentRef.
+func withoutTool(names []string, drop string) []string {
+	out := make([]string, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || name == drop || name == CallSubagentRef {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
+// authorizeTarget verifies that targetKey is explicitly allowed by parent.Tools
+// and, when Targets is configured, resolves its static target assembly.
+func (t *Tool) authorizeTarget(targetKey string) (*Assembly, error) {
+	if !targetAuthorized(t.parent, targetKey) {
+		return nil, fmt.Errorf("%w: %q", ErrTargetUnauthorized, targetKey)
+	}
+	if t.targets != nil {
+		targetAsm, ok := t.targets[targetKey]
+		if !ok || targetAsm == nil {
+			return nil, fmt.Errorf("%w: %q", ErrTargetUnauthorized, targetKey)
+		}
+		return targetAsm, nil
+	}
+	return nil, nil
+}
+
+// Call implements the native callable tool port: it validates explicit
+// arguments strictly, checks the static allowlist and cycle guards, narrows
+// tools monotonically, and admits the sub-agent as a task.
+//   - refusals return a named denial text beside no task so the turn continues
+//   - errors are reserved for missing call frames or malformed JSON
 func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	frame, ok := task.CallFrameFrom(ctx)
 	if !ok {
@@ -432,7 +488,32 @@ func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if len(unknown) > 0 {
 		return t.denied(fmt.Errorf("%w: %s", ErrArguments, joinNames(unknown))), nil
 	}
-	assembly, err := Assemble(ctx, t.parent, args.source())
+	src := args.source()
+	def, err := LoadDefinition(ctx, src)
+	if err != nil {
+		return t.denied(err), nil
+	}
+	targetKey := strings.TrimSpace(def.Name)
+	targetAsm, err := t.authorizeTarget(targetKey)
+	if err != nil {
+		return t.denied(err), nil
+	}
+	targetID := targetNodeID(targetKey, targetAsm)
+	nextCtx, err := checkDynamicCycle(ctx, string(frame.Address.AgentID), targetID)
+	if err != nil {
+		return t.denied(err), nil
+	}
+	base := t.parent
+	pinnedName := targetKey
+	if targetAsm != nil {
+		base = targetAsm
+		pinnedName = targetID
+	} else if t.parent != nil {
+		derived := cloneAssembly(t.parent)
+		derived.Tools = withoutTool(t.parent.Tools, targetKey)
+		base = derived
+	}
+	assembly, err := assembleWithBase(nextCtx, base, pinnedName, src)
 	if err != nil {
 		return t.denied(err), nil
 	}
@@ -441,7 +522,7 @@ func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if envelope != nil {
 		refs = envelope.Refs
 	}
-	receipt, err := t.faces.admit(ctx, t.builder, frame, assembly, args.Input, refs, envelope)
+	receipt, err := t.faces.admit(nextCtx, t.builder, frame, assembly, args.Input, refs, envelope)
 	if err != nil {
 		return t.denied(err), nil
 	}
@@ -725,21 +806,19 @@ func named(reason error) string {
 
 // callArgs is the declared argument shape one call carries.
 type callArgs struct {
-	// AgentsFile names the agents file to assemble.
-	AgentsFile string `json:"agents_file"`
-	// Name names the sub-agent of the explicit source.
+	// Name names the authorized sub-agent.
 	Name string `json:"name"`
-	// Description describes the sub-agent of the explicit source.
+	// Description describes the sub-agent.
 	Description string `json:"description"`
 	// Model names the model the sub-agent runs on.
 	Model string `json:"model"`
-	// Prompt carries the instruction text or its file reference.
+	// Prompt carries the literal instruction text of the sub-agent.
 	Prompt string `json:"prompt"`
-	// Skills lists the skill references of the explicit source.
+	// Skills lists the skill references of the call.
 	Skills []string `json:"skills"`
-	// Tools lists the tool references of the explicit source.
+	// Tools lists the tool references of the call.
 	Tools []string `json:"tools"`
-	// MCP lists the MCP server references of the explicit source.
+	// MCP lists the MCP server references of the call.
 	MCP []string `json:"mcp"`
 	// Temperature is the sampling temperature the sub-agent's requests carry.
 	Temperature *float64 `json:"temperature"`
@@ -756,7 +835,6 @@ type callArgs struct {
 
 // callArgFields is the closed argument key set the declaration names.
 var callArgFields = map[string]bool{
-	"agents_file":      true,
 	"name":             true,
 	"description":      true,
 	"model":            true,
@@ -771,12 +849,9 @@ var callArgFields = map[string]bool{
 	"handoff":          true,
 }
 
-// source names the assembly source one call carries: the agents file and the explicit
-// parameters are both stated when the call declares both, so the assembly refuses them.
+// source returns the explicit assembly source carried by the call.
 func (a callArgs) source() Source {
-	src := Source{AgentsFile: a.AgentsFile}
-	src.Explicit = a.explicit()
-	return src
+	return Source{Explicit: a.explicit()}
 }
 
 // explicit reports the parameter set the call declares, or nil when it declares none.
@@ -800,10 +875,19 @@ func (a callArgs) explicit() *Definition {
 	}
 }
 
-// parseCallArgs reads one call's declared arguments beside the keys it does not name.
+// parseCallArgs strictly decodes declared call arguments, reporting any unknown
+// keys and rejecting trailing JSON values.
 func parseCallArgs(jsonArgs []byte) (callArgs, []string, error) {
 	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(jsonArgs, &probe); err != nil {
+	probeDec := json.NewDecoder(bytes.NewReader(jsonArgs))
+	if err := probeDec.Decode(&probe); err != nil {
+		return callArgs{}, nil, fmt.Errorf("call_subagent: malformed arguments: %w", err)
+	}
+	var trailing any
+	if err := probeDec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return callArgs{}, nil, fmt.Errorf("call_subagent: malformed arguments: unexpected trailing JSON value")
+		}
 		return callArgs{}, nil, fmt.Errorf("call_subagent: malformed arguments: %w", err)
 	}
 	unknown := make([]string, 0, len(probe))
@@ -813,16 +897,27 @@ func parseCallArgs(jsonArgs []byte) (callArgs, []string, error) {
 		}
 	}
 	sort.Strings(unknown)
-	if raw, ok := probe["handoff"]; ok {
+	if len(unknown) > 0 {
+		return callArgs{}, unknown, nil
+	}
+	if raw, ok := probe["handoff"]; ok && string(bytes.TrimSpace(raw)) != "null" {
 		if err := checkHandoffKeys(raw); err != nil {
 			return callArgs{}, nil, err
 		}
 	}
 	var args callArgs
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(jsonArgs))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&args); err != nil {
 		return callArgs{}, nil, fmt.Errorf("call_subagent: malformed arguments: %w", err)
 	}
-	return args, unknown, nil
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return callArgs{}, nil, fmt.Errorf("call_subagent: malformed arguments: unexpected trailing JSON value")
+		}
+		return callArgs{}, nil, fmt.Errorf("call_subagent: malformed arguments: %w", err)
+	}
+	return args, nil, nil
 }
 
 // joinNames renders one name list for a refusal, in its declared order.

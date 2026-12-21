@@ -76,30 +76,31 @@ func assertActiveScanRefuses(t *testing.T, ctx context.Context, root string, sco
 	_ = reader.Close()
 }
 
-func TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum(t *testing.T) {
+// TestFactStoreActiveLogNeverTruncatesAndGetVerifiesChecksum keeps active.log intact and verifies frame checksums on read.
+func TestFactStoreActiveLogNeverTruncatesAndGetVerifiesChecksum(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
-	verifySealedHistoryReadSlice(t, ctx, base)
+	verifySingleActiveLogAndCheckpoint(t, ctx, base)
 	verifyColdScopeHeaderIndexResidency(t, ctx, base)
 
 	root := t.TempDir()
 	store, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
 	if err != nil {
-		t.Fatalf("open corrupt-slice store: %v", err)
+		t.Fatalf("open corrupt-body store: %v", err)
 	}
-	addr := event.Address{AgentID: "agent-slice", SessionID: "session-slice"}
+	addr := event.Address{AgentID: "agent-body", SessionID: "session-body"}
 	scope := durable.Session(addr)
-	id := event.EventID("slice-corrupt-1")
-	body := []byte("read-slice-corrupt-body")
-	if err := store.Append(ctx, testFactRecord(scope, id, "agent_output", base, body, "slice")); err != nil {
-		t.Fatalf("append slice fact: %v", err)
+	id := event.EventID("body-corrupt-1")
+	body := []byte("get-corrupt-body-payload")
+	if _, err := store.AppendCommitted(ctx, scope, testFactRecord(scope, id, "agent_output", base, body, "body")); err != nil {
+		t.Fatalf("AppendCommitted body fact: %v", err)
 	}
-	whole, total, held, err := store.ReadSlice(ctx, scope, id, 0, int64(len(body)))
-	if err != nil || !held || total != int64(len(body)) || !bytes.Equal(whole, body) {
-		t.Fatalf("ReadSlice(intact) = (%q, %d, %v, %v), want %q", whole, total, held, err, body)
+	got, held, err := store.Get(ctx, scope, id)
+	if err != nil || !held || !bytes.Equal(got.Body, body) {
+		t.Fatalf("Get(intact) = (%q, %v, %v), want %q", got.Body, held, err, body)
 	}
 	if err := store.Close(); err != nil {
-		t.Fatalf("close slice store: %v", err)
+		t.Fatalf("close body store: %v", err)
 	}
 	activePath := filepath.Join(root, filepath.FromSlash(SessionRangeKey(addr)), activeLogFileName)
 	corrupted := append([]byte(nil), readLedgerLog(t, activePath)...)
@@ -108,19 +109,19 @@ func TestFactStoreHistoryNeverTruncatesAndReadSliceVerifiesChecksum(t *testing.T
 	writeLedgerLog(t, activePath, corrupted)
 	reopened, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
 	if err != nil {
-		t.Fatalf("reopen corrupt-slice store: %v", err)
+		t.Fatalf("reopen corrupt-body store: %v", err)
 	}
-	damaged, _, held, err := reopened.ReadSlice(ctx, scope, id, 0, int64(len(body)))
+	damaged, held, err := reopened.Get(ctx, scope, id)
 	if !errors.Is(err, durable.ErrArchiveCorrupt) || held {
-		t.Errorf("ReadSlice(damaged body) = (%q, held=%v, err=%v), want ErrArchiveCorrupt refusal", damaged, held, err)
+		t.Errorf("Get(damaged body) = (%q, held=%v, err=%v), want ErrArchiveCorrupt refusal", damaged.Body, held, err)
 	}
 	assertLedgerLogUnchanged(t, activePath, corrupted, "damaged body active.log")
 	if err := reopened.Close(); err != nil {
-		t.Fatalf("close corrupt-slice store: %v", err)
+		t.Fatalf("close corrupt-body store: %v", err)
 	}
 }
 
-func verifySealedHistoryReadSlice(t *testing.T, ctx context.Context, base time.Time) {
+func verifySingleActiveLogAndCheckpoint(t *testing.T, ctx context.Context, base time.Time) {
 	t.Helper()
 	root := t.TempDir()
 	store, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
@@ -129,42 +130,42 @@ func verifySealedHistoryReadSlice(t *testing.T, ctx context.Context, base time.T
 	}
 	addr := event.Address{AgentID: "agent-seal", SessionID: "session-seal"}
 	scope := durable.Session(addr)
-	body1 := []byte("archived-planck-one")
-	body2 := []byte("archived-planck-two")
-	body3 := []byte("active-planck-three")
+	body1 := []byte("single-log-one")
+	body2 := []byte("single-log-two")
+	body3 := []byte("single-log-three")
 	records := []durable.FactRecord{
 		testFactRecord(scope, "seal-1", "agent_output", base, body1, "one"),
 		testFactRecord(scope, "seal-2", "agent_output", base.Add(time.Second), body2, "two"),
 		testFactRecord(scope, "seal-3", "agent_input", base.Add(2*time.Second), body3, "three"),
 	}
-	if err := store.Append(ctx, records...); err != nil {
-		t.Fatalf("append seal facts: %v", err)
-	}
-	rotated, err := store.RotateToHistory(ctx, scope, 3)
+	committed, err := store.AppendCommitted(ctx, scope, records...)
 	if err != nil {
-		t.Fatalf("RotateToHistory: %v", err)
+		t.Fatalf("AppendCommitted seal facts: %v", err)
 	}
-	if rotated.Archived != 2 || rotated.Remaining != 1 {
-		t.Fatalf("RotateToHistory = %+v, want archived 2 remaining 1", rotated)
+	if len(committed) != 3 || !committed[0].Fresh || committed[2].Header.Seq != 3 {
+		t.Fatalf("AppendCommitted seal facts = %+v, want three fresh records ending at seq 3", committed)
 	}
 	dir := filepath.Join(root, filepath.FromSlash(SessionRangeKey(addr)))
-	historyPath := filepath.Join(dir, historyLogFileName)
-	sealedHistory := readLedgerLog(t, historyPath)
-	if len(sealedHistory) == 0 {
-		t.Fatalf("history.log is empty after rotation")
+	activePath := filepath.Join(dir, activeLogFileName)
+	activeBefore := readLedgerLog(t, activePath)
+	if len(activeBefore) == 0 {
+		t.Fatalf("active.log is empty after commit")
 	}
-	slice, total, held, err := store.ReadSlice(ctx, scope, "seal-1", 0, 8)
-	if err != nil || !held || total != int64(len(body1)) || !bytes.Equal(slice, body1[:8]) {
-		t.Errorf("ReadSlice(sealed seal-1) = (%q, %d, %v, %v), want %q", slice, total, held, err, body1[:8])
+	if err := store.SaveCheckpoint(ctx, scope, 2, []byte("cp-v1")); err != nil {
+		t.Fatalf("SaveCheckpoint v1: %v", err)
 	}
-	tail, total, held, err := store.ReadSlice(ctx, scope, "seal-2", int64(len(body2)-4), 64)
-	if err != nil || !held || total != int64(len(body2)) || !bytes.Equal(tail, body2[len(body2)-4:]) {
-		t.Errorf("ReadSlice(sealed seal-2 tail) = (%q, %d, %v, %v), want %q", tail, total, held, err, body2[len(body2)-4:])
+	if err := store.SaveCheckpoint(ctx, scope, 3, []byte("cp-v2")); err != nil {
+		t.Fatalf("SaveCheckpoint v2: %v", err)
 	}
-	whole, total, held, err := store.ReadSlice(ctx, scope, "seal-3", 0, int64(len(body3)))
-	if err != nil || !held || total != int64(len(body3)) || !bytes.Equal(whole, body3) {
-		t.Errorf("ReadSlice(active seal-3) = (%q, %d, %v, %v), want %q", whole, total, held, err, body3)
+	for _, absent := range []string{"history.log", "rotate.intent", "active.log.switch", checkpointTempFileName} {
+		if _, err := os.Stat(filepath.Join(dir, absent)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("retired or temp file %s exists under %s (err=%v)", absent, dir, err)
+		}
 	}
+	if _, err := os.Stat(filepath.Join(dir, checkpointFileName)); err != nil {
+		t.Errorf("checkpoint.json missing: %v", err)
+	}
+	assertLedgerLogUnchanged(t, activePath, activeBefore, "active.log unchanged across checkpoint saves")
 	scanned, err := store.Scan(ctx, durable.ScanQuery{Scope: scope})
 	if err != nil || len(scanned) != 3 {
 		t.Fatalf("Scan(seal scope) = (%d, %v), want 3", len(scanned), err)
@@ -175,7 +176,6 @@ func verifySealedHistoryReadSlice(t *testing.T, ctx context.Context, base time.T
 			t.Errorf("Scan body of %s = %q, want %q", record.Header.ID, record.Body, wantBodies[record.Header.ID])
 		}
 	}
-	assertLedgerLogUnchanged(t, historyPath, sealedHistory, "sealed history after reads")
 	if err := store.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
 	}
@@ -183,9 +183,13 @@ func verifySealedHistoryReadSlice(t *testing.T, ctx context.Context, base time.T
 	if err != nil {
 		t.Fatalf("reopen read view: %v", err)
 	}
-	reopenedSlice, total, held, err := reader.ReadSlice(ctx, scope, "seal-1", 3, 4)
-	if err != nil || !held || total != int64(len(body1)) || !bytes.Equal(reopenedSlice, body1[3:7]) {
-		t.Errorf("reopened ReadSlice(seal-1) = (%q, %d, %v, %v), want %q", reopenedSlice, total, held, err, body1[3:7])
+	reopenedRec, held, err := reader.Get(ctx, scope, "seal-1")
+	if err != nil || !held || !bytes.Equal(reopenedRec.Body, body1) {
+		t.Errorf("reopened Get(seal-1) = (%q, %v, %v), want %q", reopenedRec.Body, held, err, body1)
+	}
+	cp, ok, err := reader.LoadCheckpoint(ctx, scope)
+	if err != nil || !ok || cp.CutSeq != 3 || string(cp.Payload) != "cp-v2" {
+		t.Errorf("reopened LoadCheckpoint = (%+v, %v, %v), want cut 3 payload cp-v2", cp, ok, err)
 	}
 	if err := reader.Close(); err != nil {
 		t.Fatalf("close read view: %v", err)
@@ -203,7 +207,7 @@ func verifyColdScopeHeaderIndexResidency(t *testing.T, ctx context.Context, base
 	if !ok {
 		t.Fatalf("OpenFactStore(journal) returned %T, want *fileFactStore", store)
 	}
-	const residentCap = 64
+	const residentCap = defaultResidentScopeLimit
 	const scopeCount = 96
 	addrOf := func(i int) event.Address {
 		return event.Address{AgentID: "agent-cold", SessionID: event.SessionID(fmt.Sprintf("session-cold-%02d", i))}
@@ -218,8 +222,8 @@ func verifyColdScopeHeaderIndexResidency(t *testing.T, ctx context.Context, base
 	for i := 0; i < scopeCount; i++ {
 		scope := durable.Session(addrOf(i))
 		record := testFactRecord(scope, event.EventID(fmt.Sprintf("cold-%03d", i)), "agent_output", base.Add(time.Duration(i)*time.Second), bodyOf(i), "cold")
-		if err := store.Append(ctx, record); err != nil {
-			t.Fatalf("append scope %d: %v", i, err)
+		if _, err := store.AppendCommitted(ctx, scope, record); err != nil {
+			t.Fatalf("AppendCommitted scope %d: %v", i, err)
 		}
 	}
 	if len(fs.scopes) > residentCap {
@@ -230,12 +234,12 @@ func verifyColdScopeHeaderIndexResidency(t *testing.T, ctx context.Context, base
 	if _, resident := fs.scopes[coldKey]; resident {
 		t.Errorf("oldest cold scope %s is still resident after touching %d scopes", coldKey, scopeCount)
 	}
-	slice, total, held, err := store.ReadSlice(ctx, coldScope, "cold-000", 5, 11)
-	if err != nil || !held || total != int64(len(coldBody)) || !bytes.Equal(slice, coldBody[5:16]) {
-		t.Errorf("ReadSlice(evicted cold scope) = (%q, %d, %v, %v), want %q", slice, total, held, err, coldBody[5:16])
+	gotCold, held, err := store.Get(ctx, coldScope, "cold-000")
+	if err != nil || !held || !bytes.Equal(gotCold.Body, coldBody) {
+		t.Errorf("Get(evicted cold scope) = (%q, %v, %v), want %q", gotCold.Body, held, err, coldBody)
 	}
 	if len(fs.scopes) > residentCap {
-		t.Errorf("resident scope count = %d after ReadSlice rebuild, want <= %d", len(fs.scopes), residentCap)
+		t.Errorf("resident scope count = %d after Get rebuild, want <= %d", len(fs.scopes), residentCap)
 	}
 	evictedScope := durable.Session(addrOf(1))
 	wantBody := []byte("cold-scope-001-body-payload")
@@ -245,12 +249,12 @@ func verifyColdScopeHeaderIndexResidency(t *testing.T, ctx context.Context, base
 	}
 	appendScope := durable.Session(addrOf(2))
 	extra := testFactRecord(appendScope, "cold-extra-002", "agent_output", base.Add(time.Hour), []byte("cold-extra-body"), "extra")
-	if err := store.Append(ctx, extra); err != nil {
-		t.Fatalf("append on evicted scope: %v", err)
+	if _, err := store.AppendCommitted(ctx, appendScope, extra); err != nil {
+		t.Fatalf("AppendCommitted on evicted scope: %v", err)
 	}
 	afterAppend, err := store.Scan(ctx, durable.ScanQuery{Scope: appendScope})
 	if err != nil || len(afterAppend) != 2 {
-		t.Errorf("Scan(evicted scope after Append) = (%d, %v), want 2 records", len(afterAppend), err)
+		t.Errorf("Scan(evicted scope after AppendCommitted) = (%d, %v), want 2 records", len(afterAppend), err)
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
@@ -262,9 +266,9 @@ func verifyColdScopeHeaderIndexResidency(t *testing.T, ctx context.Context, base
 				i := (g + step*7) % 32
 				scope := durable.Session(addrOf(i))
 				body := bodyOf(i)
-				got, totalLen, found, err := store.ReadSlice(ctx, scope, event.EventID(fmt.Sprintf("cold-%03d", i)), 0, int64(len(body)))
-				if err != nil || !found || totalLen != int64(len(body)) || !bytes.Equal(got, body) {
-					errs <- fmt.Errorf("scope %d ReadSlice = (%q, %d, %v, %v)", i, got, totalLen, found, err)
+				got, found, err := store.Get(ctx, scope, event.EventID(fmt.Sprintf("cold-%03d", i)))
+				if err != nil || !found || !bytes.Equal(got.Body, body) {
+					errs <- fmt.Errorf("scope %d Get = (%q, %v, %v)", i, got.Body, found, err)
 					return
 				}
 				records, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
@@ -293,86 +297,37 @@ func verifyColdScopeHeaderIndexResidency(t *testing.T, ctx context.Context, base
 	}
 }
 
-func TestFactStoreRefusesTruncatedHistoryAndCorruptSliceBody(t *testing.T) {
+// TestFactStoreRefusesTruncatedActiveLogAndCorruptFrames refuses torn tails, inflated lengths and corrupt frames without truncation.
+func TestFactStoreRefusesTruncatedActiveLogAndCorruptFrames(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)
-	verifyArchivedHistoryTailRefusals(t, ctx, base)
+	verifyActiveTailRefusals(t, ctx)
 	verifyInflatedActiveFrameRefusals(t, ctx)
-	verifyCorruptSliceRefusals(t, ctx, base)
+	verifyCorruptFrameRefusals(t, ctx, base)
 }
 
-func buildSealedLedgerHistory(t *testing.T, ctx context.Context, base time.Time) (root string, scope durable.Scope, historyPath string, historyBytes, activeBytes []byte) {
-	t.Helper()
-	root = t.TempDir()
-	store, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
-	if err != nil {
-		t.Fatalf("open rotated store: %v", err)
-	}
-	addr := event.Address{AgentID: "agent-arch", SessionID: "session-rotated"}
-	scope = durable.Session(addr)
-	records := []durable.FactRecord{
-		testFactRecord(scope, "arch-1", "agent_output", base, []byte("archived-one"), "one"),
-		testFactRecord(scope, "arch-2", "agent_output", base.Add(time.Second), []byte("archived-two"), "two"),
-		testFactRecord(scope, "arch-3", "agent_output", base.Add(2*time.Second), []byte("active-three"), "three"),
-	}
-	if err := store.Append(ctx, records...); err != nil {
-		t.Fatalf("append rotated facts: %v", err)
-	}
-	if _, err := store.RotateToHistory(ctx, scope, 3); err != nil {
-		t.Fatalf("RotateToHistory: %v", err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatalf("close rotated store: %v", err)
-	}
-	dir := filepath.Join(root, filepath.FromSlash(SessionRangeKey(addr)))
-	historyPath = filepath.Join(dir, historyLogFileName)
-	historyBytes = readLedgerLog(t, historyPath)
-	activeBytes = readLedgerLog(t, filepath.Join(dir, activeLogFileName))
-	if len(historyBytes) == 0 || len(activeBytes) == 0 {
-		t.Fatalf("rotated logs are empty (history=%d active=%d)", len(historyBytes), len(activeBytes))
-	}
-	return root, scope, historyPath, historyBytes, activeBytes
-}
-
-func verifyArchivedHistoryTailRefusals(t *testing.T, ctx context.Context, base time.Time) {
+func verifyActiveTailRefusals(t *testing.T, ctx context.Context) {
 	t.Helper()
 	cases := []struct {
 		name    string
-		corrupt func(history, active []byte) []byte
+		corrupt func(clean []byte, frames [][]byte) []byte
 	}{
-		{"short tail partial frame", func(history, active []byte) []byte {
-			return concatLedgerBytes(history, active[:len(active)/2])
+		{"short tail partial frame", func(clean []byte, frames [][]byte) []byte {
+			return concatLedgerBytes(clean, frames[2][:len(frames[2])/2])
 		}},
-		{"all zero tail block", func(history, active []byte) []byte {
-			return concatLedgerBytes(history, make([]byte, 48))
+		{"all zero tail block", func(clean []byte, _ [][]byte) []byte {
+			return concatLedgerBytes(clean, make([]byte, 48))
 		}},
-		{"truncated tail frame body", func(history, active []byte) []byte {
-			return append([]byte(nil), history[:len(history)-5]...)
+		{"truncated tail frame body", func(clean []byte, _ [][]byte) []byte {
+			return append([]byte(nil), clean[:len(clean)-5]...)
 		}},
 	}
 	for _, tc := range cases {
-		root, scope, historyPath, historyBytes, activeBytes := buildSealedLedgerHistory(t, ctx, base)
-		corrupted := tc.corrupt(historyBytes, activeBytes)
-		writeLedgerLog(t, historyPath, corrupted)
-		writer, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
-		if err != nil {
-			t.Fatalf("%s: open write store: %v", tc.name, err)
-		}
-		if _, err := writer.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
-			t.Errorf("%s: write-rights Scan on corrupted history error = %v, want ErrArchiveCorrupt", tc.name, err)
-		}
-		assertLedgerLogUnchanged(t, historyPath, corrupted, tc.name+" write-rights scan of archived history")
-		_ = writer.Close()
-		writeLedgerLog(t, historyPath, corrupted)
-		reader, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root})
-		if err != nil {
-			t.Fatalf("%s: open read view: %v", tc.name, err)
-		}
-		if _, err := reader.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
-			t.Errorf("%s: read-only Scan on corrupted history error = %v, want ErrArchiveCorrupt", tc.name, err)
-		}
-		assertLedgerLogUnchanged(t, historyPath, corrupted, tc.name+" read-only scan of archived history")
-		_ = reader.Close()
+		root, scope, activePath, frames := buildCleanFactRoot(t, ctx)
+		clean := readLedgerLog(t, activePath)
+		corrupted := tc.corrupt(clean, frames)
+		writeLedgerLog(t, activePath, corrupted)
+		assertActiveScanRefuses(t, ctx, root, scope, activePath, corrupted, tc.name)
 	}
 }
 
@@ -420,32 +375,10 @@ func verifyInflatedActiveFrameRefusals(t *testing.T, ctx context.Context) {
 	clean := readLedgerLog(t, activePath)
 	torn := concatLedgerBytes(clean, frames[2][:len(frames[2])/2])
 	writeLedgerLog(t, activePath, torn)
-	reader, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root})
-	if err != nil {
-		t.Fatalf("open read view: %v", err)
-	}
-	readHeaders, err := reader.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
-	if err != nil || len(readHeaders) != 3 {
-		t.Errorf("read-only torn tail Scan = (%d, %v), want 3 headers", len(readHeaders), err)
-	}
-	assertLedgerLogUnchanged(t, activePath, torn, "read-only torn tail")
-	_ = reader.Close()
-	writer, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
-	if err != nil {
-		t.Fatalf("open write store: %v", err)
-	}
-	writeHeaders, err := writer.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
-	if err != nil || len(writeHeaders) != 3 {
-		t.Errorf("write-rights torn tail Scan = (%d, %v), want 3 headers", len(writeHeaders), err)
-	}
-	after := readLedgerLog(t, activePath)
-	if !bytes.Equal(after, clean) {
-		t.Errorf("write-rights torn tail truncated to %d bytes, want clean size %d", len(after), len(clean))
-	}
-	_ = writer.Close()
+	assertActiveScanRefuses(t, ctx, root, scope, activePath, torn, "torn tail partial frame")
 }
 
-func verifyCorruptSliceRefusals(t *testing.T, ctx context.Context, base time.Time) {
+func verifyCorruptFrameRefusals(t *testing.T, ctx context.Context, base time.Time) {
 	t.Helper()
 	root, scope, activePath, frames := buildCleanFactRoot(t, ctx)
 	badCRC := append([]byte(nil), frames[1]...)
@@ -459,9 +392,9 @@ func verifyCorruptSliceRefusals(t *testing.T, ctx context.Context, base time.Tim
 	if _, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
 		t.Errorf("headers-only Scan(damaged CRC frame) = %v, want ErrArchiveCorrupt", err)
 	}
-	body, _, held, err := store.ReadSlice(ctx, scope, "corrupt-2", 0, 4)
+	got, held, err := store.Get(ctx, scope, "corrupt-2")
 	if !errors.Is(err, durable.ErrArchiveCorrupt) || held {
-		t.Errorf("ReadSlice(damaged CRC frame) = (%q, ok=%v, err=%v), want ErrArchiveCorrupt refusal", body, held, err)
+		t.Errorf("Get(damaged CRC frame) = (%q, ok=%v, err=%v), want ErrArchiveCorrupt refusal", got.Body, held, err)
 	}
 	assertLedgerLogUnchanged(t, activePath, corrupted, "damaged CRC active.log")
 	_ = store.Close()
@@ -484,9 +417,9 @@ func verifyCorruptSliceRefusals(t *testing.T, ctx context.Context, base time.Tim
 	if _, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
 		t.Errorf("headers-only Scan(damaged payload checksum frame) = %v, want ErrArchiveCorrupt", err)
 	}
-	body, _, held, err = store.ReadSlice(ctx, scope, "corrupt-2", 0, 3)
+	got, held, err = store.Get(ctx, scope, "corrupt-2")
 	if !errors.Is(err, durable.ErrArchiveCorrupt) || held {
-		t.Errorf("ReadSlice(damaged payload checksum frame) = (%q, ok=%v, err=%v), want ErrArchiveCorrupt refusal", body, held, err)
+		t.Errorf("Get(damaged payload checksum frame) = (%q, ok=%v, err=%v), want ErrArchiveCorrupt refusal", got.Body, held, err)
 	}
 	assertLedgerLogUnchanged(t, activePath, corrupted, "damaged payload checksum active.log")
 	_ = store.Close()

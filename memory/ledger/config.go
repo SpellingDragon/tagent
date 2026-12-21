@@ -22,11 +22,11 @@ const (
 	// and declares no recovery across process exit.
 	StorageMemory StorageType = "memory"
 	// StorageLocalFile is the retired name of the durable local tier. The build
-	// opens it as the single-layer frame-log store StorageJournal names; the
-	// name stays because deployments and checks still carry it.
+	// opens it with write rights enabled over the same frame-log store that
+	// StorageJournal names.
 	StorageLocalFile StorageType = "localfile"
-	// StorageJournal is the durable local tier: one single-layer frame log per
-	// Scope under a root directory, with an exclusive write lock on the root.
+	// StorageJournal is the durable local tier: one append-only frame log and
+	// checkpoint file per Scope under a root directory, gated by WriteRights.
 	StorageJournal StorageType = "journal"
 )
 
@@ -56,10 +56,10 @@ type StoreCapabilities struct {
 	AtomicBatch bool
 }
 
-// Tier is one opened storage tier: the single-layer FactStore of its backend,
-// the capabilities that backend guarantees and the close handle both share.
+// Tier is one opened storage tier: the FactStore of its backend, the
+// capabilities that backend guarantees and the close handle both share.
 type Tier struct {
-	// Store is the single-layer FactStore this tier opens.
+	// Store is the FactStore this tier opens.
 	Store durable.FactStore
 	// Capabilities names what the backend guarantees.
 	Capabilities StoreCapabilities
@@ -67,12 +67,6 @@ type Tier struct {
 	mu sync.Mutex
 	// closed reports whether Close already ended this tier.
 	closed bool
-}
-
-// ScopeLister answers the scopes a store holds without opening their logs.
-type ScopeLister interface {
-	// ListScopes answers every scope the store currently holds.
-	ListScopes(ctx context.Context) ([]durable.Scope, error)
 }
 
 // ErrUnknownTier reports a storage config whose tier name matches no known tier.
@@ -102,27 +96,14 @@ var (
 )
 
 const (
-	// sessionRangeDirName names the directory session scopes are filed under.
-	sessionRangeDirName = "sessions"
-	// frameworkRangeDirName names the directory of the framework scope.
-	frameworkRangeDirName = "framework"
-	// activeLogFileName names the active frame log of one scope directory.
-	activeLogFileName = "active.log"
-	// historyLogFileName names the append-only history log of one scope directory.
-	historyLogFileName = "history.log"
-	// activeLogSwitchFileName names the temporary file one rotation writes the
-	// retained active frames into before it replaces active.log.
-	activeLogSwitchFileName = "active.log.switch"
-	// rotateIntentFileName names the manifest written before appending history.log during rotation.
-	rotateIntentFileName = "rotate.intent"
-	// rotateIntentTempFileName names the staging file atomically renamed to rotate.intent.
-	rotateIntentTempFileName = "rotate.intent.tmp"
-	// rootWriteLockFileName names the zero-byte marker carrying the root flock.
-	rootWriteLockFileName = ".write-lock"
-	// rangeEmptyPart is the directory name one empty address part is written as.
-	rangeEmptyPart = "_"
-	// rangeHexDigits is the alphabet one escaped byte is written in.
-	rangeHexDigits = "0123456789abcdef"
+	sessionRangeDirName    = "sessions"
+	frameworkRangeDirName  = "framework"
+	activeLogFileName      = "active.log"
+	checkpointFileName     = "checkpoint.json"
+	checkpointTempFileName = "checkpoint.json.tmp"
+	rootWriteLockFileName  = ".write-lock"
+	rangeEmptyPart         = "_"
+	rangeHexDigits         = "0123456789abcdef"
 )
 
 // retiredRootEntries names the entries of the retired layouts that a new open
@@ -289,9 +270,10 @@ func (l *rootWriteLock) release() error {
 	return file.Close()
 }
 
-// OpenFactStore opens the single-layer FactStore the config names. The memory
-// tier answers an in-memory store, and the durable tiers answer the single-layer
-// frame-log store over cfg.Root.
+// OpenFactStore opens the FactStore the config names. StorageMemory answers an
+// in-memory store, StorageJournal opens the frame-log store over cfg.Root under
+// cfg.WriteRights, and StorageLocalFile opens the same frame-log store with
+// write rights enabled.
 func OpenFactStore(ctx context.Context, cfg StorageConfig) (durable.FactStore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -309,32 +291,27 @@ func OpenFactStore(ctx context.Context, cfg StorageConfig) (durable.FactStore, e
 	}
 }
 
-// openFileFactStore opens the single-layer frame-log store over one root. A
-// root holding any retired layout is refused by name before any lock file or
-// directory is created under it.
 func openFileFactStore(cfg StorageConfig) (*fileFactStore, error) {
 	if err := rejectLegacyLayout(cfg.Root); err != nil {
 		return nil, err
 	}
+	writeRights := cfg.WriteRights || cfg.Type == StorageLocalFile
 	var lock *rootWriteLock
-	if cfg.WriteRights {
+	if writeRights {
 		held, err := acquireRootWriteLock(cfg.Root)
 		if err != nil {
 			return nil, err
 		}
 		lock = held
 	}
-	return newFileFactStore(cfg.Root, cfg.WriteRights, lock), nil
+	return newFileFactStore(cfg.Root, writeRights, lock), nil
 }
 
 // OpenTier opens one storage tier over its backend: the memory tier holds only
-// what the process holds, while the durable tiers open the single-layer
-// frame-log store under Root. A durable open that declares WriteRights holds
-// the root's exclusive write lock and a second such open is refused by name
-// with durable.ErrRootWriteLocked, while an open that declares none is a read
-// view; each call opens its own store over the same backend, so a caller reads
-// exactly what an earlier process committed, and Close releases the store and
-// its root write lock and repeats as a no-op.
+// what the process holds, while the durable tiers open the frame-log store
+// under Root. A durable open with write rights holds the root's exclusive write
+// lock and refuses a second writer with durable.ErrRootWriteLocked; a
+// StorageJournal open without write rights is a read view.
 func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -349,16 +326,12 @@ func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
 	}, nil
 }
 
-// ListScopes answers the scopes the tier's store holds without opening their
-// logs, when the backend supports scope listing.
+// ListScopes delegates scope enumeration to the tier's FactStore.
 func (t *Tier) ListScopes(ctx context.Context) ([]durable.Scope, error) {
 	if t == nil || t.Store == nil {
 		return nil, nil
 	}
-	if lister, ok := t.Store.(ScopeLister); ok {
-		return lister.ListScopes(ctx)
-	}
-	return nil, nil
+	return t.Store.ListScopes(ctx)
 }
 
 // Close ends this tier's view of its backend: the store closes, the root's
@@ -378,19 +351,4 @@ func (t *Tier) Close() error {
 		return nil
 	}
 	return t.Store.Close()
-}
-
-// StatSessionWatermarks inspects every session scope directory under tier's
-// root via os.Stat alone, answering [2]int64{activeBytes, historyBytes} keyed
-// by range key without opening any log or reading file contents. Non-file
-// stores answer nil, nil.
-func StatSessionWatermarks(tier *Tier) (map[string][2]int64, error) {
-	if tier == nil || tier.Store == nil {
-		return nil, nil
-	}
-	store, ok := tier.Store.(*fileFactStore)
-	if !ok {
-		return nil, nil
-	}
-	return store.statSessionWatermarks()
 }

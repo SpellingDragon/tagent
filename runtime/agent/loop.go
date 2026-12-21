@@ -89,44 +89,6 @@ type FactCommitter func(ctx context.Context, evt event.Event, scope durable.Scop
 // Does not run a second observation beside the pipeline it answers.
 type FactPipelines func(agentID event.AgentID) (*plugin.Flow, error)
 
-// NoticeView is one notification fact as the session chain's projection carries
-// it: the canonical identity the fact committed under beside the input material
-// it reads as.
-type NoticeView struct {
-	// Key is the canonical identity the notification fact committed under.
-	Key event.EventID
-	// Text is the input material the notification reads as.
-	Text string
-}
-
-// NoticeFeed is the incremental read face of a session chain's notification
-// facts: the boundary the ended material ends at and the notices the chain
-// carries from that boundary on. A notification is a fact of the chain, so a
-// drive reads the notices of its range as a projection increment rather than
-// from a lane of its own; a chain beside no projection says so and the loop
-// reads the cache it keeps beside the commit instead. The face crosses built-in
-// and event types only, so the composition root attaches it with no package edge
-// into the projection layer.
-//
-// - The boundary is re-resolved by identity each drive, not a kept position: a fold rewrite moves the sequence; remembered identities report each notice once.
-//
-// The redline list (3 rules):
-// report the ended-material boundary and the notices the chain carries from it on, in chain order.
-// report a chain that carries no projection as carrying none, never as an empty projection.
-// Does not answer an entry outside the identity prefix it was handed.
-type NoticeFeed interface {
-	// NoticeBoundary reports the position the ended material of the named chain
-	// ends at, resolved from the fact identity the boundary records, and whether
-	// that chain carries a projection at all.
-	NoticeBoundary(chain RequestChain) (int, bool)
-	// NoticesFrom reports the notification facts of the named chain from cursor
-	// on under the given identity prefix, in chain order, beside the end the read
-	// reached and whether the chain carries a projection. The cursor is resolved
-	// against the sequence as it stands at the read; it is never a position the
-	// caller may keep across a fold rewrite.
-	NoticesFrom(chain RequestChain, prefix event.EventID, cursor int) ([]NoticeView, int, bool)
-}
-
 // factPipelineName is the stable name a refused fact pipeline assembly is
 // reported under, so a fact that committed without its observation is readable
 // as a gap by the face that failed to assemble.
@@ -184,15 +146,15 @@ type Loop struct {
 	// range mints its intake once and a resident run mints one range per segment, so
 	// the bookkeeping of the least recently ended range leaves the map once
 	// intakeWindow ended ranges stand in it.
-	ended     []event.InvocationID
-	history   HistoryFace
-	commit    FactCommit
-	scoped    FactCommitScoped
-	committer FactCommitter
-	pipelines FactPipelines
-	notices   NoticeFeed
-	present   PresentationSink
-	boundary  RequestFace
+	ended      []event.InvocationID
+	history    HistoryFace
+	commit     FactCommit
+	scoped     FactCommitScoped
+	committer  FactCommitter
+	pipelines  FactPipelines
+	taskLedger DelegationTasks
+	present    PresentationSink
+	boundary   RequestFace
 	// *writers is the ledger the close of this agent reads the real stop of every
 	// production of this loop through: the loop builds it for itself, so the
 	// registration stays private to the productions it names while a close reads
@@ -371,7 +333,7 @@ func (l *Loop) Backflow(invocationID event.InvocationID, notice task.Notice) err
 	switch notice.Kind {
 	case task.NoticeProgress:
 		return l.commitProgressFact(invocationID, notice)
-	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled:
+	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled, task.NoticeInterrupted:
 	default:
 		return nil
 	}
@@ -508,9 +470,7 @@ func (l *Loop) observeFact(ctx context.Context, inv Invocation, evt event.Event)
 	l.mu.Lock()
 	history := l.history
 	l.mu.Unlock()
-	if reader, ok := history.(interface {
-		SessionFactHeader(addr event.Address, id event.EventID) (durable.FactHeader, bool)
-	}); ok {
+	if reader, ok := history.(FactHeaderHistoryFace); ok {
 		if hdr, found := reader.SessionFactHeader(inv.Address, evt.Key); found {
 			seq = hdr.Seq
 			payloadSHA256 = hdr.PayloadSHA256
@@ -1048,24 +1008,67 @@ func (l *Loop) SetFactCommitter(fn FactCommitter) {
 	l.committer = fn
 }
 
-// SetNoticeFeed attaches the incremental read face the drive reads the progress
-// notifications of its range through: the notices are facts of the session
-// chain, so the read is a projection increment seeded at the ended-material
-// boundary. A nil face keeps the read at the cache the loop keeps beside each
-// commit. The setter is separate from the constructor so the declared
-// construction shape of the loop stays as it is.
-func (l *Loop) SetNoticeFeed(feed NoticeFeed) {
+// SetTaskLedger attaches the single-ledger DelegationTasks face used to read
+// PendingReflow entries (including StatusInterrupted recovery records) and
+// commit TaskConsumed facts.
+func (l *Loop) SetTaskLedger(tasks DelegationTasks) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.notices = feed
+	l.taskLedger = tasks
 }
 
-// noticeReader reports the attached notice read face, or nil while none is
-// attached.
-func (l *Loop) noticeReader() NoticeFeed {
+// taskLedgerOf reports the attached single-ledger task face, or nil when unwired.
+func (l *Loop) taskLedgerOf() DelegationTasks {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.notices
+	return l.taskLedger
+}
+
+// taskReflowText renders one settled task entry for parent-session reflow.
+func taskReflowText(entry task.TaskEntry) string {
+	text := fmt.Sprintf("tagent: task %s %s", entry.TaskID, entry.Status.String())
+	if body := strings.TrimSpace(entry.ResultText); body != "" {
+		text += "\nresult:\n" + body
+	}
+	return text
+}
+
+// reflowPendingTasks consumes settled unconsumed tasks owned by inv.Address
+// from the single task ledger and returns their reflow events.
+func (l *Loop) reflowPendingTasks(ctx context.Context, inv Invocation) []event.Event {
+	ledger := l.taskLedgerOf()
+	if ledger == nil || !inv.Address.IsComplete() {
+		return nil
+	}
+	pending := ledger.PendingReflow(inv.Address)
+	if len(pending) == 0 {
+		return nil
+	}
+	out := make([]event.Event, 0, len(pending))
+	for _, entry := range pending {
+		consumedKey := event.EventID("task-consumed-" + string(entry.TaskID))
+		if err := ledger.Consume(ctx, inv.Address, entry.TaskID, consumedKey); err != nil {
+			consumerWarn("tagent: task reflow consume failed task=%s err=%v", entry.TaskID, err)
+			continue
+		}
+		out = append(out, event.Event{
+			Key:       consumedKey,
+			Type:      event.TypeFeedback,
+			Timestamp: time.Now(),
+			Meta: map[string]string{
+				event.MetaKeyTriggerSource: "task",
+				event.MetaKeyTaskID:        string(entry.TaskID),
+			},
+			Message:      model.Message{Role: model.RoleUser, Content: taskReflowText(entry)},
+			Owner:        inv.Address,
+			Source:       inv.Address,
+			Target:       inv.Address,
+			InvocationID: inv.InvocationID,
+			InstanceID:   l.instance,
+			TaskID:       entry.TaskID,
+		})
+	}
+	return out
 }
 
 // SetRequestFace attaches the request-boundary face this loop assembles each
@@ -1157,6 +1160,14 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 	if strings.TrimSpace(view.DynamicSystem) != "" {
 		segments = append(segments, view.DynamicSystem)
 	}
+	for _, fact := range l.sessionFacts(inv.Address) {
+		if fact.Meta[delegatedPartMeta] == delegatedPartInstruction && fact.Message.Role == model.RoleSystem {
+			if content := strings.TrimSpace(fact.Message.Content); content != "" {
+				segments = append(segments, content)
+			}
+		}
+	}
+	base, segments = collapseSystemMessages(base, segments)
 	if version == "" {
 		version = view.PromptVersion
 	}
@@ -1211,8 +1222,8 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 	if !verdict.IsAllow() {
 		return BoundaryView{}, model.Request{}, fmt.Errorf("%w: %s", ErrRequestRefused, verdict.String())
 	}
-	dynamic := joinDynamicSystem(payload.DynamicSystem)
-	messages := append([]model.Message(nil), payload.Messages...)
+	messages, finalSegments := collapseSystemMessages(payload.Messages, payload.DynamicSystem)
+	dynamic := joinDynamicSystem(finalSegments)
 	if dynamic != "" {
 		messages = append(messages, model.Message{Role: model.RoleSystem, Content: dynamic})
 	}
@@ -2112,6 +2123,11 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 				continue
 			}
 			consumerDebug("tagent: consumer tool admitted invocation=%s call=%s tool=%s task=%s", inv.InvocationID, call.ID, name, out.TaskID)
+			if out.Kind == task.AdmissionFresh {
+				if err := l.commitToolResult(ctx, inv, decision, call.ID, name, admissionText(out), callErr, verdictLevelOf(payload.Meta, verdict.Meta)); err != nil {
+					return nil, nil, err
+				}
+			}
 			receipts = append(receipts, paired(call.ID, name, admissionText(out)))
 			running = append(running, admittedCall{callID: call.ID, tool: name, taskID: out.TaskID, batch: whole})
 		case task.HoldReceipt:
@@ -2454,7 +2470,7 @@ func (l *Loop) commitBlockedRequest(ctx context.Context, inv Invocation, decisio
 		Key:          event.EventID(fmt.Sprintf("governance-req-%s-%s", inv.InvocationID, decisionID)),
 		Type:         event.TypeGovernance,
 		Timestamp:    time.Now(),
-		Message:      model.Message{Role: model.RoleSystem, Content: verdict.String()},
+		Message:      model.Message{Role: model.RoleUser, Content: verdict.String()},
 		Meta:         meta,
 		Owner:        inv.Address,
 		Source:       inv.Address,
@@ -2790,53 +2806,40 @@ func (in *intake) deliver(taskID event.TaskID, item delivered) {
 	in.settled[taskID] = append(in.settled[taskID], item)
 }
 
-// terminalNotes reads the terminal notifications of one invocation as input
-// material, one user message per notification: a settle, failure or
-// cancellation of the range's own call is the material an unattended follow-up
-// turn speaks from, so the drive reads it beside the transcript. A progress
-// report of the pipeline's own rounds is never material a decision speaks from:
-// the report is a fact of the chain the audit and the projection read, so this
-// read skips it. No producer commits progress material today, so the skip is a
-// category guard for the shape a future producer would use; it keys on the round
-// the notice carries rather than on the category (see pipelineProgress).
-// A notification is a fact of the chain, so a read beside a chain is a
-// projection increment from the ended-material boundary of the session; every
-// read re-resolves that boundary from the fact identity the chain records
-// instead of keeping the position an earlier read reached: the age fold rewrites
-// the sequence the commits record, so a kept position names other material after
-// a rewrite or falls past the shortened sequence. The identities a read reported
-// are the state this range keeps, so reading from the boundary again reports
-// each notification once.
-func (l *Loop) terminalNotes(inv Invocation) []model.Message {
+// terminalNotes collects pending single-ledger task reflows (including
+// crash-recovery StatusInterrupted entries) and terminal notice facts recorded
+// on the session's single causal fact chain for inv.
+func (l *Loop) terminalNotes(ctx context.Context, inv Invocation) []model.Message {
 	in := l.intakeFor(inv.InvocationID)
 	prefix := NoticeFactPrefix(inv.InvocationID)
-	var views []NoticeView
-	if feed := l.noticeReader(); feed != nil {
-		chain := RequestChain{Address: inv.Address}
-		if boundary, held := feed.NoticeBoundary(chain); held {
-			notices, _, _ := feed.NoticesFrom(chain, prefix, boundary)
-			for _, view := range notices {
-				if pipelineProgress(view.Key, prefix) {
-					continue
-				}
-				views = append(views, view)
-			}
-		}
-	}
-	if len(views) == 0 {
-		return nil
-	}
-	notes := make([]model.Message, 0, len(views))
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	for _, view := range views {
-		if view.Key != "" {
-			if in.read[view.Key] {
+	var notes []model.Message
+	for _, evt := range l.reflowPendingTasks(ctx, inv) {
+		in.mu.Lock()
+		if evt.Key != "" {
+			if in.read[evt.Key] {
+				in.mu.Unlock()
 				continue
 			}
-			in.read[view.Key] = true
+			in.read[evt.Key] = true
 		}
-		notes = append(notes, model.Message{Role: model.RoleUser, Content: view.Text})
+		in.mu.Unlock()
+		notes = append(notes, evt.Message)
+	}
+	for _, evt := range l.sessionFacts(inv.Address) {
+		if evt.Key == "" || !strings.HasPrefix(string(evt.Key), string(prefix)) {
+			continue
+		}
+		if pipelineProgress(evt.Key, prefix) {
+			continue
+		}
+		in.mu.Lock()
+		if in.read[evt.Key] {
+			in.mu.Unlock()
+			continue
+		}
+		in.read[evt.Key] = true
+		in.mu.Unlock()
+		notes = append(notes, model.Message{Role: model.RoleUser, Content: evt.Message.Content})
 	}
 	return notes
 }
@@ -3156,6 +3159,16 @@ func (l *Loop) sessionFacts(addr event.Address) []event.Event {
 	return face.SessionFacts(addr)
 }
 
+// FactHeaderHistoryFace reports the durable header of one committed session fact.
+type FactHeaderHistoryFace interface {
+	SessionFactHeader(addr event.Address, id event.EventID) (durable.FactHeader, bool)
+}
+
+// PresentedHistoryFace reports the session facts already presented in the request prefix.
+type PresentedHistoryFace interface {
+	SessionPresented(addr event.Address) map[event.EventID]bool
+}
+
 // sessionPresented reports the facts of the named session whose text the request
 // prefix presents, and whether the attached chain face answered the presentation
 // capability at all: a loop beside no face, or beside a chain that keeps no
@@ -3170,9 +3183,7 @@ func (l *Loop) sessionPresented(addr event.Address) (map[event.EventID]bool, boo
 	if face == nil {
 		return nil, false
 	}
-	presented, ok := face.(interface {
-		SessionPresented(addr event.Address) map[event.EventID]bool
-	})
+	presented, ok := face.(PresentedHistoryFace)
 	if !ok {
 		return nil, false
 	}
@@ -3190,5 +3201,9 @@ func (l *Loop) commitTranscript(addr event.Address, msgs []model.Message) {
 	if face == nil || len(msgs) == 0 {
 		return
 	}
-	face.CommitHistory(addr, msgs)
+	clean := stripSystemMessages(msgs)
+	if len(clean) == 0 {
+		return
+	}
+	face.CommitHistory(addr, clean)
 }

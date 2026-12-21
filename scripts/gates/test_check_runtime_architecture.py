@@ -280,8 +280,9 @@ class PolicyTest(unittest.TestCase):
         for owner in ("runtime/task", "runtime/state", "runtime/agent", "host"):
             self.assertIn(owner, owners)
         symbols = {symbol["id"]: symbol for symbol in table["symbols"]}
-        for symbol in ("notice.issue", "mailbox.accept-notice", "mailbox.claim",
-                       "mailbox.consume", "host.deliver-task-notice"):
+        for symbol in ("task.encode-admitted", "task.encode-settled",
+                       "state.occupancy-occupy", "ledger.consume",
+                       "host.settle-interrupted"):
             self.assertIn(symbol, symbols)
         allowed_somewhere = set()
         for owner in owners.values():
@@ -309,7 +310,7 @@ class PolicyTest(unittest.TestCase):
         policy = copy.deepcopy(self.policy)
         host = next(owner for owner in policy["event_ownership"]["owners"]
                     if owner["id"] == "host")
-        host["allowed"].append("mailbox.claim")
+        host["allowed"].append("ledger.admit")
         code, out, _ = self.check_policy(policy)
         self.assertNotEqual(code, 0)
         self.assertIn("both allows and forbids", out)
@@ -403,13 +404,13 @@ class ImplementationTest(unittest.TestCase):
         ownership["counts"]["forbidden"] = 1
         ownership["violations"] = [{
             "file": "run.go", "line": 9, "caller": "Assemble",
-            "symbol": "mailbox.claim", "owner": "host", "rule": "forbidden",
-            "detail": "host may not claim a notification",
+            "symbol": "ledger.admit", "owner": "host", "rule": "forbidden",
+            "detail": "host may not admit a task directly",
         }]
         code, out, _ = self.run_impl(go_list_stream(self.policy), ownership)
         self.assertNotEqual(code, 0)
         self.assertIn("event-ownership forbidden", out)
-        self.assertIn("mailbox.claim", out)
+        self.assertIn("ledger.admit", out)
 
     def test_event_ownership_vacuous_report_is_rejected(self):
         ownership = ownership_report(self.policy)
@@ -428,7 +429,7 @@ class ImplementationTest(unittest.TestCase):
     def test_event_ownership_ok_with_violations_is_rejected(self):
         ownership = ownership_report(self.policy)
         ownership["violations"] = [{
-            "file": "run.go", "line": 9, "symbol": "mailbox.claim",
+            "file": "run.go", "line": 9, "symbol": "ledger.admit",
             "owner": "host", "rule": "forbidden", "detail": "x",
         }]
         code, out, _ = self.run_impl(go_list_stream(self.policy), ownership)

@@ -117,27 +117,19 @@ func invariantAgentDetail(id event.AgentID, configured, resident, busy bool) Det
 	}
 }
 
-// invariantSessionDetail builds one session entry reading its mailbox.
+// invariantSessionDetail builds one session entry reading its occupancy.
 func invariantSessionDetail(agent event.AgentID, session event.SessionID, instance event.InstanceID) Detail {
 	return Detail{
 		Ref:   ObjectRef{Kind: ObjectSession, Address: event.Address{AgentID: agent, SessionID: session}, InstanceID: instance},
-		State: DetailState{Session: SessionState{Accepted: 2, Claimed: 1, Completed: 1}},
+		State: DetailState{Session: SessionState{Invocation: "inv-1", Decision: "dec-1", Held: true}},
 	}
 }
 
-// invariantTaskDetail builds one task entry carrying the native task status.
+// invariantTaskDetail builds one task entry carrying the native task state.
 func invariantTaskDetail(id event.TaskID) Detail {
 	return Detail{
 		Ref:   ObjectRef{Kind: ObjectTask, TaskID: id},
-		State: DetailState{TaskStatus: task.StatusAccepted},
-	}
-}
-
-// invariantNoticeDetail builds one notice entry carrying its delivery phase.
-func invariantNoticeDetail(id event.TaskID, seq int64) Detail {
-	return Detail{
-		Ref:   ObjectRef{Kind: ObjectNotice, Notice: task.Notice{TaskID: id, Round: 1, Kind: "progress", Seq: seq}},
-		State: DetailState{NoticePhase: NoticePhaseOwed},
+		State: DetailState{Task: TaskState{Status: task.StatusAccepted}},
 	}
 }
 
@@ -147,11 +139,11 @@ func invariantFilter(agents []event.AgentID, kinds ...ObjectKind) ListFilter {
 }
 
 // TestProjectionRevisionInvariants pins the revision and cursor identity of one read service.
-// - every snapshot mints a revision strictly after the one before it and above zero
-// - a revision that has left the bounded window is refused as expired instead of served
-// - a cursor replayed at another revision, scope or filter is refused by name
-// - a reordered authorization scope or filter is the same read and never a refusal
-// - the watermarks of one reading stay per source and a returned list never rewrites the frozen one
+//   - every snapshot mints a revision strictly after the one before it and above zero
+//   - a revision that has left the bounded window is refused as expired instead of served
+//   - a cursor replayed at another revision, scope or filter is refused by name
+//   - a reordered authorization scope or filter is the same read and never a refusal
+//   - the watermarks of one reading stay per source and a returned list never rewrites the frozen one
 func TestProjectionRevisionInvariants(t *testing.T) {
 	ctx := context.Background()
 	agent := event.AgentID("agent-a")
@@ -287,11 +279,11 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 }
 
 // TestProjectionScopeInvariants pins that authorization narrows before anything is read or counted.
-// - an object outside the authorization scope is never materialized and never counted as omitted
-// - an empty scope covers nothing while an authorized scope reads its in-scope objects
-// - a detail outside the scope is refused as outside, never disguised as absent
-// - a detail inside the scope but outside the filter is refused as absent
-// - a frozen reading keeps answering its own content after the owners advance
+//   - an object outside the authorization scope is never materialized and never counted as omitted
+//   - an empty scope covers nothing while an authorized scope reads its in-scope objects
+//   - a detail outside the scope is refused as outside, never disguised as absent
+//   - a detail inside the scope but outside the filter is refused as absent
+//   - a frozen reading keeps answering its own content after the owners advance
 func TestProjectionScopeInvariants(t *testing.T) {
 	ctx := context.Background()
 	allowed := event.AgentID("agent-a")
@@ -336,6 +328,7 @@ func TestProjectionScopeInvariants(t *testing.T) {
 	t.Run("an empty scope covers nothing while an authorized scope reads its objects", func(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(allowed, true, false, false))
+		src.put(invariantTaskDetail("task-zero"))
 		projection := NewBoundedProjection(src, 2, Budget{})
 
 		empty, _, err := projection.Snapshot(ctx, ListFilter{})
@@ -414,25 +407,24 @@ func TestProjectionScopeInvariants(t *testing.T) {
 }
 
 // TestProjectionOrderAndBudgetInvariants pins the identity order and the honest budget boundary.
-// - kinds order agent, session, invocation, task, notice whatever order they are held in
-// - content beside an identity never splits one object into two identities
-// - the pages of one read concatenate into exactly its snapshot details
-// - an object budget holds its bound and counts every identity it left out
-// - a byte boundary stops at the entry that would overflow and counts it beside the later ones
-// - a page larger than the object budget is refused instead of silently shortened
+//   - kinds order agent, session, invocation, task whatever order they are held in
+//   - content beside an identity never splits one object into two identities
+//   - the pages of one read concatenate into exactly its snapshot details
+//   - an object budget holds its bound and counts every identity it left out
+//   - a byte boundary stops at the entry that would overflow and counts it beside the later ones
+//   - a page larger than the object budget is refused instead of silently shortened
 func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 	ctx := context.Background()
 	allowed := event.AgentID("agent-a")
 
 	t.Run("kinds and identity fields form one stable total order", func(t *testing.T) {
 		refs := []ObjectRef{
-			{Kind: ObjectNotice, Notice: task.Notice{TaskID: "task-2", Round: 1, Kind: "progress", Seq: 2}},
 			{Kind: ObjectTask, TaskID: "task-2"},
 			{Kind: ObjectInvocation, InvocationID: "inv-2"},
 			{Kind: ObjectSession, Address: event.Address{AgentID: allowed, SessionID: "s2"}, InstanceID: "instance-1"},
 			{Kind: ObjectAgent, Address: event.Address{AgentID: "agent-b"}},
 			{Kind: ObjectAgent, Address: event.Address{AgentID: allowed}},
-			{Kind: ObjectNotice, Notice: task.Notice{TaskID: "task-2", Round: 0, Kind: "progress", Seq: 9}},
+			{Kind: ObjectTask, TaskID: "task-1"},
 			{Kind: ObjectSession, Address: event.Address{AgentID: allowed, SessionID: "s1"}, InstanceID: "instance-1"},
 		}
 		sort.SliceStable(refs, func(i, j int) bool { return refLess(refs[i], refs[j]) })
@@ -444,8 +436,7 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 			ObjectAgent, ObjectAgent,
 			ObjectSession, ObjectSession,
 			ObjectInvocation,
-			ObjectTask,
-			ObjectNotice, ObjectNotice,
+			ObjectTask, ObjectTask,
 		}
 		if len(kinds) != len(want) {
 			t.Fatalf("order = %v, want %v", kinds, want)
@@ -471,11 +462,6 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 		agentWithSession := ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: allowed, SessionID: "s9"}}
 		if refIDOf(agentWithoutSession) != refIDOf(agentWithSession) {
 			t.Fatalf("agent identities differ by a session, want one agent named by its agent identity")
-		}
-		noticeA := ObjectRef{Kind: ObjectNotice, Notice: task.Notice{TaskID: "task-1", Round: 1, Kind: "progress", Seq: 1, Event: "event-1"}}
-		noticeB := ObjectRef{Kind: ObjectNotice, Notice: task.Notice{TaskID: "task-1", Round: 1, Kind: "progress", Seq: 1, Event: "event-2"}}
-		if refIDOf(noticeA) != refIDOf(noticeB) {
-			t.Fatalf("notice identities differ by the pointed fact, want the fact left as content")
 		}
 	})
 
@@ -580,8 +566,93 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 		if len(page) != 0 {
 			t.Fatalf("empty page = %+v, want a non-positive limit answered with no entry", page)
 		}
-		if notices := filter; len(notices.States) != 0 {
-			t.Fatalf("filter states = %d, want the helper to carry no state dimension", len(notices.States))
+		if len(filter.States) != 0 {
+			t.Fatalf("filter states = %d, want the helper to carry no state dimension", len(filter.States))
 		}
 	})
+}
+
+// TestProjectionSingleLedgerTaskAndSessionDetails checks end-to-end projection of sessions, invocations and single-ledger tasks.
+//   - session occupancy and in-flight invocation decision project directly from SiteReading
+//   - single-ledger task status, reflow consumption and result event project and filter precisely
+//   - sibling-session and other-agent objects are refused as outside the session scope
+func TestProjectionSingleLedgerTaskAndSessionDetails(t *testing.T) {
+	ctx := context.Background()
+	addrAllowed := event.Address{AgentID: "agent-a", SessionID: "s1"}
+	addrSibling := event.Address{AgentID: "agent-a", SessionID: "s2"}
+	addrOther := event.Address{AgentID: "agent-b", SessionID: "s3"}
+	projection := NewProjection(NewInventory(stubReading{
+		agents: []event.AgentID{"agent-a", "agent-b"},
+		sites: []SiteReading{
+			{Address: addrAllowed, Instance: "inst-1", Invocation: "inv-1", Decision: "dec-1", Held: true},
+			{Address: addrSibling, Instance: "inst-1", Invocation: "inv-2", Decision: "dec-2", Held: true},
+			{Address: addrOther, Instance: "inst-1", Held: false},
+		},
+		tasks: []TaskReading{
+			{
+				TaskID:      "task-int",
+				Spec:        task.Spec{TaskID: "task-int", Source: addrAllowed, InstanceID: "inst-1"},
+				Status:      task.StatusInterrupted,
+				Consumed:    true,
+				ResultEvent: "ev-interrupted",
+			},
+			{
+				TaskID: "task-sibling",
+				Spec:   task.Spec{TaskID: "task-sibling", Source: addrSibling, InstanceID: "inst-1"},
+				Status: task.StatusRunning,
+			},
+			{
+				TaskID: "task-other",
+				Spec:   task.Spec{TaskID: "task-other", Source: addrOther, InstanceID: "inst-1"},
+				Status: task.StatusSettled,
+			},
+		},
+	}), 4)
+
+	sessionFilter := ListFilter{Scope: AuthorizationScope{Sessions: []event.Address{addrAllowed}}}
+	snap, cursor, err := projection.Snapshot(ctx, sessionFilter)
+	if err != nil {
+		t.Fatalf("session-scoped snapshot: %v", err)
+	}
+	if len(snap.Details) != 3 {
+		t.Fatalf("details = %+v, want session + invocation + task for addrAllowed only", snap.Details)
+	}
+	if snap.Details[0].Ref.Kind != ObjectSession || snap.Details[0].State.Session != (SessionState{Invocation: "inv-1", Decision: "dec-1", Held: true}) {
+		t.Fatalf("session detail = %+v, want held occupancy for inv-1/dec-1", snap.Details[0])
+	}
+	if snap.Details[1].Ref.Kind != ObjectInvocation || snap.Details[1].State.Decision != "dec-1" {
+		t.Fatalf("invocation detail = %+v, want dec-1", snap.Details[1])
+	}
+	wantTaskState := TaskState{Status: task.StatusInterrupted, Consumed: true, ResultEvent: "ev-interrupted"}
+	if snap.Details[2].Ref.Kind != ObjectTask || snap.Details[2].State.Task != wantTaskState {
+		t.Fatalf("task detail = %+v, want %+v", snap.Details[2], wantTaskState)
+	}
+
+	taskDetail, err := projection.Detail(snap.Revision, cursor, sessionFilter, snap.Details[2].Ref)
+	if err != nil || taskDetail.State.Task != wantTaskState {
+		t.Fatalf("task detail read = %+v, %v, want %+v", taskDetail, err, wantTaskState)
+	}
+	if _, err := projection.Detail(snap.Revision, cursor, sessionFilter, ObjectRef{Kind: ObjectTask, TaskID: "task-sibling"}); !errors.Is(err, ErrDetailOutsideScope) {
+		t.Fatalf("sibling session task = %v, want %v", err, ErrDetailOutsideScope)
+	}
+	if _, err := projection.Detail(snap.Revision, cursor, sessionFilter, ObjectRef{Kind: ObjectTask, TaskID: "task-other"}); !errors.Is(err, ErrDetailOutsideScope) {
+		t.Fatalf("other agent task = %v, want %v", err, ErrDetailOutsideScope)
+	}
+
+	stateFilter := ListFilter{
+		Scope:  AuthorizationScope{Sessions: []event.Address{addrAllowed}},
+		Kinds:  []ObjectKind{ObjectTask},
+		States: []DetailState{{Task: wantTaskState}},
+	}
+	filtered, filteredCursor, err := projection.Snapshot(ctx, stateFilter)
+	if err != nil {
+		t.Fatalf("state-filtered snapshot: %v", err)
+	}
+	if len(filtered.Details) != 1 || filtered.Details[0].Ref.TaskID != "task-int" {
+		t.Fatalf("state-filtered details = %+v, want only task-int", filtered.Details)
+	}
+	page, err := projection.List(filtered.Revision, filteredCursor, stateFilter, ObjectRef{}, 2)
+	if err != nil || len(page) != 1 || page[0].State.Task != wantTaskState {
+		t.Fatalf("state-filtered list = %+v, %v, want task-int", page, err)
+	}
 }

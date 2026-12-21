@@ -114,12 +114,19 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 		PromptSource: promptSource,
 		FileSource:   b.FileSource,
 	}
-	if len(a.Tools) > 0 {
-		tools, err := b.resolveTools(ctx, a.Tools)
-		if err != nil {
-			return state.AgentBinding{}, err
+	if a.Tools != nil {
+		if len(a.Tools) == 0 {
+			bound.Tools = []trpctool.Tool{}
+		} else {
+			tools, err := b.resolveTools(ctx, a.Tools)
+			if err != nil {
+				return state.AgentBinding{}, err
+			}
+			if tools == nil {
+				tools = []trpctool.Tool{}
+			}
+			bound.Tools = tools
 		}
-		bound.Tools = tools
 	}
 	face, err := b.bindFaces(ctx, a)
 	if err != nil {

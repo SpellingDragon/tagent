@@ -5,6 +5,7 @@
 package approval
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -391,7 +392,7 @@ func (a *ApprovalManager) approvalFactRecord(req ApprovalRequest) (durable.FactR
 	}, nil
 }
 
-// persistApprovalFact writes one request through the fenced committer or committed fact store without holding a.mu.
+// persistApprovalFact writes one request through the fenced committer or fact store without holding a.mu.
 func (a *ApprovalManager) persistApprovalFact(ctx context.Context, req ApprovalRequest, committer func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error), store durable.FactStore) error {
 	if committer == nil && store == nil {
 		return nil
@@ -406,11 +407,7 @@ func (a *ApprovalManager) persistApprovalFact(ctx context.Context, req ApprovalR
 		}
 		return nil
 	}
-	committedStore, ok := store.(durable.CommittedFactStore)
-	if !ok {
-		return fmt.Errorf("approval: persist request %s: store does not implement durable.CommittedFactStore", req.ID)
-	}
-	if _, err := committedStore.AppendCommitted(ctx, record); err != nil {
+	if _, err := store.AppendCommitted(ctx, record.Header.Scope, record); err != nil {
 		return fmt.Errorf("approval: persist request %s: %w", req.ID, err)
 	}
 	return nil
@@ -507,9 +504,9 @@ func (a *ApprovalManager) Snapshot(ctx context.Context, address event.Address) (
 }
 
 // Restore replaces the whole approval book state of one scope with the stated
-// payload and leaves every other scope untouched. An invalid payload, or one
-// carrying a request outside the target scope, is refused by name before the
-// in-memory book changes.
+// payload and leaves every other scope untouched. An empty JSON object "{}"
+// resets the target scope so the coordinator can replay from Seq 1; any other
+// invalid payload or cross-scope entry is refused before memory changes.
 func (a *ApprovalManager) Restore(ctx context.Context, address event.Address, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -521,9 +518,12 @@ func (a *ApprovalManager) Restore(ctx context.Context, address event.Address, da
 	if err != nil {
 		return err
 	}
-	requests, err := decodeSnapshot(data)
-	if err != nil {
-		return err
+	var requests []ApprovalRequest
+	if !bytes.Equal(bytes.TrimSpace(data), []byte("{}")) {
+		requests, err = decodeSnapshot(data)
+		if err != nil {
+			return err
+		}
 	}
 	seen := make(map[string]bool, len(requests))
 	validated := make([]ApprovalRequest, 0, len(requests))

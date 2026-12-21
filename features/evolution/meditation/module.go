@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,47 +44,11 @@ type DiagnosticsSnapshot struct {
 	PoisonError     string
 }
 
-// AgentPorts carries the host-authorized ports bound to one exact agent identity.
-type AgentPorts struct {
-	ReadNamespaces []string
-	Facts          ObservedFacts
-	Sessions       SessionQuery
-	CommitFact     func(ctx context.Context, scope event.Address, evt event.Event) (event.EventID, error)
-	InjectInput    func(ctx context.Context, target event.Address, evt event.Event) (ReflectionReceipt, error)
-	Lifecycle      context.Context
-	Ready          <-chan struct{}
-}
-
 // Option configures one meditation module at construction.
 type Option func(*Module)
 
-// WithPortsResolver registers the host lookup returning authorized ports for one agent identity.
-func WithPortsResolver(fn func(agent event.AgentID) (AgentPorts, bool)) Option {
-	return func(m *Module) {
-		if m != nil {
-			m.portsResolver = fn
-		}
-	}
-}
-
-// WithAgentPorts binds authorized ports for one exact agent identity.
-func WithAgentPorts(agent event.AgentID, ports AgentPorts) Option {
-	return func(m *Module) {
-		if m == nil {
-			return
-		}
-		if m.portsByAgent == nil {
-			m.portsByAgent = map[event.AgentID]AgentPorts{}
-		}
-		m.portsByAgent[agent] = ports
-	}
-}
-
 // Module is the standard parameterized meditation module.
-type Module struct {
-	portsResolver func(agent event.AgentID) (AgentPorts, bool)
-	portsByAgent  map[event.AgentID]AgentPorts
-}
+type Module struct{}
 
 // NewModule answers one meditation module configured by options.
 func NewModule(opts ...Option) *Module {
@@ -94,21 +59,6 @@ func NewModule(opts ...Option) *Module {
 		}
 	}
 	return m
-}
-
-func (m *Module) resolvePorts(agent event.AgentID) (AgentPorts, bool) {
-	if m == nil {
-		return AgentPorts{}, false
-	}
-	if m.portsByAgent != nil {
-		if ports, ok := m.portsByAgent[agent]; ok {
-			return ports, true
-		}
-	}
-	if m.portsResolver != nil {
-		return m.portsResolver(agent)
-	}
-	return AgentPorts{}, false
 }
 
 // Name reports the registered module name.
@@ -147,10 +97,17 @@ func (r *meditationRuntime) setRunning(active bool) {
 	r.mu.Unlock()
 }
 
+func (r *meditationRuntime) recordClosed(reason string) {
+	r.mu.Lock()
+	r.lastDisposition = string(TickClosed)
+	r.lastReason = reason
+	r.mu.Unlock()
+}
+
 func (r *meditationRuntime) recordTick(outcome TickOutcome) {
 	r.mu.Lock()
 	r.ticks++
-	if outcome.Decision.Disposition == TickFired {
+	if outcome.Decision.Disposition == TickFired || outcome.Injection != nil {
 		r.fired++
 	}
 	r.lastDisposition = string(outcome.Decision.Disposition)
@@ -187,102 +144,64 @@ func (r *meditationRuntime) diagnostics(ctx context.Context) (any, error) {
 	return snap, nil
 }
 
-type replayableGate struct {
-	consumer   *Consumer
-	scope      event.Address
-	commitFact func(ctx context.Context, scope event.Address, evt event.Event) (event.EventID, error)
+type factSessionQuery struct {
+	facts plugin.ScopedFactReader
 }
 
-func (g *replayableGate) Current(ctx context.Context) (Watermark, error) {
-	if err := ctx.Err(); err != nil {
-		return Watermark{}, err
+func (q factSessionQuery) ActiveSessions(agentID event.AgentID) []event.Address {
+	if q.facts == nil {
+		return nil
 	}
-	return g.consumer.Watermark(g.scope)
-}
-
-func (g *replayableGate) Advance(ctx context.Context, moment time.Time) error {
-	return g.AdvanceWithMeta(ctx, moment, nil)
-}
-
-func (g *replayableGate) AdvanceWithMeta(ctx context.Context, moment time.Time, extraMeta map[string]string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	state, err := g.consumer.State(g.scope)
+	sessions, err := q.facts.ListSessions(context.Background(), agentID)
 	if err != nil {
-		return err
+		return nil
 	}
-	if g.commitFact != nil {
-		meta := make(map[string]string, len(extraMeta)+2)
-		for k, v := range extraMeta {
-			if strings.TrimSpace(v) != "" {
-				meta[k] = v
+	sort.SliceStable(sessions, func(i, j int) bool {
+		return sessions[i].SessionID < sessions[j].SessionID
+	})
+	return sessions
+}
+
+func authorizeNamespaces(ctx context.Context, agent string, declared []string, facts plugin.ScopedFactReader) ([]string, error) {
+	if facts == nil {
+		readNamespaces := []string{agent}
+		if _, err := ResolveObservationScope(agent, declared, readNamespaces); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidParams, err)
+		}
+		return readNamespaces, nil
+	}
+	toProbe := declared
+	if len(toProbe) == 0 {
+		toProbe = []string{agent}
+	}
+	readNamespaces := []string{agent}
+	seen := map[string]bool{agent: true}
+	var refused []string
+	for _, ns := range toProbe {
+		if _, err := facts.ListSessions(ctx, event.AgentID(ns)); err != nil {
+			if errors.Is(err, plugin.ErrScopeUnauthorized) {
+				refused = append(refused, ns)
+				continue
 			}
+			return nil, fmt.Errorf("%w: probe namespace %q: %w", ErrInvalidParams, ns, err)
 		}
-		if meta[MetaKeyActivationRule] == "" && state.Energy.LastRule != "" {
-			meta[MetaKeyActivationRule] = state.Energy.LastRule
-		}
-		if meta[MetaKeyActivationSource] == "" && state.Energy.LastSource != "" {
-			meta[MetaKeyActivationSource] = state.Energy.LastSource
-		}
-		meta[event.MetaKeyTriggerSource] = LineageReflection
-		meta[MetaKeyWatermark] = moment.UTC().Format(time.RFC3339Nano)
-		evt := event.Event{
-			Type:      EventTypeDischarge,
-			Timestamp: moment.UTC(),
-			Owner:     g.scope,
-			Source:    g.scope,
-			Target:    g.scope,
-			Meta:      meta,
-		}
-		if _, err := g.commitFact(ctx, g.scope, evt); err != nil {
-			return err
+		if !seen[ns] {
+			seen[ns] = true
+			readNamespaces = append(readNamespaces, ns)
 		}
 	}
-	return g.consumer.AdvanceWatermark(ctx, g.scope, moment)
-}
-
-func (g *replayableGate) LoadEnergy() (EnergyState, error) {
-	state, err := g.consumer.State(g.scope)
-	if err != nil {
-		return EnergyState{}, err
+	if len(refused) > 0 {
+		sort.Strings(refused)
+		return nil, fmt.Errorf("%w: %w: %s", ErrInvalidParams, ErrObservationScopeOutOfBounds, strings.Join(refused, ", "))
 	}
-	return state.Energy.clone(), nil
-}
-
-func (g *replayableGate) SaveEnergy(energy EnergyState) error {
-	return g.consumer.Gate(g.scope).(energyStore).SaveEnergy(energy)
-}
-
-type envReflectionInput struct {
-	target event.Address
-	inject func(ctx context.Context, target event.Address, evt event.Event) (ReflectionReceipt, error)
-}
-
-func (i *envReflectionInput) InjectReflection(ctx context.Context, evt event.Event) (ReflectionReceipt, error) {
-	evt.Meta = event.WithSilentDelivery(evt.Meta)
-	receipt, err := i.inject(ctx, i.target, evt)
-	if err != nil {
-		return ReflectionReceipt{}, err
+	if _, err := ResolveObservationScope(agent, declared, readNamespaces); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidParams, err)
 	}
-	receipt.Outcome = mapInjectOutcome(string(receipt.Outcome))
-	return receipt, nil
+	return readNamespaces, nil
 }
 
-func mapInjectOutcome(raw string) ReflectionOutcome {
-	switch strings.TrimSpace(raw) {
-	case string(ReflectionConsumed):
-		return ReflectionConsumed
-	case string(ReflectionDeferred):
-		return ReflectionDeferred
-	case string(ReflectionInFlight), "in_flight":
-		return ReflectionInFlight
-	default:
-		return ReflectionOutcome(strings.TrimSpace(raw))
-	}
-}
-
-// Build decodes the module parameters and answers the meditation bundle.
+// Build decodes the module parameters, validates namespace authorization via
+// env.Facts, and answers the meditation bundle backed solely by env.Facts and env.Waker.
 func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
 	if err := ctx.Err(); err != nil {
 		return plugin.Bundle{}, err
@@ -295,19 +214,12 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	if agent == "" {
 		return plugin.Bundle{}, fmt.Errorf("%w: %w", ErrInvalidParams, ErrReflectionAgentUnnamed)
 	}
-	ports, found := m.resolvePorts(event.AgentID(agent))
-	if !found && m != nil && (m.portsResolver != nil || len(m.portsByAgent) > 0) {
-		return plugin.Bundle{}, fmt.Errorf("%w: %w: agent %q has no authorized ports", ErrInvalidParams, ErrObservationScopeOutOfBounds, agent)
+	readNamespaces, err := authorizeNamespaces(ctx, agent, cfg.ObservedNamespaces, env.Facts)
+	if err != nil {
+		return plugin.Bundle{}, err
 	}
-	readNamespaces := ports.ReadNamespaces
-	if !found {
-		readNamespaces = []string{agent}
-	}
-	if _, err := ResolveObservationScope(agent, cfg.ObservedNamespaces, readNamespaces); err != nil {
-		return plugin.Bundle{}, fmt.Errorf("%w: %w", ErrInvalidParams, err)
-	}
-	consumer := NewConsumer()
 	reflectionAddr := event.Address{AgentID: event.AgentID(agent), SessionID: event.SessionID(cfg.Session)}
+	consumer := newScopedConsumer(reflectionAddr)
 	rt := &meditationRuntime{
 		agent:    agent,
 		session:  cfg.Session,
@@ -315,17 +227,8 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		consumer: consumer,
 	}
 	closeFn := func(context.Context) error { return nil }
-	if ports.Facts != nil && ports.InjectInput != nil {
-		gate := &replayableGate{
-			consumer:   consumer,
-			scope:      reflectionAddr,
-			commitFact: ports.CommitFact,
-		}
-		input := &envReflectionInput{
-			target: reflectionAddr,
-			inject: ports.InjectInput,
-		}
-		reflection, err := NewReflection(ReflectionConfig{
+	if env.Facts != nil && env.Waker != nil {
+		reflection, err := newWakerReflection(ReflectionConfig{
 			Loop: ReflectionLoop{Agent: agent, Session: cfg.Session},
 			Face: ReflectionFace{
 				ObservedNamespaces: cfg.ObservedNamespaces,
@@ -335,30 +238,24 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 			},
 			Cadence:  ReflectionCadence{Interval: cfg.Interval, MinGap: cfg.MinGap},
 			Prompt:   cfg.Prompt,
-			Delivery: ReflectionDelivery{Targets: cfg.DeliverTo, Sessions: ports.Sessions, CommitFact: ports.CommitFact},
-		}, gate, ports.Facts, input)
+			Delivery: ReflectionDelivery{Targets: cfg.DeliverTo, Sessions: factSessionQuery{facts: env.Facts}},
+		}, consumer, env.Facts, env.Waker)
 		if err != nil {
 			return plugin.Bundle{}, fmt.Errorf("%w: %v", ErrInvalidParams, err)
 		}
 		rt.wired = true
-		baseCtx := ports.Lifecycle
-		if baseCtx == nil {
-			baseCtx = context.Background()
-		}
-		loopCtx, cancel := context.WithCancel(baseCtx)
+		loopCtx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		interval := cfg.Interval
 		if interval <= 0 {
 			interval = DefaultInterval
 		}
+		waker := env.Waker
 		go func() {
 			defer close(done)
-			if ports.Ready != nil {
-				select {
-				case <-ports.Ready:
-				case <-loopCtx.Done():
-					return
-				}
+			if err := waker.WaitReady(loopCtx); err != nil {
+				rt.recordClosed("waker readiness failed: " + err.Error())
+				return
 			}
 			rt.setRunning(true)
 			defer rt.setRunning(false)
@@ -509,17 +406,49 @@ func readPromptFile(env plugin.ModuleEnv, name string) (string, error) {
 		}
 		return body, nil
 	}
-	path := name
-	if !filepath.IsAbs(path) {
-		base := strings.TrimSpace(env.PromptDir)
-		if base == "" {
-			base = strings.TrimSpace(env.WorkDir)
-		}
-		if base != "" {
-			path = filepath.Join(base, path)
-		}
+	base := strings.TrimSpace(env.PromptDir)
+	if base == "" {
+		base = strings.TrimSpace(env.WorkDir)
 	}
-	raw, err := os.ReadFile(path)
+	if base == "" {
+		return "", fmt.Errorf("%w: prompt_file %q requires prompt_dir or work_dir", ErrInvalidParams, name)
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", fmt.Errorf("%w: prompt_file base %q: %v", ErrInvalidParams, base, err)
+	}
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", fmt.Errorf("%w: prompt_file base %q: %v", ErrInvalidParams, base, err)
+	}
+	candidate := name
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(absBase, candidate)
+	}
+	absTarget, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("%w: prompt_file %q: %v", ErrInvalidParams, name, err)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: prompt_file %q escapes allowed directory", ErrInvalidParams, name)
+	}
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		return "", fmt.Errorf("%w: prompt_file %q cannot be read: %v", ErrInvalidParams, name, err)
+	}
+	realRel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+		return "", fmt.Errorf("%w: prompt_file %q escapes allowed directory", ErrInvalidParams, name)
+	}
+	info, err := os.Stat(realTarget)
+	if err != nil {
+		return "", fmt.Errorf("%w: prompt_file %q cannot be read: %v", ErrInvalidParams, name, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%w: prompt_file %q is a directory", ErrInvalidParams, name)
+	}
+	raw, err := os.ReadFile(realTarget)
 	if err != nil {
 		return "", fmt.Errorf("%w: prompt_file %q cannot be read: %v", ErrInvalidParams, name, err)
 	}

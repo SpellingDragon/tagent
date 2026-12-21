@@ -12,7 +12,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 )
 
 type obligation struct {
@@ -476,7 +475,7 @@ func (c *Consumer) recordSettlement(ctx context.Context, rec SettlementRecord) e
 			}
 			committedSeq = committed.Header.Seq
 		} else {
-			committed, err := ledger.AppendCommitted(ctx, store, record)
+			committed, err := store.AppendCommitted(ctx, record.Header.Scope, record)
 			if err != nil {
 				return fmt.Errorf("delivery: record settlement %s: %w", factID, err)
 			}

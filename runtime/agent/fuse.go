@@ -104,6 +104,16 @@ type ApprovalBook interface {
 	LookupIn(addr event.Address, tool, argsDigest string) *approval.ApprovalRequest
 }
 
+// ApprovalIDReader reads a single approval request by its stable identity.
+type ApprovalIDReader interface {
+	LookupByID(id string) *approval.ApprovalRequest
+}
+
+// ApprovalDecisionConsumer consumes one approved request before execution.
+type ApprovalDecisionConsumer interface {
+	ConsumeApproved(ctx context.Context, addr event.Address, id string) (*approval.ApprovalRequest, error)
+}
+
 // SetApprovalBook attaches the approval book this loop parks a batch through. A
 // nil book leaves the fuses with no channel, and a parked batch is then refused
 // whole instead of being truncated.
@@ -259,12 +269,8 @@ func (l *Loop) awaitBatch(ctx context.Context, addr event.Address, batch parkedB
 	if req == nil || req.ExpiresMs <= 0 {
 		return batchUnregistered, ""
 	}
-	byID, hasByID := book.(interface {
-		LookupByID(id string) *approval.ApprovalRequest
-	})
-	consumer, hasConsumer := book.(interface {
-		ConsumeApproved(ctx context.Context, addr event.Address, id string) (*approval.ApprovalRequest, error)
-	})
+	byID, hasByID := book.(ApprovalIDReader)
+	consumer, hasConsumer := book.(ApprovalDecisionConsumer)
 	deadline := time.UnixMilli(req.ExpiresMs)
 	for {
 		var surfaced *approval.ApprovalRequest

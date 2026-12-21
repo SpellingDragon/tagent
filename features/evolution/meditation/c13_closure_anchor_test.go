@@ -1,12 +1,10 @@
 package meditation_test
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,16 +16,13 @@ import (
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 
-	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/features/telemetry"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/resources/prompts"
-	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/tool/subagent"
 )
 
@@ -94,94 +89,47 @@ func TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampled
 			t.Fatalf("meditation.md still contains stale ticker/send guidance:\n%s", tmpl)
 		}
 
-		root := t.TempDir()
-		store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
-			Type:        ledger.StorageJournal,
-			Root:        filepath.Join(root, "store"),
-			WriteRights: true,
-		})
-		if err != nil {
-			t.Fatalf("open fact store: %v", err)
-		}
-		defer func() { _ = store.Close() }()
-
 		userAddr := event.Address{AgentID: "tagent", SessionID: "chat-1"}
 		reflectionAddr := event.Address{AgentID: "tagent", SessionID: "reflection"}
-		harness := newDiskMeditationHarness(t, store, "tagent", userAddr, reflectionAddr)
-		sessions := closureSessionQuery{"tagent": {reflectionAddr, userAddr}}
+		harness := newMeditationEnvHarness("tagent", reflectionAddr, userAddr)
 
 		var (
-			mu             sync.Mutex
-			order          []string
-			injectedEvents []event.Event
-			delivered      []event.Event
-			selfDelivered  int
+			mu            sync.Mutex
+			order         []string
+			wakes         []plugin.WakeInput
+			delivered     []plugin.WakeInput
+			selfDelivered int
 		)
-		ready := make(chan struct{})
-
-		commitFn := func(cbCtx context.Context, addr event.Address, evt event.Event) (event.EventID, error) {
-			if evt.Type == meditation.EventTypeDischarge {
-				mu.Lock()
-				order = append(order, "discharge")
-				mu.Unlock()
-			}
-			if evt.Type == event.TypeAgentOutput && evt.Source == reflectionAddr {
-				if addr == reflectionAddr {
+		harness.wakeFn = func(wCtx context.Context, req plugin.WakeInput) error {
+			if req.Target == reflectionAddr {
+				if req.Meta[event.MetaPrefix+"delivery_lineage"] == meditation.LineageReflection {
 					mu.Lock()
 					selfDelivered++
 					mu.Unlock()
+					return nil
 				}
-				if addr == userAddr {
-					mu.Lock()
-					order = append(order, "deliver")
-					delivered = append(delivered, evt)
-					mu.Unlock()
-				}
+				mu.Lock()
+				order = append(order, "wake-reflection")
+				wakes = append(wakes, req)
+				mu.Unlock()
+				return harness.emitReflectionTurn(wCtx, req, "reflection-insight-summary")
 			}
-			return harness.commitEvent(cbCtx, addr, evt)
-		}
-		injectFn := func(inCtx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
-			mu.Lock()
-			order = append(order, "inject")
-			injectedEvents = append(injectedEvents, evt)
-			mu.Unlock()
-			inputID, err := harness.commitEvent(inCtx, target, evt)
-			if err != nil {
-				return meditation.ReflectionReceipt{}, err
+			if req.Target == userAddr {
+				mu.Lock()
+				order = append(order, "wake-deliver")
+				delivered = append(delivered, req)
+				mu.Unlock()
+				return nil
 			}
-			rawIDs, _ := json.Marshal([]event.EventID{inputID})
-			outEvt := event.Event{
-				Type:      event.TypeAgentOutput,
-				Timestamp: evt.Timestamp.Add(time.Millisecond),
-				Owner:     reflectionAddr,
-				Source:    reflectionAddr,
-				Target:    reflectionAddr,
-				Message:   model.Message{Role: model.RoleAssistant, Content: "reflection-insight-summary"},
-				Meta: map[string]string{
-					event.MetaKeyInputEvents:   string(rawIDs),
-					event.MetaKeyTriggerSource: meditation.LineageReflection,
-				},
-			}
-			if _, err := harness.commitEvent(inCtx, reflectionAddr, outEvt); err != nil {
-				return meditation.ReflectionReceipt{}, err
-			}
-			return meditation.ReflectionReceipt{
-				Key:     inputID,
-				Outcome: meditation.ReflectionConsumed,
-				At:      evt.Timestamp.Add(2 * time.Millisecond),
-			}, nil
+			return nil
 		}
 
-		mod := meditation.NewModule(meditation.WithAgentPorts("tagent", meditation.AgentPorts{
-			ReadNamespaces: []string{"tagent"},
-			Facts:          harness,
-			Sessions:       sessions,
-			CommitFact:     commitFn,
-			InjectInput:    injectFn,
-			Lifecycle:      ctx,
-			Ready:          ready,
-		}))
-		bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "tagent", WorkDir: root}, map[string]any{
+		bundle, err := meditation.NewModule().Build(ctx, plugin.ModuleEnv{
+			AgentID: "tagent",
+			WorkDir: t.TempDir(),
+			Facts:   harness,
+			Waker:   harness,
+		}, map[string]any{
 			"interval":   "5ms",
 			"min_gap":    "0s",
 			"deliver_to": []any{"tagent"},
@@ -191,8 +139,8 @@ func TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampled
 		}
 		defer func() { _ = bundle.Close(ctx) }()
 
-		harness.onCommit = func(cbCtx context.Context, addr event.Address, rec durable.FactRecord) error {
-			return bundle.Consumers[0].Apply(cbCtx, addr, checkpoint.CommittedFactOf(rec))
+		harness.onCommit = func(cbCtx context.Context, addr event.Address, rec plugin.CommittedFact) error {
+			return bundle.Consumers[0].Apply(cbCtx, addr, rec)
 		}
 		if _, err := harness.commitEvent(ctx, userAddr, event.Event{
 			Key:       "ext-c13-1",
@@ -207,11 +155,11 @@ func TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampled
 			t.Fatalf("commit external event: %v", err)
 		}
 
-		close(ready)
+		close(harness.ready)
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			mu.Lock()
-			done := len(order) >= 3
+			done := len(order) >= 2
 			mu.Unlock()
 			if done {
 				break
@@ -221,15 +169,15 @@ func TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampled
 
 		mu.Lock()
 		gotOrder := append([]string(nil), order...)
-		gotInjected := append([]event.Event(nil), injectedEvents...)
-		gotDelivered := append([]event.Event(nil), delivered...)
+		gotWakes := append([]plugin.WakeInput(nil), wakes...)
+		gotDelivered := append([]plugin.WakeInput(nil), delivered...)
 		gotSelf := selfDelivered
 		mu.Unlock()
 
-		if len(gotInjected) != 1 {
-			t.Fatalf("injected reflections = %d, want 1", len(gotInjected))
+		if len(gotWakes) != 1 {
+			t.Fatalf("reflection wakes = %d, want 1", len(gotWakes))
 		}
-		promptText := gotInjected[0].Message.Content
+		promptText := gotWakes[0].Prompt
 		if strings.Contains(promptText, "issue one send") {
 			t.Fatalf("reflection prompt still asks for removed send tool:\n%s", promptText)
 		}
@@ -245,79 +193,133 @@ func TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampled
 		if len(gotDelivered) != 1 {
 			t.Fatalf("authorized deliveries to chat-1 = %d, want 1", len(gotDelivered))
 		}
-		if gotDelivered[0].Message.Content != "reflection-insight-summary" {
-			t.Fatalf("delivered content = %q, want reflection-insight-summary", gotDelivered[0].Message.Content)
+		if gotDelivered[0].Prompt != "reflection-insight-summary" {
+			t.Fatalf("delivered content = %q, want reflection-insight-summary", gotDelivered[0].Prompt)
 		}
-		if gotDelivered[0].Owner != userAddr || gotDelivered[0].Target != userAddr || gotDelivered[0].Source != reflectionAddr {
-			t.Fatalf("delivered addressing = owner:%v target:%v source:%v", gotDelivered[0].Owner, gotDelivered[0].Target, gotDelivered[0].Source)
+		if gotDelivered[0].Target != userAddr {
+			t.Fatalf("delivered target = %v, want %v", gotDelivered[0].Target, userAddr)
 		}
-		if gotDelivered[0].Meta[event.MetaPrefix+"delivery_owed"] != "1" || event.IsSilentDelivery(gotDelivered[0]) {
-			t.Fatalf("delivered meta = %+v, want delivery_owed=1 and non-silent", gotDelivered[0].Meta)
+		if gotDelivered[0].TriggerSource != meditation.LineageReflection || gotDelivered[0].Meta[event.MetaKeyTriggerSource] != meditation.LineageReflection {
+			t.Fatalf("delivered trigger_source = (%q, %+v), want %q", gotDelivered[0].TriggerSource, gotDelivered[0].Meta, meditation.LineageReflection)
 		}
-		if gotDelivered[0].Meta[event.MetaKeyTriggerSource] != meditation.LineageReflection {
-			t.Fatalf("delivered trigger_source = %q, want %q", gotDelivered[0].Meta[event.MetaKeyTriggerSource], meditation.LineageReflection)
-		}
-		wantOrder := []string{"inject", "deliver", "discharge"}
+		wantOrder := []string{"wake-reflection", "wake-deliver"}
 		if !reflect.DeepEqual(gotOrder, wantOrder) {
 			t.Fatalf("meditation order = %v, want %v", gotOrder, wantOrder)
 		}
 	}
 
 	{
+		userAddr := event.Address{AgentID: "tagent", SessionID: "chat-1"}
+		reflectionAddr := event.Address{AgentID: "tagent", SessionID: "reflection"}
+		peerAddr := event.Address{AgentID: "peer", SessionID: "peer-1"}
+		harness := newMeditationEnvHarness("tagent", userAddr, reflectionAddr, peerAddr)
+		harness.authorizedRead["peer"] = true
+		var reflCount atomic.Int32
+		harness.wakeFn = func(wCtx context.Context, req plugin.WakeInput) error {
+			if req.Target == reflectionAddr {
+				reflCount.Add(1)
+				return harness.emitReflectionTurn(wCtx, req, "cross-agent-insight")
+			}
+			return plugin.ErrScopeUnauthorized
+		}
+		bundle, err := meditation.NewModule().Build(ctx, plugin.ModuleEnv{
+			AgentID: "tagent",
+			WorkDir: t.TempDir(),
+			Facts:   harness,
+			Waker:   harness,
+		}, map[string]any{
+			"interval":   "10ms",
+			"min_gap":    "0s",
+			"deliver_to": []any{"peer"},
+		})
+		if err != nil {
+			t.Fatalf("unauthorized deliver_to Build: %v", err)
+		}
+		defer func() { _ = bundle.Close(ctx) }()
+		flow, err := plugin.NewFlow(bundle)
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		harness.onCommit = func(cbCtx context.Context, addr event.Address, rec plugin.CommittedFact) error {
+			return bundle.Consumers[0].Apply(cbCtx, addr, rec)
+		}
+		if _, err := harness.commitEvent(ctx, userAddr, event.Event{
+			Key:       "ext-c13-unauth-deliver",
+			Type:      event.TypeExternalInput,
+			Timestamp: time.Now().UTC().Add(-20 * time.Millisecond),
+			Owner:     userAddr,
+			Source:    userAddr,
+			Target:    userAddr,
+			Message:   model.Message{Role: model.RoleUser, Content: "trigger unauth deliver"},
+			Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+		}); err != nil {
+			t.Fatalf("commit external event: %v", err)
+		}
+		close(harness.ready)
+		deadline := time.Now().Add(2 * time.Second)
+		var diag meditation.DiagnosticsSnapshot
+		for time.Now().Before(deadline) {
+			diag = readMeditationDiagnostics(t, ctx, flow)
+			if diag.Fired > 0 && diag.LastDisposition == string(meditation.TickClosed) {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if diag.LastDisposition != string(meditation.TickClosed) || !strings.Contains(diag.LastReason, plugin.ErrScopeUnauthorized.Error()) {
+			t.Fatalf("unauthorized deliver_to diagnostics = %+v, want closed with ErrScopeUnauthorized", diag)
+		}
+		if gotPeer := len(harness.recordsOf(peerAddr)); gotPeer != 0 {
+			t.Fatalf("unauthorized peer records = %d, want 0 (no direct ledger bypass)", gotPeer)
+		}
+		if gotRefl := reflCount.Load(); gotRefl != 1 {
+			t.Fatalf("reflection wakes after unauthorized deliver_to = %d, want 1", gotRefl)
+		}
+	}
+
+	{
 		root := t.TempDir()
 		singleDir := filepath.Join(root, "single")
-		if err := os.MkdirAll(singleDir, 0o755); err != nil {
-			t.Fatalf("mkdir singleDir: %v", err)
-		}
-		directWriter, err := rl.NewFileCaptureWriter(singleDir, 4)
+		sinkPath := filepath.Join(singleDir, rl.SinkRecordsFile)
+		directSink, err := rl.NewFileSink(sinkPath, 0)
 		if err != nil {
-			t.Fatalf("direct NewFileCaptureWriter: %v", err)
+			t.Fatalf("direct NewFileSink: %v", err)
 		}
-		if err := directWriter.Append(rl.SinkRecordsFile, []byte(`{"kind":"decision"}`)); err != nil {
-			_ = directWriter.Close()
-			t.Fatalf("direct Append: %v", err)
+		if err := directSink.Emit(ctx, rl.NewDecisionLine(rl.DecisionRecord{
+			ID:        "direct-dec-1",
+			Timestamp: time.Now().UTC(),
+		})); err != nil {
+			_ = directSink.Close()
+			t.Fatalf("direct Emit: %v", err)
 		}
-		files, syncRes := directWriter.Seal()
-		if err := directWriter.Commit(rl.CaptureManifest{
-			CaptureID: "direct-single",
-			Sealed:    syncRes.Synced,
-			Partial:   !syncRes.Synced,
-			Records:   1,
-			Files:     files,
-			Sync:      syncRes,
-		}); err != nil {
-			_ = directWriter.Close()
-			t.Fatalf("direct Commit: %v", err)
-		}
-		if err := directWriter.Close(); err != nil {
+		if err := directSink.Close(); err != nil {
 			t.Fatalf("direct Close: %v", err)
 		}
-		directSeal, err := rl.ReadCaptureSeal(singleDir)
-		if err != nil || !directSeal.Sealed || directSeal.Partial {
-			t.Fatalf("direct ReadCaptureSeal = (%+v, %v), want sealed non-partial", directSeal, err)
+		rawDirect, err := os.ReadFile(sinkPath)
+		if err != nil || !strings.Contains(string(rawDirect), "direct-dec-1") {
+			t.Fatalf("direct sink file = (%q, %v), want direct-dec-1", string(rawDirect), err)
 		}
 
-		genRoot := filepath.Join(root, "rl-gen")
+		streamDir := filepath.Join(root, "rl-stream")
 		env := plugin.ModuleEnv{AgentID: "bot", WorkDir: root}
 		addr := event.Address{AgentID: "bot", SessionID: "chat-1"}
 
-		bundle1, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": genRoot})
+		bundle1, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": streamDir})
 		if err != nil {
-			t.Fatalf("gen1 Build: %v", err)
+			t.Fatalf("rl stream1 Build: %v", err)
 		}
 		flow1, err := plugin.NewFlow(bundle1)
 		if err != nil {
 			_ = bundle1.Close(ctx)
-			t.Fatalf("gen1 NewFlow: %v", err)
+			t.Fatalf("rl stream1 NewFlow: %v", err)
 		}
 		if _, _, err := flow1.Request(ctx, plugin.RequestPayload{
 			Address:    addr,
 			AgentID:    "bot",
 			DecisionID: "dec-same-1",
 			Model:      "model-trio",
-			Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "gen1-payload"}},
+			Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "stream1-payload"}},
 		}); err != nil {
-			t.Fatalf("gen1 Request: %v", err)
+			t.Fatalf("stream1 Request: %v", err)
 		}
 		if err := flow1.ModelObserve(ctx, plugin.ModelObservation{
 			Address:    addr,
@@ -327,139 +329,67 @@ func TestMeditationAuthorizedDeliverPostDischargeRLGenerationIsolationAndSampled
 			Response: trpcmodel.Response{
 				Model: "model-trio-v1",
 				Choices: []trpcmodel.Choice{{
-					Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "gen1-reply"},
+					Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "stream1-reply"},
 				}},
 			},
 			Usage:     trpcmodel.Usage{PromptTokens: 4, CompletionTokens: 3, TotalTokens: 7},
 			Terminal:  "completed",
 			Timestamp: time.Now().UTC(),
 		}); err != nil {
-			t.Fatalf("gen1 ModelObserve: %v", err)
-		}
-		if _, _, err := flow1.Request(ctx, plugin.RequestPayload{
-			Address:    addr,
-			AgentID:    "bot",
-			DecisionID: "dec-orphan-1",
-			Model:      "model-trio",
-			Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "orphan-payload"}},
-		}); err != nil {
-			t.Fatalf("gen1 orphan Request: %v", err)
-		}
-		if err := flow1.ModelObserve(ctx, plugin.ModelObservation{
-			Address:    addr,
-			AgentID:    "bot",
-			DecisionID: "dec-orphan-1",
-			Model:      "model-trio",
-			Terminal:   "cancelled",
-			Timestamp:  time.Now().UTC(),
-		}); err != nil {
-			t.Fatalf("gen1 orphan ModelObserve: %v", err)
-		}
-		if _, _, err := flow1.Request(ctx, plugin.RequestPayload{
-			Address:    addr,
-			AgentID:    "bot",
-			DecisionID: "dec-prereq-denied-1",
-			Model:      "model-trio",
-			Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "denied-payload"}},
-		}); err != nil {
-			t.Fatalf("gen1 prereq-denied Request: %v", err)
+			t.Fatalf("stream1 ModelObserve: %v", err)
 		}
 		if err := flow1.Close(ctx); err != nil {
-			t.Fatalf("gen1 Close: %v", err)
+			t.Fatalf("stream1 Close: %v", err)
 		}
 		diag1 := readRLDiagnostics(t, ctx, flow1)
-		if filepath.Base(diag1.OutputDir) != "gen-000001" {
-			t.Fatalf("gen1 OutputDir = %q, want gen-000001", diag1.OutputDir)
-		}
-		if diag1.Snapshots != 1 {
-			t.Fatalf("gen1 resident snapshots = %d, want 1 after orphan cleanup", diag1.Snapshots)
-		}
-		gen1SnapRef := findSnapshotRefForDecision(t, filepath.Join(diag1.OutputDir, rl.SinkRecordsFile), "dec-same-1")
-		var gen1SnapFiles []string
-		_ = filepath.WalkDir(filepath.Join(diag1.OutputDir, "snapshots"), func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".json") {
-				gen1SnapFiles = append(gen1SnapFiles, path)
-			}
-			return nil
-		})
-		if len(gen1SnapFiles) != 1 {
-			t.Fatalf("gen1 snapshot files = %v, want exactly 1 (orphan removed)", gen1SnapFiles)
-		}
-		gen1RawSnap, err := os.ReadFile(gen1SnapFiles[0])
-		if err != nil {
-			t.Fatalf("read gen1 snapshot: %v", err)
-		}
-		if err := rl.VerifySnapshot(gen1SnapRef, gen1RawSnap); err != nil {
-			t.Fatalf("gen1 VerifySnapshot: %v", err)
+		if diag1.OutputDir != streamDir || diag1.Decisions < 1 || diag1.Attempts < 1 || diag1.Losses != 0 {
+			t.Fatalf("stream1 diagnostics = %+v, want dir=%s decisions>=1 attempts>=1 losses=0", diag1, streamDir)
 		}
 
-		gen2Dir := filepath.Join(genRoot, "gen-000002")
-		if err := os.MkdirAll(gen2Dir, 0o755); err != nil {
-			t.Fatalf("mkdir gen2Dir: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(gen2Dir, rl.SinkRecordsFile), []byte(`{"kind":"decision","crashed":true}`+"\n"), 0o600); err != nil {
-			t.Fatalf("seed gen2 crash residue: %v", err)
-		}
-
-		bundle3, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": genRoot})
+		bundle2, err := rl.Module.Build(ctx, env, map[string]any{"output_dir": streamDir})
 		if err != nil {
-			t.Fatalf("gen3 Build after unsealed crash: %v", err)
+			t.Fatalf("stream2 Build on existing dir: %v", err)
 		}
-		flow3, err := plugin.NewFlow(bundle3)
+		flow2, err := plugin.NewFlow(bundle2)
 		if err != nil {
-			_ = bundle3.Close(ctx)
-			t.Fatalf("gen3 NewFlow: %v", err)
+			_ = bundle2.Close(ctx)
+			t.Fatalf("stream2 NewFlow: %v", err)
 		}
-		if _, _, err := flow3.Request(ctx, plugin.RequestPayload{
+		if _, _, err := flow2.Request(ctx, plugin.RequestPayload{
 			Address:    addr,
 			AgentID:    "bot",
-			DecisionID: "dec-same-1",
+			DecisionID: "dec-same-2",
 			Model:      "model-trio",
-			Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "gen3-payload"}},
+			Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "stream2-payload"}},
 		}); err != nil {
-			t.Fatalf("gen3 Request: %v", err)
+			t.Fatalf("stream2 Request: %v", err)
 		}
-		if err := flow3.ModelObserve(ctx, plugin.ModelObservation{
+		if err := flow2.ModelObserve(ctx, plugin.ModelObservation{
 			Address:    addr,
 			AgentID:    "bot",
-			DecisionID: "dec-same-1",
+			DecisionID: "dec-same-2",
 			Model:      "model-trio",
 			Response: trpcmodel.Response{
 				Model: "model-trio-v1",
 				Choices: []trpcmodel.Choice{{
-					Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "gen3-reply"},
+					Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "stream2-reply"},
 				}},
 			},
 			Usage:     trpcmodel.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3},
 			Terminal:  "completed",
 			Timestamp: time.Now().UTC(),
 		}); err != nil {
-			t.Fatalf("gen3 ModelObserve: %v", err)
+			t.Fatalf("stream2 ModelObserve: %v", err)
 		}
-		diag3 := readRLDiagnostics(t, ctx, flow3)
-		if err := flow3.Close(ctx); err != nil {
-			t.Fatalf("gen3 Close: %v", err)
+		if err := flow2.Close(ctx); err != nil {
+			t.Fatalf("stream2 Close: %v", err)
 		}
-		if filepath.Base(diag3.OutputDir) != "gen-000003" {
-			t.Fatalf("gen3 OutputDir = %q, want gen-000003", diag3.OutputDir)
-		}
-		seal1, err := rl.ReadCaptureSeal(diag1.OutputDir)
-		if err != nil || !seal1.Sealed || seal1.Partial {
-			t.Fatalf("gen1 seal after gen3 = (%+v, %v), want sealed non-partial", seal1, err)
-		}
-		seal3, err := rl.ReadCaptureSeal(diag3.OutputDir)
-		if err != nil || !seal3.Sealed || seal3.Partial {
-			t.Fatalf("gen3 seal = (%+v, %v), want sealed non-partial", seal3, err)
-		}
-		gen1After, err := os.ReadFile(gen1SnapFiles[0])
+		rawStream, err := os.ReadFile(filepath.Join(streamDir, rl.SinkRecordsFile))
 		if err != nil {
-			t.Fatalf("re-read gen1 snapshot: %v", err)
+			t.Fatalf("read %s: %v", rl.SinkRecordsFile, err)
 		}
-		if err := rl.VerifySnapshot(gen1SnapRef, gen1After); err != nil {
-			t.Fatalf("gen1 VerifySnapshot after gen3: %v", err)
-		}
-		if !strings.Contains(string(gen1After), "gen1-payload") {
-			t.Fatalf("gen1 snapshot overwritten: %s", string(gen1After))
+		if !strings.Contains(string(rawStream), "stream1-payload") || !strings.Contains(string(rawStream), "stream2-payload") {
+			t.Fatalf("stream file missing appended records:\n%s", string(rawStream))
 		}
 
 		temp := 0.4
@@ -541,21 +471,9 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 	defer cancel()
 
 	{
-		root := t.TempDir()
-		store, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
-			Type:        ledger.StorageJournal,
-			Root:        filepath.Join(root, "store"),
-			WriteRights: true,
-		})
-		if err != nil {
-			t.Fatalf("open fact store: %v", err)
-		}
-		defer func() { _ = store.Close() }()
-
 		userAddr := event.Address{AgentID: "tagent", SessionID: "chat-1"}
 		reflectionAddr := event.Address{AgentID: "tagent", SessionID: "reflection"}
-		harness := newDiskMeditationHarness(t, store, "tagent", userAddr, reflectionAddr)
-		sessions := closureSessionQuery{"tagent": {userAddr}}
+		harness := newMeditationEnvHarness("tagent", userAddr, reflectionAddr)
 
 		var (
 			failFirst atomic.Bool
@@ -564,58 +482,26 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 			delivered []string
 		)
 		failFirst.Store(true)
-		ready := make(chan struct{})
-
-		commitFn := func(cbCtx context.Context, addr event.Address, evt event.Event) (event.EventID, error) {
-			if evt.Type == event.TypeAgentOutput && addr == userAddr {
+		harness.wakeFn = func(wCtx context.Context, req plugin.WakeInput) error {
+			if req.Target == userAddr {
 				mu.Lock()
-				delivered = append(delivered, evt.Message.Content)
+				delivered = append(delivered, req.Prompt)
 				mu.Unlock()
+				return nil
 			}
-			return harness.commitEvent(cbCtx, addr, evt)
-		}
-		injectFn := func(inCtx context.Context, target event.Address, evt event.Event) (meditation.ReflectionReceipt, error) {
 			attempts.Add(1)
 			if failFirst.Load() {
-				return meditation.ReflectionReceipt{}, errors.New("simulated model failure")
+				return errors.New("simulated model failure")
 			}
-			inputID, err := harness.commitEvent(inCtx, target, evt)
-			if err != nil {
-				return meditation.ReflectionReceipt{}, err
-			}
-			rawIDs, _ := json.Marshal([]event.EventID{inputID})
-			outEvt := event.Event{
-				Type:      event.TypeAgentOutput,
-				Timestamp: evt.Timestamp.Add(time.Millisecond),
-				Owner:     reflectionAddr,
-				Source:    reflectionAddr,
-				Target:    reflectionAddr,
-				Message:   model.Message{Role: model.RoleAssistant, Content: "recovered-insight"},
-				Meta: map[string]string{
-					event.MetaKeyInputEvents:   string(rawIDs),
-					event.MetaKeyTriggerSource: meditation.LineageReflection,
-				},
-			}
-			if _, err := harness.commitEvent(inCtx, reflectionAddr, outEvt); err != nil {
-				return meditation.ReflectionReceipt{}, err
-			}
-			return meditation.ReflectionReceipt{
-				Key:     inputID,
-				Outcome: meditation.ReflectionConsumed,
-				At:      evt.Timestamp.Add(2 * time.Millisecond),
-			}, nil
+			return harness.emitReflectionTurn(wCtx, req, "recovered-insight")
 		}
 
-		mod := meditation.NewModule(meditation.WithAgentPorts("tagent", meditation.AgentPorts{
-			ReadNamespaces: []string{"tagent"},
-			Facts:          harness,
-			Sessions:       sessions,
-			CommitFact:     commitFn,
-			InjectInput:    injectFn,
-			Lifecycle:      ctx,
-			Ready:          ready,
-		}))
-		bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "tagent", WorkDir: root}, map[string]any{
+		bundle, err := meditation.NewModule().Build(ctx, plugin.ModuleEnv{
+			AgentID: "tagent",
+			WorkDir: t.TempDir(),
+			Facts:   harness,
+			Waker:   harness,
+		}, map[string]any{
 			"interval":   "15ms",
 			"min_gap":    "0s",
 			"deliver_to": []any{"tagent"},
@@ -629,8 +515,8 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 			t.Fatalf("NewFlow: %v", err)
 		}
 
-		harness.onCommit = func(cbCtx context.Context, addr event.Address, rec durable.FactRecord) error {
-			return bundle.Consumers[0].Apply(cbCtx, addr, checkpoint.CommittedFactOf(rec))
+		harness.onCommit = func(cbCtx context.Context, addr event.Address, rec plugin.CommittedFact) error {
+			return bundle.Consumers[0].Apply(cbCtx, addr, rec)
 		}
 		if _, err := harness.commitEvent(ctx, userAddr, event.Event{
 			Key:       "ext-c13-retry-1",
@@ -645,7 +531,7 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 			t.Fatalf("commit external event: %v", err)
 		}
 
-		close(ready)
+		close(harness.ready)
 		deadline := time.Now().Add(2 * time.Second)
 		for attempts.Load() == 0 && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
@@ -655,13 +541,9 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 		}
 		time.Sleep(30 * time.Millisecond)
 
-		reflRecords, err := store.Scan(ctx, durable.ScanQuery{Scope: harness.reflectionScope})
-		if err != nil {
-			t.Fatalf("scan reflection scope: %v", err)
-		}
-		for _, rec := range reflRecords {
-			if rec.Header.Type == meditation.EventTypeDischarge {
-				t.Fatalf("discharge persisted after failed InjectReflection: %+v", rec.Header)
+		for _, rec := range harness.recordsOf(reflectionAddr) {
+			if rec.Type == event.TypeAgentOutput {
+				t.Fatalf("reflection output committed after failed Wake: %+v", rec)
 			}
 		}
 		diagAfterFail := readMeditationDiagnostics(t, ctx, flow)
@@ -671,23 +553,19 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 
 		failFirst.Store(false)
 		deadline = time.Now().Add(2 * time.Second)
-		var dischargeCount int
+		var outputCount int
 		for time.Now().Before(deadline) {
 			mu.Lock()
 			got := len(delivered)
 			mu.Unlock()
 			if got > 0 {
-				reflRecords, err = store.Scan(ctx, durable.ScanQuery{Scope: harness.reflectionScope})
-				if err != nil {
-					t.Fatalf("re-scan reflection scope: %v", err)
-				}
-				dischargeCount = 0
-				for _, rec := range reflRecords {
-					if rec.Header.Type == meditation.EventTypeDischarge {
-						dischargeCount++
+				outputCount = 0
+				for _, rec := range harness.recordsOf(reflectionAddr) {
+					if rec.Type == event.TypeAgentOutput {
+						outputCount++
 					}
 				}
-				if dischargeCount > 0 {
+				if outputCount > 0 {
 					break
 				}
 			}
@@ -699,22 +577,40 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 		if len(gotDelivered) != 1 || gotDelivered[0] != "recovered-insight" {
 			t.Fatalf("delivered after retry = %v, want [recovered-insight]", gotDelivered)
 		}
-		if dischargeCount != 1 {
-			t.Fatalf("discharge count after recovery = %d, want 1", dischargeCount)
+		if outputCount != 1 {
+			t.Fatalf("reflection output count after recovery = %d, want 1", outputCount)
+		}
+		diagAfterRecover := readMeditationDiagnostics(t, ctx, flow)
+		if diagAfterRecover.Charges != 0 || diagAfterRecover.Watermark.IsZero() {
+			t.Fatalf("diagnostics after recovery = %+v, want Charges=0 and non-zero watermark", diagAfterRecover)
 		}
 	}
 
 	{
-		dir := filepath.Join(t.TempDir(), "residue")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatalf("mkdir residue dir: %v", err)
+		sink := &c13FailingSink{err: rl.ErrCaptureRefused}
+		bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+		if err != nil {
+			t.Fatalf("NewModuleWithSink Build: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, rl.SinkRecordsFile), []byte(`{"kind":"decision"}`+"\n"), 0o600); err != nil {
-			t.Fatalf("seed residue: %v", err)
+		flow, err := plugin.NewFlow(bundle)
+		if err != nil {
+			_ = bundle.Close(ctx)
+			t.Fatalf("NewFlow: %v", err)
 		}
-		if _, err := rl.NewFileCaptureWriter(dir, 4); !errors.Is(err, rl.ErrWriterPriorSeal) {
-			t.Fatalf("NewFileCaptureWriter error = %v, want ErrWriterPriorSeal", err)
+		if err := flow.Observe(ctx, plugin.FactObservation{
+			Scope:      event.Address{AgentID: "bot", SessionID: "chat-1"},
+			AgentID:    "bot",
+			SessionID:  "chat-1",
+			DecisionID: "dec-loss-1",
+			Record:     plugin.CommittedFact{ID: "f-loss-1", Type: event.TypeAgentOutput, Timestamp: time.Now().UTC()},
+		}); !errors.Is(err, rl.ErrCaptureRefused) {
+			t.Fatalf("Observe with failing sink = %v, want ErrCaptureRefused", err)
 		}
+		diag := readRLDiagnostics(t, ctx, flow)
+		if diag.Losses == 0 || diag.LastLoss == "" {
+			t.Fatalf("rl diagnostics after emit error = %+v, want Losses>0 and LastLoss!=empty", diag)
+		}
+		_ = flow.Close(ctx)
 	}
 
 	{
@@ -728,34 +624,9 @@ func TestMeditationFailedTurnRetainsEnergyRLSingleDirWriterRefusesResidueAndTele
 	}
 }
 
-func findSnapshotRefForDecision(t *testing.T, path string, decisionID event.DecisionID) rl.SnapshotRef {
-	t.Helper()
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("open %s: %v", path, err)
-	}
-	defer func() { _ = f.Close() }()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
-		var line rl.Line
-		if err := json.Unmarshal([]byte(raw), &line); err != nil {
-			t.Fatalf("unmarshal line: %v", err)
-		}
-		if line.Kind == rl.RecordKindDecision && line.Decision != nil && line.Decision.ID == decisionID {
-			if line.Decision.ModelView.Snapshot.SnapshotID == "" {
-				t.Fatalf("decision %s missing SnapshotID", decisionID)
-			}
-			return line.Decision.ModelView.Snapshot
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("scan %s: %v", path, err)
-	}
-	t.Fatalf("decision %s not found in %s", decisionID, path)
-	return rl.SnapshotRef{}
+type c13FailingSink struct {
+	err error
 }
+
+func (s *c13FailingSink) Emit(context.Context, rl.Line) error { return s.err }
+func (s *c13FailingSink) Close() error                        { return nil }

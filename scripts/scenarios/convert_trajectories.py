@@ -1,269 +1,98 @@
 #!/usr/bin/env python3
+"""Offline converter for tagent's thin streaming RL JSONL log (tagent.record.v1).
+
+Consumes a single append-only JSONL stream file (such as ``attempts.jsonl``) or a
+directory containing ``.jsonl`` stream files emitted by ``features/rl`` without
+depending on any online seal, lock, manifest, or generation directory.
+
+Pipeline:
+  1. Parse ``tagent.record.v1`` lines (``episode``, ``decision``, ``attempt``,
+     ``observation``), rejecting legacy or malformed schemas by named reason and
+     handling crash-truncated trailing JSON lines honestly.
+  2. Correlate ``attempt``, ``decision``, ``episode``, and ``observation`` records
+     offline by ``decision_id``, ``attempt_id``, ``episode_id``, and ``session_id``.
+  3. Build leakage-free connected episode groups via union-find over
+     ``episode_id``, ``parent_id``, ``root_id``, ``ancestors``, ``depends_on``,
+     and ``session_id`` so related records never split across ``train`` and ``val``.
+  4. Convert completed, error-free attempts to either:
+       - ``sft``: tool-aware chat messages (plus ``input_ids``, ``attention_mask``,
+         ``loss_mask``, and ``labels`` when a local tokenizer is supplied);
+       - ``rl``: prompt-only ``{messages, tools, ...}`` records without leaking the
+         assistant response into ``messages``.
+"""
 from __future__ import annotations
-"""
-Convert tagent trajectory JSONL files to AReaL-compatible datasets.
-
-Usage:
-    # SFT mode (legacy): convert to {input_ids, loss_mask} format
-    python3 convert_trajectories.py \
-        --input data/trajectories/ \
-        --output data/sft/ \
-        --tokenizer Qwen/Qwen2.5-1.5B-Instruct \
-        --mode sft
-
-    # RL mode (legacy): convert to {messages} format (prompt-only)
-    python3 convert_trajectories.py \
-        --input data/trajectories/ \
-        --output data/rl/ \
-        --mode rl
-
-    # v2 strict mode: tool-aware chat-template SFT with a verifiable loss mask.
-    # --strict reads TWO streams: --input is the capture stream (the primary record
-    # source: rl.CaptureRecord, one v2 JSONL line per model call), --events is the
-    # authorised fact export (rl.ExportedFact) used as the ASSOCIATION INDEX only —
-    # it supplies event keys, causal parent keys and the feedback bound to a call —
-    # and --manifest is the capture seal that proves the primary stream is complete.
-    python3 convert_trajectories.py \
-        --strict \
-        --input data/capture/ \
-        --events data/export/facts.jsonl \
-        --manifest data/export/capture-manifest.json \
-        --tokenizer /models/qwen2.5-tokenizer \
-        --output data/sft-strict/ \
-        --format jsonl \
-        --content-policy synthetic \
-        --train-ratio 0.9 --split-seed 0
-
-Legacy input format (tagent JSONL, one per line):
-    {
-        "timestamp": "2026-06-20T10:30:00Z",
-        "session_id": "wechat-session",
-        "user_id": "wechat-user",
-        "batch_index": 0,
-        "llm_call": {
-            "request": {"messages": [{"role": "user", "content": "..."}],
-                       "model": "glm-5", "generation_config": {...}},
-            "response": {"choices": [{"message": {"role": "assistant", "content": "..."}}],
-                         "usage": {...}, "finish_reason": "stop"}
-        },
-        "metadata": {"duration_ms": 1234, "model_endpoint": "https://..."}
-    }
-
-Legacy output formats:
-    SFT: {input_ids, loss_mask}  - prompt 0, completion 1 (boundary assumed)
-    RL:  {messages}              - prompt-only
-
-Strict input formats (the shapes rl/ actually writes; field names are the contract):
-    capture record (schema_version=2, one line per model call)
-        {"schema_version": 2, "capture_scope": "sdk_request", "run_id": "...",
-         "call_id": "...", "response_id": "...", "request_digest": "...",
-         "binding_status": "bound|unbound|ambiguous", "missing_reasons": [...],
-         "owner": {"capture_namespace": "7", "root_session_id": "...", "agent_name": "...",
-                   "partition_id": "7", "session_id": "...", "invocation_id": "...",
-                   "purpose": "...", "input_event_keys": [...]},
-         "llm_call": {"request": {"messages": [...], "model": "...", "tools":
-                       [{"registry_key": "...", "name": "...", "description": "...",
-                         "inputSchema": {...}}]},
-                      "response": {"choices": [...], "finish_reason": "stop"},
-                      "terminal_status": {"kind": "done", "finish_reason": "stop",
-                                          "response_id": "...", "fragments": 1},
-                      "response_incomplete": false}}
-    exported fact (the association index, rl.ExportedFact = memory.FullEvent + parent_key)
-        {"event_key": 730118678880927744, "partition_id": 7, "event_type": "agent_output",
-         "event_summary": "...", "timestamp": 1762500000000, "content": "...",
-         "tool_calls": [...], "tool_results": {}, "metadata": {"call_id": "...", ...},
-         "parent_key": "a2b3..."}
-        feedback lines are the same shape with "event_type": "feedback" and a
-        memory.FeedbackPayload JSON in "content"; they join to a call through THEIR
-        parent (parent_key -> that event's metadata.call_id), never by proximity.
-    capture seal (--manifest, rl.MarshalCaptureManifest; counters stay flat because a
-        nested object would be read as zero and turn an unsealed run into a complete one)
-        {"runs": {"<run_id>": {"run_id": "...", "written": 12, "inflight": 0, "pending": 0,
-                    "dropped_full": 0, "dropped_closed": 0, "dropped_disk_limit": 0,
-                    "oversized": 0, "serialize_failed": 0, "write_failed": 0,
-                    "sync_failed": 0, "sealed": true, "synchronized": true,
-                    "complete": true, "files": [...]}},
-         "complete": true, "synchronized": true}
-"""
 
 import argparse
-import glob
 import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
+from typing import Any
 
+SCHEMA_CURRENT = "tagent.record.v1"
 
-def load_trajectories(input_path: str) -> list[dict]:
-    """Load all trajectory records from JSONL files (legacy mode)."""
-    records = []
+KIND_EPISODE = "episode"
+KIND_DECISION = "decision"
+KIND_ATTEMPT = "attempt"
+KIND_OBSERVATION = "observation"
+RECORD_KINDS = (KIND_EPISODE, KIND_DECISION, KIND_ATTEMPT, KIND_OBSERVATION)
 
-    if os.path.isdir(input_path):
-        jsonl_files = sorted(glob.glob(os.path.join(input_path, "*.jsonl")))
-    elif os.path.isfile(input_path) and input_path.endswith(".jsonl"):
-        jsonl_files = [input_path]
-    else:
-        print(f"Error: {input_path} is not a .jsonl file or directory", file=sys.stderr)
-        sys.exit(1)
+# Matches legacyMarkerFields in features/rl/line.go.
+LEGACY_MARKER_FIELDS = (
+    "schema_version",
+    "capture_scope",
+    "run_id",
+    "call_id",
+    "llm_call",
+    "tool_calls",
+    "tool_results",
+    "missing_reasons",
+    "binding_status",
+)
 
-    if not jsonl_files:
-        print(f"Error: No .jsonl files found in {input_path}", file=sys.stderr)
-        sys.exit(1)
+# Matches api/model/terminal.go Kind enum (serialized as int unless overridden).
+TERMINAL_INT_TO_NAME = {
+    0: "unknown",
+    1: "completed",
+    2: "failed",
+    3: "cancelled",
+    4: "partial-only",
+}
+VALID_TERMINAL_NAMES = frozenset(TERMINAL_INT_TO_NAME.values())
+TERMINAL_COMPLETED = "completed"
 
-    for fpath in jsonl_files:
-        with open(fpath, "r", encoding="utf-8") as f:
-            for line_num, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                    record["_source_file"] = os.path.basename(fpath)
-                    record["_line_number"] = line_num
-                    records.append(record)
-                except json.JSONDecodeError as e:
-                    print(f"Warning: skipping invalid JSON in {fpath}:{line_num}: {e}", file=sys.stderr)
-
-    print(f"Loaded {len(records)} trajectory records from {len(jsonl_files)} file(s)", file=sys.stderr)
-    return records
-
-
-def extract_prompt_completion(record: dict) -> tuple[str, str] | None:
-    """Extract prompt text and completion text from a trajectory record (legacy)."""
-    llm_call = record.get("llm_call", {})
-    request = llm_call.get("request", {})
-    response = llm_call.get("response", {})
-
-    messages = request.get("messages", [])
-    choices = response.get("choices", [])
-
-    if not messages or not choices:
-        return None
-
-    prompt_parts = []
-    for msg in messages:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        prompt_parts.append(f"{role}: {content}")
-    prompt_text = "\n".join(prompt_parts)
-
-    message = choices[0].get("message", {})
-    completion_text = message.get("content", "")
-
-    if not completion_text:
-        return None
-
-    return prompt_text, completion_text
-
-
-def extract_user_message(record: dict) -> str | None:
-    """Extract the initial user message from a trajectory record (legacy)."""
-    messages = record.get("llm_call", {}).get("request", {}).get("messages", [])
-    for msg in messages:
-        if msg.get("role") == "user":
-            return msg.get("content", "")
-    return None
-
-
-def convert_to_sft(records: list[dict], tokenizer) -> list[dict]:
-    """Convert records to AReaL SFT {input_ids, loss_mask} (legacy plain-text path)."""
-    from transformers import AutoTokenizer
-
-    samples = []
-    skipped = 0
-
-    for record in records:
-        result = extract_prompt_completion(record)
-        if result is None:
-            skipped += 1
-            continue
-
-        prompt_text, completion_text = result
-        prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
-        completion_ids = tokenizer.encode(completion_text, add_special_tokens=False)
-
-        eos_id = tokenizer.eos_token_id
-        if eos_id is not None:
-            completion_ids = completion_ids + [eos_id]
-
-        input_ids = prompt_ids + completion_ids
-        loss_mask = [0] * len(prompt_ids) + [1] * len(completion_ids)
-        samples.append({"input_ids": input_ids, "loss_mask": loss_mask})
-
-    print(f"SFT conversion: {len(samples)} samples, {skipped} skipped", file=sys.stderr)
-    return samples
-
-
-def convert_to_rl(records: list[dict]) -> list[dict]:
-    """Convert records to AReaL RL prompt dataset {messages} (legacy)."""
-    samples = []
-    skipped = 0
-    for record in records:
-        user_msg = extract_user_message(record)
-        if user_msg is None:
-            skipped += 1
-            continue
-        samples.append({"messages": [{"role": "user", "content": user_msg}]})
-    print(f"RL conversion: {len(samples)} samples, {skipped} skipped", file=sys.stderr)
-    return samples
-
-
-def save_dataset(samples: list[dict], output_path: str, mode: str):
-    """Save samples as a HuggingFace Dataset (legacy: JSONL fallback if no datasets)."""
-    output_path = Path(output_path)
-    output_path.mkdir(parents=True, exist_ok=True)
-    try:
-        from datasets import Dataset
-        ds = Dataset.from_list(samples)
-        ds.save_to_disk(str(output_path))
-        print(f"Saved HuggingFace Dataset to {output_path}", file=sys.stderr)
-    except ImportError:
-        jsonl_path = output_path / f"{mode}_dataset.jsonl"
-        with open(jsonl_path, "w", encoding="utf-8") as f:
-            for sample in samples:
-                f.write(json.dumps(sample, ensure_ascii=False) + "\n")
-        print(f"datasets library not available, saved JSONL to {jsonl_path}", file=sys.stderr)
-
-
-# ---------------------------------------------------------------------------
-# v2 strict export (tool-aware chat-template SFT)
-# ---------------------------------------------------------------------------
-# Legacy path concatenates 'role: content' as text, silently drops records and
-# encodes prompt/completion separately (loss boundary assumed). --strict is the
-# explicit v2 consumer contract: fail-loud rejections (source/call_id/reason), one
-# apply_chat_template over the whole conversation (never a separate re-encode), loss
-# on the target assistant span only (labels -100 elsewhere), an empty-body tool-call
-# stays a valid target, and an unverifiable boundary is refused, not guessed. It talks
-# to an injected adapter (TemplateEncoder) needing only apply_chat_template/eos_token_id,
-# so unit tests run without transformers while real acceptance still uses a local
-# tool-aware tokenizer.
-SCHEMA_VERSION_V2 = 2
+VALID_SDK_ROLES = frozenset(("system", "user", "assistant", "tool"))
+TERMINAL_FINISH_REASONS = frozenset(("stop", "length", "tool_calls", "content_filter"))
+VALID_LINEAGE = frozenset(("unknown", "known"))
+VALID_LOGPROBS_STATES = frozenset(("unknown", "present", "unsupported"))
 LOSS_IGNORE_INDEX = -100
-VALID_SDK_ROLES = ("system", "user", "assistant", "tool")
-TERMINAL_FINISH_REASONS = frozenset(["stop", "length", "tool_calls", "content_filter"])
-CONTENT_POLICIES = ("synthetic", "retain", "redact")
 
-# Spelling of the association layer as the Go writer emits it (event.TypeFeedback,
-# event.MetaKeyCallID): a fact-export line carries its call attribution in
-# metadata["call_id"], and a feedback line is bound through its causal parent.
-EVENT_TYPE_FEEDBACK = "feedback"
-FACT_META_CALL_ID = "call_id"
+# Named rejection reasons recorded in rejected.jsonl and stats.
+REASON_CORRUPT_UTF8 = "corrupt_utf8"
+REASON_TRUNCATED_TAIL_JSON = "truncated_tail_json"
+REASON_CORRUPT_JSON = "corrupt_json"
+REASON_NON_OBJECT_JSON = "non_object_json"
+REASON_SCHEMA_MISSING = "schema_missing"
+REASON_SCHEMA_UNKNOWN = "schema_unknown"
+REASON_LEGACY_SCHEMA_LINE = "legacy_schema_line"
+REASON_SCHEMA_MISUSE = "schema_misuse"
+REASON_LINE_SHAPE = "line_shape"
+REASON_LOGPROBS_SOURCE_MISSING = "logprobs_source_missing"
+REASON_OBSERVATION_DECISION_MISSING = "observation_decision_missing"
+REASON_INVALID_STATE_ENUM = "invalid_state_enum"
 
-# Rejection reason codes are part of the output contract (downstream acceptance
-# greps for them); renaming one is a breaking change.
-REASON_NOT_V2 = "not_v2_schema"
-REASON_LEGACY_RECORD = "legacy_record"
-REASON_UNSEALED = "capture_not_sealed"
-REASON_MISSING_CALL_ID = "missing_call_id"
-REASON_DUPLICATE_CALL_ID = "duplicate_call_id"
+REASON_MISSING_ATTEMPT_ID = "missing_attempt_id"
+REASON_MISSING_DECISION_ID = "missing_decision_id"
+REASON_DUPLICATE_ATTEMPT_ID = "duplicate_attempt_id"
+REASON_ATTEMPT_NOT_COMPLETED = "attempt_not_completed"
+REASON_ATTEMPT_ERROR = "attempt_error"
+REASON_RESPONSE_PARTIAL = "response_partial"
+REASON_NONTERMINAL_FINISH_REASON = "nonterminal_finish_reason"
+REASON_MISSING_MESSAGES = "missing_messages"
 REASON_MISSING_TOOLS = "missing_tools"
-REASON_NONTERMINAL = "response_not_terminal"
 REASON_NO_CHOICE = "response_missing_choice"
 REASON_BAD_CHOICE_ROLE = "choice_role_not_assistant"
-REASON_AMBIGUOUS_ATTRIBUTION = "ambiguous_attribution"
-REASON_MISSING_PROVENANCE = "missing_root_group_provenance"
 REASON_UNKNOWN_ROLE = "unknown_message_role"
 REASON_MULTIMODAL = "multimodal_unsupported"
 REASON_UNBOUND_CALL = "unbound_tool_call"
@@ -274,32 +103,25 @@ REASON_INVALID_ARGS_JSON = "invalid_tool_arguments_json"
 REASON_EMPTY_TARGET = "empty_assistant_target"
 REASON_MASK_UNSUPPORTED = "template_mask_unsupported"
 REASON_TARGET_MASK_EMPTY = "template_mask_unsupported:empty_target_span"
-REASON_REDACT_NO_RULES = "content_policy_redact_rules_missing"
-REASON_REDACT_BREAKS_JSON = "redaction_corrupts_tool_json"
-# Cross-stream contradiction: the capture record's own owner partition and the
-# partition the authorised fact export read this call's committed event from do
-# not agree. One of the two streams is lying about which partition this call is in,
-# so the sample is refused instead of being attributed to either side.
-REASON_OWNER_PARTITION_CONFLICT = "owner_partition_conflict"
 
-# Per-sample quality flags: things a consumer must be able to count without
-# re-reading the streams, reported but NOT rejected (an unlinked association is a
-# weaker sample, not a broken one).
-QUALITY_EVENT_KEY_MISSING = "event_key_missing"
-QUALITY_FACT_UNMATCHED = "fact_unmatched"
-QUALITY_FEEDBACK_AMBIGUOUS = "feedback_ambiguous"
-QUALITY_FLAGS = (QUALITY_EVENT_KEY_MISSING, QUALITY_FACT_UNMATCHED, QUALITY_FEEDBACK_AMBIGUOUS)
-
-# Where a sample's feedback list came from, so "no feedback" is never confused with
-# "feedback the join refused to spread".
-FEEDBACK_SOURCE_FACT_INDEX = "fact_index"
-FEEDBACK_SOURCE_RECORD = "record"
-FEEDBACK_SOURCE_UNRATED = "unrated"
-FEEDBACK_SOURCE_AMBIGUOUS = "fact_index_ambiguous"
+CORRUPT_LINE_REASONS = frozenset((
+    REASON_CORRUPT_UTF8,
+    REASON_TRUNCATED_TAIL_JSON,
+    REASON_CORRUPT_JSON,
+    REASON_NON_OBJECT_JSON,
+    REASON_SCHEMA_MISSING,
+    REASON_SCHEMA_UNKNOWN,
+    REASON_LEGACY_SCHEMA_LINE,
+    REASON_SCHEMA_MISUSE,
+    REASON_LINE_SHAPE,
+    REASON_LOGPROBS_SOURCE_MISSING,
+    REASON_OBSERVATION_DECISION_MISSING,
+    REASON_INVALID_STATE_ENUM,
+))
 
 
-class StrictError(Exception):
-    """Fatal strict violation: bad CLI contract, unsafe output dir, or missing dep."""
+class ConversionError(Exception):
+    """Raised when offline conversion cannot proceed honestly."""
 
 
 class _MaskUnsupported(Exception):
@@ -312,642 +134,624 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _jsonl_files(path: str, flag: str) -> list:
-    """Resolve one strict stream to its JSONL files (a dir of them, or one file)."""
-    if os.path.isdir(path):
-        jsonl_files = sorted(glob.glob(os.path.join(path, "*.jsonl")))
-    elif os.path.isfile(path):
-        jsonl_files = [path]
-    else:
-        raise StrictError("%s path not found: %s" % (flag, path))
-    if not jsonl_files:
-        raise StrictError("no .jsonl files found under %s %s" % (flag, path))
-    return jsonl_files
-
-
-def read_jsonl_rows(path: str, flag: str) -> list:
-    """Read one strict stream, tagging every row with its exact source location.
-
-    A malformed line is NOT silently skipped: it becomes a poison record carrying
-    ``_parse_error`` so the strict pipeline reports it in the rejection list with
-    its exact source location.
-    """
-    rows = []
-    for fpath in _jsonl_files(path, flag):
-        base = os.path.basename(fpath)
-        with open(fpath, "r", encoding="utf-8") as f:
-            for line_num, line in enumerate(f, 1):
-                source = "%s:%d" % (base, line_num)
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    rows.append({"_source": source, "_parse_error": "invalid_json: %s" % exc})
-                    continue
-                if not isinstance(parsed, dict):
-                    rows.append({"_source": source, "_parse_error": "record_is_not_object"})
-                    continue
-                parsed["_source"] = source
-                rows.append(parsed)
-    return rows
-
-
-def load_facts(events_path: str) -> list:
-    """Load the authorised fact export (rl.ExportedFact) rows: the association layer.
-
-    These rows are NOT training records — they carry no SDK request/response. They
-    index a committed event to the call that produced it (metadata.call_id), point at
-    its causal parent (parent_key) and carry the feedback events bound to that parent.
-    """
-    return read_jsonl_rows(events_path, "--events")
-
-
-def classify_capture_row(record: dict) -> tuple:
-    """(keep, reason) for one primary-source line: only schema_version==2 is kept.
-
-    A line that declares an older ``schema_version``, or a v1 dump line (the
-    request/response envelope with no v2 identity fields and no declaration at all), is
-    ``legacy_record``; anything else that is not a v2 capture record — a fact-export
-    line mistakenly pointed at --input, a foreign JSON object, a line declaring a schema
-    this reader does not know — is ``not_v2_schema``. Telling the two apart matters
-    because "you pointed the legacy recorder at strict" and "you pointed the wrong
-    stream at strict" have different fixes.
-    """
-    if record.get("_parse_error"):
-        return False, record["_parse_error"]
-    declared = record.get("schema_version")
-    if declared is not None:
-        try:
-            version = int(declared)
-        except (TypeError, ValueError):
-            return False, REASON_NOT_V2
-        if version == SCHEMA_VERSION_V2:
-            return True, None
-        # a line that declares an older schema IS the legacy recorder's output;
-        # a line declaring a newer one is not something this reader may guess at.
-        return False, (REASON_LEGACY_RECORD if version < SCHEMA_VERSION_V2 else REASON_NOT_V2)
-    if (record.get("llm_call") and not record.get("call_id")
-            and not record.get("run_id")):
-        return False, REASON_LEGACY_RECORD
-    return False, REASON_NOT_V2
-
-
-def load_capture_records(input_path: str) -> tuple:
-    """Load the primary capture stream -> (v2 records, rejections).
-
-    Only schema_version==2 lines enter the record set that becomes samples; legacy and
-    foreign lines land in the rejection ledger with their reason instead of vanishing.
-    """
-    rows = read_jsonl_rows(input_path, "--input")
-    records, rejections = [], []
-    for row in rows:
-        keep, reason = classify_capture_row(row)
-        if keep:
-            records.append(row)
-        else:
-            rejections.append({"source": row.get("_source", "<memory>"),
-                               "call_id": row.get("call_id"), "reason": reason})
-    return records, rejections
-
-
-def load_capture_manifest(path: str) -> dict:
-    """Read the capture seal manifest -> {"runs": {run_id: entry}, "manifest_sha256"}.
-
-    A missing/invalid manifest is fatal for strict: an unsealed capture cannot be
-    claimed complete.
-    """
-    if not path:
-        raise StrictError("--strict requires --manifest <capture-manifest>")
-    if not os.path.isfile(path):
-        raise StrictError("--manifest file not found: %s" % path)
-    with open(path, "r", encoding="utf-8") as f:
-        raw = f.read()
-    try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise StrictError("--manifest is not valid JSON: %s" % exc)
-    if not isinstance(doc, dict):
-        raise StrictError("--manifest must be a JSON object")
-
-    runs = {}
-    runs_raw = doc.get("runs")
-    if isinstance(runs_raw, dict):
-        for run_id, entry in runs_raw.items():
-            merged = dict(entry) if isinstance(entry, dict) else {}
-            merged.setdefault("run_id", run_id)
-            runs[str(run_id)] = merged
-    elif isinstance(runs_raw, list):
-        for entry in runs_raw:
-            if isinstance(entry, dict) and entry.get("run_id"):
-                runs[str(entry["run_id"])] = entry
-    return {
-        "runs": runs,
-        "manifest_sha256": _sha256_text(raw),
-        "complete": bool(doc.get("complete", False)),
-        "synchronized": bool(doc.get("synchronized", False)),
-    }
-
-
-# The loss ledger keys of one capture run entry (rl.CaptureStats, flat on purpose).
-# A run is quiesced only when every one of them is zero; reading a nested object as
-# zero is exactly how an unsealed run would get promoted to a complete one.
-_CAPTURE_LEDGER_KEYS = ("inflight", "pending", "dropped_full", "dropped_closed",
-                        "dropped_disk_limit", "oversized", "oversized_dropped",
-                        "pending_exhausted", "serialize_failed",
-                        "write_failed", "sync_failed")
-
-
-def _manifest_run_status(manifest: dict, run_id):
-    """Return ("sealed"|"incomplete"|"unknown", detail) for a record's run_id."""
-    if not run_id:
-        return "incomplete", "record has no run_id"
-    entry = manifest["runs"].get(str(run_id))
-    if entry is None:
-        return "unknown", "run_id %s absent from capture manifest" % run_id
-    complete = bool(entry.get("complete", manifest["complete"]))
-    synced = bool(entry.get("synchronized", manifest["synchronized"]))
-    sealed = bool(entry.get("sealed", True))
-    if not complete:
-        return "incomplete", "run_id %s not sealed complete" % run_id
-    if not synced:
-        return "incomplete", "run_id %s not synchronized" % run_id
-    if not sealed:
-        return "incomplete", "run_id %s is an intermediate flush, not the final seal" % run_id
-    nonzero = ", ".join("%s=%d" % (key, int(entry.get(key, 0) or 0))
-                        for key in _CAPTURE_LEDGER_KEYS if int(entry.get(key, 0) or 0))
-    if nonzero:
-        return "incomplete", "run_id %s not quiesced (%s)" % (run_id, nonzero)
-    return "sealed", ""
-
-
-# ---------------------------------------------------------------------------
-# association index (stream 2 -> stream 1)
-# ---------------------------------------------------------------------------
-
-def parse_event_key(value):
-    """Parse an event key the way event.ParseEventKey does, or None.
-
-    Accepted spellings: the canonical lowercase hex the export writes, an ``0x`` /
-    ``evt_`` / ``[evt_<hex>|<type>]`` echo of a ticket, and a JSON number. Strings are
-    read as BASE 16 always, because that is what the writer produces
-    (strconv.ParseInt(s, 16, 64)): a digits-only canonical key such as "1000" is 0x1000,
-    not one thousand. Reading it as decimal would silently point a feedback join at a
-    different event — the loudest possible wrongness here would be the cheapest. A
-    malformed string is None instead of a guess.
-    """
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else None
-    text = str(value).strip()
-    if not text:
-        return None
-    neg = text.startswith("-")
-    if neg:
-        text = text[1:]
-    if text[:2].lower() == "0x":
-        text = text[2:]
-    text = text.strip()
-    if text.startswith("["):
-        text = text[1:]
-    if text.startswith("evt_"):
-        text = text[4:]
-    for sep in ("|", "]"):
-        cut = text.find(sep)
-        if cut >= 0:
-            text = text[:cut]
-    text = text.strip()
-    if not text:
-        return None
-    try:
-        parsed = int(text, 16)
-    except ValueError:
-        return None
-    return -parsed if neg else parsed
-
-
-def format_event_key(key) -> str:
-    """Render an event key in the canonical lowercase hex form (event.FormatEventKey)."""
-    if key is None:
-        return ""
-    return ("-" + format(-int(key), "x")) if int(key) < 0 else format(int(key), "x")
-
-
-def canonical_event_key(value) -> str:
-    """Any spelling of an event key -> canonical hex text, or "" when there is none."""
-    return format_event_key(parse_event_key(value))
-
-
-def _normalise_partition(value):
-    """Normalise a partition claim to int, or None when it is not a partition number.
-
-    The capture owner spells ``partition_id`` as a STRING (rl.CaptureOwner) while the
-    export spells it as a JSON NUMBER (memory.FullEvent), and the owner's numeric
-    ``capture_namespace`` is the same number rendered as text by the composition root.
-    Comparing them as strings would invent conflicts; comparing them as ints is what
-    the two writers actually mean. A value that is not a number at all (a hand-made
-    fixture namespace like "part-1") yields None, i.e. "this side cannot claim".
-    """
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        return int(text, 10)
-    except ValueError:
-        return None
-
-
-def _fact_call_id(row: dict) -> str:
-    """The call a committed fact belongs to: metadata["call_id"], nothing else."""
-    meta = row.get("metadata")
-    if not isinstance(meta, dict):
-        return ""
-    value = meta.get(FACT_META_CALL_ID)
-    return str(value).strip() if value else ""
-
-
-def _feedback_payload(row: dict) -> dict:
-    """Decode memory.FeedbackPayload from a feedback event's content JSON."""
-    content = row.get("content")
-    if isinstance(content, dict):
-        return dict(content)
-    if not isinstance(content, str) or not content.strip():
-        return {}
-    try:
-        loaded = json.loads(content)
-    except json.JSONDecodeError:
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
-
-
-def _feedback_item(row: dict) -> dict:
-    """One bound feedback, kept as the raw judgement (no numeric reward is invented).
-
-    Only the payload/annotation fields are carried over, never the whole storage row:
-    the payload's ``note`` is user-authored text (the content policy redacts it), while
-    ``verdict``/``source``/``event_key``/``parent_key`` are association fields that must
-    survive redaction untouched.
-    """
-    payload = _feedback_payload(row)
-    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    item = {}
-    for key in ("verdict", "source", "note", "rating", "reason"):
-        value = payload.get(key, meta.get(key))
-        if value is not None and value != "":
-            item[key] = value
-    event_key = canonical_event_key(row.get("event_key"))
-    parent_key = canonical_event_key(row.get("parent_key") or payload.get("parent_key"))
-    if event_key:
-        item["event_key"] = event_key
-    if parent_key:
-        item["parent_key"] = parent_key
+def _make_rejection(
+    reason: str,
+    *,
+    source: str = "",
+    line: int | None = None,
+    attempt_id: str = "",
+    decision_id: str = "",
+    episode_id: str = "",
+    detail: str = "",
+) -> dict[str, Any]:
+    item: dict[str, Any] = {"reason": reason}
+    if source:
+        item["source"] = source
+    if line is not None:
+        item["line"] = line
+    if attempt_id:
+        item["attempt_id"] = attempt_id
+    if decision_id:
+        item["decision_id"] = decision_id
+    if episode_id:
+        item["episode_id"] = episode_id
+    if detail:
+        item["detail"] = detail
     return item
 
 
-def _new_index_entry(call_id: str) -> dict:
-    return {"call_id": call_id, "event_keys": [], "parent_keys": [], "partitions": [],
-            "feedback": [], "rows": 0, "ambiguous": False}
+def discover_jsonl_files(input_path: str) -> list[Path]:
+    """Return sorted .jsonl files from a file path or directory."""
+    path = Path(input_path)
+    if not path.exists():
+        raise ConversionError(f"input path does not exist: {input_path}")
+    if path.is_file():
+        if path.suffix != ".jsonl":
+            raise ConversionError(f"input file is not a .jsonl file: {input_path}")
+        return [path]
+    if not path.is_dir():
+        raise ConversionError(f"input path is not a file or directory: {input_path}")
+    files = sorted(p for p in path.iterdir() if p.is_file() and p.suffix == ".jsonl")
+    if not files:
+        raise ConversionError(f"no .jsonl files found in directory: {input_path}")
+    return files
 
 
-def build_fact_index(rows: list) -> tuple:
-    """Index the association stream by call_id -> ({"call_id": entry}, stats).
+def normalize_terminal(raw: Any) -> str | None:
+    """Decode model.Kind wire representation (int 0..4 or string name)."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return TERMINAL_INT_TO_NAME.get(raw)
+    if isinstance(raw, str):
+        name = raw.strip()
+        return name if name in VALID_TERMINAL_NAMES else None
+    return None
 
-    The join rules mirror rl/training_export.go, because a converter that disagrees
-    with the exporter about what "bound" means would silently re-attribute feedback:
-      - a committed fact joins in through its own ``metadata.call_id``;
-      - a ``feedback`` line joins through ITS PARENT (parent_key -> that event's
-        metadata.call_id), never by proximity or "the nearest call";
-      - several feedbacks on one call are all kept (repeated judgement is data), but a
-        call reached from contradictory parents is ambiguous and gets NO feedback
-        spread across it;
-      - a parent that is not in the snapshot is expired_or_missing, and a feedback with
-        no parent pointer at all (task-level feedback) stays unbound.
 
-    An entry is {"call_id", "event_keys", "parent_keys", "partitions", "feedback",
-    "rows", "ambiguous"}; callers treat a missing call_id as "no association layer",
-    which weakens a sample but never invalidates it.
+def _check_legacy_marker(obj: dict[str, Any]) -> str:
+    for field in LEGACY_MARKER_FIELDS:
+        if field in obj:
+            return field
+    return ""
+
+
+def parse_record_line(obj: Any) -> tuple[dict[str, Any] | None, str | None, str]:
+    """Validate one decoded JSON value against the tagent.record.v1 line contract.
+
+    Returns ``(parsed_line_dict, rejection_reason, detail)``.
     """
-    index = {}
-    by_event_key = {}
-    stats = {"rows": 0, "parse_errors": 0, "indexed_calls": 0, "indexed_rows": 0,
-             "rows_without_call_id": 0, "feedback_total": 0, "feedback_bound": 0,
-             "feedback_unbound": 0, "feedback_ambiguous": 0, "ambiguous_calls": 0,
-             "join_missing": 0, "join_expired_or_missing": 0, "join_forbidden_parent": 0}
+    if not isinstance(obj, dict):
+        return None, REASON_NON_OBJECT_JSON, f"expected JSON object, got {type(obj).__name__}"
 
-    for row in rows:
-        stats["rows"] += 1
-        if row.get("_parse_error"):
-            stats["parse_errors"] += 1
-            continue
-        if str(row.get("event_type") or "") == EVENT_TYPE_FEEDBACK:
-            continue  # a feedback line indexes through its parent, handled below
-        key = parse_event_key(row.get("event_key"))
-        if key is not None:
-            by_event_key.setdefault(key, row)
+    has_schema = "schema" in obj
+    marker = _check_legacy_marker(obj)
+    if marker:
+        if has_schema:
+            return None, REASON_SCHEMA_MISUSE, f"declares schema with legacy field {marker!r}"
+        return None, REASON_LEGACY_SCHEMA_LINE, f"carries legacy capture field {marker!r}"
 
-    pending = []  # (call_id, parent_key_int, item) — decided once the whole walk is done
-    for row in rows:
-        if row.get("_parse_error"):
-            continue
-        if str(row.get("event_type") or "") == EVENT_TYPE_FEEDBACK:
-            stats["feedback_total"] += 1
-            item = _feedback_item(row)
-            parent = parse_event_key(row.get("parent_key") or item.get("parent_key"))
-            if parent is None:
-                # Task-level feedback: it remains its own line, never attached to a
-                # call by guessing.
-                stats["feedback_unbound"] += 1
-                stats["join_missing"] += 1
+    if not has_schema:
+        return None, REASON_SCHEMA_MISSING, "missing top-level schema field"
+
+    schema = obj.get("schema")
+    if not isinstance(schema, str) or not schema:
+        return None, REASON_SCHEMA_UNKNOWN, f"invalid schema value: {schema!r}"
+    if schema != SCHEMA_CURRENT:
+        return None, REASON_SCHEMA_UNKNOWN, f"unsupported schema {schema!r}"
+
+    kind = obj.get("kind")
+    if kind not in RECORD_KINDS:
+        return None, REASON_LINE_SHAPE, f"unknown or missing kind {kind!r}"
+
+    present = [k for k in RECORD_KINDS if obj.get(k) is not None]
+    if len(present) != 1 or present[0] != kind:
+        return (
+            None,
+            REASON_LINE_SHAPE,
+            f"kind {kind!r} does not match present payloads {present!r}",
+        )
+
+    payload = obj[kind]
+    if not isinstance(payload, dict):
+        return None, REASON_LINE_SHAPE, f"payload {kind!r} must be a JSON object"
+
+    payload_schema = payload.get("schema")
+    if payload_schema is not None and payload_schema != SCHEMA_CURRENT:
+        return (
+            None,
+            REASON_SCHEMA_UNKNOWN,
+            f"payload schema {payload_schema!r} does not match {SCHEMA_CURRENT!r}",
+        )
+
+    if kind == KIND_EPISODE:
+        lineage = payload.get("lineage", "unknown")
+        if lineage not in VALID_LINEAGE:
+            return None, REASON_INVALID_STATE_ENUM, f"unknown episode lineage {lineage!r}"
+        for dep in payload.get("depends_on") or []:
+            if not isinstance(dep, dict):
+                return None, REASON_LINE_SHAPE, "episode depends_on entry must be an object"
+            dep_lineage = dep.get("lineage", "unknown")
+            if dep_lineage not in VALID_LINEAGE:
+                return (
+                    None,
+                    REASON_INVALID_STATE_ENUM,
+                    f"unknown dependency lineage {dep_lineage!r}",
+                )
+    elif kind == KIND_ATTEMPT:
+        logprobs = payload.get("logprobs", "unknown")
+        if logprobs not in VALID_LOGPROBS_STATES:
+            return None, REASON_INVALID_STATE_ENUM, f"unknown logprobs state {logprobs!r}"
+        if logprobs == "unsupported" and not str(payload.get("logprobs_source") or "").strip():
+            return (
+                None,
+                REASON_LOGPROBS_SOURCE_MISSING,
+                "logprobs='unsupported' requires non-empty logprobs_source",
+            )
+    elif kind == KIND_OBSERVATION:
+        if not str(payload.get("decision_id") or "").strip():
+            return (
+                None,
+                REASON_OBSERVATION_DECISION_MISSING,
+                "observation record missing decision_id",
+            )
+
+    return {"schema": schema, "kind": kind, "payload": payload}, None, ""
+
+
+def load_record_stream(
+    input_path: str,
+    *,
+    fail_on_corrupt: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Read one JSONL file or directory of JSONL files into validated lines and rejections."""
+    files = discover_jsonl_files(input_path)
+    lines_out: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    stats = {
+        "files_read": len(files),
+        "lines_total": 0,
+        "lines_parsed": 0,
+        "lines_corrupt": 0,
+        "truncated_tail_lines": 0,
+    }
+
+    for path in files:
+        source = str(path)
+        raw_lines = path.read_bytes().splitlines()
+        last_nonempty_lineno = 0
+        for lineno, raw in enumerate(raw_lines, 1):
+            if raw.strip():
+                last_nonempty_lineno = lineno
+
+        for lineno, raw in enumerate(raw_lines, 1):
+            if not raw.strip():
                 continue
-            parent_row = by_event_key.get(parent)
-            if parent_row is None:
-                stats["join_expired_or_missing"] += 1
+            stats["lines_total"] += 1
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                stats["lines_corrupt"] += 1
+                rej = _make_rejection(
+                    REASON_CORRUPT_UTF8, source=source, line=lineno, detail=str(exc)
+                )
+                rejections.append(rej)
+                if fail_on_corrupt:
+                    raise ConversionError(f"{source}:{lineno}: {REASON_CORRUPT_UTF8}: {exc}")
                 continue
-            call_id = _fact_call_id(parent_row)
-            if not call_id:
-                stats["join_missing"] += 1
+
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError as exc:
+                is_tail = lineno == last_nonempty_lineno
+                reason = REASON_TRUNCATED_TAIL_JSON if is_tail else REASON_CORRUPT_JSON
+                stats["lines_corrupt"] += 1
+                if is_tail:
+                    stats["truncated_tail_lines"] += 1
+                rej = _make_rejection(reason, source=source, line=lineno, detail=str(exc))
+                rejections.append(rej)
+                if fail_on_corrupt:
+                    raise ConversionError(f"{source}:{lineno}: {reason}: {exc}")
                 continue
-            pending.append((call_id, parent, item))
+
+            parsed, reason, detail = parse_record_line(obj)
+            if reason is not None or parsed is None:
+                stats["lines_corrupt"] += 1
+                rej = _make_rejection(
+                    reason or REASON_LINE_SHAPE, source=source, line=lineno, detail=detail
+                )
+                rejections.append(rej)
+                if fail_on_corrupt:
+                    raise ConversionError(f"{source}:{lineno}: {reason}: {detail}")
+                continue
+
+            parsed["_source"] = source
+            parsed["_line"] = lineno
+            lines_out.append(parsed)
+            stats["lines_parsed"] += 1
+
+    return lines_out, rejections, stats
+
+
+def _ordered_unique_strings(values: list[Any] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for val in values or []:
+        if not isinstance(val, str):
             continue
-
-        call_id = _fact_call_id(row)
-        if not call_id:
-            stats["rows_without_call_id"] += 1
+        item = val.strip()
+        if not item or item in seen:
             continue
-        entry = index.get(call_id)
-        if entry is None:
-            entry = _new_index_entry(call_id)
-            index[call_id] = entry
-            stats["indexed_calls"] += 1
-        entry["rows"] += 1
-        stats["indexed_rows"] += 1
-        event_key = canonical_event_key(row.get("event_key"))
-        if event_key and event_key not in entry["event_keys"]:
-            entry["event_keys"].append(event_key)
-        parent_key = canonical_event_key(row.get("parent_key"))
-        if parent_key and parent_key not in entry["parent_keys"]:
-            entry["parent_keys"].append(parent_key)
-        partition = _normalise_partition(row.get("partition_id"))
-        if partition is not None and partition not in entry["partitions"]:
-            entry["partitions"].append(partition)
+        seen.add(item)
+        out.append(item)
+    return out
 
-    parents_by_call = {}
-    for call_id, parent, _item in pending:
-        parents_by_call.setdefault(call_id, set()).add(parent)
 
-    for call_id, parent, item in pending:
-        entry = index.get(call_id)
-        if entry is None:
-            entry = _new_index_entry(call_id)
-            index[call_id] = entry
-            stats["indexed_calls"] += 1
-        if len(parents_by_call.get(call_id, ())) > 1:
-            # One call reached from contradictory parents: broken attribution, so it
-            # is counted and nothing is attached to it.
-            entry["ambiguous"] = True
-            stats["feedback_ambiguous"] += 1
+def _merge_episode(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(existing)
+    for field in ("parent_id", "root_id"):
+        if not merged.get(field) and incoming.get(field):
+            merged[field] = incoming[field]
+    merged["ancestors"] = _ordered_unique_strings(
+        list(existing.get("ancestors") or []) + list(incoming.get("ancestors") or [])
+    )
+    merged["sessions"] = _ordered_unique_strings(
+        list(existing.get("sessions") or []) + list(incoming.get("sessions") or [])
+    )
+    seen_deps: set[tuple[str, str, str, str]] = set()
+    deps_out: list[dict[str, Any]] = []
+    for dep in list(existing.get("depends_on") or []) + list(incoming.get("depends_on") or []):
+        key = (
+            str(dep.get("episode_id") or ""),
+            str(dep.get("depends_on") or ""),
+            str(dep.get("kind") or ""),
+            str(dep.get("lineage") or "unknown"),
+        )
+        if key in seen_deps:
             continue
-        stats["feedback_bound"] += 1
-        parent_key = format_event_key(parent)
-        if parent_key and parent_key not in entry["parent_keys"]:
-            entry["parent_keys"].append(parent_key)
-        entry["feedback"].append(item)
-
-    stats["ambiguous_calls"] = sum(1 for e in index.values() if e["ambiguous"])
-    return index, stats
+        seen_deps.add(key)
+        deps_out.append(dict(dep))
+    merged["depends_on"] = deps_out
+    if incoming.get("lineage") == "known":
+        merged["lineage"] = "known"
+    return merged
 
 
-def get_owner(record: dict) -> dict:
-    owner = record.get("owner")
-    return owner if isinstance(owner, dict) else {}
+def _merge_decision(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    # Prefer the record carrying fuller request context (messages/tools/sampling).
+    merged = dict(existing)
+    if not merged.get("messages") and incoming.get("messages"):
+        merged["messages"] = incoming["messages"]
+    if not merged.get("tools") and incoming.get("tools"):
+        merged["tools"] = incoming["tools"]
+    if not merged.get("sampling") and incoming.get("sampling"):
+        merged["sampling"] = incoming["sampling"]
+    for field in ("invocation_id", "episode_id", "agent_id", "session_id", "model",
+                  "model_version", "prompt_version"):
+        if not merged.get(field) and incoming.get(field):
+            merged[field] = incoming[field]
+    merged["input_events"] = _ordered_unique_strings(
+        list(existing.get("input_events") or []) + list(incoming.get("input_events") or [])
+    )
+    if not merged.get("model_view") and incoming.get("model_view"):
+        merged["model_view"] = incoming["model_view"]
+    return merged
 
 
-def get_request(record: dict) -> dict:
-    llm_call = record.get("llm_call")
-    if not isinstance(llm_call, dict):
-        return {}
-    request = llm_call.get("request")
-    return request if isinstance(request, dict) else {}
+def correlate_stream(lines: list[dict[str, Any]]) -> dict[str, Any]:
+    """Index episodes, decisions, attempts, and observations regardless of line order."""
+    episodes: dict[str, dict[str, Any]] = {}
+    decisions: dict[str, dict[str, Any]] = {}
+    attempts: list[dict[str, Any]] = []
+    observations_by_decision: dict[str, list[dict[str, Any]]] = {}
+    duplicate_decisions = 0
+
+    for entry in lines:
+        kind = entry["kind"]
+        payload = entry["payload"]
+        source = entry.get("_source", "")
+        lineno = entry.get("_line")
+
+        if kind == KIND_EPISODE:
+            ep_id = str(payload.get("episode_id") or "").strip()
+            if not ep_id:
+                continue
+            if ep_id in episodes:
+                episodes[ep_id] = _merge_episode(episodes[ep_id], payload)
+            else:
+                episodes[ep_id] = dict(payload)
+        elif kind == KIND_DECISION:
+            dec_id = str(payload.get("decision_id") or "").strip()
+            if not dec_id:
+                continue
+            if dec_id in decisions:
+                duplicate_decisions += 1
+                decisions[dec_id] = _merge_decision(decisions[dec_id], payload)
+            else:
+                decisions[dec_id] = dict(payload)
+        elif kind == KIND_ATTEMPT:
+            rec = dict(payload)
+            rec["_source"] = source
+            rec["_line"] = lineno
+            attempts.append(rec)
+        elif kind == KIND_OBSERVATION:
+            dec_id = str(payload.get("decision_id") or "").strip()
+            if not dec_id:
+                continue
+            observations_by_decision.setdefault(dec_id, []).append(dict(payload))
+
+    for dec_id, obs_list in observations_by_decision.items():
+        obs_list.sort(
+            key=lambda o: (
+                int(o.get("tool_order") or 0),
+                int(o.get("seq") or 0),
+                str(o.get("event_id") or ""),
+                str(o.get("call_id") or ""),
+            )
+        )
+
+    return {
+        "episodes": episodes,
+        "decisions": decisions,
+        "attempts": attempts,
+        "observations_by_decision": observations_by_decision,
+        "duplicate_decisions": duplicate_decisions,
+    }
 
 
-def get_response(record: dict) -> dict:
-    llm_call = record.get("llm_call")
-    if not isinstance(llm_call, dict):
-        return {}
-    response = llm_call.get("response")
-    return response if isinstance(response, dict) else {}
+class _UnionFind:
+    def __init__(self) -> None:
+        self._parent: dict[str, str] = {}
+
+    def add(self, node: str) -> None:
+        if node not in self._parent:
+            self._parent[node] = node
+
+    def find(self, node: str) -> str:
+        self.add(node)
+        root = node
+        while self._parent[root] != root:
+            root = self._parent[root]
+        while self._parent[node] != root:
+            nxt = self._parent[node]
+            self._parent[node] = root
+            node = nxt
+        return root
+
+    def union(self, a: str, b: str) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return
+        if ra < rb:
+            self._parent[rb] = ra
+        else:
+            self._parent[ra] = rb
+
+    def components(self) -> dict[str, list[str]]:
+        groups: dict[str, list[str]] = {}
+        for node in sorted(self._parent):
+            root = self.find(node)
+            groups.setdefault(root, []).append(node)
+        return groups
 
 
-def get_terminal_status(record: dict) -> dict:
-    """The v2 reduced terminal view: llm_call.terminal_status."""
-    llm_call = record.get("llm_call")
-    if not isinstance(llm_call, dict):
-        return {}
-    status = llm_call.get("terminal_status")
-    return status if isinstance(status, dict) else {}
+def _ep_node(ep_id: str) -> str:
+    return f"ep:{ep_id}"
 
 
-def message_text(content):
-    """Render a content payload as text, or None if it is not reliably text-encodable."""
+def _sess_node(session_id: str) -> str:
+    return f"sess:{session_id}"
+
+
+def _attempt_primary_node(
+    episode_id: str,
+    session_id: str,
+    decision_id: str,
+    attempt_id: str,
+) -> str:
+    if episode_id:
+        return _ep_node(episode_id)
+    if session_id:
+        return _sess_node(session_id)
+    if decision_id:
+        return f"dec:{decision_id}"
+    return f"att:{attempt_id}"
+
+
+def build_episode_groups(
+    correlated: dict[str, Any],
+    enriched_attempts: list[dict[str, Any]],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build deterministic connected components for leakage-free train/val splitting.
+
+    Unions over ``episode_id``, ``parent_id``, ``root_id``, ``ancestors``,
+    ``depends_on`` (including ``unknown`` lineage), and ``session_id`` (from
+    episodes, decisions, attempts, and observations attached to decisions).
+
+    Returns ``(node_to_group_id, node_to_root_id)``.
+    """
+    uf = _UnionFind()
+    episodes: dict[str, dict[str, Any]] = correlated["episodes"]
+    observations_by_decision: dict[str, list[dict[str, Any]]] = correlated[
+        "observations_by_decision"
+    ]
+    explicit_roots: dict[str, str] = {}
+
+    for ep_id, ep in episodes.items():
+        node = _ep_node(ep_id)
+        uf.add(node)
+        parent_id = str(ep.get("parent_id") or "").strip()
+        if parent_id:
+            uf.union(node, _ep_node(parent_id))
+        root_id = str(ep.get("root_id") or "").strip()
+        if root_id:
+            uf.union(node, _ep_node(root_id))
+            explicit_roots[ep_id] = root_id
+        for anc in ep.get("ancestors") or []:
+            anc_id = str(anc or "").strip()
+            if anc_id:
+                uf.union(node, _ep_node(anc_id))
+        for dep in ep.get("depends_on") or []:
+            src = str(dep.get("episode_id") or "").strip()
+            dst = str(dep.get("depends_on") or "").strip()
+            if src:
+                uf.union(node, _ep_node(src))
+            if dst:
+                uf.union(node, _ep_node(dst))
+        for sid in ep.get("sessions") or []:
+            sess_id = str(sid or "").strip()
+            if sess_id:
+                uf.union(node, _sess_node(sess_id))
+
+    for item in enriched_attempts:
+        ep_id = item["episode_id"]
+        sess_id = item["session_id"]
+        dec_id = item["decision_id"]
+        att_id = item["attempt_id"]
+        primary = _attempt_primary_node(ep_id, sess_id, dec_id, att_id)
+        uf.add(primary)
+        if ep_id and sess_id:
+            uf.union(primary, _sess_node(sess_id))
+        for obs in observations_by_decision.get(dec_id, []):
+            obs_sess = str(obs.get("session_id") or "").strip()
+            if obs_sess:
+                uf.union(primary, _sess_node(obs_sess))
+
+    node_to_group: dict[str, str] = {}
+    node_to_root: dict[str, str] = {}
+    for members in uf.components().values():
+        ep_members = [m for m in members if m.startswith("ep:")]
+        group_id = ep_members[0] if ep_members else members[0]
+        comp_roots = sorted({
+            explicit_roots[m[3:]]
+            for m in ep_members
+            if m[3:] in explicit_roots and explicit_roots[m[3:]]
+        })
+        root_id = comp_roots[0] if comp_roots else ""
+        for member in members:
+            node_to_group[member] = group_id
+            node_to_root[member] = root_id
+
+    return node_to_group, node_to_root
+
+
+def assign_split(group_id: str, train_ratio: float, split_seed: int) -> str:
+    """Deterministically assign one connected group to ``train`` or ``val``."""
+    ratio = float(train_ratio)
+    if ratio < 0.0 or ratio > 1.0:
+        raise ConversionError(f"train_ratio must be within [0.0, 1.0], got {train_ratio}")
+    if ratio == 0.0:
+        return "val"
+    if ratio == 1.0:
+        return "train"
+    digest = hashlib.sha256(f"{split_seed}\x1f{group_id}".encode("utf-8")).hexdigest()
+    bucket = int(digest[:8], 16) / float(0x100000000)
+    return "train" if bucket < ratio else "val"
+
+
+def _message_text(content: Any) -> str | None:
     if content is None:
         return ""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        out = []
-        for part in content:
-            if isinstance(part, str):
-                out.append(part)
-            elif isinstance(part, dict) and part.get("type") in ("text", "output_text"):
-                out.append(str(part.get("text", "")))
-            else:
-                return None  # multimodal part: refuse, do not drop into text
-        return "".join(out)
     return None
 
 
-def _call_arguments(raw) -> str:
-    """Return tool-call arguments as the ORIGINAL raw string (byte-inspectable)."""
+def _call_arguments(raw: Any) -> str:
     if raw is None:
         return ""
     if isinstance(raw, str):
         return raw
-    if isinstance(raw, (bytes, bytearray)):
-        return raw.decode("utf-8", "replace")
-    return json.dumps(raw, ensure_ascii=False, sort_keys=True)
+    if isinstance(raw, (dict, list)):
+        return json.dumps(raw, ensure_ascii=False, sort_keys=True)
+    return str(raw)
 
 
-def _record_finish_reason(record: dict) -> str:
-    """The terminal finish reason wherever the writer put it.
-
-    A v2 record states it three times (llm_call.response.finish_reason, the choice's
-    own finish_reason and llm_call.terminal_status.finish_reason); an empty string from
-    all of them means the stream never reached a terminal response, which is a
-    rejection, not a default.
-    """
-    response = get_response(record)
-    status = get_terminal_status(record)
-    choices = response.get("choices") or []
-    first = choices[0] if choices and isinstance(choices[0], dict) else {}
-    for candidate in (record.get("finish_reason"), response.get("finish_reason"),
-                      status.get("finish_reason"), first.get("finish_reason")):
-        if candidate:
-            return str(candidate)
+def _tool_result_id(msg: dict[str, Any]) -> str:
+    for key in ("tool_call_id", "tool_id", "id"):
+        val = msg.get(key)
+        if val:
+            return str(val).strip()
     return ""
 
 
-def _record_incomplete(record: dict) -> bool:
-    """response_incomplete is written both at the top level and inside llm_call."""
-    if record.get("response_incomplete"):
-        return True
-    llm_call = record.get("llm_call")
-    return bool(isinstance(llm_call, dict) and llm_call.get("response_incomplete"))
-
-
-def extract_tools(request: dict) -> list:
-    """Normalise v2 declared tools into the OpenAI-style list apply_chat_template wants."""
-    raw = request.get("tools")
-    if raw is None:
-        return []
-    if isinstance(raw, dict):
-        items = []
-        for key in sorted(raw.keys()):
-            value = raw[key]
-            merged = dict(value) if isinstance(value, dict) else {}
-            merged.setdefault("name", key)
-            items.append(merged)
-    elif isinstance(raw, (list, tuple)):
-        items = list(raw)
-    else:
-        return []
-    declarations = []
-    for decl in items:
-        if not isinstance(decl, dict):
+def normalize_tools(raw_tools: Any) -> list[dict[str, Any]]:
+    """Convert rl.ToolSummary declarations into OpenAI/HF function tool definitions."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for tool in raw_tools or []:
+        if not isinstance(tool, dict):
             continue
-        fn = decl.get("function") if isinstance(decl.get("function"), dict) else {}
-        name = decl.get("name") or decl.get("declaration_name") or fn.get("name") or decl.get("key")
-        if not name:
+        if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+            fn = tool["function"]
+            name = str(fn.get("name") or "").strip()
+            desc = str(fn.get("description") or "")
+            params = fn.get("parameters")
+        else:
+            name = str(tool.get("name") or "").strip()
+            desc = str(tool.get("description") or "")
+            params = tool.get("input_schema")
+        if not name or name in seen:
             continue
-        function = {
-            "name": str(name),
-            "description": decl.get("description") or fn.get("description") or "",
-            "parameters": (decl.get("inputSchema") or decl.get("input_schema")
-                           or fn.get("parameters") or {"type": "object", "properties": {}}),
-        }
-        outputs = decl.get("outputSchema") or decl.get("output_schema")
-        if outputs:
-            function["outputs"] = outputs
-        declarations.append({"type": decl.get("type") or "function", "function": function})
-    return declarations
+        seen.add(name)
+        if not isinstance(params, dict):
+            params = {"type": "object"}
+        out.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": params,
+            },
+        })
+    return out
 
 
-def _declared_tool_names(tools: list) -> set:
-    names = set()
-    for entry in tools:
-        fn = entry.get("function") if isinstance(entry, dict) else None
-        if isinstance(fn, dict) and fn.get("name"):
-            names.add(str(fn["name"]))
-    return names
+def _normalize_tool_call(call: dict[str, Any]) -> dict[str, Any]:
+    fn = call.get("function") or {}
+    norm: dict[str, Any] = {
+        "id": str(call.get("id") or "").strip(),
+        "type": str(call.get("type") or "function"),
+        "function": {
+            "name": str(fn.get("name") or "").strip(),
+            "arguments": _call_arguments(fn.get("arguments")),
+        },
+    }
+    return norm
 
 
-def _tool_result_id(msg: dict):
-    """The tool_call_id a tool observation answers (SDK: tool_id / tool_call_id)."""
-    return msg.get("tool_call_id") or msg.get("tool_id") or msg.get("id")
+def normalize_messages(raw_messages: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Normalize model.Message entries to chat-template format without altering text."""
+    if not raw_messages:
+        return [], None
+    if not isinstance(raw_messages, list):
+        return None, REASON_LINE_SHAPE
+    out: list[dict[str, Any]] = []
+    for raw in raw_messages:
+        if not isinstance(raw, dict):
+            return None, REASON_LINE_SHAPE
+        role = raw.get("role")
+        if role not in VALID_SDK_ROLES:
+            return None, REASON_UNKNOWN_ROLE
+        if raw.get("content_parts"):
+            return None, REASON_MULTIMODAL
+        text = _message_text(raw.get("content"))
+        if text is None:
+            return None, REASON_MULTIMODAL
+
+        msg: dict[str, Any] = {"role": role, "content": text}
+        if role == "tool":
+            call_id = _tool_result_id(raw)
+            if call_id:
+                msg["tool_call_id"] = call_id
+            tool_name = str(raw.get("tool_name") or raw.get("name") or "").strip()
+            if tool_name:
+                msg["name"] = tool_name
+        elif role == "assistant":
+            calls = raw.get("tool_calls") or []
+            if calls:
+                if not isinstance(calls, list) or not all(isinstance(c, dict) for c in calls):
+                    return None, REASON_LINE_SHAPE
+                msg["tool_calls"] = [_normalize_tool_call(c) for c in calls]
+            if raw.get("reasoning_content"):
+                msg["reasoning_content"] = str(raw["reasoning_content"])
+        out.append(msg)
+    return out, None
 
 
-class TemplateEncoder:
-    """Encode the whole conversation with ONE template call and derive the loss mask."""
-
-    def __init__(self, tokenizer):
-        self.tokenizer = tokenizer
-
-    def encode(self, messages: list, tools: list) -> dict:
-        try:
-            out = self.tokenizer.apply_chat_template(
-                messages,
-                tools=tools or None,
-                tokenize=True,
-                return_assistant_tokens_mask=True,
-                return_dict=True,
-                add_generation_prompt=False,
-            )
-        except TypeError:
-            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED)
-        if not isinstance(out, dict):
-            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED)
-        input_ids = out.get("input_ids")
-        assistant_masks = out.get("assistant_tokens_mask")
-        if assistant_masks is None:
-            assistant_masks = out.get("assistant_masks")
-        if input_ids is None or assistant_masks is None:
-            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED)
-        input_ids = list(input_ids)
-        assistant_masks = list(assistant_masks)
-        if not input_ids or len(input_ids) != len(assistant_masks):
-            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED)
-
-        loss_mask = _target_loss_mask(messages, assistant_masks)
-        if not any(loss_mask):
-            raise _MaskUnsupported(REASON_TARGET_MASK_EMPTY)
-        labels = [iid if m == 1 else LOSS_IGNORE_INDEX for iid, m in zip(input_ids, loss_mask)]
-        return {
-            "input_ids": input_ids,
-            "attention_mask": [1] * len(input_ids),
-            "loss_mask": loss_mask,
-            "labels": labels,
-        }
-
-
-def _target_loss_mask(messages: list, assistant_masks: list) -> list:
-    """Mask only the trailing assistant span (the predicted action); 0 everywhere else.
-
-    The target assistant is the last assistant message, so the trailing contiguous
-    1-run of the template's assistant mask is its boundary. Locating it uses only
-    boundaries the template reported, never a separate re-encode.
-    """
-    loss_mask = [0] * len(assistant_masks)
-    if not any(m.get("role") == "assistant" for m in messages):
-        return loss_mask
-    idx = len(assistant_masks) - 1
-    while idx >= 0 and assistant_masks[idx] == 0:
-        idx -= 1
-    if idx < 0:  # template reported no assistant token at all
-        return loss_mask
-    end = idx + 1
-    start = idx
-    while start - 1 >= 0 and assistant_masks[start - 1] == 1:
-        start -= 1
-    for i in range(start, end):
-        loss_mask[i] = 1
-    return loss_mask
-
-
-def _validate_history(messages: list, declared_names: set):
-    """Return a reason string or None. Every history tool call must be paired."""
-    pending = []
-    seen_ids = set()
+def _validate_history(messages: list[dict[str, Any]], declared_names: set[str]) -> str | None:
+    pending: list[str] = []
+    seen_ids: set[str] = set()
     for msg in messages:
         role = msg.get("role")
         if role not in VALID_SDK_ROLES:
             return REASON_UNKNOWN_ROLE
-        if message_text(msg.get("content")) is None or msg.get("content_parts"):
-            return REASON_MULTIMODAL
         if role == "assistant":
             for call in msg.get("tool_calls") or []:
                 fn = call.get("function") or {}
-                if str(fn.get("name", "")) not in declared_names:
+                if str(fn.get("name") or "") not in declared_names:
                     return REASON_UNBOUND_CALL
-                call_id = call.get("id")
+                call_id = str(call.get("id") or "")
                 if not call_id:
                     return REASON_BROKEN_PAIRING
                 if call_id in seen_ids:
@@ -956,14 +760,13 @@ def _validate_history(messages: list, declared_names: set):
                 pending.append(call_id)
             continue
         if role == "tool":
-            call_id = _tool_result_id(msg)
+            call_id = str(msg.get("tool_call_id") or "")
             if not call_id:
                 return REASON_BROKEN_PAIRING
             if call_id not in pending:
                 return REASON_ORPHAN_RESULT
             pending.remove(call_id)
             continue
-        # system / user closes any outstanding call
         if pending:
             return REASON_BROKEN_PAIRING
     if pending:
@@ -971,23 +774,56 @@ def _validate_history(messages: list, declared_names: set):
     return None
 
 
-def _validate_target(message: dict, declared_names: set):
-    """Validate the assistant message to train on; return a reason string or None."""
-    if message.get("role") not in (None, "assistant"):
-        return REASON_BAD_CHOICE_ROLE
-    if message.get("content_parts"):
-        return REASON_MULTIMODAL
-    if message_text(message.get("content")) is None:
-        return REASON_MULTIMODAL
-    text = (message_text(message.get("content")) or "").strip()
-    calls = message.get("tool_calls") or []
+def _extract_target_message(response: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(response, dict):
+        return None, REASON_NO_CHOICE
+    if response.get("is_partial") is True:
+        return None, REASON_RESPONSE_PARTIAL
+    choices = response.get("choices") or []
+    if not isinstance(choices, list) or not choices:
+        return None, REASON_NO_CHOICE
+    chosen = next(
+        (c for c in choices if isinstance(c, dict) and c.get("index") == 0),
+        choices[0],
+    )
+    if not isinstance(chosen, dict):
+        return None, REASON_NO_CHOICE
+    finish_reason = chosen.get("finish_reason")
+    if finish_reason is not None and str(finish_reason).strip():
+        if str(finish_reason).strip() not in TERMINAL_FINISH_REASONS:
+            return None, REASON_NONTERMINAL_FINISH_REASON
+    raw_msg = chosen.get("message")
+    if not isinstance(raw_msg, dict):
+        return None, REASON_NO_CHOICE
+    role = raw_msg.get("role")
+    if role not in (None, "", "assistant"):
+        return None, REASON_BAD_CHOICE_ROLE
+    if raw_msg.get("content_parts"):
+        return None, REASON_MULTIMODAL
+    text = _message_text(raw_msg.get("content"))
+    if text is None:
+        return None, REASON_MULTIMODAL
+    msg: dict[str, Any] = {"role": "assistant", "content": text}
+    raw_calls = raw_msg.get("tool_calls") or []
+    if raw_calls:
+        if not isinstance(raw_calls, list) or not all(isinstance(c, dict) for c in raw_calls):
+            return None, REASON_LINE_SHAPE
+        msg["tool_calls"] = [_normalize_tool_call(c) for c in raw_calls]
+    if raw_msg.get("reasoning_content"):
+        msg["reasoning_content"] = str(raw_msg["reasoning_content"])
+    return msg, None
+
+
+def _validate_target(target: dict[str, Any], declared_names: set[str]) -> str | None:
+    text = (target.get("content") or "").strip()
+    calls = target.get("tool_calls") or []
     if not text and not calls:
         return REASON_EMPTY_TARGET
     for call in calls:
         fn = call.get("function") or {}
-        if str(fn.get("name", "")) not in declared_names:
+        if str(fn.get("name") or "") not in declared_names:
             return REASON_UNBOUND_CALL
-        if not call.get("id"):
+        if not str(call.get("id") or ""):
             return REASON_BROKEN_PAIRING
         args = _call_arguments(fn.get("arguments"))
         if args.strip():
@@ -1000,694 +836,584 @@ def _validate_target(message: dict, declared_names: set):
     return None
 
 
-def apply_content_policy(policy: str, text: str, rules) -> str:
-    """Redact text under the compiled rules. Never applied to ids/keys/schema."""
-    if policy != "redact" or not rules:
-        return text
-    for _name, pattern, replacement in rules:
-        text = pattern.sub(replacement, text)
-    return text
+def _target_loss_mask(messages: list[dict[str, Any]], assistant_masks: list[int]) -> list[int]:
+    """Keep loss_mask=1 only on the trailing assistant span (the predicted action)."""
+    loss_mask = [0] * len(assistant_masks)
+    if not any(m.get("role") == "assistant" for m in messages):
+        return loss_mask
+    idx = len(assistant_masks) - 1
+    while idx >= 0 and assistant_masks[idx] == 0:
+        idx -= 1
+    if idx < 0:
+        return loss_mask
+    end = idx + 1
+    start = idx
+    while start - 1 >= 0 and assistant_masks[start - 1] == 1:
+        start -= 1
+    for i in range(start, end):
+        loss_mask[i] = 1
+    return loss_mask
 
 
-def load_redact_rules(path: str) -> list:
-    """Compile local redaction rules from a JSON file: {"rules":[{"pattern","replacement"}]}."""
-    if not path:
-        return []
-    if not os.path.isfile(path):
-        raise StrictError("--redact-rules file not found: %s" % path)
-    with open(path, "r", encoding="utf-8") as f:
+class TemplateEncoder:
+    """Encode one full conversation in a single chat-template call and derive loss_mask."""
+
+    def __init__(self, tokenizer: Any) -> None:
+        self.tokenizer = tokenizer
+
+    def encode(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         try:
-            loaded = json.loads(f.read())
-        except json.JSONDecodeError as exc:
-            raise StrictError("--redact-rules is not valid JSON: %s" % exc)
-    specs = loaded.get("rules") if isinstance(loaded, dict) else loaded
-    compiled = []
-    for spec in specs or []:
-        if not isinstance(spec, dict) or not spec.get("pattern"):
-            continue
-        try:
-            rx = re.compile(spec["pattern"])
-        except re.error as exc:
-            raise StrictError("invalid redact pattern %r: %s" % (spec["pattern"], exc))
-        compiled.append((str(spec.get("name", "rule")), rx,
-                         str(spec.get("replacement", "[REDACTED]"))))
-    return compiled
+            out = self.tokenizer.apply_chat_template(
+                messages,
+                tools=tools or None,
+                tokenize=True,
+                return_assistant_tokens_mask=True,
+                return_dict=True,
+                add_generation_prompt=False,
+            )
+        except TypeError as exc:
+            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED) from exc
+        if not isinstance(out, dict):
+            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED)
+        input_ids = out.get("input_ids")
+        assistant_masks = out.get("assistant_tokens_mask")
+        if assistant_masks is None:
+            assistant_masks = out.get("assistant_masks")
+        if input_ids is None or assistant_masks is None:
+            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED)
+        input_ids = list(input_ids)
+        assistant_masks = list(assistant_masks)
+        if not input_ids or len(input_ids) != len(assistant_masks):
+            raise _MaskUnsupported(REASON_MASK_UNSUPPORTED)
+        loss_mask = _target_loss_mask(messages, assistant_masks)
+        if not any(loss_mask):
+            raise _MaskUnsupported(REASON_TARGET_MASK_EMPTY)
+        labels = [iid if m == 1 else LOSS_IGNORE_INDEX for iid, m in zip(input_ids, loss_mask)]
+        return {
+            "input_ids": input_ids,
+            "attention_mask": [1] * len(input_ids),
+            "loss_mask": loss_mask,
+            "labels": labels,
+        }
 
 
-def _redact_message(message: dict, rules, stats) -> bool:
-    """Redact content/args of a normalised message in place; False if JSON breaks."""
-    ok = True
-    if isinstance(message.get("content"), str):
-        new = apply_content_policy("redact", message["content"], rules)
-        if new != message["content"]:
-            message["content"] = new
-            stats["redacted_fields"] += 1
-    for call in message.get("tool_calls") or []:
-        fn = call.get("function")
-        if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
-            continue
-        raw = fn["arguments"]
-        new = apply_content_policy("redact", raw, rules)
-        if raw.strip():
-            try:
-                json.loads(new)
-            except json.JSONDecodeError:
-                ok = False
-                stats["broken_json"] += 1
-        if new != raw:
-            fn["arguments"] = new
-            stats["redacted_fields"] += 1
-    return ok
+def _observation_summary(obs: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "event_id": str(obs.get("event_id") or ""),
+        "seq": int(obs.get("seq") or 0),
+        "type": str(obs.get("type") or ""),
+        "tool_order": int(obs.get("tool_order") or 0),
+        "call_id": str(obs.get("call_id") or ""),
+        "tool_name": str(obs.get("tool_name") or ""),
+        "payload_sha256": str(obs.get("payload_sha256") or ""),
+    }
 
 
-def _redact_feedback(feedback: list, rules, stats) -> list:
-    out = []
-    for item in feedback:
-        if isinstance(item, dict):
-            copy = dict(item)
-            for key in ("note", "comment", "text", "value", "rationale"):
-                if isinstance(copy.get(key), str):
-                    new = apply_content_policy("redact", copy[key], rules)
-                    if new != copy[key]:
-                        copy[key] = new
-                        stats["redacted_fields"] += 1
-            out.append(copy)
-        else:
-            out.append(item)
-    return out
+def _has_error(attempt: dict[str, Any]) -> tuple[bool, str]:
+    err = str(attempt.get("error") or "").strip()
+    if err:
+        return True, err
+    resp = attempt.get("response")
+    if isinstance(resp, dict) and resp.get("error"):
+        return True, str(resp["error"])
+    return False, ""
 
 
-def strict_messages(request: dict, target: dict) -> list:
-    """Whole conversation for apply_chat_template: history + the target turn."""
-    messages = []
-    for msg in request.get("messages") or []:
-        if not isinstance(msg, dict):
-            continue
-        norm = {"role": msg.get("role"), "content": message_text(msg.get("content")) or ""}
-        if msg.get("tool_calls"):
-            norm["tool_calls"] = msg["tool_calls"]
-        call_id = _tool_result_id(msg)
-        if msg.get("role") == "tool" and call_id:
-            norm["tool_call_id"] = call_id
-        messages.append(norm)
-    tgt = {"role": "assistant", "content": message_text(target.get("content")) or ""}
-    if target.get("tool_calls"):
-        tgt["tool_calls"] = target["tool_calls"]
-    messages.append(tgt)
-    return messages
-
-
-def _feedback_of(record: dict) -> list:
-    feedback = record.get("feedback")
-    if feedback is None:
-        return [{"verdict": "unrated", "call_id": record.get("call_id")}]
-    if isinstance(feedback, dict):
-        return [feedback]
-    if isinstance(feedback, list):
-        kept = [f for f in feedback if isinstance(f, dict)]
-        return kept or [{"verdict": "unrated"}]
-    return [{"verdict": "unrated"}]
-
-
-def _unrated_feedback(call_id):
-    """An explicit "no judgement was recorded", never a silent 0 reward."""
-    return [{"verdict": "unrated", "call_id": call_id}]
-
-
-def resolve_feedback(record: dict, entry):
-    """(feedback list, source) for one call: the fact index is authoritative.
-
-    A v2 capture record carries no feedback at all — feedback is a committed event the
-    export joins to this call. When the record itself carries a ``feedback`` field it is
-    used only for a call with no fact entry (a hand-made or older stream), and the
-    source says so, because that is provenance a consumer must be able to tell apart.
-    """
-    call_id = record.get("call_id")
-    if entry is not None:
-        if entry.get("feedback"):
-            return list(entry["feedback"]), FEEDBACK_SOURCE_FACT_INDEX
-        if entry.get("ambiguous"):
-            return _unrated_feedback(call_id), FEEDBACK_SOURCE_AMBIGUOUS
-        return _unrated_feedback(call_id), FEEDBACK_SOURCE_FACT_INDEX
-    if record.get("feedback") is not None:
-        return _feedback_of(record), FEEDBACK_SOURCE_RECORD
-    return _unrated_feedback(call_id), FEEDBACK_SOURCE_UNRATED
-
-
-def _split_of(group_key: str, train_ratio: float, split_seed: int) -> str:
-    """Deterministic group-level split: every member of a group lands on one side."""
-    ratio = max(0.0, min(1.0, float(train_ratio)))
-    if ratio <= 0.0:
-        return "test"
-    if ratio >= 1.0:
-        return "train"
-    digest = hashlib.sha256(("%d\x1f%s" % (split_seed, group_key)).encode("utf-8")).hexdigest()
-    bucket = int(digest[:8], 16) / float(0xFFFFFFFF)
-    return "train" if bucket < ratio else "test"
-
-
-def tokenizer_template_hash(tokenizer) -> str:
+def _tokenizer_meta(tokenizer: Any) -> tuple[str, str]:
     template = getattr(tokenizer, "chat_template", None)
     if template is None:
-        return "unknown"
-    if isinstance(template, (dict, list)):
-        template = json.dumps(template, sort_keys=True, ensure_ascii=False)
-    return _sha256_text(str(template))
-
-
-def tokenizer_version_of(tokenizer) -> str:
+        template_hash = "unknown"
+    elif isinstance(template, (dict, list)):
+        template_hash = _sha256_text(json.dumps(template, sort_keys=True, ensure_ascii=False))
+    else:
+        template_hash = _sha256_text(str(template))
     explicit = getattr(tokenizer, "version", None)
-    if explicit:
-        return str(explicit)
-    return "injected:" + type(tokenizer).__name__
+    version = str(explicit) if explicit else f"injected:{type(tokenizer).__name__}"
+    return version, template_hash
 
 
-def detect_local_tokenizer_capability(tokenizer) -> dict:
-    """Probe an injected tokenizer for the abilities strict conversion depends on.
+def convert_records(
+    lines: list[dict[str, Any]],
+    *,
+    mode: str = "sft",
+    tokenizer: Any = None,
+    train_ratio: float = 0.9,
+    split_seed: int = 0,
+    require_tools: bool = False,
+    load_rejections: list[dict[str, Any]] | None = None,
+    load_stats: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Correlate, clean, group, split, and convert tagent.record.v1 stream lines."""
+    if mode not in ("sft", "rl"):
+        raise ConversionError(f"unsupported mode {mode!r}; expected 'sft' or 'rl'")
+    if train_ratio < 0.0 or train_ratio > 1.0:
+        raise ConversionError(f"train_ratio must be within [0.0, 1.0], got {train_ratio}")
 
-    Inspects only the in-memory object: nothing is downloaded and no remote code
-    runs. Used by the acceptance path to record the local tokenizer's real
-    tool / assistant-mask support.
-    """
-    capability = {
-        "available": tokenizer is not None,
-        "apply_chat_template": bool(tokenizer is not None
-                                    and callable(getattr(tokenizer, "apply_chat_template", None))),
-        "tools": False,
-        "assistant_tokens_mask": False,
-        "eos_token_id": getattr(tokenizer, "eos_token_id", None) if tokenizer else None,
+    correlated = correlate_stream(lines)
+    decisions: dict[str, dict[str, Any]] = correlated["decisions"]
+    observations_by_decision: dict[str, list[dict[str, Any]]] = correlated[
+        "observations_by_decision"
+    ]
+
+    rejections: list[dict[str, Any]] = list(load_rejections or [])
+    stats: dict[str, Any] = dict(load_stats or {})
+    stats.update({
+        "episodes_seen": len(correlated["episodes"]),
+        "decisions_seen": len(decisions),
+        "duplicate_decisions": correlated["duplicate_decisions"],
+        "attempts_seen": len(correlated["attempts"]),
+        "observations_seen": sum(len(v) for v in observations_by_decision.values()),
+        "accepted": 0,
+        "rejected_attempts": 0,
+        "orphan_observations": 0,
+        "rejected_by_reason": {},
+    })
+
+    seen_attempt_ids: set[str] = set()
+    attempted_decision_ids: set[str] = set()
+    enriched: list[dict[str, Any]] = []
+
+    for att in correlated["attempts"]:
+        source = att.get("_source", "")
+        lineno = att.get("_line")
+        att_id = str(att.get("attempt_id") or "").strip()
+        dec_id = str(att.get("decision_id") or "").strip()
+        ep_id_raw = str(att.get("episode_id") or "").strip()
+
+        if not att_id:
+            rejections.append(_make_rejection(
+                REASON_MISSING_ATTEMPT_ID, source=source, line=lineno,
+                decision_id=dec_id, episode_id=ep_id_raw,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+        if not dec_id:
+            rejections.append(_make_rejection(
+                REASON_MISSING_DECISION_ID, source=source, line=lineno,
+                attempt_id=att_id, episode_id=ep_id_raw,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+        if att_id in seen_attempt_ids:
+            rejections.append(_make_rejection(
+                REASON_DUPLICATE_ATTEMPT_ID, source=source, line=lineno,
+                attempt_id=att_id, decision_id=dec_id, episode_id=ep_id_raw,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+        seen_attempt_ids.add(att_id)
+        attempted_decision_ids.add(dec_id)
+
+        dec = decisions.get(dec_id) or {}
+        ep_id = ep_id_raw or str(dec.get("episode_id") or "").strip()
+        sess_id = str(att.get("session_id") or dec.get("session_id") or "").strip()
+
+        has_err, err_detail = _has_error(att)
+        if has_err:
+            rejections.append(_make_rejection(
+                REASON_ATTEMPT_ERROR, source=source, line=lineno,
+                attempt_id=att_id, decision_id=dec_id, episode_id=ep_id, detail=err_detail,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+
+        terminal = normalize_terminal(att.get("terminal"))
+        if terminal != TERMINAL_COMPLETED:
+            rejections.append(_make_rejection(
+                REASON_ATTEMPT_NOT_COMPLETED, source=source, line=lineno,
+                attempt_id=att_id, decision_id=dec_id, episode_id=ep_id,
+                detail=f"terminal={att.get('terminal')!r}",
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+
+        raw_messages = att.get("messages") if att.get("messages") else dec.get("messages")
+        if not raw_messages:
+            rejections.append(_make_rejection(
+                REASON_MISSING_MESSAGES, source=source, line=lineno,
+                attempt_id=att_id, decision_id=dec_id, episode_id=ep_id,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+
+        history, msg_err = normalize_messages(raw_messages)
+        if msg_err is not None or history is None:
+            rejections.append(_make_rejection(
+                msg_err or REASON_LINE_SHAPE, source=source, line=lineno,
+                attempt_id=att_id, decision_id=dec_id, episode_id=ep_id,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+
+        raw_tools = att.get("tools") if att.get("tools") else dec.get("tools")
+        tools = normalize_tools(raw_tools)
+        if require_tools and not tools:
+            rejections.append(_make_rejection(
+                REASON_MISSING_TOOLS, source=source, line=lineno,
+                attempt_id=att_id, decision_id=dec_id, episode_id=ep_id,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+        declared_names = {t["function"]["name"] for t in tools}
+
+        hist_err = _validate_history(history, declared_names)
+        if hist_err is not None:
+            rejections.append(_make_rejection(
+                hist_err, source=source, line=lineno,
+                attempt_id=att_id, decision_id=dec_id, episode_id=ep_id,
+            ))
+            stats["rejected_attempts"] += 1
+            continue
+
+        target: dict[str, Any] | None = None
+        if mode == "sft":
+            target, target_err = _extract_target_message(att.get("response"))
+            if target_err is not None or target is None:
+                rejections.append(_make_rejection(
+                    target_err or REASON_NO_CHOICE, source=source, line=lineno,
+                    attempt_id=att_id, decision_id=dec_id, episode_id=ep_id,
+                ))
+                stats["rejected_attempts"] += 1
+                continue
+            val_err = _validate_target(target, declared_names)
+            if val_err is not None:
+                rejections.append(_make_rejection(
+                    val_err, source=source, line=lineno,
+                    attempt_id=att_id, decision_id=dec_id, episode_id=ep_id,
+                ))
+                stats["rejected_attempts"] += 1
+                continue
+
+        model_view = dec.get("model_view") if isinstance(dec.get("model_view"), dict) else {}
+        resp = att.get("response") if isinstance(att.get("response"), dict) else {}
+        input_events = _ordered_unique_strings(
+            att.get("input_events") if att.get("input_events") else dec.get("input_events")
+        )
+        enriched.append({
+            "source": source,
+            "line": lineno,
+            "attempt_id": att_id,
+            "decision_id": dec_id,
+            "invocation_id": str(att.get("invocation_id") or dec.get("invocation_id") or ""),
+            "episode_id": ep_id,
+            "agent_id": str(att.get("agent_id") or dec.get("agent_id") or ""),
+            "session_id": sess_id,
+            "input_events": input_events,
+            "model": str(att.get("model") or dec.get("model") or model_view.get("model") or ""),
+            "model_version": str(
+                att.get("model_version")
+                or dec.get("model_version")
+                or model_view.get("model_version")
+                or resp.get("model")
+                or ""
+            ),
+            "prompt_version": str(
+                att.get("prompt_version")
+                or dec.get("prompt_version")
+                or model_view.get("prompt_version")
+                or ""
+            ),
+            "sampling": att.get("sampling") if att.get("sampling") is not None else dec.get("sampling"),
+            "logprobs": str(att.get("logprobs") or "unknown"),
+            "logprobs_source": str(att.get("logprobs_source") or ""),
+            "usage": att.get("usage") if isinstance(att.get("usage"), dict) else {},
+            "latency_ms": int(att.get("latency_ms") or 0),
+            "terminal": terminal,
+            "history": history,
+            "target": target,
+            "tools": tools,
+            "observations": [
+                _observation_summary(o) for o in observations_by_decision.get(dec_id, [])
+            ],
+        })
+
+    stats["orphan_observations"] = sum(
+        len(obs_list)
+        for dec_id, obs_list in observations_by_decision.items()
+        if dec_id not in attempted_decision_ids
+    )
+
+    node_to_group, node_to_root = build_episode_groups(correlated, enriched)
+    encoder = TemplateEncoder(tokenizer) if (mode == "sft" and tokenizer is not None) else None
+    tok_version, tok_hash = _tokenizer_meta(tokenizer) if encoder is not None else ("", "")
+
+    samples: list[dict[str, Any]] = []
+    groups_map: dict[str, set[str]] = {}
+    for item in enriched:
+        primary = _attempt_primary_node(
+            item["episode_id"], item["session_id"], item["decision_id"], item["attempt_id"]
+        )
+        group_id = node_to_group[primary]
+        root_id = node_to_root[primary]
+        split = assign_split(group_id, train_ratio, split_seed)
+
+        common: dict[str, Any] = {
+            "schema": SCHEMA_CURRENT,
+            "attempt_id": item["attempt_id"],
+            "decision_id": item["decision_id"],
+            "invocation_id": item["invocation_id"],
+            "episode_id": item["episode_id"],
+            "root_id": root_id,
+            "group_id": group_id,
+            "split": split,
+            "agent_id": item["agent_id"],
+            "session_id": item["session_id"],
+            "input_events": item["input_events"],
+            "model": item["model"],
+            "model_version": item["model_version"],
+            "prompt_version": item["prompt_version"],
+            "tools": item["tools"],
+            "sampling": item["sampling"],
+            "terminal": item["terminal"],
+            "logprobs": item["logprobs"],
+            "logprobs_source": item["logprobs_source"],
+            "usage": item["usage"],
+            "latency_ms": item["latency_ms"],
+            "observation_count": len(item["observations"]),
+            "observations": item["observations"],
+        }
+
+        if mode == "sft":
+            full_messages = item["history"] + [item["target"]]
+            common["messages"] = full_messages
+            if encoder is not None:
+                try:
+                    encoded = encoder.encode(full_messages, item["tools"])
+                except _MaskUnsupported as exc:
+                    rejections.append(_make_rejection(
+                        exc.reason, source=item["source"], line=item["line"],
+                        attempt_id=item["attempt_id"], decision_id=item["decision_id"],
+                        episode_id=item["episode_id"],
+                    ))
+                    stats["rejected_attempts"] += 1
+                    continue
+                common["encoding"] = "tokenized"
+                common["tokenizer_version"] = tok_version
+                common["template_hash"] = tok_hash
+                common.update(encoded)
+            else:
+                common["encoding"] = "messages_only"
+        else:
+            common["messages"] = item["history"]
+
+        samples.append(common)
+        stats["accepted"] += 1
+        member_label = (
+            item["episode_id"]
+            or (f"session:{item['session_id']}" if item["session_id"] else item["attempt_id"])
+        )
+        groups_map.setdefault(group_id, set()).add(member_label)
+
+    by_reason: dict[str, int] = {}
+    for rej in rejections:
+        reason = rej["reason"]
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+    stats["rejected_by_reason"] = dict(sorted(by_reason.items()))
+
+    return {
+        "samples": samples,
+        "rejections": rejections,
+        "groups": {gid: sorted(members) for gid, members in sorted(groups_map.items())},
+        "stats": stats,
     }
-    if not capability["apply_chat_template"]:
-        return capability
-    probe_tools = [{"type": "function", "function": {"name": "areal_nonce_probe",
-                                                    "description": "d",
-                                                    "parameters": {"type": "object"}}}]
-    try:
-        out = tokenizer.apply_chat_template([{"role": "user", "content": "ping"}],
-                                            tools=probe_tools, tokenize=False)
-        capability["tools"] = "areal_nonce_probe" in str(out)
-    except Exception:
-        capability["tools"] = False
-    try:
-        out = tokenizer.apply_chat_template(
-            [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}],
-            tools=None, tokenize=True, return_assistant_tokens_mask=True,
-            return_dict=True, add_generation_prompt=False)
-        mask = None
-        if isinstance(out, dict):
-            mask = out.get("assistant_tokens_mask")
-            if mask is None:
-                mask = out.get("assistant_masks")
-        capability["assistant_tokens_mask"] = bool(mask) and 1 in list(mask)
-    except Exception:
-        capability["assistant_tokens_mask"] = False
-    return capability
 
 
-def build_tokenizer(tokenizer_id: str):
-    """Load a local tool-aware tokenizer. Never downloads, never runs remote code."""
-    if not tokenizer_id:
-        raise StrictError("--strict requires --tokenizer <local-path> for a template encoding")
-    try:
-        from transformers import AutoTokenizer
-    except ImportError:
-        raise StrictError(
-            "strict conversion needs transformers.AutoTokenizer, which is not installed in this "
-            "interpreter; run it under a prepared training environment (no network download here)")
-    try:
-        return AutoTokenizer.from_pretrained(
-            tokenizer_id, local_files_only=True, trust_remote_code=False)
-    except TypeError:
-        return AutoTokenizer.from_pretrained(tokenizer_id)
-
-
-def build_dataset(samples: list):
-    """Create a HuggingFace Dataset, or fail loudly. Never silently degrades to JSONL."""
-    try:
-        from datasets import Dataset
-    except ImportError as exc:
-        raise StrictError("--format hf needs the datasets package (not installed): %s" % exc)
-    return Dataset.from_list(samples)
-
-
-def split_samples(samples: list) -> dict:
-    out = {"train": [], "test": []}
+def split_samples(samples: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {"train": [], "val": []}
     for sample in samples:
         out.setdefault(sample.get("split", "train"), []).append(sample)
     return out
 
 
+def build_tokenizer(tokenizer_id: str) -> Any:
+    """Load a local tokenizer without network downloads or remote code execution."""
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        raise ConversionError(
+            "tokenized SFT requires transformers.AutoTokenizer; omit --tokenizer for messages-only output"
+        ) from exc
+    try:
+        return AutoTokenizer.from_pretrained(
+            tokenizer_id, local_files_only=True, trust_remote_code=False
+        )
+    except TypeError:
+        return AutoTokenizer.from_pretrained(tokenizer_id)
+
+
+def build_hf_dataset(samples: list[dict[str, Any]]) -> Any:
+    try:
+        from datasets import Dataset
+    except ImportError as exc:
+        raise ConversionError(f"--format hf requires the datasets package: {exc}") from exc
+    return Dataset.from_list(samples)
+
+
 def check_output_dir(output_path: str) -> None:
-    """Refuse to write into a non-empty directory (never overwrite an existing dataset)."""
     path = Path(output_path)
     if not path.exists():
         return
     if not path.is_dir():
-        raise StrictError("output path is a file, refusing to overwrite: %s" % output_path)
-    entries = sorted(os.listdir(path))
-    if entries:
-        raise StrictError("output directory is not empty, refusing to overwrite: %s (%d entries)"
-                          % (output_path, len(entries)))
+        raise ConversionError(f"output path is a file, refusing to overwrite: {output_path}")
+    if any(path.iterdir()):
+        raise ConversionError(f"output directory is not empty, refusing to overwrite: {output_path}")
 
 
-def convert_strict(records: list, fact_index: dict, manifest: dict, tokenizer, options: dict,
-                   load_rejections: list = None) -> dict:
-    """Run the strict v2 SFT conversion over BOTH streams.
-
-    ``records`` is the capture stream and the PRIMARY record source: it is the only thing
-    that can become a training sample. ``fact_index`` is the association layer built by
-    :func:`build_fact_index` from the authorised fact export — it may only ADD an event
-    key, bound feedback and a partition cross-check to a record, never stand in for one
-    (a fact row has no SDK request/response, so feeding it as the record source produced
-    nothing but ``not_v2_schema`` rejections). ``load_rejections`` seeds the ledger with
-    lines the loader already ruled out of the primary stream, so every input line is
-    accounted for. Returns {"samples","rejections","groups","stats"}.
-    """
-    options = dict(options or {})
-    policy = options.get("content_policy") or "synthetic"
-    if policy not in CONTENT_POLICIES:
-        raise StrictError("unknown --content-policy: %s" % policy)
-    rules = load_redact_rules(options.get("redact_rules_path")) if policy == "redact" else []
-    if policy == "redact" and not rules:
-        raise StrictError("%s: --content-policy redact needs local rules (--redact-rules)"
-                          % REASON_REDACT_NO_RULES)
-    tools_required = bool(options.get("tools_required", True))
-    fact_index = fact_index or {}
-
-    encoder = TemplateEncoder(tokenizer)
-    template_hash = tokenizer_template_hash(tokenizer)
-    tokenizer_version = tokenizer_version_of(tokenizer)
-
-    samples = []
-    rejections = []
-    stats = {"seen": 0, "accepted": 0, "rejected": 0, "redacted_fields": 0, "broken_json": 0,
-             "quality": {flag: 0 for flag in QUALITY_FLAGS},
-             "fact_index_unmatched": 0}
-    group_index = {}
-
-    for seeded in load_rejections or []:
-        rejections.append({"source": seeded.get("source", "<memory>"),
-                           "call_id": seeded.get("call_id"),
-                           "reason": seeded.get("reason")})
-        stats["seen"] += 1
-
-    def reject(source, call_id, reason):
-        rejections.append({"source": source, "call_id": call_id, "reason": reason})
-
-    prepared = []
-    call_by_key = {}
-    matched_calls = set()
-    for record in records:
-        stats["seen"] += 1
-        source = record.get("_source", "<memory>")
-        if record.get("_parse_error"):
-            reject(source, None, record["_parse_error"])
-            continue
-        keep, reason = classify_capture_row(record)
-        if not keep:
-            reject(source, record.get("call_id"), reason)
-            continue
-        call_id = record.get("call_id")
-        if not call_id:
-            reject(source, None, REASON_MISSING_CALL_ID)
-            continue
-        status, detail = _manifest_run_status(manifest, record.get("run_id"))
-        if status != "sealed":
-            reject(source, call_id, "%s:%s" % (REASON_UNSEALED, detail))
-            continue
-        if record.get("binding_status") == "ambiguous":
-            reject(source, call_id, REASON_AMBIGUOUS_ATTRIBUTION)
-            continue
-        request = get_request(record)
-        response = get_response(record)
-        tools = extract_tools(request)
-        if tools_required and not tools:
-            reject(source, call_id, REASON_MISSING_TOOLS)
-            continue
-        if _record_incomplete(record):
-            reject(source, call_id, REASON_NONTERMINAL)
-            continue
-        finish = _record_finish_reason(record)
-        if not finish or str(finish) not in TERMINAL_FINISH_REASONS:
-            reject(source, call_id, REASON_NONTERMINAL)
-            continue
-        choices = response.get("choices") or []
-        if not choices:
-            reject(source, call_id, REASON_NO_CHOICE)
-            continue
-        target = choices[0].get("message") or {}
-        declared_names = _declared_tool_names(tools)
-        reason = _validate_target(target, declared_names)
-        if reason:
-            reject(source, call_id, reason)
-            continue
-        reason = _validate_history(request.get("messages") or [], declared_names)
-        if reason:
-            reject(source, call_id, reason)
-            continue
-        owner = get_owner(record)
-        namespace = owner.get("capture_namespace") or owner.get("partition_id")
-        root_session = owner.get("root_session_id") or owner.get("session_id")
-        if not namespace or not root_session:
-            reject(source, call_id, REASON_MISSING_PROVENANCE)
-            continue
-
-        # --- association layer (stream 2): additive only -----------------------
-        entry = fact_index.get(str(call_id))
-        matched_calls.add(str(call_id))
-        quality = {flag: False for flag in QUALITY_FLAGS}
-        event_keys = list(entry["event_keys"]) if entry else []
-        if not event_keys:
-            quality[QUALITY_EVENT_KEY_MISSING] = True
-        if entry is None:
-            quality[QUALITY_FACT_UNMATCHED] = True
-        elif entry.get("ambiguous"):
-            quality[QUALITY_FEEDBACK_AMBIGUOUS] = True
-        owner_partition = _normalise_partition(owner.get("partition_id"))
-        if owner_partition is None:
-            owner_partition = _normalise_partition(namespace)
-        if entry and owner_partition is not None:
-            if any(part != owner_partition for part in entry["partitions"]):
-                reject(source, call_id, REASON_OWNER_PARTITION_CONFLICT)
-                continue
-
-        # The record's own response identity: two records claiming one call_id while
-        # pointing at different responses is contradictory attribution.
-        record_identity = record.get("event_key") or record.get("response_id")
-        key = "%s\x1f%s" % (record.get("run_id"), call_id)
-        if key in call_by_key:
-            other = prepared[call_by_key[key]]
-            if other is None:
-                # the slot was poisoned by an earlier ambiguity: every later
-                # claim on the same key joins the rejection ledger instead of
-                # vanishing between the accepted and rejected accounts.
-                reject(source, call_id, REASON_DUPLICATE_CALL_ID)
-                continue
-            if other["identity"] != record_identity:
-                # same (run_id, call_id) pointing at different events: the
-                # attribution is ambiguous, so refuse BOTH instead of guessing.
-                reject(other["source"], call_id, REASON_DUPLICATE_CALL_ID)
-                reject(source, call_id, REASON_DUPLICATE_CALL_ID)
-                prepared[call_by_key[key]] = None
-                continue
-            # an identical re-export of the same fact is deduplicated, not rejected.
-            continue
-        call_by_key[key] = len(prepared)
-        feedback, feedback_source = resolve_feedback(record, entry)
-        prepared.append({
-            "record": record, "source": source, "call_id": call_id, "request": request,
-            "target": target, "tools": tools, "namespace": namespace,
-            "root_session": root_session, "identity": record_identity,
-            "event_keys": event_keys, "feedback": feedback,
-            "feedback_source": feedback_source, "quality": quality,
-        })
-    prepared = [item for item in prepared if item is not None]
-
-    for item in prepared:
-        record = item["record"]
-        source = item["source"]
-        call_id = item["call_id"]
-        messages = strict_messages(item["request"], item["target"])
-        feedback = item["feedback"]
-        digest_before = _sha256_text(json.dumps(messages, sort_keys=True, ensure_ascii=False))
-        if policy == "redact":
-            ok = True
-            for msg in messages:
-                ok = _redact_message(msg, rules, stats) and ok
-            dict_fb = [f for f in feedback if isinstance(f, dict)]
-            other_fb = [f for f in feedback if not isinstance(f, dict)]
-            feedback = _redact_feedback(dict_fb, rules, stats) + other_fb
-            if not ok:
-                reject(source, call_id, REASON_REDACT_BREAKS_JSON)
-                continue
-        try:
-            encoded = encoder.encode(messages, item["tools"])
-        except _MaskUnsupported as exc:
-            reject(source, call_id, exc.reason)
-            continue
-
-        group_key = "%s\x1f%s" % (item["namespace"], item["root_session"])
-        group_index.setdefault(group_key, len(group_index))
-        sample = dict(encoded)
-        sample.update({
-            "sample_id": "%s:%s" % (record.get("run_id"), call_id),
-            "schema_version": SCHEMA_VERSION_V2,
-            "run_id": record.get("run_id"),
-            "source_call_ids": [call_id],
-            "source_event_keys": item["event_keys"],
-            "capture_namespace": item["namespace"],
-            "root_session_id": item["root_session"],
-            "feedback": feedback,
-            "feedback_source": item["feedback_source"],
-            "quality": dict(item["quality"]),
-            "request_digest": record.get("request_digest"),
-            "tools_digest": _sha256_text(json.dumps(item["tools"], sort_keys=True)),
-            "messages": messages,
-            "split": _split_of(group_key, options.get("train_ratio", 0.9),
-                               int(options.get("split_seed", 0) or 0)),
-            "manifest_sha256": manifest["manifest_sha256"],
-            "template_hash": template_hash,
-            "tokenizer_version": tokenizer_version,
-            "content_policy": policy,
-            "content_policy_version": "v1",
-            "content_digest_before": digest_before,
-            "content_digest_after": _sha256_text(
-                json.dumps(messages, sort_keys=True, ensure_ascii=False)),
-        })
-        for flag, flagged in item["quality"].items():
-            if flagged:
-                stats["quality"][flag] += 1
-        samples.append(sample)
-        stats["accepted"] += 1
-
-    stats["rejected"] = len(rejections)
-    stats["fact_index_unmatched"] = len([call for call in fact_index if call not in matched_calls])
-    return {"samples": samples, "rejections": rejections, "groups": dict(group_index),
-            "stats": stats}
-
-
-def _strip_internal(sample: dict) -> dict:
-    return {k: v for k, v in sample.items() if not k.startswith("_")}
-
-
-def write_jsonl(samples: list, output_path: str) -> None:
+def write_outputs(
+    result: dict[str, Any],
+    output_path: str,
+    *,
+    mode: str,
+    fmt: str,
+    options: dict[str, Any],
+) -> dict[str, Any]:
     path = Path(output_path)
     path.mkdir(parents=True, exist_ok=True)
-    for split, items in split_samples(samples).items():
-        with open(path / ("sft_%s.jsonl" % split), "w", encoding="utf-8") as f:
-            for sample in items:
-                f.write(json.dumps(_strip_internal(sample), ensure_ascii=False) + "\n")
+    splits = split_samples(result["samples"])
 
+    if fmt == "jsonl":
+        for split_name, items in splits.items():
+            target = path / f"{mode}_{split_name}.jsonl"
+            with open(target, "w", encoding="utf-8") as fh:
+                for sample in items:
+                    fh.write(json.dumps(sample, ensure_ascii=False) + "\n")
+    elif fmt == "hf":
+        parts = {k: build_hf_dataset(v) for k, v in splits.items() if v}
+        if len(parts) == 1:
+            next(iter(parts.values())).save_to_disk(str(path))
+        elif len(parts) > 1:
+            try:
+                from datasets import DatasetDict
+                DatasetDict(parts).save_to_disk(str(path))
+            except ImportError:
+                for split_name, ds in parts.items():
+                    ds.save_to_disk(str(path / split_name))
+    else:
+        raise ConversionError(f"unsupported output format {fmt!r}")
 
-def write_hf(samples: list, output_path: str) -> None:
-    path = Path(output_path)
-    path.mkdir(parents=True, exist_ok=True)
-    parts = {split: build_dataset([_strip_internal(s) for s in items])
-             for split, items in split_samples(samples).items() if items}
-    if len(parts) == 1:
-        # A one-sided split (e.g. train_ratio=1.0) writes a FLAT single Dataset;
-        # the DatasetDict layout below is only for genuinely two-sided outputs.
-        for dataset in parts.values():
-            dataset.save_to_disk(str(path))
-        return
-    try:
-        from datasets import DatasetDict
-        DatasetDict(parts).save_to_disk(str(path))
-    except ImportError:
-        for split, dataset in parts.items():
-            dataset.save_to_disk(str(path / split))
+    with open(path / "rejected.jsonl", "w", encoding="utf-8") as fh:
+        for rej in result["rejections"]:
+            fh.write(json.dumps(rej, ensure_ascii=False) + "\n")
 
-
-def write_rejections(rejections: list, output_path: str) -> None:
-    path = Path(output_path)
-    path.mkdir(parents=True, exist_ok=True)
-    with open(path / "rejected.jsonl", "w", encoding="utf-8") as f:
-        for rejection in rejections:
-            f.write(json.dumps(rejection, ensure_ascii=False) + "\n")
-
-
-def write_conversion_manifest(result: dict, output_path: str, manifest: dict, options: dict,
-                              fact_index: dict = None) -> dict:
-    path = Path(output_path)
-    path.mkdir(parents=True, exist_ok=True)
-    samples = result["samples"]
-    groups = {}
-    for sample in samples:
-        groups.setdefault(sample["root_session_id"], set()).add(sample["capture_namespace"])
-    doc = {
-        "schema_version": SCHEMA_VERSION_V2,
-        "conversion": "strict",
-        "streams": {"record_source": "capture (--input)", "association_index": "facts (--events)"},
-        "capture_manifest_sha256": manifest["manifest_sha256"],
+    summary = {
+        "schema": SCHEMA_CURRENT,
+        "mode": mode,
+        "format": fmt,
         "tokenizer_id": options.get("tokenizer_id"),
-        "tokenizer_version": samples[0]["tokenizer_version"] if samples else "unknown",
-        "template_hash": samples[0]["template_hash"] if samples else "unknown",
-        "content_policy": options.get("content_policy"),
-        "content_policy_version": "v1",
         "train_ratio": options.get("train_ratio"),
         "split_seed": options.get("split_seed"),
-        "tools_required": bool(options.get("tools_required", True)),
+        "require_tools": bool(options.get("require_tools", False)),
+        "fail_on_corrupt": bool(options.get("fail_on_corrupt", False)),
         "stats": result["stats"],
-        "split_counts": {k: len(v) for k, v in split_samples(samples).items()},
-        "groups": {root: sorted(str(ns) for ns in names) for root, names in groups.items()},
+        "split_counts": {k: len(v) for k, v in splits.items()},
+        "groups": result["groups"],
         "rejections": len(result["rejections"]),
     }
-    if fact_index is not None:
-        doc["fact_index"] = dict(fact_index)
-    with open(path / "conversion_manifest.json", "w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False, sort_keys=True, indent=2)
-        f.write("\n")
-    return doc
+    with open(path / "conversion_manifest.json", "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, ensure_ascii=False, sort_keys=True, indent=2)
+        fh.write("\n")
+    return summary
 
 
-def run_strict(args, tokenizer=None) -> int:
-    """Execute strict conversion over both streams; return the process exit code.
-
-    ``tokenizer`` is injectable so the logic is testable without transformers; the real
-    acceptance path passes a local tool-aware tokenizer.
-    """
-    if not getattr(args, "input", None):
-        raise StrictError("--strict requires --input <capture .jsonl file or dir> "
-                          "(the primary record source)")
-    if not args.events:
-        raise StrictError("--strict requires --events <facts.jsonl file or dir> "
-                          "(the authorised fact export = association index)")
-    records, load_rejections = load_capture_records(args.input)
-    fact_rows = load_facts(args.events)
-    fact_index, index_stats = build_fact_index(fact_rows)
-    manifest = load_capture_manifest(args.manifest)
+def run_conversion(args: argparse.Namespace, tokenizer: Any = None) -> int:
     check_output_dir(args.output)
-    if tokenizer is None:
+    if args.train_ratio < 0.0 or args.train_ratio > 1.0:
+        raise ConversionError(f"train_ratio must be within [0.0, 1.0], got {args.train_ratio}")
+    lines, load_rejections, load_stats = load_record_stream(
+        args.input, fail_on_corrupt=args.fail_on_corrupt
+    )
+    if args.mode == "sft" and tokenizer is None and args.tokenizer:
         tokenizer = build_tokenizer(args.tokenizer)
-    options = {
-        "content_policy": args.content_policy,
-        "train_ratio": args.train_ratio,
-        "split_seed": args.split_seed,
-        "redact_rules_path": args.redact_rules,
-        "tokenizer_id": args.tokenizer,
-        "tools_required": not args.allow_tools_free,
-    }
-    result = convert_strict(records, fact_index, manifest, tokenizer, options,
-                            load_rejections=load_rejections)
-    write_rejections(result["rejections"], args.output)
-    doc = write_conversion_manifest(result, args.output, manifest, options, fact_index=index_stats)
-
-    for line in result["rejections"][:20]:
-        print("rejected: source=%s call_id=%s reason=%s"
-              % (line["source"], line.get("call_id"), line["reason"]), file=sys.stderr)
-    if len(result["rejections"]) > 20:
-        print("rejected: ... %d more in %s"
-              % (len(result["rejections"]) - 20, Path(args.output) / "rejected.jsonl"),
-              file=sys.stderr)
-    accepted = len(result["samples"])
-    print("strict: capture %d v2 record(s) + %d fact line(s) indexing %d call(s) "
-          "(bound feedback %d, ambiguous %d, expired-or-missing %d)"
-          % (len(records), index_stats["rows"], index_stats["indexed_calls"],
-             index_stats["feedback_bound"], index_stats["feedback_ambiguous"],
-             index_stats["join_expired_or_missing"]), file=sys.stderr)
-    print("strict: %d samples accepted, %d rejected (split=%s, quality=%s)"
-          % (accepted, len(result["rejections"]), doc["split_counts"],
-             result["stats"]["quality"]), file=sys.stderr)
-    if not accepted:
-        print("strict: no accepted sample; refusing to write an empty dataset", file=sys.stderr)
+    result = convert_records(
+        lines,
+        mode=args.mode,
+        tokenizer=tokenizer,
+        train_ratio=args.train_ratio,
+        split_seed=args.split_seed,
+        require_tools=args.require_tools,
+        load_rejections=load_rejections,
+        load_stats=load_stats,
+    )
+    write_outputs(
+        result,
+        args.output,
+        mode=args.mode,
+        fmt=args.format,
+        options={
+            "tokenizer_id": args.tokenizer,
+            "train_ratio": args.train_ratio,
+            "split_seed": args.split_seed,
+            "require_tools": args.require_tools,
+            "fail_on_corrupt": args.fail_on_corrupt,
+        },
+    )
+    if not result["samples"]:
+        print("Error: no valid samples produced from input stream", file=sys.stderr)
         return 1
-    if args.format == "hf":
-        write_hf(result["samples"], args.output)
-    else:
-        write_jsonl(result["samples"], args.output)
-    print("strict: wrote %s format=%s" % (args.output, args.format), file=sys.stderr)
     return 0
 
 
-def _warn_legacy(args) -> None:
-    """Legacy entry stays functional but is explicitly not equivalent to strict."""
-    print("WARNING: legacy mode is NOT equivalent to --strict", file=sys.stderr)
-    print("WARNING: prompt/completion are encoded separately and the loss boundary is assumed",
-          file=sys.stderr)
-    print("WARNING: multimodal content parts and empty-body tool-call turns are dropped",
-          file=sys.stderr)
-    print("WARNING: no capture seal is consulted; completeness is unknown/legacy", file=sys.stderr)
-    if args.mode == "sft":
-        print("WARNING: role/content joined as plain text (no chat template, no tools)",
-              file=sys.stderr)
-    else:
-        print("WARNING: rl mode emits prompt-only messages; not a training sample", file=sys.stderr)
-
-
-def main(argv=None):
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Convert tagent trajectory JSONL to AReaL SFT/RL dataset format")
-    parser.add_argument("--input", default=None,
-                        help="Input .jsonl dir/file: legacy mode input, and with --strict the "
-                             "capture stream (the primary record source)")
-    parser.add_argument("--output", required=True, help="Output directory for the dataset")
-    parser.add_argument("--mode", choices=["sft", "rl"], default=None,
-                        help="Legacy conversion mode")
-    parser.add_argument("--tokenizer", default=None,
-                        help="HuggingFace tokenizer name/path (required for SFT/strict)")
-    parser.add_argument("--strict", action="store_true",
-                        help="Enable v2 strict tool-aware SFT conversion (fails loudly)")
-    parser.add_argument("--events", default=None,
-                        help="With --strict: the authorised fact export (rl.ExportedFact JSONL), "
-                             "used as the call_id -> event_key/parent/feedback index")
-    parser.add_argument("--manifest", default=None,
-                        help="Capture seal manifest for --strict (proves completeness)")
-    parser.add_argument("--format", choices=["jsonl", "hf"], default="jsonl",
-                        help="Strict output format; 'hf' requires the datasets package")
-    parser.add_argument("--train-ratio", dest="train_ratio", type=float, default=0.9,
-                        help="Fraction of root-session groups assigned to train")
-    parser.add_argument("--split-seed", dest="split_seed", type=int, default=0,
-                        help="Seed for the deterministic group-level split")
-    parser.add_argument("--content-policy", dest="content_policy",
-                        choices=list(CONTENT_POLICIES), default="synthetic",
-                        help="Privacy handling for user content in exported samples")
-    parser.add_argument("--redact-rules", dest="redact_rules", default=None,
-                        help="Local redaction rules JSON (required with --content-policy redact)")
-    parser.add_argument("--allow-tools-free", dest="allow_tools_free", action="store_true",
-                        help="Accept records with no declared tools (weakens strict)")
+        description="Convert tagent.record.v1 thin JSONL streams to SFT or RL datasets"
+    )
+    parser.add_argument(
+        "--input", required=True, help="Single .jsonl stream file (e.g. attempts.jsonl) or directory"
+    )
+    parser.add_argument(
+        "--output", required=True, help="Empty or non-existent output directory"
+    )
+    parser.add_argument(
+        "--mode", choices=["sft", "rl"], required=True, help="Dataset conversion mode"
+    )
+    parser.add_argument(
+        "--tokenizer",
+        default=None,
+        help="Optional local HuggingFace tokenizer path for tokenized SFT output",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["jsonl", "hf"],
+        default="jsonl",
+        help="Output format ('hf' requires the datasets package)",
+    )
+    parser.add_argument(
+        "--train-ratio",
+        dest="train_ratio",
+        type=float,
+        default=0.9,
+        help="Fraction of connected episode groups assigned to train (remainder goes to val)",
+    )
+    parser.add_argument(
+        "--split-seed",
+        dest="split_seed",
+        type=int,
+        default=0,
+        help="Seed for deterministic connected-group train/val splitting",
+    )
+    parser.add_argument(
+        "--require-tools",
+        dest="require_tools",
+        action="store_true",
+        help="Reject attempts that declare no tools",
+    )
+    parser.add_argument(
+        "--fail-on-corrupt",
+        dest="fail_on_corrupt",
+        action="store_true",
+        help="Fail immediately on truncated tail JSON, corrupt JSON, or invalid schema lines",
+    )
+    return parser
 
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
-
-    if args.strict:
-        if not args.input:
-            parser.error("--strict requires --input <capture.jsonl dir/file> (primary record source)")
-        if not args.events:
-            parser.error("--strict requires --events <facts.jsonl> (association index stream)")
-        if not args.manifest:
-            parser.error("--strict requires --manifest <capture-manifest.json> "
-                         "(the seal that proves the capture is complete)")
-        try:
-            return run_strict(args)
-        except StrictError as exc:
-            print("Error: %s" % exc, file=sys.stderr)
-            return 1
-
-    if not args.mode:
-        parser.error("--mode is required unless --strict is set")
-    if args.input is None:
-        parser.error("--input is required unless --strict is set")
-    _warn_legacy(args)
-    if args.mode == "sft" and not args.tokenizer:
-        parser.error("--tokenizer is required for SFT mode")
-
-    records = load_trajectories(args.input)
-    if not records:
-        print("No valid trajectory records found", file=sys.stderr)
-        sys.exit(1)
-
-    if args.mode == "sft":
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
-        samples = convert_to_sft(records, tokenizer)
-    else:
-        samples = convert_to_rl(records)
-
-    if not samples:
-        print("No valid samples after conversion", file=sys.stderr)
-        sys.exit(1)
-
-    save_dataset(samples, args.output, args.mode)
-    return 0
+    try:
+        return run_conversion(args)
+    except ConversionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

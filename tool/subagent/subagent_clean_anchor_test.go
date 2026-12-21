@@ -119,15 +119,13 @@ func (b *c8SpecBackend) Name() string { return "c8-plans" }
 // WorkspaceRoot reports the backend workspace root.
 func (b *c8SpecBackend) WorkspaceRoot() string { return "c8-plans-root" }
 
-// c8CountingReader wraps the in-memory FactStore and counts the ReadSlice reads
-// and Scan reads the recall surface pays.
+// c8CountingReader wraps the in-memory FactStore and counts the Get and Scan
+// reads the recall surface pays.
 type c8CountingReader struct {
-	inner      durable.FactReader
-	lister     ledger.ScopeLister
-	mu         sync.Mutex
-	readSlices int
-	scans      int
-	gets       int
+	inner durable.FactStore
+	mu    sync.Mutex
+	scans int
+	gets  int
 }
 
 // Get forwards one identity read and counts it.
@@ -136,14 +134,6 @@ func (r *c8CountingReader) Get(ctx context.Context, scope durable.Scope, id even
 	r.gets++
 	r.mu.Unlock()
 	return r.inner.Get(ctx, scope, id)
-}
-
-// ReadSlice forwards one byte-range read and counts it.
-func (r *c8CountingReader) ReadSlice(ctx context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
-	r.mu.Lock()
-	r.readSlices++
-	r.mu.Unlock()
-	return r.inner.ReadSlice(ctx, scope, id, offset, limit)
 }
 
 // Scan forwards one scope scan and counts it.
@@ -156,14 +146,13 @@ func (r *c8CountingReader) Scan(ctx context.Context, query durable.ScanQuery) ([
 
 // ListScopes forwards the scope listing so partition authorization resolves.
 func (r *c8CountingReader) ListScopes(ctx context.Context) ([]durable.Scope, error) {
-	return r.lister.ListScopes(ctx)
+	return r.inner.ListScopes(ctx)
 }
 
 // c8FaultReader answers a fixed archive failure for one key on the identity
 // read.
 type c8FaultReader struct {
-	inner      durable.FactReader
-	lister     ledger.ScopeLister
+	inner      durable.FactStore
 	failKey    event.EventID
 	archiveErr error
 }
@@ -176,11 +165,6 @@ func (r *c8FaultReader) Get(ctx context.Context, scope durable.Scope, id event.E
 	return r.inner.Get(ctx, scope, id)
 }
 
-// ReadSlice forwards one byte-range read to the inner reader.
-func (r *c8FaultReader) ReadSlice(ctx context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
-	return r.inner.ReadSlice(ctx, scope, id, offset, limit)
-}
-
 // Scan forwards one scope scan to the inner reader.
 func (r *c8FaultReader) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
 	return r.inner.Scan(ctx, query)
@@ -188,7 +172,7 @@ func (r *c8FaultReader) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 
 // ListScopes forwards the scope listing.
 func (r *c8FaultReader) ListScopes(ctx context.Context) ([]durable.Scope, error) {
-	return r.lister.ListScopes(ctx)
+	return r.inner.ListScopes(ctx)
 }
 
 // c8Embedder maps needle-bearing texts onto one axis and every other text onto
@@ -201,16 +185,6 @@ func (c8Embedder) Embed(_ context.Context, text string) ([]float32, error) {
 		return []float32{1, 0}, nil
 	}
 	return []float32{0, 1}, nil
-}
-
-// c8Trace answers fixed parent links.
-type c8Trace struct {
-	parents map[event.EventID]event.EventID
-}
-
-// GetParent returns the configured parent of key.
-func (t c8Trace) GetParent(key event.EventID) (event.EventID, error) {
-	return t.parents[key], nil
 }
 
 // c8EventRecord builds one single-layer fact record holding an encoded event
@@ -675,20 +649,21 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 	store := ledger.NewMemoryFactStore()
 	recordOne := c8EventRecord(t, scope, "e-1", event.TypeExternalInput, base, "needle alpha", "needle alpha body")
 	recordTwo := c8EventRecord(t, scope, "e-2", event.TypeAgentOutput, base.Add(time.Second), "beta", "beta two body")
-	if err := store.Append(ctx, recordOne, recordTwo); err != nil {
+	if _, err := store.AppendCommitted(ctx, scope, recordOne, recordTwo); err != nil {
 		t.Fatalf("append recall anchor records: %v", err)
 	}
-	reader := &c8CountingReader{inner: store, lister: store}
+	reader := &c8CountingReader{inner: store}
 	embedder := c8Embedder{}
 	reads := recall.Reads{
-		Searcher: search.NewStoreSearcher(reader, embedder, nil),
-		Embedder: embedder,
-		Facts:    reader,
-		Trace:    c8Trace{parents: map[event.EventID]event.EventID{"e-2": "e-1"}},
+		Index: search.NewStoreIndex(reader, embedder, nil),
+		Facts: reader,
 	}
 	recallTools := map[string]trpctool.CallableTool{}
 	for _, tool := range recall.New(reads, []string{"agent-a"}) {
 		recallTools[tool.Declaration().Name] = tool
+	}
+	if len(recallTools) != 3 {
+		t.Errorf("recall surface tool count = %d, want 3 without trace tool", len(recallTools))
 	}
 	get := recallTools[recall.GetToolName]
 	if get == nil {
@@ -727,10 +702,10 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 		if rebuilt.String() != string(recordOne.Body) {
 			t.Errorf("segmented recall_get rebuilt %d bytes, want stored body %d bytes", rebuilt.Len(), len(recordOne.Body))
 		}
-		if reader.readSlices == 0 {
-			t.Errorf("segmented recall_get served no segment through FactStore.ReadSlice")
+		if reader.gets == 0 {
+			t.Errorf("segmented recall_get served no read through FactReader.Get")
 		}
-		faulty := &c8FaultReader{inner: store, lister: store, failKey: "e-1", archiveErr: durable.ErrArchiveCorrupt}
+		faulty := &c8FaultReader{inner: store, failKey: "e-1", archiveErr: durable.ErrArchiveCorrupt}
 		faultTools := map[string]trpctool.CallableTool{}
 		for _, tool := range recall.New(recall.Reads{Facts: faulty}, []string{"agent-a"}) {
 			faultTools[tool.Declaration().Name] = tool
@@ -758,16 +733,8 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 			}
 		}
 	}
-	if traceTool := recallTools[recall.TraceToolName]; traceTool != nil {
-		answered, err := traceTool.Call(ctx, []byte(`{"key":"e-2"}`))
-		if err != nil {
-			t.Errorf("recall_trace: %v", err)
-		} else {
-			text, _ := answered.(string)
-			if !strings.Contains(text, `"complete":true`) || !strings.Contains(text, `"e-1"`) {
-				t.Errorf("recall_trace answered %q, want the complete e-2 -> e-1 chain", text)
-			}
-		}
+	if _, exists := recallTools["recall_trace"]; exists {
+		t.Errorf("recall surface still exposes retired recall_trace tool")
 	}
 
 	mcpBlocked := &c8RawTool{name: "mcp_blocked", answer: "blocked-mcp-should-not-run"}
@@ -861,7 +828,7 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 	loop.SetConsumers(agent.NewConsumers(loop, context.Background(), nil))
 	t.Cleanup(loop.StopResidents)
 	delegation := &c8Delegation{resident: loop}
-	parent := &Assembly{Definition: Definition{Name: "c8-caller", Description: "caller", Model: "model-caller"}}
+	parent := &Assembly{Definition: Definition{Name: "c8-caller", Description: "caller", Model: "model-caller", Tools: []string{"c8-tool-sub"}}}
 
 	tool, err := NewTool(ToolOptions{Parent: parent, Builder: builder, Delegation: delegation})
 	if err != nil {
@@ -958,7 +925,7 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 // TestSubagentPropagatesMCPAndSettlementErrorsFailClosed propagates MCP and settlement errors fail-closed with no orphan state.
 func TestSubagentPropagatesMCPAndSettlementErrorsFailClosed(t *testing.T) {
 	ctx := context.Background()
-	parent := &Assembly{Definition: Definition{Name: "c8-caller", Model: "model-caller"}}
+	parent := &Assembly{Definition: Definition{Name: "c8-caller", Model: "model-caller", Tools: []string{"c8-worker"}}}
 
 	mcpFailure := errors.New("c8 injected mcp resolution failure")
 	var failMCP atomic.Bool

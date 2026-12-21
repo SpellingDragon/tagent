@@ -10,18 +10,20 @@ import (
 	"time"
 
 	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
+	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
 // TestDelegationObservation pins the lines the delegation ledger writes for every admission and every settle.
-// - a fresh admission writes one DEBUG line carrying the task, the agent and the call
-// - a settle that lands writes one INFO line carrying the task, the agent, the terminal and the elapsed time
-// - a settle the open obligations withhold, and every named refusal, write their own DEBUG line
-// - a logger that fails blocks neither the admission nor the settle: the bypass drops the line and keeps the ledger
+//   - a fresh admission writes one DEBUG line carrying the task, the agent and the call
+//   - a settle that lands writes one INFO line carrying the task, the agent, the terminal and the elapsed time
+//   - a settle whose ledger commit fails and every named refusal write their own DEBUG line
+//   - a logger that fails blocks neither the admission nor the settle: the bypass drops the line and keeps the ledger
 func TestDelegationObservation(t *testing.T) {
 	ctx := context.Background()
 
@@ -45,7 +47,7 @@ func TestDelegationObservation(t *testing.T) {
 		}
 	})
 
-	t.Run("a withheld settle and a refused admission write their lines", func(t *testing.T) {
+	t.Run("a failed settle and a refused admission write their lines", func(t *testing.T) {
 		observer := &delegationObserver{}
 		defer watchDelegationLog(t, observer)()
 		tasks := newDelegationTasksFace()
@@ -60,15 +62,19 @@ func TestDelegationObservation(t *testing.T) {
 		if _, err := ledger.Delegate(ctx, observationDelegation("call-1")); err != nil {
 			t.Fatalf("admit the delegation: %v", err)
 		}
-		tasks.hold("task-1", 1)
-		if _, err := ledger.Complete(ctx, "task-1", task.StatusSettled, "fact-1"); err != nil {
-			t.Fatalf("settle the delegation: %v", err)
+		settleErr := errors.New("ledger unavailable")
+		tasks.failSettle(settleErr)
+		if _, err := ledger.Complete(ctx, "task-1", task.StatusSettled, "fact-1"); !errors.Is(err, settleErr) {
+			t.Fatalf("settle with failing ledger = %v, want %v", err, settleErr)
 		}
-		if !observer.mentions("debug", "delegation settle withheld", "task=task-1", "status=settled") {
-			t.Fatalf("debug lines = %v, want the settle the open obligation withheld", observer.all())
+		if !observer.mentions("debug", "delegation refused", "result=settle", "task=task-1") {
+			t.Fatalf("debug lines = %v, want the settle refusal", observer.all())
 		}
 		if observer.mentions("info", "delegation settled") {
-			t.Fatalf("info lines = %v, want no landed settle while the obligation is open", observer.all())
+			t.Fatalf("info lines = %v, want no landed settle after a failed commit", observer.all())
+		}
+		if pending := ledger.Pending(); pending != 1 {
+			t.Fatalf("pending delegations after failed settle = %d, want 1", pending)
 		}
 		if _, err := ledger.Complete(ctx, "task-2", task.StatusSettled, "fact-2"); err == nil {
 			t.Fatal("settle of an unknown task = nil, want the named refusal")
@@ -108,53 +114,101 @@ func observationDelegation(callID string) Delegation {
 	}
 }
 
-// delegationTasksFace is the task face the observation checks hand the ledger: it
-// answers the admission receipt it was made to report and the obligations one task
-// still holds, so the ledger's booking and its withheld settle are what the checks
-// read.
+// delegationTasksFace is the single-ledger task face the observation checks hand the ledger.
 type delegationTasksFace struct {
-	mu      sync.Mutex
-	open    map[event.TaskID]int
-	receipt task.AdmissionReceipt
+	mu        sync.Mutex
+	entries   map[event.TaskID]task.TaskEntry
+	settleErr error
+	receipt   task.AdmissionReceipt
 }
 
-// newDelegationTasksFace returns a task face owing nothing.
+// newDelegationTasksFace returns an empty task face.
 func newDelegationTasksFace() *delegationTasksFace {
-	return &delegationTasksFace{open: map[event.TaskID]int{}}
+	return &delegationTasksFace{entries: map[event.TaskID]task.TaskEntry{}}
 }
 
-// Admit answers the admission receipt the face was made to report.
-func (f *delegationTasksFace) Admit(context.Context, task.Spec) (task.AdmissionReceipt, error) {
+// Admit answers the configured admission receipt and records fresh entries.
+func (f *delegationTasksFace) Admit(_ context.Context, spec task.Spec) (task.AdmissionReceipt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.receipt.Accepted && f.receipt.Kind == task.AdmissionFresh {
+		spec.TaskID = f.receipt.TaskID
+		f.entries[f.receipt.TaskID] = task.TaskEntry{
+			TaskID: f.receipt.TaskID,
+			Spec:   spec,
+			Status: task.StatusAccepted,
+		}
+	}
 	return f.receipt, nil
 }
 
-// Advance reports the transition committed.
-func (f *delegationTasksFace) Advance(context.Context, event.TaskID, task.Status, task.MutationID, []task.Envelope) (task.CommitResult, error) {
-	return task.CommitCommitted, nil
-}
-
-// Obligations reports the obligations the face still holds for one task.
-func (f *delegationTasksFace) Obligations(_ context.Context, taskID event.TaskID) (task.Obligations, error) {
+// Settle updates the entry's terminal status unless a failure was injected.
+func (f *delegationTasksFace) Settle(_ context.Context, _ event.Address, taskID event.TaskID, status task.Status, resultText string, resultEvent event.EventID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	count := f.open[taskID]
-	out := task.Obligations{Count: count}
-	for i := 0; i < count; i++ {
-		out.Open = append(out.Open, task.Obligation{Kind: task.ObligationAwaitingDelivery, TaskID: taskID})
+	if f.settleErr != nil {
+		return f.settleErr
 	}
-	return out, nil
+	entry, ok := f.entries[taskID]
+	if !ok {
+		return task.ErrTaskNotFound
+	}
+	entry.Status = status
+	entry.ResultText = resultText
+	entry.ResultEvent = resultEvent
+	f.entries[taskID] = entry
+	return nil
 }
 
-// Flush offers nothing: the checks answer the settle through the obligation index.
-func (f *delegationTasksFace) Flush(context.Context, event.TaskID) error { return nil }
-
-// hold records the obligations one task still holds.
-func (f *delegationTasksFace) hold(taskID event.TaskID, count int) {
+// PendingReflow returns settled unconsumed entries owned by source.
+func (f *delegationTasksFace) PendingReflow(source event.Address) []task.TaskEntry {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.open[taskID] = count
+	var out []task.TaskEntry
+	for _, entry := range f.entries {
+		if entry.Spec.Source == source && entry.Status.IsTerminal() && !entry.Consumed {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// Consume marks taskID consumed.
+func (f *delegationTasksFace) Consume(_ context.Context, _ event.Address, taskID event.TaskID, consumedEvent event.EventID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, ok := f.entries[taskID]
+	if !ok {
+		return task.ErrTaskNotFound
+	}
+	entry.Consumed = true
+	entry.ConsumedEvent = consumedEvent
+	f.entries[taskID] = entry
+	return nil
+}
+
+// UnsettledTasks returns entries not yet in a terminal status.
+func (f *delegationTasksFace) UnsettledTasks(source ...event.Address) []task.TaskEntry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	hasFilter := len(source) > 0 && source[0] != (event.Address{})
+	var out []task.TaskEntry
+	for _, entry := range f.entries {
+		if hasFilter && entry.Spec.Source != source[0] {
+			continue
+		}
+		if !entry.Status.IsTerminal() {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// failSettle injects an error returned by Settle.
+func (f *delegationTasksFace) failSettle(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.settleErr = err
 }
 
 // deliverFresh makes the face answer the receipt named from now on.
@@ -640,5 +694,185 @@ func TestDelegatedInputRefusalLandsNothing(t *testing.T) {
 	}
 	if !strings.Contains(answer.Failure, refused.Error()) {
 		t.Fatalf("the refused round answers failure %q, want it to name the cause %q", answer.Failure, refused.Error())
+	}
+}
+
+// TestSingleLedgerDelegationLifecycleAndInterruptedReflow verifies the single-ledger task lifecycle.
+//   - failed TaskAdmitted commit rolls back dedup reservation so a retry admits fresh
+//   - duplicate dedup keys return the first receipt without recording a second fact or unsettled count
+//   - settled and crash-recovery StatusInterrupted entries both reflow once via PendingReflow and persist TaskConsumed
+//   - resident Consumer wakes and opens a reflow turn when PendingReflow is non-empty without external inputs
+func TestSingleLedgerDelegationLifecycleAndInterruptedReflow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	issuer := event.Address{AgentID: "main", SessionID: "single-ledger-main"}
+	workerSite := event.Address{AgentID: "worker", SessionID: "single-ledger-main#sub:c1"}
+	registry := task.NewMemoryRegistry()
+	admission := task.NewMemoryAdmission()
+
+	var mu sync.Mutex
+	var committed []plugin.CommittedFact
+	var seq int64
+	failNext := true
+	injected := errors.New("fact store unavailable")
+	committer := func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if failNext {
+			failNext = false
+			return plugin.CommittedFact{}, injected
+		}
+		if scope != issuer {
+			return plugin.CommittedFact{}, fmt.Errorf("unexpected scope %v, want %v", scope, issuer)
+		}
+		seq++
+		rec := plugin.CommittedFact{
+			ID:        id,
+			Seq:       seq,
+			Timestamp: time.Now().UTC(),
+			Type:      factType,
+			Body:      append([]byte(nil), body...),
+		}
+		committed = append(committed, rec)
+		return rec, nil
+	}
+
+	tasks := NewLedgerTasks(registry, admission, committer)
+	delegator := NewDelegator(tasks, nil, "inst-single")
+	reqOne := Delegation{
+		InvocationID: "inv-single",
+		DecisionID:   "dec-1",
+		CallID:       "call-1",
+		Sites:        DelegationSites{Target: workerSite, Issuer: issuer},
+	}
+	if _, err := delegator.Delegate(ctx, reqOne); !errors.Is(err, injected) {
+		t.Fatalf("first Delegate under commit error = %v, want %v", err, injected)
+	}
+	if got := delegator.Pending(); got != 0 {
+		t.Fatalf("Pending after failed admission = %d, want 0", got)
+	}
+
+	receipt1, err := delegator.Delegate(ctx, reqOne)
+	if err != nil || !receipt1.Accepted || receipt1.Kind != task.AdmissionFresh {
+		t.Fatalf("retry Delegate = (%+v, %v), want fresh receipt", receipt1, err)
+	}
+	dup, err := delegator.Delegate(ctx, reqOne)
+	if err != nil || dup.Kind != task.AdmissionDedup || dup.TaskID != receipt1.TaskID {
+		t.Fatalf("duplicate Delegate = (%+v, %v), want dedup of %s", dup, err, receipt1.TaskID)
+	}
+	if got := delegator.Pending(); got != 1 {
+		t.Fatalf("Pending after fresh+dedup = %d, want 1", got)
+	}
+
+	reqTwo := Delegation{
+		InvocationID: "inv-single",
+		DecisionID:   "dec-1",
+		CallID:       "call-2",
+		Sites:        DelegationSites{Target: workerSite, Issuer: issuer},
+	}
+	receipt2, err := delegator.Delegate(ctx, reqTwo)
+	if err != nil || receipt2.Kind != task.AdmissionFresh {
+		t.Fatalf("second Delegate = (%+v, %v), want fresh receipt", receipt2, err)
+	}
+	if got := delegator.Pending(); got != 2 {
+		t.Fatalf("Pending after two fresh tasks = %d, want 2", got)
+	}
+
+	if _, err := delegator.CompleteWithResult(ctx, receipt1.TaskID, task.StatusSettled, "evt-res-1", "worker finished"); err != nil {
+		t.Fatalf("CompleteWithResult: %v", err)
+	}
+	interruptedBody, err := task.EncodeSettledFact(receipt2.TaskID, task.StatusInterrupted, "", "")
+	if err != nil {
+		t.Fatalf("EncodeSettledFact interrupted: %v", err)
+	}
+	interruptedRec, err := committer(ctx, issuer, event.EventID("task-settled-"+string(receipt2.TaskID)), task.TaskRecordFactType, interruptedBody)
+	if err != nil {
+		t.Fatalf("commit interrupted fact: %v", err)
+	}
+	if err := registry.Apply(ctx, issuer, interruptedRec); err != nil {
+		t.Fatalf("Apply interrupted fact: %v", err)
+	}
+	reconciledStatus, err := delegator.Reconcile(ctx, receipt2.TaskID)
+	if err != nil || reconciledStatus != task.StatusInterrupted {
+		t.Fatalf("Reconcile(interrupted) = (%v, %v), want StatusInterrupted", reconciledStatus, err)
+	}
+	if got := delegator.Pending(); got != 0 {
+		t.Fatalf("Pending after settled+interrupted = %d, want 0", got)
+	}
+
+	script := newInvariantLoopModel("reflow-ack", nil)
+	bindings, err := state.NewBindings(map[event.AgentID]state.AgentBinding{
+		"main": {Model: script},
+	})
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-single", nil)
+	loop.SetTaskLedger(tasks)
+	consumers := NewConsumers(loop, ctx, nil)
+	loop.SetConsumers(consumers)
+	t.Cleanup(consumers.Stop)
+
+	consumer := consumers.Ensure(issuer)
+	consumer.Wake()
+	invariantAwait(t, func() bool { return len(script.requestMessages()) == 1 })
+	invariantAwait(t, consumer.Resting)
+
+	reqs := script.requestMessages()
+	if !w3Contains(reqs[0], "worker finished") || !w3Contains(reqs[0], "interrupted") {
+		t.Fatalf("reflow request messages = %+v, want both settled result and interrupted status", reqs[0])
+	}
+	if leftover := delegator.PendingReflow(issuer); len(leftover) != 0 {
+		t.Fatalf("PendingReflow after consumption = %+v, want empty", leftover)
+	}
+	if second := loop.reflowPendingTasks(ctx, Invocation{Address: issuer, InvocationID: "inv-single"}); len(second) != 0 {
+		t.Fatalf("second reflowPendingTasks = %+v, want empty (idempotent)", second)
+	}
+	mu.Lock()
+	factCount := len(committed)
+	mu.Unlock()
+	if factCount != 6 {
+		t.Fatalf("committed single-ledger task facts = %d, want 6 (2 admitted, 2 settled, 2 consumed)", factCount)
+	}
+}
+
+// TestInheritDeclaredBindingDistinguishesNilAndEmptyTools verifies that a non-nil empty tool slice blocks declared tool backfill while nil inherits.
+func TestInheritDeclaredBindingDistinguishesNilAndEmptyTools(t *testing.T) {
+	declaredTool := &w3Tool{name: "declared_tool", answer: "ok"}
+	declared := state.AgentBinding{
+		Model: newInvariantLoopModel("worker-model", nil),
+		Tools: []trpctool.Tool{declaredTool},
+	}
+
+	inherited := inheritDeclaredBinding(state.AgentBinding{Tools: nil}, declared)
+	if len(inherited.Tools) != 1 || inherited.Tools[0].Declaration().Name != "declared_tool" {
+		t.Fatalf("nil tools inherit = %#v, want declared_tool inherited", inherited.Tools)
+	}
+	narrowed := inheritDeclaredBinding(state.AgentBinding{Tools: []trpctool.Tool{}}, declared)
+	if narrowed.Tools == nil || len(narrowed.Tools) != 0 {
+		t.Fatalf("empty tools inherit = %#v, want non-nil empty slice", narrowed.Tools)
+	}
+
+	bindings, err := state.NewBindings(map[event.AgentID]state.AgentBinding{"worker": declared})
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	delegator := NewDelegator(nil, bindings, "inst-tools")
+	site := event.Address{AgentID: "worker", SessionID: "sess-tools"}
+
+	delegatedInherited := delegator.withBindingFlow(context.Background(), DelegatedInput{
+		Site:    site,
+		Binding: state.AgentBinding{Tools: nil},
+	})
+	if len(delegatedInherited.Binding.Tools) != 1 || delegatedInherited.Binding.Tools[0].Declaration().Name != "declared_tool" {
+		t.Fatalf("withBindingFlow nil tools = %#v, want declared_tool inherited", delegatedInherited.Binding.Tools)
+	}
+	delegatedNarrowed := delegator.withBindingFlow(context.Background(), DelegatedInput{
+		Site:    site,
+		Binding: state.AgentBinding{Tools: []trpctool.Tool{}},
+	})
+	if delegatedNarrowed.Binding.Tools == nil || len(delegatedNarrowed.Binding.Tools) != 0 {
+		t.Fatalf("withBindingFlow empty tools = %#v, want non-nil empty slice", delegatedNarrowed.Binding.Tools)
 	}
 }

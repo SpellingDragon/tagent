@@ -373,6 +373,7 @@ agents:
     tools:
       - { kind: agent, agent: action }
       - { kind: agent, agent: knowledge }
+      - { kind: agent, agent: dynamic }
       - { kind: tool, id: call_subagent }
   action:
     model: model-action
@@ -385,6 +386,8 @@ agents:
     model: model-knowledge
     tools:
       - { kind: tool, id: mcp_discover }
+  dynamic:
+    model: model-main
 `, root, provider.endpoint(), mcpServer.URL, storeDir)
 
 	cfgPath := filepath.Join(root, "tagent.yaml")
@@ -480,19 +483,16 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 
 	approvals := approval.NewApprovalManager("", time.Hour, approval.WithApprovalStore(store))
 	counter := newSymptomOrdinalConsumer("ordinal-counter", false)
-	coordinator := checkpoint.NewConsumer(store)
-	if err := coordinator.Register(approvals); err != nil {
-		t.Fatalf("Register approvals failed: %v", err)
-	}
-	if err := coordinator.Register(counter); err != nil {
-		t.Fatalf("Register counter failed: %v", err)
+	coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{approvals, counter})
+	if err != nil {
+		t.Fatalf("NewConsumer failed: %v", err)
 	}
 
 	addr := event.Address{AgentID: "main", SessionID: "session-approval"}
 	scope := durable.Session(addr)
 	seedRecord := symptomOrdinalRecord(scope, 1)
-	if err := store.Append(ctx, seedRecord); err != nil {
-		t.Fatalf("Append seed record failed: %v", err)
+	if _, err := store.AppendCommitted(ctx, scope, seedRecord); err != nil {
+		t.Fatalf("AppendCommitted seed record failed: %v", err)
 	}
 	storedSeed, found, err := store.Get(ctx, scope, seedRecord.Header.ID)
 	if err != nil || !found {
@@ -529,12 +529,9 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 
 	restoredApprovals := approval.NewApprovalManager("", time.Hour, approval.WithApprovalStore(reopenedStore))
 	restoredCounter := newSymptomOrdinalConsumer("ordinal-counter", false)
-	restoredCoordinator := checkpoint.NewConsumer(reopenedStore)
-	if err := restoredCoordinator.Register(restoredApprovals); err != nil {
-		t.Fatalf("Register restored approvals failed: %v", err)
-	}
-	if err := restoredCoordinator.Register(restoredCounter); err != nil {
-		t.Fatalf("Register restored counter failed: %v", err)
+	restoredCoordinator, err := checkpoint.NewConsumer(reopenedStore, []plugin.StatefulConsumer{restoredApprovals, restoredCounter})
+	if err != nil {
+		t.Fatalf("NewConsumer restored failed: %v", err)
 	}
 	if err := restoredCoordinator.RestoreAll(ctx); err != nil {
 		t.Fatalf("RestoreAll failed: %v", err)
@@ -563,18 +560,15 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 	cutScope := durable.Session(cutAddr)
 	alpha := newSymptomOrdinalConsumer("alpha", true)
 	beta := newSymptomOrdinalConsumer("beta", false)
-	cutCoordinator := checkpoint.NewConsumer(cutStore)
-	if err := cutCoordinator.Register(alpha); err != nil {
-		t.Fatalf("Register alpha failed: %v", err)
-	}
-	if err := cutCoordinator.Register(beta); err != nil {
-		t.Fatalf("Register beta failed: %v", err)
+	cutCoordinator, err := checkpoint.NewConsumer(cutStore, []plugin.StatefulConsumer{alpha, beta})
+	if err != nil {
+		t.Fatalf("NewConsumer atomic cut failed: %v", err)
 	}
 
 	const totalWrites = 80
 	const totalCheckpoints = 40
-	var checkpointSeqsMu sync.Mutex
-	var checkpointSeqs []int64
+	var capturedSnapsMu sync.Mutex
+	var capturedSnaps []durable.CheckpointSnapshot
 
 	var wg sync.WaitGroup
 	startGate := make(chan struct{})
@@ -584,8 +578,8 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 		<-startGate
 		for ordinal := 1; ordinal <= totalWrites; ordinal++ {
 			rec := symptomOrdinalRecord(cutScope, ordinal)
-			if err := cutStore.Append(ctx, rec); err != nil {
-				t.Errorf("concurrent Append(%d) failed: %v", ordinal, err)
+			if _, err := cutStore.AppendCommitted(ctx, cutScope, rec); err != nil {
+				t.Errorf("concurrent AppendCommitted(%d) failed: %v", ordinal, err)
 				return
 			}
 			runtime.Gosched()
@@ -604,15 +598,15 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 		defer wg.Done()
 		<-startGate
 		for snap := 0; snap < totalCheckpoints; snap++ {
-			cpRec, err := cutCoordinator.CheckpointScope(ctx, cutScope)
+			cpSnap, err := cutCoordinator.CheckpointScope(ctx, cutScope)
 			if err != nil {
 				t.Errorf("concurrent CheckpointScope(%d) failed: %v", snap, err)
 				return
 			}
-			if cpRec.Header.Seq > 0 {
-				checkpointSeqsMu.Lock()
-				checkpointSeqs = append(checkpointSeqs, cpRec.Header.Seq)
-				checkpointSeqsMu.Unlock()
+			if cpSnap.CutSeq > 0 {
+				capturedSnapsMu.Lock()
+				capturedSnaps = append(capturedSnaps, cpSnap)
+				capturedSnapsMu.Unlock()
 			}
 			runtime.Gosched()
 		}
@@ -626,7 +620,7 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 	}
 	sort.Slice(allRecords, func(i, j int) bool { return allRecords[i].Header.Seq < allRecords[j].Header.Seq })
 
-	verifyPrefix := func(maxSeq int64) error {
+	verifySnapshotCut := func(snap durable.CheckpointSnapshot, maxSeq int64) error {
 		prefixStore := ledger.NewMemoryFactStore()
 		defer func() { _ = prefixStore.Close() }()
 		var prefix []durable.FactRecord
@@ -641,17 +635,19 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 			}
 		}
 		if len(prefix) > 0 {
-			if err := prefixStore.Append(ctx, prefix...); err != nil {
+			if _, err := prefixStore.AppendCommitted(ctx, cutScope, prefix...); err != nil {
 				return fmt.Errorf("append prefix up to seq %d: %w", maxSeq, err)
+			}
+		}
+		if len(snap.Payload) > 0 {
+			if err := prefixStore.SaveCheckpoint(ctx, cutScope, snap.CutSeq, snap.Payload); err != nil {
+				return fmt.Errorf("save snapshot at cut_seq %d: %w", snap.CutSeq, err)
 			}
 		}
 		verifyAlpha := newSymptomOrdinalConsumer("alpha", false)
 		verifyBeta := newSymptomOrdinalConsumer("beta", false)
-		verifyCoordinator := checkpoint.NewConsumer(prefixStore)
-		if err := verifyCoordinator.Register(verifyAlpha); err != nil {
-			return err
-		}
-		if err := verifyCoordinator.Register(verifyBeta); err != nil {
+		verifyCoordinator, err := checkpoint.NewConsumer(prefixStore, []plugin.StatefulConsumer{verifyAlpha, verifyBeta})
+		if err != nil {
 			return err
 		}
 		if err := verifyCoordinator.RestoreScope(ctx, cutScope); err != nil {
@@ -672,14 +668,26 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 		return nil
 	}
 
-	cutsToCheck := append([]int64(nil), checkpointSeqs...)
+	fullMaxSeq := int64(0)
 	if len(allRecords) > 0 {
-		cutsToCheck = append(cutsToCheck, allRecords[len(allRecords)-1].Header.Seq)
+		fullMaxSeq = allRecords[len(allRecords)-1].Header.Seq
 	}
-	for _, seq := range cutsToCheck {
-		if err := verifyPrefix(seq); err != nil {
-			t.Errorf("atomic cut verification failed: %v", err)
+	for _, snap := range capturedSnaps {
+		if err := verifySnapshotCut(snap, snap.CutSeq); err != nil {
+			t.Errorf("atomic cut verification failed at cut_seq %d: %v", snap.CutSeq, err)
 			break
+		}
+		if fullMaxSeq > snap.CutSeq {
+			if err := verifySnapshotCut(snap, fullMaxSeq); err != nil {
+				t.Errorf("tail replay verification failed from cut_seq %d to %d: %v", snap.CutSeq, fullMaxSeq, err)
+				break
+			}
+		}
+	}
+	if fullMaxSeq > 0 {
+		corruptSnap := durable.CheckpointSnapshot{CutSeq: fullMaxSeq, Payload: []byte("{corrupt")}
+		if err := verifySnapshotCut(corruptSnap, fullMaxSeq); err != nil {
+			t.Errorf("corrupt snapshot fallback replay failed: %v", err)
 		}
 	}
 }

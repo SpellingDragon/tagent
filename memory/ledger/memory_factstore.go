@@ -11,42 +11,41 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// memoryFact is one stored fact of the in-memory tier beside its encoded frame
-// byte length, so rotation reports active and history byte sizes over the same
-// frame vocabulary as the file store.
 type memoryFact struct {
 	header durable.FactHeader
 	body   []byte
-	size   int64
 }
 
-// memoryScopeState is one scope held by MemoryFactStore.
 type memoryScopeState struct {
-	scope   durable.Scope
-	byID    map[event.EventID]*memoryFact
-	active  []*memoryFact
-	history []*memoryFact
-	maxSeq  int64
+	scope  durable.Scope
+	byID   map[event.EventID]*memoryFact
+	maxSeq int64
 }
 
-// MemoryFactStore is the in-process FactStore: it answers the six FactStore
+type memoryCheckpoint struct {
+	scope durable.Scope
+	snap  durable.CheckpointSnapshot
+}
+
+// MemoryFactStore is the in-process FactStore: it answers the seven FactStore
 // roles over in-memory state and retains nothing across process exit.
 type MemoryFactStore struct {
-	mu     sync.Mutex
-	closed bool
-	scopes map[string]*memoryScopeState
+	mu          sync.Mutex
+	closed      bool
+	scopes      map[string]*memoryScopeState
+	checkpoints map[string]memoryCheckpoint
 }
 
 // NewMemoryFactStore returns an empty in-memory FactStore.
 func NewMemoryFactStore() *MemoryFactStore {
-	return &MemoryFactStore{scopes: make(map[string]*memoryScopeState)}
+	return &MemoryFactStore{
+		scopes:      make(map[string]*memoryScopeState),
+		checkpoints: make(map[string]memoryCheckpoint),
+	}
 }
 
 var _ durable.FactStore = (*MemoryFactStore)(nil)
-var _ durable.CommittedFactStore = (*MemoryFactStore)(nil)
 
-// scopeLocked answers one scope state, creating it on demand when create is
-// true. The caller holds the store lock.
 func (m *MemoryFactStore) scopeLocked(scope durable.Scope, create bool) (*memoryScopeState, error) {
 	key, err := scopeRangeKey(scope)
 	if err != nil {
@@ -66,17 +65,9 @@ func (m *MemoryFactStore) scopeLocked(scope durable.Scope, create bool) (*memory
 	return state, nil
 }
 
-// Append commits the records atomically into the in-memory active set,
-// validating, deduplicating, filling missing sequence numbers and payload
-// digests, and refusing a conflict before any record lands.
-func (m *MemoryFactStore) Append(ctx context.Context, records ...durable.FactRecord) error {
-	_, err := m.AppendCommitted(ctx, records...)
-	return err
-}
-
-// AppendCommitted commits records atomically into the in-memory active set and
-// returns the assigned header and freshness flag of every input record in order.
-func (m *MemoryFactStore) AppendCommitted(ctx context.Context, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
+// AppendCommitted commits records atomically into scope and returns the
+// assigned header and freshness flag of every input record in order.
+func (m *MemoryFactStore) AppendCommitted(ctx context.Context, scope durable.Scope, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -85,10 +76,13 @@ func (m *MemoryFactStore) AppendCommitted(ctx context.Context, records ...durabl
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	if len(records) == 0 {
 		return []durable.CommittedFact{}, nil
 	}
-	prepared, scope, err := prepareFactBatch(records)
+	prepared, err := prepareFactBatch(scope, records)
 	if err != nil {
 		return nil, err
 	}
@@ -138,13 +132,10 @@ func (m *MemoryFactStore) AppendCommitted(ctx context.Context, records ...durabl
 	if err != nil {
 		return nil, err
 	}
-	sizes := make([]int64, len(selected))
-	for i, rec := range selected {
-		size, err := factFrameSize(rec)
-		if err != nil {
+	for _, rec := range selected {
+		if _, err := factFrameSize(rec); err != nil {
 			return nil, err
 		}
-		sizes[i] = size
 	}
 	if state == nil {
 		state, err = m.scopeLocked(scope, true)
@@ -152,14 +143,12 @@ func (m *MemoryFactStore) AppendCommitted(ctx context.Context, records ...durabl
 			return nil, err
 		}
 	}
-	for i, rec := range selected {
+	for _, rec := range selected {
 		fact := &memoryFact{
 			header: cloneFactHeader(rec.Header),
-			body:   append([]byte(nil), rec.Body...),
-			size:   sizes[i],
+			body:   cloneBytes(rec.Body),
 		}
 		state.byID[fact.header.ID] = fact
-		state.active = append(state.active, fact)
 	}
 	state.maxSeq = maxSeq
 	return committedBatchResult(prepared, selected, existingHeader)
@@ -198,62 +187,14 @@ func (m *MemoryFactStore) Get(ctx context.Context, scope durable.Scope, id event
 	}
 	return durable.FactRecord{
 		Header: cloneFactHeader(fact.header),
-		Body:   append([]byte(nil), fact.body...),
+		Body:   cloneBytes(fact.body),
 	}, true, nil
 }
 
-// samePayloadCheck reports whether one body matches the stored payload digest.
 func samePayloadCheck(header durable.FactHeader, body []byte) bool {
 	return int64(len(body)) == header.BodyLen && strings.EqualFold(header.PayloadSHA256, payloadSHA256(body))
 }
 
-// ReadSlice reads up to limit bytes of one stored body starting at offset and
-// names the total body length and whether the fact exists.
-func (m *MemoryFactStore) ReadSlice(ctx context.Context, scope durable.Scope, id event.EventID, offset, limit int64) ([]byte, int64, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return nil, 0, false, durable.ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, 0, false, err
-	}
-	if err := scope.Validate(); err != nil {
-		return nil, 0, false, err
-	}
-	if id == "" {
-		return nil, 0, false, durable.ErrEventKeyRequired
-	}
-	if offset < 0 || limit < 0 {
-		return nil, 0, false, fmt.Errorf("ledger: negative slice range offset=%d limit=%d", offset, limit)
-	}
-	state, err := m.scopeLocked(scope, false)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	if state == nil {
-		return nil, 0, false, nil
-	}
-	fact, held := state.byID[id]
-	if !held {
-		return nil, 0, false, nil
-	}
-	totalLen := fact.header.BodyLen
-	if !samePayloadCheck(fact.header, fact.body) {
-		return nil, totalLen, false, fmt.Errorf("%w: fact %q fails its payload checksum", durable.ErrArchiveCorrupt, id)
-	}
-	if offset >= totalLen || limit == 0 {
-		return []byte{}, totalLen, true, nil
-	}
-	end := offset + limit
-	if end > totalLen || end < offset {
-		end = totalLen
-	}
-	return append([]byte(nil), fact.body[offset:end]...), totalLen, true, nil
-}
-
-// factHeaderMatchesQuery reports whether one header passes the query type and
-// time filters.
 func factHeaderMatchesQuery(header durable.FactHeader, typeSet map[string]struct{}, query durable.ScanQuery) bool {
 	if len(typeSet) > 0 {
 		if _, ok := typeSet[header.Type]; !ok {
@@ -324,59 +265,97 @@ func (m *MemoryFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]
 		}
 		record := durable.FactRecord{Header: cloneFactHeader(fact.header)}
 		if !query.HeadersOnly {
-			record.Body = append([]byte(nil), fact.body...)
+			record.Body = cloneBytes(fact.body)
 		}
 		out = append(out, record)
 	}
 	return out, nil
 }
 
-// RotateToHistory moves the in-memory active facts with Seq below keepFromSeq
-// into the history set and answers the counts and byte sizes after the move.
-func (m *MemoryFactStore) RotateToHistory(ctx context.Context, scope durable.Scope, keepFromSeq int64) (durable.RotateResult, error) {
+// ListScopes answers every scope held in memory, framework first beside the
+// session scopes ordered by (agent, session).
+func (m *MemoryFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
-		return durable.RotateResult{}, durable.ErrClosed
+		return nil, durable.ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return durable.RotateResult{}, err
+		return nil, err
 	}
-	if err := scope.Validate(); err != nil {
-		return durable.RotateResult{}, err
-	}
-	state, err := m.scopeLocked(scope, false)
-	if err != nil {
-		return durable.RotateResult{}, err
-	}
-	if state == nil {
-		return durable.RotateResult{Scope: scope}, nil
-	}
-	kept := make([]*memoryFact, 0, len(state.active))
-	archived := 0
-	for _, fact := range state.active {
-		if fact.header.Seq < keepFromSeq {
-			state.history = append(state.history, fact)
-			archived++
-		} else {
-			kept = append(kept, fact)
+	seen := make(map[durable.Scope]struct{}, len(m.scopes)+len(m.checkpoints))
+	for _, state := range m.scopes {
+		if state.scope.Validate() == nil {
+			seen[state.scope] = struct{}{}
 		}
 	}
-	state.active = kept
-	var activeBytes, historyBytes int64
-	for _, fact := range state.active {
-		activeBytes += fact.size
+	for _, cp := range m.checkpoints {
+		if cp.scope.Validate() == nil {
+			seen[cp.scope] = struct{}{}
+		}
 	}
-	for _, fact := range state.history {
-		historyBytes += fact.size
+	return sortScopes(seen), nil
+}
+
+// SaveCheckpoint replaces the derived checkpoint snapshot for scope in memory.
+func (m *MemoryFactStore) SaveCheckpoint(ctx context.Context, scope durable.Scope, cutSeq int64, payload []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return durable.ErrClosed
 	}
-	return durable.RotateResult{
-		Scope:        scope,
-		Archived:     archived,
-		Remaining:    len(state.active),
-		ActiveBytes:  activeBytes,
-		HistoryBytes: historyBytes,
-	}, nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if cutSeq < 0 {
+		return fmt.Errorf("ledger: checkpoint cutSeq %d is negative", cutSeq)
+	}
+	key, err := scopeRangeKey(scope)
+	if err != nil {
+		return err
+	}
+	if m.checkpoints == nil {
+		m.checkpoints = make(map[string]memoryCheckpoint)
+	}
+	m.checkpoints[key] = memoryCheckpoint{
+		scope: scope,
+		snap: durable.CheckpointSnapshot{
+			CutSeq:  cutSeq,
+			Payload: cloneBytes(payload),
+		},
+	}
+	return nil
+}
+
+// LoadCheckpoint returns a copy of the derived checkpoint snapshot for scope,
+// reporting false when none has been saved.
+func (m *MemoryFactStore) LoadCheckpoint(ctx context.Context, scope durable.Scope) (durable.CheckpointSnapshot, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return durable.CheckpointSnapshot{}, false, durable.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return durable.CheckpointSnapshot{}, false, err
+	}
+	if err := scope.Validate(); err != nil {
+		return durable.CheckpointSnapshot{}, false, err
+	}
+	key, err := scopeRangeKey(scope)
+	if err != nil {
+		return durable.CheckpointSnapshot{}, false, err
+	}
+	cp, held := m.checkpoints[key]
+	if !held {
+		return durable.CheckpointSnapshot{}, false, nil
+	}
+	return durable.CheckpointSnapshot{
+		CutSeq:  cp.snap.CutSeq,
+		Payload: cloneBytes(cp.snap.Payload),
+	}, true, nil
 }
 
 // Close ends the in-memory store and drops its state. Close is idempotent;
@@ -392,45 +371,6 @@ func (m *MemoryFactStore) Close() error {
 	}
 	m.closed = true
 	m.scopes = nil
+	m.checkpoints = nil
 	return nil
-}
-
-// ListScopes answers every scope held in memory, framework first beside the
-// session scopes ordered by (agent, session).
-func (m *MemoryFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return nil, durable.ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var scopes []durable.Scope
-	type sessionScope struct {
-		scope durable.Scope
-		addr  event.Address
-	}
-	var sessions []sessionScope
-	for _, state := range m.scopes {
-		if state.scope.IsFramework() {
-			scopes = append(scopes, durable.Framework())
-			continue
-		}
-		addr, ok := state.scope.Address()
-		if !ok {
-			continue
-		}
-		sessions = append(sessions, sessionScope{scope: state.scope, addr: addr})
-	}
-	sort.Slice(sessions, func(i, j int) bool {
-		if sessions[i].addr.AgentID != sessions[j].addr.AgentID {
-			return sessions[i].addr.AgentID < sessions[j].addr.AgentID
-		}
-		return sessions[i].addr.SessionID < sessions[j].addr.SessionID
-	})
-	for _, item := range sessions {
-		scopes = append(scopes, item.scope)
-	}
-	return scopes, nil
 }

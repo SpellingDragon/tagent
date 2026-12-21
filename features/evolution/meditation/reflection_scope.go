@@ -5,36 +5,28 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// ReflectionScope is the resolved observation face of one reflecting agent: the
-// namespaces it observes and the storage partitions those namespaces resolve to.
+// ReflectionScope is the resolved observation face of one reflecting agent:
+// its own agent identity and the exact authorized agent namespaces it observes.
 //
-// The face is an application authorization rather than a capability the
-// reflection grants itself. A declared face stays within the namespaces the
-// application authorized for reading plus the agent's own partition, an
-// undeclared face is the agent's own partition, and a declared face that reaches
-// past that boundary is refused at assembly.
+// A declared face stays within the namespaces authorized for reading plus the
+// agent's own namespace, an undeclared face defaults to the agent itself, and
+// any namespace outside that boundary is refused at assembly.
 type ReflectionScope struct {
-	// Own is the observing agent's own namespace, which is always observably
-	// legal and is the face of an undeclared observation surface.
-	Own string
-	// Names lists the observed namespaces in declared order, deduplicated.
-	Names []string
-	// Partitions lists the storage partition each name resolves to, in the same
-	// order as Names; the query scans exactly these partitions.
-	Partitions []int
+	// Own is the observing agent's own exact identity.
+	Own event.AgentID
+	// Names lists the exact observed agent namespaces in declared order, deduplicated.
+	Names []event.AgentID
 }
 
 // ResolveObservationScope resolves the observation face of one agent from its
 // declared namespaces, the namespaces it is authorized to read and its own
-// namespace.
+// identity.
 //
-// An undeclared face is the agent's own partition and never falls back to the
-// authorized read scope: what an agent may read is not what it reflects on. A
-// declared name that is neither the agent's own nor inside the read scope is
-// refused with ErrObservationScopeOutOfBounds naming every such namespace.
+// An undeclared face is the agent's own identity and never widens to read.
+// A declared name outside {own} U read is refused with ErrObservationScopeOutOfBounds.
 func ResolveObservationScope(own string, declared, read []string) (ReflectionScope, error) {
 	if own == "" {
 		return ReflectionScope{}, ErrReflectionAgentUnnamed
@@ -44,9 +36,9 @@ func ResolveObservationScope(own string, declared, read []string) (ReflectionSco
 	for _, name := range read {
 		authorized[name] = true
 	}
-	names := make([]string, 0, len(declared)+1)
+	names := make([]event.AgentID, 0, len(declared)+1)
 	if len(declared) == 0 {
-		names = append(names, own)
+		names = append(names, event.AgentID(own))
 	}
 	seen := make(map[string]bool, len(declared))
 	var refused []string
@@ -59,15 +51,11 @@ func ResolveObservationScope(own string, declared, read []string) (ReflectionSco
 			continue
 		}
 		seen[name] = true
-		names = append(names, name)
+		names = append(names, event.AgentID(name))
 	}
 	if len(refused) > 0 {
 		sort.Strings(refused)
 		return ReflectionScope{}, fmt.Errorf("%w: %s", ErrObservationScopeOutOfBounds, strings.Join(refused, ", "))
 	}
-	scope := ReflectionScope{Own: own, Names: names, Partitions: make([]int, 0, len(names))}
-	for _, name := range names {
-		scope.Partitions = append(scope.Partitions, memory.PartitionIDFromName(name))
-	}
-	return scope, nil
+	return ReflectionScope{Own: event.AgentID(own), Names: names}, nil
 }

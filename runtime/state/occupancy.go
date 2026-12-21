@@ -22,6 +22,14 @@ var (
 	ErrSlotNotHeld = errors.New("state: the named invocation holds no decision slot of the session")
 )
 
+// siteKey is one site's identity: the explicit address it serves and the
+// runtime instance that owns it. The same address under another instance names
+// another site.
+type siteKey struct {
+	addr     event.Address
+	instance event.InstanceID
+}
+
 // occupant is the invocation whose effective model decision holds one session
 // decision slot, beside the identity of that decision.
 type occupant struct {
@@ -30,26 +38,17 @@ type occupant struct {
 }
 
 // Occupancy holds the execution occupancy of the session sites: the one model
-// decision each site may have in flight, and the queued inputs a caller
-// withdrew from execution before any decision started on them.
-//
-// The occupancy ledger is decoupled from the mailbox acceptance path: an input
-// is accepted and a queued input is withdrawn while a slow model decision holds
-// the slot, and neither path waits for that decision to end. A queued input is
-// never bound to a binding in advance, so it takes what is effective when its
-// own execution begins.
+// decision each site may have in flight.
 type Occupancy struct {
-	mu        sync.Mutex
-	slots     map[siteKey]occupant
-	withdrawn map[siteKey]map[AcceptSeq]struct{}
+	mu    sync.Mutex
+	slots map[siteKey]occupant
 }
 
 // NewOccupancy returns an empty execution occupancy ledger: no session holds a
-// decision slot and no queued input is withdrawn.
+// decision slot.
 func NewOccupancy() *Occupancy {
 	return &Occupancy{
-		slots:     map[siteKey]occupant{},
-		withdrawn: map[siteKey]map[AcceptSeq]struct{}{},
+		slots: map[siteKey]occupant{},
 	}
 }
 

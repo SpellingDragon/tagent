@@ -39,34 +39,79 @@ var endpointDefaults = map[string]string{
 	"zhipu":  "https://open.bigmodel.cn/api/paas/v4",
 }
 
+// lookupProvider returns the provider entry for alias, with later tables
+// overriding earlier ones when multiple maps are supplied.
+func lookupProvider(alias string, providers []map[string]config.ProviderSpec) (config.ProviderSpec, bool) {
+	var (
+		matched config.ProviderSpec
+		found   bool
+	)
+	for _, table := range providers {
+		if entry, ok := table[alias]; ok {
+			matched = entry
+			found = true
+		}
+	}
+	return matched, found
+}
+
+// resolveSpec trims spec and inherits protocol, APIKeyEnv and APIEndpoint from
+// the matching top-level ProviderSpec when the corresponding field is empty.
+func resolveSpec(spec config.EmbeddingSpec, providers ...map[string]config.ProviderSpec) config.EmbeddingSpec {
+	resolved := config.EmbeddingSpec{
+		Provider:    strings.TrimSpace(spec.Provider),
+		Model:       strings.TrimSpace(spec.Model),
+		APIKeyEnv:   strings.TrimSpace(spec.APIKeyEnv),
+		Dimensions:  spec.Dimensions,
+		APIEndpoint: strings.TrimSpace(spec.APIEndpoint),
+	}
+	if resolved.Provider == "" {
+		return resolved
+	}
+	entry, ok := lookupProvider(resolved.Provider, providers)
+	if !ok {
+		return resolved
+	}
+	if protocol := strings.TrimSpace(entry.Provider); protocol != "" {
+		resolved.Provider = protocol
+	}
+	if resolved.APIKeyEnv == "" {
+		resolved.APIKeyEnv = strings.TrimSpace(entry.APIKeyEnv)
+	}
+	if resolved.APIEndpoint == "" {
+		resolved.APIEndpoint = strings.TrimSpace(entry.APIEndpoint)
+	}
+	return resolved
+}
+
 // Validate reports whether one embedding declaration names everything its
-// provider needs: a known provider, a model, the variable holding the key, a
-// positive vector width, and an endpoint that is absolute when the declaration
-// overrides the provider default.
-func Validate(spec config.EmbeddingSpec) error {
-	provider := strings.TrimSpace(spec.Provider)
-	if provider == "" {
+// provider needs after inheriting empty fields from matching top-level
+// ProviderSpec entries: a known provider, a model, the variable holding the
+// key, a positive vector width, and an endpoint that is absolute when one is
+// set.
+func Validate(spec config.EmbeddingSpec, providers ...map[string]config.ProviderSpec) error {
+	resolved := resolveSpec(spec, providers...)
+	if resolved.Provider == "" {
 		return fmt.Errorf("%w: the embedding names no provider", ErrEmbeddingDeclaration)
 	}
-	if _, known := endpointDefaults[provider]; !known {
-		return fmt.Errorf("%w: embedding provider %q is not a known provider", ErrEmbeddingDeclaration, provider)
+	if _, known := endpointDefaults[resolved.Provider]; !known {
+		return fmt.Errorf("%w: embedding provider %q is not a known provider", ErrEmbeddingDeclaration, resolved.Provider)
 	}
-	if strings.TrimSpace(spec.Model) == "" {
+	if resolved.Model == "" {
 		return fmt.Errorf("%w: the embedding names no model", ErrEmbeddingDeclaration)
 	}
-	if strings.TrimSpace(spec.APIKeyEnv) == "" {
+	if resolved.APIKeyEnv == "" {
 		return fmt.Errorf("%w: the embedding names no key variable", ErrEmbeddingDeclaration)
 	}
-	if spec.Dimensions <= 0 {
+	if resolved.Dimensions <= 0 {
 		return fmt.Errorf("%w: the embedding declares no vector width", ErrEmbeddingDeclaration)
 	}
-	endpoint := strings.TrimSpace(spec.APIEndpoint)
-	if endpoint == "" {
+	if resolved.APIEndpoint == "" {
 		return nil
 	}
-	parsed, err := url.Parse(endpoint)
+	parsed, err := url.Parse(resolved.APIEndpoint)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("%w: embedding endpoint %q is not an absolute http(s) URL", ErrEmbeddingDeclaration, endpoint)
+		return fmt.Errorf("%w: embedding endpoint %q is not an absolute http(s) URL", ErrEmbeddingDeclaration, resolved.APIEndpoint)
 	}
 	return nil
 }
@@ -89,36 +134,36 @@ type Embedder struct {
 	source     vectorSource
 }
 
-// New assembles the query-time embedding binding of one declared connection.
-// The key is read at assembly and travels in the client, so a missing variable
-// refuses the assembly by name before any request is prepared.
-func New(spec config.EmbeddingSpec) (*Embedder, error) {
-	if err := Validate(spec); err != nil {
+// New assembles the query-time embedding binding of one declared connection,
+// inheriting empty fields from matching top-level ProviderSpec entries. The key
+// is read at assembly and travels in the client, so a missing variable refuses
+// the assembly by name before any request is prepared.
+func New(spec config.EmbeddingSpec, providers ...map[string]config.ProviderSpec) (*Embedder, error) {
+	resolved := resolveSpec(spec, providers...)
+	if err := Validate(resolved); err != nil {
 		return nil, err
 	}
-	provider := strings.TrimSpace(spec.Provider)
-	model := strings.TrimSpace(spec.Model)
-	key, err := embeddingKey(spec.APIKeyEnv)
+	key, err := embeddingKey(resolved.APIKeyEnv)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := strings.TrimSpace(spec.APIEndpoint)
+	endpoint := resolved.APIEndpoint
 	if endpoint == "" {
-		endpoint = endpointDefaults[provider]
+		endpoint = endpointDefaults[resolved.Provider]
 	}
 	opts := []trpcembedder.Option{
-		trpcembedder.WithModel(model),
-		trpcembedder.WithDimensions(spec.Dimensions),
+		trpcembedder.WithModel(resolved.Model),
+		trpcembedder.WithDimensions(resolved.Dimensions),
 		trpcembedder.WithAPIKey(key),
 	}
 	if endpoint != "" {
 		opts = append(opts, trpcembedder.WithBaseURL(endpoint))
 	}
 	return &Embedder{
-		provider:   provider,
-		model:      model,
+		provider:   resolved.Provider,
+		model:      resolved.Model,
 		endpoint:   endpoint,
-		dimensions: spec.Dimensions,
+		dimensions: resolved.Dimensions,
 		source:     trpcembedder.New(opts...),
 	}, nil
 }

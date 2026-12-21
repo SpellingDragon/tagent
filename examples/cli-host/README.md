@@ -26,7 +26,7 @@ go run . -data /tmp/tagent-cli-data -c "hello"
 
 ## 架构与装配链路
 
-本示例演示静态组合根的最小装配形态，直接调用唯一公共装配入口 `assembly.Assemble`：
+本示例演示静态组合根的最小装配形态，直接调用唯一公共装配入口 `assembly.Assemble`（同时支持声明式本地存储 `assembly.WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, ...})` 与开放端口 `assembly.WithFactStore(store)` / `assembly.WithMemoryIndex(idx)`）：
 
 ```text
 flags / env
@@ -38,7 +38,7 @@ parseFlags ──► newNativeModel（mock 或 OpenAI 兼容模型）
 config.Declaration + assembly.NativeAgent
    │
    ▼
-assembly.Assemble([WithStorage])   ← 启动期一次性静态装配
+assembly.Assemble([WithFactStore | WithStorage | WithMemoryIndex]) ← 启动期一次性静态装配
    │
    ▼
 Run.Invoke(InvokeRequest{显式 Address, Input})
@@ -47,11 +47,11 @@ Run.Invoke(InvokeRequest{显式 Address, Input})
 Run.SessionFacts(addr) ──► stdout  ← 直接读取已提交事实，不维护第二份转录
    │
    ▼
-Run.Close(ctx, agent.CloseRequest{...})
+Run.Close(ctx, agent.CloseRequest{...}) ──► store.Close()（释放外部持有写锁）
 ```
 
 - 进程启动期装配一次 `*assembly.Run`，构建不可变绑定表；每次输入对应一次独立 invocation，携带显式 `{AgentID, SessionID}`。
-- 传入 `-data` 时启用 `ledger.StorageConfig{Type: ledger.StorageJournal, Root: cfg.dataDir}`（单层 `FactStore` 帧日志）。
+- 静态组合根同时支持声明式本地存储 `assembly.WithStorage(ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: cfg.dataDir})` 与开放端口 `assembly.WithFactStore(store)` / `assembly.WithMemoryIndex(idx)`。本示例在传入 `-data` 时通过 `ledger.OpenFactStore(ctx, ledger.StorageConfig{Type: ledger.StorageLocalFile, Root: cfg.dataDir})` 打开单层 `FactStore` 帧日志并经 `assembly.WithFactStore(store)` 注入，并在 `Run.Close` 后由宿主显式关闭该 `FactStore` 以释放目录写锁。
 - 不引入微信或 HTTP 传输依赖，通过独立 `go.mod` + `replace` 指向主仓。
 
 ## 与 `examples/wechat-bot` 的差异
@@ -88,7 +88,7 @@ go run . -model my-model \
 | `-api-key-env` / `TAGENT_API_KEY_ENV` | `OPENAI_API_KEY` | 保存 API Key 的环境变量名 |
 | `-agent` | `assistant` | 本次装配的 agent 身份 |
 | `-session` / `TAGENT_SESSION_ID` | `cli-session` | 会话身份 |
-| `-data` | 空 | 单层 `FactStore` 持久化根目录 |
+| `-data` | 空 | 单层 `local_file` `FactStore` 持久化根目录 |
 | `-timeout` | `2m` | 单次 invocation 超时 |
 | `-c` | 空 | 单次输入；为空时从 stdin 逐行读取 |
 
@@ -100,4 +100,4 @@ go run . -model my-model \
 go test -race -count=1 ./...
 ```
 
-`main_test.go` 在清空凭据环境后驱动端到端单次模式并校验缺密钥拒启行为。详见 [../../docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)。
+`main_test.go` 在清空凭据环境后驱动端到端单次模式、缺密钥拒启、`-data` 跨两次启动的 `StorageLocalFile` 持久化与写锁释放，以及通过 `assembly.WithFactStore` 注入开放端口并读取精简 `runtime/query` 快照。详见 [../../docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)。

@@ -19,7 +19,6 @@ func TestFactCategoryContract(t *testing.T) {
 		event.CompressRequestFor("memory.curation", "seq-1", "the card sequence exceeds the curation bound"),
 		event.CompressProductFor("cmp-1", "assembly.age-fold", "-hist-1", []event.EventID{"evt-a"}, "history summary"),
 		event.FinalRoundRequestFor("session-a#7", "budget", 3, time.Minute),
-		event.Checkpoint{Key: event.CheckpointKey(1, 2), ID: "ckp-1"},
 	}
 
 	seen := map[string]string{}

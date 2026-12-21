@@ -108,20 +108,10 @@ type AgentSpec struct {
 	// under. Every field of the zero budget is zero, which places no bound on
 	// any invocation.
 	FinalRound FinalRoundSpec
-	// CompressThreshold is the share of the context window the replayed
-	// projection may fill before the age fold runs, as a ratio of the window.
-	// Zero reads the declaration default of 0.8 when context_window is positive.
-	CompressThreshold float64
-	// KeepRecentTasks is the number of recent task turns the age fold keeps
-	// whole while it folds the older ones. Zero reads the declaration default
-	// of 2 when context_window is positive.
-	KeepRecentTasks int
 	// ContextWindow is the session context size this agent presents, in tokens:
-	// the capacity the declaration names for that session context. It is the
-	// fold denominator — the projection may fill ContextWindow × CompressThreshold
-	// before the age fold runs — and the assembly bound the request presents its
-	// projected material under, so history past it degrades to tickets. Zero
-	// declares no capacity, so nothing degrades and no fold is due.
+	// the capacity the declaration names for that session context. The kernel
+	// passes it to plugins via ModuleEnv.ContextWindow and uses it as the
+	// assembly bound for projected material. Zero declares no capacity.
 	ContextWindow int
 	// Temperature is the sampling temperature every request of this agent
 	// carries. Nil declares no temperature, so the model default stands; a

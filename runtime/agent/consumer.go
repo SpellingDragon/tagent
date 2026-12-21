@@ -279,7 +279,13 @@ func (c *Consumer) run(ctx context.Context) {
 // consume, and the fact a producer commits beside the mount is woken on after
 // its commit.
 func (c *Consumer) chainHeldAtMount() bool {
-	return len(c.loop.sessionFacts(c.addr)) > 0
+	if len(c.loop.sessionFacts(c.addr)) > 0 {
+		return true
+	}
+	if ledger := c.loop.taskLedgerOf(); ledger != nil && len(ledger.PendingReflow(c.addr)) > 0 {
+		return true
+	}
+	return false
 }
 
 // drainWake drops the wakes still buffered on a loop that is ending: the
@@ -417,12 +423,23 @@ func (c *Consumer) consume(ctx context.Context) {
 		if c.flyingSegment() == nil {
 			pull := c.pullDriving()
 			if !pull.drove() {
-				return
+				reflow := c.loop.reflowPendingTasks(ctx, Invocation{
+					Address:  c.addr,
+					Instance: c.loop.instance,
+				})
+				if len(reflow) == 0 {
+					return
+				}
+				if confirm == nil {
+					confirm = c.loop.beginWriter(passWriterName(reflow, c.addr))
+				}
+				c.openSegment(ctx, reflow, reflow)
+			} else {
+				if confirm == nil {
+					confirm = c.loop.beginWriter(passWriterName(pull.driving, c.addr))
+				}
+				c.openSegment(ctx, pull.driving, pull.material)
 			}
-			if confirm == nil {
-				confirm = c.loop.beginWriter(passWriterName(pull.driving, c.addr))
-			}
-			c.openSegment(ctx, pull.driving, pull.material)
 		}
 		if !c.driveSegment(ctx, c.flyingSegment()) {
 			if c.explicit {
@@ -684,11 +701,11 @@ func terminalTaskNotice(evt event.Event) bool {
 		return true
 	}
 	switch task.NoticeKind(evt.Meta[event.MetaKeyNoticeKind]) {
-	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled:
+	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled, task.NoticeInterrupted:
 		return true
 	}
 	switch task.NoticeKind(evt.Meta[event.MetaKeySettleTriggerSource]) {
-	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled:
+	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled, task.NoticeInterrupted:
 		return true
 	}
 	return false
@@ -953,10 +970,18 @@ func (c *Consumer) driveSegment(ctx context.Context, seg *segment) bool {
 	pull := c.pullDriving()
 	c.applyPull(ctx, seg, pull)
 	if seg.explicit {
-		if notes := c.loop.terminalNotes(seg.inv); len(notes) > 0 {
+		if notes := c.loop.terminalNotes(ctx, seg.inv); len(notes) > 0 {
 			seg.transcript = append(seg.transcript, notes...)
 			seg.dirty = true
 		}
+	} else if reflow := c.loop.reflowPendingTasks(ctx, seg.inv); len(reflow) > 0 {
+		for _, evt := range reflow {
+			seg.transcript = append(seg.transcript, evt.Message)
+			if evt.Key != "" {
+				seg.consumed = append(seg.consumed, evt.Key)
+			}
+		}
+		seg.dirty = true
 	}
 	if seg.whole > 0 {
 		return false

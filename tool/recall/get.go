@@ -1,20 +1,20 @@
-// The exact read tool of the recall surface: one event key is read back from
-// the single-layer fact store, serving one bounded byte segment of the stored
-// event body straight through FactStore.ReadSlice at a time.
+// The exact read tool of the recall surface: one event key is read from the
+// durable fact reader and sliced safely in memory over its stored body bytes.
 package recall
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // getArgs is the declared argument shape of one exact read: the key to read,
-// the resume position and bound of the segment, and whether the parent summary
-// comes back beside it.
+// the resume byte offset, and the byte limit for the returned segment.
 type getArgs struct {
 	// Key is the ticket or key of the event to read.
 	Key string `json:"key"`
@@ -22,13 +22,11 @@ type getArgs struct {
 	Offset int64 `json:"offset"`
 	// MaxBytes bounds the bytes this read answers with.
 	MaxBytes int64 `json:"max_bytes"`
-	// IncludeParent brings the summary of the parent event back beside the text.
-	IncludeParent bool `json:"include_parent"`
 }
 
-// getAnswer is the answer of one exact read: the segment the fact store served
-// beside the rendering of the event it belongs to, or the named reason no text
-// came back.
+// getAnswer is the answer of one exact read: one bounded segment sliced from
+// the stored event body beside its total length and truncation flag, or the
+// named reason no text came back.
 type getAnswer struct {
 	// Tool is the name of the tool that answered.
 	Tool string `json:"tool"`
@@ -44,7 +42,7 @@ type getAnswer struct {
 	Summary string `json:"summary,omitempty"`
 	// Time is the event time in Unix milliseconds.
 	Time int64 `json:"time,omitempty"`
-	// Partition is the partition the event is filed under.
+	// Partition is retained for wire compatibility.
 	Partition int `json:"partition,omitempty"`
 	// Body is the segment of the stored event body this read served.
 	Body string `json:"body,omitempty"`
@@ -52,10 +50,12 @@ type getAnswer struct {
 	Offset int64 `json:"offset,omitempty"`
 	// Next is the byte position the segment after this one resumes from.
 	Next int64 `json:"next,omitempty"`
+	// TotalLen is the total byte length of the stored event body.
+	TotalLen int64 `json:"total_len"`
+	// Truncated reports that bytes remain after this segment.
+	Truncated bool `json:"truncated"`
 	// EOF reports that this segment reached the end of the stored body.
 	EOF bool `json:"eof,omitempty"`
-	// Parent is the summary of the parent event, when the call asked for it.
-	Parent *eventItem `json:"parent,omitempty"`
 }
 
 // getTool is the model-facing exact read tool.
@@ -66,8 +66,8 @@ func (t *getTool) Declaration() *trpctool.Declaration {
 	return &trpctool.Declaration{
 		Name: GetToolName,
 		Description: "按事件键取回落盘正文：手里已有事件键（卡片行里的 [evt_…] 票据）时用它，比语义检索精确。" +
-			"返回该事件存储正文的一段原文、下一段的续读位置与是否读到底；include_parent 为真时同时带回父事件的摘要。" +
-			"键不存在或不在授予分区内时如实标出 missing/out_of_scope，正文损坏则具名报错，不补、不猜。",
+			"返回该事件存储正文的一段原文、总字节长度、是否截断、下一段的续读位置与是否读到底。" +
+			"键不存在或不在授予范围内时如实标出 missing/out_of_scope，正文损坏则具名报错，不补、不猜。",
 		InputSchema: &trpctool.Schema{
 			Type: "object",
 			Properties: map[string]*trpctool.Schema{
@@ -83,36 +83,30 @@ func (t *getTool) Declaration() *trpctool.Declaration {
 					Type:        "integer",
 					Description: "本次返回的字节上限，缺省 8KiB，最大 32KiB",
 				},
-				"include_parent": {
-					Type:        "boolean",
-					Description: "是否同时带回父事件的摘要",
-				},
 			},
 			Required: []string{"key"},
 		},
 	}
 }
 
-// Call reads one event back through the single-layer fact store: the event is
-// located and decoded inside the granted partitions, and the answer carries
-// one bounded segment of its stored body read straight through ReadSlice. A
-// key the read face does not hold and an event outside the granted partitions
-// are answered with their named reason; a store or body failure is returned by
-// name instead of being folded into a miss.
+// Call decodes getArgs strictly, reads one event once through FactReader.Get
+// inside the granted agent allowlist, and slices its stored body in memory.
+// Missing or unauthorized keys return their named reason; archive and decode
+// errors propagate unchanged.
 func (t *getTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if t.reads.Facts == nil {
 		return nil, unwired(GetToolName)
 	}
-	var args getArgs
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
+	args, err := decodeGetArgs(jsonArgs)
+	if err != nil {
 		return nil, fmt.Errorf("%s: malformed arguments: %w", GetToolName, err)
+	}
+	if args.Offset < 0 {
+		return nil, fmt.Errorf("%s: negative offset %d", GetToolName, args.Offset)
 	}
 	key, err := parseKey(args.Key)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", GetToolName, err)
-	}
-	if args.IncludeParent && t.reads.Trace == nil {
-		return nil, unwired(GetToolName)
 	}
 	answer := getAnswer{Tool: GetToolName, Key: key}
 	hit, held, outOfScope, err := t.lookupEvent(ctx, key)
@@ -128,66 +122,60 @@ func (t *getTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		return encode(GetToolName, answer)
 	}
 	reference := hit.reference()
+	bodySlice, next, eof := sliceBody(hit.rawBody, args.Offset, clampRead(args.MaxBytes))
 	answer.Type, answer.Summary = reference.Type, reference.Summary
 	answer.Time, answer.Partition = reference.Timestamp, reference.PartitionID
-	body, totalLen, ok, err := t.reads.Facts.ReadSlice(ctx, hit.scope, key, args.Offset, clampRead(args.MaxBytes))
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", GetToolName, err)
-	}
-	if !ok {
-		answer.Reason = reasonMissing
-		return encode(GetToolName, answer)
-	}
-	if args.IncludeParent {
-		parent, err := t.parentOf(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("%s: read the parent of %s: %w", GetToolName, key, err)
-		}
-		answer.Parent = parent
-	}
-	next := args.Offset + int64(len(body))
-	if next > totalLen {
-		next = totalLen
-	}
 	answer.Found = true
-	answer.Body = string(body)
+	answer.Body = string(bodySlice)
 	answer.Offset = args.Offset
 	answer.Next = next
-	answer.EOF = next >= totalLen
+	answer.TotalLen = int64(len(hit.rawBody))
+	answer.EOF = eof
+	answer.Truncated = !eof
 	return encode(GetToolName, answer)
 }
 
-// parentOf renders the summary of the parent event of one key and names a
-// parent-read failure instead of presenting it as no parent. A parent outside
-// the granted partitions or absent from the store renders as no parent.
-func (t *getTool) parentOf(ctx context.Context, key event.EventID) (*eventItem, error) {
-	parent, err := t.reads.Trace.GetParent(key)
-	if err != nil {
-		return nil, fmt.Errorf("read the parent link: %w", err)
+// decodeGetArgs rejects unknown fields and trailing JSON tokens.
+func decodeGetArgs(jsonArgs []byte) (getArgs, error) {
+	var args getArgs
+	dec := json.NewDecoder(bytes.NewReader(jsonArgs))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&args); err != nil {
+		return getArgs{}, err
 	}
-	if parent == "" {
-		return nil, nil
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return getArgs{}, fmt.Errorf("unexpected trailing JSON value")
+		}
+		return getArgs{}, err
 	}
-	hit, held, _, err := t.lookupEvent(ctx, parent)
-	if err != nil {
-		return nil, err
+	return args, nil
+}
+
+// sliceBody returns one overflow-safe byte window from raw beside its resume
+// offset and EOF flag.
+func sliceBody(raw []byte, offset, limit int64) ([]byte, int64, bool) {
+	total := int64(len(raw))
+	if offset >= total {
+		return nil, total, true
 	}
-	if !held {
-		return nil, nil
+	end := total
+	if limit < total-offset {
+		end = offset + limit
 	}
-	item := itemOf(hit.reference())
-	return &item, nil
+	return raw[offset:end], end, end >= total
 }
 
 // clampRead resolves the byte bound one read runs under: the default when it
 // names none, and the ceiling when it names more than one read may serve.
-func clampRead(bytes int64) int64 {
+func clampRead(limit int64) int64 {
 	switch {
-	case bytes <= 0:
+	case limit <= 0:
 		return defaultReadBytes
-	case bytes > maxReadBytes:
+	case limit > maxReadBytes:
 		return maxReadBytes
 	default:
-		return bytes
+		return limit
 	}
 }

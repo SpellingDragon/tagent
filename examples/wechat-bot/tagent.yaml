@@ -56,9 +56,10 @@ mcp_servers:
 # 其余处只声明存储与读授权;声明不一致一律拒启动。
 #   · type/path:journal 的存储根;.wechat-config/data 是当前在用的根,
 #     指向它即接回跨重启的历史知识。
-#     每会话一份活动 WAL(sessions/<agent>/<session>/active.log)与历史日志(history.log),
-#     框架范围一份独立 WAL;旧共享布局(kv/、journal/segments/、shard_*.json)
-#     一律具名拒开且不迁移、不清空——把各 agent 的 memory.path 指到一个新目录。
+#     底层为单一追加帧日志 FactStore:每会话(sessions/<agent>/<session>/)与框架范围
+#     (framework/)各自持有单一追加帧日志 active.log 与派生检查点 checkpoint.json;
+#     旧共享布局(kv/、journal/segments/、shard_*.json)一律具名拒开且不迁移、不清空——
+#     把各 agent 的 memory.path 指到一个新目录。
 #   · read_namespaces:跨分区读授权;自身命名空间恒在授权内,这里列出的名字追加到它之后。
 #   · engine:语义引擎,embedding 经 trpc knowledge/embedder/openai 真调用;
 #     api_key_env 指向的变量缺失时具名拒启动。
@@ -91,7 +92,8 @@ agents:
       - { agent: action, description_file: action_tool_desc.md }
     # 会话上下文大小:context_window 是该 agent 可见的 session 上下文;
     # 声明正数 context_window 时 assembly 自动为该 agent 挂载 compress 模块
-    # (除非显式以 `-compress` 禁用)。compress_threshold(缺省0.8)/keep_recent_tasks(缺省2)走默认。
+    # (除非显式以 `-compress` 禁用,默认 compress_threshold=0.75 / keep_recent_tasks=2)。
+    # compress_threshold 与 keep_recent_tasks 归属 compress 插件 with 参数,非 Agent 顶层字段。
     context_window: 110000
     # 看门狗收尾轮(声明即启用;不声明=无界):
     # 达 max_rounds(2400) 或 budget_seconds(33000s) 后下一决策转为收尾轮,
@@ -112,10 +114,12 @@ agents:
           model: embedding-3
           api_key_env: ZAI_API_KEY
           dimensions: 512
-    # 冥想(自察缺省,ADR 0003 / ADR 0005 / ADR 0009):经标准 plugins: 声明参数化挂载,
-    # 主语=本 agent 自身,反思回合跑在专属反思会话(reflection),经验卡片落本分区与本会话链——
+    # 冥想(自察缺省,ADR 0003 / ADR 0005 / ADR 0009)与上下文压缩(ADR 0010):
+    # 均经标准 plugins: 声明参数化挂载。
+    # meditation 主语=本 agent 自身,反思回合跑在专属反思会话(reflection),经验卡片落本分区与本会话链——
     # 触发是链上可重放状态机:interval 是调度节奏,min_gap 是两次已消费反思的最小间隔;
     # observed_namespaces 缺省=自身分区(自察);显式列他人分区须落在 read_namespaces 授权内。
+    # compress 消费 ModuleEnv.ContextWindow 与本处 with 参数(compress_threshold/keep_recent_tasks)。
     plugins:
       - name: meditation
         with:
@@ -123,6 +127,10 @@ agents:
           min_gap: 2h
           prompt_file: meditation.md
           deliver_to: [tagent]
+      - name: compress
+        with:
+          compress_threshold: 0.8
+          keep_recent_tasks: 2
     # 可选模型参数(不写走模型默认): temperature / thinking_enabled /
     #   reasoning_effort / max_tokens / max_calls_per_response
 
@@ -159,17 +167,22 @@ agents:
     final_round:
       max_rounds: 50
       timeout_seconds: 1200
-    # 记忆读面:声明即授权(不声明的 agent 看不见该工具);四工具经 tool/recall 装配,
-    # 读取单层 FactStore、按需推导父边。不声明存储时读面为空,调用即具名拒绝。
+    # 记忆读面:声明即授权(不声明的 agent 看不见该工具);三工具经 tool/recall 装配,
+    # 基于单一 FactStore 与 MemoryIndex + HydrateAuthorizedHits 二次核验水合。
+    # 不声明存储时读面为空,调用即具名拒绝。
     tools:
       - recall_query
       - recall_get
       - recall_recent
-      - recall_trace
     # 记忆面:与 tagent 同一存储层(归并校验);read_namespaces 把 tagent 分区追加进读授权,
     # 于是 recall_query 能在自身分区之外检索业务分区的历史。
-    # 声明正数 context_window 时 assembly 自动为该 agent 挂载 compress 模块。
+    # 压缩参数(compress_threshold/keep_recent_tasks)归属 compress 插件 with 映射,非 Agent 顶层字段。
     context_window: 110000
+    plugins:
+      - name: compress
+        with:
+          compress_threshold: 0.8
+          keep_recent_tasks: 2
     memory:
       type: journal
       path: .wechat-config/data

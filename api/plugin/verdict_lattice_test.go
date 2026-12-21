@@ -420,7 +420,7 @@ func verifyPurePluginSurfaceAST(t *testing.T, dir string) {
 			}
 		}
 	}
-	wantFields := []string{"AgentID", "WorkDir", "PromptDir"}
+	wantFields := []string{"AgentID", "WorkDir", "PromptDir", "ContextWindow", "Facts", "Waker"}
 	if !foundModuleEnv || !slices.Equal(moduleEnvFields, wantFields) {
 		t.Errorf("ModuleEnv fields = %v (found=%v), want %v", moduleEnvFields, foundModuleEnv, wantFields)
 	}

@@ -1,6 +1,0 @@
-# Design: 01-debt-purge-and-hotreload-removal
-
-01.101 先解除 comment_policy 文档锚强锁、check_concept_budget S1/S2/D1 形状棘轮及 doc_budget/doc_links/spec_hygiene/gen_godoc 等文档门禁，物理删除非 ADR 文档树与 27 份生产 skeleton_assert.go 并立 ADR-0008；01.102 随后连根拔除 GenRegistry/Publisher/Reload/ModelLease/features/evolution 在线发布门。
-
-- `01.101` 触碰集：`.github/workflows`, `CHANGELOG.md`, `CONTRIBUTING.md`, `GLOSSARY.md`, `README.en.md`, `README.md`, `api`, `assembly`, `bench`, `cli`, `cli/cli.go`, `cli/debt_purge_anchor_test.go`, `docs`, `examples`, `features`, `golden/runtime`, `internal`, `memory`, `openspec/agents.md`, `openspec/changes/LEDGER.md`, `openspec/changes/archive`, `openspec/changes/checkpoint-driven-retention`, `openspec/changes/config-surface-normalization`, `openspec/changes/event-driven-consumption`, `openspec/changes/online-rl-training`, `openspec/changes/post-training-data-loop`, `openspec/changes/runtime-simplicity-features`, `openspec/changes/runtime-streaming-increments`, `openspec/specs`, `runtime`, `scripts`, `tests`, `tool`
-- `01.102` 触碰集：`api/config`, `api/event`, `assembly`, `cli`, `examples`, `features/evolution`, `features/rl`, `golden/runtime`, `runtime/query`, `runtime/state`, `runtime/state/binding.go`, `runtime/state/static_bindings_anchor_test.go`, `tests`, `tool/exec`

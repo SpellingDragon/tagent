@@ -2,6 +2,7 @@
 package learning
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,7 +86,74 @@ func TestRLModuleCapturesTurnAndValidatesParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read RL output directory: %v", err)
 	}
-	if len(entries) == 0 {
-		t.Fatalf("RL output directory %s is empty after a recorded turn", outputDir)
+	if len(entries) != 1 || entries[0].Name() != rl.SinkRecordsFile {
+		t.Fatalf("RL output directory %s entries = %+v, want only %s", outputDir, entries, rl.SinkRecordsFile)
+	}
+
+	readLines := func() []rl.Line {
+		t.Helper()
+		f, err := os.Open(filepath.Join(outputDir, rl.SinkRecordsFile))
+		if err != nil {
+			t.Fatalf("open %s: %v", rl.SinkRecordsFile, err)
+		}
+		defer f.Close()
+		var parsed []rl.Line
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			raw := strings.TrimSpace(scanner.Text())
+			if raw == "" {
+				continue
+			}
+			line, parseErr := rl.ParseLine([]byte(raw))
+			if parseErr != nil {
+				t.Fatalf("ParseLine(%s): %v", raw, parseErr)
+			}
+			parsed = append(parsed, line)
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("scan %s: %v", rl.SinkRecordsFile, err)
+		}
+		return parsed
+	}
+
+	firstLines := readLines()
+	var seenDecision, seenAttempt bool
+	for _, line := range firstLines {
+		switch line.Kind {
+		case rl.RecordKindDecision:
+			seenDecision = true
+		case rl.RecordKindAttempt:
+			seenAttempt = true
+		}
+	}
+	if !seenDecision || !seenAttempt {
+		t.Fatalf("first RL stream missing decision or attempt lines: count=%d decision=%v attempt=%v", len(firstLines), seenDecision, seenAttempt)
+	}
+
+	restarted, err := assembly.Boot(path)
+	if err != nil {
+		t.Fatalf("restart Boot failed: %v", err)
+	}
+	if _, err := restarted.Invoke(ctx, assembly.InvokeRequest{
+		InvocationID: "rl-restart-inv-2",
+		Address:      addr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "append after restart"}},
+	}); err != nil {
+		_ = restarted.Close(ctx)
+		t.Fatalf("restart Invoke failed: %v", err)
+	}
+	if err := restarted.Close(ctx); err != nil {
+		t.Fatalf("restart Close failed: %v", err)
+	}
+	entriesAfter, err := os.ReadDir(outputDir)
+	if err != nil {
+		t.Fatalf("read RL output directory after restart: %v", err)
+	}
+	if len(entriesAfter) != 1 || entriesAfter[0].Name() != rl.SinkRecordsFile {
+		t.Fatalf("RL output directory after restart = %+v, want single stream %s", entriesAfter, rl.SinkRecordsFile)
+	}
+	if allLines := readLines(); len(allLines) <= len(firstLines) {
+		t.Fatalf("RL single stream did not append after restart: before=%d after=%d", len(firstLines), len(allLines))
 	}
 }

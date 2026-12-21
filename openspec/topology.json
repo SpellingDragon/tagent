@@ -1,0 +1,269 @@
+{
+  "forbidden_edges": [
+    [
+      "api",
+      "assembly"
+    ],
+    [
+      "api",
+      "features"
+    ],
+    [
+      "api",
+      "memory"
+    ],
+    [
+      "api",
+      "runtime"
+    ],
+    [
+      "api",
+      "tool"
+    ],
+    [
+      "features",
+      "assembly"
+    ],
+    [
+      "features",
+      "runtime"
+    ],
+    [
+      "memory",
+      "assembly"
+    ],
+    [
+      "memory",
+      "runtime"
+    ],
+    [
+      "tool",
+      "assembly"
+    ]
+  ],
+  "laws": [],
+  "modules": [
+    {
+      "id": "api",
+      "path_prefix": "api",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "01-durable-ledger#01.1",
+            "01-durable-ledger#01.2",
+            "01-durable-ledger#01.3",
+            "03-plugin-env-modules#03.1",
+            "03-plugin-env-modules#03.3"
+          ],
+          "name": "open_kernel_public_contracts",
+          "op": "modify",
+          "signature": "durable.FactStore; durable.GuardFactStore; durabletest.VerifyFactStore; plugin.ModuleEnv; plugin.ComposePre",
+          "symbols": [
+            "api/durable:FactStore",
+            "api/durable:GuardFactStore",
+            "api/durable/durabletest:VerifyFactStore",
+            "api/plugin:ModuleEnv",
+            "api/plugin:ScopedFactReader",
+            "api/plugin:ScopedWaker",
+            "api/plugin:ComposePre",
+            "api/event:CheckpointSlice",
+            "api/config:HostDeclaration"
+          ]
+        }
+      ],
+      "role": "零实现耦合公开契约底座（单一七方法 FactStore、GuardFactStore、VerifyFactStore、受权 ModuleEnv、身份冻结与静态配置模型）",
+      "symbol_count": 463
+    },
+    {
+      "id": "assembly",
+      "path_prefix": "assembly",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "05-assembly-hosts-gates#05.1"
+          ],
+          "name": "static_boot_root",
+          "op": "modify",
+          "signature": "Boot(ctx, decl, opts ...Option) (*Host, error); WithFactStore; WithMemoryIndex",
+          "symbols": [
+            "assembly:Boot",
+            "assembly:Host",
+            "assembly:WithFactStore",
+            "assembly:WithMemoryIndex",
+            "assembly:WithStorage"
+          ]
+        }
+      ],
+      "role": "静态不可变宿主组合根与开放能力注入入口 (CLI / Host boot root: WithFactStore, WithMemoryIndex, ModuleEnv, Interrupted settlement)",
+      "symbol_count": 219
+    },
+    {
+      "id": "features",
+      "path_prefix": "features",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "03-plugin-env-modules#03.2",
+            "03-plugin-env-modules#03.4",
+            "03-plugin-env-modules#03.5",
+            "03-plugin-env-modules#03.7"
+          ],
+          "name": "pure_three_mount_features",
+          "op": "modify",
+          "signature": "meditation.NewModule(); rl.Module{Build} & rl.Sink",
+          "symbols": [
+            "features/evolution/meditation:NewModule",
+            "features/rl:Module",
+            "features/rl:Sink",
+            "features/rl:DecodeModuleParams"
+          ]
+        }
+      ],
+      "role": "零私有后门纯三挂点标准特性平面（meditation 经 ScopedWaker 推进链上水位，features/rl 薄流式单 JSONL 发射器并物理移除 sample）",
+      "symbol_count": 448
+    },
+    {
+      "id": "memory",
+      "path_prefix": "memory",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "01-durable-ledger#01.4",
+            "01-durable-ledger#01.5",
+            "02-search-recall#02.1",
+            "02-search-recall#02.2"
+          ],
+          "name": "ledger_and_memory_index",
+          "op": "modify",
+          "signature": "ledger.OpenFactStore; search.MemoryIndex; search.HydrateAuthorizedHits",
+          "symbols": [
+            "memory/ledger:OpenFactStore",
+            "memory/ledger:StorageConfig",
+            "memory/search:MemoryIndex",
+            "memory/search:HydrateAuthorizedHits",
+            "memory/search:NewStoreIndex"
+          ]
+        }
+      ],
+      "role": "单文件追加事实日志、同源可丢弃快照与 MemoryIndex 派生检索水合存储实现 (ledger & index store)",
+      "symbol_count": 355
+    },
+    {
+      "id": "runtime",
+      "path_prefix": "runtime",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "01-durable-ledger#01.6",
+            "03-plugin-env-modules#03.6",
+            "04-single-ledger-task-sandbox#04.3",
+            "04-single-ledger-task-sandbox#04.4",
+            "04-single-ledger-task-sandbox#04.5",
+            "04-single-ledger-task-sandbox#04.6",
+            "04-single-ledger-task-sandbox#04.7"
+          ],
+          "name": "single_ledger_kernel_runtime",
+          "op": "modify",
+          "signature": "checkpoint.NewConsumer; task.NewMemoryRegistry; state.Bindings; agent.Loop; compress.NewModule",
+          "symbols": [
+            "runtime/checkpoint:NewConsumer",
+            "runtime/checkpoint:WithFactObservers",
+            "runtime/task:MemoryRegistry",
+            "runtime/task:StatusInterrupted",
+            "runtime/state:Bindings",
+            "runtime/agent:Loop",
+            "runtime/compress:NewModule",
+            "runtime/query:Snapshot"
+          ]
+        }
+      ],
+      "role": "极简单账本内核运行时平面（checkpoint 围栏与锁外同步观察者、单账本 task 消费者、纯静态绑定、同构 agent 循环与无后门压缩）",
+      "symbol_count": 1043
+    },
+    {
+      "id": "tool",
+      "path_prefix": "tool",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "02-search-recall#02.3",
+            "04-single-ledger-task-sandbox#04.1",
+            "04-single-ledger-task-sandbox#04.2",
+            "04-single-ledger-task-sandbox#04.8"
+          ],
+          "name": "sandbox_and_delegation_tools",
+          "op": "modify",
+          "signature": "file.Tools; mcp.NewServerRegistry; recall.New; subagent.Builder",
+          "symbols": [
+            "tool/file:Tools",
+            "tool/mcp:ServerRegistry",
+            "tool/recall:New",
+            "tool/subagent:Tool",
+            "tool/subagent:Builder"
+          ]
+        }
+      ],
+      "role": "默认零权限能力沙箱与单调收窄受权委派护栏 (auth guard: file, mcp, recall, subagent)",
+      "symbol_count": 593
+    }
+  ],
+  "schema_version": 3,
+  "state_ownership": [
+    {
+      "carrier": "memory/search/port.go#MemoryIndex",
+      "derived_from": "提交后保序 FactObserver 投递的已提交事实流",
+      "id": "derived_memory_index",
+      "invalidated_by": "外部索引缺失、过期或候选引用越过 authorizedScopes / 原文校验失败",
+      "kind": "projection",
+      "op": "modify",
+      "owner_module": "memory",
+      "rebuilt_by": "HydrateAuthorizedHits 强验 authorizedScopes 并经受权 FactReader.Get 回源水合权威正文"
+    },
+    {
+      "carrier": "runtime/checkpoint/quiet.go#Consumer",
+      "derived_from": "fact_ledger_single_chain (FactStore.Scan monotonic Seq facts)",
+      "id": "derived_scope_checkpoint",
+      "invalidated_by": "快照缺失、JSON/版本损坏或 CutSeq > 事实链最大 Seq",
+      "kind": "projection",
+      "op": "modify",
+      "owner_module": "runtime",
+      "rebuilt_by": "丢弃坏快照并从 Seq=1 全链重放 StatefulConsumer.Apply 重建纯内存投影"
+    },
+    {
+      "carrier": "api/durable/fact_store.go#FactStore",
+      "derived_from": "-",
+      "id": "fact_ledger_single_chain",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "modify",
+      "owner_module": "api",
+      "rebuilt_by": "-"
+    },
+    {
+      "carrier": "runtime/task/lifecycle.go#MemoryRegistry",
+      "derived_from": "Session(Source) 链上 TaskAdmitted / TaskSettled / TaskConsumed 事实",
+      "id": "source_scoped_task_projection",
+      "invalidated_by": "进程重启或单会话 Restore 重置当前 Source 会话切片",
+      "kind": "projection",
+      "op": "modify",
+      "owner_module": "runtime",
+      "rebuilt_by": "加载 Session(Source) 检查点后重放增量任务事实，冷启动未结算任务补写 TaskSettled(Interrupted)"
+    },
+    {
+      "carrier": "runtime/state/binding.go#Bindings",
+      "derived_from": "-",
+      "id": "static_immutable_bindings",
+      "invalidated_by": "-",
+      "kind": "authority",
+      "op": "modify",
+      "owner_module": "runtime",
+      "rebuilt_by": "-"
+    }
+  ]
+}

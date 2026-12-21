@@ -1,6 +1,7 @@
 package checkpoint_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,13 +22,9 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 )
 
-const (
-	anchorOrdinalType  = "checkpoint.anchor.ordinal"
-	anchorBusinessType = "checkpoint.anchor.business"
-)
+const anchorOrdinalType = "checkpoint.anchor.ordinal"
 
-// anchorOrdinalConsumer folds integer ordinal facts per session scope for
-// checkpoint cut verification.
+// anchorOrdinalConsumer folds integer ordinal facts per session scope for checkpoint cut verification.
 type anchorOrdinalConsumer struct {
 	name    string
 	yield   bool
@@ -92,6 +89,12 @@ func (c *anchorOrdinalConsumer) Restore(ctx context.Context, scope event.Address
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("{}")) {
+		c.mu.Lock()
+		c.byScope[scope] = nil
+		c.mu.Unlock()
+		return nil
+	}
 	var payload struct {
 		Items []int `json:"items"`
 	}
@@ -127,59 +130,6 @@ func anchorOrdinalRecord(scope durable.Scope, ordinal int) durable.FactRecord {
 	}
 }
 
-// anchorCountingStore wraps one FactStore, recording scans, identity reads and
-// full-scan body reads.
-type anchorCountingStore struct {
-	durable.FactStore
-	mu             sync.Mutex
-	scans          []durable.ScanQuery
-	gets           []event.EventID
-	fullScanBodies int
-}
-
-// Scan records the query and counts body-bearing records from a non-header scan.
-func (s *anchorCountingStore) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
-	records, err := s.FactStore.Scan(ctx, query)
-	s.mu.Lock()
-	s.scans = append(s.scans, query)
-	if !query.HeadersOnly {
-		for _, record := range records {
-			if record.Body != nil {
-				s.fullScanBodies++
-			}
-		}
-	}
-	s.mu.Unlock()
-	return records, err
-}
-
-// Get records one identity read.
-func (s *anchorCountingStore) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
-	record, found, err := s.FactStore.Get(ctx, scope, id)
-	s.mu.Lock()
-	s.gets = append(s.gets, id)
-	s.mu.Unlock()
-	return record, found, err
-}
-
-// reset clears recorded observations.
-func (s *anchorCountingStore) reset() {
-	s.mu.Lock()
-	s.scans = nil
-	s.gets = nil
-	s.fullScanBodies = 0
-	s.mu.Unlock()
-}
-
-// snapshot answers copies of the recorded observations.
-func (s *anchorCountingStore) snapshot() ([]durable.ScanQuery, []event.EventID, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]durable.ScanQuery(nil), s.scans...),
-		append([]event.EventID(nil), s.gets...),
-		s.fullScanBodies
-}
-
 // anchorStubConsumer answers a scripted snapshot payload.
 type anchorStubConsumer struct {
 	name     string
@@ -188,15 +138,15 @@ type anchorStubConsumer struct {
 	err      error
 }
 
-// newAnchorStubConsumer constructs a scripted snapshot consumer.
+// newAnchorStubConsumer constructs a stub consumer with a fixed initial snapshot.
 func newAnchorStubConsumer(name string, snapshot []byte) *anchorStubConsumer {
 	return &anchorStubConsumer{name: name, snapshot: append([]byte(nil), snapshot...)}
 }
 
-// Name reports the consumer registration name.
+// Name reports the stub consumer registration name.
 func (c *anchorStubConsumer) Name() string { return c.name }
 
-// Apply ignores business facts.
+// Apply accepts every business fact without changing state.
 func (c *anchorStubConsumer) Apply(context.Context, event.Address, plugin.CommittedFact) error {
 	return nil
 }
@@ -208,37 +158,34 @@ func (c *anchorStubConsumer) Snapshot(context.Context, event.Address) ([]byte, e
 	if c.err != nil {
 		return nil, c.err
 	}
+	if c.snapshot == nil {
+		return nil, nil
+	}
 	return append([]byte(nil), c.snapshot...), nil
 }
 
-// Restore ignores restored payloads.
+// Restore accepts every snapshot payload without retaining state.
 func (c *anchorStubConsumer) Restore(context.Context, event.Address, []byte) error {
 	return nil
 }
 
-// setSnapshot configures the next snapshot answer.
+// setSnapshot replaces the stub snapshot response.
 func (c *anchorStubConsumer) setSnapshot(snapshot []byte, err error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.snapshot = append([]byte(nil), snapshot...)
 	c.err = err
+	c.mu.Unlock()
 }
 
-// anchorSameInts reports whether two ordinal slices carry the same elements.
+// anchorSameInts reports whether two integer slices carry identical elements in order.
 func anchorSameInts(got, want []int) bool {
-	if len(got) != len(want) {
-		return false
+	if len(got) == 0 && len(want) == 0 {
+		return true
 	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
+	return reflect.DeepEqual(got, want)
 }
 
-// verifyUnconfirmedScopeCheckpointCut proves a checkpoint for a scope with no
-// confirmed consumer watermark keeps cut zero and restores every business fact.
+// verifyUnconfirmedScopeCheckpointCut confirms a scope without confirmed watermarks persists cut zero and replays cleanly.
 func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	t.Helper()
 	root := t.TempDir()
@@ -255,14 +202,15 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 		t.Fatalf("ScopeOfAddress(unconfirmed-b) = %v", err)
 	}
 	alpha := newAnchorOrdinalConsumer("alpha", false)
-	coordinator := checkpoint.NewConsumer(store)
-	if err := coordinator.Register(alpha); err != nil {
-		t.Fatalf("Register(alpha) = %v", err)
+	coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{alpha})
+	if err != nil {
+		t.Fatalf("NewConsumer = %v", err)
 	}
 
 	seedA := anchorOrdinalRecord(scopeA, 1)
-	if err := store.Append(ctx, seedA); err != nil {
-		t.Fatalf("append session A fact: %v", err)
+	resA, err := store.AppendCommitted(ctx, scopeA, seedA)
+	if err != nil || len(resA) != 1 {
+		t.Fatalf("append session A fact = (%+v, %v)", resA, err)
 	}
 	storedA, ok, err := store.Get(ctx, scopeA, seedA.Header.ID)
 	if err != nil || !ok {
@@ -276,8 +224,9 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	}
 
 	factB := anchorOrdinalRecord(scopeB, 7)
-	if err := store.Append(ctx, factB); err != nil {
-		t.Fatalf("append session B fact: %v", err)
+	resB, err := store.AppendCommitted(ctx, scopeB, factB)
+	if err != nil || len(resB) != 1 {
+		t.Fatalf("append session B fact = (%+v, %v)", resB, err)
 	}
 	storedB, ok, err := store.Get(ctx, scopeB, factB.Header.ID)
 	if err != nil || !ok {
@@ -289,7 +238,7 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	if _, ok := coordinator.Watermark("alpha", scopeB); ok {
 		t.Fatalf("session B watermark was confirmed before ApplyFact")
 	}
-	cpRecord, err := coordinator.CheckpointScope(ctx, scopeB)
+	snap, err := coordinator.CheckpointScope(ctx, scopeB)
 	if err != nil {
 		t.Fatalf("CheckpointScope(unconfirmed-b) = %v", err)
 	}
@@ -298,14 +247,14 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 		CutEventID event.EventID              `json:"cut_event_id"`
 		Slices     map[string]json.RawMessage `json:"slices"`
 	}
-	if err := json.Unmarshal(cpRecord.Body, &envelope); err != nil {
-		t.Fatalf("decode session B checkpoint body: %v", err)
+	if err := json.Unmarshal(snap.Payload, &envelope); err != nil {
+		t.Fatalf("decode session B checkpoint payload: %v", err)
 	}
-	if envelope.CutSeq != 0 || envelope.CutEventID != "" {
-		t.Fatalf("session B checkpoint cut = (%d, %q), want (0, %q)", envelope.CutSeq, envelope.CutEventID, "")
+	if snap.CutSeq != 0 || envelope.CutSeq != 0 || envelope.CutEventID != "" {
+		t.Fatalf("session B checkpoint cut = (snap=%d env=%d %q), want zero", snap.CutSeq, envelope.CutSeq, envelope.CutEventID)
 	}
 	if _, ok := envelope.Slices["alpha"]; !ok {
-		t.Fatalf("session B checkpoint misses alpha slice: %s", cpRecord.Body)
+		t.Fatalf("session B checkpoint misses alpha slice: %s", snap.Payload)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close session B write store: %v", err)
@@ -314,9 +263,9 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	reopened := openCheckpointTestStore(t, root, false)
 	defer func() { _ = reopened.Close() }()
 	replayed := newAnchorOrdinalConsumer("alpha", false)
-	loader := checkpoint.NewConsumer(reopened)
-	if err := loader.Register(replayed); err != nil {
-		t.Fatalf("loader Register(alpha) = %v", err)
+	loader, err := checkpoint.NewConsumer(reopened, []plugin.StatefulConsumer{replayed})
+	if err != nil {
+		t.Fatalf("NewConsumer(loader) = %v", err)
 	}
 	if err := loader.RestoreScope(ctx, scopeB); err != nil {
 		t.Fatalf("RestoreScope(unconfirmed-b) = %v", err)
@@ -330,7 +279,7 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	}
 }
 
-// TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore verifies atomic checkpoint cuts under concurrency and header-first cold restore.
+// TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore verifies atomic checkpoint cuts under concurrency and clean cold restore.
 func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing.T) {
 	ctx := context.Background()
 
@@ -343,17 +292,15 @@ func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing
 	}
 	alpha := newAnchorOrdinalConsumer("alpha", true)
 	beta := newAnchorOrdinalConsumer("beta", false)
-	coordinator := checkpoint.NewConsumer(concurrentStore)
-	for _, consumer := range []plugin.StatefulConsumer{alpha, beta} {
-		if err := coordinator.Register(consumer); err != nil {
-			t.Fatalf("Register(%s) = %v", consumer.Name(), err)
-		}
+	coordinator, err := checkpoint.NewConsumer(concurrentStore, []plugin.StatefulConsumer{alpha, beta})
+	if err != nil {
+		t.Fatalf("NewConsumer = %v", err)
 	}
 
 	const totalWrites = 60
 	const totalCheckpoints = 30
 	var checkpointMu sync.Mutex
-	var checkpointSeqs []int64
+	var snapshots []durable.CheckpointSnapshot
 	var wg sync.WaitGroup
 	startGate := make(chan struct{})
 	wg.Add(2)
@@ -362,8 +309,8 @@ func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing
 		<-startGate
 		for ordinal := 1; ordinal <= totalWrites; ordinal++ {
 			rec := anchorOrdinalRecord(scope, ordinal)
-			if err := concurrentStore.Append(ctx, rec); err != nil {
-				t.Errorf("concurrent Append(%d) failed: %v", ordinal, err)
+			if _, err := concurrentStore.AppendCommitted(ctx, scope, rec); err != nil {
+				t.Errorf("concurrent AppendCommitted(%d) failed: %v", ordinal, err)
 				return
 			}
 			runtime.Gosched()
@@ -382,17 +329,15 @@ func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing
 	go func() {
 		defer wg.Done()
 		<-startGate
-		for snap := 0; snap < totalCheckpoints; snap++ {
-			cpRec, err := coordinator.CheckpointScope(ctx, scope)
+		for snapIdx := 0; snapIdx < totalCheckpoints; snapIdx++ {
+			snap, err := coordinator.CheckpointScope(ctx, scope)
 			if err != nil {
-				t.Errorf("concurrent CheckpointScope(%d) failed: %v", snap, err)
+				t.Errorf("concurrent CheckpointScope(%d) failed: %v", snapIdx, err)
 				return
 			}
-			if cpRec.Header.Seq > 0 {
-				checkpointMu.Lock()
-				checkpointSeqs = append(checkpointSeqs, cpRec.Header.Seq)
-				checkpointMu.Unlock()
-			}
+			checkpointMu.Lock()
+			snapshots = append(snapshots, snap)
+			checkpointMu.Unlock()
 			runtime.Gosched()
 		}
 	}()
@@ -403,76 +348,40 @@ func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing
 	if err != nil {
 		t.Fatalf("Scan(concurrent) = %v", err)
 	}
+	if len(allRecords) != totalWrites {
+		t.Fatalf("concurrent fact chain len = %d, want %d with zero checkpoint frames", len(allRecords), totalWrites)
+	}
 	sort.Slice(allRecords, func(i, j int) bool {
-		if allRecords[i].Header.Seq != allRecords[j].Header.Seq {
-			return allRecords[i].Header.Seq < allRecords[j].Header.Seq
-		}
-		return allRecords[i].Header.ID < allRecords[j].Header.ID
+		return allRecords[i].Header.Seq < allRecords[j].Header.Seq
 	})
-	verifyPrefix := func(maxSeq int64) error {
-		prefixStore := ledger.NewMemoryFactStore()
-		defer func() { _ = prefixStore.Close() }()
-		var prefix []durable.FactRecord
-		wantCount := 0
-		var lastBusiness durable.FactHeader
-		for _, rec := range allRecords {
-			if rec.Header.Seq > maxSeq {
-				break
-			}
-			prefix = append(prefix, rec)
-			if rec.Header.Type == anchorOrdinalType {
-				wantCount++
-				lastBusiness = rec.Header
-			}
+	for _, snap := range snapshots {
+		verifyStore := ledger.NewMemoryFactStore()
+		if _, err := verifyStore.AppendCommitted(ctx, scope, allRecords...); err != nil {
+			t.Fatalf("copy records for cut %d: %v", snap.CutSeq, err)
 		}
-		if len(prefix) > 0 {
-			if err := prefixStore.Append(ctx, prefix...); err != nil {
-				return fmt.Errorf("append prefix up to seq %d: %w", maxSeq, err)
-			}
+		if err := verifyStore.SaveCheckpoint(ctx, scope, snap.CutSeq, snap.Payload); err != nil {
+			t.Fatalf("save snapshot for cut %d: %v", snap.CutSeq, err)
 		}
 		verifyAlpha := newAnchorOrdinalConsumer("alpha", false)
 		verifyBeta := newAnchorOrdinalConsumer("beta", false)
-		verifier := checkpoint.NewConsumer(prefixStore)
-		for _, consumer := range []plugin.StatefulConsumer{verifyAlpha, verifyBeta} {
-			if err := verifier.Register(consumer); err != nil {
-				return err
-			}
+		verifier, err := checkpoint.NewConsumer(verifyStore, []plugin.StatefulConsumer{verifyAlpha, verifyBeta})
+		if err != nil {
+			t.Fatalf("NewConsumer(verifier): %v", err)
 		}
 		if err := verifier.RestoreScope(ctx, scope); err != nil {
-			return fmt.Errorf("restore prefix up to seq %d: %w", maxSeq, err)
+			t.Fatalf("restore snapshot cut %d: %v", snap.CutSeq, err)
 		}
-		gotAlpha := verifyAlpha.items(addr)
-		gotBeta := verifyBeta.items(addr)
-		want := make([]int, wantCount)
-		for i := 0; i < wantCount; i++ {
+		want := make([]int, totalWrites)
+		for i := 0; i < totalWrites; i++ {
 			want[i] = i + 1
 		}
-		if !anchorSameInts(gotAlpha, gotBeta) {
-			return fmt.Errorf("at seq %d consumer skew: alpha=%v beta=%v", maxSeq, gotAlpha, gotBeta)
+		if got := verifyAlpha.items(addr); !anchorSameInts(got, want) {
+			t.Fatalf("cut %d alpha items = %v, want 1..%d", snap.CutSeq, got, totalWrites)
 		}
-		if !anchorSameInts(gotAlpha, want) {
-			return fmt.Errorf("at seq %d restored items=%v, want 1..%d", maxSeq, gotAlpha, wantCount)
+		if got := verifyBeta.items(addr); !anchorSameInts(got, want) {
+			t.Fatalf("cut %d beta items = %v, want 1..%d", snap.CutSeq, got, totalWrites)
 		}
-		wantMark := checkpoint.WaterMark{Seq: lastBusiness.Seq, EventID: lastBusiness.ID}
-		for _, name := range []string{"alpha", "beta"} {
-			mark, ok := verifier.Watermark(name, scope)
-			if !ok || mark != wantMark {
-				return fmt.Errorf("at seq %d watermark(%q) = (%+v, %v), want %+v", maxSeq, name, mark, ok, wantMark)
-			}
-		}
-		return nil
-	}
-	cutsToCheck := append([]int64(nil), checkpointSeqs...)
-	if len(allRecords) > 0 {
-		cutsToCheck = append(cutsToCheck, allRecords[len(allRecords)-1].Header.Seq)
-	}
-	if len(cutsToCheck) == 0 {
-		t.Fatalf("concurrent run recorded no checkpoint cuts")
-	}
-	for _, seq := range cutsToCheck {
-		if err := verifyPrefix(seq); err != nil {
-			t.Fatalf("atomic cut verification failed: %v", err)
-		}
+		_ = verifyStore.Close()
 	}
 
 	root := t.TempDir()
@@ -484,158 +393,59 @@ func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing
 	}
 	liveAlpha := newAnchorOrdinalConsumer("alpha", false)
 	liveBeta := newAnchorOrdinalConsumer("beta", false)
-	live := checkpoint.NewConsumer(store)
-	for _, consumer := range []plugin.StatefulConsumer{liveAlpha, liveBeta} {
-		if err := live.Register(consumer); err != nil {
-			t.Fatalf("live Register(%s) = %v", consumer.Name(), err)
-		}
+	live, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{liveAlpha, liveBeta})
+	if err != nil {
+		t.Fatalf("NewConsumer(live) = %v", err)
 	}
-	appendAndApply := func(ordinal int) durable.FactRecord {
-		t.Helper()
-		rec := anchorOrdinalRecord(sleepScope, ordinal)
-		if err := store.Append(ctx, rec); err != nil {
-			t.Fatalf("append ordinal %d: %v", ordinal, err)
+	for ordinal := 1; ordinal <= 10; ordinal++ {
+		if _, err := live.CommitFact(ctx, sleepScope, anchorOrdinalRecord(sleepScope, ordinal)); err != nil {
+			t.Fatalf("CommitFact(%d) = %v", ordinal, err)
 		}
-		stored, ok, err := store.Get(ctx, sleepScope, rec.Header.ID)
-		if err != nil || !ok {
-			t.Fatalf("read ordinal %d = (%v, %v)", ordinal, ok, err)
+		if ordinal == 5 {
+			if _, err := live.CheckpointScope(ctx, sleepScope); err != nil {
+				t.Fatalf("first CheckpointScope(sleeping) = %v", err)
+			}
 		}
-		if err := live.ApplyFact(ctx, sleepScope, checkpoint.CommittedFactOf(stored)); err != nil {
-			t.Fatalf("apply ordinal %d: %v", ordinal, err)
-		}
-		return stored
-	}
-	for ordinal := 1; ordinal <= 5; ordinal++ {
-		appendAndApply(ordinal)
-	}
-	if _, err := live.CheckpointScope(ctx, sleepScope); err != nil {
-		t.Fatalf("first CheckpointScope(sleeping) = %v", err)
-	}
-	for ordinal := 6; ordinal <= 10; ordinal++ {
-		appendAndApply(ordinal)
 	}
 	latestCP, err := live.CheckpointScope(ctx, sleepScope)
 	if err != nil {
 		t.Fatalf("second CheckpointScope(sleeping) = %v", err)
 	}
-	allSleep, err := store.Scan(ctx, durable.ScanQuery{Scope: sleepScope})
-	if err != nil {
-		t.Fatalf("Scan(sleeping) = %v", err)
+	if latestCP.CutSeq != 10 {
+		t.Fatalf("latest checkpoint cut = %d, want 10", latestCP.CutSeq)
 	}
-	historicalBusiness := map[event.EventID]bool{}
-	checkpointCount := 0
-	for _, rec := range allSleep {
-		if rec.Header.Type == event.TypeCheckpoint {
-			checkpointCount++
-			continue
-		}
-		historicalBusiness[rec.Header.ID] = true
+	if cpFrames := checkpointRecordsOf(t, store, sleepScope); len(cpFrames) != 0 {
+		t.Fatalf("sleeping chain has %d checkpoint frames, want 0", len(cpFrames))
 	}
-	if checkpointCount != 2 {
-		t.Fatalf("sleeping checkpoint count = %d, want 2", checkpointCount)
+	if allSleep, scanErr := store.Scan(ctx, durable.ScanQuery{Scope: sleepScope}); scanErr != nil || len(allSleep) != 10 {
+		t.Fatalf("sleeping chain frames = (%d, %v), want exactly 10 business frames", len(allSleep), scanErr)
 	}
 	if err := store.Close(); err != nil {
-		t.Fatalf("close storing store = %v", err)
+		t.Fatalf("Close sleeping store = %v", err)
 	}
 
-	checkOrdinalState := func(label string, alpha, beta *anchorOrdinalConsumer, count int) {
-		t.Helper()
-		want := make([]int, count)
-		for i := 0; i < count; i++ {
-			want[i] = i + 1
-		}
-		if got := alpha.items(sleepAddr); !anchorSameInts(got, want) {
-			t.Fatalf("%s alpha state = %v, want %v", label, got, want)
-		}
-		if got := beta.items(sleepAddr); !anchorSameInts(got, want) {
-			t.Fatalf("%s beta state = %v, want %v", label, got, want)
-		}
-	}
-
-	coldBase := openCheckpointTestStore(t, root, false)
-	coldStore := &anchorCountingStore{FactStore: coldBase}
-	coldAlpha := newAnchorOrdinalConsumer("alpha", false)
-	coldBeta := newAnchorOrdinalConsumer("beta", false)
-	cold := checkpoint.NewConsumer(coldStore)
-	for _, consumer := range []plugin.StatefulConsumer{coldAlpha, coldBeta} {
-		if err := cold.Register(consumer); err != nil {
-			t.Fatalf("cold Register(%s) = %v", consumer.Name(), err)
-		}
-	}
-	coldStore.reset()
-	if err := cold.RestoreScope(ctx, sleepScope); err != nil {
-		t.Fatalf("cold RestoreScope(sleeping) = %v", err)
-	}
-	checkOrdinalState("cold", coldAlpha, coldBeta, 10)
-	coldScans, coldGets, coldFullBodies := coldStore.snapshot()
-	if len(coldScans) != 1 || !coldScans[0].HeadersOnly || coldScans[0].Scope != sleepScope {
-		t.Fatalf("cold RestoreScope scans = %+v, want one HeadersOnly scan of %s", coldScans, sleepScope)
-	}
-	if coldFullBodies != 0 {
-		t.Fatalf("cold RestoreScope read %d business bodies through a full scan, want 0", coldFullBodies)
-	}
-	if len(coldGets) != 1 || coldGets[0] != latestCP.Header.ID {
-		t.Fatalf("cold RestoreScope identity reads = %v, want only newest checkpoint %q", coldGets, latestCP.Header.ID)
-	}
-	for _, id := range coldGets {
-		if historicalBusiness[id] {
-			t.Fatalf("cold RestoreScope read historical business frame %q", id)
-		}
-	}
-	for _, name := range []string{"alpha", "beta"} {
-		mark, ok := cold.Watermark(name, sleepScope)
-		if !ok || mark.Seq != 11 || mark.EventID != "anchor-ord-10" {
-			t.Fatalf("cold watermark(%q) = (%+v, %v), want Seq=11 EventID=anchor-ord-10", name, mark, ok)
-		}
-	}
-	if err := coldBase.Close(); err != nil {
-		t.Fatalf("close cold read store = %v", err)
-	}
-
-	tailStore := openCheckpointTestStore(t, root, true)
-	for ordinal := 11; ordinal <= 12; ordinal++ {
-		if err := tailStore.Append(ctx, anchorOrdinalRecord(sleepScope, ordinal)); err != nil {
-			t.Fatalf("append tail ordinal %d: %v", ordinal, err)
-		}
-	}
-	if err := tailStore.Close(); err != nil {
-		t.Fatalf("close tail write store = %v", err)
-	}
-	warmBase := openCheckpointTestStore(t, root, false)
-	defer func() { _ = warmBase.Close() }()
-	warmStore := &anchorCountingStore{FactStore: warmBase}
+	reopened := openCheckpointTestStore(t, root, false)
+	defer func() { _ = reopened.Close() }()
 	warmAlpha := newAnchorOrdinalConsumer("alpha", false)
 	warmBeta := newAnchorOrdinalConsumer("beta", false)
-	warm := checkpoint.NewConsumer(warmStore)
-	for _, consumer := range []plugin.StatefulConsumer{warmAlpha, warmBeta} {
-		if err := warm.Register(consumer); err != nil {
-			t.Fatalf("warm Register(%s) = %v", consumer.Name(), err)
-		}
+	warm, err := checkpoint.NewConsumer(reopened, []plugin.StatefulConsumer{warmAlpha, warmBeta})
+	if err != nil {
+		t.Fatalf("NewConsumer(warm) = %v", err)
 	}
 	if err := warm.RestoreScope(ctx, sleepScope); err != nil {
 		t.Fatalf("warm RestoreScope(sleeping) = %v", err)
 	}
-	checkOrdinalState("warm", warmAlpha, warmBeta, 12)
-	warmScans, warmGets, warmFullBodies := warmStore.snapshot()
-	if len(warmScans) != 1 || !warmScans[0].HeadersOnly || warmScans[0].Scope != sleepScope {
-		t.Fatalf("warm RestoreScope scans = %+v, want one HeadersOnly scan of %s", warmScans, sleepScope)
+	wantTen := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	if got := warmAlpha.items(sleepAddr); !anchorSameInts(got, wantTen) {
+		t.Fatalf("warm alpha items = %v, want %v", got, wantTen)
 	}
-	if warmFullBodies != 0 {
-		t.Fatalf("warm RestoreScope read %d business bodies through a full scan, want 0", warmFullBodies)
-	}
-	wantGets := []event.EventID{latestCP.Header.ID, "anchor-ord-11", "anchor-ord-12"}
-	if !reflect.DeepEqual(warmGets, wantGets) {
-		t.Fatalf("warm RestoreScope identity reads = %v, want %v", warmGets, wantGets)
-	}
-	for _, id := range warmGets {
-		if historicalBusiness[id] {
-			t.Fatalf("warm RestoreScope read historical business frame %q", id)
-		}
+	if got := warmBeta.items(sleepAddr); !anchorSameInts(got, wantTen) {
+		t.Fatalf("warm beta items = %v, want %v", got, wantTen)
 	}
 	verifyUnconfirmedScopeCheckpointCut(t, ctx)
 }
 
-// TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead verifies corrupt checkpoints fail before business body reads and snapshot refusals stay atomic.
+// TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead verifies bad snapshots replay from Seq 1 and refused writes preserve valid snapshots.
 func TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead(t *testing.T) {
 	ctx := context.Background()
 
@@ -644,133 +454,78 @@ func TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead(t *testing.T
 	writer := &testFactWriter{t: t, ctx: ctx, store: base}
 	type corruptCase struct {
 		session string
-		body    []byte
-		target  error
-		mention string
+		cutSeq  int64
+		payload []byte
 	}
 	cases := []corruptCase{
 		{
 			session: "anchor-envelope",
-			body:    []byte("{not-json"),
-			target:  checkpoint.ErrCorruptCheckpoint,
+			cutSeq:  1,
+			payload: []byte("{not-json"),
 		},
 		{
 			session: "anchor-slice",
-			body:    []byte(`{"version":1,"cut_seq":1,"cut_event_id":"anchor-slice-b-1","slices":{"anchor-consumer":{"broken"}}}`),
-			target:  checkpoint.ErrCorruptSlice,
-			mention: "anchor-consumer",
+			cutSeq:  1,
+			payload: []byte(`{"version":1,"cut_seq":1,"cut_event_id":"anchor-slice-b-1","slices":{"anchor-consumer":{"broken"}}}`),
 		},
 		{
-			session: "anchor-empty",
-			body:    []byte(`{"version":1,"cut_seq":1,"cut_event_id":"anchor-empty-b-1","slices":{"anchor-consumer":null}}`),
-			target:  checkpoint.ErrEmptySlicePayload,
-			mention: "anchor-consumer",
+			session: "anchor-empty-slice",
+			cutSeq:  1,
+			payload: []byte(`{"version":1,"cut_seq":1,"cut_event_id":"anchor-empty-slice-b-1","slices":{"anchor-consumer":null}}`),
+		},
+		{
+			session: "anchor-future-cut",
+			cutSeq:  999,
+			payload: []byte(`{"version":1,"cut_seq":999,"cut_event_id":"anchor-future-cut-b-999","slices":{"anchor-consumer":["anchor-future-cut-b-1"]}}`),
 		},
 	}
-	type corruptScope struct {
-		addr        event.Address
-		scope       durable.Scope
-		businessIDs []event.EventID
-		cpID        event.EventID
-		corruptCase corruptCase
-	}
-	prepared := make([]corruptScope, 0, len(cases))
 	for _, item := range cases {
 		addr := event.Address{AgentID: "anchor", SessionID: event.SessionID(item.session)}
 		scope, err := checkpoint.ScopeOfAddress(addr)
 		if err != nil {
-			t.Fatalf("ScopeOfAddress(%s) = %v", item.session, err)
+			t.Fatalf("%s: ScopeOfAddress = %v", item.session, err)
 		}
-		var businessIDs []event.EventID
-		for index := 1; index <= 2; index++ {
-			id := event.EventID(fmt.Sprintf("%s-b-%d", item.session, index))
-			record := writer.append(scope, id, anchorBusinessType, fmt.Sprintf(`{"n":%d}`, index))
-			businessIDs = append(businessIDs, record.Header.ID)
+		first := writer.append(scope, event.EventID(item.session+"-b-1"), anchorOrdinalType, "1")
+		second := writer.append(scope, event.EventID(item.session+"-b-2"), anchorOrdinalType, "2")
+		if err := base.SaveCheckpoint(ctx, scope, item.cutSeq, item.payload); err != nil {
+			t.Fatalf("%s: SaveCheckpoint = %v", item.session, err)
 		}
-		cpID := event.EventID("anchor-corrupt-cp-" + item.session)
-		writer.appendRaw(scope, cpID, event.TypeCheckpoint, item.body)
-		prepared = append(prepared, corruptScope{
-			addr:        addr,
-			scope:       scope,
-			businessIDs: businessIDs,
-			cpID:        cpID,
-			corruptCase: item,
-		})
-	}
-
-	counted := &anchorCountingStore{FactStore: base}
-	loaderConsumer := newAnchorOrdinalConsumer("anchor-consumer", false)
-	loader := checkpoint.NewConsumer(counted)
-	if err := loader.Register(loaderConsumer); err != nil {
-		t.Fatalf("loader.Register(anchor-consumer) = %v", err)
-	}
-	for _, item := range prepared {
-		counted.reset()
-		err := loader.RestoreScope(ctx, item.scope)
-		if !errors.Is(err, item.corruptCase.target) {
-			t.Fatalf("RestoreScope(%s) = %v, want %v", item.corruptCase.session, err, item.corruptCase.target)
+		consumer := newMatrixConsumer("anchor-consumer")
+		consumer.seed(addr, "stale")
+		coordinator, err := checkpoint.NewConsumer(base, []plugin.StatefulConsumer{consumer})
+		if err != nil {
+			t.Fatalf("%s: NewConsumer = %v", item.session, err)
 		}
-		if item.corruptCase.mention != "" && !strings.Contains(err.Error(), item.corruptCase.mention) {
-			t.Fatalf("RestoreScope(%s) error = %v, want mention %q", item.corruptCase.session, err, item.corruptCase.mention)
+		if err := coordinator.RestoreScope(ctx, scope); err != nil {
+			t.Fatalf("%s: RestoreScope = %v, want nil via full replay", item.session, err)
 		}
-		scans, gets, fullBodies := counted.snapshot()
-		if fullBodies != 0 {
-			t.Fatalf("RestoreScope(%s) read %d business bodies through a full scan, want 0", item.corruptCase.session, fullBodies)
+		if resetPayload, ok := consumer.restoredPayload(addr); !ok || resetPayload != "{}" {
+			t.Fatalf("%s: reset payload = (%q, %v), want {}", item.session, resetPayload, ok)
 		}
-		if len(scans) != 1 || !scans[0].HeadersOnly || scans[0].Scope != item.scope {
-			t.Fatalf("RestoreScope(%s) scans = %+v, want one HeadersOnly scan of %s", item.corruptCase.session, scans, item.scope)
-		}
-		if len(gets) != 1 || gets[0] != item.cpID {
-			t.Fatalf("RestoreScope(%s) identity reads = %v, want only corrupt checkpoint %q", item.corruptCase.session, gets, item.cpID)
-		}
-		for _, id := range gets {
-			for _, businessID := range item.businessIDs {
-				if id == businessID {
-					t.Fatalf("RestoreScope(%s) read business frame %q on corrupt checkpoint path", item.corruptCase.session, id)
-				}
-			}
-		}
-		if got := loaderConsumer.items(item.addr); len(got) != 0 {
-			t.Fatalf("RestoreScope(%s) polluted consumer state: %v", item.corruptCase.session, got)
-		}
-		if mark, ok := loader.Watermark("anchor-consumer", item.scope); ok {
-			t.Fatalf("RestoreScope(%s) recorded watermark %+v on corrupt checkpoint path", item.corruptCase.session, mark)
+		want := []event.EventID{first.Header.ID, second.Header.ID}
+		if got := consumer.state(addr); !sameIDs(got, want) {
+			t.Fatalf("%s: restored state = %v, want %v", item.session, idStrings(got), idStrings(want))
 		}
 	}
 
 	writeStore := ledger.NewMemoryFactStore()
 	defer func() { _ = writeStore.Close() }()
-	writeAddr := event.Address{AgentID: "anchor", SessionID: "snapshot-refusal"}
-	writeScope, err := checkpoint.ScopeOfAddress(writeAddr)
+	writeScope, err := checkpoint.ScopeOfAddress(event.Address{AgentID: "anchor", SessionID: "snapshot-atomic"})
 	if err != nil {
-		t.Fatalf("ScopeOfAddress(snapshot-refusal) = %v", err)
+		t.Fatalf("ScopeOfAddress(snapshot-atomic) = %v", err)
 	}
-	firstConsumer := newAnchorStubConsumer("first-consumer", []byte(`{"ok":true}`))
-	secondConsumer := newAnchorStubConsumer("second-consumer", []byte(`{"ok":true}`))
-	snapshotCoordinator := checkpoint.NewConsumer(writeStore)
-	for _, consumer := range []plugin.StatefulConsumer{firstConsumer, secondConsumer} {
-		if err := snapshotCoordinator.Register(consumer); err != nil {
-			t.Fatalf("Register(%s) = %v", consumer.Name(), err)
-		}
+	firstConsumer := newAnchorStubConsumer("first", []byte(`{"ok":true}`))
+	secondConsumer := newAnchorStubConsumer("second", []byte(`{"ok":true}`))
+	snapshotCoordinator, err := checkpoint.NewConsumer(writeStore, []plugin.StatefulConsumer{firstConsumer, secondConsumer})
+	if err != nil {
+		t.Fatalf("NewConsumer(snapshot-atomic) = %v", err)
 	}
 	validCheckpoint, err := snapshotCoordinator.CheckpointScope(ctx, writeScope)
 	if err != nil {
 		t.Fatalf("baseline CheckpointScope = %v", err)
 	}
-	countCheckpoints := func(label string) []durable.FactRecord {
-		t.Helper()
-		records, scanErr := writeStore.Scan(ctx, durable.ScanQuery{Scope: writeScope, Types: []string{event.TypeCheckpoint}})
-		if scanErr != nil {
-			t.Fatalf("%s: scan checkpoints: %v", label, scanErr)
-		}
-		return records
-	}
-	baseline := countCheckpoints("baseline")
-	if len(baseline) != 1 || baseline[0].Header.ID != validCheckpoint.Header.ID {
-		t.Fatalf("baseline checkpoint records = %+v, want only %q", baseline, validCheckpoint.Header.ID)
-	}
 	snapshotErr := errors.New("anchor snapshot failure")
-	type refusalCase struct {
+	refusals := []struct {
 		name        string
 		first       []byte
 		firstErr    error
@@ -778,36 +533,29 @@ func TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead(t *testing.T
 		secondErr   error
 		target      error
 		wantMention string
-	}
-	refusals := []refusalCase{
+	}{
 		{
-			name:        "snapshot error",
+			name:        "second consumer snapshot error",
 			first:       []byte(`{"ok":true}`),
-			second:      nil,
 			secondErr:   snapshotErr,
 			target:      snapshotErr,
-			wantMention: "second-consumer",
+			wantMention: "second",
 		},
 		{
-			name:   "nil snapshot",
-			first:  []byte(`{"ok":true}`),
-			second: nil,
-			target: checkpoint.ErrEmptySlicePayload,
+			name:        "second consumer nil payload",
+			first:       []byte(`{"ok":true}`),
+			second:      nil,
+			target:      checkpoint.ErrEmptySlicePayload,
+			wantMention: "second",
 		},
 		{
-			name:   "empty snapshot",
+			name:   "second consumer empty payload",
 			first:  []byte(`{"ok":true}`),
 			second: []byte{},
 			target: checkpoint.ErrEmptySlicePayload,
 		},
 		{
-			name:   "null snapshot",
-			first:  []byte(`{"ok":true}`),
-			second: []byte("null"),
-			target: checkpoint.ErrEmptySlicePayload,
-		},
-		{
-			name:   "invalid json snapshot",
+			name:   "second consumer invalid json",
 			first:  []byte(`{"ok":true}`),
 			second: []byte("{broken"),
 			target: checkpoint.ErrCorruptSlice,
@@ -822,19 +570,19 @@ func TestCheckpointRestoreRefusesCorruptEnvelopeWithoutFullBodyRead(t *testing.T
 	for _, item := range refusals {
 		firstConsumer.setSnapshot(item.first, item.firstErr)
 		secondConsumer.setSnapshot(item.second, item.secondErr)
-		record, err := snapshotCoordinator.CheckpointScope(ctx, writeScope)
+		snap, err := snapshotCoordinator.CheckpointScope(ctx, writeScope)
 		if !errors.Is(err, item.target) {
 			t.Fatalf("%s: CheckpointScope = %v, want %v", item.name, err, item.target)
 		}
 		if item.wantMention != "" && !strings.Contains(err.Error(), item.wantMention) {
 			t.Fatalf("%s: CheckpointScope error = %v, want mention %q", item.name, err, item.wantMention)
 		}
-		if record.Header.ID != "" {
-			t.Fatalf("%s: refused CheckpointScope answered record %q", item.name, record.Header.ID)
+		if len(snap.Payload) != 0 {
+			t.Fatalf("%s: refused CheckpointScope answered payload %s", item.name, snap.Payload)
 		}
-		records := countCheckpoints(item.name)
-		if len(records) != 1 || records[0].Header.ID != validCheckpoint.Header.ID || string(records[0].Body) != string(validCheckpoint.Body) {
-			t.Fatalf("%s: checkpoint records changed after refusal: %+v", item.name, records)
+		stored, found, loadErr := writeStore.LoadCheckpoint(ctx, writeScope)
+		if loadErr != nil || !found || stored.CutSeq != validCheckpoint.CutSeq || string(stored.Payload) != string(validCheckpoint.Payload) {
+			t.Fatalf("%s: stored checkpoint changed after refusal: (%+v, found=%v, err=%v)", item.name, stored, found, loadErr)
 		}
 	}
 }
