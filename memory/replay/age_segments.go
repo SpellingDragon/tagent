@@ -79,9 +79,6 @@ const (
 	ageSegmentKeyPrefix = "seg"
 	ageHistoryKeyPrefix = "hist"
 
-	// AgeProducerSegmentAge names the mechanism that judges a projection due for
-	// an age fold.
-	AgeProducerSegmentAge = "memory.replay.segment-age"
 	// AgeReasonSegmentFold states why the middle band is folded.
 	AgeReasonSegmentFold = "the process detail of the middle band is over its volume threshold"
 	// AgeReasonHistorySummary states why the oldest band is folded away.
@@ -399,7 +396,7 @@ type AgeFoldPlan struct {
 
 // AgeFoldReport is the structured result of one age-band fold: the volume the
 // projection carried beside the threshold it was judged under, how many entries
-// each fold consumed, and the products and compress requests it minted.
+// each fold consumed, and the products it minted.
 type AgeFoldReport struct {
 	// Volume is the rendered volume the projection carried, in bytes.
 	Volume int
@@ -420,9 +417,6 @@ type AgeFoldReport struct {
 	// Products lists the product entries the fold minted, in projection order:
 	// one segment fold per folded middle-band segment, then the history summary.
 	Products []ProjectionEntry
-	// Requests lists the compress requests the fold filed, one per product, in
-	// the order the products were minted.
-	Requests []event.CompressRequest
 }
 
 // FoldByAge folds the projection along its segment-age bands once its rendered
@@ -440,7 +434,7 @@ type AgeFoldReport struct {
 //
 // - The entries a product replaces leave the projection with their per-key material (the kept original, the dedup key and the consumed mark), so a fold of the same sequence twice finds nothing left to drop.
 //
-// - The fold is deterministic over the sequence it reads and files the judgment as a compress request rather than rewriting any fact: the products enter the projection under content-addressed synthetic keys, so folding the same sequence twice mints the same keys and appends no second product.
+// - The fold is deterministic over the sequence it reads rather than rewriting any fact: the products enter the projection under content-addressed synthetic keys, so folding the same sequence twice mints the same keys and appends no second product.
 //
 // - A history summary whose key already answers the projection mints no second product: the oldest band leaves with the summary that covers it.
 func (p *ReplayProjection) FoldByAge(ctx context.Context, plan AgeFoldPlan) (AgeFoldReport, error) {
@@ -477,7 +471,6 @@ func (p *ReplayProjection) FoldByAge(ctx context.Context, plan AgeFoldPlan) (Age
 			}
 			kept = append(kept, segmentWithProduct(segment.Entries, *product)...)
 			report.Products = append(report.Products, *product)
-			report.Requests = append(report.Requests, ageRequest(AgeReasonSegmentFold, *product))
 		default:
 			kept = append(kept, segment.Entries...)
 		}
@@ -488,7 +481,6 @@ func (p *ReplayProjection) FoldByAge(ctx context.Context, plan AgeFoldPlan) (Age
 		kept = append([]ProjectionEntry{summary}, kept...)
 		if _, stands := held[summary.Key]; !stands {
 			report.Products = append(report.Products, summary)
-			report.Requests = append(report.Requests, ageRequest(AgeReasonHistorySummary, summary))
 		}
 	}
 	if len(report.Products) == 0 {
@@ -697,12 +689,4 @@ func ageKey(prefix string, entries []ProjectionEntry) event.EventID {
 		digest.Write([]byte{0})
 	}
 	return event.EventID("-" + prefix + "-" + hex.EncodeToString(digest.Sum(nil)[:8]))
-}
-
-// ageRequest files the judgment one product was minted under as a compress
-// request: the material judged is the product's own content-addressed
-// identity, so a re-judgment of the same material answers the same request.
-func ageRequest(reason string, product ProjectionEntry) event.CompressRequest {
-	subject := strings.TrimPrefix(string(product.Key), "-")
-	return event.CompressRequestFor(AgeProducerSegmentAge, subject, reason)
 }

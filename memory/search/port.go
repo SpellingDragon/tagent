@@ -9,6 +9,7 @@ package search
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/durable"
@@ -116,10 +117,11 @@ type hitKey struct {
 	id    event.EventID
 }
 
-// HydrateAuthorizedHits verifies each candidate hit against authorizedScopes
-// before reading authoritative records through reader.Get. Unauthorized,
-// invalid, missing, corrupt, or header-mismatched hits are dropped and counted;
-// duplicate (Scope, EventID) pairs keep their first occurrence.
+// HydrateAuthorizedHits deduplicates valid candidate hits by (Scope, EventID),
+// verifies each hit against authorizedScopes, logs a warning when dropping an
+// unauthorized hit, and reads authoritative records through reader.Get.
+// Invalid, unauthorized, missing, corrupt, or header-mismatched hits are
+// dropped and counted.
 func HydrateAuthorizedHits(
 	ctx context.Context,
 	reader FactPointReader,
@@ -151,20 +153,32 @@ func HydrateAuthorizedHits(
 			dropped++
 			continue
 		}
-		if _, allowed := authorized[hit.Scope]; !allowed {
-			dropped++
-			continue
-		}
 		key := hitKey{scope: hit.Scope, id: hit.EventID}
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
+		if _, allowed := authorized[hit.Scope]; !allowed {
+			dropped++
+			slog.Default().WarnContext(ctx, "memory/search: dropped unauthorized index hit",
+				"scope", hit.Scope.String(),
+				"event_id", string(hit.EventID),
+			)
+			continue
+		}
 
 		rec, ok, err := reader.Get(ctx, hit.Scope, hit.EventID)
 		if err != nil {
 			if errors.Is(err, durable.ErrArchiveCorrupt) {
 				dropped++
+				continue
+			}
+			if errors.Is(err, durable.ErrScopeOwnerMismatch) {
+				dropped++
+				slog.Default().WarnContext(ctx, "memory/search: dropped unauthorized index hit",
+					"scope", hit.Scope.String(),
+					"event_id", string(hit.EventID),
+				)
 				continue
 			}
 			return nil, dropped, err

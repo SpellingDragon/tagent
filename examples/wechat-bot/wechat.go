@@ -315,8 +315,8 @@ func (h *hostRuntime) drive(ctx context.Context, addr event.Address, source stri
 		h.inbox.Release(input.ids)
 		return errors.New("wechat-bot: the host runtime is not bound")
 	}
-	watchCtx, watchCancel := context.WithCancel(ctx)
-	go h.gateway.StartNotifier(watchCtx)
+	stopDrive := h.gateway.TrackDrive()
+	defer stopDrive()
 	failed, err := h.invoke(ctx, assembly.InvokeRequest{
 		InvocationID:  h.router.NextInvocation(addr),
 		Address:       addr,
@@ -324,14 +324,15 @@ func (h *hostRuntime) drive(ctx context.Context, addr event.Address, source stri
 		Input:         input.msgs,
 		InputMeta:     input.meta(),
 	})
-	watchCancel()
 	if err != nil {
 		h.inbox.Release(input.ids)
 		_ = h.gateway.NotifyPending(ctx)
+		h.gateway.Trigger()
 		return err
 	}
 	h.inbox.Confirm(input.ids)
 	_ = h.gateway.NotifyPending(ctx)
+	h.gateway.Trigger()
 	if failed {
 		log.Debugf("[host] the turn of %s ended failed; the failure notice is delivered by the host", addr.SessionID)
 	}
@@ -1224,6 +1225,45 @@ func (r *SessionRouter) Target(addr event.Address) (string, bool) {
 	return chatID, ok
 }
 
+// Prewarm restores chat delivery targets from persisted session addresses of
+// this agent, skipping unrelated prefixes, delegated sub-sessions and addresses
+// already bound at runtime.
+func (r *SessionRouter) Prewarm(sessions []event.Address) int {
+	if r == nil || len(sessions) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	added := 0
+	for _, addr := range sessions {
+		if addr.AgentID != r.agentID {
+			continue
+		}
+		sid := string(addr.SessionID)
+		if !strings.HasPrefix(sid, r.prefix) || strings.Contains(sid, "#sub:") {
+			continue
+		}
+		escaped := strings.TrimPrefix(sid, r.prefix)
+		if escaped == "" {
+			continue
+		}
+		chatID, err := url.PathUnescape(escaped)
+		if err != nil {
+			continue
+		}
+		chatID = strings.TrimSpace(chatID)
+		if chatID == "" {
+			continue
+		}
+		if _, exists := r.targets[addr]; exists {
+			continue
+		}
+		r.targets[addr] = chatID
+		added++
+	}
+	return added
+}
+
 // BoundAddresses reports the addresses of the named agent that a drive bound to
 // a chat identity, in session order.
 func (r *SessionRouter) BoundAddresses(agentID event.AgentID) []event.Address {
@@ -1479,6 +1519,9 @@ func (a *wechatApp) bindWechat(ctx context.Context, host *assembly.Host) error {
 			return false, err
 		}
 		return turn.Terminal == tagentmodel.KindFailed, nil
+	}
+	if host != nil && host.Run() != nil && a.host != nil && a.host.router != nil {
+		a.host.router.Prewarm(host.Run().ActiveSessions(""))
 	}
 	a.gateway.BindManager(host.Approvals())
 	a.gateway.SetSender(a.bot)

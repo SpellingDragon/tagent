@@ -258,7 +258,7 @@ func TestWeChatAndCLIHostsAtomicConfigAndAllSymptomAnchorsGreen(t *testing.T) {
 	if err != nil || turn.Terminal != model.KindCompleted {
 		t.Fatalf("cli-host equivalent Invoke = (%+v, %v), want completed", turn, err)
 	}
-	if _, err := run.Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(5 * time.Second)}); err != nil {
+	if _, err := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}); err != nil {
 		t.Fatalf("cli-host equivalent Close failed: %v", err)
 	}
 

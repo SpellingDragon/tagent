@@ -18,17 +18,22 @@ import (
 	trpcopenai "trpc.group/trpc-go/trpc-agent-go/model/openai"
 )
 
-// TestStaticBindingsAndAuthorityRefusals checks the immutable binding table and read authority gates.
+// TestStaticBindingsAndAuthorityRefusals checks the immutable binding table, occupancy slot exclusivity and tool resource boundaries.
 func TestStaticBindingsAndAuthorityRefusals(t *testing.T) {
 	native := trpcopenai.New("model-entry", trpcopenai.WithAPIKey("test-key"))
-	bindings, err := state.NewBindings(map[event.AgentID]state.AgentBinding{
+	input := map[event.AgentID]state.AgentBinding{
 		"user": {Model: native},
-	})
+	}
+	bindings, err := state.NewBindings(input)
 	if err != nil {
 		t.Fatalf("NewBindings failed: %v", err)
 	}
+	input["injected"] = state.AgentBinding{Model: native}
 	if bindings.Len() != 1 || len(bindings.AgentIDs()) != 1 || bindings.AgentIDs()[0] != "user" {
-		t.Fatalf("bindings summary = (%d, %+v), want one user binding", bindings.Len(), bindings.AgentIDs())
+		t.Fatalf("bindings summary = (%d, %+v), want one immutable user binding", bindings.Len(), bindings.AgentIDs())
+	}
+	if _, err := bindings.Get("injected"); !errors.Is(err, state.ErrAgentUnknown) {
+		t.Fatalf("mutated input agent error = %v, want ErrAgentUnknown", err)
 	}
 	if _, err := bindings.Get("ghost"); !errors.Is(err, state.ErrAgentUnknown) {
 		t.Fatalf("unknown agent error = %v, want ErrAgentUnknown", err)
@@ -39,22 +44,47 @@ func TestStaticBindingsAndAuthorityRefusals(t *testing.T) {
 	if _, err := state.NewBindings(map[event.AgentID]state.AgentBinding{"user": {}}); !errors.Is(err, state.ErrBindingIncomplete) {
 		t.Fatalf("nil model binding error = %v, want ErrBindingIncomplete", err)
 	}
-	ctx := context.Background()
-	authority := state.NewAuthority()
+
+	occupancy := state.NewOccupancy()
 	addr := event.Address{AgentID: "user", SessionID: "state-session"}
-	reader := state.Subject("reader")
-	if err := authority.CheckRead(ctx, reader, addr); !errors.Is(err, state.ErrReadNotAllowed) {
-		t.Fatalf("check before grant = %v, want ErrReadNotAllowed", err)
+	instance := event.InstanceID("inst-auth-1")
+	if err := occupancy.Occupy(addr, instance, "inv-1", "dec-1"); err != nil {
+		t.Fatalf("Occupy failed: %v", err)
 	}
-	if err := authority.GrantRead(ctx, reader, addr); err != nil {
-		t.Fatalf("GrantRead failed: %v", err)
+	if err := occupancy.Occupy(addr, instance, "inv-2", "dec-2"); !errors.Is(err, state.ErrSlotHeld) {
+		t.Fatalf("concurrent Occupy error = %v, want ErrSlotHeld", err)
 	}
-	if err := authority.CheckRead(ctx, reader, addr); err != nil {
-		t.Fatalf("check after grant = %v, want nil", err)
+	if err := occupancy.Vacate(addr, instance, "inv-2"); !errors.Is(err, state.ErrSlotNotHeld) {
+		t.Fatalf("non-holder Vacate error = %v, want ErrSlotNotHeld", err)
 	}
-	other := event.Address{AgentID: "user", SessionID: "other-session"}
-	if err := authority.CheckRead(ctx, reader, other); !errors.Is(err, state.ErrReadNotAllowed) {
-		t.Fatalf("check on ungranted target = %v, want ErrReadNotAllowed", err)
+	if err := occupancy.Occupy(event.Address{AgentID: "user"}, instance, "inv-3", "dec-3"); !errors.Is(err, state.ErrIncompleteAddress) {
+		t.Fatalf("incomplete address Occupy error = %v, want ErrIncompleteAddress", err)
+	}
+	if err := occupancy.Occupy(addr, "", "inv-3", "dec-3"); !errors.Is(err, state.ErrInstanceMissing) {
+		t.Fatalf("missing instance Occupy error = %v, want ErrInstanceMissing", err)
+	}
+	if err := occupancy.Vacate(addr, instance, "inv-1"); err != nil {
+		t.Fatalf("holder Vacate failed: %v", err)
+	}
+
+	resources := state.NewToolResources("user-tools")
+	resources.SetVisible(state.VisibleSelection{
+		Tools:  []string{"read_file"},
+		MCP:    []string{"docs"},
+		Skills: []string{"audit"},
+	})
+	visible := resources.Visible()
+	if len(visible.Tools) != 1 || visible.Tools[0] != "read_file" || len(visible.MCP) != 1 || visible.MCP[0] != "docs" {
+		t.Fatalf("Visible = %+v, want narrowed selection", visible)
+	}
+	if _, err := resources.FixateSkillLoad("req-1", "user", "audit", nil); !errors.Is(err, state.ErrSkillReadMissing) {
+		t.Fatalf("FixateSkillLoad with nil reader = %v, want ErrSkillReadMissing", err)
+	}
+	if err := resources.Close(); err != nil {
+		t.Fatalf("first ToolResources.Close failed: %v", err)
+	}
+	if err := resources.Close(); !errors.Is(err, state.ErrToolSetClosed) {
+		t.Fatalf("second ToolResources.Close = %v, want ErrToolSetClosed", err)
 	}
 }
 

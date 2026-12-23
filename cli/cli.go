@@ -41,7 +41,7 @@ const (
 // serveShutdownGrace is the span the start command gives the connection
 // shutdown and, separately, the run's own close: one budget each, so an
 // exhausted connection drain never cuts the close off before it settles.
-const serveShutdownGrace = 5 * time.Second
+var serveShutdownGrace = 5 * time.Second
 
 // ErrDiagnosticNotOpen reports a diagnostic request on a host shell beside no
 // request authentication: the diagnostic face stays closed until a request
@@ -196,21 +196,18 @@ func (c *CLI) Serve(ctx context.Context, listener net.Listener) error {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), serveShutdownGrace)
 	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		return err
+	shutdownErr := server.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		_ = server.Close()
 	}
 	<-served
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), serveShutdownGrace)
 	defer closeCancel()
-	deadline := time.Now().Add(serveShutdownGrace)
-	report, err := c.run.Close(closeCtx, agent.CloseRequest{Deadline: deadline})
-	if err != nil {
-		return err
+	report, closeErr := c.run.Close(closeCtx, agent.CloseRequest{Timeout: time.Now().Add(serveShutdownGrace)})
+	if closeErr == nil && !report.Drained {
+		closeErr = fmt.Errorf("tagent: the close did not drain: %d obligations stayed open", len(report.Unsettled))
 	}
-	if !report.Drained {
-		return fmt.Errorf("tagent: the close did not drain: %d obligations stayed open", len(report.Unsettled))
-	}
-	return nil
+	return errors.Join(shutdownErr, closeErr)
 }
 
 // authenticate judges the request subject of one HTTP request at the single

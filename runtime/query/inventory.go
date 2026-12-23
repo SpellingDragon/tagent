@@ -393,16 +393,13 @@ type inventorySource struct {
 }
 
 // Freeze takes one gathering of the owners and freezes it as the detail source
-// of that reading beside the per-source watermark.
-func (s inventorySource) Freeze(ctx context.Context) (DetailSource, []SourceWatermark, error) {
+// of that reading.
+func (s inventorySource) Freeze(ctx context.Context) (DetailSource, error) {
 	view, err := s.inv.View(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return freezeView(view), []SourceWatermark{{
-		Source:   "assembly-memory",
-		LagState: WatermarkLagUnknown,
-	}}, nil
+	return freezeView(view), nil
 }
 
 // viewDetailSource is one frozen inventory view served one snapshot object at

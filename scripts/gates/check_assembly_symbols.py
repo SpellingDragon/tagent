@@ -2,7 +2,9 @@
 """check_assembly_symbols.py - ADR 0006 R2: no silent feature path in assembly.
 
 Rule: declarations in the composition root (assembly/) whose names have the
-resolve<Feature>, validate<Feature> or <feature>Port shape are a feature-specific
+resolve<Feature>, validate<Feature>, with<Feature>Resolver/With<Feature>Resolver,
+With|with|Register|Mount|Bind|Wire followed by Meditation/Governance/Telemetry/
+Compress/RL, or <feature>Port/<feature>Resolver shape are a feature-specific
 resolution path: the assembly root is then parsing a feature's name instead of
 mounting a generic plugin. Every such declaration is red unless it is registered
 in golden/runtime/assembly_symbols.json with the landing review that accepted it.
@@ -34,10 +36,12 @@ SCOPE_DIR = "assembly"
 
 FUNC_RE = re.compile(
     r"^[ \t]*func[ \t]+(?:\([^)\n]*\)[ \t]*)?"
-    r"((?:resolve|validate)[A-Z][A-Za-z0-9_]*)\b",
+    r"((?:resolve|validate)[A-Z][A-Za-z0-9_]*"
+    r"|[Ww]ith[A-Z][A-Za-z0-9_]*Resolver"
+    r"|(?:[Ww]ith|Register|Mount|Bind|Wire)(?:Meditation|Governance|Telemetry|Compress|RL)[A-Za-z0-9_]*)\b",
     re.M,
 )
-PORT_RE = re.compile(r"^[ \t]*type[ \t]+([A-Za-z_][A-Za-z0-9_]*Port)\b", re.M)
+PORT_RE = re.compile(r"^[ \t]*type[ \t]+([A-Za-z_][A-Za-z0-9_]*(?:Port|Resolver))\b", re.M)
 
 
 def load_registry(root, path):

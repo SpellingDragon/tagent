@@ -110,12 +110,33 @@ func (h *Host) EntryAgent() event.AgentID {
 	return h.entry
 }
 
-// Quiesce drains the run inside the budget the request names.
-func (h *Host) Quiesce(ctx context.Context, req agent.CloseRequest) (agent.DrainReport, error) {
+// closeOnceWith runs the single shutdown of h under req and caches its drain report and error.
+func (h *Host) closeOnceWith(ctx context.Context, req agent.CloseRequest) (agent.DrainReport, error) {
 	if h == nil || h.run == nil {
 		return agent.DrainReport{}, ErrHostClosed
 	}
-	return h.run.Close(ctx, req)
+	if _, err := req.Resolve(); err != nil {
+		return agent.DrainReport{}, err
+	}
+	h.once.Do(func() {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		report, err := h.run.Close(ctx, req)
+		h.mu.Lock()
+		h.closed = true
+		h.closeReport = report
+		h.closeErr = err
+		h.mu.Unlock()
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closeReport, h.closeErr
+}
+
+// Quiesce drains the run inside the budget the request names.
+func (h *Host) Quiesce(ctx context.Context, req agent.CloseRequest) (agent.DrainReport, error) {
+	return h.closeOnceWith(ctx, req)
 }
 
 // CloseReport reports the outcome of the close that already ran.
@@ -133,24 +154,15 @@ func (h *Host) Close(ctx context.Context) error {
 	if h == nil {
 		return nil
 	}
-	h.once.Do(func() {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		deadline := time.Now().Add(10 * time.Second)
-		if ctxDeadline, ok := ctx.Deadline(); ok {
-			deadline = ctxDeadline
-		}
-		report, err := h.run.Close(ctx, agent.CloseRequest{Timeout: deadline})
-		h.mu.Lock()
-		h.closed = true
-		h.closeReport = report
-		h.closeErr = err
-		h.mu.Unlock()
-	})
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.closeErr
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		deadline = ctxDeadline
+	}
+	_, err := h.closeOnceWith(ctx, agent.CloseRequest{Timeout: deadline})
+	return err
 }
 
 // HeldDeliveries returns every obligation currently parked for operator review.

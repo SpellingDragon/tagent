@@ -144,7 +144,40 @@ func appField(source, field string, e *sourceEntry) (map[string]any, error) {
 	if e.value.kind != sourceMap {
 		return nil, &decodeError{source: source, line: entryLine(e), field: field, reason: "expected a mapping"}
 	}
+	if err := validateUniqueSourceMap(source, field, e.value); err != nil {
+		return nil, err
+	}
 	return rawDocument(e.value), nil
+}
+
+// validateUniqueSourceMap rejects duplicate keys anywhere inside a free-form
+// source subtree.
+func validateUniqueSourceMap(source, path string, n *sourceNode) error {
+	if n == nil {
+		return nil
+	}
+	switch n.kind {
+	case sourceMap:
+		seen := make(map[string]int, len(n.entries))
+		for i := range n.entries {
+			e := &n.entries[i]
+			childPath := joinField(path, e.key)
+			if _, dup := seen[e.key]; dup {
+				return &decodeError{source: source, line: e.line, field: childPath, reason: "duplicate field"}
+			}
+			seen[e.key] = e.line
+			if err := validateUniqueSourceMap(source, childPath, e.value); err != nil {
+				return err
+			}
+		}
+	case sourceSeq:
+		for i, item := range n.seq {
+			if err := validateUniqueSourceMap(source, indexPath(path, i), item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // mcpServersField maps one free-form mapping of server names onto the server

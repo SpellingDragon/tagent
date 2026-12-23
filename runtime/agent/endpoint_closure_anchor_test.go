@@ -840,44 +840,6 @@ func TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded(t *testing.T) {
 		t.Errorf("dynamic hook counts = (request %d, allowed %d, denied %d), want all >= 1", reqCount, allowed, denied)
 	}
 
-	compressReqKey := event.EventID("w3-compress-request")
-	if err := loop.commitFact(ctx, mainAddr.AgentID, event.Event{
-		Key:       compressReqKey,
-		Type:      event.CompressRequestType,
-		Timestamp: time.Now(),
-		Owner:     mainAddr,
-		Source:    mainAddr,
-		Target:    mainAddr,
-		Meta: map[string]string{
-			event.MetaKeyEventSummary: "compress request summary",
-			"compress_producer":       "runtime.compress",
-			"compress_subject":        "subject-1",
-		},
-		Message: model.Message{Role: model.RoleSystem, Content: "compress request"},
-	}); err != nil {
-		t.Fatalf("commit compress request: %v", err)
-	}
-	product := event.CompressProductFor(compressReqKey, "runtime.compress", "fold-1", []event.EventID{"w3-covered-a"}, "folded product text")
-	if err := loop.commitFact(ctx, mainAddr.AgentID, event.Event{
-		Key:       product.ID,
-		Type:      event.CompressProductType,
-		Timestamp: time.Now(),
-		Owner:     mainAddr,
-		Source:    mainAddr,
-		Target:    mainAddr,
-		Meta: map[string]string{
-			event.MetaKeyEventSummary: "compress product summary",
-			"compress_request":        string(product.Answers.Request),
-			"compress_producer":       product.Answers.Producer,
-			"compress_key":            string(product.Key),
-			"compress_covered":        "w3-covered-a",
-			"compress_text":           product.Text,
-		},
-		Message: model.Message{Role: model.RoleSystem, Content: "compress product"},
-	}); err != nil {
-		t.Fatalf("commit compress product: %v", err)
-	}
-
 	// Slow round finishes inside the drain budget and the drain reports nothing unsettled.
 	type w3DelegateResult struct {
 		answer DelegatedAnswer
@@ -965,7 +927,7 @@ func TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded(t *testing.T) {
 	typeCounts := w3TypeCounts(allFacts)
 	for _, required := range []string{
 		event.TypeExternalInput, event.TypeThinkingPlan, event.TypeActionCommand,
-		event.TypeGovernance, event.TypeAgentOutput, event.CompressRequestType, event.CompressProductType,
+		event.TypeGovernance, event.TypeAgentOutput,
 	} {
 		if typeCounts[required] == 0 {
 			t.Errorf("chain carries no %q fact: %v", required, typeCounts)

@@ -3,7 +3,6 @@ package memory
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -12,42 +11,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 )
-
-// TestPartitionIdentityIsOneStableMapping pins one name-to-partition mapping whose cache is never the source of truth.
-// - a derived partition always lands inside the ten-bit range
-// - dropping a name's cache entry never changes the value that name derives
-// - a batch of names re-derives to exactly the values the cached path served
-func TestPartitionIdentityIsOneStableMapping(t *testing.T) {
-	const name = "partition:invariant:one"
-	first := PartitionIDFromName(name)
-	if first < 0 || first >= 1<<PartitionBits {
-		t.Fatalf("partition of %q = %d, want a value inside the ten-bit range", name, first)
-	}
-	partitionNames.Delete(name)
-	if rederived := PartitionIDFromName(name); rederived != first {
-		t.Fatalf("partition of %q after dropping its cache entry = %d, want the %d derived first", name, rederived, first)
-	}
-
-	names := make([]string, 0, 32)
-	for i := 0; i < 32; i++ {
-		names = append(names, fmt.Sprintf("partition:invariant:%02d", i))
-	}
-	derived := make(map[string]int, len(names))
-	for _, one := range names {
-		derived[one] = PartitionIDFromName(one)
-		if derived[one] < 0 || derived[one] >= 1<<PartitionBits {
-			t.Fatalf("partition of %q = %d, want a value inside the ten-bit range", one, derived[one])
-		}
-	}
-	for _, one := range names {
-		partitionNames.Delete(one)
-	}
-	for _, one := range names {
-		if again := PartitionIDFromName(one); again != derived[one] {
-			t.Fatalf("partition of %q re-derived = %d, want the %d the cached path served", one, again, derived[one])
-		}
-	}
-}
 
 // TestOneKeyFilesUnderOneScope pins one committed key filing one fact in one scope with idempotent replay.
 func TestOneKeyFilesUnderOneScope(t *testing.T) {
@@ -127,11 +90,91 @@ func TestPartitionsOfLeadsWithTheAgentPartition(t *testing.T) {
 		{name: "the own partition is not repeated", id: "main", extra: []string{"main", "audit"}, want: []string{"main", "audit"}},
 		{name: "repeated reads collapse", id: "main", extra: []string{"audit", "audit"}, want: []string{"main", "audit"}},
 		{name: "blank reads are dropped", id: "main", extra: []string{" ", "audit"}, want: []string{"main", "audit"}},
+		{name: "trimmed names keep declaration order", id: "main", extra: []string{" ops ", "audit", "ops", ""}, want: []string{"main", "ops", "audit"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := PartitionsOf(tc.id, tc.extra); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("PartitionsOf(%q, %v) = %v, want %v", tc.id, tc.extra, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestMemoryEventQueryPartitionScopeAndOrdering checks scope, dedup, and ordering.
+func TestMemoryEventQueryPartitionScopeAndOrdering(t *testing.T) {
+	ctx := context.Background()
+	query := NewMemoryEventQuery()
+	first := EventRecord{
+		Key:         "evt-01",
+		PartitionID: 1,
+		Type:        event.TypeExternalInput,
+		Summary:     "alpha summary",
+		Content:     "first body",
+		Timestamp:   1000,
+		WindowTS:    1,
+	}
+	newer := EventRecord{
+		Key:         "evt-01",
+		PartitionID: 1,
+		Type:        event.TypeExternalInput,
+		Summary:     "alpha updated",
+		Content:     "updated keyword body",
+		Timestamp:   1000,
+		WindowTS:    2,
+	}
+	second := EventRecord{
+		Key:         "evt-02",
+		PartitionID: 2,
+		Type:        event.TypeAgentOutput,
+		Summary:     "beta summary",
+		Content:     "second body",
+		Timestamp:   1000,
+		WindowTS:    1,
+	}
+	for _, rec := range []EventRecord{first, newer, second} {
+		if err := query.Store(ctx, rec); err != nil {
+			t.Fatalf("Store(%s): %v", rec.Key, err)
+		}
+	}
+	if err := query.Store(ctx, EventRecord{}); !errors.Is(err, durable.ErrEventKeyRequired) {
+		t.Fatalf("Store empty key = %v, want ErrEventKeyRequired", err)
+	}
+
+	if got := (QueryOptions{}).ResolvePartitions(); len(got) != 0 {
+		t.Fatalf("empty QueryOptions.ResolvePartitions() = %v, want empty", got)
+	}
+	if got := (QueryOptions{PartitionID: 1}).ResolvePartitions(); !reflect.DeepEqual(got, []int{1}) {
+		t.Fatalf("single ResolvePartitions = %v, want [1]", got)
+	}
+	if got := (QueryOptions{PartitionIDs: []int{2, 1, 2}}).ResolvePartitions(); !reflect.DeepEqual(got, []int{2, 1}) {
+		t.Fatalf("deduplicated ResolvePartitions = %v, want [2 1]", got)
+	}
+
+	unscoped, err := query.QueryEvents(ctx, QueryOptions{})
+	if err != nil || len(unscoped) != 0 {
+		t.Fatalf("unscoped QueryEvents = (%+v, %v), want empty result", unscoped, err)
+	}
+
+	scoped, err := query.QueryEvents(ctx, QueryOptions{
+		PartitionIDs: []int{1, 2},
+		OrderBy:      QueryOrderByDesc,
+	})
+	if err != nil {
+		t.Fatalf("scoped QueryEvents: %v", err)
+	}
+	wantDesc := []EventReference{second.Reference(), newer.Reference()}
+	if !reflect.DeepEqual(scoped, wantDesc) {
+		t.Fatalf("scoped QueryEvents = %+v, want %+v", scoped, wantDesc)
+	}
+
+	matched, err := query.QueryEvents(ctx, QueryOptions{
+		PartitionID: 1,
+		Keyword:     "KEYWORD",
+	})
+	if err != nil {
+		t.Fatalf("keyword QueryEvents: %v", err)
+	}
+	if !reflect.DeepEqual(matched, []EventReference{newer.Reference()}) {
+		t.Fatalf("keyword QueryEvents = %+v, want [%+v]", matched, newer.Reference())
 	}
 }

@@ -218,6 +218,32 @@ IMPLICIT_METHODS = {
 
 EXPORTED = {"alpha/exported.go": "package alpha\n\nfunc Exported() {}\n"}
 
+CONTRACT_EXAMPLE_FILES = {
+    "go.mod": "module example.com/repo\n\ngo 1.24\n",
+    "alpha/a.go": FILES["alpha/a.go"],
+    "alpha/exported.go": "package alpha\n\nfunc Exported() {}\n",
+    "examples/contract/alpha/Alpha_example.go": (
+        "package alpha_test\n"
+        "\n"
+        "import \"example.com/repo/alpha\"\n"
+        "\n"
+        "func ExampleExported() { alpha.Exported() }\n"
+    ),
+}
+
+MODULE_CROSS_PACKAGE_FILES = {
+    "go.mod": "module example.com/repo\n\ngo 1.24\n",
+    "alpha/a.go": FILES["alpha/a.go"],
+    "alpha/exported.go": "package alpha\n\nfunc Exported() {}\n",
+    "beta/b.go": (
+        "package beta\n"
+        "\n"
+        "import \"example.com/repo/alpha\"\n"
+        "\n"
+        "func init() { alpha.Exported() }\n"
+    ),
+}
+
 NO_GO = {"alpha/notes.md": "the package holds no Go file\n"}
 
 
@@ -264,6 +290,12 @@ def main():
 
     run("a call from another package with real import is a consumer",
         None, with_files(dict(EXPORTED, **CROSS_PACKAGE)))
+
+    run("a call from another package with full module path import is a consumer",
+        None, MODULE_CROSS_PACKAGE_FILES)
+
+    run("a call from examples/contract alone is not a consumer",
+        "alpha/Exported has no consumer", CONTRACT_EXAMPLE_FILES)
 
     run("a reviewed exemption for an outside consumer is green", None,
         with_files(HELPER),

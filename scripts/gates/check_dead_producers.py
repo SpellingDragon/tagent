@@ -11,7 +11,8 @@ keep an unexported symbol alive.
 Exported functions and methods accept consumers from:
   * another directory (or a same-directory `package <pkg>_test` file) that
     imports the target package's full module path (from go.mod when present, or
-    exact package directory path otherwise), excluding blank (`_`) imports;
+    exact package directory path otherwise), excluding blank (`_`) imports,
+    skeleton_assert* files, and Go files under examples/contract;
   * a same-directory `package <pkg>` test file (excluding skeleton_assert*).
 
 Methods are tracked per `(receiver_type, method_name)` rather than by bare name.
@@ -92,6 +93,7 @@ IMPLICIT_INTERFACE_METHODS = frozenset({
     "MarshalText", "UnmarshalText", "Error", "String", "Unwrap",
 })
 SKELETON_PREFIX = "skeleton_assert"
+CONTRACT_EXAMPLES_DIR = "examples/contract"
 ALWAYS_ROOT = frozenset(("init", "main"))
 REASON_MIN_CHARS = 20
 
@@ -100,9 +102,19 @@ class CheckError(RuntimeError):
     """The checker cannot judge: an input it reads is missing or unusable."""
 
 
-def skeleton(path):
-    """Whether the file is a compile-time skeleton assertion rather than a consumer."""
-    return os.path.basename(path).startswith(SKELETON_PREFIX)
+def skeleton(path, root=None):
+    """Whether the file is a skeleton assertion or contract example rather than a consumer."""
+    if os.path.basename(path).startswith(SKELETON_PREFIX):
+        return True
+    if root is not None:
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root)).replace("\\", "/")
+        return rel == CONTRACT_EXAMPLES_DIR or rel.startswith(CONTRACT_EXAMPLES_DIR + "/")
+    normalized = path.replace("\\", "/")
+    return (
+        normalized == CONTRACT_EXAMPLES_DIR
+        or normalized.startswith(CONTRACT_EXAMPLES_DIR + "/")
+        or ("/" + CONTRACT_EXAMPLES_DIR + "/") in normalized
+    )
 
 
 def files_under(root, names, include_tests=False):
@@ -487,7 +499,7 @@ def package_dirs(root, roots):
     for name in roots:
         if not os.path.isdir(os.path.join(root, name)):
             raise CheckError("the scanned package {!r} does not exist".format(name))
-        files = [path for path in files_under(root, [name]) if not skeleton(path)]
+        files = [path for path in files_under(root, [name]) if not skeleton(path, root)]
         if not files:
             skipped.append(name)
         for path in files:
@@ -502,7 +514,7 @@ def scan(root, roots):
     directories, skipped = package_dirs(root, roots)
     packages = collections.OrderedDict()
     for directory in directories:
-        files = [path for path in direct_go_files(root, directory, include_tests=False) if not skeleton(path)]
+        files = [path for path in direct_go_files(root, directory, include_tests=False) if not skeleton(path, root)]
         table = collections.OrderedDict()
         pkg_name = ""
         all_types = set()
@@ -947,7 +959,7 @@ def dead_producers(root, roots):
     """Every producer of the scanned packages that no legitimate consumer reaches."""
     mod_path = parse_go_mod_module(root)
     packages, skipped = scan(root, roots)
-    every_go = [path for path in files_under(root, ["."], include_tests=True) if not skeleton(path)]
+    every_go = [path for path in files_under(root, ["."], include_tests=True) if not skeleton(path, root)]
 
     file_pkg_name = {}
     file_imports = {}
@@ -1005,7 +1017,7 @@ def dead_producers(root, roots):
     global_method_calls = set()
     dir_imports = collections.defaultdict(lambda: collections.defaultdict(set))
     for path, text in file_texts.items():
-        if skeleton(path):
+        if skeleton(path, root):
             continue
         pdir = os.path.normpath(os.path.dirname(path))
         if not path.endswith("_test.go"):
@@ -1078,7 +1090,7 @@ def dead_producers(root, roots):
 
         external_iface_asserts = []
         for path in every_go:
-            if skeleton(path):
+            if skeleton(path, root):
                 continue
             path_dir = os.path.normpath(os.path.dirname(path))
             is_same_dir = (path_dir == pkg_abs_dir)

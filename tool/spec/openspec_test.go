@@ -3,20 +3,69 @@ package spec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
-// realOpenSpec resolves the real CLI or skips the test: the backend's contract
-// is only witnessed against the program it dispatches to.
+const cliProbeTimeout = 5 * time.Second
+
+// probeCLIExecutable resolves bin on PATH and confirms it executes --version.
+func probeCLIExecutable(bin string) (string, error) {
+	binPath, err := exec.LookPath(bin)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cliProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--version")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return binPath, fmt.Errorf("probe %s --version: %w (%s)", binPath, err, strings.TrimSpace(string(out)))
+	}
+	return binPath, nil
+}
+
+// realOpenSpec resolves the real CLI and verifies it executes, or skips the test.
 func realOpenSpec(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath(defaultBin); err != nil {
-		t.Skipf("the real openspec CLI is not on PATH: %v", err)
+	if _, err := probeCLIExecutable(defaultBin); err != nil {
+		t.Skipf("the real openspec CLI is unavailable or not executable: %v", err)
+	}
+}
+
+// TestProbeCLIExecutableRejectsBrokenCLI pins that probing rejects missing, broken-interpreter, and failing executables while accepting healthy ones.
+func TestProbeCLIExecutableRejectsBrokenCLI(t *testing.T) {
+	dir := t.TempDir()
+	broken := filepath.Join(dir, "broken-shebang")
+	if err := os.WriteFile(broken, []byte("#!/nonexistent/interpreter-xyz\n"), 0o755); err != nil {
+		t.Fatalf("write broken script = %v", err)
+	}
+	failing := filepath.Join(dir, "failing-cli")
+	if err := os.WriteFile(failing, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write failing script = %v", err)
+	}
+	healthy := filepath.Join(dir, "healthy-cli")
+	if err := os.WriteFile(healthy, []byte("#!/bin/sh\necho 1.0.0\n"), 0o755); err != nil {
+		t.Fatalf("write healthy script = %v", err)
+	}
+
+	if _, err := probeCLIExecutable(filepath.Join(dir, "missing-cli")); err == nil {
+		t.Fatal("missing binary probe succeeded, want error")
+	}
+	if _, err := probeCLIExecutable(broken); err == nil {
+		t.Fatal("broken-interpreter probe succeeded, want error")
+	}
+	if _, err := probeCLIExecutable(failing); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("failing script probe = %v, want error carrying output", err)
+	}
+	got, err := probeCLIExecutable(healthy)
+	if err != nil || got != healthy {
+		t.Fatalf("healthy script probe = (%q, %v), want (%q, nil)", got, err, healthy)
 	}
 }
 

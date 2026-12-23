@@ -17,6 +17,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/resources/prompts"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
@@ -32,8 +33,7 @@ const eventFormat = "tagent.event.v1"
 // runEventCacheLimit bounds the in-process event cache so long runs stay memory bounded.
 const runEventCacheLimit = 4096
 
-// moduleEnv builds the base runtime directories, context window, and statically
-// authorized capability handles handed to plugin modules at startup.
+// moduleEnv builds the runtime directories, context window, and authorized capability handles for one agent.
 func (r *Run) moduleEnv(agentID event.AgentID) plugin.ModuleEnv {
 	promptDir := r.workDir
 	if r.decl != nil && r.decl.PromptDir != "" {
@@ -43,33 +43,37 @@ func (r *Run) moduleEnv(agentID event.AgentID) plugin.ModuleEnv {
 	contextWindow := 0
 	var readNamespaces []string
 	if hasSpec {
-		contextWindow = spec.ContextWindow
-		readNamespaces = spec.Memory.ReadNamespaces
+		contextWindow, readNamespaces = spec.ContextWindow, spec.Memory.ReadNamespaces
 	}
 	allowedRead := make(map[event.AgentID]bool)
 	for _, ns := range memory.PartitionsOf(string(agentID), readNamespaces) {
 		allowedRead[event.AgentID(ns)] = true
 	}
 	allowedWake := map[event.AgentID]bool{agentID: true}
-	if r.wakeTargets != nil {
-		for target, permitted := range r.wakeTargets[agentID] {
-			if permitted {
-				allowedWake[target] = true
-			}
+	for target, permitted := range r.wakeTargets[agentID] {
+		if permitted {
+			allowedWake[target] = true
+		}
+	}
+	allowedList := make(map[event.AgentID]bool, len(allowedRead)+len(allowedWake))
+	for id, ok := range allowedRead {
+		if ok {
+			allowedList[id] = true
+		}
+	}
+	for id, ok := range allowedWake {
+		if ok {
+			allowedList[id] = true
 		}
 	}
 	return plugin.ModuleEnv{
-		AgentID:       agentID,
-		WorkDir:       r.workDir,
-		PromptDir:     promptDir,
-		ContextWindow: contextWindow,
-		Facts:         &scopedFactReader{run: r, allowed: allowedRead},
-		Waker:         &scopedWaker{run: r, allowed: allowedWake},
+		AgentID: agentID, WorkDir: r.workDir, PromptDir: promptDir, ContextWindow: contextWindow,
+		Facts: &scopedFactReader{run: r, allowed: allowedRead, allowedList: allowedList},
+		Waker: &scopedWaker{run: r, allowed: allowedWake},
 	}
 }
 
-// wakeTargetsOf resolves each agent's static wake allowlist: itself plus any
-// declared agent named in an enabled meditation mount's deliver_to parameter.
+// wakeTargetsOf collects each agent's static wake allowlist from itself and enabled mount deliver_to targets.
 func wakeTargetsOf(decl *config.Declaration, mergedByAgent map[event.AgentID][]config.PluginMount) map[event.AgentID]map[event.AgentID]bool {
 	declared := make(map[event.AgentID]bool, len(decl.Agents))
 	for _, spec := range decl.Agents {
@@ -80,12 +84,11 @@ func wakeTargetsOf(decl *config.Declaration, mergedByAgent map[event.AgentID][]c
 		id := event.AgentID(spec.ID)
 		allowed := map[event.AgentID]bool{id: true}
 		for _, mount := range mergedByAgent[id] {
-			if mount.Disabled || strings.TrimSpace(mount.Name) != moduleMeditation {
+			if mount.Disabled {
 				continue
 			}
 			for _, target := range stringListParam(mount.With["deliver_to"]) {
-				targetID := event.AgentID(target)
-				if declared[targetID] {
+				if targetID := event.AgentID(target); declared[targetID] {
 					allowed[targetID] = true
 				}
 			}
@@ -97,17 +100,15 @@ func wakeTargetsOf(decl *config.Declaration, mergedByAgent map[event.AgentID][]c
 
 // stringListParam extracts trimmed non-empty strings from a []string or []any mount parameter.
 func stringListParam(raw any) []string {
+	var out []string
 	switch values := raw.(type) {
 	case []string:
-		out := make([]string, 0, len(values))
 		for _, v := range values {
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
 				out = append(out, trimmed)
 			}
 		}
-		return out
 	case []any:
-		out := make([]string, 0, len(values))
 		for _, v := range values {
 			if text, ok := v.(string); ok {
 				if trimmed := strings.TrimSpace(text); trimmed != "" {
@@ -115,10 +116,8 @@ func stringListParam(raw any) []string {
 				}
 			}
 		}
-		return out
-	default:
-		return nil
 	}
+	return out
 }
 
 // cloneMeta shallow-copies a string metadata map.
@@ -135,36 +134,38 @@ func cloneMeta(src map[string]string) map[string]string {
 
 // scopedFactReader restricts read-only fact access to an agent's static namespace allowlist.
 type scopedFactReader struct {
-	run     *Run
-	allowed map[event.AgentID]bool
+	run         *Run
+	allowed     map[event.AgentID]bool
+	allowedList map[event.AgentID]bool
 }
 
 var _ plugin.ScopedFactReader = (*scopedFactReader)(nil)
 
-// ListSessions enumerates non-reflection session addresses owned by an authorized agent.
-func (s *scopedFactReader) ListSessions(ctx context.Context, agentID event.AgentID) ([]event.Address, error) {
+func (s *scopedFactReader) check(ctx context.Context, agentID event.AgentID, allow map[event.AgentID]bool) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	if s == nil || s.run == nil || s.run.store == nil {
-		return nil, ErrHostStorageMissing
+		return ErrHostStorageMissing
 	}
-	if !s.allowed[agentID] {
-		return nil, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, agentID)
+	if !allow[agentID] {
+		return fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, agentID)
+	}
+	return nil
+}
+
+// ListSessions enumerates non-reflection session addresses owned by an authorized agent.
+func (s *scopedFactReader) ListSessions(ctx context.Context, agentID event.AgentID) ([]event.Address, error) {
+	if err := s.check(ctx, agentID, s.allowedList); err != nil {
+		return nil, err
 	}
 	return s.run.activeSessions(ctx, agentID), nil
 }
 
 // Get reads one committed fact when its session belongs to an authorized agent.
 func (s *scopedFactReader) Get(ctx context.Context, session event.Address, id event.EventID) (plugin.CommittedFact, bool, error) {
-	if err := ctx.Err(); err != nil {
+	if err := s.check(ctx, session.AgentID, s.allowed); err != nil {
 		return plugin.CommittedFact{}, false, err
-	}
-	if s == nil || s.run == nil || s.run.store == nil {
-		return plugin.CommittedFact{}, false, ErrHostStorageMissing
-	}
-	if !s.allowed[session.AgentID] {
-		return plugin.CommittedFact{}, false, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, session.AgentID)
 	}
 	if !session.IsComplete() {
 		return plugin.CommittedFact{}, false, durable.ErrScopeIncomplete
@@ -178,26 +179,15 @@ func (s *scopedFactReader) Get(ctx context.Context, session event.Address, id ev
 
 // Scan reads committed facts in one authorized session matching filter.
 func (s *scopedFactReader) Scan(ctx context.Context, session event.Address, filter plugin.FactFilter) ([]plugin.CommittedFact, error) {
-	if err := ctx.Err(); err != nil {
+	if err := s.check(ctx, session.AgentID, s.allowed); err != nil {
 		return nil, err
-	}
-	if s == nil || s.run == nil || s.run.store == nil {
-		return nil, ErrHostStorageMissing
-	}
-	if !s.allowed[session.AgentID] {
-		return nil, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, session.AgentID)
 	}
 	if !session.IsComplete() {
 		return nil, durable.ErrScopeIncomplete
 	}
 	records, err := s.run.store.Scan(ctx, durable.ScanQuery{
-		Scope:       durable.Session(session),
-		Types:       append([]string(nil), filter.Types...),
-		Since:       filter.Since,
-		Until:       filter.Until,
-		Offset:      filter.Offset,
-		Limit:       filter.Limit,
-		HeadersOnly: filter.HeadersOnly,
+		Scope: durable.Session(session), Types: append([]string(nil), filter.Types...),
+		Since: filter.Since, Until: filter.Until, Offset: filter.Offset, Limit: filter.Limit, HeadersOnly: filter.HeadersOnly,
 	})
 	if err != nil {
 		return nil, err
@@ -276,19 +266,55 @@ func (r *Run) indexCommittedFact(ctx context.Context, obs plugin.FactObservation
 	}
 	rec := durable.FactRecord{
 		Header: durable.FactHeader{
-			ID:            obs.Record.ID,
-			Scope:         scope,
-			Seq:           obs.Record.Seq,
-			Timestamp:     obs.Record.Timestamp,
-			Type:          obs.Record.Type,
-			PayloadSHA256: obs.Record.PayloadSHA256,
-			BodyLen:       obs.Record.BodyLen,
-			Summary:       obs.Record.Summary,
-			Meta:          cloneMeta(obs.Record.Meta),
+			ID: obs.Record.ID, Scope: scope, Seq: obs.Record.Seq, Timestamp: obs.Record.Timestamp,
+			Type: obs.Record.Type, PayloadSHA256: obs.Record.PayloadSHA256, BodyLen: obs.Record.BodyLen,
+			Summary: obs.Record.Summary, Meta: cloneMeta(obs.Record.Meta),
 		},
 		Body: append([]byte(nil), obs.Record.Body...),
 	}
 	return r.memIndex.Index(ctx, scope, rec)
+}
+
+// observeCommittedFact dispatches one committed fact observation to its owning agent flow.
+func (r *Run) observeCommittedFact(ctx context.Context, obs plugin.FactObservation) error {
+	if r == nil {
+		return nil
+	}
+	agentID := obs.AgentID
+	if agentID == "" {
+		agentID = obs.Scope.AgentID
+	}
+	if flow := r.combinedFlows[agentID]; flow != nil && flow.Observe != nil {
+		if err := flow.Observe(ctx, obs); err != nil && r.loop != nil {
+			r.loop.NoteRecordingLoss("fact", string(obs.Record.ID), err)
+		}
+	}
+	return nil
+}
+
+// appendFact commits one record through checkpoint when attached, or directly to store.
+func (r *Run) appendFact(ctx context.Context, scope durable.Scope, record durable.FactRecord, meta ...checkpoint.CommitMeta) (durable.CommittedFact, error) {
+	if r.checkpoint != nil {
+		return r.checkpoint.CommitFact(ctx, scope, record, meta...)
+	}
+	results, err := r.store.AppendCommitted(ctx, scope, record)
+	if err != nil {
+		return durable.CommittedFact{}, err
+	}
+	if len(results) != 1 {
+		return durable.CommittedFact{}, fmt.Errorf("tagent: append returned %d facts, want 1", len(results))
+	}
+	return results[0], nil
+}
+
+// trackSite records one complete session address in the active site map.
+func (r *Run) trackSite(addr event.Address) {
+	r.mu.Lock()
+	if r.sites == nil {
+		r.sites = map[event.Address]struct{}{}
+	}
+	r.sites[addr] = struct{}{}
+	r.mu.Unlock()
 }
 
 // commitTaskFact persists one encoded task lifecycle fact on Session(source) via checkpoint.CommitFact.
@@ -304,98 +330,86 @@ func (r *Run) commitTaskFact(ctx context.Context, source event.Address, id event
 	}
 	scope := durable.Session(source)
 	sum := sha256.Sum256(body)
+	meta := map[string]string{}
+	var (
+		decodedTask task.TaskFact
+		hasTaskFact bool
+	)
+	if factType == task.TaskRecordFactType {
+		if fact, decErr := task.DecodeTaskFact(body); decErr == nil {
+			decodedTask, hasTaskFact = fact, true
+			meta[event.MetaKeyTaskID] = string(fact.TaskID)
+			meta["transition"] = string(fact.Transition)
+			if fact.Transition == task.TransitionAdmitted {
+				if desc := strings.TrimSpace(fact.Spec.Description); desc != "" && meta["tool"] == "" {
+					meta["tool"] = desc
+				}
+			}
+		}
+	}
 	record := durable.FactRecord{
 		Header: durable.FactHeader{
-			ID:            id,
-			Scope:         scope,
-			Timestamp:     time.Now().UTC(),
-			Type:          factType,
-			PayloadSHA256: hex.EncodeToString(sum[:]),
-			BodyLen:       int64(len(body)),
-			Summary:       factType + " " + string(id),
-			Meta:          map[string]string{},
+			ID: id, Scope: scope, Timestamp: time.Now().UTC(), Type: factType,
+			PayloadSHA256: hex.EncodeToString(sum[:]), BodyLen: int64(len(body)),
+			Summary: factType + " " + string(id), Meta: meta,
 		},
 		Body: append([]byte(nil), body...),
 	}
-	var (
-		committed durable.CommittedFact
-		err       error
-	)
-	if r.checkpoint != nil {
-		committed, err = r.checkpoint.CommitFact(ctx, scope, record)
-		if err != nil {
-			return plugin.CommittedFact{}, err
-		}
-	} else {
-		results, appendErr := r.store.AppendCommitted(ctx, scope, record)
-		if appendErr != nil {
-			return plugin.CommittedFact{}, appendErr
-		}
-		if len(results) != 1 {
-			return plugin.CommittedFact{}, fmt.Errorf("tagent: append returned %d facts, want 1", len(results))
-		}
-		committed = results[0]
+	committed, err := r.appendFact(ctx, scope, record)
+	if err != nil {
+		return plugin.CommittedFact{}, err
 	}
 	record.Header = committed.Header
-	r.mu.Lock()
-	if r.sites == nil {
-		r.sites = map[event.Address]struct{}{}
-	}
-	r.sites[source] = struct{}{}
-	r.mu.Unlock()
-	if committed.Fresh && factType == task.TaskRecordFactType && r.loop != nil && !r.isClosing() {
-		if fact, decodeErr := task.DecodeTaskFact(body); decodeErr == nil && fact.Transition == task.TransitionSettled {
-			r.loop.WakeAddress(source)
-		}
+	r.trackSite(source)
+	if committed.Fresh && hasTaskFact && decodedTask.Transition == task.TransitionSettled && r.loop != nil && !r.isClosing() {
+		r.loop.WakeAddress(source)
 	}
 	return checkpoint.CommittedFactOf(record), nil
 }
 
-// settleInterruptedTasks appends TaskSettled(StatusInterrupted) for every non-terminal task restored on cold boot.
-func (r *Run) settleInterruptedTasks(ctx context.Context) error {
+// settleInterruptedTasks appends TaskSettled(StatusInterrupted) for every non-terminal task restored on cold boot
+// and returns the deduplicated originating session addresses to wake once the loop stands.
+func (r *Run) settleInterruptedTasks(ctx context.Context) ([]event.Address, error) {
 	if r == nil || r.taskRegistry == nil || r.checkpoint == nil {
-		return nil
+		return nil, nil
 	}
-	unsettled := r.taskRegistry.UnsettledTasks()
-	for _, entry := range unsettled {
+	var sources []event.Address
+	seen := map[event.Address]bool{}
+	for _, entry := range r.taskRegistry.UnsettledTasks() {
 		if !entry.Spec.Source.IsComplete() {
-			return fmt.Errorf("%w: unsettled task %s has incomplete source %v", task.ErrSpecMissing, entry.TaskID, entry.Spec.Source)
+			return nil, fmt.Errorf("%w: unsettled task %s has incomplete source %v", task.ErrSpecMissing, entry.TaskID, entry.Spec.Source)
 		}
 		reason := "interrupted by host cold restart"
 		body, err := task.EncodeSettledFact(entry.TaskID, task.StatusInterrupted, reason, "")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		sum := sha256.Sum256(body)
 		scope := durable.Session(entry.Spec.Source)
 		record := durable.FactRecord{
 			Header: durable.FactHeader{
-				ID:            event.EventID("task-settled-" + string(entry.TaskID)),
-				Scope:         scope,
-				Timestamp:     time.Now().UTC(),
-				Type:          task.TaskRecordFactType,
-				PayloadSHA256: hex.EncodeToString(sum[:]),
-				BodyLen:       int64(len(body)),
-				Summary:       "task " + string(entry.TaskID) + " " + reason,
-				Meta:          map[string]string{event.MetaKeyTaskID: string(entry.TaskID)},
+				ID: event.EventID("task-settled-" + string(entry.TaskID)), Scope: scope, Timestamp: time.Now().UTC(),
+				Type: task.TaskRecordFactType, PayloadSHA256: hex.EncodeToString(sum[:]), BodyLen: int64(len(body)),
+				Summary: "task " + string(entry.TaskID) + " " + reason,
+				Meta:    map[string]string{event.MetaKeyTaskID: string(entry.TaskID), "transition": string(task.TransitionSettled)},
 			},
 			Body: body,
 		}
 		if _, err := r.checkpoint.CommitFact(ctx, scope, record); err != nil {
-			return err
+			return nil, err
 		}
 		r.mu.Lock()
 		r.sites[entry.Spec.Source] = struct{}{}
 		r.recoveredTasks = append(r.recoveredTasks, DiagnosticRecovery{
-			TaskID:    entry.TaskID,
-			Owner:     entry.Spec.Source.AgentID,
-			Status:    task.StatusInterrupted,
-			Recovered: true,
-			Refusal:   reason,
+			TaskID: entry.TaskID, Owner: entry.Spec.Source.AgentID, Status: task.StatusInterrupted, Recovered: true, Refusal: reason,
 		})
 		r.mu.Unlock()
+		if !seen[entry.Spec.Source] {
+			seen[entry.Spec.Source] = true
+			sources = append(sources, entry.Spec.Source)
+		}
 	}
-	return nil
+	return sources, nil
 }
 
 // delegationProxy forwards the subagent delegation face to the ledger built
@@ -494,40 +508,24 @@ func (r *Run) commitEventRecord(ctx context.Context, evt event.Event, scope dura
 	sum := sha256.Sum256(encoded)
 	record := durable.FactRecord{
 		Header: durable.FactHeader{
-			ID:            evt.Key,
-			Scope:         scope,
-			Timestamp:     evt.Timestamp,
-			Type:          evt.Type,
-			PayloadSHA256: hex.EncodeToString(sum[:]),
-			BodyLen:       int64(len(encoded)),
-			Summary:       evt.Meta[event.MetaKeyEventSummary],
-			Meta:          evt.Meta,
+			ID: evt.Key, Scope: scope, Timestamp: evt.Timestamp, Type: evt.Type,
+			PayloadSHA256: hex.EncodeToString(sum[:]), BodyLen: int64(len(encoded)),
+			Summary: evt.Meta[event.MetaKeyEventSummary], Meta: evt.Meta,
 		},
 		Body: encoded,
 	}
-	var committed durable.CommittedFact
-	if r.checkpoint != nil {
-		committed, err = r.checkpoint.CommitFact(ctx, scope, record)
-		if err != nil {
-			return durable.CommittedFact{}, err
+	meta := checkpoint.CommitMeta{DecisionID: evt.DecisionID, PromptVersion: evt.Meta["prompt_version"]}
+	if raw := strings.TrimSpace(evt.Meta["tool_order"]); raw != "" {
+		if order, convErr := strconv.Atoi(raw); convErr == nil {
+			meta.ToolOrder = order
 		}
-	} else {
-		results, appendErr := r.store.AppendCommitted(ctx, scope, record)
-		if appendErr != nil {
-			return durable.CommittedFact{}, appendErr
-		}
-		if len(results) != 1 {
-			return durable.CommittedFact{}, fmt.Errorf("tagent: append returned %d facts, want 1", len(results))
-		}
-		committed = results[0]
+	}
+	committed, err := r.appendFact(ctx, scope, record, meta)
+	if err != nil {
+		return durable.CommittedFact{}, err
 	}
 	if addr, isSession := scope.Address(); isSession && addr.IsComplete() && !r.reflectionSessions[addr] {
-		r.mu.Lock()
-		if r.sites == nil {
-			r.sites = map[event.Address]struct{}{}
-		}
-		r.sites[addr] = struct{}{}
-		r.mu.Unlock()
+		r.trackSite(addr)
 	}
 	evt.Key = committed.Header.ID
 	if !committed.Header.Timestamp.IsZero() {
@@ -611,17 +609,13 @@ func (r *Run) lookupFact(id event.EventID) (model.Message, bool) {
 	return evt.Message, true
 }
 
-// eventOfRecord decodes one fact record as an event; task and non-event
-// records decode as no event body.
+// eventOfRecord decodes one fact record as an event; non-event records decode as false.
 func eventOfRecord(rec durable.FactRecord) (event.Event, bool) {
 	if rec.Header.Type == task.TaskRecordFactType {
 		return event.Event{}, false
 	}
 	body, err := memory.DecodeEventBody(rec.Body)
-	if err != nil {
-		return event.Event{}, false
-	}
-	if body.Key != rec.Header.ID {
+	if err != nil || body.Key != rec.Header.ID {
 		return event.Event{}, false
 	}
 	evt := body.Event()
@@ -631,25 +625,20 @@ func eventOfRecord(rec durable.FactRecord) (event.Event, bool) {
 	return evt, true
 }
 
-// SessionHistory reports no separate history face: the session chain read back
-// from the fact store is the one history of the session.
+// SessionHistory reports no separate history face; session facts are replayed from storage.
 func (r *Run) SessionHistory(event.Address) []model.Message { return nil }
 
 // CommitHistory keeps no transcript copy beside the chain.
 func (r *Run) CommitHistory(event.Address, []model.Message) {}
 
-// sessionEvents reads every committed event of one address scope in commit
-// order.
+// sessionEvents reads every committed event of one address scope in commit order.
 func (r *Run) sessionEvents(addr event.Address) []event.Event {
 	if r == nil || r.store == nil {
 		return nil
 	}
-	var scopes []durable.Scope
-	switch {
-	case addr.IsComplete():
+	scopes := r.matchingScopes(addr)
+	if addr.IsComplete() {
 		scopes = []durable.Scope{durable.Session(addr)}
-	default:
-		scopes = r.matchingScopes(addr)
 	}
 	var out []event.Event
 	for _, scope := range scopes {
@@ -684,13 +673,7 @@ func (r *Run) matchingScopes(addr event.Address) []durable.Scope {
 	var out []durable.Scope
 	for _, scope := range scopes {
 		sessionAddr, isSession := scope.Address()
-		if !isSession {
-			continue
-		}
-		if addr.AgentID != "" && sessionAddr.AgentID != addr.AgentID {
-			continue
-		}
-		if addr.SessionID != "" && sessionAddr.SessionID != addr.SessionID {
+		if !isSession || (addr.AgentID != "" && sessionAddr.AgentID != addr.AgentID) || (addr.SessionID != "" && sessionAddr.SessionID != addr.SessionID) {
 			continue
 		}
 		out = append(out, scope)
@@ -721,16 +704,71 @@ func (r *Run) delegatedInstructionOf(ctx context.Context, addr event.Address) (s
 	return evt.Message.Content, true
 }
 
-// requestBoundary fixes the prompt files at the request boundary, files every
-// static file fact into the fact store and answers the trailing dynamic system
-// section of the request. A file fact that cannot land refuses the request
-// before any model call.
+// isInternalFactType reports internal mechanism facts excluded from conversational replay.
+func isInternalFactType(typ string) bool {
+	switch typ {
+	case "compress.request", "compress.product", "checkpoint.slice", task.TaskRecordFactType,
+		"delivery.settlement", "tagent.approval.fact", "tagent.approval.request", event.TypeFileFact, "final_round.request":
+		return true
+	}
+	return false
+}
+
+// replayClosedHistory replays closed conversational turns of addr in commit Seq order.
+func (r *Run) replayClosedHistory(ctx context.Context, addr event.Address) []model.Message {
+	if r == nil || r.store == nil || !addr.IsComplete() {
+		return nil
+	}
+	records, err := r.store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(addr)})
+	if err != nil || len(records) == 0 {
+		return nil
+	}
+	sort.SliceStable(records, func(i, j int) bool { return records[i].Header.Seq < records[j].Header.Seq })
+	lastOut := -1
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Header.Type == event.TypeAgentOutput {
+			lastOut = i
+			break
+		}
+	}
+	if lastOut < 0 {
+		return nil
+	}
+	proj := replay.NewReplayProjection()
+	out := make([]model.Message, 0, lastOut+1)
+	for _, rec := range records[:lastOut+1] {
+		if isInternalFactType(rec.Header.Type) || rec.Header.Meta["delegated_part"] == "instruction" {
+			continue
+		}
+		evt, ok := eventOfRecord(rec)
+		if !ok || isInternalFactType(evt.Type) || evt.Meta["delegated_part"] == "instruction" {
+			continue
+		}
+		msg := evt.Message
+		if msg.Role == "" {
+			switch evt.Type {
+			case event.TypeThinkingPlan, event.TypeAgentOutput:
+				msg.Role = model.RoleAssistant
+			case event.TypeActionCommand, event.TypeTaskSettled:
+				msg.Role = model.RoleTool
+			default:
+				msg.Role = model.RoleUser
+			}
+		}
+		entry := replay.ProjectionEntry{Key: evt.Key, Type: evt.Type, Summary: rec.Header.Summary, Content: msg.Content, Time: evt.Timestamp}
+		if proj.Append(ctx, entry) && msg.Role != model.RoleSystem {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+// requestBoundary fixes prompt files, replays closed session turns, and returns the boundary view.
 func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundary) (agent.BoundaryView, error) {
 	if boundary.Chain.Address.SessionID == "" {
 		return agent.BoundaryView{}, agent.ErrRequestChainSessionRequired
 	}
-	var segments []string
-	var visibleSkills []string
+	var segments, visibleSkills []string
 	version := ""
 	if customPrompt, hasCustom := r.delegatedInstructionOf(ctx, boundary.Chain.Address); hasCustom {
 		sum := sha256.Sum256([]byte(customPrompt))
@@ -754,31 +792,29 @@ func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundar
 			}
 			fileVersions = append(fileVersions, fileVersion)
 		}
-		switch len(fileVersions) {
-		case 0:
-		case 1:
-			if version == "" {
-				version = fileVersions[0]
-			}
-		default:
+		if len(fileVersions) == 1 && version == "" {
+			version = fileVersions[0]
+		} else if len(fileVersions) > 1 {
 			hasher := sha256.New()
 			for _, fv := range fileVersions {
-				_, _ = hasher.Write([]byte(fv))
-				_, _ = hasher.Write([]byte{'\n'})
+				_, _ = hasher.Write([]byte(fv + "\n"))
 			}
 			version = hex.EncodeToString(hasher.Sum(nil))
 		}
 	}
 	if resources, ok := boundary.Binding.Set.(*state.ToolResources); ok {
 		for _, load := range resources.SkillLoads() {
-			if !load.Loaded || strings.TrimSpace(load.Body) == "" {
-				continue
+			if load.Loaded && strings.TrimSpace(load.Body) != "" {
+				segments = append(segments, fmt.Sprintf("## Skill: %s\n%s", load.Skill, load.Body))
+				visibleSkills = append(visibleSkills, load.Skill)
 			}
-			segments = append(segments, fmt.Sprintf("## Skill: %s\n%s", load.Skill, load.Body))
-			visibleSkills = append(visibleSkills, load.Skill)
 		}
 	}
-	view := agent.BoundaryView{PromptVersion: version, VisibleSkills: visibleSkills}
+	view := agent.BoundaryView{
+		Messages:      r.replayClosedHistory(ctx, boundary.Chain.Address),
+		PromptVersion: version,
+		VisibleSkills: visibleSkills,
+	}
 	if len(segments) > 0 {
 		view = view.WithDynamicPrompt(strings.Join(segments, "\n\n"))
 	}
@@ -835,32 +871,19 @@ func (r *Run) fixateFile(ctx context.Context, agentID event.AgentID, ref config.
 }
 
 // triggerDelivery hands one deliverable agent output to the delivery consumer.
-// A delegated execution site or an agent without delivery enabled is never sent.
 func (r *Run) triggerDelivery(ctx context.Context, evt event.Event) {
-	if r == nil || r.deliveryConsumer == nil || !evt.Owner.IsComplete() {
-		return
-	}
-	if r.deliveryAgents != nil && evt.Owner.AgentID != "" && !r.deliveryAgents[evt.Owner.AgentID] {
-		return
-	}
-	if strings.Contains(string(evt.Owner.SessionID), "#sub:") {
-		return
-	}
-	if strings.TrimSpace(evt.Message.Content) == "" {
-		return
-	}
-	if evt.Meta[event.MetaPrefix+"delivery_owed"] != "1" {
+	if r == nil || r.deliveryConsumer == nil || !evt.Owner.IsComplete() ||
+		(r.deliveryAgents != nil && evt.Owner.AgentID != "" && !r.deliveryAgents[evt.Owner.AgentID]) ||
+		strings.Contains(string(evt.Owner.SessionID), "#sub:") ||
+		strings.TrimSpace(evt.Message.Content) == "" || evt.Meta[event.MetaPrefix+"delivery_owed"] != "1" {
 		return
 	}
 	obligation := "delivery-" + string(evt.Key)
-	payload := plugin.DeliveryPayload{
-		ObligationID:  obligation,
-		Target:        evt.Owner,
-		Content:       evt.Message.Content,
+	_, _ = r.deliveryConsumer.Deliver(ctx, obligation, plugin.DeliveryPayload{
+		ObligationID: obligation, Target: evt.Owner, Content: evt.Message.Content,
 		TriggerSource: evt.Meta[event.MetaPrefix+"delivery_lineage"],
 		Meta:          map[string]string{"event_key": string(evt.Key)},
-	}
-	_, _ = r.deliveryConsumer.Deliver(ctx, obligation, payload)
+	})
 }
 
 // deliveryPending reports whether the delivery account still owes one address.
@@ -869,19 +892,14 @@ func (r *Run) deliveryPending(addr event.Address) bool {
 		return false
 	}
 	for _, ob := range r.deliveryConsumer.Obligations() {
-		target := ob.Delivery.Target
-		if target == addr {
-			return true
-		}
-		if target.SessionID == addr.SessionID && addr.AgentID == "" {
+		if target := ob.Delivery.Target; target == addr || (target.SessionID == addr.SessionID && addr.AgentID == "") {
 			return true
 		}
 	}
 	return false
 }
 
-// finalRoundPolicies maps every declared watchdog budget onto the loop policy
-// table.
+// finalRoundPolicies maps every declared watchdog budget onto the loop policy table.
 func finalRoundPolicies(decl *config.Declaration) map[event.AgentID]agent.FinalRoundPolicy {
 	out := make(map[event.AgentID]agent.FinalRoundPolicy)
 	if decl == nil {
@@ -891,10 +909,7 @@ func finalRoundPolicies(decl *config.Declaration) map[event.AgentID]agent.FinalR
 		if spec.FinalRound == (config.FinalRoundSpec{}) {
 			continue
 		}
-		policy := agent.FinalRoundPolicy{
-			MaxRounds: spec.FinalRound.MaxRounds,
-			Prompt:    spec.FinalRound.Prompt,
-		}
+		policy := agent.FinalRoundPolicy{MaxRounds: spec.FinalRound.MaxRounds, Prompt: spec.FinalRound.Prompt}
 		if spec.FinalRound.BudgetSeconds > 0 {
 			policy.Budget = time.Duration(spec.FinalRound.BudgetSeconds * float64(time.Second))
 		}
@@ -928,17 +943,16 @@ func approverCallHook(approve task.Approver) plugin.CallHook {
 		if err != nil {
 			return in, plugin.Deny(err.Error(), "approver.error"), nil
 		}
+		reason := strings.TrimSpace(ruling.Reason)
 		switch ruling.Kind {
 		case task.RulingRun:
 			return in, plugin.Allow(), nil
 		case task.RulingHold:
-			reason := strings.TrimSpace(ruling.Reason)
 			if reason == "" {
 				reason = "the call awaits approval"
 			}
 			return in, plugin.Hold(reason, "approver", ""), nil
 		case task.RulingDeny:
-			reason := strings.TrimSpace(ruling.Reason)
 			if reason == "" {
 				reason = "the approver refused the call"
 			}
@@ -970,8 +984,7 @@ func (q runReading) Agents(context.Context) ([]event.AgentID, error) {
 	return q.run.bindings.AgentIDs(), nil
 }
 
-// Sites reports the session sites this run established beside the model
-// decision currently holding each site's slot.
+// Sites reports established session sites beside any active model decision.
 func (q runReading) Sites(ctx context.Context) ([]query.SiteReading, error) {
 	if q.run == nil {
 		return nil, ErrHostClosed
@@ -980,13 +993,7 @@ func (q runReading) Sites(ctx context.Context) ([]query.SiteReading, error) {
 	out := make([]query.SiteReading, 0, len(addresses))
 	for _, addr := range addresses {
 		invocation, decision, held := q.run.loop.InFlightModel(addr)
-		out = append(out, query.SiteReading{
-			Address:    addr,
-			Instance:   q.run.instance,
-			Invocation: invocation,
-			Decision:   decision,
-			Held:       held,
-		})
+		out = append(out, query.SiteReading{Address: addr, Instance: q.run.instance, Invocation: invocation, Decision: decision, Held: held})
 	}
 	return out, nil
 }
@@ -998,14 +1005,8 @@ func (q runReading) Tasks(_ context.Context) ([]query.TaskReading, error) {
 	}
 	entries := q.run.taskRegistry.AllTasks()
 	out := make([]query.TaskReading, 0, len(entries))
-	for _, entry := range entries {
-		out = append(out, query.TaskReading{
-			TaskID:      entry.TaskID,
-			Spec:        entry.Spec,
-			Status:      entry.Status,
-			Consumed:    entry.Consumed,
-			ResultEvent: entry.ResultEvent,
-		})
+	for _, e := range entries {
+		out = append(out, query.TaskReading{TaskID: e.TaskID, Spec: e.Spec, Status: e.Status, Consumed: e.Consumed, ResultEvent: e.ResultEvent})
 	}
 	return out, nil
 }

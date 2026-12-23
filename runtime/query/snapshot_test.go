@@ -60,16 +60,15 @@ func (f invariantFrozen) DetailOf(ref ObjectRef) (Detail, bool) {
 
 // invariantSource is a reading source whose owners can be advanced between freezes.
 type invariantSource struct {
-	mu         sync.Mutex
-	order      []ObjectRef
-	details    map[refID]Detail
-	watermarks []SourceWatermark
-	reads      invariantReadLog
-	freezes    int
+	mu      sync.Mutex
+	order   []ObjectRef
+	details map[refID]Detail
+	reads   invariantReadLog
+	freezes int
 }
 
 // Freeze copies the current owner content into one frozen reading.
-func (s *invariantSource) Freeze(context.Context) (DetailSource, []SourceWatermark, error) {
+func (s *invariantSource) Freeze(context.Context) (DetailSource, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.freezes++
@@ -82,7 +81,7 @@ func (s *invariantSource) Freeze(context.Context) (DetailSource, []SourceWaterma
 		details: details,
 		reads:   &s.reads,
 	}
-	return frozen, append([]SourceWatermark(nil), s.watermarks...), nil
+	return frozen, nil
 }
 
 // put installs one detail entry beside its identity and appends its reference once.
@@ -247,33 +246,24 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("watermarks stay per source and returned lists never rewrite the freeze", func(t *testing.T) {
+	t.Run("returned snapshot source list is copied per read", func(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(agent, true, false, false))
-		src.watermarks = []SourceWatermark{
-			{Source: "state", Position: "7", LagState: WatermarkLagKnown, Lag: SourceLag{Amount: 2, Unit: "revisions", Origin: "state-owner"}},
-			{Source: "task", Position: "12", LagState: WatermarkLagUnknown},
-		}
 		projection := NewBoundedProjection(src, 2, Budget{})
 		first, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
 		if err != nil {
 			t.Fatalf("first snapshot: %v", err)
 		}
-		if len(first.Watermarks) != 2 {
-			t.Fatalf("watermarks = %+v, want one per source without a merged global position", first.Watermarks)
+		if len(first.Watermarks) != 1 || first.Watermarks[0] != snapshotSourceName {
+			t.Fatalf("watermarks = %+v, want [%q]", first.Watermarks, snapshotSourceName)
 		}
-		if first.Watermarks[0].LagState != WatermarkLagKnown || first.Watermarks[1].LagState != WatermarkLagUnknown {
-			t.Fatalf("watermark states = (%q, %q), want the known and unknown readings kept apart",
-				first.Watermarks[0].LagState, first.Watermarks[1].LagState)
-		}
-		first.Watermarks[0].Source = "rewritten"
-		first.Watermarks[0].Lag.Amount = 99
+		first.Watermarks[0] = "rewritten"
 		second, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
 		if err != nil {
 			t.Fatalf("second snapshot: %v", err)
 		}
-		if second.Watermarks[0].Source != "state" || second.Watermarks[0].Lag.Amount != 2 {
-			t.Fatalf("watermarks after a caller mutation = %+v, want the frozen reading untouched", second.Watermarks[0])
+		if len(second.Watermarks) != 1 || second.Watermarks[0] != snapshotSourceName {
+			t.Fatalf("watermarks after caller mutation = %+v, want [%q]", second.Watermarks, snapshotSourceName)
 		}
 	})
 }

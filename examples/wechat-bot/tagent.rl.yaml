@@ -1,17 +1,18 @@
 # ============================================================================
 # tagent WeChat Bot · RL rollout 参数基线
 # ============================================================================
-# 说明:本文件保留为可装载的最小参数基线(挂载 governance 治理闸),
+# 说明:本文件保留为可装载的参数基线(挂载 governance 治理闸),
 #   TAGENT_CONFIG=tagent.rl.yaml ./run.sh 可直接读它启动;按需采集轨迹时在 plugins:
 #   中追加 `- name: rl` 并按需配置 `with: { output_dir: ... }`,经三挂点标准模块
 #   向单流追加 JSONL 写入观测记录(不切分世代目录)。
 #
 # 解码纪律:与 tagent.yaml 走同一个 api/config strict 解码(未知键与缺失提示词文件拒启动)。
 #
-# 与 tagent.yaml 的差异四处:模型(glm-5 经 areal_proxy,与训练侧一致) · 端点(本机
+# 与 tagent.yaml 的差异:模型(glm-5 经 areal_proxy,与训练侧一致) · 端点(本机
 #   OpenAI 兼容 proxy 占位,rollout 侧注入实际地址时经 TAGENT_API_ENDPOINT 覆盖 entry) ·
-#   超时(7200s,rollout 比对话长) · entry 未声明 final_round(即无界)。
-#   providers 表同时只留 areal_proxy/zhipu/deepseek 三条(未被引用的连接器不声明)。
+#   超时(7200s,rollout 比对话长) · entry 未声明 final_round(即无界) ·
+#   记忆存储采用纯内存态(memory.type: memory,不落盘且不触碰 .wechat-config/data)。
+#   providers 表只留 areal_proxy/zhipu/deepseek 三条(未被引用的连接器不声明)。
 # ============================================================================
 
 provider: areal_proxy
@@ -28,7 +29,7 @@ providers:
 plugins:
   - governance
 
-# ===== Agent 配置(集合与 tagent.yaml 一致,仅模型/端点/超时不同)=====
+# ===== Agent 配置(集合与工具面与 tagent.yaml 对齐)=====
 entry: tagent
 prompt_dir: resources/prompts
 
@@ -36,12 +37,28 @@ agents:
   tagent:
     system_prompt:
       files: [AGENTS.md, SOUL.md]
+    tools:
+      - { agent: knowledge, description_file: knowledge_backend.md }
+      - { agent: recall, event_params: [event_keys] }
+      - { agent: plan, description_file: plan_tool_desc.md }
+      - { agent: action, description_file: action_tool_desc.md }
+    memory:
+      type: memory
+      read_namespaces: [tagent]
 
   knowledge:
     provider: deepseek
     model: deepseek-flash
     system_prompt:
       files: [knowledge_agent.md, knowledge_backend.md]
+    skill_dirs: [skills]
+    file:
+      base_dir: .
+    tools:
+      - skill_search
+      - skill_load
+      - read_file
+      - mcp_discover
 
   recall:
     system_prompt:
@@ -50,20 +67,44 @@ agents:
       - recall_query
       - recall_get
       - recall_recent
+    memory:
+      type: memory
+      read_namespaces: [tagent]
 
   action:
     system_prompt:
       files: [action_agent.md]
+    file:
+      base_dir: .
+    tools:
+      - read_file
+      - list_file
+      - search_file
+      - search_content
+      - read_multiple_files
+      - save_file
+      - replace_content
+      - exec
+      - mcp_call
 
   plan:
     provider: zhipu
     model: glm-5.3
     system_prompt:
       files: [plan_agent.md]
-
-  meditator:
-    system_prompt:
-      files: [meditator_agent.md]
+    # RL 基线使用仓库根 "." 作为写沙箱基准,确保无 openspec/ 运行期目录的纯净检出可直接 Boot;
+    # 生产隔离部署可改为 base_dir: openspec 并配合 read_roots: ["."]
+    file:
+      base_dir: .
+    tools:
+      - spec
+      - save_file
+      - read_file
+      - read_multiple_files
+      - list_file
+      - search_file
+      - search_content
+      - replace_content
 
 # ===== 应用专属配置 =====
 app:
@@ -74,9 +115,8 @@ app:
     workspace_dir: ".tagent-workspace"
     # approvers: ["wxid_owner"]
 
-# 说明:本基线仅声明最小字段。Agent 级参数(memory/context_window/temperature/
-#   thinking_enabled/reasoning_effort/max_tokens/max_calls_per_response)与
-#   插件挂载(plugins: approval/compress/delivery/meditation/rl/telemetry)均已在
-#   api/config 与 assembly 中接线;压缩参数(compress_threshold/keep_recent_tasks)
-#   统一归入 compress 插件 with 参数(非 Agent 顶层字段),rl 插件仅经 with.output_dir
-#   写入单流追加 JSONL。
+# 说明:Agent 级运行参数(context_window/temperature/thinking_enabled/reasoning_effort/
+#   max_tokens/max_calls_per_response)与插件挂载(plugins: approval/compress/delivery/
+#   meditation/rl/telemetry)均已在 api/config 与 assembly 中接线;压缩参数
+#   (compress_threshold/keep_recent_tasks)统一归入 compress 插件 with 参数(非 Agent
+#   顶层字段),rl 插件仅经 with.output_dir 写入单流追加 JSONL。

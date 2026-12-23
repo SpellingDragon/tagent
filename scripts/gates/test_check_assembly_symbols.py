@@ -148,6 +148,48 @@ def main():
     )
 
     case(
+        "a With*Resolver function is rejected",
+        assembly=CLEAN_ASSEMBLY + "\nfunc WithMeditationResolver() {}\n",
+        expected_rc=1,
+        contains=["WithMeditationResolver", "R2", "not registered"],
+    )
+
+    case(
+        "a with*Resolver function is rejected",
+        assembly=CLEAN_ASSEMBLY + "\nfunc withRecallResolver() {}\n",
+        expected_rc=1,
+        contains=["withRecallResolver", "R2", "not registered"],
+    )
+
+    case(
+        "a feature-coupled With* option is rejected",
+        assembly=CLEAN_ASSEMBLY + "\nfunc WithMeditationOption() {}\n",
+        expected_rc=1,
+        contains=["WithMeditationOption", "R2", "not registered"],
+    )
+
+    case(
+        "a Resolver type declaration is rejected",
+        assembly=CLEAN_ASSEMBLY + "\ntype MeditationResolver interface{}\n",
+        expected_rc=1,
+        contains=["MeditationResolver", "R2", "not registered"],
+    )
+
+    case(
+        "non-feature helpers and report types remain accepted",
+        assembly=CLEAN_ASSEMBLY
+        + "\ntype DiagnosticReport struct{}\n"
+        + "type CloseReport struct{}\n"
+        + "func ResolveHold() {}\n"
+        + "func WithSender() {}\n"
+        + "func WithModules() {}\n"
+        + "func sharedRLModule() {}\n"
+        + "func meditationModule() {}\n",
+        contains=["check_assembly_symbols: ok"],
+        excludes=["DiagnosticReport", "CloseReport", "ResolveHold", "WithSender", "WithModules", "sharedRLModule", "meditationModule"],
+    )
+
+    case(
         "comments and strings do not declare a symbol",
         assembly=CLEAN_ASSEMBLY
         + '\n// func resolveCommented() {}\nvar fixture = "func resolveString() {}"\n',

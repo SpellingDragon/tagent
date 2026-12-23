@@ -114,7 +114,7 @@ func TestCLIAndExampleHostsBuildAndRunCleanlyOnStaticUniformKernel(t *testing.T)
 	if err := json.Unmarshal(stdout.Bytes(), &cliOut); err != nil || cliOut.Terminal != model.KindCompleted || cliOut.Decisions == 0 {
 		t.Fatalf("cli invoke stdout = %q (err=%v), want completed terminal with decisions", stdout.String(), err)
 	}
-	if _, err := run.Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(10 * time.Second)}); err != nil {
+	if _, err := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(10 * time.Second)}); err != nil {
 		t.Fatalf("direct run Close failed: %v", err)
 	}
 

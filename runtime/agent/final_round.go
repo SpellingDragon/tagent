@@ -1,16 +1,19 @@
 package agent
 
 import (
+	"strings"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/resources/prompts"
 )
 
 // defaultFinalRoundPrompt is the closing instruction one drive hands the model
 // once its budget is spent: the round answers what it already produced instead
-// of continuing to produce.
-const defaultFinalRoundPrompt = "tagent: the budget of this invocation is spent — this is your final round. Answer now: summarise what you completed, deliver the artefacts this invocation already produced, and close every reference you opened. Tool calls are not admitted in this round."
+// of continuing to produce. It reads the embedded final_round template as the
+// single source of truth.
+var defaultFinalRoundPrompt = strings.TrimSpace(prompts.MustLookup("final_round"))
 
 // finalRoundRefusal is the paired answer of one tool call the closing round
 // issued: the call is answered so its assistant message keeps one answer per

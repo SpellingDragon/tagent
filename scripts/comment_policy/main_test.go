@@ -400,26 +400,52 @@ func TestDirectiveLineDoesNotExemptProseInSameGroup(t *testing.T) {
 	require.NotZero(t, rulesIn(t, p)["audit-marker"], "prose in a group holding a directive must still be checked")
 }
 
-// TestChangeNamesReportsAMissingTree pins that a failed enumeration is visible, not silent.
-// - Without openspec the change-name axis of external-coord simply stops applying, which must be said out loud.
+// TestChangeNamesReportsAMissingTree pins that a missing or empty openspec tree stays visible.
+// - Without openspec the change-name axis yields no names and reports changeNamesFound false.
+// - An openspec/changes directory holding only .gitkeep, hidden directories, and an empty archive directory also reports changeNamesFound false.
+// - An isolated fixture carrying active and archived change directories yields the stripped names and reports changeNamesFound true.
 func TestChangeNamesReportsAMissingTree(t *testing.T) {
 	wd, err := os.Getwd()
 	require.NoError(t, err)
-	dir := t.TempDir()
-	require.NoError(t, os.Chdir(dir))
-	defer func() { require.NoError(t, os.Chdir(wd)) }()
-	changeNames = nil
+	reset := func() {
+		changeNamesOnce = sync.Once{}
+		changeNames = nil
+		changeNamesFound = false
+	}
+	defer func() {
+		reset()
+		require.NoError(t, os.Chdir(wd))
+	}()
+
+	reset()
+	require.NoError(t, os.Chdir(t.TempDir()))
 	loadChangeNames()
 	require.Empty(t, changeNames, "a tree without openspec yields no change names")
 	require.False(t, changeNamesFound, "the enumeration must report that it found no openspec tree")
-	changeNamesOnce = sync.Once{}
-	changeNames = nil
-	changeNamesFound = false
+
+	emptyTree := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(emptyTree, "openspec", "changes", ".hidden-change"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(emptyTree, "openspec", "changes", "archive"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(emptyTree, "openspec", "changes", ".gitkeep"), []byte{}, 0o644))
+	reset()
+	require.NoError(t, os.Chdir(emptyTree))
+	loadChangeNames()
+	require.Empty(t, changeNames, "hidden entries and an empty archive directory yield no change names")
+	require.False(t, changeNamesFound, "an openspec/changes tree without valid change directories must report changeNamesFound false")
+
+	activeTree := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(activeTree, "openspec", "changes", "sample-active-change"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(activeTree, "openspec", "changes", "archive", "2026-12-01-archived-sample"), 0o755))
+	reset()
+	require.NoError(t, os.Chdir(activeTree))
+	loadChangeNames()
+	require.True(t, changeNamesFound, "a tree carrying valid change directories must report changeNamesFound true")
+	require.Equal(t, []string{"archived-sample", "sample-active-change"}, changeNames)
 }
 
 // TestBlindSpotIsAnnouncedBeforeTheWalk pins that a dropped axis is reported in every mode.
-// - A measure-only run returns before the ratchet is consulted, so an announcement placed after the walk never reaches it.
-// - With the openspec tree present the announcement must stay silent, or a clean run reads as a gap.
+// - A missing openspec tree or one holding only .gitkeep and hidden entries emits the blind-spot warning on stderr.
+// - An isolated fixture carrying active and archived change directories stays silent on stderr.
 func TestBlindSpotIsAnnouncedBeforeTheWalk(t *testing.T) {
 	wd, err := os.Getwd()
 	require.NoError(t, err)
@@ -428,7 +454,10 @@ func TestBlindSpotIsAnnouncedBeforeTheWalk(t *testing.T) {
 		changeNames = nil
 		changeNamesFound = false
 	}
-	defer reset()
+	defer func() {
+		reset()
+		require.NoError(t, os.Chdir(wd))
+	}()
 	logged := func(t *testing.T) string {
 		t.Helper()
 		f, err := os.CreateTemp(t.TempDir(), "stderr")
@@ -447,14 +476,28 @@ func TestBlindSpotIsAnnouncedBeforeTheWalk(t *testing.T) {
 	reset()
 	require.NoError(t, os.Chdir(t.TempDir()))
 	out := logged(t)
-	require.NoError(t, os.Chdir(wd))
 	require.False(t, changeNamesFound, "the announcement must report the enumeration it just ran")
 	require.Contains(t, out, "change-name axis", "a run without the openspec tree must name the axis it dropped")
 
+	emptyTree := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(emptyTree, "openspec", "changes", ".hidden-change"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(emptyTree, "openspec", "changes", ".gitkeep"), []byte{}, 0o644))
 	reset()
+	require.NoError(t, os.Chdir(emptyTree))
 	out = logged(t)
-	require.True(t, changeNamesFound, "a run from the repository must locate the tree")
-	require.NotContains(t, out, "change-name axis", "a run that located the tree must not warn")
+	require.Empty(t, changeNames, "hidden entries and .gitkeep yield no change names")
+	require.False(t, changeNamesFound, "a tree without valid change directories must report the blind spot")
+	require.Contains(t, out, "change-name axis", "a tree with only .gitkeep and hidden entries must warn on stderr")
+
+	activeTree := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(activeTree, "openspec", "changes", "sample-active-change"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(activeTree, "openspec", "changes", "archive", "2026-12-01-archived-sample"), 0o755))
+	reset()
+	require.NoError(t, os.Chdir(activeTree))
+	out = logged(t)
+	require.True(t, changeNamesFound, "a fixture tree with active and archived changes must locate them")
+	require.Equal(t, []string{"archived-sample", "sample-active-change"}, changeNames)
+	require.NotContains(t, out, "change-name axis", "a run that discovered change names must not warn")
 }
 
 // TestDocNotBriefBudget pins the doc-shape rule for declaration documentation.

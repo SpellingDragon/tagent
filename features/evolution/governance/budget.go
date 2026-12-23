@@ -82,6 +82,14 @@ func NewBudgetManager(cfg BudgetConfig, opts ...BudgetOption) *BudgetManager {
 	return b
 }
 
+// Now reports the wall-clock instant read by the budget manager.
+func (b *BudgetManager) Now() time.Time {
+	if b == nil || b.now == nil {
+		return time.Now()
+	}
+	return b.now()
+}
+
 // Check reports whether the window budget currently has capacity for level without incrementing usage.
 func (b *BudgetManager) Check(level RiskLevel) error {
 	if b == nil || (level != RiskHigh && level != RiskMedium) {
@@ -89,7 +97,7 @@ func (b *BudgetManager) Check(level RiskLevel) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.rollLocked()
+	b.rollLocked(b.Now())
 
 	limit := b.cfg.MaxMediumRisk
 	if level == RiskHigh {
@@ -112,7 +120,7 @@ func (b *BudgetManager) Admit(level RiskLevel) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.rollLocked()
+	b.rollLocked(b.Now())
 
 	limit := b.cfg.MaxMediumRisk
 	if level == RiskHigh {
@@ -130,6 +138,23 @@ func (b *BudgetManager) Admit(level RiskLevel) error {
 	return nil
 }
 
+// AdmitAt records one operation of the given grade into the bucket covering at when at lies inside the active window.
+func (b *BudgetManager) AdmitAt(level RiskLevel, at time.Time) bool {
+	if b == nil || (level != RiskHigh && level != RiskMedium) {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.Now()
+	b.rollLocked(now)
+	idx, ok := b.bucketIndexLocked(now, at)
+	if !ok {
+		return false
+	}
+	b.buckets[level][idx]++
+	return true
+}
+
 // Usage reports how much of the window budget the given grade spent.
 func (b *BudgetManager) Usage(level RiskLevel) int64 {
 	if b == nil {
@@ -137,7 +162,7 @@ func (b *BudgetManager) Usage(level RiskLevel) int64 {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.rollLocked()
+	b.rollLocked(b.Now())
 	var total int64
 	for _, c := range b.buckets[level] {
 		total += c
@@ -145,12 +170,12 @@ func (b *BudgetManager) Usage(level RiskLevel) int64 {
 	return total
 }
 
-func (b *BudgetManager) rollLocked() {
-	now := b.now().Unix()
+func (b *BudgetManager) rollLocked(now time.Time) {
+	nowUnix := now.Unix()
 	bucketSecs := b.bucketSeconds()
-	elapsed := now - b.epoch
+	elapsed := nowUnix - b.epoch
 	if elapsed < 0 {
-		b.epoch = now
+		b.epoch = nowUnix
 		elapsed = 0
 	}
 	advanced := int(elapsed / bucketSecs)
@@ -159,19 +184,19 @@ func (b *BudgetManager) rollLocked() {
 		return
 	}
 	if advanced >= b.cfg.BucketCount {
-		b.epoch = now
+		b.epoch = nowUnix
 		b.buckets = make(map[RiskLevel][]int64)
 		b.ensureBucketsLocked()
 		return
 	}
 	b.epoch += int64(advanced) * bucketSecs
+	b.ensureBucketsLocked()
 	for _, level := range []RiskLevel{RiskHigh, RiskMedium} {
 		bs := b.buckets[level]
 		shifted := make([]int64, b.cfg.BucketCount)
 		copy(shifted, bs[advanced:])
 		b.buckets[level] = shifted
 	}
-	b.ensureBucketsLocked()
 }
 
 func (b *BudgetManager) bucketSeconds() int64 {
@@ -182,16 +207,31 @@ func (b *BudgetManager) bucketSeconds() int64 {
 	return s
 }
 
+func (b *BudgetManager) bucketDuration() time.Duration {
+	return time.Duration(b.bucketSeconds()) * time.Second
+}
+
 func (b *BudgetManager) currentBucketLocked() int {
-	bucketSecs := b.bucketSeconds()
-	idx := int((b.now().Unix() - b.epoch) / bucketSecs)
+	return b.cfg.BucketCount - 1
+}
+
+func (b *BudgetManager) bucketIndexLocked(now, at time.Time) (int, bool) {
+	if at.IsZero() {
+		return b.currentBucketLocked(), true
+	}
+	if at.Before(now.Add(-b.cfg.Window)) {
+		return -1, false
+	}
+	if !at.Before(now) {
+		return b.currentBucketLocked(), true
+	}
+	age := now.Sub(at)
+	bucketsBack := int(age / b.bucketDuration())
+	idx := b.currentBucketLocked() - bucketsBack
 	if idx < 0 {
 		idx = 0
 	}
-	if idx >= b.cfg.BucketCount {
-		idx = b.cfg.BucketCount - 1
-	}
-	return idx
+	return idx, true
 }
 
 func (b *BudgetManager) ensureBucketsLocked() {
@@ -226,7 +266,7 @@ func (b *BudgetManager) snapshot() budgetSnapshot {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.rollLocked()
+	b.rollLocked(b.Now())
 	return budgetSnapshot{
 		Epoch: b.epoch,
 		Buckets: map[string][]int64{

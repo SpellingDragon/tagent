@@ -137,8 +137,8 @@ func TestCLIDurableLocalFilePersistsAcrossRuns(t *testing.T) {
 	}
 	defer func() {
 		if _, closeErr := rt.Close(context.Background(), agent.CloseRequest{
-			Address:  addr,
-			Deadline: time.Now().Add(5 * time.Second),
+			Address: addr,
+			Timeout: time.Now().Add(5 * time.Second),
 		}); closeErr != nil {
 			t.Errorf("close reopened run failed: %v", closeErr)
 		}
@@ -245,8 +245,8 @@ func TestCLIWithFactStoreAndQuerySnapshot(t *testing.T) {
 	}
 
 	report, err := rt.Close(ctx, agent.CloseRequest{
-		Address:  addr,
-		Deadline: time.Now().Add(5 * time.Second),
+		Address: addr,
+		Timeout: time.Now().Add(5 * time.Second),
 	})
 	if err != nil {
 		t.Fatalf("Run.Close failed: %v", err)

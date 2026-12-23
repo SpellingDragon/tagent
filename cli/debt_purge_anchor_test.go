@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
@@ -348,8 +351,8 @@ func TestCLIQueryAndHTTPReadSurfaceWithOpenFactStore(t *testing.T) {
 	}
 	defer func() {
 		report, closeErr := run.Close(context.Background(), agent.CloseRequest{
-			Address:  addr,
-			Deadline: time.Now().Add(5 * time.Second),
+			Address: addr,
+			Timeout: time.Now().Add(5 * time.Second),
 		})
 		if closeErr != nil {
 			t.Errorf("run.Close failed: %v", closeErr)
@@ -366,19 +369,29 @@ func TestCLIQueryAndHTTPReadSurfaceWithOpenFactStore(t *testing.T) {
 	}
 	shell := NewCLI(run, authScope, WithRequestCredential(token))
 
-	var preQueryOut, preQueryErr bytes.Buffer
-	if code := shell.Main(ctx, []string{"query", "-kind", string(query.ObjectTask)}, &preQueryOut, &preQueryErr); code != 0 {
-		t.Fatalf("CLI pre-invoke query exit = %d, stderr = %s", code, preQueryErr.String())
-	}
 	var preSnap query.Snapshot
-	if err := json.Unmarshal(preQueryOut.Bytes(), &preSnap); err != nil {
-		t.Fatalf("decode pre-invoke snapshot failed: %v", err)
-	}
-	if len(preSnap.Details) != 1 ||
-		preSnap.Details[0].Ref.TaskID != taskID ||
-		preSnap.Details[0].State.Task.Status != task.StatusInterrupted ||
-		preSnap.Details[0].State.Task.Consumed {
-		t.Fatalf("pre-invoke task Details = %+v, want unconsumed interrupted task %s", preSnap.Details, taskID)
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var preQueryOut, preQueryErr bytes.Buffer
+		if code := shell.Main(ctx, []string{"query", "-kind", string(query.ObjectTask)}, &preQueryOut, &preQueryErr); code != 0 {
+			t.Fatalf("CLI pre-invoke query exit = %d, stderr = %s", code, preQueryErr.String())
+		}
+		preSnap = query.Snapshot{}
+		if err := json.Unmarshal(preQueryOut.Bytes(), &preSnap); err != nil {
+			t.Fatalf("decode pre-invoke snapshot failed: %v", err)
+		}
+		if len(preSnap.Details) == 1 &&
+			preSnap.Details[0].Ref.TaskID == taskID &&
+			preSnap.Details[0].State.Task.Status == task.StatusInterrupted &&
+			preSnap.Details[0].State.Task.Consumed &&
+			len(run.SessionFacts(addr)) > 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("pre-invoke task Details = %+v (facts=%d), want cold-boot auto-wake consumed interrupted task %s",
+				preSnap.Details, len(run.SessionFacts(addr)), taskID)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 
 	var invokeOut, invokeErr bytes.Buffer
@@ -456,4 +469,129 @@ func TestCLIQueryAndHTTPReadSurfaceWithOpenFactStore(t *testing.T) {
 		t.Fatalf("GET /query Content-Type = %q, want application/json", ct)
 	}
 	assertSnapshot("GET /query", rec.Body.Bytes())
+}
+
+// TestCLIServeShutdownTimeoutStillClosesRun verifies a slow HTTP connection that exhausts server.Shutdown still forces server close and executes run.Close.
+func TestCLIServeShutdownTimeoutStillClosesRun(t *testing.T) {
+	prevGrace := serveShutdownGrace
+	serveShutdownGrace = 80 * time.Millisecond
+	t.Cleanup(func() { serveShutdownGrace = prevGrace })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	addr := event.Address{AgentID: "assistant", SessionID: "cli-serve-timeout-session"}
+	memStore := ledger.NewMemoryFactStore()
+	defer func() {
+		if err := memStore.Close(); err != nil {
+			t.Errorf("close memory store: %v", err)
+		}
+	}()
+
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	var inOnce, relOnce sync.Once
+	release := func() { relOnce.Do(func() { close(releaseHandler) }) }
+	t.Cleanup(release)
+
+	slowDiag := plugin.ModuleFunc{
+		ModuleName: "slow-diag",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			return plugin.Bundle{
+				Name: "slow-diag",
+				Diagnostics: func(context.Context) (any, error) {
+					inOnce.Do(func() { close(inHandler) })
+					<-releaseHandler
+					return "slow", nil
+				},
+			}, nil
+		},
+	}
+
+	decl := &config.Declaration{
+		Entry:   string(addr.AgentID),
+		Plugins: []config.PluginMount{{Name: "slow-diag"}},
+		Agents:  []config.AgentSpec{{ID: string(addr.AgentID), Model: "stub-echo"}},
+	}
+	run, err := assembly.Assemble(ctx, decl, map[event.AgentID]assembly.NativeAgent{
+		addr.AgentID: {Model: stubEchoModel{}},
+	}, assembly.WithFactStore(memStore), assembly.WithModules(slowDiag))
+	if err != nil {
+		t.Fatalf("assembly.Assemble failed: %v", err)
+	}
+
+	if _, err := run.Invoke(ctx, assembly.InvokeRequest{
+		InvocationID: "inv-serve-timeout",
+		Address:      addr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "hello before slow shutdown"}},
+	}); err != nil {
+		t.Fatalf("run.Invoke failed: %v", err)
+	}
+
+	const token = "serve-timeout-token"
+	shell := NewCLI(run, query.AuthorizationScope{
+		Agents:   []event.AgentID{addr.AgentID},
+		Sessions: []event.Address{addr},
+	}, WithRequestCredential(token))
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+
+	serveCtx, stopServe := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- shell.Serve(serveCtx, listener)
+	}()
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		req, reqErr := http.NewRequest(http.MethodGet, "http://"+listener.Addr().String()+"/diagnostics", nil)
+		if reqErr != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, doErr := (&http.Client{}).Do(req)
+		if doErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-inHandler:
+	case <-time.After(5 * time.Second):
+		stopServe()
+		release()
+		t.Fatal("timed out waiting for slow /diagnostics handler to start")
+	}
+
+	stopServe()
+
+	var serveErr error
+	select {
+	case serveErr = <-serveErrCh:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("CLI.Serve hung after server.Shutdown timeout")
+	}
+	release()
+	<-reqDone
+
+	if !errors.Is(serveErr, context.DeadlineExceeded) {
+		t.Fatalf("CLI.Serve error = %v, want joined context.DeadlineExceeded from server.Shutdown", serveErr)
+	}
+
+	snap, ok, err := memStore.LoadCheckpoint(context.Background(), durable.Session(addr))
+	if err != nil || !ok || len(snap.Payload) == 0 {
+		t.Fatalf("session checkpoint after timed-out HTTP shutdown = (ok=%v len=%d err=%v), want run.Close checkpoint flushed", ok, len(snap.Payload), err)
+	}
+	if _, err := run.Invoke(context.Background(), assembly.InvokeRequest{
+		InvocationID: "inv-after-serve-close",
+		Address:      addr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "must fail closed"}},
+	}); err == nil {
+		t.Fatal("run.Invoke succeeded after CLI.Serve returned, want closed run")
+	}
 }

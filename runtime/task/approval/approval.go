@@ -183,10 +183,9 @@ var (
 	_ plugin.StatefulConsumer = (*ApprovalManager)(nil)
 )
 
-// NewApprovalManager returns an approval manager. The dir parameter is kept in
-// the signature for the composition root's wiring; the book persists through
-// the attached FactStore rather than sidecar files.
-func NewApprovalManager(dir string, ttl time.Duration, opts ...ApprovalOption) *ApprovalManager {
+// NewApprovalManager returns an approval manager persisted through the attached
+// FactStore.
+func NewApprovalManager(ttl time.Duration, opts ...ApprovalOption) *ApprovalManager {
 	if ttl <= 0 {
 		ttl = 30 * time.Minute
 	}
@@ -197,7 +196,6 @@ func NewApprovalManager(dir string, ttl time.Duration, opts ...ApprovalOption) *
 		requests: map[string]*ApprovalRequest{},
 		byKey:    map[string]string{},
 	}
-	_ = dir
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -733,10 +731,11 @@ func (a *ApprovalManager) ResolveHold(ctx context.Context, addr event.Address, t
 }
 
 func truncateArgs(s string, max int) string {
-	if len(s) <= max {
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max] + "…"
+	return string(runes[:max]) + "…"
 }
 
 // Decide records the ruling of one approval request and persists it in the

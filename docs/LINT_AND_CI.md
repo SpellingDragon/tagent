@@ -15,7 +15,7 @@ bash scripts/lint.sh --only guards     # ADR-0006/0008 机械守卫及其负例�
 bash scripts/lint.sh --only contracts  # 架构依赖 DAG、实现覆盖与事件归属冻结面
 bash scripts/lint.sh --only ci         # GitHub Actions CI 工作流契约自测
 
-# 全仓三模块数据竞争测试（含根模块 13 个集成测试包、cli-host 与 wechat-bot）
+# 全仓三模块数据竞争测试（含根模块 12 个集成测试包、cli-host 与 wechat-bot）
 bash scripts/gates/race_check.sh
 bash scripts/gates/race_check.sh --module root|cli-host|wechat-bot
 
@@ -42,12 +42,12 @@ git config core.hooksPath scripts/hooks
 | `policy` | 事件体前缀解析扫描 | 生产 Go 源码 | 生产代码禁止对 `.Content`/`.Summary`/`Meta[` 使用 `HasPrefix`/`TrimPrefix`/`strings.Split` 做文本协议解析 |
 | `guards` | `check_feature_boundary.py` | `api/config/decode.go`、`golden/runtime/assembly_symbols.json` | ADR-0006 R1/R2/R3：`runtime/` 生产代码不得出现 `meditation`/`reflection` 特性分支 |
 | `guards` | `check_schema_allowlist.py` | `golden/runtime/schema_allowlist.json` | ADR-0006 R1 / ADR-0010：agent 配置只允许通用配置节（顶层 `compress_threshold` / `keep_recent_tasks` 收拢至 `compress` 插件 `with` 参数），特性专属节须经正式突破协议登记 |
-| `guards` | `check_assembly_symbols.py` | `golden/runtime/assembly_symbols.json` | ADR-0006 R2 / ADR-0010：`assembly/` 不得新增 `resolve<Feature>`/`validate<Feature>`/`<feature>Port` 或 `WithPortsResolver`/`WithWindowResolver` 等模块专属后门 |
+| `guards` | `check_assembly_symbols.py` | `golden/runtime/assembly_symbols.json` | ADR-0006 R2 / ADR-0010：`assembly/` 不得新增 `resolve<Feature>`/`validate<Feature>`/`With*Resolver`/`*Port`/`*Resolver` 及 `(With\|with\|Register\|Mount\|Bind\|Wire)(Meditation\|Governance\|Telemetry\|Compress\|RL)*` 等特性耦合构造符号与模块专属后门 |
 | `guards` | `check_durable_truth_registry.py` | `golden/runtime/durable_truth.json` | ADR-0006 R3 / ADR-0010：新增持久存储或持久键前缀必须登记在统一真相表中，守护 `Session(Source)` 单账本异步 `task` 与纯派生可丢弃快照，禁止私设旁路账本 |
 | `guards` | `check_plugin_mounting.py` | `golden/runtime/plugin_mounts.json`、`architecture.json` | ADR-0006 R5 / ADR-0010：模块集合只允许在 `assembly/modules.go` 登记，内置模块仅经公开 `ModuleEnv{Facts, Waker, ContextWindow}` 与 `plugins:` 声明平权挂载 |
-| `guards` | `check_dead_producers.py` | `golden/runtime/dead_producers.json` | 产品包中不存在无消费方的悬空生产函数（非导出函数严禁由 `*_test.go` 自证，跨包消费者须真实 import 目标包并按同包接收者消歧；仅外部接口回调允许显式豁免，过期豁免判红） |
+| `guards` | `check_dead_producers.py` | `golden/runtime/dead_producers.json` | 产品包中不存在无消费方的悬空生产函数（非导出函数严禁由 `*_test.go` 自证，跨包消费者须真实 import 目标包并按同包接收者消歧，`examples/contract` 契约示例不计入消费者资格；仅外部接口回调允许显式豁免，过期豁免判红） |
 | `guards` | `test_race_check.sh`、`test_verify_restart_prefix.py` | 内置正反样例 | 保证竞态门禁与重启前缀校验器自身不会把编译失败、空跑或截断误判为绿 |
-| `contracts` | `check_runtime_architecture.py` | `golden/runtime/architecture.json` | 校验包 DAG 无环、无通配符豁免、所有一方产品包（含 `resources/prompts`，已移除 `api/document`，ADR-0010 实施期同步收敛 `features/rl/sample` 等旧重型包）均已登记且无越界 import 或陈旧 allow 边 |
+| `contracts` | `check_runtime_architecture.py` | `golden/runtime/architecture.json` | 校验包 DAG 无环、无通配符豁免、所有一方产品包（含 `resources/prompts`，已移除 `api/document` 与 `features/rl/sample` 等旧重型包）均已登记且无越界 import 或陈旧 allow 边 |
 | `contracts` | `codetools event-ownership --check` | `golden/runtime/architecture.json`（`event_ownership`） | 基于 `go/types` 对象身份核验通知身份、邮箱时点与消费记账的直接调用归属面 |
 | `ci` | `test_ci_workflows.py` | `.github/workflows/ci.yml` | 防止旧工作流回流、必跑任务被加跳过条件、或 `ci-required` 聚合门失效 |
 
@@ -68,7 +68,7 @@ git config core.hooksPath scripts/hooks
 | Job | 触发 | 职责 |
 |---|---|---|
 | `lint` | 每次 Push / PR | 执行 `bash scripts/lint.sh`、`go run ./scripts/codetools tracked-hygiene` 及 `scripts/scenarios/test_convert_trajectories.py` |
-| `test-race` | 每次 Push / PR | 安装 `tmux`，运行 `bash scripts/gates/race_check.sh` 覆盖全部三个 Go 模块与 13 个集成测试包，并以 `GOMAXPROCS=1` 复跑 `tests/integration/execution` 与 `assembly` 调度地板见证 |
+| `test-race` | 每次 Push / PR | 安装 `tmux`，运行 `bash scripts/gates/race_check.sh` 覆盖全部三个 Go 模块与 12 个集成测试包，并以 `GOMAXPROCS=1` 复跑 `tests/integration/execution` 与 `assembly` 调度地板见证 |
 | `smoke-symptoms` | 每次 Push / PR | 安装 `tmux`，运行 `examples/wechat-bot` 下的 `-tags smoke` 用户体感症状锚（`^TestLocalSmokeSymptom`），显式拒绝任何 `--- SKIP` 或零匹配空绿 |
 | `soak` | 仅手动 `workflow_dispatch`（`run_soak=true`） | 运行 `tests/integration/host` 的 `TestSoakContinuity`（30 轮写→压→召回→重启长跑） |
 | `ci-required` | `if: always()`，依赖 `[lint, test-race, smoke-symptoms]` | 分支保护的唯一必需状态检查，校验全部三个上游必跑任务均为 `success` |

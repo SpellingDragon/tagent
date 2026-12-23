@@ -122,8 +122,8 @@ func TestHostStaticKernelBootInvokePersistAndClose(t *testing.T) {
 	if inputKey == "" {
 		t.Fatalf("session facts carry no external input fact: %+v", facts)
 	}
-	if got := host.Run().CommittedFacts(); got == 0 {
-		t.Fatalf("CommittedFacts = 0, want positive")
+	if got := len(host.Run().SessionFacts(addr)); got == 0 {
+		t.Fatalf("len(SessionFacts) = 0, want positive")
 	}
 	active := host.Run().ActiveSessions("user")
 	if len(active) != 1 || active[0] != addr {
@@ -308,7 +308,7 @@ func TestAssembleDirectlyDrivesTurnAndClosesCleanly(t *testing.T) {
 	if turn.Terminal != model.KindCompleted {
 		t.Fatalf("turn terminal = %v, want completed", turn.Terminal)
 	}
-	report, err := run.Close(ctx, agent.CloseRequest{Deadline: time.Now().Add(5 * time.Second)})
+	report, err := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
 	if err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
@@ -619,7 +619,7 @@ func TestOpenPortsGuardFactStoreAndHydrateAuthorizedMemoryIndex(t *testing.T) {
 		t.Fatalf("Assemble with custom ports failed: %v", err)
 	}
 	defer func() {
-		_, _ = run.Close(context.Background(), agent.CloseRequest{Deadline: time.Now().Add(5 * time.Second)})
+		_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
 	}()
 
 	if _, err := run.Invoke(ctx, assembly.InvokeRequest{

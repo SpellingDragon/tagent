@@ -11,8 +11,6 @@ const (
 	DefaultCompressThreshold = 0.75
 	// DefaultKeepRecentTasks is the default number of recent task turns an age fold keeps whole.
 	DefaultKeepRecentTasks = 2
-	// SettlementEntryType names delivery settlement entries excluded from fold volume accounting.
-	SettlementEntryType = "delivery.settlement"
 )
 
 // FoldWindow is the context window and fold policy one session chain registered under.

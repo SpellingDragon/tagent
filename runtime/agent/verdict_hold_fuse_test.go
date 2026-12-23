@@ -265,7 +265,7 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 
 	cp := mustNewCheckpointConsumer(t, tier.Store)
 	now := time.Now().UTC()
-	mgr := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	mgr := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
 	if err := cp.Register(mgr); err != nil {
 		t.Fatalf("Register approval manager: %v", err)
 	}
@@ -812,7 +812,7 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 	}
 
 	restoredCP := mustNewCheckpointConsumer(t, tier.Store)
-	restoredMgr := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	restoredMgr := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
 	if err := restoredCP.Register(restoredMgr); err != nil {
 		t.Fatalf("Register restored approval manager: %v", err)
 	}

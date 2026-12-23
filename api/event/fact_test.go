@@ -16,8 +16,6 @@ func TestFactCategoryContract(t *testing.T) {
 	facts := []event.Fact{
 		event.Event{Key: "evt-1", Type: event.TypeAgentOutput},
 		event.FileFactFor("agent-1", "prompts/system.md", "prompt", "v1", "file \"prompts/system.md\" kind=prompt version=v1\nhello"),
-		event.CompressRequestFor("memory.curation", "seq-1", "the card sequence exceeds the curation bound"),
-		event.CompressProductFor("cmp-1", "assembly.age-fold", "-hist-1", []event.EventID{"evt-a"}, "history summary"),
 		event.FinalRoundRequestFor("session-a#7", "budget", 3, time.Minute),
 	}
 
@@ -43,15 +41,9 @@ func TestFactCategoryContract(t *testing.T) {
 // - every family answers the type word the vocabulary registers
 func TestFactCategorySeals(t *testing.T) {
 	stamp := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
-	judged := event.CompressRequestFor("memory.curation", "seq-1", "the card sequence exceeds the curation bound")
-	restamped := judged
-	restamped.At = stamp
 	fileBase := event.FileFactFor("agent-1", "prompts/system.md", "prompt", "v1", "file \"prompts/system.md\" kind=prompt version=v1\nhello")
 	fileRestated := fileBase
 	fileRestated.Description = "another description under the same identity"
-	product := event.CompressProductFor("cmp-1", "assembly.age-fold", "-hist-1", []event.EventID{"evt-a"}, "history summary")
-	productRestated := product
-	productRestated.Text = "another product text under the same identity"
 	finalRound := event.FinalRoundRequestFor("session-a#7", "budget", 3, time.Minute)
 	finalRoundRestated := finalRound
 	finalRoundRestated.Rounds = 9
@@ -75,20 +67,6 @@ func TestFactCategorySeals(t *testing.T) {
 			restated:     fileRestated,
 			reidentified: event.FileFactFor("agent-1", "prompts/other.md", "prompt", "v1", "file \"prompts/other.md\" kind=prompt version=v1\nhello"),
 			kind:         event.TypeFileFact,
-		},
-		{
-			family:       "compress request",
-			fact:         judged,
-			restated:     restamped,
-			reidentified: event.CompressRequestFor("memory.curation", "seq-2", "the card sequence exceeds the curation bound"),
-			kind:         "compress.request",
-		},
-		{
-			family:       "compress product",
-			fact:         product,
-			restated:     productRestated,
-			reidentified: event.CompressProductFor("cmp-1", "assembly.age-fold", "-hist-2", []event.EventID{"evt-a"}, "history summary"),
-			kind:         "compress.product",
 		},
 		{
 			family:       "final round request",

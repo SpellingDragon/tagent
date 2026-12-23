@@ -324,15 +324,6 @@ func TestDiscoverGatewayReadsTheLiveRegistry(t *testing.T) {
 	if entry.InputSchema == nil || entry.InputSchema.Type != "object" {
 		t.Fatalf("entry carries %+v, want the tool input schema", entry.InputSchema)
 	}
-
-	gateways := NewGateways(registry, nil)
-	declarations := gateways.ReloadDeclarations(ctx)
-	if len(declarations) != 2 || declarations[0].Name != ToolNameMCPCall || declarations[1].Name != ToolNameMCPDiscover {
-		t.Fatalf("reload order = %v, want call then discover", declarationNames(declarations))
-	}
-	if gateways.ReloadDeclarations(ctx)[0] != declarations[0] {
-		t.Fatalf("reload answered a different call declaration")
-	}
 }
 
 func decodeCallResult(t *testing.T, answer any, err error) callResult {
@@ -362,14 +353,6 @@ func decodeDiscoverText(t *testing.T, answer any) discoverResult {
 		t.Fatalf("discovery result %q does not decode: %v", text, err)
 	}
 	return decoded
-}
-
-func declarationNames(declarations []*trpctool.Declaration) []string {
-	names := make([]string, 0, len(declarations))
-	for _, declaration := range declarations {
-		names = append(names, declaration.Name)
-	}
-	return names
 }
 
 func strconvQuote(value string) string {

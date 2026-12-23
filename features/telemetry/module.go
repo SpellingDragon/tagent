@@ -28,7 +28,6 @@ type DiagnosticsSnapshot struct {
 	Observer      bool
 	SinkWired     bool
 	OTELEnabled   bool
-	Endpoint      string
 	Observed      int64
 	ModelObserved int64
 	Errors        int64

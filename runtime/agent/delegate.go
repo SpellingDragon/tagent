@@ -93,38 +93,19 @@ type CloseRequest struct {
 	// quiesces until that instant and reports what is still on the chain after
 	// it.
 	Timeout time.Time
-	// Deadline is the spelling Timeout carried before it was renamed. A request
-	// names the budget through either spelling and never through both at once.
-	Deadline time.Time
 }
 
-// ErrCloseTimeoutMissing reports a close that names no timeout, and
-// ErrCloseTimeoutConflict one that names two that disagree: an unbounded close
-// is refused by name instead of waiting forever, and two instants are refused
-// instead of one being preferred silently.
-var (
-	// ErrCloseTimeoutMissing reports a close request that names no timeout.
-	ErrCloseTimeoutMissing = errors.New("agent: the close names no timeout")
-	// ErrCloseTimeoutConflict reports a close request that names two timeouts
-	// that disagree.
-	ErrCloseTimeoutConflict = errors.New("agent: the close names two timeouts that disagree")
-)
+// ErrCloseTimeoutMissing reports a close that names no timeout: an unbounded
+// close is refused by name instead of waiting forever.
+var ErrCloseTimeoutMissing = errors.New("agent: the close names no timeout")
 
-// Resolve reports the instant the timeout of this close fires: the one instant
-// the request names, and a named refusal when it names none or two that
-// disagree. Every face that runs a close reads its budget here, so the two
-// spellings stay one budget.
+// Resolve reports the instant the timeout of this close fires, or
+// ErrCloseTimeoutMissing when the request names none.
 func (req CloseRequest) Resolve() (time.Time, error) {
-	switch {
-	case !req.Timeout.IsZero() && !req.Deadline.IsZero() && !req.Timeout.Equal(req.Deadline):
-		return time.Time{}, ErrCloseTimeoutConflict
-	case !req.Timeout.IsZero():
-		return req.Timeout, nil
-	case !req.Deadline.IsZero():
-		return req.Deadline, nil
-	default:
+	if req.Timeout.IsZero() {
 		return time.Time{}, ErrCloseTimeoutMissing
 	}
+	return req.Timeout, nil
 }
 
 // CloseOutcome is the state one close ended in: at rest, out of budget with

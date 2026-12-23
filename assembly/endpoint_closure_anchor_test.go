@@ -266,7 +266,7 @@ agents:
 	if err := os.WriteFile(cfgPath, []byte(doc), 0o644); err != nil {
 		t.Fatalf("write tagent.yaml: %v", err)
 	}
-	approvals := approval.NewApprovalManager("", time.Hour)
+	approvals := approval.NewApprovalManager(time.Hour)
 	return cfgPath, approvals, &anchorSender{}
 }
 
@@ -454,8 +454,8 @@ agents:
 		snap, ok, loadErr := tier.Store.LoadCheckpoint(ctx, scope)
 		return loadErr == nil && ok && len(snap.Payload) > 0
 	}
-	if !hasCheckpoint(durable.Framework()) {
-		t.Errorf("shutdown checkpoint missing for durable.Framework()")
+	if hasCheckpoint(durable.Framework()) {
+		t.Errorf("unexpected shutdown checkpoint for unmodified durable.Framework()")
 	}
 	if !hasCheckpoint(durable.Session(addr)) {
 		t.Errorf("shutdown checkpoint missing for touched session %s", durable.Session(addr))
@@ -1086,31 +1086,43 @@ func TestColdRestartSettlesInterruptedTaskAndReportsRecovery(t *testing.T) {
 	if !foundRecovered {
 		t.Errorf("Lifecycle.Recovered = %+v, want %s StatusInterrupted Recovered=true", diag.Lifecycle.Recovered, taskID)
 	}
-	foundPending := false
-	for _, entry := range run.taskRegistry.PendingReflow(sourceAddr) {
-		if entry.TaskID == taskID && entry.Status == task.StatusInterrupted {
-			foundPending = true
-			break
-		}
-	}
-	if !foundPending {
-		t.Errorf("PendingReflow(%v) = %+v, want %s StatusInterrupted", sourceAddr, run.taskRegistry.PendingReflow(sourceAddr), taskID)
-	}
-
-	records, err := run.store.Scan(ctx, durable.ScanQuery{Scope: scope, Types: []string{task.TaskRecordFactType}})
-	if err != nil {
-		t.Fatalf("Scan task facts failed: %v", err)
-	}
+	deadline := time.Now().Add(5 * time.Second)
 	foundSettledFact := false
-	for _, rec := range records {
-		fact, decodeErr := task.DecodeTaskFact(rec.Body)
-		if decodeErr == nil && fact.Transition == task.TransitionSettled && fact.TaskID == taskID && fact.Status == task.StatusInterrupted {
-			foundSettledFact = true
+	foundConsumedFact := false
+	for time.Now().Before(deadline) {
+		records, scanErr := run.store.Scan(ctx, durable.ScanQuery{Scope: scope, Types: []string{task.TaskRecordFactType}})
+		if scanErr != nil {
+			t.Fatalf("Scan task facts failed: %v", scanErr)
+		}
+		foundSettledFact = false
+		foundConsumedFact = false
+		for _, rec := range records {
+			fact, decodeErr := task.DecodeTaskFact(rec.Body)
+			if decodeErr != nil || fact.TaskID != taskID {
+				continue
+			}
+			if fact.Transition == task.TransitionSettled && fact.Status == task.StatusInterrupted {
+				foundSettledFact = true
+			}
+			if fact.Transition == task.TransitionConsumed {
+				foundConsumedFact = true
+			}
+		}
+		if foundSettledFact && foundConsumedFact {
 			break
 		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if !foundSettledFact {
 		t.Errorf("durable task records missing TaskSettled(StatusInterrupted) for %s", taskID)
+	}
+	if !foundConsumedFact {
+		t.Errorf("cold boot auto-wake did not consume interrupted task %s into durable TaskConsumed", taskID)
+	}
+	for _, entry := range run.taskRegistry.PendingReflow(sourceAddr) {
+		if entry.TaskID == taskID {
+			t.Errorf("PendingReflow(%v) still carries consumed task %s: %+v", sourceAddr, taskID, entry)
+		}
 	}
 }
 

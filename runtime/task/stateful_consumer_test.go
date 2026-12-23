@@ -3,6 +3,7 @@ package task_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -127,7 +128,9 @@ func TestMemoryRegistryStatefulConsumerLifecycleAndEmptySnapshot(t *testing.T) {
 // TestMemoryRegistryCrossSessionRestoreIsolation verifies that tasks belong strictly to Session(Source).
 // - Restore and empty Restore on session A never erase in-flight or pending-reflow tasks of session B even when A targets B
 // - Apply under scope A ignores admitted facts whose Source is B
-// - zero-scope Restore replaces all sessions
+// - zero-scope Snapshot returns "{}" without aggregating any session bucket
+// - zero-scope empty Restore leaves all sessions untouched, while non-empty zero-scope Restore fails with ErrIllegalTransition
+// - partial scopes on Snapshot and Restore fail with ErrSpecMissing without mutating state
 func TestMemoryRegistryCrossSessionRestoreIsolation(t *testing.T) {
 	ctx := context.Background()
 	reg := task.NewMemoryRegistry()
@@ -174,9 +177,31 @@ func TestMemoryRegistryCrossSessionRestoreIsolation(t *testing.T) {
 		t.Fatalf("Apply under scope A admitted a task owned by scope B")
 	}
 
+	zeroSnap, err := reg.Snapshot(ctx, event.Address{})
+	if err != nil {
+		t.Fatalf("Snapshot(zero): %v", err)
+	}
+	if string(zeroSnap) != "{}" {
+		t.Fatalf("Snapshot(zero) = %q, want \"{}\"", zeroSnap)
+	}
+
+	partialScopes := []event.Address{
+		{AgentID: "agent-a"},
+		{SessionID: "session-a"},
+	}
+	for _, partial := range partialScopes {
+		if _, err := reg.Snapshot(ctx, partial); !errors.Is(err, task.ErrSpecMissing) {
+			t.Fatalf("Snapshot(%+v) error = %v, want ErrSpecMissing", partial, err)
+		}
+	}
+
 	snapA, err := reg.Snapshot(ctx, addrA)
 	if err != nil {
 		t.Fatalf("Snapshot(addrA): %v", err)
+	}
+	snapB, err := reg.Snapshot(ctx, addrB)
+	if err != nil {
+		t.Fatalf("Snapshot(addrB): %v", err)
 	}
 	if err := reg.Restore(ctx, addrA, snapA); err != nil {
 		t.Fatalf("Restore(addrA, snapA): %v", err)
@@ -198,8 +223,30 @@ func TestMemoryRegistryCrossSessionRestoreIsolation(t *testing.T) {
 	if err := reg.Restore(ctx, event.Address{}, []byte(`{}`)); err != nil {
 		t.Fatalf("Restore(zero, empty): %v", err)
 	}
-	if len(reg.AllTasks()) != 0 {
-		t.Fatalf("zero-scope empty Restore kept tasks: %+v", reg.AllTasks())
+	if len(reg.SessionTasks(addrA)) != 0 {
+		t.Fatalf("zero-scope empty Restore unexpectedly populated session A: %+v", reg.SessionTasks(addrA))
+	}
+	if len(reg.UnsettledTasks(addrB)) != 1 || len(reg.PendingReflow(addrB)) != 1 {
+		t.Fatalf("zero-scope empty Restore disturbed session B tasks: unsettled=%+v pending=%+v", reg.UnsettledTasks(addrB), reg.PendingReflow(addrB))
+	}
+
+	for _, nonEmpty := range [][]byte{snapA, snapB} {
+		if err := reg.Restore(ctx, event.Address{}, nonEmpty); !errors.Is(err, task.ErrIllegalTransition) {
+			t.Fatalf("Restore(zero, nonEmpty) error = %v, want ErrIllegalTransition", err)
+		}
+	}
+	for _, partial := range partialScopes {
+		for _, payload := range [][]byte{[]byte(`{}`), snapA} {
+			if err := reg.Restore(ctx, partial, payload); !errors.Is(err, task.ErrSpecMissing) {
+				t.Fatalf("Restore(%+v) error = %v, want ErrSpecMissing", partial, err)
+			}
+		}
+	}
+	if len(reg.SessionTasks(addrA)) != 0 {
+		t.Fatalf("rejected Restore polluted session A: %+v", reg.SessionTasks(addrA))
+	}
+	if len(reg.UnsettledTasks(addrB)) != 1 || len(reg.PendingReflow(addrB)) != 1 {
+		t.Fatalf("rejected Restore disturbed session B tasks: unsettled=%+v pending=%+v", reg.UnsettledTasks(addrB), reg.PendingReflow(addrB))
 	}
 }
 

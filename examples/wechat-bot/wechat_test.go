@@ -734,38 +734,19 @@ func TestHostSenderIsTheOnlyOutboundPath(t *testing.T) {
 	}
 }
 
-// sharedDigestPrefixArgs answers two argument bodies that differ but whose digests
-// share the prefix a ruling may name, beside that prefix: the one shape a prefix
-// ambiguity is a real ambiguity, since two registrations of one body read the
-// standing request back and are reported once.
-func sharedDigestPrefixArgs(t *testing.T, width int) (first, second []byte, prefix string) {
-	t.Helper()
-	seen := make(map[string][]byte, 512)
-	for at := 0; at < 4096; at++ {
-		args := []byte(fmt.Sprintf(`{"cmd":"rm","round":%d}`, at))
-		digest := approval.ArgsDigest(args)
-		if held, ok := seen[digest[:width]]; ok {
-			return held, args, digest[:width]
-		}
-		seen[digest[:width]] = args
-	}
-	t.Fatalf("no two argument bodies share a %d-character digest prefix", width)
-	return nil, nil, ""
-}
-
-// TestApprovalGateway covers the approval book rulings, prefix matching and CLI entry.
+// TestApprovalGateway covers the approval book rulings, unique request ID prefix matching and whitelist refusal.
 func TestApprovalGateway(t *testing.T) {
 	ctx := context.Background()
 	gateway := newApprovalGateway([]string{"boss"})
-	manager := approval.NewApprovalManager("", 0)
+	manager := approval.NewApprovalManager(0)
 	gateway.BindManager(manager)
 	held, err := manager.Request(ctx, "req-unique", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held critical call")
 	if err != nil {
 		t.Fatalf("register the held call: %v", err)
 	}
-	twinHeld, twinArgs, twinPrefix := sharedDigestPrefixArgs(t, minApprovalPrefix)
-	for at, args := range [][]byte{twinHeld, twinArgs} {
+	for at, cmd := range []string{"rm -rf a", "rm -rf b"} {
 		id := fmt.Sprintf("req-twin-%d", at+1)
+		args := []byte(fmt.Sprintf(`{"cmd":%q}`, cmd))
 		if _, err := manager.Request(ctx, id, "exec", args, "critical", "critical", "held critical call"); err != nil {
 			t.Fatalf("register %s: %v", id, err)
 		}
@@ -773,26 +754,26 @@ func TestApprovalGateway(t *testing.T) {
 	if alias, err := manager.Request(ctx, "req-unique-again", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held critical call"); err != nil || alias.ID != held.ID {
 		t.Fatalf("repeat registration = (%+v, %v), want the standing request %s", alias, err, held.ID)
 	}
-	if handled, _, err := gateway.Resolve("stranger", "approve "+held.ArgsDigest[:6]); !handled || !errors.Is(err, ErrApprovalNotApprover) {
+	if handled, _, err := gateway.Resolve("stranger", "approve "+held.ID); !handled || !errors.Is(err, ErrApprovalNotApprover) {
 		t.Fatalf("a ruling outside the whitelist = (%v, %v), want ErrApprovalNotApprover", handled, err)
 	}
 	if handled, _, err := gateway.Resolve("boss", "你好"); handled || err != nil {
 		t.Fatalf("a plain chat message = (%v, %v), want it to continue as a chat turn", handled, err)
 	}
 	if handled, _, err := gateway.Resolve("boss", "approve zzzz"); !handled || !errors.Is(err, approval.ErrApprovalNotFound) {
-		t.Fatalf("an unknown digest = (%v, %v), want ErrApprovalNotFound", handled, err)
+		t.Fatalf("an unknown request ID = (%v, %v), want ErrApprovalNotFound", handled, err)
 	}
-	if handled, _, err := gateway.Resolve("boss", "approve "+twinPrefix); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
-		t.Fatalf("an ambiguous digest = (%v, %v), want ErrApprovalAmbiguous", handled, err)
+	if handled, _, err := gateway.Resolve("boss", "approve req-twin"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
+		t.Fatalf("an ambiguous request ID prefix = (%v, %v), want ErrApprovalAmbiguous", handled, err)
 	}
 	if got := len(manager.Pending()); got != 3 {
 		t.Fatalf("pending after refusals = %d, want the three standing questions untouched", got)
 	}
-	handled, reply, err := gateway.Resolve("boss", "approve "+held.ArgsDigest[:8])
+	handled, reply, err := gateway.Resolve("boss", "approve "+held.ID[:8])
 	if !handled || err != nil || !strings.Contains(reply, "approved") || !strings.Contains(reply, "req-unique") {
 		t.Fatalf("the unique ruling = (%v, %q, %v)", handled, reply, err)
 	}
-	if handled, _, err := gateway.Resolve("boss", "approve "+held.ArgsDigest[:8]); !handled || !errors.Is(err, approval.ErrApprovalNotFound) {
+	if handled, _, err := gateway.Resolve("boss", "approve "+held.ID); !handled || !errors.Is(err, approval.ErrApprovalNotFound) {
 		t.Fatalf("a repeated ruling = (%v, %v), want it refused as decided", handled, err)
 	}
 	if status, prefix, ok := parseApprovalReply("批准 abcd"); !ok || status != approval.ApprovalApproved || prefix != "abcd" {
@@ -809,7 +790,7 @@ func TestApprovalGateway(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register for whitelist refusal check: %v", err)
 	}
-	if handled, _, err := gateway.Resolve("cli", "approve "+shortDigest(req.ArgsDigest)); !handled || !errors.Is(err, ErrApprovalNotApprover) {
+	if handled, _, err := gateway.Resolve("cli", "approve "+req.ID); !handled || !errors.Is(err, ErrApprovalNotApprover) {
 		t.Fatalf("non-whitelisted cli identity = (%v, %v), want ErrApprovalNotApprover", handled, err)
 	}
 	if still := manager.Lookup("exec", approval.ArgsDigest(cliArgs)); still == nil || still.Status != approval.ApprovalPending {
@@ -1121,24 +1102,48 @@ func TestNoticeSymptomSceneRealOrDegraded(t *testing.T) {
 	t.Run("real_tail_restricted", func(t *testing.T) {
 		dir := t.TempDir()
 		writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\ngen: 2\n")
-		store := memory.NewMemoryEventQuery()
-		partition := memory.PartitionIDFromName("tagent")
 		now := time.Now().UnixMilli()
-		for i := 0; i < walTailEventLimit+3; i++ {
-			record := memory.EventRecord{
-				Key:         event.EventID(fmt.Sprintf("scene-%02d", i)),
-				PartitionID: partition,
-				Type:        "agent_output",
-				Summary:     fmt.Sprintf("the work of %02d", i),
-				Timestamp:   now + int64(i),
-			}
-			if err := store.Store(context.Background(), record); err != nil {
-				t.Fatalf("store the event %d: %v", i, err)
-			}
+		type agentEvent struct {
+			agentID string
+			ref     memory.EventReference
 		}
+		records := make([]agentEvent, 0, walTailEventLimit+4)
+		for i := 0; i < walTailEventLimit+3; i++ {
+			records = append(records, agentEvent{
+				agentID: "tagent",
+				ref: memory.EventReference{
+					Key:       event.EventID(fmt.Sprintf("scene-%02d", i)),
+					Type:      "agent_output",
+					Summary:   fmt.Sprintf("the work of %02d", i),
+					Timestamp: now + int64(i),
+				},
+			})
+		}
+		records = append(records, agentEvent{
+			agentID: "other-agent",
+			ref: memory.EventReference{
+				Key:       event.EventID("other-99"),
+				Type:      "agent_output",
+				Summary:   "other agent isolated event",
+				Timestamp: now + int64(walTailEventLimit+100),
+			},
+		})
+		byAgent := sceneFace{readAgent: func(_ context.Context, agentName string, limit int) ([]memory.EventReference, error) {
+			refs := make([]memory.EventReference, 0, walTailEventLimit)
+			for i := len(records) - 1; i >= 0; i-- {
+				if records[i].agentID != agentName {
+					continue
+				}
+				refs = append(refs, records[i].ref)
+				if limit > 0 && len(refs) >= limit {
+					break
+				}
+			}
+			return refs, nil
+		}}
 
 		inbox := memoryInbox(t)
-		injectRestartNotice(inbox, noticeOps{address: ops}, sceneFace{read: store.QueryEvents}, "tagent", dir, 0)
+		injectRestartNotice(inbox, noticeOps{address: ops}, byAgent, "tagent", dir, 0)
 		msgs, _ := inbox.take(ops)
 		if len(msgs) != 1 {
 			t.Fatalf("the ops session reads %d notices, want the one reincarnation notice", len(msgs))
@@ -1153,6 +1158,9 @@ func TestNoticeSymptomSceneRealOrDegraded(t *testing.T) {
 		newest := fmt.Sprintf("the work of %02d", walTailEventLimit+2)
 		if !strings.Contains(block, newest) {
 			t.Fatalf("the scene block = %q, missing the newest event %q", block, newest)
+		}
+		if strings.Contains(block, "other agent isolated event") {
+			t.Fatalf("the scene block leaked another agent's event: %q", block)
 		}
 	})
 
@@ -1184,7 +1192,7 @@ func TestRegisteredHandlersDriveTheChannel(t *testing.T) {
 	rig := newRoutingRig(t)
 	channel := newFakeChannel()
 	gateway := newApprovalGateway([]string{"boss"})
-	gateway.BindManager(approval.NewApprovalManager("", 0))
+	gateway.BindManager(approval.NewApprovalManager(0))
 	cfg := WechatAppConfig{WorkspaceDir: t.TempDir()}
 	typing := bindChannel(rig.host, channel, cfg)
 	registerHandlers(rig.host, channel, gateway, cfg, typing)
@@ -1227,7 +1235,7 @@ func TestRegisteredHandlersDriveTheChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register a held call: %v", err)
 	}
-	if err := channel.emit(context.Background(), textMessage("boss", "approve "+shortDigest(held.ArgsDigest))); err != nil {
+	if err := channel.emit(context.Background(), textMessage("boss", "approve "+held.ID)); err != nil {
 		t.Fatalf("approval delivery: %v", err)
 	}
 	if !channel.has("text", "boss", "审批已记录") {

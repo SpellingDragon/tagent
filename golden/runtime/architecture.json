@@ -54,13 +54,13 @@
       "pattern": "assembly",
       "role": "composition",
       "required": true,
-      "reason": "公共入口是包 assembly，住在目录 assembly/（组合根：宿主装配与会话运行面），目录名即包名；module 根只留 README、go.mod 与子目录，不再承载 Go 源，也不建与模块同名的第二层门面（D16）。根 allow 列表是登记表：列全每个已登记包供未登记包检出，不是依赖边；宿主壳 cli 位于组合根之上，其指向 assembly 的回边不算环（真环仍在其余包之间检出，判据见 scripts/gates/check_runtime_architecture.py 的 find_cycle）。"
+      "reason": "公共入口是包 assembly，住在目录 assembly/（组合根：宿主装配与会话运行面），目录名即包名；module 根只留 README、go.mod 与子目录，不承载 Go 源，也不建与模块同名的第二层门面。根 allow 列表是登记表：列全每个已登记包供未登记包检出，不是依赖边；宿主壳 cli 位于组合根之上，其指向 assembly 的回边不算环（真环仍在其余包之间检出，判据见 scripts/gates/check_runtime_architecture.py 的 find_cycle）。"
     },
     {
       "pattern": "cli",
       "role": "host-shell",
       "required": true,
-      "reason": "宿主壳：命令面（invoke/query/start）与宿主转换面（HostBridge/DeliveryReceipt/ApprovalDecision）从组合根拆出成独立包，位于组合根之上（cli→.），运行时不反向依赖它；宿主不嵌壳时整包丢弃（package-zero-debt 第五弹根包整合）。"
+      "reason": "宿主壳：命令行入口与 HTTP/命令面（invoke/query/start）位于组合根之上，只调用 assembly 的公共运行面与只读查询，运行时不反向依赖它；宿主不嵌壳时整包可独立省略。"
     },
     {
       "pattern": "api/event",
@@ -90,7 +90,7 @@
       "pattern": "runtime/state",
       "role": "state-owner",
       "required": true,
-      "reason": "agent/session、mailbox、执行绑定、消费记录与发布代的持有者。"
+      "reason": "静态不可变 Agent 绑定表、执行槽位占有 Occupancy、技能加载与只读授权资源的持有者。"
     },
     {
       "pattern": "runtime/agent",
@@ -157,7 +157,7 @@
       "pattern": "features/rl",
       "role": "training-data",
       "required": true,
-      "reason": "训练轨迹采集模块（统一 Module/Flow 观察器与单流 JSONL 写入器 FileSink）；不依赖组合根、热更机制或旧观察旁路。"
+      "reason": "训练轨迹采集模块（统一 Module/Flow 观察器与单流 JSONL 写入器 FileSink）；不依赖组合根、热更机制或独立观察旁路。"
     },
     {
       "pattern": "runtime/query",
@@ -205,7 +205,7 @@
       "pattern": "features/evolution/meditation",
       "role": "self-improve",
       "required": true,
-      "reason": "冥想＝自进化引擎的凝缩机制：卡片词汇、绑定判定策略与消费接线（package-restructure 01.1）。消费 memory 的保留/压缩请求事实与 replay 的 folding 载荷；反思回路与旁路冥想的观察、摘要与水位同住此包（package-zero-debt Z1）。状态机以真实 external_input 携带激活因果（规则/窗/来源）、自管产出不充电、状态经 AnchorStore 扩展持久，反思注入宿主专属 reflection 会话（boundary-closure 09）。"
+      "reason": "冥想模块＝自进化引擎的反思与凝缩机制：涵盖观察、摘要、水位、判定与状态机，通过 api/event、api/model、api/plugin 与 resources/prompts 运行，并将反思注入宿主专属 reflection 会话，不依赖根 memory 或执行器。"
     },
     {
       "pattern": "internal/bench",
@@ -236,7 +236,7 @@
       "pattern": "tool/subagent",
       "role": "adapter",
       "required": true,
-      "reason": "call_subagent 装配面：agents 文件/显式参数装配经 trpc 构建器落地，执行走既有 agent.Delegate task 化；不重造 provider/stream。"
+      "reason": "call_subagent 装配面：按显式参数装配并经 trpc 构建器落地，执行走既有 agent.Delegate 任务化，不重造 provider/stream。"
     },
     {
       "pattern": "tool/recall",
@@ -272,19 +272,19 @@
       "pattern": "runtime/compress",
       "role": "compression-engine",
       "required": true,
-      "reason": "年龄折叠判定、语义频段摘要提炼、未结压缩义务执行与压缩检查点切片编解码（storage-purity-and-runtime-decomposition 05.501）：消费 replay 折叠计划与 ledger 压缩事实，不反向依赖组合根。"
+      "reason": "年龄折叠判定、语义频段摘要提炼与未结压缩义务执行引擎：消费 memory 与 memory/replay 折叠计划，经插件 with 参数配置阈值与保留窗口，不反向依赖组合根或 api/config。"
     },
     {
       "pattern": "runtime/delivery",
       "role": "delivery-engine",
       "required": true,
-      "reason": "交付义务账本、审批挂起、指数退避重试、结算事实持久化与交付检查点切片编解码（storage-purity-and-runtime-decomposition 05.502）：消费事件与插件裁决词汇、ledger 存储事实与 state 会话材料，不反向依赖组合根。"
+      "reason": "交付义务账本、审批挂起、指数退避重试、结算事实持久化与交付检查点切片编解码：只依赖 api/durable、api/event 与 api/plugin 契约，不反向依赖组合根或耦合具体存储实现。"
     },
     {
       "pattern": "runtime/checkpoint",
       "role": "checkpoint-coordinator",
       "required": true,
-      "reason": "静点围栏、切点发现与编解码、未答尾链扫描与投影/输入/任务/治理切片协调（storage-purity-and-runtime-decomposition 05.503）：消费事件、replay 投影、ledger 存储与 state/task/governance 恢复接缝，不反向依赖组合根。"
+      "reason": "静点围栏、受围栏提交、可丢弃加速检查点与状态消费者恢复协调：只依赖 api/durable、api/event 与 api/plugin 契约，不反向依赖组合根或耦合具体存储实现。"
     },
     {
       "pattern": "resources/prompts",
@@ -338,12 +338,11 @@
         "resources/prompts"
       ],
       "forbidden": [],
-      "reason": "组合根是唯一装配与发布点，必须显式列出全部自有包（禁止用通配；event 亦显式，以便有新增时强制复核；api/durable/durabletest 随 ADR-0010 显式登记，已删包 features/rl/sample 已移除）。"
+      "reason": "组合根是唯一装配与发布点，必须显式列出全部自有包（禁止用通配；event 与 api/durable/durabletest 亦显式登记，以便新增包时强制复核）。"
     },
     {
       "from": "runtime/compress",
       "allow": [
-        "api/durable",
         "api/event",
         "api/plugin",
         "memory",
@@ -353,7 +352,7 @@
         "assembly",
         "cli"
       ],
-      "reason": "压缩与折叠执行引擎：通过 compress 插件 with 参数消费阈值与保留窗口，依赖耐久/事件/插件契约与 memory/replay 折叠计划，绝不反向依赖组合根、宿主壳或 api/config。"
+      "reason": "压缩与折叠执行引擎：通过 compress 插件 with 参数消费阈值与保留窗口，依赖 api/event、api/plugin、memory 与 memory/replay 折叠计划，绝不反向依赖组合根、宿主壳或 api/config。"
     },
     {
       "from": "runtime/delivery",
@@ -388,8 +387,7 @@
         "api/model",
         "assembly",
         "runtime/agent",
-        "runtime/query",
-        "runtime/task"
+        "runtime/query"
       ],
       "forbidden": [
         "runtime/state",
@@ -397,7 +395,7 @@
         "api/plugin",
         "memory"
       ],
-      "reason": "宿主壳只驱动组合根的公共面并读词汇与只读投影：组合根（唯一装配入口与 Run 的公开方法）、event/model 词汇、runtime/query 只读投影、rl 反馈面、agent/task 的公开请求类型；不持有状态、不装配、不反向改写运行时（package-zero-debt 第五弹）。"
+      "reason": "宿主壳只驱动组合根的公共面并读词汇与只读投影：组合根（唯一装配入口与 Run 的公开方法）、api/event 与 api/model 词汇、runtime/query 只读投影及 runtime/agent 公开请求类型；不持有状态、不装配、不反向改写运行时。"
     },
     {
       "from": "api/event",
@@ -506,7 +504,7 @@
         "runtime/agent",
         "features/rl"
       ],
-      "reason": "静态不可变绑定表、执行槽位占有 Occupancy、技能加载与只读授权边界的持有者；ADR-0010 后不再直接持有耐久任务账本或引用 api/durable、memory/ledger、runtime/task。"
+      "reason": "静态不可变绑定表、执行槽位占有 Occupancy、技能加载与只读授权资源的持有者；不持有耐久任务账本，不引用 api/durable、memory/ledger 或 runtime/task。"
     },
     {
       "from": "runtime/agent",
@@ -516,6 +514,7 @@
         "api/model",
         "api/plugin",
         "api/view",
+        "resources/prompts",
         "runtime/state",
         "runtime/task",
         "runtime/task/approval"
@@ -523,7 +522,7 @@
       "forbidden": [
         "features/rl"
       ],
-      "reason": "执行器借 state 绑定并处理任务义务；plan 明确允许在确有必要时直接 import task 以避免影子接口；提交后呈现的交付面 PresentationSink 以 view 词汇传读（fact-loop-convergence 03.2）；裁决实现由 governance 域承担，执行器只调其窄口（package-zero-debt 终审反转）。 提交面以 durable 的 Scope 声明落点范围（recovery-coverage-and-archive-costs：FactCommitScoped），故引 durable。"
+      "reason": "执行器借 runtime/state 绑定并直接引用 runtime/task 与 runtime/task/approval 处理任务及审批义务；以 api/view 承载提交后呈现词汇，以 api/durable 的 Scope 表达提交范围，以 resources/prompts 读取内建 final_round 提示模板；裁决实现由 governance 域经插件窄口注入。"
     },
     {
       "from": "runtime/task",
@@ -552,7 +551,7 @@
         "api/plugin",
         "features/rl"
       ],
-      "reason": "持久事实只发事件；不得反向依赖上层的智能与治理。根 memory 只声明自己的读出面（事件体、查询、迁移、压缩请求日志），其声明中出现的原文引用与引用面直接引 memory/ledger 的词汇，根不再复制子包声明的兼容别名面（package-restructure D3）。"
+      "reason": "持久事实只发事件，不反向依赖上层智能与治理。根 memory 声明事件体、查询与分区读出面，并直接引用 memory/ledger 的原文引用词汇，不复制子包别名。"
     },
     {
       "from": "memory/embedder",
@@ -683,7 +682,7 @@
         "features/telemetry",
         "assembly"
       ],
-      "reason": "审批是任务生命周期的子包：引 plugin 的 RiskLevel/Decision 裁决词汇与 event 的注意力事实词汇，并以 runtime/task 的 Attention 面承载在场与裁决（父包只导出注意力原语，子包不反向持真源）；不反向依赖治理或执行器（package-zero-debt 终审反转，注意力原语统一后显式登记父子边）。"
+      "reason": "审批是任务生命周期的子包：引 api/plugin 的裁决词汇与 api/event 的注意力事实词汇，并以 runtime/task 的 Attention 面承载在场与裁决，不反向依赖治理或执行器。"
     },
     {
       "from": "features/rl",
@@ -697,7 +696,7 @@
         "runtime/state",
         "assembly"
       ],
-      "reason": "训练轨迹采集模块（统一 Module/Flow 观察器与单流 JSONL 写入器 FileSink）；不依赖组合根、热更机制或旧观察旁路。"
+      "reason": "训练轨迹采集模块（统一 Module/Flow 观察器与单流 JSONL 写入器 FileSink）；不依赖组合根、热更机制或独立观察旁路。"
     },
     {
       "from": "runtime/query",

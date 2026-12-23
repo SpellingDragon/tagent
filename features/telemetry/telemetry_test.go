@@ -274,8 +274,8 @@ func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatalf("Diagnostics[%q] type = %T, want DiagnosticsSnapshot", ModuleName, diagMap[ModuleName])
 	}
-	if !snap.Observer || !snap.SinkWired || !snap.OTELEnabled || snap.Endpoint != "" || snap.Observed != 2 || snap.Errors != 1 {
-		t.Fatalf("DiagnosticsSnapshot = %+v, want observed=2 errors=1 otel=true empty endpoint", snap)
+	if !snap.Observer || !snap.SinkWired || !snap.OTELEnabled || snap.Observed != 2 || snap.Errors != 1 {
+		t.Fatalf("DiagnosticsSnapshot = %+v, want observed=2 errors=1 otel=true", snap)
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()

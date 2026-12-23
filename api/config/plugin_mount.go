@@ -84,13 +84,16 @@ func MergePluginMounts(top, agent []PluginMount, contextWindow int) ([]PluginMou
 	return merged, nil
 }
 
-// validateMountLayer rejects empty names and duplicate module names within one layer.
+// validateMountLayer rejects empty names, names with a leading "-", and duplicate module names within one layer.
 func validateMountLayer(layer string, mounts []PluginMount) error {
 	seen := make(map[string]bool, len(mounts))
 	for _, m := range mounts {
 		name := strings.TrimSpace(m.Name)
 		if name == "" {
 			return fmt.Errorf("%w: %s plugin name is empty", ErrInvalidPluginMount, layer)
+		}
+		if strings.HasPrefix(name, "-") {
+			return fmt.Errorf("%w: %s plugin name %q cannot start with \"-\"", ErrInvalidPluginMount, layer, name)
 		}
 		if seen[name] {
 			return fmt.Errorf("%w: duplicate %s plugin mount %q", ErrInvalidPluginMount, layer, name)
@@ -112,6 +115,9 @@ func mountFromBare(text string) (PluginMount, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return PluginMount{}, fmt.Errorf("%w: the plugin name is empty", ErrInvalidPluginMount)
+	}
+	if strings.HasPrefix(name, "-") {
+		return PluginMount{}, fmt.Errorf("%w: plugin name %q cannot start with \"-\"", ErrInvalidPluginMount, name)
 	}
 	return PluginMount{Name: name, Disabled: disabled}, nil
 }
@@ -153,6 +159,9 @@ func (m *PluginMount) UnmarshalYAML(node *yaml.Node) error {
 					return fmt.Errorf("%w: field name expects a string", ErrInvalidPluginMount)
 				}
 				mount.Name = strings.TrimSpace(valueNode.Value)
+				if strings.HasPrefix(mount.Name, "-") {
+					return fmt.Errorf("%w: field name %q cannot start with \"-\"; use disabled: true", ErrInvalidPluginMount, mount.Name)
+				}
 			case "disabled":
 				if valueNode.Kind != yaml.ScalarNode || valueNode.Tag != "!!bool" {
 					return fmt.Errorf("%w: field disabled expects a boolean", ErrInvalidPluginMount)
@@ -168,6 +177,9 @@ func (m *PluginMount) UnmarshalYAML(node *yaml.Node) error {
 				}
 				if valueNode.Kind != yaml.MappingNode {
 					return fmt.Errorf("%w: field with expects a mapping", ErrInvalidPluginMount)
+				}
+				if err := validatePluginWithYAMLNode("with", valueNode); err != nil {
+					return err
 				}
 				with := map[string]any{}
 				if err := valueNode.Decode(&with); err != nil {
@@ -223,7 +235,8 @@ func decodePluginMount(source, path string, n *sourceNode) (PluginMount, error) 
 		}
 		mount, err := mountFromBare(text)
 		if err != nil {
-			return PluginMount{}, &decodeError{source: source, line: n.line, field: path, reason: "the plugin name is empty", cause: ErrInvalidPluginMount}
+			reason := strings.TrimPrefix(err.Error(), ErrInvalidPluginMount.Error()+": ")
+			return PluginMount{}, &decodeError{source: source, line: n.line, field: path, reason: reason, cause: ErrInvalidPluginMount}
 		}
 		return mount, nil
 	case sourceMap:
@@ -244,6 +257,15 @@ func decodePluginMount(source, path string, n *sourceNode) (PluginMount, error) 
 		if mount.Name == "" {
 			return PluginMount{}, &decodeError{source: source, line: entryLine(nameField), field: joinField(path, "name"), reason: "required field missing", cause: ErrInvalidPluginMount}
 		}
+		if strings.HasPrefix(mount.Name, "-") {
+			return PluginMount{}, &decodeError{
+				source: source,
+				line:   entryLine(nameField),
+				field:  joinField(path, "name"),
+				reason: fmt.Sprintf("plugin name %q cannot start with \"-\"; use disabled: true", mount.Name),
+				cause:  ErrInvalidPluginMount,
+			}
+		}
 		if disabledField := fields["disabled"]; !isAbsent(disabledField) {
 			if disabledField.value.kind != sourceScalar {
 				return PluginMount{}, &decodeError{source: source, line: nodeLine(disabledField.value), field: joinField(path, "disabled"), reason: "expected a boolean", cause: ErrInvalidPluginMount}
@@ -258,6 +280,9 @@ func decodePluginMount(source, path string, n *sourceNode) (PluginMount, error) 
 			if withField.value.kind != sourceMap {
 				return PluginMount{}, &decodeError{source: source, line: entryLine(withField), field: joinField(path, "with"), reason: "expected a mapping", cause: ErrInvalidPluginMount}
 			}
+			if err := validatePluginWithSourceNode(source, joinField(path, "with"), withField.value); err != nil {
+				return PluginMount{}, err
+			}
 			with, ok := rawValue(withField.value).(map[string]any)
 			if !ok {
 				return PluginMount{}, &decodeError{source: source, line: entryLine(withField), field: joinField(path, "with"), reason: "expected a mapping", cause: ErrInvalidPluginMount}
@@ -268,4 +293,101 @@ func decodePluginMount(source, path string, n *sourceNode) (PluginMount, error) 
 	default:
 		return PluginMount{}, &decodeError{source: source, line: n.line, field: path, reason: "expected a plugin name or a mapping", cause: ErrInvalidPluginMount}
 	}
+}
+
+// validatePluginWithYAMLNode rejects duplicate mapping keys anywhere under a plugin mount's with tree.
+func validatePluginWithYAMLNode(path string, node *yaml.Node) error {
+	visited := make(map[*yaml.Node]bool)
+	var walk func(curPath string, cur *yaml.Node) error
+	walk = func(curPath string, cur *yaml.Node) error {
+		if cur == nil {
+			return nil
+		}
+		for cur.Kind == yaml.AliasNode {
+			if cur.Alias == nil || visited[cur] {
+				return nil
+			}
+			visited[cur] = true
+			cur = cur.Alias
+		}
+		if visited[cur] {
+			return nil
+		}
+		visited[cur] = true
+		switch cur.Kind {
+		case yaml.DocumentNode:
+			for _, item := range cur.Content {
+				if err := walk(curPath, item); err != nil {
+					return err
+				}
+			}
+		case yaml.MappingNode:
+			seen := make(map[string]bool, len(cur.Content)/2)
+			for i := 0; i+1 < len(cur.Content); i += 2 {
+				keyNode, valNode := cur.Content[i], cur.Content[i+1]
+				if keyNode != nil && keyNode.Kind == yaml.AliasNode {
+					seenKeyAlias := make(map[*yaml.Node]bool)
+					for keyNode != nil && keyNode.Kind == yaml.AliasNode && keyNode.Alias != nil && !seenKeyAlias[keyNode] {
+						seenKeyAlias[keyNode] = true
+						keyNode = keyNode.Alias
+					}
+				}
+				entryPath := curPath
+				if keyNode != nil && keyNode.Kind == yaml.ScalarNode {
+					key := keyNode.Value
+					entryPath = joinField(curPath, key)
+					if seen[key] {
+						return fmt.Errorf("%w: duplicate field %q", ErrInvalidPluginMount, entryPath)
+					}
+					seen[key] = true
+				}
+				if err := walk(entryPath, valNode); err != nil {
+					return err
+				}
+			}
+		case yaml.SequenceNode:
+			for i, item := range cur.Content {
+				if err := walk(indexPath(curPath, i), item); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(path, node)
+}
+
+// validatePluginWithSourceNode rejects duplicate mapping keys anywhere under a decoded plugin mount's with tree.
+func validatePluginWithSourceNode(source, path string, n *sourceNode) error {
+	if n == nil {
+		return nil
+	}
+	switch n.kind {
+	case sourceMap:
+		seen := make(map[string]bool, len(n.entries))
+		for i := range n.entries {
+			e := &n.entries[i]
+			entryPath := joinField(path, e.key)
+			if seen[e.key] {
+				return &decodeError{
+					source: source,
+					line:   e.line,
+					field:  entryPath,
+					reason: "duplicate field",
+					cause:  ErrInvalidPluginMount,
+				}
+			}
+			seen[e.key] = true
+			if err := validatePluginWithSourceNode(source, entryPath, e.value); err != nil {
+				return err
+			}
+		}
+	case sourceSeq:
+		for i, item := range n.seq {
+			if err := validatePluginWithSourceNode(source, indexPath(path, i), item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

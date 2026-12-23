@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,14 +11,17 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/event"
 	tagentmodel "github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
+	"github.com/SpellingDragon/tagent/runtime/task/approval"
 	"gopkg.in/yaml.v3"
 )
 
@@ -117,7 +121,7 @@ func TestWechatStaticHostBootsAndDelivers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approval request through the bound book failed: %v", err)
 	}
-	if handled, _, err := gateway.Resolve("boss", "approve "+shortDigest(req.ArgsDigest)); !handled || err != nil {
+	if handled, _, err := gateway.Resolve("boss", "approve "+req.ID); !handled || err != nil {
 		t.Fatalf("approval ruling through the gateway = (%v, %v)", handled, err)
 	}
 	closed = true
@@ -352,24 +356,24 @@ func TestWechatHoldNotifiesApproverAndResumesAfterApproval(t *testing.T) {
 	if len(pending) != 1 || pending[0].ToolName != "read_file" {
 		t.Fatalf("pending after first Drive = %+v, want one held read_file", pending)
 	}
-	digest := shortDigest(pending[0].ArgsDigest)
-	if !channel.has("text", "boss", digest) {
-		t.Fatalf("approver notices = %+v, want digest %s", channel.texts(), digest)
+	reqID := pending[0].ID
+	if !channel.has("text", "boss", reqID) {
+		t.Fatalf("approver notices = %+v, want request ID %s", channel.texts(), reqID)
 	}
 	if err := gateway.NotifyPending(ctx); err != nil {
 		t.Fatalf("repeat NotifyPending: %v", err)
 	}
 	noticeCount := 0
 	for _, evt := range channel.texts() {
-		if evt.Target == "boss" && strings.Contains(evt.Body, digest) {
+		if evt.Target == "boss" && strings.Contains(evt.Body, reqID) {
 			noticeCount++
 		}
 	}
 	if noticeCount != 1 {
-		t.Fatalf("approval notices for %s = %d, want 1 (idempotent)", digest, noticeCount)
+		t.Fatalf("approval notices for %s = %d, want 1 (idempotent)", reqID, noticeCount)
 	}
 
-	if err := channel.emit(ctx, textMessage("boss", "approve "+digest)); err != nil {
+	if err := channel.emit(ctx, textMessage("boss", "approve "+reqID)); err != nil {
 		t.Fatalf("approval reply emit: %v", err)
 	}
 	if !channel.has("text", "boss", "审批已记录") {
@@ -487,27 +491,28 @@ func TestWeChatOnlineApprovalDuringBlockedFuseCall(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	go gateway.StartNotifier(ctx)
 	driveDone := make(chan error, 1)
 	go func() {
 		_, err := app.host.Drive(ctx, inboundMessage{ChatID: "chat-f", Text: "burst read"})
 		driveDone <- err
 	}()
 
-	var digest string
+	var reqID string
 	waitFor(t, "live pending fuse approval pushed while Drive blocks", func() bool {
 		pending := host.Approvals().Pending()
 		if len(pending) != 1 {
 			return false
 		}
-		d := shortDigest(pending[0].ArgsDigest)
-		if channel.has("text", "boss", d) {
-			digest = d
+		id := pending[0].ID
+		if channel.has("text", "boss", id) {
+			reqID = id
 			return true
 		}
 		return false
 	})
 
-	if err := channel.emit(ctx, textMessage("boss", "approve "+digest)); err != nil {
+	if err := channel.emit(ctx, textMessage("boss", "approve "+reqID)); err != nil {
 		t.Fatalf("emit approve: %v", err)
 	}
 	if err := <-driveDone; err != nil {
@@ -736,5 +741,507 @@ func bootProductionConfigInSandbox(t *testing.T, srcPath string) {
 	defer cancel()
 	if err := host.Close(ctx); err != nil {
 		t.Fatalf("host.Close(%s sandbox) failed: %v", srcPath, err)
+	}
+}
+
+// TestWeChatApprovalConcurrentSameArgsMatchByID checks concurrent identical-args requests resolve independently by request ID or unique prefix.
+func TestWeChatApprovalConcurrentSameArgsMatchByID(t *testing.T) {
+	ctx := context.Background()
+	gateway := newApprovalGateway([]string{"boss"})
+	manager := approval.NewApprovalManager(5 * time.Minute)
+	gateway.BindManager(manager)
+
+	args := []byte(`{"cmd":"rm -rf /tmp/demo"}`)
+	addr1 := event.Address{AgentID: "user", SessionID: "same-args:user:chat-1"}
+	addr2 := event.Address{AgentID: "user", SessionID: "same-args:user:chat-2"}
+	req1, err := manager.RequestIn(ctx, addr1, "appr-1111aaaa", "exec", args, "high", "rule-exec", "session 1 hold")
+	if err != nil {
+		t.Fatalf("register req1: %v", err)
+	}
+	req2, err := manager.RequestIn(ctx, addr2, "appr-2222bbbb", "exec", args, "high", "rule-exec", "session 2 hold")
+	if err != nil {
+		t.Fatalf("register req2: %v", err)
+	}
+	if req1.ArgsDigest != req2.ArgsDigest || req1.ID == req2.ID {
+		t.Fatalf("expected identical ArgsDigest and distinct IDs, got req1=%+v req2=%+v", req1, req2)
+	}
+
+	if handled, _, err := gateway.Resolve("boss", "approve appr-"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
+		t.Fatalf("shared prefix ruling = (%v, %v), want ErrApprovalAmbiguous", handled, err)
+	}
+	if handled, reply, err := gateway.Resolve("boss", "批准 1111 确认通过"); !handled || err != nil || !strings.Contains(reply, req1.ID) {
+		t.Fatalf("approve req1 by stripped prefix = (%v, %q, %v)", handled, reply, err)
+	}
+	if handled, reply, err := gateway.Resolve("boss", "reject "+req2.ID+" 拒绝执行"); !handled || err != nil || !strings.Contains(reply, req2.ID) {
+		t.Fatalf("reject req2 by full ID = (%v, %q, %v)", handled, reply, err)
+	}
+	if got := manager.LookupByID(req1.ID); got == nil || got.Status != approval.ApprovalApproved {
+		t.Fatalf("req1 status = %+v, want approved", got)
+	}
+	if got := manager.LookupByID(req2.ID); got == nil || got.Status != approval.ApprovalDenied {
+		t.Fatalf("req2 status = %+v, want denied", got)
+	}
+	if got := len(manager.Pending()); got != 0 {
+		t.Fatalf("remaining pending = %d, want 0", got)
+	}
+}
+
+// TestWeChatApprovalShorthandAndVerbs checks shorthand replies, ambiguity refusal, verb aliases, whitelist and disabled state.
+func TestWeChatApprovalShorthandAndVerbs(t *testing.T) {
+	ctx := context.Background()
+	gateway := newApprovalGateway([]string{"boss"})
+
+	if handled, _, err := gateway.Resolve("boss", "approve"); !handled || !errors.Is(err, ErrApprovalDisabled) {
+		t.Fatalf("disabled gateway ruling = (%v, %v), want ErrApprovalDisabled", handled, err)
+	}
+
+	manager := approval.NewApprovalManager(5 * time.Minute)
+	gateway.BindManager(manager)
+
+	if handled, reply, err := gateway.Resolve("boss", "普通聊天消息"); handled || reply != "" || err != nil {
+		t.Fatalf("plain text = (%v, %q, %v), want unhandled", handled, reply, err)
+	}
+	if handled, _, err := gateway.Resolve("stranger", "批准"); !handled || !errors.Is(err, ErrApprovalNotApprover) {
+		t.Fatalf("non-approver shorthand = (%v, %v), want ErrApprovalNotApprover", handled, err)
+	}
+	if handled, _, err := gateway.Resolve("boss", "批准"); !handled || !errors.Is(err, approval.ErrApprovalNotFound) {
+		t.Fatalf("shorthand with 0 pending = (%v, %v), want ErrApprovalNotFound", handled, err)
+	}
+
+	req1, err := manager.Request(ctx, "hold-solo-1", "exec", []byte(`{"cmd":"pwd"}`), "high", "r1", "solo")
+	if err != nil {
+		t.Fatalf("register solo req1: %v", err)
+	}
+	if handled, reply, err := gateway.Resolve("boss", "批准"); !handled || err != nil || !strings.Contains(reply, req1.ID) {
+		t.Fatalf("shorthand approve = (%v, %q, %v)", handled, reply, err)
+	}
+	if got := manager.LookupByID(req1.ID); got == nil || got.Status != approval.ApprovalApproved {
+		t.Fatalf("req1 status = %+v, want approved", got)
+	}
+
+	req2, err := manager.Request(ctx, "hold-solo-2", "exec", []byte(`{"cmd":"whoami"}`), "high", "r2", "solo-deny")
+	if err != nil {
+		t.Fatalf("register solo req2: %v", err)
+	}
+	if handled, reply, err := gateway.Resolve("boss", "deny"); !handled || err != nil || !strings.Contains(reply, req2.ID) {
+		t.Fatalf("shorthand deny = (%v, %q, %v)", handled, reply, err)
+	}
+	if got := manager.LookupByID(req2.ID); got == nil || got.Status != approval.ApprovalDenied {
+		t.Fatalf("req2 status = %+v, want denied", got)
+	}
+
+	if _, err := manager.Request(ctx, "hold-pair-1", "exec", []byte(`{"cmd":"ls /"}`), "high", "r3", "pair-1"); err != nil {
+		t.Fatalf("register pair-1: %v", err)
+	}
+	if _, err := manager.Request(ctx, "hold-pair-2", "exec", []byte(`{"cmd":"ls /tmp"}`), "high", "r3", "pair-2"); err != nil {
+		t.Fatalf("register pair-2: %v", err)
+	}
+	if handled, _, err := gateway.Resolve("boss", "approve"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
+		t.Fatalf("shorthand with 2 pending = (%v, %v), want ErrApprovalAmbiguous", handled, err)
+	}
+	if handled, _, err := gateway.Resolve("boss", "同意"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
+		t.Fatalf("Chinese shorthand with 2 pending = (%v, %v), want ErrApprovalAmbiguous", handled, err)
+	}
+	if got := len(manager.Pending()); got != 2 {
+		t.Fatalf("pending after ambiguous shorthand = %d, want 2", got)
+	}
+}
+
+type flakyApproverSender struct {
+	mu       sync.Mutex
+	failLeft map[string]int
+	attempts map[string]int
+	sent     map[string][]string
+}
+
+func (s *flakyApproverSender) SendTextToUser(_ context.Context, toUserID, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attempts == nil {
+		s.attempts = map[string]int{}
+	}
+	if s.sent == nil {
+		s.sent = map[string][]string{}
+	}
+	s.attempts[toUserID]++
+	if s.failLeft[toUserID] > 0 {
+		s.failLeft[toUserID]--
+		return errors.New("transient send failure")
+	}
+	s.sent[toUserID] = append(s.sent[toUserID], text)
+	return nil
+}
+
+func (s *flakyApproverSender) snapshot() (attempts map[string]int, sent map[string][]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	attempts = make(map[string]int, len(s.attempts))
+	for k, v := range s.attempts {
+		attempts[k] = v
+	}
+	sent = make(map[string][]string, len(s.sent))
+	for k, v := range s.sent {
+		sent[k] = append([]string(nil), v...)
+	}
+	return attempts, sent
+}
+
+// TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8 checks per-approver idempotency, backoff, UTF-8 preview and triggered notifier.
+func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 23, 18, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	gateway := newApprovalGateway([]string{"approver-a", "approver-b"})
+	gateway.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	gateway.retryBase = 100 * time.Millisecond
+	gateway.retryMax = 30 * time.Second
+
+	manager := approval.NewApprovalManager(10 * time.Minute)
+	sender := &flakyApproverSender{
+		failLeft: map[string]int{"approver-b": 2},
+	}
+	gateway.BindManager(manager)
+	gateway.SetSender(sender)
+
+	longChinese := fmt.Sprintf(`{"note":"%s"}`, strings.Repeat("中文参数摘要边界保护", 60))
+	req, err := manager.Request(ctx, "appr-utf8-001", "exec", []byte(longChinese), "high", "rule-cn", "高危中文指令审批")
+	if err != nil {
+		t.Fatalf("register utf8 req: %v", err)
+	}
+
+	if err := gateway.NotifyPending(ctx); err == nil {
+		t.Fatal("first NotifyPending succeeded despite approver-b transient failure")
+	}
+	attempts, sent := sender.snapshot()
+	if attempts["approver-a"] != 1 || len(sent["approver-a"]) != 1 {
+		t.Fatalf("approver-a after pass 1: attempts=%d sent=%d, want 1/1", attempts["approver-a"], len(sent["approver-a"]))
+	}
+	if attempts["approver-b"] != 1 || len(sent["approver-b"]) != 0 {
+		t.Fatalf("approver-b after pass 1: attempts=%d sent=%d, want 1/0", attempts["approver-b"], len(sent["approver-b"]))
+	}
+	body := sent["approver-a"][0]
+	if !utf8.ValidString(body) || strings.ContainsRune(body, utf8.RuneError) {
+		t.Fatalf("rendered approval text contains invalid UTF-8: %q", body)
+	}
+	for _, want := range []string{req.ID, "exec", "high", "rule-cn", "高危中文指令审批", "中文参数摘要边界保护"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("approval body missing %q: %q", want, body)
+		}
+	}
+
+	advance(50 * time.Millisecond)
+	if err := gateway.NotifyPending(ctx); err != nil {
+		t.Fatalf("NotifyPending inside first backoff window returned %v, want nil (deferred)", err)
+	}
+	attempts, _ = sender.snapshot()
+	if attempts["approver-a"] != 1 || attempts["approver-b"] != 1 {
+		t.Fatalf("attempts inside 100ms window = %+v, want a=1 b=1", attempts)
+	}
+
+	advance(60 * time.Millisecond)
+	if err := gateway.NotifyPending(ctx); err == nil {
+		t.Fatal("second attempt for approver-b succeeded, want second transient failure")
+	}
+	attempts, sent = sender.snapshot()
+	if attempts["approver-a"] != 1 || len(sent["approver-a"]) != 1 {
+		t.Fatalf("approver-a was re-sent on approver-b retry: attempts=%d sent=%d", attempts["approver-a"], len(sent["approver-a"]))
+	}
+	if attempts["approver-b"] != 2 || len(sent["approver-b"]) != 0 {
+		t.Fatalf("approver-b after pass 2: attempts=%d sent=%d, want 2/0", attempts["approver-b"], len(sent["approver-b"]))
+	}
+
+	advance(150 * time.Millisecond)
+	if err := gateway.NotifyPending(ctx); err != nil {
+		t.Fatalf("NotifyPending inside doubled 200ms window returned %v, want nil", err)
+	}
+	attempts, _ = sender.snapshot()
+	if attempts["approver-b"] != 2 {
+		t.Fatalf("approver-b retried before doubled 200ms backoff: attempts=%d", attempts["approver-b"])
+	}
+
+	advance(60 * time.Millisecond)
+	if err := gateway.NotifyPending(ctx); err != nil {
+		t.Fatalf("third attempt for approver-b failed: %v", err)
+	}
+	attempts, sent = sender.snapshot()
+	if attempts["approver-a"] != 1 || len(sent["approver-a"]) != 1 {
+		t.Fatalf("approver-a final count = %d/%d, want 1/1", attempts["approver-a"], len(sent["approver-a"]))
+	}
+	if attempts["approver-b"] != 3 || len(sent["approver-b"]) != 1 {
+		t.Fatalf("approver-b final count = %d/%d, want 3/1", attempts["approver-b"], len(sent["approver-b"]))
+	}
+
+	if handled, _, err := gateway.Resolve("approver-a", "approve "+req.ID); !handled || err != nil {
+		t.Fatalf("resolve req = (%v, %v)", handled, err)
+	}
+	if err := gateway.NotifyPending(ctx); err != nil {
+		t.Fatalf("post-settle NotifyPending: %v", err)
+	}
+	gateway.mu.Lock()
+	_, hasDelivered := gateway.delivered[req.ID]
+	_, hasRetries := gateway.retries[req.ID]
+	gateway.mu.Unlock()
+	if hasDelivered || hasRetries {
+		t.Fatalf("settled request %s retained gateway state (delivered=%v retries=%v)", req.ID, hasDelivered, hasRetries)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	doneFirst := make(chan struct{})
+	go func() {
+		gateway.StartNotifier(runCtx)
+		close(doneFirst)
+	}()
+	waitFor(t, "single notifier active", func() bool {
+		gateway.mu.Lock()
+		defer gateway.mu.Unlock()
+		return gateway.notifierRunning
+	})
+	dupReturned := make(chan struct{})
+	go func() {
+		gateway.StartNotifier(runCtx)
+		close(dupReturned)
+	}()
+	select {
+	case <-dupReturned:
+	case <-time.After(time.Second):
+		t.Fatal("second StartNotifier call did not return immediately")
+	}
+
+	reqLive, err := manager.Request(ctx, "appr-wake-002", "exec", []byte(`{"cmd":"date"}`), "high", "r-wake", "wake")
+	if err != nil {
+		t.Fatalf("register wake req: %v", err)
+	}
+	gateway.Trigger()
+	waitFor(t, "triggered notifier delivery", func() bool {
+		_, s := sender.snapshot()
+		for _, msg := range s["approver-a"] {
+			if strings.Contains(msg, reqLive.ID) {
+				return true
+			}
+		}
+		return false
+	})
+	cancel()
+	select {
+	case <-doneFirst:
+	case <-time.After(time.Second):
+		t.Fatal("StartNotifier did not stop after ctx cancel")
+	}
+}
+
+// TestSessionRouterPrewarmFromActiveSessions checks cold-start router prewarming from persisted ActiveSessions with escaped chat IDs and sub-session filtering.
+func TestSessionRouterPrewarmFromActiveSessions(t *testing.T) {
+	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
+	t.Setenv("TAGENT_SESSION_ID", "prewarm-test")
+
+	prefix := sessionPrefixOf("user")
+	router, err := NewSessionRouter("user", prefix)
+	if err != nil {
+		t.Fatalf("NewSessionRouter: %v", err)
+	}
+	specialChats := []string{
+		"team/alpha",
+		"user:123?a=1&b=2",
+		"中文群聊 #1",
+		"team%2Fencoded",
+	}
+	persisted := make([]event.Address, 0, len(specialChats)+3)
+	for _, chat := range specialChats {
+		addr, err := router.AddressFor(chat)
+		if err != nil {
+			t.Fatalf("AddressFor(%q): %v", chat, err)
+		}
+		persisted = append(persisted, addr)
+	}
+	subAddr := event.Address{AgentID: "user", SessionID: event.SessionID(string(persisted[0].SessionID) + "#sub:call-1")}
+	otherAgentAddr := event.Address{AgentID: "other", SessionID: event.SessionID(prefix + "chat-other")}
+	foreignPrefixAddr := event.Address{AgentID: "user", SessionID: "foreign:user:chat-x"}
+	persisted = append(persisted, subAddr, otherAgentAddr, foreignPrefixAddr)
+
+	coldRouter, err := NewSessionRouter("user", prefix)
+	if err != nil {
+		t.Fatalf("cold NewSessionRouter: %v", err)
+	}
+	if err := coldRouter.Bind(persisted[0], "live-override"); err != nil {
+		t.Fatalf("Bind live target: %v", err)
+	}
+	if added := coldRouter.Prewarm(persisted); added != len(specialChats)-1 {
+		t.Fatalf("Prewarm added = %d, want %d", added, len(specialChats)-1)
+	}
+	if got, ok := coldRouter.Target(persisted[0]); !ok || got != "live-override" {
+		t.Fatalf("Prewarm overwrote existing runtime binding: (%q, %v)", got, ok)
+	}
+	for i := 1; i < len(specialChats); i++ {
+		if got, ok := coldRouter.Target(persisted[i]); !ok || got != specialChats[i] {
+			t.Fatalf("Prewarm Target(%v) = (%q, %v), want %q", persisted[i], got, ok, specialChats[i])
+		}
+	}
+	for _, ignored := range []event.Address{subAddr, otherAgentAddr, foreignPrefixAddr} {
+		if got, ok := coldRouter.Target(ignored); ok {
+			t.Fatalf("Prewarm unexpectedly bound %v -> %q", ignored, got)
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"prewarm-1","object":"chat.completion","created":1699200000,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	configPath := filepath.Join(root, "tagent.yaml")
+	body := "entry: user\n" +
+		"provider: local\n" +
+		"model: model-entry\n" +
+		"prompt_dir: " + root + "\n" +
+		"providers:\n" +
+		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+		"agents:\n" +
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n" +
+		"app:\n" +
+		"  wechat:\n" +
+		"    config_dir: " + filepath.Join(root, "wx") + "\n" +
+		"    token_file: token.json\n" +
+		"    context_token_dir: " + filepath.Join(root, "ctx") + "\n" +
+		"    workspace_dir: " + filepath.Join(root, "ws") + "\n"
+	if err := os.WriteFile(configPath, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := loadWechatConfig(configPath)
+	if err != nil {
+		t.Fatalf("loadWechatConfig: %v", err)
+	}
+	app1, err := newWechatApp(cfg, newApprovalGateway(nil))
+	if err != nil {
+		t.Fatalf("newWechatApp 1: %v", err)
+	}
+	host1, err := assembly.Boot(configPath, app1.options()...)
+	if err != nil {
+		t.Fatalf("Boot 1: %v", err)
+	}
+	if err := app1.prepare(); err != nil {
+		t.Fatalf("prepare 1: %v", err)
+	}
+	channel1 := newFakeChannel()
+	bindChannel(app1.host, channel1, cfg.App.Wechat)
+	app1.host.invoke = func(ctx context.Context, req assembly.InvokeRequest) (bool, error) {
+		turn, err := host1.Invoke(ctx, req)
+		if err != nil {
+			return false, err
+		}
+		return turn.Terminal == tagentmodel.KindFailed, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	specialChat := "wx/room:42?tag=cn"
+	addr, err := app1.host.Drive(ctx, inboundMessage{ChatID: specialChat, Text: "hello"})
+	if err != nil {
+		t.Fatalf("Drive 1: %v", err)
+	}
+	if err := host1.Close(ctx); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	app2, err := newWechatApp(cfg, newApprovalGateway(nil))
+	if err != nil {
+		t.Fatalf("newWechatApp 2: %v", err)
+	}
+	host2, err := assembly.Boot(configPath, app2.options()...)
+	if err != nil {
+		t.Fatalf("Boot 2: %v", err)
+	}
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer closeCancel()
+		_ = host2.Close(closeCtx)
+	}()
+	app2.host.router.Prewarm(host2.Run().ActiveSessions(""))
+	if got, ok := app2.host.router.Target(addr); !ok || got != specialChat {
+		t.Fatalf("cold-boot Target(%v) = (%q, %v), want %q", addr, got, ok, specialChat)
+	}
+}
+
+// TestStaticHostOpsSceneFiltersByAgentName checks opsScene reads recent events by exact AgentID in descending time order without partition hashing.
+func TestStaticHostOpsSceneFiltersByAgentName(t *testing.T) {
+	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
+	t.Setenv("TAGENT_SESSION_ID", "ops-scene-test")
+
+	if _, err := fetchWALTail(context.Background(), opsScene(nil), "user", 4); !errors.Is(err, errSceneUnwired) {
+		t.Fatalf("opsScene(nil) err = %v, want errSceneUnwired", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"scene-1","object":"chat.completion","created":1699200000,"choices":[{"index":0,"message":{"role":"assistant","content":"scene-ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	configPath := filepath.Join(root, "tagent.yaml")
+	body := "entry: user\n" +
+		"provider: local\n" +
+		"model: model-entry\n" +
+		"prompt_dir: " + root + "\n" +
+		"providers:\n" +
+		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
+		"agents:\n" +
+		"  user:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n" +
+		"  other:\n" +
+		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
+	if err := os.WriteFile(configPath, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	host, err := assembly.Boot(configPath)
+	if err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer closeCancel()
+		_ = host.Close(closeCtx)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := host.Invoke(ctx, assembly.InvokeRequest{
+		InvocationID: "inv-user-1",
+		Address:      event.Address{AgentID: "user", SessionID: "ops-scene-test:user:c1"},
+		Input:        []tagentmodel.Message{{Role: tagentmodel.RoleUser, Content: "hi user"}},
+	}); err != nil {
+		t.Fatalf("Invoke user: %v", err)
+	}
+
+	scene := opsScene(host)
+	refs, err := fetchWALTail(ctx, scene, "user", 2)
+	if err != nil {
+		t.Fatalf("fetchWALTail(user): %v", err)
+	}
+	if len(refs) == 0 || len(refs) > 2 {
+		t.Fatalf("fetchWALTail(user) len = %d, want 1..2", len(refs))
+	}
+	for i := 1; i < len(refs); i++ {
+		if refs[i-1].Timestamp < refs[i].Timestamp {
+			t.Fatalf("refs not sorted descending: %+v", refs)
+		}
+	}
+	otherRefs, err := fetchWALTail(ctx, scene, "other", 2)
+	if err != nil {
+		t.Fatalf("fetchWALTail(other): %v", err)
+	}
+	if len(otherRefs) != 0 {
+		t.Fatalf("fetchWALTail(other) = %+v, want empty", otherRefs)
 	}
 }

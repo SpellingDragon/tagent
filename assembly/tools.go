@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/search"
 	"github.com/SpellingDragon/tagent/resources/prompts"
@@ -146,12 +148,7 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		appendToolUnique(&tools, native)
 	}
 
-	needsKnowledge := false
-	needsFile := false
-	needsRecall := false
-	needsSpec := false
-	needsExec := false
-	needsSubagent := false
+	var needsKnowledge, needsFile, needsRecall, needsSpec, needsExec, needsSubagent bool
 	for _, ref := range spec.Tools {
 		if agentRef(ref) != "" {
 			continue
@@ -175,26 +172,28 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		}
 	}
 
-	knowledgeTools := map[string]trpctool.Tool{}
+	named := map[string]trpctool.Tool{}
+	addNamed := func(src map[string]trpctool.Tool) {
+		for k, v := range src {
+			named[k] = v
+		}
+	}
 	if needsKnowledge {
 		built, err := buildKnowledgeTools(ctx, spec, repos[id])
 		if err != nil {
 			return nil, err
 		}
-		knowledgeTools = built
+		addNamed(built)
 	}
-	fileTools := map[string]trpctool.Tool{}
 	if needsFile {
 		built, err := r.buildFileTools(ctx, spec)
 		if err != nil {
 			return nil, err
 		}
-		fileTools = built
+		addNamed(built)
 	}
-	recallTools := map[string]trpctool.Tool{}
 	if needsRecall {
-		built := r.buildRecallTools(spec)
-		recallTools = built
+		addNamed(r.buildRecallTools(string(id), spec))
 	}
 	var specTool *specpkg.Tool
 	if needsSpec {
@@ -215,12 +214,6 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 			continue
 		}
 		switch ref.Name {
-		case knowledge.SkillSearchToolName, knowledge.SkillLoadToolName:
-			tool, ok := knowledgeTools[ref.Name]
-			if !ok {
-				return nil, fmt.Errorf("%w: agent %q tool %q", ErrUnknownHostTool, spec.ID, ref.Name)
-			}
-			appendToolUnique(&tools, tool)
 		case specpkg.ToolName:
 			appendToolUnique(&tools, specTool)
 		case tagentexec.PresetName:
@@ -229,28 +222,17 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 			}
 		case subagent.CallSubagentRef:
 			needsSubagent = true
-		case "mcp_call":
+		case "mcp_call", "mcp_discover":
 			if r.mcpGateways == nil {
 				return nil, fmt.Errorf("%w: %s", ErrUnknownHostTool, ref.Name)
 			}
-			appendToolUnique(&tools, r.mcpGateways.CallTool())
-		case "mcp_discover":
-			if r.mcpGateways == nil {
-				return nil, fmt.Errorf("%w: %s", ErrUnknownHostTool, ref.Name)
+			if ref.Name == "mcp_call" {
+				appendToolUnique(&tools, r.mcpGateways.CallTool())
+			} else {
+				appendToolUnique(&tools, r.mcpGateways.DiscoverTool())
 			}
-			appendToolUnique(&tools, r.mcpGateways.DiscoverTool())
-		case recall.QueryToolName, recall.GetToolName, recall.RecentToolName:
-			tool, ok := recallTools[ref.Name]
-			if !ok {
-				return nil, fmt.Errorf("%w: agent %q tool %q", ErrUnknownHostTool, spec.ID, ref.Name)
-			}
-			appendToolUnique(&tools, tool)
 		default:
-			if isFileToolName(ref.Name) {
-				tool, ok := fileTools[ref.Name]
-				if !ok {
-					return nil, fmt.Errorf("%w: agent %q tool %q", ErrUnknownHostTool, spec.ID, ref.Name)
-				}
+			if tool, ok := named[ref.Name]; ok {
 				appendToolUnique(&tools, tool)
 				continue
 			}
@@ -258,11 +240,11 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		}
 	}
 	if needsSubagent {
-		builder := r.builderFor(id, decl, agents, modelTable, byModelName, repos, next, false)
 		parentAssembly, err := r.assemblyOf(spec, repos[id])
 		if err != nil {
 			return nil, err
 		}
+		builder := r.builderFor(id, decl, agents, modelTable, byModelName, repos, next, false, parentAssembly.MCP, []string{spec.Model})
 		targets, err := r.targetAssembliesOf(decl, spec, repos)
 		if err != nil {
 			return nil, err
@@ -345,10 +327,62 @@ func (r *Run) execPresetTools(spec config.AgentSpec) []trpctool.Tool {
 	return tagentexec.NewPreset(manager, rhythm)
 }
 
-// agentRef reports the declared agent one reference authorizes, or the empty
-// string when the reference names no agent.
+// agentRef reports the declared agent one reference authorizes, or "".
 func agentRef(ref config.ToolRef) string {
-	return strings.TrimSpace(ref.Params[subagent.ParamAgent])
+	if param := strings.TrimSpace(ref.Params[subagent.ParamAgent]); param != "" {
+		return param
+	}
+	return strings.TrimSpace(ref.Agent)
+}
+
+// refAlias returns the trimmed Name, ID, or fallback of ref.
+func refAlias(ref config.ToolRef, fallback string) string {
+	if name := strings.TrimSpace(ref.Name); name != "" {
+		return name
+	}
+	if id := strings.TrimSpace(ref.ID); id != "" {
+		return id
+	}
+	return fallback
+}
+
+// trimmedSet converts non-empty trimmed entries of items into a lookup set.
+func trimmedSet(items []string) map[string]bool {
+	out := make(map[string]bool, len(items))
+	for _, raw := range items {
+		if name := strings.TrimSpace(raw); name != "" {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// agentHasMCPTool reports whether spec declares an MCP gateway tool.
+func agentHasMCPTool(spec config.AgentSpec) bool {
+	for _, ref := range spec.Tools {
+		if agentRef(ref) != "" {
+			continue
+		}
+		if name := refAlias(ref, ""); name == "mcp_call" || name == "mcp_discover" {
+			return true
+		}
+	}
+	return false
+}
+
+// declaredMCPServers returns the sorted names of MCP servers declared by decl.
+func declaredMCPServers(decl *config.Declaration) []string {
+	if decl == nil || len(decl.Servers) == 0 {
+		return []string{}
+	}
+	names := make([]string, 0, len(decl.Servers))
+	for name := range decl.Servers {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // isFileToolName reports whether one tool id names a file surface tool.
@@ -459,19 +493,74 @@ func (r *Run) buildFileTools(ctx context.Context, spec config.AgentSpec) (map[st
 	return out, nil
 }
 
+// scopedRecallReader restricts durable fact reads to authorized agent partitions
+// and excludes internal reflection sessions from recall tools.
+type scopedRecallReader struct {
+	store    durable.FactStore
+	allowed  map[string]bool
+	internal map[event.Address]bool
+}
+
+var _ recall.FactReader = (*scopedRecallReader)(nil)
+var _ search.FactScanReader = (*scopedRecallReader)(nil)
+
+func (s *scopedRecallReader) admits(scope durable.Scope) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	addr, ok := scope.Address()
+	return ok && addr.IsComplete() && s.allowed[string(addr.AgentID)] && !s.internal[addr]
+}
+
+func (s *scopedRecallReader) ListScopes(ctx context.Context) ([]durable.Scope, error) {
+	if s == nil || s.store == nil {
+		return nil, nil
+	}
+	all, err := s.store.ListScopes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]durable.Scope, 0, len(all))
+	for _, scope := range all {
+		if s.admits(scope) {
+			out = append(out, scope)
+		}
+	}
+	return out, nil
+}
+
+func (s *scopedRecallReader) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	if !s.admits(scope) {
+		return durable.FactRecord{}, false, fmt.Errorf("%w: scope %s", plugin.ErrScopeUnauthorized, scope)
+	}
+	return s.store.Get(ctx, scope, id)
+}
+
+func (s *scopedRecallReader) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
+	if !s.admits(query.Scope) {
+		return nil, fmt.Errorf("%w: scope %s", plugin.ErrScopeUnauthorized, query.Scope)
+	}
+	return s.store.Scan(ctx, query)
+}
+
 // buildRecallTools builds the recall surface of one declared agent.
-func (r *Run) buildRecallTools(spec config.AgentSpec) map[string]trpctool.Tool {
+func (r *Run) buildRecallTools(agentID string, spec config.AgentSpec) map[string]trpctool.Tool {
+	own := strings.TrimSpace(spec.ID)
+	if own == "" {
+		own = strings.TrimSpace(agentID)
+	}
+	partitions := memory.PartitionsOf(own, spec.Memory.ReadNamespaces)
+	var facts recall.FactReader
 	memIndex := r.memIndex
-	if memIndex == nil && r.store != nil {
-		memIndex = search.NewStoreIndex(r.store, r.embedder(), search.NewRRFFusion())
+	if r.store != nil {
+		scopedReader := &scopedRecallReader{store: r.store, allowed: trimmedSet(partitions), internal: r.reflectionSessions}
+		facts = scopedReader
+		if memIndex == nil {
+			memIndex = search.NewStoreIndex(scopedReader, r.embedder(), search.NewRRFFusion())
+		}
 	}
-	reads := recall.Reads{
-		Index: memIndex,
-		Facts: r.store,
-	}
-	partitions := memory.PartitionsOf(spec.ID, spec.Memory.ReadNamespaces)
 	out := map[string]trpctool.Tool{}
-	for _, candidate := range recall.New(reads, partitions) {
+	for _, candidate := range recall.New(recall.Reads{Index: memIndex, Facts: facts}, partitions) {
 		if declaration := candidate.Declaration(); declaration != nil && declaration.Name != "" {
 			out[declaration.Name] = candidate
 		}
@@ -514,11 +603,11 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 	if _, err := r.buildAgentTools(ctx, decl, agents, targetSpec, proxy, modelTable, byModelName, repos, chain); err != nil {
 		return nil, err
 	}
-	builder := r.builderFor(targetID, decl, agents, modelTable, byModelName, repos, chain, true)
 	assembly, err := r.assemblyOf(targetSpec, repos[targetID])
 	if err != nil {
 		return nil, err
 	}
+	builder := r.builderFor(targetID, decl, agents, modelTable, byModelName, repos, chain, true, assembly.MCP, []string{targetSpec.Model})
 	callerSpec, hasCaller := specOf(decl, caller)
 	var parentAssembly *subagent.Assembly
 	if hasCaller {
@@ -527,10 +616,7 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 			return nil, err
 		}
 	}
-	name := strings.TrimSpace(ref.Name)
-	if name == "" {
-		name = target
-	}
+	name := refAlias(ref, target)
 	targetTool, err := subagent.NewTarget(subagent.TargetOptions{
 		Name:            name,
 		Description:     targetDescriptionOr(name, ref.Description),
@@ -550,29 +636,88 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 	return targetTool, nil
 }
 
+// filteredSkillRepo exposes only the explicitly allowed subset of skills from inner.
+type filteredSkillRepo struct {
+	inner   skill.Repository
+	allowed map[string]bool
+}
+
+var _ skill.Repository = (*filteredSkillRepo)(nil)
+
+func (r *filteredSkillRepo) Summaries() []skill.Summary {
+	if r == nil || r.inner == nil || len(r.allowed) == 0 {
+		return nil
+	}
+	var out []skill.Summary
+	for _, summary := range r.inner.Summaries() {
+		if r.allowed[strings.TrimSpace(summary.Name)] {
+			out = append(out, summary)
+		}
+	}
+	return out
+}
+
+func (r *filteredSkillRepo) Get(name string) (*skill.Skill, error) {
+	if key := strings.TrimSpace(name); r != nil && r.inner != nil && r.allowed[key] {
+		return r.inner.Get(key)
+	}
+	return nil, fmt.Errorf("%w: %q", subagent.ErrSkillEscalation, name)
+}
+
+func (r *filteredSkillRepo) Path(name string) (string, error) {
+	if key := strings.TrimSpace(name); r != nil && r.inner != nil && r.allowed[key] {
+		return r.inner.Path(key)
+	}
+	return "", fmt.Errorf("%w: %q", subagent.ErrSkillEscalation, name)
+}
+
 // builderFor builds the subagent builder; dynamic call_subagent leaves Flow nil so declared target or issuer flow applies.
-func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents map[event.AgentID]NativeAgent, modelTable map[event.AgentID]model.Model, byModelName map[string]model.Model, repos map[event.AgentID]skillRepository, chain map[event.AgentID]bool, bindTargetFlow bool) subagent.Builder {
+func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents map[event.AgentID]NativeAgent, modelTable map[event.AgentID]model.Model, byModelName map[string]model.Model, repos map[event.AgentID]skillRepository, chain map[event.AgentID]bool, bindTargetFlow bool, allowedMCP []string, allowedModels []string) subagent.Builder {
 	targetSpec, _ := specOf(decl, agentID)
 	targetModel := modelTable[agentID]
 	repo := repos[agentID]
+	allowedSkillSet := trimmedSet(repo.Names)
+	allowedMCPSet := trimmedSet(allowedMCP)
+	allowedModelSet := trimmedSet(allowedModels)
 	builder := subagent.Builder{
 		Facts: r.CommittedEvent,
 		Model: func(_ context.Context, name string) (model.Model, error) {
-			if strings.TrimSpace(name) == "" {
+			trimmed := strings.TrimSpace(name)
+			if trimmed == "" {
 				return nil, subagent.ErrModelMissing
 			}
-			if targetModel != nil && targetSpec.Model == name {
+			if len(allowedModelSet) > 0 && !allowedModelSet[trimmed] {
+				return nil, fmt.Errorf("%w: %q", subagent.ErrModelEscalation, name)
+			}
+			if targetModel != nil && targetSpec.Model == trimmed {
 				return targetModel, nil
 			}
-			if candidate, ok := byModelName[name]; ok && candidate != nil {
+			if candidate, ok := byModelName[trimmed]; ok && candidate != nil {
 				return candidate, nil
 			}
 			for _, candidate := range modelTable {
-				if candidate != nil && candidate.Info().Name == name {
+				if candidate != nil && candidate.Info().Name == trimmed {
 					return candidate, nil
 				}
 			}
 			return nil, fmt.Errorf("%w: %q", subagent.ErrModelUnresolved, name)
+		},
+		Skills: func(_ context.Context, names []string) (skill.Repository, error) {
+			if len(names) == 0 {
+				return nil, nil
+			}
+			selected := make(map[string]bool, len(names))
+			for _, raw := range names {
+				name := strings.TrimSpace(raw)
+				if name == "" || !allowedSkillSet[name] {
+					return nil, fmt.Errorf("%w: %q", subagent.ErrSkillEscalation, raw)
+				}
+				selected[name] = true
+			}
+			if repo.Repository == nil {
+				return nil, fmt.Errorf("%w: skills %v", subagent.ErrResolverMissing, names)
+			}
+			return &filteredSkillRepo{inner: repo.Repository, allowed: selected}, nil
 		},
 		Tools: func(ctx context.Context, names []string) ([]trpctool.Tool, error) {
 			surface, err := r.buildAgentTools(ctx, decl, agents, targetSpec, &delegationProxy{delegate: r.delegator}, modelTable, byModelName, repos, chain)
@@ -586,18 +731,6 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 				}
 			}
 			out := make([]trpctool.Tool, 0, len(names))
-			seen := map[string]bool{}
-			appendResolved := func(tool trpctool.Tool) {
-				name := ""
-				if declaration := tool.Declaration(); declaration != nil && declaration.Name != "" {
-					name = declaration.Name
-					if seen[name] {
-						return
-					}
-					seen[name] = true
-				}
-				out = append(out, tool)
-			}
 			for _, name := range names {
 				if name == tagentexec.PresetName {
 					for _, presetTool := range r.execPresetTools(targetSpec) {
@@ -609,7 +742,7 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 						if !found {
 							return nil, fmt.Errorf("%w: tool reference %q", subagent.ErrResolverMissing, declaration.Name)
 						}
-						appendResolved(tool)
+						appendToolUnique(&out, tool)
 					}
 					continue
 				}
@@ -617,29 +750,32 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 				if !found {
 					return nil, fmt.Errorf("%w: tool reference %q", subagent.ErrResolverMissing, name)
 				}
-				appendResolved(tool)
+				appendToolUnique(&out, tool)
 			}
 			return out, nil
 		},
 		MCP: func(ctx context.Context, names []string) ([]trpctool.ToolSet, error) {
-			out := make([]trpctool.ToolSet, 0, len(names))
-			for _, name := range names {
-				set, release, ok := r.mcpRegistry.Borrow(ctx, name)
-				if !ok {
-					for _, borrowed := range out {
-						_ = borrowed.Close()
-					}
-					return nil, fmt.Errorf("%w: mcp %q", subagent.ErrMCPUnresolved, name)
+			for _, raw := range names {
+				if name := strings.TrimSpace(raw); name == "" || !allowedMCPSet[name] {
+					return nil, fmt.Errorf("%w: mcp %q", subagent.ErrMCPEscalation, raw)
 				}
-				out = append(out, &borrowedToolSet{inner: set, release: release})
+			}
+			out := make([]trpctool.ToolSet, 0, len(names))
+			for _, raw := range names {
+				name := strings.TrimSpace(raw)
+				if r.mcpRegistry != nil {
+					if set, release, ok := r.mcpRegistry.Borrow(ctx, name); ok {
+						out = append(out, &borrowedToolSet{inner: set, release: release})
+						continue
+					}
+				}
+				for _, borrowed := range out {
+					_ = borrowed.Close()
+				}
+				return nil, fmt.Errorf("%w: mcp %q", subagent.ErrMCPUnresolved, name)
 			}
 			return out, nil
 		},
-	}
-	if repo.Repository != nil {
-		builder.Skills = func(context.Context, []string) (skill.Repository, error) {
-			return repo.Repository, nil
-		}
 	}
 	if bindTargetFlow {
 		builder.Flow = r.combinedFlows[agentID]
@@ -702,14 +838,13 @@ func (r *Run) targetAssembliesOf(decl *config.Declaration, spec config.AgentSpec
 		if err != nil {
 			return nil, err
 		}
-		alias := strings.TrimSpace(ref.Name)
-		if alias == "" {
-			alias = target
+		if len(targetSpec.Tools) == 0 && agentHasMCPTool(spec) {
+			asm.MCP = declaredMCPServers(decl)
 		}
 		if targets == nil {
 			targets = map[string]*subagent.Assembly{}
 		}
-		targets[alias] = asm
+		targets[refAlias(ref, target)] = asm
 	}
 	return targets, nil
 }
@@ -759,14 +894,14 @@ func (t *declaredSubagentTool) Call(ctx context.Context, jsonArgs []byte) (any, 
 	if !ok {
 		return t.fallback.Call(ctx, jsonArgs)
 	}
-	targetTool, err := t.toolFor(targetID, targetSpec)
+	targetTool, err := t.toolFor(targetID, targetSpec, targetAsm)
 	if err != nil {
 		return t.fallback.Call(ctx, jsonArgs)
 	}
 	return targetTool.Call(ctx, jsonArgs)
 }
 
-func (t *declaredSubagentTool) toolFor(targetID event.AgentID, _ config.AgentSpec) (*subagent.Tool, error) {
+func (t *declaredSubagentTool) toolFor(targetID event.AgentID, targetSpec config.AgentSpec, targetAsm *subagent.Assembly) (*subagent.Tool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -775,7 +910,12 @@ func (t *declaredSubagentTool) toolFor(targetID event.AgentID, _ config.AgentSpe
 	if existing, ok := t.declared[targetID]; ok {
 		return existing, nil
 	}
-	targetBuilder := t.run.builderFor(targetID, t.decl, t.agents, t.modelTable, t.byModelName, t.repos, map[event.AgentID]bool{}, false)
+	var allowedMCP []string
+	if targetAsm != nil {
+		allowedMCP = targetAsm.MCP
+	}
+	allowedModels := []string{targetSpec.Model}
+	targetBuilder := t.run.builderFor(targetID, t.decl, t.agents, t.modelTable, t.byModelName, t.repos, map[event.AgentID]bool{}, false, allowedMCP, allowedModels)
 	created, err := subagent.NewTool(subagent.ToolOptions{
 		Parent:          t.parent,
 		Targets:         t.targets,
@@ -811,22 +951,26 @@ func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) (*subagent
 	if err := r.checkPromptFiles(spec); err != nil {
 		return nil, err
 	}
+	skills := make([]string, len(repo.Names))
+	copy(skills, repo.Names)
+	mcpServers := []string{}
+	if agentHasMCPTool(spec) && r != nil {
+		mcpServers = declaredMCPServers(r.decl)
+	}
 	definition := subagent.Definition{
 		Name:            spec.ID,
 		Description:     targetDescription(spec.ID),
 		Model:           spec.Model,
-		Skills:          append([]string(nil), repo.Names...),
+		Skills:          skills,
+		MCP:             mcpServers,
 		Temperature:     spec.Temperature,
 		ThinkingEnabled: spec.ThinkingEnabled,
 		ReasoningEffort: spec.ReasoningEffort,
 		MaxTokens:       spec.MaxTokens,
 	}
 	for _, ref := range spec.Tools {
-		if agentRef(ref) != "" {
-			name := strings.TrimSpace(ref.Name)
-			if name != "" {
-				definition.Tools = append(definition.Tools, name)
-			}
+		if target := agentRef(ref); target != "" {
+			definition.Tools = append(definition.Tools, refAlias(ref, target))
 			continue
 		}
 		if ref.Name == subagent.CallSubagentRef {

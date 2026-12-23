@@ -10,7 +10,6 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/search"
 )
 
@@ -103,8 +102,11 @@ func TestRecallQueryUsesStoreIndex(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw.(string)), &got); err != nil {
 		t.Fatalf("decode recall_get answer: %v", err)
 	}
-	if got.Found || got.Reason != reasonOutOfScope {
-		t.Fatalf("recall_get outside granted scope answered %+v, want out_of_scope", got)
+	if got.Found || got.Reason != reasonMissing {
+		t.Fatalf("recall_get outside granted scope answered %+v, want missing", got)
+	}
+	if calls := facts.getsInScope(durable.Session(beta)); calls != 0 {
+		t.Fatalf("recall_get read unauthorized beta scope %d time(s), want 0", calls)
 	}
 }
 
@@ -161,9 +163,6 @@ func TestRecallQueryBlocksUnauthorizedIndexHits(t *testing.T) {
 func TestRecallAuthorizationIgnoresPartitionHashCollisions(t *testing.T) {
 	ctx := context.Background()
 	colliding := findCollidingAgentID(t, "agent-a")
-	if memory.PartitionIDFromName(colliding) != memory.PartitionIDFromName("agent-a") {
-		t.Fatalf("expected colliding partition hash for %q and agent-a", colliding)
-	}
 	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
 	alpha := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	peer := event.Address{AgentID: event.AgentID(colliding), SessionID: "session-p"}
@@ -205,8 +204,11 @@ func TestRecallAuthorizationIgnoresPartitionHashCollisions(t *testing.T) {
 	if err := json.Unmarshal([]byte(getRaw.(string)), &got); err != nil {
 		t.Fatalf("decode recall_get answer: %v", err)
 	}
-	if got.Found || got.Reason != reasonOutOfScope {
-		t.Fatalf("recall_get on colliding agent answered %+v, want out_of_scope", got)
+	if got.Found || got.Reason != reasonMissing {
+		t.Fatalf("recall_get on colliding agent answered %+v, want missing", got)
+	}
+	if calls := facts.getsInScope(durable.Session(peer)); calls != 0 {
+		t.Fatalf("recall_get read unauthorized colliding scope %d time(s), want 0", calls)
 	}
 
 	emptyFacts := newRecallTestFacts()
@@ -289,4 +291,153 @@ func TestRecallStoreFailuresStayNamed(t *testing.T) {
 	if _, err := findTool(t, tools, RecentToolName).Call(ctx, []byte(`{"limit":5}`)); !errors.Is(err, durable.ErrArchiveCorrupt) {
 		t.Fatalf("recall_recent under a ListScopes failure = %v, want %v", err, durable.ErrArchiveCorrupt)
 	}
+}
+
+// TestRecallSkipsNonMemoryFactsAndOmitsPartitionField verifies internal non-EventBody facts are skipped and recall JSON omits partition.
+func TestRecallSkipsNonMemoryFactsAndOmitsPartitionField(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	alpha := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	alphaScope := durable.Session(alpha)
+	facts := newRecallTestFacts()
+	facts.add(t, alpha, "a-dialogue", event.TypeExternalInput, at, "dialogue summary", "needle dialogue body")
+
+	nonMemoryFacts := []struct {
+		id  event.EventID
+		typ string
+		raw string
+	}{
+		{id: "task-fact-1", typ: "tagent.task.fact", raw: `{"task_id":"t-1","status":"settled"}`},
+		{id: "settlement-1", typ: "delivery.settlement", raw: `{"delivery_id":"d-1","state":"delivered"}`},
+		{id: "approval-fact-1", typ: "tagent.approval.fact", raw: `{"approval_id":"ap-1","verdict":"allow"}`},
+		{id: "approval-req-1", typ: "tagent.approval.request", raw: `{"request_id":"req-1","tool":"exec"}`},
+		{id: "checkpoint-1", typ: "checkpoint.slice", raw: `{"slice_id":"sl-1","seq":1}`},
+		{id: "compress-req-1", typ: "compress.request", raw: `{"judgment":"j-1"}`},
+		{id: "compress-prod-1", typ: "compress.product", raw: `{"product":"p-1"}`},
+		{id: "file-fact-1", typ: "file_fact", raw: `{"path":"/tmp/a.txt"}`},
+		{id: "final-round-1", typ: "final_round.request", raw: `{"reason":"done"}`},
+	}
+	for i, item := range nonMemoryFacts {
+		body := []byte(item.raw)
+		facts.addRaw(alphaScope, durable.FactRecord{
+			Header: durable.FactHeader{
+				ID:        item.id,
+				Scope:     alphaScope,
+				Timestamp: at.Add(time.Duration(i+1) * time.Second),
+				Type:      item.typ,
+				Summary:   item.typ,
+				BodyLen:   int64(len(body)),
+			},
+			Body: body,
+		})
+	}
+
+	assertNoPartitionKey := func(t *testing.T, label string, obj map[string]any) {
+		t.Helper()
+		if _, exists := obj["partition"]; exists {
+			t.Fatalf("%s JSON unexpectedly contains partition field: %v", label, obj)
+		}
+	}
+
+	index := search.NewStoreIndex(facts, keywordEmbedder{}, nil)
+	tools := New(Reads{Index: index, Facts: facts}, []string{"agent-a"})
+
+	recentRaw, err := findTool(t, tools, RecentToolName).Call(ctx, []byte(`{"limit":10}`))
+	if err != nil {
+		t.Fatalf("recall_recent with mixed internal facts: %v", err)
+	}
+	var recent recentAnswer
+	if err := json.Unmarshal([]byte(recentRaw.(string)), &recent); err != nil {
+		t.Fatalf("decode recall_recent answer: %v", err)
+	}
+	if recent.Count != 1 || len(recent.Items) != 1 || recent.Items[0].Key != "a-dialogue" {
+		t.Fatalf("recall_recent answered %+v, want only a-dialogue", recent)
+	}
+	var recentObj map[string]any
+	if err := json.Unmarshal([]byte(recentRaw.(string)), &recentObj); err != nil {
+		t.Fatalf("decode recall_recent map: %v", err)
+	}
+	if items, ok := recentObj["items"].([]any); !ok || len(items) != 1 {
+		t.Fatalf("recall_recent items JSON = %#v, want 1 item", recentObj["items"])
+	} else {
+		assertNoPartitionKey(t, "recall_recent item", items[0].(map[string]any))
+	}
+
+	queryRaw, err := findTool(t, tools, QueryToolName).Call(ctx, []byte(`{"text":"needle"}`))
+	if err != nil {
+		t.Fatalf("recall_query with mixed internal facts: %v", err)
+	}
+	var queried queryAnswer
+	if err := json.Unmarshal([]byte(queryRaw.(string)), &queried); err != nil {
+		t.Fatalf("decode recall_query answer: %v", err)
+	}
+	if queried.Count != 1 || len(queried.Items) != 1 || queried.Items[0].Key != "a-dialogue" {
+		t.Fatalf("recall_query answered %+v, want only a-dialogue", queried)
+	}
+	var queryObj map[string]any
+	if err := json.Unmarshal([]byte(queryRaw.(string)), &queryObj); err != nil {
+		t.Fatalf("decode recall_query map: %v", err)
+	}
+	if items, ok := queryObj["items"].([]any); !ok || len(items) != 1 {
+		t.Fatalf("recall_query items JSON = %#v, want 1 item", queryObj["items"])
+	} else {
+		assertNoPartitionKey(t, "recall_query item", items[0].(map[string]any))
+	}
+
+	stubIdx := &stubMemoryIndex{
+		hits: []search.IndexHit{
+			{Scope: alphaScope, EventID: "task-fact-1", Score: 1.0},
+			{Scope: alphaScope, EventID: "settlement-1", Score: 0.9},
+			{Scope: alphaScope, EventID: "a-dialogue", Score: 0.8},
+		},
+	}
+	stubTools := New(Reads{Index: stubIdx, Facts: facts}, []string{"agent-a"})
+	stubQueryRaw, err := findTool(t, stubTools, QueryToolName).Call(ctx, []byte(`{"text":"needle"}`))
+	if err != nil {
+		t.Fatalf("recall_query over stub index with non-memory hits: %v", err)
+	}
+	var stubQueried queryAnswer
+	if err := json.Unmarshal([]byte(stubQueryRaw.(string)), &stubQueried); err != nil {
+		t.Fatalf("decode stub recall_query answer: %v", err)
+	}
+	if stubQueried.Count != 1 || len(stubQueried.Items) != 1 || stubQueried.Items[0].Key != "a-dialogue" || stubQueried.Dropped != 2 {
+		t.Fatalf("recall_query over stub index answered %+v, want a-dialogue with dropped=2", stubQueried)
+	}
+
+	get := findTool(t, tools, GetToolName)
+	for _, hidden := range []event.EventID{"task-fact-1", "settlement-1", "checkpoint-1"} {
+		hiddenRaw, err := get.Call(ctx, []byte(`{"key":"`+string(hidden)+`"}`))
+		if err != nil {
+			t.Fatalf("recall_get(%s): %v", hidden, err)
+		}
+		var hiddenGot getAnswer
+		if err := json.Unmarshal([]byte(hiddenRaw.(string)), &hiddenGot); err != nil {
+			t.Fatalf("decode recall_get(%s): %v", hidden, err)
+		}
+		if hiddenGot.Found || hiddenGot.Reason != reasonMissing {
+			t.Fatalf("recall_get(%s) answered %+v, want found=false reason=missing", hidden, hiddenGot)
+		}
+		var hiddenObj map[string]any
+		if err := json.Unmarshal([]byte(hiddenRaw.(string)), &hiddenObj); err != nil {
+			t.Fatalf("decode recall_get(%s) map: %v", hidden, err)
+		}
+		assertNoPartitionKey(t, "recall_get hidden", hiddenObj)
+	}
+
+	dialogueRaw, err := get.Call(ctx, []byte(`{"key":"a-dialogue"}`))
+	if err != nil {
+		t.Fatalf("recall_get(a-dialogue): %v", err)
+	}
+	var dialogueGot getAnswer
+	if err := json.Unmarshal([]byte(dialogueRaw.(string)), &dialogueGot); err != nil {
+		t.Fatalf("decode recall_get(a-dialogue): %v", err)
+	}
+	if !dialogueGot.Found || dialogueGot.Key != "a-dialogue" {
+		t.Fatalf("recall_get(a-dialogue) answered %+v, want found=true", dialogueGot)
+	}
+	var dialogueObj map[string]any
+	if err := json.Unmarshal([]byte(dialogueRaw.(string)), &dialogueObj); err != nil {
+		t.Fatalf("decode recall_get(a-dialogue) map: %v", err)
+	}
+	assertNoPartitionKey(t, "recall_get found", dialogueObj)
 }

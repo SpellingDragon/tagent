@@ -4,7 +4,7 @@
 
 ## 核心架构（ADR-0008 / ADR-0009 / ADR-0010）
 
-> 注：ADR-0010 为已裁定的极简开放内核架构目标，仓库正按工单逐波收敛以下条款（已取代 ADR-0008 / ADR-0009 中冲突的内置重型状态机与私有后门实现）。
+> 注：ADR-0010 极简开放内核已落地为当前主线架构，取代 ADR-0008 / ADR-0009 中冲突的内置重型状态机与私有后门条款。
 
 - **单一原子化 `api/config` 静态不可变装配与有界真排空**：废止 ADR-0007 运行期多代热更并移除 `api/document`；`api/config` 统一支持 `builtin:<name>` 内建模板、裸工具名与 `{ agent: <id>, ... }` 委派简写、`MergePluginMounts` 消减（含顶层 `-compress` 禁用继承）及正数 `context_window` 自动启用 `compress`；ADR-0010 将顶层 `compress_threshold` / `keep_recent_tasks` 收拢至 `compress` 插件 `with` 参数；配置经 strict 解码并在加载期一次性锚定 `baseDir`（校验 `skill_dirs` 存在并自动纳入只读 `ReadRoots`、`memory/embedder` 统一继承顶层 `decl.Providers`）；`Run.Close` 先停止后台写者并有界排空子任务，再以独立有界 `cleanupCtx` 零吞错落盘最终检查点并关闭存储。
 - **单一七方法 `FactStore`、`GuardFactStore` 与可丢弃派生快照**（`api/durable`、`memory/ledger`、`memory/search`）：`api/durable.FactStore` 收敛为 `AppendCommitted`、`Get`、`Scan`、`ListScopes`、`SaveCheckpoint`、`LoadCheckpoint`、`Close` 七方法单一接口（消除 `memory/ledger.ScopeLister` 私有断言，移除 `RotateToHistory` / `ReadSlice`），统一由 `GuardFactStore` 强验入站 `Validate`/SHA256 与出站 `Scope`/SHA256，并以 `durabletest.VerifyFactStore` 作为准入验真标准；内置文件存储仅维护单文件只追加日志与同目录原子快照（卸除双文件在线轮转与 `rotate.intent`），`LoadCheckpoint` 未命中/损坏/`CutSeq > maxFactSeq` 自动丢弃并退回 `Seq=1` 全链重放，`SaveCheckpoint` 写失败保留脏标记而不伪报事实提交失败；派生检索经 `MemoryIndex`（`Index` / `Search`）与 `HydrateAuthorizedHits` 二次核验水合闭环（内置仅做有界近邻兜底，卸除 SLRU/CMS、`recall_trace` 与 `include_parent`）。
@@ -31,7 +31,7 @@
 | `resources/prompts/` | 运行期系统与工具提示词资产及 `builtin:<name>` 嵌入模板真源 |
 | `golden/runtime/` | 架构依赖 DAG、ADR-0006 守护注册表、段龄与验收金样 |
 | `scripts/` | 统一 Lint、3-module Race 门禁、`codetools`、`comment_policy` 与运维辅助脚本 |
-| `tests/integration/` | 13 个端到端契约集成测试包 |
+| `tests/integration/` | 12 个端到端契约集成测试包 |
 | `docs/` | [ARCHITECTURE.md](docs/ARCHITECTURE.md)、[LINT_AND_CI.md](docs/LINT_AND_CI.md) 与架构裁决 `docs/adr/0001..0010.md` |
 
 ## 架构裁决记录（ADR）
@@ -44,8 +44,8 @@
 - [0006](docs/adr/0006-three-hooks-is-the-core-iteration-principle.md) 三挂点是核心迭代原则
 - [0007](docs/adr/0007-generation-scoped-runtime-plugin-lifecycle.md) 运行期代际插件生命周期（已被 ADR-0008 废止）
 - [0008](docs/adr/0008-static-assembly-and-uniform-contracts.md) 静态装配与统一度量衡契约
-- [0009](docs/adr/0009-feature-endpoint-and-pure-three-hooks.md) 特性终点收敛与纯三挂点闭合（当前代码态）
-- [0010](docs/adr/0010-minimal-open-kernel.md) 极简开放内核与有所接受的能力护栏（已裁定，待实施收敛）
+- [0009](docs/adr/0009-feature-endpoint-and-pure-three-hooks.md) 特性终点收敛与纯三挂点闭合（冲突的内置重型状态机条款已由 ADR-0010 取代）
+- [0010](docs/adr/0010-minimal-open-kernel.md) 极简开放内核与有所接受的能力护栏（当前代码态）
 
 ## 构建、验证与 CI
 

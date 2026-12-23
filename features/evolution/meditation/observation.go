@@ -1,14 +1,17 @@
 package meditation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
@@ -339,6 +342,53 @@ func observe(ctx context.Context, scope ReflectionScope, reflectionAddr event.Ad
 	return scan, nil
 }
 
+type committedEventWire struct {
+	Key       event.EventID     `json:"key"`
+	Type      string            `json:"type"`
+	Timestamp json.RawMessage   `json:"timestamp"`
+	Meta      map[string]string `json:"meta"`
+	Message   model.Message     `json:"message"`
+	Owner     event.Address     `json:"owner"`
+	Source    event.Address     `json:"source"`
+	Target    event.Address     `json:"target"`
+}
+
+func parseCommittedTimestamp(raw json.RawMessage) time.Time {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return time.Time{}
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil || text == "" {
+			return time.Time{}
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, text); err == nil {
+			return parsed
+		}
+		if parsed, err := time.Parse(time.RFC3339, text); err == nil {
+			return parsed
+		}
+		return time.Time{}
+	}
+	var ms int64
+	if err := json.Unmarshal(trimmed, &ms); err == nil {
+		if ms == 0 || ms == (time.Time{}).UnixMilli() {
+			return time.Time{}
+		}
+		return time.UnixMilli(ms).UTC()
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f {
+		ms = int64(f)
+		if ms == 0 || ms == (time.Time{}).UnixMilli() {
+			return time.Time{}
+		}
+		return time.UnixMilli(ms).UTC()
+	}
+	return time.Time{}
+}
+
 // decodeCommittedEvent converts one committed fact into an event and its display body.
 func decodeCommittedEvent(rec plugin.CommittedFact) (event.Event, string) {
 	evt := event.Event{
@@ -347,11 +397,28 @@ func decodeCommittedEvent(rec plugin.CommittedFact) (event.Event, string) {
 		Timestamp: rec.Timestamp,
 		Meta:      rec.Meta,
 	}
-	if len(rec.Body) == 0 {
+	trimmed := bytes.TrimSpace(rec.Body)
+	if len(trimmed) == 0 {
 		return evt, ""
 	}
-	var decoded event.Event
-	if err := json.Unmarshal(rec.Body, &decoded); err == nil && (decoded.Type != "" || decoded.Key != "" || decoded.Message.Content != "" || decoded.Message.Role != "") {
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		var wire committedEventWire
+		if err := json.Unmarshal(trimmed, &wire); err != nil {
+			return evt, ""
+		}
+		if wire.Key == "" && wire.Type == "" && wire.Message.Content == "" && wire.Message.Role == "" && len(wire.Message.ToolCalls) == 0 && len(wire.Meta) == 0 {
+			return evt, ""
+		}
+		decoded := event.Event{
+			Key:       wire.Key,
+			Type:      wire.Type,
+			Timestamp: parseCommittedTimestamp(wire.Timestamp),
+			Meta:      wire.Meta,
+			Message:   wire.Message,
+			Owner:     wire.Owner,
+			Source:    wire.Source,
+			Target:    wire.Target,
+		}
 		if decoded.Key == "" {
 			decoded.Key = rec.ID
 		}

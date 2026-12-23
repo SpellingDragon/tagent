@@ -53,8 +53,8 @@ var ErrRecallUnwired = errors.New("recall: the deployment wires no read face for
 var ErrRecallKey = errors.New("recall: the call names no event key")
 
 // reasonMissing and reasonOutOfScope name why an answer serves no text for a
-// key: the read face holds no such event, or the event lies outside the granted
-// agent scopes.
+// key: no visible event with that key exists in the authorized scopes, or the
+// caller holds an empty granted scope allowlist.
 const (
 	reasonMissing    = "missing"
 	reasonOutOfScope = "out_of_scope"
@@ -141,18 +141,15 @@ type eventItem struct {
 	Summary string `json:"summary"`
 	// Time is the event time in Unix milliseconds.
 	Time int64 `json:"time"`
-	// Partition is the optional numeric partition field retained for wire compatibility.
-	Partition int `json:"partition"`
 }
 
 // itemOf renders one event reference as the item an answer carries.
 func itemOf(ref memory.EventReference) eventItem {
 	return eventItem{
-		Key:       ref.Key,
-		Type:      ref.Type,
-		Summary:   ref.Summary,
-		Time:      ref.Timestamp,
-		Partition: ref.PartitionID,
+		Key:     ref.Key,
+		Type:    ref.Type,
+		Summary: ref.Summary,
+		Time:    ref.Timestamp,
 	}
 }
 

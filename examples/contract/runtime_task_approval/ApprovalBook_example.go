@@ -10,7 +10,7 @@ import (
 
 // ExampleApprovalBook registers one call for approval and records its ruling.
 func ExampleApprovalBook(ctx context.Context, tool string, jsonArgs []byte) (*approval.ApprovalRequest, error) {
-	book := approval.NewApprovalManager("", 5*time.Minute)
+	book := approval.NewApprovalManager(5 * time.Minute)
 	request, err := book.Request(ctx, "", tool, jsonArgs, "high", "example.rule", "operator approval required")
 	if err != nil {
 		return nil, err

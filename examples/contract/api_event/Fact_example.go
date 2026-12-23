@@ -38,14 +38,14 @@ func (c *factCatalog) Kind(key string) (string, bool) {
 	return kind, ok
 }
 
-// ExampleFact files one event family fact and one compress request family fact, reports
-// that a restatement on a non-identity field keeps the identity and type it was filed
-// under, and reports that a second fact quoting the same identity is refused.
+// ExampleFact files one event family fact and one final round request family fact,
+// reports that a restatement on a non-identity field keeps the identity and type it was
+// filed under, and reports that a second fact quoting the same identity is refused.
 func ExampleFact() {
 	catalog := newFactCatalog()
 	stamp := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
 	produced := event.Event{Key: "evt-1", Type: event.TypeAgentOutput, Timestamp: stamp}
-	judged := event.CompressRequestFor("memory.curation", "seq-1", "the card sequence exceeds the curation bound")
+	judged := event.FinalRoundRequestFor("session-a#7", "budget", 3, time.Minute)
 
 	if err := catalog.File(produced); err != nil {
 		return

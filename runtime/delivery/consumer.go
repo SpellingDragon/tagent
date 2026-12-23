@@ -261,13 +261,20 @@ func retryBackoffAttempt(attempt int) int {
 	return attempt - 1
 }
 
-// Snapshot answers the unsettled obligations of scope as explicit JSON.
+// Snapshot answers the unsettled obligations of a complete session scope as
+// explicit JSON, or an empty obligation list for the zero framework scope.
 func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, error) {
 	if c == nil {
 		return []byte(`{"obligations":[]}`), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if scope.IsZero() {
+		return []byte(`{"obligations":[]}`), nil
+	}
+	if !scope.IsComplete() {
+		return nil, fmt.Errorf("%w: incomplete scope %v", ErrCorruptSnapshot, scope)
 	}
 	c.mu.Lock()
 	items := make([]obligationWire, 0)
@@ -301,13 +308,18 @@ func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, e
 	return json.Marshal(snapshotWire{Obligations: items})
 }
 
-// Restore replaces the whole in-memory state of scope with the stored payload.
+// Restore replaces the in-memory state of one complete session scope with the
+// stored payload. The zero framework scope carries no delivery obligations; it
+// accepts only empty payloads and leaves all session obligations untouched.
 func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte) error {
 	if c == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !scope.IsZero() && !scope.IsComplete() {
+		return fmt.Errorf("%w: incomplete scope %v", ErrCorruptSnapshot, scope)
 	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -316,6 +328,12 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 	var wire snapshotWire
 	if err := json.Unmarshal(trimmed, &wire); err != nil {
 		return fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
+	}
+	if scope.IsZero() {
+		if len(wire.Obligations) > 0 {
+			return fmt.Errorf("%w: framework scope carries session obligations", ErrCorruptSnapshot)
+		}
+		return nil
 	}
 	now := c.now().UTC()
 	type restoredItem struct {
@@ -347,13 +365,9 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 		}
 		target := item.Target
 		if !target.IsComplete() {
-			if scope.IsComplete() {
-				target = scope
-			} else {
-				return fmt.Errorf("%w: obligation %q names no target", ErrCorruptSnapshot, item.ID)
-			}
+			target = scope
 		}
-		if scope.IsComplete() && !scopeMatchesAddress(scope, target) {
+		if !scopeMatchesAddress(scope, target) {
 			return fmt.Errorf("%w: obligation %q targets another scope", ErrCorruptSnapshot, item.ID)
 		}
 		restored = append(restored, restoredItem{
@@ -408,21 +422,9 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 	return nil
 }
 
-// scopeMatchesAddress reports whether one target belongs to scope.
+// scopeMatchesAddress reports whether one target belongs to a complete session scope.
 func scopeMatchesAddress(scope, target event.Address) bool {
-	if scope.IsZero() {
-		return true
-	}
-	if target.SessionID == "" {
-		return false
-	}
-	if scope.SessionID != "" && target.SessionID != scope.SessionID {
-		return false
-	}
-	if scope.AgentID != "" && target.AgentID != "" && target.AgentID != scope.AgentID {
-		return false
-	}
-	return true
+	return scope.IsComplete() && target == scope
 }
 
 // recordSettlement persists one settlement fact and folds it into memory.

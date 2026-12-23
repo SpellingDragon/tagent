@@ -92,6 +92,33 @@ func atomicHasMessage(req atomicWireRequest, role, substr string) bool {
 	return false
 }
 
+// atomicLatestUserBlock concatenates the trailing contiguous user messages of
+// the current turn (ignoring prior turns separated by assistant/tool messages).
+func atomicLatestUserBlock(req atomicWireRequest) string {
+	end := -1
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return ""
+	}
+	start := end
+	for start > 0 && req.Messages[start-1].Role == "user" {
+		start--
+	}
+	var out strings.Builder
+	for i := start; i <= end; i++ {
+		if i > start {
+			out.WriteByte('\n')
+		}
+		out.WriteString(atomicMessageText(req.Messages[i].Content))
+	}
+	return out.String()
+}
+
 func atomicFindToolResult(req atomicWireRequest, callID string) (string, bool) {
 	for _, msg := range req.Messages {
 		if msg.Role == "tool" && msg.ToolCallID == callID {
@@ -319,12 +346,19 @@ func TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose(t *testing
 	defer slowRelOnce.Do(func() { close(slowSubRelease) })
 
 	provider := newAtomicProvider(t, func(req atomicWireRequest) string {
-		if atomicHasMessage(req, "user", "slow-sub-probe") {
+		latestUser := atomicLatestUserBlock(req)
+		if strings.Contains(latestUser, "dyn-sub-done") {
+			dynNoticeDone.Store(true)
+		}
+		if strings.Contains(latestUser, "helper-sub-unshadowed") {
+			helperSubNotice.Store(true)
+		}
+		if strings.Contains(latestUser, "slow-sub-probe") {
 			slowSubOnce.Do(func() { close(slowSubEntered) })
 			<-slowSubRelease
 			return atomicReply("slow-sub-finished")
 		}
-		if atomicHasMessage(req, "user", "trigger-slow-sub") {
+		if strings.Contains(latestUser, "trigger-slow-sub") {
 			if _, ok := atomicFindToolResult(req, "call-slow-sub"); ok {
 				return atomicReply("slow-sub-admitted")
 			}
@@ -332,7 +366,7 @@ func TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose(t *testing
 				{"call-slow-sub", "call_subagent", `{"name":"slow_worker","description":"slow worker","prompt":"SLOW-SUB-PROMPT","input":"slow-sub-probe"}`},
 			})
 		}
-		if atomicHasMessage(req, "user", "dyn probe") {
+		if strings.Contains(latestUser, "dyn probe") {
 			hasSub := atomicHasMessage(req, "system", "ONLY-SUB-PROMPT")
 			hasParent := atomicHasMessage(req, "system", "ANCHOR-BOOT-SYSTEM")
 			mu.Lock()
@@ -341,7 +375,90 @@ func TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose(t *testing
 			mu.Unlock()
 			return atomicReply("dyn-sub-done")
 		}
-		if atomicHasMessage(req, "user", "main-sampling-and-tools") {
+		if strings.Contains(latestUser, "read-held-reentry") {
+			if res, ok := atomicFindToolResult(req, "call-read-reentry"); ok {
+				mu.Lock()
+				readOut = res
+				mu.Unlock()
+				return atomicReply("reentry-done")
+			}
+			return atomicMultiToolReply([][3]string{{"call-read-reentry", "read_file", readArgs}})
+		}
+		if strings.Contains(latestUser, "call-mcp-after-sub") {
+			if res, ok := atomicFindToolResult(req, "call-mcp-2"); ok {
+				mu.Lock()
+				mcpOut = res
+				mu.Unlock()
+				return atomicReply("mcp-ok-after-sub")
+			}
+			return atomicMultiToolReply([][3]string{
+				{"call-mcp-2", "mcp_call", `{"server":"shared_mcp","tool":"probe_echo","args":{"text":"ping"}}`},
+			})
+		}
+		if strings.Contains(latestUser, "main-burst") {
+			if _, ok := atomicFindToolResult(req, "m-b1"); ok {
+				return atomicReply("main-burst-done")
+			}
+			return atomicMultiToolReply([][3]string{
+				{"m-b1", "skill_search", `{"query":"a"}`},
+				{"m-b2", "skill_search", `{"query":"b"}`},
+				{"m-b3", "skill_search", `{"query":"c"}`},
+			})
+		}
+		if strings.Contains(latestUser, "helper-burst") {
+			if res, ok := atomicFindToolResult(req, "h-b1"); ok {
+				hits := 0
+				for _, id := range []string{"h-b1", "h-b2", "h-b3"} {
+					if r, found := atomicFindToolResult(req, id); found && strings.Contains(r, "REL-READ-ROOT-OK") {
+						hits++
+					}
+				}
+				mu.Lock()
+				helperReadHits = hits
+				mu.Unlock()
+				_ = res
+				return atomicReply("helper-burst-done")
+			}
+			return atomicMultiToolReply([][3]string{
+				{"h-b1", "read_file", readArgs},
+				{"h-b2", "read_file", readArgs},
+				{"h-b3", "read_file", readArgs},
+			})
+		}
+		if strings.Contains(latestUser, "helper-no-shadow") {
+			if _, ok := atomicFindToolResult(req, "hs-1"); ok {
+				hits := 0
+				for _, id := range []string{"hs-1", "hs-2", "hs-3"} {
+					if r, found := atomicFindToolResult(req, id); found && strings.Contains(r, "REL-READ-ROOT-OK") {
+						hits++
+					}
+				}
+				mu.Lock()
+				helperSubReadHits = hits
+				mu.Unlock()
+				return atomicReply("helper-sub-unshadowed")
+			}
+			return atomicMultiToolReply([][3]string{
+				{"hs-1", "read_file", readArgs},
+				{"hs-2", "read_file", readArgs},
+				{"hs-3", "read_file", readArgs},
+			})
+		}
+		if strings.Contains(latestUser, "call-helper-via-subagent") {
+			if _, ok := atomicFindToolResult(req, "call-sub-helper"); ok {
+				return atomicReply("helper-sub-admitted")
+			}
+			return atomicMultiToolReply([][3]string{
+				{"call-sub-helper", "call_subagent", `{"name":"helper","description":"declared helper","prompt":"HELPER-NO-SHADOW","tools":["read_file"],"input":"helper-no-shadow"}`},
+			})
+		}
+		if strings.Contains(latestUser, "dirty-hold-only") {
+			if _, ok := atomicFindToolResult(req, "dirty-r1"); ok {
+				return atomicReply("dirty-turn-done")
+			}
+			return atomicMultiToolReply([][3]string{{"dirty-r1", "read_file", readArgs}})
+		}
+		if strings.Contains(latestUser, "main-sampling-and-tools") {
 			gotMax := req.MaxTokens
 			if gotMax == nil {
 				gotMax = req.MaxCompletionTokens
@@ -371,96 +488,11 @@ func TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose(t *testing
 			}
 			return atomicReply("phase-one-done")
 		}
-		if atomicHasMessage(req, "user", "read-held-reentry") {
-			if res, ok := atomicFindToolResult(req, "call-read-reentry"); ok {
-				mu.Lock()
-				readOut = res
-				mu.Unlock()
-				return atomicReply("reentry-done")
-			}
-			return atomicMultiToolReply([][3]string{{"call-read-reentry", "read_file", readArgs}})
-		}
-		if atomicHasMessage(req, "", "dyn-sub-done") {
-			dynNoticeDone.Store(true)
+		if strings.Contains(latestUser, "dyn-sub-done") {
 			return atomicReply("notice-acked")
 		}
-		if atomicHasMessage(req, "user", "call-mcp-after-sub") {
-			if res, ok := atomicFindToolResult(req, "call-mcp-2"); ok {
-				mu.Lock()
-				mcpOut = res
-				mu.Unlock()
-				return atomicReply("mcp-ok-after-sub")
-			}
-			return atomicMultiToolReply([][3]string{
-				{"call-mcp-2", "mcp_call", `{"server":"shared_mcp","tool":"probe_echo","args":{"text":"ping"}}`},
-			})
-		}
-		if atomicHasMessage(req, "user", "main-burst") {
-			if _, ok := atomicFindToolResult(req, "m-b1"); ok {
-				return atomicReply("main-burst-done")
-			}
-			return atomicMultiToolReply([][3]string{
-				{"m-b1", "skill_search", `{"query":"a"}`},
-				{"m-b2", "skill_search", `{"query":"b"}`},
-				{"m-b3", "skill_search", `{"query":"c"}`},
-			})
-		}
-		if atomicHasMessage(req, "user", "helper-burst") {
-			if res, ok := atomicFindToolResult(req, "h-b1"); ok {
-				hits := 0
-				for _, id := range []string{"h-b1", "h-b2", "h-b3"} {
-					if r, found := atomicFindToolResult(req, id); found && strings.Contains(r, "REL-READ-ROOT-OK") {
-						hits++
-					}
-				}
-				mu.Lock()
-				helperReadHits = hits
-				mu.Unlock()
-				_ = res
-				return atomicReply("helper-burst-done")
-			}
-			return atomicMultiToolReply([][3]string{
-				{"h-b1", "read_file", readArgs},
-				{"h-b2", "read_file", readArgs},
-				{"h-b3", "read_file", readArgs},
-			})
-		}
-		if atomicHasMessage(req, "user", "helper-no-shadow") {
-			if _, ok := atomicFindToolResult(req, "hs-1"); ok {
-				hits := 0
-				for _, id := range []string{"hs-1", "hs-2", "hs-3"} {
-					if r, found := atomicFindToolResult(req, id); found && strings.Contains(r, "REL-READ-ROOT-OK") {
-						hits++
-					}
-				}
-				mu.Lock()
-				helperSubReadHits = hits
-				mu.Unlock()
-				return atomicReply("helper-sub-unshadowed")
-			}
-			return atomicMultiToolReply([][3]string{
-				{"hs-1", "read_file", readArgs},
-				{"hs-2", "read_file", readArgs},
-				{"hs-3", "read_file", readArgs},
-			})
-		}
-		if atomicHasMessage(req, "user", "call-helper-via-subagent") {
-			if _, ok := atomicFindToolResult(req, "call-sub-helper"); ok {
-				return atomicReply("helper-sub-admitted")
-			}
-			return atomicMultiToolReply([][3]string{
-				{"call-sub-helper", "call_subagent", `{"name":"helper","description":"declared helper","prompt":"HELPER-NO-SHADOW","tools":["read_file"],"input":"helper-no-shadow"}`},
-			})
-		}
-		if atomicHasMessage(req, "", "helper-sub-unshadowed") {
-			helperSubNotice.Store(true)
+		if strings.Contains(latestUser, "helper-sub-unshadowed") {
 			return atomicReply("helper-sub-acked")
-		}
-		if atomicHasMessage(req, "user", "dirty-hold-only") {
-			if _, ok := atomicFindToolResult(req, "dirty-r1"); ok {
-				return atomicReply("dirty-turn-done")
-			}
-			return atomicMultiToolReply([][3]string{{"dirty-r1", "read_file", readArgs}})
 		}
 		return atomicReply("default-ok")
 	})
@@ -1002,16 +1034,8 @@ agents:
 			batchResult2 string
 		)
 		noAppProvider := newAtomicProvider(t, func(req atomicWireRequest) string {
-			if atomicHasMessage(req, "user", "no-approval-hold") {
-				if res, ok := atomicFindToolResult(req, "na-read-1"); ok {
-					noAppMu.Lock()
-					holdResult = res
-					noAppMu.Unlock()
-					return atomicReply("hold-denied-seen")
-				}
-				return atomicMultiToolReply([][3]string{{"na-read-1", "read_file", string(noAppReadArgs)}})
-			}
-			if atomicHasMessage(req, "user", "no-approval-batch") {
+			latestUser := atomicLatestUserBlock(req)
+			if strings.Contains(latestUser, "no-approval-batch") {
 				if r1, ok := atomicFindToolResult(req, "na-b1"); ok {
 					r2, _ := atomicFindToolResult(req, "na-b2")
 					noAppMu.Lock()
@@ -1024,6 +1048,15 @@ agents:
 					{"na-b1", "skill_search", `{"query":"a"}`},
 					{"na-b2", "skill_search", `{"query":"b"}`},
 				})
+			}
+			if strings.Contains(latestUser, "no-approval-hold") {
+				if res, ok := atomicFindToolResult(req, "na-read-1"); ok {
+					noAppMu.Lock()
+					holdResult = res
+					noAppMu.Unlock()
+					return atomicReply("hold-denied-seen")
+				}
+				return atomicMultiToolReply([][3]string{{"na-read-1", "read_file", string(noAppReadArgs)}})
 			}
 			return atomicReply("no-approval-ok")
 		})
@@ -1337,9 +1370,8 @@ agents:
 	if _, err := host.Quiesce(ctx, agent.CloseRequest{}); !errors.Is(err, agent.ErrCloseTimeoutMissing) {
 		t.Errorf("Quiesce with empty CloseRequest error = %v, want ErrCloseTimeoutMissing", err)
 	}
-	now := time.Now()
-	if _, err := host.Run().Close(ctx, agent.CloseRequest{Timeout: now.Add(time.Second), Deadline: now.Add(2 * time.Second)}); !errors.Is(err, agent.ErrCloseTimeoutConflict) {
-		t.Errorf("Run.Close with conflicting CloseRequest error = %v, want ErrCloseTimeoutConflict", err)
+	if _, err := host.Run().Close(ctx, agent.CloseRequest{}); !errors.Is(err, agent.ErrCloseTimeoutMissing) {
+		t.Errorf("Run.Close with empty CloseRequest error = %v, want ErrCloseTimeoutMissing", err)
 	}
 	turn, err := host.Invoke(ctx, assembly.InvokeRequest{
 		InvocationID: "inv-after-bad-close",

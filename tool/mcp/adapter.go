@@ -12,7 +12,6 @@ import (
 	"context"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
-	trpcmcp "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 )
 
 // ToolNameMCPCall and ToolNameMCPDiscover name the built-in gateway tools, and
@@ -79,18 +78,6 @@ type Registry interface {
 	Remove(ctx context.Context, name string) error
 }
 
-// Connector builds one native MCP tool set from its connection declaration and
-// brings its session up before the registry hands the tool set out.
-//
-// The redline list (3 rules):
-// MUST build one native tool set from its connection declaration.
-// MUST bring the tool set's session up before the registry hands it out.
-// MUST NOT hand out a tool set whose session is not up.
-type Connector interface {
-	// Connect creates and initializes the native tool set described by config.
-	Connect(ctx context.Context, config trpcmcp.ConnectionConfig, opts ...trpcmcp.ToolSetOption) (*trpcmcp.ToolSet, error)
-}
-
 // Discovery resolves the tools reachable through one registry and re-lists a
 // live tool set.
 //
@@ -105,15 +92,4 @@ type Discovery interface {
 
 	// Refresh re-lists the tools of one live tool set.
 	Refresh(ctx context.Context, toolset trpctool.ToolSet) error
-}
-
-// DeclarationReloader re-issues the declarations of the built-in gateway tools.
-//
-// The redline list (2 rules):
-// MUST return the declarations in the order they are handed to a request.
-// MUST NOT answer a declaration of a tool the gateway does not serve.
-type DeclarationReloader interface {
-	// ReloadDeclarations returns the declarations of the built-in gateway tools
-	// in the order they are handed to a request.
-	ReloadDeclarations(ctx context.Context) []*trpctool.Declaration
 }

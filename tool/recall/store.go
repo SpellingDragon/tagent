@@ -90,10 +90,32 @@ func (b base) authorizedScopes(ctx context.Context) ([]durable.Scope, error) {
 	return authorized, nil
 }
 
+// isNonMemoryFactType reports whether typ names an internal mechanism fact
+// excluded from conversational memory recall.
+func isNonMemoryFactType(typ string) bool {
+	switch typ {
+	case "compress.request",
+		"compress.product",
+		"checkpoint.slice",
+		"tagent.task.fact",
+		"delivery.settlement",
+		"tagent.approval.fact",
+		"tagent.approval.request",
+		"file_fact",
+		"final_round.request":
+		return true
+	default:
+		return false
+	}
+}
+
 // decodeAuthorizedRecord decodes one stored body and verifies its key and owner
-// match the scope it was read from. Compression mechanism events report
-// visible=false so callers skip them cleanly.
+// match the scope it was read from. Non-memory internal facts report
+// visible=false so callers skip them cleanly without decoding EventBody.
 func decodeAuthorizedRecord(scope durable.Scope, record durable.FactRecord) (memory.EventBody, bool, error) {
+	if isNonMemoryFactType(record.Header.Type) {
+		return memory.EventBody{}, false, nil
+	}
 	body, err := memory.DecodeEventBody(record.Body)
 	if err != nil {
 		return memory.EventBody{}, false, err
@@ -104,16 +126,16 @@ func decodeAuthorizedRecord(scope durable.Scope, record durable.FactRecord) (mem
 	if err := scope.Matches(body.Owner); err != nil {
 		return memory.EventBody{}, false, fmt.Errorf("%w: %v", memory.ErrBodyKeyMismatch, err)
 	}
-	if event.CompressionMechanism(body.Type) {
+	if isNonMemoryFactType(body.Type) {
 		return memory.EventBody{}, false, nil
 	}
 	return body, true, nil
 }
 
 // lookupEvent finds one event by identity across exact authorized session
-// scopes. The second result reports whether the event is held inside an
-// authorized scope, and the third reports whether it is held only outside the
-// granted set. An empty allowlist denies without reading the store.
+// scopes without reading unauthorized scopes. The second result reports whether
+// the event is held inside an authorized scope, and the third reports an empty
+// granted allowlist denied without touching the store.
 func (b base) lookupEvent(ctx context.Context, key event.EventID) (eventHit, bool, bool, error) {
 	if b.reads.Facts == nil {
 		return eventHit{}, false, false, ErrRecallUnwired
@@ -121,34 +143,17 @@ func (b base) lookupEvent(ctx context.Context, key event.EventID) (eventHit, boo
 	if len(b.granted) == 0 {
 		return eventHit{}, false, true, nil
 	}
-	all, err := b.allScopesSorted(ctx)
+	scopes, err := b.authorizedScopes(ctx)
 	if err != nil {
 		return eventHit{}, false, false, err
 	}
-	var outside []durable.Scope
-	for _, scope := range all {
-		if _, session := scope.Address(); !session {
-			continue
-		}
-		if !b.admitsScope(scope) {
-			outside = append(outside, scope)
-			continue
-		}
+	for _, scope := range scopes {
 		hit, held, err := b.eventInScope(ctx, scope, key)
 		if err != nil {
 			return eventHit{}, false, false, err
 		}
 		if held {
 			return hit, true, false, nil
-		}
-	}
-	for _, scope := range outside {
-		_, held, err := b.reads.Facts.Get(ctx, scope, key)
-		if err != nil {
-			return eventHit{}, false, false, err
-		}
-		if held {
-			return eventHit{}, false, true, nil
 		}
 	}
 	return eventHit{}, false, false, nil

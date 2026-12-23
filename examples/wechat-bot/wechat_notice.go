@@ -111,6 +111,11 @@ type tailQuerier interface {
 	QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error)
 }
 
+// agentTailQuerier 按精确 agent 身份读取最新尾事件。
+type agentTailQuerier interface {
+	QueryAgentTail(ctx context.Context, agentName string, limit int) ([]memory.EventReference, error)
+}
+
 // errSceneUnwired 是“本进程的 run 不观察任何存储层”的具名降级因：通报必须说出原因，
 // 而不是印一个空现场块。
 var errSceneUnwired = errors.New("wechat-bot: the assembled run observes no storage tier")
@@ -118,14 +123,31 @@ var errSceneUnwired = errors.New("wechat-bot: the assembled run observes no stor
 // sceneFace 是现场块的读面：一次观察读（本进程 run 能看到的事实链尾部）。读面缺席时
 // 按名拒绝，故通报走具名降级而非空块。
 type sceneFace struct {
-	read func(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error)
+	read      func(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error)
+	readAgent func(ctx context.Context, agentName string, limit int) ([]memory.EventReference, error)
 }
 
 func (s sceneFace) QueryEvents(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
-	if s.read == nil {
-		return nil, errSceneUnwired
+	if s.read != nil {
+		return s.read(ctx, opts)
 	}
-	return s.read(ctx, opts)
+	if s.readAgent != nil {
+		return s.readAgent(ctx, "", opts.Limit)
+	}
+	return nil, errSceneUnwired
+}
+
+func (s sceneFace) QueryAgentTail(ctx context.Context, agentName string, limit int) ([]memory.EventReference, error) {
+	if s.readAgent != nil {
+		return s.readAgent(ctx, agentName, limit)
+	}
+	if s.read != nil {
+		return s.read(ctx, memory.QueryOptions{
+			Limit:   limit,
+			OrderBy: memory.QueryOrderByDesc,
+		})
+	}
+	return nil, errSceneUnwired
 }
 
 // opsScene 是两条启动通知在生产装配里读的现场面：装配好那个 run 能看到的事实链尾部，
@@ -139,36 +161,34 @@ func opsScene(host *assembly.Host) tailQuerier {
 	if run == nil {
 		return sceneFace{}
 	}
-	return sceneFace{read: func(ctx context.Context, opts memory.QueryOptions) ([]memory.EventReference, error) {
+	return sceneFace{readAgent: func(ctx context.Context, agentName string, limit int) ([]memory.EventReference, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		allowed := make(map[int]bool, len(opts.PartitionIDs))
-		for _, id := range opts.PartitionIDs {
-			allowed[id] = true
-		}
+		target := event.AgentID(strings.TrimSpace(agentName))
+		sessions := run.ActiveSessions(target)
 		refs := make([]memory.EventReference, 0)
-		for _, evt := range run.SessionFacts(event.Address{}) {
-			partition := memory.PartitionIDFromName(string(evt.Owner.AgentID))
-			if len(allowed) > 0 && !allowed[partition] {
-				continue
+		for _, addr := range sessions {
+			for _, evt := range run.SessionFacts(addr) {
+				if target != "" && evt.Owner.AgentID != target {
+					continue
+				}
+				refs = append(refs, memory.EventReference{
+					Key:       evt.Key,
+					Type:      string(evt.Type),
+					Summary:   evt.Meta[event.MetaKeyEventSummary],
+					Timestamp: evt.Timestamp.UnixMilli(),
+				})
 			}
-			refs = append(refs, memory.EventReference{
-				Key:         evt.Key,
-				PartitionID: partition,
-				Type:        string(evt.Type),
-				Summary:     evt.Meta[event.MetaKeyEventSummary],
-				Timestamp:   evt.Timestamp.UnixMilli(),
-			})
 		}
 		sort.SliceStable(refs, func(i, j int) bool {
-			if opts.OrderBy == memory.QueryOrderByDesc {
+			if refs[i].Timestamp != refs[j].Timestamp {
 				return refs[i].Timestamp > refs[j].Timestamp
 			}
-			return refs[i].Timestamp < refs[j].Timestamp
+			return refs[i].Key > refs[j].Key
 		})
-		if opts.Limit > 0 && len(refs) > opts.Limit {
-			refs = refs[:opts.Limit]
+		if limit > 0 && len(refs) > limit {
+			refs = refs[:limit]
 		}
 		return refs, nil
 	}}
@@ -179,11 +199,12 @@ func fetchWALTail(ctx context.Context, store tailQuerier, agentName string, limi
 	if store == nil {
 		return nil, fmt.Errorf("memstore unavailable")
 	}
-	pid := memory.PartitionIDFromName(agentName)
+	if byAgent, ok := store.(agentTailQuerier); ok {
+		return byAgent.QueryAgentTail(ctx, agentName, limit)
+	}
 	return store.QueryEvents(ctx, memory.QueryOptions{
-		PartitionIDs: []int{pid},
-		Limit:        limit,
-		OrderBy:      memory.QueryOrderByDesc,
+		Limit:   limit,
+		OrderBy: memory.QueryOrderByDesc,
 	})
 }
 
@@ -229,8 +250,8 @@ func buildNoticeText(meta map[string]string, refs []memory.EventReference, walEr
 	default:
 		for _, r := range refs {
 			summary := r.Summary
-			if len(summary) > walTailSummaryMaxChars {
-				summary = summary[:walTailSummaryMaxChars] + "…"
+			if runes := []rune(summary); len(runes) > walTailSummaryMaxChars {
+				summary = string(runes[:walTailSummaryMaxChars]) + "…"
 			}
 			summary = strings.ReplaceAll(summary, "\n", " ")
 			fmt.Fprintf(&b, "- [evt_%s|%s] %s (%s)\n",

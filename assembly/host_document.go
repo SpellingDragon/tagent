@@ -267,17 +267,20 @@ func normalizePromptFiles(agentID, promptBase, absBase string, declared []string
 	return out, nil
 }
 
-// normalizeToolRefs verifies host tools and agent references and anchors relative description files to baseDir.
+// normalizeToolRefs validates tool and delegation references, rejects shadowed or duplicate names, and anchors relative description files to baseDir.
 func normalizeToolRefs(agentID, baseDir string, declaredIDs map[string]bool, refs []config.ToolRef) ([]config.ToolRef, error) {
 	if len(refs) == 0 {
 		return nil, nil
 	}
 	out := make([]config.ToolRef, 0, len(refs))
+	seen := make(map[string]bool, len(refs))
 	for _, ref := range refs {
 		kind := strings.TrimSpace(ref.Kind)
-		target := strings.TrimSpace(ref.Agent)
+		explicitAgent := strings.TrimSpace(ref.Agent)
+		paramAgent := agentRef(ref)
+		target := explicitAgent
 		if target == "" {
-			target = agentRef(ref)
+			target = paramAgent
 		}
 		if kind == "" {
 			if target != "" {
@@ -288,27 +291,51 @@ func normalizeToolRefs(agentID, baseDir string, declaredIDs map[string]bool, ref
 		}
 		switch kind {
 		case "tool":
-			if len(ref.EventParams) > 0 {
-				return nil, fmt.Errorf("%w: agent %q tool %q sets event_params", ErrDeclarationInvalid, agentID, ref.Name)
-			}
-			if strings.TrimSpace(ref.Agent) != "" {
-				return nil, fmt.Errorf("%w: agent %q tool %q sets agent target %q", ErrDeclarationInvalid, agentID, ref.Name, ref.Agent)
-			}
 			name := strings.TrimSpace(ref.Name)
 			if name == "" {
 				name = strings.TrimSpace(ref.ID)
 			}
+			if _, has := ref.Params[subagent.ParamEventParams]; has || len(ref.EventParams) > 0 {
+				return nil, fmt.Errorf("%w: agent %q tool %q sets event_params", ErrDeclarationInvalid, agentID, name)
+			}
+			if _, has := ref.Params[subagent.ParamAgent]; has || explicitAgent != "" {
+				return nil, fmt.Errorf("%w: agent %q tool %q sets agent target %q", ErrDeclarationInvalid, agentID, name, target)
+			}
+			if _, has := ref.Params[subagent.ParamDescriptionFile]; has || strings.TrimSpace(ref.DescriptionFile) != "" {
+				return nil, fmt.Errorf("%w: agent %q tool %q sets description_file", ErrDeclarationInvalid, agentID, name)
+			}
 			if !hostContributes(name) {
 				return nil, fmt.Errorf("%w: %q declared by %q", ErrUnknownHostTool, name, agentID)
 			}
+			if seen[name] {
+				return nil, fmt.Errorf("%w: agent %q declares duplicate tool %q", ErrDeclarationInvalid, agentID, name)
+			}
+			seen[name] = true
 			ref.Kind = "tool"
 			ref.ID = name
 			ref.Name = name
 			out = append(out, ref)
 		case "agent":
+			if explicitAgent != "" && paramAgent != "" && explicitAgent != paramAgent {
+				return nil, fmt.Errorf("%w: agent %q delegation target %q conflicts with params.agent %q", ErrDeclarationInvalid, agentID, explicitAgent, paramAgent)
+			}
 			if target == "" || !declaredIDs[target] {
 				return nil, fmt.Errorf("%w: %q referenced by %q", ErrUnknownAgentReference, target, agentID)
 			}
+			name := strings.TrimSpace(ref.Name)
+			if name == "" {
+				name = strings.TrimSpace(ref.ID)
+			}
+			if name == "" {
+				name = target
+			}
+			if hostContributes(name) || name == "exec_run" || name == "exec_release" {
+				return nil, fmt.Errorf("%w: agent %q delegation %q shadows host tool", ErrDeclarationInvalid, agentID, name)
+			}
+			if seen[name] {
+				return nil, fmt.Errorf("%w: agent %q declares duplicate tool %q", ErrDeclarationInvalid, agentID, name)
+			}
+			seen[name] = true
 			params := make(map[string]string, len(ref.Params)+3)
 			for k, v := range ref.Params {
 				params[k] = v
@@ -319,8 +346,8 @@ func normalizeToolRefs(agentID, baseDir string, declaredIDs map[string]bool, ref
 				descFile = strings.TrimSpace(params[subagent.ParamDescriptionFile])
 			}
 			if descFile != "" {
-				if name, isBuiltin := prompts.ParseBuiltin(descFile); isBuiltin {
-					body, ok := prompts.Lookup(name)
+				if builtinName, isBuiltin := prompts.ParseBuiltin(descFile); isBuiltin {
+					body, ok := prompts.Lookup(builtinName)
 					if !ok {
 						return nil, fmt.Errorf("%w: agent %q unknown builtin template %q", ErrPromptFileUnreadable, agentID, descFile)
 					}
@@ -343,13 +370,6 @@ func normalizeToolRefs(agentID, baseDir string, declaredIDs map[string]bool, ref
 			if len(ref.EventParams) > 0 && strings.TrimSpace(params[subagent.ParamEventParams]) == "" {
 				params[subagent.ParamEventParams] = strings.Join(ref.EventParams, ",")
 			}
-			name := strings.TrimSpace(ref.Name)
-			if name == "" {
-				name = strings.TrimSpace(ref.ID)
-			}
-			if name == "" {
-				name = target
-			}
 			ref.Kind = "agent"
 			ref.ID = name
 			ref.Name = name
@@ -357,7 +377,7 @@ func normalizeToolRefs(agentID, baseDir string, declaredIDs map[string]bool, ref
 			ref.Params = params
 			out = append(out, ref)
 		default:
-			return nil, fmt.Errorf("tagent: agent %q declares tool kind %q, which this host does not wire", agentID, ref.Kind)
+			return nil, fmt.Errorf("%w: agent %q declares tool kind %q, which this host does not wire", ErrDeclarationInvalid, agentID, ref.Kind)
 		}
 	}
 	return out, nil

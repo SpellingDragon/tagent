@@ -481,7 +481,7 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 		t.Fatalf("OpenFactStore failed: %v", err)
 	}
 
-	approvals := approval.NewApprovalManager("", time.Hour, approval.WithApprovalStore(store))
+	approvals := approval.NewApprovalManager(time.Hour, approval.WithApprovalStore(store))
 	counter := newSymptomOrdinalConsumer("ordinal-counter", false)
 	coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{approvals, counter})
 	if err != nil {
@@ -527,7 +527,7 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 	}
 	defer func() { _ = reopenedStore.Close() }()
 
-	restoredApprovals := approval.NewApprovalManager("", time.Hour, approval.WithApprovalStore(reopenedStore))
+	restoredApprovals := approval.NewApprovalManager(time.Hour, approval.WithApprovalStore(reopenedStore))
 	restoredCounter := newSymptomOrdinalConsumer("ordinal-counter", false)
 	restoredCoordinator, err := checkpoint.NewConsumer(reopenedStore, []plugin.StatefulConsumer{restoredApprovals, restoredCounter})
 	if err != nil {
@@ -817,7 +817,7 @@ agents:
 	holdCfgPath := filepath.Join(holdRoot, "tagent.yaml")
 	writeHostDocumentFile(t, holdCfgPath, holdDoc)
 
-	approvals := approval.NewApprovalManager("", time.Hour)
+	approvals := approval.NewApprovalManager(time.Hour)
 	holdHost, err := assembly.Boot(holdCfgPath, assembly.WithApprovals(approvals), assembly.WithSender(&hostRecordingSender{}))
 	if err != nil {
 		t.Fatalf("Boot governance+approval host failed: %v", err)

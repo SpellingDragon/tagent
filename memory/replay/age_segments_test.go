@@ -284,7 +284,7 @@ func TestAgeFoldWaitsForTheVolumeThreshold(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FoldByAge: %v", err)
 	}
-	if report.Triggered || report.NewFolded != 0 || report.MidFolded != 0 || len(report.Products) != 0 || len(report.Requests) != 0 {
+	if report.Triggered || report.NewFolded != 0 || report.MidFolded != 0 || len(report.Products) != 0 {
 		t.Fatalf("report = %+v, want the fold to wait for the threshold", report)
 	}
 	if report.Volume != len(before) || report.Volume >= report.Threshold {
@@ -344,10 +344,6 @@ func TestAgeFoldFoldsTheMiddleBandIntoOneProduct(t *testing.T) {
 		}
 		if folded == 0 {
 			t.Fatalf("product %d folded no process detail of turn t%d", i, i+1)
-		}
-		want := event.CompressRequestFor(AgeProducerSegmentAge, strings.TrimPrefix(string(product.Key), "-"), AgeReasonSegmentFold)
-		if len(report.Requests) <= i || report.Requests[i].ID != want.ID {
-			t.Fatalf("request %d = %+v, want the content-addressed judgment %q", i, report.Requests, want.ID)
 		}
 	}
 	if got := processDetail(projection.Entries()); got != 4 {
@@ -433,10 +429,6 @@ func TestAgeFoldFoldsTheOlderBandsIntoOneHistorySummary(t *testing.T) {
 		if !strings.Contains(summary.Content, string(product.Key)) {
 			t.Fatalf("history summary content = %q, want the segment product %q referenced by key", summary.Content, product.Key)
 		}
-	}
-	want := event.CompressRequestFor(AgeProducerSegmentAge, strings.TrimPrefix(string(summary.Key), "-"), AgeReasonHistorySummary)
-	if last := report.Requests[len(report.Requests)-1]; last.ID != want.ID {
-		t.Fatalf("last request = %+v, want the content-addressed history judgment %q", last, want.ID)
 	}
 	got := projection.Entries()
 	if len(got) != 5 {
@@ -533,9 +525,6 @@ func TestAgeFoldMintsTheSameProductsForTheSameMaterial(t *testing.T) {
 	for i := range first.Products {
 		if first.Products[i].Key != second.Products[i].Key || first.Products[i].Content != second.Products[i].Content {
 			t.Fatalf("product %d = %+v and %+v, want content-addressed identity", i, first.Products[i], second.Products[i])
-		}
-		if first.Requests[i].ID != second.Requests[i].ID {
-			t.Fatalf("request %d = %q and %q, want one identity per judgment", i, first.Requests[i].ID, second.Requests[i].ID)
 		}
 	}
 

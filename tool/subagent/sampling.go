@@ -5,6 +5,7 @@ package subagent
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
@@ -74,38 +75,25 @@ func (m *sampledModel) Info() trpcmodel.Info {
 
 // EffectiveGenerationConfig reports the generation configuration received by the wrapped model.
 func (m *sampledModel) EffectiveGenerationConfig(request *trpcmodel.Request) trpcmodel.GenerationConfig {
-	var cfg trpcmodel.GenerationConfig
-	if m != nil && m.inner != nil {
+	if m == nil {
+		if request == nil {
+			return trpcmodel.GenerationConfig{}
+		}
+		return cloneGenerationConfig(request.GenerationConfig)
+	}
+	base := request
+	if base == nil {
+		base = &trpcmodel.Request{}
+	}
+	decorated := m.decorate(base)
+	if m.inner != nil {
 		if reporting, ok := m.inner.(interface {
 			EffectiveGenerationConfig(*trpcmodel.Request) trpcmodel.GenerationConfig
 		}); ok {
-			cfg = reporting.EffectiveGenerationConfig(request)
-		} else if request != nil {
-			cfg = request.GenerationConfig
+			return cloneGenerationConfig(reporting.EffectiveGenerationConfig(decorated))
 		}
-	} else if request != nil {
-		cfg = request.GenerationConfig
 	}
-	if m == nil {
-		return cfg
-	}
-	if m.params.Temperature != nil && cfg.Temperature == nil {
-		value := *m.params.Temperature
-		cfg.Temperature = &value
-	}
-	if m.params.ThinkingEnabled != nil && cfg.ThinkingEnabled == nil {
-		value := *m.params.ThinkingEnabled
-		cfg.ThinkingEnabled = &value
-	}
-	if m.params.ReasoningEffort != "" && cfg.ReasoningEffort == nil {
-		value := m.params.ReasoningEffort
-		cfg.ReasoningEffort = &value
-	}
-	if m.params.MaxTokens > 0 && cfg.MaxTokens == nil {
-		value := m.params.MaxTokens
-		cfg.MaxTokens = &value
-	}
-	return cfg
+	return cloneGenerationConfig(decorated.GenerationConfig)
 }
 
 // GenerateContent serves one request with declared sampling filled in where unset.
@@ -156,6 +144,25 @@ func (m *sampledModel) decorate(request *trpcmodel.Request) *trpcmodel.Request {
 	return &out
 }
 
+// cloneGenerationConfig copies the pointer and slice fields of a generation configuration.
+func cloneGenerationConfig(in trpcmodel.GenerationConfig) trpcmodel.GenerationConfig {
+	return trpcmodel.GenerationConfig{
+		MaxTokens:        cloneInt(in.MaxTokens),
+		Temperature:      cloneFloat64(in.Temperature),
+		TopP:             cloneFloat64(in.TopP),
+		Stream:           in.Stream,
+		Stop:             slices.Clone(in.Stop),
+		PresencePenalty:  cloneFloat64(in.PresencePenalty),
+		FrequencyPenalty: cloneFloat64(in.FrequencyPenalty),
+		Logprobs:         cloneBool(in.Logprobs),
+		TopLogprobs:      cloneInt(in.TopLogprobs),
+		ReasoningEffort:  cloneString(in.ReasoningEffort),
+		ThinkingEnabled:  cloneBool(in.ThinkingEnabled),
+		ThinkingTokens:   cloneInt(in.ThinkingTokens),
+		ThinkingLevel:    cloneString(in.ThinkingLevel),
+	}
+}
+
 // cloneFloat64 copies one optional float; nil stays nil.
 func cloneFloat64(in *float64) *float64 {
 	if in == nil {
@@ -167,6 +174,24 @@ func cloneFloat64(in *float64) *float64 {
 
 // cloneBool copies one optional bool; nil stays nil.
 func cloneBool(in *bool) *bool {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+// cloneInt copies one optional int; nil stays nil.
+func cloneInt(in *int) *int {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+// cloneString copies one optional string; nil stays nil.
+func cloneString(in *string) *string {
 	if in == nil {
 		return nil
 	}

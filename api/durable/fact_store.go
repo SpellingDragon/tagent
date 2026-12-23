@@ -351,7 +351,8 @@ func (g *guardedFactStore) AppendCommitted(ctx context.Context, scope Scope, rec
 	}
 
 	out := make([]CommittedFact, len(committed))
-	var prevSeq int64
+	var prevFreshSeq int64
+	seenInBatch := make(map[event.EventID]CommittedFact, len(committed))
 	for i, c := range committed {
 		if c.Header.Scope != scope {
 			return nil, fmt.Errorf("durable: committed record %q returned scope %s, want %s: %w",
@@ -365,16 +366,35 @@ func (g *guardedFactStore) AppendCommitted(ctx context.Context, scope Scope, rec
 			return nil, fmt.Errorf("durable: committed record %q returned invalid seq %d: %w",
 				c.Header.ID, c.Header.Seq, ErrArchiveCorrupt)
 		}
-		if i > 0 && c.Header.Seq <= prevSeq {
-			return nil, fmt.Errorf("durable: committed record %q returned non-increasing seq %d after %d: %w",
-				c.Header.ID, c.Header.Seq, prevSeq, ErrArchiveCorrupt)
-		}
 		if c.Header.PayloadSHA256 != expectedSHA[i] {
 			return nil, fmt.Errorf("durable: committed record %q returned payload sha256 %q, want %q: %w",
 				c.Header.ID, c.Header.PayloadSHA256, expectedSHA[i], ErrArchiveCorrupt)
 		}
-		prevSeq = c.Header.Seq
+		first, seen := seenInBatch[c.Header.ID]
+		if c.Fresh {
+			if seen {
+				return nil, fmt.Errorf("durable: committed record %q repeated in batch with fresh=true: %w",
+					c.Header.ID, ErrArchiveCorrupt)
+			}
+			if c.Header.Seq <= prevFreshSeq {
+				return nil, fmt.Errorf("durable: committed record %q returned non-increasing fresh seq %d after %d: %w",
+					c.Header.ID, c.Header.Seq, prevFreshSeq, ErrArchiveCorrupt)
+			}
+			prevFreshSeq = c.Header.Seq
+		} else if seen {
+			if c.Header.Seq != first.Header.Seq {
+				return nil, fmt.Errorf("durable: committed record %q repeated in batch with seq %d, want %d: %w",
+					c.Header.ID, c.Header.Seq, first.Header.Seq, ErrArchiveCorrupt)
+			}
+			if c.Header.PayloadSHA256 != first.Header.PayloadSHA256 {
+				return nil, fmt.Errorf("durable: committed record %q repeated in batch with payload sha256 %q, want %q: %w",
+					c.Header.ID, c.Header.PayloadSHA256, first.Header.PayloadSHA256, ErrArchiveCorrupt)
+			}
+		}
 		c.Header.Meta = cloneMeta(c.Header.Meta)
+		if !seen {
+			seenInBatch[c.Header.ID] = c
+		}
 		out[i] = c
 	}
 	return out, nil

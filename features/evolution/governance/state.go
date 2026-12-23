@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,14 @@ const stateVersion = 1
 
 // maxAuditRecords bounds the audit records one scope keeps in its snapshot.
 const maxAuditRecords = 512
+
+// maxSeenRecords bounds the fact identifiers one scope tracks for idempotency.
+const maxSeenRecords = 4096
+
+const (
+	taskRecordFactType     = "tagent.task.fact"
+	taskTransitionAdmitted = "admitted"
+)
 
 // ErrCorruptState reports a governance snapshot payload this code cannot read.
 var ErrCorruptState = errors.New("governance: corrupt state payload")
@@ -48,9 +57,44 @@ type DenialRecord struct {
 }
 
 type scopeState struct {
-	budget *BudgetManager
-	audits []DenialRecord
-	seen   map[string]bool
+	budget        *BudgetManager
+	audits        []DenialRecord
+	seen          map[string]bool
+	seenOrder     []string
+	seenHead      int
+	pendingAdmits map[RiskLevel]int
+}
+
+func (s *scopeState) markSeen(factID string) bool {
+	if factID == "" {
+		return true
+	}
+	if s.seen == nil {
+		s.seen = map[string]bool{}
+	}
+	if s.seen[factID] {
+		return false
+	}
+	if len(s.seenOrder) < maxSeenRecords {
+		s.seenOrder = append(s.seenOrder, factID)
+	} else {
+		evicted := s.seenOrder[s.seenHead]
+		delete(s.seen, evicted)
+		s.seenOrder[s.seenHead] = factID
+		s.seenHead = (s.seenHead + 1) % maxSeenRecords
+	}
+	s.seen[factID] = true
+	return true
+}
+
+type taskFactWire struct {
+	Transition string `json:"transition"`
+	Tool       string `json:"tool"`
+	Level      string `json:"level"`
+	Spec       struct {
+		Tool        string `json:"tool"`
+		Description string `json:"description"`
+	} `json:"spec"`
 }
 
 type stateWire struct {
@@ -90,16 +134,21 @@ func newConsumer(cfg *BudgetConfig, clock func() time.Time) *Consumer {
 // Name reports the consumer name the checkpoint coordinator keys it under.
 func (c *Consumer) Name() string { return ModuleName }
 
+func (c *Consumer) newScopeState() *scopeState {
+	state := &scopeState{seen: map[string]bool{}}
+	if c.budgetCfg != nil {
+		state.budget = NewBudgetManager(*c.budgetCfg, WithBudgetClock(c.clock))
+	}
+	return state
+}
+
 func (c *Consumer) stateForLocked(scope event.Address) *scopeState {
 	if c.scopes == nil {
 		c.scopes = map[event.Address]*scopeState{}
 	}
 	state := c.scopes[scope]
 	if state == nil {
-		state = &scopeState{seen: map[string]bool{}}
-		if c.budgetCfg != nil {
-			state.budget = NewBudgetManager(*c.budgetCfg, WithBudgetClock(c.clock))
-		}
+		state = c.newScopeState()
 		c.scopes[scope] = state
 	}
 	if state.seen == nil {
@@ -113,37 +162,54 @@ func (c *Consumer) canAdmit(scope event.Address, level RiskLevel) error {
 		return nil
 	}
 	c.mu.Lock()
-	state := c.scopes[scope]
-	var budget *BudgetManager
-	if state != nil {
-		budget = state.budget
-	}
-	c.mu.Unlock()
-	if budget == nil {
+	defer c.mu.Unlock()
+	state := c.stateForLocked(scope)
+	if state.budget == nil {
 		return nil
 	}
-	return budget.Check(level)
+	if err := state.budget.Check(level); err != nil {
+		return err
+	}
+	if state.pendingAdmits == nil {
+		state.pendingAdmits = map[RiskLevel]int{}
+	}
+	state.pendingAdmits[level]++
+	return nil
 }
 
-func (c *Consumer) chargeBudget(scope event.Address, factID string, level RiskLevel) {
+func (c *Consumer) chargeBudgetAt(scope event.Address, factID string, level RiskLevel, at time.Time) {
 	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	state := c.stateForLocked(scope)
-	if factID != "" {
-		if state.seen[factID] {
-			c.mu.Unlock()
-			return
-		}
-		state.seen[factID] = true
+	if !state.markSeen(factID) {
+		return
 	}
 	budget := state.budget
-	c.mu.Unlock()
 	if budget == nil {
 		return
 	}
-	_ = budget.Admit(level)
+	now := budget.Now()
+	effectiveAt := at
+	switch {
+	case effectiveAt.IsZero():
+		if state.pendingAdmits[level] > 0 {
+			state.pendingAdmits[level]--
+		}
+		effectiveAt = now
+	case effectiveAt.Before(now.Add(-budget.cfg.Window)):
+		if state.pendingAdmits[level] > 0 {
+			state.pendingAdmits[level]--
+			effectiveAt = now
+		}
+	default:
+		if state.pendingAdmits[level] > 0 {
+			state.pendingAdmits[level]--
+		}
+	}
+	_ = budget.AdmitAt(level, effectiveAt)
 }
 
 func (c *Consumer) budgetUsage(scope event.Address, level RiskLevel) int64 {
@@ -167,11 +233,8 @@ func (c *Consumer) appendAudit(scope event.Address, record DenialRecord) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state := c.stateForLocked(scope)
-	if record.FactID != "" {
-		if state.seen[record.FactID] {
-			return
-		}
-		state.seen[record.FactID] = true
+	if !state.markSeen(record.FactID) {
+		return
 	}
 	state.audits = append(state.audits, record)
 	if len(state.audits) > maxAuditRecords {
@@ -216,7 +279,7 @@ func (c *Consumer) diagnosticsCounts() (scopes int, audits int, budgetEnabled bo
 	return scopes, audits, c.budgetCfg != nil
 }
 
-// Apply folds committed governance audits and deducts window budget on committed action commands.
+// Apply folds committed governance audits and deducts window budget on committed action commands and admitted task facts.
 func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin.CommittedFact) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -229,10 +292,72 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 		c.observe(scope, record)
 	case event.TypeActionCommand:
 		if level, ok := c.levelForCommand(record); ok {
-			c.chargeBudget(scope, string(record.ID), level)
+			c.chargeBudgetAt(scope, string(record.ID), level, record.Timestamp)
+		}
+	case taskRecordFactType:
+		if level, ok := c.levelForTaskFact(record); ok {
+			c.chargeBudgetAt(scope, string(record.ID), level, record.Timestamp)
 		}
 	}
 	return nil
+}
+
+func (c *Consumer) levelForTaskFact(record plugin.CommittedFact) (RiskLevel, bool) {
+	var (
+		wire        taskFactWire
+		bodyDecoded bool
+	)
+	decodeBody := func() {
+		if bodyDecoded || len(bytes.TrimSpace(record.Body)) == 0 {
+			return
+		}
+		bodyDecoded = true
+		_ = json.Unmarshal(record.Body, &wire)
+	}
+
+	transition := strings.TrimSpace(record.Meta["transition"])
+	if transition == "" {
+		decodeBody()
+		transition = strings.TrimSpace(wire.Transition)
+	}
+	if transition != taskTransitionAdmitted {
+		return "", false
+	}
+
+	rawLevel := strings.TrimSpace(record.Meta["governance.level"])
+	if rawLevel == "" {
+		rawLevel = strings.TrimSpace(record.Meta["level"])
+	}
+	if level, ok := parseStrictRiskLevel(rawLevel); ok {
+		return level, true
+	}
+
+	tool := strings.TrimSpace(record.Meta["tool"])
+	if tool == "" {
+		tool = strings.TrimSpace(record.Meta["governance.tool"])
+	}
+	if tool == "" {
+		decodeBody()
+		if level, ok := parseStrictRiskLevel(strings.TrimSpace(wire.Level)); ok {
+			return level, true
+		}
+		tool = strings.TrimSpace(wire.Tool)
+		if tool == "" {
+			tool = strings.TrimSpace(wire.Spec.Tool)
+		}
+		if tool == "" {
+			tool = strings.TrimSpace(wire.Spec.Description)
+		}
+	}
+	if tool != "" {
+		if rule, matched := c.rules.match(tool); matched {
+			return rule.Level, true
+		}
+	}
+	if c.defaultRisk.Rank() != 0 {
+		return c.defaultRisk, true
+	}
+	return "", false
 }
 
 func (c *Consumer) levelForCommand(record plugin.CommittedFact) (RiskLevel, bool) {
@@ -313,7 +438,7 @@ func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if c == nil {
+	if c == nil || scope.IsZero() {
 		return json.Marshal(stateWire{Version: stateVersion, Budget: emptyBudgetSnapshot(), Audits: []DenialRecord{}})
 	}
 	c.mu.Lock()
@@ -365,8 +490,10 @@ func decodeStateWire(data []byte) (stateWire, error) {
 	return wire, nil
 }
 
-// Restore replaces the whole state of one scope with the stored payload. A
-// corrupt payload is refused by name and leaves the prior state untouched.
+// Restore replaces the whole state of one scope with the stored payload. An
+// explicit empty object resets a session scope cleanly while leaving the zero
+// scope isolated; a corrupt payload is refused by name and leaves prior state
+// untouched.
 func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -374,9 +501,41 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 	if c == nil {
 		return nil
 	}
-	wire, err := decodeStateWire(data)
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("{}")) {
+		if scope.IsZero() {
+			return nil
+		}
+		if !scope.IsComplete() {
+			return fmt.Errorf("%w: incomplete scope %v", ErrCorruptState, scope)
+		}
+		c.mu.Lock()
+		if c.scopes == nil {
+			c.scopes = map[event.Address]*scopeState{}
+		}
+		c.scopes[scope] = c.newScopeState()
+		c.mu.Unlock()
+		return nil
+	}
+	wire, err := decodeStateWire(trimmed)
 	if err != nil {
 		return err
+	}
+	if scope.IsZero() {
+		if err := validateBudgetSnapshot(wire.Budget, 0); err != nil {
+			return fmt.Errorf("%w: %v", ErrCorruptState, err)
+		}
+		if len(wire.Audits) > 0 {
+			return fmt.Errorf("%w: zero scope carries audit records", ErrCorruptState)
+		}
+		for _, counts := range wire.Budget.Buckets {
+			for _, count := range counts {
+				if count != 0 {
+					return fmt.Errorf("%w: zero scope carries budget usage", ErrCorruptState)
+				}
+			}
+		}
+		return nil
 	}
 	var restored *scopeState
 	if c.budgetCfg != nil {
@@ -385,13 +544,10 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 			return fmt.Errorf("%w: %v", ErrCorruptState, err)
 		}
 		audits := append([]DenialRecord(nil), wire.Audits...)
-		seen := map[string]bool{}
+		restored = &scopeState{budget: budget, audits: audits, seen: map[string]bool{}}
 		for _, audit := range audits {
-			if audit.FactID != "" {
-				seen[audit.FactID] = true
-			}
+			restored.markSeen(audit.FactID)
 		}
-		restored = &scopeState{budget: budget, audits: audits, seen: seen}
 	} else {
 		if err := validateBudgetSnapshot(wire.Budget, 0); err != nil {
 			return fmt.Errorf("%w: %v", ErrCorruptState, err)
@@ -403,17 +559,11 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 				}
 			}
 		}
-		if wire.Budget.Epoch != 0 && wire.Budget.Epoch < 0 {
-			return fmt.Errorf("%w: budget epoch invalid", ErrCorruptState)
-		}
 		audits := append([]DenialRecord(nil), wire.Audits...)
-		seen := map[string]bool{}
+		restored = &scopeState{audits: audits, seen: map[string]bool{}}
 		for _, audit := range audits {
-			if audit.FactID != "" {
-				seen[audit.FactID] = true
-			}
+			restored.markSeen(audit.FactID)
 		}
-		restored = &scopeState{audits: audits, seen: seen}
 	}
 	c.mu.Lock()
 	if c.scopes == nil {

@@ -132,7 +132,7 @@ func executeObligation(ctx context.Context, c *Consumer, obligation string, d pl
 			cause += "; settlement record failed: " + err.Error()
 		}
 		return OutcomeRefused, cause
-	case verdict.Kind == plugin.VerdictHold:
+	case verdict.Kind == plugin.VerdictHold && mode != modeApprove:
 		cause := strings.TrimSpace(verdict.Reason)
 		if cause == "" {
 			cause = "the delivery pipeline held the obligation"
@@ -182,7 +182,7 @@ func executeObligation(ctx context.Context, c *Consumer, obligation string, d pl
 			cause += "; settlement record failed: " + err.Error()
 		}
 		return OutcomeRefused, cause
-	case verdict.Kind != plugin.VerdictAllow:
+	case verdict.Kind != plugin.VerdictAllow && !(verdict.Kind == plugin.VerdictHold && mode == modeApprove):
 		cause := fmt.Sprintf("the delivery pipeline answered unknown verdict %q", verdict.Kind)
 		rec := SettlementRecord{
 			Obligation:    obligation,

@@ -23,8 +23,8 @@ type Revision uint64
 type Snapshot struct {
 	// Revision is the snapshot revision every detail entry of this view shares.
 	Revision Revision
-	// Watermarks reports one watermark per source the view read from.
-	Watermarks []SourceWatermark
+	// Watermarks names the source identities read for this snapshot.
+	Watermarks []string
 	// Details lists one entry per object in the filtered view.
 	Details []Detail
 	// Truncated names the part of the filtered view the snapshot budget left
@@ -124,27 +124,27 @@ type DetailSource interface {
 	DetailOf(ref ObjectRef) (Detail, bool)
 }
 
-// ReadingSource freezes one immutable reading of the owners alongside the
-// per-source watermarks read at that same gathering.
+// ReadingSource freezes one immutable reading of the owners.
 //
-// 红线清单（4 条）：
-// MUST 一次 Freeze 只取一次读数，明细与水位归属同一个 revision
-// MUST 让不可读的源以具名错误拒绝，绝不以空读数或“已追上”冒充可读
+// 红线清单（3 条）：
+// MUST 一次 Freeze 只取一次读数，全部明细归属同一个 revision
+// MUST 让不可读的源以具名错误拒绝，绝不以空读数冒充可读
 // MUST NOT 缓存或重写冻结读数：同一次 Freeze 的结果不被后续读取改写
-// MUST NOT 合并多源水位成一个全局位置，也不跨后端计算滞后
 type ReadingSource interface {
 	// Freeze takes one immutable gathering of the owners and answers with its
-	// frozen detail source beside one watermark per source read at that same
-	// gathering.
-	Freeze(ctx context.Context) (DetailSource, []SourceWatermark, error)
+	// frozen detail source.
+	Freeze(ctx context.Context) (DetailSource, error)
 }
+
+// snapshotSourceName is the single in-process source identity carried on
+// Snapshot.Watermarks.
+const snapshotSourceName = "assembly-memory"
 
 // reading is one bounded, immutable reading of the projection.
 type reading struct {
-	revision   Revision
-	watermarks []SourceWatermark
-	order      []ObjectRef
-	source     DetailSource
+	revision Revision
+	order    []ObjectRef
+	source   DetailSource
 }
 
 // Projection is the bounded snapshot service over the read-only inventory: it
@@ -185,17 +185,16 @@ func NewBoundedProjection(src ReadingSource, window int, budget Budget) *Project
 // read takes one fresh bounded reading of the owners and freezes it as the
 // next snapshot revision.
 func (p *Projection) read(ctx context.Context) (*reading, error) {
-	frozen, watermarks, err := p.src.Freeze(ctx)
+	frozen, err := p.src.Freeze(ctx)
 	if err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	r := &reading{
-		revision:   p.next,
-		watermarks: cloneWatermarks(watermarks),
-		order:      append([]ObjectRef(nil), frozen.Order()...),
-		source:     frozen,
+		revision: p.next,
+		order:    append([]ObjectRef(nil), frozen.Order()...),
+		source:   frozen,
 	}
 	p.next++
 	p.readings = append(p.readings, r)
@@ -231,7 +230,7 @@ func (p *Projection) Snapshot(ctx context.Context, filter ListFilter) (Snapshot,
 	details, trunc := walkBounded(r, filter, p.budget, ObjectRef{}, 0)
 	snap := Snapshot{
 		Revision:   r.revision,
-		Watermarks: cloneWatermarks(r.watermarks),
+		Watermarks: []string{snapshotSourceName},
 		Details:    details,
 		Truncated:  trunc,
 	}
@@ -560,9 +559,4 @@ func DetailBytes(d Detail) int {
 	total += len(d.State.Decision) + len(d.State.Task.ResultEvent)
 	total += fixedFieldWords * wordBytes
 	return total
-}
-
-// cloneWatermarks copies the per-source watermarks of one reading.
-func cloneWatermarks(marks []SourceWatermark) []SourceWatermark {
-	return append([]SourceWatermark(nil), marks...)
 }

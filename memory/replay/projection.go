@@ -6,9 +6,7 @@
 package replay
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"time"
 
@@ -53,107 +51,6 @@ type ProjectionEntry struct {
 	instanceID event.InstanceID
 	// Time is the time the fact was recorded.
 	Time time.Time
-}
-
-// ChainKey is the causal chain identity one fact chain is isolated under: the
-// partition the facts are filed under beside the session they belong to. Two
-// users of one agent name share a partition but never a session, so their
-// chains never link into one (see causal-chain-isolation).
-type ChainKey struct {
-	// PartitionID is the partition the chain's facts are filed under.
-	PartitionID int
-	// SessionID is the session the chain belongs to. It is part of the isolation
-	// key: an empty session is refused by name instead of degrading to a
-	// partition-only chain that joins every user of the partition.
-	SessionID event.SessionID
-}
-
-var (
-	// ErrChainPageLimit reports a chain page request that asks for no fact at all.
-	ErrChainPageLimit = errors.New("memory: chain page must read at least one fact")
-)
-
-// CompactionEventType names the frozen event type a compaction payload is
-// committed to the fact chain under. A compaction fact is consumed as the
-// snapshot it carries and never enters the projection as an entry of its own.
-const CompactionEventType = event.TypeContextCompress
-
-// ChainFact is one committed fact as the fact chain replays it: the canonical
-// identity and frozen type of the fact, the isolated chain it belongs to, the
-// summary stored beside it and the original text it carries. The fields carry
-// built-in and event types only, so the storage layers' canonical facts map
-// onto them without a package edge.
-type ChainFact struct {
-	// Key is the canonical identity of the fact.
-	Key event.EventID
-	// Chain is the causal chain the fact belongs to.
-	Chain ChainKey
-	// Type is the frozen event type of the fact.
-	Type string
-	// Summary is the stored summary of the fact, which is not the full text.
-	Summary string
-	// Content is the original text of the fact.
-	Content string
-	// Time is the time the fact was recorded.
-	Time time.Time
-}
-
-// EventChain is the fact chain a projection is replayed from: the committed
-// facts in EventKey write order, paged by minimum event key, plus the lookup a
-// positive compaction ref hydrates through. A failed read is reported by name
-// and is never returned as an empty chain.
-//
-// The redline list (3 rules):
-// MUST page the chain in EventKey write order, after the given key.
-// MUST refuse a page limit below one by name.
-// MUST NOT answer a failed read as an empty chain.
-type EventChain interface {
-	// ScanFrom pages the chain: at most limit facts whose key sorts strictly
-	// after after (the empty key starts the first page), in EventKey write order.
-	// A limit below one is refused by name with ErrChainPageLimit.
-	ScanFrom(ctx context.Context, after event.EventID, limit int) ([]ChainFact, error)
-	// Fact returns the committed fact under key, and reports whether one is held.
-	Fact(ctx context.Context, key event.EventID) (ChainFact, bool, error)
-}
-
-// CompactionFact is the compaction payload one fold leaves on the fact chain:
-// the summary entry the fold reports first, the retained refs of the folded run
-// in their interleaved payload order, the event-key boundary the snapshot
-// covers and the consumed keys it reseeds. The payload is committed to the
-// chain as one compaction event, and the compaction event itself never enters
-// the projection as an entry.
-type CompactionFact struct {
-	// Summary is the summary entry the fold reports first on restore.
-	Summary CompactionRef `json:"summary"`
-	// Refs are the retained refs of the folded run, in payload order: a
-	// synthetic and a positive ref keep the order the payload recorded.
-	Refs []CompactionRef `json:"refs"`
-	// FullBoundary is the event key the snapshot covers up to. A tail replayed
-	// against this payload resumes strictly after it, using this value and never a
-	// timestamp approximation.
-	FullBoundary event.EventID `json:"full_boundary"`
-	// ConsumedKeys are the consumed keys the snapshot reseeds; the tail's own
-	// consumed keys are reseeded beside them from the replayed tail.
-	ConsumedKeys []event.EventID `json:"consumed_keys,omitempty"`
-}
-
-// CompactionRef is one ref of a compaction payload. A synthetic ref carries its
-// full text in the payload under a negative key, while a positive key hydrates
-// its entry from the fact chain and carries no text of its own — the payload
-// never stands in for the chain.
-type CompactionRef struct {
-	// Key is the ref identity: negative for a synthetic ref, a canonical fact
-	// key for a ref the chain hydrates.
-	Key event.EventID `json:"key"`
-	// Type is the frozen event type of the entry the ref restores.
-	Type string `json:"type"`
-	// Summary is the stored summary of the entry.
-	Summary string `json:"summary"`
-	// Content is the full text of a synthetic ref, and is empty for a positive
-	// key, which hydrates from the fact chain instead.
-	Content string `json:"content,omitempty"`
-	// Time is the time the entry was recorded.
-	Time time.Time `json:"time"`
 }
 
 // SyntheticKey reports whether a ref key names a synthetic ref, whose full text

@@ -261,10 +261,3 @@ func (g *Gateways) CallTool() *CallTool {
 func (g *Gateways) DiscoverTool() *DiscoverTool {
 	return g.discover
 }
-
-// ReloadDeclarations re-issues the declarations of the built-in gateway tools
-// in the order they are handed to a request: fixed values, independent of the
-// registry content.
-func (g *Gateways) ReloadDeclarations(_ context.Context) []*trpctool.Declaration {
-	return []*trpctool.Declaration{g.call.Declaration(), g.discover.Declaration()}
-}

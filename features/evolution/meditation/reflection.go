@@ -25,19 +25,6 @@ var ErrReflectionAgentUnnamed = errors.New("evolution: reflection requires the o
 // change what the reflection observes.
 var ErrObservationScopeOutOfBounds = errors.New("evolution: the observed namespaces reach outside the authorized read scope")
 
-// ErrReflectionInputUnkeyed reports a reflection input that committed no
-// identity: without one, a consumption report cannot name the turn it settles.
-var ErrReflectionInputUnkeyed = errors.New("evolution: the reflection input committed no identity")
-
-// ErrReflectionNotPending reports an outcome for a reflection input that is not
-// awaiting one: a repeated or stale report never moves the watermark.
-var ErrReflectionNotPending = errors.New("evolution: no reflection input awaits an outcome")
-
-// ErrReflectionKeyMismatch reports an outcome naming a reflection input other
-// than the one awaiting consumption. The report is refused, so a report about an
-// older turn can never settle a newer one.
-var ErrReflectionKeyMismatch = errors.New("evolution: the outcome names a reflection input other than the one awaiting consumption")
-
 // TickDisposition is what one reflection tick decided.
 type TickDisposition string
 
@@ -58,59 +45,13 @@ const (
 	TickRhythm TickDisposition = "rhythm"
 )
 
-// ReflectionOutcome is what became of one injected reflection input.
-type ReflectionOutcome string
-
-const (
-	// ReflectionConsumed reports a reflection turn that ran: the pre-discharge
-	// watermark was already persisted when the tick fired, so settling clears the
-	// pending entry.
-	ReflectionConsumed ReflectionOutcome = "consumed"
-	// ReflectionDeferred reports a reflection turn that yielded to real input at
-	// either yield point: the watermark stays where it stands and the very same
-	// facts are re-evaluated on the next tick.
-	ReflectionDeferred ReflectionOutcome = "deferred"
-	// ReflectionInFlight reports an injected input whose turn has not reached an
-	// outcome yet; the input stays pending and no second one is injected.
-	ReflectionInFlight ReflectionOutcome = "in-flight"
-)
-
-// ReflectionReceipt is the loop side's report of one injected reflection input:
-// the identity the fact committed under, what became of its turn and the moment
-// that outcome was reached.
-type ReflectionReceipt struct {
-	// Key is the committed identity of the injected fact.
-	Key event.EventID
-	// Outcome is what became of the injected turn.
-	Outcome ReflectionOutcome
-	// At is the moment the outcome was reached; it dates the deferral tally and
-	// never moves the watermark.
-	At time.Time
-	// Reason is the named ground of a deferral, when the loop side reports one.
-	Reason string
-}
-
-// ReflectionInput is the loop-session face one fired reflection injects its
-// explicit input event through: the assembly commits the event as a fact of the
-// agent's own partition, drives the observing agent's own loop session with it
-// and reports what became of that turn.
-//
-// The receipt reports the outcome of the turn the injected input drove so the
-// pending marker clears once the turn finishes or defers.
-type ReflectionInput interface {
-	// InjectReflection commits one reflection input into the agent's own loop
-	// session and reports the outcome of its turn.
-	InjectReflection(ctx context.Context, evt event.Event) (ReflectionReceipt, error)
-}
-
 // ReflectionInjection is one injected reflection input as the firing tick reports
 // it: the identity it committed under, the moment it was injected at, the event
 // itself and the digest it carried.
 type ReflectionInjection struct {
 	// Key is the committed identity of the injected fact.
 	Key event.EventID
-	// At is the injection moment persisted as the pre-discharge watermark when the
-	// tick fired.
+	// At is the injection moment of the fired tick.
 	At time.Time
 	// Event is the explicit input event as it was handed to the loop session.
 	Event event.Event
@@ -144,14 +85,14 @@ type TickOutcome struct {
 	Injection *ReflectionInjection
 }
 
-// pendingReflection tracks one injected reflection input awaiting settlement.
+// pendingReflection tracks one dispatched reflection wake awaiting settlement
+// and output delivery.
 type pendingReflection struct {
 	key          event.EventID
 	at           time.Time
 	watermark    time.Time
 	prevActiveAt time.Time
 	activation   activation
-	meta         map[string]string
 }
 
 // Reflection is the reflection loop of one agent: it reads the authorized
@@ -165,48 +106,47 @@ type Reflection struct {
 	addr     event.Address
 	gate     WatermarkGate
 	facts    ObservedFacts
-	input    ReflectionInput
 	waker    plugin.ScopedWaker
 	consumer *Consumer
 
-	mu               sync.Mutex
-	pending          *pendingReflection
-	deliveredOutputs map[event.EventID]struct{}
-	deliveredOrder   []event.EventID
+	mu                    sync.Mutex
+	pending               *pendingReflection
+	deliveredOutputs      map[event.EventID]struct{}
+	deliveredOrder        []event.EventID
+	deliveredTargets      map[event.EventID]map[event.Address]bool
+	deliveredTargetsOrder []event.EventID
 
 	machine *stateMachine
 }
 
-// NewReflection assembles the reflection loop of one agent over its watermark gate,
-// its observed fact-chain face and the reflection-session injection face. A declared
-// observation face outside the authorized scope refuses the assembly by name.
-func NewReflection(cfg ReflectionConfig, gate WatermarkGate, facts ObservedFacts, input ReflectionInput) (*Reflection, error) {
+// NewWakerReflection assembles the reflection loop of one agent over its
+// consumer, observed fact-chain face and wake face.
+func NewWakerReflection(cfg ReflectionConfig, consumer *Consumer, facts ObservedFacts, waker plugin.ScopedWaker) (*Reflection, error) {
+	return newWakerReflection(cfg, consumer, facts, waker)
+}
+
+func newWakerReflection(cfg ReflectionConfig, consumer *Consumer, facts ObservedFacts, waker plugin.ScopedWaker) (*Reflection, error) {
 	scope, err := ResolveObservationScope(cfg.Loop.Agent, cfg.Face.ObservedNamespaces, cfg.Face.ReadNamespaces)
 	if err != nil {
 		return nil, err
 	}
-	return &Reflection{
-		cfg:     cfg,
-		scope:   scope,
-		addr:    event.Address{AgentID: event.AgentID(cfg.Loop.Agent), SessionID: event.SessionID(cfg.Loop.Session)},
-		gate:    gate,
-		facts:   facts,
-		input:   input,
-		machine: newStateMachine(gate),
-	}, nil
-}
-
-func newWakerReflection(cfg ReflectionConfig, consumer *Consumer, facts ObservedFacts, waker plugin.ScopedWaker) (*Reflection, error) {
 	addr := event.Address{AgentID: event.AgentID(cfg.Loop.Agent), SessionID: event.SessionID(cfg.Loop.Session)}
-	gate := consumer.Gate(addr)
-	r, err := NewReflection(cfg, gate, facts, nil)
-	if err != nil {
-		return nil, err
+	var gate WatermarkGate
+	if consumer != nil {
+		gate = consumer.Gate(addr)
 	}
-	r.waker = waker
-	r.consumer = consumer
-	r.deliveredOutputs = map[event.EventID]struct{}{}
-	return r, nil
+	return &Reflection{
+		cfg:              cfg,
+		scope:            scope,
+		addr:             addr,
+		gate:             gate,
+		facts:            facts,
+		waker:            waker,
+		consumer:         consumer,
+		deliveredOutputs: map[event.EventID]struct{}{},
+		deliveredTargets: map[event.EventID]map[event.Address]bool{},
+		machine:          newStateMachine(gate),
+	}, nil
 }
 
 // Tick runs one reflection tick at now: it establishes the execution watermark,
@@ -216,11 +156,7 @@ func (r *Reflection) Tick(ctx context.Context, now time.Time) TickOutcome {
 	if err := ctx.Err(); err != nil {
 		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the tick context ended", Cause: err}}
 	}
-	if r.waker != nil {
-		if outcome, held := r.settlePendingWake(ctx, now); held {
-			return outcome
-		}
-	} else if outcome, held := r.pendingOutcome(now); held {
+	if outcome, held := r.settlePendingWake(ctx, now); held {
 		return outcome
 	}
 	watermark, err := r.watermark(ctx)
@@ -288,18 +224,21 @@ func (r *Reflection) settlePendingWake(ctx context.Context, now time.Time) (Tick
 	if pending == nil {
 		return TickOutcome{}, false
 	}
+	if r.consumer == nil {
+		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: ErrWatermarkSourceUnwired.Error(), Cause: ErrWatermarkSourceUnwired}}, true
+	}
 	st, err := r.consumer.State(r.addr)
 	if err != nil {
 		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the execution watermark cannot be established: " + err.Error(), Cause: err}}, true
 	}
 	if wakeSettled(st, pending.watermark, pending.prevActiveAt) {
-		deliverErr := r.deliverPendingOutputs(ctx, pending.prevActiveAt)
+		if deliverErr := r.deliverPendingOutputs(ctx, pending.prevActiveAt); deliverErr != nil {
+			return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "reflection output delivery failed: " + deliverErr.Error(), Cause: deliverErr}}, true
+		}
+		r.settleWakeEnergy(st, pending.watermark, pending.activation)
 		r.mu.Lock()
 		r.pending = nil
 		r.mu.Unlock()
-		if deliverErr != nil {
-			return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "reflection output delivery failed: " + deliverErr.Error(), Cause: deliverErr}}, true
-		}
 		return TickOutcome{}, false
 	}
 	if r.cfg.Cadence.Interval > 0 && now.Sub(pending.at) > 3*r.cfg.Cadence.Interval {
@@ -312,6 +251,19 @@ func (r *Reflection) settlePendingWake(ctx context.Context, now time.Time) (Tick
 	return TickOutcome{Decision: TickDecision{Disposition: TickPending, Reason: reason}}, true
 }
 
+func (r *Reflection) settleWakeEnergy(state State, candidateWM time.Time, act activation) {
+	if r.machine == nil {
+		return
+	}
+	if r.machine.store != nil {
+		r.machine.syncFromStore()
+		return
+	}
+	if !state.Watermark.IsZero() && !candidateWM.IsZero() && !state.Watermark.Before(candidateWM) {
+		r.machine.reset(act)
+	}
+}
+
 func wakeSettled(state State, candidateWM, prevActiveAt time.Time) bool {
 	if !state.Watermark.IsZero() && !candidateWM.IsZero() && !state.Watermark.Before(candidateWM) {
 		return true
@@ -320,23 +272,6 @@ func wakeSettled(state State, candidateWM, prevActiveAt time.Time) bool {
 		return true
 	}
 	return false
-}
-
-// pendingOutcome reports the outcome of a tick held off by an input still awaiting
-// its own: while one is pending no second input is injected and the face is not
-// read again.
-func (r *Reflection) pendingOutcome(now time.Time) (TickOutcome, bool) {
-	r.mu.Lock()
-	pending := r.pending
-	r.mu.Unlock()
-	if pending == nil {
-		return TickOutcome{}, false
-	}
-	reason := fmt.Sprintf("the reflection input %s injected at %s awaits its outcome", pending.key, pending.at.UTC().Format(time.RFC3339Nano))
-	if r.cfg.Cadence.Interval > 0 && now.Sub(pending.at) > 3*r.cfg.Cadence.Interval {
-		reason += fmt.Sprintf("; still in flight past three intervals (%s), and no second input is injected", 3*r.cfg.Cadence.Interval)
-	}
-	return TickOutcome{Decision: TickDecision{Disposition: TickPending, Reason: reason}}, true
 }
 
 // watermark reports the execution watermark the gate holds, refusing by name when
@@ -348,54 +283,20 @@ func (r *Reflection) watermark(ctx context.Context) (Watermark, error) {
 	return r.gate.Current(ctx)
 }
 
-// fire dispatches one reflection wake or input into the agent's reflection session.
-func (r *Reflection) fire(ctx context.Context, now time.Time, watermark Watermark, candidateWM time.Time, scan *ObservationScan, digest DigestSummary, activation activation) TickOutcome {
-	if r.waker != nil {
-		return r.fireWake(ctx, now, watermark, candidateWM, scan, digest, activation)
+// fire dispatches one reflection wake into the agent's reflection session.
+func (r *Reflection) fire(ctx context.Context, now time.Time, watermark Watermark, candidateWM time.Time, scan *ObservationScan, digest DigestSummary, act activation) TickOutcome {
+	if r.waker == nil {
+		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the reflection wake face is not wired"}, Scan: scan, Digest: digest}
 	}
-	if r.input == nil {
-		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the loop-session injection face is not wired"}, Scan: scan, Digest: digest}
-	}
-	if r.gate == nil {
+	if r.consumer == nil {
 		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: ErrWatermarkSourceUnwired.Error(), Cause: ErrWatermarkSourceUnwired}, Scan: scan, Digest: digest}
 	}
-	evt := r.reflectionEvent(now, watermark.Moment, candidateWM, digest, scan, activation)
-	receipt, err := r.input.InjectReflection(ctx, evt)
-	if err != nil {
-		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the reflection input was not injected: " + err.Error(), Cause: err}, Scan: scan, Digest: digest}
-	}
-	if receipt.Key == "" {
-		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: ErrReflectionInputUnkeyed.Error(), Cause: ErrReflectionInputUnkeyed}, Scan: scan, Digest: digest}
-	}
-	evt.Key = receipt.Key
-	injection := &ReflectionInjection{Key: receipt.Key, At: now, Event: evt, Digest: digest}
-	r.mu.Lock()
-	r.pending = &pendingReflection{key: receipt.Key, at: now, watermark: candidateWM, activation: activation, meta: evt.Meta}
-	r.mu.Unlock()
-	outcome := TickOutcome{Decision: TickDecision{Disposition: TickFired}, Injection: injection, Scan: scan, Digest: digest}
-	outcome.Decision.Reason = fmt.Sprintf("the reflection input %s was injected into %s", receipt.Key, r.addr.SessionID)
-	if err := r.NoteOutcome(ctx, receipt); err != nil {
-		return TickOutcome{
-			Decision: TickDecision{
-				Disposition: TickClosed,
-				Reason:      "the reflection input was injected but its outcome could not be settled: " + err.Error(),
-				Cause:       err,
-			},
-			Scan:      scan,
-			Digest:    digest,
-			Injection: injection,
-		}
-	}
-	return outcome
-}
-
-func (r *Reflection) fireWake(ctx context.Context, now time.Time, watermark Watermark, candidateWM time.Time, scan *ObservationScan, digest DigestSummary, activation activation) TickOutcome {
 	prevState, err := r.consumer.State(r.addr)
 	if err != nil {
 		return TickOutcome{Decision: TickDecision{Disposition: TickClosed, Reason: "the execution watermark cannot be established: " + err.Error(), Cause: err}, Scan: scan, Digest: digest}
 	}
 	prevActiveAt := prevState.Energy.LastActiveAt
-	evt := r.reflectionEvent(now, watermark.Moment, candidateWM, digest, scan, activation)
+	evt := r.reflectionEvent(now, watermark.Moment, candidateWM, digest, scan, act)
 	req := plugin.WakeInput{
 		Target:        r.addr,
 		Prompt:        evt.Message.Content,
@@ -411,6 +312,15 @@ func (r *Reflection) fireWake(ctx context.Context, now time.Time, watermark Wate
 	afterState, stateErr := r.consumer.State(r.addr)
 	if stateErr == nil && wakeSettled(afterState, candidateWM, prevActiveAt) {
 		if deliverErr := r.deliverPendingOutputs(ctx, prevActiveAt); deliverErr != nil {
+			r.mu.Lock()
+			r.pending = &pendingReflection{
+				key:          key,
+				at:           now,
+				watermark:    candidateWM,
+				prevActiveAt: prevActiveAt,
+				activation:   act,
+			}
+			r.mu.Unlock()
 			return TickOutcome{
 				Decision: TickDecision{
 					Disposition: TickClosed,
@@ -422,6 +332,7 @@ func (r *Reflection) fireWake(ctx context.Context, now time.Time, watermark Wate
 				Injection: injection,
 			}
 		}
+		r.settleWakeEnergy(afterState, candidateWM, act)
 		return TickOutcome{
 			Decision: TickDecision{
 				Disposition: TickFired,
@@ -438,8 +349,7 @@ func (r *Reflection) fireWake(ctx context.Context, now time.Time, watermark Wate
 		at:           now,
 		watermark:    candidateWM,
 		prevActiveAt: prevActiveAt,
-		activation:   activation,
-		meta:         evt.Meta,
+		activation:   act,
 	}
 	r.mu.Unlock()
 	return TickOutcome{
@@ -450,47 +360,6 @@ func (r *Reflection) fireWake(ctx context.Context, now time.Time, watermark Wate
 		Scan:      scan,
 		Digest:    digest,
 		Injection: injection,
-	}
-}
-
-// NoteOutcome settles what became of the pending reflection input.
-func (r *Reflection) NoteOutcome(ctx context.Context, receipt ReflectionReceipt) error {
-	r.mu.Lock()
-	pending := r.pending
-	if pending == nil {
-		r.mu.Unlock()
-		return ErrReflectionNotPending
-	}
-	if pending.key != receipt.Key {
-		r.mu.Unlock()
-		return fmt.Errorf("%w: pending %s, reported %s", ErrReflectionKeyMismatch, pending.key, receipt.Key)
-	}
-	r.mu.Unlock()
-
-	switch receipt.Outcome {
-	case ReflectionInFlight:
-		return nil
-	case ReflectionDeferred:
-		r.mu.Lock()
-		r.pending = nil
-		r.mu.Unlock()
-		return nil
-	case ReflectionConsumed:
-		if r.gate != nil {
-			if err := r.gate.Advance(ctx, pending.at); err != nil {
-				r.mu.Lock()
-				r.pending = nil
-				r.mu.Unlock()
-				return err
-			}
-		}
-		r.machine.reset(pending.activation)
-		r.mu.Lock()
-		r.pending = nil
-		r.mu.Unlock()
-		return nil
-	default:
-		return fmt.Errorf("evolution: unknown reflection outcome %q", receipt.Outcome)
 	}
 }
 
@@ -518,6 +387,41 @@ func (r *Reflection) markDelivered(id event.EventID) {
 			delete(r.deliveredOutputs, oldest)
 		}
 	}
+	delete(r.deliveredTargets, id)
+	r.mu.Unlock()
+}
+
+func (r *Reflection) isTargetDelivered(id event.EventID, addr event.Address) bool {
+	if id == "" {
+		return false
+	}
+	r.mu.Lock()
+	targets := r.deliveredTargets[id]
+	seen := targets != nil && targets[addr]
+	r.mu.Unlock()
+	return seen
+}
+
+func (r *Reflection) markTargetDelivered(id event.EventID, addr event.Address) {
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.deliveredTargets == nil {
+		r.deliveredTargets = map[event.EventID]map[event.Address]bool{}
+	}
+	targets := r.deliveredTargets[id]
+	if targets == nil {
+		targets = map[event.Address]bool{}
+		r.deliveredTargets[id] = targets
+		r.deliveredTargetsOrder = append(r.deliveredTargetsOrder, id)
+		if len(r.deliveredTargetsOrder) > energyWindowLimit {
+			oldest := r.deliveredTargetsOrder[0]
+			r.deliveredTargetsOrder = r.deliveredTargetsOrder[1:]
+			delete(r.deliveredTargets, oldest)
+		}
+	}
+	targets[addr] = true
 	r.mu.Unlock()
 }
 
@@ -553,7 +457,9 @@ func (r *Reflection) deliverPendingOutputs(ctx context.Context, prevActiveAt tim
 		if r.isDelivered(rec.ID) {
 			continue
 		}
-		r.markDelivered(rec.ID)
+		if terminal := strings.TrimSpace(rec.Meta["terminal"]); terminal != "" && terminal != "completed" {
+			continue
+		}
 		loaded := rec
 		if len(loaded.Body) == 0 && loaded.BodyLen > 0 {
 			fetched, found, getErr := r.facts.Get(ctx, r.addr, rec.ID)
@@ -566,16 +472,22 @@ func (r *Reflection) deliverPendingOutputs(ctx context.Context, prevActiveAt tim
 			}
 			loaded = fetched
 		}
-		_, body := decodeCommittedEvent(loaded)
-		summary := strings.TrimSpace(body)
-		if summary == "" {
+		decodedEvt, body := decodeCommittedEvent(loaded)
+		if terminal := strings.TrimSpace(decodedEvt.Meta["terminal"]); terminal != "" && terminal != "completed" {
 			continue
 		}
+		summary := strings.TrimSpace(body)
+		if summary == "" {
+			r.markDelivered(rec.ID)
+			continue
+		}
+		recordFailed := false
 		seenTargets := make(map[event.Address]bool)
 		for _, target := range delivery.Targets {
 			targetID := event.AgentID(target)
 			sessions, listErr := r.facts.ListSessions(ctx, targetID)
 			if listErr != nil {
+				recordFailed = true
 				errs = append(errs, fmt.Errorf("deliver_to list sessions for %q: %w", target, listErr))
 				continue
 			}
@@ -593,6 +505,9 @@ func (r *Reflection) deliverPendingOutputs(ctx context.Context, prevActiveAt tim
 					continue
 				}
 				seenTargets[addr] = true
+				if r.isTargetDelivered(rec.ID, addr) {
+					continue
+				}
 				wakeErr := r.waker.Wake(ctx, plugin.WakeInput{
 					Target:        addr,
 					Prompt:        summary,
@@ -604,9 +519,15 @@ func (r *Reflection) deliverPendingOutputs(ctx context.Context, prevActiveAt tim
 					},
 				})
 				if wakeErr != nil {
+					recordFailed = true
 					errs = append(errs, fmt.Errorf("deliver_to wake %s/%s: %w", addr.AgentID, addr.SessionID, wakeErr))
+					continue
 				}
+				r.markTargetDelivered(rec.ID, addr)
 			}
+		}
+		if !recordFailed {
+			r.markDelivered(rec.ID)
 		}
 	}
 	return errors.Join(errs...)

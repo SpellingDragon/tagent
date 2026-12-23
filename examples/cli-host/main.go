@@ -305,8 +305,8 @@ func (s *cliSession) close(ctx context.Context, rt *assembly.Run) error {
 	closeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	report, err := rt.Close(closeCtx, agent.CloseRequest{
-		Address:  s.addr,
-		Deadline: time.Now().Add(10 * time.Second),
+		Address: s.addr,
+		Timeout: time.Now().Add(10 * time.Second),
 	})
 	if err != nil {
 		return err

@@ -60,21 +60,24 @@ func TestUniformModulesRegistryComposesFlowAndValidatesParams(t *testing.T) {
 	defer store.Close()
 	sender := &capabilitySender{}
 	registry := plugin.NewRegistry()
-	if err := registry.Register(compress.NewModule(store)); err != nil {
+	if err := registry.Register(compress.NewModule()); err != nil {
 		t.Fatalf("register compress: %v", err)
 	}
 	if err := registry.Register(delivery.NewModule(store, sender)); err != nil {
 		t.Fatalf("register delivery: %v", err)
 	}
-	flow, err := registry.BuildAll(ctx, plugin.ModuleEnv{AgentID: "user"}, []plugin.MountSpec{
+	flow, err := registry.BuildAll(ctx, plugin.ModuleEnv{AgentID: "user", ContextWindow: 4096}, []plugin.MountSpec{
 		{Name: "compress"},
 		{Name: "delivery", With: map[string]any{"retry_limit": 2, "backoff_ms": 5}},
 	})
 	if err != nil {
 		t.Fatalf("BuildAll failed: %v", err)
 	}
-	if flow == nil || len(flow.Consumers) != 2 {
-		t.Fatalf("flow consumers = %v, want two stateful consumers", flow)
+	if flow == nil || flow.Request == nil || len(flow.Consumers) != 2 {
+		t.Fatalf("flow = %v, want non-nil Request hook and two stateful consumers", flow)
+	}
+	if _, verdict, err := flow.Request(ctx, plugin.RequestPayload{AgentID: "user"}); err != nil || !verdict.IsAllow() {
+		t.Fatalf("flow.Request = (%+v, %v), want allow", verdict, err)
 	}
 	if err := flow.Close(ctx); err != nil {
 		t.Fatalf("close flow: %v", err)
@@ -106,7 +109,7 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new checkpoint consumer: %v", err)
 	}
-	book := approval.NewApprovalManager("", time.Minute,
+	book := approval.NewApprovalManager(time.Minute,
 		approval.WithRequiredTools("exec"),
 		approval.WithApprovalFactCommitter(func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
 			return cp.CommitFact(ctx, record.Header.Scope, record)
@@ -153,7 +156,7 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	if ruled := book.LookupIn(addr, "exec", approval.ArgsDigest([]byte(denyArgs))); ruled == nil || ruled.Status != approval.ApprovalDenied {
 		t.Fatalf("denied exec lookup = %+v, want denied", ruled)
 	}
-	reloaded := approval.NewApprovalManager("", time.Minute, approval.WithRequiredTools("exec"))
+	reloaded := approval.NewApprovalManager(time.Minute, approval.WithRequiredTools("exec"))
 	reloadedCP, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{reloaded})
 	if err != nil {
 		t.Fatalf("new reloaded checkpoint consumer: %v", err)

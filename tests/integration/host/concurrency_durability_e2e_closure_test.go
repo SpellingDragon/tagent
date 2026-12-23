@@ -84,6 +84,31 @@ func c14HasMessage(req c14WireRequest, role, sub string) bool {
 	return false
 }
 
+func c14LatestUserBlock(req c14WireRequest) string {
+	end := -1
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return ""
+	}
+	start := end
+	for start > 0 && req.Messages[start-1].Role == "user" {
+		start--
+	}
+	var out strings.Builder
+	for i := start; i <= end; i++ {
+		if i > start {
+			out.WriteByte('\n')
+		}
+		out.WriteString(c14MsgText(req.Messages[i].Content))
+	}
+	return out.String()
+}
+
 func c14ToolNames(req c14WireRequest) []string {
 	out := make([]string, 0, len(req.Tools))
 	for _, tool := range req.Tools {
@@ -324,52 +349,64 @@ func TestEndToEndEngineWiringSingleRoleSystemScopedConsumerCancelledCloseAndWeCh
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			latestUser := c14LatestUserBlock(req)
+			hasMainTurn := c14HasMessage(req, "user", "c14-main-turn")
+			_, doneReadSkill := c14LastToolOutput(req, "call-read-skill-ref")
+			_, doneRecall := c14LastToolOutput(req, "call-recall")
+			_, doneDeclWorker := c14LastToolOutput(req, "call-decl-worker")
+			_, doneDynDefault := c14LastToolOutput(req, "call-dyn-default")
+			_, doneDynCustom := c14LastToolOutput(req, "call-dyn-custom")
+			mainToolsPending := hasMainTurn && (!doneReadSkill || !doneRecall || !doneDeclWorker || !doneDynDefault || !doneDynCustom)
+			if strings.Contains(latestUser, "MEDITATION-INSIGHT-C14") {
+				meditationDelivered.Store(true)
+			}
+			if strings.Contains(latestUser, "decl-worker-ok") || strings.Contains(latestUser, "dyn-default-ok") || strings.Contains(latestUser, "dyn-custom-ok") {
+				mu.Lock()
+				workerNoticeCount++
+				mu.Unlock()
+			}
 			switch {
-			case strings.Contains(strings.Join(c14SystemMessages(req), "\n"), "MEDITATION-REFLECT") || c14HasMessage(req, "user", "MEDITATION-REFLECT") || c14HasMessage(req, "user", "reflection"):
+			case strings.Contains(strings.Join(c14SystemMessages(req), "\n"), "MEDITATION-REFLECT") || strings.Contains(latestUser, "MEDITATION-REFLECT") || strings.Contains(latestUser, "reflection"):
 				_, _ = w.Write([]byte(c14TextReply("MEDITATION-INSIGHT-C14")))
-			case c14HasMessage(req, "user", "c14-main-turn"):
+			case strings.Contains(latestUser, "decl-worker-probe"):
+				mu.Lock()
+				declWorkerReqs = append(declWorkerReqs, req)
+				mu.Unlock()
+				_, _ = w.Write([]byte(c14TextReply("decl-worker-ok")))
+			case strings.Contains(latestUser, "dyn-default-probe"):
+				mu.Lock()
+				dynDefaultReqs = append(dynDefaultReqs, req)
+				mu.Unlock()
+				_, _ = w.Write([]byte(c14TextReply("dyn-default-ok")))
+			case strings.Contains(latestUser, "dyn-custom-probe"):
+				mu.Lock()
+				dynCustomReqs = append(dynCustomReqs, req)
+				mu.Unlock()
+				_, _ = w.Write([]byte(c14TextReply("dyn-custom-ok")))
+			case mainToolsPending || strings.Contains(latestUser, "c14-main-turn"):
 				if out, ok := c14LastToolOutput(req, "call-read-skill-ref"); ok {
 					mu.Lock()
 					skillRefOut = out
 					mu.Unlock()
 				}
 				switch {
-				case !c14HasMessage(req, "tool", "SKILL-REF-DOC-OK") && func() bool { _, ok := c14LastToolOutput(req, "call-read-skill-ref"); return !ok }():
+				case !c14HasMessage(req, "tool", "SKILL-REF-DOC-OK") && !doneReadSkill:
 					_, _ = w.Write([]byte(c14ToolReply("call-read-skill-ref", "read_file", string(readSkillRefArgs))))
-				case func() bool { _, ok := c14LastToolOutput(req, "call-recall"); return !ok }():
+				case !doneRecall:
 					_, _ = w.Write([]byte(c14ToolReply("call-recall", "recall_query", `{"text":"c14-main-turn"}`)))
-				case func() bool { _, ok := c14LastToolOutput(req, "call-decl-worker"); return !ok }():
+				case !doneDeclWorker:
 					_, _ = w.Write([]byte(c14ToolReply("call-decl-worker", "worker", `{"input":"decl-worker-probe"}`)))
-				case func() bool { _, ok := c14LastToolOutput(req, "call-dyn-default"); return !ok }():
+				case !doneDynDefault:
 					_, _ = w.Write([]byte(c14ToolReply("call-dyn-default", "call_subagent", `{"name":"worker","input":"dyn-default-probe"}`)))
-				case func() bool { _, ok := c14LastToolOutput(req, "call-dyn-custom"); return !ok }():
+				case !doneDynCustom:
 					_, _ = w.Write([]byte(c14ToolReply("call-dyn-custom", "call_subagent", `{"name":"worker","prompt":"CUSTOM-WORKER-PROMPT","input":"dyn-custom-probe"}`)))
 				default:
 					_, _ = w.Write([]byte(c14TextReply("c14-phase1-done")))
 				}
-			case c14HasMessage(req, "user", "decl-worker-probe"):
-				mu.Lock()
-				declWorkerReqs = append(declWorkerReqs, req)
-				mu.Unlock()
-				_, _ = w.Write([]byte(c14TextReply("decl-worker-ok")))
-			case c14HasMessage(req, "user", "dyn-default-probe"):
-				mu.Lock()
-				dynDefaultReqs = append(dynDefaultReqs, req)
-				mu.Unlock()
-				_, _ = w.Write([]byte(c14TextReply("dyn-default-ok")))
-			case c14HasMessage(req, "user", "dyn-custom-probe"):
-				mu.Lock()
-				dynCustomReqs = append(dynCustomReqs, req)
-				mu.Unlock()
-				_, _ = w.Write([]byte(c14TextReply("dyn-custom-ok")))
-			case c14HasMessage(req, "user", "decl-worker-ok") || c14HasMessage(req, "user", "dyn-default-ok") || c14HasMessage(req, "user", "dyn-custom-ok"):
-				mu.Lock()
-				workerNoticeCount++
-				mu.Unlock()
-				_, _ = w.Write([]byte(c14TextReply("notice-acked")))
-			case c14HasMessage(req, "user", "MEDITATION-INSIGHT-C14"):
-				meditationDelivered.Store(true)
+			case strings.Contains(latestUser, "MEDITATION-INSIGHT-C14"):
 				_, _ = w.Write([]byte(c14TextReply("delivered-consumed")))
+			case strings.Contains(latestUser, "decl-worker-ok") || strings.Contains(latestUser, "dyn-default-ok") || strings.Contains(latestUser, "dyn-custom-ok"):
+				_, _ = w.Write([]byte(c14TextReply("notice-acked")))
 			default:
 				_, _ = w.Write([]byte(c14TextReply("default-ok")))
 			}
@@ -672,7 +709,7 @@ agents:
       path: data
 `, apprSrv.URL+"/v1")
 		writeHostDocumentFile(t, cfgPath, doc)
-		mgr1 := approval.NewApprovalManager("", 5*time.Minute)
+		mgr1 := approval.NewApprovalManager(5 * time.Minute)
 		h1, err := assembly.Boot(cfgPath, assembly.WithApprovals(mgr1), assembly.WithSender(&hostRecordingSender{}))
 		if err != nil {
 			t.Fatalf("WithApprovals Boot #1: %v", err)
@@ -687,7 +724,7 @@ agents:
 			t.Fatalf("WithApprovals Close #1: %v", err)
 		}
 
-		mgr2 := approval.NewApprovalManager("", 5*time.Minute)
+		mgr2 := approval.NewApprovalManager(5 * time.Minute)
 		h2, err := assembly.Boot(cfgPath, assembly.WithApprovals(mgr2), assembly.WithSender(&hostRecordingSender{}))
 		if err != nil {
 			t.Fatalf("WithApprovals Boot #2: %v", err)
@@ -830,12 +867,21 @@ agents:
 			}
 		})
 
-		fwCheckpoint := filepath.Join(dataDir, "framework", "checkpoint.json")
-		if err := os.RemoveAll(fwCheckpoint); err != nil {
-			t.Fatalf("remove %s: %v", fwCheckpoint, err)
+		var sessionCheckpoint string
+		_ = filepath.Walk(dataDir, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr == nil && !info.IsDir() && info.Name() == "active.log" {
+				sessionCheckpoint = filepath.Join(filepath.Dir(path), "checkpoint.json")
+			}
+			return nil
+		})
+		if sessionCheckpoint == "" {
+			t.Fatalf("could not locate session scope directory under %s", dataDir)
 		}
-		if err := os.MkdirAll(fwCheckpoint, 0o755); err != nil {
-			t.Fatalf("mkdir obstruction %s: %v", fwCheckpoint, err)
+		if err := os.RemoveAll(sessionCheckpoint); err != nil {
+			t.Fatalf("remove %s: %v", sessionCheckpoint, err)
+		}
+		if err := os.MkdirAll(sessionCheckpoint, 0o755); err != nil {
+			t.Fatalf("mkdir obstruction %s: %v", sessionCheckpoint, err)
 		}
 
 		shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

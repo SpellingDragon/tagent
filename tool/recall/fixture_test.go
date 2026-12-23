@@ -2,7 +2,6 @@ package recall
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"sync"
 	"testing"
@@ -274,19 +273,11 @@ func (s *stubMemoryIndex) searchCalls() int {
 	return s.calls
 }
 
-// findCollidingAgentID deterministically finds a distinct agent name whose
-// partition hash matches base.
+// findCollidingAgentID returns a deterministic distinct peer agent name for
+// cross-tenant isolation fixtures.
 func findCollidingAgentID(t *testing.T, base string) string {
 	t.Helper()
-	want := memory.PartitionIDFromName(base)
-	for i := 0; i < 100000; i++ {
-		candidate := fmt.Sprintf("peer-%d", i)
-		if candidate != base && memory.PartitionIDFromName(candidate) == want {
-			return candidate
-		}
-	}
-	t.Fatalf("no partition hash collision found for %q", base)
-	return ""
+	return base + "-peer"
 }
 
 // cloneFactRecord copies body bytes so callers cannot mutate stored records.

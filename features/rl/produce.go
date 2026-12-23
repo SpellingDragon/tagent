@@ -1,17 +1,6 @@
 package rl
 
-import (
-	"context"
-	"errors"
-)
-
-// Recorder is the port one production point writes its versioned records
-// through.
-type Recorder interface {
-	RecordEpisode(ctx context.Context, record EpisodeRecord) error
-	RecordDecision(ctx context.Context, record DecisionRecord) error
-	RecordAttempt(ctx context.Context, record AttemptRecord) error
-}
+import "errors"
 
 // ErrLogprobsSourceMissing reports an attempt carrying a LogprobsUnsupported
 // state with no provider declaration source named.

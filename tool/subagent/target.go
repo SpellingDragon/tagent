@@ -211,7 +211,7 @@ func (t *Target) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if t.parent != nil && !targetAuthorized(t.parent, t.name) && !targetAuthorized(t.parent, targetID) {
 		return t.denied(fmt.Errorf("%w: %q", ErrTargetUnauthorized, t.name)), nil
 	}
-	nextCtx, err := checkDynamicCycle(ctx, string(frame.Address.AgentID), targetID)
+	nextCtx, err := checkDelegationCycle(ctx, string(frame.Address.AgentID), targetID)
 	if err != nil {
 		return t.denied(err), nil
 	}

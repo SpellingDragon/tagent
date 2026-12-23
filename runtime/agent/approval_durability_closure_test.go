@@ -93,7 +93,7 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	cp := mustNewCheckpointConsumer(t, tier.Store)
 	now := time.Now().UTC().Truncate(time.Second)
 	clock := func() time.Time { return now }
-	mgr := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(clock))
+	mgr := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(clock))
 	if err := cp.Register(mgr); err != nil {
 		t.Fatalf("Register approval manager: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	restarted := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(clock))
+	restarted := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(clock))
 	if err := restarted.Restore(ctx, addr, snap); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
@@ -672,7 +672,7 @@ func TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPla
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
 	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
-	mgr := approval.NewApprovalManager("", time.Minute,
+	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(func() time.Time { return now }),
 	)

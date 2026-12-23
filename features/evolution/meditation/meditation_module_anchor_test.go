@@ -15,6 +15,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/features/evolution/governance"
 	"github.com/SpellingDragon/tagent/features/evolution/meditation"
@@ -268,26 +269,29 @@ func (f *anchorObservedFacts) Scan(_ context.Context, session event.Address, fil
 	return out, nil
 }
 
-type anchorReflectionInput struct {
-	mu       sync.Mutex
-	injected []event.Event
+type anchorReflectionWaker struct {
+	mu     sync.Mutex
+	wakes  []plugin.WakeInput
+	onWake func(ctx context.Context, req plugin.WakeInput) error
 }
 
-func (i *anchorReflectionInput) InjectReflection(_ context.Context, evt event.Event) (meditation.ReflectionReceipt, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.injected = append(i.injected, evt)
-	return meditation.ReflectionReceipt{
-		Key:     event.EventID("reflection-" + string(rune('0'+len(i.injected)))),
-		At:      evt.Timestamp,
-		Outcome: meditation.ReflectionConsumed,
-	}, nil
+func (w *anchorReflectionWaker) WaitReady(context.Context) error { return nil }
+
+func (w *anchorReflectionWaker) Wake(ctx context.Context, req plugin.WakeInput) error {
+	w.mu.Lock()
+	w.wakes = append(w.wakes, req)
+	fn := w.onWake
+	w.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return nil
 }
 
-func (i *anchorReflectionInput) count() int {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	return len(i.injected)
+func (w *anchorReflectionWaker) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.wakes)
 }
 
 func findMeditationConsumer(consumers []plugin.StatefulConsumer) *meditation.Consumer {
@@ -424,13 +428,20 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		t.Fatalf("ScopeOfAddress = %v", err)
 	}
 
+	reflectionAddr := event.Address{AgentID: "worker", SessionID: meditation.DefaultSession}
+	reflectionScope, err := checkpoint.ScopeOfAddress(reflectionAddr)
+	if err != nil {
+		t.Fatalf("ScopeOfAddress(reflection) = %v", err)
+	}
+
 	tickNow := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	factATime := tickNow.Add(-5 * time.Minute)
 	bodyA := []byte(`{"role":"user","content":"please reflect"}`)
 	recA := durable.FactRecord{
 		Header: durable.FactHeader{
 			ID:        "med-fact-a",
 			Scope:     scope,
-			Timestamp: tickNow.Add(-5 * time.Minute),
+			Timestamp: factATime,
 			Type:      event.TypeExternalInput,
 			BodyLen:   int64(len(bodyA)),
 			Meta:      map[string]string{event.MetaKeyTriggerSource: "user", event.MetaKeyEventSummary: "please reflect"},
@@ -447,7 +458,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedA)); err != nil {
 		t.Fatalf("apply fact A: %v", err)
 	}
-	charged, err := medConsumer.State(addr)
+	charged, err := medConsumer.State(reflectionAddr)
 	if err != nil {
 		t.Fatalf("read meditation state after fact A: %v", err)
 	}
@@ -462,29 +473,74 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		Timestamp: storedA.Header.Timestamp,
 		Meta:      storedA.Header.Meta,
 	})
-	input := &anchorReflectionInput{}
-	reflection, err := meditation.NewReflection(meditation.ReflectionConfig{
-		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: "sess-1"},
+	waker := &anchorReflectionWaker{
+		onWake: func(wCtx context.Context, req plugin.WakeInput) error {
+			outMeta := map[string]string{
+				event.MetaKeyTriggerSource: meditation.LineageReflection,
+				"terminal":                 "completed",
+			}
+			if wm := req.Meta[meditation.MetaKeyWatermark]; wm != "" {
+				outMeta[meditation.MetaKeyWatermark] = wm
+			}
+			if rule := req.Meta[meditation.MetaKeyActivationRule]; rule != "" {
+				outMeta[meditation.MetaKeyActivationRule] = rule
+			}
+			outBody, err := json.Marshal(event.Event{
+				Key:       "med-reflection-out-1",
+				Type:      event.TypeAgentOutput,
+				Timestamp: tickNow,
+				Meta:      outMeta,
+				Message:   model.Message{Role: model.RoleAssistant, Content: "reflection complete"},
+				Owner:     reflectionAddr,
+				Source:    reflectionAddr,
+				Target:    reflectionAddr,
+			})
+			if err != nil {
+				return err
+			}
+			outRec := durable.FactRecord{
+				Header: durable.FactHeader{
+					ID:        "med-reflection-out-1",
+					Scope:     reflectionScope,
+					Timestamp: tickNow,
+					Type:      event.TypeAgentOutput,
+					BodyLen:   int64(len(outBody)),
+					Meta:      outMeta,
+				},
+				Body: outBody,
+			}
+			if _, err := store.AppendCommitted(wCtx, reflectionScope, outRec); err != nil {
+				return err
+			}
+			storedOut, ok, err := store.Get(wCtx, reflectionScope, outRec.Header.ID)
+			if err != nil || !ok {
+				return errors.New("stored reflection output missing")
+			}
+			return coordinator.ApplyFact(wCtx, reflectionScope, checkpoint.CommittedFactOf(storedOut))
+		},
+	}
+	reflection, err := meditation.NewWakerReflection(meditation.ReflectionConfig{
+		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: meditation.DefaultSession},
 		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"worker"}, ReadNamespaces: []string{"worker"}},
 		Cadence: meditation.ReflectionCadence{Interval: 10 * time.Minute, MinGap: 0},
 		Prompt:  "reflect carefully",
-	}, medConsumer.Gate(addr), facts, input)
+	}, medConsumer, facts, waker)
 	if err != nil {
-		t.Fatalf("NewReflection = %v", err)
+		t.Fatalf("NewWakerReflection = %v", err)
 	}
 	outcome := reflection.Tick(ctx, tickNow)
 	if outcome.Decision.Disposition != meditation.TickFired || outcome.Injection == nil {
 		t.Fatalf("reflection tick = %+v, want a fired activation", outcome.Decision)
 	}
-	if input.count() != 1 {
-		t.Fatalf("reflection injected %d inputs, want 1", input.count())
+	if waker.count() != 1 {
+		t.Fatalf("reflection issued %d wakes, want 1", waker.count())
 	}
-	afterFire, err := medConsumer.State(addr)
+	afterFire, err := medConsumer.State(reflectionAddr)
 	if err != nil {
 		t.Fatalf("read meditation state after fire: %v", err)
 	}
-	if afterFire.Energy.Charges != 0 || !afterFire.Watermark.Equal(tickNow) {
-		t.Fatalf("meditation state after fire = %+v, want reset charge 0 and watermark %s", afterFire, tickNow)
+	if afterFire.Energy.Charges != 0 || !afterFire.Watermark.Equal(factATime) {
+		t.Fatalf("meditation state after fire = %+v, want reset charge 0 and watermark %s", afterFire, factATime)
 	}
 
 	bodyB := []byte(`{"role":"assistant","content":"task complete"}`)
@@ -509,26 +565,29 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedB)); err != nil {
 		t.Fatalf("apply fact B: %v", err)
 	}
-	before, err := medConsumer.State(addr)
+	before, err := medConsumer.State(reflectionAddr)
 	if err != nil {
 		t.Fatalf("read meditation state before checkpoint: %v", err)
 	}
-	if before.Energy.Charges != 1 || !before.Watermark.Equal(tickNow) {
-		t.Fatalf("meditation state before checkpoint = %+v, want charge 1 and watermark %s", before, tickNow)
+	if before.Energy.Charges != 1 || !before.Watermark.Equal(factATime) {
+		t.Fatalf("meditation state before checkpoint = %+v, want charge 1 and watermark %s", before, factATime)
 	}
-	beforeSnapshot, err := medConsumer.Snapshot(ctx, addr)
+	beforeSnapshot, err := medConsumer.Snapshot(ctx, reflectionAddr)
 	if err != nil {
 		t.Fatalf("Snapshot before checkpoint: %v", err)
 	}
 	if len(bytes.TrimSpace(beforeSnapshot)) == 0 || !json.Valid(beforeSnapshot) || bytes.Equal(bytes.TrimSpace(beforeSnapshot), []byte("null")) {
 		t.Fatalf("Snapshot before checkpoint = %q, want explicit JSON", beforeSnapshot)
 	}
-	checkpointSnap, err := coordinator.CheckpointScope(ctx, scope)
+	checkpointSnap, err := coordinator.CheckpointScope(ctx, reflectionScope)
 	if err != nil {
-		t.Fatalf("CheckpointScope = %v", err)
+		t.Fatalf("CheckpointScope(reflection) = %v", err)
 	}
 	if checkpointSnap.CutSeq <= 0 || len(bytes.TrimSpace(checkpointSnap.Payload)) == 0 {
 		t.Fatalf("checkpoint snapshot = %+v, want CutSeq>0 and non-empty payload", checkpointSnap)
+	}
+	if _, err := coordinator.CheckpointScope(ctx, scope); err != nil {
+		t.Fatalf("CheckpointScope(business) = %v", err)
 	}
 	var governanceConsumer plugin.StatefulConsumer
 	for _, consumer := range flow.Consumers {
@@ -564,7 +623,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if medConsumer2 == nil {
 		t.Fatal("restarted meditation bundle carries no *meditation.Consumer")
 	}
-	restored, err := medConsumer2.State(addr)
+	restored, err := medConsumer2.State(reflectionAddr)
 	if err != nil {
 		t.Fatalf("read restored meditation state: %v", err)
 	}
@@ -764,6 +823,7 @@ func TestFeatureModulesRefuseInvalidParamsAndCorruptState(t *testing.T) {
 		t.Fatalf("meditation consumer type = %T, want *meditation.Consumer", medBuilt.Consumers[0])
 	}
 	medScope := event.Address{AgentID: "worker", SessionID: "sess-1"}
+	medReflectionScope := event.Address{AgentID: "worker", SessionID: meditation.DefaultSession}
 	factAt := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
 	if err := medConsumer.Apply(ctx, medScope, plugin.CommittedFact{
 		ID:        "med-fact-one",
@@ -773,43 +833,49 @@ func TestFeatureModulesRefuseInvalidParamsAndCorruptState(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("meditation Apply = %v", err)
 	}
-	medGood, err := medConsumer.Snapshot(ctx, medScope)
+	medGood, err := medConsumer.Snapshot(ctx, medReflectionScope)
 	if err != nil {
 		t.Fatalf("meditation Snapshot = %v", err)
 	}
 	if len(bytes.TrimSpace(medGood)) == 0 || !json.Valid(medGood) || bytes.Equal(bytes.TrimSpace(medGood), []byte("null")) {
 		t.Fatalf("meditation Snapshot = %q, want explicit JSON", medGood)
 	}
-	if err := medConsumer.Restore(ctx, medScope, []byte(`{"version":1,"watermark":`)); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
+	if err := medConsumer.Restore(ctx, medReflectionScope, []byte(`{"version":1,"watermark":`)); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
 		t.Fatalf("meditation corrupt Restore = %v, want ErrCorruptState", err)
 	}
-	gate := medConsumer.Gate(medScope)
+	gate := medConsumer.Gate(medReflectionScope)
 	if _, err := gate.Current(ctx); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
 		t.Fatalf("meditation gate after corrupt Restore = %v, want ErrCorruptState", err)
 	}
-	reflection, err := meditation.NewReflection(meditation.ReflectionConfig{
-		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: "sess-1"},
+	reflection, err := meditation.NewWakerReflection(meditation.ReflectionConfig{
+		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: meditation.DefaultSession},
 		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"worker"}, ReadNamespaces: []string{"worker"}},
 		Cadence: meditation.ReflectionCadence{Interval: 5 * time.Minute, MinGap: 10 * time.Minute},
 		Prompt:  "reflect",
-	}, gate, nil, nil)
+	}, medConsumer, nil, &anchorReflectionWaker{})
 	if err != nil {
-		t.Fatalf("NewReflection over corrupt gate = %v", err)
+		t.Fatalf("NewWakerReflection over corrupt gate = %v", err)
 	}
 	closedOutcome := reflection.Tick(ctx, factAt.Add(time.Hour))
 	if closedOutcome.Decision.Disposition != meditation.TickClosed || closedOutcome.Injection != nil {
 		t.Fatalf("reflection tick after corrupt Restore = %+v, want closed gate and no injection", closedOutcome.Decision)
 	}
-	if _, err := medConsumer.Snapshot(ctx, medScope); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
+	if _, err := medConsumer.Snapshot(ctx, medReflectionScope); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
 		t.Fatalf("meditation Snapshot after corrupt Restore = %v, want ErrCorruptState", err)
 	}
-	if err := medConsumer.Restore(ctx, medScope, medGood); err != nil {
+	if err := medConsumer.Restore(ctx, medReflectionScope, []byte("{}")); err != nil {
+		t.Fatalf("meditation empty reset Restore = %v", err)
+	}
+	if _, err := gate.Current(ctx); err != nil {
+		t.Fatalf("meditation gate after empty reset Restore = %v, want open", err)
+	}
+	if err := medConsumer.Restore(ctx, medReflectionScope, medGood); err != nil {
 		t.Fatalf("meditation valid Restore = %v", err)
 	}
 	if _, err := gate.Current(ctx); err != nil {
 		t.Fatalf("meditation gate after valid Restore = %v, want open", err)
 	}
-	medRestored, err := medConsumer.Snapshot(ctx, medScope)
+	medRestored, err := medConsumer.Snapshot(ctx, medReflectionScope)
 	if err != nil {
 		t.Fatalf("meditation Snapshot after valid Restore = %v", err)
 	}

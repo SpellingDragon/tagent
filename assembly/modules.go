@@ -71,7 +71,7 @@ func buildModuleRegistry(store durable.FactStore, sender delivery.Sender, r *Run
 	}
 	modules := []plugin.Module{
 		deliveryModule,
-		compress.NewModule(store),
+		compress.NewModule(),
 		approvalModule(store, approvals),
 		governance.NewModule(),
 		meditationModule(r),
@@ -104,7 +104,7 @@ func sharedDeliveryModule(store durable.FactStore, sender delivery.Sender) plugi
 				if _, err := base.Build(ctx, env, params); err != nil {
 					return plugin.Bundle{}, err
 				}
-				if len(params) > 0 && !reflect.DeepEqual(firstParams, params) {
+				if !sameParams(firstParams, params) {
 					return plugin.Bundle{}, fmt.Errorf("%w: conflicting delivery parameters", ErrModuleParams)
 				}
 				return plugin.Bundle{
@@ -128,12 +128,16 @@ func sharedDeliveryModule(store durable.FactStore, sender delivery.Sender) plugi
 // sharedRLModule anchors explicit output_dir to env.WorkDir and reuses one bundle per explicit directory.
 func sharedRLModule() plugin.ModuleFunc {
 	var (
-		mu    sync.Mutex
-		byDir = map[string]plugin.Bundle{}
+		mu          sync.Mutex
+		byDir       = map[string]plugin.Bundle{}
+		paramsByDir = map[string]rl.ModuleParams{}
 	)
 	return plugin.ModuleFunc{
 		ModuleName: moduleRL,
 		BuildFunc: func(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
+			if err := ctx.Err(); err != nil {
+				return plugin.Bundle{}, err
+			}
 			cloned := cloneParamMap(params)
 			rawDir, hasDir := cloned["output_dir"].(string)
 			if !hasDir || rawDir == "" {
@@ -144,9 +148,16 @@ func sharedRLModule() plugin.ModuleFunc {
 				return rl.Module.Build(ctx, env, cloned)
 			}
 			cloned["output_dir"] = absDir
+			decoded, err := rl.DecodeModuleParams(cloned)
+			if err != nil {
+				return plugin.Bundle{}, err
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if existing, ok := byDir[absDir]; ok {
+				if paramsByDir[absDir] != decoded {
+					return plugin.Bundle{}, fmt.Errorf("%w: conflicting rl parameters for output_dir %q", ErrModuleParams, absDir)
+				}
 				return plugin.Bundle{
 					Name:           existing.Name,
 					RequestHooks:   existing.RequestHooks,
@@ -160,9 +171,18 @@ func sharedRLModule() plugin.ModuleFunc {
 				return plugin.Bundle{}, err
 			}
 			byDir[absDir] = bundle
+			paramsByDir[absDir] = decoded
 			return bundle, nil
 		},
 	}
+}
+
+// sameParams compares two parameter maps, treating nil and empty maps as identical.
+func sameParams(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // cloneParamMap shallow-copies a module parameter map.
@@ -191,7 +211,7 @@ func approvalModule(store durable.FactStore, provided *approval.ApprovalManager)
 			}
 			manager := provided
 			if manager == nil {
-				manager = approval.NewApprovalManager("", ttl, approval.WithApprovalStore(store))
+				manager = approval.NewApprovalManager(ttl, approval.WithApprovalStore(store))
 			}
 			if manager.Name() != moduleApproval {
 				return plugin.Bundle{}, fmt.Errorf("%w: approval manager carries another name", plugin.ErrInvalidBundle)
@@ -259,7 +279,7 @@ func sharedApprovalManager(store durable.FactStore, provided *approval.ApprovalM
 	if !enabled {
 		return nil, nil
 	}
-	return approval.NewApprovalManager("", chosenTTL, approval.WithApprovalStore(store)), nil
+	return approval.NewApprovalManager(chosenTTL, approval.WithApprovalStore(store)), nil
 }
 
 // mountSpecs maps config plugin mounts onto registry mount specs.

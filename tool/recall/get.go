@@ -42,8 +42,6 @@ type getAnswer struct {
 	Summary string `json:"summary,omitempty"`
 	// Time is the event time in Unix milliseconds.
 	Time int64 `json:"time,omitempty"`
-	// Partition is retained for wire compatibility.
-	Partition int `json:"partition,omitempty"`
 	// Body is the segment of the stored event body this read served.
 	Body string `json:"body,omitempty"`
 	// Offset is the byte position this segment started at.
@@ -67,7 +65,7 @@ func (t *getTool) Declaration() *trpctool.Declaration {
 		Name: GetToolName,
 		Description: "按事件键取回落盘正文：手里已有事件键（卡片行里的 [evt_…] 票据）时用它，比语义检索精确。" +
 			"返回该事件存储正文的一段原文、总字节长度、是否截断、下一段的续读位置与是否读到底。" +
-			"键不存在或不在授予范围内时如实标出 missing/out_of_scope，正文损坏则具名报错，不补、不猜。",
+			"授权范围内查无此键时返回 missing，正文损坏则具名报错，不补、不猜。",
 		InputSchema: &trpctool.Schema{
 			Type: "object",
 			Properties: map[string]*trpctool.Schema{
@@ -89,10 +87,11 @@ func (t *getTool) Declaration() *trpctool.Declaration {
 	}
 }
 
-// Call decodes getArgs strictly, reads one event once through FactReader.Get
-// inside the granted agent allowlist, and slices its stored body in memory.
-// Missing or unauthorized keys return their named reason; archive and decode
-// errors propagate unchanged.
+// Call decodes getArgs strictly, reads one event through FactReader.Get only
+// inside authorized session scopes, and slices its stored body in memory. An
+// empty granted allowlist returns out_of_scope without reading the store; keys
+// absent from authorized scopes return missing; archive and decode errors
+// propagate unchanged.
 func (t *getTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if t.reads.Facts == nil {
 		return nil, unwired(GetToolName)
@@ -124,7 +123,7 @@ func (t *getTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	reference := hit.reference()
 	bodySlice, next, eof := sliceBody(hit.rawBody, args.Offset, clampRead(args.MaxBytes))
 	answer.Type, answer.Summary = reference.Type, reference.Summary
-	answer.Time, answer.Partition = reference.Timestamp, reference.PartitionID
+	answer.Time = reference.Timestamp
 	answer.Found = true
 	answer.Body = string(bodySlice)
 	answer.Offset = args.Offset

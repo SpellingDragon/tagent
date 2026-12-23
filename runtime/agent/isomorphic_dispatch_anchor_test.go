@@ -454,7 +454,7 @@ func TestLoopDispatchEnforcesKernelGovernanceSinglePostHookAndTailSystem(t *test
 	loopA := NewLoop(bindingsA, state.NewOccupancy(), "instance-a", nil)
 	loopA.SetHistory(chainA)
 	loopA.SetFactCommit(chainA.commit)
-	loopA.SetApprovalBook(approval.NewApprovalManager("", time.Hour))
+	loopA.SetApprovalBook(approval.NewApprovalManager(time.Hour))
 	t.Cleanup(loopA.StopResidents)
 
 	mainReady := []event.Event{{

@@ -7,6 +7,8 @@ package task
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
@@ -35,6 +37,8 @@ type Spec struct {
 	TriggerSource string
 	// Execution references the serialized-execution declaration the task runs under.
 	Execution Serialization
+	// Ancestors records the active delegation ancestor chain carried across tasks.
+	Ancestors []string `json:",omitempty"`
 }
 
 // DedupKey is the identity a duplicate admission is resolved against. An empty
@@ -193,6 +197,37 @@ func WithCallFrame(ctx context.Context, frame CallFrame) context.Context {
 func CallFrameFrom(ctx context.Context) (CallFrame, bool) {
 	frame, ok := ctx.Value(callFrameKey{}).(CallFrame)
 	return frame, ok
+}
+
+// delegationChainKey is the private context key for active delegation ancestor chains.
+type delegationChainKey struct{}
+
+// WithDelegationChain returns a derived context carrying an ordered copy of
+// chain with blank entries removed.
+func WithDelegationChain(ctx context.Context, chain ...string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleaned := make([]string, 0, len(chain))
+	for _, raw := range chain {
+		if id := strings.TrimSpace(raw); id != "" {
+			cleaned = append(cleaned, id)
+		}
+	}
+	return context.WithValue(ctx, delegationChainKey{}, cleaned)
+}
+
+// DelegationChainFromContext returns a copy of the delegation ancestor chain
+// carried by ctx, or nil when none is present.
+func DelegationChainFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	raw, _ := ctx.Value(delegationChainKey{}).([]string)
+	if len(raw) == 0 {
+		return nil
+	}
+	return slices.Clone(raw)
 }
 
 // ErrCallFrameMissing reports a call context carrying no CallFrame.

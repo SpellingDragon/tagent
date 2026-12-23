@@ -346,22 +346,28 @@ var changeNames []string
 // so the caller says it out loud.
 var changeNamesFound bool
 
-// loadChangeNames 从 openspec 目录枚举变更名（命令由仓根运行；测试从包目录运行，
-// 故向上查找）。
-// 归档目录名带日期前缀（形如 YYYY-MM-DD-name），剥去该前缀后才是变更名；变更名是
-// kebab 标识符，故要求含连字符且足够长，普通散文不会误命中。
+// loadChangeNames enumerates active and archived change names from the nearest
+// openspec/changes directory above the working directory.
+// Hidden entries and the archive container directory are skipped; changeNamesFound
+// is true only when at least one valid change name is discovered.
 func loadChangeNames() {
 	names := map[string]bool{}
+	changeNames = nil
 	changeNamesFound = false
 	root := "."
+	changesDir := ""
 	for i := 0; i < 6; i++ {
-		if _, err := os.Stat(filepath.Join(root, "openspec", "changes")); err == nil {
-			changeNamesFound = true
+		candidate := filepath.Join(root, "openspec", "changes")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			changesDir = candidate
 			break
 		}
 		root = filepath.Join(root, "..")
 	}
-	add := func(dir string) {
+	if changesDir == "" {
+		return
+	}
+	add := func(dir string, skipArchive bool) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return
@@ -371,6 +377,12 @@ func loadChangeNames() {
 				continue
 			}
 			n := e.Name()
+			if strings.HasPrefix(n, ".") {
+				continue
+			}
+			if skipArchive && n == "archive" {
+				continue
+			}
 			if len(n) > 11 && n[4] == '-' && n[7] == '-' {
 				n = n[11:]
 			}
@@ -379,12 +391,13 @@ func loadChangeNames() {
 			}
 		}
 	}
-	add(filepath.Join(root, "openspec", "changes"))
-	add(filepath.Join(root, "openspec", "changes", "archive"))
+	add(changesDir, true)
+	add(filepath.Join(changesDir, "archive"), false)
 	for n := range names {
 		changeNames = append(changeNames, n)
 	}
 	sort.Strings(changeNames)
+	changeNamesFound = len(changeNames) > 0
 }
 
 // announceScanBlindSpots states every axis the scan will not apply, before the walk

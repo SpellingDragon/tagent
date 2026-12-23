@@ -104,16 +104,27 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c == nil {
+	if c == nil || scope.IsZero() {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	st := c.stateForLocked(scope)
+	targetScope := scope
+	if c.reflectionAddr.IsComplete() && scope.AgentID == c.reflectionAddr.AgentID {
+		targetScope = c.reflectionAddr
+	}
+	st := c.stateForLocked(targetScope)
 	if st.poisoned != nil {
 		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
 	}
 	if c.isReflectionOutputLocked(scope, record) {
+		terminal := strings.TrimSpace(record.Meta["terminal"])
+		if terminal != "" && terminal != "completed" {
+			if !record.Timestamp.IsZero() && (st.state.Energy.LastActiveAt.IsZero() || record.Timestamp.After(st.state.Energy.LastActiveAt)) {
+				st.state.Energy.LastActiveAt = record.Timestamp
+			}
+			return nil
+		}
 		wm := record.Timestamp
 		if raw := strings.TrimSpace(record.Meta[MetaKeyWatermark]); raw != "" {
 			if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
@@ -229,6 +240,9 @@ func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, e
 		return nil, err
 	}
 	state := emptyState()
+	if scope.IsZero() {
+		return json.Marshal(state)
+	}
 	if c != nil {
 		c.mu.Lock()
 		st := c.scopes[scope]
@@ -287,7 +301,15 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 	if c == nil {
 		return nil
 	}
-	if bytes.Equal(bytes.TrimSpace(data), []byte("{}")) {
+	isEmptyReset := bytes.Equal(bytes.TrimSpace(data), []byte("{}"))
+	if scope.IsZero() {
+		if isEmptyReset {
+			return nil
+		}
+		_, err := decodeState(data)
+		return err
+	}
+	if isEmptyReset {
 		c.mu.Lock()
 		if c.scopes == nil {
 			c.scopes = map[event.Address]*scopeState{}

@@ -142,60 +142,6 @@ var (
 	ErrSnapshotBudgetExceeded = errors.New("query: the request exceeds the single-snapshot budget")
 )
 
-// SourceName names one backend source the projection reads from. Sources are
-// read side by side and never added together into one global position.
-type SourceName string
-
-// SourcePosition is one source's own position in its own stream. The value is
-// opaque: it is source-private, it is never parsed, and two positions of
-// different sources are never compared or subtracted to fabricate a global lag
-// across backends.
-type SourcePosition string
-
-// WatermarkLagState names which of the three readings a source's lag carries:
-// the source has caught up with the snapshot revision, it lags by a known
-// amount, or it lags by an amount nobody has measured.
-type WatermarkLagState string
-
-const (
-	// WatermarkCaughtUp names a source that has reached the snapshot revision,
-	// so there is no lag to report.
-	WatermarkCaughtUp WatermarkLagState = "caught-up"
-	// WatermarkLagKnown names a source that lags the snapshot revision by a
-	// measured amount, carried in Lag together with the unit and the origin of
-	// the measurement.
-	WatermarkLagKnown WatermarkLagState = "lag-known"
-	// WatermarkLagUnknown names a source that lags the snapshot revision by an
-	// amount nobody has measured.
-	WatermarkLagUnknown WatermarkLagState = "lag-unknown"
-)
-
-// SourceLag is a measured lag of one source behind the snapshot revision.
-type SourceLag struct {
-	// Amount is the measured distance of the source behind the snapshot
-	// revision.
-	Amount uint64
-	// Unit names the unit Amount is measured in.
-	Unit string
-	// Origin names the party that produced the measurement.
-	Origin string
-}
-
-// SourceWatermark is one source's position in the projection beside what is
-// known about how far that source lags the snapshot revision.
-type SourceWatermark struct {
-	// Source names the backend source this watermark is read from.
-	Source SourceName
-	// Position is the opaque position the source stands at.
-	Position SourcePosition
-	// LagState names which of the three readings the lag of this source
-	// carries: caught up, lag known or lag unknown.
-	LagState WatermarkLagState
-	// Lag reports the measured lag and is meaningful only when LagState is
-	// WatermarkLagKnown.
-	Lag SourceLag
-}
-
 // Budget bounds what one snapshot read materializes: the largest number of
 // snapshot objects and the largest number of estimated bytes of snapshot
 // objects one read holds. A Budget with both bounds zero reads the complete

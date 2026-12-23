@@ -66,9 +66,15 @@ func NewFileSink(path string, maxRecordBytes int64) (*FileSink, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: open %s: %v", ErrModuleOpen, cleanPath, err)
 	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("%w: stat %s: %v", ErrModuleOpen, cleanPath, err)
+	}
 	return &FileSink{
 		path:           cleanPath,
 		maxRecordBytes: maxRecordBytes,
+		bytesWritten:   info.Size(),
 		file:           file,
 	}, nil
 }
@@ -98,7 +104,7 @@ func (s *FileSink) Emit(ctx context.Context, line Line) error {
 	if s.closed || s.file == nil {
 		return fmt.Errorf("%w: sink is closed", ErrCaptureRefused)
 	}
-	if s.maxBytes > 0 && s.bytesWritten+int64(len(payload)) > s.maxBytes {
+	if s.maxBytes > 0 && (s.bytesWritten >= s.maxBytes || int64(len(payload)) > s.maxBytes-s.bytesWritten) {
 		return fmt.Errorf("%w: record size %d exceeds max_bytes %d (written %d)", ErrCaptureRefused, len(payload), s.maxBytes, s.bytesWritten)
 	}
 	n, err := s.file.Write(payload)

@@ -22,7 +22,7 @@ func TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting(t *testing.T) {
 	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	now := time.Unix(10100, 0)
 	clock := func() time.Time { return now }
-	mgr := approval.NewApprovalManager("", time.Hour,
+	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
@@ -86,7 +86,7 @@ func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.
 		t.Fatalf("framework scope holds decision fact for session approval %s", id)
 	}
 
-	restarted := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(clock))
+	restarted := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(clock))
 	if err := restarted.Restore(ctx, addr, snap); err != nil {
 		t.Fatalf("Restore(%s): %v", id, err)
 	}
@@ -146,7 +146,7 @@ func verifyGovernanceHoldTicketMinting(t *testing.T, ctx context.Context) {
 	now := time.Unix(20200, 0)
 	clock := func() time.Time { return now }
 	addr := event.Address{AgentID: "agent-hold", SessionID: "session-hold"}
-	mgr := approval.NewApprovalManager("", time.Hour,
+	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
@@ -232,7 +232,7 @@ func verifyInvalidRestoresLeaveBookUntouched(t *testing.T, ctx context.Context) 
 	clock := func() time.Time { return now }
 	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
-	mgr := approval.NewApprovalManager("", time.Minute,
+	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
@@ -319,7 +319,7 @@ func verifyRestoreReplacesOnlyTargetScope(t *testing.T, ctx context.Context) {
 	clock := func() time.Time { return now }
 	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
-	mgr := approval.NewApprovalManager("", time.Minute,
+	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
@@ -379,7 +379,7 @@ func verifyExpiredAndTerminalDecisionRules(t *testing.T, ctx context.Context) {
 	now := time.Unix(40100, 0)
 	clock := func() time.Time { return now }
 	addr := event.Address{AgentID: "agent-exp", SessionID: "session-exp"}
-	mgr := approval.NewApprovalManager("", time.Minute,
+	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
@@ -426,7 +426,7 @@ func verifyInvalidBoundaryInputs(t *testing.T, ctx context.Context) {
 	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
 	partial := event.Address{AgentID: "agent-a"}
-	mgr := approval.NewApprovalManager("", time.Minute,
+	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)

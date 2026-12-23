@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
@@ -24,7 +26,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	address := event.Address{AgentID: "agent-a", SessionID: "session-a"}
-	mgr := approval.NewApprovalManager("", time.Minute,
+	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 		approval.WithRequiredTools("dangerous_tool"),
@@ -53,7 +55,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	restarted := approval.NewApprovalManager("", time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	restarted := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
 	if err := restarted.Restore(ctx, address, snap); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
@@ -74,7 +76,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot approved: %v", err)
 	}
-	third := approval.NewApprovalManager("", time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	third := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
 	if err := third.Restore(ctx, address, snapApproved); err != nil {
 		t.Fatalf("third Restore: %v", err)
 	}
@@ -97,7 +99,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot denied: %v", err)
 	}
-	fourth := approval.NewApprovalManager("", time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	fourth := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
 	if err := fourth.Restore(ctx, address, snapDenied); err != nil {
 		t.Fatalf("fourth Restore: %v", err)
 	}
@@ -123,7 +125,7 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
 	now := time.Unix(5000, 0)
-	mgr := approval.NewApprovalManager("", time.Hour,
+	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(func() time.Time { return now }),
 	)
@@ -141,7 +143,7 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 		t.Fatalf("request identities = (%q, %q), want both non-empty", reqA.ID, reqB.ID)
 	}
 
-	empty, err := approval.NewApprovalManager("", time.Hour).Snapshot(ctx, event.Address{})
+	empty, err := approval.NewApprovalManager(time.Hour).Snapshot(ctx, event.Address{})
 	if err != nil {
 		t.Fatalf("empty Snapshot: %v", err)
 	}
@@ -159,7 +161,7 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot A: %v", err)
 	}
-	restored := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	restored := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
 	if err := restored.Restore(ctx, addrA, snapA); err != nil {
 		t.Fatalf("Restore A: %v", err)
 	}
@@ -205,7 +207,7 @@ func TestApprovalFrameworkRequestStaysInFrameworkScope(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
 	now := time.Unix(9000, 0)
-	mgr := approval.NewApprovalManager("", time.Hour,
+	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(func() time.Time { return now }),
 	)
@@ -225,7 +227,7 @@ func TestApprovalFrameworkRequestStaysInFrameworkScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("framework Snapshot: %v", err)
 	}
-	restored := approval.NewApprovalManager("", time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	restored := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
 	if err := restored.Restore(ctx, event.Address{}, snap); err != nil {
 		t.Fatalf("framework Restore: %v", err)
 	}
@@ -251,7 +253,7 @@ func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
 	addr := event.Address{AgentID: "agent-cp", SessionID: "session-cp"}
 	scope := durable.Session(addr)
 
-	mgr := approval.NewApprovalManager("", time.Hour,
+	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
@@ -290,7 +292,7 @@ func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
 		t.Fatalf("OpenFactStore(reopen): %v", err)
 	}
 	store2 := durable.GuardFactStore(raw2)
-	mgr2 := approval.NewApprovalManager("", time.Hour,
+	mgr2 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store2),
 		approval.WithApprovalClock(clock),
 	)
@@ -348,7 +350,7 @@ func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
 	}
 	defer func() { _ = raw3.Close() }()
 	store3 := durable.GuardFactStore(raw3)
-	mgr3 := approval.NewApprovalManager("", time.Hour,
+	mgr3 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store3),
 		approval.WithApprovalClock(clock),
 	)
@@ -370,5 +372,51 @@ func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
 	replayed := mgr3.LookupIn(addr, "write_file", approval.ArgsDigest(args))
 	if replayed == nil || replayed.ID != "approval-cp-1" || replayed.Status != approval.ApprovalApproved {
 		t.Fatalf("LookupIn after corrupt replay = %+v, want approved approval-cp-1", replayed)
+	}
+}
+
+// TestApprovalTruncateArgsUTF8Safe verifies long multi-byte UTF-8 arguments truncate cleanly on rune boundaries without splitting characters.
+func TestApprovalTruncateArgsUTF8Safe(t *testing.T) {
+	ctx := context.Background()
+	mgr := approval.NewApprovalManager(time.Minute)
+
+	shortChinese := []byte(`{"note":"` + strings.Repeat("审批参数中文测试", 40) + `"}`)
+	if len(shortChinese) <= 500 || utf8.RuneCount(shortChinese) > 500 {
+		t.Fatalf("shortChinese setup invalid: bytes=%d runes=%d", len(shortChinese), utf8.RuneCount(shortChinese))
+	}
+	shortReq, err := mgr.Request(ctx, "req-utf8-short", "exec", shortChinese, "high", "rule.utf8", "check short")
+	if err != nil {
+		t.Fatalf("Request(shortChinese): %v", err)
+	}
+	if !utf8.ValidString(shortReq.ArgsPreview) {
+		t.Fatalf("shortReq.ArgsPreview is not valid UTF-8: %q", shortReq.ArgsPreview)
+	}
+	if shortReq.ArgsPreview != string(shortChinese) {
+		t.Fatalf("shortReq.ArgsPreview was unexpectedly truncated: got %d runes, want %d", utf8.RuneCountInString(shortReq.ArgsPreview), utf8.RuneCount(shortChinese))
+	}
+
+	longChinese := []byte(`{"payload":"` + strings.Repeat("高危操作审批日志正文内容", 60) + `"}`)
+	if utf8.RuneCount(longChinese) <= 500 {
+		t.Fatalf("longChinese setup invalid: runes=%d", utf8.RuneCount(longChinese))
+	}
+	longReq, err := mgr.Request(ctx, "req-utf8-long", "exec", longChinese, "high", "rule.utf8", "check long")
+	if err != nil {
+		t.Fatalf("Request(longChinese): %v", err)
+	}
+	if !utf8.ValidString(longReq.ArgsPreview) {
+		t.Fatalf("longReq.ArgsPreview is not valid UTF-8: %q", longReq.ArgsPreview)
+	}
+	if strings.ContainsRune(longReq.ArgsPreview, utf8.RuneError) {
+		t.Fatalf("longReq.ArgsPreview contains replacement rune: %q", longReq.ArgsPreview)
+	}
+	if !strings.HasSuffix(longReq.ArgsPreview, "…") {
+		t.Fatalf("longReq.ArgsPreview = %q, want trailing ellipsis", longReq.ArgsPreview)
+	}
+	if got := utf8.RuneCountInString(longReq.ArgsPreview); got != 501 {
+		t.Fatalf("longReq.ArgsPreview rune count = %d, want 501 (500 + ellipsis)", got)
+	}
+	wantPrefix := string([]rune(string(longChinese))[:500])
+	if !strings.HasPrefix(longReq.ArgsPreview, wantPrefix) {
+		t.Fatalf("longReq.ArgsPreview prefix mismatch")
 	}
 }

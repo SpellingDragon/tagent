@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -436,6 +437,51 @@ func (t *Tool) Declaration() *trpctool.Declaration {
 	}
 }
 
+// delegationChainMerged combines the active delegation ancestor chain from the
+// cross-layer task context and the package-local context in order without duplicates.
+func delegationChainMerged(ctx context.Context) []string {
+	taskChain := task.DelegationChainFromContext(ctx)
+	localChain := delegationChainFrom(ctx)
+	if len(taskChain) == 0 && len(localChain) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(taskChain)+len(localChain))
+	seen := make(map[string]bool, len(taskChain)+len(localChain))
+	for _, list := range [][]string{taskChain, localChain} {
+		for _, raw := range list {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// checkDelegationCycle merges the active ancestor chain across context keys,
+// rejects direct or multi-hop cycles, and propagates the updated chain on both keys.
+func checkDelegationCycle(ctx context.Context, caller, target string) (context.Context, error) {
+	merged := delegationChainMerged(ctx)
+	if len(merged) > 0 {
+		ctx = WithDelegationChain(ctx, merged...)
+	}
+	nextCaller := strings.TrimSpace(caller)
+	if nextCaller != "" && slices.Contains(merged, nextCaller) {
+		nextCaller = ""
+	}
+	nextCtx, err := checkDynamicCycle(ctx, nextCaller, target)
+	if err != nil {
+		return nil, err
+	}
+	nextChain := delegationChainFrom(nextCtx)
+	if len(nextChain) > 0 {
+		nextCtx = task.WithDelegationChain(nextCtx, nextChain...)
+	}
+	return nextCtx, nil
+}
+
 // withoutTool returns a copy of names excluding drop and CallSubagentRef.
 func withoutTool(names []string, drop string) []string {
 	out := make([]string, 0, len(names))
@@ -499,13 +545,16 @@ func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		return t.denied(err), nil
 	}
 	targetID := targetNodeID(targetKey, targetAsm)
-	nextCtx, err := checkDynamicCycle(ctx, string(frame.Address.AgentID), targetID)
+	nextCtx, err := checkDelegationCycle(ctx, string(frame.Address.AgentID), targetID)
 	if err != nil {
 		return t.denied(err), nil
 	}
 	base := t.parent
 	pinnedName := targetKey
 	if targetAsm != nil {
+		if err := EnforceTargetSubset(targetAsm, def); err != nil {
+			return t.denied(err), nil
+		}
 		base = targetAsm
 		pinnedName = targetID
 	} else if t.parent != nil {
@@ -702,6 +751,7 @@ func (d delegationFaces) runRound(ctx context.Context, builder Builder, assembly
 		Instruction: assembly.Instruction,
 		Request:     input,
 		Materials:   materialsOf(ctx, builder.Facts, refs),
+		Ancestors:   delegationChainMerged(ctx),
 	}
 	var answer agent.DelegatedAnswer
 	var err error

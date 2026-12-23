@@ -101,6 +101,18 @@ var ErrDelegationCycle = errors.New("the delegation forms a cycle")
 // ErrToolEscalation reports requested dynamic tools outside target_tools.
 var ErrToolEscalation = errors.New("the requested tools exceed the target tool allowlist")
 
+// ErrSkillEscalation reports requested dynamic skills outside the target skill allowlist.
+var ErrSkillEscalation = errors.New("subagent: requested skills exceed target skill allowlist")
+
+// ErrMCPEscalation reports requested dynamic MCP servers outside the target MCP allowlist.
+var ErrMCPEscalation = errors.New("subagent: requested mcp servers exceed target mcp allowlist")
+
+// ErrModelEscalation reports a requested model outside the target model allowlist.
+var ErrModelEscalation = errors.New("subagent: requested model is not authorized for target")
+
+// ErrMaxTokensEscalation reports a requested max_tokens bound exceeding the target limit.
+var ErrMaxTokensEscalation = errors.New("subagent: requested max_tokens exceeds target bound")
+
 // explicitLabel names the parameter set in a refusal that came from explicit input.
 const explicitLabel = "params"
 
@@ -320,8 +332,11 @@ func targetNodeID(alias string, asm *Assembly) string {
 	return strings.TrimSpace(alias)
 }
 
-// enforceToolSubset rejects any requested tool name absent from allowed.
-func enforceToolSubset(requested, allowed []string) error {
+// enforceSubset rejects any requested entry absent from allowed, wrapping sentinel.
+func enforceSubset(requested, allowed []string, sentinel error) error {
+	if len(requested) == 0 {
+		return nil
+	}
 	allowSet := make(map[string]bool, len(allowed))
 	for _, raw := range allowed {
 		if name := strings.TrimSpace(raw); name != "" {
@@ -331,8 +346,24 @@ func enforceToolSubset(requested, allowed []string) error {
 	for _, raw := range requested {
 		name := strings.TrimSpace(raw)
 		if name == "" || !allowSet[name] {
-			return fmt.Errorf("%w: %q", ErrToolEscalation, raw)
+			return fmt.Errorf("%w: %q", sentinel, raw)
 		}
+	}
+	return nil
+}
+
+// enforceToolSubset rejects any requested tool name absent from allowed.
+func enforceToolSubset(requested, allowed []string) error {
+	return enforceSubset(requested, allowed, ErrToolEscalation)
+}
+
+// enforceMaxTokens rejects negative token limits and values exceeding a positive bound.
+func enforceMaxTokens(requested, limit int) error {
+	if requested < 0 {
+		return fmt.Errorf("%w: %d", ErrMaxTokensEscalation, requested)
+	}
+	if limit > 0 && requested > limit {
+		return fmt.Errorf("%w: %d > %d", ErrMaxTokensEscalation, requested, limit)
 	}
 	return nil
 }

@@ -17,15 +17,12 @@ graph LR
         UNIT["tagent-wechat.service<br/>Restart=always / SIGTERM 优雅关闭"] --> BIN["wechat-bot 二进制"]
         BIN -->|EnvironmentFile| ENV[".env (chmod 600, provider 密钥)"]
         BIN -->|WorkingDirectory| DATA["数据目录 (ReadWritePaths 白名单)"]
-        BIN -->|GET /healthz · POST /task| FACE["宿主 HTTP 面 127.0.0.1:8089"]
-        PL["tagent-mail-poller.service<br/>(可选) 邮件入站"] -->|POST /task 202| FACE
     end
     JOURNAL["journald<br/>journalctl -u tagent-wechat"] -.收日志.- UNIT
-    DATA --> MEM[".wechat-config 单层 FactStore (记忆/审批) 与登录态"]
+    DATA --> MEM[".wechat-config/data 单层 FactStore (framework / sessions) 与登录态"]
 ```
 
-HTTP 面是宿主自己装配的最小面(不依赖 `cli.NewCLI`):`/healthz` 答存活、`/task` 收一条注入,
-只绑回环地址,故外部不可直达。
+宿主进程已移除进程内 HTTP 监听面（不暴露 `127.0.0.1` 端口，也不依赖 `cli.NewCLI`），运维探活统一以 `systemctl status tagent-wechat` 与 `journalctl -u tagent-wechat` 为准。
 
 ---
 
@@ -34,11 +31,11 @@ HTTP 面是宿主自己装配的最小面(不依赖 `cli.NewCLI`):`/healthz` 答
 | 依赖 | 必需性 | 用途 | 安装(Debian/Ubuntu) |
 |------|--------|------|---------------------|
 | **go ≥ 1.24** | 硬性 | 构建二进制 | 官方 tarball（https://go.dev/dl/，推荐）或发行版 backports；`apt install golang-go` 在多数稳定版源中版本偏低，装后务必 `go version` 核对 ≥1.24 |
-| **curl** | 软性 | 健康探针 `/healthz` 与 `restart-*.sh` 的健康门 | `apt install curl` |
+| **curl** | 软性 | 初始化向导（`./wizard.sh`）模型 API 连通性验证 | `apt install curl` |
 | **node 20/22 + openspec** | 软性 | `plan` 子 agent 的 `spec` 工具后端 CLI | `apt install nodejs` + `npm i -g @fission-ai/openspec` |
 
 > `./wizard.sh` 会自动检查以上依赖(硬缺失则中止,软缺失则降级告警)。
-> 持久化存储由内置日志引擎承载（`memory.type` 支持 `journal` / `localfile` 持久后端与 `memory` 内存后端，数据文件及建卷/Rename 后自动执行父目录 fsync 屏障，无需外部存储进程）。
+> 持久化存储由内置单层 `memory/ledger` 只追加帧日志 `FactStore` 承载（`.wechat-config/data/` 下按 `framework/` 与 `sessions/<agent>/<session>/` 存放 `active.log` 权威帧日志与 `checkpoint.json` 派生检查点，无需外部存储进程）。如指向旧版共享日志布局，启动会以 `ledger.ErrJournalLegacyLayout` 具名拒绝，请配置全新数据目录。
 
 ---
 
@@ -80,15 +77,11 @@ sudo systemctl enable --now tagent-wechat
 
 ```bash
 systemctl status tagent-wechat                 # Active: active (running)
+journalctl -u tagent-wechat -n 50              # 确认启动横幅与通道就绪、无报错
 journalctl -u tagent-wechat -f                 # 实时日志
-curl -fsS http://127.0.0.1:8089/healthz        # 健康探针(应回 ok)
-curl -sS -o /dev/null -w '%{http_code}\n' \
-  -X POST http://127.0.0.1:8089/task \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"探活一下"}],"trigger_source":"user"}'   # 应回 202
 ```
 
-`/task` 注入没有会话身份,宿主把它投到**最近一次有投递的会话**上;还没有任何会话时答 503。
+宿主进程不监听进程内 HTTP 端口，运维探活统一以 `systemctl status tagent-wechat` 与 `journalctl -u tagent-wechat` 为准。
 
 ---
 
@@ -100,7 +93,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 |------|------|-----------|
 | `.wechat-config/` | 登录态 cursor、消息去重 `seen.json` 与单层 `FactStore` 存储根 `.wechat-config/data/`（会话事实与 `approval` 等框架事实） | ★★★ 核心 |
 | `openspec/` | `plan` 子 Agent 计划文件写沙箱（`wizard.sh` 步骤 4 自动按 `file.base_dir` 初始化） | ★ 可选 |
-| `data/` | 可选 `rl` 插件轨迹目录（启用时按 `<agentID>/gen-NNNNNN/` 世代子目录隔离落盘） | ★ 可选 |
+| `data/` | 可选 `rl` 插件单流追加 JSONL（如 `attempts.jsonl`）轨迹输出目录 | ★ 可选 |
 | `.home/` | HOME(进程内配置文件) | ★ |
 | `workspace/` `.tagent-workspace/` | 微信附件/长文本落盘(可清理) | ☆ 临时 |
 
@@ -128,9 +121,7 @@ sudo -u tagent tar czf tagent-backup-$(date +%F).tgz .wechat-config
 | 开机自启开关 | `sudo systemctl enable\|disable tagent-wechat` |
 | 实时日志 | `journalctl -u tagent-wechat -f` |
 | 最近 200 行 | `journalctl -u tagent-wechat -n 200` |
-| 健康检查 | `curl -fsS http://127.0.0.1:8089/healthz` |
-| 改端口 | `.env` 里 `TAGENT_HTTP_PORT=<端口>` 后 restart(unit 的 `Environment=` 优先) |
-| 给 `/task` 加凭据 | `.env` 里 `TAGENT_RL_AUTH_TOKEN=<随机串>`;mail-poller 读同名变量须一致 |
+| 存活与状态检查 | `systemctl status tagent-wechat` |
 
 **更新代码**(拉新版 → 重建 → 重启):
 
@@ -155,7 +146,7 @@ sudo systemctl restart tagent-wechat
 - `PrivateTmp`(私有 /tmp,服务间隔离) + `ProtectKernel*` / `RestrictSUIDSGID`;
 - 资源上限 `TasksMax=256` / `MemoryMax=1G` / `LimitNOFILE=65536`;
 - 密钥仅经 `EnvironmentFile=.env`(chmod 600,gitignore),**绝不硬编码或走 ~/.zshrc**;
-- HTTP 面只绑 `127.0.0.1:8089`:外部无法直达,同机 mail-poller 才够得着。
+- 宿主进程不监听进程内 HTTP 端口，减少本地与网络攻击面。
 
 文末附**可选进一步加固**(RestrictAddressFamilies / CapabilityBoundingSet / SystemCallFilter),
 默认注释,启用前务必验证业务命令。
@@ -169,13 +160,9 @@ sudo systemctl restart tagent-wechat
 | 启动即退出,status 示权限错 | 数据目录属主非 tagent:`sudo chown -R tagent:tagent <部署目录>`;确认 `ReadWritePaths` 覆盖 |
 | `ZAI_API_KEY 未设置` | `.env` 缺失或未被 `EnvironmentFile` 读到;重跑 `./wizard.sh`,确认 `.env` 在部署目录且 chmod 600 |
 | `DEEPSEEK_API_KEY 未设置` | knowledge 子 agent 的 provider 密钥同样必需(启动前校验);补进 `.env` 后 restart |
-| `/healthz` 连不上 | 端口被占或面未装配:日志里 `HTTP 面未装配` 说明绑定失败(查 `ss -tlnp | grep 8089`);换端口用 `TAGENT_HTTP_PORT` |
-| `/healthz` 回 401 | 设了 `TAGENT_RL_AUTH_TOKEN` 而探针没带 Bearer;`restart-*.sh` 会自动带上,手测需自行加 `-H` |
-| `/task` 回 503 | 宿主还没有任何会话投递过(注入没有会话身份);先发一条微信消息再注入 |
-| `/task` 回 401 | 异机来源且未配 `TAGENT_RL_AUTH_TOKEN`;或 token 与 mail-poller 侧不一致 |
+| 服务无法存活或启动失败 | 以 `systemctl status tagent-wechat` 与 `journalctl -u tagent-wechat -n 200` 定位启动报错(如 `ledger.ErrJournalLegacyLayout` 需改用全新数据目录) |
 | `Prompt file missing` / 启动即退出 | 显式声明在 `system_prompt.files` 中的提示词文件缺失即在建目录前拒启动;核对 `prompt_dir` 与文件名(`USER.md.example` 仅在复制为 `USER.md` 并显式加入 `files` 后生效) |
 | OOM 被 kill 后重启 | `MemoryMax=1G` 触发;按机器内存上调 unit 的 `MemoryMax` 后 `daemon-reload && restart` |
-| 端口冲突 | `TAGENT_HTTP_PORT` 经 `.env` 或 unit `Environment=` 改 |
 
 ---
 
@@ -187,7 +174,7 @@ sudo systemctl restart tagent-wechat
 - **Docker Compose**(根目录 `docker-compose.yml`):镜像隔离,适合已有容器编排基建的场景。
 
 二者共用同一 `tagent.yaml`(能力配置一致)与 `.env`(密钥),安全加固级别对齐。
-容器内 HTTP 面同样只绑 `127.0.0.1`,宿主机经 `ports` 映射到 `127.0.0.1:8089`。
+宿主进程已移除进程内 HTTP 监听面；无论裸机 systemd 还是容器形态，运维探活均以进程状态与日志为准（如 `systemctl status tagent-wechat`、`journalctl -u tagent-wechat` 或容器日志输出）。
 
 ---
 

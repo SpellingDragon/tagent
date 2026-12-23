@@ -87,8 +87,6 @@ type ReplayProjection struct {
 	seen      map[event.EventID]struct{}
 	originals map[event.EventID]string
 	consumed  map[event.EventID]struct{}
-	fold      *CompactionFact
-	recovery  *ProjectionEntry
 	// volume is the rendered volume of the entries, kept as they change so a
 	// judgment inside its threshold answers without reading the material.
 	volume int
@@ -137,21 +135,21 @@ func (p *ReplayProjection) recomputeVolumeLocked() {
 }
 
 // AssembleBudget packs the projection into one agent request of the given token
-// budget and returns the entries the request is assembled from, recovery hint
-// first when one applies. Every entry is presented at the first form that fits
-// the room the budget leaves — the full text, the ticket, the stored summary and
-// for a notice its identity card — computed for this assembly alone: nothing is
-// read back from how an earlier assembly presented the same fact, so a budget
-// that shrinks presents less and a budget that widens presents more again. The
-// source facts are read and never written, and the assembly files no settle fact
-// and keeps no decision, so the projection is left as the next assembly found it.
+// budget and returns the entries the request is assembled from. Every entry is
+// presented at the first form that fits the room the budget leaves — the full
+// text, the ticket, the stored summary and for a notice its identity card —
+// computed for this assembly alone: nothing is read back from how an earlier
+// assembly presented the same fact, so a budget that shrinks presents less and
+// a budget that widens presents more again. The source facts are read and never
+// written, and the assembly files no settle fact and keeps no decision, so the
+// projection is left as the next assembly found it.
 //
 // The assembled request never runs past the budget it names: every entry it
-// carries, the recovery hint and the notice card included, is cut to the room
-// that remains. An entry that fits none of the forms is skipped, so a later
-// assembly under a larger budget can still present it in full — except a notice
-// entry, which the budget may shorten to its identity card but never drop: a
-// notice the model never read is an event the model never saw arrive.
+// carries, the notice card included, is cut to the room that remains. An entry
+// that fits none of the forms is skipped, so a later assembly under a larger
+// budget can still present it in full — except a notice entry, which the budget
+// may shorten to its identity card but never drop: a notice the model never
+// read is an event the model never saw arrive.
 func (p *ReplayProjection) AssembleBudget(ctx context.Context, budget int) ([]ProjectionEntry, error) {
 	return p.AssembleBudgetPrefix(ctx, budget, -1)
 }
@@ -182,13 +180,7 @@ func (p *ReplayProjection) assembleBudgetLocked(budget, prefix int) []Projection
 	}
 	limit := budgetChars(budget)
 	used := 0
-	out := make([]ProjectionEntry, 0, len(entries)+1)
-	if p.recovery != nil {
-		hint := *p.recovery
-		hint.Content = cutBytes(hint.Content, limit)
-		out = append(out, hint)
-		used += len(hint.Content)
-	}
+	out := make([]ProjectionEntry, 0, len(entries))
 	for _, entry := range entries {
 		if view, ok := presentWithin(entry, p.originalOf(entry), limit-used); ok {
 			out = append(out, view)

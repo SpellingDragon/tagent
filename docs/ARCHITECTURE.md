@@ -1,6 +1,6 @@
 # tagent 架构总览
 
-本文档描述 tagent 基于 [ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md)、[ADR-0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) 与 [ADR-0010](adr/0010-minimal-open-kernel.md) 确立的极简开放内核架构（ADR-0010 已裁定，仓库正按工单逐波实施收敛）：以**启动期单一原子化 `api/config` 静态不可变装配**取代运行期多代热更，在 [ADR-0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) 三挂点之上确立七方法单一 `FactStore` + `GuardFactStore`、`MemoryIndex` + `HydrateAuthorizedHits`、`Session(Source)` 单账本异步 `task`、受权 `ModuleEnv{Facts, Waker, ContextWindow}` 与零私有后门。
+本文档描述 tagent 当前主线代码态的极简开放内核架构（由 [ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md)、[ADR-0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) 演进并由 [ADR-0010](adr/0010-minimal-open-kernel.md) 落地收口）：以**启动期单一原子化 `api/config` 静态不可变装配**取代运行期多代热更，在 [ADR-0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) 三挂点之上落地七方法单一 `FactStore` + `GuardFactStore`、`MemoryIndex` + `HydrateAuthorizedHits`、`Session(Source)` 单账本异步 `task`、受权 `ModuleEnv{Facts, Waker, ContextWindow}` 与零私有后门。
 
 ## 1. 设计总纲
 
@@ -48,7 +48,7 @@ type PostHook[T any] func(ctx context.Context, fact T) error
   - `memory/embedder` 统一继承顶层 `decl.Providers` 的端点与密钥声明；
   - 顶层与 agent 级 `plugins:` 经 `MergePluginMounts` 消减（顶层 `-compress` 不会被正数 `context_window` 强行加回）；顶层 `compress_threshold` / `keep_recent_tasks` 收拢至 `compress` 插件 `with` 参数；
   - `file.base_dir` / `file.read_roots`（自动并入该 Agent 只读 `skill_dirs`）统一取代已删除的 `read_root`。
-- **模块注册表与作用域隔离**（`api/plugin/module.go`、`assembly/modules.go`）：七个标准模块（`delivery`、`compress`、`approval`、`governance`、`meditation`、`telemetry`、`rl`）统一经 `Registry.BuildAll` 单次构建，仅消费公开 `ModuleEnv{Facts, Waker, ContextWindow}` 与 `plugins[].with` 参数；`meditation` 经 `ScopedWaker` 将非空反思结论受权投递至 `deliver_to` 目标会话并经链上反思事实推进 `discharge` 水位。
+- **模块注册表与作用域隔离**（`api/plugin/module.go`、`assembly/modules.go`）：七个标准模块（`delivery`、`compress`、`approval`、`governance`、`meditation`、`telemetry`、`rl`）统一经 `Registry.BuildAll` 单次构建，仅消费公开 `ModuleEnv{Facts, Waker, ContextWindow}` 与 `plugins[].with` 参数；`compress` 经零存储写后门的请求边界纯函数 `PreHook` 按段龄确定性折叠上下文（`windowConsumer` 零存储占位，不向链上回写派生摘要）；`meditation` 经 `ScopedWaker` 将非空反思结论受权投递至 `deliver_to` 目标会话并经链上反思事实推进 `discharge` 水位。
 
 ## 3. 同构执行核与工具面（`runtime/agent`、`tool/`）
 
@@ -60,7 +60,7 @@ type PostHook[T any] func(ctx context.Context, fact T) error
   - `tool/file`：读写、列举、搜索与替换文件工具，严格受 `base_dir` 与 `read_roots` 约束。
   - `tool/knowledge`：纯技能工具面（`skill_search`、`skill_load`）；`read_file` 等文件读写统一归属 `tool/file` 多根沙箱（`base_dir` / `read_roots`）。
   - `tool/mcp`：MCP 惰性注册、发现与调用桥接。
-  - `tool/recall`：基于 `MemoryIndex` 与 `HydrateAuthorizedHits` 二次核验水合的记忆召回工具。
+  - `tool/recall`：基于 `MemoryIndex` 与 `HydrateAuthorizedHits` 二次核验水合的受权零侧信道记忆召回工具。
   - `tool/spec`：规格与工作计划管理工具（按 ADR-0008 保留）。
   - `tool/subagent`：基于静态已声明目标白名单与 `child_tools ⊆ target_tools` 单调收窄的子 Agent 调用器（已裁除 `agents_file` 动态读盘面）。
 
@@ -96,5 +96,5 @@ cli (宿主命令壳) ───────────────────�
 | [0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) | 三挂点是核心迭代原则 | accepted |
 | [0007](adr/0007-generation-scoped-runtime-plugin-lifecycle.md) | 运行期代际插件生命周期 | **superseded by ADR-0008** |
 | [0008](adr/0008-static-assembly-and-uniform-contracts.md) | 静态装配与统一度量衡契约 | accepted |
-| [0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) | 特性终点收敛与纯三挂点闭合 | accepted（附 atomic-config-and-dataflow-closure 修订节；当前代码态） |
-| [0010](adr/0010-minimal-open-kernel.md) | 极简开放内核与有所接受的能力护栏 | accepted（已裁定，待实施收敛） |
+| [0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) | 特性终点收敛与纯三挂点闭合 | accepted（附 atomic-config-and-dataflow-closure 修订节；冲突内置重型状态机条款已由 ADR-0010 取代） |
+| [0010](adr/0010-minimal-open-kernel.md) | 极简开放内核与有所接受的能力护栏 | accepted（当前代码态） |

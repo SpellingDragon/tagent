@@ -946,6 +946,68 @@ func drivingTrigger(events []event.Event) string {
 	return ""
 }
 
+// segmentDelegationAncestors extracts the ordered delegation ancestor chain
+// recorded on the driving inputs of seg.
+func segmentDelegationAncestors(seg *segment, chain []event.Event) []string {
+	if seg == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	appendMeta := func(evt event.Event) {
+		raw := strings.TrimSpace(evt.Meta[delegatedAncestorsMeta])
+		if raw == "" {
+			return
+		}
+		var decoded []string
+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+			return
+		}
+		for _, item := range decoded {
+			id := strings.TrimSpace(item)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, evt := range seg.inv.Ready {
+		appendMeta(evt)
+	}
+	if len(seg.consumed) > 0 && len(chain) > 0 {
+		consumed := make(map[event.EventID]bool, len(seg.consumed))
+		for _, key := range seg.consumed {
+			if key != "" {
+				consumed[key] = true
+			}
+		}
+		for _, evt := range chain {
+			if consumed[evt.Key] {
+				appendMeta(evt)
+			}
+		}
+	}
+	return out
+}
+
+// mergeUniqueStrings combines string lists in order while dropping blanks and duplicates.
+func mergeUniqueStrings(lists ...[]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range lists {
+		for _, raw := range list {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // driveSegment advances the flying segment by one pull: the results that
 // arrived harvest into observations, the inputs that landed append as material
 // the next decision reads, and a segment that stands beside no new material
@@ -994,10 +1056,13 @@ func (c *Consumer) driveSegment(ctx context.Context, seg *segment) bool {
 		round = c.closingRoundOf(seg, pull.chain)
 	}
 	transcript := append(append([]model.Message{}, seg.history...), seg.transcript...)
+	if ancestors := segmentDelegationAncestors(seg, pull.chain); len(ancestors) > 0 {
+		ctx = task.WithDelegationChain(ctx, mergeUniqueStrings(task.DelegationChainFromContext(ctx), ancestors)...)
+	}
 	if c.turnContext != nil {
 		ctx = c.turnContext(ctx, seg.trigger)
 	}
-	decision, outcome, receipts, running, err := c.loop.decideOn(ctx, seg.inv, transcript, round, c.binding())
+	decision, outcome, receipts, running, err := c.loop.decideOn(ctx, seg.inv, seg.consumed, transcript, round, c.binding())
 	if err != nil {
 		c.closeSegment(ctx, seg, decision, outcome, round, err)
 		return true
@@ -1947,26 +2012,6 @@ var (
 // reasonWriterNotStopped is the named reason beside a writer that has not
 // confirmed its stop when a close reports what stayed open.
 const reasonWriterNotStopped = "this writer has not confirmed its stop"
-
-// Reconciler is the delegation ledger a close lands the terminals of admitted
-// calls through: a terminal whose obligations have cleared is landed and the
-// booking beside it closes, while an obligation still open keeps the terminal
-// withheld exactly as it does beside a live turn. The close reads it as one of
-// its criteria, so a run is never reported at rest beside a terminal the ledger
-// still holds.
-//
-// The redline list (3 rules):
-// MUST land a pending terminal only once the obligations of that call are cleared.
-// MUST report every booking it still holds, so a close never reports a rest beside an unlanded terminal.
-// MUST NOT hold a terminal past the obligations it waits on, and MUST NOT report one before them.
-type Reconciler interface {
-	// Reconcile attempts the landing of one admitted call's terminal again and
-	// reports the status the record stands at afterwards.
-	Reconcile(ctx context.Context, taskID event.TaskID) (task.Status, error)
-	// Pending reports how many fresh admissions the ledger still books; each
-	// booking closes only when its terminal really lands.
-	Pending() int
-}
 
 // writer is one production a run started: the name a close reports it under.
 // The registration itself is the confirmation — a writer is live from the moment

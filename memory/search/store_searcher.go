@@ -233,11 +233,14 @@ func (s *StoreIndex) Index(ctx context.Context, scope durable.Scope, fact durabl
 	if s == nil || s.embedder == nil || s.vectorCacheCap <= 0 || fact.Header.ID == "" {
 		return nil
 	}
+	if isNonMemoryFactType(fact.Header.Type) {
+		return nil
+	}
 	body, err := memory.DecodeEventBody(fact.Body)
 	if err != nil || body.Key != fact.Header.ID || scope.Matches(body.Owner) != nil {
 		return nil
 	}
-	if event.CompressionMechanism(body.Type) {
+	if isNonMemoryFactType(body.Type) {
 		return nil
 	}
 	text := candidateText(body)
@@ -359,6 +362,51 @@ func candidateText(body memory.EventBody) string {
 	return body.Meta[event.MetaKeyEventSummary]
 }
 
+// isNonMemoryFactType reports whether typ names an internal mechanism fact
+// excluded from conversational memory retrieval.
+func isNonMemoryFactType(typ string) bool {
+	switch typ {
+	case "compress.request",
+		"compress.product",
+		"tagent.task.fact",
+		"delivery.settlement",
+		"tagent.approval.fact",
+		"tagent.approval.request",
+		"file_fact",
+		"final_round.request":
+		return true
+	default:
+		return false
+	}
+}
+
+// decodeEventBodyCandidate decodes raw as memory.EventBody and reports whether
+// the payload declares the EventBody schema.
+func decodeEventBodyCandidate(raw []byte) (memory.EventBody, bool, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return memory.EventBody{}, false, nil
+		}
+		return memory.EventBody{}, true, err
+	}
+	if fields == nil {
+		return memory.EventBody{}, false, nil
+	}
+	_, hasKey := fields["key"]
+	_, hasMessage := fields["message"]
+	_, hasFormat := fields["format"]
+	if !hasKey || (!hasMessage && !hasFormat) {
+		return memory.EventBody{}, false, nil
+	}
+	body, err := memory.DecodeEventBody(raw)
+	if err != nil {
+		return memory.EventBody{}, true, err
+	}
+	return body, true, nil
+}
+
 func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durable.Scope) ([]searchCandidate, error) {
 	typeSet := make(map[string]struct{}, len(q.Types))
 	for _, typ := range q.Types {
@@ -371,34 +419,82 @@ func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durab
 			return nil, err
 		}
 		records, err := s.store.Scan(ctx, durable.ScanQuery{
-			Scope: scope,
-			Types: append([]string(nil), q.Types...),
-			Since: q.Since,
-			Until: q.Until,
+			Scope:       scope,
+			Types:       append([]string(nil), q.Types...),
+			Since:       q.Since,
+			Until:       q.Until,
+			HeadersOnly: true,
 		})
 		if err != nil {
 			return nil, err
 		}
-		if s.candidateWindow > 0 && len(records) > s.candidateWindow {
-			sort.Slice(records, func(i, j int) bool {
-				a, b := records[i].Header, records[j].Header
-				if !a.Timestamp.Equal(b.Timestamp) {
-					return a.Timestamp.Before(b.Timestamp)
-				}
-				if a.Seq != b.Seq {
-					return a.Seq < b.Seq
-				}
-				return a.ID < b.ID
-			})
-			records = records[len(records)-s.candidateWindow:]
-		}
+		headers := make([]durable.FactHeader, 0, len(records))
 		for _, record := range records {
-			body, decodeErr := memory.DecodeEventBody(record.Body)
-			if decodeErr != nil || body.Key != record.Header.ID || scope.Matches(body.Owner) != nil {
-				invalid = append(invalid, vectorCacheKey{scope: scope, id: record.Header.ID})
+			hdr := record.Header
+			if hdr.ID == "" || isNonMemoryFactType(hdr.Type) {
 				continue
 			}
-			if event.CompressionMechanism(body.Type) {
+			if len(typeSet) > 0 {
+				if _, admitted := typeSet[hdr.Type]; !admitted {
+					continue
+				}
+			}
+			headers = append(headers, hdr)
+		}
+		sort.Slice(headers, func(i, j int) bool {
+			a, b := headers[i], headers[j]
+			if !a.Timestamp.Equal(b.Timestamp) {
+				return a.Timestamp.Before(b.Timestamp)
+			}
+			if a.Seq != b.Seq {
+				return a.Seq < b.Seq
+			}
+			return a.ID < b.ID
+		})
+		scopeSeen := make(map[event.EventID]struct{}, len(headers))
+		scopeCount := 0
+		for i := len(headers) - 1; i >= 0; i-- {
+			if s.candidateWindow > 0 && scopeCount >= s.candidateWindow {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			hdr := headers[i]
+			if _, dup := scopeSeen[hdr.ID]; dup {
+				continue
+			}
+			scopeSeen[hdr.ID] = struct{}{}
+
+			record, ok, err := s.store.Get(ctx, scope, hdr.ID)
+			if err != nil {
+				if errors.Is(err, durable.ErrArchiveCorrupt) {
+					invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
+					continue
+				}
+				return nil, err
+			}
+			if !ok {
+				invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
+				continue
+			}
+			if (!record.Header.Scope.IsZero() && record.Header.Scope != scope) ||
+				(record.Header.ID != "" && record.Header.ID != hdr.ID) {
+				invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
+				continue
+			}
+			if isNonMemoryFactType(record.Header.Type) {
+				continue
+			}
+			body, isEvent, decodeErr := decodeEventBodyCandidate(record.Body)
+			if !isEvent {
+				continue
+			}
+			if decodeErr != nil || body.Key != hdr.ID || scope.Matches(body.Owner) != nil {
+				invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
+				continue
+			}
+			if isNonMemoryFactType(body.Type) {
 				continue
 			}
 			if len(typeSet) > 0 {
@@ -423,6 +519,7 @@ func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durab
 				text:      candidateText(body),
 				timestamp: body.Timestamp,
 			})
+			scopeCount++
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {

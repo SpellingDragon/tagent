@@ -35,22 +35,3 @@ type EpisodeDependency struct {
 	// Lineage states how certain the declared dependency is.
 	Lineage Lineage `json:"lineage"`
 }
-
-// EpisodeGroup is one leakage free split unit: an episode together with every
-// episode it shares an ancestor, a candidate set or a history dependency with.
-//
-// A group is a split unit and not a session: an episode may span sessions and a
-// session may hold several episodes, and neither equality is forced.
-type EpisodeGroup struct {
-	// GroupID identifies the group.
-	GroupID string
-	// RootID names the shared ancestor of the members; it is empty for a group
-	// holding no common ancestor.
-	RootID event.EpisodeID
-	// Members lists the episode identifiers the group holds.
-	Members []event.EpisodeID
-	// Basis lists the declared dependencies that hold the members together.
-	Basis []EpisodeDependency
-	// Lineage states how certain the grouping is.
-	Lineage Lineage
-}

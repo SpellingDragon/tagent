@@ -86,13 +86,9 @@ func TestHostSurfacesReportEntryDurableFactsQuiesceAndClose(t *testing.T) {
 	if err != nil || turn.Terminal != model.KindCompleted {
 		t.Fatalf("Invoke = (%+v, %v), want completed turn", turn, err)
 	}
-	reader := run.DurableFactReader()
-	if reader == nil {
-		t.Fatal("DurableFactReader = nil, want the durable read face")
-	}
-	facts, err := reader.SessionFacts(ctx, addr)
-	if err != nil || len(facts) == 0 {
-		t.Fatalf("DurableFactReader.SessionFacts = (%d, %v), want committed facts", len(facts), err)
+	facts := run.SessionFacts(addr)
+	if len(facts) == 0 {
+		t.Fatalf("Run.SessionFacts = %d, want committed facts", len(facts))
 	}
 	if err := host.Close(ctx); err != nil {
 		t.Fatalf("Close = %v", err)
@@ -102,9 +98,23 @@ func TestHostSurfacesReportEntryDurableFactsQuiesceAndClose(t *testing.T) {
 	}
 
 	_, quiesceHost := surfaceAssemble(t)
+	if _, err := quiesceHost.Quiesce(ctx, agent.CloseRequest{}); err == nil {
+		t.Fatal("Quiesce(zero CloseRequest) = nil, want validation error")
+	}
 	report, err := quiesceHost.Quiesce(ctx, agent.CloseRequest{Timeout: time.Now().Add(10 * time.Second)})
 	if err != nil || !report.Drained {
 		t.Fatalf("Quiesce = (%+v, %v), want drained report", report, err)
+	}
+	if gotReport := quiesceHost.CloseReport(); gotReport.Outcome != agent.CloseQuiesced || !gotReport.Drained {
+		t.Fatalf("CloseReport after Quiesce = %+v, want quiesced drained report", gotReport)
+	}
+	if _, err := quiesceHost.Invoke(ctx, InvokeRequest{
+		Address: addr, Input: []model.Message{{Role: model.RoleUser, Content: "after quiesce"}},
+	}); !errors.Is(err, ErrHostClosed) {
+		t.Fatalf("Invoke after Quiesce err = %v, want ErrHostClosed", err)
+	}
+	if err := quiesceHost.Close(ctx); err != nil {
+		t.Fatalf("Close after Quiesce = %v, want nil", err)
 	}
 
 	emb := &surfaceEmbedder{}
@@ -114,6 +124,85 @@ func TestHostSurfacesReportEntryDurableFactsQuiesceAndClose(t *testing.T) {
 	}
 	if _, err := embeddedRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(10 * time.Second)}); err != nil {
 		t.Fatalf("close embedded run: %v", err)
+	}
+}
+
+// TestWithModulesParityDeliverToAndBackgroundSession verifies custom modules mount declaratively with deliver_to and background session parity.
+func TestWithModulesParityDeliverToAndBackgroundSession(t *testing.T) {
+	ctx := context.Background()
+	var capturedEnv plugin.ModuleEnv
+	customMod := plugin.ModuleFunc{
+		ModuleName: "custom-notifier",
+		BuildFunc: func(_ context.Context, env plugin.ModuleEnv, _ map[string]any) (plugin.Bundle, error) {
+			capturedEnv = env
+			return plugin.Bundle{Name: "custom-notifier"}, nil
+		},
+	}
+	decl := &config.Declaration{
+		Entry: "observer",
+		Agents: []config.AgentSpec{
+			{
+				ID: "observer", Model: "surface-model",
+				Plugins: []config.PluginMount{{
+					Name: "custom-notifier",
+					With: map[string]any{"deliver_to": []string{"worker"}, "session": "custom-bg"},
+				}},
+			},
+			{ID: "worker", Model: "surface-model"},
+		},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"observer": {Model: surfaceModel{}},
+		"worker":   {Model: surfaceModel{}},
+	}, WithModules(customMod))
+	if err != nil {
+		t.Fatalf("Assemble with custom module failed: %v", err)
+	}
+	defer func() { _, _ = run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}) }()
+
+	workerAddr := event.Address{AgentID: "worker", SessionID: "biz-1"}
+	if _, err := run.Invoke(ctx, InvokeRequest{Address: workerAddr, Input: []model.Message{{Role: model.RoleUser, Content: "seed worker"}}}); err != nil {
+		t.Fatalf("Invoke worker failed: %v", err)
+	}
+	bgAddr := event.Address{AgentID: "observer", SessionID: "custom-bg"}
+	if _, err := run.Invoke(ctx, InvokeRequest{Address: bgAddr, Input: []model.Message{{Role: model.RoleUser, Content: "bg tick"}}}); err != nil {
+		t.Fatalf("Invoke background session failed: %v", err)
+	}
+	for _, active := range run.ActiveSessions("observer") {
+		if active == bgAddr {
+			t.Fatalf("ActiveSessions(observer) exposed background session %+v", bgAddr)
+		}
+	}
+	listed, err := capturedEnv.Facts.ListSessions(ctx, "worker")
+	if err != nil || len(listed) != 1 || listed[0] != workerAddr {
+		t.Fatalf("Facts.ListSessions(worker) = (%+v, %v), want [%+v]", listed, err, workerAddr)
+	}
+	if _, err := capturedEnv.Facts.Scan(ctx, workerAddr, plugin.FactFilter{}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("Facts.Scan(worker) err = %v, want ErrScopeUnauthorized", err)
+	}
+	if err := capturedEnv.Waker.Wake(ctx, plugin.WakeInput{Target: workerAddr, TriggerSource: "custom-notifier", Prompt: "notify worker"}); err != nil {
+		t.Fatalf("Waker.Wake(worker) failed: %v", err)
+	}
+	if got := len(run.SessionFacts(workerAddr)); got < 4 {
+		t.Fatalf("worker facts after cross-agent wake = %d, want >= 4", got)
+	}
+}
+
+// TestWithEmbedderRejectsConflictingAgentMemoryEngines verifies multi-agent engine conflicts fail even with WithEmbedder.
+func TestWithEmbedderRejectsConflictingAgentMemoryEngines(t *testing.T) {
+	decl := &config.Declaration{
+		Entry: "a",
+		Agents: []config.AgentSpec{
+			{ID: "a", Model: "surface-model", Memory: config.MemorySpec{Engine: config.EngineSpec{Backend: "lexical"}}},
+			{ID: "b", Model: "surface-model", Memory: config.MemorySpec{Engine: config.EngineSpec{Backend: "hybrid"}}},
+		},
+	}
+	_, err := Assemble(context.Background(), decl, map[event.AgentID]NativeAgent{
+		"a": {Model: surfaceModel{}},
+		"b": {Model: surfaceModel{}},
+	}, WithEmbedder(&surfaceEmbedder{}))
+	if err == nil {
+		t.Fatal("Assemble with conflicting memory.engine and WithEmbedder succeeded, want conflict error")
 	}
 }
 

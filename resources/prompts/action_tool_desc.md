@@ -1,30 +1,28 @@
-Action executor — perform behavioral actions on real-world resources (shell commands, builds, services, scripts).
+Action executor — delegate a single-turn behavioral execution on real-world resources (filesystem operations, external commands, builds, scripts, and MCP calls).
 
-Describe in natural language what you want done and this tool runs it. Use this AFTER knowledge has found the right approach.
+Describe in natural language (via `input`, with optional structured `handoff`) what you want done and the `action` sub-agent runs it using its own declared tools (sandboxed file tools, `exec_run` / `exec_release`, and the MCP gateway). Use this AFTER knowledge has found the right approach.
 
-**Execution model (async task layer):**
-- Quick commands settle within a short window and return their result **inline** (the usual synchronous feel — typically a few seconds).
-- Long-running commands cross the sync→async boundary and return an **ack** ("running in background"); their result arrives later via a `task_settled` event. Do NOT retry the same command while waiting.
-- Service-type processes (long-lived, output stabilizes) report "ready" once, then run detached until they exit or you cancel them.
-- **The framework owns async state management — do not build your own waiting.** You are woken automatically by the settle event; NEVER dispatch `sleep N` probe jobs, poll, or re-check on a timer. Just end your turn after launching; the settle result is your next wakeup.
-- An `alive_detached` status is an OBSERVATION, not a failure — quiet output often means the command is simply running (e.g. mid-build, mid-download, or a sleep inside your own command). Wait for its settle; verify by reading the redirected log file, not by re-running.**
+**Execution model (single-turn isomorphic delegation):**
+- Each `action` call admits one asynchronous single-turn sub-agent task and immediately answers with a bare `ok` admission receipt; its final outcome arrives later as a `task_settled` terminal notification in a follow-up turn.
+- **The framework owns async waiting — do not build your own waiting.** End your turn after dispatching; NEVER dispatch `sleep N` probe jobs, poll, or re-run the same command while waiting for its `task_settled` notification.
+- Quiet output during a long-running job is not a failure by itself (e.g. mid-build or mid-download). Wait for its settlement, or verify progress by reading a redirected log file rather than re-running blindly.
+- Each follow-up action, status check, retry, or cleanup is dispatched as a **new single-turn `action` delegation call** — include the concrete target paths, commands, or managed `exec_run` session name (`resource`) in `input`.
 
-**Working directory (IMPORTANT):**
-- Each `action` call runs in a **fresh shell** at the workspace root. `cd` does **NOT** carry over between **separate** `action` calls.
-- To work inside a subdirectory in one call, chain (`cd sub/dir && …`) or use paths relative to the workspace root / absolute paths.
-- **Re-entry is different**: a still-running session (a long-running command or interactive shell that is alive) is re-entered by `send` with the task target (`send({target: {task: "<task-id>"}, content: "..."})`) into that **same shell** — so `cd`, exported variables and other shell state **DO persist across resumes**.
-- A command that has already exited has its session reaped; the same `send({target: {task: ...}})` re-entry then fails by name — use `relaunch_task` instead.
-- For destructive commands (`rm`/`mv`) prefer workspace-rooted or absolute paths regardless of mode.
+**Working directory and persistent sessions (IMPORTANT):**
+- Every `action` call runs as an independent single-turn delegation; shell `cd` does **NOT** carry over between separate `action` calls.
+- To operate inside a subdirectory within one command, specify `dir` (via `exec_run`), chain `cd sub/dir && ...`, or use workspace-relative / absolute paths.
+- When a long-running or stateful process needs to persist across separate `action` turns, run it under a named `resource` with `exec_run`, inspect or reuse that same `resource` in a later `action` turn, and explicitly free it with `exec_release` once finished.
+- For destructive file operations (`rm`/`mv`), prefer workspace-rooted or absolute paths.
 
-**Operational lessons (hard-won, do not relearn):**
-- Long-running jobs (builds, downloads, batch inference) run fine as direct managed commands — the framework owns waiting (a settle is the terminal state). Do NOT wrap them in `tmux` shells to dodge "reaping": the historical "process silently died" incident was root-caused to upstream proxy rate-throttling of long connections (speed decay ~6.7→3.2 MB/s with a clean audit.log), NOT platform reaping — and tmux wrapping only bypasses the platform's watch/reconcile governance. For throttled long downloads, use chunked/resumable transfer (`curl -C -`) or lower concurrency instead.
-- Redirect long output to a file and read the FILE as the source of truth: heavy streaming output can be truncated in tool results, and a 0-byte file + unchanged mtime means "never started", not "still running".
-- `quiet_timeout` must be >= 30s (the stability window); shorter values are rejected outright.
-- Prefer many small "check-and-go" probes over one long blocking command: probe, read state, end turn — let settle wake you.
-- For state claims (deployed/restarted/file changed), re-verify with an independent read-back; a completed status alone is not proof.
+**Operational lessons:**
+- Run long-running jobs (builds, downloads, batch inference) directly under managed `exec_run` resources so the platform can monitor lifecycle, lease renewal, and explicit release via `exec_release`. For throttled long downloads, use chunked/resumable transfer (`curl -C -`) or lower concurrency instead of ad-hoc background wrappers.
+- Redirect heavy streaming output to a log file and read the file as the source of truth: streaming output can be truncated in tool results, and a 0-byte file with an unchanged mtime indicates the command never produced output.
+- When tuning silence thresholds for long-running commands, set `monitor` durations (`interval`, `stable_duration`, `interactive_stable_duration`, `fake_dead_duration`) on `exec_run` as needed.
+- Prefer concise, verifiable single-turn steps over one monolithic blocking call: execute, record artifacts, and let `task_settled` wake the next turn.
+- For state claims (deployed/restarted/file changed), re-verify with an independent read-back; a completed turn alone is not proof.
 
 **Usage:**
-- Skills live in `./skills/<name>/` — run them via shell (e.g. `./skills/url-fetcher/url_fetcher.js`).
-- Chain commands with `&&` or pipe with `|` as needed.
+- Skills live in `./skills/<name>/` — invoke them through `action` when ready to execute.
+- Chain dependent shell steps with `&&` or pipe with `|` as needed.
 
 Knowledge discovers how; action executes.

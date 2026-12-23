@@ -184,7 +184,7 @@ func TestFoldCapacityAndCandidateRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FoldByAge inside capacity: %v", err)
 		}
-		if foldReport.Triggered || foldReport.NewFolded != 0 || foldReport.MidFolded != 0 || len(foldReport.Products) != 0 || len(foldReport.Requests) != 0 {
+		if foldReport.Triggered || foldReport.NewFolded != 0 || foldReport.MidFolded != 0 || len(foldReport.Products) != 0 {
 			t.Fatalf("fold = %+v, want nothing to fold inside capacity", foldReport)
 		}
 		before.assertUnchanged(t, projection, "folding inside capacity")
@@ -222,8 +222,8 @@ func TestFoldCapacityAndCandidateRules(t *testing.T) {
 		if foldReport.Triggered {
 			t.Errorf("fold = %+v, want no trigger without a candidate", foldReport)
 		}
-		if foldReport.NewFolded != 0 || foldReport.MidFolded != 0 || len(foldReport.Products) != 0 || len(foldReport.Requests) != 0 {
-			t.Errorf("fold = %+v, want no product and no request without a candidate", foldReport)
+		if foldReport.NewFolded != 0 || foldReport.MidFolded != 0 || len(foldReport.Products) != 0 {
+			t.Errorf("fold = %+v, want no product without a candidate", foldReport)
 		}
 		before.assertUnchanged(t, projection, "folding without a candidate")
 	})
@@ -300,7 +300,7 @@ func TestFoldCapacityAndCandidateRules(t *testing.T) {
 			if err != nil {
 				t.Fatalf("FoldByAge after the plan: %v", err)
 			}
-			if again.Triggered || len(again.Products) != 0 || len(again.Requests) != 0 {
+			if again.Triggered || len(again.Products) != 0 {
 				continue
 			}
 			fixed = true
@@ -314,7 +314,7 @@ func TestFoldCapacityAndCandidateRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FoldByAge at the fixed point: %v", err)
 		}
-		if again.Triggered || len(again.Products) != 0 || len(again.Requests) != 0 {
+		if again.Triggered || len(again.Products) != 0 {
 			t.Fatalf("fold at the fixed point = %+v, want no candidate left to fold", again)
 		}
 		settled.assertUnchanged(t, planned, "folding at the fixed point")
@@ -345,7 +345,7 @@ func TestFoldCapacityAndCandidateRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FoldByAge at threshold one: %v", err)
 		}
-		if foldReport.Triggered || len(foldReport.Products) != 0 || len(foldReport.Requests) != 0 {
+		if foldReport.Triggered || len(foldReport.Products) != 0 {
 			t.Errorf("fold = %+v, want no forced trigger at threshold one", foldReport)
 		}
 		before.assertUnchanged(t, projection, "folding at threshold one")
@@ -512,14 +512,13 @@ type foldGoldenSegment struct {
 }
 
 type foldGoldenProduct struct {
-	Type      string   `json:"type"`
-	Key       string   `json:"key"`
-	Summary   string   `json:"summary"`
-	Content   string   `json:"content"`
-	TimeMS    int64    `json:"time_ms"`
-	Covered   []string `json:"covered"`
-	RequestID string   `json:"request_id"`
-	Reason    string   `json:"reason"`
+	Type    string   `json:"type"`
+	Key     string   `json:"key"`
+	Summary string   `json:"summary"`
+	Content string   `json:"content"`
+	TimeMS  int64    `json:"time_ms"`
+	Covered []string `json:"covered"`
+	Reason  string   `json:"reason"`
 }
 
 type foldGoldenReport struct {
@@ -601,7 +600,7 @@ func foldGoldenJudgment(t *testing.T, projection *ReplayProjection) foldGoldenRe
 			Type: product.Entry.Type, Key: string(product.Entry.Key),
 			Summary: product.Entry.Summary, Content: product.Entry.Content,
 			TimeMS: product.Entry.Time.UnixMilli(), Covered: covered,
-			RequestID: string(product.Request.ID), Reason: product.Request.Reason,
+			Reason: product.Reason,
 		})
 	}
 	return golden

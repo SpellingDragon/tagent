@@ -11,7 +11,7 @@ import (
 )
 
 // FoldProduct is one product a plan would mint: the synthetic entry to place,
-// the entries it covers and the compress request it answers. A product is what
+// the entries it covers and the fold reason it answers. A product is what
 // a producer judges and what a consumer executes, so the judgment and the
 // execution never share a step.
 type FoldProduct struct {
@@ -20,8 +20,8 @@ type FoldProduct struct {
 	// Covered lists the entry keys the product consumes, in their original
 	// order: the process detail of one middle-band segment, or the oldest band.
 	Covered []event.EventID
-	// Request is the judgment this product answers.
-	Request event.CompressRequest
+	// Reason states why this product was minted.
+	Reason string
 }
 
 // AgeFoldPlanReport is the judgment of one fold plan: what the plan would
@@ -102,7 +102,7 @@ func planFold(entries []ProjectionEntry, plan AgeFoldPlan, volume int) AgeFoldPl
 			report.Products = append(report.Products, FoldProduct{
 				Entry:   *product,
 				Covered: processDetailKeys(segment.Entries),
-				Request: ageRequest(AgeReasonSegmentFold, *product),
+				Reason:  AgeReasonSegmentFold,
 			})
 		}
 	}
@@ -113,7 +113,7 @@ func planFold(entries []ProjectionEntry, plan AgeFoldPlan, volume int) AgeFoldPl
 			report.Products = append(report.Products, FoldProduct{
 				Entry:   summary,
 				Covered: entryKeysOf(oldest),
-				Request: ageRequest(AgeReasonHistorySummary, summary),
+				Reason:  AgeReasonHistorySummary,
 			})
 		}
 	}

@@ -38,7 +38,14 @@ type WaterMark struct {
 
 // CommitMeta carries optional observation metadata supplied to CommitFact.
 type CommitMeta struct {
+	// Meta overlays additional string attributes onto the observed fact metadata.
 	Meta map[string]string
+	// DecisionID identifies the model decision that produced the committed fact.
+	DecisionID event.DecisionID
+	// PromptVersion names the prompt version active when the fact was committed.
+	PromptVersion string
+	// ToolOrder records the ordinal position of a tool action within its decision.
+	ToolOrder int
 }
 
 var (
@@ -66,11 +73,12 @@ type activeDrainKey struct {
 }
 
 type pendingObservation struct {
-	seq  int64
-	ctx  context.Context
-	obs  plugin.FactObservation
-	done chan struct{}
-	err  error
+	seq       int64
+	ctx       context.Context
+	reentrant bool
+	obs       plugin.FactObservation
+	done      chan struct{}
+	err       error
 }
 
 // checkpointEnvelope is the JSON payload stored for one derived checkpoint in
@@ -408,14 +416,39 @@ func (c *Consumer) CommitFact(ctx context.Context, scope durable.Scope, record d
 		if hasObservers {
 			obsFact := CommittedFactOf(fullRecord)
 			obsFact.Meta = mergeCommitMeta(obsFact.Meta, meta)
+			var (
+				decisionID    event.DecisionID
+				promptVersion string
+				toolOrder     int
+			)
+			for _, extra := range meta {
+				if extra.DecisionID != "" {
+					decisionID = extra.DecisionID
+				}
+				if extra.PromptVersion != "" {
+					promptVersion = extra.PromptVersion
+				}
+				if extra.ToolOrder != 0 {
+					toolOrder = extra.ToolOrder
+				}
+			}
+			if decisionID == "" {
+				if id := obsFact.Meta["decision_id"]; id != "" {
+					decisionID = event.DecisionID(id)
+				}
+			}
 			obsItem = &pendingObservation{
-				seq: item.Header.Seq,
-				ctx: ctx,
+				seq:       item.Header.Seq,
+				ctx:       ctx,
+				reentrant: isActiveDrain(ctx, scope),
 				obs: plugin.FactObservation{
-					Scope:     addr,
-					Record:    obsFact,
-					AgentID:   addr.AgentID,
-					SessionID: addr.SessionID,
+					Scope:         addr,
+					Record:        obsFact,
+					AgentID:       addr.AgentID,
+					SessionID:     addr.SessionID,
+					DecisionID:    decisionID,
+					PromptVersion: promptVersion,
+					ToolOrder:     toolOrder,
 				},
 				done: make(chan struct{}),
 			}
@@ -486,7 +519,8 @@ func (c *Consumer) enqueueObservation(scope durable.Scope, item *pendingObservat
 // drainObservations runs queued observations for scope synchronously on the
 // calling goroutine, returning immediately on re-entrant calls carrying
 // activeDrainKey for scope and waiting for self.done when another goroutine
-// already owns draining.
+// already owns draining. Errors from re-entrant items drained by the active
+// loop are joined with self.err on return.
 func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, self *pendingObservation) error {
 	if isActiveDrain(ctx, scope) {
 		return nil
@@ -521,6 +555,7 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 		c.obsMu.Unlock()
 	}()
 
+	var reentrantErrs []error
 	for {
 		c.obsMu.Lock()
 		queue := c.obsQueues[scope]
@@ -529,7 +564,10 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 			delete(c.obsDrain, scope)
 			finished = true
 			c.obsMu.Unlock()
-			return self.err
+			if len(reentrantErrs) == 0 {
+				return self.err
+			}
+			return errors.Join(append([]error{self.err}, reentrantErrs...)...)
 		}
 		head := queue[0]
 		c.obsQueues[scope] = queue[1:]
@@ -551,6 +589,9 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 			}
 		}
 		head.err = errors.Join(errs...)
+		if head.reentrant && head.err != nil {
+			reentrantErrs = append(reentrantErrs, head.err)
+		}
 		close(head.done)
 		current = nil
 	}

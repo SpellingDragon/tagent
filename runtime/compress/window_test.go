@@ -6,19 +6,17 @@ import (
 	"math"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/SpellingDragon/tagent/api/durable"
+	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
+
 	"github.com/SpellingDragon/tagent/api/event"
-	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/memory"
-	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/runtime/compress"
 )
 
-func TestFoldWindowAndProductRoundTrip(t *testing.T) {
+// TestFoldWindowDefaultsAndVolumeThreshold checks FoldWindow normalization and threshold volume math.
+func TestFoldWindowDefaultsAndVolumeThreshold(t *testing.T) {
 	if compress.DefaultCompressThreshold != 0.75 || compress.DefaultKeepRecentTasks != 2 {
 		t.Fatalf("defaults = (%v, %d), want (0.75, 2)", compress.DefaultCompressThreshold, compress.DefaultKeepRecentTasks)
 	}
@@ -36,238 +34,90 @@ func TestFoldWindowAndProductRoundTrip(t *testing.T) {
 	if got := (compress.FoldWindow{}).VolumeThresholdBytes(); got != 0 {
 		t.Fatalf("zero FoldWindow VolumeThresholdBytes() = %d, want 0", got)
 	}
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-a"}
-	survivors := replay.EncodeAnchorSurvivors([]replay.ProjectionEntry{{
-		Key:     "evt-1",
-		Type:    event.TypeExternalInput,
-		Summary: "hello",
-		Time:    time.UnixMilli(1000),
-	}})
-	product := event.CompressProductFor("req-1", compress.ProducerName, "-hist-1", []event.EventID{"evt-0"}, "summary text").WithCheckpoint(survivors)
-	evt := compress.ProductEvent(addr, product, time.UnixMilli(2000))
-	decoded, ok := compress.ProductOf(evt)
-	if !ok || decoded.ID != product.ID || decoded.Text != "summary text" {
-		t.Fatalf("ProductOf round-trip = (%+v, %v), want (%+v, true)", decoded, ok, product)
-	}
 }
 
-func TestCompressConsumerExplicitEmptyAndRestore(t *testing.T) {
+// TestCompressWindowConsumerSnapshotAndRestore verifies the zero-storage consumer contract and corrupt payload rejection.
+func TestCompressWindowConsumerSnapshotAndRestore(t *testing.T) {
 	ctx := context.Background()
-	store := ledger.NewMemoryFactStore()
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-host"}
-	consumer := compress.NewConsumer(store, compress.WithWindow(compress.FoldWindow{ContextWindow: 1024, CompressThreshold: 0.5, KeepRecentTasks: 2}))
-	empty, err := consumer.Snapshot(ctx, addr)
-	if err != nil || strings.TrimSpace(string(empty)) != `{"pending":[]}` {
-		t.Fatalf("empty Snapshot = (%q, %v), want explicit empty pending", empty, err)
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-main"}
+	mod := compress.NewModule(compress.WithWindow(compress.FoldWindow{
+		ContextWindow:     4096,
+		CompressThreshold: 0.75,
+		KeepRecentTasks:   2,
+	}))
+	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addr.AgentID}, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
 	}
-	req1 := event.CompressRequest{ID: "req-1", Reason: "age", At: time.UnixMilli(1000)}
-	req2 := event.CompressRequest{ID: "req-2", Reason: "age", At: time.UnixMilli(2000)}
-	consumer.Record(addr, req1, compress.FoldWindow{ContextWindow: 1024})
-	consumer.Record(addr, req2, compress.FoldWindow{ContextWindow: 2048})
-	if got := consumer.Pending(addr); len(got) != 2 || got[0].ID != "req-1" || got[1].ID != "req-2" {
-		t.Fatalf("Pending = %+v, want req-1 then req-2", got)
+	if len(bundle.Consumers) != 1 {
+		t.Fatalf("Consumers = %d, want 1", len(bundle.Consumers))
 	}
-	if !consumer.Answer("req-1") {
-		t.Fatalf("Answer(req-1) = false, want true")
+	consumer := bundle.Consumers[0]
+	if consumer.Name() != compress.ModuleName {
+		t.Fatalf("consumer.Name() = %q, want %q", consumer.Name(), compress.ModuleName)
 	}
-	consumer.NoteProduct(event.CompressProductFor("req-2", compress.ProducerName, "-hist-2", nil, "text"))
-	if got := consumer.Pending(addr); len(got) != 0 {
-		t.Fatalf("Pending after answers = %+v, want none", got)
-	}
-	if err := consumer.Restore(ctx, addr, []byte(`{"pending":[{"id":"stale","address":{"AgentID":"agent-a","SessionID":"session-host"}}]}`)); err != nil {
-		t.Fatalf("Restore(stale): %v", err)
-	}
-	if got := consumer.Pending(addr); len(got) != 1 || got[0].ID != "stale" {
-		t.Fatalf("Pending after stale restore = %+v, want stale", got)
-	}
-	if err := consumer.Restore(ctx, addr, []byte(`{"pending":[]}`)); err != nil {
-		t.Fatalf("Restore(empty): %v", err)
-	}
-	if got := consumer.Pending(addr); len(got) != 0 {
-		t.Fatalf("Pending after empty restore = %+v, want none", got)
+	if err := consumer.Apply(ctx, addr, plugin.CommittedFact{ID: "evt-1", Type: event.TypeExternalInput}); err != nil {
+		t.Fatalf("Apply: %v", err)
 	}
 	snap, err := consumer.Snapshot(ctx, addr)
-	if err != nil || strings.TrimSpace(string(snap)) != `{"pending":[]}` {
-		t.Fatalf("Snapshot after empty restore = (%q, %v)", snap, err)
+	if err != nil || strings.TrimSpace(string(snap)) != "{}" {
+		t.Fatalf("Snapshot = (%q, %v), want explicit empty JSON object", snap, err)
+	}
+	for _, valid := range [][]byte{nil, []byte(""), []byte("  "), []byte("{}"), []byte(`{"ignored":1}`)} {
+		if err := consumer.Restore(ctx, addr, valid); err != nil {
+			t.Fatalf("Restore(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, corrupt := range [][]byte{[]byte("null"), []byte("{bad"), []byte("[]"), []byte("123"), []byte(`"str"`)} {
+		if err := consumer.Restore(ctx, addr, corrupt); !errors.Is(err, compress.ErrCorruptSnapshot) {
+			t.Fatalf("Restore(%q) error = %v, want ErrCorruptSnapshot", corrupt, err)
+		}
 	}
 }
 
-// TestCompressFactFirstAndDiscardCheckpointReplay verifies chain facts drive lossless replay after Restore("{}").
-func TestCompressFactFirstAndDiscardCheckpointReplay(t *testing.T) {
+// TestCompressRequestHookAccountsDynamicSystemAndToolCalls verifies DynamicSystem and ToolCalls count toward volume threshold.
+func TestCompressRequestHookAccountsDynamicSystemAndToolCalls(t *testing.T) {
 	ctx := context.Background()
-	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
-	addr := event.Address{AgentID: "agent-a", SessionID: "session-main"}
-	otherAddr := event.Address{AgentID: "agent-b", SessionID: "session-other"}
-	scope := durable.Session(addr)
-	at := time.UnixMilli(1700000000000).UTC()
-	window := compress.FoldWindow{ContextWindow: 8192, CompressThreshold: 0.75, KeepRecentTasks: 2}
-
-	req1 := event.CompressRequestFor(compress.ProducerName, "subj-1", "age-1")
-	req2 := event.CompressRequestFor(compress.ProducerName, "subj-2", "age-2")
-	survivors := replay.EncodeAnchorSurvivors([]replay.ProjectionEntry{{
-		Key:     "evt-keep",
-		Type:    event.TypeExternalInput,
-		Summary: "kept",
-		Time:    at,
-	}})
-	prod1 := event.CompressProductFor(req1.ID, compress.ProducerName, "-hist-1", []event.EventID{"evt-old"}, "secret-folded-summary").WithCheckpoint(survivors)
-
-	events := []event.Event{
-		{
-			Key:       req1.ID,
-			Type:      req1.FactType(),
-			Timestamp: at,
-			Owner:     addr,
-			Source:    addr,
-			Target:    addr,
-			Meta: map[string]string{
-				event.MetaKeyEventSummary: req1.Reason,
-				compress.MetaKeyProducer:  req1.Producer,
-				compress.MetaKeySubject:   req1.Subject,
+	bundle, err := compress.NewModule().Build(ctx, plugin.ModuleEnv{
+		AgentID:       "agent-a",
+		ContextWindow: 80,
+	}, map[string]any{"compress_threshold": 0.5, "keep_recent_tasks": 1})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	payload := plugin.RequestPayload{
+		Address: event.Address{AgentID: "agent-a", SessionID: "s-dyn"},
+		AgentID: "agent-a",
+		Messages: []trpcmodel.Message{
+			{Role: trpcmodel.RoleUser, Content: "first old question " + strings.Repeat("a", 80) + " OLD_SUFFIX"},
+			{
+				Role: trpcmodel.RoleAssistant,
+				ToolCalls: []trpcmodel.ToolCall{{
+					ID: "call-1",
+					Function: trpcmodel.FunctionDefinitionParam{
+						Name:      "search",
+						Arguments: []byte(`{"query":"history"}`),
+					},
+				}},
 			},
-			Message: model.Message{Role: model.RoleSystem, Content: "compress request 1"},
+			{Role: trpcmodel.RoleTool, ToolID: "call-1", ToolName: "search", Content: "tool output"},
+			{Role: trpcmodel.RoleAssistant, Content: "first final reply"},
+			{Role: trpcmodel.RoleUser, Content: "latest completed question"},
+			{Role: trpcmodel.RoleAssistant, Content: "latest completed reply"},
 		},
-		{
-			Key:       req2.ID,
-			Type:      req2.FactType(),
-			Timestamp: at.Add(time.Second),
-			Owner:     addr,
-			Source:    addr,
-			Target:    addr,
-			Meta: map[string]string{
-				event.MetaKeyEventSummary: req2.Reason,
-				compress.MetaKeyProducer:  req2.Producer,
-				compress.MetaKeySubject:   req2.Subject,
-			},
-			Message: model.Message{Role: model.RoleSystem, Content: "compress request 2"},
-		},
-		compress.ProductEvent(addr, prod1, at.Add(2*time.Second)),
+		DynamicSystem: []string{strings.Repeat("s", 160)},
 	}
-	for _, evt := range events {
-		body, err := memory.BodyFromEvent(evt, "tagent.event.v1")
-		if err != nil {
-			t.Fatalf("BodyFromEvent(%s): %v", evt.Key, err)
-		}
-		encoded, err := body.Encode()
-		if err != nil {
-			t.Fatalf("Encode(%s): %v", evt.Key, err)
-		}
-		if _, err := store.AppendCommitted(ctx, scope, durable.FactRecord{
-			Header: durable.FactHeader{
-				ID:        evt.Key,
-				Scope:     scope,
-				Timestamp: evt.Timestamp,
-				Type:      evt.Type,
-				BodyLen:   int64(len(encoded)),
-				Summary:   evt.Meta[event.MetaKeyEventSummary],
-				Meta:      evt.Meta,
-			},
-			Body: encoded,
-		}); err != nil {
-			t.Fatalf("AppendCommitted(%s): %v", evt.Key, err)
-		}
+	out, verdict, err := bundle.RequestHooks[0](ctx, payload)
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("hook = (%+v, %v), want allow", verdict, err)
 	}
-
-	records, err := store.Scan(ctx, durable.ScanQuery{Scope: scope})
-	if err != nil {
-		t.Fatalf("Scan(scope): %v", err)
+	if len(out.Messages) != 3 {
+		t.Fatalf("folded messages = %d, want 3 (1 folded turn + 2 msgs of recent turn): %+v", len(out.Messages), out.Messages)
 	}
-	if len(records) != 3 || records[0].Header.Seq != 1 {
-		t.Fatalf("scanned records = %d with first seq %d, want 3 starting at seq 1", len(records), records[0].Header.Seq)
+	if !strings.HasPrefix(out.Messages[0].Content, "[folded]") || strings.Contains(out.Messages[0].Content, "OLD_SUFFIX") {
+		t.Fatalf("folded turn = %q, want compact [folded] summary without OLD_SUFFIX", out.Messages[0].Content)
 	}
-	storedProd, ok, err := store.Get(ctx, scope, prod1.ID)
-	if err != nil || !ok || storedProd.Header.Type != event.CompressProductType {
-		t.Fatalf("product fact Get = (ok=%v, type=%q, err=%v), want persisted compress.product", ok, storedProd.Header.Type, err)
-	}
-
-	mod := compress.NewModule(store)
-	bundle1, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addr.AgentID, ContextWindow: window.ContextWindow}, map[string]any{
-		"compress_threshold": window.CompressThreshold,
-		"keep_recent_tasks":  window.KeepRecentTasks,
-	})
-	if err != nil {
-		t.Fatalf("Build(1): %v", err)
-	}
-	c1 := bundle1.Consumers[0].(*compress.Consumer)
-	otherReq := event.CompressRequestFor(compress.ProducerName, "subj-other", "age-other")
-	c1.Record(otherAddr, otherReq, window)
-
-	for _, rec := range records {
-		if err := c1.Apply(ctx, addr, plugin.CommittedFact{
-			ID:        rec.Header.ID,
-			Seq:       rec.Header.Seq,
-			Timestamp: rec.Header.Timestamp,
-			Type:      rec.Header.Type,
-			BodyLen:   rec.Header.BodyLen,
-			Summary:   rec.Header.Summary,
-			Meta:      rec.Header.Meta,
-			Body:      rec.Body,
-		}); err != nil {
-			t.Fatalf("c1.Apply(%s): %v", rec.Header.ID, err)
-		}
-	}
-	snapBefore, err := c1.Snapshot(ctx, addr)
-	if err != nil {
-		t.Fatalf("c1.Snapshot: %v", err)
-	}
-	if strings.Contains(string(snapBefore), "secret-folded-summary") || strings.Contains(string(snapBefore), "evt-keep") {
-		t.Fatalf("snapshot must omit product body and survivors: %s", snapBefore)
-	}
-	pendingBefore := c1.PendingRequests(addr)
-	if len(pendingBefore) != 1 || pendingBefore[0].Request.ID != req2.ID || pendingBefore[0].Window != window {
-		t.Fatalf("pendingBefore = %+v, want [%s] with window %+v", pendingBefore, req2.ID, window)
-	}
-
-	if err := c1.Restore(ctx, addr, []byte("{}")); err != nil {
-		t.Fatalf("c1.Restore({}): %v", err)
-	}
-	if got := c1.Pending(addr); len(got) != 0 {
-		t.Fatalf("c1.Pending(addr) after Restore({}) = %+v, want empty", got)
-	}
-	if got := c1.Pending(otherAddr); len(got) != 1 || got[0].ID != otherReq.ID {
-		t.Fatalf("c1.Pending(otherAddr) after Restore({}) = %+v, want [%s]", got, otherReq.ID)
-	}
-
-	bundle2, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addr.AgentID, ContextWindow: window.ContextWindow}, map[string]any{
-		"compress_threshold": window.CompressThreshold,
-		"keep_recent_tasks":  window.KeepRecentTasks,
-	})
-	if err != nil {
-		t.Fatalf("Build(2): %v", err)
-	}
-	c2 := bundle2.Consumers[0].(*compress.Consumer)
-	if err := c2.Restore(ctx, addr, []byte("{}")); err != nil {
-		t.Fatalf("c2.Restore({}): %v", err)
-	}
-	for _, rec := range records {
-		if err := c2.Apply(ctx, addr, plugin.CommittedFact{
-			ID:        rec.Header.ID,
-			Seq:       rec.Header.Seq,
-			Timestamp: rec.Header.Timestamp,
-			Type:      rec.Header.Type,
-			BodyLen:   rec.Header.BodyLen,
-			Summary:   rec.Header.Summary,
-			Meta:      rec.Header.Meta,
-			Body:      rec.Body,
-		}); err != nil {
-			t.Fatalf("c2.Apply(%s): %v", rec.Header.ID, err)
-		}
-	}
-	snapAfter, err := c2.Snapshot(ctx, addr)
-	if err != nil {
-		t.Fatalf("c2.Snapshot: %v", err)
-	}
-	if string(snapAfter) != string(snapBefore) {
-		t.Fatalf("replayed snapshot = %s, want %s", snapAfter, snapBefore)
-	}
-	pendingAfter := c2.PendingRequests(addr)
-	if len(pendingAfter) != len(pendingBefore) || pendingAfter[0] != pendingBefore[0] {
-		t.Fatalf("pendingAfter = %+v, want %+v", pendingAfter, pendingBefore)
-	}
-
-	for _, bad := range [][]byte{[]byte(""), []byte("null"), []byte("{bad")} {
-		if err := c2.Restore(ctx, addr, bad); !errors.Is(err, compress.ErrCorruptSnapshot) {
-			t.Fatalf("Restore(%q) error = %v, want ErrCorruptSnapshot", bad, err)
-		}
+	if out.Messages[1].Content != "latest completed question" || out.Messages[2].Content != "latest completed reply" {
+		t.Fatalf("recent turn altered: %+v", out.Messages[1:])
 	}
 }

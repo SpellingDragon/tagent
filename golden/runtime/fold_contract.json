@@ -50,7 +50,7 @@
   ],
   "volume": {
     "chars_per_token": 4,
-    "default_compress_threshold": 0.8,
+    "default_compress_threshold": 0.75,
     "default_age_volume_threshold": 4096,
     "formula": "max_tokens * chars_per_token * compress_threshold"
   },

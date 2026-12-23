@@ -37,6 +37,9 @@ const (
 	// instanceBindingWindow bounds how many mounted address bindings remain
 	// readable after the consumer that mounted them ended.
 	instanceBindingWindow = 4096
+	// maxRecordingLosses bounds how many observation or training recording losses
+	// one loop retains in FIFO arrival order.
+	maxRecordingLosses = 512
 	// eventBodyFormat names the committed event body schema the observation
 	// payload encodes under.
 	eventBodyFormat = "tagent.event.v1"
@@ -163,6 +166,9 @@ type Loop struct {
 	final  FinalRoundPolicy
 	finals map[event.AgentID]FinalRoundPolicy
 	losses []RecordingLoss
+	// externalFactObserver reports whether committed-fact observation is owned
+	// by an external single-channel observer rather than the loop's inline pass.
+	externalFactObserver bool
 	// consumers is the loop's only Consumer set. Once assigned it is never replaced;
 	// its own stopped bit is the permanent terminal marker.
 	consumers *Consumers
@@ -444,6 +450,17 @@ func noticeKeyPrefix(invocationID string) string {
 	return "notice\x00" + strconv.Itoa(len(invocationID)) + "\x00" + invocationID + "\x00"
 }
 
+// SetExternalFactObserver selects whether committed-fact observation runs
+// through an external single-channel observer instead of the loop's inline pass.
+func (l *Loop) SetExternalFactObserver(enabled bool) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.externalFactObserver = enabled
+	l.mu.Unlock()
+}
+
 // observeFact runs the After pass of one fact of one range, once: the identity
 // the fact committed under is remembered by the range, so the fact a boundary
 // meets again — the head input of the drive, or the input that landed in flight
@@ -465,20 +482,19 @@ func (l *Loop) observeFact(ctx context.Context, inv Invocation, evt event.Event)
 	if observed {
 		return
 	}
-	var seq int64
-	var payloadSHA256 string
 	l.mu.Lock()
-	history := l.history
+	external, history := l.externalFactObserver, l.history
 	l.mu.Unlock()
-	if reader, ok := history.(FactHeaderHistoryFace); ok {
-		if hdr, found := reader.SessionFactHeader(inv.Address, evt.Key); found {
-			seq = hdr.Seq
-			payloadSHA256 = hdr.PayloadSHA256
-		}
-	}
-	if seq != 0 || payloadSHA256 != "" {
-		l.observeOnceWithHeader(ctx, inv.Address.AgentID, evt, seq, payloadSHA256)
+	if external {
 		return
+	}
+	if reader, ok := history.(interface {
+		SessionFactHeader(event.Address, event.EventID) (durable.FactHeader, bool)
+	}); ok {
+		if hdr, found := reader.SessionFactHeader(inv.Address, evt.Key); found && (hdr.Seq != 0 || hdr.PayloadSHA256 != "") {
+			l.observeOnceWithHeader(ctx, inv.Address.AgentID, evt, hdr.Seq, hdr.PayloadSHA256)
+			return
+		}
 	}
 	l.observeOnce(ctx, inv.Address.AgentID, evt)
 }
@@ -520,6 +536,7 @@ const (
 	delegatedPartMaterial    = "material"
 	delegatedPartTask        = "task"
 	delegatedSourceMeta      = "delegated_source"
+	delegatedAncestorsMeta   = "delegation_ancestors"
 )
 
 // delegatedSiteStamp renders the stable identity of one execution site inside
@@ -602,6 +619,34 @@ func (l *Loop) commitOutput(ctx context.Context, inv Invocation, decision Decisi
 		outputMetaFinalRound:     string(finalRound),
 		outputMetaTrigger:        trigger,
 		outputMetaDecisionCount:  strconv.Itoa(decisionCount),
+	}
+	passCausalMeta := func(evt event.Event) {
+		for k, v := range evt.Meta {
+			if v == "" || meta[k] != "" {
+				continue
+			}
+			if strings.HasSuffix(k, ".watermark") || strings.HasSuffix(k, ".rule") {
+				meta[k] = v
+			}
+		}
+	}
+	for _, evt := range inv.Ready {
+		passCausalMeta(evt)
+	}
+	if len(inputs) > 0 {
+		if facts := l.sessionFacts(inv.Address); len(facts) > 0 {
+			consumed := make(map[event.EventID]bool, len(inputs))
+			for _, key := range inputs {
+				if key != "" {
+					consumed[key] = true
+				}
+			}
+			for _, evt := range facts {
+				if consumed[evt.Key] {
+					passCausalMeta(evt)
+				}
+			}
+		}
 	}
 	if carriesDeliverableBody(assistantOf(outcome)) && !isSilentInvocation(inv) {
 		meta[outputMetaDeliveryOwed] = "1"
@@ -742,7 +787,7 @@ func (l *Loop) commitFactKey(ctx context.Context, agentID event.AgentID, evt eve
 // committed fact stands there to observe.
 func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt event.Event, scope durable.Scope) (event.EventID, error) {
 	l.mu.Lock()
-	commit, scoped, committer := l.commit, l.scoped, l.committer
+	commit, scoped, committer, external := l.commit, l.scoped, l.committer, l.externalFactObserver
 	l.mu.Unlock()
 	if committer != nil {
 		committed, err := committer(ctx, evt, scope)
@@ -752,7 +797,7 @@ func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt
 		if committed.Header.ID == "" {
 			return "", nil
 		}
-		if !committed.Fresh {
+		if !committed.Fresh || external {
 			return committed.Header.ID, nil
 		}
 		evt.Key = committed.Header.ID
@@ -782,7 +827,9 @@ func (l *Loop) commitFactInRange(ctx context.Context, agentID event.AgentID, evt
 		return "", nil
 	}
 	evt.Key = key
-	l.observeOnceWithHeader(ctx, agentID, evt, 0, "")
+	if !external {
+		l.observeOnceWithHeader(ctx, agentID, evt, 0, "")
+	}
 	return key, nil
 }
 
@@ -1142,7 +1189,7 @@ func (l *Loop) requestBoundary(ctx context.Context, inv Invocation, binding stat
 // projection's assembly limit, the transcript behind them and the dynamic
 // section the request closes with. The request leaves whole: the assembly
 // bound trims the projection it presents, never the request it belongs to.
-func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding state.AgentBinding, decisionID event.DecisionID, round decisionRound, transcript []model.Message, tools map[string]trpctool.Tool, toolOrder []string) (BoundaryView, model.Request, error) {
+func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, consumed []event.EventID, binding state.AgentBinding, decisionID event.DecisionID, round decisionRound, transcript []model.Message, tools map[string]trpctool.Tool, toolOrder []string) (BoundaryView, model.Request, error) {
 	view, err := l.requestBoundary(ctx, inv, binding, round.final)
 	if err != nil {
 		return BoundaryView{}, model.Request{}, err
@@ -1182,6 +1229,11 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 	}
 	if len(mergedSkills) > 0 {
 		meta["visible_skills"] = strings.Join(mergedSkills, ",")
+	}
+	if inputIDs := collectInputEventIDs(consumed, inv.Ready); len(inputIDs) > 0 {
+		if encodedInputs, encErr := json.Marshal(inputIDs); encErr == nil {
+			meta[event.MetaKeyInputEvents] = string(encodedInputs)
+		}
 	}
 	toolDecls := make([]*trpctool.Declaration, 0, len(toolOrder))
 	for _, name := range toolOrder {
@@ -1227,13 +1279,55 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, binding sta
 	if dynamic != "" {
 		messages = append(messages, model.Message{Role: model.RoleSystem, Content: dynamic})
 	}
+	filteredTools := make(map[string]trpctool.Tool, len(payload.Tools))
+	filteredOrder := make([]string, 0, len(payload.Tools))
+	seenTool := make(map[string]bool, len(payload.Tools))
+	for _, name := range payload.Tools {
+		if name == "" || seenTool[name] {
+			continue
+		}
+		tool, exists := tools[name]
+		if !exists || tool == nil {
+			continue
+		}
+		seenTool[name] = true
+		filteredTools[name] = tool
+		filteredOrder = append(filteredOrder, name)
+	}
 	outView := BoundaryView{
 		Messages:      view.Messages,
 		DynamicSystem: dynamic,
 		PromptVersion: version,
 		VisibleSkills: mergedSkills,
 	}
-	return outView, model.Request{Messages: messages, Tools: tools, ToolOrder: toolOrder}, nil
+	return outView, model.Request{
+		Messages:         messages,
+		Tools:            filteredTools,
+		ToolOrder:        filteredOrder,
+		GenerationConfig: payload.Sampling,
+	}, nil
+}
+
+// collectInputEventIDs returns the ordered, deduplicated non-empty input event
+// identities across consumed keys and ready events.
+func collectInputEventIDs(consumed []event.EventID, ready []event.Event) []event.EventID {
+	out := make([]event.EventID, 0, len(consumed)+len(ready))
+	seen := make(map[event.EventID]bool, len(consumed)+len(ready))
+	for _, id := range consumed {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, evt := range ready {
+		if evt.Key == "" || seen[evt.Key] {
+			continue
+		}
+		seen[evt.Key] = true
+		out = append(out, evt.Key)
+	}
+	return out
 }
 
 // RecordingLoss is one training record a production point could not write:
@@ -1251,11 +1345,26 @@ type RecordingLoss struct {
 	Err error
 }
 
+// NoteRecordingLoss records one observation or training write failure on the
+// loop's bounded loss ledger.
+func (l *Loop) NoteRecordingLoss(kind, id string, cause error) {
+	l.noteRecordingLoss(kind, id, cause)
+}
+
 // noteRecordingLoss counts one record the production point could not write,
 // beside the named failure that stopped the write.
 func (l *Loop) noteRecordingLoss(kind, id string, cause error) {
+	if l == nil {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if len(l.losses) >= maxRecordingLosses {
+		excess := len(l.losses) - maxRecordingLosses + 1
+		copy(l.losses, l.losses[excess:])
+		clear(l.losses[len(l.losses)-excess:])
+		l.losses = l.losses[:len(l.losses)-excess]
+	}
 	l.losses = append(l.losses, RecordingLoss{Kind: kind, ID: id, Err: cause})
 }
 
@@ -1521,6 +1630,8 @@ type DelegatedInput struct {
 	// the round receives, and a source the call could not resolve stands here as
 	// none. The consuming agent stays unaware of the resolution.
 	Materials []event.Event
+	// Ancestors lists the active delegation ancestor chain handed to the site.
+	Ancestors []string
 	// declaration is the resolved declaration of the turn as its caller rendered
 	// it: opaque JSON stamped on the task fact that closes the input batch, so a
 	// re-entry after a restart rebuilds the assembly from the site's own chain
@@ -1691,8 +1802,20 @@ func (l *Loop) delegatedInputOf(ctx context.Context, in DelegatedInput) ([]event
 		digest := sha256.Sum256([]byte(in.Request))
 		key = event.EventID(fmt.Sprintf("delegated-%s-%x", in.Site.SessionID, digest[:8]))
 	}
-	committed, err := l.commitFactKey(ctx, in.Site.AgentID, l.delegatedFactOf(in.Site,
-		delegatedPartTask, "", key, model.Message{Role: model.RoleUser, Content: in.Request}, in.declaration))
+	taskEvt := l.delegatedFactOf(in.Site,
+		delegatedPartTask, "", key, model.Message{Role: model.RoleUser, Content: in.Request}, in.declaration)
+	ancestors := mergeUniqueStrings(in.Ancestors)
+	if len(ancestors) == 0 {
+		ancestors = mergeUniqueStrings(task.DelegationChainFromContext(ctx))
+	}
+	if len(ancestors) > 0 {
+		encodedAncestors, err := json.Marshal(ancestors)
+		if err != nil {
+			return nil, "", fmt.Errorf("tagent: encode delegation ancestors: %w", err)
+		}
+		taskEvt.Meta[delegatedAncestorsMeta] = string(encodedAncestors)
+	}
+	committed, err := l.commitFactKey(ctx, in.Site.AgentID, taskEvt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1837,15 +1960,15 @@ func (l *Loop) publish(presentation view.Presentation) {
 // decideOn runs one decision of an address whose material names the binding it decides
 // on: the execution site of a delegated turn decides on the binding the caller resolved
 // for it, and never on a generation a published declaration holds.
-func (l *Loop) decideOn(ctx context.Context, inv Invocation, transcript []model.Message, round decisionRound, bound *state.AgentBinding) (Decision, model.Outcome, []model.Message, []admittedCall, error) {
-	return l.decideWith(ctx, inv, transcript, round, bound)
+func (l *Loop) decideOn(ctx context.Context, inv Invocation, consumed []event.EventID, transcript []model.Message, round decisionRound, bound *state.AgentBinding) (Decision, model.Outcome, []model.Message, []admittedCall, error) {
+	return l.decideWith(ctx, inv, consumed, transcript, round, bound)
 }
 
 // decideWith is the one decision body both entries run: the handle is the named binding
 // when the material names one and the generation the borrowing face serves at this
 // moment otherwise.
 // - The request reads the session-scoped tool face: reflection-only tools stay visible to the dedicated reflection session alone, and no entry turn carries them.
-func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []model.Message, round decisionRound, bound *state.AgentBinding) (Decision, model.Outcome, []model.Message, []admittedCall, error) {
+func (l *Loop) decideWith(ctx context.Context, inv Invocation, consumed []event.EventID, transcript []model.Message, round decisionRound, bound *state.AgentBinding) (Decision, model.Outcome, []model.Message, []admittedCall, error) {
 	if round.final {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, round.timeout)
@@ -1864,16 +1987,16 @@ func (l *Loop) decideWith(ctx context.Context, inv Invocation, transcript []mode
 	}
 
 	tools, toolOrder := state.ToolFace(binding, inv.Address.SessionID)
-	callable := make(map[string]trpctool.CallableTool, len(tools))
-	for name, tool := range tools {
-		if native, ok := tool.(trpctool.CallableTool); ok {
-			callable[name] = native
-		}
-	}
-	outView, req, err := l.assembledRequest(ctx, inv, binding, decisionID, round, transcript, tools, toolOrder)
+	outView, req, err := l.assembledRequest(ctx, inv, consumed, binding, decisionID, round, transcript, tools, toolOrder)
 	if err != nil {
 		_ = l.slots.Vacate(inv.Address, l.instance, inv.InvocationID)
 		return Decision{}, model.Outcome{}, nil, nil, err
+	}
+	callable := make(map[string]trpctool.CallableTool, len(req.Tools))
+	for name, tool := range req.Tools {
+		if native, ok := tool.(trpctool.CallableTool); ok {
+			callable[name] = native
+		}
 	}
 	req = withEffectiveConfig(req, binding.Model)
 	ruling := l.rulingOf(inv.Address.AgentID)
@@ -3157,11 +3280,6 @@ func (l *Loop) sessionFacts(addr event.Address) []event.Event {
 		return nil
 	}
 	return face.SessionFacts(addr)
-}
-
-// FactHeaderHistoryFace reports the durable header of one committed session fact.
-type FactHeaderHistoryFace interface {
-	SessionFactHeader(addr event.Address, id event.EventID) (durable.FactHeader, bool)
 }
 
 // PresentedHistoryFace reports the session facts already presented in the request prefix.

@@ -74,7 +74,6 @@
         "plan-s1",
         "cmd-s1"
       ],
-      "request_id": "cmp-519c6e621309e490",
       "reason": "the process detail of the middle band is over its volume threshold"
     },
     {
@@ -87,7 +86,6 @@
         "plan-s2",
         "cmd-s2"
       ],
-      "request_id": "cmp-c5727698a443fb13",
       "reason": "the process detail of the middle band is over its volume threshold"
     },
     {
@@ -100,7 +98,6 @@
         "plan-s3",
         "cmd-s3"
       ],
-      "request_id": "cmp-fc3d0e6d77733eb1",
       "reason": "the process detail of the middle band is over its volume threshold"
     },
     {
@@ -113,7 +110,6 @@
         "plan-s4",
         "cmd-s4"
       ],
-      "request_id": "cmp-191479245b166998",
       "reason": "the process detail of the middle band is over its volume threshold"
     },
     {
@@ -126,7 +122,6 @@
         "plan-s5",
         "cmd-s5"
       ],
-      "request_id": "cmp-77990da82cded524",
       "reason": "the process detail of the middle band is over its volume threshold"
     }
   ]
