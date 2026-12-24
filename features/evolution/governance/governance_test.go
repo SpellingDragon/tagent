@@ -176,7 +176,7 @@ func TestGovernanceCallHookRulesBudgetAndAudit(t *testing.T) {
 		t.Fatalf("low call verdict = (%+v, %v), want allow", verdict, err)
 	}
 
-	records := consumer.Records(addr)
+	records := testConsumerRecords(consumer, addr)
 	if len(records) < 4 {
 		t.Fatalf("audit records = %+v, want denial, audit and approval records", records)
 	}
@@ -198,24 +198,62 @@ func TestGovernanceCallHookRulesBudgetAndAudit(t *testing.T) {
 	if err := restored.Restore(ctx, addr, snapshot); err != nil {
 		t.Fatalf("Restore = %v", err)
 	}
-	if got := restored.Records(addr); len(got) != len(records) {
+	if got := testConsumerRecords(restored, addr); len(got) != len(records) {
 		t.Fatalf("restored records = %d, want %d", len(got), len(records))
 	}
-	beforeRecords := restored.Records(addr)
-	beforeUsage, err := restored.BudgetUsage(ctx, addr, RiskHigh)
+	beforeRecords := testConsumerRecords(restored, addr)
+	beforeUsage, err := testConsumerBudgetUsage(ctx, restored, addr, RiskHigh)
 	if err != nil {
-		t.Fatalf("BudgetUsage = %v", err)
+		t.Fatalf("testConsumerBudgetUsage = %v", err)
 	}
 	if err := restored.Restore(ctx, addr, []byte("{corrupt")); !errors.Is(err, ErrCorruptState) {
 		t.Fatalf("corrupt Restore = %v, want ErrCorruptState", err)
 	}
-	if got := restored.Records(addr); len(got) != len(beforeRecords) {
+	if got := testConsumerRecords(restored, addr); len(got) != len(beforeRecords) {
 		t.Fatalf("records after corrupt restore = %d, want %d", len(got), len(beforeRecords))
 	}
-	afterUsage, err := restored.BudgetUsage(ctx, addr, RiskHigh)
+	afterUsage, err := testConsumerBudgetUsage(ctx, restored, addr, RiskHigh)
 	if err != nil || afterUsage != beforeUsage {
 		t.Fatalf("budget usage after corrupt restore = (%d, %v), want %d", afterUsage, err, beforeUsage)
 	}
+}
+
+func testConsumerRecords(c *Consumer, scope event.Address) []DenialRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.scopes[scope]
+	if state == nil {
+		return nil
+	}
+	return append([]DenialRecord(nil), state.audits...)
+}
+
+func testBudgetUsage(b *BudgetManager, level RiskLevel) int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollLocked(b.Now())
+	var total int64
+	for _, count := range b.buckets[level] {
+		total += count
+	}
+	return total
+}
+
+func testConsumerBudgetUsage(ctx context.Context, c *Consumer, scope event.Address, level RiskLevel) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if c == nil || c.budgetCfg == nil {
+		return 0, nil
+	}
+	c.mu.Lock()
+	state := c.stateForLocked(scope)
+	budget := state.budget
+	c.mu.Unlock()
+	return testBudgetUsage(budget, level), nil
 }
 
 func TestGovernanceBudgetWindowPersistence(t *testing.T) {
@@ -223,31 +261,31 @@ func TestGovernanceBudgetWindowPersistence(t *testing.T) {
 	clockNow := base
 	clock := func() time.Time { return clockNow }
 	budget := NewBudgetManager(BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 2, MaxMediumRisk: 1}, WithBudgetClock(clock))
-	if err := budget.Admit(RiskHigh); err != nil {
+	if err := budget.CheckWithPending(RiskHigh, 0); err != nil || !budget.AdmitAt(RiskHigh, clockNow) {
 		t.Fatalf("first high admit = %v", err)
 	}
-	if err := budget.Admit(RiskHigh); err != nil {
+	if err := budget.CheckWithPending(RiskHigh, 0); err != nil || !budget.AdmitAt(RiskHigh, clockNow) {
 		t.Fatalf("second high admit = %v", err)
 	}
-	if err := budget.Admit(RiskHigh); !errors.Is(err, ErrBudgetExhausted) {
-		t.Fatalf("third high admit = %v, want ErrBudgetExhausted", err)
+	if err := budget.CheckWithPending(RiskHigh, 0); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("third high check = %v, want ErrBudgetExhausted", err)
 	}
-	if budget.Usage(RiskHigh) != 2 {
-		t.Fatalf("usage high = %d, want 2", budget.Usage(RiskHigh))
+	if testBudgetUsage(budget, RiskHigh) != 2 {
+		t.Fatalf("usage high = %d, want 2", testBudgetUsage(budget, RiskHigh))
 	}
 	snap := budget.snapshot()
 	restored := NewBudgetManager(BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 2, MaxMediumRisk: 1}, WithBudgetClock(clock))
 	if err := restored.restoreSnapshot(snap); err != nil {
 		t.Fatalf("restoreSnapshot = %v", err)
 	}
-	if err := restored.Admit(RiskHigh); !errors.Is(err, ErrBudgetExhausted) {
-		t.Fatalf("restored high admit = %v, want ErrBudgetExhausted", err)
+	if err := restored.CheckWithPending(RiskHigh, 0); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("restored high check = %v, want ErrBudgetExhausted", err)
 	}
 	clockNow = base.Add(2 * time.Hour)
-	if restored.Usage(RiskHigh) != 0 {
-		t.Fatalf("usage after window roll = %d, want 0", restored.Usage(RiskHigh))
+	if testBudgetUsage(restored, RiskHigh) != 0 {
+		t.Fatalf("usage after window roll = %d, want 0", testBudgetUsage(restored, RiskHigh))
 	}
-	if err := restored.Admit(RiskHigh); err != nil {
+	if err := restored.CheckWithPending(RiskHigh, 0); err != nil || !restored.AdmitAt(RiskHigh, clockNow) {
 		t.Fatalf("admit after window roll = %v", err)
 	}
 }
@@ -347,7 +385,7 @@ func TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed(t *testing.T
 	if auditPayload.Meta["governance.audit"] != "true" || auditPayload.Meta["governance.level"] != string(RiskHigh) {
 		t.Errorf("high_audit_op meta = %+v, want governance.audit=true and governance.level=high", auditPayload.Meta)
 	}
-	if got := consumer.Records(addr); len(got) != 0 {
+	if got := testConsumerRecords(consumer, addr); len(got) != 0 {
 		t.Errorf("consumer.Records before committed facts = %d, want 0", len(got))
 	}
 
@@ -382,7 +420,7 @@ func TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed(t *testing.T
 			t.Fatalf("consumer.Apply(%s) = %v", f.id, applyErr)
 		}
 	}
-	folded := consumer.Records(addr)
+	folded := testConsumerRecords(consumer, addr)
 	if len(folded) != len(facts) {
 		t.Fatalf("folded records len = %d, want %d (%+v)", len(folded), len(facts), folded)
 	}
@@ -433,7 +471,7 @@ func TestGovernanceAsyncSingleChargeAndPendingAdmitBounds(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Apply task fact 1 = %v", err)
 		}
-		if got, err := consumer.BudgetUsage(ctx, addr, RiskHigh); err != nil || got != 1 {
+		if got, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || got != 1 {
 			t.Fatalf("usage after command+task for call-async-1 = (%d, %v), want 1", got, err)
 		}
 
@@ -453,7 +491,7 @@ func TestGovernanceAsyncSingleChargeAndPendingAdmitBounds(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Apply action command 2 = %v", err)
 		}
-		if got, err := consumer.BudgetUsage(ctx, addr, RiskHigh); err != nil || got != 2 {
+		if got, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || got != 2 {
 			t.Fatalf("usage after task+command for call-async-2 = (%d, %v), want 2", got, err)
 		}
 
@@ -474,7 +512,7 @@ func TestGovernanceAsyncSingleChargeAndPendingAdmitBounds(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Apply duplicate standalone task fact = %v", err)
 		}
-		if got, err := consumer.BudgetUsage(ctx, standaloneScope, RiskHigh); err != nil || got != 1 {
+		if got, err := testConsumerBudgetUsage(ctx, consumer, standaloneScope, RiskHigh); err != nil || got != 1 {
 			t.Fatalf("standalone usage = (%d, %v), want 1", got, err)
 		}
 	})
@@ -756,7 +794,7 @@ func TestGovernancePendingAdmitTTLIdempotencyAndChargeBoundaries(t *testing.T) {
 		if err != nil || vAfter.Kind != plugin.VerdictAllow {
 			t.Fatalf("PreCall after duplicate charge released pending slot = (%+v, %v), want allow", vAfter, err)
 		}
-		if got, err := consumer.BudgetUsage(ctx, addr, RiskHigh); err != nil || got != 1 {
+		if got, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || got != 1 {
 			t.Fatalf("BudgetUsage = (%d, %v), want 1", got, err)
 		}
 	})
@@ -788,7 +826,7 @@ func TestGovernancePendingAdmitTTLIdempotencyAndChargeBoundaries(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Apply cmd-expired = %v", err)
 		}
-		if got, err := consumer.BudgetUsage(ctx, addrExpired, RiskHigh); err != nil || got != 0 {
+		if got, err := testConsumerBudgetUsage(ctx, consumer, addrExpired, RiskHigh); err != nil || got != 0 {
 			t.Fatalf("usage for stale fact after expired pending = (%d, %v), want 0", got, err)
 		}
 
@@ -801,7 +839,7 @@ func TestGovernancePendingAdmitTTLIdempotencyAndChargeBoundaries(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Apply cmd-historic = %v", err)
 		}
-		if got, err := consumer.BudgetUsage(ctx, addrHistoric, RiskHigh); err != nil || got != 0 {
+		if got, err := testConsumerBudgetUsage(ctx, consumer, addrHistoric, RiskHigh); err != nil || got != 0 {
 			t.Fatalf("usage for out-of-window replay without pending = (%d, %v), want 0", got, err)
 		}
 
@@ -818,7 +856,7 @@ func TestGovernancePendingAdmitTTLIdempotencyAndChargeBoundaries(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Apply cmd-live-old-ts = %v", err)
 		}
-		if got, err := consumer.BudgetUsage(ctx, addrLive, RiskHigh); err != nil || got != 1 {
+		if got, err := testConsumerBudgetUsage(ctx, consumer, addrLive, RiskHigh); err != nil || got != 1 {
 			t.Fatalf("usage for live pending with old fact timestamp = (%d, %v), want 1", got, err)
 		}
 	})

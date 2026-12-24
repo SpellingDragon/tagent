@@ -97,6 +97,12 @@ type ScopedWaker interface {
 	Wake(ctx context.Context, req WakeInput) error
 }
 
+// FlowSubscriber is implemented by a StatefulConsumer that observes the
+// composed Flow built for each agent mounting its bundle.
+type FlowSubscriber interface {
+	SubscribeFlow(agentID event.AgentID, flow *Flow)
+}
+
 // ModuleEnv is the set of base dependencies and statically scoped capability
 // handles the composition root hands every module at startup: the agent the
 // module is mounted for, its working and prompt directories, its context window
@@ -267,6 +273,11 @@ func (r *Registry) BuildAll(ctx context.Context, env ModuleEnv, mounts []MountSp
 	flow, err := NewFlow(bundles...)
 	if err != nil {
 		return nil, errors.Join(err, closeBundles(ctx, bundles))
+	}
+	for _, consumer := range flow.Consumers {
+		if sub, ok := consumer.(FlowSubscriber); ok {
+			sub.SubscribeFlow(env.AgentID, flow)
+		}
 	}
 	return flow, nil
 }

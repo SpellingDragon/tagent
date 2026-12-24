@@ -203,7 +203,7 @@ func TestStoreIndexSingleScanLockFreeEmbedBoundedCache(t *testing.T) {
 	var idx *StoreIndex
 	emb := newTestEmbedder()
 	emb.index = &idx
-	idx = NewStoreIndex(reader, emb, nil, WithCandidateWindow(DefaultCandidateWindow), WithVectorCacheCap(64))
+	idx = newConfiguredStoreIndex(reader, emb, nil, DefaultCandidateWindow, 64)
 
 	hits, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{
 		Text:     "topic",
@@ -242,7 +242,7 @@ func TestStoreIndexSinglePassFusesSummaryAndContentWithoutLockViolation(t *testi
 	var idx *StoreIndex
 	emb := newTestEmbedder()
 	emb.index = &idx
-	idx = NewStoreIndex(reader, emb, nil, WithVectorCacheCap(4))
+	idx = newConfiguredStoreIndex(reader, emb, nil, DefaultCandidateWindow, 4)
 
 	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "alpha", Strategy: Strategy("vector_only")}); !errors.Is(err, ErrStrategyUnknown) {
 		t.Fatalf("Search(vector_only) = %v, want ErrStrategyUnknown", err)

@@ -382,7 +382,19 @@ func rankOf(refs []ledger.OriginalRef, ref ledger.OriginalRef) int {
 	return len(refs)
 }
 
-// TestHydrateAuthorizedHitsDropsUnauthorizedCorruptAndMissing verifies whitelist enforcement, deduplication, corrupt/missing filtering, and fatal errors.
+func newConfiguredStoreIndex(store FactScanReader, embedder memory.Embedder, fusion Fusion, window, cacheCap int) *StoreIndex {
+	idx := NewStoreIndex(store, embedder, fusion)
+	if window > 0 {
+		idx.candidateWindow = window
+	}
+	if cacheCap >= 0 {
+		idx.vectorCacheCap = cacheCap
+		idx.vectors = newBoundedVectorCache(cacheCap)
+	}
+	return idx
+}
+
+// TestHydrateAuthorizedHitsDropsUnauthorizedCorruptAndMissing verifies hit hydration guards and fail-closed errors.
 func TestHydrateAuthorizedHitsDropsUnauthorizedCorruptAndMissing(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
@@ -411,13 +423,18 @@ func TestHydrateAuthorizedHitsDropsUnauthorizedCorruptAndMissing(t *testing.T) {
 		},
 	}
 
+	if _, _, err := HydrateAuthorizedHits(ctx, reader, []durable.Scope{allowed}, []IndexHit{
+		{Scope: allowed, EventID: "evt-corrupt", Score: 0.90},
+	}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("corrupt hit error = %v, want fail-closed durable.ErrArchiveCorrupt", err)
+	}
+
 	hits := []IndexHit{
 		{Scope: denied, EventID: "evt-secret", Score: 0.99},
 		{Scope: durable.Scope{}, EventID: "evt-zero-scope", Score: 0.95},
 		{Scope: allowed, EventID: "", Score: 0.90},
 		{Scope: allowed, EventID: "evt-ok", Score: 0.80},
 		{Scope: allowed, EventID: "evt-ok", Score: 0.70},
-		{Scope: allowed, EventID: "evt-corrupt", Score: 0.60},
 		{Scope: allowed, EventID: "evt-missing", Score: 0.50},
 		{Scope: allowed, EventID: "evt-mismatch", Score: 0.40},
 	}
@@ -426,8 +443,8 @@ func TestHydrateAuthorizedHitsDropsUnauthorizedCorruptAndMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HydrateAuthorizedHits: %v", err)
 	}
-	if dropped != 6 {
-		t.Fatalf("dropped = %d, want 6", dropped)
+	if dropped != 5 {
+		t.Fatalf("dropped = %d, want 5", dropped)
 	}
 	if len(hydrated) != 1 {
 		t.Fatalf("hydrated len = %d, want 1", len(hydrated))
@@ -497,7 +514,7 @@ func TestStoreIndexIncrementalIndexAndAuthorizedNarrowing(t *testing.T) {
 
 	reader := newCountingFactReader(store)
 	emb := newTestEmbedder()
-	idx := NewStoreIndex(reader, emb, nil, WithCandidateWindow(3), WithVectorCacheCap(8))
+	idx := newConfiguredStoreIndex(reader, emb, nil, 3, 8)
 	defer func() { _ = idx.Close() }()
 
 	if err := idx.Index(ctx, allowed, records[5]); err != nil {
@@ -692,7 +709,7 @@ func TestStoreIndexCapacityConfigAndFailureIsolation(t *testing.T) {
 	mustAppend(t, store, scope, records...)
 	reader := newCountingFactReader(store)
 	emb := newTestEmbedder()
-	idx := NewStoreIndex(reader, emb, nil, WithVectorCacheCap(2))
+	idx := newConfiguredStoreIndex(reader, emb, nil, 0, 2)
 	query := Query{Text: "topic", Strategy: StrategyHybrid, Limit: 10}
 	first, _, err := idx.Search(ctx, []durable.Scope{scope}, query)
 	if err != nil {
@@ -715,7 +732,7 @@ func TestStoreIndexCapacityConfigAndFailureIsolation(t *testing.T) {
 	}
 
 	disabledEmb := newTestEmbedder()
-	disabled := NewStoreIndex(reader, disabledEmb, nil, WithVectorCacheCap(0))
+	disabled := newConfiguredStoreIndex(reader, disabledEmb, nil, 0, 0)
 	if _, _, err := disabled.Search(ctx, []durable.Scope{scope}, query); err != nil {
 		t.Fatalf("zero-cap Search: %v", err)
 	}
@@ -834,7 +851,7 @@ func TestStoreIndexAsyncIndexNonBlockingQueueBoundAndClose(t *testing.T) {
 	mustAppend(t, store, scope, warmRec)
 
 	emb := newSlowCancelEmbedder(300 * time.Millisecond)
-	idx := NewStoreIndex(store, emb, nil, WithVectorCacheCap(8))
+	idx := newConfiguredStoreIndex(store, emb, nil, 0, 8)
 
 	start := time.Now()
 	if err := idx.Index(ctx, scope, warmRec); err != nil {
@@ -943,7 +960,7 @@ func TestStoreIndexMultiSessionAntiThrashVectorCache(t *testing.T) {
 	mustAppend(t, store, scopeC, quietC...)
 
 	emb := newTestEmbedder()
-	idx := NewStoreIndex(store, emb, nil, WithVectorCacheCap(cacheCap))
+	idx := newConfiguredStoreIndex(store, emb, nil, 0, cacheCap)
 	defer func() { _ = idx.Close() }()
 
 	if _, _, err := idx.Search(ctx, []durable.Scope{scopeB}, Query{Text: "quiet", Strategy: StrategyHybrid, Limit: 10}); err != nil {

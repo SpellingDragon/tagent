@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -38,13 +39,25 @@ const runEventCacheLimit = 4096
 // runHistoryCacheLimit bounds the per-session incremental replay cache.
 const runHistoryCacheLimit = 256
 
+type cachedHistoryItem struct {
+	key       event.EventID
+	isDriving bool
+	isOutput  bool
+	msg       model.Message
+}
+
 // sessionHistoryCache holds incrementally replayed closed conversational messages for one session.
 type sessionHistoryCache struct {
-	recordCount int
-	lastSeq     int64
-	proj        *replay.ReplayProjection
-	closed      []model.Message
-	pending     []model.Message
+	recordCount   int
+	lastSeq       int64
+	proj          *replay.ReplayProjection
+	items         []cachedHistoryItem
+	priorDriving  []event.EventID
+	consumedKeys  map[event.EventID]bool
+	lastOutputIdx int
+	builtAtOutput int
+	builtConsumed int
+	closed        []model.Message
 }
 
 // moduleEnv builds the default agent ModuleEnv without mount-specific wake grants.
@@ -716,6 +729,107 @@ func eventOfRecord(rec durable.FactRecord) (event.Event, bool) {
 	return evt, true
 }
 
+type chainScanAnchor struct {
+	eventCount int
+	rawOffset  int
+	anchor     event.EventID
+}
+
+func (r *Run) rememberChainAnchorLocked(addr event.Address, next chainScanAnchor) {
+	if r.chainAnchors == nil {
+		r.chainAnchors = map[event.Address]chainScanAnchor{}
+	}
+	if _, existed := r.chainAnchors[addr]; !existed {
+		r.chainOrder = append(r.chainOrder, addr)
+	}
+	r.chainAnchors[addr] = next
+	for len(r.chainAnchors) > runHistoryCacheLimit && len(r.chainOrder) > 0 {
+		delete(r.chainAnchors, r.chainOrder[0])
+		r.chainOrder = r.chainOrder[1:]
+	}
+}
+
+func sortFactRecords(records []durable.FactRecord) {
+	sort.SliceStable(records, func(i, j int) bool {
+		if records[i].Header.Seq != records[j].Header.Seq {
+			return records[i].Header.Seq < records[j].Header.Seq
+		}
+		return records[i].Header.ID < records[j].Header.ID
+	})
+}
+
+// SessionFactsSince incrementally scans facts of addr past (offset, anchor)
+// when anchor matches the committed event at offset-1, falling back to a full
+// scan with reset=true only on initial load or chain rewrite.
+func (r *Run) SessionFactsSince(addr event.Address, offset int, anchor event.EventID) ([]event.Event, bool) {
+	if r == nil || r.store == nil {
+		return nil, offset > 0
+	}
+	if !addr.IsComplete() {
+		return r.sessionEvents(addr), true
+	}
+	scope := durable.Session(addr)
+	if offset > 0 && anchor != "" {
+		rawStart := offset - 1
+		r.historyMu.Lock()
+		if saved, ok := r.chainAnchors[addr]; ok && saved.eventCount == offset && saved.anchor == anchor && saved.rawOffset > 0 {
+			rawStart = saved.rawOffset - 1
+		}
+		r.historyMu.Unlock()
+
+		if records, err := r.store.Scan(context.Background(), durable.ScanQuery{Scope: scope, Offset: rawStart}); err == nil && len(records) > 0 {
+			sortFactRecords(records)
+			if firstEvt, ok := eventOfRecord(records[0]); ok && firstEvt.Key == anchor {
+				delta := make([]event.Event, 0, len(records)-1)
+				lastKey := anchor
+				for _, rec := range records[1:] {
+					if evt, ok := eventOfRecord(rec); ok {
+						delta = append(delta, evt)
+						if evt.Key != "" {
+							lastKey = evt.Key
+						} else {
+							lastKey = ""
+						}
+					}
+				}
+				r.historyMu.Lock()
+				r.rememberChainAnchorLocked(addr, chainScanAnchor{
+					eventCount: offset + len(delta),
+					rawOffset:  rawStart + len(records),
+					anchor:     lastKey,
+				})
+				r.historyMu.Unlock()
+				return delta, false
+			}
+		}
+	}
+
+	records, err := r.store.Scan(context.Background(), durable.ScanQuery{Scope: scope})
+	if err != nil {
+		return nil, offset > 0
+	}
+	sortFactRecords(records)
+	all := make([]event.Event, 0, len(records))
+	for _, rec := range records {
+		if evt, ok := eventOfRecord(rec); ok {
+			all = append(all, evt)
+		}
+	}
+	if len(all) > 0 {
+		r.historyMu.Lock()
+		r.rememberChainAnchorLocked(addr, chainScanAnchor{
+			eventCount: len(all),
+			rawOffset:  len(records),
+			anchor:     all[len(all)-1].Key,
+		})
+		r.historyMu.Unlock()
+	}
+	if offset > 0 && anchor != "" && len(all) >= offset && all[offset-1].Key == anchor {
+		return append([]event.Event(nil), all[offset:]...), false
+	}
+	return all, true
+}
+
 // sessionEvents reads every committed event of one address scope in commit order.
 func (r *Run) sessionEvents(addr event.Address) []event.Event {
 	if r == nil || r.store == nil {
@@ -731,12 +845,7 @@ func (r *Run) sessionEvents(addr event.Address) []event.Event {
 		if err != nil {
 			continue
 		}
-		sort.SliceStable(records, func(i, j int) bool {
-			if records[i].Header.Seq != records[j].Header.Seq {
-				return records[i].Header.Seq < records[j].Header.Seq
-			}
-			return records[i].Header.ID < records[j].Header.ID
-		})
+		sortFactRecords(records)
 		for _, rec := range records {
 			if evt, ok := eventOfRecord(rec); ok {
 				out = append(out, evt)
@@ -802,31 +911,117 @@ func isInternalFactType(typ string) bool {
 	return false
 }
 
+func isDrivingHistoryEvent(evt event.Event) bool {
+	if evt.Type == event.TypeExternalInput {
+		switch evt.Meta["delegated_part"] {
+		case "instruction", "material":
+			return false
+		}
+		return true
+	}
+	return evt.Type == event.TypeFeedback && evt.Meta[event.MetaKeyTriggerSource] == "task"
+}
+
+func parseConsumedInputIDs(meta map[string]string) ([]event.EventID, bool) {
+	raw, ok := meta[event.MetaKeyInputEvents]
+	if !ok {
+		return nil, false
+	}
+	var ids []event.EventID
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil, false
+	}
+	out := make([]event.EventID, 0, len(ids))
+	seen := make(map[event.EventID]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func rebuildClosedHistory(entry *sessionHistoryCache) {
+	if entry.lastOutputIdx < 0 {
+		entry.closed = nil
+		entry.builtAtOutput = -1
+		entry.builtConsumed = len(entry.consumedKeys)
+		return
+	}
+	if entry.builtAtOutput == entry.lastOutputIdx && entry.builtConsumed == len(entry.consumedKeys) {
+		return
+	}
+	closed := make([]model.Message, 0, entry.lastOutputIdx+1)
+	for _, item := range entry.items[:entry.lastOutputIdx+1] {
+		if item.isDriving && item.key != "" && !entry.consumedKeys[item.key] {
+			continue
+		}
+		if item.isOutput && strings.TrimSpace(item.msg.Content) == "" && len(item.msg.ToolCalls) == 0 {
+			continue
+		}
+		closed = append(closed, item.msg)
+	}
+	entry.closed = closed
+	entry.builtAtOutput = entry.lastOutputIdx
+	entry.builtConsumed = len(entry.consumedKeys)
+}
+
 // appendHistoryRecord folds one ordered fact record into the incremental session history cache.
 func appendHistoryRecord(entry *sessionHistoryCache, rec durable.FactRecord) {
 	isOutput := rec.Header.Type == event.TypeAgentOutput
-	if !isInternalFactType(rec.Header.Type) && rec.Header.Meta["delegated_part"] != "instruction" {
-		if evt, ok := eventOfRecord(rec); ok && !isInternalFactType(evt.Type) && evt.Meta["delegated_part"] != "instruction" {
-			msg := evt.Message
-			if msg.Role == "" {
-				switch evt.Type {
-				case event.TypeThinkingPlan, event.TypeAgentOutput:
-					msg.Role = model.RoleAssistant
-				case event.TypeActionCommand, event.TypeTaskSettled:
-					msg.Role = model.RoleTool
-				default:
-					msg.Role = model.RoleUser
-				}
-			}
-			projEntry := replay.ProjectionEntry{Key: evt.Key, Type: evt.Type, Summary: rec.Header.Summary, Content: msg.Content, Time: evt.Timestamp}
-			if entry.proj.Append(context.Background(), projEntry) && msg.Role != model.RoleSystem {
-				entry.pending = append(entry.pending, msg)
+	var decodedEvt event.Event
+	var decodedOK bool
+	if isOutput || (!isInternalFactType(rec.Header.Type) && rec.Header.Meta["delegated_part"] != "instruction") {
+		decodedEvt, decodedOK = eventOfRecord(rec)
+	}
+	if decodedOK && isDrivingHistoryEvent(decodedEvt) && decodedEvt.Key != "" {
+		entry.priorDriving = append(entry.priorDriving, decodedEvt.Key)
+	}
+	if decodedOK && !isInternalFactType(rec.Header.Type) && rec.Header.Meta["delegated_part"] != "instruction" &&
+		!isInternalFactType(decodedEvt.Type) && decodedEvt.Meta["delegated_part"] != "instruction" &&
+		!(rec.Header.Type == event.TypeGovernance && rec.Header.Meta["subtype"] == "audit") &&
+		!(decodedEvt.Type == event.TypeGovernance && decodedEvt.Meta["subtype"] == "audit") {
+		msg := decodedEvt.Message
+		if msg.Role == "" {
+			switch decodedEvt.Type {
+			case event.TypeThinkingPlan, event.TypeAgentOutput:
+				msg.Role = model.RoleAssistant
+			case event.TypeActionCommand, event.TypeTaskSettled:
+				msg.Role = model.RoleTool
+			default:
+				msg.Role = model.RoleUser
 			}
 		}
+		projEntry := replay.ProjectionEntry{Key: decodedEvt.Key, Type: decodedEvt.Type, Summary: rec.Header.Summary, Content: msg.Content, Time: decodedEvt.Timestamp}
+		if entry.proj.Append(context.Background(), projEntry) && msg.Role != model.RoleSystem {
+			entry.items = append(entry.items, cachedHistoryItem{
+				key:       decodedEvt.Key,
+				isDriving: isDrivingHistoryEvent(decodedEvt),
+				isOutput:  decodedEvt.Type == event.TypeAgentOutput,
+				msg:       msg,
+			})
+		}
 	}
-	if isOutput && len(entry.pending) > 0 {
-		entry.closed = append(entry.closed, entry.pending...)
-		entry.pending = nil
+	if isOutput {
+		meta := rec.Header.Meta
+		if decodedOK && len(decodedEvt.Meta) > 0 {
+			meta = decodedEvt.Meta
+		}
+		if ids, ok := parseConsumedInputIDs(meta); ok {
+			for _, id := range ids {
+				entry.consumedKeys[id] = true
+			}
+		} else {
+			for _, id := range entry.priorDriving {
+				entry.consumedKeys[id] = true
+			}
+		}
+		entry.lastOutputIdx = len(entry.items) - 1
 	}
 	if rec.Header.Seq > entry.lastSeq {
 		entry.lastSeq = rec.Header.Seq
@@ -871,7 +1066,12 @@ func (r *Run) replayClosedHistory(ctx context.Context, addr event.Address) ([]mo
 			continue
 		}
 		if entry == nil || reset {
-			entry = &sessionHistoryCache{proj: replay.NewReplayProjection()}
+			entry = &sessionHistoryCache{
+				proj:          replay.NewReplayProjection(),
+				consumedKeys:  map[event.EventID]bool{},
+				lastOutputIdx: -1,
+				builtAtOutput: -1,
+			}
 			if _, existed := r.historyCache[addr]; !existed {
 				r.historyOrder = append(r.historyOrder, addr)
 			}
@@ -884,6 +1084,7 @@ func (r *Run) replayClosedHistory(ctx context.Context, addr event.Address) ([]mo
 		for _, rec := range records {
 			appendHistoryRecord(entry, rec)
 		}
+		rebuildClosedHistory(entry)
 		out := slices.Clone(entry.closed)
 		r.historyMu.Unlock()
 		return out, nil

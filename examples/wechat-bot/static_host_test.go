@@ -117,7 +117,7 @@ func TestWechatStaticHostBootsAndDelivers(t *testing.T) {
 	if len(host.Run().SessionFacts(addr)) == 0 {
 		t.Fatalf("static host committed no facts for %+v", addr)
 	}
-	req, err := gateway.Manager().Request(ctx, "static-req", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held")
+	req, err := gateway.Manager().RequestIn(ctx, addr, "static-req", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held")
 	if err != nil {
 		t.Fatalf("approval request through the bound book failed: %v", err)
 	}
@@ -803,7 +803,7 @@ func TestWeChatApprovalShorthandAndVerbs(t *testing.T) {
 		t.Fatalf("shorthand with 0 pending = (%v, %v), want ErrApprovalNotFound", handled, err)
 	}
 
-	req1, err := manager.Request(ctx, "hold-solo-1", "exec", []byte(`{"cmd":"pwd"}`), "high", "r1", "solo")
+	req1, err := manager.RequestIn(ctx, event.Address{}, "hold-solo-1", "exec", []byte(`{"cmd":"pwd"}`), "high", "r1", "solo")
 	if err != nil {
 		t.Fatalf("register solo req1: %v", err)
 	}
@@ -814,7 +814,7 @@ func TestWeChatApprovalShorthandAndVerbs(t *testing.T) {
 		t.Fatalf("req1 status = %+v, want approved", got)
 	}
 
-	req2, err := manager.Request(ctx, "hold-solo-2", "exec", []byte(`{"cmd":"whoami"}`), "high", "r2", "solo-deny")
+	req2, err := manager.RequestIn(ctx, event.Address{}, "hold-solo-2", "exec", []byte(`{"cmd":"whoami"}`), "high", "r2", "solo-deny")
 	if err != nil {
 		t.Fatalf("register solo req2: %v", err)
 	}
@@ -825,10 +825,10 @@ func TestWeChatApprovalShorthandAndVerbs(t *testing.T) {
 		t.Fatalf("req2 status = %+v, want denied", got)
 	}
 
-	if _, err := manager.Request(ctx, "hold-pair-1", "exec", []byte(`{"cmd":"ls /"}`), "high", "r3", "pair-1"); err != nil {
+	if _, err := manager.RequestIn(ctx, event.Address{}, "hold-pair-1", "exec", []byte(`{"cmd":"ls /"}`), "high", "r3", "pair-1"); err != nil {
 		t.Fatalf("register pair-1: %v", err)
 	}
-	if _, err := manager.Request(ctx, "hold-pair-2", "exec", []byte(`{"cmd":"ls /tmp"}`), "high", "r3", "pair-2"); err != nil {
+	if _, err := manager.RequestIn(ctx, event.Address{}, "hold-pair-2", "exec", []byte(`{"cmd":"ls /tmp"}`), "high", "r3", "pair-2"); err != nil {
 		t.Fatalf("register pair-2: %v", err)
 	}
 	if handled, _, err := gateway.Resolve("boss", "approve"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
@@ -894,7 +894,7 @@ func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
 	gateway.SetSender(sender)
 
 	longChinese := fmt.Sprintf(`{"note":"%s"}`, strings.Repeat("中文参数摘要边界保护", 60))
-	req, err := manager.Request(ctx, "appr-utf8-001", "exec", []byte(longChinese), "high", "rule-cn", "高危中文指令审批")
+	req, err := manager.RequestIn(ctx, event.Address{}, "appr-utf8-001", "exec", []byte(longChinese), "high", "rule-cn", "高危中文指令审批")
 	if err != nil {
 		t.Fatalf("register utf8 req: %v", err)
 	}
@@ -943,7 +943,7 @@ func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
 		t.Fatalf("settled request %s retained gateway state (delivered=%v inflight=%v)", req.ID, hasDelivered, hasInflight)
 	}
 
-	reqLive, err := manager.Request(ctx, "appr-wake-002", "exec", []byte(`{"cmd":"date"}`), "high", "r-wake", "wake")
+	reqLive, err := manager.RequestIn(ctx, event.Address{}, "appr-wake-002", "exec", []byte(`{"cmd":"date"}`), "high", "r-wake", "wake")
 	if err != nil {
 		t.Fatalf("register wake req: %v", err)
 	}

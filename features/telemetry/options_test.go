@@ -11,7 +11,7 @@ import (
 func TestModuleOptionsAttachTracerAndMeterHandles(t *testing.T) {
 	tracer := &invariantTracer{}
 	meter := &invariantMeter{}
-	module := NewModule(WithTracer(tracer), WithMeter(meter))
+	module := &Module{tracer: tracer, meter: meter}
 	bundle, err := module.Build(context.Background(), plugin.ModuleEnv{}, map[string]any{"otel_enabled": true})
 	if err != nil {
 		t.Fatalf("build telemetry module: %v", err)

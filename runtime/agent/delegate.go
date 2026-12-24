@@ -268,9 +268,6 @@ func (l *LedgerTasks) Admit(ctx context.Context, spec task.Spec) (task.Admission
 			}, nil
 		}
 	}
-	if err := l.registry.CheckConcurrencyLimit(spec.Source); err != nil {
-		return task.AdmissionReceipt{}, err
-	}
 	taskID := spec.TaskID
 	if taskID == "" {
 		l.mu.Lock()

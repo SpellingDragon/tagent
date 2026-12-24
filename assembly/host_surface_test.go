@@ -253,7 +253,8 @@ func TestHostDeliveryApprovalSurfacesDriveConsumer(t *testing.T) {
 		t.Fatalf("NewFlow(approve): %v", err)
 	}
 	sender := &surfaceSender{}
-	consumer := delivery.NewConsumer(ledger.NewMemoryFactStore(), sender, delivery.WithFlow(approveFlow))
+	consumer := delivery.NewConsumer(ledger.NewMemoryFactStore(), sender)
+	consumer.SubscribeFlow(addr.AgentID, approveFlow)
 	if outcome, cause := delivery.ExecuteObligation(ctx, consumer, "obl-approve", plugin.DeliveryPayload{Target: addr, Content: "approved-body"}); outcome != delivery.OutcomeHeld {
 		t.Fatalf("hold outcome = (%d, %q), want held", outcome, cause)
 	}
@@ -267,8 +268,8 @@ func TestHostDeliveryApprovalSurfacesDriveConsumer(t *testing.T) {
 	if got := sender.snapshot(); len(got) != 1 || got[0] != "approved-body" {
 		t.Fatalf("sent contents = %v, want approved-body", got)
 	}
-	if state, ok := consumer.StateOf("obl-approve"); !ok || state != delivery.StateSent {
-		t.Fatalf("state = (%q, %v), want sent", state, ok)
+	if held := host.HeldDeliveries(); len(held) != 0 {
+		t.Fatalf("HeldDeliveries after approve = %+v, want empty", held)
 	}
 
 	holdFlow, err := plugin.NewFlow(plugin.Bundle{
@@ -283,7 +284,8 @@ func TestHostDeliveryApprovalSurfacesDriveConsumer(t *testing.T) {
 		t.Fatalf("NewFlow(refuse): %v", err)
 	}
 	refuseSender := &surfaceSender{}
-	refuseConsumer := delivery.NewConsumer(ledger.NewMemoryFactStore(), refuseSender, delivery.WithFlow(holdFlow))
+	refuseConsumer := delivery.NewConsumer(ledger.NewMemoryFactStore(), refuseSender)
+	refuseConsumer.SubscribeFlow(addr.AgentID, holdFlow)
 	if outcome, cause := delivery.ExecuteObligation(ctx, refuseConsumer, "obl-refuse", plugin.DeliveryPayload{Target: addr, Content: "refused-body"}); outcome != delivery.OutcomeHeld {
 		t.Fatalf("refuse hold outcome = (%d, %q), want held", outcome, cause)
 	}
@@ -291,8 +293,8 @@ func TestHostDeliveryApprovalSurfacesDriveConsumer(t *testing.T) {
 	if err := refuseHost.RefuseDelivery(ctx, "obl-refuse"); err != nil {
 		t.Fatalf("RefuseDelivery = %v", err)
 	}
-	if state, ok := refuseConsumer.StateOf("obl-refuse"); !ok || state != delivery.StateRefused {
-		t.Fatalf("refused state = (%q, %v), want refused", state, ok)
+	if held := refuseHost.HeldDeliveries(); len(held) != 0 {
+		t.Fatalf("HeldDeliveries after refuse = %+v, want empty", held)
 	}
 	if got := refuseSender.snapshot(); len(got) != 0 {
 		t.Fatalf("refused obligation sent %v, want none", got)

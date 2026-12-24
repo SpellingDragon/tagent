@@ -13,14 +13,6 @@ type FactSink interface {
 	Observe(ctx context.Context, fact plugin.FactObservation) error
 }
 
-// FactSinkFunc adapts one function into a FactSink.
-type FactSinkFunc func(ctx context.Context, fact plugin.FactObservation) error
-
-// Observe runs the adapted sink function.
-func (f FactSinkFunc) Observe(ctx context.Context, fact plugin.FactObservation) error {
-	return f(ctx, fact)
-}
-
 // ErrCommitObserverUnwired reports an observation attempted with no sink wired.
 var ErrCommitObserverUnwired = errors.New("telemetry: the commit observer is not wired")
 

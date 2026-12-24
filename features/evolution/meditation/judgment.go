@@ -26,13 +26,6 @@ func hostFacingStamp(stamp string) bool {
 	return hostFacing
 }
 
-// hostVisibleStamp reports whether one trigger-source stamp names traffic the
-// host may see delivered: every host-facing interaction beside the reflection
-// turn's own stamp.
-func hostVisibleStamp(stamp string) bool {
-	return stamp == LineageReflection || hostFacingStamp(stamp)
-}
-
 // NoveltyPolicy is the meditation domain's freshness policy: one observed fact
 // in, whether it is new material for the reflection out. The criteria live in
 // this domain, so a stamp the policy does not name is never new material.
@@ -44,24 +37,6 @@ type NoveltyPolicy struct{}
 // outside the gate.
 func (NoveltyPolicy) Novel(fact event.Event) bool {
 	return !SelfManagedLineage(fact.Meta[event.MetaKeyTriggerSource])
-}
-
-// DeliveryPolicy is the meditation domain's delivery policy: one fired
-// reflection's own input in, whether its output may leave through the delivery
-// port out. A stamp the policy does not name is withheld.
-type DeliveryPolicy struct{}
-
-// Deliverable reports whether the output behind one fired reflection input may
-// leave through the delivery port.
-func (DeliveryPolicy) Deliverable(input event.Event) bool {
-	return hostVisibleStamp(input.Meta[event.MetaKeyTriggerSource])
-}
-
-// DeliverableLineage reports whether a trigger-source stamp names traffic the
-// host may see delivered, from the vocabulary the delivery policy reads. The
-// stamp stays on the fact as recording metadata.
-func DeliverableLineage(stamp string) bool {
-	return hostVisibleStamp(stamp)
 }
 
 // SelfManagedLineage reports whether a trigger-source stamp names traffic the

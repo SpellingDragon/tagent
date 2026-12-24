@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -40,19 +41,6 @@ const (
 // ErrInvalidParams reports module parameters outside the declared fields.
 var ErrInvalidParams = errors.New("compress: invalid module params")
 
-// Option configures one compress module at construction.
-type Option func(*Module)
-
-// WithWindow sets the default fold window of the compress module.
-func WithWindow(window FoldWindow) Option {
-	return func(m *Module) {
-		if m != nil {
-			m.defaultWindow = window
-			m.hasDefaultWindow = true
-		}
-	}
-}
-
 type moduleParams struct {
 	threshold       float64
 	hasThreshold    bool
@@ -63,22 +51,13 @@ type moduleParams struct {
 // Module is the standard plugin module registered under the compress name. It
 // validates fold-window mount parameters and answers a bundle carrying the
 // deterministic age-folding request hook.
-type Module struct {
-	defaultWindow    FoldWindow
-	hasDefaultWindow bool
-}
+type Module struct{}
 
 var _ plugin.Module = (*Module)(nil)
 
-// NewModule constructs the compress module with optional default configuration.
-func NewModule(opts ...Option) *Module {
-	m := &Module{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(m)
-		}
-	}
-	return m
+// NewModule constructs the compress module.
+func NewModule() *Module {
+	return &Module{}
 }
 
 // Name answers the plugin registry name of the compress module.
@@ -99,13 +78,10 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	if err != nil {
 		return plugin.Bundle{}, err
 	}
-	window := m.defaultWindow
-	windowed := m.hasDefaultWindow || parsed.hasThreshold || parsed.hasKeep || env.ContextWindow > 0
-	if windowed {
+	var window FoldWindow
+	if parsed.hasThreshold || parsed.hasKeep || env.ContextWindow > 0 {
 		if env.ContextWindow > 0 {
 			window.ContextWindow = env.ContextWindow
-		} else if !m.hasDefaultWindow {
-			window.ContextWindow = 0
 		}
 		if parsed.hasThreshold {
 			window.CompressThreshold = parsed.threshold
@@ -127,9 +103,141 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	}, nil
 }
 
+const maxCachedCompressSessions = 64
+
+type cachedConvItem struct {
+	isOutput bool
+	valid    bool
+	key      event.EventID
+	entry    replay.ProjectionEntry
+	msg      trpcmodel.Message
+}
+
+type sessionFoldCache struct {
+	scannedCount int
+	lastSeq      int64
+	lastID       event.EventID
+	items        []cachedConvItem
+}
+
+type foldCacheBook struct {
+	mu       sync.Mutex
+	sessions map[event.Address]*sessionFoldCache
+	order    []event.Address
+}
+
+func decodeConvItem(rec plugin.CommittedFact) cachedConvItem {
+	item := cachedConvItem{isOutput: rec.Type == event.TypeAgentOutput}
+	if isNonConversationalFactType(rec.Type) || rec.Meta["delegated_part"] == "instruction" ||
+		(rec.Type == event.TypeGovernance && rec.Meta["subtype"] == "audit") {
+		return item
+	}
+	body, decodeErr := memory.DecodeEventBody(rec.Body)
+	if decodeErr != nil || isNonConversationalFactType(body.Type) || body.Meta["delegated_part"] == "instruction" ||
+		(body.Type == event.TypeGovernance && body.Meta["subtype"] == "audit") {
+		return item
+	}
+	key := body.Key
+	if key == "" {
+		key = rec.ID
+	}
+	msg := normalizedMessage(body)
+	item.valid = true
+	item.key = key
+	item.msg = msg
+	item.entry = projectionEntryOf(key, rec, body, msg)
+	return item
+}
+
+func (b *foldCacheBook) loadItems(ctx context.Context, facts plugin.ScopedFactReader, addr event.Address) ([]cachedConvItem, error) {
+	for {
+		b.mu.Lock()
+		var (
+			scannedCount int
+			lastSeq      int64
+			lastID       event.EventID
+		)
+		if cached := b.sessions[addr]; cached != nil {
+			scannedCount = cached.scannedCount
+			lastSeq = cached.lastSeq
+			lastID = cached.lastID
+		}
+		b.mu.Unlock()
+
+		offset := 0
+		if scannedCount > 0 {
+			offset = scannedCount - 1
+		}
+		records, err := facts.Scan(ctx, addr, plugin.FactFilter{Offset: offset})
+		if err != nil {
+			return nil, err
+		}
+		ordered := append([]plugin.CommittedFact(nil), records...)
+		sort.SliceStable(ordered, func(i, j int) bool {
+			return ordered[i].Seq < ordered[j].Seq
+		})
+
+		reset := false
+		delta := ordered
+		if scannedCount > 0 {
+			if len(ordered) == 0 || ordered[0].ID != lastID || ordered[0].Seq != lastSeq {
+				full, fullErr := facts.Scan(ctx, addr, plugin.FactFilter{})
+				if fullErr != nil {
+					return nil, fullErr
+				}
+				ordered = append([]plugin.CommittedFact(nil), full...)
+				sort.SliceStable(ordered, func(i, j int) bool {
+					return ordered[i].Seq < ordered[j].Seq
+				})
+				delta = ordered
+				reset = true
+			} else {
+				delta = ordered[1:]
+			}
+		}
+
+		decoded := make([]cachedConvItem, len(delta))
+		for i, rec := range delta {
+			decoded[i] = decodeConvItem(rec)
+		}
+
+		b.mu.Lock()
+		if b.sessions == nil {
+			b.sessions = map[event.Address]*sessionFoldCache{}
+		}
+		entry := b.sessions[addr]
+		if !reset && ((entry == nil && scannedCount != 0) || (entry != nil && (entry.scannedCount != scannedCount || entry.lastID != lastID || entry.lastSeq != lastSeq))) {
+			b.mu.Unlock()
+			continue
+		}
+		if entry == nil || reset {
+			entry = &sessionFoldCache{}
+			if _, exists := b.sessions[addr]; !exists {
+				b.order = append(b.order, addr)
+			}
+			b.sessions[addr] = entry
+			for len(b.sessions) > maxCachedCompressSessions && len(b.order) > 0 {
+				delete(b.sessions, b.order[0])
+				b.order = b.order[1:]
+			}
+		}
+		if len(delta) > 0 {
+			entry.items = append(entry.items, decoded...)
+			last := delta[len(delta)-1]
+			entry.scannedCount += len(delta)
+			entry.lastSeq = last.Seq
+			entry.lastID = last.ID
+		}
+		snapshot := append([]cachedConvItem(nil), entry.items...)
+		b.mu.Unlock()
+		return snapshot, nil
+	}
+}
+
 // ageFoldHook returns a deterministic request hook that folds older task turns
 // once the rendered request byte volume exceeds window.VolumeThresholdBytes.
 func ageFoldHook(facts plugin.ScopedFactReader, window FoldWindow) plugin.RequestHook {
+	cache := &foldCacheBook{}
 	return func(ctx context.Context, payload plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
 		if err := ctx.Err(); err != nil {
 			return payload, plugin.Verdict{}, err
@@ -142,7 +250,7 @@ func ageFoldHook(facts plugin.ScopedFactReader, window FoldWindow) plugin.Reques
 			return payload, plugin.Allow(), nil
 		}
 		if facts != nil && payload.Address.IsComplete() {
-			folded, handled, err := foldFromFacts(ctx, facts, payload, window, threshold)
+			folded, handled, err := foldFromFacts(ctx, cache, facts, payload, window, threshold)
 			if err != nil {
 				return payload, plugin.Verdict{}, err
 			}
@@ -154,23 +262,20 @@ func ageFoldHook(facts plugin.ScopedFactReader, window FoldWindow) plugin.Reques
 	}
 }
 
-// foldFromFacts replays closed conversational turns from the scoped fact reader
-// through replay.ReplayProjection.FoldByAge and reattaches the in-flight tail.
-func foldFromFacts(ctx context.Context, facts plugin.ScopedFactReader, payload plugin.RequestPayload, window FoldWindow, threshold int) (plugin.RequestPayload, bool, error) {
-	records, err := facts.Scan(ctx, payload.Address, plugin.FactFilter{})
+// foldFromFacts incrementally replays closed conversational turns from the
+// scoped fact reader through replay.ReplayProjection.FoldByAge and reattaches
+// the in-flight tail.
+func foldFromFacts(ctx context.Context, cache *foldCacheBook, facts plugin.ScopedFactReader, payload plugin.RequestPayload, window FoldWindow, threshold int) (plugin.RequestPayload, bool, error) {
+	items, err := cache.loadItems(ctx, facts, payload.Address)
 	if err != nil {
 		return payload, false, err
 	}
-	if len(records) == 0 {
+	if len(items) == 0 {
 		return payload, false, nil
 	}
-	ordered := append([]plugin.CommittedFact(nil), records...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		return ordered[i].Seq < ordered[j].Seq
-	})
 	lastOut := -1
-	for i := len(ordered) - 1; i >= 0; i-- {
-		if ordered[i].Type == event.TypeAgentOutput {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].isOutput {
 			lastOut = i
 			break
 		}
@@ -181,29 +286,16 @@ func foldFromFacts(ctx context.Context, facts plugin.ScopedFactReader, payload p
 	proj := replay.NewReplayProjection()
 	msgByKey := make(map[event.EventID]trpcmodel.Message, lastOut+1)
 	closedMsgs := make([]trpcmodel.Message, 0, lastOut+1)
-	for _, rec := range ordered[:lastOut+1] {
-		if isNonConversationalFactType(rec.Type) || rec.Meta["delegated_part"] == "instruction" {
+	for _, item := range items[:lastOut+1] {
+		if !item.valid {
 			continue
 		}
-		body, decodeErr := memory.DecodeEventBody(rec.Body)
-		if decodeErr != nil {
-			continue
-		}
-		if isNonConversationalFactType(body.Type) || body.Meta["delegated_part"] == "instruction" {
-			continue
-		}
-		key := body.Key
-		if key == "" {
-			key = rec.ID
-		}
-		msg := normalizedMessage(body)
-		entry := projectionEntryOf(key, rec, body, msg)
-		if proj.Append(ctx, entry) {
-			if key != "" {
-				msgByKey[key] = msg
+		if proj.Append(ctx, item.entry) {
+			if item.key != "" {
+				msgByKey[item.key] = item.msg
 			}
-			if msg.Role != trpcmodel.RoleSystem {
-				closedMsgs = append(closedMsgs, msg)
+			if item.msg.Role != trpcmodel.RoleSystem {
+				closedMsgs = append(closedMsgs, item.msg)
 			}
 		}
 	}

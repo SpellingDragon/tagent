@@ -101,12 +101,3 @@ func (f FileFact) Event(at time.Time) Event {
 		Owner:   Address{AgentID: f.AgentID},
 	}
 }
-
-// FactKey returns the fact's identity as a fact key.
-func (f FileFact) FactKey() string { return string(f.ID) }
-
-// FactType returns the frozen type a file fact is read as.
-func (f FileFact) FactType() string { return TypeFileFact }
-
-// The static file fact family satisfies the fact category contract.
-var _ Fact = FileFact{}

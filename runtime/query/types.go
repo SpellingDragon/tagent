@@ -9,8 +9,6 @@
 package query
 
 import (
-	"errors"
-
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
@@ -92,14 +90,6 @@ type ObjectRef struct {
 	// TaskID names a task object; it is empty for another kind.
 	TaskID event.TaskID
 }
-
-// Cursor is an opaque placeholder token retained in the Snapshot, List and
-// Detail signatures.
-type Cursor struct{}
-
-// ErrSnapshotBudgetExceeded refuses a read whose demand is larger than the
-// single-snapshot object budget can hold faithfully.
-var ErrSnapshotBudgetExceeded = errors.New("query: the request exceeds the single-snapshot budget")
 
 // Budget bounds what one snapshot read materializes: the largest number of
 // snapshot objects and the largest number of estimated bytes of snapshot

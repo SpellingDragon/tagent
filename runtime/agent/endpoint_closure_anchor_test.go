@@ -636,40 +636,40 @@ func TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded(t *testing.T) {
 			Tools: mainTools,
 			Flow:  flow,
 			PromptSource: state.PromptSource{
+				Root:    root,
 				Files:   []config.FileRef{{Path: "prompts/main.md", Kind: config.FileKindPrompt}},
 				Version: "main-v1",
 			},
-			FileSource: state.NewFileSource(root, nil),
 		},
 		"w3-worker": {
 			Model: workerModel,
 			Tools: workerTools,
 			Flow:  flow,
 			PromptSource: state.PromptSource{
+				Root:    root,
 				Files:   []config.FileRef{{Path: "prompts/worker.md", Kind: config.FileKindPrompt}},
 				Version: "worker-v1",
 			},
-			FileSource: state.NewFileSource(root, nil),
-			Set:        workerSet,
+			Set: workerSet,
 		},
 		"w3-slow": {
 			Model: slowModel,
 			Flow:  flow,
 			PromptSource: state.PromptSource{
+				Root:    root,
 				Files:   []config.FileRef{{Path: "prompts/slow.md", Kind: config.FileKindPrompt}},
 				Version: "slow-v1",
 			},
-			FileSource: state.NewFileSource(root, nil),
 		},
 		"w3-restart": {
 			Model: restartModel,
 			Tools: restartTools,
 			Flow:  flow,
 			PromptSource: state.PromptSource{
+				Root:    root,
 				Files:   []config.FileRef{{Path: "prompts/restart.md", Kind: config.FileKindPrompt}},
 				Version: "restart-v1",
 			},
-			FileSource: state.NewFileSource(root, nil),
 		},
 	})
 	if err != nil {

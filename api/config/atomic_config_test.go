@@ -146,43 +146,8 @@ agents:
 	if err != nil {
 		t.Fatalf("ParseDeclaration(explicit) = %v", err)
 	}
-	fpShort, err := config.Fingerprint(*dShort)
-	if err != nil {
-		t.Fatalf("Fingerprint(short) = %v", err)
-	}
-	fpExplicit, err := config.Fingerprint(*dExplicit)
-	if err != nil {
-		t.Fatalf("Fingerprint(explicit) = %v", err)
-	}
-	if fpShort != fpExplicit {
-		t.Fatalf("shorthand fingerprint %q != explicit fingerprint %q", fpShort, fpExplicit)
-	}
-
-	for _, tc := range []struct {
-		name   string
-		mutate func(*config.Declaration)
-	}{
-		{name: "max_calls_per_response", mutate: func(d *config.Declaration) { d.Agents[0].MaxCallsPerResponse = 4 }},
-		{name: "skill_dirs", mutate: func(d *config.Declaration) { d.Agents[0].SkillDirs = []string{"skills"} }},
-		{name: "system_prompt", mutate: func(d *config.Declaration) { d.Agents[0].SystemPrompt.Text = "changed" }},
-		{name: "provider", mutate: func(d *config.Declaration) { d.Provider = "alt" }},
-		{name: "prompt_dir", mutate: func(d *config.Declaration) { d.PromptDir = "prompts" }},
-		{name: "request_timeout_seconds", mutate: func(d *config.Declaration) { d.RequestTimeoutSeconds = 30 }},
-		{name: "app", mutate: func(d *config.Declaration) { d.App = map[string]any{"k": "v"} }},
-		{name: "agent_provider", mutate: func(d *config.Declaration) { d.Agents[0].Provider = "alt" }},
-		{name: "final_round_prompt_file", mutate: func(d *config.Declaration) { d.Agents[0].FinalRound.PromptFile = "builtin:final_round" }},
-		{name: "tool_description", mutate: func(d *config.Declaration) { d.Agents[0].Tools[1].Description = "helper" }},
-		{name: "tool_event_params", mutate: func(d *config.Declaration) { d.Agents[0].Tools[1].EventParams = []string{"ev"} }},
-	} {
-		copyDecl := dShort.Clone()
-		tc.mutate(copyDecl)
-		fpChanged, err := config.Fingerprint(*copyDecl)
-		if err != nil {
-			t.Fatalf("Fingerprint(%s) = %v", tc.name, err)
-		}
-		if fpChanged == fpShort {
-			t.Fatalf("Fingerprint did not move for %s", tc.name)
-		}
+	if len(dShort.Agents) != len(dExplicit.Agents) || len(dShort.Agents[0].Tools) != len(dExplicit.Agents[0].Tools) {
+		t.Fatalf("shorthand tools %+v != explicit tools %+v", dShort.Agents[0].Tools, dExplicit.Agents[0].Tools)
 	}
 
 	cloned := loaded.Clone()
@@ -371,20 +336,6 @@ agents:
 	}
 	if decl.Agents[2].Exec.User != "" {
 		t.Fatalf("agents[2].exec.user = %q, want empty host account", decl.Agents[2].Exec.User)
-	}
-
-	other := decl.Clone()
-	other.Agents[0].Exec.User = "other_worker"
-	fp1, err := config.Fingerprint(*decl)
-	if err != nil {
-		t.Fatalf("Fingerprint(decl) = %v", err)
-	}
-	fp2, err := config.Fingerprint(*other)
-	if err != nil {
-		t.Fatalf("Fingerprint(other) = %v", err)
-	}
-	if fp1 == fp2 {
-		t.Fatalf("distinct exec.user values yielded identical fingerprint %q", fp1)
 	}
 
 	for _, tc := range []struct {

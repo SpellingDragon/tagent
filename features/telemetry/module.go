@@ -33,38 +33,6 @@ type DiagnosticsSnapshot struct {
 	Errors        int64
 }
 
-// Option configures the telemetry module at construction.
-type Option func(*Module)
-
-// WithSink attaches a typed observation sink to the module.
-func WithSink(sink FactSink) Option {
-	return func(m *Module) { m.sink = sink }
-}
-
-// WithLogger attaches the framework logger the log observer renders through.
-func WithLogger(logger trpclog.Logger) Option {
-	return func(m *Module) { m.logger = logger }
-}
-
-// WithTracer attaches the tracer handle the OTel trace layer records through.
-func WithTracer(tracer trace.Tracer) Option {
-	return func(m *Module) { m.tracer = tracer }
-}
-
-// WithMeter attaches the meter handle the OTel metric layer records through.
-func WithMeter(meter metric.Meter) Option {
-	return func(m *Module) { m.meter = meter }
-}
-
-// WithCloser attaches one cleanup function run when the bundle closes.
-func WithCloser(closer func(context.Context) error) Option {
-	return func(m *Module) {
-		if closer != nil {
-			m.closers = append(m.closers, closer)
-		}
-	}
-}
-
 // Module is the standard parameterized telemetry module.
 type Module struct {
 	sink    FactSink
@@ -74,15 +42,9 @@ type Module struct {
 	closers []func(context.Context) error
 }
 
-// NewModule answers one telemetry module configured by options.
-func NewModule(opts ...Option) *Module {
-	m := &Module{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(m)
-		}
-	}
-	return m
+// NewModule answers one telemetry module.
+func NewModule() *Module {
+	return &Module{}
 }
 
 // Name reports the registered module name.

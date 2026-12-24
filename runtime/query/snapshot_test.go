@@ -2,7 +2,6 @@ package query
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"sync"
 	"testing"
@@ -145,11 +144,11 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 	t.Run("snapshot revisions strictly increase from one", func(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(agent, true, false, false))
-		projection := NewBoundedProjection(src, 3, Budget{})
+		projection := NewBoundedProjection(src, Budget{})
 
 		var revisions []Revision
 		for range 3 {
-			snap, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
+			snap, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
 			if err != nil {
 				t.Fatalf("snapshot: %v", err)
 			}
@@ -168,35 +167,11 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("superseded and zero revisions are refused as absent", func(t *testing.T) {
-		src := &invariantSource{}
-		src.put(invariantAgentDetail(agent, true, false, false))
-		projection := NewBoundedProjection(src, 2, Budget{})
-		filter := invariantFilter([]event.AgentID{agent})
-
-		first, firstCursor, err := projection.Snapshot(ctx, filter)
-		if err != nil {
-			t.Fatalf("first snapshot: %v", err)
-		}
-		if _, _, err := projection.Snapshot(ctx, filter); err != nil {
-			t.Fatalf("second snapshot: %v", err)
-		}
-		if _, err := projection.List(first.Revision, firstCursor, filter, ObjectRef{}, 1); !errors.Is(err, ErrDetailAbsent) {
-			t.Fatalf("list of superseded revision = %v, want %v", err, ErrDetailAbsent)
-		}
-		if _, err := projection.Detail(first.Revision, firstCursor, filter, ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: agent}}); !errors.Is(err, ErrDetailAbsent) {
-			t.Fatalf("detail of superseded revision = %v, want %v", err, ErrDetailAbsent)
-		}
-		if _, err := projection.List(Revision(0), Cursor{}, filter, ObjectRef{}, 1); !errors.Is(err, ErrDetailAbsent) {
-			t.Fatalf("list of zero revision = %v, want %v", err, ErrDetailAbsent)
-		}
-	})
-
 	t.Run("returned snapshot source list is copied per read", func(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(agent, true, false, false))
-		projection := NewBoundedProjection(src, 2, Budget{})
-		first, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
+		projection := NewBoundedProjection(src, Budget{})
+		first, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
 		if err != nil {
 			t.Fatalf("first snapshot: %v", err)
 		}
@@ -204,7 +179,7 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 			t.Fatalf("watermarks = %+v, want [%q]", first.Watermarks, snapshotSourceName)
 		}
 		first.Watermarks[0] = "rewritten"
-		second, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
+		second, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{agent}))
 		if err != nil {
 			t.Fatalf("second snapshot: %v", err)
 		}
@@ -233,8 +208,8 @@ func TestProjectionScopeInvariants(t *testing.T) {
 		src.put(invariantSessionDetail(denied, "s2", "instance-1"))
 		src.put(invariantTaskDetail("task-1"))
 
-		projection := NewBoundedProjection(src, 2, Budget{})
-		snap, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{allowed}))
+		projection := NewBoundedProjection(src, Budget{})
+		snap, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{allowed}))
 		if err != nil {
 			t.Fatalf("scoped snapshot: %v", err)
 		}
@@ -265,9 +240,9 @@ func TestProjectionScopeInvariants(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(allowed, true, false, false))
 		src.put(invariantTaskDetail("task-zero"))
-		projection := NewBoundedProjection(src, 2, Budget{})
+		projection := NewBoundedProjection(src, Budget{})
 
-		empty, _, err := projection.Snapshot(ctx, ListFilter{})
+		empty, err := projection.Snapshot(ctx, ListFilter{})
 		if err != nil {
 			t.Fatalf("empty-scope snapshot: %v", err)
 		}
@@ -278,7 +253,7 @@ func TestProjectionScopeInvariants(t *testing.T) {
 			t.Fatalf("materialized = %+v, want nothing read under an empty scope", src.materialized())
 		}
 
-		scoped, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{allowed}))
+		scoped, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{allowed}))
 		if err != nil {
 			t.Fatalf("scoped snapshot: %v", err)
 		}
@@ -287,57 +262,19 @@ func TestProjectionScopeInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("a detail outside the scope is refused as outside", func(t *testing.T) {
+	t.Run("a snapshot keeps its frozen content after the owners advance", func(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(allowed, true, false, false))
-		src.put(invariantAgentDetail(denied, true, false, false))
-		projection := NewBoundedProjection(src, 2, Budget{})
+		projection := NewBoundedProjection(src, Budget{})
 		filter := invariantFilter([]event.AgentID{allowed})
 
-		at, cursor, err := projection.Snapshot(ctx, filter)
-		if err != nil {
-			t.Fatalf("snapshot: %v", err)
-		}
-		_, err = projection.Detail(at.Revision, cursor, filter, ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: denied}})
-		if !errors.Is(err, ErrDetailOutsideScope) {
-			t.Fatalf("detail of an unauthorized object = %v, want %v", err, ErrDetailOutsideScope)
-		}
-		if errors.Is(err, ErrDetailAbsent) {
-			t.Fatalf("detail refusal = %v, want the authorization boundary told apart from a missing object", err)
-		}
-
-		_, err = projection.Detail(at.Revision, cursor, invariantFilter([]event.AgentID{allowed}, ObjectTask), ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: allowed}})
-		if !errors.Is(err, ErrDetailAbsent) {
-			t.Fatalf("detail outside the filter = %v, want %v", err, ErrDetailAbsent)
-		}
-
-		narrowedAt, narrowedCursor, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{allowed}, ObjectTask))
-		if err != nil {
-			t.Fatalf("narrowed snapshot: %v", err)
-		}
-		_, err = projection.Detail(narrowedAt.Revision, narrowedCursor, invariantFilter([]event.AgentID{allowed}, ObjectTask), ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: allowed}})
-		if !errors.Is(err, ErrDetailAbsent) {
-			t.Fatalf("detail outside the filter = %v, want %v", err, ErrDetailAbsent)
-		}
-	})
-
-	t.Run("a frozen reading keeps its content after the owners advance", func(t *testing.T) {
-		src := &invariantSource{}
-		src.put(invariantAgentDetail(allowed, true, false, false))
-		projection := NewBoundedProjection(src, 2, Budget{})
-		filter := invariantFilter([]event.AgentID{allowed})
-
-		at, cursor, err := projection.Snapshot(ctx, filter)
+		at, err := projection.Snapshot(ctx, filter)
 		if err != nil {
 			t.Fatalf("snapshot: %v", err)
 		}
 		src.advance(invariantAgentDetail(allowed, false, true, true))
-		detail, err := projection.Detail(at.Revision, cursor, filter, ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: allowed}})
-		if err != nil {
-			t.Fatalf("detail of the frozen revision: %v", err)
-		}
-		if !detail.State.Agent.Configured || detail.State.Agent.Resident || detail.State.Agent.Busy {
-			t.Fatalf("agent reading = %+v, want the frozen reading instead of the advanced owner", detail.State.Agent)
+		if len(at.Details) != 1 || !at.Details[0].State.Agent.Configured || at.Details[0].State.Agent.Resident || at.Details[0].State.Agent.Busy {
+			t.Fatalf("agent reading = %+v, want the frozen reading instead of the advanced owner", at.Details)
 		}
 	})
 }
@@ -401,55 +338,13 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("pages concatenate into exactly the snapshot details", func(t *testing.T) {
-		src := &invariantSource{}
-		for _, id := range []event.AgentID{"agent-a", "agent-b", "agent-c"} {
-			src.put(invariantAgentDetail(id, true, false, false))
-		}
-		projection := NewBoundedProjection(src, 2, Budget{})
-		scope := []event.AgentID{"agent-a", "agent-b", "agent-c"}
-		filter := invariantFilter(scope)
-
-		snap, cursor, err := projection.Snapshot(ctx, filter)
-		if err != nil {
-			t.Fatalf("snapshot: %v", err)
-		}
-		if len(snap.Details) != 3 {
-			t.Fatalf("details = %d, want the three in-scope entries", len(snap.Details))
-		}
-		if snap.Truncated != (SnapshotTruncation{}) {
-			t.Fatalf("truncation = %+v, want a complete view", snap.Truncated)
-		}
-		var paged []Detail
-		var after ObjectRef
-		for range 3 {
-			page, err := projection.List(snap.Revision, cursor, filter, after, 1)
-			if err != nil {
-				t.Fatalf("page: %v", err)
-			}
-			if len(page) != 1 {
-				t.Fatalf("page = %d, want one entry", len(page))
-			}
-			paged = append(paged, page...)
-			after = page[len(page)-1].Ref
-		}
-		if len(paged) != len(snap.Details) {
-			t.Fatalf("paged entries = %d, want the snapshot's %d", len(paged), len(snap.Details))
-		}
-		for i := range paged {
-			if refIDOf(paged[i].Ref) != refIDOf(snap.Details[i].Ref) {
-				t.Fatalf("paged identity %d = %+v, want %+v", i, paged[i].Ref, snap.Details[i].Ref)
-			}
-		}
-	})
-
 	t.Run("an object budget holds its bound and counts the rest", func(t *testing.T) {
 		src := &invariantSource{}
 		for _, id := range []event.AgentID{"agent-a", "agent-b", "agent-c"} {
 			src.put(invariantAgentDetail(id, true, false, false))
 		}
-		projection := NewBoundedProjection(src, 2, Budget{MaxObjects: 1})
-		snap, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{"agent-a", "agent-b", "agent-c"}))
+		projection := NewBoundedProjection(src, Budget{MaxObjects: 1})
+		snap, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{"agent-a", "agent-b", "agent-c"}))
 		if err != nil {
 			t.Fatalf("bounded snapshot: %v", err)
 		}
@@ -469,8 +364,8 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 		src.put(invariantAgentDetail("agent-b", true, false, false))
 		src.put(invariantAgentDetail("agent-c", true, false, false))
 		bound := DetailBytes(first)
-		projection := NewBoundedProjection(src, 2, Budget{MaxBytes: bound})
-		snap, _, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{"agent-a", "agent-b", "agent-c"}))
+		projection := NewBoundedProjection(src, Budget{MaxBytes: bound})
+		snap, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{"agent-a", "agent-b", "agent-c"}))
 		if err != nil {
 			t.Fatalf("byte-bounded snapshot: %v", err)
 		}
@@ -482,36 +377,9 @@ func TestProjectionOrderAndBudgetInvariants(t *testing.T) {
 				snap.Truncated.OmittedObjects)
 		}
 	})
-
-	t.Run("a page larger than the object budget is refused", func(t *testing.T) {
-		src := &invariantSource{}
-		src.put(invariantAgentDetail(allowed, true, false, false))
-		projection := NewBoundedProjection(src, 2, Budget{MaxObjects: 2})
-		filter := invariantFilter([]event.AgentID{allowed})
-		at, cursor, err := projection.Snapshot(ctx, filter)
-		if err != nil {
-			t.Fatalf("snapshot: %v", err)
-		}
-		if _, err := projection.List(at.Revision, cursor, filter, ObjectRef{}, 3); !errors.Is(err, ErrSnapshotBudgetExceeded) {
-			t.Fatalf("oversized page = %v, want %v", err, ErrSnapshotBudgetExceeded)
-		}
-		page, err := projection.List(at.Revision, cursor, filter, ObjectRef{}, 0)
-		if err != nil {
-			t.Fatalf("empty page: %v", err)
-		}
-		if len(page) != 0 {
-			t.Fatalf("empty page = %+v, want a non-positive limit answered with no entry", page)
-		}
-		if len(filter.States) != 0 {
-			t.Fatalf("filter states = %d, want the helper to carry no state dimension", len(filter.States))
-		}
-	})
 }
 
 // TestProjectionSingleLedgerTaskAndSessionDetails checks end-to-end projection of sessions, invocations and single-ledger tasks.
-//   - session occupancy and in-flight invocation decision project directly from SiteReading
-//   - single-ledger task status, reflow consumption and result event project and filter precisely
-//   - sibling-session and other-agent objects are refused as outside the session scope
 func TestProjectionSingleLedgerTaskAndSessionDetails(t *testing.T) {
 	ctx := context.Background()
 	addrAllowed := event.Address{AgentID: "agent-a", SessionID: "s1"}
@@ -543,10 +411,10 @@ func TestProjectionSingleLedgerTaskAndSessionDetails(t *testing.T) {
 				Status: task.StatusSettled,
 			},
 		},
-	}), 4)
+	}))
 
 	sessionFilter := ListFilter{Scope: AuthorizationScope{Sessions: []event.Address{addrAllowed}}}
-	snap, cursor, err := projection.Snapshot(ctx, sessionFilter)
+	snap, err := projection.Snapshot(ctx, sessionFilter)
 	if err != nil {
 		t.Fatalf("session-scoped snapshot: %v", err)
 	}
@@ -564,31 +432,16 @@ func TestProjectionSingleLedgerTaskAndSessionDetails(t *testing.T) {
 		t.Fatalf("task detail = %+v, want %+v", snap.Details[2], wantTaskState)
 	}
 
-	taskDetail, err := projection.Detail(snap.Revision, cursor, sessionFilter, snap.Details[2].Ref)
-	if err != nil || taskDetail.State.Task != wantTaskState {
-		t.Fatalf("task detail read = %+v, %v, want %+v", taskDetail, err, wantTaskState)
-	}
-	if _, err := projection.Detail(snap.Revision, cursor, sessionFilter, ObjectRef{Kind: ObjectTask, TaskID: "task-sibling"}); !errors.Is(err, ErrDetailOutsideScope) {
-		t.Fatalf("sibling session task = %v, want %v", err, ErrDetailOutsideScope)
-	}
-	if _, err := projection.Detail(snap.Revision, cursor, sessionFilter, ObjectRef{Kind: ObjectTask, TaskID: "task-other"}); !errors.Is(err, ErrDetailOutsideScope) {
-		t.Fatalf("other agent task = %v, want %v", err, ErrDetailOutsideScope)
-	}
-
 	stateFilter := ListFilter{
 		Scope:  AuthorizationScope{Sessions: []event.Address{addrAllowed}},
 		Kinds:  []ObjectKind{ObjectTask},
 		States: []DetailState{{Task: wantTaskState}},
 	}
-	filtered, filteredCursor, err := projection.Snapshot(ctx, stateFilter)
+	filtered, err := projection.Snapshot(ctx, stateFilter)
 	if err != nil {
 		t.Fatalf("state-filtered snapshot: %v", err)
 	}
 	if len(filtered.Details) != 1 || filtered.Details[0].Ref.TaskID != "task-int" {
 		t.Fatalf("state-filtered details = %+v, want only task-int", filtered.Details)
-	}
-	page, err := projection.List(filtered.Revision, filteredCursor, stateFilter, ObjectRef{}, 2)
-	if err != nil || len(page) != 1 || page[0].State.Task != wantTaskState {
-		t.Fatalf("state-filtered list = %+v, %v, want task-int", page, err)
 	}
 }

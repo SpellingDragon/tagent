@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
@@ -87,8 +86,6 @@ var (
 	ErrNoStore = errors.New("delivery: no fact store is attached")
 	// ErrNoSender reports a module built without an outbound sender.
 	ErrNoSender = errors.New("delivery: no outbound sender is attached")
-	// ErrUnexpectedFact reports a record whose type is not a settlement fact.
-	ErrUnexpectedFact = errors.New("delivery: fact is not a delivery settlement")
 )
 
 // Delivery is the outbound payload the delivery hook pipeline rules and transforms.
@@ -98,17 +95,6 @@ type Delivery = plugin.DeliveryPayload
 type Sender interface {
 	// Send hands one allowed body to target and reports the channel refusal.
 	Send(ctx context.Context, addr event.Address, content string) error
-}
-
-// SenderFunc adapts a function to Sender.
-type SenderFunc func(ctx context.Context, addr event.Address, content string) error
-
-// Send hands one body to the adapted sender function.
-func (f SenderFunc) Send(ctx context.Context, addr event.Address, content string) error {
-	if f == nil {
-		return ErrNoSender
-	}
-	return f(ctx, addr, content)
 }
 
 // SettlementRecord is the committed body of one delivery state transition.
@@ -199,21 +185,6 @@ func BackoffWait(unit time.Duration, attempt int) time.Duration {
 	return unit
 }
 
-// ParseSettlementRecord decodes one stored delivery settlement record.
-func ParseSettlementRecord(record durable.FactRecord) (SettlementRecord, error) {
-	if record.Header.Type != SettlementType {
-		return SettlementRecord{}, fmt.Errorf("%w: %q", ErrUnexpectedFact, record.Header.Type)
-	}
-	var parsed SettlementRecord
-	if err := json.Unmarshal(record.Body, &parsed); err != nil {
-		return SettlementRecord{}, fmt.Errorf("%w: %v", ErrCorruptRecord, err)
-	}
-	if parsed.Obligation == "" {
-		return SettlementRecord{}, fmt.Errorf("%w: settlement fact %q names no obligation", ErrCorruptRecord, record.Header.ID)
-	}
-	return parsed, nil
-}
-
 // decodeSettlementBody decodes one settlement record body.
 func decodeSettlementBody(body []byte) (SettlementRecord, error) {
 	var parsed SettlementRecord
@@ -255,23 +226,8 @@ type HeldDelivery struct {
 	HeldAt time.Time
 }
 
-// RetryEntry describes one queued automatic redelivery.
-type RetryEntry struct {
-	// ID is the obligation identity awaiting redelivery.
-	ID string
-	// Attempt is the number of failed attempts already recorded.
-	Attempt int
-	// Due is the earliest time the next attempt may run.
-	Due time.Time
-}
-
 // sortObligations orders obligations by identity.
 func sortObligations(items []Obligation) {
-	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
-}
-
-// sortRetries orders retry entries by identity.
-func sortRetries(items []RetryEntry) {
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
 }
 

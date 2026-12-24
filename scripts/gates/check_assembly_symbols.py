@@ -42,9 +42,9 @@ FUNC_RE = re.compile(
     r"^[ \t]*func[ \t]+(?:\([^)\n]*\)[ \t]*)?"
     r"((?:resolve|validate)[A-Z][A-Za-z0-9_]*"
     r"|[Ww]ith[A-Z][A-Za-z0-9_]*Resolver"
-    r"|(?:With|Register|Mount|Bind|Wire)(?:Meditation|Governance|Telemetry|Compress|RL|Delivery|Approver|Approval(?!s\b))[A-Za-z0-9_]*"
+    r"|(?:With|Register|Mount|Bind|Wire)(?:Meditation|Governance|Telemetry|Compress|RL|Delivery|Approver|Approval)[A-Za-z0-9_]*"
     r"|(?:with|register|mount|wire)(?:Meditation|Governance|Telemetry|Compress|RL|Delivery|Approver|Approval)[A-Za-z0-9_]*"
-    r"|bind(?:Meditation|Governance|Telemetry|Compress|RL|Approver|Approval|Delivery(?!Flow\b))[A-Za-z0-9_]*"
+    r"|bind(?:Meditation|Governance|Telemetry|Compress|RL|Approver|Approval|Delivery)[A-Za-z0-9_]*"
     r"|(?:shared)?(?:Meditation|Governance|Telemetry|Compress|RL)Module[A-Za-z0-9_]*"
     r"|(?:meditation|governance|telemetry|compress|rl)Module[A-Za-z0-9_]*"
     r"|record[A-Za-z0-9_]*Closer"
@@ -53,7 +53,7 @@ FUNC_RE = re.compile(
     re.M,
 )
 PORT_RE = re.compile(
-    r"^[ \t]*type[ \t]+((?!deliveryFlowBinder\b)[A-Za-z_][A-Za-z0-9_]*Binder|[A-Za-z_][A-Za-z0-9_]*(?:Port|Resolver))\b",
+    r"^[ \t]*type[ \t]+([A-Za-z_][A-Za-z0-9_]*Binder|[A-Za-z_][A-Za-z0-9_]*(?:Port|Resolver))\b",
     re.M,
 )
 

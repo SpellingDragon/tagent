@@ -12,14 +12,20 @@ import (
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/features/rl"
 	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
+
+type nopDeliverySender struct{}
+
+func (nopDeliverySender) Send(context.Context, event.Address, string) error { return nil }
 
 // TestLocalSmokeSymptomAcceptedSilent checks one accepted inbound mention drives one reply through the handler chain.
 func TestLocalSmokeSymptomAcceptedSilent(t *testing.T) {
@@ -117,15 +123,19 @@ func TestLocalSmokeSymptomDeliveryHold(t *testing.T) {
 		t.Fatalf("open memory fact store: %v", err)
 	}
 	defer store.Close()
-	sender := delivery.SenderFunc(func(context.Context, event.Address, string) error { return nil })
-	consumer := delivery.NewConsumer(store, sender)
+	consumer := delivery.NewConsumer(store, nopDeliverySender{})
+	consumer.SubscribeFlow("user", &plugin.Flow{
+		Delivery: func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+			return in, plugin.Hold("requires review", "approval", ""), nil
+		},
+	})
 	payload := delivery.Delivery{
 		ObligationID: "hold-1",
 		Target:       event.Address{AgentID: "user", SessionID: "smoke-hold"},
 		Content:      "held body",
 	}
-	if err := consumer.Hold(ctx, "hold-1", payload, "approval"); err != nil {
-		t.Fatalf("Hold failed: %v", err)
+	if outcome, cause := consumer.Deliver(ctx, "hold-1", payload); outcome != delivery.OutcomeHeld {
+		t.Fatalf("Deliver outcome = (%d, %q), want OutcomeHeld", outcome, cause)
 	}
 	if held := consumer.HeldDeliveries(); len(held) != 1 || held[0].ID != "hold-1" {
 		t.Fatalf("HeldDeliveries = %+v, want hold-1", held)
@@ -133,8 +143,12 @@ func TestLocalSmokeSymptomDeliveryHold(t *testing.T) {
 	if err := consumer.Refuse(ctx, "hold-1"); err != nil {
 		t.Fatalf("Refuse failed: %v", err)
 	}
-	if state, ok := consumer.StateOf("hold-1"); !ok || state != delivery.StateRefused {
-		t.Fatalf("StateOf after refusal = (%q, %v), want refused", state, ok)
+	if held := consumer.HeldDeliveries(); len(held) != 0 {
+		t.Fatalf("HeldDeliveries after refusal = %+v, want empty", held)
+	}
+	records, err := store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(payload.Target), Types: []string{delivery.SettlementType}})
+	if err != nil || len(records) == 0 || records[len(records)-1].Header.Meta[delivery.MetaState] != delivery.StateRefused {
+		t.Fatalf("settlement records after refusal = (%+v, %v), want trailing state %q", records, err, delivery.StateRefused)
 	}
 }
 
@@ -273,7 +287,7 @@ func TestLocalSmokeSymptomApprovalDedupEventPushAndStrictParse(t *testing.T) {
 	typing := bindChannel(rig.host, channel, cfg)
 	registerHandlers(rig.host, channel, gateway, cfg, typing)
 
-	req1, err := manager.Request(ctx, "appr-live-1111", "exec", []byte(`{"cmd":"ls"}`), "high", "r1", "need approval 1")
+	req1, err := manager.RequestIn(ctx, event.Address{}, "appr-live-1111", "exec", []byte(`{"cmd":"ls"}`), "high", "r1", "need approval 1")
 	if err != nil {
 		t.Fatalf("register req1: %v", err)
 	}
@@ -303,7 +317,7 @@ func TestLocalSmokeSymptomApprovalDedupEventPushAndStrictParse(t *testing.T) {
 		t.Fatalf("req1 after strict approve = %+v, want approved", got)
 	}
 
-	req2, err := manager.Request(ctx, "appr-live-2222", "exec", []byte(`{"cmd":"pwd"}`), "high", "r2", "need approval 2")
+	req2, err := manager.RequestIn(ctx, event.Address{}, "appr-live-2222", "exec", []byte(`{"cmd":"pwd"}`), "high", "r2", "need approval 2")
 	if err != nil {
 		t.Fatalf("register req2: %v", err)
 	}

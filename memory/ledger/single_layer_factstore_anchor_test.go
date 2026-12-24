@@ -87,7 +87,7 @@ func buildCleanFactRoot(t *testing.T, ctx context.Context) (root string, scope d
 	if err := store.Close(); err != nil {
 		t.Fatalf("close clean store: %v", err)
 	}
-	dir := filepath.Join(root, filepath.FromSlash(SessionRangeKey(addr)))
+	dir := filepath.Join(root, filepath.FromSlash(mustSessionRangeKey(t, addr)))
 	activePath = filepath.Join(dir, activeLogFileName)
 	raw, err := os.ReadFile(activePath)
 	if err != nil {
@@ -272,7 +272,7 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 		t.Errorf("AppendCommitted(empty batch) = (%v, %v), want empty nil error", empty, err)
 	}
 
-	dirA := filepath.Join(root, filepath.FromSlash(SessionRangeKey(event.Address{AgentID: "agent-a", SessionID: "session-alpha"})))
+	dirA := filepath.Join(root, filepath.FromSlash(mustSessionRangeKey(t, event.Address{AgentID: "agent-a", SessionID: "session-alpha"})))
 	activePathA := filepath.Join(dirA, activeLogFileName)
 	checkpointPathA := filepath.Join(dirA, checkpointFileName)
 
@@ -533,7 +533,7 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 		t.Fatalf("Close(reopened tier): %v", err)
 	}
 
-	dirC := filepath.Join(root, filepath.FromSlash(SessionRangeKey(event.Address{AgentID: "agent-a", SessionID: "session-gamma"})))
+	dirC := filepath.Join(root, filepath.FromSlash(mustSessionRangeKey(t, event.Address{AgentID: "agent-a", SessionID: "session-gamma"})))
 	activePathC := filepath.Join(dirC, activeLogFileName)
 	corruptC, err := os.ReadFile(activePathC)
 	if err != nil || len(corruptC) < 4 {
@@ -558,7 +558,7 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 		t.Errorf("Scan on corrupt scopeC error = %v, want durable.ErrArchiveCorrupt", err)
 	}
 
-	scopes, err := guardedTier.ListScopes(ctx)
+	scopes, err := guardedTier.Store.ListScopes(ctx)
 	if err != nil || len(scopes) != 4 {
 		t.Errorf("ListScopes = (%v, %v), want framework plus three session scopes", scopes, err)
 	} else {
@@ -688,7 +688,7 @@ func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncati
 	if _, err := conflictStore.AppendCommitted(ctx, conflictScope, original); err != nil {
 		t.Fatalf("AppendCommitted(original): %v", err)
 	}
-	conflictActivePath := filepath.Join(conflictRoot, filepath.FromSlash(SessionRangeKey(conflictAddr)), activeLogFileName)
+	conflictActivePath := filepath.Join(conflictRoot, filepath.FromSlash(mustSessionRangeKey(t, conflictAddr)), activeLogFileName)
 	sizeAfterOriginal := fileSizeOf(t, conflictActivePath)
 	if replayed, err := conflictStore.AppendCommitted(ctx, conflictScope, original); err != nil || len(replayed) != 1 || replayed[0].Fresh {
 		t.Errorf("idempotent AppendCommitted(original) = (%+v, %v), want one non-fresh record", replayed, err)
@@ -948,27 +948,44 @@ func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncati
 	_ = tailWriter.Close()
 }
 
-// TestRangePartCaseInsensitiveIsolation checks lowercase-safe range encoding, strict round-trip decoding, and case-insensitive directory isolation.
+func mustSessionRangeKey(t *testing.T, addr event.Address) string {
+	t.Helper()
+	key, err := sessionRangeKey(addr)
+	if err != nil {
+		t.Fatalf("sessionRangeKey(%+v): %v", addr, err)
+	}
+	return key
+}
+
+// TestRangePartCaseInsensitiveIsolation checks lowercase range encoding, decoding, and directory validation.
 func TestRangePartCaseInsensitiveIsolation(t *testing.T) {
-	if got := SessionRangeKey(event.Address{AgentID: "agent-a", SessionID: "session-01"}); got != "sessions/agent-a/session-01" {
-		t.Fatalf("lowercase SessionRangeKey = %q, want sessions/agent-a/session-01", got)
+	if got := mustSessionRangeKey(t, event.Address{AgentID: "agent-a", SessionID: "session-01"}); got != "sessions/agent-a/session-01" {
+		t.Fatalf("lowercase sessionRangeKey = %q, want sessions/agent-a/session-01", got)
 	}
 
 	upperAddr := event.Address{AgentID: "Bot", SessionID: "S1"}
 	lowerAddr := event.Address{AgentID: "bot", SessionID: "s1"}
-	upperKey := SessionRangeKey(upperAddr)
-	lowerKey := SessionRangeKey(lowerAddr)
+	upperKey := mustSessionRangeKey(t, upperAddr)
+	lowerKey := mustSessionRangeKey(t, lowerAddr)
 	if upperKey != "sessions/_42ot/_531" {
-		t.Fatalf("upper SessionRangeKey = %q, want sessions/_42ot/_531", upperKey)
+		t.Fatalf("upper sessionRangeKey = %q, want sessions/_42ot/_531", upperKey)
 	}
 	if lowerKey != "sessions/bot/s1" {
-		t.Fatalf("lower SessionRangeKey = %q, want sessions/bot/s1", lowerKey)
+		t.Fatalf("lower sessionRangeKey = %q, want sessions/bot/s1", lowerKey)
 	}
 	if upperKey != strings.ToLower(upperKey) {
-		t.Errorf("upper SessionRangeKey %q contains bare uppercase letters", upperKey)
+		t.Errorf("upper sessionRangeKey %q contains bare uppercase letters", upperKey)
 	}
 	if strings.EqualFold(upperKey, lowerKey) {
 		t.Fatalf("case-folded keys collide: %q vs %q", upperKey, lowerKey)
+	}
+
+	overlongNonASCII := strings.Repeat("\u4e2d", 29)
+	if _, err := sessionRangeKey(event.Address{AgentID: event.AgentID(overlongNonASCII), SessionID: "s1"}); !errors.Is(err, durable.ErrInvalidScope) {
+		t.Fatalf("overlong non-ASCII agent sessionRangeKey error = %v, want durable.ErrInvalidScope", err)
+	}
+	if _, err := sessionRangeKey(event.Address{AgentID: "bot", SessionID: event.SessionID(overlongNonASCII)}); !errors.Is(err, durable.ErrInvalidScope) {
+		t.Fatalf("overlong non-ASCII session sessionRangeKey error = %v, want durable.ErrInvalidScope", err)
 	}
 
 	for _, raw := range []string{
@@ -1070,14 +1087,6 @@ func TestRangePartCaseInsensitiveIsolation(t *testing.T) {
 		t.Errorf("LoadCheckpoint(lower) = (%+v, ok=%v, err=%v), want cp-lower", cpLower, ok, err)
 	}
 
-	strayDir := filepath.Join(root, sessionRangeDirName, "RawUpper", "S1")
-	if err := os.MkdirAll(strayDir, 0o755); err != nil {
-		t.Fatalf("mkdir stray uppercase dir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(strayDir, activeLogFileName), []byte{}, 0o644); err != nil {
-		t.Fatalf("write stray active.log: %v", err)
-	}
-
 	scopes, err := reopened.ListScopes(ctx)
 	if err != nil {
 		t.Fatalf("ListScopes: %v", err)
@@ -1097,5 +1106,22 @@ func TestRangePartCaseInsensitiveIsolation(t *testing.T) {
 	}
 	if len(wantScopes) != 0 {
 		t.Errorf("ListScopes missed scopes %v", wantScopes)
+	}
+
+	strayDir := filepath.Join(root, sessionRangeDirName, "RawUpper", "S1")
+	if err := os.MkdirAll(strayDir, 0o755); err != nil {
+		t.Fatalf("mkdir stray uppercase dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(strayDir, activeLogFileName), []byte{}, 0o644); err != nil {
+		t.Fatalf("write stray active.log: %v", err)
+	}
+	if _, err := reopened.ListScopes(ctx); !errors.Is(err, durable.ErrJournalLegacyLayout) {
+		t.Fatalf("ListScopes with unescaped uppercase dir error = %v, want durable.ErrJournalLegacyLayout", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened before startup check: %v", err)
+	}
+	if _, err := OpenTier(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}); !errors.Is(err, durable.ErrJournalLegacyLayout) {
+		t.Fatalf("OpenTier with unescaped uppercase dir error = %v, want durable.ErrJournalLegacyLayout", err)
 	}
 }

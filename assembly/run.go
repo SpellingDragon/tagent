@@ -89,7 +89,6 @@ type Option = HostOption
 // assemblyConfig carries the options one assembly is built with.
 type assemblyConfig struct {
 	hostSender  MessageSender
-	approvals   *approval.ApprovalManager
 	storage     *ledger.StorageConfig
 	factStore   durable.FactStore
 	memoryIndex search.MemoryIndex
@@ -101,12 +100,6 @@ type assemblyConfig struct {
 // WithSender attaches the outbound message face every turn output is delivered through.
 func WithSender(sender MessageSender) HostOption {
 	return func(c *assemblyConfig) { c.hostSender = sender }
-}
-
-// WithApprovals attaches the approval book the governance risk table and the
-// execution fuses park holds through.
-func WithApprovals(approvals *approval.ApprovalManager) HostOption {
-	return func(c *assemblyConfig) { c.approvals = approvals }
 }
 
 // WithStorage opens the named storage tier for this assembly.
@@ -202,6 +195,8 @@ type Run struct {
 	historyMu     sync.Mutex
 	historyCache  map[event.Address]*sessionHistoryCache
 	historyOrder  []event.Address
+	chainAnchors  map[event.Address]chainScanAnchor
+	chainOrder    []event.Address
 	sites         map[event.Address]struct{}
 	toolsMu       sync.Mutex
 	toolCache     map[event.AgentID][]trpctool.Tool
@@ -300,8 +295,8 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	for _, mount := range prepared.Plugins {
 		topMounts = append(topMounts, mount)
 	}
-	if cfg.hostSender != nil && !declaresMount(topMounts, moduleDelivery) {
-		topMounts = append(topMounts, config.PluginMount{Name: moduleDelivery})
+	if cfg.hostSender != nil && !declaresMount(topMounts, delivery.ModuleName) {
+		topMounts = append(topMounts, config.PluginMount{Name: delivery.ModuleName})
 	}
 	mergedByAgent := make(map[event.AgentID][]config.PluginMount, len(prepared.Agents))
 	approvalAgents := make(map[event.AgentID]bool, len(prepared.Agents))
@@ -316,11 +311,6 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 			return nil, fmt.Errorf("tagent: agent %q plugins: %w", spec.ID, mergeErr)
 		}
 		mergedByAgent[id] = merged
-	}
-	if cfg.approvals == nil {
-		if _, ttlErr := sharedApprovalManager(nil, nil, mergedByAgent, ids, nil); ttlErr != nil {
-			return nil, ttlErr
-		}
 	}
 	emb, err := embedderFor(prepared, cfg)
 	if err != nil {
@@ -386,15 +376,6 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		}
 	}()
 
-	fencedApprovalCommit := func(commitCtx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
-		return r.appendFact(commitCtx, record.Header.Scope, record)
-	}
-	approvals, err := sharedApprovalManager(store, cfg.approvals, mergedByAgent, ids, fencedApprovalCommit)
-	if err != nil {
-		return nil, err
-	}
-	r.approvals = approvals
-
 	r.taskRegistry = task.NewMemoryRegistry()
 	r.taskLedger = agent.NewLedgerTasks(r.taskRegistry, task.NewMemoryAdmission(), r.commitTaskFact)
 
@@ -402,7 +383,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	if cfg.hostSender != nil {
 		sender = cfg.hostSender
 	}
-	registry, err := buildModuleRegistry(store, sender, r, fencedApprovalCommit)
+	registry, err := buildModuleRegistry(store, sender)
 	if err != nil {
 		return nil, err
 	}
@@ -437,15 +418,14 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 			}
 		}
 		for _, consumer := range flow.Consumers {
-			if isDeliveryConsumer(consumer) {
+			if account, ok := consumer.(deliveryAccount); ok {
+				r.deliveryConsumer = account
 				r.deliveryAgents[id] = true
 			}
-			if r.approvals != nil && consumer == r.approvals {
+			if mgr, ok := consumer.(*approval.ApprovalManager); ok {
+				r.approvals = mgr
 				r.approvalAgents[id] = true
 			}
-		}
-		if cfg.approvals != nil && !hasDisabledMount(spec.Plugins, moduleApproval) {
-			r.approvalAgents[id] = true
 		}
 	}
 
@@ -462,7 +442,8 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	for _, id := range ids {
 		if flow := r.combinedFlows[id]; flow != nil {
 			for _, consumer := range flow.Consumers {
-				if consumerCounts[consumer] > 1 || (r.approvals != nil && consumer == r.approvals) || isDeliveryConsumer(consumer) {
+				_, isDelivery := consumer.(deliveryAccount)
+				if consumerCounts[consumer] > 1 || (r.approvals != nil && consumer == r.approvals) || isDelivery {
 					if !seenShared[consumer] {
 						seenShared[consumer] = true
 						allConsumers = append(allConsumers, consumer)
@@ -472,9 +453,6 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 				allConsumers = append(allConsumers, &scopedConsumer{name: consumer.Name() + "@" + string(id), agentID: id, inner: consumer})
 			}
 		}
-	}
-	if r.approvals != nil && !seenShared[r.approvals] {
-		allConsumers = append(allConsumers, r.approvals)
 	}
 	cp, err := checkpoint.NewConsumer(store, allConsumers, checkpoint.WithEveryN(16), checkpoint.WithFactObservers(r.indexCommittedFact, r.observeCommittedFact))
 	if err != nil {
@@ -502,7 +480,6 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		return nil, err
 	}
 	r.bindings = bindings
-	r.bindDeliveryFlow()
 
 	delegator := agent.NewDelegator(r.taskLedger, bindings, r.instance)
 	r.delegator = delegator
@@ -532,7 +509,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	loop.SetConsumers(r.consumers)
 	loop.SetDeliveryPending(r.deliveryPending)
 
-	r.projection = query.NewProjection(query.NewInventory(runReading{run: r}), 8)
+	r.projection = query.NewProjection(query.NewInventory(runReading{run: r}))
 	if r.deliveryConsumer != nil {
 		r.retryStop = make(chan struct{})
 		r.wg.Add(1)
@@ -882,8 +859,7 @@ func (r *Run) Query(ctx context.Context, filter query.ListFilter) (query.Snapsho
 	if r == nil || r.projection == nil {
 		return query.Snapshot{}, ErrHostClosed
 	}
-	snapshot, _, err := r.projection.Snapshot(ctx, filter)
-	return snapshot, err
+	return r.projection.Snapshot(ctx, filter)
 }
 
 // CommittedEvent reads one committed event by identity across the session
@@ -1057,6 +1033,11 @@ func (r *Run) buildAgentFlow(ctx context.Context, registry *plugin.Registry, id 
 	if err != nil {
 		return rollback(err)
 	}
+	for _, consumer := range flow.Consumers {
+		if sub, ok := consumer.(plugin.FlowSubscriber); ok {
+			sub.SubscribeFlow(id, flow)
+		}
+	}
 	return flow, nil
 }
 
@@ -1132,26 +1113,14 @@ func enabledMountNames(mounts []config.PluginMount) map[string]bool {
 	return out
 }
 
-// mountState reports whether name appears in mounts and whether it is disabled.
-func mountState(mounts []config.PluginMount, name string) (found, disabled bool) {
-	for _, mount := range mounts {
-		if strings.TrimSpace(mount.Name) == name {
-			return true, mount.Disabled
-		}
-	}
-	return false, false
-}
-
 // declaresMount reports whether one mount list names a module.
 func declaresMount(mounts []config.PluginMount, name string) bool {
-	found, _ := mountState(mounts, name)
-	return found
-}
-
-// hasDisabledMount reports whether one mount list explicitly disables a module.
-func hasDisabledMount(mounts []config.PluginMount, name string) bool {
-	found, disabled := mountState(mounts, name)
-	return found && disabled
+	for _, mount := range mounts {
+		if strings.TrimSpace(mount.Name) == name {
+			return true
+		}
+	}
+	return false
 }
 
 // agentIDsInOrder answers the declared agent ids in declaration order.

@@ -1412,8 +1412,7 @@ def load_registry(root, path):
     if not isinstance(registry, dict):
         raise CheckError("{} must hold a JSON object".format(path))
     errors = []
-    if registry.get("schema_version") != SCHEMA_VERSION:
-        errors.append("schema_version must be {}".format(SCHEMA_VERSION))
+    lib.validate_guard_metadata(registry, root, "dead producer registry", errors)
     packages = registry.get("packages")
     if not isinstance(packages, list) or not packages:
         errors.append("packages must name at least one product package")

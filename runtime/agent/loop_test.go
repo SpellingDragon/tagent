@@ -930,6 +930,15 @@ func TestAsyncDispatchReturnsNonBlockingAndReflowTwoPhase(t *testing.T) {
 		t.Fatalf("call 3 secret occurrences = %d, want 1", got)
 	}
 	awaitResting(t, c)
+	var outputsAfterFailedReflow int
+	for _, evt := range chain.SessionFacts(addr) {
+		if evt.Type == event.TypeAgentOutput {
+			outputsAfterFailedReflow++
+		}
+	}
+	if outputsAfterFailedReflow != 1 {
+		t.Fatalf("agent_output count after failed reflow = %d, want unchanged 1 (no empty closing output on failed reflow)", outputsAfterFailedReflow)
+	}
 
 	if evt, found := chain.SessionFact(addr, event.EventID("task-reflow-"+string(taskID))); !found || evt.Type != event.TypeFeedback || !strings.Contains(evt.Message.Content, secret) {
 		t.Fatalf("reflow fact = (%+v, %v), want TypeFeedback carrying %s", evt, found, secret)

@@ -1,7 +1,7 @@
 package config
 
 // Clone returns a deep copy of the declaration. Mutating the copy does not
-// change the original, and the copy owns its own raw document.
+// change the original.
 func (d *Declaration) Clone() *Declaration {
 	if d == nil {
 		return nil
@@ -17,7 +17,6 @@ func (d *Declaration) Clone() *Declaration {
 		Plugins:               clonePluginMounts(d.Plugins),
 		Servers:               cloneServerSpecs(d.Servers),
 		App:                   cloneRawMap(d.App),
-		Raw:                   cloneRawMap(d.Raw),
 	}
 	return out
 }

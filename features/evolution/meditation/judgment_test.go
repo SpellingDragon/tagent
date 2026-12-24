@@ -47,44 +47,7 @@ func TestNoveltyPolicyJudgesFreshnessInTheDomain(t *testing.T) {
 	}
 }
 
-// TestDeliveryPolicyJudgesDeliveryInTheDomain pins the domain's delivery vocabulary: only host-visible traffic leaves through the port.
-// - the four awaited-interaction stamps and the reflection input are deliverable
-// - consolidation, receipt, unknown, empty and absent stamps are withheld
-func TestDeliveryPolicyJudgesDeliveryInTheDomain(t *testing.T) {
-	cases := []struct {
-		name   string
-		stamp  string
-		absent bool
-		want   bool
-	}{
-		{name: "user traffic", stamp: "user", want: true},
-		{name: "task traffic", stamp: "task", want: true},
-		{name: "reincarnation traffic", stamp: "reincarnation", want: true},
-		{name: "system alert traffic", stamp: "system_alert", want: true},
-		{name: "reflection input", stamp: LineageReflection, want: true},
-		{name: "consolidation wake-up", stamp: "consolidation_hint", want: false},
-		{name: "delivery receipt", stamp: "delivery_receipt", want: false},
-		{name: "unknown stamp", stamp: "http", want: false},
-		{name: "empty stamp", stamp: "", want: false},
-		{name: "absent stamp", absent: true, want: false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			meta := map[string]string{}
-			if !tc.absent {
-				meta[event.MetaKeyTriggerSource] = tc.stamp
-			}
-			if got := (DeliveryPolicy{}).Deliverable(event.Event{Meta: meta}); got != tc.want {
-				t.Fatalf("deliverable(%q) = %v, want %v", tc.stamp, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestLineageRecordingsMirrorTheDomainJudgments pins the recording readings as the domain judgments' own derivations.
-// - SelfManagedLineage is the negation of the freshness judgment for every stamp
-// - DeliverableLineage answers what the delivery judgment answers
-// - the reflection input is recorded as self-managed beside being deliverable
+// TestLineageRecordingsMirrorTheDomainJudgments pins SelfManagedLineage as the negation of the freshness judgment.
 func TestLineageRecordingsMirrorTheDomainJudgments(t *testing.T) {
 	stamps := []string{
 		"user", "task", "reincarnation", "system_alert",
@@ -93,17 +56,12 @@ func TestLineageRecordingsMirrorTheDomainJudgments(t *testing.T) {
 	for _, stamp := range stamps {
 		evt := event.Event{Meta: map[string]string{event.MetaKeyTriggerSource: stamp}}
 		novel := (NoveltyPolicy{}).Novel(evt)
-		deliverable := (DeliveryPolicy{}).Deliverable(evt)
 		if got := SelfManagedLineage(stamp); got != !novel {
 			t.Fatalf("SelfManagedLineage(%q) = %v, want the negation of the freshness judgment %v", stamp, got, novel)
 		}
-		if got := DeliverableLineage(stamp); got != deliverable {
-			t.Fatalf("DeliverableLineage(%q) = %v, want the delivery judgment %v", stamp, got, deliverable)
-		}
 	}
-	if !SelfManagedLineage(LineageReflection) || !DeliverableLineage(LineageReflection) {
-		t.Fatalf("reflection lineage = (%v, %v), want recorded self-managed beside deliverable",
-			SelfManagedLineage(LineageReflection), DeliverableLineage(LineageReflection))
+	if !SelfManagedLineage(LineageReflection) {
+		t.Fatalf("reflection lineage = %v, want recorded self-managed", SelfManagedLineage(LineageReflection))
 	}
 }
 

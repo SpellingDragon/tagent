@@ -68,10 +68,9 @@ func TestMemoryAdmissionDedupAndForget(t *testing.T) {
 	}
 }
 
-// TestCallFrameAndApprovalValueContracts verifies CallFrame context helpers and approval hold value types.
+// TestCallFrameValueContract verifies CallFrame context helpers.
 // - WithCallFrame and CallFrameFrom round-trip the frame without mutating the parent context
-// - Hold, Denied, and HoldReceipt preserve their call and approval metadata
-func TestCallFrameAndApprovalValueContracts(t *testing.T) {
+func TestCallFrameValueContract(t *testing.T) {
 	base := context.Background()
 	if _, ok := task.CallFrameFrom(base); ok {
 		t.Fatalf("empty context carried a CallFrame")
@@ -84,18 +83,6 @@ func TestCallFrameAndApprovalValueContracts(t *testing.T) {
 	got, ok := task.CallFrameFrom(task.WithCallFrame(base, frame))
 	if !ok || got != frame {
 		t.Fatalf("CallFrameFrom = (%+v, %v), want %+v", got, ok, frame)
-	}
-
-	denied := task.Denied{Tool: "exec_run", Reason: "blocked"}
-	result := task.Result{CallID: "call-9", Tool: denied.Tool, Denied: &denied}
-	if result.CallID != "call-9" || result.Tool != "exec_run" || result.Denied == nil || *result.Denied != denied {
-		t.Fatalf("Result = %+v, want paired denial", result)
-	}
-
-	hold := task.Hold{TaskID: "task-h", Reason: "confirm", ApprovalID: "approval-1", ExpectedDigest: "digest-1"}
-	receipt := task.HoldReceipt{CallID: "call-9", Hold: hold}
-	if receipt.CallID != "call-9" || receipt.Hold != hold {
-		t.Fatalf("HoldReceipt = %+v, want call-9 with %+v", receipt, hold)
 	}
 	if task.ErrCallFrameMissing == nil {
 		t.Fatalf("ErrCallFrameMissing is nil")

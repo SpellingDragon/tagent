@@ -92,7 +92,7 @@ journalctl -u tagent-wechat -f                 # 实时日志
 | 路径 | 内容 | 备份优先级 |
 |------|------|-----------|
 | `.wechat-config/` | 登录态 cursor、消息去重 `seen.json` 与单层 `FactStore` 存储根 `.wechat-config/data/`（会话事实与 `approval` 等框架事实） | ★★★ 核心 |
-| `openspec/` | `plan` 子 Agent 计划文件写沙箱（`wizard.sh` 步骤 4 自动按 `file.base_dir` 初始化） | ★ 可选 |
+| `openspec/` | `plan` 子 Agent 计划文件工作目录（`wizard.sh` 步骤 4 自动按 `file.base_dir` 初始化） | ★ 可选 |
 | `data/` | 可选 `rl` 插件单流追加 JSONL（如 `attempts.jsonl`）轨迹输出目录 | ★ 可选 |
 | `.home/` | HOME(进程内配置文件) | ★ |
 | `workspace/` `.tagent-workspace/` | 微信附件/长文本落盘(可清理) | ☆ 临时 |

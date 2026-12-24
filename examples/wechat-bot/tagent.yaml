@@ -147,7 +147,7 @@ agents:
     final_round:
       max_rounds: 50
       timeout_seconds: 1200
-    # 知识面:skill_dirs 是技能仓根,file.base_dir 限定 read_file 的相对路径沙箱根。
+    # 知识面:skill_dirs 是技能仓根,file.base_dir 声明 read_file 的相对路径基准(物理隔离边界由宿主机操作系统账号权限控制)。
     skill_dirs: [skills]
     file:
       base_dir: .

@@ -247,18 +247,29 @@ func TestMeditationObservationTimestampPrecisionAndFloatMillis(t *testing.T) {
 	userAddr := event.Address{AgentID: "bot", SessionID: "chat-ts"}
 	reflectionAddr := event.Address{AgentID: "bot", SessionID: "reflection"}
 	harness := newMeditationEnvHarness("bot", userAddr, reflectionAddr)
-	harness.wakeFn = func(context.Context, plugin.WakeInput) error { return nil }
+	var (
+		wakeMu sync.Mutex
+		wakes  []plugin.WakeInput
+	)
+	harness.wakeFn = func(_ context.Context, req plugin.WakeInput) error {
+		wakeMu.Lock()
+		wakes = append(wakes, req)
+		wakeMu.Unlock()
+		return nil
+	}
 
 	recTS := time.Date(2026, 6, 1, 10, 0, 0, 123456789, time.UTC)
 	rfc3339TS := time.Date(2026, 6, 1, 10, 0, 0, 123111111, time.UTC)
 
 	rfcBody := []byte(fmt.Sprintf(
-		`{"key":"evt-rfc3339","type":"external_input","timestamp":%q,"meta":{"tagent.trigger_source":"user"},"message":{"role":"user","content":"rfc3339-fact"}}`,
+		`{"key":"evt-rfc3339","type":"external_input","timestamp":%q,"meta":{%q:"user"},"message":{"role":"user","content":"rfc3339-fact"}}`,
 		rfc3339TS.Format(time.RFC3339Nano),
+		event.MetaKeyTriggerSource,
 	))
 	floatMsBody := []byte(fmt.Sprintf(
-		`{"key":"evt-float-ms","type":"external_input","timestamp":%d.0,"meta":{"tagent.trigger_source":"user"},"message":{"role":"user","content":"float-ms-fact"}}`,
+		`{"key":"evt-float-ms","type":"external_input","timestamp":%d.0,"meta":{%q:"user"},"message":{"role":"user","content":"float-ms-fact"}}`,
 		recTS.UnixMilli(),
+		event.MetaKeyTriggerSource,
 	))
 
 	harness.factsByScope[userAddr] = []plugin.CommittedFact{
@@ -268,6 +279,7 @@ func TestMeditationObservationTimestampPrecisionAndFloatMillis(t *testing.T) {
 			Timestamp: recTS,
 			Type:      event.TypeExternalInput,
 			BodyLen:   int64(len(rfcBody)),
+			Summary:   "rfc3339-fact",
 			Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
 			Body:      rfcBody,
 		},
@@ -277,37 +289,56 @@ func TestMeditationObservationTimestampPrecisionAndFloatMillis(t *testing.T) {
 			Timestamp: recTS,
 			Type:      event.TypeExternalInput,
 			BodyLen:   int64(len(floatMsBody)),
+			Summary:   "float-ms-fact",
 			Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
 			Body:      floatMsBody,
 		},
 	}
 
-	consumer := meditation.NewConsumer()
-	refl, err := meditation.NewWakerReflection(meditation.ReflectionConfig{
-		Loop:    meditation.ReflectionLoop{Agent: "bot", Session: "reflection"},
-		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"bot"}, ReadNamespaces: []string{"bot"}},
-		Cadence: meditation.ReflectionCadence{Interval: time.Minute, MinGap: 0},
-		Prompt:  "reflect",
-	}, consumer, harness, harness)
+	bundle, err := meditation.NewModule().Build(ctx, plugin.ModuleEnv{
+		AgentID: "bot",
+		WorkDir: t.TempDir(),
+		Facts:   harness,
+		Waker:   harness,
+	}, map[string]any{
+		"interval": "5ms",
+		"min_gap":  "0s",
+		"prompt":   "reflect",
+	})
 	if err != nil {
-		t.Fatalf("NewWakerReflection = %v", err)
+		t.Fatalf("meditation.NewModule().Build = %v", err)
+	}
+	defer func() { _ = bundle.Close(ctx) }()
+
+	close(harness.ready)
+	deadline := time.Now().Add(2 * time.Second)
+	var firstWake plugin.WakeInput
+	var fired bool
+	for time.Now().Before(deadline) {
+		wakeMu.Lock()
+		if len(wakes) > 0 {
+			firstWake = wakes[0]
+			fired = true
+		}
+		wakeMu.Unlock()
+		if fired {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !fired {
+		t.Fatal("meditation module did not dispatch reflection wake within deadline")
 	}
 
-	outcome := refl.Tick(ctx, recTS.Add(time.Second))
-	if outcome.Scan == nil {
-		t.Fatalf("Tick outcome.Scan = nil, decision = %+v", outcome.Decision)
+	wantRFCLine := fmt.Sprintf("[bot] external_input: rfc3339-fact (external, %s)", rfc3339TS.UTC().Format(time.RFC3339Nano))
+	if !strings.Contains(firstWake.Prompt, wantRFCLine) {
+		t.Fatalf("wake prompt missing exact RFC3339Nano timestamp line %q:\n%s", wantRFCLine, firstWake.Prompt)
 	}
-	gotByID := map[event.EventID]time.Time{}
-	for _, fact := range outcome.Scan.Facts {
-		gotByID[fact.Identity.Key] = fact.Content.Timestamp
+	wantFloatLine := fmt.Sprintf("[bot] external_input: float-ms-fact (external, %s)", recTS.UTC().Format(time.RFC3339Nano))
+	if !strings.Contains(firstWake.Prompt, wantFloatLine) {
+		t.Fatalf("wake prompt missing preserved sub-millisecond timestamp line %q:\n%s", wantFloatLine, firstWake.Prompt)
 	}
-
-	gotRFC, ok := gotByID["evt-rfc3339"]
-	if !ok || !gotRFC.Equal(rfc3339TS) {
-		t.Fatalf("evt-rfc3339 timestamp = (%v, %v), want %v", gotRFC, ok, rfc3339TS)
-	}
-	gotFloat, ok := gotByID["evt-float-ms"]
-	if !ok || !gotFloat.Equal(recTS) {
-		t.Fatalf("evt-float-ms timestamp = (%v, %v), want %v", gotFloat, ok, recTS)
+	if gotWM := firstWake.Meta[meditation.MetaKeyWatermark]; gotWM != recTS.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("wake candidate watermark = %q, want %q", gotWM, recTS.UTC().Format(time.RFC3339Nano))
 	}
 }

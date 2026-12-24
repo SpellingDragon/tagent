@@ -131,7 +131,7 @@ func TestRunRefusesAnOperationOutsideTheSet(t *testing.T) {
 // - the guidance names the provisioning step and masks the program, so the model reads no implementation name
 func TestRunMissingBinaryIsActionable(t *testing.T) {
 	const missing = "definitely-not-a-real-binary-xyz"
-	_, err := NewOpenSpecBackend(WithOpenSpecBin(missing)).Run(
+	_, err := (&openspecBackend{bin: missing}).Run(
 		context.Background(), Request{Op: OpList})
 	if err == nil || !errors.Is(err, ErrBackendUnavailable) {
 		t.Fatalf("missing binary = %v, want %v", err, ErrBackendUnavailable)

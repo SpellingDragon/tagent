@@ -37,16 +37,6 @@ var _ Backend = (*openspecBackend)(nil)
 // OpenSpecOption configures one openspec backend.
 type OpenSpecOption func(*openspecBackend)
 
-// WithOpenSpecBin names the CLI binary or path; an empty name keeps the
-// default.
-func WithOpenSpecBin(bin string) OpenSpecOption {
-	return func(b *openspecBackend) {
-		if bin != "" {
-			b.bin = bin
-		}
-	}
-}
-
 // WithWorkDir sets the directory the CLI runs in — the directory that holds the
 // openspec workspace. An empty directory runs in the working directory of the process.
 func WithWorkDir(dir string) OpenSpecOption {

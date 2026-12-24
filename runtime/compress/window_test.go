@@ -44,8 +44,8 @@ func TestCompressModuleHasNoWindowConsumer(t *testing.T) {
 		CompressThreshold: 0.75,
 		KeepRecentTasks:   2,
 	}
-	mod := compress.NewModule(compress.WithWindow(want))
-	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addr.AgentID}, nil)
+	mod := compress.NewModule()
+	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addr.AgentID, ContextWindow: 4096}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}

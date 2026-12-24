@@ -10,7 +10,7 @@
 //
 //   - config.go states the declaration vocabulary every host shares;
 //   - decode.go maps a decoded source tree onto it, rejecting every key the surface does not name;
-//   - source.go decodes the source syntax, while defaults.go, clone.go, plugin_mount.go and fingerprint.go hold the default pass, deep copy, mount merge and content fingerprint.
+//   - source.go decodes the source syntax, while defaults.go, clone.go and plugin_mount.go hold the default pass, deep copy and mount merge.
 package config
 
 import "time"
@@ -49,9 +49,6 @@ type Declaration struct {
 	Servers map[string]MCPServerSpec
 	// App holds host-specific application configuration untouched by this layer.
 	App map[string]any
-	// Raw is the decoded source document before defaults and normalization are
-	// applied.
-	Raw map[string]any
 }
 
 // ProviderSpec names one provider connection entry in a declaration.
@@ -257,17 +254,6 @@ type FinalRoundSpec struct {
 	// PromptFile references a prompt file or builtin:<name> template for the
 	// closing round. Setting both Prompt and PromptFile is rejected at decode time.
 	PromptFile string
-}
-
-// isZero reports whether the budget places no bound at all: every field is the
-// zero of its kind, so the declaration states no watchdog.
-func (s FinalRoundSpec) isZero() bool {
-	return s == FinalRoundSpec{}
-}
-
-// isZero reports whether the prompt carries neither files nor inline text.
-func (s PromptSpec) isZero() bool {
-	return len(s.Files) == 0 && s.Text == ""
 }
 
 // ToolRef is a declaration-time reference to a tool or a sub-agent delegation

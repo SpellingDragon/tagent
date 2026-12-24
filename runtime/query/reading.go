@@ -18,8 +18,8 @@ import (
 //   - NewInventorySource(inventory) is the production ReadingSource over that inventory
 //   - ReadingSource.Freeze answers one DetailSource beside the per-source watermarks of the same gathering
 //   - DetailSource serves one frozen view: Order and DetailOf answer one identity at a time
-//   - NewProjection(inventory, window) and NewBoundedProjection(source, window, budget) are the Projection over that source
-//   - Projection.Snapshot, List and Detail read only frozen readings and never re-read the owners
+//   - NewProjection(inventory) and NewBoundedProjection(source, budget) are the Projection over that source
+//   - Projection.Snapshot reads one frozen reading and never re-reads the owners
 //   - a frozen reading is immutable: later owner changes never reach it
 //
 // 红线清单（4 条）：

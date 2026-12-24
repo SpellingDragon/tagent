@@ -77,7 +77,7 @@ func TestTelemetryLogObserverNestedMessageAndModelObserver(t *testing.T) {
 	tracer := &invariantTracer{}
 	meter := &invariantMeter{}
 	modLogger := &recordingLogger{}
-	mod := NewModule(WithLogger(modLogger), WithTracer(tracer), WithMeter(meter))
+	mod := &Module{logger: modLogger, tracer: tracer, meter: meter}
 	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, map[string]any{"otel_enabled": true})
 	if err != nil {
 		t.Fatalf("telemetry Build failed: %v", err)

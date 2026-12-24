@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -342,7 +343,7 @@ func (g *guardedFactStore) AppendCommitted(ctx context.Context, scope Scope, rec
 				rec.Header.ID, rec.Header.Seq)
 		}
 		hexSum := payloadSHA256(rec.Body)
-		if rec.Header.PayloadSHA256 != "" && rec.Header.PayloadSHA256 != hexSum {
+		if rec.Header.PayloadSHA256 != "" && strings.ToLower(rec.Header.PayloadSHA256) != hexSum {
 			return nil, fmt.Errorf("durable: record %q payload sha256 %q disagrees with body %q: %w",
 				rec.Header.ID, rec.Header.PayloadSHA256, hexSum, ErrArchiveCorrupt)
 		}
@@ -378,10 +379,11 @@ func (g *guardedFactStore) AppendCommitted(ctx context.Context, scope Scope, rec
 			return nil, fmt.Errorf("durable: committed record %q returned invalid seq %d: %w",
 				c.Header.ID, c.Header.Seq, ErrArchiveCorrupt)
 		}
-		if c.Header.PayloadSHA256 != expectedSHA[i] {
+		if strings.ToLower(c.Header.PayloadSHA256) != expectedSHA[i] {
 			return nil, fmt.Errorf("durable: committed record %q returned payload sha256 %q, want %q: %w",
 				c.Header.ID, c.Header.PayloadSHA256, expectedSHA[i], ErrArchiveCorrupt)
 		}
+		c.Header.PayloadSHA256 = expectedSHA[i]
 		first, seen := seenInBatch[c.Header.ID]
 		if c.Fresh {
 			if seen {
@@ -438,9 +440,14 @@ func (g *guardedFactStore) Get(ctx context.Context, scope Scope, id event.EventI
 		return FactRecord{}, false, fmt.Errorf("durable: get %q returned id %q: %w",
 			id, rec.Header.ID, ErrArchiveCorrupt)
 	}
+	if rec.Header.Seq < 1 {
+		return FactRecord{}, false, fmt.Errorf("durable: get %q returned invalid seq %d: %w",
+			id, rec.Header.Seq, ErrArchiveCorrupt)
+	}
 	if err := verifyBodyIntegrity(rec); err != nil {
 		return FactRecord{}, false, fmt.Errorf("durable: get %q failed integrity check: %w", id, err)
 	}
+	rec.Header.PayloadSHA256 = strings.ToLower(rec.Header.PayloadSHA256)
 	rec.Body = cloneBytes(rec.Body)
 	rec.Header.Meta = cloneMeta(rec.Header.Meta)
 	return rec, true, nil
@@ -461,23 +468,44 @@ func (g *guardedFactStore) Scan(ctx context.Context, query ScanQuery) ([]FactRec
 	if err != nil || recs == nil {
 		return recs, err
 	}
+	if query.Limit > 0 && len(recs) > query.Limit {
+		return nil, fmt.Errorf("durable: scan returned %d records above limit %d: %w",
+			len(recs), query.Limit, ErrArchiveCorrupt)
+	}
 
 	out := make([]FactRecord, len(recs))
+	var prevSeq int64
 	for i, rec := range recs {
 		if rec.Header.Scope != query.Scope {
 			return nil, fmt.Errorf("durable: scan record %q returned scope %s, want %s: %w",
 				rec.Header.ID, rec.Header.Scope, query.Scope, ErrArchiveCorrupt)
 		}
+		if rec.Header.ID == "" {
+			return nil, fmt.Errorf("durable: scan record %d missing event identity: %w",
+				i, ErrArchiveCorrupt)
+		}
+		if rec.Header.Seq < 1 || rec.Header.Seq <= prevSeq {
+			return nil, fmt.Errorf("durable: scan record %q returned out-of-order seq %d after %d: %w",
+				rec.Header.ID, rec.Header.Seq, prevSeq, ErrArchiveCorrupt)
+		}
+		prevSeq = rec.Header.Seq
+		if rec.Header.BodyLen < 0 {
+			return nil, fmt.Errorf("durable: scan record %q returned negative body length %d: %w",
+				rec.Header.ID, rec.Header.BodyLen, ErrArchiveCorrupt)
+		}
 		if rec.Header.PayloadSHA256 == "" {
 			return nil, fmt.Errorf("durable: scan record %q missing payload sha256: %w",
 				rec.Header.ID, ErrArchiveCorrupt)
 		}
-		if !query.HeadersOnly {
+		if query.HeadersOnly {
+			rec.Body = nil
+		} else {
 			if err := verifyBodyIntegrity(rec); err != nil {
 				return nil, fmt.Errorf("durable: scan record %q failed integrity check: %w", rec.Header.ID, err)
 			}
 			rec.Body = cloneBytes(rec.Body)
 		}
+		rec.Header.PayloadSHA256 = strings.ToLower(rec.Header.PayloadSHA256)
 		rec.Header.Meta = cloneMeta(rec.Header.Meta)
 		out[i] = rec
 	}
@@ -538,6 +566,10 @@ func (g *guardedFactStore) LoadCheckpoint(ctx context.Context, scope Scope) (Che
 	if err != nil || !ok {
 		return snap, ok, err
 	}
+	if snap.CutSeq < 0 {
+		return CheckpointSnapshot{}, false, fmt.Errorf("durable: load checkpoint %s returned negative cutSeq %d: %w",
+			scope, snap.CutSeq, ErrArchiveCorrupt)
+	}
 	snap.Payload = cloneBytes(snap.Payload)
 	return snap, true, nil
 }
@@ -557,7 +589,7 @@ func verifyBodyIntegrity(rec FactRecord) error {
 	if rec.Header.PayloadSHA256 == "" {
 		return fmt.Errorf("missing payload sha256: %w", ErrArchiveCorrupt)
 	}
-	if got := payloadSHA256(rec.Body); got != rec.Header.PayloadSHA256 {
+	if got := payloadSHA256(rec.Body); got != strings.ToLower(rec.Header.PayloadSHA256) {
 		return fmt.Errorf("payload sha256 %q disagrees with header %q: %w",
 			got, rec.Header.PayloadSHA256, ErrArchiveCorrupt)
 	}

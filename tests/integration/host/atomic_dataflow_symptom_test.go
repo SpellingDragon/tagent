@@ -496,18 +496,9 @@ agents:
 		t.Fatalf("new ABA checkpoint consumer #1: %v", err)
 	}
 	seedRec := atomicSymptomEventFactRecord(t, abaScope, abaAddr, "evt-aba-seed", "seed fact", time.Now().UTC())
-	if _, err := tier1.Store.AppendCommitted(ctx, abaScope, seedRec); err != nil {
+	if _, err := cp1.CommitFact(ctx, abaScope, seedRec); err != nil {
 		_ = tier1.Close()
-		t.Fatalf("append seed fact: %v", err)
-	}
-	storedSeed, found, err := tier1.Store.Get(ctx, abaScope, seedRec.Header.ID)
-	if err != nil || !found {
-		_ = tier1.Close()
-		t.Fatalf("read back seed fact: found=%v err=%v", found, err)
-	}
-	if err := cp1.ApplyFact(ctx, abaScope, checkpoint.CommittedFactOf(storedSeed)); err != nil {
-		_ = tier1.Close()
-		t.Fatalf("ApplyFact seed: %v", err)
+		t.Fatalf("CommitFact seed: %v", err)
 	}
 
 	ckpA, err := cp1.CheckpointScope(ctx, abaScope)
@@ -1466,8 +1457,10 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 	workScope := durable.Session(workAddr)
 	baseTime := time.Now().UTC().Add(-time.Hour)
 
-	for i := 0; i < 64; i++ {
-		rec := atomicSymptomEventFactRecord(
+	const seedCount = 256
+	seedBatch := make([]durable.FactRecord, seedCount)
+	for i := 0; i < seedCount; i++ {
+		seedBatch[i] = atomicSymptomEventFactRecord(
 			t,
 			seedScope,
 			seedAddr,
@@ -1475,29 +1468,30 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 			fmt.Sprintf("seed warmup document number %d", i),
 			baseTime.Add(time.Duration(i)*time.Second),
 		)
-		if _, err := tier.Store.AppendCommitted(ctx, seedScope, rec); err != nil {
-			_ = tier.Close()
-			t.Fatalf("append seed %d: %v", i, err)
-		}
+	}
+	if _, err := tier.Store.AppendCommitted(ctx, seedScope, seedBatch...); err != nil {
+		_ = tier.Close()
+		t.Fatalf("append seed batch: %v", err)
 	}
 	const workCount = 24
+	workBatch := make([]durable.FactRecord, workCount)
 	for i := 0; i < workCount; i++ {
-		rec := atomicSymptomEventFactRecord(
+		workBatch[i] = atomicSymptomEventFactRecord(
 			t,
 			workScope,
 			workAddr,
 			event.EventID(fmt.Sprintf("work-%03d", i)),
 			fmt.Sprintf("working set semantic candidate %d topic alpha", i),
-			baseTime.Add(time.Duration(100+i)*time.Second),
+			baseTime.Add(time.Duration(300+i)*time.Second),
 		)
-		if _, err := tier.Store.AppendCommitted(ctx, workScope, rec); err != nil {
-			_ = tier.Close()
-			t.Fatalf("append work %d: %v", i, err)
-		}
+	}
+	if _, err := tier.Store.AppendCommitted(ctx, workScope, workBatch...); err != nil {
+		_ = tier.Close()
+		t.Fatalf("append work batch: %v", err)
 	}
 
 	embedder := &atomicSymptomCountingEmbedder{}
-	index := search.NewStoreIndex(tier.Store, embedder, search.NewRRFFusion(), search.WithVectorCacheCap(64))
+	index := search.NewStoreIndex(tier.Store, embedder, search.NewRRFFusion())
 	defer func() { _ = index.Close() }()
 
 	seedQuery := search.Query{

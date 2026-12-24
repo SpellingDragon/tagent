@@ -169,27 +169,6 @@ func TestModelCallObservation(t *testing.T) {
 		}
 	})
 
-	t.Run("the iterator shape is observed the same way", func(t *testing.T) {
-		tracer, logger := &observedTracer{}, &observedLogger{}
-		watchObservation(t, tracer, logger)
-		answer := invariantAnswer("hello", 5, 2)
-		answer.Model = "model-b"
-
-		outcome := ReduceSeq(context.Background(), func(yield func(*Response) bool) {
-			yield(answer)
-		}, nil)
-
-		if outcome.Kind != KindCompleted {
-			t.Fatalf("terminal = %s, want the completed terminal of the answer", outcome.Kind)
-		}
-		if spans := tracer.started(); len(spans) != 0 {
-			t.Fatalf("spans = %v, want no span beside the framework generation span of the request", spans)
-		}
-		if !logger.mentions("info", "model response", "model=model-b", "prompt_tokens=5", "completion_tokens=2") {
-			t.Fatalf("info lines = %v, want the one bounded model-response line of the request", logger.lines)
-		}
-	})
-
 	t.Run("a streamed request counts every response it produced", func(t *testing.T) {
 		tracer, logger := &observedTracer{}, &observedLogger{}
 		watchObservation(t, tracer, logger)

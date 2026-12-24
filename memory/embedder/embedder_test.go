@@ -12,6 +12,18 @@ import (
 	"github.com/SpellingDragon/tagent/api/config"
 )
 
+func connectionOf(e *Embedder) config.EmbeddingSpec {
+	if e == nil {
+		return config.EmbeddingSpec{}
+	}
+	return config.EmbeddingSpec{
+		Provider:    e.provider,
+		Model:       e.model,
+		Dimensions:  e.dimensions,
+		APIEndpoint: e.endpoint,
+	}
+}
+
 // TestValidateRefusesHalfNamedConnections pins each named refusal of an incomplete declaration.
 func TestValidateRefusesHalfNamedConnections(t *testing.T) {
 	complete := config.EmbeddingSpec{
@@ -58,7 +70,7 @@ func TestNewResolvesTheProviderDefaultEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("assemble the declared connection: %v", err)
 	}
-	connection := embedded.Connection()
+	connection := connectionOf(embedded)
 	if connection.Provider != "zhipu" || connection.Model != "embedding-3" || connection.Dimensions != 512 {
 		t.Fatalf("connection = %+v, want the declared zhipu embedding-3 binding", connection)
 	}
@@ -184,7 +196,7 @@ func TestProviderInheritanceResolvesProtocolEndpointAndKeyEnv(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new inherited embedder: %v", err)
 		}
-		got := embedded.Connection()
+		got := connectionOf(embedded)
 		want := config.EmbeddingSpec{
 			Provider:    "openai",
 			Model:       "text-embedding-3-small",
@@ -218,7 +230,7 @@ func TestProviderInheritanceResolvesProtocolEndpointAndKeyEnv(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new alias embedder: %v", err)
 		}
-		got := embedded.Connection()
+		got := connectionOf(embedded)
 		if got.Provider != "openai" || got.APIEndpoint != "" {
 			t.Fatalf("connection = %+v, want protocol openai with empty endpoint", got)
 		}
@@ -248,7 +260,7 @@ func TestProviderInheritanceResolvesProtocolEndpointAndKeyEnv(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new merged embedder: %v", err)
 		}
-		got := embedded.Connection()
+		got := connectionOf(embedded)
 		want := config.EmbeddingSpec{
 			Provider:    "zhipu",
 			Model:       "embedding-3",
@@ -277,7 +289,7 @@ func TestProviderInheritanceResolvesProtocolEndpointAndKeyEnv(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new alias zhipu embedder: %v", err)
 		}
-		got := embedded.Connection()
+		got := connectionOf(embedded)
 		if got.Provider != "zhipu" || got.APIEndpoint != "https://open.bigmodel.cn/api/paas/v4" {
 			t.Fatalf("connection = %+v, want zhipu default endpoint", got)
 		}
@@ -342,7 +354,7 @@ func TestExplicitEmbeddingFieldsOverrideProviderDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatalf("new embedder with %+v: %v", spec, err)
 			}
-			got := embedded.Connection()
+			got := connectionOf(embedded)
 			if got.Provider != "zhipu" || got.APIEndpoint != tc.wantEndpoint {
 				t.Fatalf("connection = %+v, want zhipu with endpoint %q", got, tc.wantEndpoint)
 			}

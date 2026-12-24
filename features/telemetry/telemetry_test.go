@@ -164,16 +164,22 @@ func TestLogObserverRendersBoundedLines(t *testing.T) {
 	}
 }
 
+type testFactSink func(ctx context.Context, fact plugin.FactObservation) error
+
+func (f testFactSink) Observe(ctx context.Context, fact plugin.FactObservation) error {
+	return f(ctx, fact)
+}
+
 func TestTelemetryModuleBuildsObserversAndCloses(t *testing.T) {
 	ctx := context.Background()
 	var seen []plugin.FactObservation
-	sink := FactSinkFunc(func(_ context.Context, fact plugin.FactObservation) error {
+	sink := testFactSink(func(_ context.Context, fact plugin.FactObservation) error {
 		seen = append(seen, fact)
 		return nil
 	})
 	logger := &recordingLogger{}
 	closed := 0
-	module := NewModule(WithSink(sink), WithLogger(logger), WithCloser(func(context.Context) error { closed++; return nil }))
+	module := &Module{sink: sink, logger: logger, closers: []func(context.Context) error{func(context.Context) error { closed++; return nil }}}
 	if module.Name() != ModuleName {
 		t.Fatalf("module name = %q, want %q", module.Name(), ModuleName)
 	}
@@ -219,7 +225,7 @@ func TestTelemetryModuleBuildsObserversAndCloses(t *testing.T) {
 func TestCommitObserverForwardsFact(t *testing.T) {
 	ctx := context.Background()
 	var got plugin.FactObservation
-	observer := NewCommitObserver(FactSinkFunc(func(_ context.Context, fact plugin.FactObservation) error {
+	observer := NewCommitObserver(testFactSink(func(_ context.Context, fact plugin.FactObservation) error {
 		got = fact
 		return nil
 	}))
@@ -239,14 +245,14 @@ func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
 	ctx := context.Background()
 	sinkErr := errors.New("sink failed")
 	calls := 0
-	sink := FactSinkFunc(func(_ context.Context, _ plugin.FactObservation) error {
+	sink := testFactSink(func(_ context.Context, _ plugin.FactObservation) error {
 		calls++
 		if calls == 2 {
 			return sinkErr
 		}
 		return nil
 	})
-	module := NewModule(WithSink(sink), WithLogger(&recordingLogger{}))
+	module := &Module{sink: sink, logger: &recordingLogger{}}
 	bundle, err := module.Build(ctx, plugin.ModuleEnv{}, map[string]any{
 		"otel_enabled": true,
 	})

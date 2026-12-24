@@ -112,7 +112,7 @@ func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 	otherAddr := event.Address{AgentID: "other", SessionID: "s-other"}
 	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
-	reg := NewMemoryRegistry(WithConcurrencyLimit(2), WithTerminalTTL(time.Hour))
+	reg := NewMemoryRegistry()
 
 	if _, ok := reg.Get("missing"); ok {
 		t.Fatalf("Get(missing) succeeded, want false")
@@ -172,12 +172,6 @@ func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 	admit(addr, "t2", 3, base.Add(time.Second))
 	admit(otherAddr, "t-other", 4, base.Add(2*time.Second))
 
-	if err := reg.CheckConcurrencyLimit(addr); !errors.Is(err, ErrConcurrencyLimit) {
-		t.Fatalf("CheckConcurrencyLimit(addr) = %v, want ErrConcurrencyLimit", err)
-	}
-	if err := reg.CheckConcurrencyLimit(otherAddr); err != nil {
-		t.Fatalf("CheckConcurrencyLimit(otherAddr) = %v, want nil", err)
-	}
 	if got := len(reg.UnsettledTasks()); got != 3 {
 		t.Fatalf("UnsettledTasks() = %d, want 3", got)
 	}
@@ -205,9 +199,6 @@ func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 	settle(addr, "t1", StatusFailed, 8, base.Add(6*time.Second))
 	admit(addr, "t1", 9, base.Add(7*time.Second))
 
-	if err := reg.CheckConcurrencyLimit(addr); err != nil {
-		t.Fatalf("CheckConcurrencyLimit after settling = %v, want nil", err)
-	}
 	entry, ok := reg.Get("t1")
 	if !ok || entry.Status != StatusSettled {
 		t.Fatalf("Get(t1) = (%+v, %v), want StatusSettled", entry, ok)
@@ -224,25 +215,10 @@ func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 		t.Fatalf("PendingReflow after consuming t2 = %+v, want [t1]", pending)
 	}
 
-	if removed := reg.SweepExpired(base.Add(30 * time.Minute)); removed != 0 {
-		t.Fatalf("SweepExpired(30m) = %d, want 0", removed)
-	}
-	if removed := reg.SweepExpired(base.Add(2 * time.Hour)); removed != 1 {
-		t.Fatalf("SweepExpired(2h) = %d, want 1 (consumed t2 only)", removed)
-	}
-	if _, ok := reg.Get("t2"); ok {
-		t.Fatalf("expired consumed task t2 still present")
-	}
-	if _, ok := reg.Get("t1"); !ok {
-		t.Fatalf("unconsumed terminal task t1 was swept")
-	}
-	if _, ok := reg.Get("t-other"); !ok {
-		t.Fatalf("active task t-other was swept")
-	}
 	if got := len(reg.PendingReflow(addr)); got != 1 {
 		t.Fatalf("PendingReflow(addr) = %d, want 1", got)
 	}
-	if got := len(reg.AllTasks()); got != 2 {
+	if got := len(reg.AllTasks()); got != 3 {
 		t.Fatalf("AllTasks() = %d, want 2", got)
 	}
 }

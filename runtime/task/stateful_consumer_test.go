@@ -265,7 +265,7 @@ func countTasksForSource(entries []task.TaskEntry, source event.Address) int {
 // - zero-data-race and deadlock-free completion under -race
 func TestMemoryRegistryConcurrentAccessAndSnapshotRace(t *testing.T) {
 	ctx := context.Background()
-	reg := task.NewMemoryRegistry(task.WithConcurrencyLimit(16), task.WithTerminalTTL(time.Minute))
+	reg := task.NewMemoryRegistry()
 	now := time.Now().UTC()
 
 	var wg sync.WaitGroup
@@ -282,7 +282,6 @@ func TestMemoryRegistryConcurrentAccessAndSnapshotRace(t *testing.T) {
 				_ = reg.Apply(ctx, addr, plugin.CommittedFact{ID: event.EventID(fmt.Sprintf("a-%d-%d", w, step)), Seq: int64(step*3 + 1), Timestamp: now, Type: task.TaskRecordFactType, Body: admit})
 				_ = reg.PendingReflow(addr)
 				_ = reg.UnsettledTasks(addr)
-				_ = reg.CheckConcurrencyLimit(addr)
 				snap, err := reg.Snapshot(ctx, addr)
 				if err == nil && step%5 == 0 {
 					_ = reg.Restore(ctx, addr, snap)
@@ -291,7 +290,6 @@ func TestMemoryRegistryConcurrentAccessAndSnapshotRace(t *testing.T) {
 				_ = reg.Apply(ctx, addr, plugin.CommittedFact{ID: event.EventID(fmt.Sprintf("c-%d-%d", w, step)), Seq: int64(step*3 + 3), Timestamp: now, Type: task.TaskRecordFactType, Body: consume})
 				_, _ = reg.Get(taskID)
 				_ = reg.AllTasks()
-				_ = reg.SweepExpired(now.Add(2 * time.Minute))
 			}
 		}(worker, scope)
 	}

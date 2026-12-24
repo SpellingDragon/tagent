@@ -38,13 +38,7 @@ type Flow struct {
 	Tools              []trpctool.Tool
 	BackgroundSessions []event.SessionID
 
-	composed       bool
-	requestHooks   []RequestHook
-	callHooks      []CallHook
-	deliveryHooks  []DeliveryHook
-	observers      []FactObserver
-	modelObservers []ModelObserver
-	diagnostics    []diagnosticEntry
+	diagnostics []diagnosticEntry
 
 	once     sync.Once
 	closers  []func(context.Context) error
@@ -148,111 +142,10 @@ func NewFlow(bundles ...Bundle) (*Flow, error) {
 		Consumers:          consumers,
 		Tools:              tools,
 		BackgroundSessions: backgroundSessions,
-		composed:           true,
-		requestHooks:       requestHooks,
-		callHooks:          callHooks,
-		deliveryHooks:      deliveryHooks,
-		observers:          observers,
-		modelObservers:     modelObservers,
 		diagnostics:        diagnostics,
 		closers:            closers,
 	}
 	return flow, nil
-}
-
-// CombineFlows joins multiple flows in order into one pipeline with merged
-// hooks, observers, background sessions, diagnostics and combined closers.
-func CombineFlows(flows ...*Flow) *Flow {
-	var (
-		nonNil             int
-		requestHooks       []RequestHook
-		callHooks          []CallHook
-		deliveryHooks      []DeliveryHook
-		observers          []FactObserver
-		modelObservers     []ModelObserver
-		consumers          []StatefulConsumer
-		tools              []trpctool.Tool
-		backgroundSessions []event.SessionID
-		seenBG             = make(map[event.SessionID]bool)
-		diagnostics        []diagnosticEntry
-		diagIndex          = map[string]int{}
-		closers            []func(context.Context) error
-	)
-	for _, flow := range flows {
-		if flow == nil {
-			continue
-		}
-		nonNil++
-		if flow.composed {
-			requestHooks = append(requestHooks, flow.requestHooks...)
-			callHooks = append(callHooks, flow.callHooks...)
-			deliveryHooks = append(deliveryHooks, flow.deliveryHooks...)
-			observers = append(observers, flow.observers...)
-			modelObservers = append(modelObservers, flow.modelObservers...)
-		} else {
-			if len(flow.requestHooks) > 0 {
-				requestHooks = append(requestHooks, flow.requestHooks...)
-			} else if flow.Request != nil {
-				requestHooks = append(requestHooks, flow.Request)
-			}
-			if len(flow.callHooks) > 0 {
-				callHooks = append(callHooks, flow.callHooks...)
-			} else if flow.Call != nil {
-				callHooks = append(callHooks, flow.Call)
-			}
-			if len(flow.deliveryHooks) > 0 {
-				deliveryHooks = append(deliveryHooks, flow.deliveryHooks...)
-			} else if flow.Delivery != nil {
-				deliveryHooks = append(deliveryHooks, flow.Delivery)
-			}
-			if len(flow.observers) > 0 {
-				observers = append(observers, flow.observers...)
-			} else if flow.Observe != nil {
-				observers = append(observers, flow.Observe)
-			}
-			if len(flow.modelObservers) > 0 {
-				modelObservers = append(modelObservers, flow.modelObservers...)
-			} else if flow.ModelObserve != nil {
-				modelObservers = append(modelObservers, flow.ModelObserve)
-			}
-		}
-		consumers = append(consumers, flow.Consumers...)
-		tools = append(tools, flow.Tools...)
-		backgroundSessions = appendUniqueSessions(backgroundSessions, seenBG, flow.BackgroundSessions)
-		for _, entry := range flow.diagnostics {
-			if entry.fn == nil {
-				continue
-			}
-			if idx, exists := diagIndex[entry.name]; exists {
-				diagnostics[idx] = entry
-			} else {
-				diagIndex[entry.name] = len(diagnostics)
-				diagnostics = append(diagnostics, entry)
-			}
-		}
-		closers = append(closers, flow.closers...)
-	}
-	if nonNil == 0 {
-		return nil
-	}
-	return &Flow{
-		Request:            ComposePre(requestHooks...),
-		Call:               ComposePre(callHooks...),
-		Delivery:           ComposePre(deliveryHooks...),
-		Observe:            ComposePost(observers...),
-		ModelObserve:       ComposePost(modelObservers...),
-		Consumers:          slices.Clone(consumers),
-		Tools:              slices.Clone(tools),
-		BackgroundSessions: backgroundSessions,
-		composed:           true,
-		requestHooks:       slices.Clone(requestHooks),
-		callHooks:          slices.Clone(callHooks),
-		deliveryHooks:      slices.Clone(deliveryHooks),
-		observers:          slices.Clone(observers),
-		modelObservers:     slices.Clone(modelObservers),
-		diagnostics:        slices.Clone(diagnostics),
-		closers:            slices.Clone(closers),
-	}
 }
 
 func appendUniqueSessions(dst []event.SessionID, seen map[event.SessionID]bool, src []event.SessionID) []event.SessionID {

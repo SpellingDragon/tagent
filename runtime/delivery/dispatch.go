@@ -96,7 +96,7 @@ func executeObligation(ctx context.Context, c *Consumer, obligation string, d pl
 		return OutcomeRefused, ""
 	}
 
-	hook := c.deliveryHook()
+	hook := c.deliveryHookFor(d.Target)
 	payload, verdict, hookErr := hook(ctx, d)
 	if payload.ObligationID == "" {
 		payload.ObligationID = obligation

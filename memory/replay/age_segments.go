@@ -73,13 +73,6 @@ func (p *ReplayProjection) Append(_ context.Context, entry ProjectionEntry) bool
 	return true
 }
 
-// Len returns how many entries the projection holds.
-func (p *ReplayProjection) Len() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.entries)
-}
-
 // Entries returns a copy of the projection entries in their canonical form.
 func (p *ReplayProjection) Entries() []ProjectionEntry {
 	p.mu.Lock()
@@ -208,28 +201,6 @@ func LevelOfAge(age, keepRecent int) int {
 	}
 }
 
-// BandOfLevel reports the band one compress level belongs to under the age
-// ladder: L0 the newest band, L1 and L2 the middle band, L3 the oldest band. The
-// answer states where the ladder places material of a given distance; a fold
-// bands its segments by band promotion instead, so this reading is the ladder's
-// own and never the fold's decision.
-func BandOfLevel(level int) Band {
-	switch {
-	case level <= 0:
-		return BandNew
-	case level <= 2:
-		return BandMid
-	default:
-		return BandOld
-	}
-}
-
-// BandOfAge reports the band a closed segment of the given distance from the
-// newest one belongs to under the age ladder.
-func BandOfAge(age, keepRecent int) Band {
-	return BandOfLevel(LevelOfAge(age, keepRecent))
-}
-
 // Segment is one task-turn segment of a projection: the entries it spans, the
 // age and ladder level it reads, whether an agent output closed it, and the band
 // band promotion places it in. A segment no agent output closed is still in
@@ -247,26 +218,6 @@ type Segment struct {
 	Complete bool
 	// Entries are the projection entries the segment spans, in projection order.
 	Entries []ProjectionEntry
-}
-
-// Legacy reports whether the segment was closed by an agent output whose fact
-// recorded no readable input relation, so the entries before it were cut at the
-// positional boundary a chain predating the relation is interpreted under. The
-// answer is read from the closing output the segment spans, so it never drifts
-// from the entries: a segment still in progress answers false because no output
-// closed it, and a segment closed by an output that named its inputs answers
-// false whatever those inputs were. The mark is diagnostic only — the segment
-// rule, the bands and the folds read the same segments either way.
-func (s Segment) Legacy() bool {
-	if !s.Complete || len(s.Entries) == 0 {
-		return false
-	}
-	closing := s.Entries[len(s.Entries)-1]
-	if closing.Type != event.TypeAgentOutput {
-		return false
-	}
-	_, held := parseInputEvents(closing.inputEvents)
-	return !held
 }
 
 // SegmentsOf partitions the entries of one projection into its task-turn

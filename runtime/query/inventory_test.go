@@ -63,7 +63,8 @@ func TestInventoryTaskSourceRefusalNamesOnlyTaskDimension(t *testing.T) {
 		tasksErr: task.ErrSpecMissing,
 	})
 	ctx := context.Background()
-	_, err := inv.Tasks(ctx)
+	g := inv.gather(ctx)
+	err := g.namedError()
 	var source *SourceError
 	if !errors.As(err, &source) || source.Dimension != ObjectTask {
 		t.Fatalf("task refusal = %v, want a SourceError naming %s", err, ObjectTask)
@@ -71,17 +72,14 @@ func TestInventoryTaskSourceRefusalNamesOnlyTaskDimension(t *testing.T) {
 	if !errors.Is(err, task.ErrSpecMissing) || !errors.Is(err, ErrSourceUnreadable) {
 		t.Fatalf("task refusal = %v, want the source cause under ErrSourceUnreadable", err)
 	}
-	agents, err := inv.Agents(ctx)
-	if err != nil || len(agents) != 1 || !agents[0].Configured || !agents[0].Resident || !agents[0].Busy {
-		t.Fatalf("agent reading = %+v, %v, want the independent agent answered", agents, err)
+	if len(g.agents) != 1 || !g.agents[0].Configured || !g.agents[0].Resident || !g.agents[0].Busy {
+		t.Fatalf("agent reading = %+v, want the independent agent answered", g.agents)
 	}
-	sessions, err := inv.Sessions(ctx)
-	if err != nil || len(sessions) != 1 || !sessions[0].Held || sessions[0].Invocation != "inv-1" {
-		t.Fatalf("session reading = %+v, %v, want the independent session answered", sessions, err)
+	if len(g.sessions) != 1 || !g.sessions[0].Held || g.sessions[0].Invocation != "inv-1" {
+		t.Fatalf("session reading = %+v, want the independent session answered", g.sessions)
 	}
-	invocations, err := inv.Invocations(ctx)
-	if err != nil || len(invocations) != 1 || invocations[0].InvocationID != "inv-1" || invocations[0].Decision != "dec-1" {
-		t.Fatalf("invocation reading = %+v, %v, want the in-flight invocation answered", invocations, err)
+	if len(g.invocations) != 1 || g.invocations[0].InvocationID != "inv-1" || g.invocations[0].Decision != "dec-1" {
+		t.Fatalf("invocation reading = %+v, want the in-flight invocation answered", g.invocations)
 	}
 	if _, err := inv.View(ctx); !errors.Is(err, task.ErrSpecMissing) || !errors.Is(err, ErrSourceUnreadable) {
 		t.Fatalf("total view refusal = %v, want the named refusal instead of a partial view", err)
@@ -106,13 +104,13 @@ func TestInventorySiteSourceRefusalNamesDependentDimensions(t *testing.T) {
 		sitesErr: siteErr,
 	})
 	ctx := context.Background()
-	readers := map[ObjectKind]func() error{
-		ObjectAgent:      func() error { _, err := inv.Agents(ctx); return err },
-		ObjectSession:    func() error { _, err := inv.Sessions(ctx); return err },
-		ObjectInvocation: func() error { _, err := inv.Invocations(ctx); return err },
-	}
+	g := inv.gather(ctx)
 	for _, dim := range []ObjectKind{ObjectAgent, ObjectSession, ObjectInvocation} {
-		err := readers[dim]()
+		cause, ok := g.errs[dim]
+		if !ok {
+			t.Fatalf("%s recorded no refusal", dim)
+		}
+		err := error(&SourceError{Dimension: dim, Cause: cause})
 		var source *SourceError
 		if !errors.As(err, &source) || source.Dimension != dim {
 			t.Fatalf("%s refusal = %v, want a SourceError naming %s", dim, err, dim)
@@ -121,9 +119,8 @@ func TestInventorySiteSourceRefusalNamesDependentDimensions(t *testing.T) {
 			t.Fatalf("%s refusal = %v, want siteErr under ErrSourceUnreadable", dim, err)
 		}
 	}
-	tasks, err := inv.Tasks(ctx)
-	if err != nil || len(tasks) != 1 || tasks[0].TaskID != "task-1" {
-		t.Fatalf("task reading = %+v, %v, want task unaffected by site failure", tasks, err)
+	if len(g.tasks) != 1 || g.tasks[0].TaskID != "task-1" {
+		t.Fatalf("task reading = %+v, want task unaffected by site failure", g.tasks)
 	}
 	if _, err := inv.View(ctx); !errors.Is(err, siteErr) || !errors.Is(err, ErrSourceUnreadable) {
 		t.Fatalf("total view refusal = %v, want named refusal", err)
@@ -153,19 +150,14 @@ func TestInventoryAgentSourceRefusalNamesOnlyAgentDimension(t *testing.T) {
 		},
 	})
 	ctx := context.Background()
-	_, err := inv.Agents(ctx)
+	g := inv.gather(ctx)
+	err := g.namedError()
 	var source *SourceError
 	if !errors.As(err, &source) || source.Dimension != ObjectAgent || !errors.Is(err, agentErr) || !errors.Is(err, ErrSourceUnreadable) {
 		t.Fatalf("agent refusal = %v, want SourceError(%s, agentErr)", err, ObjectAgent)
 	}
-	if sessions, err := inv.Sessions(ctx); err != nil || len(sessions) != 1 {
-		t.Fatalf("sessions = %+v, %v, want session readable", sessions, err)
-	}
-	if invs, err := inv.Invocations(ctx); err != nil || len(invs) != 1 {
-		t.Fatalf("invocations = %+v, %v, want invocation readable", invs, err)
-	}
-	if tasks, err := inv.Tasks(ctx); err != nil || len(tasks) != 1 {
-		t.Fatalf("tasks = %+v, %v, want task readable", tasks, err)
+	if len(g.sessions) != 1 || len(g.invocations) != 1 || len(g.tasks) != 1 {
+		t.Fatalf("independent dimensions = (%d, %d, %d), want (1, 1, 1)", len(g.sessions), len(g.invocations), len(g.tasks))
 	}
 	if _, err := inv.View(ctx); !errors.Is(err, agentErr) || !errors.Is(err, ErrSourceUnreadable) {
 		t.Fatalf("view refusal = %v, want named refusal", err)
@@ -176,17 +168,10 @@ func TestInventoryAgentSourceRefusalNamesOnlyAgentDimension(t *testing.T) {
 func TestInventoryNilReadingRefusesAllDimensions(t *testing.T) {
 	inv := NewInventory(nil)
 	ctx := context.Background()
-	readers := map[ObjectKind]func() error{
-		ObjectAgent:      func() error { _, err := inv.Agents(ctx); return err },
-		ObjectSession:    func() error { _, err := inv.Sessions(ctx); return err },
-		ObjectInvocation: func() error { _, err := inv.Invocations(ctx); return err },
-		ObjectTask:       func() error { _, err := inv.Tasks(ctx); return err },
-	}
+	g := inv.gather(ctx)
 	for _, dim := range inventoryDimensions {
-		err := readers[dim]()
-		var source *SourceError
-		if !errors.As(err, &source) || source.Dimension != dim || !errors.Is(err, ErrSourceUnreadable) {
-			t.Fatalf("%s refusal = %v, want SourceError(%s, ErrSourceUnreadable)", dim, err, dim)
+		if _, ok := g.errs[dim]; !ok {
+			t.Fatalf("%s recorded no refusal on nil reading", dim)
 		}
 	}
 	if _, err := inv.View(ctx); !errors.Is(err, ErrSourceUnreadable) {

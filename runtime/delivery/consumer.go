@@ -50,15 +50,6 @@ type obligationWire struct {
 // Option configures one delivery consumer at construction.
 type Option func(*Consumer)
 
-// WithFlow attaches one composed plugin flow whose Delivery stage rules deliveries.
-func WithFlow(flow *plugin.Flow) Option {
-	return func(c *Consumer) {
-		if c != nil {
-			c.flow = flow
-		}
-	}
-}
-
 // WithRetryLimit overrides the redelivery attempt budget.
 func WithRetryLimit(limit int) Option {
 	return func(c *Consumer) {
@@ -73,15 +64,6 @@ func WithBackoff(unit time.Duration) Option {
 	return func(c *Consumer) {
 		if c != nil && unit > 0 {
 			c.backoffUnit = unit
-		}
-	}
-}
-
-// WithClock overrides the clock the consumer reads.
-func WithClock(now func() time.Time) Option {
-	return func(c *Consumer) {
-		if c != nil && now != nil {
-			c.now = now
 		}
 	}
 }
@@ -104,7 +86,8 @@ type Consumer struct {
 	committer   plugin.ScopedFactCommitter
 	sender      Sender
 	hook        plugin.DeliveryHook
-	flow        *plugin.Flow
+	flows       map[event.AgentID]*plugin.Flow
+	defaultFlow *plugin.Flow
 	retryLimit  int
 	backoffUnit time.Duration
 	now         func() time.Time
@@ -113,7 +96,10 @@ type Consumer struct {
 	inflight    map[string]chan struct{}
 }
 
-var _ plugin.StatefulConsumer = (*Consumer)(nil)
+var (
+	_ plugin.StatefulConsumer = (*Consumer)(nil)
+	_ plugin.FlowSubscriber   = (*Consumer)(nil)
+)
 
 // NewConsumer constructs one delivery consumer over store, sender and options.
 func NewConsumer(store durable.FactStore, sender Sender, opts ...Option) *Consumer {
@@ -138,20 +124,34 @@ func NewConsumer(store durable.FactStore, sender Sender, opts ...Option) *Consum
 // Name reports the stateful consumer name of the delivery ledger.
 func (c *Consumer) Name() string { return ConsumerName }
 
-// SetFlow attaches the composed plugin flow whose delivery hook rules outbound bodies.
-func (c *Consumer) SetFlow(flow *plugin.Flow) {
-	if c == nil {
+// SubscribeFlow binds the composed delivery hook flow of agentID via plugin.FlowSubscriber.
+func (c *Consumer) SubscribeFlow(agentID event.AgentID, flow *plugin.Flow) {
+	if c == nil || flow == nil {
 		return
 	}
 	c.mu.Lock()
-	c.flow = flow
+	if c.flows == nil {
+		c.flows = map[event.AgentID]*plugin.Flow{}
+	}
+	if agentID != "" {
+		c.flows[agentID] = flow
+	}
+	if c.defaultFlow == nil || agentID == "" {
+		c.defaultFlow = flow
+	}
 	c.mu.Unlock()
 }
 
-// deliveryHook answers the unified delivery hook this consumer runs before sending.
-func (c *Consumer) deliveryHook() plugin.DeliveryHook {
+// deliveryHookFor answers the unified delivery hook ruling target before sending.
+func (c *Consumer) deliveryHookFor(target event.Address) plugin.DeliveryHook {
 	c.mu.Lock()
-	flow := c.flow
+	var flow *plugin.Flow
+	if target.AgentID != "" && c.flows != nil {
+		flow = c.flows[target.AgentID]
+	}
+	if flow == nil {
+		flow = c.defaultFlow
+	}
 	hook := c.hook
 	c.mu.Unlock()
 	if flow != nil && flow.Delivery != nil {
@@ -511,20 +511,6 @@ func (c *Consumer) releaseInflight(obligation string, done chan struct{}) {
 	close(done)
 }
 
-// StateOf answers the current state of one obligation, including terminal states.
-func (c *Consumer) StateOf(obligation string) (string, bool) {
-	if c == nil || obligation == "" {
-		return "", false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ob := c.obligations[obligation]
-	if ob == nil {
-		return "", false
-	}
-	return ob.state, true
-}
-
 // Obligations answers the unsettled obligations in identity order.
 func (c *Consumer) Obligations() []Obligation {
 	if c == nil {
@@ -561,24 +547,6 @@ func (c *Consumer) HeldDeliveries() []HeldDelivery {
 	}
 	c.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
-}
-
-// PendingRetries answers the queued automatic redeliveries in identity order.
-func (c *Consumer) PendingRetries() []RetryEntry {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	out := make([]RetryEntry, 0, len(c.retries))
-	for id, entry := range c.retries {
-		if entry == nil {
-			continue
-		}
-		out = append(out, RetryEntry{ID: id, Attempt: entry.attempt, Due: entry.due})
-	}
-	c.mu.Unlock()
-	sortRetries(out)
 	return out
 }
 
@@ -636,77 +604,6 @@ func (c *Consumer) RunDueRetries(ctx context.Context, now time.Time) (int, error
 		executed++
 	}
 	return executed, nil
-}
-
-// Hold parks one obligation for approval without calling the sender.
-func (c *Consumer) Hold(ctx context.Context, obligation string, d plugin.DeliveryPayload, reason string) error {
-	if c == nil {
-		return nil
-	}
-	if obligation == "" {
-		return fmt.Errorf("%w: empty identity", ErrDeliveryNotFound)
-	}
-	if reason == "" {
-		reason = ReasonApproval
-	}
-	d.ObligationID = obligation
-	if c.isTerminalLocal(obligation) {
-		return nil
-	}
-	return c.recordSettlement(ctx, SettlementRecord{
-		Obligation:    obligation,
-		State:         HeldStateOf(reason),
-		Reason:        reason,
-		Target:        d.Target,
-		Content:       d.Content,
-		TriggerSource: d.TriggerSource,
-		Meta:          cloneMeta(d.Meta),
-	})
-}
-
-// Settle records a landed sent settlement for one obligation.
-func (c *Consumer) Settle(ctx context.Context, obligation string, d plugin.DeliveryPayload) error {
-	if c == nil {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if obligation == "" {
-		return fmt.Errorf("%w: empty identity", ErrDeliveryNotFound)
-	}
-	d.ObligationID = obligation
-	for {
-		c.mu.Lock()
-		if c.inflight == nil {
-			c.inflight = map[string]chan struct{}{}
-		}
-		if wait, busy := c.inflight[obligation]; busy {
-			c.mu.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		if ob := c.obligations[obligation]; ob != nil && StateSettled(ob.state) {
-			c.mu.Unlock()
-			return nil
-		}
-		done := make(chan struct{})
-		c.inflight[obligation] = done
-		c.mu.Unlock()
-		defer c.releaseInflight(obligation, done)
-		return c.recordSettlement(ctx, SettlementRecord{
-			Obligation:    obligation,
-			State:         StateSent,
-			Target:        d.Target,
-			Content:       d.Content,
-			TriggerSource: d.TriggerSource,
-			Meta:          cloneMeta(d.Meta),
-		})
-	}
 }
 
 // Refuse records a terminal operator refusal for one held obligation.
@@ -779,12 +676,4 @@ func (c *Consumer) Approve(ctx context.Context, obligation string) error {
 		return fmt.Errorf("delivery: approval of %s did not land: %s", obligation, cause)
 	}
 	return nil
-}
-
-// isTerminalLocal reports whether obligation already reached a terminal state in memory.
-func (c *Consumer) isTerminalLocal(obligation string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ob := c.obligations[obligation]
-	return ob != nil && StateSettled(ob.state)
 }

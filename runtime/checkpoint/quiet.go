@@ -25,10 +25,10 @@ import (
 // checkpointFormatVersion is the envelope layout version this build writes and reads.
 const checkpointFormatVersion = 1
 
-// WaterMark names the confirmed position of one consumer inside one scope: the
+// waterMark names the confirmed position of one consumer inside one scope: the
 // sequence and identity of the newest business fact whose state the consumer
 // holds.
-type WaterMark struct {
+type waterMark struct {
 	Seq     int64
 	EventID event.EventID
 }
@@ -81,7 +81,7 @@ type drainFrame struct {
 type appliedConsumerRecord struct {
 	consumer  plugin.StatefulConsumer
 	name      string
-	priorMark WaterMark
+	priorMark waterMark
 	hadPrior  bool
 }
 
@@ -118,7 +118,7 @@ type Consumer struct {
 	mu            sync.Mutex
 	consumers     []plugin.StatefulConsumer
 	byName        map[string]plugin.StatefulConsumer
-	marks         map[markKey]WaterMark
+	marks         map[markKey]waterMark
 	fence         *scopeFence
 	everyN        int
 	dirtyScopes   map[durable.Scope]struct{}
@@ -172,7 +172,7 @@ func NewConsumer(store durable.FactStore, consumers []plugin.StatefulConsumer, o
 	c := &Consumer{
 		store:         store,
 		byName:        map[string]plugin.StatefulConsumer{},
-		marks:         map[markKey]WaterMark{},
+		marks:         map[markKey]waterMark{},
 		fence:         newScopeFence(),
 		dirtyScopes:   map[durable.Scope]struct{}{},
 		pendingN:      map[durable.Scope]int{},
@@ -245,27 +245,6 @@ func (c *Consumer) Register(consumer plugin.StatefulConsumer) error {
 	return nil
 }
 
-// Consumers answers the registered consumers in registration order.
-func (c *Consumer) Consumers() []plugin.StatefulConsumer {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]plugin.StatefulConsumer(nil), c.consumers...)
-}
-
-// Watermark answers the confirmed watermark of one consumer in one scope.
-func (c *Consumer) Watermark(consumerName string, scope durable.Scope) (WaterMark, bool) {
-	if c == nil {
-		return WaterMark{}, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	mark, ok := c.marks[markKey{consumer: consumerName, scope: scope}]
-	return mark, ok
-}
-
 // DirtyScopes answers the scopes modified since their last saved checkpoint in stable order.
 func (c *Consumer) DirtyScopes() []durable.Scope {
 	if c == nil {
@@ -301,13 +280,33 @@ func (c *Consumer) clearSaveStateLocked(scope durable.Scope) {
 	}
 }
 
+func verifyContiguousRecords(scope durable.Scope, records []durable.FactRecord) error {
+	for i, rec := range records {
+		wantSeq := int64(i + 1)
+		if rec.Header.Seq != wantSeq {
+			return fmt.Errorf("%w: scope %s fact chain breaks contiguous sequence at index %d: got seq %d, want %d",
+				durable.ErrArchiveCorrupt, scope, i, rec.Header.Seq, wantSeq)
+		}
+	}
+	return nil
+}
+
 // applyFactLocked delivers one business fact to registered consumers under the
-// scope fence, committing watermarks only when every consumer succeeds and
-// rolling back already-applied consumers (or tainting scope) on partial failure.
+// scope fence, committing watermarks only when every consumer succeeds across a
+// contiguous sequence step and rolling back already-applied consumers (or
+// tainting scope) on partial failure.
 func (c *Consumer) applyFactLocked(ctx context.Context, scope durable.Scope, addr event.Address, record plugin.CommittedFact) (bool, error) {
+	if record.Seq <= 0 {
+		return false, fmt.Errorf("%w: apply fact %q in %s carries non-positive seq %d",
+			durable.ErrArchiveCorrupt, record.ID, scope, record.Seq)
+	}
 	c.mu.Lock()
+	if taintErr := c.taintedScopes[scope]; taintErr != nil {
+		c.mu.Unlock()
+		return false, fmt.Errorf("%w: scope %s: %w", ErrScopeTainted, scope, taintErr)
+	}
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
-	priorMarks := make([]WaterMark, len(consumers))
+	priorMarks := make([]waterMark, len(consumers))
 	hadPriors := make([]bool, len(consumers))
 	for i, consumer := range consumers {
 		priorMarks[i], hadPriors[i] = c.marks[markKey{consumer: consumer.Name(), scope: scope}]
@@ -315,26 +314,44 @@ func (c *Consumer) applyFactLocked(ctx context.Context, scope durable.Scope, add
 	c.mu.Unlock()
 
 	applied := make([]appliedConsumerRecord, 0, len(consumers))
+	rollbackIfNeeded := func(cause error) (bool, error) {
+		if len(applied) > 0 {
+			rollbackCtx := context.WithoutCancel(ctx)
+			if rollbackErr := c.rollbackAppliedConsumersLocked(rollbackCtx, scope, addr, applied); rollbackErr != nil {
+				c.mu.Lock()
+				if c.taintedScopes == nil {
+					c.taintedScopes = map[durable.Scope]error{}
+				}
+				c.taintedScopes[scope] = rollbackErr
+				c.mu.Unlock()
+				return false, errors.Join(cause, rollbackErr)
+			}
+		}
+		return false, cause
+	}
 	for i, consumer := range consumers {
 		name := consumer.Name()
-		if hadPriors[i] && record.Seq > 0 && record.Seq <= priorMarks[i].Seq {
-			continue
+		priorSeq := int64(0)
+		if hadPriors[i] {
+			priorSeq = priorMarks[i].Seq
+			if record.Seq < priorSeq {
+				continue
+			}
+			if record.Seq == priorSeq {
+				if record.ID != priorMarks[i].EventID {
+					return rollbackIfNeeded(fmt.Errorf("%w: consumer %q in %s watermark (%d, %q) conflicts with (%d, %q)",
+						durable.ErrArchiveCorrupt, name, scope, priorSeq, priorMarks[i].EventID, record.Seq, record.ID))
+				}
+				continue
+			}
+		}
+		if record.Seq != priorSeq+1 {
+			return rollbackIfNeeded(fmt.Errorf("%w: consumer %q in %s expected contiguous seq %d, got %d (fact %q)",
+				durable.ErrArchiveCorrupt, name, scope, priorSeq+1, record.Seq, record.ID))
 		}
 		if err := consumer.Apply(ctx, addr, record); err != nil {
 			applyErr := fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.ID, name, scope, err)
-			if len(applied) > 0 {
-				rollbackCtx := context.WithoutCancel(ctx)
-				if rollbackErr := c.rollbackAppliedConsumersLocked(rollbackCtx, scope, addr, applied); rollbackErr != nil {
-					c.mu.Lock()
-					if c.taintedScopes == nil {
-						c.taintedScopes = map[durable.Scope]error{}
-					}
-					c.taintedScopes[scope] = rollbackErr
-					c.mu.Unlock()
-					return false, errors.Join(applyErr, rollbackErr)
-				}
-			}
-			return false, applyErr
+			return rollbackIfNeeded(applyErr)
 		}
 		applied = append(applied, appliedConsumerRecord{
 			consumer:  consumer,
@@ -348,10 +365,10 @@ func (c *Consumer) applyFactLocked(ctx context.Context, scope durable.Scope, add
 	}
 	c.mu.Lock()
 	if c.marks == nil {
-		c.marks = map[markKey]WaterMark{}
+		c.marks = map[markKey]waterMark{}
 	}
 	for _, entry := range applied {
-		c.marks[markKey{consumer: entry.name, scope: scope}] = WaterMark{Seq: record.Seq, EventID: record.ID}
+		c.marks[markKey{consumer: entry.name, scope: scope}] = waterMark{Seq: record.Seq, EventID: record.ID}
 	}
 	c.noteDirtyLocked(scope)
 	c.mu.Unlock()
@@ -369,12 +386,10 @@ func (c *Consumer) rollbackAppliedConsumersLocked(ctx context.Context, scope dur
 		return fmt.Errorf("checkpoint: scan scope %s for rollback: %w", scope, err)
 	}
 	sortRecordsBySeq(records)
-	var maxFactSeq int64
-	for _, rec := range records {
-		if rec.Header.Seq > maxFactSeq {
-			maxFactSeq = rec.Header.Seq
-		}
+	if err := verifyContiguousRecords(scope, records); err != nil {
+		return err
 	}
+	maxFactSeq := int64(len(records))
 	env, hasEnv, err := c.loadValidCheckpoint(ctx, scope, records, maxFactSeq)
 	if err != nil {
 		return err
@@ -456,33 +471,48 @@ func (c *Consumer) CommitFact(ctx context.Context, scope durable.Scope, record d
 			durable.ErrScopeOwnerMismatch, record.Header.ID, record.Header.Scope, scope)
 	}
 
+	item, obsItem, err := c.commitFactFenced(ctx, scope, addr, record, meta)
+	if err != nil {
+		return item, err
+	}
+	if obsItem != nil {
+		if err := c.drainObservations(ctx, scope, obsItem); err != nil {
+			return item, err
+		}
+	}
+	return item, nil
+}
+
+func (c *Consumer) commitFactFenced(ctx context.Context, scope durable.Scope, addr event.Address, record durable.FactRecord, meta []CommitMeta) (durable.CommittedFact, *pendingObservation, error) {
 	unlock := c.lockScope(scope)
+	defer unlock()
+
+	c.mu.Lock()
+	if taintErr := c.taintedScopes[scope]; taintErr != nil {
+		c.mu.Unlock()
+		return durable.CommittedFact{}, nil, fmt.Errorf("%w: scope %s: %w", ErrScopeTainted, scope, taintErr)
+	}
+	c.mu.Unlock()
+
 	results, err := c.store.AppendCommitted(ctx, scope, record)
 	if err != nil {
-		unlock()
-		return durable.CommittedFact{}, err
+		return durable.CommittedFact{}, nil, err
 	}
 	if len(results) != 1 {
-		unlock()
-		return durable.CommittedFact{}, fmt.Errorf("%w: append returned %d facts, want 1", durable.ErrArchiveCorrupt, len(results))
+		return durable.CommittedFact{}, nil, fmt.Errorf("%w: append returned %d facts, want 1", durable.ErrArchiveCorrupt, len(results))
 	}
 	item := results[0]
-	if item.Fresh {
-		c.mu.Lock()
-		c.noteDirtyLocked(scope)
-		c.mu.Unlock()
-	}
 
 	fullRecord := record
 	fullRecord.Header = item.Header
 	if _, err := c.applyFactLocked(ctx, scope, addr, CommittedFactOf(fullRecord)); err != nil {
-		unlock()
-		return item, err
+		return item, nil, err
 	}
 
 	var obsItem *pendingObservation
 	if item.Fresh {
 		c.mu.Lock()
+		c.noteDirtyLocked(scope)
 		if c.pendingN == nil {
 			c.pendingN = map[durable.Scope]int{}
 		}
@@ -536,14 +566,7 @@ func (c *Consumer) CommitFact(ctx context.Context, scope durable.Scope, record d
 			c.enqueueObservation(scope, obsItem, owner)
 		}
 	}
-	unlock()
-
-	if obsItem != nil {
-		if err := c.drainObservations(ctx, scope, obsItem); err != nil {
-			return item, err
-		}
-	}
-	return item, nil
+	return item, obsItem, nil
 }
 
 // mergeCommitMeta clones base and overlays every non-empty CommitMeta map.
@@ -781,29 +804,6 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 		c.obsMu.Unlock()
 		current = nil
 	}
-}
-
-// ApplyFact delivers one committed business fact to every registered consumer
-// and advances each consumer's watermark under the scope fence. Facts already
-// covered by a consumer's watermark are skipped.
-func (c *Consumer) ApplyFact(ctx context.Context, scope durable.Scope, record plugin.CommittedFact) error {
-	if c == nil {
-		return ErrNoStore
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := scope.Validate(); err != nil {
-		return err
-	}
-	addr, err := AddressOfScope(scope)
-	if err != nil {
-		return err
-	}
-	unlock := c.lockScope(scope)
-	defer unlock()
-	_, err = c.applyFactLocked(ctx, scope, addr, record)
-	return err
 }
 
 // CheckpointScope snapshots every registered consumer for scope under the scope
@@ -1130,12 +1130,10 @@ func (c *Consumer) restoreScopeLocked(ctx context.Context, scope durable.Scope, 
 		return fmt.Errorf("checkpoint: scan scope %s for restore: %w", scope, err)
 	}
 	sortRecordsBySeq(records)
-	var maxFactSeq int64
-	for _, rec := range records {
-		if rec.Header.Seq > maxFactSeq {
-			maxFactSeq = rec.Header.Seq
-		}
+	if err := verifyContiguousRecords(scope, records); err != nil {
+		return err
 	}
+	maxFactSeq := int64(len(records))
 
 	c.mu.Lock()
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
@@ -1188,9 +1186,9 @@ func (c *Consumer) restoreScopeLocked(ctx context.Context, scope durable.Scope, 
 	}
 
 	tailCount := 0
-	nextMarks := make([]WaterMark, len(consumers))
+	nextMarks := make([]waterMark, len(consumers))
 	for i := range consumers {
-		nextMarks[i] = WaterMark{Seq: cutSeq, EventID: cutID}
+		nextMarks[i] = waterMark{Seq: cutSeq, EventID: cutID}
 	}
 	for _, record := range records {
 		if usedSnapshot && record.Header.Seq <= cutSeq {
@@ -1202,13 +1200,13 @@ func (c *Consumer) restoreScopeLocked(ctx context.Context, scope durable.Scope, 
 			if err := consumer.Apply(ctx, addr, fact); err != nil {
 				return fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.Header.ID, consumer.Name(), scope, err)
 			}
-			nextMarks[i] = WaterMark{Seq: record.Header.Seq, EventID: record.Header.ID}
+			nextMarks[i] = waterMark{Seq: record.Header.Seq, EventID: record.Header.ID}
 		}
 	}
 
 	c.mu.Lock()
 	if c.marks == nil {
-		c.marks = map[markKey]WaterMark{}
+		c.marks = map[markKey]waterMark{}
 	}
 	for i, consumer := range consumers {
 		c.marks[markKey{consumer: consumer.Name(), scope: scope}] = nextMarks[i]

@@ -117,31 +117,6 @@ func (b *BudgetManager) CheckWithPending(level RiskLevel, pending int64) error {
 	return nil
 }
 
-// Admit rules on one operation of the given grade and counts it when admitted.
-func (b *BudgetManager) Admit(level RiskLevel) error {
-	if b == nil || (level != RiskHigh && level != RiskMedium) {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.rollLocked(b.Now())
-
-	limit := b.cfg.MaxMediumRisk
-	if level == RiskHigh {
-		limit = b.cfg.MaxHighRisk
-	}
-	var total int64
-	for _, c := range b.buckets[level] {
-		total += c
-	}
-	if total >= int64(limit) {
-		return ErrBudgetExhausted
-	}
-	idx := b.currentBucketLocked()
-	b.buckets[level][idx]++
-	return nil
-}
-
 // AdmitAt records one operation of the given grade into the bucket covering at when at lies inside the active window.
 func (b *BudgetManager) AdmitAt(level RiskLevel, at time.Time) bool {
 	if b == nil || (level != RiskHigh && level != RiskMedium) {
@@ -157,21 +132,6 @@ func (b *BudgetManager) AdmitAt(level RiskLevel, at time.Time) bool {
 	}
 	b.buckets[level][idx]++
 	return true
-}
-
-// Usage reports how much of the window budget the given grade spent.
-func (b *BudgetManager) Usage(level RiskLevel) int64 {
-	if b == nil {
-		return 0
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.rollLocked(b.Now())
-	var total int64
-	for _, c := range b.buckets[level] {
-		total += c
-	}
-	return total
 }
 
 func (b *BudgetManager) rollLocked(now time.Time) {

@@ -396,20 +396,6 @@ func (c *Consumer) chargeBudgetAt(scope event.Address, factID, callID string, le
 	_ = budget.AdmitAt(level, effectiveAt)
 }
 
-func (c *Consumer) budgetUsage(scope event.Address, level RiskLevel) int64 {
-	if c == nil || c.budgetCfg == nil {
-		return 0
-	}
-	c.mu.Lock()
-	state := c.stateForLocked(scope)
-	budget := state.budget
-	c.mu.Unlock()
-	if budget == nil {
-		return 0
-	}
-	return budget.Usage(level)
-}
-
 func (c *Consumer) appendAudit(scope event.Address, record DenialRecord) {
 	if c == nil {
 		return
@@ -424,28 +410,6 @@ func (c *Consumer) appendAudit(scope event.Address, record DenialRecord) {
 	if len(state.audits) > maxAuditRecords {
 		state.audits = state.audits[len(state.audits)-maxAuditRecords:]
 	}
-}
-
-// Records answers a copy of the audit records held for the scope, newest last.
-func (c *Consumer) Records(scope event.Address) []DenialRecord {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	state := c.scopes[scope]
-	if state == nil {
-		return nil
-	}
-	return append([]DenialRecord(nil), state.audits...)
-}
-
-// BudgetUsage reports the admitted count of one grade in the scope window.
-func (c *Consumer) BudgetUsage(ctx context.Context, scope event.Address, level RiskLevel) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.budgetUsage(scope, level), nil
 }
 
 func (c *Consumer) diagnosticsCounts() (scopes int, audits int, budgetEnabled bool) {

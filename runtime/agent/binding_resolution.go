@@ -29,9 +29,6 @@ func inheritDeclaredBinding(binding, declared state.AgentBinding) state.AgentBin
 		binding.Tools = declared.Tools
 	}
 	binding.PromptSource = inheritPromptSource(binding.PromptSource, declared.PromptSource)
-	if binding.FileSource == nil {
-		binding.FileSource = declared.FileSource
-	}
 	if binding.Set == nil {
 		binding.Set = declared.Set
 	}
@@ -54,9 +51,9 @@ func inheritPromptSource(current, declared state.PromptSource) state.PromptSourc
 }
 
 // inheritIssuerBinding fills only the faces an ad-hoc sub-agent may inherit
-// from its issuer: a missing model, flow or tool-set connection, and the file
-// source when the binding names its own prompt files. The issuer's tool list
-// and prompt files stay with the issuer.
+// from its issuer: a missing model, flow or tool-set connection, and the prompt
+// root when the binding names its own prompt files. The issuer's tool list and
+// prompt files stay with the issuer.
 func inheritIssuerBinding(binding, issuer state.AgentBinding) state.AgentBinding {
 	if binding.Model == nil {
 		binding.Model = issuer.Model
@@ -64,8 +61,8 @@ func inheritIssuerBinding(binding, issuer state.AgentBinding) state.AgentBinding
 	if binding.Flow == nil {
 		binding.Flow = issuer.Flow
 	}
-	if len(binding.PromptSource.Files) > 0 && binding.FileSource == nil {
-		binding.FileSource = issuer.FileSource
+	if len(binding.PromptSource.Files) > 0 && binding.PromptSource.Root == "" {
+		binding.PromptSource.Root = issuer.PromptSource.Root
 	}
 	if binding.Set == nil {
 		binding.Set = issuer.Set

@@ -54,29 +54,6 @@ type FactScanReader interface {
 
 var _ FactScanReader = durable.FactStore(nil)
 
-// StoreIndexOption configures a StoreIndex created by NewStoreIndex.
-type StoreIndexOption func(*StoreIndex)
-
-// WithCandidateWindow sets the per-scope recent record scan window. Non-positive
-// values leave DefaultCandidateWindow unchanged.
-func WithCandidateWindow(limit int) StoreIndexOption {
-	return func(s *StoreIndex) {
-		if limit > 0 {
-			s.candidateWindow = limit
-		}
-	}
-}
-
-// WithVectorCacheCap sets the fixed entry cap for cached candidate embeddings.
-// Zero disables caching; negative values are ignored.
-func WithVectorCacheCap(cap int) StoreIndexOption {
-	return func(s *StoreIndex) {
-		if cap >= 0 {
-			s.vectorCacheCap = cap
-		}
-	}
-}
-
 type vectorCacheKey struct {
 	scope durable.Scope
 	id    event.EventID
@@ -253,8 +230,8 @@ type StoreIndex struct {
 }
 
 // NewStoreIndex constructs a StoreIndex backed by store, optional embedder,
-// optional fusion rule, and StoreIndexOption overrides.
-func NewStoreIndex(store FactScanReader, embedder memory.Embedder, fusion Fusion, opts ...StoreIndexOption) *StoreIndex {
+// and optional fusion rule.
+func NewStoreIndex(store FactScanReader, embedder memory.Embedder, fusion Fusion) *StoreIndex {
 	if fusion == nil {
 		fusion = NewRRFFusion()
 	}
@@ -267,11 +244,6 @@ func NewStoreIndex(store FactScanReader, embedder memory.Embedder, fusion Fusion
 		queueCap:        defaultIndexQueueCap,
 		vectorTopK:      DefaultLimit,
 		keywordTopK:     DefaultLimit,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(idx)
-		}
 	}
 	idx.vectors = newBoundedVectorCache(idx.vectorCacheCap)
 	return idx

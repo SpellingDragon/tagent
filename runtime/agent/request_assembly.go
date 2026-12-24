@@ -2,8 +2,12 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -223,23 +227,25 @@ func (l *Loop) AssembleRequest(ctx context.Context, in AssembleRequest) (plugin.
 // loaded skills of the current instance skill ledger for this exact address in
 // skill-name order.
 func (l *Loop) dynamicRequestMaterial(ctx context.Context, addr event.Address, binding state.AgentBinding) ([]string, string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", nil, err
+	}
 	var segments []string
 	version := ""
-	fs := binding.FileSource
-	if fs == nil && binding.PromptSource.Root != "" && len(binding.PromptSource.Files) > 0 {
-		fs = state.NewFileSource(binding.PromptSource.Root, nil)
-	}
-	if fs != nil && len(binding.PromptSource.Files) > 0 {
-		snapshot, err := fs.Fixate(ctx, binding.PromptSource)
-		if err != nil {
-			return nil, "", nil, err
-		}
-		for _, fixed := range snapshot.Files {
-			if content := strings.TrimSpace(fixed.Content); content != "" {
+	if binding.PromptSource.Root != "" && len(binding.PromptSource.Files) > 0 {
+		sum := sha256.New()
+		for _, ref := range binding.PromptSource.Files {
+			raw, err := os.ReadFile(filepath.Join(binding.PromptSource.Root, filepath.FromSlash(ref.Path)))
+			if err != nil {
+				return nil, "", nil, state.NewCause(ref.Path, 0, "read the file content at the request boundary", err)
+			}
+			text := string(raw)
+			fmt.Fprintf(sum, "%s\n%s\n%d\n%s\n", ref.Path, ref.Kind, len(text), text)
+			if content := strings.TrimSpace(text); content != "" {
 				segments = append(segments, content)
 			}
 		}
-		version = snapshot.Version
+		version = hex.EncodeToString(sum.Sum(nil))
 	}
 	if version == "" {
 		version = binding.PromptSource.Version

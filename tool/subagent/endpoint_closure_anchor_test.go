@@ -321,10 +321,9 @@ func TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands(t 
 	}
 
 	files := []config.FileRef{{Path: "prompts/worker.md", Kind: config.FileKindPrompt}}
-	fileSource := state.NewFileSource(t.TempDir(), nil)
+	promptRoot := t.TempDir()
 	promptBuilder := builder
-	promptBuilder.PromptSource = state.PromptSource{Files: files}
-	promptBuilder.FileSource = fileSource
+	promptBuilder.PromptSource = state.PromptSource{Root: promptRoot, Files: files}
 	boundDeclared, err := promptBuilder.Bind(ctx, &Assembly{
 		Definition:   Definition{Name: "worker", Model: "model-worker"},
 		PromptSource: state.PromptSource{Files: []config.FileRef{{Path: "prompts/declared.md", Kind: config.FileKindPrompt}}},
@@ -335,8 +334,8 @@ func TestSubagentPackageSingleTurnContractWithoutContinuationOrCaptureIslands(t 
 	if len(boundDeclared.PromptSource.Files) != 1 || boundDeclared.PromptSource.Files[0].Path != "prompts/declared.md" {
 		t.Errorf("bound prompt source = %+v, want the declared prompt file", boundDeclared.PromptSource)
 	}
-	if boundDeclared.FileSource != fileSource {
-		t.Errorf("bound file source = %p, want %p", boundDeclared.FileSource, fileSource)
+	if boundDeclared.PromptSource.Root != promptRoot {
+		t.Errorf("bound prompt root = %q, want %q", boundDeclared.PromptSource.Root, promptRoot)
 	}
 	boundFallback, err := promptBuilder.Bind(ctx, &Assembly{Definition: Definition{Name: "worker", Model: "model-worker"}})
 	if err != nil {

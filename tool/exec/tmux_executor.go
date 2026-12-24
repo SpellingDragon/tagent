@@ -557,6 +557,27 @@ func (e *TmuxExecutor) resolveTargetForDecl(declUser string) (*osuser.User, erro
 	return e.resolveExecTarget(target)
 }
 
+// IsCrossAccountUser reports whether user names an operating-system account
+// distinct from the host process's effective user. An empty user or an account
+// matching the effective user or UID returns false; any other non-empty
+// declaration (including an unknown or invalid account name) returns true so
+// assembly fails closed before granting in-process host-account tools.
+func IsCrossAccountUser(user string) bool {
+	trimmed := strings.TrimSpace(user)
+	if trimmed == "" {
+		return false
+	}
+	euid := strconv.Itoa(os.Geteuid())
+	if trimmed == euid {
+		return false
+	}
+	target, err := (&TmuxExecutor{}).resolveExecTarget(trimmed)
+	if err != nil {
+		return true
+	}
+	return target != nil
+}
+
 // resolveTargetForKey resolves the effective target operating-system account
 // for Probe, Capture and Stop over key.
 func (e *TmuxExecutor) resolveTargetForKey(key ResourceKey) (*osuser.User, error) {

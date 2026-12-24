@@ -29,18 +29,25 @@ FAILURES = []
 CASES = 0
 
 REGISTRY = "golden/runtime/dead_producers.json"
+ADR = "docs/adr/0010-minimal-open-kernel.md"
+FUTURE = "2999-12-31"
 OUTSIDE_CONSUMER = (
     "the interface this producer implements is declared by the standard library, "
     "which calls the method by interface rather than by name.")
 
 
-def registry(packages=None, exemptions=None):
-    return {
+def registry(packages=None, exemptions=None, **overrides):
+    data = {
         "schema_version": 1,
+        "adr": ADR,
+        "user_ruling": "fixture ruling",
+        "review_by": FUTURE,
         "reason": "fixture registry",
         "packages": ["alpha"] if packages is None else packages,
         "exemptions": [] if exemptions is None else exemptions,
     }
+    data.update(overrides)
+    return data
 
 
 def exemption(package, producer, reason=OUTSIDE_CONSUMER):
@@ -59,8 +66,10 @@ FILES = {
 }
 
 
-def build(files=None, golden=None):
+def build(files=None, golden=None, write_adr=True):
     root = tempfile.mkdtemp(prefix="dead-producers-selftest-")
+    if write_adr:
+        write(root, ADR, "# fixture ADR\n")
     for rel, body in (files or FILES).items():
         write(root, rel, body)
     if golden is not False:
@@ -409,6 +418,12 @@ def main():
 
     run("a tree with no registry is red",
         "registry not found", golden=False)
+
+    run("a registry missing its adr metadata is red",
+        "missing adr", golden=registry(adr=""))
+
+    run("a registry pointing at a nonexistent adr is red",
+        "does not exist", golden=registry(adr="docs/adr/missing.md"))
 
     if FAILURES:
         for failure in FAILURES:

@@ -327,7 +327,7 @@ func TestStrictDecodeReadsTheWatchdogBudget(t *testing.T) {
 	if got := decl.Agents[0].FinalRound; got != want {
 		t.Fatalf("entry budget = %+v, want %+v", got, want)
 	}
-	if got := decl.Agents[1].FinalRound; !got.isZero() {
+	if got := decl.Agents[1].FinalRound; got != (FinalRoundSpec{}) {
 		t.Fatalf("undeclared budget = %+v, want the zero budget", got)
 	}
 	partial := decl.Agents[2].FinalRound
@@ -399,7 +399,7 @@ agents:
 		t.Fatalf("exec monitor = %+v, want %+v", agent.Exec.Monitor, wantMonitor)
 	}
 	plain := decl.Agents[1]
-	if !plain.Memory.isZero() || !plain.File.isZero() || !plain.Exec.isZero() {
+	if plain.Memory.Type != "" || plain.Memory.Path != "" || len(plain.Memory.ReadNamespaces) != 0 || plain.Memory.Engine != (EngineSpec{}) || plain.File != (FileSpec{}) || plain.Exec != (ExecSpec{}) {
 		t.Fatalf("undeclared sections = %+v/%+v/%+v, want the zero section of each kind",
 			plain.Memory, plain.File, plain.Exec)
 	}
@@ -552,8 +552,8 @@ func TestStrictDecodeMapsEmptyDocumentsOntoTheZeroDeclaration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("decodeConfigFile(%q) = %v, want the zero declaration", tc.body, err)
 			}
-			if decl.Entry != "" || decl.Agents != nil || decl.Plugins != nil || decl.Raw != nil {
-				t.Fatalf("decodeConfigFile(%q) = %+v, want the zero declaration with no raw document", tc.body, decl)
+			if decl.Entry != "" || decl.Agents != nil || decl.Plugins != nil || decl.App != nil {
+				t.Fatalf("decodeConfigFile(%q) = %+v, want the zero declaration", tc.body, decl)
 			}
 		})
 	}
@@ -611,29 +611,6 @@ func TestCompressSettingsLiveUnderPluginWith(t *testing.T) {
 	gotKeep, ok := agent.Plugins[0].With["keep_recent_tasks"].(int64)
 	if !ok || gotKeep != 2 {
 		t.Fatalf("plugins[0].with.keep_recent_tasks = %#v, want int64(2)", agent.Plugins[0].With["keep_recent_tasks"])
-	}
-
-	fpBase, err := Fingerprint(*decl)
-	if err != nil {
-		t.Fatalf("Fingerprint(base) = %v", err)
-	}
-	thresholdChanged := decl.Clone()
-	thresholdChanged.Agents[0].Plugins[0].With["compress_threshold"] = 0.5
-	fpThreshold, err := Fingerprint(*thresholdChanged)
-	if err != nil {
-		t.Fatalf("Fingerprint(threshold changed) = %v", err)
-	}
-	if fpThreshold == fpBase {
-		t.Fatalf("changing plugins[].with.compress_threshold did not change fingerprint %q", fpBase)
-	}
-	keepChanged := decl.Clone()
-	keepChanged.Agents[0].Plugins[0].With["keep_recent_tasks"] = int64(3)
-	fpKeep, err := Fingerprint(*keepChanged)
-	if err != nil {
-		t.Fatalf("Fingerprint(keep changed) = %v", err)
-	}
-	if fpKeep == fpBase {
-		t.Fatalf("changing plugins[].with.keep_recent_tasks did not change fingerprint %q", fpBase)
 	}
 }
 

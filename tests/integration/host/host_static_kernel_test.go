@@ -680,8 +680,8 @@ func TestOpenPortsGuardFactStoreAndHydrateAuthorizedMemoryIndex(t *testing.T) {
 	if got := tamperStore.getCount(secretScope); got != 0 {
 		t.Errorf("unauthorized secretScope Get count = %d, want 0", got)
 	}
-	if strings.Contains(gotTampered, "AUTHORIZED_MAIN_FACT") || strings.Contains(gotTampered, "evt-open-main") {
-		t.Errorf("tampered FactStore body was not rejected by GuardFactStore: %q", gotTampered)
+	if strings.Contains(gotTampered, "AUTHORIZED_MAIN_FACT") || !strings.Contains(gotTampered, "failed integrity check") {
+		t.Errorf("tampered FactStore body was not rejected fail-closed by GuardFactStore: %q", gotTampered)
 	}
 }
 

@@ -1,10 +1,11 @@
 // The three domain sections the agent declaration spells out decode from one
-// document, fingerprint as one stable surface, and leave no trace when absent.
+// document and leave no trace when absent.
 package config
 
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +22,6 @@ func loadSections(t *testing.T, name, content string) *Declaration {
 }
 
 // TestRegisteredSectionsLoadOneDocument pins the end-to-end section surface.
-// - every domain section reads its own declaration field out of one document
-// - the full declaration fingerprints as one stable canonical entry
 func TestRegisteredSectionsLoadOneDocument(t *testing.T) {
 	declaration := loadSections(t, "sections.yaml", sectionsCanonical)
 	agent := declaration.Agents[0]
@@ -50,14 +49,9 @@ func TestRegisteredSectionsLoadOneDocument(t *testing.T) {
 	if monitor.Interval != 2*time.Second || monitor.StableDuration != 3*time.Second {
 		t.Fatalf("exec monitor = %+v, want the declared rhythm", monitor)
 	}
-
-	if got, want := fingerprintOf(t, *declaration), sectionsFingerprint; got != want {
-		t.Fatalf("fingerprint of the three-section declaration = %q, want %q", got, want)
-	}
 }
 
 // TestRegisteredSectionsLeaveNoTraceWhenAbsent pins the zero declaration.
-// - an agent spelling no section keeps the bare agent's fingerprint
 func TestRegisteredSectionsLeaveNoTraceWhenAbsent(t *testing.T) {
 	bare := loadSections(t, "bare.yaml", "entry: main\nagents:\n  - id: main\n    model: m1\n")
 	empty := loadSections(t, "empty.yaml", `entry: main
@@ -68,8 +62,8 @@ agents:
     file: {}
     exec: {}
 `)
-	if got, want := fingerprintOf(t, *empty), fingerprintOf(t, *bare); got != want {
-		t.Fatalf("empty section mappings moved the fingerprint: %q, want the bare %q", got, want)
+	if !reflect.DeepEqual(*empty, *bare) {
+		t.Fatalf("empty section mappings diverged from bare declaration: %+v vs %+v", *empty, *bare)
 	}
 }
 
@@ -117,14 +111,8 @@ agents:
         stable_duration: 3s
 `
 
-// sectionsFingerprint is the canonical fingerprint of sectionsCanonical.
-const sectionsFingerprint = "c97465b71080713f2cfafeea3a5c1b4aa5cab9469e00bb735f18f642433ab753"
-
-// TestRequestBudgetFieldsDecodeAndFingerprint pins the two optional budget fields end to end.
-// - both decode from an agent mapping by their declared keys
-// - a declaration naming them fingerprints differently from one that does not
-// - a negative value is refused by its full field path
-func TestRequestBudgetFieldsDecodeAndFingerprint(t *testing.T) {
+// TestRequestBudgetFieldsDecodeAndValidate pins the two optional budget fields end to end.
+func TestRequestBudgetFieldsDecodeAndValidate(t *testing.T) {
 	declaration := loadSections(t, "request-budget.yaml", "entry: main\n"+
 		"agents:\n"+
 		"  - id: main\n"+
@@ -140,8 +128,8 @@ func TestRequestBudgetFieldsDecodeAndFingerprint(t *testing.T) {
 	}
 
 	bare := loadSections(t, "bare-budget.yaml", "entry: main\nagents:\n  - id: main\n    model: m1\n")
-	if fingerprintOf(t, *declaration) == fingerprintOf(t, *bare) {
-		t.Fatal("a declaration naming the context capacity fingerprints like one that names none, want the capacity in the canonical core")
+	if reflect.DeepEqual(*declaration, *bare) {
+		t.Fatal("a declaration naming context capacity matched one that names none")
 	}
 
 	for _, body := range []string{

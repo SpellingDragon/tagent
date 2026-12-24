@@ -2,6 +2,7 @@ package assembly
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +22,25 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 )
+
+func checkpointSliceNames(t *testing.T, ctx context.Context, r *Run) map[string]int {
+	t.Helper()
+	snap, err := r.checkpoint.CheckpointScope(ctx, durable.Framework())
+	if err != nil {
+		t.Fatalf("CheckpointScope(framework): %v", err)
+	}
+	var env struct {
+		Slices map[string]json.RawMessage `json:"slices"`
+	}
+	if err := json.Unmarshal(snap.Payload, &env); err != nil {
+		t.Fatalf("unmarshal checkpoint envelope: %v", err)
+	}
+	names := make(map[string]int, len(env.Slices))
+	for k := range env.Slices {
+		names[k]++
+	}
+	return names
+}
 
 // writeThinYAML writes one host document file under a temp root.
 func writeThinYAML(t *testing.T, root, body string) string {
@@ -186,25 +206,41 @@ agents:
 		t.Fatalf("second Close failed: %v", err)
 	}
 
+	hookCalled := false
+	agentDeliveryHook := plugin.ModuleFunc{
+		ModuleName: "agent-delivery-hook",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			return plugin.Bundle{
+				Name: "agent-delivery-hook",
+				DeliveryHooks: []plugin.DeliveryHook{
+					func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+						hookCalled = true
+						return in, plugin.Deny("blocked by agent hook", "agent.rule"), nil
+					},
+				},
+			}, nil
+		},
+	}
 	autoDecl := &config.Declaration{
 		Entry:   "main",
 		Plugins: []config.PluginMount{{Name: "approval"}},
 		Agents: []config.AgentSpec{
 			{ID: "main", Model: "surface-model", ContextWindow: 4000},
-			{ID: "helper", Model: "surface-model", Plugins: []config.PluginMount{{Name: "approval", Disabled: true}}},
+			{
+				ID:      "helper",
+				Model:   "surface-model",
+				Plugins: []config.PluginMount{{Name: "approval", Disabled: true}, {Name: "agent-delivery-hook"}},
+			},
 		},
 	}
 	autoRun, err := Assemble(ctx, autoDecl, map[event.AgentID]NativeAgent{
 		"main":   {Model: surfaceModel{}},
 		"helper": {Model: surfaceModel{}},
-	}, WithSender(&surfaceSender{}))
+	}, WithSender(&surfaceSender{}), WithModules(agentDeliveryHook))
 	if err != nil {
 		t.Fatalf("Assemble auto compress + singleton consumers: %v", err)
 	}
-	names := map[string]int{}
-	for _, c := range autoRun.checkpoint.Consumers() {
-		names[c.Name()]++
-	}
+	names := checkpointSliceNames(t, ctx, autoRun)
 	if names["compress@main"] != 0 || names["compress@helper"] != 0 {
 		t.Errorf("compress stateful consumer registrations = %v, want 0", names)
 	}
@@ -224,20 +260,6 @@ agents:
 	if autoRun.Approvals() == nil {
 		t.Errorf("autoRun.Approvals() = nil, want non-nil shared manager")
 	}
-	hookCalled := false
-	hookFlow, err := plugin.NewFlow(plugin.Bundle{
-		Name: "agent-delivery-hook",
-		DeliveryHooks: []plugin.DeliveryHook{
-			func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
-				hookCalled = true
-				return in, plugin.Deny("blocked by agent hook", "agent.rule"), nil
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewFlow agent delivery hook: %v", err)
-	}
-	autoRun.combinedFlows["helper"] = hookFlow
 	if outcome, _ := autoRun.deliveryConsumer.Deliver(ctx, "obl-agent-hook", plugin.DeliveryPayload{
 		Target:  event.Address{AgentID: "helper", SessionID: "s1"},
 		Content: "should block",
@@ -315,42 +337,17 @@ func TestSharedDeliveryAndApprovalModuleCommitterRouting(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
 
-	cAlpha := &spyScopedCommitter{allowed: "alpha", store: store}
-	router := &routedDeliveryCommitter{byAgent: map[event.AgentID]plugin.ScopedFactCommitter{}}
-	router.bind("", cAlpha)
-	router.bind("alpha", nil)
-	if _, err := router.CommitFact(ctx, plugin.PendingFact{
-		ID:     "unbound-alpha",
-		Target: event.Address{AgentID: "alpha", SessionID: "s1"},
-		Type:   "delivery.settlement",
-		Body:   []byte(`{}`),
-	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
-		t.Fatalf("unbound routed CommitFact err = %v, want ErrScopeUnauthorized", err)
-	}
-	router.bind("alpha", cAlpha)
-	if _, err := router.CommitFact(ctx, plugin.PendingFact{
-		ID:     "bound-alpha",
-		Target: event.Address{AgentID: "alpha", SessionID: "s1"},
-		Type:   "delivery.settlement",
-		Body:   []byte(`{}`),
-	}); err != nil {
-		t.Fatalf("bound routed CommitFact err = %v, want nil", err)
-	}
-	if got := cAlpha.snapshot(); len(got) != 1 || got[0].AgentID != "alpha" {
-		t.Fatalf("cAlpha targets = %+v, want 1 alpha commit", got)
-	}
-
 	cModA := &spyScopedCommitter{allowed: "alpha", store: store}
 	cModB := &spyScopedCommitter{allowed: "beta", store: store}
 	sender := &surfaceSender{}
-	mod := sharedDeliveryModule(store, sender)
+	mod := delivery.NewModule(nil, sender)
 	b1, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "alpha", Committer: cModA}, nil)
 	if err != nil {
-		t.Fatalf("sharedDeliveryModule first build: %v", err)
+		t.Fatalf("delivery.NewModule first build: %v", err)
 	}
 	b2, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "beta", Committer: cModB}, nil)
 	if err != nil {
-		t.Fatalf("sharedDeliveryModule second build: %v", err)
+		t.Fatalf("delivery.NewModule second build: %v", err)
 	}
 	if len(b1.Consumers) != 1 || len(b2.Consumers) != 1 || b1.Consumers[0] != b2.Consumers[0] {
 		t.Fatalf("shared delivery consumers did not converge")
@@ -373,46 +370,32 @@ func TestSharedDeliveryAndApprovalModuleCommitterRouting(t *testing.T) {
 		t.Fatalf("beta committer commits = %+v, want %+v", gotB, addrB)
 	}
 
-	var modCommitCount int
-	modCommitFn := func(commitCtx context.Context, rec durable.FactRecord) (durable.CommittedFact, error) {
-		modCommitCount++
-		res, err := store.AppendCommitted(commitCtx, rec.Header.Scope, rec)
-		if err != nil {
-			return durable.CommittedFact{}, err
-		}
-		return res[0], nil
-	}
-	aprBundle, err := approvalModule(store, nil, modCommitFn).Build(ctx, plugin.ModuleEnv{AgentID: "alpha"}, nil)
+	cAprA := &spyScopedCommitter{allowed: "alpha", store: store}
+	cAprB := &spyScopedCommitter{allowed: "beta", store: store}
+	aprMod := approval.NewModule(nil)
+	ab1, err := aprMod.Build(ctx, plugin.ModuleEnv{AgentID: "alpha", Committer: cAprA}, map[string]any{"ttl": "1m"})
 	if err != nil {
-		t.Fatalf("approvalModule Build: %v", err)
+		t.Fatalf("approval.NewModule first build: %v", err)
 	}
-	aprMgr := aprBundle.Consumers[0].(*approval.ApprovalManager)
+	ab2, err := aprMod.Build(ctx, plugin.ModuleEnv{AgentID: "beta", Committer: cAprB}, map[string]any{"ttl": "1m"})
+	if err != nil {
+		t.Fatalf("approval.NewModule second build: %v", err)
+	}
+	if len(ab1.Consumers) != 1 || len(ab2.Consumers) != 1 || ab1.Consumers[0] != ab2.Consumers[0] {
+		t.Fatalf("shared approval managers did not converge")
+	}
+	aprMgr := ab1.Consumers[0].(*approval.ApprovalManager)
 	if _, err := aprMgr.RequestIn(ctx, addrA, "apr-mod-1", "exec_run", []byte(`{}`), "high", "r1", "need"); err != nil {
-		t.Fatalf("approvalModule RequestIn: %v", err)
+		t.Fatalf("approval.NewModule RequestIn(alpha): %v", err)
 	}
-	if modCommitCount == 0 {
-		t.Fatal("approvalModule did not wire committer into newly built ApprovalManager")
+	if _, err := aprMgr.RequestIn(ctx, addrB, "apr-mod-2", "exec_run", []byte(`{}`), "high", "r2", "need"); err != nil {
+		t.Fatalf("approval.NewModule RequestIn(beta): %v", err)
 	}
-
-	var sharedCommitCount int
-	sharedCommitFn := func(commitCtx context.Context, rec durable.FactRecord) (durable.CommittedFact, error) {
-		sharedCommitCount++
-		res, err := store.AppendCommitted(commitCtx, rec.Header.Scope, rec)
-		if err != nil {
-			return durable.CommittedFact{}, err
-		}
-		return res[0], nil
+	if got := cAprA.snapshot(); len(got) != 1 || got[0] != addrA {
+		t.Fatalf("alpha approval committer commits = %+v, want [%+v]", got, addrA)
 	}
-	provided := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store))
-	gotMgr, err := sharedApprovalManager(store, provided, nil, nil, sharedCommitFn)
-	if err != nil || gotMgr != provided {
-		t.Fatalf("sharedApprovalManager(provided) = (%p, %v), want (%p, nil)", gotMgr, err, provided)
-	}
-	if _, err := provided.RequestIn(ctx, addrA, "apr-shared-1", "exec_run", []byte(`{}`), "high", "r2", "need"); err != nil {
-		t.Fatalf("provided ApprovalManager RequestIn: %v", err)
-	}
-	if sharedCommitCount == 0 {
-		t.Fatal("sharedApprovalManager did not bind committer onto provided ApprovalManager")
+	if got := cAprB.snapshot(); len(got) != 1 || got[0] != addrB {
+		t.Fatalf("beta approval committer commits = %+v, want [%+v]", got, addrB)
 	}
 }
 
@@ -565,10 +548,7 @@ func TestAssemblePluginMountingBackgroundScopingRollbackAndConsumers(t *testing.
 		t.Fatalf("explicit diagnostics = (%+v, %v), want top-bg and common-mod", explicitDiag, err)
 	}
 
-	consumerCounts := map[string]int{}
-	for _, c := range multiRun.checkpoint.Consumers() {
-		consumerCounts[c.Name()]++
-	}
+	consumerCounts := checkpointSliceNames(t, ctx, multiRun)
 	if consumerCounts["shared-c"] != 1 || consumerCounts["shared-c@main"] != 0 || consumerCounts["shared-c@worker"] != 0 {
 		t.Fatalf("shared consumer registrations = %+v, want canonical shared-c once", consumerCounts)
 	}

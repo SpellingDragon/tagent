@@ -46,9 +46,6 @@ type AgentBinding struct {
 	Flow *plugin.Flow
 	// PromptSource is the prompt source of the agent.
 	PromptSource PromptSource
-	// FileSource reads the prompt files the binding names at each request
-	// boundary; nil leaves the boundary reading PromptSource.Root when stated.
-	FileSource *FileSource
 	// Set is the tool-set connection of the agent.
 	Set trpctool.ToolSet
 }
@@ -58,7 +55,7 @@ type AgentBinding struct {
 // version fixed for one request.
 type PromptSource struct {
 	// Root is the directory the prompt files are read under at the request
-	// boundary. An empty root leaves prompt reads to the binding's FileSource.
+	// boundary.
 	Root string
 	// Files is the ordered structural binding of prompt and skill files.
 	Files []config.FileRef

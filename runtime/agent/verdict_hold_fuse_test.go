@@ -252,8 +252,7 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 	defer func() { _ = tier.Close() }()
 
 	cp := mustNewCheckpointConsumer(t, tier.Store)
-	now := time.Now().UTC()
-	mgr := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	mgr := approval.NewApprovalManager(time.Hour)
 	if err := cp.Register(mgr); err != nil {
 		t.Fatalf("Register approval manager: %v", err)
 	}
@@ -394,6 +393,7 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 	loop.SetApprovalBook(mgr)
 	loop.SetFuseLimits(FuseLimits{CallCap: 2})
 
+	now := time.Now().UTC()
 	addrA := event.Address{AgentID: "main", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "main", SessionID: "session-b"}
 	addrHA := event.Address{AgentID: "ha", SessionID: "session-ha"}
@@ -791,16 +791,16 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 	if len(approvalRecords) < 4 {
 		t.Fatalf("session-a approval records = %d, want >= 4", len(approvalRecords))
 	}
-	wm, ok := cp.Watermark(approval.ApprovalConsumerName, durable.Session(addrA))
-	if !ok || wm.Seq <= 0 {
-		t.Fatalf("Watermark(approval, session-a) = (%+v, %t), want ok with Seq > 0", wm, ok)
-	}
-	if _, err := cp.CheckpointScope(ctx, durable.Session(addrA)); err != nil {
+	snapA, err := cp.CheckpointScope(ctx, durable.Session(addrA))
+	if err != nil {
 		t.Fatalf("CheckpointScope(session-a): %v", err)
+	}
+	if snapA.CutSeq <= 0 {
+		t.Fatalf("CheckpointScope(session-a) CutSeq = %d, want > 0", snapA.CutSeq)
 	}
 
 	restoredCP := mustNewCheckpointConsumer(t, tier.Store)
-	restoredMgr := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	restoredMgr := approval.NewApprovalManager(time.Hour)
 	if err := restoredCP.Register(restoredMgr); err != nil {
 		t.Fatalf("Register restored approval manager: %v", err)
 	}

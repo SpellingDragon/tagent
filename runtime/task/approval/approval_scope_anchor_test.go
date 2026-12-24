@@ -20,13 +20,10 @@ import (
 func TestApprovalSingleScopeNoResurrectionAndHoldTicketMinting(t *testing.T) {
 	ctx := context.Background()
 	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
-	now := time.Unix(10100, 0)
-	clock := func() time.Time { return now }
 	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
-	verifySessionScopeApprovalWorkflow(t, ctx, store, mgr, clock)
+	verifySessionScopeApprovalWorkflow(t, ctx, store, mgr)
 	verifyGovernanceHoldTicketMinting(t, ctx)
 }
 
@@ -39,19 +36,19 @@ func TestApprovalRestoreRejectsDuplicateIDAndExpiredDecision(t *testing.T) {
 	verifyInvalidBoundaryInputs(t, ctx)
 }
 
-func verifySessionScopeApprovalWorkflow(t *testing.T, ctx context.Context, store durable.FactStore, mgr *approval.ApprovalManager, clock func() time.Time) {
+func verifySessionScopeApprovalWorkflow(t *testing.T, ctx context.Context, store durable.FactStore, mgr *approval.ApprovalManager) {
 	t.Helper()
 	addr := event.Address{AgentID: "agent-scope", SessionID: "session-scope"}
-	verifyDecisionSurvivesRestartWithoutResurrection(t, ctx, store, mgr, addr, clock,
+	verifyDecisionSurvivesRestartWithoutResurrection(t, ctx, store, mgr, addr,
 		"approval-denied-scope", "exec_denied_tool", []byte(`{"cmd":"rm"}`), approval.ApprovalDenied)
-	verifyDecisionSurvivesRestartWithoutResurrection(t, ctx, store, mgr, addr, clock,
+	verifyDecisionSurvivesRestartWithoutResurrection(t, ctx, store, mgr, addr,
 		"approval-approved-scope", "exec_approved_tool", []byte(`{"cmd":"ls"}`), approval.ApprovalApproved)
 	if frameworkRecords := scanApprovalRecords(t, ctx, store, durable.Framework()); len(frameworkRecords) != 0 {
 		t.Fatalf("framework scope holds %d approval records for a session-only book, want 0", len(frameworkRecords))
 	}
 }
 
-func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.Context, store durable.FactStore, mgr *approval.ApprovalManager, addr event.Address, clock func() time.Time, id, tool string, args []byte, ruling approval.ApprovalStatus) {
+func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.Context, store durable.FactStore, mgr *approval.ApprovalManager, addr event.Address, id, tool string, args []byte, ruling approval.ApprovalStatus) {
 	t.Helper()
 	digest := approval.ArgsDigest(args)
 	ticket, err := mgr.RequestIn(ctx, addr, id, tool, args, "high", "rule-"+id, "review "+id)
@@ -86,11 +83,11 @@ func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.
 		t.Fatalf("framework scope holds decision fact for session approval %s", id)
 	}
 
-	restarted := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(clock))
+	restarted := approval.NewApprovalManager(time.Hour)
 	if err := restarted.Restore(ctx, addr, snap); err != nil {
 		t.Fatalf("Restore(%s): %v", id, err)
 	}
-	if restored := restarted.Lookup(tool, digest); restored == nil || restored.Status != approval.ApprovalPending {
+	if restored := restarted.LookupIn(addr, tool, digest); restored == nil || restored.Status != approval.ApprovalPending {
 		t.Fatalf("restored state for %s = %+v, want pending before tail replay", id, restored)
 	}
 	for _, record := range sessionAfter {
@@ -107,7 +104,7 @@ func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.
 			t.Fatalf("Apply tail fact %s for %s: %v", record.Header.ID, id, err)
 		}
 	}
-	final := restarted.Lookup(tool, digest)
+	final := restarted.LookupIn(addr, tool, digest)
 	if final == nil || final.ID != id || final.Status != ruling {
 		t.Fatalf("after tail replay %s status = %+v, want %s without resurrection", id, final, ruling)
 	}
@@ -123,7 +120,7 @@ func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.
 	}); err != nil {
 		t.Fatalf("idempotent pending replay %s: %v", id, err)
 	}
-	if after := restarted.Lookup(tool, digest); after == nil || after.Status != ruling {
+	if after := restarted.LookupIn(addr, tool, digest); after == nil || after.Status != ruling {
 		t.Fatalf("terminal %s reverted to %+v after pending replay", id, after)
 	}
 	if err := restarted.Apply(ctx, addr, plugin.CommittedFact{
@@ -135,7 +132,7 @@ func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.
 	}); err != nil {
 		t.Fatalf("idempotent terminal replay %s: %v", id, err)
 	}
-	if after := restarted.Lookup(tool, digest); after == nil || after.Status != ruling {
+	if after := restarted.LookupIn(addr, tool, digest); after == nil || after.Status != ruling {
 		t.Fatalf("terminal %s reverted to %+v after terminal replay", id, after)
 	}
 }
@@ -143,12 +140,9 @@ func verifyDecisionSurvivesRestartWithoutResurrection(t *testing.T, ctx context.
 func verifyGovernanceHoldTicketMinting(t *testing.T, ctx context.Context) {
 	t.Helper()
 	store := ledger.NewMemoryFactStore()
-	now := time.Unix(20200, 0)
-	clock := func() time.Time { return now }
 	addr := event.Address{AgentID: "agent-hold", SessionID: "session-hold"}
 	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
 	sessionScope := durable.Session(addr)
 	args := []byte(`{"path":"secret.txt"}`)
@@ -201,25 +195,26 @@ func verifyGovernanceHoldTicketMinting(t *testing.T, ctx context.Context) {
 		t.Fatalf("LookupIn(otherAddr) leaked %+v", got)
 	}
 
+	expiringMgr := approval.NewApprovalManager(25*time.Millisecond, approval.WithApprovalStore(store))
 	expiredArgs := []byte(`{"path":"out.txt"}`)
-	firstExpired, err := mgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
+	firstExpired, err := expiringMgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
 	if err != nil || firstExpired == nil || firstExpired.ID == "" || firstExpired.Status != approval.ApprovalPending {
 		t.Fatalf("first write ResolveHold = (%+v, %v), want pending with id", firstExpired, err)
 	}
 	oldRef := firstExpired.ID
-	now = now.Add(2 * time.Hour)
-	renewed, err := mgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
+	time.Sleep(40 * time.Millisecond)
+	renewed, err := expiringMgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
 	if err != nil || renewed == nil || renewed.ID == "" || renewed.ID == oldRef || renewed.Status != approval.ApprovalPending {
 		t.Fatalf("renewed expired ResolveHold = (%+v, %v), want fresh pending id different from %s", renewed, err, oldRef)
 	}
 	renewedRef := renewed.ID
-	if pending := mgr.Pending(); len(pending) != 1 || pending[0].ID != renewedRef {
+	if pending := expiringMgr.Pending(); len(pending) != 1 || pending[0].ID != renewedRef {
 		t.Fatalf("Pending() after renewal = %+v, want single fresh ticket %s", pending, renewedRef)
 	}
-	if got := mgr.LookupIn(addr, "write_file", approval.ArgsDigest(expiredArgs)); got == nil || got.ID != renewedRef || got.Status != approval.ApprovalPending {
+	if got := expiringMgr.LookupIn(addr, "write_file", approval.ArgsDigest(expiredArgs)); got == nil || got.ID != renewedRef || got.Status != approval.ApprovalPending {
 		t.Fatalf("renewed write LookupIn = %+v, want pending %s", got, renewedRef)
 	}
-	repeated, err := mgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
+	repeated, err := expiringMgr.ResolveHold(ctx, addr, "write_file", expiredArgs, "medium", "rule-write", "expiring check", "")
 	if err != nil || repeated == nil || repeated.ID != renewedRef || repeated.Status != approval.ApprovalPending {
 		t.Fatalf("repeated renewed ResolveHold = (%+v, %v), want ref %s", repeated, err, renewedRef)
 	}
@@ -228,13 +223,10 @@ func verifyGovernanceHoldTicketMinting(t *testing.T, ctx context.Context) {
 func verifyInvalidRestoresLeaveBookUntouched(t *testing.T, ctx context.Context) {
 	t.Helper()
 	store := ledger.NewMemoryFactStore()
-	now := time.Unix(30100, 0)
-	clock := func() time.Time { return now }
 	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
 	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
 	seedArgs := []byte(`{"seed":1}`)
 	otherArgs := []byte(`{"other":1}`)
@@ -248,24 +240,24 @@ func verifyInvalidRestoresLeaveBookUntouched(t *testing.T, ctx context.Context) 
 	}
 	assertBaseline := func(stage string) {
 		t.Helper()
-		seed := mgr.Lookup("seed_tool", seedDigest)
+		seed := mgr.LookupIn(addrA, "seed_tool", seedDigest)
 		if seed == nil || seed.ID != "approval-seed" || seed.Status != approval.ApprovalPending {
 			t.Fatalf("%s: seed request = %+v, want pending approval-seed", stage, seed)
 		}
-		other := mgr.Lookup("other_tool", otherDigest)
+		other := mgr.LookupIn(addrB, "other_tool", otherDigest)
 		if other == nil || other.ID != "approval-other" || other.Status != approval.ApprovalPending {
 			t.Fatalf("%s: other request = %+v, want pending approval-other", stage, other)
 		}
 		if pending := mgr.Pending(); len(pending) != 2 {
 			t.Fatalf("%s: Pending() = %+v, want two untouched requests", stage, pending)
 		}
-		if polluted := mgr.Lookup("dup_tool", "aa"); polluted != nil {
+		if polluted := mgr.LookupIn(addrA, "dup_tool", "aa"); polluted != nil {
 			t.Fatalf("%s: duplicate snapshot leaked request: %+v", stage, polluted)
 		}
-		if polluted := mgr.Lookup("empty_tool", "cc"); polluted != nil {
+		if polluted := mgr.LookupIn(addrA, "empty_tool", "cc"); polluted != nil {
 			t.Fatalf("%s: empty-id snapshot leaked request: %+v", stage, polluted)
 		}
-		if polluted := mgr.Lookup("missing_tool", "dd"); polluted != nil {
+		if polluted := mgr.LookupIn(addrA, "missing_tool", "dd"); polluted != nil {
 			t.Fatalf("%s: missing-field snapshot leaked request: %+v", stage, polluted)
 		}
 	}
@@ -315,13 +307,10 @@ func verifyInvalidRestoresLeaveBookUntouched(t *testing.T, ctx context.Context) 
 func verifyRestoreReplacesOnlyTargetScope(t *testing.T, ctx context.Context) {
 	t.Helper()
 	store := ledger.NewMemoryFactStore()
-	now := time.Unix(30200, 0)
-	clock := func() time.Time { return now }
 	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
 	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
 	argsA := []byte(`{"a":1}`)
 	argsB := []byte(`{"b":1}`)
@@ -338,10 +327,10 @@ func verifyRestoreReplacesOnlyTargetScope(t *testing.T, ctx context.Context) {
 	if err := mgr.Restore(ctx, addrA, []byte(`{"requests":[]}`)); err != nil {
 		t.Fatalf("empty Restore A: %v", err)
 	}
-	if got := mgr.Lookup("tool_a", approval.ArgsDigest(argsA)); got != nil {
+	if got := mgr.LookupIn(addrA, "tool_a", approval.ArgsDigest(argsA)); got != nil {
 		t.Fatalf("Restore A left scope A request %+v", got)
 	}
-	if got := mgr.Lookup("tool_b", approval.ArgsDigest(argsB)); got == nil || got.ID != "approval-b" {
+	if got := mgr.LookupIn(addrB, "tool_b", approval.ArgsDigest(argsB)); got == nil || got.ID != "approval-b" {
 		t.Fatalf("Restore A cleared scope B request: %+v", got)
 	}
 	if pending := mgr.Pending(); len(pending) != 1 || pending[0].ID != "approval-b" {
@@ -353,19 +342,19 @@ func verifyRestoreReplacesOnlyTargetScope(t *testing.T, ctx context.Context) {
 	if err := mgr.Restore(ctx, addrA, []byte(`{}`)); err != nil {
 		t.Fatalf("reset Restore A with {}: %v", err)
 	}
-	if got := mgr.Lookup("tool_a", approval.ArgsDigest(argsA)); got != nil {
+	if got := mgr.LookupIn(addrA, "tool_a", approval.ArgsDigest(argsA)); got != nil {
 		t.Fatalf("reset Restore A left scope A request %+v", got)
 	}
-	if got := mgr.Lookup("tool_b", approval.ArgsDigest(argsB)); got == nil || got.ID != "approval-b" {
+	if got := mgr.LookupIn(addrB, "tool_b", approval.ArgsDigest(argsB)); got == nil || got.ID != "approval-b" {
 		t.Fatalf("reset Restore A cleared scope B request: %+v", got)
 	}
 	if err := mgr.Restore(ctx, addrA, snapA); err != nil {
 		t.Fatalf("re-Restore A snapshot after reset: %v", err)
 	}
-	if got := mgr.Lookup("tool_a", approval.ArgsDigest(argsA)); got == nil || got.ID != "approval-a" {
+	if got := mgr.LookupIn(addrA, "tool_a", approval.ArgsDigest(argsA)); got == nil || got.ID != "approval-a" {
 		t.Fatalf("Restore A snapshot did not restore approval-a: %+v", got)
 	}
-	if got := mgr.Lookup("tool_b", approval.ArgsDigest(argsB)); got == nil || got.ID != "approval-b" {
+	if got := mgr.LookupIn(addrB, "tool_b", approval.ArgsDigest(argsB)); got == nil || got.ID != "approval-b" {
 		t.Fatalf("Restore A snapshot cleared scope B request: %+v", got)
 	}
 	if pending := mgr.Pending(); len(pending) != 2 {
@@ -376,29 +365,27 @@ func verifyRestoreReplacesOnlyTargetScope(t *testing.T, ctx context.Context) {
 func verifyExpiredAndTerminalDecisionRules(t *testing.T, ctx context.Context) {
 	t.Helper()
 	store := ledger.NewMemoryFactStore()
-	now := time.Unix(40100, 0)
-	clock := func() time.Time { return now }
 	addr := event.Address{AgentID: "agent-exp", SessionID: "session-exp"}
-	mgr := approval.NewApprovalManager(time.Minute,
+	expMgr := approval.NewApprovalManager(25*time.Millisecond,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
 	expArgs := []byte(`{"exp":1}`)
-	if _, err := mgr.RequestIn(ctx, addr, "approval-expired", "exp_tool", expArgs, "high", "rule-exp", "expires soon"); err != nil {
+	if _, err := expMgr.RequestIn(ctx, addr, "approval-expired", "exp_tool", expArgs, "high", "rule-exp", "expires soon"); err != nil {
 		t.Fatalf("RequestIn expired: %v", err)
 	}
-	now = now.Add(2 * time.Minute)
-	if _, err := mgr.Decide("approval-expired", approval.ApprovalApproved, "late"); !errors.Is(err, approval.ErrApprovalExpired) {
+	time.Sleep(40 * time.Millisecond)
+	if _, err := expMgr.Decide("approval-expired", approval.ApprovalApproved, "late"); !errors.Is(err, approval.ErrApprovalExpired) {
 		t.Fatalf("expired Decide = %v, want ErrApprovalExpired", err)
 	}
-	expired := mgr.Lookup("exp_tool", approval.ArgsDigest(expArgs))
+	expired := expMgr.LookupIn(addr, "exp_tool", approval.ArgsDigest(expArgs))
 	if expired == nil || expired.Status != approval.ApprovalExpired {
 		t.Fatalf("expired lookup = %+v, want ApprovalExpired", expired)
 	}
-	if pending := mgr.Pending(); len(pending) != 0 {
+	if pending := expMgr.Pending(); len(pending) != 0 {
 		t.Fatalf("Pending() after expiry = %+v, want empty", pending)
 	}
 
+	mgr := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store))
 	termArgs := []byte(`{"term":1}`)
 	if _, err := mgr.RequestIn(ctx, addr, "approval-terminal", "term_tool", termArgs, "high", "rule-term", "terminal"); err != nil {
 		t.Fatalf("RequestIn terminal: %v", err)
@@ -409,7 +396,7 @@ func verifyExpiredAndTerminalDecisionRules(t *testing.T, ctx context.Context) {
 	if _, err := mgr.Decide("approval-terminal", approval.ApprovalApproved, "second"); !errors.Is(err, approval.ErrApprovalAlreadyDecided) {
 		t.Fatalf("second terminal Decide = %v, want ErrApprovalAlreadyDecided", err)
 	}
-	terminal := mgr.Lookup("term_tool", approval.ArgsDigest(termArgs))
+	terminal := mgr.LookupIn(addr, "term_tool", approval.ArgsDigest(termArgs))
 	if terminal == nil || terminal.Status != approval.ApprovalDenied || terminal.DecidedBy != "operator" {
 		t.Fatalf("terminal lookup = %+v, want denied by operator without reversal", terminal)
 	}
@@ -421,14 +408,12 @@ func verifyExpiredAndTerminalDecisionRules(t *testing.T, ctx context.Context) {
 func verifyInvalidBoundaryInputs(t *testing.T, ctx context.Context) {
 	t.Helper()
 	store := ledger.NewMemoryFactStore()
-	now := time.Unix(40200, 0)
-	clock := func() time.Time { return now }
+	now := time.Now().UTC()
 	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
 	partial := event.Address{AgentID: "agent-a"}
 	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
 	if _, err := mgr.RequestIn(ctx, partial, "", "tool_partial", []byte(`{}`), "high", "rule", "why"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "address") {
 		t.Fatalf("RequestIn partial address = %v, want address refusal", err)
@@ -474,7 +459,7 @@ func verifyInvalidBoundaryInputs(t *testing.T, ctx context.Context) {
 	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "scope") {
 		t.Fatalf("Apply mismatched scope = %v, want named scope refusal", err)
 	}
-	if got := mgr.Lookup("cross_tool", crossDigest); got != nil {
+	if got := mgr.LookupIn(addrA, "cross_tool", crossDigest); got != nil {
 		t.Fatalf("Apply mismatched scope polluted book: %+v", got)
 	}
 

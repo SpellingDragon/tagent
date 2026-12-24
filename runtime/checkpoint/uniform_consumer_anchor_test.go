@@ -218,6 +218,15 @@ func (w *testFactWriter) append(scope durable.Scope, id event.EventID, typ strin
 	return w.appendRaw(scope, id, typ, []byte(body))
 }
 
+func (w *testFactWriter) commit(c *checkpoint.Consumer, scope durable.Scope, stored durable.FactRecord) {
+	w.t.Helper()
+	raw := stored
+	raw.Header.Seq = 0
+	if _, err := c.CommitFact(w.ctx, scope, raw); err != nil {
+		w.t.Fatalf("commit %q in %s: %v", stored.Header.ID, scope, err)
+	}
+}
+
 func (w *testFactWriter) appendRaw(scope durable.Scope, id event.EventID, typ string, body []byte) durable.FactRecord {
 	w.t.Helper()
 	w.now++
@@ -467,12 +476,8 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 	}
 	b1 := writer.append(scopeB, "b-1", event.TypeExternalInput, `{"n":1}`)
 	b2 := writer.append(scopeB, "b-2", event.TypeAgentOutput, `{"n":2}`)
-	if err := old.ApplyFact(ctx, scopeB, checkpoint.CommittedFactOf(b1)); err != nil {
-		t.Fatalf("old ApplyFact(b-1) = %v", err)
-	}
-	if err := old.ApplyFact(ctx, scopeB, checkpoint.CommittedFactOf(b2)); err != nil {
-		t.Fatalf("old ApplyFact(b-2) = %v", err)
-	}
+	writer.commit(old, scopeB, b1)
+	writer.commit(old, scopeB, b2)
 	cpB, err := old.CheckpointScope(ctx, scopeB)
 	if err != nil {
 		t.Fatalf("old CheckpointScope(session B) = %v", err)
@@ -490,12 +495,8 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 
 	a1 := writer.append(scopeA, "a-1", event.TypeExternalInput, `{"n":1}`)
 	a2 := writer.append(scopeA, "a-2", event.TypeAgentOutput, `{"n":2}`)
-	if err := restorer.ApplyFact(ctx, scopeA, checkpoint.CommittedFactOf(a1)); err != nil {
-		t.Fatalf("restorer ApplyFact(a-1) = %v", err)
-	}
-	if err := restorer.ApplyFact(ctx, scopeA, checkpoint.CommittedFactOf(a2)); err != nil {
-		t.Fatalf("restorer ApplyFact(a-2) = %v", err)
-	}
+	writer.commit(restorer, scopeA, a1)
+	writer.commit(restorer, scopeA, a2)
 	cpA, err := restorer.CheckpointScope(ctx, scopeA)
 	if err != nil {
 		t.Fatalf("CheckpointScope(session A) = %v", err)
@@ -510,9 +511,7 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 	c2 := writer.append(scopeC, "c-2", event.TypeAgentOutput, `{"n":2}`)
 	xWriter.skipFact(c1.Header.ID, c2.Header.ID)
 	for _, rec := range []durable.FactRecord{c1, c2} {
-		if err := restorer.ApplyFact(ctx, scopeC, checkpoint.CommittedFactOf(rec)); err != nil {
-			t.Fatalf("restorer ApplyFact(%s) = %v", rec.Header.ID, err)
-		}
+		writer.commit(restorer, scopeC, rec)
 	}
 	cpC, err := restorer.CheckpointScope(ctx, scopeC)
 	if err != nil {
@@ -527,9 +526,7 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 	c3 := writer.append(scopeC, "c-3", event.TypeExternalInput, `{"n":3}`)
 
 	f1 := writer.append(scopeF, "f-1", "framework.fact", `{"n":1}`)
-	if err := restorer.ApplyFact(ctx, scopeF, checkpoint.CommittedFactOf(f1)); err != nil {
-		t.Fatalf("restorer ApplyFact(f-1) = %v", err)
-	}
+	writer.commit(restorer, scopeF, f1)
 	cpF, err := restorer.CheckpointScope(ctx, scopeF)
 	if err != nil {
 		t.Fatalf("CheckpointScope(framework) = %v", err)
@@ -545,9 +542,6 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 	reloaded, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{xLoad, yLoad})
 	if err != nil {
 		t.Fatalf("NewConsumer(reloaded) = %v", err)
-	}
-	if got := len(reloaded.Consumers()); got != 2 {
-		t.Fatalf("Consumers() length = %d, want 2", got)
 	}
 	if err := reloaded.RestoreAll(ctx); err != nil {
 		t.Fatalf("RestoreAll = %v", err)
@@ -608,49 +602,14 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 		t.Fatalf("y framework state = %v, want %v", idStrings(got), idStrings(wantF))
 	}
 
-	type markWant struct {
-		consumer string
-		scope    durable.Scope
-		last     durable.FactRecord
-	}
-	markWants := []markWant{
-		{"x-consumer", scopeA, a4},
-		{"y-consumer", scopeA, a4},
-		{"x-consumer", scopeB, b4},
-		{"y-consumer", scopeB, b4},
-		{"x-consumer", scopeC, c3},
-		{"y-consumer", scopeC, c3},
-		{"x-consumer", scopeF, f2},
-		{"y-consumer", scopeF, f2},
-	}
-	for _, want := range markWants {
-		mark, ok := reloaded.Watermark(want.consumer, want.scope)
-		if !ok || mark.Seq != want.last.Header.Seq || mark.EventID != want.last.Header.ID {
-			t.Fatalf("Watermark(%q, %s) = (%+v, %v), want Seq=%d EventID=%q",
-				want.consumer, want.scope, mark, ok, want.last.Header.Seq, want.last.Header.ID)
-		}
-	}
-
 	a5 := writer.append(scopeA, "a-5", event.TypeExternalInput, `{"n":5}`)
-	if err := reloaded.ApplyFact(ctx, scopeA, checkpoint.CommittedFactOf(a5)); err != nil {
-		t.Fatalf("ApplyFact(a-5) = %v", err)
-	}
-	for _, name := range []string{"x-consumer", "y-consumer"} {
-		mark, ok := reloaded.Watermark(name, scopeA)
-		if !ok || mark.Seq != a5.Header.Seq || mark.EventID != a5.Header.ID {
-			t.Fatalf("Watermark(%q, scopeA) after a-5 = (%+v, %v), want Seq=%d EventID=%q",
-				name, mark, ok, a5.Header.Seq, a5.Header.ID)
-		}
-	}
-	if mark, _ := reloaded.Watermark("x-consumer", scopeB); mark.Seq != b4.Header.Seq || mark.EventID != b4.Header.ID {
-		t.Fatalf("scope B watermark changed by scope A fact: %+v", mark)
-	}
-	if mark, _ := reloaded.Watermark("y-consumer", scopeC); mark.Seq != c3.Header.Seq || mark.EventID != c3.Header.ID {
-		t.Fatalf("scope C watermark changed by scope A fact: %+v", mark)
-	}
+	writer.commit(reloaded, scopeA, a5)
 	wantAWithTail := appendID(wantA, a5.Header.ID)
 	if got := xLoad.state(sessionA); !sameIDs(got, wantAWithTail) {
 		t.Fatalf("x session A state after a-5 = %v, want %v", idStrings(got), idStrings(wantAWithTail))
+	}
+	if got := yLoad.state(sessionA); !sameIDs(got, wantAWithTail) {
+		t.Fatalf("y session A state after a-5 = %v, want %v", idStrings(got), idStrings(wantAWithTail))
 	}
 
 	blankX := newMatrixConsumer("x-consumer")
@@ -660,9 +619,7 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 		t.Fatalf("NewConsumer(rewriter) = %v", err)
 	}
 	for _, rec := range []durable.FactRecord{c1, c2, c3} {
-		if err := rewriter.ApplyFact(ctx, scopeC, checkpoint.CommittedFactOf(rec)); err != nil {
-			t.Fatalf("rewriter ApplyFact(%s) = %v", rec.Header.ID, err)
-		}
+		writer.commit(rewriter, scopeC, rec)
 	}
 	cpC2, err := rewriter.CheckpointScope(ctx, scopeC)
 	if err != nil {
@@ -721,23 +678,6 @@ func TestUniformStatefulConsumerTracksPerScopeMatrixAndExplicitEmptyState(t *tes
 		if got := finalY.state(frameworkAddr); !sameIDs(got, wantF) {
 			t.Fatalf("final y framework state = %v, want %v", idStrings(got), idStrings(wantF))
 		}
-		finalMarks := []markWant{
-			{"x-consumer", scopeA, a5},
-			{"y-consumer", scopeA, a5},
-			{"x-consumer", scopeB, b4},
-			{"y-consumer", scopeB, b4},
-			{"x-consumer", scopeC, c3},
-			{"y-consumer", scopeC, c3},
-			{"x-consumer", scopeF, f2},
-			{"y-consumer", scopeF, f2},
-		}
-		for _, want := range finalMarks {
-			mark, ok := final.Watermark(want.consumer, want.scope)
-			if !ok || mark.Seq != want.last.Header.Seq || mark.EventID != want.last.Header.ID {
-				t.Fatalf("final Watermark(%q, %s) = (%+v, %v), want Seq=%d EventID=%q",
-					want.consumer, want.scope, mark, ok, want.last.Header.Seq, want.last.Header.ID)
-			}
-		}
 	}
 	checkFinal()
 	checkFinal()
@@ -775,18 +715,14 @@ func TestUniformStatefulConsumerRefusesCorruptSlicePayload(t *testing.T) {
 		t.Fatalf("NewConsumer(seed) = %v", err)
 	}
 	for _, rec := range []durable.FactRecord{s1, s2} {
-		if err := seedCoordinator.ApplyFact(ctx, scopeS, checkpoint.CommittedFactOf(rec)); err != nil {
-			t.Fatalf("ApplyFact(%s) = %v", rec.Header.ID, err)
-		}
+		writer.commit(seedCoordinator, scopeS, rec)
 	}
 	validS, err := seedCoordinator.CheckpointScope(ctx, scopeS)
 	if err != nil {
 		t.Fatalf("valid CheckpointScope(session S) = %v", err)
 	}
 	for _, rec := range []durable.FactRecord{t1, t2} {
-		if err := seedCoordinator.ApplyFact(ctx, scopeT, checkpoint.CommittedFactOf(rec)); err != nil {
-			t.Fatalf("ApplyFact(%s) = %v", rec.Header.ID, err)
-		}
+		writer.commit(seedCoordinator, scopeT, rec)
 	}
 	if _, err := seedCoordinator.CheckpointScope(ctx, scopeT); err != nil {
 		t.Fatalf("valid CheckpointScope(session T) = %v", err)
@@ -870,9 +806,6 @@ func TestUniformStatefulConsumerRefusesCorruptSlicePayload(t *testing.T) {
 		if got := xLoad.state(tc.addr); !sameIDs(got, []event.EventID{tc.last.Header.ID}) {
 			t.Fatalf("%s: replayed state = %v, want [%s]", tc.label, idStrings(got), tc.last.Header.ID)
 		}
-		if mark, ok := loader.Watermark("x-consumer", tc.scope); !ok || mark.Seq != tc.last.Header.Seq || mark.EventID != tc.last.Header.ID {
-			t.Fatalf("%s: watermark = (%+v, %v), want Seq=%d EventID=%q", tc.label, mark, ok, tc.last.Header.Seq, tc.last.Header.ID)
-		}
 		if got := xLoad.state(sessionT); !sameIDs(got, wantT) {
 			t.Fatalf("%s: session T x state polluted: %v", tc.label, idStrings(got))
 		}
@@ -883,11 +816,8 @@ func TestUniformStatefulConsumerRefusesCorruptSlicePayload(t *testing.T) {
 	if err := loader.RestoreScope(ctx, scopeS); !errors.Is(err, restoreErr) || !strings.Contains(err.Error(), "x-consumer") {
 		t.Fatalf("RestoreScope(permanent restore failure) = %v, want wrapped x-consumer failure", err)
 	}
-	if mark, ok := loader.Watermark("x-consumer", scopeS); ok {
-		t.Fatalf("failed restore scope recorded x watermark %+v", mark)
-	}
-	if mark, ok := loader.Watermark("y-consumer", scopeS); ok {
-		t.Fatalf("failed restore scope recorded y watermark %+v", mark)
+	if len(xLoad.state(sessionS)) != 0 || len(yLoad.state(sessionS)) != 0 {
+		t.Fatalf("failed restore scope mutated state: x=%v y=%v", xLoad.state(sessionS), yLoad.state(sessionS))
 	}
 	xLoad.setRestoreErr(sessionS, nil)
 	if err := loader.RestoreScope(ctx, scopeS); err != nil {

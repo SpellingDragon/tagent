@@ -45,10 +45,15 @@ const batchApprovalTool = "tagent:tool-call-batch"
 // ApprovalConsumerName is the StatefulConsumer name of the approval book.
 const ApprovalConsumerName = "approval"
 
+// ModuleName is the standard plugin registry name of the approval module.
+const ModuleName = "approval"
+
 // ApprovalRecordType is the committed fact type the approval book stores.
 const ApprovalRecordType = "tagent.approval.request"
 
 var (
+	// ErrInvalidParams reports approval module parameters outside the declared fields.
+	ErrInvalidParams = errors.New("approval: invalid module params")
 	// ErrApprovalNotFound reports a ruling that names no registered request.
 	ErrApprovalNotFound = errors.New("approval: no approval request names that identity")
 	// ErrApprovalExpired reports a ruling that arrived after the request expired.
@@ -135,31 +140,9 @@ func ArgsDigest(jsonArgs []byte) string {
 // ApprovalOption configures an approval manager at construction.
 type ApprovalOption func(*ApprovalManager)
 
-// WithApprovalClock injects the clock the manager reads.
-func WithApprovalClock(now func() time.Time) ApprovalOption {
-	return func(a *ApprovalManager) {
-		if now != nil {
-			a.now = now
-		}
-	}
-}
-
 // WithApprovalStore attaches the single-layer FactStore the book persists to.
 func WithApprovalStore(store durable.FactStore) ApprovalOption {
 	return func(a *ApprovalManager) { a.store = store }
-}
-
-// WithRequiredTools names the tools this hook holds for approval until a ruling
-// lands. An empty list leaves the hook a pure ruling reader over requests
-// registered through Request.
-func WithRequiredTools(tools ...string) ApprovalOption {
-	return func(a *ApprovalManager) {
-		for _, tool := range tools {
-			if tool != "" {
-				a.required[tool] = true
-			}
-		}
-	}
 }
 
 // ApprovalManager is the approval book: one request per held call, persisted as
@@ -558,13 +541,6 @@ func (a *ApprovalManager) Restore(ctx context.Context, address event.Address, da
 	return nil
 }
 
-// Request registers one pending approval request under id (minted when empty)
-// in the framework scope and persists it. A repeat of (tool, argsDigest)
-// returns the standing request.
-func (a *ApprovalManager) Request(ctx context.Context, id, tool string, jsonArgs []byte, risk, rule, reason string) (*ApprovalRequest, error) {
-	return a.RequestIn(ctx, event.Address{}, id, tool, jsonArgs, risk, rule, reason)
-}
-
 // RequestIn registers one pending approval request carried by the named
 // address and persists it in durable.Session(addr) for a complete address or
 // in durable.Framework() for the zero address. A repeat of (address, tool,
@@ -805,32 +781,6 @@ func (a *ApprovalManager) Decide(id string, status ApprovalStatus, by string) (*
 	out := cloneRequest(&updated)
 	a.mu.Unlock()
 	return out, nil
-}
-
-// Lookup reports the request of one (tool, argsDigest) pair with its effective
-// status, or nil when no request stands for it.
-func (a *ApprovalManager) Lookup(tool, argsDigest string) *ApprovalRequest {
-	if a == nil {
-		return nil
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	nowMs := a.now().UnixMilli()
-	var best *ApprovalRequest
-	for _, req := range a.requests {
-		if req == nil || req.ToolName != tool || req.ArgsDigest != argsDigest {
-			continue
-		}
-		if preferRequest(req, best, nowMs) {
-			best = req
-		}
-	}
-	if best == nil {
-		return nil
-	}
-	dup := *best
-	dup.Status = dup.EffectiveStatus(nowMs)
-	return &dup
 }
 
 // Pending answers every request still awaiting a ruling in identity order.

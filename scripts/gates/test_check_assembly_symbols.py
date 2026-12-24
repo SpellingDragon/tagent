@@ -210,6 +210,9 @@ def main():
         assembly=CLEAN_ASSEMBLY
         + "\ntype factCommitterBinder interface{}\n"
         + "type storeBinder interface{}\n"
+        + "type deliveryFlowBinder interface{}\n"
+        + "func WithApprovals() {}\n"
+        + "func (r *Run) bindDeliveryFlow() {}\n"
         + "func (r *Run) recordBGCloser() {}\n"
         + "func orderedMountSpecs() {}\n"
         + "func sharedRLModule() {}\n"
@@ -219,6 +222,9 @@ def main():
         contains=[
             "factCommitterBinder",
             "storeBinder",
+            "deliveryFlowBinder",
+            "WithApprovals",
+            "bindDeliveryFlow",
             "recordBGCloser",
             "orderedMountSpecs",
             "sharedRLModule",
@@ -233,22 +239,16 @@ def main():
         assembly=CLEAN_ASSEMBLY
         + "\ntype DiagnosticReport struct{}\n"
         + "type CloseReport struct{}\n"
-        + "type deliveryFlowBinder interface{}\n"
         + "func ResolveHold() {}\n"
         + "func WithSender() {}\n"
-        + "func WithApprovals() {}\n"
-        + "func WithModules() {}\n"
-        + "func (r *Run) bindDeliveryFlow() {}\n",
+        + "func WithModules() {}\n",
         contains=["check_assembly_symbols: ok"],
         excludes=[
             "DiagnosticReport",
             "CloseReport",
-            "deliveryFlowBinder",
             "ResolveHold",
             "WithSender",
-            "WithApprovals",
             "WithModules",
-            "bindDeliveryFlow",
         ],
     )
 

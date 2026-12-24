@@ -64,11 +64,6 @@ func WithSDKMeter(meter metric.Meter) SDKOption {
 	}
 }
 
-// WithOTelDisabled switches the trace and metric layers off by configuration.
-func WithOTelDisabled() SDKOption {
-	return func(o *SDKObserver) { o.enabled = false }
-}
-
 // NewSDKObserver assembles one OTel observer over the configured handles.
 func NewSDKObserver(opts ...SDKOption) (*SDKObserver, error) {
 	o := &SDKObserver{

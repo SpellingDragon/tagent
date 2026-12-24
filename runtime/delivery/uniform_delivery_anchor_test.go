@@ -108,9 +108,9 @@ func settlementRecordsByObligation(t *testing.T, ctx context.Context, store dura
 	}
 	out := map[string][]delivery.SettlementRecord{}
 	for _, rec := range records {
-		parsed, err := delivery.ParseSettlementRecord(rec)
-		if err != nil {
-			t.Fatalf("ParseSettlementRecord(%s): %v", rec.Header.ID, err)
+		var parsed delivery.SettlementRecord
+		if err := json.Unmarshal(rec.Body, &parsed); err != nil {
+			t.Fatalf("decode settlement(%s): %v", rec.Header.ID, err)
 		}
 		out[parsed.Obligation] = append(out[parsed.Obligation], parsed)
 	}
@@ -146,22 +146,19 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if err != nil {
 		t.Fatalf("ScopeOfAddress(session-main): %v", err)
 	}
-	fixedNow := time.UnixMilli(1700000000000).UTC()
-	clock := func() time.Time { return fixedNow }
+	baseNow := time.Now().UTC()
 
 	sender1 := newSendSpy(1)
 	del1 := delivery.NewConsumer(store, sender1,
-		delivery.WithFlow(allowDeliveryFlow(t)),
-		delivery.WithClock(clock),
 		delivery.WithBackoff(10*time.Millisecond),
 	)
-	compBundle1, err := compress.NewModule(compress.WithWindow(compress.FoldWindow{ContextWindow: 4096})).Build(ctx, plugin.ModuleEnv{AgentID: sessionA.AgentID}, nil)
+	del1.SubscribeFlow(sessionA.AgentID, allowDeliveryFlow(t))
+	compBundle1, err := compress.NewModule().Build(ctx, plugin.ModuleEnv{AgentID: sessionA.AgentID, ContextWindow: 4096}, nil)
 	if err != nil || len(compBundle1.Consumers) != 0 {
 		t.Fatalf("compress module Build(1) = (%d consumers, %v), want 0 consumers", len(compBundle1.Consumers), err)
 	}
 	appr1 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
 	cp1, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{del1, appr1})
 	if err != nil {
@@ -176,8 +173,8 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if outcome != delivery.OutcomeRefused || sender1.Count() != 1 {
 		t.Fatalf("first ExecuteObligation(obl-retrying) = (%d, %q, sends=%d), want refused after one failed send", outcome, cause, sender1.Count())
 	}
-	if st, ok := del1.StateOf("obl-retrying"); !ok || st != delivery.HeldStateOf(delivery.ReasonRetrying) {
-		t.Fatalf("obl-retrying state = (%q, %v), want %s", st, ok, delivery.HeldStateOf(delivery.ReasonRetrying))
+	if obs := del1.Obligations(); len(obs) != 1 || obs[0].ID != "obl-retrying" || obs[0].State != delivery.HeldStateOf(delivery.ReasonRetrying) {
+		t.Fatalf("obl-retrying obligations = %+v, want %s", obs, delivery.HeldStateOf(delivery.ReasonRetrying))
 	}
 	outcome, cause = delivery.ExecuteObligation(ctx, del1, "obl-sent", plugin.DeliveryPayload{
 		Target:        sessionA,
@@ -210,7 +207,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("old approval slice = %s, want pending request", oldSlices["approval"])
 	}
 
-	settledCount, err := del1.RunDueRetries(ctx, fixedNow.Add(time.Hour))
+	settledCount, err := del1.RunDueRetries(ctx, baseNow.Add(time.Hour))
 	if err != nil || settledCount != 1 {
 		t.Fatalf("RunDueRetries = (%d, %v), want (1, nil)", settledCount, err)
 	}
@@ -219,9 +216,6 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	}
 	if got := del1.Obligations(); len(got) != 0 {
 		t.Fatalf("delivery obligations after settlement = %+v, want none", got)
-	}
-	if st, ok := del1.StateOf("obl-retrying"); !ok || st != delivery.StateSent {
-		t.Fatalf("obl-retrying state after retry = (%q, %v), want sent", st, ok)
 	}
 
 	if _, err := appr1.Decide("approval-old", approval.ApprovalApproved, "ops@host"); err != nil {
@@ -266,22 +260,20 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 
 	sender2 := newSendSpy(0)
 	del2 := delivery.NewConsumer(spyStore, sender2,
-		delivery.WithFlow(allowDeliveryFlow(t)),
-		delivery.WithClock(clock),
 		delivery.WithBackoff(10*time.Millisecond),
 	)
-	compBundle2, err := compress.NewModule(compress.WithWindow(compress.FoldWindow{ContextWindow: 4096})).Build(ctx, plugin.ModuleEnv{AgentID: sessionA.AgentID}, nil)
+	del2.SubscribeFlow(sessionA.AgentID, allowDeliveryFlow(t))
+	compBundle2, err := compress.NewModule().Build(ctx, plugin.ModuleEnv{AgentID: sessionA.AgentID, ContextWindow: 4096}, nil)
 	if err != nil || len(compBundle2.Consumers) != 0 {
 		t.Fatalf("compress module Build(2) = (%d consumers, %v), want 0 consumers", len(compBundle2.Consumers), err)
 	}
 	appr2 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(spyStore),
-		approval.WithApprovalClock(clock),
 	)
 	if err := del2.Restore(ctx, sessionA, []byte(`{"obligations":[{"id":"stale-delivery","state":"held.retrying","target":{"AgentID":"agent-a","SessionID":"session-main"},"content":"stale body","attempt":1,"retry_at_ms":1700000000001}]}`)); err != nil {
 		t.Fatalf("Restore(stale delivery): %v", err)
 	}
-	if len(del2.Obligations()) != 1 || len(del2.PendingRetries()) != 1 {
+	if len(del2.Obligations()) != 1 {
 		t.Fatalf("stale delivery state was not seated")
 	}
 	if err := appr2.Restore(ctx, sessionA, []byte(`{"requests":[{"id":"stale-approval","tool":"danger-tool","args_digest":"deadbeef","status":"pending","address":{"AgentID":"agent-a","SessionID":"session-main"}}]}`)); err != nil {
@@ -302,10 +294,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if got := del2.Obligations(); len(got) != 0 {
 		t.Fatalf("restored delivery obligations = %+v, want explicit empty replacement", got)
 	}
-	if got := del2.PendingRetries(); len(got) != 0 {
-		t.Fatalf("restored delivery retries = %+v, want explicit empty replacement", got)
-	}
-	if retried, err := del2.RunDueRetries(ctx, fixedNow.Add(2*time.Hour)); err != nil || retried != 0 {
+	if retried, err := del2.RunDueRetries(ctx, baseNow.Add(2*time.Hour)); err != nil || retried != 0 {
 		t.Fatalf("RunDueRetries after restore = (%d, %v), want (0, nil)", retried, err)
 	}
 	if sender2.Count() != 0 {
@@ -360,12 +349,12 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if err != nil {
 		t.Fatalf("ScopeOfAddress(session-retry): %v", err)
 	}
+	retryBaseNow := time.Now().UTC()
 	senderR1 := newSendSpy(1)
 	dr1 := delivery.NewConsumer(retryStore, senderR1,
-		delivery.WithFlow(allowDeliveryFlow(t)),
-		delivery.WithClock(clock),
-		delivery.WithBackoff(10*time.Millisecond),
+		delivery.WithBackoff(time.Hour),
 	)
+	dr1.SubscribeFlow(sessionR.AgentID, allowDeliveryFlow(t))
 	if outcome, cause := delivery.ExecuteObligation(ctx, dr1, "obl-live-retry", plugin.DeliveryPayload{
 		Target:        sessionR,
 		Content:       "live retry body",
@@ -398,10 +387,9 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 
 	senderR2 := newSendSpy(0)
 	dr2 := delivery.NewConsumer(retryStore, senderR2,
-		delivery.WithFlow(allowDeliveryFlow(t)),
-		delivery.WithClock(clock),
-		delivery.WithBackoff(10*time.Millisecond),
+		delivery.WithBackoff(time.Hour),
 	)
+	dr2.SubscribeFlow(sessionR.AgentID, allowDeliveryFlow(t))
 	cr2, err := checkpoint.NewConsumer(retryStore, []plugin.StatefulConsumer{dr2})
 	if err != nil {
 		t.Fatalf("checkpoint.NewConsumer(cr2): %v", err)
@@ -413,17 +401,13 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if len(live) != 1 || live[0].ID != "obl-live-retry" || live[0].State != delivery.HeldStateOf(delivery.ReasonRetrying) {
 		t.Fatalf("restored live obligations = %+v, want retrying obl-live-retry", live)
 	}
-	retries := dr2.PendingRetries()
-	if len(retries) != 1 || retries[0].ID != "obl-live-retry" {
-		t.Fatalf("restored retry queue = %+v, want obl-live-retry", retries)
-	}
 	if senderR2.Count() != 0 {
 		t.Fatalf("restoring retrying obligation sent before backoff: %d", senderR2.Count())
 	}
-	if count, err := dr2.RunDueRetries(ctx, fixedNow); err != nil || count != 0 {
+	if count, err := dr2.RunDueRetries(ctx, retryBaseNow); err != nil || count != 0 {
 		t.Fatalf("RunDueRetries before due = (%d, %v), want (0, nil)", count, err)
 	}
-	if count, err := dr2.RunDueRetries(ctx, fixedNow.Add(time.Hour)); err != nil || count != 1 {
+	if count, err := dr2.RunDueRetries(ctx, retryBaseNow.Add(2*time.Hour)); err != nil || count != 1 {
 		t.Fatalf("RunDueRetries after backoff = (%d, %v), want (1, nil)", count, err)
 	}
 	if senderR2.Count() != 1 {
@@ -432,13 +416,10 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if contents := senderR2.Contents(); len(contents) != 1 || contents[0] != "live retry body" {
 		t.Fatalf("retrying obligation contents = %v, want [live retry body]", contents)
 	}
-	if st, ok := dr2.StateOf("obl-live-retry"); !ok || st != delivery.StateSent {
-		t.Fatalf("obl-live-retry state after retry = (%q, %v), want sent", st, ok)
+	if got := dr2.Obligations(); len(got) != 0 {
+		t.Fatalf("obligations after settlement = %+v, want empty", got)
 	}
-	if got := dr2.PendingRetries(); len(got) != 0 {
-		t.Fatalf("retry queue after settlement = %+v, want empty", got)
-	}
-	if count, err := dr2.RunDueRetries(ctx, fixedNow.Add(2*time.Hour)); err != nil || count != 0 {
+	if count, err := dr2.RunDueRetries(ctx, retryBaseNow.Add(3*time.Hour)); err != nil || count != 0 {
 		t.Fatalf("RunDueRetries after settlement = (%d, %v), want (0, nil)", count, err)
 	}
 	if senderR2.Count() != 1 {
@@ -483,7 +464,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("compress bundle = %+v, want named compress request hook without consumers or fact observers", compBundle)
 	}
 	registry := plugin.NewRegistry()
-	if err := registry.Register(delModule); err != nil {
+	if err := registry.Register(delivery.NewModule(retryStore, senderR2, delivery.WithBackoff(5*time.Millisecond))); err != nil {
 		t.Fatalf("Register(delivery module): %v", err)
 	}
 	if err := registry.Register(compModule); err != nil {
@@ -497,11 +478,9 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if len(flow.Consumers) != 1 || flow.Consumers[0].Name() != "delivery" {
 		t.Fatalf("registry flow consumers = %+v, want delivery only", flow.Consumers)
 	}
-	dc, ok := flow.Consumers[0].(*delivery.Consumer)
-	if !ok {
+	if _, ok := flow.Consumers[0].(*delivery.Consumer); !ok {
 		t.Fatalf("flow consumer type = %T, want *delivery.Consumer", flow.Consumers[0])
 	}
-	dc.SetFlow(flow)
 }
 
 func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) {
@@ -525,7 +504,8 @@ func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewFlow(error): %v", err)
 	}
-	errConsumer := delivery.NewConsumer(store, spy, delivery.WithFlow(errFlow))
+	errConsumer := delivery.NewConsumer(store, spy)
+	errConsumer.SubscribeFlow(sessionA.AgentID, errFlow)
 	outcome, cause := delivery.ExecuteObligation(ctx, errConsumer, "obl-error", plugin.DeliveryPayload{
 		Target:  sessionA,
 		Content: "blocked by pipeline error",
@@ -552,7 +532,8 @@ func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewFlow(deny): %v", err)
 	}
-	denyConsumer := delivery.NewConsumer(store, spy, delivery.WithFlow(denyFlow))
+	denyConsumer := delivery.NewConsumer(store, spy)
+	denyConsumer.SubscribeFlow(sessionA.AgentID, denyFlow)
 	outcome, cause = delivery.ExecuteObligation(ctx, denyConsumer, "obl-deny", plugin.DeliveryPayload{
 		Target:  sessionA,
 		Content: "blocked by deny",
@@ -576,7 +557,8 @@ func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewFlow(hold): %v", err)
 	}
-	holdConsumer := delivery.NewConsumer(store, spy, delivery.WithFlow(holdFlow))
+	holdConsumer := delivery.NewConsumer(store, spy)
+	holdConsumer.SubscribeFlow(sessionA.AgentID, holdFlow)
 	outcome, cause = delivery.ExecuteObligation(ctx, holdConsumer, "obl-hold", plugin.DeliveryPayload{
 		Target:  sessionA,
 		Content: "blocked by hold",
@@ -588,9 +570,6 @@ func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) 
 	heldState := delivery.HeldStateOf(delivery.ReasonApproval)
 	if got := records["obl-hold"]; len(got) != 1 || got[0].State != heldState || got[0].Rule != "hold-rule" || got[0].Ref != "approval-ref-1" {
 		t.Fatalf("hold settlement = %+v, want one held fact with rule and ref", got)
-	}
-	if st, ok := holdConsumer.StateOf("obl-hold"); !ok || st != heldState {
-		t.Fatalf("hold state = (%q, %v), want %s", st, ok, heldState)
 	}
 	if held := holdConsumer.HeldDeliveries(); len(held) != 1 || held[0].ID != "obl-hold" {
 		t.Fatalf("held deliveries = %+v, want obl-hold", held)
@@ -620,7 +599,8 @@ func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) 
 		t.Fatalf("invalid module params reached sender: %d", spy.Count())
 	}
 
-	fixedConsumer := delivery.NewConsumer(store, spy, delivery.WithFlow(allowDeliveryFlow(t)))
+	fixedConsumer := delivery.NewConsumer(store, spy)
+	fixedConsumer.SubscribeFlow(sessionA.AgentID, allowDeliveryFlow(t))
 	outcome, cause = delivery.ExecuteObligation(ctx, fixedConsumer, "obl-valid", plugin.DeliveryPayload{
 		Target:        sessionA,
 		Content:       "valid body",
@@ -636,8 +616,8 @@ func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) 
 	if got := records["obl-valid"]; len(got) != 1 || got[0].State != delivery.StateSent {
 		t.Fatalf("valid settlement = %+v, want one sent fact", got)
 	}
-	if st, ok := fixedConsumer.StateOf("obl-valid"); !ok || st != delivery.StateSent {
-		t.Fatalf("valid state = (%q, %v), want sent", st, ok)
+	if got := fixedConsumer.Obligations(); len(got) != 0 {
+		t.Fatalf("valid obligations = %+v, want empty", got)
 	}
 	if outcome, _ = delivery.ExecuteObligation(ctx, fixedConsumer, "obl-valid", plugin.DeliveryPayload{
 		Target:  sessionA,

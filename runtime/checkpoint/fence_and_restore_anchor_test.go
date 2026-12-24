@@ -208,19 +208,11 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	}
 
 	seedA := anchorOrdinalRecord(scopeA, 1)
-	resA, err := store.AppendCommitted(ctx, scopeA, seedA)
-	if err != nil || len(resA) != 1 {
-		t.Fatalf("append session A fact = (%+v, %v)", resA, err)
+	if _, err := coordinator.CommitFact(ctx, scopeA, seedA); err != nil {
+		t.Fatalf("commit session A fact: %v", err)
 	}
-	storedA, ok, err := store.Get(ctx, scopeA, seedA.Header.ID)
-	if err != nil || !ok {
-		t.Fatalf("read session A fact = (found=%v, err=%v)", ok, err)
-	}
-	if err := coordinator.ApplyFact(ctx, scopeA, checkpoint.CommittedFactOf(storedA)); err != nil {
-		t.Fatalf("apply session A fact: %v", err)
-	}
-	if _, ok := coordinator.Watermark("alpha", scopeA); !ok {
-		t.Fatalf("session A watermark was not confirmed before session B checkpoint")
+	if snapA, err := coordinator.CheckpointScope(ctx, scopeA); err != nil || snapA.CutSeq != 1 {
+		t.Fatalf("session A checkpoint = (%+v, %v), want CutSeq=1", snapA, err)
 	}
 
 	factB := anchorOrdinalRecord(scopeB, 7)
@@ -234,9 +226,6 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	}
 	if storedB.Header.Seq != 1 {
 		t.Fatalf("session B fact seq = %d, want 1", storedB.Header.Seq)
-	}
-	if _, ok := coordinator.Watermark("alpha", scopeB); ok {
-		t.Fatalf("session B watermark was confirmed before ApplyFact")
 	}
 	snap, err := coordinator.CheckpointScope(ctx, scopeB)
 	if err != nil {
@@ -273,10 +262,6 @@ func verifyUnconfirmedScopeCheckpointCut(t *testing.T, ctx context.Context) {
 	if got := replayed.items(sessionB); !anchorSameInts(got, []int{7}) {
 		t.Fatalf("session B restored items = %v, want [7]", got)
 	}
-	mark, ok := loader.Watermark("alpha", scopeB)
-	if !ok || mark.Seq != storedB.Header.Seq || mark.EventID != storedB.Header.ID {
-		t.Fatalf("session B watermark = (%+v, %v), want Seq=%d EventID=%q", mark, ok, storedB.Header.Seq, storedB.Header.ID)
-	}
 }
 
 // TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore verifies atomic checkpoint cuts under concurrency and clean cold restore.
@@ -309,18 +294,8 @@ func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing
 		<-startGate
 		for ordinal := 1; ordinal <= totalWrites; ordinal++ {
 			rec := anchorOrdinalRecord(scope, ordinal)
-			if _, err := concurrentStore.AppendCommitted(ctx, scope, rec); err != nil {
-				t.Errorf("concurrent AppendCommitted(%d) failed: %v", ordinal, err)
-				return
-			}
-			runtime.Gosched()
-			stored, ok, err := concurrentStore.Get(ctx, scope, rec.Header.ID)
-			if err != nil || !ok {
-				t.Errorf("concurrent Get(%d) = (%v, %v)", ordinal, ok, err)
-				return
-			}
-			if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(stored)); err != nil {
-				t.Errorf("concurrent ApplyFact(%d) failed: %v", ordinal, err)
+			if _, err := coordinator.CommitFact(ctx, scope, rec); err != nil {
+				t.Errorf("concurrent CommitFact(%d) failed: %v", ordinal, err)
 				return
 			}
 			runtime.Gosched()

@@ -1969,28 +1969,51 @@ func TestConsumerMarkReadAndFactBoundaryHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("factPresentAtOrBefore reports exact boundary membership", func(t *testing.T) {
-		chain := []event.Event{{Key: "k-0"}, {Key: "k-1"}, {Key: "k-2"}}
-		if !factPresentAtOrBefore(chain, "k-0", 0) {
-			t.Fatal("expected k-0 at bound 0")
+	t.Run("causal input_events preserves interleaved unconsumed inputs across boot and replay", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "causal-interleaved"}
+		chain := newInvariantLoopHistory()
+		in1 := event.Event{
+			Key: "in-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "first question"},
 		}
-		if !factPresentAtOrBefore(chain, "k-1", 1) {
-			t.Fatal("expected k-1 at bound 1")
+		in2 := event.Event{
+			Key: "in-2", Type: event.TypeExternalInput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "interleaved second question"},
 		}
-		if factPresentAtOrBefore(chain, "k-2", 1) {
-			t.Fatal("k-2 after bound 1 must report false")
+		out1 := event.Event{
+			Key: "out-1", Type: event.TypeAgentOutput, Timestamp: time.Now(),
+			InvocationID: "causal-interleaved#c1",
+			Owner:        addr, Source: addr, Target: addr,
+			Meta:    map[string]string{event.MetaKeyInputEvents: `["in-1"]`},
+			Message: model.Message{Role: model.RoleAssistant, Content: "first answer"},
 		}
-		if factPresentAtOrBefore(chain, "absent", 5) {
-			t.Fatal("absent key must report false")
+		chain.land(in1)
+		chain.land(in2)
+		chain.land(out1)
+
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-causal")
+		loop.SetChain(chain)
+
+		replayed := loop.replayClosedHistory(addr)
+		if len(replayed) != 2 || replayed[0].Content != "first question" || replayed[1].Content != "first answer" {
+			t.Fatalf("replayClosedHistory = %+v, want [first question, first answer] without unconsumed in-2", replayed)
 		}
-		if factPresentAtOrBefore(chain, "", 1) {
-			t.Fatal("empty key must report false")
+
+		c := newConsumer(addr, loop, nil)
+		pull := c.pullDriving()
+		if len(pull.driving) != 1 || pull.driving[0].Key != "in-2" {
+			t.Fatalf("pullDriving driving = %v, want [in-2]", keysOf(pull.driving))
 		}
-		if factPresentAtOrBefore(chain, "k-0", -1) {
-			t.Fatal("negative bound must report false")
+		if len(pull.material) != 1 || pull.material[0].Key != "in-2" {
+			t.Fatalf("pullDriving material = %v, want [in-2]", keysOf(pull.material))
 		}
-		if factPresentAtOrBefore(nil, "k-0", 0) {
-			t.Fatal("empty chain must report false")
+		if !pull.inClosedHistory(in1) {
+			t.Fatal("in-1 causally consumed by out-1 must report inClosedHistory=true")
+		}
+		if pull.inClosedHistory(in2) {
+			t.Fatal("unconsumed interleaved in-2 must report inClosedHistory=false")
 		}
 	})
 }

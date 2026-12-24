@@ -50,7 +50,6 @@ func decodeDeclaration(source string, root *sourceNode) (*Declaration, error) {
 	if root.kind != sourceMap {
 		return nil, &decodeError{source: source, line: root.line, reason: "expected a mapping"}
 	}
-	d.Raw = rawDocument(root)
 	fields, err := mapFields(
 		source, "", root,
 		"entry", "provider", "model", "prompt_dir", "providers",

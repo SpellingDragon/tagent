@@ -167,6 +167,10 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		}
 	}
 
+	if (needsFile || needsSpec) && tagentexec.IsCrossAccountUser(spec.Exec.User) {
+		return nil, fmt.Errorf("%w: agent %q with cross-account exec.user %q cannot mount in-process file or spec tools", ErrDeclarationInvalid, spec.ID, strings.TrimSpace(spec.Exec.User))
+	}
+
 	named := map[string]trpctool.Tool{}
 	addNamed := func(src map[string]trpctool.Tool) {
 		for k, v := range src {
@@ -429,7 +433,7 @@ func (r *Run) buildFileTools(ctx context.Context, spec config.AgentSpec) (map[st
 		baseDir = "."
 	}
 	hasWrite := seen[tagentfile.SaveFileToolName] || seen[tagentfile.ReplaceContentToolName]
-	var base string
+	base := baseDir
 	if strings.TrimSpace(spec.File.BaseDir) != "" {
 		base = anchorPath(baseDir, spec.File.BaseDir)
 	} else if hasWrite {

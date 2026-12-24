@@ -109,10 +109,7 @@ func TestSDKObserverLayersAndSwitch(t *testing.T) {
 
 	tracer := &invariantTracer{}
 	meter := &invariantMeter{}
-	closed, err := NewSDKObserver(WithOTelDisabled(), WithSDKTracer(tracer), WithSDKMeter(meter))
-	if err != nil {
-		t.Fatalf("NewSDKObserver closed = %v", err)
-	}
+	closed := &SDKObserver{tracer: tracer, meter: meter, enabled: false}
 	if closed.counter != nil || len(meter.names) != 0 {
 		t.Fatalf("closed observer created counter %v / %v, want none", closed.counter, meter.names)
 	}

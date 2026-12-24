@@ -1274,7 +1274,8 @@ func (s *fileFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error)
 		}
 		agentID, ok := unrangePartOf(agentEntry.Name())
 		if !ok || agentID == "" {
-			continue
+			return nil, fmt.Errorf("%w: %s holds an unescaped or invalid session directory %q",
+				durable.ErrJournalLegacyLayout, filepath.Join(agentsDir, agentEntry.Name()), agentEntry.Name())
 		}
 		agentDir := filepath.Join(agentsDir, agentEntry.Name())
 		held, err := os.ReadDir(agentDir)
@@ -1287,7 +1288,8 @@ func (s *fileFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error)
 			}
 			sessionID, ok := unrangePartOf(sessionEntryInfo.Name())
 			if !ok || sessionID == "" {
-				continue
+				return nil, fmt.Errorf("%w: %s holds an unescaped or invalid session directory %q",
+					durable.ErrJournalLegacyLayout, filepath.Join(agentDir, sessionEntryInfo.Name()), sessionEntryInfo.Name())
 			}
 			dir := filepath.Join(agentDir, sessionEntryInfo.Name())
 			if !scopeHasState(dir) {

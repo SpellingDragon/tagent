@@ -232,28 +232,6 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 		}
 	}
 
-	observedOrder = nil
-	seenObservations = nil
-	manualFlow := &plugin.Flow{
-		ModelObserve: func(_ context.Context, obs plugin.ModelObservation) error {
-			observedOrder = append(observedOrder, "c")
-			seenObservations = append(seenObservations, obs)
-			return nil
-		},
-	}
-	combined := plugin.CombineFlows(obsFlowA, manualFlow)
-	if combined == nil || combined.ModelObserve == nil {
-		t.Errorf("CombineFlows ModelObserve is nil, want merged observer chain")
-	} else {
-		combErr := combined.ModelObserve(ctx, sampleObs)
-		if !errors.Is(combErr, obsErrA) || !errors.Is(combErr, obsErrB) {
-			t.Errorf("combined.ModelObserve error = %v, want joined errors %v and %v", combErr, obsErrA, obsErrB)
-		}
-		if !slices.Equal(observedOrder, []string{"a", "b", "c"}) || len(seenObservations) != 3 {
-			t.Errorf("combined broadcast = (order=%v, seen=%d), want [a b c]", observedOrder, len(seenObservations))
-		}
-	}
-
 	verifyPurePluginSurfaceAST(t, ".")
 }
 
@@ -350,6 +328,7 @@ func verifyPurePluginSurfaceAST(t *testing.T, dir string) {
 		t.Fatalf("ReadDir(%s): %v", dir, err)
 	}
 	retired := map[string]bool{
+		"CombineFlows":             true,
 		"FactQuery":                true,
 		"FactReference":            true,
 		"InjectReceipt":            true,

@@ -232,19 +232,3 @@ func DelegationChainFromContext(ctx context.Context) []string {
 
 // ErrCallFrameMissing reports a call context carrying no CallFrame.
 var ErrCallFrameMissing = errors.New("task: the call context carries no call frame")
-
-// Result is the recorded outcome of one tool or sub-agent call.
-type Result struct {
-	// CallID is the native provider call identifier the result pairs with.
-	CallID string
-	// Tool is the name of the tool the result belongs to.
-	Tool string
-	// TaskID is the task the result settles, if any.
-	TaskID event.TaskID
-	// Output is the output returned by the tool execution.
-	Output any
-	// Err is the error returned by the tool execution.
-	Err error
-	// Denied holds the refusal metadata when the call was denied before execution.
-	Denied *Denied
-}

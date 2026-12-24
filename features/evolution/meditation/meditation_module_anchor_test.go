@@ -168,24 +168,6 @@ func (s *anchorMemoryFactStore) reopen() durable.FactStore {
 	return durable.GuardFactStore(clone)
 }
 
-type anchorTelemetrySink struct {
-	mu       sync.Mutex
-	observed []plugin.FactObservation
-}
-
-func (s *anchorTelemetrySink) Observe(_ context.Context, fact plugin.FactObservation) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.observed = append(s.observed, fact)
-	return nil
-}
-
-func (s *anchorTelemetrySink) snapshot() []plugin.FactObservation {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]plugin.FactObservation(nil), s.observed...)
-}
-
 type anchorObservedFacts struct {
 	mu    sync.Mutex
 	agent event.AgentID
@@ -271,11 +253,28 @@ func (f *anchorObservedFacts) Scan(_ context.Context, session event.Address, fil
 
 type anchorReflectionWaker struct {
 	mu     sync.Mutex
+	ready  chan struct{}
 	wakes  []plugin.WakeInput
 	onWake func(ctx context.Context, req plugin.WakeInput) error
 }
 
-func (w *anchorReflectionWaker) WaitReady(context.Context) error { return nil }
+func (w *anchorReflectionWaker) WaitReady(ctx context.Context) error {
+	if w.ready == nil {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-w.ready:
+		return nil
+	}
+}
+
+func (w *anchorReflectionWaker) setOnWake(fn func(ctx context.Context, req plugin.WakeInput) error) {
+	w.mu.Lock()
+	w.onWake = fn
+	w.mu.Unlock()
+}
 
 func (w *anchorReflectionWaker) Wake(ctx context.Context, req plugin.WakeInput) error {
 	w.mu.Lock()
@@ -315,31 +314,28 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		t.Fatalf("write prompt file: %v", err)
 	}
 
-	sink := &anchorTelemetrySink{}
-	closed := 0
+	facts := newAnchorObservedFacts("worker")
+	waker := &anchorReflectionWaker{ready: make(chan struct{})}
 	registry := plugin.NewRegistry()
 	if err := registry.Register(governance.NewModule()); err != nil {
 		t.Fatalf("register governance: %v", err)
 	}
-	if err := registry.Register(telemetry.NewModule(
-		telemetry.WithSink(sink),
-		telemetry.WithCloser(func(context.Context) error { closed++; return nil }),
-	)); err != nil {
+	if err := registry.Register(telemetry.NewModule()); err != nil {
 		t.Fatalf("register telemetry: %v", err)
 	}
 	if err := registry.Register(meditation.NewModule()); err != nil {
 		t.Fatalf("register meditation: %v", err)
 	}
 
-	env := plugin.ModuleEnv{AgentID: "worker", WorkDir: root, PromptDir: promptDir}
+	env := plugin.ModuleEnv{AgentID: "worker", WorkDir: root, PromptDir: promptDir, Facts: facts, Waker: waker}
 	mounts := []plugin.MountSpec{
 		{Name: "governance", With: map[string]any{
 			"risk_rules": []any{map[string]any{"tool": "skill_load", "level": "critical"}},
 		}},
 		{Name: "telemetry", With: map[string]any{"otel_enabled": false}},
 		{Name: "meditation", With: map[string]any{
-			"interval":    "10m",
-			"min_gap":     "30m",
+			"interval":    "10ms",
+			"min_gap":     "0s",
 			"prompt_file": "med.md",
 			"deliver_to":  []any{"user"},
 		}},
@@ -411,8 +407,13 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err := flow.Observe(ctx, observation); err != nil {
 		t.Fatalf("telemetry FactObserver Observe = %v", err)
 	}
-	if got := sink.snapshot(); len(got) != 1 || got[0].Record.ID != "fact-observed" {
-		t.Fatalf("telemetry observed facts = %+v, want the committed observation", got)
+	diags, err := flow.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("flow.Diagnostics = %v", err)
+	}
+	telSnap, ok := diags[telemetry.ModuleName].(telemetry.DiagnosticsSnapshot)
+	if !ok || telSnap.Observed != 1 {
+		t.Fatalf("telemetry diagnostics = %#v, want Observed=1", diags[telemetry.ModuleName])
 	}
 
 	medConsumer := findMeditationConsumer(flow.Consumers)
@@ -451,15 +452,9 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		},
 		Body: bodyA,
 	}
-	if _, err := store.AppendCommitted(ctx, scope, recA); err != nil {
-		t.Fatalf("append fact A: %v", err)
-	}
-	storedA, found, err := store.Get(ctx, scope, "med-fact-a")
-	if err != nil || !found {
-		t.Fatalf("read fact A = (%+v, %v, %v)", storedA, found, err)
-	}
-	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedA)); err != nil {
-		t.Fatalf("apply fact A: %v", err)
+	storedA, err := coordinator.CommitFact(ctx, scope, recA)
+	if err != nil {
+		t.Fatalf("commit fact A: %v", err)
 	}
 	businessCharged, err := medConsumer.State(addr)
 	if err != nil {
@@ -476,15 +471,16 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		t.Fatalf("reflection state polluted by business scope = %+v, want isolated empty state", reflBeforeFire)
 	}
 
-	facts := newAnchorObservedFacts("worker")
 	facts.add(event.Event{
 		Key:       storedA.Header.ID,
 		Type:      storedA.Header.Type,
 		Timestamp: storedA.Header.Timestamp,
 		Meta:      storedA.Header.Meta,
 	})
-	waker := &anchorReflectionWaker{
-		onWake: func(wCtx context.Context, req plugin.WakeInput) error {
+	var commitOnce sync.Once
+	waker.setOnWake(func(wCtx context.Context, req plugin.WakeInput) error {
+		var commitErr error
+		commitOnce.Do(func() {
 			outMeta := map[string]string{
 				event.MetaKeyTriggerSource: meditation.LineageReflection,
 				"terminal":                 "completed",
@@ -495,7 +491,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 			if rule := req.Meta[meditation.MetaKeyActivationRule]; rule != "" {
 				outMeta[meditation.MetaKeyActivationRule] = rule
 			}
-			outBody, err := json.Marshal(event.Event{
+			outBody, marshalErr := json.Marshal(event.Event{
 				Key:       "med-reflection-out-1",
 				Type:      event.TypeAgentOutput,
 				Timestamp: tickNow,
@@ -505,8 +501,9 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 				Source:    reflectionAddr,
 				Target:    reflectionAddr,
 			})
-			if err != nil {
-				return err
+			if marshalErr != nil {
+				commitErr = marshalErr
+				return
 			}
 			outRec := durable.FactRecord{
 				Header: durable.FactHeader{
@@ -519,33 +516,28 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 				},
 				Body: outBody,
 			}
-			if _, err := store.AppendCommitted(wCtx, reflectionScope, outRec); err != nil {
-				return err
-			}
-			storedOut, ok, err := store.Get(wCtx, reflectionScope, outRec.Header.ID)
-			if err != nil || !ok {
-				return errors.New("stored reflection output missing")
-			}
-			return coordinator.ApplyFact(wCtx, reflectionScope, checkpoint.CommittedFactOf(storedOut))
-		},
+			_, commitErr = coordinator.CommitFact(wCtx, reflectionScope, outRec)
+		})
+		return commitErr
+	})
+	close(waker.ready)
+	deadline := time.Now().Add(2 * time.Second)
+	var afterFire meditation.State
+	for time.Now().Before(deadline) {
+		st, stErr := medConsumer.State(reflectionAddr)
+		if stErr == nil && waker.count() >= 1 && st.Watermark.Equal(factATime) {
+			afterFire = st
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	reflection, err := meditation.NewWakerReflection(meditation.ReflectionConfig{
-		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: meditation.DefaultSession},
-		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"worker"}, ReadNamespaces: []string{"worker"}},
-		Cadence: meditation.ReflectionCadence{Interval: 10 * time.Minute, MinGap: 0},
-		Prompt:  "reflect carefully",
-	}, medConsumer, facts, waker)
-	if err != nil {
-		t.Fatalf("NewWakerReflection = %v", err)
+	if err := flow.Close(ctx); err != nil {
+		t.Fatalf("close flow after fire: %v", err)
 	}
-	outcome := reflection.Tick(ctx, tickNow)
-	if outcome.Decision.Disposition != meditation.TickFired || outcome.Injection == nil {
-		t.Fatalf("reflection tick = %+v, want a fired activation", outcome.Decision)
+	if waker.count() < 1 {
+		t.Fatalf("reflection issued %d wakes, want >= 1", waker.count())
 	}
-	if waker.count() != 1 {
-		t.Fatalf("reflection issued %d wakes, want 1", waker.count())
-	}
-	afterFire, err := medConsumer.State(reflectionAddr)
+	afterFire, err = medConsumer.State(reflectionAddr)
 	if err != nil {
 		t.Fatalf("read meditation state after fire: %v", err)
 	}
@@ -565,15 +557,8 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		},
 		Body: bodyB,
 	}
-	if _, err := store.AppendCommitted(ctx, scope, recB); err != nil {
-		t.Fatalf("append fact B: %v", err)
-	}
-	storedB, found, err := store.Get(ctx, scope, "med-fact-b")
-	if err != nil || !found {
-		t.Fatalf("read fact B = (%+v, %v, %v)", storedB, found, err)
-	}
-	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedB)); err != nil {
-		t.Fatalf("apply fact B: %v", err)
+	if _, err := coordinator.CommitFact(ctx, scope, recB); err != nil {
+		t.Fatalf("commit fact B: %v", err)
 	}
 	before, err := medConsumer.State(reflectionAddr)
 	if err != nil {
@@ -625,7 +610,8 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 
 	reopened := rawStore.reopen()
 	t.Cleanup(func() { _ = reopened.Close() })
-	flow2, err := registry.BuildAll(ctx, env, mounts)
+	env2 := plugin.ModuleEnv{AgentID: "worker", WorkDir: root, PromptDir: promptDir}
+	flow2, err := registry.BuildAll(ctx, env2, mounts)
 	if err != nil {
 		t.Fatalf("second BuildAll feature modules = %v", err)
 	}
@@ -663,13 +649,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 		t.Fatalf("close restarted flow: %v", err)
 	}
 	if err := flow.Close(ctx); err != nil {
-		t.Fatalf("close flow: %v", err)
-	}
-	if err := flow.Close(ctx); err != nil {
 		t.Fatalf("second close flow: %v", err)
-	}
-	if closed != 2 {
-		t.Fatalf("telemetry Close ran %d times, want one per built bundle (2)", closed)
 	}
 
 	walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -824,14 +804,23 @@ func TestFeatureModulesRefuseInvalidParamsAndCorruptState(t *testing.T) {
 		t.Fatalf("governance valid Restore = %v", err)
 	}
 
-	medBuilt, err := medModule.Build(ctx, env, map[string]any{
-		"interval":    "5m",
+	corruptWaker := &anchorReflectionWaker{ready: make(chan struct{})}
+	corruptFacts := newAnchorObservedFacts("worker")
+	medBuilt, err := medModule.Build(ctx, plugin.ModuleEnv{
+		AgentID:   "worker",
+		WorkDir:   workDir,
+		PromptDir: promptDir,
+		Facts:     corruptFacts,
+		Waker:     corruptWaker,
+	}, map[string]any{
+		"interval":    "5ms",
 		"min_gap":     "10m",
 		"prompt_file": "med.md",
 	})
 	if err != nil {
 		t.Fatalf("meditation Build with valid params = %v", err)
 	}
+	t.Cleanup(func() { _ = medBuilt.Close(ctx) })
 	if len(medBuilt.Consumers) != 1 {
 		t.Fatalf("meditation bundle = %+v, want one consumer", medBuilt)
 	}
@@ -876,18 +865,25 @@ func TestFeatureModulesRefuseInvalidParamsAndCorruptState(t *testing.T) {
 	if _, err := gate.Current(ctx); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
 		t.Fatalf("meditation gate after corrupt Restore = %v, want ErrCorruptState", err)
 	}
-	reflection, err := meditation.NewWakerReflection(meditation.ReflectionConfig{
-		Loop:    meditation.ReflectionLoop{Agent: "worker", Session: meditation.DefaultSession},
-		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"worker"}, ReadNamespaces: []string{"worker"}},
-		Cadence: meditation.ReflectionCadence{Interval: 5 * time.Minute, MinGap: 10 * time.Minute},
-		Prompt:  "reflect",
-	}, medConsumer, nil, &anchorReflectionWaker{})
-	if err != nil {
-		t.Fatalf("NewWakerReflection over corrupt gate = %v", err)
+	close(corruptWaker.ready)
+	corruptDeadline := time.Now().Add(2 * time.Second)
+	var closedSnap meditation.DiagnosticsSnapshot
+	for time.Now().Before(corruptDeadline) {
+		rawDiag, diagErr := medBuilt.Diagnostics(ctx)
+		if diagErr != nil {
+			t.Fatalf("medBuilt.Diagnostics = %v", diagErr)
+		}
+		if snap, ok := rawDiag.(meditation.DiagnosticsSnapshot); ok && snap.Ticks >= 1 {
+			closedSnap = snap
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	closedOutcome := reflection.Tick(ctx, factAt.Add(time.Hour))
-	if closedOutcome.Decision.Disposition != meditation.TickClosed || closedOutcome.Injection != nil {
-		t.Fatalf("reflection tick after corrupt Restore = %+v, want closed gate and no injection", closedOutcome.Decision)
+	if err := medBuilt.Close(ctx); err != nil {
+		t.Fatalf("close medBuilt after corrupt tick: %v", err)
+	}
+	if closedSnap.Ticks < 1 || closedSnap.LastDisposition != string(meditation.TickClosed) || !closedSnap.Poisoned || corruptWaker.count() != 0 {
+		t.Fatalf("meditation diagnostics after corrupt Restore = %+v (wakes=%d), want TickClosed, Poisoned=true and 0 wakes", closedSnap, corruptWaker.count())
 	}
 	if _, err := medConsumer.Snapshot(ctx, medReflectionScope); err == nil || !errors.Is(err, meditation.ErrCorruptState) {
 		t.Fatalf("meditation Snapshot after corrupt Restore = %v, want ErrCorruptState", err)

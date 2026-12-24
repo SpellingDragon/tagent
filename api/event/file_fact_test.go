@@ -35,12 +35,6 @@ func TestFileFactCarriesStaticIdentityAndNoGenerationFields(t *testing.T) {
 	if committed.Key != base.ID || committed.Type != event.TypeFileFact {
 		t.Fatalf("committed event = (%q, %q), want (%q, %q)", committed.Key, committed.Type, base.ID, event.TypeFileFact)
 	}
-	if got := committed.FactType(); got != event.TypeFileFact {
-		t.Fatalf("FactType() = %q, want %q", got, event.TypeFileFact)
-	}
-	if got := base.FactKey(); got != string(base.ID) {
-		t.Fatalf("FactKey() = %q, want %q", got, base.ID)
-	}
 	if committed.Owner.AgentID != "agent-a" {
 		t.Fatalf("owner agent = %q, want agent-a", committed.Owner.AgentID)
 	}

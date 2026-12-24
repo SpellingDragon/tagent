@@ -4,24 +4,87 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/durable"
+	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
+type routedCommitter struct {
+	mu      sync.Mutex
+	store   durable.FactStore
+	byAgent map[event.AgentID]plugin.ScopedFactCommitter
+}
+
+var _ plugin.ScopedFactCommitter = (*routedCommitter)(nil)
+
+func (r *routedCommitter) bind(agentID event.AgentID, committer plugin.ScopedFactCommitter) {
+	if agentID == "" || committer == nil {
+		return
+	}
+	r.mu.Lock()
+	r.byAgent[agentID] = committer
+	r.mu.Unlock()
+}
+
+func (r *routedCommitter) hasAny() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byAgent) > 0
+}
+
+func (r *routedCommitter) CommitFact(ctx context.Context, fact plugin.PendingFact) (plugin.CommittedFact, error) {
+	r.mu.Lock()
+	var target plugin.ScopedFactCommitter
+	switch {
+	case fact.Target.IsComplete():
+		target = r.byAgent[fact.Target.AgentID]
+	case fact.Target.IsZero():
+		for _, candidate := range r.byAgent {
+			if candidate != nil {
+				target = candidate
+				break
+			}
+		}
+	default:
+		r.mu.Unlock()
+		return plugin.CommittedFact{}, durable.ErrScopeIncomplete
+	}
+	r.mu.Unlock()
+	if target == nil {
+		if fact.Target.IsZero() {
+			return plugin.CommittedFact{}, ErrNoStore
+		}
+		return plugin.CommittedFact{}, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, fact.Target.AgentID)
+	}
+	return target.CommitFact(ctx, fact)
+}
+
 // Module is the standard plugin module registered under the delivery name. It
-// validates its build parameters and answers a bundle carrying the delivery
-// stateful consumer.
+// validates its build parameters and answers a bundle carrying the shared
+// delivery stateful consumer routed through each mounted agent's committer.
 type Module struct {
 	store  durable.FactStore
 	sender Sender
 	opts   []Option
+
+	mu       sync.Mutex
+	router   *routedCommitter
+	consumer *Consumer
+	limit    int
+	backoff  time.Duration
 }
 
 // NewModule constructs the delivery module over one fact store and sender.
 func NewModule(store durable.FactStore, sender Sender, opts ...Option) *Module {
-	return &Module{store: store, sender: sender, opts: append([]Option(nil), opts...)}
+	return &Module{
+		store:  store,
+		sender: sender,
+		opts:   append([]Option(nil), opts...),
+		router: &routedCommitter{store: store, byAgent: map[event.AgentID]plugin.ScopedFactCommitter{}},
+	}
 }
 
 // Name answers the plugin registry name of the delivery module.
@@ -42,9 +105,26 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	if err != nil {
 		return plugin.Bundle{}, err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.consumer != nil {
+		if limit != m.limit || backoff != m.backoff {
+			return plugin.Bundle{}, fmt.Errorf("%w: conflicting delivery parameters", ErrInvalidParams)
+		}
+		if env.Committer != nil {
+			m.router.bind(env.AgentID, env.Committer)
+		}
+		return plugin.Bundle{
+			Name:      ModuleName,
+			Consumers: []plugin.StatefulConsumer{m.consumer},
+		}, nil
+	}
 	opts := append([]Option(nil), m.opts...)
 	if env.Committer != nil {
-		opts = append(opts, WithFactCommitter(env.Committer))
+		m.router.bind(env.AgentID, env.Committer)
+	}
+	if m.router.hasAny() {
+		opts = append(opts, WithFactCommitter(m.router))
 	}
 	if limit > 0 {
 		opts = append(opts, WithRetryLimit(limit))
@@ -52,10 +132,12 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	if backoff > 0 {
 		opts = append(opts, WithBackoff(backoff))
 	}
-	consumer := NewConsumer(m.store, m.sender, opts...)
+	m.consumer = NewConsumer(m.store, m.sender, opts...)
+	m.limit = limit
+	m.backoff = backoff
 	return plugin.Bundle{
 		Name:      ModuleName,
-		Consumers: []plugin.StatefulConsumer{consumer},
+		Consumers: []plugin.StatefulConsumer{m.consumer},
 	}, nil
 }
 

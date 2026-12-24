@@ -14,22 +14,9 @@ import (
 	"github.com/SpellingDragon/tagent/features/telemetry"
 )
 
-type evolutionSink struct {
-	count int
-}
-
-func (s *evolutionSink) Observe(ctx context.Context, fact plugin.FactObservation) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.count++
-	return nil
-}
-
 // TestGovernanceTelemetryAndMeditationModulesBuildAndEvaluate checks the three feature modules over one registry flow.
 func TestGovernanceTelemetryAndMeditationModulesBuildAndEvaluate(t *testing.T) {
 	ctx := context.Background()
-	sink := &evolutionSink{}
 	registry := plugin.NewRegistry()
 	if err := registry.Register(governance.NewModule()); err != nil {
 		t.Fatalf("register governance: %v", err)
@@ -37,7 +24,7 @@ func TestGovernanceTelemetryAndMeditationModulesBuildAndEvaluate(t *testing.T) {
 	if err := registry.Register(meditation.NewModule()); err != nil {
 		t.Fatalf("register meditation: %v", err)
 	}
-	if err := registry.Register(telemetry.NewModule(telemetry.WithSink(sink))); err != nil {
+	if err := registry.Register(telemetry.NewModule()); err != nil {
 		t.Fatalf("register telemetry: %v", err)
 	}
 	flow, err := registry.BuildAll(ctx, plugin.ModuleEnv{AgentID: "user"}, []plugin.MountSpec{
@@ -74,8 +61,13 @@ func TestGovernanceTelemetryAndMeditationModulesBuildAndEvaluate(t *testing.T) {
 	if err := flow.Observe(ctx, observation); err != nil {
 		t.Fatalf("flow Observe failed: %v", err)
 	}
-	if sink.count != 1 {
-		t.Fatalf("telemetry sink observations = %d, want 1", sink.count)
+	diag, err := flow.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("flow Diagnostics: %v", err)
+	}
+	telSnap, ok := diag[telemetry.ModuleName].(telemetry.DiagnosticsSnapshot)
+	if !ok || telSnap.Observed != 1 {
+		t.Fatalf("telemetry diagnostics = %+v, want Observed=1", diag[telemetry.ModuleName])
 	}
 	if len(flow.Consumers) < 2 {
 		t.Fatalf("flow consumers = %d, want governance and meditation consumers", len(flow.Consumers))
@@ -108,7 +100,11 @@ func TestEvolutionConsumerModulesRefuseInvalidParamsAndCorruptState(t *testing.T
 	if err != nil {
 		t.Fatalf("meditation Snapshot failed: %v", err)
 	}
-	fresh := meditation.NewConsumer()
+	freshBundle, err := meditation.NewModule().Build(ctx, env, nil)
+	if err != nil {
+		t.Fatalf("meditation fresh Build failed: %v", err)
+	}
+	fresh := freshBundle.Consumers[0].(*meditation.Consumer)
 	if err := fresh.Restore(ctx, addr, snapshot); err != nil {
 		t.Fatalf("meditation Restore failed: %v", err)
 	}

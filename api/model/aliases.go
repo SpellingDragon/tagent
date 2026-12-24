@@ -9,7 +9,7 @@
 // field layouts exactly: no alias wraps a native type, copies or reshapes a
 // native field, or adds behaviour of its own. The one behaviour this package
 // owns is the request-scoped terminal reduction over tool-call streams
-// (ReduceChannel/ReduceSeq); terminal.go states that contract, including that
+// (ReduceChannel); terminal.go states that contract, including that
 // the reduction is the single terminal-decision entry point the agent loop
 // consumes.
 package model

@@ -702,6 +702,10 @@ providers:
     provider: openai
     api_endpoint: %q
     api_key_env: TAGENT_C14_APPR_KEY
+plugins:
+  - name: approval
+    with:
+      ttl: 5m
 agents:
   tagent:
     memory:
@@ -709,11 +713,11 @@ agents:
       path: data
 `, apprSrv.URL+"/v1")
 		writeHostDocumentFile(t, cfgPath, doc)
-		mgr1 := approval.NewApprovalManager(5 * time.Minute)
-		h1, err := assembly.Boot(cfgPath, assembly.WithApprovals(mgr1), assembly.WithSender(&hostRecordingSender{}))
+		h1, err := assembly.Boot(cfgPath, assembly.WithSender(&hostRecordingSender{}))
 		if err != nil {
-			t.Fatalf("WithApprovals Boot #1: %v", err)
+			t.Fatalf("approval Boot #1: %v", err)
 		}
+		mgr1 := h1.Run().Approvals()
 		addr := event.Address{AgentID: "tagent", SessionID: "appr-session"}
 		args := []byte(`{"path":"secret.txt"}`)
 		req, err := mgr1.ResolveHold(ctx, addr, "read_file", args, "high", "r.hold", "manual", "")
@@ -721,18 +725,18 @@ agents:
 			t.Fatalf("ResolveHold #1 = (%+v, %v)", req, err)
 		}
 		if err := h1.Close(ctx); err != nil {
-			t.Fatalf("WithApprovals Close #1: %v", err)
+			t.Fatalf("approval Close #1: %v", err)
 		}
 
-		mgr2 := approval.NewApprovalManager(5 * time.Minute)
-		h2, err := assembly.Boot(cfgPath, assembly.WithApprovals(mgr2), assembly.WithSender(&hostRecordingSender{}))
+		h2, err := assembly.Boot(cfgPath, assembly.WithSender(&hostRecordingSender{}))
 		if err != nil {
-			t.Fatalf("WithApprovals Boot #2: %v", err)
+			t.Fatalf("approval Boot #2: %v", err)
 		}
 		defer func() { _ = h2.Close(ctx) }()
+		mgr2 := h2.Run().Approvals()
 		pending := mgr2.Pending()
 		if len(pending) != 1 || pending[0].ID != req.ID {
-			t.Fatalf("restored WithApprovals pending = %+v, want [%s]", pending, req.ID)
+			t.Fatalf("restored approval pending = %+v, want [%s]", pending, req.ID)
 		}
 		if _, err := mgr2.Decide(req.ID, approval.ApprovalApproved, "op"); err != nil {
 			t.Fatalf("Decide approve: %v", err)

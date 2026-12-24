@@ -2,7 +2,6 @@ package query
 
 import (
 	"context"
-	"errors"
 	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -93,17 +92,6 @@ type TaskState struct {
 	ResultEvent event.EventID
 }
 
-// ErrDetailOutsideScope and ErrDetailAbsent are the named refusals of the
-// bounded read service.
-var (
-	// ErrDetailOutsideScope refuses a detail read of an object outside the
-	// authorization scope of the read it is presented under.
-	ErrDetailOutsideScope = errors.New("query: the object lies outside the authorization scope of the read")
-	// ErrDetailAbsent refuses a detail read of an object the latest bounded
-	// snapshot does not hold under the presented revision and filter.
-	ErrDetailAbsent = errors.New("query: the bounded snapshot at this revision holds no such object")
-)
-
 // DetailSource is the frozen detail source of one reading: the stable identity
 // order of the runtime objects beside the snapshot object of one identity,
 // materialized one object at a time.
@@ -146,28 +134,25 @@ type reading struct {
 }
 
 // Projection is the bounded snapshot service over the read-only inventory: it
-// takes one immutable reading of the owners at a time, keeps the latest reading
-// under a monotonically increasing snapshot revision, and serves snapshots,
-// pages and details of that revision.
+// takes one immutable reading of the owners at a time under a monotonically
+// increasing snapshot revision and serves bounded snapshots of that reading.
 type Projection struct {
 	mu     sync.Mutex
 	src    ReadingSource
 	budget Budget
-	latest *reading
 	next   Revision
 }
 
 // NewProjection returns the bounded snapshot service over one inventory using
-// DefaultBudget. The window argument is retained for signature compatibility.
-func NewProjection(inv *Inventory, window int) *Projection {
-	return NewBoundedProjection(NewInventorySource(inv), window, DefaultBudget)
+// DefaultBudget.
+func NewProjection(inv *Inventory) *Projection {
+	return NewBoundedProjection(NewInventorySource(inv), DefaultBudget)
 }
 
 // NewBoundedProjection returns the bounded snapshot service over one frozen
 // reading source under the single-snapshot budget named. A Budget with both
-// bounds zero reads the complete view. The window argument is retained for
-// signature compatibility.
-func NewBoundedProjection(src ReadingSource, _ int, budget Budget) *Projection {
+// bounds zero reads the complete view.
+func NewBoundedProjection(src ReadingSource, budget Budget) *Projection {
 	return &Projection{
 		src:    src,
 		budget: budget,
@@ -190,76 +175,24 @@ func (p *Projection) read(ctx context.Context) (*reading, error) {
 		source:   frozen,
 	}
 	p.next++
-	p.latest = r
 	return r, nil
-}
-
-// retained returns the latest frozen reading when its revision matches at, or
-// refuses the read as ErrDetailAbsent.
-func (p *Projection) retained(at Revision) (*reading, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.latest == nil || p.latest.revision != at {
-		return nil, ErrDetailAbsent
-	}
-	return p.latest, nil
 }
 
 // Snapshot takes one fresh bounded reading and answers with its immutable,
 // filtered view.
-func (p *Projection) Snapshot(ctx context.Context, filter ListFilter) (Snapshot, Cursor, error) {
+func (p *Projection) Snapshot(ctx context.Context, filter ListFilter) (Snapshot, error) {
 	r, err := p.read(ctx)
 	if err != nil {
-		return Snapshot{}, Cursor{}, err
+		return Snapshot{}, err
 	}
-	details, trunc := walkBounded(r, filter, p.budget, ObjectRef{}, 0)
+	details, trunc := walkBounded(r, filter, p.budget)
 	snap := Snapshot{
 		Revision:   r.revision,
 		Watermarks: []string{snapshotSourceName},
 		Details:    details,
 		Truncated:  trunc,
 	}
-	return snap, Cursor{}, nil
-}
-
-// List serves one page of the filtered detail sequence of the latest bounded
-// snapshot when its revision matches at. A non-positive limit returns an empty
-// page, and a limit above the object budget returns ErrSnapshotBudgetExceeded.
-func (p *Projection) List(at Revision, _ Cursor, filter ListFilter, after ObjectRef, limit int) ([]Detail, error) {
-	r, err := p.retained(at)
-	if err != nil {
-		return nil, err
-	}
-	if limit < 1 {
-		return []Detail{}, nil
-	}
-	if p.budget.MaxObjects > 0 && limit > p.budget.MaxObjects {
-		return nil, ErrSnapshotBudgetExceeded
-	}
-	page, _ := walkBounded(r, filter, p.budget, after, limit)
-	return page, nil
-}
-
-// Detail serves one object of the latest bounded snapshot when its revision
-// matches at. An object outside the authorization scope is refused as
-// ErrDetailOutsideScope and an object absent from the filtered view or from a
-// superseded revision is refused as ErrDetailAbsent.
-func (p *Projection) Detail(at Revision, _ Cursor, filter ListFilter, ref ObjectRef) (Detail, error) {
-	r, err := p.retained(at)
-	if err != nil {
-		return Detail{}, err
-	}
-	stored, ok := r.source.DetailOf(ref)
-	if !ok {
-		return Detail{}, ErrDetailAbsent
-	}
-	if !scopeCovers(filter.Scope, stored.Ref) {
-		return Detail{}, ErrDetailOutsideScope
-	}
-	if !detailAllowed(filter, stored) {
-		return Detail{}, ErrDetailAbsent
-	}
-	return stored, nil
+	return snap, nil
 }
 
 // refID is the comparable identity one detail entry merges under across the
@@ -425,11 +358,6 @@ func statesAllow(filter ListFilter, state DetailState) bool {
 	return false
 }
 
-// detailAllowed reports whether the presented filter keeps one detail entry.
-func detailAllowed(filter ListFilter, d Detail) bool {
-	return refAllowed(filter, d.Ref) && statesAllow(filter, d.State)
-}
-
 func agentListed(list []event.AgentID, id event.AgentID) bool {
 	for _, want := range list {
 		if want == id {
@@ -460,13 +388,7 @@ func kindListed(list []ObjectKind, kind ObjectKind) bool {
 // walkBounded materializes the bounded filtered view of one frozen reading in
 // stable identity order, applying the authorization scope and reference
 // dimensions before materializing any object.
-func walkBounded(r *reading, filter ListFilter, budget Budget, after ObjectRef, limit int) ([]Detail, SnapshotTruncation) {
-	collects := func(ref ObjectRef) bool {
-		if refIDOf(after) == (refID{}) {
-			return true
-		}
-		return refLess(after, ref)
-	}
+func walkBounded(r *reading, filter ListFilter, budget Budget) ([]Detail, SnapshotTruncation) {
 	var kept []Detail
 	var trunc SnapshotTruncation
 	held := 0
@@ -476,21 +398,13 @@ func walkBounded(r *reading, filter ListFilter, budget Budget, after ObjectRef, 
 		if !refAllowed(filter, ref) {
 			continue
 		}
-		if limit > 0 && len(kept) >= limit {
-			break
-		}
-		page := collects(ref)
 		if bounded {
-			if page {
-				trunc.OmittedObjects++
-			}
+			trunc.OmittedObjects++
 			continue
 		}
 		if budget.MaxObjects > 0 && materialized >= budget.MaxObjects {
 			bounded = true
-			if page {
-				trunc.OmittedObjects++
-			}
+			trunc.OmittedObjects++
 			continue
 		}
 		d, ok := r.source.DetailOf(ref)
@@ -504,15 +418,11 @@ func walkBounded(r *reading, filter ListFilter, budget Budget, after ObjectRef, 
 		size := DetailBytes(d)
 		if budget.MaxBytes > 0 && held+size > budget.MaxBytes {
 			bounded = true
-			if page {
-				trunc.OmittedObjects++
-			}
+			trunc.OmittedObjects++
 			continue
 		}
 		held += size
-		if page {
-			kept = append(kept, d)
-		}
+		kept = append(kept, d)
 	}
 	return kept, trunc
 }

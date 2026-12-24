@@ -55,9 +55,6 @@ type Builder struct {
 	// PromptSource is the default prompt source of every assembly that declares
 	// none.
 	PromptSource state.PromptSource
-	// FileSource reads the prompt files the binding names at each request
-	// boundary; nil leaves the boundary reading PromptSource.Root when stated.
-	FileSource *state.FileSource
 	// Facts reads the committed fact one handoff reference names: the delegated
 	// round resolves the references of its call into the materials it commits. A
 	// builder beside no reader resolves no material and keeps the round runnable.
@@ -112,7 +109,6 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 		Model:        withSampling(model, a.Definition),
 		Flow:         b.Flow,
 		PromptSource: promptSource,
-		FileSource:   b.FileSource,
 	}
 	if a.Tools != nil {
 		if len(a.Tools) == 0 {

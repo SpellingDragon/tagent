@@ -168,21 +168,6 @@ func New(spec config.EmbeddingSpec, providers ...map[string]config.ProviderSpec)
 	}, nil
 }
 
-// Connection reports the declared connection this embedder was assembled from,
-// with the provider default endpoint filled in when the declaration named none.
-func (e *Embedder) Connection() config.EmbeddingSpec {
-	if e == nil {
-		return config.EmbeddingSpec{}
-	}
-	return config.EmbeddingSpec{
-		Provider:    e.provider,
-		Model:       e.model,
-		APIKeyEnv:   "",
-		Dimensions:  e.dimensions,
-		APIEndpoint: e.endpoint,
-	}
-}
-
 // ErrEmptyText names the refusal an embedder answers empty input with: an
 // empty query keeps the retrieval on its keyword leg instead of paying doomed
 // provider attempts.

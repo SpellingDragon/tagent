@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -149,7 +150,7 @@ func TestSingleLayerFactStoreLifecycleAndRefusals(t *testing.T) {
 	if err := store.SaveCheckpoint(ctx, scope, 3, []byte("cp-v2")); err != nil {
 		t.Fatalf("SaveCheckpoint v2 failed: %v", err)
 	}
-	dir := filepath.Join(root, filepath.FromSlash(ledger.SessionRangeKey(addr)))
+	dir := filepath.Join(root, "sessions", "agent-a", "history-session")
 	for _, present := range []string{"active.log", "checkpoint.json"} {
 		if _, err := os.Stat(filepath.Join(dir, present)); err != nil {
 			t.Fatalf("expected file %s missing: %v", present, err)
@@ -160,7 +161,7 @@ func TestSingleLayerFactStoreLifecycleAndRefusals(t *testing.T) {
 			t.Fatalf("retired or temporary file %s present under %s (err=%v)", absent, dir, err)
 		}
 	}
-	scopes, err := tier.ListScopes(ctx)
+	scopes, err := store.ListScopes(ctx)
 	if err != nil || len(scopes) != 1 || scopes[0] != scope {
 		t.Fatalf("ListScopes = (%v, %v), want [%s]", scopes, err, scope)
 	}
@@ -345,7 +346,7 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 
 	gate := make(chan struct{})
 	asyncEmb := newHistoryEmbedder(gate)
-	asyncIdx := search.NewStoreIndex(store, asyncEmb, nil, search.WithVectorCacheCap(3))
+	asyncIdx := search.NewStoreIndex(store, asyncEmb, nil)
 	defer func() { _ = asyncIdx.Close() }()
 
 	if err := asyncIdx.Index(ctx, durable.Scope{}, historyEventFactRecord(t, scopeA, "bad-scope", base, "bad")); !errors.Is(err, durable.ErrScopeMissing) {
@@ -355,11 +356,10 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 		t.Fatalf("Index mismatched scope error = %v, want ErrScopeOwnerMismatch", err)
 	}
 
-	recs := []durable.FactRecord{
-		historyEventFactRecord(t, scopeA, "ev-1", base, "cache item alpha"),
-		historyEventFactRecord(t, scopeA, "ev-2", base.Add(time.Second), "cache item beta"),
-		historyEventFactRecord(t, scopeA, "ev-3", base.Add(2*time.Second), "cache item gamma"),
-		historyEventFactRecord(t, scopeA, "ev-4", base.Add(3*time.Second), "cache item delta"),
+	const burstCount = 256
+	recs := make([]durable.FactRecord, burstCount)
+	for i := 0; i < burstCount; i++ {
+		recs[i] = historyEventFactRecord(t, scopeA, event.EventID(fmt.Sprintf("ev-%03d", i+1)), base.Add(time.Duration(i)*time.Second), fmt.Sprintf("cache item %03d", i+1))
 	}
 	committed, err := store.AppendCommitted(ctx, scopeA, recs...)
 	if err != nil {
@@ -371,9 +371,17 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 		}
 	}
 
+	quietRecs := []durable.FactRecord{
+		historyEventFactRecord(t, scopeB, "q-1", base, "quiet topic one"),
+		historyEventFactRecord(t, scopeB, "q-2", base.Add(time.Second), "quiet topic two"),
+	}
+	if _, err := store.AppendCommitted(ctx, scopeB, quietRecs...); err != nil {
+		t.Fatalf("AppendCommitted scopeB: %v", err)
+	}
+
 	start := time.Now()
 	if err := asyncIdx.Index(ctx, scopeA, recs[0]); err != nil {
-		t.Fatalf("async Index ev-1: %v", err)
+		t.Fatalf("async Index ev-001: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
 		t.Fatalf("async Index blocked caller for %v while embedder was gated", elapsed)
@@ -381,23 +389,23 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 	select {
 	case <-asyncEmb.entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("background index worker did not pick up ev-1")
+		t.Fatal("background index worker did not pick up ev-001")
 	}
 	close(gate)
-	waitEmbedCount(t, asyncEmb, "cache item alpha", 1)
+	waitEmbedCount(t, asyncEmb, "cache item 001", 1)
 
-	for _, idx := range []int{1, 2} {
-		if err := asyncIdx.Index(ctx, scopeA, recs[idx]); err != nil {
-			t.Fatalf("async Index recs[%d]: %v", idx, err)
+	for i := 1; i < burstCount; i++ {
+		if err := asyncIdx.Index(ctx, scopeA, recs[i]); err != nil {
+			t.Fatalf("async Index recs[%d]: %v", i, err)
 		}
 	}
-	waitEmbedCount(t, asyncEmb, "cache item beta", 1)
-	waitEmbedCount(t, asyncEmb, "cache item gamma", 1)
-
-	if err := asyncIdx.Index(ctx, scopeA, recs[3]); err != nil {
-		t.Fatalf("async Index ev-4: %v", err)
+	waitEmbedCount(t, asyncEmb, fmt.Sprintf("cache item %03d", burstCount), 1)
+	for _, qRec := range quietRecs {
+		if err := asyncIdx.Index(ctx, scopeB, qRec); err != nil {
+			t.Fatalf("async Index quiet %s: %v", qRec.Header.ID, err)
+		}
 	}
-	waitEmbedCount(t, asyncEmb, "cache item delta", 1)
+	waitEmbedCount(t, asyncEmb, "quiet topic two", 1)
 
 	if _, _, err := asyncIdx.Search(ctx, []durable.Scope{scopeA}, search.Query{
 		Text:     "cache item",
@@ -406,22 +414,15 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Search after eviction: %v", err)
 	}
-	if got := asyncEmb.count("cache item alpha"); got != 2 {
-		t.Fatalf("evicted oldest entry Embed count = %d, want 2 (proving real eviction above cap=3)", got)
+	if got := asyncEmb.count("cache item 001"); got != 2 {
+		t.Fatalf("evicted oldest entry Embed count = %d, want 2 (proving real eviction above default cap)", got)
 	}
-	if got := asyncEmb.count("cache item delta"); got != 1 {
+	if got := asyncEmb.count(fmt.Sprintf("cache item %03d", burstCount)); got != 1 {
 		t.Fatalf("newest retained entry Embed count = %d, want 1", got)
 	}
 
-	quietRecs := []durable.FactRecord{
-		historyEventFactRecord(t, scopeB, "q-1", base, "quiet topic one"),
-		historyEventFactRecord(t, scopeB, "q-2", base.Add(time.Second), "quiet topic two"),
-	}
-	if _, err := store.AppendCommitted(ctx, scopeB, quietRecs...); err != nil {
-		t.Fatalf("AppendCommitted scopeB: %v", err)
-	}
 	fairEmb := newHistoryEmbedder(nil)
-	fairIdx := search.NewStoreIndex(store, fairEmb, nil, search.WithVectorCacheCap(5))
+	fairIdx := search.NewStoreIndex(store, fairEmb, nil)
 	defer func() { _ = fairIdx.Close() }()
 
 	if _, _, err := fairIdx.Search(ctx, []durable.Scope{scopeB}, search.Query{Text: "quiet", Strategy: search.StrategyHybrid, Limit: 10}); err != nil {
@@ -442,12 +443,12 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 		t.Fatalf("recheck scopeA: %v", err)
 	}
 	recomputed := 0
-	for _, text := range []string{"cache item alpha", "cache item beta", "cache item gamma", "cache item delta"} {
-		if fairEmb.count(text) >= 2 {
+	for i := 1; i <= burstCount; i++ {
+		if fairEmb.count(fmt.Sprintf("cache item %03d", i)) >= 2 {
 			recomputed++
 		}
 	}
 	if recomputed == 0 {
-		t.Fatal("burst scopeA showed zero recomputed embeddings after exceeding cap=5, want real eviction")
+		t.Fatal("burst scopeA showed zero recomputed embeddings after exceeding default cache cap, want real eviction")
 	}
 }

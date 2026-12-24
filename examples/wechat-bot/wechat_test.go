@@ -731,18 +731,18 @@ func TestApprovalGateway(t *testing.T) {
 	gateway := newApprovalGateway([]string{"boss"})
 	manager := approval.NewApprovalManager(0)
 	gateway.BindManager(manager)
-	held, err := manager.Request(ctx, "req-unique", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held critical call")
+	held, err := manager.RequestIn(ctx, event.Address{}, "req-unique", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held critical call")
 	if err != nil {
 		t.Fatalf("register the held call: %v", err)
 	}
 	for at, cmd := range []string{"rm -rf a", "rm -rf b"} {
 		id := fmt.Sprintf("req-twin-%d", at+1)
 		args := []byte(fmt.Sprintf(`{"cmd":%q}`, cmd))
-		if _, err := manager.Request(ctx, id, "exec", args, "critical", "critical", "held critical call"); err != nil {
+		if _, err := manager.RequestIn(ctx, event.Address{}, id, "exec", args, "critical", "critical", "held critical call"); err != nil {
 			t.Fatalf("register %s: %v", id, err)
 		}
 	}
-	if alias, err := manager.Request(ctx, "req-unique-again", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held critical call"); err != nil || alias.ID != held.ID {
+	if alias, err := manager.RequestIn(ctx, event.Address{}, "req-unique-again", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held critical call"); err != nil || alias.ID != held.ID {
 		t.Fatalf("repeat registration = (%+v, %v), want the standing request %s", alias, err, held.ID)
 	}
 	if handled, _, err := gateway.Resolve("stranger", "approve "+held.ID); !handled || !errors.Is(err, ErrApprovalNotApprover) {
@@ -797,14 +797,14 @@ func TestApprovalGateway(t *testing.T) {
 		t.Fatal("a plain message parsed as a ruling")
 	}
 	cliArgs := []byte(`{"cmd":"pwd"}`)
-	req, err := manager.Request(ctx, "req-cli", "exec", cliArgs, "critical", "critical", "held")
+	req, err := manager.RequestIn(ctx, event.Address{}, "req-cli", "exec", cliArgs, "critical", "critical", "held")
 	if err != nil {
 		t.Fatalf("register for whitelist refusal check: %v", err)
 	}
 	if handled, _, err := gateway.Resolve("cli", "approve "+req.ID); !handled || !errors.Is(err, ErrApprovalNotApprover) {
 		t.Fatalf("non-whitelisted cli identity = (%v, %v), want ErrApprovalNotApprover", handled, err)
 	}
-	if still := manager.Lookup("exec", approval.ArgsDigest(cliArgs)); still == nil || still.Status != approval.ApprovalPending {
+	if still := manager.LookupIn(event.Address{}, "exec", approval.ArgsDigest(cliArgs)); still == nil || still.Status != approval.ApprovalPending {
 		t.Fatalf("lookup after refused cli ruling = %+v, want pending", still)
 	}
 }
@@ -1254,7 +1254,7 @@ func TestRegisteredHandlersDriveTheChannel(t *testing.T) {
 	}
 
 	gateway.SetSender(channel)
-	held, err := gateway.Manager().Request(context.Background(), "req-hook", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held")
+	held, err := gateway.Manager().RequestIn(context.Background(), event.Address{}, "req-hook", "exec", []byte(`{"cmd":"ls"}`), "critical", "critical", "held")
 	if err != nil {
 		t.Fatalf("register a held call: %v", err)
 	}

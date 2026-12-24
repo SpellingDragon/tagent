@@ -1253,46 +1253,17 @@ func (l *Loop) StopResidentsWithin(deadline time.Time) []string {
 // - An address this loop already drives answers the instance it carries, whatever set asks: a second set never starts a second driver of the same decisions.
 // - A loop that already drives its addresses through one set mounts through that set alone: a second set answers no instance instead of opening a driver the close of this loop would not stop, and never takes an instance another set already mounted.
 // - A loop beside no driving set mounts through whichever set asks first, exactly as a set assembled over a loop by a test or an embedder always could.
-// - The chain is read for the cursor of a fresh instance outside the registry lock, so the mount never reads the chain under the lock it answers the registry by.
 // - A quiet mount marks a fresh instance for a delegated batch: see Consumers.mount.
 func (l *Loop) instanceFor(addr event.Address, cs *Consumers, quiet bool, bound *state.AgentBinding) *Consumer {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if cs == nil {
-		l.mu.Unlock()
 		return nil
 	}
 	if l.consumers == nil {
 		l.consumers = cs
 	}
 	if l.currentStoppedLocked() {
-		l.mu.Unlock()
-		return nil
-	}
-	if instance, held := l.instances[addr]; held {
-		if bound != nil {
-			instance.mu.Lock()
-			needsRemember := false
-			if instance.bound == nil {
-				instance.bound = bound
-				needsRemember = true
-			}
-			instance.mu.Unlock()
-			if needsRemember {
-				l.rememberInstanceBindingLocked(addr, bound)
-			}
-		}
-		l.mu.Unlock()
-		return instance
-	}
-	if l.consumers != cs {
-		l.mu.Unlock()
-		return nil
-	}
-	l.mu.Unlock()
-	cursor := lastOutputOf(l.sessionFacts(addr))
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.currentStoppedLocked() {
 		return nil
 	}
 	if instance, held := l.instances[addr]; held {
@@ -1313,7 +1284,7 @@ func (l *Loop) instanceFor(addr event.Address, cs *Consumers, quiet bool, bound 
 	if l.consumers != cs {
 		return nil
 	}
-	instance := cs.mountLocked(l, addr, cursor, quiet, bound)
+	instance := cs.mountLocked(l, addr, quiet, bound)
 	if instance == nil {
 		return nil
 	}
@@ -1984,8 +1955,6 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 				}
 			}
 			receipts = append(receipts, paired(call.ID, name, admissionText(out)))
-		case task.HoldReceipt:
-			receipts = append(receipts, paired(call.ID, name, "tagent: the call is parked awaiting approval"))
 		default:
 			text := answerText(callErr, answer)
 			if err := l.commitToolResult(ctx, inv, decision, call.ID, name, text, callErr, verdictLevelOf(payload.Meta, verdict.Meta)); err != nil {
@@ -2759,6 +2728,14 @@ type factHeaderReader interface {
 	SessionFactHeader(addr event.Address, id event.EventID) (durable.FactHeader, bool)
 }
 
+// incrementalChainReader is the optional anchor-based incremental scan
+// capability on a ChainFace. When offset > 0 and anchor matches the fact at
+// offset-1, only facts past offset-1 are returned with reset=false; otherwise
+// the full chain is returned with reset=true.
+type incrementalChainReader interface {
+	SessionFactsSince(addr event.Address, offset int, anchor event.EventID) (delta []event.Event, reset bool)
+}
+
 // SetChain attaches the session fact chain reader used for closed-turn replay
 // and causal metadata lookups.
 func (l *Loop) SetChain(face ChainFace) {
@@ -2785,6 +2762,23 @@ func (l *Loop) sessionFacts(addr event.Address) []event.Event {
 		return nil
 	}
 	return face.SessionFacts(addr)
+}
+
+// sessionFactsSince fetches facts incrementally past (offset, anchor) when the
+// attached ChainFace supports incrementalChainReader, or slices SessionFacts.
+func (l *Loop) sessionFactsSince(addr event.Address, offset int, anchor event.EventID) ([]event.Event, bool) {
+	face := l.chainReader()
+	if face == nil {
+		return nil, offset > 0
+	}
+	if inc, ok := face.(incrementalChainReader); ok {
+		return inc.SessionFactsSince(addr, offset, anchor)
+	}
+	facts := face.SessionFacts(addr)
+	if offset > 0 && anchor != "" && len(facts) >= offset && facts[offset-1].Key == anchor {
+		return append([]event.Event(nil), facts[offset:]...), false
+	}
+	return facts, true
 }
 
 // lookupFactsByID fetches each requested event id via SessionFact when the
@@ -2828,18 +2822,53 @@ func (l *Loop) lookupFactsByID(addr event.Address, ids []event.EventID) []event.
 	return out
 }
 
+// causallyConsumedInputs answers the driving input identities causally consumed
+// by committed agent_output facts in facts. An output carrying a readable
+// input_events relation consumes only the identities it names; an output with
+// no readable relation closes every driving input preceding it positionally.
+func causallyConsumedInputs(facts []event.Event) map[event.EventID]bool {
+	consumed := make(map[event.EventID]bool)
+	var priorDriving []event.EventID
+	for _, evt := range facts {
+		if evt.Key != "" && startsRange(evt) {
+			priorDriving = append(priorDriving, evt.Key)
+		}
+		if evt.Type != event.TypeAgentOutput {
+			continue
+		}
+		if inputs, held := outputInputsOf(evt); held {
+			for _, id := range inputs {
+				consumed[id] = true
+			}
+			continue
+		}
+		for _, id := range priorDriving {
+			consumed[id] = true
+		}
+	}
+	return consumed
+}
+
 // replayClosedHistory replays closed-turn conversation facts up to and
 // including lastAnswerIndex(facts), skipping internal mechanism facts,
-// delegated instruction parts, and empty agent_output records.
+// delegated instruction parts, driving inputs left unconsumed by every closing
+// output, and empty agent_output records.
 func (l *Loop) replayClosedHistory(addr event.Address) []model.Message {
 	facts := l.sessionFacts(addr)
 	lastOutput := lastAnswerIndex(facts)
 	if lastOutput < 0 {
 		return nil
 	}
+	consumed := causallyConsumedInputs(facts)
 	msgs := make([]model.Message, 0, lastOutput+1)
 	for _, evt := range facts[:lastOutput+1] {
 		if evt.Meta[delegatedPartMeta] == delegatedPartInstruction {
+			continue
+		}
+		if evt.Type == event.TypeGovernance && evt.Meta["subtype"] == "audit" {
+			continue
+		}
+		if startsRange(evt) && evt.Key != "" && !consumed[evt.Key] {
 			continue
 		}
 		role, err := RoleOf(evt.Type)

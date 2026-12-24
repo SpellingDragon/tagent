@@ -3,7 +3,6 @@ package model
 import (
 	"context"
 	"errors"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -41,17 +40,6 @@ func invariantChannel(items ...*Response) <-chan *Response {
 	return ch
 }
 
-// invariantSeq returns an exhausted sequence yielding the given responses in order.
-func invariantSeq(items ...*Response) Seq[*Response] {
-	return func(yield func(*Response) bool) {
-		for _, item := range items {
-			if !yield(item) {
-				return
-			}
-		}
-	}
-}
-
 // invariantAlerts collects every alert the reduction reports, in order.
 func invariantAlerts() (*[]Alert, func(Alert)) {
 	alerts := &[]Alert{}
@@ -66,48 +54,25 @@ func invariantBodyText(outcome Outcome) string {
 	return outcome.Body.Choices[0].Message.Content
 }
 
-// TestTerminalReductionInvariants pins the single terminal judgement both stream shapes share.
-// - both entry points reduce one response set to the same terminal, usage, body and trace signals
-// - a nil stream fails the reduction as failed and alerts its caller by name
-// - an exhausted producer without terminal evidence alerts unknown instead of completing
-// - a cancelled context closes the reduction as cancelled without waiting for the producer to end
-// - a response observed after the terminal never moves it and is kept beside its late mark
-// - a usage-only tail deposits usage without replacing the body or the standing terminal
+// TestTerminalReductionInvariants pins the single terminal judgement ReduceChannel produces.
 func TestTerminalReductionInvariants(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("both entry points reduce one response set to the same outcome", func(t *testing.T) {
+	t.Run("ReduceChannel reduces one response set to completed with late response tracking", func(t *testing.T) {
 		items := []*Response{
 			invariantPartial("half", 2, 1),
 			invariantAnswer("final", 3, 2),
 			invariantAnswer("later", 5, 4),
 		}
 		fromChannel := ReduceChannel(ctx, invariantChannel(items...), nil)
-		fromSeq := ReduceSeq(ctx, invariantSeq(items...), nil)
-		if fromChannel.Kind != KindCompleted || fromSeq.Kind != fromChannel.Kind {
-			t.Fatalf("terminal kinds = (channel %v, sequence %v), want both completed",
-				fromChannel.Kind, fromSeq.Kind)
+		if fromChannel.Kind != KindCompleted {
+			t.Fatalf("terminal kind = %v, want completed", fromChannel.Kind)
 		}
-		if fromChannel.Usage != fromSeq.Usage {
-			t.Fatalf("usage = (channel %+v, sequence %+v), want one accumulation", fromChannel.Usage, fromSeq.Usage)
+		if invariantBodyText(fromChannel) != "final" {
+			t.Fatalf("retained body = %q, want %q", invariantBodyText(fromChannel), "final")
 		}
-		if invariantBodyText(fromChannel) != invariantBodyText(fromSeq) {
-			t.Fatalf("retained bodies = (%q, %q), want one body slot",
-				invariantBodyText(fromChannel), invariantBodyText(fromSeq))
-		}
-		var channelSignals, seqSignals []Signal
-		for _, item := range fromChannel.Trace {
-			channelSignals = append(channelSignals, item.Signal)
-		}
-		for _, item := range fromSeq.Trace {
-			seqSignals = append(seqSignals, item.Signal)
-		}
-		if !reflect.DeepEqual(channelSignals, seqSignals) {
-			t.Fatalf("trace signals = (channel %v, sequence %v), want one evidence table", channelSignals, seqSignals)
-		}
-		if len(fromChannel.Late) != 1 || len(fromSeq.Late) != 1 {
-			t.Fatalf("late responses = (channel %d, sequence %d), want the one response after the terminal",
-				len(fromChannel.Late), len(fromSeq.Late))
+		if len(fromChannel.Late) != 1 {
+			t.Fatalf("late responses = %d, want 1", len(fromChannel.Late))
 		}
 	})
 
@@ -118,21 +83,8 @@ func TestTerminalReductionInvariants(t *testing.T) {
 		if fromChannel.Kind != KindFailed {
 			t.Fatalf("nil channel terminal = %v, want %v", fromChannel.Kind, KindFailed)
 		}
-		if fromChannel.Kind == KindUnknown {
-			t.Fatalf("nil channel terminal = %v, want a named failure instead of unknown", fromChannel.Kind)
-		}
 		if len(*alerts) != 1 || (*alerts)[0].Reason != AlertNilStream {
 			t.Fatalf("alerts = %+v, want one %q alert", *alerts, AlertNilStream)
-		}
-
-		alerts, collect = invariantAlerts()
-		var seq Seq[*Response]
-		fromSeq := ReduceSeq(ctx, seq, collect)
-		if fromSeq.Kind != KindFailed {
-			t.Fatalf("nil sequence terminal = %v, want %v", fromSeq.Kind, KindFailed)
-		}
-		if len(*alerts) != 1 || (*alerts)[0].Reason != AlertNilStream {
-			t.Fatalf("sequence alerts = %+v, want one %q alert", *alerts, AlertNilStream)
 		}
 	})
 

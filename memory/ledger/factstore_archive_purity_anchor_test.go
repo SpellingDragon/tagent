@@ -102,7 +102,7 @@ func TestFactStoreActiveLogNeverTruncatesAndGetVerifiesChecksum(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatalf("close body store: %v", err)
 	}
-	activePath := filepath.Join(root, filepath.FromSlash(SessionRangeKey(addr)), activeLogFileName)
+	activePath := filepath.Join(root, filepath.FromSlash(mustSessionRangeKey(t, addr)), activeLogFileName)
 	corrupted := append([]byte(nil), readLedgerLog(t, activePath)...)
 	headerLen := int(binary.LittleEndian.Uint32(corrupted[8:12]))
 	corrupted[factFrameFixedBytes+headerLen] ^= 0xff
@@ -145,7 +145,7 @@ func verifySingleActiveLogAndCheckpoint(t *testing.T, ctx context.Context, base 
 	if len(committed) != 3 || !committed[0].Fresh || committed[2].Header.Seq != 3 {
 		t.Fatalf("AppendCommitted seal facts = %+v, want three fresh records ending at seq 3", committed)
 	}
-	dir := filepath.Join(root, filepath.FromSlash(SessionRangeKey(addr)))
+	dir := filepath.Join(root, filepath.FromSlash(mustSessionRangeKey(t, addr)))
 	activePath := filepath.Join(dir, activeLogFileName)
 	activeBefore := readLedgerLog(t, activePath)
 	if len(activeBefore) == 0 {
@@ -230,7 +230,7 @@ func verifyColdScopeHeaderIndexResidency(t *testing.T, ctx context.Context, base
 		t.Errorf("resident scope count = %d after touching %d scopes, want <= %d", len(fs.scopes), scopeCount, residentCap)
 	}
 	coldScope := durable.Session(addrOf(0))
-	coldKey := SessionRangeKey(addrOf(0))
+	coldKey := mustSessionRangeKey(t, addrOf(0))
 	if _, resident := fs.scopes[coldKey]; resident {
 		t.Errorf("oldest cold scope %s is still resident after touching %d scopes", coldKey, scopeCount)
 	}
@@ -613,7 +613,7 @@ func TestFactStoreSeqOrderConflictGuardAndResidentHeadersOnly(t *testing.T) {
 	if _, err := bigReader.Scan(ctx, durable.ScanQuery{Scope: bigScope, HeadersOnly: true}); err != nil {
 		t.Fatalf("cold HeadersOnly scan: %v", err)
 	}
-	bigActivePath := filepath.Join(bigRoot, filepath.FromSlash(SessionRangeKey(bigAddr)), activeLogFileName)
+	bigActivePath := filepath.Join(bigRoot, filepath.FromSlash(mustSessionRangeKey(t, bigAddr)), activeLogFileName)
 	if os.Geteuid() != 0 {
 		if err := os.Chmod(bigActivePath, 0o000); err != nil {
 			t.Fatalf("chmod active.log 0000: %v", err)

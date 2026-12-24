@@ -673,11 +673,17 @@ func verifyDigestGuard(t testing.TB, open func() (durable.FactStore, func())) {
 	if _, err := guarded.AppendCommitted(ctx, scopeA, presetSeq); err == nil {
 		t.Fatalf("digest-guard: append with preset positive seq succeeded, want refusal")
 	}
+	if _, err := store.AppendCommitted(ctx, scopeA, presetSeq); err == nil {
+		t.Fatalf("digest-guard: raw store append with preset positive seq succeeded, want refusal")
+	}
 
 	negativeSeq := makeRecord(scopeA, "evt-seq-negative", event.TypeExternalInput, baseTimestamp.Add(3*time.Second), "negative-seq", []byte(`{"seq":-1}`), nil)
 	negativeSeq.Header.Seq = -1
 	if _, err := guarded.AppendCommitted(ctx, scopeA, negativeSeq); err == nil {
 		t.Fatalf("digest-guard: append with negative seq succeeded, want refusal")
+	}
+	if _, err := store.AppendCommitted(ctx, scopeA, negativeSeq); err == nil {
+		t.Fatalf("digest-guard: raw store append with negative seq succeeded, want refusal")
 	}
 
 	scanned, err := guarded.Scan(ctx, durable.ScanQuery{Scope: scopeA})

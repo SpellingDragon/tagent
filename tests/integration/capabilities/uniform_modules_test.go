@@ -109,17 +109,23 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new checkpoint consumer: %v", err)
 	}
-	book := approval.NewApprovalManager(time.Minute,
-		approval.WithRequiredTools("exec"),
-		approval.WithApprovalFactCommitter(func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
-			return cp.CommitFact(ctx, record.Header.Scope, record)
-		}),
-	)
+	aprBundle, err := approval.NewModule(store).Build(ctx, plugin.ModuleEnv{AgentID: addr.AgentID}, map[string]any{
+		"ttl":            "1m",
+		"required_tools": []any{"exec"},
+	})
+	if err != nil {
+		t.Fatalf("approval.NewModule Build: %v", err)
+	}
+	book := aprBundle.Consumers[0].(*approval.ApprovalManager)
+	book.BindFactCommitter(func(ctx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
+		return cp.CommitFact(ctx, record.Header.Scope, record)
+	})
 	if err := cp.Register(book); err != nil {
 		t.Fatalf("register approval consumer: %v", err)
 	}
+	callHook := aprBundle.CallHooks[0]
 	call := func(args string) (plugin.Verdict, error) {
-		_, verdict, err := book.PreCall(ctx, plugin.CallPayload{Address: addr, CallID: "call-1", ToolName: "exec", Arguments: []byte(args)})
+		_, verdict, err := callHook(ctx, plugin.CallPayload{Address: addr, CallID: "call-1", ToolName: "exec", Arguments: []byte(args)})
 		return verdict, err
 	}
 	holdArgs := `{"cmd":"ls"}`
@@ -156,7 +162,7 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	if ruled := book.LookupIn(addr, "exec", approval.ArgsDigest([]byte(denyArgs))); ruled == nil || ruled.Status != approval.ApprovalDenied {
 		t.Fatalf("denied exec lookup = %+v, want denied", ruled)
 	}
-	reloaded := approval.NewApprovalManager(time.Minute, approval.WithRequiredTools("exec"))
+	reloaded := approval.NewApprovalManager(time.Minute)
 	reloadedCP, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{reloaded})
 	if err != nil {
 		t.Fatalf("new reloaded checkpoint consumer: %v", err)
@@ -164,10 +170,10 @@ func TestApprovalBookHoldsApprovesDeniesAndReloads(t *testing.T) {
 	if err := reloadedCP.RestoreAll(ctx); err != nil {
 		t.Fatalf("RestoreAll failed: %v", err)
 	}
-	if ruled := reloaded.Lookup("exec", approval.ArgsDigest([]byte(holdArgs))); ruled == nil || ruled.Status != approval.ApprovalApproved {
+	if ruled := reloaded.LookupIn(addr, "exec", approval.ArgsDigest([]byte(holdArgs))); ruled == nil || ruled.Status != approval.ApprovalApproved {
 		t.Fatalf("reloaded approval lookup = %+v, want approved", ruled)
 	}
-	if ruled := reloaded.Lookup("exec", approval.ArgsDigest([]byte(denyArgs))); ruled == nil || ruled.Status != approval.ApprovalDenied {
+	if ruled := reloaded.LookupIn(addr, "exec", approval.ArgsDigest([]byte(denyArgs))); ruled == nil || ruled.Status != approval.ApprovalDenied {
 		t.Fatalf("reloaded denied lookup = %+v, want denied", ruled)
 	}
 }
@@ -190,17 +196,16 @@ func TestDeliveryConsumerRetriesAndSettles(t *testing.T) {
 	if outcome, _ := consumer.Deliver(ctx, "ob-1", payload); outcome == delivery.OutcomeSent {
 		t.Fatalf("Deliver outcome = sent while the sender refused")
 	}
-	state, ok := consumer.StateOf("ob-1")
-	if !ok || state != delivery.HeldStateOf(delivery.ReasonRetrying) {
-		t.Fatalf("StateOf after refusal = (%q, %v), want held retrying", state, ok)
+	if obs := consumer.Obligations(); len(obs) != 1 || obs[0].ID != "ob-1" || obs[0].State != delivery.HeldStateOf(delivery.ReasonRetrying) {
+		t.Fatalf("Obligations after refusal = %+v, want held retrying", obs)
 	}
 	sender.setFail(false)
 	executed, err := consumer.RunDueRetries(ctx, time.Now().Add(time.Hour))
 	if err != nil || executed != 1 {
 		t.Fatalf("RunDueRetries = (%d, %v), want one retried obligation", executed, err)
 	}
-	if state, _ := consumer.StateOf("ob-1"); state != delivery.StateSent {
-		t.Fatalf("StateOf after retry = %q, want sent", state)
+	if obs := consumer.Obligations(); len(obs) != 0 {
+		t.Fatalf("Obligations after retry = %+v, want empty", obs)
 	}
 	if got := sender.messages(); len(got) != 1 || got[0] != "hello" {
 		t.Fatalf("sender messages = %+v, want one hello", got)

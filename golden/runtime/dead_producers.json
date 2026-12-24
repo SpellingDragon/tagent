@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
-  "reason": "Product packages scanned by check_dead_producers.py and reviewed exemptions for public external host, SDK, plugin, and contract-verification entry points. Test files (*_test.go) never count as production consumers; only explicit exported host/SDK ports are exempted below, and internal dead code is never exempted.",
+  "adr": "docs/adr/0010-minimal-open-kernel.md",
+  "user_ruling": "ADR 0010 minimal-open-kernel public surface closure",
+  "review_by": "2027-12-31",
+  "reason": "Product packages scanned by check_dead_producers.py and reviewed exemptions for public external host, SDK, plugin, and offline-training entry points. Test files (*_test.go) never count as production consumers; only explicit exported host/SDK ports are exempted below, and internal dead code is never exempted.",
   "packages": [
     "assembly",
     "api",
@@ -19,29 +22,9 @@
       "reason": "Public strict YAML/JSON decoder helper exported for external hosts validating host-specific app sections under api/config."
     },
     {
-      "package": "api/config",
-      "producer": "Fingerprint",
-      "reason": "Public deterministic declaration fingerprint API exported for external hosts to detect config changes across restarts."
-    },
-    {
       "package": "api/durable/durabletest",
       "producer": "VerifyFactStore",
       "reason": "Public black-box FactStore contract verification suite exported for external durable storage backend implementations."
-    },
-    {
-      "package": "api/event",
-      "producer": "ParseEventMeta",
-      "reason": "Public event metadata parser exported for external plugins and host observers reading typed pass-through metadata."
-    },
-    {
-      "package": "api/model",
-      "producer": "ReduceSeq",
-      "reason": "Public streaming model response reducer exported for external callers consuming api/model.Seq directly."
-    },
-    {
-      "package": "api/plugin",
-      "producer": "CombineFlows",
-      "reason": "Public plugin flow composition primitive exported for external hosts composing custom plugin bundles."
     },
     {
       "package": "assembly",
@@ -77,11 +60,6 @@
       "package": "assembly",
       "producer": "Run.CommittedEvent",
       "reason": "Public Run read surface exported for external hosts and diagnostics querying a committed event by ID."
-    },
-    {
-      "package": "assembly",
-      "producer": "WithApprovals",
-      "reason": "Public HostOption exported for external hosts injecting a caller-owned ApprovalManager into Boot/Assemble."
     },
     {
       "package": "assembly",
@@ -124,46 +102,6 @@
       "reason": "Public CLIOption exported for external host binaries configuring constant-time HTTP request authentication."
     },
     {
-      "package": "features/evolution/governance",
-      "producer": "BudgetManager.Admit",
-      "reason": "Public governance budget admission API exported for external governance hooks evaluating risk-level budgets."
-    },
-    {
-      "package": "features/evolution/governance",
-      "producer": "BudgetManager.Usage",
-      "reason": "Public governance budget inspection API exported for external telemetry and operator dashboards."
-    },
-    {
-      "package": "features/evolution/governance",
-      "producer": "Consumer.BudgetUsage",
-      "reason": "Public governance consumer inspection method exported for external hosts querying per-scope window usage."
-    },
-    {
-      "package": "features/evolution/governance",
-      "producer": "Consumer.Records",
-      "reason": "Public governance audit log reader exported for external hosts inspecting per-scope denial records."
-    },
-    {
-      "package": "features/evolution/meditation",
-      "producer": "DeliverableLineage",
-      "reason": "Public meditation lineage predicate exported for external hosts classifying reflection-deliverable trigger stamps."
-    },
-    {
-      "package": "features/evolution/meditation",
-      "producer": "DeliveryPolicy.Deliverable",
-      "reason": "Public meditation delivery policy method exported for external delivery filters evaluating reflection outputs."
-    },
-    {
-      "package": "features/evolution/meditation",
-      "producer": "NewConsumer",
-      "reason": "Public meditation stateful consumer constructor exported for external hosts embedding meditation outside assembly."
-    },
-    {
-      "package": "features/evolution/meditation",
-      "producer": "NewWakerReflection",
-      "reason": "Public meditation reflection runner constructor exported for external hosts driving custom waker reflection loops."
-    },
-    {
       "package": "features/rl",
       "producer": "Line.Observation",
       "reason": "Public RL trajectory record accessor exported for external offline training pipelines parsing attempts.jsonl."
@@ -179,219 +117,9 @@
       "reason": "Public RL JSONL record parser exported for external offline training and evaluation pipelines."
     },
     {
-      "package": "features/telemetry",
-      "producer": "FactSinkFunc.Observe",
-      "reason": "Public FactSink function adapter method exported for external hosts registering inline telemetry observers."
-    },
-    {
-      "package": "features/telemetry",
-      "producer": "WithCloser",
-      "reason": "Public telemetry Option exported for external hosts attaching cleanup hooks to a custom telemetry module."
-    },
-    {
-      "package": "features/telemetry",
-      "producer": "WithLogger",
-      "reason": "Public telemetry Option exported for external hosts injecting a custom framework logger into telemetry."
-    },
-    {
-      "package": "features/telemetry",
-      "producer": "WithMeter",
-      "reason": "Public telemetry Option exported for external hosts injecting a custom OpenTelemetry meter into telemetry."
-    },
-    {
-      "package": "features/telemetry",
-      "producer": "WithOTelDisabled",
-      "reason": "Public telemetry SDKOption exported for external hosts disabling OpenTelemetry trace and metric exporters."
-    },
-    {
-      "package": "features/telemetry",
-      "producer": "WithSink",
-      "reason": "Public telemetry Option exported for external hosts attaching a custom FactSink observer to telemetry."
-    },
-    {
-      "package": "features/telemetry",
-      "producer": "WithTracer",
-      "reason": "Public telemetry Option exported for external hosts injecting a custom OpenTelemetry tracer into telemetry."
-    },
-    {
-      "package": "memory/embedder",
-      "producer": "Embedder.Connection",
-      "reason": "Public embedder diagnostics accessor exported for external hosts inspecting resolved embedding endpoint config."
-    },
-    {
-      "package": "memory/ledger",
-      "producer": "SessionRangeKey",
-      "reason": "Public durable storage layout helper exported for external tools locating a session's storage path under the root."
-    },
-    {
-      "package": "memory/ledger",
-      "producer": "Tier.ListScopes",
-      "reason": "Public storage tier method exported for external hosts enumerating durable scopes through an opened Tier handle."
-    },
-    {
-      "package": "memory/replay",
-      "producer": "BandOfAge",
-      "reason": "Public segment-age diagnostic function exported for external inspectors classifying segment age into fold bands."
-    },
-    {
-      "package": "memory/replay",
-      "producer": "BandOfLevel",
-      "reason": "Public segment-age diagnostic function exported for external inspectors mapping age ladder levels to bands."
-    },
-    {
-      "package": "memory/replay",
-      "producer": "ReplayProjection.Len",
-      "reason": "Public replay projection length accessor exported for external callers inspecting projected entry counts."
-    },
-    {
-      "package": "memory/replay",
-      "producer": "Segment.Legacy",
-      "reason": "Public segment diagnostic method exported for external inspectors identifying segments closed without input relations."
-    },
-    {
-      "package": "memory/search",
-      "producer": "WithCandidateWindow",
-      "reason": "Public StoreIndexOption exported for external hosts tuning the candidate scan window of memory/search.StoreIndex."
-    },
-    {
-      "package": "memory/search",
-      "producer": "WithVectorCacheCap",
-      "reason": "Public StoreIndexOption exported for external hosts tuning the in-memory vector cache capacity of StoreIndex."
-    },
-    {
       "package": "resources/prompts",
       "producer": "Names",
       "reason": "Public embedded prompt catalog function exported for external hosts enumerating available builtin prompt templates."
-    },
-    {
-      "package": "runtime/checkpoint",
-      "producer": "Consumer.ApplyFact",
-      "reason": "Public checkpoint coordinator replay entry exported for external hosts applying single facts outside assembly."
-    },
-    {
-      "package": "runtime/checkpoint",
-      "producer": "Consumer.Consumers",
-      "reason": "Public checkpoint coordinator inspection method exported for external hosts listing registered stateful consumers."
-    },
-    {
-      "package": "runtime/checkpoint",
-      "producer": "Consumer.Watermark",
-      "reason": "Public checkpoint coordinator inspection method exported for external hosts reading confirmed (consumer, scope) watermarks."
-    },
-    {
-      "package": "runtime/compress",
-      "producer": "WithWindow",
-      "reason": "Public compress module Option exported for external hosts configuring default age-fold windows programmatically."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "Consumer.Hold",
-      "reason": "Public delivery ledger method exported for external hosts parking outbound obligations awaiting operator approval."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "Consumer.PendingRetries",
-      "reason": "Public delivery ledger inspection method exported for external hosts listing queued automatic redeliveries."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "Consumer.Settle",
-      "reason": "Public delivery ledger method exported for external hosts recording out-of-band settled deliveries."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "Consumer.StateOf",
-      "reason": "Public delivery ledger inspection method exported for external hosts querying an obligation's current state."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "ParseSettlementRecord",
-      "reason": "Public delivery fact decoder exported for external audit tools parsing durable delivery settlement records."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "SenderFunc.Send",
-      "reason": "Public delivery Sender function adapter exported for external hosts supplying inline outbound send callbacks."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "WithClock",
-      "reason": "Public delivery Option exported for external hosts injecting a deterministic or custom clock into delivery."
-    },
-    {
-      "package": "runtime/delivery",
-      "producer": "WithFlow",
-      "reason": "Public delivery Option exported for external hosts attaching a pre-composed plugin.Flow to delivery."
-    },
-    {
-      "package": "runtime/query",
-      "producer": "Inventory.Agents",
-      "reason": "Public read-only query inventory method exported for external hosts inspecting agent inventory projections."
-    },
-    {
-      "package": "runtime/query",
-      "producer": "Inventory.Invocations",
-      "reason": "Public read-only query inventory method exported for external hosts inspecting in-flight invocation slots."
-    },
-    {
-      "package": "runtime/query",
-      "producer": "Inventory.Sessions",
-      "reason": "Public read-only query inventory method exported for external hosts inspecting active session inventory."
-    },
-    {
-      "package": "runtime/query",
-      "producer": "Inventory.Tasks",
-      "reason": "Public read-only query inventory method exported for external hosts inspecting task inventory projections."
-    },
-    {
-      "package": "runtime/query",
-      "producer": "Projection.Detail",
-      "reason": "Public authorized read-only snapshot detail query exported for external diagnostic clients and HTTP handlers."
-    },
-    {
-      "package": "runtime/query",
-      "producer": "Projection.List",
-      "reason": "Public authorized read-only snapshot list query exported for external diagnostic clients and HTTP handlers."
-    },
-    {
-      "package": "runtime/task",
-      "producer": "MemoryRegistry.SweepExpired",
-      "reason": "Public task registry maintenance method exported for external hosts evicting expired terminal task entries."
-    },
-    {
-      "package": "runtime/task",
-      "producer": "WithConcurrencyLimit",
-      "reason": "Public RegistryOption exported for external hosts configuring per-source non-terminal task concurrency limits."
-    },
-    {
-      "package": "runtime/task",
-      "producer": "WithTerminalTTL",
-      "reason": "Public RegistryOption exported for external hosts configuring terminal task entry retention TTL in memory."
-    },
-    {
-      "package": "runtime/task/approval",
-      "producer": "ApprovalManager.Lookup",
-      "reason": "Public approval manager query method exported for external hosts checking standing approvals by tool and args digest."
-    },
-    {
-      "package": "runtime/task/approval",
-      "producer": "ApprovalManager.Request",
-      "reason": "Public approval manager API exported for external hosts opening explicit tool approval requests."
-    },
-    {
-      "package": "runtime/task/approval",
-      "producer": "WithApprovalClock",
-      "reason": "Public ApprovalOption exported for external hosts injecting a custom clock into ApprovalManager."
-    },
-    {
-      "package": "runtime/task/approval",
-      "producer": "WithRequiredTools",
-      "reason": "Public ApprovalOption exported for external hosts configuring tools that always require explicit approval."
-    },
-    {
-      "package": "tool/spec",
-      "producer": "WithOpenSpecBin",
-      "reason": "Public OpenSpecOption exported for external hosts overriding the openspec CLI binary path."
     }
   ]
 }

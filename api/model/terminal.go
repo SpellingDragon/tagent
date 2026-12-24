@@ -1,7 +1,7 @@
 // Package model folds one tool-call response stream into one terminal per model request; this file
 // declares the terminal reduction contract that every stream consumer is held to.
 //
-// - Terminal reduction has exactly one entry point per stream shape: ReduceChannel for a response channel and ReduceSeq for a response sequence, both folding one model request into one Outcome, so channel and iterator consumers share exactly one terminal judgement.
+// - Terminal reduction has a single entry point: ReduceChannel folds a response channel of one model request into one Outcome.
 // - A consumer — the agent execution loop — consumes the Outcome and MUST NOT write a second terminal judgement beside the reduction: no re-classifying responses into the six Signal states, no parallel request fold, and no terminal derived from stream mechanics (channel close, sequence exhaustion, cancellation).
 // - The reduction is request-scoped: one call covers exactly one model request, and usage, body, trace, late responses and the terminal belong to that request alone and never accumulate across requests.
 // - Every end path leaves its own evidence in the Outcome and never stands a second terminal: a nil stream handle fails the reduction as KindFailed with AlertNilStream; a context cancellation closes it as KindCancelled with a SignalCancelled trace item while the producer is not required to have stopped; a producer end records a SignalProducerDone trace item and resolves the standing terminal, or alerts AlertUnknownTerminal when no terminal evidence stands.
@@ -98,8 +98,8 @@ const (
 // terminalKind classifies one observed native response into its terminal Kind;
 // it is the per-response classifier the reduction drives, not the request-level
 // entry point, so it stays internal to this package. The terminal judgement of a
-// whole tool-call stream is derived only by ReduceChannel or ReduceSeq, which
-// fold every response of one model request into one Outcome.
+// whole tool-call stream is derived only by ReduceChannel, which folds every
+// response of one model request into one Outcome.
 //
 // A response bearing no terminal evidence of its own, such as a usage-only tail
 // packet, classifies to KindUnknown with ErrNoTerminal; the surrounding
@@ -210,12 +210,10 @@ func (o Outcome) Cause() error {
 	return nil
 }
 
-// Reducer folds one model request into its single terminal outcome. The channel
-// consumer and the iterator consumer drive the same reducer, so both stream
-// shapes share exactly one terminal judgement. One request is folded by exactly
-// one Reducer, driven through ReduceChannel or ReduceSeq; a consumer MUST NOT
-// keep a parallel accumulator or derive a second terminal beside the returned
-// Outcome.
+// Reducer folds one model request into its single terminal outcome. One request
+// is folded by exactly one Reducer, driven through ReduceChannel; a consumer
+// MUST NOT keep a parallel accumulator or derive a second terminal beside the
+// returned Outcome.
 type Reducer struct {
 	fold    usageFold
 	kind    Kind
@@ -414,11 +412,10 @@ func responseErr(resp *Response) error {
 	return nil
 }
 
-// ReduceChannel is one of the two terminal reduction entry points: it consumes
+// ReduceChannel is the single terminal reduction entry point: it consumes
 // a response channel of one tool-call stream into that request's single
 // terminal outcome, and reports every alert to onAlert while it is non-nil. It
-// is request-scoped: one call covers exactly one model request, and the same
-// responses reduced through ReduceSeq yield the same terminal. End paths leave
+// is request-scoped: one call covers exactly one model request. End paths leave
 // distinct evidence and never stand a second terminal: a nil channel fails the
 // reduction as KindFailed with alert reason AlertNilStream; a cancelled context
 // closes it as KindCancelled (a standing terminal is never moved) with a
@@ -456,42 +453,4 @@ func ReduceChannel(ctx context.Context, ch <-chan *Response, onAlert func(Alert)
 			r.Observe(resp)
 		}
 	}
-}
-
-// ReduceSeq is the other terminal reduction entry point: it consumes a response
-// sequence of one tool-call stream into that request's single terminal outcome,
-// and reports every alert to onAlert while it is non-nil. It is request-scoped:
-// one call covers exactly one model request, and the same responses reduced
-// through ReduceChannel yield the same terminal. End paths leave distinct
-// evidence and never stand a second terminal: a nil sequence fails the
-// reduction as KindFailed with alert reason AlertNilStream; a cancelled context
-// stops the consumption as KindCancelled (a standing terminal is never moved)
-// with a SignalCancelled trace item, without waiting for the sequence to end and
-// without requiring the producer to stop; an exhausted sequence records a
-// SignalProducerDone trace item that resolves the standing terminal — or alerts
-// AlertUnknownTerminal when no terminal evidence stands. The consumer reads the
-// returned Outcome as the terminal fact and MUST NOT write a second terminal
-// judgement beside it.
-func ReduceSeq(ctx context.Context, seq Seq[*Response], onAlert func(Alert)) (outcome Outcome) {
-	call := beginCall()
-	defer func() { call.end(outcome) }()
-	r := NewReducer(onAlert)
-	if seq == nil {
-		r.failNilStream()
-		return r.Outcome()
-	}
-	seq(func(resp *Response) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		call.saw(resp)
-		r.Observe(resp)
-		return true
-	})
-	if ctx.Err() != nil {
-		r.Cancel()
-	} else {
-		r.ProducerDone()
-	}
-	return r.Outcome()
 }

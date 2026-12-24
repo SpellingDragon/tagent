@@ -131,7 +131,6 @@ func TestCompressModuleBuildFromEnvAndParams(t *testing.T) {
 
 	validCases := []struct {
 		name   string
-		opts   []compress.Option
 		env    plugin.ModuleEnv
 		params map[string]any
 		want   compress.FoldWindow
@@ -166,31 +165,10 @@ func TestCompressModuleBuildFromEnvAndParams(t *testing.T) {
 			params: map[string]any{"compress_threshold": 0.6},
 			want:   compress.FoldWindow{ContextWindow: 0, CompressThreshold: 0.6, KeepRecentTasks: compress.DefaultKeepRecentTasks},
 		},
-		{
-			name:   "WithWindow kept when env and params unset",
-			opts:   []compress.Option{compress.WithWindow(compress.FoldWindow{ContextWindow: 1024, CompressThreshold: 0.5, KeepRecentTasks: 3})},
-			env:    plugin.ModuleEnv{AgentID: "bot"},
-			params: nil,
-			want:   compress.FoldWindow{ContextWindow: 1024, CompressThreshold: 0.5, KeepRecentTasks: 3},
-		},
-		{
-			name:   "env ContextWindow overrides WithWindow context window",
-			opts:   []compress.Option{compress.WithWindow(compress.FoldWindow{ContextWindow: 1024, CompressThreshold: 0.5, KeepRecentTasks: 3})},
-			env:    plugin.ModuleEnv{AgentID: "bot", ContextWindow: 8192},
-			params: nil,
-			want:   compress.FoldWindow{ContextWindow: 8192, CompressThreshold: 0.5, KeepRecentTasks: 3},
-		},
-		{
-			name:   "params override WithWindow fields",
-			opts:   []compress.Option{compress.WithWindow(compress.FoldWindow{ContextWindow: 1024, CompressThreshold: 0.5, KeepRecentTasks: 3})},
-			env:    plugin.ModuleEnv{AgentID: "bot", ContextWindow: 8192},
-			params: map[string]any{"compress_threshold": 0.9, "keep_recent_tasks": 6},
-			want:   compress.FoldWindow{ContextWindow: 8192, CompressThreshold: 0.9, KeepRecentTasks: 6},
-		},
 	}
 	for _, tc := range validCases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := compress.NewModule(tc.opts...)
+			m := compress.NewModule()
 			b, buildErr := m.Build(ctx, tc.env, tc.params)
 			if buildErr != nil {
 				t.Fatalf("Build failed: %v", buildErr)

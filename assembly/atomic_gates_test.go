@@ -114,6 +114,13 @@ func TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers(t *tes
 	if err := json.Unmarshal(deadData, &deadDoc); err != nil {
 		t.Fatalf("parse golden/runtime/dead_producers.json: %v", err)
 	}
+	var deadADR string
+	if err := json.Unmarshal(deadDoc["adr"], &deadADR); err != nil || strings.TrimSpace(deadADR) == "" {
+		t.Fatalf("parse golden/runtime/dead_producers.json#adr = (%q, %v), want non-empty path", deadADR, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, deadADR)); err != nil {
+		t.Fatalf("golden/runtime/dead_producers.json#adr %q not found: %v", deadADR, err)
+	}
 	var exemptions []struct {
 		Package  string `json:"package"`
 		Producer string `json:"producer"`
@@ -146,8 +153,12 @@ func TestGatesRejectTestOnlyProducersAndStaleArchitectureAllowEdges(t *testing.T
 
 	deadSandbox := t.TempDir()
 	writeGateFixtureFile(t, deadSandbox, "go.mod", "module example.com/sandbox\n\ngo 1.22\n")
+	writeGateFixtureFile(t, deadSandbox, "docs/adr/0010-minimal-open-kernel.md", "# ADR 0010\n")
 	writeGateFixtureFile(t, deadSandbox, "golden/runtime/dead_producers.json", `{
   "schema_version": 1,
+  "adr": "docs/adr/0010-minimal-open-kernel.md",
+  "user_ruling": "sandbox test",
+  "review_by": "2999-12-31",
   "reason": "sandbox dead producer gate test",
   "packages": ["alpha", "parent"],
   "exemptions": []

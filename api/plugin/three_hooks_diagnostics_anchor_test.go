@@ -20,11 +20,11 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// TestFlowDiagnosticsCombineAndRegistryIsolation verifies flow composition, diagnostics isolation, registry cloning, and reverse idempotent close.
-func TestFlowDiagnosticsCombineAndRegistryIsolation(t *testing.T) {
+// TestFlowDiagnosticsAndRegistryIsolation verifies flow composition, diagnostics isolation, registry cloning, and reverse idempotent close.
+func TestFlowDiagnosticsAndRegistryIsolation(t *testing.T) {
 	ctx := context.Background()
 	verifyFlowDiagnosticsNormalErrorAndCancel(t, ctx)
-	verifyCombineFlowsAndIdempotentClose(t, ctx)
+	verifyIdempotentClose(t, ctx)
 	verifyRegistryCloneDisabledAndDuplicateMount(t, ctx)
 }
 
@@ -427,7 +427,7 @@ func TestFlowOrderAndBackgroundSessions(t *testing.T) {
 	input := []plugin.Bundle{
 		makeBundle("late", 100, "bg-late", "bg-shared"),
 		makeBundle("zero-a", 0, "  ", "bg-zero"),
-		makeBundle("early", -100, "", "bg-early", " bg-shared ", "bg-early"),
+		makeBundle("early", -100, "", " ", "bg-early", " bg-shared ", "bg-early"),
 		makeBundle("zero-b", 0, "bg-zero", "bg-zero-b"),
 	}
 	flow, err := plugin.NewFlow(input...)
@@ -481,18 +481,6 @@ func TestFlowOrderAndBackgroundSessions(t *testing.T) {
 	wantBG := []event.SessionID{"bg-early", "bg-shared", "bg-zero", "bg-zero-b", "bg-late"}
 	if !slices.Equal(flow.BackgroundSessions, wantBG) {
 		t.Fatalf("flow.BackgroundSessions = %v, want %v", flow.BackgroundSessions, wantBG)
-	}
-
-	wrapper := &plugin.Flow{
-		Call: func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
-			return in, plugin.Allow(), nil
-		},
-		BackgroundSessions: []event.SessionID{"bg-wrap", " ", "bg-early"},
-	}
-	combined := plugin.CombineFlows(wrapper, flow)
-	wantCombinedBG := []event.SessionID{"bg-wrap", "bg-early", "bg-shared", "bg-zero", "bg-zero-b", "bg-late"}
-	if combined == nil || !slices.Equal(combined.BackgroundSessions, wantCombinedBG) {
-		t.Fatalf("combined.BackgroundSessions = %v, want %v", combined.BackgroundSessions, wantCombinedBG)
 	}
 
 	_, err = plugin.NewFlow(
@@ -583,44 +571,23 @@ func verifyFlowDiagnosticsNormalErrorAndCancel(t *testing.T, ctx context.Context
 	}
 }
 
-func verifyCombineFlowsAndIdempotentClose(t *testing.T, ctx context.Context) {
+func verifyIdempotentClose(t *testing.T, ctx context.Context) {
 	t.Helper()
-	if plugin.CombineFlows(nil, nil) != nil {
-		t.Fatal("CombineFlows(nil, nil) != nil, want nil")
-	}
 
 	var closeOrder []string
-	var callOrder []string
 	closeErr := errors.New("close layer two failed")
-	flowOne, err := plugin.NewFlow(
+	flow, err := plugin.NewFlow(
 		plugin.Bundle{
-			Name: "layer-one",
-			CallHooks: []plugin.CallHook{
-				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
-					callOrder = append(callOrder, "one")
-					return in, plugin.Hold("parked", "rule.one", "ref-1"), nil
-				},
-			},
-			Diagnostics: func(context.Context) (any, error) { return "first", nil },
+			Name:  "layer-one",
+			Order: 10,
 			Close: func(context.Context) error {
 				closeOrder = append(closeOrder, "one")
 				return nil
 			},
 		},
-	)
-	if err != nil {
-		t.Fatalf("NewFlow(flowOne): %v", err)
-	}
-	flowTwo, err := plugin.NewFlow(
 		plugin.Bundle{
-			Name: "layer-one",
-			CallHooks: []plugin.CallHook{
-				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
-					callOrder = append(callOrder, "two")
-					return in, plugin.Allow(), nil
-				},
-			},
-			Diagnostics: func(context.Context) (any, error) { return "override", nil },
+			Name:  "layer-two",
+			Order: 20,
 			Close: func(context.Context) error {
 				closeOrder = append(closeOrder, "two")
 				return closeErr
@@ -628,32 +595,16 @@ func verifyCombineFlowsAndIdempotentClose(t *testing.T, ctx context.Context) {
 		},
 	)
 	if err != nil {
-		t.Fatalf("NewFlow(flowTwo): %v", err)
+		t.Fatalf("NewFlow: %v", err)
 	}
 
-	combined := plugin.CombineFlows(nil, flowOne, nil, flowTwo)
-	if combined == nil {
-		t.Fatal("CombineFlows returned nil, want merged flow")
-	}
-	_, verdict, err := combined.Call(ctx, plugin.CallPayload{ToolName: "deploy"})
-	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.Ref != "ref-1" {
-		t.Fatalf("combined.Call = (%+v, %v), want VerdictHold ref-1", verdict, err)
-	}
-	if !slices.Equal(callOrder, []string{"one", "two"}) {
-		t.Fatalf("combined call order = %v, want [one two]", callOrder)
-	}
-	diag, err := combined.Diagnostics(ctx)
-	if err != nil || diag["layer-one"] != "override" {
-		t.Fatalf("combined.Diagnostics = (%+v, %v), want later flow override", diag, err)
-	}
-
-	firstCloseErr := combined.Close(ctx)
-	secondCloseErr := combined.Close(ctx)
+	firstCloseErr := flow.Close(ctx)
+	secondCloseErr := flow.Close(ctx)
 	if !errors.Is(firstCloseErr, closeErr) || !errors.Is(secondCloseErr, closeErr) {
-		t.Fatalf("combined.Close errors = (%v, %v), want repeated closeErr", firstCloseErr, secondCloseErr)
+		t.Fatalf("flow.Close errors = (%v, %v), want repeated closeErr", firstCloseErr, secondCloseErr)
 	}
 	if !slices.Equal(closeOrder, []string{"two", "one"}) {
-		t.Fatalf("combined close order = %v, want [two one]", closeOrder)
+		t.Fatalf("flow close order = %v, want [two one]", closeOrder)
 	}
 
 	var nilFlow *plugin.Flow

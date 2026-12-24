@@ -125,45 +125,6 @@ func (inv *Inventory) View(ctx context.Context) (InventoryView, error) {
 	return g.view(), nil
 }
 
-// Agents reads the agent dimension alone and returns one entry per agent
-// identity with its three readings kept apart.
-func (inv *Inventory) Agents(ctx context.Context) ([]AgentEntry, error) {
-	g := inv.gather(ctx)
-	if cause, ok := g.errs[ObjectAgent]; ok {
-		return nil, &SourceError{Dimension: ObjectAgent, Cause: cause}
-	}
-	return g.agents, nil
-}
-
-// Sessions reads the session dimension alone and returns one entry per session
-// site.
-func (inv *Inventory) Sessions(ctx context.Context) ([]SessionEntry, error) {
-	g := inv.gather(ctx)
-	if cause, ok := g.errs[ObjectSession]; ok {
-		return nil, &SourceError{Dimension: ObjectSession, Cause: cause}
-	}
-	return g.sessions, nil
-}
-
-// Invocations reads the invocation dimension alone and returns one entry per
-// in-flight invocation holding a site's execution slot.
-func (inv *Inventory) Invocations(ctx context.Context) ([]InvocationEntry, error) {
-	g := inv.gather(ctx)
-	if cause, ok := g.errs[ObjectInvocation]; ok {
-		return nil, &SourceError{Dimension: ObjectInvocation, Cause: cause}
-	}
-	return g.invocations, nil
-}
-
-// Tasks reads the task dimension alone and returns one entry per task.
-func (inv *Inventory) Tasks(ctx context.Context) ([]TaskEntry, error) {
-	g := inv.gather(ctx)
-	if cause, ok := g.errs[ObjectTask]; ok {
-		return nil, &SourceError{Dimension: ObjectTask, Cause: cause}
-	}
-	return g.tasks, nil
-}
-
 // InventoryView is one immutable total view of the runtime over its four
 // dimensions. Every slice accessor returns a copy, so writes through a returned
 // slice reach neither this view nor any later read of it.

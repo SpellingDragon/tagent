@@ -491,15 +491,8 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 	addr := event.Address{AgentID: "main", SessionID: "session-approval"}
 	scope := durable.Session(addr)
 	seedRecord := symptomOrdinalRecord(scope, 1)
-	if _, err := store.AppendCommitted(ctx, scope, seedRecord); err != nil {
-		t.Fatalf("AppendCommitted seed record failed: %v", err)
-	}
-	storedSeed, found, err := store.Get(ctx, scope, seedRecord.Header.ID)
-	if err != nil || !found {
-		t.Fatalf("Get seed record = (%v, %v), want found", found, err)
-	}
-	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedSeed)); err != nil {
-		t.Fatalf("ApplyFact seed record failed: %v", err)
+	if _, err := coordinator.CommitFact(ctx, scope, seedRecord); err != nil {
+		t.Fatalf("CommitFact seed record failed: %v", err)
 	}
 
 	callArgs := []byte(`{"cmd":"ls"}`)
@@ -537,7 +530,7 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 		t.Fatalf("RestoreAll failed: %v", err)
 	}
 
-	lookedUp := restoredApprovals.Lookup("exec_run", approval.ArgsDigest(callArgs))
+	lookedUp := restoredApprovals.LookupIn(addr, "exec_run", approval.ArgsDigest(callArgs))
 	if lookedUp == nil || lookedUp.Status != approval.ApprovalDenied {
 		t.Errorf("restored approval status = %+v, want ApprovalDenied without resurrection", lookedUp)
 	}
@@ -578,20 +571,11 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 		<-startGate
 		for ordinal := 1; ordinal <= totalWrites; ordinal++ {
 			rec := symptomOrdinalRecord(cutScope, ordinal)
-			if _, err := cutStore.AppendCommitted(ctx, cutScope, rec); err != nil {
-				t.Errorf("concurrent AppendCommitted(%d) failed: %v", ordinal, err)
+			if _, err := cutCoordinator.CommitFact(ctx, cutScope, rec); err != nil {
+				t.Errorf("concurrent CommitFact(%d) failed: %v", ordinal, err)
 				return
 			}
 			runtime.Gosched()
-			stored, ok, err := cutStore.Get(ctx, cutScope, rec.Header.ID)
-			if err != nil || !ok {
-				t.Errorf("concurrent Get(%d) = (%v, %v)", ordinal, ok, err)
-				return
-			}
-			if err := cutCoordinator.ApplyFact(ctx, cutScope, checkpoint.CommittedFactOf(stored)); err != nil {
-				t.Errorf("concurrent ApplyFact(%d) failed: %v", ordinal, err)
-				return
-			}
 		}
 	}()
 	go func() {
@@ -819,8 +803,7 @@ agents:
 	holdCfgPath := filepath.Join(holdRoot, "tagent.yaml")
 	writeHostDocumentFile(t, holdCfgPath, holdDoc)
 
-	approvals := approval.NewApprovalManager(time.Hour)
-	holdHost, err := assembly.Boot(holdCfgPath, assembly.WithApprovals(approvals), assembly.WithSender(&hostRecordingSender{}))
+	holdHost, err := assembly.Boot(holdCfgPath, assembly.WithSender(&hostRecordingSender{}))
 	if err != nil {
 		t.Fatalf("Boot governance+approval host failed: %v", err)
 	}
@@ -833,7 +816,7 @@ agents:
 		_ = holdHost.Close(ctx)
 		t.Fatalf("Invoke under governance hold failed: %v", err)
 	}
-	if pending := approvals.Pending(); len(pending) != 1 {
+	if pending := holdHost.Run().Approvals().Pending(); len(pending) != 1 {
 		t.Errorf("governance hold + approval Pending() len = %d, want 1 actionable ticket", len(pending))
 	}
 	_ = holdHost.Close(ctx)

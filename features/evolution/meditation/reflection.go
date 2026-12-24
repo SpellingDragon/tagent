@@ -119,12 +119,6 @@ type Reflection struct {
 	machine *stateMachine
 }
 
-// NewWakerReflection assembles the reflection loop of one agent over its
-// consumer, observed fact-chain face and wake face.
-func NewWakerReflection(cfg ReflectionConfig, consumer *Consumer, facts ObservedFacts, waker plugin.ScopedWaker) (*Reflection, error) {
-	return newWakerReflection(cfg, consumer, facts, waker)
-}
-
 func newWakerReflection(cfg ReflectionConfig, consumer *Consumer, facts ObservedFacts, waker plugin.ScopedWaker) (*Reflection, error) {
 	scope, err := ResolveObservationScope(cfg.Loop.Agent, cfg.Face.ObservedNamespaces, cfg.Face.ReadNamespaces)
 	if err != nil {

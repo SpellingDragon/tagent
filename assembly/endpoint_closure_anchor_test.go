@@ -187,7 +187,7 @@ func anchorVerifyASTCleanliness(t *testing.T) {
 	})
 }
 
-func anchorPrepareGenericDiagnosticsAndCrossLayerHoldFixture(t *testing.T) (string, *approval.ApprovalManager, *anchorSender) {
+func anchorPrepareGenericDiagnosticsAndCrossLayerHoldFixture(t *testing.T) (string, *anchorSender) {
 	t.Helper()
 	root := t.TempDir()
 	storeDir := filepath.Join(root, "store")
@@ -266,8 +266,7 @@ agents:
 	if err := os.WriteFile(cfgPath, []byte(doc), 0o644); err != nil {
 		t.Fatalf("write tagent.yaml: %v", err)
 	}
-	approvals := approval.NewApprovalManager(time.Hour)
-	return cfgPath, approvals, &anchorSender{}
+	return cfgPath, &anchorSender{}
 }
 
 func anchorVerifyGenericDiagnosticsAndCrossLayerHold(t *testing.T, ctx context.Context, host *Host, approvals *approval.ApprovalManager) {
@@ -559,13 +558,13 @@ func TestZeroCompatAssemblyGenericDiagnosticsAndTrueGracefulClose(t *testing.T) 
 	defer cancel()
 
 	anchorVerifyASTCleanliness(t)
-	cfgPath, approvals, sender := anchorPrepareGenericDiagnosticsAndCrossLayerHoldFixture(t)
-	host, err := Boot(cfgPath, WithApprovals(approvals), WithSender(sender))
+	cfgPath, sender := anchorPrepareGenericDiagnosticsAndCrossLayerHoldFixture(t)
+	host, err := Boot(cfgPath, WithSender(sender))
 	if err != nil {
 		t.Fatalf("Boot standard plugins host failed: %v", err)
 	}
 	t.Cleanup(func() { _ = host.Close(context.Background()) })
-	anchorVerifyGenericDiagnosticsAndCrossLayerHold(t, ctx, host, approvals)
+	anchorVerifyGenericDiagnosticsAndCrossLayerHold(t, ctx, host, host.Run().Approvals())
 	anchorVerifyGracefulDrainAndRestart(t, ctx)
 	anchorVerifyStuckCloseCut(t, ctx)
 }
@@ -1288,4 +1287,68 @@ func TestFileWriteToolsRequireExplicitBaseDir(t *testing.T) {
 			t.Errorf("%s without file.base_dir err = %v, want ErrDeclarationInvalid naming file.base_dir", toolName, err)
 		}
 	}
+
+	workDir := t.TempDir()
+	readOnlyDecl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{{
+			ID:    "main",
+			Model: "surface-model",
+			Tools: []config.ToolRef{{Name: tagentfile.ReadFileToolName}, {Name: tagentfile.ListFileToolName}},
+		}},
+	}
+	roRun, err := Assemble(ctx, readOnlyDecl, map[event.AgentID]NativeAgent{
+		"main": {Model: surfaceModel{}},
+	}, withWorkDir(workDir))
+	if err != nil {
+		t.Fatalf("same-account read-only file tools without file.base_dir = %v, want nil", err)
+	}
+	_, _ = roRun.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+}
+
+func TestCrossAccountExecUserRefusesInProcessFileAndSpecTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	workDir := t.TempDir()
+	for _, toolName := range []string{tagentfile.ReadFileToolName, tagentfile.SaveFileToolName, "spec"} {
+		decl := &config.Declaration{
+			Entry: "worker",
+			Agents: []config.AgentSpec{{
+				ID:    "worker",
+				Model: "surface-model",
+				Exec:  config.ExecSpec{User: "cross-account-worker-xyz"},
+				File:  config.FileSpec{BaseDir: workDir},
+				Tools: []config.ToolRef{{Name: toolName}},
+			}},
+		}
+		run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+			"worker": {Model: surfaceModel{}},
+		}, withWorkDir(workDir))
+		if err == nil {
+			_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+			t.Errorf("cross-account exec.user with in-process %s succeeded, want ErrDeclarationInvalid", toolName)
+			continue
+		}
+		if !errors.Is(err, ErrDeclarationInvalid) {
+			t.Errorf("cross-account exec.user with %s err = %v, want ErrDeclarationInvalid", toolName, err)
+		}
+	}
+
+	sameUIDDecl := &config.Declaration{
+		Entry: "worker",
+		Agents: []config.AgentSpec{{
+			ID:    "worker",
+			Model: "surface-model",
+			Exec:  config.ExecSpec{User: fmt.Sprintf("%d", os.Geteuid())},
+			Tools: []config.ToolRef{{Name: tagentfile.ReadFileToolName}, {Name: "spec"}},
+		}},
+	}
+	sameRun, err := Assemble(ctx, sameUIDDecl, map[event.AgentID]NativeAgent{
+		"worker": {Model: surfaceModel{}},
+	}, withWorkDir(workDir))
+	if err != nil {
+		t.Fatalf("same-account UID exec.user with read_file + spec = %v, want nil", err)
+	}
+	_, _ = sameRun.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
 }

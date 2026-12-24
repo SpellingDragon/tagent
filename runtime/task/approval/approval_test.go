@@ -25,15 +25,16 @@ import (
 func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	ctx := context.Background()
 	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
-	now := time.Unix(1000, 0)
-	clock := func() time.Time { return now }
 	address := event.Address{AgentID: "agent-a", SessionID: "session-a"}
-	mgr := approval.NewApprovalManager(time.Minute,
-		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
-		approval.WithRequiredTools("dangerous_tool"),
-	)
-	var hook plugin.CallHook = mgr.CallHook()
+	modBundle, err := approval.NewModule(store).Build(ctx, plugin.ModuleEnv{AgentID: address.AgentID}, map[string]any{
+		"ttl":            "1m",
+		"required_tools": []string{"dangerous_tool"},
+	})
+	if err != nil {
+		t.Fatalf("approval.NewModule Build: %v", err)
+	}
+	mgr := modBundle.Consumers[0].(*approval.ApprovalManager)
+	var hook plugin.CallHook = modBundle.CallHooks[0]
 	composed := plugin.ComposePre(hook)
 	payload := plugin.CallPayload{Address: address, AgentID: address.AgentID, CallID: "c1", ToolName: "dangerous_tool", Arguments: []byte(`{"x":1}`)}
 	_, verdict, err := composed(ctx, payload)
@@ -57,7 +58,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	restarted := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	restarted := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store))
 	if err := restarted.Restore(ctx, address, snap); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
@@ -78,7 +79,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot approved: %v", err)
 	}
-	third := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	third := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store))
 	if err := third.Restore(ctx, address, snapApproved); err != nil {
 		t.Fatalf("third Restore: %v", err)
 	}
@@ -101,7 +102,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot denied: %v", err)
 	}
-	fourth := approval.NewApprovalManager(time.Minute, approval.WithApprovalStore(store), approval.WithApprovalClock(clock), approval.WithRequiredTools("dangerous_tool"))
+	fourth := approval.NewApprovalManager(20*time.Millisecond, approval.WithApprovalStore(store))
 	if err := fourth.Restore(ctx, address, snapDenied); err != nil {
 		t.Fatalf("fourth Restore: %v", err)
 	}
@@ -114,7 +115,7 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 	if err != nil || expReq == nil || expReq.Status != approval.ApprovalPending {
 		t.Fatalf("expiry ResolveHold = (%+v, %v), want pending", expReq, err)
 	}
-	now = now.Add(2 * time.Minute)
+	time.Sleep(35 * time.Millisecond)
 	if got := fourth.LookupIn(address, "dangerous_tool", approval.ArgsDigest(expArgs)); got == nil || got.Status != approval.ApprovalExpired {
 		t.Fatalf("expired LookupIn = %+v, want expired", got)
 	}
@@ -126,10 +127,9 @@ func TestApprovalCallHookHoldsApprovesDeniesAndRecovers(t *testing.T) {
 func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
-	now := time.Unix(5000, 0)
+	now := time.Now().UTC()
 	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(func() time.Time { return now }),
 	)
 	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
 	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
@@ -163,20 +163,20 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot A: %v", err)
 	}
-	restored := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	restored := approval.NewApprovalManager(time.Hour)
 	if err := restored.Restore(ctx, addrA, snapA); err != nil {
 		t.Fatalf("Restore A: %v", err)
 	}
-	if got := restored.Lookup("tool_a", reqA.ArgsDigest); got == nil || got.ID != "approval-a" {
+	if got := restored.LookupIn(addrA, "tool_a", reqA.ArgsDigest); got == nil || got.ID != "approval-a" {
 		t.Fatalf("restored scope A missing tool_a request: %+v", got)
 	}
-	if got := restored.Lookup("tool_b", reqB.ArgsDigest); got != nil {
+	if got := restored.LookupIn(addrB, "tool_b", reqB.ArgsDigest); got != nil {
 		t.Fatalf("restored scope A leaked scope B request: %+v", got)
 	}
 	if err := restored.Restore(ctx, addrA, []byte(`{"requests":[]}`)); err != nil {
 		t.Fatalf("Restore empty A: %v", err)
 	}
-	if got := restored.Lookup("tool_a", reqA.ArgsDigest); got != nil {
+	if got := restored.LookupIn(addrA, "tool_a", reqA.ArgsDigest); got != nil {
 		t.Fatalf("explicit empty restore kept old request: %+v", got)
 	}
 	if err := restored.Restore(ctx, addrB, []byte(`{bad json`)); err == nil {
@@ -196,7 +196,7 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 	if err := consumer.Apply(ctx, addrA, plugin.CommittedFact{ID: "approval/request/approval-applied", Type: approval.ApprovalRecordType, Body: factBody}); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if got := restored.Lookup("tool_c", approval.ArgsDigest([]byte(`{"c":1}`))); got == nil || got.ID != "approval-applied" {
+	if got := restored.LookupIn(addrA, "tool_c", approval.ArgsDigest([]byte(`{"c":1}`))); got == nil || got.ID != "approval-applied" {
 		t.Fatalf("Apply did not fold the committed request: %+v", got)
 	}
 	if err := consumer.Apply(ctx, addrA, plugin.CommittedFact{ID: "other", Type: "feedback", Body: []byte("{}")}); err != nil {
@@ -208,15 +208,13 @@ func TestApprovalStatefulConsumerExplicitEmptyAndRestore(t *testing.T) {
 func TestApprovalFrameworkRequestStaysInFrameworkScope(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
-	now := time.Unix(9000, 0)
 	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(func() time.Time { return now }),
 	)
 	args := []byte(`{"global":1}`)
-	req, err := mgr.Request(ctx, "approval-framework", "global_tool", args, "high", "rule-global", "framework review")
+	req, err := mgr.RequestIn(ctx, event.Address{}, "approval-framework", "global_tool", args, "high", "rule-global", "framework review")
 	if err != nil {
-		t.Fatalf("Request: %v", err)
+		t.Fatalf("RequestIn: %v", err)
 	}
 	if req.Address.IsZero() == false || req.ID != "approval-framework" {
 		t.Fatalf("framework request = %+v, want zero address and id approval-framework", req)
@@ -229,11 +227,11 @@ func TestApprovalFrameworkRequestStaysInFrameworkScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("framework Snapshot: %v", err)
 	}
-	restored := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(func() time.Time { return now }))
+	restored := approval.NewApprovalManager(time.Hour)
 	if err := restored.Restore(ctx, event.Address{}, snap); err != nil {
 		t.Fatalf("framework Restore: %v", err)
 	}
-	if got := restored.Lookup("global_tool", approval.ArgsDigest(args)); got == nil || got.ID != "approval-framework" {
+	if got := restored.LookupIn(event.Address{}, "global_tool", approval.ArgsDigest(args)); got == nil || got.ID != "approval-framework" {
 		t.Fatalf("restored framework lookup = %+v, want approval-framework", got)
 	}
 }
@@ -250,14 +248,11 @@ func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
 		t.Fatalf("OpenFactStore(write): %v", err)
 	}
 	store := durable.GuardFactStore(rawStore)
-	now := time.Unix(12000, 0)
-	clock := func() time.Time { return now }
 	addr := event.Address{AgentID: "agent-cp", SessionID: "session-cp"}
 	scope := durable.Session(addr)
 
 	mgr := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(clock),
 	)
 	args := []byte(`{"path":"/tmp/x"}`)
 	if _, err := mgr.RequestIn(ctx, addr, "approval-cp-1", "write_file", args, "high", "rule-cp", "review"); err != nil {
@@ -296,7 +291,6 @@ func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
 	store2 := durable.GuardFactStore(raw2)
 	mgr2 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store2),
-		approval.WithApprovalClock(clock),
 	)
 	cp2, err := checkpoint.NewConsumer(store2, []plugin.StatefulConsumer{mgr2})
 	if err != nil {
@@ -354,7 +348,6 @@ func TestApprovalCoordinatorCheckpointAndCorruptReplay(t *testing.T) {
 	store3 := durable.GuardFactStore(raw3)
 	mgr3 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store3),
-		approval.WithApprovalClock(clock),
 	)
 	staleArgs := []byte(`{"stale":1}`)
 	staleSnap := []byte(`{"requests":[{"id":"approval-stale","tool":"stale_tool","args_digest":"` + approval.ArgsDigest(staleArgs) + `","status":"pending","address":{"AgentID":"agent-cp","SessionID":"session-cp"}}]}`)
@@ -386,9 +379,9 @@ func TestApprovalTruncateArgsUTF8Safe(t *testing.T) {
 	if len(shortChinese) <= 500 || utf8.RuneCount(shortChinese) > 500 {
 		t.Fatalf("shortChinese setup invalid: bytes=%d runes=%d", len(shortChinese), utf8.RuneCount(shortChinese))
 	}
-	shortReq, err := mgr.Request(ctx, "req-utf8-short", "exec", shortChinese, "high", "rule.utf8", "check short")
+	shortReq, err := mgr.RequestIn(ctx, event.Address{}, "req-utf8-short", "exec", shortChinese, "high", "rule.utf8", "check short")
 	if err != nil {
-		t.Fatalf("Request(shortChinese): %v", err)
+		t.Fatalf("RequestIn(shortChinese): %v", err)
 	}
 	if !utf8.ValidString(shortReq.ArgsPreview) {
 		t.Fatalf("shortReq.ArgsPreview is not valid UTF-8: %q", shortReq.ArgsPreview)
@@ -401,9 +394,9 @@ func TestApprovalTruncateArgsUTF8Safe(t *testing.T) {
 	if utf8.RuneCount(longChinese) <= 500 {
 		t.Fatalf("longChinese setup invalid: runes=%d", utf8.RuneCount(longChinese))
 	}
-	longReq, err := mgr.Request(ctx, "req-utf8-long", "exec", longChinese, "high", "rule.utf8", "check long")
+	longReq, err := mgr.RequestIn(ctx, event.Address{}, "req-utf8-long", "exec", longChinese, "high", "rule.utf8", "check long")
 	if err != nil {
-		t.Fatalf("Request(longChinese): %v", err)
+		t.Fatalf("RequestIn(longChinese): %v", err)
 	}
 	if !utf8.ValidString(longReq.ArgsPreview) {
 		t.Fatalf("longReq.ArgsPreview is not valid UTF-8: %q", longReq.ArgsPreview)
@@ -433,11 +426,9 @@ func TestApprovalOnPendingEventNotification(t *testing.T) {
 		t.Fatalf("nil manager must not invoke OnPending callback")
 	})
 
-	now := time.Unix(70000, 0)
 	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	mgr := approval.NewApprovalManager(time.Minute,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(func() time.Time { return now }),
 	)
 	mgr.OnPending(nil)
 

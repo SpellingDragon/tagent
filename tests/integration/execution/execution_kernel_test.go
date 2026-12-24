@@ -199,9 +199,8 @@ func (c *scopeCounter) value(scope event.Address) int {
 	return c.counts[scope]
 }
 
-func appendBusinessFact(t *testing.T, ctx context.Context, store durable.FactStore, scope durable.Scope, id event.EventID, body string) durable.FactRecord {
-	t.Helper()
-	record := durable.FactRecord{
+func makeBusinessFact(scope durable.Scope, id event.EventID, body string) durable.FactRecord {
+	return durable.FactRecord{
 		Header: durable.FactHeader{
 			ID:        id,
 			Scope:     scope,
@@ -211,15 +210,6 @@ func appendBusinessFact(t *testing.T, ctx context.Context, store durable.FactSto
 		},
 		Body: []byte(body),
 	}
-	committed, err := store.AppendCommitted(ctx, scope, record)
-	if err != nil || len(committed) != 1 {
-		t.Fatalf("append fact %s: (%+v, %v)", id, committed, err)
-	}
-	stored, ok, err := store.Get(ctx, scope, id)
-	if err != nil || !ok {
-		t.Fatalf("get fact %s: (%v, %v)", id, ok, err)
-	}
-	return stored
 }
 
 // TestCheckpointConsumerTracksTwoDimensionalScopeState checks per-consumer scope watermarks survive restart and bad snapshot replay.
@@ -249,17 +239,13 @@ func TestCheckpointConsumerTracksTwoDimensionalScopeState(t *testing.T) {
 		{scopeB, addrB, "b-1", "two"},
 		{scopeA, addrA, "a-2", "three"},
 	} {
-		record := appendBusinessFact(t, ctx, store, item.scope, item.id, item.body)
-		if err := coordinator.ApplyFact(ctx, item.scope, checkpoint.CommittedFactOf(record)); err != nil {
-			t.Fatalf("apply fact %s: %v", item.id, err)
+		record := makeBusinessFact(item.scope, item.id, item.body)
+		if _, err := coordinator.CommitFact(ctx, item.scope, record); err != nil {
+			t.Fatalf("commit fact %s: %v", item.id, err)
 		}
 	}
 	if counterA.value(addrA) != 2 || counterA.value(addrB) != 1 {
 		t.Fatalf("counter before checkpoint = (%d, %d), want (2, 1)", counterA.value(addrA), counterA.value(addrB))
-	}
-	mark, ok := coordinator.Watermark("counter-a", scopeA)
-	if !ok || mark.Seq != 2 {
-		t.Fatalf("watermark before checkpoint = (%+v, %v), want seq 2", mark, ok)
 	}
 	if _, err := coordinator.CheckpointScope(ctx, scopeA); err != nil {
 		t.Fatalf("CheckpointScope failed: %v", err)
@@ -291,12 +277,10 @@ func TestCheckpointConsumerTracksTwoDimensionalScopeState(t *testing.T) {
 	if fresh.value(addrA) != 2 || fresh.value(addrB) != 1 {
 		t.Fatalf("counter after restore = (%d, %d), want (2, 1)", fresh.value(addrA), fresh.value(addrB))
 	}
-	if mark, ok := restoredCoordinator.Watermark("counter-a", scopeA); !ok || mark.Seq != 2 {
-		t.Fatalf("watermark after restore = (%+v, %v), want seq 2", mark, ok)
-	}
-	old := plugin.CommittedFact{ID: "a-1", Seq: 1, Type: "test.fact"}
-	if err := restoredCoordinator.ApplyFact(ctx, scopeA, old); err != nil {
-		t.Fatalf("apply already-covered fact: %v", err)
+	covered := makeBusinessFact(scopeA, "a-1", "one")
+	covered.Header.Timestamp = factsA[0].Header.Timestamp
+	if _, err := restoredCoordinator.CommitFact(ctx, scopeA, covered); err != nil {
+		t.Fatalf("commit already-covered fact: %v", err)
 	}
 	if fresh.value(addrA) != 2 {
 		t.Fatalf("counter after replaying covered fact = %d, want 2", fresh.value(addrA))
@@ -316,7 +300,7 @@ func TestCheckpointConsumerTracksTwoDimensionalScopeState(t *testing.T) {
 	if replayed.value(addrA) != 2 || replayed.value(addrB) != 1 {
 		t.Fatalf("counter after corrupt-snapshot replay = (%d, %d), want (2, 1)", replayed.value(addrA), replayed.value(addrB))
 	}
-	if mark, ok := replayedCoordinator.Watermark("counter-a", scopeA); !ok || mark.Seq != 2 {
-		t.Fatalf("watermark after corrupt-snapshot replay = (%+v, %v), want seq 2", mark, ok)
+	if snapReplayed, err := replayedCoordinator.CheckpointScope(ctx, scopeA); err != nil || snapReplayed.CutSeq != 2 {
+		t.Fatalf("checkpoint after corrupt-snapshot replay = (%+v, %v), want CutSeq=2", snapReplayed, err)
 	}
 }

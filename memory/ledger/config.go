@@ -66,14 +66,15 @@ var ErrRootRequired = errors.New("memory: persistent tiers require a root direct
 var ErrJournalLegacyLayout = durable.ErrJournalLegacyLayout
 
 const (
-	sessionRangeDirName    = "sessions"
-	frameworkRangeDirName  = "framework"
-	activeLogFileName      = "active.log"
-	checkpointFileName     = "checkpoint.json"
-	checkpointTempFileName = "checkpoint.json.tmp"
-	rootWriteLockFileName  = ".write-lock"
-	rangeEmptyPart         = "_"
-	rangeHexDigits         = "0123456789abcdef"
+	sessionRangeDirName      = "sessions"
+	frameworkRangeDirName    = "framework"
+	activeLogFileName        = "active.log"
+	checkpointFileName       = "checkpoint.json"
+	checkpointTempFileName   = "checkpoint.json.tmp"
+	rootWriteLockFileName    = ".write-lock"
+	rangeEmptyPart           = "_"
+	rangeHexDigits           = "0123456789abcdef"
+	maxRangePartEncodedBytes = 255
 )
 
 // retiredRootEntries names the entries of the retired layouts that a new open
@@ -84,15 +85,20 @@ var retiredRootEntries = map[string]bool{
 	"segments": true,
 }
 
-// SessionRangeKey answers the storage range key one complete session address
-// maps to, relative to the storage root with forward slashes.
-func SessionRangeKey(addr event.Address) string {
-	return sessionRangeKey(addr)
-}
-
-// sessionRangeKey answers the directory one session scope is filed under.
-func sessionRangeKey(addr event.Address) string {
-	return sessionRangeDirName + "/" + rangePartOf(string(addr.AgentID)) + "/" + rangePartOf(string(addr.SessionID))
+// sessionRangeKey answers the directory one session scope is filed under,
+// refusing any encoded directory segment that exceeds POSIX NAME_MAX.
+func sessionRangeKey(addr event.Address) (string, error) {
+	agentPart := rangePartOf(string(addr.AgentID))
+	if len(agentPart) > maxRangePartEncodedBytes {
+		return "", fmt.Errorf("%w: agent %q encoded range segment (%d bytes) exceeds POSIX NAME_MAX (%d)",
+			durable.ErrInvalidScope, addr.AgentID, len(agentPart), maxRangePartEncodedBytes)
+	}
+	sessionPart := rangePartOf(string(addr.SessionID))
+	if len(sessionPart) > maxRangePartEncodedBytes {
+		return "", fmt.Errorf("%w: session %q encoded range segment (%d bytes) exceeds POSIX NAME_MAX (%d)",
+			durable.ErrInvalidScope, addr.SessionID, len(sessionPart), maxRangePartEncodedBytes)
+	}
+	return sessionRangeDirName + "/" + agentPart + "/" + sessionPart, nil
 }
 
 // isRangeLiteral reports whether byte c stays unescaped in a range directory name.
@@ -181,15 +187,14 @@ func scopeRangeKey(scope durable.Scope) (string, error) {
 		return "", err
 	}
 	if addr, session := scope.Address(); session {
-		return sessionRangeKey(addr), nil
+		return sessionRangeKey(addr)
 	}
 	return frameworkRangeDirName, nil
 }
 
 // rejectLegacyLayout refuses a root that still holds the retired multi-key
-// journal layout: the shared journal directory, the root journal directory, the
-// sealed-segment directory or a sharded snapshot file. The refused root is left
-// exactly as it was: nothing is migrated, cleaned or overwritten.
+// journal layout or unescaped session directories under sessions/. The refused
+// root is left exactly as it was: nothing is migrated, cleaned or overwritten.
 func rejectLegacyLayout(root string) error {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -206,6 +211,39 @@ func rejectLegacyLayout(root string) error {
 		}
 		if strings.HasPrefix(name, "shard_") && strings.HasSuffix(name, ".json") {
 			return fmt.Errorf("%w: %s holds a retired sharded snapshot layout", durable.ErrJournalLegacyLayout, path)
+		}
+	}
+	sessionsDir := filepath.Join(root, sessionRangeDirName)
+	agents, err := os.ReadDir(sessionsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, agentEntry := range agents {
+		if !agentEntry.IsDir() {
+			continue
+		}
+		agentID, ok := unrangePartOf(agentEntry.Name())
+		if !ok || agentID == "" {
+			return fmt.Errorf("%w: %s holds an unescaped or invalid session directory %q",
+				durable.ErrJournalLegacyLayout, filepath.Join(sessionsDir, agentEntry.Name()), agentEntry.Name())
+		}
+		agentDir := filepath.Join(sessionsDir, agentEntry.Name())
+		sessions, err := os.ReadDir(agentDir)
+		if err != nil {
+			return err
+		}
+		for _, sessionEntry := range sessions {
+			if !sessionEntry.IsDir() {
+				continue
+			}
+			sessionID, ok := unrangePartOf(sessionEntry.Name())
+			if !ok || sessionID == "" {
+				return fmt.Errorf("%w: %s holds an unescaped or invalid session directory %q",
+					durable.ErrJournalLegacyLayout, filepath.Join(agentDir, sessionEntry.Name()), sessionEntry.Name())
+			}
 		}
 	}
 	return nil
@@ -308,14 +346,6 @@ func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
 	return &Tier{
 		Store: store,
 	}, nil
-}
-
-// ListScopes delegates scope enumeration to the tier's FactStore.
-func (t *Tier) ListScopes(ctx context.Context) ([]durable.Scope, error) {
-	if t == nil || t.Store == nil {
-		return nil, nil
-	}
-	return t.Store.ListScopes(ctx)
 }
 
 // Close ends this tier's view of its backend: the store closes, the root's

@@ -653,10 +653,10 @@ func TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate(t *testing.T
 		_ = rotRaw2.Close()
 		t.Fatalf("snapshot restore replayed %d facts, want 0", rotTracker2.seenCount(rotAddr))
 	}
-	mark, ok := cpRot2.Watermark("rot_tracker", rotScope)
-	if !ok || mark.Seq != 6 || mark.EventID != "evt-rot-6" {
+	snapRot2, err := cpRot2.CheckpointScope(ctx, rotScope)
+	if err != nil || snapRot2.CutSeq != 6 || !strings.Contains(string(snapRot2.Payload), `"cut_event_id":"evt-rot-6"`) {
 		_ = rotRaw2.Close()
-		t.Fatalf("snapshot watermark = (%+v, %v), want Seq=6 EventID=evt-rot-6", mark, ok)
+		t.Fatalf("snapshot checkpoint = (%+v, %v), want CutSeq=6 evt-rot-6", snapRot2, err)
 	}
 	if err := rotRaw2.Close(); err != nil {
 		t.Fatalf("close periodic store #2: %v", err)
@@ -665,7 +665,7 @@ func TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate(t *testing.T
 	if err := os.WriteFile(checkpointFiles[0], []byte("{corrupt"), 0o600); err != nil {
 		t.Fatalf("corrupt checkpoint.json: %v", err)
 	}
-	rotRaw3, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{Type: ledger.StorageJournal, Root: rotDir, WriteRights: false})
+	rotRaw3, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{Type: ledger.StorageJournal, Root: rotDir, WriteRights: true})
 	if err != nil {
 		t.Fatalf("OpenFactStore periodic #3: %v", err)
 	}
@@ -685,9 +685,9 @@ func TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate(t *testing.T
 	if rotTracker3.seenCount(rotAddr) != 6 {
 		t.Fatalf("corrupt checkpoint replay count = %d, want 6 from Seq 1", rotTracker3.seenCount(rotAddr))
 	}
-	replayMark, replayOK := cpRot3.Watermark("rot_tracker", rotScope)
-	if !replayOK || replayMark != mark {
-		t.Fatalf("replay watermark = (%+v, %v), want %+v", replayMark, replayOK, mark)
+	snapRot3, err := cpRot3.CheckpointScope(ctx, rotScope)
+	if err != nil || snapRot3.CutSeq != 6 || !strings.Contains(string(snapRot3.Payload), `"cut_event_id":"evt-rot-6"`) {
+		t.Fatalf("replay checkpoint = (%+v, %v), want CutSeq=6 evt-rot-6", snapRot3, err)
 	}
 }
 
@@ -736,19 +736,19 @@ func TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure(t *testing.T)
 		t.Fatalf("seed task CommitFact: %v", err)
 	}
 	_, _ = dc.Deliver(ctx, "ob-keep", plugin.DeliveryPayload{ObligationID: "ob-keep", Target: addr, Content: "keep"})
-	if _, err := cp.CheckpointScope(ctx, scope); err != nil {
+	priorSnap, err := cp.CheckpointScope(ctx, scope)
+	if err != nil {
 		t.Fatalf("seed CheckpointScope: %v", err)
 	}
 
-	priorMark, markOK := cp.Watermark(tracker.Name(), scope)
 	priorSeen := tracker.seenCount(addr)
 	priorObs := dc.Obligations()
 	priorHeaders, err := base.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
 	if err != nil {
 		t.Fatalf("Scan prior headers: %v", err)
 	}
-	if !markOK || len(priorObs) != 1 || priorObs[0].ID != "ob-keep" {
-		t.Fatalf("precondition failed: mark=(%+v,%v) obs=%+v", priorMark, markOK, priorObs)
+	if priorSnap.CutSeq <= 0 || len(priorObs) != 1 || priorObs[0].ID != "ob-keep" {
+		t.Fatalf("precondition failed: cutSeq=%d obs=%+v", priorSnap.CutSeq, priorObs)
 	}
 
 	diskErr := errors.New("disk full")
@@ -764,17 +764,13 @@ func TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure(t *testing.T)
 	if _, err := cp.CommitFact(ctx, scope, fencedSeedRecord(scope, "evt-neg-fail-2", "fail-2", baseTime.Add(2*time.Second))); !errors.Is(err, diskErr) {
 		t.Fatalf("CommitFact scope on diskErr = %v, want disk full", err)
 	}
-	afterMark, _ := cp.Watermark(tracker.Name(), scope)
-	if afterMark != priorMark || tracker.seenCount(addr) != priorSeen {
-		t.Fatalf("failed CommitFact mutated tracker: mark=%+v->%+v seen=%d->%d", priorMark, afterMark, priorSeen, tracker.seenCount(addr))
+	if fencedHasScope(cp.DirtyScopes(), scope) || tracker.seenCount(addr) != priorSeen {
+		t.Fatalf("failed CommitFact mutated tracker: dirty=%v seen=%d->%d", cp.DirtyScopes(), priorSeen, tracker.seenCount(addr))
 	}
 
 	_, deliverCause := dc.Deliver(ctx, "ob-fail", plugin.DeliveryPayload{ObligationID: "ob-fail", Target: addr, Content: "should not stick"})
 	if !strings.Contains(deliverCause, "disk full") {
 		t.Fatalf("dc.Deliver cause on diskErr = %q, want disk full", deliverCause)
-	}
-	if st, ok := dc.StateOf("ob-fail"); ok {
-		t.Fatalf("failed dc.Deliver polluted memory state for ob-fail: %q", st)
 	}
 	if got := dc.Obligations(); len(got) != 1 || got[0].ID != "ob-keep" {
 		t.Fatalf("failed dc.Deliver mutated obligations: %+v", got)

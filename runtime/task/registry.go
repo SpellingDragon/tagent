@@ -46,9 +46,6 @@ const (
 // ErrTaskNotFound reports a task identity the registry holds no record of.
 var ErrTaskNotFound = errors.New("task: no task with that identity")
 
-// ErrConcurrencyLimit reports an admission exceeding the configured active-task cap.
-var ErrConcurrencyLimit = errors.New("task: the concurrency limit is reached")
-
 // ErrStatusUnknown reports an attempt to record StatusUnknown on a task.
 var ErrStatusUnknown = errors.New("task: the unknown status is never recorded")
 
@@ -84,39 +81,18 @@ type TaskEntry struct {
 	LastSeq int64 `json:"last_seq,omitempty"`
 }
 
-// RegistryOption configures a MemoryRegistry at construction.
-type RegistryOption func(*MemoryRegistry)
-
-// WithConcurrencyLimit caps the number of non-terminal tasks allowed per source session.
-func WithConcurrencyLimit(limit int) RegistryOption {
-	return func(r *MemoryRegistry) { r.limit = limit }
-}
-
-// WithTerminalTTL bounds how long consumed terminal entries stay in memory during SweepExpired.
-func WithTerminalTTL(ttl time.Duration) RegistryOption {
-	return func(r *MemoryRegistry) { r.terminalTTL = ttl }
-}
-
 // MemoryRegistry is a pure in-memory task state projection implementing
 // plugin.StatefulConsumer. Every TaskEntry belongs exclusively to its
 // Spec.Source session address; no cross-session target index or store handle
 // is held.
 type MemoryRegistry struct {
-	mu          sync.RWMutex
-	limit       int
-	terminalTTL time.Duration
-	tasks       map[event.Address]map[event.TaskID]TaskEntry
+	mu    sync.RWMutex
+	tasks map[event.Address]map[event.TaskID]TaskEntry
 }
 
 // NewMemoryRegistry constructs an empty pure in-memory MemoryRegistry.
-func NewMemoryRegistry(opts ...RegistryOption) *MemoryRegistry {
-	r := &MemoryRegistry{
+func NewMemoryRegistry() *MemoryRegistry {
+	return &MemoryRegistry{
 		tasks: make(map[event.Address]map[event.TaskID]TaskEntry),
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(r)
-		}
-	}
-	return r
 }

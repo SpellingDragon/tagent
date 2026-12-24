@@ -120,8 +120,8 @@ type hitKey struct {
 // HydrateAuthorizedHits deduplicates valid candidate hits by (Scope, EventID),
 // verifies each hit against authorizedScopes, logs a warning when dropping an
 // unauthorized hit, and reads authoritative records through reader.Get.
-// Invalid, unauthorized, missing, corrupt, or header-mismatched hits are
-// dropped and counted.
+// Invalid, unauthorized, missing, or header-mismatched hits are dropped and
+// counted; storage corruption or reader errors fail closed immediately.
 func HydrateAuthorizedHits(
 	ctx context.Context,
 	reader FactPointReader,
@@ -169,10 +169,6 @@ func HydrateAuthorizedHits(
 
 		rec, ok, err := reader.Get(ctx, hit.Scope, hit.EventID)
 		if err != nil {
-			if errors.Is(err, durable.ErrArchiveCorrupt) {
-				dropped++
-				continue
-			}
 			if errors.Is(err, durable.ErrScopeOwnerMismatch) {
 				dropped++
 				slog.Default().WarnContext(ctx, "memory/search: dropped unauthorized index hit",

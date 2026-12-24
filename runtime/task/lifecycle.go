@@ -105,57 +105,6 @@ func (r *MemoryRegistry) PendingReflow(source event.Address) []TaskEntry {
 	return out
 }
 
-// CheckConcurrencyLimit returns ErrConcurrencyLimit when a positive limit is
-// configured and source already holds at least that many non-terminal tasks.
-func (r *MemoryRegistry) CheckConcurrencyLimit(source event.Address) error {
-	if r == nil || r.limit <= 0 {
-		return nil
-	}
-	r.mu.RLock()
-	active := 0
-	for _, entry := range r.tasks[source] {
-		if !entry.Status.IsTerminal() {
-			active++
-		}
-	}
-	r.mu.RUnlock()
-	if active >= r.limit {
-		return ErrConcurrencyLimit
-	}
-	return nil
-}
-
-// SweepExpired removes consumed terminal entries whose anchor timestamp is at
-// least terminalTTL older than now, returning the count removed.
-func (r *MemoryRegistry) SweepExpired(now time.Time) int {
-	if r == nil || r.terminalTTL <= 0 {
-		return 0
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	removed := 0
-	for scope, bucket := range r.tasks {
-		for taskID, entry := range bucket {
-			if !entry.Status.IsTerminal() || !entry.Consumed {
-				continue
-			}
-			anchor := entry.ConsumedAt
-			if anchor.IsZero() {
-				anchor = entry.SettledAt
-			}
-			if anchor.IsZero() || now.Sub(anchor) < r.terminalTTL {
-				continue
-			}
-			delete(bucket, taskID)
-			removed++
-		}
-		if len(bucket) == 0 {
-			delete(r.tasks, scope)
-		}
-	}
-	return removed
-}
-
 // applyFactLocked folds one validated TaskFact into the session map under r.mu.
 func (r *MemoryRegistry) applyFactLocked(scope event.Address, fact TaskFact, seq int64, stamp time.Time) error {
 	switch fact.Transition {

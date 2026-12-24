@@ -59,11 +59,6 @@ type Consumer struct {
 	scopes         map[event.Address]*scopeState
 }
 
-// NewConsumer answers an empty meditation consumer.
-func NewConsumer() *Consumer {
-	return &Consumer{scopes: map[event.Address]*scopeState{}}
-}
-
 func newScopedConsumer(reflectionAddr event.Address) *Consumer {
 	return &Consumer{
 		reflectionAddr: reflectionAddr,

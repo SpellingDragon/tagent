@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,9 +90,15 @@ type Consumer struct {
 	done   chan struct{}
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	cursor event.EventID
-	read   map[event.EventID]bool
+	mu             sync.Mutex
+	chain          []event.Event
+	anchor         event.EventID
+	scanPos        int
+	priorDriving   []event.EventID
+	consumedInputs map[event.EventID]bool
+	closedKeys     map[event.EventID]bool
+	lastOutputPos  int
+	read           map[event.EventID]bool
 	// taken names the driving facts a segment of this process pulled, so a name
 	// that arrives for one of them knows its material was already driven here.
 	taken map[event.EventID]bool
@@ -98,11 +106,7 @@ type Consumer struct {
 	// segments of the chain present them as: the notification an entry still
 	// owes is named by the face that fires the attempt, never guessed from a
 	// position.
-	named map[event.EventID]bool
-	// seeded reports whether the first pull of this loop has already marked
-	// the driving facts the boot found inside closed segments as read; a loop
-	// that boots over no chain holds nothing to seed.
-	seeded bool
+	named  map[event.EventID]bool
 	flying *segment
 	// busy reports that this loop stands inside a consumption pass: a pull is
 	// being read, or a segment is being opened. A close that reads the loop as
@@ -166,16 +170,19 @@ type closedAnswer struct {
 // drives its decisions.
 func newConsumer(addr event.Address, loop *Loop, deliver SegmentDelivery) *Consumer {
 	return &Consumer{
-		addr:    addr,
-		loop:    loop,
-		deliver: deliver,
-		wake:    make(chan struct{}, 1),
-		done:    make(chan struct{}),
-		read:    map[event.EventID]bool{},
-		taken:   map[event.EventID]bool{},
-		named:   map[event.EventID]bool{},
-		answers: map[event.EventID]*closedAnswer{},
-		notify:  make(chan struct{}),
+		addr:           addr,
+		loop:           loop,
+		deliver:        deliver,
+		wake:           make(chan struct{}, 1),
+		done:           make(chan struct{}),
+		consumedInputs: map[event.EventID]bool{},
+		closedKeys:     map[event.EventID]bool{},
+		lastOutputPos:  -1,
+		read:           map[event.EventID]bool{},
+		taken:          map[event.EventID]bool{},
+		named:          map[event.EventID]bool{},
+		answers:        map[event.EventID]*closedAnswer{},
+		notify:         make(chan struct{}),
 	}
 }
 
@@ -246,7 +253,7 @@ func (c *Consumer) run(ctx context.Context) {
 // consume, and the fact a producer commits beside the mount is woken on after
 // its commit.
 func (c *Consumer) chainHeldAtMount() bool {
-	if len(c.loop.sessionFacts(c.addr)) > 0 {
+	if len(c.syncChain()) > 0 {
 		return true
 	}
 	if ledger := c.loop.taskLedgerOf(); ledger != nil && len(ledger.PendingReflow(c.addr)) > 0 {
@@ -358,7 +365,6 @@ func (c *Consumer) consume(ctx context.Context) {
 				Instance: c.loop.instance,
 			}, nil)
 			pull := c.pullDriving()
-			lastOutput := lastAnswerIndex(pull.chain)
 			if !pull.drove() {
 				retry := unattemptedReflow(staged, attemptedReflow)
 				if len(retry) == 0 {
@@ -368,7 +374,7 @@ func (c *Consumer) consume(ctx context.Context) {
 				material := make([]event.Event, 0, len(retry))
 				for _, item := range retry {
 					driving = append(driving, item.event)
-					if !factPresentAtOrBefore(pull.chain, item.key, lastOutput) {
+					if !pull.inClosedHistory(item.event) {
 						material = append(material, item.event)
 					}
 				}
@@ -385,7 +391,7 @@ func (c *Consumer) consume(ctx context.Context) {
 				material := pull.material
 				pulledKeys := eventKeySet(driving)
 				for _, item := range staged {
-					if pulledKeys[item.key] || factPresentAtOrBefore(pull.chain, item.key, lastOutput) {
+					if pulledKeys[item.key] || pull.inClosedHistory(item.event) {
 						continue
 					}
 					driving = append(driving, item.event)
@@ -450,22 +456,6 @@ func eventKeySet(events []event.Event) map[event.EventID]bool {
 		}
 	}
 	return out
-}
-
-// factPresentAtOrBefore reports whether key appears in chain at or before bound.
-func factPresentAtOrBefore(chain []event.Event, key event.EventID, bound int) bool {
-	if key == "" || bound < 0 || len(chain) == 0 {
-		return false
-	}
-	if bound >= len(chain) {
-		bound = len(chain) - 1
-	}
-	for at := 0; at <= bound; at++ {
-		if chain[at].Key == key {
-			return true
-		}
-	}
-	return false
 }
 
 // passWriterName names the production one consumption pass runs: the drive of
@@ -552,56 +542,141 @@ type pulledEvents struct {
 	// chain is the session chain the pull read, as the chain face answered it:
 	// the very facts a judgment of this boundary is read from, so the drive reads
 	// the chain once per pull instead of a second time for its round.
-	chain []event.Event
+	chain          []event.Event
+	closedKeys     map[event.EventID]bool
+	consumedInputs map[event.EventID]bool
 }
 
 func (p pulledEvents) drove() bool { return len(p.driving) > 0 }
 
-func (c *Consumer) pullDriving() pulledEvents {
-	facts := c.loop.sessionFacts(c.addr)
-	if len(facts) == 0 {
-		return pulledEvents{}
+func (p pulledEvents) inClosedHistory(evt event.Event) bool {
+	if evt.Key == "" || !p.closedKeys[evt.Key] {
+		return false
 	}
-	lastOutput := lastAnswerIndex(facts)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.seeded {
-		c.seeded = true
-		c.seedAnsweredLocked(facts, lastOutput)
-		c.seedRoundsLocked(facts)
+	if startsRange(evt) {
+		return p.consumedInputs[evt.Key]
 	}
-	from := 0
-	if c.cursor != "" && len(c.named) == 0 {
-		for at, evt := range facts {
-			if evt.Key == c.cursor {
-				from = at + 1
-				break
+	return true
+}
+
+func (c *Consumer) syncChain() []event.Event {
+	for {
+		c.mu.Lock()
+		offset, anchor := len(c.chain), c.anchor
+		c.mu.Unlock()
+
+		delta, reset := c.loop.sessionFactsSince(c.addr, offset, anchor)
+
+		c.mu.Lock()
+		if !reset && (len(c.chain) != offset || c.anchor != anchor) {
+			c.mu.Unlock()
+			continue
+		}
+		c.foldDeltaLocked(delta, reset)
+		out := slices.Clone(c.chain)
+		c.mu.Unlock()
+		return out
+	}
+}
+
+func (c *Consumer) foldDeltaLocked(delta []event.Event, reset bool) {
+	if reset {
+		c.chain = nil
+		c.anchor = ""
+		c.scanPos = 0
+		c.priorDriving = nil
+		c.consumedInputs = map[event.EventID]bool{}
+		c.closedKeys = map[event.EventID]bool{}
+		c.lastOutputPos = -1
+	}
+	if len(delta) == 0 {
+		return
+	}
+	prefix := string(c.addr.SessionID) + "#c"
+	for _, evt := range delta {
+		idx := len(c.chain)
+		c.chain = append(c.chain, evt)
+		if count, held := mintedRoundOf(prefix, evt.InvocationID); held && count > c.segCount {
+			c.segCount = count
+		}
+		if evt.Key != "" && startsRange(evt) {
+			c.priorDriving = append(c.priorDriving, evt.Key)
+		}
+		if evt.Type == event.TypeAgentOutput {
+			for k := c.lastOutputPos + 1; k <= idx; k++ {
+				if key := c.chain[k].Key; key != "" {
+					c.closedKeys[key] = true
+				}
+			}
+			c.lastOutputPos = idx
+			if inputs, held := outputInputsOf(evt); held {
+				for _, id := range inputs {
+					c.consumedInputs[id] = true
+					c.read[id] = true
+				}
+			} else {
+				for _, id := range c.priorDriving {
+					c.consumedInputs[id] = true
+					c.read[id] = true
+				}
 			}
 		}
 	}
-	pull := pulledEvents{chain: facts}
-	for at := from; at < len(facts); at++ {
-		evt := facts[at]
-		named := c.named[evt.Key]
-		if evt.Key == "" {
+	c.anchor = c.chain[len(c.chain)-1].Key
+}
+
+func (c *Consumer) pullDriving() pulledEvents {
+	for {
+		c.mu.Lock()
+		offset, anchor := len(c.chain), c.anchor
+		c.mu.Unlock()
+
+		delta, reset := c.loop.sessionFactsSince(c.addr, offset, anchor)
+
+		c.mu.Lock()
+		if !reset && (len(c.chain) != offset || c.anchor != anchor) {
+			c.mu.Unlock()
 			continue
 		}
-		if !startsRange(evt) && !(named && relatedToAddress(evt, c.addr)) {
-			continue
+		c.foldDeltaLocked(delta, reset)
+		if len(c.chain) == 0 {
+			c.mu.Unlock()
+			return pulledEvents{}
 		}
-		if c.read[evt.Key] && !named {
-			continue
+		from := c.scanPos
+		if len(c.named) > 0 {
+			from = 0
 		}
-		delete(c.named, evt.Key)
-		c.read[evt.Key] = true
-		c.taken[evt.Key] = true
-		pull.driving = append(pull.driving, evt)
-		if at > lastOutput {
-			pull.material = append(pull.material, evt)
+		pull := pulledEvents{
+			chain:          slices.Clone(c.chain),
+			closedKeys:     maps.Clone(c.closedKeys),
+			consumedInputs: maps.Clone(c.consumedInputs),
 		}
+		for at := from; at < len(c.chain); at++ {
+			evt := c.chain[at]
+			if evt.Key == "" {
+				continue
+			}
+			named := c.named[evt.Key]
+			if !startsRange(evt) && !(named && relatedToAddress(evt, c.addr)) {
+				continue
+			}
+			if c.read[evt.Key] && !named {
+				continue
+			}
+			delete(c.named, evt.Key)
+			c.read[evt.Key] = true
+			c.taken[evt.Key] = true
+			pull.driving = append(pull.driving, evt)
+			inClosed := c.closedKeys[evt.Key] && (!startsRange(evt) || c.consumedInputs[evt.Key])
+			if !inClosed {
+				pull.material = append(pull.material, evt)
+			}
+		}
+		c.scanPos = len(c.chain)
+		c.mu.Unlock()
+		return pull
 	}
-	c.cursor = facts[len(facts)-1].Key
-	return pull
 }
 
 // relatedToAddress reports whether one committed fact belongs to the address it
@@ -624,42 +699,6 @@ func lastAnswerIndex(facts []event.Event) int {
 		}
 	}
 	return last
-}
-
-// seedAnsweredLocked marks the driving facts one boot finds inside a closed
-// segment as read. The chain a fresh process opens on presents every closed
-// segment as the history prefix of its next request, so the input behind that
-// boundary was carried by the segment that closed there: reading it as fresh
-// input again would drive a second answer over a question the history already
-// holds, once per boot. Only the driving facts past the last agent_output —
-// the material of a segment the process died beside — drive the first pull.
-//
-// - A chain beside no agent_output is one segment in flight from its head, so nothing is marked and every driving fact it holds drives.
-// - The boundary is read from the chain the pull holds, never from the process clock: a fact the restart cannot yet see stays unanswered rather than being seeded away.
-func (c *Consumer) seedAnsweredLocked(facts []event.Event, lastOutput int) {
-	if lastOutput < 0 {
-		return
-	}
-	for at := 0; at < lastOutput; at++ {
-		evt := facts[at]
-		if evt.Key == "" || !startsRange(evt) {
-			continue
-		}
-		c.read[evt.Key] = true
-	}
-}
-
-// seedRoundsLocked starts the segment counter of this consumer past every range
-// the chain already committed facts under, so the identity it mints next is one
-// the chain never carried.
-func (c *Consumer) seedRoundsLocked(facts []event.Event) {
-	prefix := string(c.addr.SessionID) + "#c"
-	for _, evt := range facts {
-		count, held := mintedRoundOf(prefix, evt.InvocationID)
-		if held && count > c.segCount {
-			c.segCount = count
-		}
-	}
 }
 
 // mintedRoundOf reports the round number one invocation identity names in the
@@ -841,14 +880,13 @@ func (c *Consumer) driveSegment(ctx context.Context, seg *segment) (bool, []even
 	staged := c.loop.stageReflowEvents(ctx, seg.inv, seg.reflowSeen)
 	pull := c.pullDriving()
 	c.applyPull(ctx, seg, pull)
-	lastOutput := lastAnswerIndex(pull.chain)
 	pulledKeys := eventKeySet(pull.driving)
 	for _, item := range staged {
 		if !seg.attachReflow(item.taskID) {
 			continue
 		}
 		c.markRead(item.key)
-		if !pulledKeys[item.key] && !factPresentAtOrBefore(pull.chain, item.key, lastOutput) {
+		if !pulledKeys[item.key] && !pull.inClosedHistory(item.event) {
 			seg.transcript = append(seg.transcript, item.event.Message)
 			if item.key != "" {
 				seg.consumed = append(seg.consumed, item.key)
@@ -935,7 +973,7 @@ func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Deci
 		}
 	}
 	var outputErr error
-	if cause == nil {
+	if cause == nil && (len(seg.reflowTasks) == 0 || outcome.Kind == model.KindCompleted) {
 		if err := c.loop.commitOutput(ctx, seg.inv, decision, outcome, seg.consumed); err != nil {
 			outputErr = err
 			cause = fmt.Errorf("tagent: the output fact of the segment did not commit: %w", err)
@@ -1000,8 +1038,11 @@ func (c *Consumer) abandonSegment() {
 // settleSegment hands a committed answer to deliver, indexes the answer by its
 // consumed input keys, clears flying, wakes waiters, and retires the intake.
 func (c *Consumer) settleSegment(ctx context.Context, seg *segment, answer SegmentAnswer, committed bool) {
-	if committed && c.deliver != nil {
-		c.deliver(ctx, c.addr, answer)
+	if committed {
+		c.syncChain()
+		if c.deliver != nil {
+			c.deliver(ctx, c.addr, answer)
+		}
 	}
 	c.mu.Lock()
 	c.flying = nil
@@ -1049,7 +1090,7 @@ func (c *Consumer) indexAnswerLocked(answer SegmentAnswer) {
 // rebuildable acceleration, while an answer no fact records is the only copy of its
 // result and neither bound may drop it.
 func (c *Consumer) evictableAnswerLocked(closed *closedAnswer) bool {
-	_, _, rebuildable := c.outputFactOf(closed.answer.Consumed)
+	_, _, rebuildable := outputFactInChain(c.chain, closed.answer.Consumed)
 	return rebuildable
 }
 
@@ -1100,6 +1141,18 @@ type SegmentAnswer struct {
 // cancellation instead of blocking on a driver that already returned.
 var ErrSegmentCancelled = errors.New("agent: the consumption loop ended before it answered the segment")
 
+// hasExpiredCachedAnswer reports whether any named input key holds an expired cached segment answer.
+func (c *Consumer) hasExpiredCachedAnswer(keys []event.EventID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, key := range keys {
+		if closed, held := c.answers[key]; held && time.Since(closed.at) > answerTTL {
+			return true
+		}
+	}
+	return false
+}
+
 // WaitAnswer waits for the segment that consumed any of the named input keys
 // and answers its aggregated turn. An input the flying segment already took
 // answers when that segment closes; an input no segment took yet answers when
@@ -1114,6 +1167,9 @@ func (c *Consumer) WaitAnswer(ctx context.Context, keys []event.EventID) (Segmen
 		return SegmentAnswer{}, ErrSegmentCancelled
 	}
 	for {
+		if c.hasExpiredCachedAnswer(keys) {
+			c.syncChain()
+		}
 		c.mu.Lock()
 		cached, held := c.cachedAnswerLocked(keys)
 		notify := c.notify
@@ -1145,6 +1201,9 @@ func (c *Consumer) WaitAnswer(ctx context.Context, keys []event.EventID) (Segmen
 // output fact that closed its segment, so the cache only accelerates a wait the chain
 // can satisfy and the only copy of an answer no fact records never leaves it.
 func (c *Consumer) answerFor(keys []event.EventID) (SegmentAnswer, bool) {
+	if c.hasExpiredCachedAnswer(keys) {
+		c.syncChain()
+	}
 	c.mu.Lock()
 	cached, held := c.cachedAnswerLocked(keys)
 	c.mu.Unlock()
@@ -1239,6 +1298,10 @@ func turnOfOutput(evt event.Event) Turn {
 // and an output beside no invocation names no turn, so neither is an answer a key
 // can rebuild.
 func (c *Consumer) outputFactOf(keys []event.EventID) (event.Event, []event.EventID, bool) {
+	return outputFactInChain(c.syncChain(), keys)
+}
+
+func outputFactInChain(facts []event.Event, keys []event.EventID) (event.Event, []event.EventID, bool) {
 	wanted := make(map[event.EventID]bool, len(keys))
 	for _, key := range keys {
 		if key != "" {
@@ -1250,7 +1313,7 @@ func (c *Consumer) outputFactOf(keys []event.EventID) (event.Event, []event.Even
 	}
 	var matched event.Event
 	var consumed []event.EventID
-	for _, evt := range c.loop.sessionFacts(c.addr) {
+	for _, evt := range facts {
 		if evt.Type != event.TypeAgentOutput || evt.InvocationID == "" {
 			continue
 		}
@@ -1387,26 +1450,14 @@ func (cs *Consumers) Ensure(addr event.Address) *Consumer {
 	return cs.loop.instanceFor(addr, cs, false, nil)
 }
 
-// lastOutputOf reports the identity of the last agent_output fact one chain
-// carries, or none beside a chain that closed no segment yet.
-func lastOutputOf(facts []event.Event) event.EventID {
-	for at := len(facts) - 1; at >= 0; at-- {
-		if facts[at].Type == event.TypeAgentOutput {
-			return facts[at].Key
-		}
-	}
-	return ""
-}
-
 // mountLocked assembles and starts the instance one address of one loop runs on, and
 // answers none beside a set that stopped. The caller holds the registry lock of the
-// loop, so the instance it answers is the one the loop records for that address; the
-// cursor is the chain position the caller read outside that lock. A quiet mount marks
-// a fresh instance for a delegated batch, whose first read waits for the wake that
-// follows the whole batch (see Consumer.run).
+// loop, so the instance it answers is the one the loop records for that address. A
+// quiet mount marks a fresh instance for a delegated batch, whose first read waits
+// for the wake that follows the whole batch (see Consumer.run).
 //
 // - The boot pass is queued before the instance is visible, so a close in that window reads a writer that owes a read.
-func (cs *Consumers) mountLocked(l *Loop, addr event.Address, cursor event.EventID, quiet bool, bound *state.AgentBinding) *Consumer {
+func (cs *Consumers) mountLocked(l *Loop, addr event.Address, quiet bool, bound *state.AgentBinding) *Consumer {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	if cs.stopped {
@@ -1420,7 +1471,6 @@ func (cs *Consumers) mountLocked(l *Loop, addr event.Address, cursor event.Event
 	consumer.quiet = quiet
 	consumer.bound = bound
 	consumer.turnContext = cs.turnContext
-	consumer.cursor = cursor
 	consumer.queuePass()
 	ctx, cancel := context.WithCancel(cs.base)
 	consumer.cancel = cancel

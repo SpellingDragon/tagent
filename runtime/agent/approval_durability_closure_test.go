@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -92,8 +93,7 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 
 	cp := mustNewCheckpointConsumer(t, tier.Store)
 	now := time.Now().UTC().Truncate(time.Second)
-	clock := func() time.Time { return now }
-	mgr := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(clock))
+	mgr := approval.NewApprovalManager(time.Hour)
 	if err := cp.Register(mgr); err != nil {
 		t.Fatalf("Register approval manager: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	restarted := approval.NewApprovalManager(time.Hour, approval.WithApprovalClock(clock))
+	restarted := approval.NewApprovalManager(time.Hour)
 	if err := restarted.Restore(ctx, addr, snap); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
@@ -129,16 +129,17 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 		t.Fatalf("ResolveHold after restore = (%+v, %v), want pending distinct from consumed %s", afterRestore, err, firstHold.ID)
 	}
 
+	shortMgr := approval.NewApprovalManager(20 * time.Millisecond)
 	denyArgs := []byte(`{"target":"deny-ttl"}`)
-	deniedTicket, err := mgr.ResolveHold(ctx, addr, "danger_op", denyArgs, "high", "rule.deny", "deny review", "")
+	deniedTicket, err := shortMgr.ResolveHold(ctx, addr, "danger_op", denyArgs, "high", "rule.deny", "deny review", "")
 	if err != nil || deniedTicket == nil || deniedTicket.Status != approval.ApprovalPending {
 		t.Fatalf("deny ticket ResolveHold = (%+v, %v), want pending", deniedTicket, err)
 	}
-	if _, err := mgr.Decide(deniedTicket.ID, approval.ApprovalDenied, "bob"); err != nil {
+	if _, err := shortMgr.Decide(deniedTicket.ID, approval.ApprovalDenied, "bob"); err != nil {
 		t.Fatalf("Decide deny: %v", err)
 	}
-	now = now.Add(2 * time.Hour)
-	renewedAfterDeny, err := mgr.ResolveHold(ctx, addr, "danger_op", denyArgs, "high", "rule.deny", "deny review", "")
+	time.Sleep(35 * time.Millisecond)
+	renewedAfterDeny, err := shortMgr.ResolveHold(ctx, addr, "danger_op", denyArgs, "high", "rule.deny", "deny review", "")
 	if err != nil || renewedAfterDeny == nil || renewedAfterDeny.Status != approval.ApprovalPending || renewedAfterDeny.ID == deniedTicket.ID {
 		t.Fatalf("ResolveHold after denied TTL expiry = (%+v, %v), want fresh pending different from %s", renewedAfterDeny, err, deniedTicket.ID)
 	}
@@ -361,12 +362,8 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 		t.Fatalf("governance Build: %v", err)
 	}
 	govConsumer := govBundle.Consumers[0].(*governance.Consumer)
-	govCP := mustNewCheckpointConsumer(t, tier.Store)
-	if err := govCP.Register(mgr); err != nil {
-		t.Fatalf("govCP Register mgr: %v", err)
-	}
-	if err := govCP.Register(govConsumer); err != nil {
-		t.Fatalf("govCP Register govConsumer: %v", err)
+	if err := cp.Register(govConsumer); err != nil {
+		t.Fatalf("cp Register govConsumer: %v", err)
 	}
 	var blockDownstream atomic.Bool
 	blockDownstream.Store(true)
@@ -416,7 +413,7 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 			}
 		},
 	}
-	govChain := newC6StoreChain(govCP, tier.Store)
+	govChain := newC6StoreChain(cp, tier.Store)
 	govBindings, err := state.NewBindings(map[event.AgentID]state.AgentBinding{
 		"gov-agent": {Model: govModel, Flow: govFlow, Tools: []trpctool.Tool{govHoldTool, govHighTool}},
 	})
@@ -441,8 +438,28 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	}); err != nil {
 		t.Fatalf("gov blocked-high drive = %v", err)
 	}
-	if usage, err := govConsumer.BudgetUsage(ctx, govAddr, governance.RiskHigh); err != nil || usage != 0 {
-		t.Fatalf("budget usage after downstream deny = (%d, %v), want 0", usage, err)
+	readHighBudgetFromSnapshot := func() int64 {
+		t.Helper()
+		rawSnap, snapErr := govConsumer.Snapshot(ctx, govAddr)
+		if snapErr != nil {
+			t.Fatalf("govConsumer.Snapshot: %v", snapErr)
+		}
+		var wire struct {
+			Budget struct {
+				Buckets map[string][]int64 `json:"buckets"`
+			} `json:"budget"`
+		}
+		if err := json.Unmarshal(rawSnap, &wire); err != nil {
+			t.Fatalf("decode govConsumer snapshot: %v", err)
+		}
+		var sum int64
+		for _, v := range wire.Budget.Buckets["high"] {
+			sum += v
+		}
+		return sum
+	}
+	if usage := readHighBudgetFromSnapshot(); usage != 0 {
+		t.Fatalf("budget usage after downstream deny = %d, want 0", usage)
 	}
 	blockDownstream.Store(false)
 	if _, err := govLoop.drive(ctx, Invocation{
@@ -457,8 +474,8 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	}); err != nil {
 		t.Fatalf("gov-hold first drive = %v", err)
 	}
-	if usage, err := govConsumer.BudgetUsage(ctx, govAddr, governance.RiskHigh); err != nil || usage != 0 {
-		t.Fatalf("budget usage while held = (%d, %v), want 0", usage, err)
+	if usage := readHighBudgetFromSnapshot(); usage != 0 {
+		t.Fatalf("budget usage while held = %d, want 0", usage)
 	}
 	govTicket := mgr.LookupIn(govAddr, "gov_hold_op", approval.ArgsDigest([]byte(`{"n":2}`)))
 	if govTicket == nil || govTicket.Status != approval.ApprovalPending {
@@ -482,8 +499,13 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	if govHoldTool.calls.Load() != 1 {
 		t.Fatalf("gov_hold_op calls = %d, want 1", govHoldTool.calls.Load())
 	}
-	if usage, err := govConsumer.BudgetUsage(ctx, govAddr, governance.RiskHigh); err != nil || usage != 1 {
-		t.Fatalf("budget usage after approved hold execution = (%d, %v), want 1", usage, err)
+	if usage := readHighBudgetFromSnapshot(); usage != 1 {
+		t.Fatalf("budget usage after approved hold execution = %d, want 1", usage)
+	}
+	for _, msg := range govLoop.replayClosedHistory(govAddr) {
+		if strings.HasPrefix(msg.Content, "governance audit:") {
+			t.Fatalf("replayClosedHistory leaked sideband governance.audit record: %+v", msg)
+		}
 	}
 	if _, err := govLoop.drive(ctx, Invocation{
 		InvocationID: "inv-gov-4",
@@ -671,10 +693,8 @@ func waitPendingBatch(t *testing.T, mgr *approval.ApprovalManager, addr event.Ad
 func TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPlanNotFound(t *testing.T) {
 	ctx := context.Background()
 	store := ledger.NewMemoryFactStore()
-	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
-	mgr := approval.NewApprovalManager(time.Minute,
+	mgr := approval.NewApprovalManager(20*time.Millisecond,
 		approval.WithApprovalStore(store),
-		approval.WithApprovalClock(func() time.Time { return now }),
 	)
 	addr := event.Address{AgentID: "neg-agent", SessionID: "neg-sess"}
 	args := []byte(`{"op":"rm"}`)
@@ -704,17 +724,18 @@ func TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPla
 	if _, err := mgr.Decide(expReq.ID, approval.ApprovalApproved, "alice"); err != nil {
 		t.Fatalf("Decide approve expReq: %v", err)
 	}
-	now = now.Add(2 * time.Minute)
+	time.Sleep(35 * time.Millisecond)
 	if expiredReplay, err := mgr.ResolveHold(ctx, addr, "exec", expArgs, "high", "rule.exec", "deploy", expReq.ID); err != nil || expiredReplay == nil || expiredReplay.Status == approval.ApprovalApproved || expiredReplay.ID == expReq.ID {
 		t.Fatalf("replay of expired approval = (%+v, %v), want fresh non-approved ticket", expiredReplay, err)
 	}
 
 	binDir := t.TempDir()
-	dyldScript := filepath.Join(binDir, "fake-openspec-dyld.sh")
+	dyldScript := filepath.Join(binDir, "openspec")
 	if err := os.WriteFile(dyldScript, []byte("#!/bin/sh\necho \"dyld[68085]: Library not loaded: /opt/homebrew/opt/llhttp/lib/libllhttp.9.4.dylib (no such file)\" >&2\nexit 134\n"), 0o755); err != nil {
 		t.Fatalf("write dyld script: %v", err)
 	}
-	dyldRes, err := spec.NewOpenSpecBackend(spec.WithOpenSpecBin(dyldScript), spec.WithWorkDir(binDir)).Run(ctx, spec.Request{Op: spec.OpList})
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dyldRes, err := spec.NewOpenSpecBackend(spec.WithWorkDir(binDir)).Run(ctx, spec.Request{Op: spec.OpList})
 	if err != nil {
 		t.Fatalf("dyld backend Run err = %v, want Result with empty hint", err)
 	}
@@ -722,11 +743,11 @@ func TestConsumedOrExpiredApprovalRefusesReplayAndDyldCrashIsNotMisreportedAsPla
 		t.Fatalf("dyld crash result = %+v, want OK=false and empty hint", dyldRes)
 	}
 
-	missingScript := filepath.Join(binDir, "fake-openspec-missing.sh")
+	missingScript := filepath.Join(binDir, "openspec")
 	if err := os.WriteFile(missingScript, []byte("#!/bin/sh\necho \"Error: Change 'ghost-plan' not found\" >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatalf("write missing script: %v", err)
 	}
-	missingRes, err := spec.NewOpenSpecBackend(spec.WithOpenSpecBin(missingScript), spec.WithWorkDir(binDir)).Run(ctx, spec.Request{Op: spec.OpStatus, Name: "ghost-plan"})
+	missingRes, err := spec.NewOpenSpecBackend(spec.WithWorkDir(binDir)).Run(ctx, spec.Request{Op: spec.OpStatus, Name: "ghost-plan"})
 	if err != nil {
 		t.Fatalf("missing backend Run err = %v, want Result", err)
 	}

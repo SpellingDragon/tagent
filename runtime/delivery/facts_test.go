@@ -2,6 +2,7 @@ package delivery_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -35,8 +36,7 @@ func TestDeliveryStateHelpersAndSnapshotRoundTrip(t *testing.T) {
 
 	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-unit"}
-	fixed := time.UnixMilli(1700000000000).UTC()
-	consumer := delivery.NewConsumer(store, newSendSpy(0), delivery.WithClock(func() time.Time { return fixed }), delivery.WithBackoff(10*time.Millisecond))
+	consumer := delivery.NewConsumer(store, newSendSpy(0), delivery.WithBackoff(10*time.Millisecond))
 	empty, err := consumer.Snapshot(ctx, addr)
 	if err != nil || strings.TrimSpace(string(empty)) != `{"obligations":[]}` {
 		t.Fatalf("empty Snapshot = (%q, %v), want explicit empty obligations", empty, err)
@@ -57,11 +57,8 @@ func TestDeliveryStateHelpersAndSnapshotRoundTrip(t *testing.T) {
 	if err := consumer.Restore(ctx, addr, payload); err != nil {
 		t.Fatalf("Restore(payload again): %v", err)
 	}
-	if got := consumer.Obligations(); len(got) != 1 || got[0].ID != "obl-unit" {
-		t.Fatalf("Obligations after Restore = %+v, want obl-unit", got)
-	}
-	if got := consumer.PendingRetries(); len(got) != 1 || got[0].ID != "obl-unit" {
-		t.Fatalf("PendingRetries after Restore = %+v, want obl-unit", got)
+	if got := consumer.Obligations(); len(got) != 1 || got[0].ID != "obl-unit" || got[0].State != delivery.HeldStateOf(delivery.ReasonRetrying) {
+		t.Fatalf("Obligations after Restore = %+v, want retrying obl-unit", got)
 	}
 	if err := consumer.Restore(ctx, addr, []byte(`{"obligations":[]}`)); err != nil {
 		t.Fatalf("Restore(empty): %v", err)
@@ -69,24 +66,21 @@ func TestDeliveryStateHelpersAndSnapshotRoundTrip(t *testing.T) {
 	if got := consumer.Obligations(); len(got) != 0 {
 		t.Fatalf("Obligations after empty Restore = %+v, want none", got)
 	}
-	if got := consumer.PendingRetries(); len(got) != 0 {
-		t.Fatalf("PendingRetries after empty Restore = %+v, want none", got)
-	}
 
 	d := plugin.DeliveryPayload{Target: addr, Content: "settled body"}
-	if err := consumer.Settle(ctx, "obl-settled", d); err != nil {
-		t.Fatalf("Settle: %v", err)
+	if outcome, cause := consumer.Deliver(ctx, "obl-settled", d); outcome != delivery.OutcomeSent {
+		t.Fatalf("Deliver(obl-settled) = (%d, %q), want sent", outcome, cause)
 	}
 	records, err := store.Scan(ctx, durable.ScanQuery{Scope: durable.Session(addr), Types: []string{delivery.SettlementType}})
 	if err != nil || len(records) != 1 {
 		t.Fatalf("scan settlements = (%d, %v), want 1", len(records), err)
 	}
-	parsed, err := delivery.ParseSettlementRecord(records[0])
-	if err != nil || parsed.Obligation != "obl-settled" || parsed.State != delivery.StateSent {
-		t.Fatalf("ParseSettlementRecord = (%+v, %v)", parsed, err)
+	var parsed delivery.SettlementRecord
+	if err := json.Unmarshal(records[0].Body, &parsed); err != nil || parsed.Obligation != "obl-settled" || parsed.State != delivery.StateSent {
+		t.Fatalf("decode settlement record = (%+v, %v)", parsed, err)
 	}
-	if st, ok := consumer.StateOf("obl-settled"); !ok || st != delivery.StateSent {
-		t.Fatalf("StateOf(obl-settled) = (%q, %v), want sent", st, ok)
+	if got := consumer.Obligations(); len(got) != 0 {
+		t.Fatalf("Obligations after sent settlement = %+v, want empty", got)
 	}
 }
 
@@ -155,8 +149,8 @@ func TestDeliveryModuleCommitsViaPublicEnvCommitter(t *testing.T) {
 	if states := committer.terminalStates("obl-env"); len(states) != 1 || states[0] != delivery.StateSent {
 		t.Fatalf("committed terminal states = %v, want [sent]", states)
 	}
-	if st, ok := dc.StateOf("obl-env"); !ok || st != delivery.StateSent {
-		t.Fatalf("StateOf(obl-env) = (%q, %v), want sent", st, ok)
+	if got := dc.Obligations(); len(got) != 0 {
+		t.Fatalf("Obligations(obl-env) = %+v, want empty", got)
 	}
 }
 
@@ -182,13 +176,26 @@ func TestDeliveryConcurrentDeliverAndRefuseSingleTerminal(t *testing.T) {
 	defer cancel()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-race"}
 
+	holdFlow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "hold-once",
+		DeliveryHooks: []plugin.DeliveryHook{
+			func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+				return in, plugin.Hold("needs approval", "rule.hold", "ref-1"), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow(hold-once): %v", err)
+	}
+
 	t.Run("refuse waits for inflight approve send and keeps single terminal", func(t *testing.T) {
 		committer := &spyScopedCommitter{}
 		sender := &gatedSender{started: make(chan struct{}), release: make(chan struct{})}
 		dc := delivery.NewConsumer(nil, sender, delivery.WithFactCommitter(committer), delivery.WithBackoff(time.Millisecond))
+		dc.SubscribeFlow(addr.AgentID, holdFlow)
 		payload := plugin.DeliveryPayload{ObligationID: "obl-inflight", Target: addr, Content: "hello"}
-		if err := dc.Hold(ctx, "obl-inflight", payload, delivery.ReasonApproval); err != nil {
-			t.Fatalf("Hold: %v", err)
+		if outcome, cause := dc.Deliver(ctx, "obl-inflight", payload); outcome != delivery.OutcomeHeld {
+			t.Fatalf("Deliver hold = (%d, %q), want held", outcome, cause)
 		}
 		approveErr := make(chan error, 1)
 		go func() {
@@ -210,8 +217,8 @@ func TestDeliveryConcurrentDeliverAndRefuseSingleTerminal(t *testing.T) {
 		if len(states) != 1 || states[0] != delivery.StateSent {
 			t.Fatalf("terminal facts = %v, want single [sent]", states)
 		}
-		if st, ok := dc.StateOf("obl-inflight"); !ok || st != delivery.StateSent {
-			t.Fatalf("StateOf = (%q, %v), want sent", st, ok)
+		if got := dc.Obligations(); len(got) != 0 {
+			t.Fatalf("Obligations = %+v, want empty", got)
 		}
 	})
 
@@ -219,10 +226,10 @@ func TestDeliveryConcurrentDeliverAndRefuseSingleTerminal(t *testing.T) {
 		for i := range 50 {
 			id := "obl-stress-" + string(rune('a'+(i%26))) + "-" + time.Now().Format("150405.000000000")
 			committer := &spyScopedCommitter{}
-			dc := delivery.NewConsumer(nil, newSendSpy(0), delivery.WithFactCommitter(committer), delivery.WithBackoff(time.Millisecond))
+			dc := delivery.NewConsumer(nil, newSendSpy(1), delivery.WithFactCommitter(committer), delivery.WithBackoff(time.Millisecond))
 			payload := plugin.DeliveryPayload{ObligationID: id, Target: addr, Content: "body"}
-			if err := dc.Hold(ctx, id, payload, delivery.ReasonRetrying); err != nil {
-				t.Fatalf("Hold(%s): %v", id, err)
+			if outcome, _ := dc.Deliver(ctx, id, payload); outcome != delivery.OutcomeRefused {
+				t.Fatalf("initial retry-hold Deliver(%s) = %d, want retry park", id, outcome)
 			}
 			var wg sync.WaitGroup
 			wg.Add(2)

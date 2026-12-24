@@ -309,11 +309,10 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	builderPrompt := []config.FileRef{{Path: "prompts/worker.md", Kind: config.FileKindPrompt}}
-	fileSource := state.NewFileSource(t.TempDir(), nil)
+	promptRoot := t.TempDir()
 	promptBuilder := subagent.Builder{
 		Model:        builder.Model,
-		PromptSource: state.PromptSource{Files: builderPrompt},
-		FileSource:   fileSource,
+		PromptSource: state.PromptSource{Root: promptRoot, Files: builderPrompt},
 	}
 	boundDeclared, err := promptBuilder.Bind(ctx, &subagent.Assembly{
 		Definition:   subagent.Definition{Name: "worker", Model: "model-worker"},
@@ -325,8 +324,8 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	if len(boundDeclared.PromptSource.Files) != 1 || boundDeclared.PromptSource.Files[0].Path != "prompts/declared.md" {
 		t.Errorf("bound declared prompt source = %+v, want the declared prompt file", boundDeclared.PromptSource)
 	}
-	if boundDeclared.FileSource != fileSource {
-		t.Errorf("bound file source = %p, want %p", boundDeclared.FileSource, fileSource)
+	if boundDeclared.PromptSource.Root != promptRoot {
+		t.Errorf("bound prompt root = %q, want %q", boundDeclared.PromptSource.Root, promptRoot)
 	}
 	boundFallback, err := promptBuilder.Bind(ctx, &subagent.Assembly{
 		Definition: subagent.Definition{Name: "worker", Model: "model-worker"},
