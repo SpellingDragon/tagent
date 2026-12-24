@@ -10,6 +10,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
+	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/search"
 )
 
@@ -440,4 +441,125 @@ func TestRecallSkipsNonMemoryFactsAndOmitsPartitionField(t *testing.T) {
 		t.Fatalf("decode recall_get(a-dialogue) map: %v", err)
 	}
 	assertNoPartitionKey(t, "recall_get found", dialogueObj)
+}
+
+// TestRecallSkipsCustomNonEventBodyAndRejectsMismatchedKeyOrUnknownFields verifies:
+// - custom plugin facts outside EventBody are skipped cleanly
+// - decoded bodies with mismatched key or owner still fail closed
+// - recall_query and recall_recent reject unknown JSON fields and trailing tokens
+func TestRecallSkipsCustomNonEventBodyAndRejectsMismatchedKeyOrUnknownFields(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	alpha := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	beta := event.Address{AgentID: "agent-b", SessionID: "session-b"}
+	alphaScope := durable.Session(alpha)
+	facts := newRecallTestFacts()
+	facts.add(t, alpha, "a-ok", event.TypeExternalInput, at, "ok summary", "needle body")
+
+	customBody := []byte(`"raw-non-object-custom-schema-payload"`)
+	facts.addRaw(alphaScope, durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:        "custom-metric-1",
+			Scope:     alphaScope,
+			Timestamp: at.Add(time.Second),
+			Type:      "custom.plugin.metric",
+			Summary:   "metric",
+			BodyLen:   int64(len(customBody)),
+		},
+		Body: customBody,
+	})
+
+	index := &stubMemoryIndex{
+		hits: []search.IndexHit{
+			{Scope: alphaScope, EventID: "custom-metric-1", Score: 1.0},
+			{Scope: alphaScope, EventID: "a-ok", Score: 0.9},
+		},
+	}
+	tools := New(Reads{Index: index, Facts: facts}, []string{"agent-a"})
+
+	recentRaw, err := findTool(t, tools, RecentToolName).Call(ctx, []byte(`{"limit":10}`))
+	if err != nil {
+		t.Fatalf("recall_recent with custom plugin fact failed: %v", err)
+	}
+	var recent recentAnswer
+	if err := json.Unmarshal([]byte(recentRaw.(string)), &recent); err != nil {
+		t.Fatalf("decode recent: %v", err)
+	}
+	if recent.Count != 1 || recent.Items[0].Key != "a-ok" {
+		t.Fatalf("recall_recent = %+v, want only a-ok", recent)
+	}
+
+	queryRaw, err := findTool(t, tools, QueryToolName).Call(ctx, []byte(`{"text":"needle"}`))
+	if err != nil {
+		t.Fatalf("recall_query with custom plugin fact failed: %v", err)
+	}
+	var queried queryAnswer
+	if err := json.Unmarshal([]byte(queryRaw.(string)), &queried); err != nil {
+		t.Fatalf("decode query: %v", err)
+	}
+	if queried.Count != 1 || queried.Items[0].Key != "a-ok" || queried.Dropped != 1 {
+		t.Fatalf("recall_query = %+v, want a-ok with dropped=1", queried)
+	}
+
+	getRaw, err := findTool(t, tools, GetToolName).Call(ctx, []byte(`{"key":"custom-metric-1"}`))
+	if err != nil {
+		t.Fatalf("recall_get on custom plugin fact failed: %v", err)
+	}
+	var got getAnswer
+	if err := json.Unmarshal([]byte(getRaw.(string)), &got); err != nil {
+		t.Fatalf("decode get: %v", err)
+	}
+	if got.Found || got.Reason != reasonMissing {
+		t.Fatalf("recall_get(custom-metric-1) = %+v, want missing", got)
+	}
+
+	forgedKeyBody, err := memory.BodyFromEvent(event.Event{
+		Key:       "other-id",
+		Type:      "custom.plugin.note",
+		Timestamp: at,
+		Owner:     alpha,
+		Source:    alpha,
+		Target:    alpha,
+	}, "text")
+	if err != nil {
+		t.Fatalf("BodyFromEvent(forged key): %v", err)
+	}
+	rawForgedKey, _ := forgedKeyBody.Encode()
+	if _, _, err := decodeAuthorizedRecord(alphaScope, durable.FactRecord{
+		Header: durable.FactHeader{ID: "stored-id", Scope: alphaScope, Type: "custom.plugin.note"},
+		Body:   rawForgedKey,
+	}); !errors.Is(err, memory.ErrBodyKeyMismatch) {
+		t.Fatalf("mismatched key error = %v, want ErrBodyKeyMismatch", err)
+	}
+	forgedOwnerBody, err := memory.BodyFromEvent(event.Event{
+		Key:       "stored-owner-id",
+		Type:      "custom.plugin.note",
+		Timestamp: at,
+		Owner:     beta,
+		Source:    beta,
+		Target:    beta,
+	}, "text")
+	if err != nil {
+		t.Fatalf("BodyFromEvent(forged owner): %v", err)
+	}
+	rawForgedOwner, _ := forgedOwnerBody.Encode()
+	if _, _, err := decodeAuthorizedRecord(alphaScope, durable.FactRecord{
+		Header: durable.FactHeader{ID: "stored-owner-id", Scope: alphaScope, Type: "custom.plugin.note"},
+		Body:   rawForgedOwner,
+	}); !errors.Is(err, memory.ErrBodyKeyMismatch) {
+		t.Fatalf("mismatched owner error = %v, want ErrBodyKeyMismatch", err)
+	}
+
+	if _, err := findTool(t, tools, QueryToolName).Call(ctx, []byte(`{"text":"needle","unknown_flag":true}`)); err == nil {
+		t.Fatal("recall_query accepted unknown JSON field")
+	}
+	if _, err := findTool(t, tools, QueryToolName).Call(ctx, []byte(`{"text":"needle"}{"extra":1}`)); err == nil {
+		t.Fatal("recall_query accepted trailing JSON token")
+	}
+	if _, err := findTool(t, tools, RecentToolName).Call(ctx, []byte(`{"limit":1,"bogus":123}`)); err == nil {
+		t.Fatal("recall_recent accepted unknown JSON field")
+	}
+	if _, err := findTool(t, tools, RecentToolName).Call(ctx, []byte(`{"limit":1}{"extra":1}`)); err == nil {
+		t.Fatal("recall_recent accepted trailing JSON token")
+	}
 }

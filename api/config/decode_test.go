@@ -336,7 +336,7 @@ func TestStrictDecodeReadsTheWatchdogBudget(t *testing.T) {
 	}
 }
 
-// TestStrictDecodeReadsTheSectionDeclarations pins the accepted side of the four domain sections.
+// TestStrictDecodeReadsTheSectionDeclarations pins the accepted side of the three domain sections.
 // - every declared section lands in the plain field of its agent with its own value
 // - an agent naming no section carries the zero section of each kind
 // - a section naming one entry leaves the entries it does not name at their zero
@@ -357,8 +357,8 @@ agents:
           dimensions: 512
     file:
       base_dir: /srv/workspace
-      read_roots: [/srv/workspace]
     exec:
+      user: tagent-worker
       monitor:
         interval: 2s
         stable_duration: 3s
@@ -383,8 +383,11 @@ agents:
 		embedding.APIKeyEnv != "ZAI_API_KEY" || embedding.Dimensions != 512 {
 		t.Fatalf("embedding = %+v, want the declared provider connection", embedding)
 	}
-	if agent.File.BaseDir != "/srv/workspace" || len(agent.File.ReadRoots) != 1 {
-		t.Fatalf("file face = %+v, want the declared base directory and read roots", agent.File)
+	if agent.File.BaseDir != "/srv/workspace" {
+		t.Fatalf("file face = %+v, want the declared base directory", agent.File)
+	}
+	if agent.Exec.User != "tagent-worker" {
+		t.Fatalf("exec user = %q, want %q", agent.Exec.User, "tagent-worker")
 	}
 	wantMonitor := MonitorSpec{
 		Interval:                  2 * time.Second,
@@ -480,6 +483,13 @@ func TestStrictDecodeRefusesUndeclaredSectionKeys(t *testing.T) {
 			name:     "file key",
 			body:     "entry: main\nagents:\n  - id: main\n    file:\n      root: /tmp/base\n",
 			field:    "agents[0].file.root",
+			reason:   "unknown field",
+			wantLine: 5,
+		},
+		{
+			name:     "retired file read_roots",
+			body:     "entry: main\nagents:\n  - id: main\n    file:\n      read_roots: [/tmp/base]\n",
+			field:    "agents[0].file.read_roots",
 			reason:   "unknown field",
 			wantLine: 5,
 		},
@@ -683,6 +693,83 @@ func TestRemovedBudgetKeysAreUnknown(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.key) {
 				t.Fatalf("the refusal = %v, want it naming %s", err, tc.key)
+			}
+		})
+	}
+}
+
+// TestExecUserDecodeValidation pins operating-system account name decoding and rejection on exec.user.
+// - valid POSIX usernames, machine accounts with trailing $, decimal UIDs and blank values decode cleanly
+// - invalid usernames, option-like prefixes, separators, whitespace, overlong names and non-strings are refused with field path and line
+func TestExecUserDecodeValidation(t *testing.T) {
+	validCases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "simple", raw: `"worker"`, want: "worker"},
+		{name: "underscore_dot_hyphen", raw: `"_svc.agent-01"`, want: "_svc.agent-01"},
+		{name: "trailing_dollar", raw: `"svc-box$"`, want: "svc-box$"},
+		{name: "numeric_uid", raw: `"1000"`, want: "1000"},
+		{name: "numeric_zero", raw: `"0"`, want: "0"},
+		{name: "trimmed_spaces", raw: `"  tagent  "`, want: "tagent"},
+		{name: "max_length_64", raw: `"` + strings.Repeat("a", 64) + `"`, want: strings.Repeat("a", 64)},
+		{name: "empty_string", raw: `""`, want: ""},
+		{name: "whitespace_only", raw: `"   "`, want: ""},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			body := "entry: main\nagents:\n  - id: main\n    exec:\n      user: " + tc.raw + "\n"
+			decl, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))
+			if err != nil {
+				t.Fatalf("decodeConfigFile(%s) = %v, want nil error", tc.name, err)
+			}
+			if got := decl.Agents[0].Exec.User; got != tc.want {
+				t.Fatalf("exec.user = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name       string
+		raw        string
+		wantReason string
+	}{
+		{name: "option_injection", raw: `"-u root"`, wantReason: "invalid operating-system user"},
+		{name: "leading_hyphen", raw: `"-worker"`, wantReason: "invalid operating-system user"},
+		{name: "slash", raw: `"a/b"`, wantReason: "invalid operating-system user"},
+		{name: "colon", raw: `"root:0"`, wantReason: "invalid operating-system user"},
+		{name: "internal_space", raw: `"a b"`, wantReason: "invalid operating-system user"},
+		{name: "internal_newline", raw: `"a\nb"`, wantReason: "invalid operating-system user"},
+		{name: "digit_prefix_alnum", raw: `"0abc"`, wantReason: "invalid operating-system user"},
+		{name: "leading_dollar", raw: `"$svc"`, wantReason: "invalid operating-system user"},
+		{name: "double_dollar", raw: `"svc$$"`, wantReason: "invalid operating-system user"},
+		{name: "overlong_name_65", raw: `"` + strings.Repeat("a", 65) + `"`, wantReason: "invalid operating-system user"},
+		{name: "overlong_uid_65", raw: `"` + strings.Repeat("9", 65) + `"`, wantReason: "invalid operating-system user"},
+		{name: "non_string_int", raw: `1000`, wantReason: "expected a string"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			body := "entry: main\nagents:\n  - id: main\n    exec:\n      user: " + tc.raw + "\n"
+			_, err := decodeConfigFile(context.Background(), writeConfigSource(t, "org.yaml", body))
+			if err == nil {
+				t.Fatalf("decodeConfigFile(%s) = nil error, want refusal", tc.name)
+			}
+			if errors.Is(err, ErrUnknownConfigKey) {
+				t.Fatalf("decodeConfigFile(%s) error = %v, want value refusal rather than ErrUnknownConfigKey", tc.name, err)
+			}
+			var refused *decodeError
+			if !errors.As(err, &refused) {
+				t.Fatalf("decodeConfigFile(%s) error = %T (%v), want *decodeError", tc.name, err, err)
+			}
+			if refused.field != "agents[0].exec.user" {
+				t.Fatalf("decodeConfigFile(%s) field = %q, want %q", tc.name, refused.field, "agents[0].exec.user")
+			}
+			if refused.line != 5 {
+				t.Fatalf("decodeConfigFile(%s) line = %d, want 5", tc.name, refused.line)
+			}
+			if !strings.Contains(refused.reason, tc.wantReason) {
+				t.Fatalf("decodeConfigFile(%s) reason = %q, want substring %q", tc.name, refused.reason, tc.wantReason)
 			}
 		})
 	}

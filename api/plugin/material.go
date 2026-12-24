@@ -5,13 +5,17 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
+
+	"github.com/SpellingDragon/tagent/api/event"
 )
 
 type diagnosticEntry struct {
@@ -21,17 +25,18 @@ type diagnosticEntry struct {
 
 // Flow is the composed pipeline one set of module bundles answers: the chained
 // hooks of the request, call and delivery stages, the chained post-commit and
-// model observers, the stateful consumers, the module tools, the optional
-// module diagnostics and a Close that runs the bundle close functions in
-// reverse build order once.
+// model observers, the stateful consumers, the module tools, the deduplicated
+// background sessions, the optional module diagnostics and a Close that runs
+// the bundle close functions in reverse composed order once.
 type Flow struct {
-	Request      RequestHook
-	Call         CallHook
-	Delivery     DeliveryHook
-	Observe      FactObserver
-	ModelObserve ModelObserver
-	Consumers    []StatefulConsumer
-	Tools        []trpctool.Tool
+	Request            RequestHook
+	Call               CallHook
+	Delivery           DeliveryHook
+	Observe            FactObserver
+	ModelObserve       ModelObserver
+	Consumers          []StatefulConsumer
+	Tools              []trpctool.Tool
+	BackgroundSessions []event.SessionID
 
 	composed       bool
 	requestHooks   []RequestHook
@@ -49,22 +54,12 @@ type Flow struct {
 // Pipeline names the composed flow under the domain interface vocabulary.
 type Pipeline = Flow
 
-// NewFlow composes the bundles into one flow in bundle order. An empty bundle
-// name, a duplicate bundle name, a nil hook and a nil consumer each refuse the
-// flow by name; when any check fails no flow is returned.
+// NewFlow validates the bundles in declaration order, then composes them into
+// one flow sorted stably by ascending Bundle.Order. An empty bundle name, a
+// duplicate bundle name, a nil hook, a nil consumer and a nil tool each refuse
+// the flow by name; when any check fails no flow is returned.
 func NewFlow(bundles ...Bundle) (*Flow, error) {
 	names := make(map[string]bool, len(bundles))
-	var (
-		requestHooks   []RequestHook
-		callHooks      []CallHook
-		deliveryHooks  []DeliveryHook
-		observers      []FactObserver
-		modelObservers []ModelObserver
-		consumers      []StatefulConsumer
-		tools          []trpctool.Tool
-		diagnostics    []diagnosticEntry
-		closers        []func(context.Context) error
-	)
 	for i, bundle := range bundles {
 		if bundle.Name == "" {
 			return nil, fmt.Errorf("%w: bundle %d carries no name", ErrInvalidBundle, i)
@@ -77,44 +72,66 @@ func NewFlow(bundles ...Bundle) (*Flow, error) {
 			if hook == nil {
 				return nil, fmt.Errorf("%w: bundle %q request hook %d", ErrHookNil, bundle.Name, j)
 			}
-			requestHooks = append(requestHooks, hook)
 		}
 		for j, hook := range bundle.CallHooks {
 			if hook == nil {
 				return nil, fmt.Errorf("%w: bundle %q call hook %d", ErrHookNil, bundle.Name, j)
 			}
-			callHooks = append(callHooks, hook)
 		}
 		for j, hook := range bundle.DeliveryHooks {
 			if hook == nil {
 				return nil, fmt.Errorf("%w: bundle %q delivery hook %d", ErrHookNil, bundle.Name, j)
 			}
-			deliveryHooks = append(deliveryHooks, hook)
 		}
 		for j, hook := range bundle.FactObservers {
 			if hook == nil {
 				return nil, fmt.Errorf("%w: bundle %q fact observer %d", ErrHookNil, bundle.Name, j)
 			}
-			observers = append(observers, hook)
 		}
 		for j, hook := range bundle.ModelObservers {
 			if hook == nil {
 				return nil, fmt.Errorf("%w: bundle %q model observer %d", ErrHookNil, bundle.Name, j)
 			}
-			modelObservers = append(modelObservers, hook)
 		}
 		for j, consumer := range bundle.Consumers {
 			if consumer == nil {
 				return nil, fmt.Errorf("%w: bundle %q consumer %d", ErrInvalidBundle, bundle.Name, j)
 			}
-			consumers = append(consumers, consumer)
 		}
 		for j, tool := range bundle.Tools {
 			if tool == nil {
 				return nil, fmt.Errorf("%w: bundle %q tool %d", ErrInvalidBundle, bundle.Name, j)
 			}
-			tools = append(tools, tool)
 		}
+	}
+
+	ordered := slices.Clone(bundles)
+	slices.SortStableFunc(ordered, func(a, b Bundle) int {
+		return cmp.Compare(a.Order, b.Order)
+	})
+
+	var (
+		requestHooks       []RequestHook
+		callHooks          []CallHook
+		deliveryHooks      []DeliveryHook
+		observers          []FactObserver
+		modelObservers     []ModelObserver
+		consumers          []StatefulConsumer
+		tools              []trpctool.Tool
+		backgroundSessions []event.SessionID
+		seenBG             = make(map[event.SessionID]bool)
+		diagnostics        []diagnosticEntry
+		closers            []func(context.Context) error
+	)
+	for _, bundle := range ordered {
+		requestHooks = append(requestHooks, bundle.RequestHooks...)
+		callHooks = append(callHooks, bundle.CallHooks...)
+		deliveryHooks = append(deliveryHooks, bundle.DeliveryHooks...)
+		observers = append(observers, bundle.FactObservers...)
+		modelObservers = append(modelObservers, bundle.ModelObservers...)
+		consumers = append(consumers, bundle.Consumers...)
+		tools = append(tools, bundle.Tools...)
+		backgroundSessions = appendUniqueSessions(backgroundSessions, seenBG, bundle.BackgroundSessions)
 		if bundle.Diagnostics != nil {
 			diagnostics = append(diagnostics, diagnosticEntry{name: bundle.Name, fn: bundle.Diagnostics})
 		}
@@ -123,40 +140,43 @@ func NewFlow(bundles ...Bundle) (*Flow, error) {
 		}
 	}
 	flow := &Flow{
-		Request:        ComposePre(requestHooks...),
-		Call:           ComposePre(callHooks...),
-		Delivery:       ComposePre(deliveryHooks...),
-		Observe:        ComposePost(observers...),
-		ModelObserve:   ComposePost(modelObservers...),
-		Consumers:      consumers,
-		Tools:          tools,
-		composed:       true,
-		requestHooks:   requestHooks,
-		callHooks:      callHooks,
-		deliveryHooks:  deliveryHooks,
-		observers:      observers,
-		modelObservers: modelObservers,
-		diagnostics:    diagnostics,
-		closers:        closers,
+		Request:            ComposePre(requestHooks...),
+		Call:               ComposePre(callHooks...),
+		Delivery:           ComposePre(deliveryHooks...),
+		Observe:            ComposePost(observers...),
+		ModelObserve:       ComposePost(modelObservers...),
+		Consumers:          consumers,
+		Tools:              tools,
+		BackgroundSessions: backgroundSessions,
+		composed:           true,
+		requestHooks:       requestHooks,
+		callHooks:          callHooks,
+		deliveryHooks:      deliveryHooks,
+		observers:          observers,
+		modelObservers:     modelObservers,
+		diagnostics:        diagnostics,
+		closers:            closers,
 	}
 	return flow, nil
 }
 
 // CombineFlows joins multiple flows in order into one pipeline with merged
-// hooks, observers, diagnostics and combined closers.
+// hooks, observers, background sessions, diagnostics and combined closers.
 func CombineFlows(flows ...*Flow) *Flow {
 	var (
-		nonNil         int
-		requestHooks   []RequestHook
-		callHooks      []CallHook
-		deliveryHooks  []DeliveryHook
-		observers      []FactObserver
-		modelObservers []ModelObserver
-		consumers      []StatefulConsumer
-		tools          []trpctool.Tool
-		diagnostics    []diagnosticEntry
-		diagIndex      = map[string]int{}
-		closers        []func(context.Context) error
+		nonNil             int
+		requestHooks       []RequestHook
+		callHooks          []CallHook
+		deliveryHooks      []DeliveryHook
+		observers          []FactObserver
+		modelObservers     []ModelObserver
+		consumers          []StatefulConsumer
+		tools              []trpctool.Tool
+		backgroundSessions []event.SessionID
+		seenBG             = make(map[event.SessionID]bool)
+		diagnostics        []diagnosticEntry
+		diagIndex          = map[string]int{}
+		closers            []func(context.Context) error
 	)
 	for _, flow := range flows {
 		if flow == nil {
@@ -198,6 +218,7 @@ func CombineFlows(flows ...*Flow) *Flow {
 		}
 		consumers = append(consumers, flow.Consumers...)
 		tools = append(tools, flow.Tools...)
+		backgroundSessions = appendUniqueSessions(backgroundSessions, seenBG, flow.BackgroundSessions)
 		for _, entry := range flow.diagnostics {
 			if entry.fn == nil {
 				continue
@@ -215,22 +236,35 @@ func CombineFlows(flows ...*Flow) *Flow {
 		return nil
 	}
 	return &Flow{
-		Request:        ComposePre(requestHooks...),
-		Call:           ComposePre(callHooks...),
-		Delivery:       ComposePre(deliveryHooks...),
-		Observe:        ComposePost(observers...),
-		ModelObserve:   ComposePost(modelObservers...),
-		Consumers:      slices.Clone(consumers),
-		Tools:          slices.Clone(tools),
-		composed:       true,
-		requestHooks:   slices.Clone(requestHooks),
-		callHooks:      slices.Clone(callHooks),
-		deliveryHooks:  slices.Clone(deliveryHooks),
-		observers:      slices.Clone(observers),
-		modelObservers: slices.Clone(modelObservers),
-		diagnostics:    slices.Clone(diagnostics),
-		closers:        slices.Clone(closers),
+		Request:            ComposePre(requestHooks...),
+		Call:               ComposePre(callHooks...),
+		Delivery:           ComposePre(deliveryHooks...),
+		Observe:            ComposePost(observers...),
+		ModelObserve:       ComposePost(modelObservers...),
+		Consumers:          slices.Clone(consumers),
+		Tools:              slices.Clone(tools),
+		BackgroundSessions: backgroundSessions,
+		composed:           true,
+		requestHooks:       slices.Clone(requestHooks),
+		callHooks:          slices.Clone(callHooks),
+		deliveryHooks:      slices.Clone(deliveryHooks),
+		observers:          slices.Clone(observers),
+		modelObservers:     slices.Clone(modelObservers),
+		diagnostics:        slices.Clone(diagnostics),
+		closers:            slices.Clone(closers),
 	}
+}
+
+func appendUniqueSessions(dst []event.SessionID, seen map[event.SessionID]bool, src []event.SessionID) []event.SessionID {
+	for _, sid := range src {
+		trimmed := event.SessionID(strings.TrimSpace(string(sid)))
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		dst = append(dst, trimmed)
+	}
+	return dst
 }
 
 // Diagnostics collects read-only diagnostic readings from mounted modules that

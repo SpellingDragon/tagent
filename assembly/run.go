@@ -19,7 +19,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
-	"github.com/SpellingDragon/tagent/features/evolution/meditation"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/embedder"
 	"github.com/SpellingDragon/tagent/memory/ledger"
@@ -90,7 +89,6 @@ type Option = HostOption
 // assemblyConfig carries the options one assembly is built with.
 type assemblyConfig struct {
 	hostSender  MessageSender
-	approver    task.Approver
 	approvals   *approval.ApprovalManager
 	storage     *ledger.StorageConfig
 	factStore   durable.FactStore
@@ -103,11 +101,6 @@ type assemblyConfig struct {
 // WithSender attaches the outbound message face every turn output is delivered through.
 func WithSender(sender MessageSender) HostOption {
 	return func(c *assemblyConfig) { c.hostSender = sender }
-}
-
-// WithApprover attaches the approval ruling every call is admitted under.
-func WithApprover(approve task.Approver) HostOption {
-	return func(c *assemblyConfig) { c.approver = approve }
 }
 
 // WithApprovals attaches the approval book the governance risk table and the
@@ -174,6 +167,7 @@ type Run struct {
 	cfg          *assemblyConfig
 	store        durable.FactStore
 	memIndex     search.MemoryIndex
+	ownsMemIndex bool
 	tier         *ledger.Tier
 	ownsStore    bool
 	taskRegistry *task.MemoryRegistry
@@ -188,25 +182,26 @@ type Run struct {
 	approvals          *approval.ApprovalManager
 	approvalAgents     map[event.AgentID]bool
 	deliveryAgents     map[event.AgentID]bool
-	wakeTargets        map[event.AgentID]map[event.AgentID]bool
 	reflectionSessions map[event.Address]bool
 	recoveredTasks     []DiagnosticRecovery
 	emb                memory.Embedder
 	inlinePrompts      map[event.AgentID]string
 	flows              []*plugin.Flow
-	bgClosers          []func(context.Context) error
 	deliveryConsumer   deliveryAccount
 	ready              chan struct{}
 	retryStop          chan struct{}
 
 	mcpRegistry     *mcpgw.ServerRegistry
 	mcpGateways     *mcpgw.Gateways
-	execManager     *tagentexec.Manager
-	subagentClosers []subagentCloser
+	execManagers    map[string]*tagentexec.Manager
+	subagentClosers []func(context.Context) error
 	fileClosers     []io.Closer
 
 	events        map[event.EventID]event.Event
 	eventOrder    []event.EventID
+	historyMu     sync.Mutex
+	historyCache  map[event.Address]*sessionHistoryCache
+	historyOrder  []event.Address
 	sites         map[event.Address]struct{}
 	toolsMu       sync.Mutex
 	toolCache     map[event.AgentID][]trpctool.Tool
@@ -313,42 +308,17 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	deliveryAgents := make(map[event.AgentID]bool, len(prepared.Agents))
 	reflectionSessions := make(map[event.Address]bool)
 	entryID := event.AgentID(prepared.Entry)
-	topBg := map[string]bool{}
-	for _, mount := range topMounts {
-		if mount.Disabled {
-			continue
-		}
-		name := strings.TrimSpace(mount.Name)
-		if raw, ok := mount.With["session"].(string); name == moduleMeditation || (ok && strings.TrimSpace(raw) != "") {
-			topBg[name] = true
-		}
-	}
+	topNames := enabledMountNames(topMounts)
 	for _, spec := range prepared.Agents {
 		id := event.AgentID(spec.ID)
 		merged, mergeErr := config.MergePluginMounts(topMounts, spec.Plugins, spec.ContextWindow)
 		if mergeErr != nil {
 			return nil, fmt.Errorf("tagent: agent %q plugins: %w", spec.ID, mergeErr)
 		}
-		if id != entryID {
-			for name := range topBg {
-				if !hasEnabledMount(spec.Plugins, name) {
-					merged = withoutMount(merged, name)
-				}
-			}
-		}
 		mergedByAgent[id] = merged
-		if hasEnabledMount(merged, moduleApproval) || (cfg.approvals != nil && !hasDisabledMount(spec.Plugins, moduleApproval)) {
-			approvalAgents[id] = true
-		}
-		if hasEnabledMount(merged, moduleDelivery) {
-			deliveryAgents[id] = true
-		}
-		for _, sessionName := range backgroundSessionsOf(merged) {
-			reflectionSessions[event.Address{AgentID: id, SessionID: event.SessionID(sessionName)}] = true
-		}
 	}
 	if cfg.approvals == nil {
-		if _, ttlErr := sharedApprovalManager(nil, nil, mergedByAgent, ids); ttlErr != nil {
+		if _, ttlErr := sharedApprovalManager(nil, nil, mergedByAgent, ids, nil); ttlErr != nil {
 			return nil, ttlErr
 		}
 	}
@@ -357,10 +327,11 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		return nil, err
 	}
 	var (
-		rawStore  durable.FactStore
-		tier      *ledger.Tier
-		ownsStore bool
-		cleanup   = func() {}
+		rawStore     durable.FactStore
+		tier         *ledger.Tier
+		ownsStore    bool
+		ownsMemIndex bool
+		cleanup      = func() {}
 	)
 	if cfg.factStore != nil {
 		rawStore = cfg.factStore
@@ -387,32 +358,42 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	memIndex := cfg.memoryIndex
 	if memIndex == nil {
 		memIndex = search.NewStoreIndex(store, emb, search.NewRRFFusion())
-	}
-
-	approvals, err := sharedApprovalManager(store, cfg.approvals, mergedByAgent, ids)
-	if err != nil {
-		cleanup()
-		return nil, err
+		ownsMemIndex = true
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	r := &Run{
 		cfg: cfg, ctx: runCtx, cancel: cancel, instance: newInstanceID(), decl: prepared, workDir: baseDir,
-		store: store, memIndex: memIndex, tier: tier, ownsStore: ownsStore, slots: state.NewOccupancy(),
-		approvals: approvals, approvalAgents: approvalAgents, deliveryAgents: deliveryAgents,
-		wakeTargets: wakeTargetsOf(prepared, mergedByAgent), reflectionSessions: reflectionSessions,
-		emb: emb, inlinePrompts: inlinePrompts, combinedFlows: map[event.AgentID]*plugin.Flow{},
-		toolCache: map[event.AgentID][]trpctool.Tool{}, ready: make(chan struct{}),
-		events: map[event.EventID]event.Event{}, sites: map[event.Address]struct{}{}, mcpRegistry: mcpgw.NewServerRegistry(),
+		store: store, memIndex: memIndex, ownsMemIndex: ownsMemIndex, tier: tier, ownsStore: ownsStore,
+		slots: state.NewOccupancy(), approvalAgents: approvalAgents, deliveryAgents: deliveryAgents,
+		reflectionSessions: reflectionSessions, emb: emb, inlinePrompts: inlinePrompts,
+		combinedFlows: map[event.AgentID]*plugin.Flow{}, toolCache: map[event.AgentID][]trpctool.Tool{},
+		ready: make(chan struct{}), events: map[event.EventID]event.Event{},
+		historyCache: map[event.Address]*sessionHistoryCache{}, sites: map[event.Address]struct{}{},
+		mcpRegistry: mcpgw.NewServerRegistry(),
 	}
 	assembled := false
 	defer func() {
 		if !assembled {
 			r.cancel()
 			_ = r.closeFlows(context.Background())
+			if r.ownsMemIndex && r.memIndex != nil {
+				if closer, ok := r.memIndex.(io.Closer); ok {
+					_ = closer.Close()
+				}
+			}
 			cleanup()
 		}
 	}()
+
+	fencedApprovalCommit := func(commitCtx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
+		return r.appendFact(commitCtx, record.Header.Scope, record)
+	}
+	approvals, err := sharedApprovalManager(store, cfg.approvals, mergedByAgent, ids, fencedApprovalCommit)
+	if err != nil {
+		return nil, err
+	}
+	r.approvals = approvals
 
 	r.taskRegistry = task.NewMemoryRegistry()
 	r.taskLedger = agent.NewLedgerTasks(r.taskRegistry, task.NewMemoryAdmission(), r.commitTaskFact)
@@ -421,62 +402,85 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	if cfg.hostSender != nil {
 		sender = cfg.hostSender
 	}
-	registry, err := buildModuleRegistry(store, sender, r)
+	registry, err := buildModuleRegistry(store, sender, r, fencedApprovalCommit)
 	if err != nil {
 		return nil, err
 	}
 	if regErr := attachExtraModules(registry, cfg.modules); regErr != nil {
 		return nil, regErr
 	}
+	var topBg map[string]bool
+	if len(prepared.Agents) > 1 && len(topNames) > 0 {
+		topBg = map[string]bool{}
+	}
 	for _, spec := range prepared.Agents {
 		id := event.AgentID(spec.ID)
-		flow, buildErr := registry.BuildAll(ctx, r.moduleEnv(id), orderedMountSpecs(mergedByAgent[id]))
+		mounts := mergedByAgent[id]
+		var explicitEnabled map[string]bool
+		if id != entryID && topBg != nil {
+			explicitEnabled = enabledMountNames(spec.Plugins)
+			for name := range topBg {
+				if !explicitEnabled[name] {
+					mounts = withoutMount(mounts, name)
+				}
+			}
+		}
+		flow, buildErr := r.buildAgentFlow(ctx, registry, id, mounts, topBg, topNames, explicitEnabled)
 		if buildErr != nil {
 			return nil, buildErr
 		}
 		r.combinedFlows[id] = flow
 		r.flows = append(r.flows, flow)
-	}
-
-	allConsumers := []plugin.StatefulConsumer{r.taskRegistry}
-	seenSingleton := map[string]bool{}
-	for _, id := range ids {
-		flow := r.combinedFlows[id]
-		if flow == nil {
-			continue
+		for _, sid := range flow.BackgroundSessions {
+			if sid != "" {
+				r.reflectionSessions[event.Address{AgentID: id, SessionID: sid}] = true
+			}
 		}
 		for _, consumer := range flow.Consumers {
-			name := consumer.Name()
-			if name == moduleApproval || name == moduleDelivery {
-				if !seenSingleton[name] {
-					seenSingleton[name] = true
-					allConsumers = append(allConsumers, consumer)
-				}
-				continue
+			if isDeliveryConsumer(consumer) {
+				r.deliveryAgents[id] = true
 			}
-			allConsumers = append(allConsumers, &scopedConsumer{name: name + "@" + string(id), agentID: id, inner: consumer})
+			if r.approvals != nil && consumer == r.approvals {
+				r.approvalAgents[id] = true
+			}
+		}
+		if cfg.approvals != nil && !hasDisabledMount(spec.Plugins, moduleApproval) {
+			r.approvalAgents[id] = true
 		}
 	}
-	if r.approvals != nil && !seenSingleton[moduleApproval] {
-		seenSingleton[moduleApproval] = true
+
+	consumerCounts := map[plugin.StatefulConsumer]int{}
+	for _, id := range ids {
+		if flow := r.combinedFlows[id]; flow != nil {
+			for _, consumer := range flow.Consumers {
+				consumerCounts[consumer]++
+			}
+		}
+	}
+	allConsumers := []plugin.StatefulConsumer{r.taskRegistry}
+	seenShared := map[plugin.StatefulConsumer]bool{}
+	for _, id := range ids {
+		if flow := r.combinedFlows[id]; flow != nil {
+			for _, consumer := range flow.Consumers {
+				if consumerCounts[consumer] > 1 || (r.approvals != nil && consumer == r.approvals) || isDeliveryConsumer(consumer) {
+					if !seenShared[consumer] {
+						seenShared[consumer] = true
+						allConsumers = append(allConsumers, consumer)
+					}
+					continue
+				}
+				allConsumers = append(allConsumers, &scopedConsumer{name: consumer.Name() + "@" + string(id), agentID: id, inner: consumer})
+			}
+		}
+	}
+	if r.approvals != nil && !seenShared[r.approvals] {
 		allConsumers = append(allConsumers, r.approvals)
 	}
-	cp, err := checkpoint.NewConsumer(store, allConsumers, checkpoint.WithFactObservers(r.indexCommittedFact, r.observeCommittedFact))
+	cp, err := checkpoint.NewConsumer(store, allConsumers, checkpoint.WithEveryN(16), checkpoint.WithFactObservers(r.indexCommittedFact, r.observeCommittedFact))
 	if err != nil {
 		return nil, err
 	}
 	r.checkpoint = cp
-	type factCommitterBinder interface {
-		BindFactCommitter(func(context.Context, durable.FactRecord) (durable.CommittedFact, error))
-	}
-	fencedCommit := func(commitCtx context.Context, record durable.FactRecord) (durable.CommittedFact, error) {
-		return cp.CommitFact(commitCtx, record.Header.Scope, record)
-	}
-	for _, consumer := range allConsumers {
-		if binder, ok := consumer.(factCommitterBinder); ok {
-			binder.BindFactCommitter(fencedCommit)
-		}
-	}
 	if err := cp.RestoreAll(ctx); err != nil {
 		return nil, err
 	}
@@ -493,7 +497,7 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 
 	commonCallCap, uniformCallCap := uniformCallCapOf(prepared.Agents)
 	proxy := &delegationProxy{}
-	bindings, err := r.buildBindings(ctx, prepared, agents, cfg, proxy)
+	bindings, err := r.buildBindings(ctx, prepared, agents, proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -503,10 +507,10 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	delegator := agent.NewDelegator(r.taskLedger, bindings, r.instance)
 	r.delegator = delegator
 	proxy.delegate = delegator
-	loop := agent.NewLoop(bindings, r.slots, r.instance, r.lookupFact)
+	loop := agent.NewLoop(bindings, r.slots, r.instance)
 	r.loop = loop
 	loop.SetTaskLedger(r.taskLedger)
-	loop.SetHistory(r)
+	loop.SetChain(r)
 	loop.SetRequestFace(r.requestBoundary)
 	loop.SetFactCommitter(r.commitEventRecord)
 	loop.SetExternalFactObserver(true)
@@ -571,7 +575,7 @@ func uniformCallCapOf(specs []config.AgentSpec) (int, bool) {
 }
 
 // buildBindings constructs the immutable binding table of one declaration.
-func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agents map[event.AgentID]NativeAgent, cfg *assemblyConfig, proxy *delegationProxy) (*state.Bindings, error) {
+func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agents map[event.AgentID]NativeAgent, proxy *delegationProxy) (*state.Bindings, error) {
 	entries := make(map[event.AgentID]state.AgentBinding, len(decl.Agents))
 	repos := map[event.AgentID]skillRepository{}
 	modelTable := map[event.AgentID]model.Model{}
@@ -592,9 +596,6 @@ func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agent
 		}
 		if repo.Repository != nil {
 			repos[id] = repo
-		}
-		if cfg.approver != nil {
-			r.combinedFlows[id] = withCallHook(r.combinedFlows[id], approverCallHook(cfg.approver))
 		}
 	}
 	for _, spec := range decl.Agents {
@@ -695,7 +696,7 @@ func (r *Run) Invoke(ctx context.Context, req InvokeRequest) (agent.Turn, error)
 	return answer.Turn, err
 }
 
-// Close drains loops, retries, and subagents within req, flushes checkpoints, and releases resources.
+// Close drains retries, subagents, and resident loops within req, closes all plugin flows, flushes final checkpoints, and releases resources.
 func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainReport, error) {
 	if r == nil {
 		return agent.DrainReport{}, ErrHostClosed
@@ -711,11 +712,6 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 
 		var unsettled []agent.UnsettledObligation
 		var errs []error
-		if r.loop != nil {
-			for _, name := range r.loop.StopResidentsWithin(deadline) {
-				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "writer still open: " + name})
-			}
-		}
 		if r.retryStop != nil {
 			close(r.retryStop)
 		}
@@ -732,15 +728,23 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "delivery retry loop still open"})
 			}
 		}
-		for _, closer := range r.subagentClosers {
+		r.toolsMu.Lock()
+		subClosers := append([]func(context.Context) error(nil), r.subagentClosers...)
+		r.toolsMu.Unlock()
+		for _, closeSub := range subClosers {
 			subDrainCtx, subCancel := context.WithDeadline(context.Background(), deadline)
-			subErr := closer.CloseContext(subDrainCtx)
+			subErr := closeSub(subDrainCtx)
 			subCancel()
 			if subErr != nil {
 				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "subagent drain: " + subErr.Error()})
 				if !errors.Is(subErr, context.DeadlineExceeded) && !errors.Is(subErr, context.Canceled) {
 					errs = append(errs, subErr)
 				}
+			}
+		}
+		if r.loop != nil {
+			for _, name := range r.loop.StopResidentsWithin(deadline) {
+				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "writer still open: " + name})
 			}
 		}
 		if r.delegator != nil {
@@ -762,8 +766,8 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 		}
 
 		r.cancel()
-		if bgErr := r.stopBackground(cleanupCtx); bgErr != nil {
-			errs = append(errs, bgErr)
+		if flowErr := r.closeFlows(cleanupCtx); flowErr != nil {
+			errs = append(errs, flowErr)
 		}
 		if r.checkpoint != nil {
 			for _, scope := range r.checkpointScopesToFlush() {
@@ -776,26 +780,33 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 				}
 			}
 		}
-		if flowErr := r.closeFlows(cleanupCtx); flowErr != nil {
-			errs = append(errs, flowErr)
+		r.toolsMu.Lock()
+		execManagers := make([]*tagentexec.Manager, 0, len(r.execManagers))
+		for _, manager := range r.execManagers {
+			if manager != nil {
+				execManagers = append(execManagers, manager)
+			}
 		}
-		if r.execManager != nil {
-			r.execManager.Close(cleanupCtx)
+		fileClosers := append([]io.Closer(nil), r.fileClosers...)
+		r.toolsMu.Unlock()
+		for _, manager := range execManagers {
+			manager.Close(cleanupCtx)
 		}
-		for _, closer := range r.fileClosers {
+		for _, closer := range fileClosers {
 			if closer != nil {
 				_ = closer.Close()
 			}
 		}
-		if r.mcpRegistry != nil {
-			if mcpErr := r.mcpRegistry.Close(); mcpErr != nil {
-				errs = append(errs, mcpErr)
+		if r.ownsMemIndex {
+			if closer, ok := r.memIndex.(io.Closer); ok {
+				errs = append(errs, closer.Close())
 			}
 		}
+		if r.mcpRegistry != nil {
+			errs = append(errs, r.mcpRegistry.Close())
+		}
 		if r.ownsStore && r.tier != nil {
-			if tierErr := r.tier.Close(); tierErr != nil {
-				errs = append(errs, tierErr)
-			}
+			errs = append(errs, r.tier.Close())
 		}
 
 		outcome := agent.CloseQuiesced
@@ -819,10 +830,8 @@ func (r *Run) checkpointScopesToFlush() []durable.Scope {
 	r.mu.Lock()
 	for addr := range r.sites {
 		if addr.IsComplete() {
-			scope := durable.Session(addr)
-			if !seen[scope] {
-				seen[scope] = true
-				rest = append(rest, scope)
+			if scope := durable.Session(addr); !seen[scope] {
+				seen[scope], rest = true, append(rest, scope)
 			}
 		}
 	}
@@ -831,13 +840,9 @@ func (r *Run) checkpointScopesToFlush() []durable.Scope {
 		for _, scope := range r.checkpoint.DirtyScopes() {
 			if scope.IsFramework() {
 				frameworkDirty = true
-				continue
+			} else if !scope.IsZero() && !seen[scope] {
+				seen[scope], rest = true, append(rest, scope)
 			}
-			if scope.IsZero() || seen[scope] {
-				continue
-			}
-			seen[scope] = true
-			rest = append(rest, scope)
 		}
 	}
 	sort.Slice(rest, func(i, j int) bool {
@@ -847,9 +852,7 @@ func (r *Run) checkpointScopesToFlush() []durable.Scope {
 			if ai.AgentID != aj.AgentID {
 				return ai.AgentID < aj.AgentID
 			}
-			if ai.SessionID != aj.SessionID {
-				return ai.SessionID < aj.SessionID
-			}
+			return ai.SessionID < aj.SessionID
 		}
 		return rest[i].String() < rest[j].String()
 	})
@@ -869,9 +872,7 @@ func (r *Run) closeFlows(ctx context.Context) error {
 			continue
 		}
 		seen[flow] = true
-		if err := flow.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, flow.Close(ctx))
 	}
 	return errors.Join(errs...)
 }
@@ -927,24 +928,17 @@ func (r *Run) activeSessions(ctx context.Context, agentID event.AgentID) []event
 	addrs := r.trackedAddresses(ctx)
 	out := make([]event.Address, 0, len(addrs))
 	for _, addr := range addrs {
-		if agentID != "" && addr.AgentID != agentID {
-			continue
+		if (agentID == "" || addr.AgentID == agentID) && !r.reflectionSessions[addr] {
+			out = append(out, addr)
 		}
-		if r.reflectionSessions[addr] {
-			continue
-		}
-		out = append(out, addr)
 	}
 	return out
 }
 
 // isZeroEmbedding reports whether an embedding specification leaves all fields unset.
 func isZeroEmbedding(spec config.EmbeddingSpec) bool {
-	return strings.TrimSpace(spec.Provider) == "" &&
-		strings.TrimSpace(spec.Model) == "" &&
-		strings.TrimSpace(spec.APIKeyEnv) == "" &&
-		spec.Dimensions == 0 &&
-		strings.TrimSpace(spec.APIEndpoint) == ""
+	return strings.TrimSpace(spec.Provider) == "" && strings.TrimSpace(spec.Model) == "" &&
+		strings.TrimSpace(spec.APIKeyEnv) == "" && spec.Dimensions == 0 && strings.TrimSpace(spec.APIEndpoint) == ""
 }
 
 // embedderFor validates memory engine consistency across agents and returns the embedder binding.
@@ -963,9 +957,7 @@ func embedderFor(decl *config.Declaration, cfg *assemblyConfig) (memory.Embedder
 		}
 		if !found {
 			chosen, found = eng, true
-			continue
-		}
-		if chosen != eng {
+		} else if chosen != eng {
 			return nil, fmt.Errorf("tagent: conflicting memory engine declarations (%s/%s vs %s/%s)",
 				chosen.Backend, chosen.Embedding.Model, eng.Backend, eng.Embedding.Model)
 		}
@@ -991,39 +983,81 @@ func embedderFor(decl *config.Declaration, cfg *assemblyConfig) (memory.Embedder
 // attachExtraModules registers caller-supplied plugin modules into dst.
 func attachExtraModules(dst *plugin.Registry, extra []plugin.Module) error {
 	for _, mod := range extra {
-		if mod == nil {
-			continue
-		}
-		if err := dst.Register(mod); err != nil {
-			return err
+		if mod != nil {
+			if err := dst.Register(mod); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-// orderedMountSpecs places compress ahead of observation modules while preserving relative order.
-func orderedMountSpecs(mounts []config.PluginMount) []plugin.MountSpec {
-	specs := mountSpecs(mounts)
-	compIdx, obsIdx := -1, -1
-	for i, spec := range specs {
-		if spec.Disabled {
+// buildAgentFlow builds one agent's plugin flow with per-mount wake isolation and background-session discovery.
+func (r *Run) buildAgentFlow(ctx context.Context, registry *plugin.Registry, id event.AgentID, mounts []config.PluginMount, trackTopBg, topNames, explicitEnabled map[string]bool) (*plugin.Flow, error) {
+	enabledCount, deliverMountIdx := 0, -1
+	for i, mount := range mounts {
+		if mount.Disabled {
 			continue
 		}
-		switch strings.TrimSpace(spec.Name) {
-		case moduleCompress:
-			compIdx = i
-		case moduleRL, moduleTelemetry:
-			if obsIdx < 0 {
-				obsIdx = i
-			}
+		enabledCount++
+		if len(stringListParam(mount.With["deliver_to"])) > 0 {
+			deliverMountIdx = i
 		}
 	}
-	if compIdx > obsIdx && obsIdx >= 0 {
-		comp := specs[compIdx]
-		copy(specs[obsIdx+1:compIdx+1], specs[obsIdx:compIdx])
-		specs[obsIdx] = comp
+	if trackTopBg == nil && (deliverMountIdx < 0 || enabledCount <= 1) {
+		var envMount config.PluginMount
+		if deliverMountIdx >= 0 {
+			envMount = mounts[deliverMountIdx]
+		}
+		return registry.BuildAll(ctx, r.moduleEnvForMount(id, envMount), mountSpecs(mounts))
 	}
-	return specs
+	seen := make(map[string]bool, len(mounts))
+	bundles := make([]plugin.Bundle, 0, len(mounts))
+	rollback := func(err error) (*plugin.Flow, error) {
+		errs := []error{err}
+		for i := len(bundles) - 1; i >= 0; i-- {
+			if bundles[i].Close != nil {
+				errs = append(errs, bundles[i].Close(ctx))
+			}
+		}
+		return nil, errors.Join(errs...)
+	}
+	for _, mount := range mounts {
+		name := strings.TrimSpace(mount.Name)
+		if name == "" {
+			return rollback(fmt.Errorf("%w: empty mount name", plugin.ErrInvalidMount))
+		}
+		if seen[name] {
+			return rollback(fmt.Errorf("%w: %q", plugin.ErrDuplicateMount, name))
+		}
+		seen[name] = true
+		spec := plugin.MountSpec{Name: mount.Name, Disabled: mount.Disabled, With: mount.With}
+		if mount.Disabled {
+			if _, err := registry.Build(ctx, r.moduleEnv(id), spec); !errors.Is(err, plugin.ErrMountDisabled) {
+				return rollback(err)
+			}
+			continue
+		}
+		bundle, err := registry.Build(ctx, r.moduleEnvForMount(id, mount), spec)
+		if err != nil {
+			return rollback(err)
+		}
+		if trackTopBg != nil && topNames[name] && len(bundle.BackgroundSessions) > 0 {
+			trackTopBg[name] = true
+			if explicitEnabled != nil && !explicitEnabled[name] {
+				if bundle.Close != nil {
+					_ = bundle.Close(ctx)
+				}
+				continue
+			}
+		}
+		bundles = append(bundles, bundle)
+	}
+	flow, err := plugin.NewFlow(bundles...)
+	if err != nil {
+		return rollback(err)
+	}
+	return flow, nil
 }
 
 // withoutMount returns mounts without any entry matching name.
@@ -1037,62 +1071,20 @@ func withoutMount(mounts []config.PluginMount, name string) []config.PluginMount
 	return out
 }
 
-// backgroundSessionsOf returns background session names declared by enabled mounts.
-func backgroundSessionsOf(mounts []config.PluginMount) []string {
-	var out []string
-	for _, mount := range mounts {
-		if mount.Disabled {
-			continue
-		}
-		if raw, ok := mount.With["session"].(string); ok && strings.TrimSpace(raw) != "" {
-			out = append(out, strings.TrimSpace(raw))
-		} else if strings.TrimSpace(mount.Name) == moduleMeditation {
-			out = append(out, meditation.DefaultSession)
-		}
-	}
-	return out
-}
-
-// recordBGCloser registers one background module stop hook invoked before final checkpoints.
-func (r *Run) recordBGCloser(fn func(context.Context) error) {
-	if r == nil || fn == nil {
-		return
-	}
-	r.mu.Lock()
-	r.bgClosers = append(r.bgClosers, fn)
-	r.mu.Unlock()
-}
-
-// stopBackground stops all registered background module drivers in reverse order.
-func (r *Run) stopBackground(ctx context.Context) error {
-	r.mu.Lock()
-	closers := append([]func(context.Context) error(nil), r.bgClosers...)
-	r.mu.Unlock()
-	var errs []error
-	for i := len(closers) - 1; i >= 0; i-- {
-		if err := closers[i](ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // trackedAddresses answers the active addresses known to the run, including those restored from the store.
 func (r *Run) trackedAddresses(ctx context.Context) []event.Address {
 	r.mu.Lock()
 	seen := make(map[event.Address]bool, len(r.sites))
 	out := make([]event.Address, 0, len(r.sites))
 	for addr := range r.sites {
-		seen[addr] = true
-		out = append(out, addr)
+		seen[addr], out = true, append(out, addr)
 	}
 	r.mu.Unlock()
 	if r.store != nil {
 		if scopes, err := r.store.ListScopes(ctx); err == nil {
 			for _, scope := range scopes {
 				if addr, isSession := scope.Address(); isSession && !seen[addr] {
-					seen[addr] = true
-					out = append(out, addr)
+					seen[addr], out = true, append(out, addr)
 				}
 			}
 		}
@@ -1118,14 +1110,26 @@ func newInstanceID() event.InstanceID {
 // summaryOf renders a short summary line of one input message.
 func summaryOf(msg model.Message) string {
 	text := strings.TrimSpace(msg.Content)
-	runes := []rune(text)
-	if len(runes) > 80 {
-		text = string(runes[:80]) + "..."
+	if runes := []rune(text); len(runes) > 80 {
+		return string(runes[:80]) + "..."
 	}
 	if text == "" {
 		return "message role=" + string(msg.Role)
 	}
 	return text
+}
+
+// enabledMountNames returns the set of enabled mount names in mounts.
+func enabledMountNames(mounts []config.PluginMount) map[string]bool {
+	out := make(map[string]bool, len(mounts))
+	for _, mount := range mounts {
+		if !mount.Disabled {
+			if name := strings.TrimSpace(mount.Name); name != "" {
+				out[name] = true
+			}
+		}
+	}
+	return out
 }
 
 // mountState reports whether name appears in mounts and whether it is disabled.
@@ -1142,12 +1146,6 @@ func mountState(mounts []config.PluginMount, name string) (found, disabled bool)
 func declaresMount(mounts []config.PluginMount, name string) bool {
 	found, _ := mountState(mounts, name)
 	return found
-}
-
-// hasEnabledMount reports whether one mount list enables a module.
-func hasEnabledMount(mounts []config.PluginMount, name string) bool {
-	found, disabled := mountState(mounts, name)
-	return found && !disabled
 }
 
 // hasDisabledMount reports whether one mount list explicitly disables a module.

@@ -225,9 +225,6 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	if tier.Store == nil {
 		t.Fatalf("OpenTier returned a nil FactStore")
 	}
-	if !tier.Capabilities.Durable || !tier.Capabilities.AtomicBatch || tier.Capabilities.Tier != StorageJournal {
-		t.Errorf("journal tier capabilities = %+v, want durable atomic journal tier", tier.Capabilities)
-	}
 
 	if second, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true}); err == nil {
 		_ = second.Close()
@@ -658,8 +655,8 @@ func TestSingleLayerFactStorePreservesSixRolesWithZeroHistoryRescan(t *testing.T
 	if err != nil {
 		t.Fatalf("OpenTier(memory): %v", err)
 	}
-	if memTier.Capabilities.Durable || !memTier.Capabilities.AtomicBatch {
-		t.Errorf("memory tier capabilities = %+v, want non-durable atomic tier", memTier.Capabilities)
+	if memTier.Store == nil {
+		t.Fatalf("OpenTier(memory) returned a nil FactStore")
 	}
 	if err := memTier.Close(); err != nil {
 		t.Errorf("Close(memory tier) = %v, want nil", err)
@@ -949,4 +946,156 @@ func TestSingleLayerFactStoreRefusesConflictLegacyAndMidZeroFrameWithoutTruncati
 		t.Errorf("write-rights open altered torn tail (len=%d want=%d err=%v)", len(after), len(torn), readErr)
 	}
 	_ = tailWriter.Close()
+}
+
+// TestRangePartCaseInsensitiveIsolation checks lowercase-safe range encoding, strict round-trip decoding, and case-insensitive directory isolation.
+func TestRangePartCaseInsensitiveIsolation(t *testing.T) {
+	if got := SessionRangeKey(event.Address{AgentID: "agent-a", SessionID: "session-01"}); got != "sessions/agent-a/session-01" {
+		t.Fatalf("lowercase SessionRangeKey = %q, want sessions/agent-a/session-01", got)
+	}
+
+	upperAddr := event.Address{AgentID: "Bot", SessionID: "S1"}
+	lowerAddr := event.Address{AgentID: "bot", SessionID: "s1"}
+	upperKey := SessionRangeKey(upperAddr)
+	lowerKey := SessionRangeKey(lowerAddr)
+	if upperKey != "sessions/_42ot/_531" {
+		t.Fatalf("upper SessionRangeKey = %q, want sessions/_42ot/_531", upperKey)
+	}
+	if lowerKey != "sessions/bot/s1" {
+		t.Fatalf("lower SessionRangeKey = %q, want sessions/bot/s1", lowerKey)
+	}
+	if upperKey != strings.ToLower(upperKey) {
+		t.Errorf("upper SessionRangeKey %q contains bare uppercase letters", upperKey)
+	}
+	if strings.EqualFold(upperKey, lowerKey) {
+		t.Fatalf("case-folded keys collide: %q vs %q", upperKey, lowerKey)
+	}
+
+	for _, raw := range []string{
+		"",
+		"bot",
+		"Bot",
+		"S1",
+		"AGENT-Z9",
+		"a_b/c.d ../x",
+		"mixed-Case_09",
+		"\u4e2d\u6587-A1",
+	} {
+		encoded := rangePartOf(raw)
+		if encoded != strings.ToLower(encoded) {
+			t.Errorf("rangePartOf(%q) = %q contains bare uppercase letters", raw, encoded)
+		}
+		decoded, ok := unrangePartOf(encoded)
+		if !ok || decoded != raw {
+			t.Errorf("unrangePartOf(rangePartOf(%q)=%q) = (%q, %v), want (%q, true)", raw, encoded, decoded, ok, raw)
+		}
+	}
+
+	for _, malformed := range []string{
+		"",
+		"Bot",
+		"aB",
+		"S1",
+		"_4",
+		"_zz",
+		"_5A",
+		"_61",
+		"_2d",
+		"_30",
+		"a.b",
+		"a/b",
+	} {
+		if decoded, ok := unrangePartOf(malformed); ok {
+			t.Errorf("unrangePartOf(%q) = (%q, true), want refusal", malformed, decoded)
+		}
+	}
+
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("OpenFactStore: %v", err)
+	}
+
+	scopeUpper := durable.Session(upperAddr)
+	scopeLower := durable.Session(lowerAddr)
+	base := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+
+	if _, err := store.AppendCommitted(ctx, scopeUpper, testFactRecord(scopeUpper, "same-id", "agent_output", base, []byte("upper-body"), "upper")); err != nil {
+		t.Fatalf("AppendCommitted(upper): %v", err)
+	}
+	if _, err := store.AppendCommitted(ctx, scopeLower, testFactRecord(scopeLower, "same-id", "agent_output", base.Add(time.Second), []byte("lower-body"), "lower")); err != nil {
+		t.Fatalf("AppendCommitted(lower): %v", err)
+	}
+	if err := store.SaveCheckpoint(ctx, scopeUpper, 1, []byte("cp-upper")); err != nil {
+		t.Fatalf("SaveCheckpoint(upper): %v", err)
+	}
+	if err := store.SaveCheckpoint(ctx, scopeLower, 1, []byte("cp-lower")); err != nil {
+		t.Fatalf("SaveCheckpoint(lower): %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: root, WriteRights: true})
+	if err != nil {
+		t.Fatalf("reopen OpenFactStore: %v", err)
+	}
+	defer func() {
+		_ = reopened.Close()
+	}()
+
+	gotUpper, ok, err := reopened.Get(ctx, scopeUpper, "same-id")
+	if err != nil || !ok || string(gotUpper.Body) != "upper-body" {
+		t.Errorf("Get(upper) = (%q, ok=%v, err=%v), want upper-body", gotUpper.Body, ok, err)
+	}
+	gotLower, ok, err := reopened.Get(ctx, scopeLower, "same-id")
+	if err != nil || !ok || string(gotLower.Body) != "lower-body" {
+		t.Errorf("Get(lower) = (%q, ok=%v, err=%v), want lower-body", gotLower.Body, ok, err)
+	}
+	scanUpper, err := reopened.Scan(ctx, durable.ScanQuery{Scope: scopeUpper})
+	if err != nil || len(scanUpper) != 1 || string(scanUpper[0].Body) != "upper-body" {
+		t.Errorf("Scan(upper) = (%d, %v), want 1 upper-body record", len(scanUpper), err)
+	}
+	scanLower, err := reopened.Scan(ctx, durable.ScanQuery{Scope: scopeLower})
+	if err != nil || len(scanLower) != 1 || string(scanLower[0].Body) != "lower-body" {
+		t.Errorf("Scan(lower) = (%d, %v), want 1 lower-body record", len(scanLower), err)
+	}
+	cpUpper, ok, err := reopened.LoadCheckpoint(ctx, scopeUpper)
+	if err != nil || !ok || cpUpper.CutSeq != 1 || string(cpUpper.Payload) != "cp-upper" {
+		t.Errorf("LoadCheckpoint(upper) = (%+v, ok=%v, err=%v), want cp-upper", cpUpper, ok, err)
+	}
+	cpLower, ok, err := reopened.LoadCheckpoint(ctx, scopeLower)
+	if err != nil || !ok || cpLower.CutSeq != 1 || string(cpLower.Payload) != "cp-lower" {
+		t.Errorf("LoadCheckpoint(lower) = (%+v, ok=%v, err=%v), want cp-lower", cpLower, ok, err)
+	}
+
+	strayDir := filepath.Join(root, sessionRangeDirName, "RawUpper", "S1")
+	if err := os.MkdirAll(strayDir, 0o755); err != nil {
+		t.Fatalf("mkdir stray uppercase dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(strayDir, activeLogFileName), []byte{}, 0o644); err != nil {
+		t.Fatalf("write stray active.log: %v", err)
+	}
+
+	scopes, err := reopened.ListScopes(ctx)
+	if err != nil {
+		t.Fatalf("ListScopes: %v", err)
+	}
+	wantScopes := map[durable.Scope]bool{
+		scopeUpper: true,
+		scopeLower: true,
+	}
+	if len(scopes) != len(wantScopes) {
+		t.Fatalf("ListScopes = %v, want exact two scopes %v", scopes, []durable.Scope{scopeUpper, scopeLower})
+	}
+	for _, scope := range scopes {
+		if !wantScopes[scope] {
+			t.Errorf("ListScopes returned unexpected scope %s", scope)
+		}
+		delete(wantScopes, scope)
+	}
+	if len(wantScopes) != 0 {
+		t.Errorf("ListScopes missed scopes %v", wantScopes)
+	}
 }

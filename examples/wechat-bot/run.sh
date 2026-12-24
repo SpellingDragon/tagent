@@ -72,8 +72,6 @@ show_help() {
     TAGENT_API_ENDPOINT      LLM API 地址覆盖 (设置后 entry agent 的端点改指向该地址)
     TAGENT_SESSION_ID        会址前缀标签 (默认: wechat-session, 拼作 <label>:<entry>:)
     TAGENT_WECHAT_WORKSPACE_DIR  附件/长文本落盘根 (覆盖 app.wechat.workspace_dir)
-    TAGENT_HTTP_PORT         宿主 HTTP 面端口 (默认: 8089, 只绑 127.0.0.1)
-    TAGENT_RL_AUTH_TOKEN     宿主 HTTP 面凭据; 空则只信回环对端 (mail-poller 同名读取)
     LOG_ARCHIVE_DIR          日志归档目录 (默认: logs/archive/)
     LOG_ARCHIVE_KEEP         归档保留份数 (默认: 50)
 
@@ -233,46 +231,12 @@ show_systemd_guide() {
     4) 启动 + 开机自启:  sudo systemctl daemon-reload && sudo systemctl enable --now tagent-wechat
     5) 观测:             systemctl status tagent-wechat
                          journalctl -u tagent-wechat -f
-                         # 存活探针: curl -fsS http://127.0.0.1:\${TAGENT_HTTP_PORT:-8089}/healthz
-                         # (设了 TAGENT_RL_AUTH_TOKEN 则加 -H "Authorization: Bearer \$TAGENT_RL_AUTH_TOKEN")
 
   说明:systemd 直接管理二进制(Type=simple + Restart=always + SIGTERM 优雅关闭 +
        journald 收日志),安全加固(NoNewPrivileges/ProtectSystem=strict/ReadWritePaths
        白名单/资源上限)对标 docker-compose。数据目录(.wechat-config/data、data/*、
        workspace)须在 ReadWritePaths 内且属 tagent 用户。
 EOF
-}
-
-# ============================================================================
-# 端口预清理：8089 被本 bot 旧进程占用则回收；被他人占用则拒启
-# ============================================================================
-claim_port() {
-    local pids
-    pids=$(lsof -ti :8089 2>/dev/null) || true
-    if [[ -z "$pids" ]]; then
-        return 0
-    fi
-    for pid in $pids; do
-        local name
-        name=$(basename "$(ps -p "$pid" -o comm= 2>/dev/null)") || name=""
-        if [[ "$name" == "wechat-bot" ]]; then
-            echo "端口 8089 被旧 bot 进程 (PID $pid) 占用，正在回收..."
-            kill "$pid" 2>/dev/null || true
-        else
-            echo "端口 8089 被其他进程占用 (PID $pid: ${name:-unknown})，拒绝启动。" >&2
-            exit 1
-        fi
-    done
-    local waited=0
-    while [[ -n "$(lsof -ti :8089 2>/dev/null)" && $waited -lt 5 ]]; do
-        sleep 1
-        ((waited++))
-    done
-    if [[ -n "$(lsof -ti :8089 2>/dev/null)" ]]; then
-        echo "端口 8089 回收超时，请手动处理 (lsof -i :8089)。" >&2
-        exit 1
-    fi
-    echo "端口已释放。"
 }
 
 # ============================================================================
@@ -291,7 +255,6 @@ run_foreground() {
     check_api_key
     ensure_binary
 
-    claim_port
     mkdir -p "$LOG_DIR"
     archive_log "$LOG_FILE"
 
@@ -312,7 +275,6 @@ do_start() {
 
     check_api_key
     ensure_binary
-    claim_port
 
     if is_running; then
         local pid=$(get_pid)

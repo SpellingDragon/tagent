@@ -32,14 +32,10 @@ const (
 	minApprovalPrefix = 4
 	// approvalPreviewMaxRunes bounds the rune length of the rendered argument summary.
 	approvalPreviewMaxRunes = 160
-	// approvalRetryBaseDelay is the initial per-approver retry backoff after a send failure.
-	approvalRetryBaseDelay = 100 * time.Millisecond
-	// approvalRetryMaxDelay caps exponential backoff for failed approver notifications.
-	approvalRetryMaxDelay = 30 * time.Second
-	// approvalIdleCheckDelay is the low-frequency fallback check interval while idle.
-	approvalIdleCheckDelay = 2 * time.Second
-	// approvalDrivePollDelay is the check interval while a host drive is actively running.
-	approvalDrivePollDelay = 100 * time.Millisecond
+	// approvalDeliverTimeout bounds one outbound approval push attempt.
+	approvalDeliverTimeout = 15 * time.Second
+	// maxPendingApprovalEvents caps queued event-driven delivery notifications.
+	maxPendingApprovalEvents = 256
 )
 
 // approvalIDPrefixes lists standard request identity prefixes stripped during
@@ -52,43 +48,27 @@ type approvalSender interface {
 	SendTextToUser(ctx context.Context, toUserID, text string) error
 }
 
-// approverBackoff tracks retry attempts and the next eligible delivery time for
-// one (request ID, approver) pair.
-type approverBackoff struct {
-	attempts  int
-	nextRetry time.Time
-}
-
-// approvalGateway is the host-side approval face: it delivers each pending
-// request idempotently per (request ID, approver) with exponential backoff and
-// resolves replies by unique request identity against the host's single bound
-// ApprovalManager.
+// approvalGateway is the host-side approval face: it subscribes to the bound
+// ApprovalManager's OnPending events for immediate non-blocking delivery per
+// (request ID, approver) and resolves strict replies by unique request identity.
 type approvalGateway struct {
 	approvers []string
 
-	mu              sync.Mutex
-	manager         *approval.ApprovalManager
-	sender          approvalSender
-	delivered       map[string]map[string]bool
-	retries         map[string]map[string]approverBackoff
-	inflight        map[string]map[string]bool
-	wakeCh          chan struct{}
-	notifierRunning bool
-	activeDrives    int
-	now             func() time.Time
-	retryBase       time.Duration
-	retryMax        time.Duration
+	mu        sync.Mutex
+	manager   *approval.ApprovalManager
+	boundMgr  *approval.ApprovalManager
+	sender    approvalSender
+	notifyCtx context.Context
+	delivered map[string]map[string]bool
+	inflight  map[string]map[string]bool
+	queue     []approval.ApprovalRequest
+	draining  bool
 }
 
 // newApprovalGateway returns the gateway carrying the configured approver whitelist.
 // The approval book itself is owned by assembly.Host and attached via BindManager.
 func newApprovalGateway(approvers []string) *approvalGateway {
-	g := &approvalGateway{
-		wakeCh:    make(chan struct{}, 1),
-		now:       time.Now,
-		retryBase: approvalRetryBaseDelay,
-		retryMax:  approvalRetryMaxDelay,
-	}
+	g := &approvalGateway{}
 	seen := make(map[string]bool, len(approvers))
 	for _, id := range approvers {
 		if id = strings.TrimSpace(id); id != "" && !seen[id] {
@@ -99,107 +79,32 @@ func newApprovalGateway(approvers []string) *approvalGateway {
 	return g
 }
 
-func (g *approvalGateway) clockNow() time.Time {
-	g.mu.Lock()
-	fn := g.now
-	g.mu.Unlock()
-	if fn != nil {
-		return fn()
-	}
-	return time.Now()
-}
-
-func (g *approvalGateway) baseRetryDelayLocked() time.Duration {
-	if g.retryBase > 0 {
-		return g.retryBase
-	}
-	return approvalRetryBaseDelay
-}
-
-func (g *approvalGateway) maxRetryDelayLocked() time.Duration {
-	if g.retryMax > 0 {
-		return g.retryMax
-	}
-	return approvalRetryMaxDelay
-}
-
-func (g *approvalGateway) computeBackoffLocked(attempts int) time.Duration {
-	base := g.baseRetryDelayLocked()
-	maxDelay := g.maxRetryDelayLocked()
-	if base >= maxDelay || attempts <= 1 {
-		if base > maxDelay {
-			return maxDelay
-		}
-		return base
-	}
-	delay := base
-	for i := 1; i < attempts && delay < maxDelay; i++ {
-		if delay > maxDelay/2 {
-			delay = maxDelay
-			break
-		}
-		delay *= 2
-	}
-	if delay > maxDelay {
-		return maxDelay
-	}
-	return delay
-}
-
-func (g *approvalGateway) ensureWakeChLocked() chan struct{} {
-	if g.wakeCh == nil {
-		g.wakeCh = make(chan struct{}, 1)
-	}
-	return g.wakeCh
-}
-
-// Trigger wakes the active notifier loop without blocking so newly parked
-// approvals or state changes are processed immediately.
-func (g *approvalGateway) Trigger() {
+// SetContext binds the process lifecycle context used by event-driven delivery.
+func (g *approvalGateway) SetContext(ctx context.Context) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
-	ch := g.ensureWakeChLocked()
+	g.notifyCtx = ctx
 	g.mu.Unlock()
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
 }
 
-// TrackDrive marks an active host drive so the single notifier checks for
-// mid-turn parked approvals and returns an idempotent release function.
-func (g *approvalGateway) TrackDrive() func() {
-	if g == nil {
-		return func() {}
-	}
-	g.mu.Lock()
-	g.activeDrives++
-	g.mu.Unlock()
-	g.Trigger()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			g.mu.Lock()
-			if g.activeDrives > 0 {
-				g.activeDrives--
-			}
-			g.mu.Unlock()
-			g.Trigger()
-		})
-	}
-}
-
-// BindManager attaches the host's single approval manager (host.Approvals()).
+// BindManager attaches the host's single approval manager (host.Approvals()) and
+// subscribes to its OnPending callback once per manager instance.
 func (g *approvalGateway) BindManager(manager *approval.ApprovalManager) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	g.manager = manager
+	shouldSubscribe := manager != nil && g.boundMgr != manager
+	if shouldSubscribe {
+		g.boundMgr = manager
+	}
 	g.mu.Unlock()
-	g.Trigger()
+	if shouldSubscribe {
+		manager.OnPending(g.enqueuePending)
+	}
 }
 
 // Manager reports the bound host approval manager, or nil when approval is not mounted.
@@ -223,7 +128,6 @@ func (g *approvalGateway) SetSender(sender approvalSender) {
 	g.mu.Lock()
 	g.sender = sender
 	g.mu.Unlock()
-	g.Trigger()
 }
 
 // IsApprover reports whether one user may rule over a request through the
@@ -244,6 +148,63 @@ func (g *approvalGateway) IsApprover(userID string) bool {
 	return false
 }
 
+func (g *approvalGateway) enqueuePending(req approval.ApprovalRequest) {
+	if g == nil || req.ID == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.sender == nil || len(g.approvers) == 0 {
+		g.mu.Unlock()
+		return
+	}
+	if len(g.queue) >= maxPendingApprovalEvents {
+		g.mu.Unlock()
+		log.Warnf("[approval] pending delivery queue full; request %s awaits explicit NotifyPending", req.ID)
+		return
+	}
+	g.queue = append(g.queue, req)
+	if g.draining {
+		g.mu.Unlock()
+		return
+	}
+	g.draining = true
+	baseCtx := g.notifyCtx
+	g.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	go g.drainPending(baseCtx)
+}
+
+func (g *approvalGateway) drainPending(baseCtx context.Context) {
+	for {
+		g.mu.Lock()
+		if len(g.queue) == 0 {
+			g.queue = nil
+			g.draining = false
+			g.mu.Unlock()
+			return
+		}
+		req := g.queue[0]
+		g.queue[0] = approval.ApprovalRequest{}
+		g.queue = g.queue[1:]
+		g.mu.Unlock()
+
+		if baseCtx.Err() != nil {
+			g.mu.Lock()
+			g.queue = nil
+			g.draining = false
+			g.mu.Unlock()
+			return
+		}
+		deliverCtx, cancel := context.WithTimeout(baseCtx, approvalDeliverTimeout)
+		if err := g.Deliver(deliverCtx, req); err != nil {
+			log.Warnf("[approval] pending request %s was not delivered: %v", req.ID, err)
+		}
+		cancel()
+	}
+}
+
 func (g *approvalGateway) markDeliveredLocked(reqID, approver string) {
 	if g.delivered == nil {
 		g.delivered = make(map[string]map[string]bool)
@@ -252,28 +213,6 @@ func (g *approvalGateway) markDeliveredLocked(reqID, approver string) {
 		g.delivered[reqID] = make(map[string]bool)
 	}
 	g.delivered[reqID][approver] = true
-	if perReq := g.retries[reqID]; perReq != nil {
-		delete(perReq, approver)
-		if len(perReq) == 0 {
-			delete(g.retries, reqID)
-		}
-	}
-}
-
-func (g *approvalGateway) recordFailureLocked(reqID, approver string, now time.Time) (int, time.Duration) {
-	if g.retries == nil {
-		g.retries = make(map[string]map[string]approverBackoff)
-	}
-	if g.retries[reqID] == nil {
-		g.retries[reqID] = make(map[string]approverBackoff)
-	}
-	attempts := g.retries[reqID][approver].attempts + 1
-	delay := g.computeBackoffLocked(attempts)
-	g.retries[reqID][approver] = approverBackoff{
-		attempts:  attempts,
-		nextRetry: now.Add(delay),
-	}
-	return attempts, delay
 }
 
 func (g *approvalGateway) clearRequestState(reqID string) {
@@ -282,7 +221,6 @@ func (g *approvalGateway) clearRequestState(reqID string) {
 	}
 	g.mu.Lock()
 	delete(g.delivered, reqID)
-	delete(g.retries, reqID)
 	delete(g.inflight, reqID)
 	g.mu.Unlock()
 }
@@ -291,11 +229,6 @@ func (g *approvalGateway) pruneSettledLocked(active map[string]struct{}) {
 	for id := range g.delivered {
 		if _, ok := active[id]; !ok {
 			delete(g.delivered, id)
-		}
-	}
-	for id := range g.retries {
-		if _, ok := active[id]; !ok {
-			delete(g.retries, id)
 		}
 	}
 	for id := range g.inflight {
@@ -338,7 +271,6 @@ func (g *approvalGateway) Deliver(ctx context.Context, req approval.ApprovalRequ
 		g.mu.Unlock()
 
 		err := sender.SendTextToUser(ctx, to, text)
-		sentAt := g.clockNow()
 
 		g.mu.Lock()
 		if perReq := g.inflight[req.ID]; perReq != nil {
@@ -350,7 +282,6 @@ func (g *approvalGateway) Deliver(ctx context.Context, req approval.ApprovalRequ
 		if err == nil {
 			g.markDeliveredLocked(req.ID, to)
 		} else {
-			g.recordFailureLocked(req.ID, to, sentAt)
 			failures = append(failures, fmt.Errorf("%s: %w", to, err))
 		}
 		g.mu.Unlock()
@@ -358,20 +289,10 @@ func (g *approvalGateway) Deliver(ctx context.Context, req approval.ApprovalRequ
 	return errors.Join(failures...)
 }
 
-type approvalDeliveryTask struct {
-	req  approval.ApprovalRequest
-	to   string
-	text string
-}
-
-// NotifyPending announces pending approval requests per (request ID, approver)
-// while respecting per-pair idempotency and exponential retry backoff, and
-// prunes tracking state once a request leaves Pending.
+// NotifyPending announces standing pending approval requests once per
+// (request ID, approver) pair (for example after cold-start recovery) and
+// prunes tracking state for requests that have left Pending.
 func (g *approvalGateway) NotifyPending(ctx context.Context) error {
-	return g.notifyPending(ctx, true)
-}
-
-func (g *approvalGateway) notifyPending(ctx context.Context, triggerOnFailure bool) error {
 	if g == nil {
 		return nil
 	}
@@ -384,159 +305,36 @@ func (g *approvalGateway) notifyPending(ctx context.Context, triggerOnFailure bo
 	for _, req := range pending {
 		active[req.ID] = struct{}{}
 	}
-	now := g.clockNow()
 
 	g.mu.Lock()
 	g.pruneSettledLocked(active)
+	sender := g.sender
+	g.mu.Unlock()
 	if len(pending) == 0 {
-		g.mu.Unlock()
 		return nil
 	}
-	sender := g.sender
 	if len(g.approvers) == 0 {
-		g.mu.Unlock()
 		return errors.New("wechat-bot: no approval recipient is configured (app.wechat.approvers)")
 	}
 	if sender == nil {
-		g.mu.Unlock()
 		return errors.New("wechat-bot: the wechat sender is not ready")
 	}
-	if g.inflight == nil {
-		g.inflight = make(map[string]map[string]bool)
-	}
-	var tasks []approvalDeliveryTask
-	for _, req := range pending {
-		var text string
-		for _, to := range g.approvers {
-			if g.delivered[req.ID][to] || g.inflight[req.ID][to] {
-				continue
-			}
-			if st, hasRetry := g.retries[req.ID][to]; hasRetry && now.Before(st.nextRetry) {
-				continue
-			}
-			if g.inflight[req.ID] == nil {
-				g.inflight[req.ID] = make(map[string]bool)
-			}
-			g.inflight[req.ID][to] = true
-			if text == "" {
-				text = formatApprovalMessage(*req)
-			}
-			tasks = append(tasks, approvalDeliveryTask{req: *req, to: to, text: text})
-		}
-	}
-	g.mu.Unlock()
 
 	var failures []error
-	for _, task := range tasks {
-		err := sender.SendTextToUser(ctx, task.to, task.text)
-		sentAt := g.clockNow()
-		g.mu.Lock()
-		if perReq := g.inflight[task.req.ID]; perReq != nil {
-			delete(perReq, task.to)
-			if len(perReq) == 0 {
-				delete(g.inflight, task.req.ID)
-			}
+	for _, req := range pending {
+		if err := g.Deliver(ctx, *req); err != nil {
+			log.Warnf("[approval] pending request %s delivery failed: %v", req.ID, err)
+			failures = append(failures, fmt.Errorf("%s: %w", req.ID, err))
 		}
-		if err == nil {
-			g.markDeliveredLocked(task.req.ID, task.to)
-			g.mu.Unlock()
-			continue
-		}
-		attempts, delay := g.recordFailureLocked(task.req.ID, task.to, sentAt)
-		g.mu.Unlock()
-		log.Warnf("[approval] pending request %s to %s was not delivered (attempt=%d, retry_in=%s): %v",
-			task.req.ID, task.to, attempts, delay, err)
-		failures = append(failures, fmt.Errorf("%s(%s): %w", task.req.ID, task.to, err))
-	}
-	if len(failures) > 0 && triggerOnFailure {
-		g.Trigger()
 	}
 	return errors.Join(failures...)
 }
 
-func (g *approvalGateway) nextWaitDuration() time.Duration {
-	now := g.clockNow()
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	wait := approvalIdleCheckDelay
-	if g.activeDrives > 0 && approvalDrivePollDelay < wait {
-		wait = approvalDrivePollDelay
-	}
-	for _, perApprover := range g.retries {
-		for _, st := range perApprover {
-			d := st.nextRetry.Sub(now)
-			if d <= 0 {
-				return time.Millisecond
-			}
-			if d < wait {
-				wait = d
-			}
-		}
-	}
-	return wait
-}
-
-// StartNotifier runs the single event-driven notifier loop until ctx ends.
-// Concurrent invocations return immediately when one notifier is already active.
-func (g *approvalGateway) StartNotifier(ctx context.Context) {
-	if g == nil || ctx == nil {
-		return
-	}
-	g.mu.Lock()
-	if g.notifierRunning {
-		g.mu.Unlock()
-		return
-	}
-	g.notifierRunning = true
-	wakeCh := g.ensureWakeChLocked()
-	g.mu.Unlock()
-	defer func() {
-		g.mu.Lock()
-		g.notifierRunning = false
-		g.mu.Unlock()
-	}()
-
-	_ = g.notifyPending(ctx, false)
-	timer := time.NewTimer(g.nextWaitDuration())
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}()
-
-	resetTimer := func(d time.Duration) {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(d)
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-wakeCh:
-			_ = g.notifyPending(ctx, false)
-			resetTimer(g.nextWaitDuration())
-		case <-timer.C:
-			_ = g.notifyPending(ctx, false)
-			resetTimer(g.nextWaitDuration())
-		}
-	}
-}
-
-// Resolve reads one ruling reply. It reports handled=false for a message that is
-// not a ruling, so the message continues as a chat turn. A disabled approval
-// plugin, a ruling from outside the whitelist, an ambiguous target and an
-// unknown request identity are named refusals; the bound host manager decides
-// the matched request by its unique ID.
+// Resolve reads one strict ruling reply. It reports handled=false for a message
+// that is not a strict ruling command, so the message continues as a chat turn.
+// A disabled approval plugin, a ruling from outside the whitelist, an ambiguous
+// target and an unknown request identity are named refusals; the bound host
+// manager decides the matched request by its unique ID.
 func (g *approvalGateway) Resolve(from, text string) (handled bool, reply string, err error) {
 	status, token, ok := parseApprovalReply(text)
 	if !ok {
@@ -561,7 +359,6 @@ func (g *approvalGateway) Resolve(from, text string) (handled bool, reply string
 		return true, "审批失败: " + err.Error(), err
 	}
 	g.clearRequestState(decided.ID)
-	g.Trigger()
 	log.Infof("[approval] request %s decided %s by %s (tool=%s)", decided.ID, decided.Status, by, decided.ToolName)
 	note := ""
 	if decided.Status == approval.ApprovalApproved {
@@ -634,17 +431,37 @@ func (g *approvalGateway) match(manager *approval.ApprovalManager, token string)
 	}
 }
 
-// parseApprovalReply parses an approval verb and optional target request token
-// (ignoring trailing note words). Unrecognized messages return ok=false.
+// isApprovalToken reports whether token consists strictly of ASCII request-ID
+// characters (alphanumerics plus '-', '_', ':', '#', '%', '@', or interior '.').
+func isApprovalToken(token string) bool {
+	if token == "" || token[0] == '.' || token[len(token)-1] == '.' {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' && c != ':' && c != '#' && c != '%' && c != '@' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseApprovalReply parses a strict approval command: either a single approval
+// verb or "<verb> <token>" where token uses the ASCII identifier character set.
+// Natural-language phrases and multi-word sentences return ok=false.
 func parseApprovalReply(text string) (approval.ApprovalStatus, string, bool) {
 	fields := strings.Fields(text)
-	if len(fields) == 0 {
+	if len(fields) == 0 || len(fields) > 2 {
 		return "", "", false
 	}
 	verb := strings.ToLower(fields[0])
 	token := ""
-	if len(fields) >= 2 {
-		token = strings.TrimSpace(fields[1])
+	if len(fields) == 2 {
+		token = fields[1]
+		if !isApprovalToken(token) {
+			return "", "", false
+		}
 	}
 	switch verb {
 	case "approve", "批准", "同意":

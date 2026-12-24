@@ -152,18 +152,6 @@ func (c *c6StoreChain) SessionFacts(addr event.Address) []event.Event {
 	return append([]event.Event(nil), c.byScope[addr]...)
 }
 
-func (c *c6StoreChain) SessionHistory(addr event.Address) []model.Message {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]model.Message(nil), c.history[addr]...)
-}
-
-func (c *c6StoreChain) CommitHistory(addr event.Address, msgs []model.Message) {
-	c.mu.Lock()
-	c.history[addr] = append([]model.Message(nil), msgs...)
-	c.mu.Unlock()
-}
-
 func cloneStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
@@ -400,8 +388,8 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 	if err != nil {
 		t.Fatalf("NewBindings: %v", err)
 	}
-	loop := NewLoop(bindings, state.NewOccupancy(), "inst-c6", nil)
-	loop.SetHistory(chain)
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-c6")
+	loop.SetChain(chain)
 	loop.SetFactCommitter(chain.commit)
 	loop.SetApprovalBook(mgr)
 	loop.SetFuseLimits(FuseLimits{CallCap: 2})
@@ -569,10 +557,10 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 		t.Fatalf("denied hold reentry did not commit VerdictDeny governance fact for rule.danger.hold")
 	}
 	sawDeniedToolReceipt := false
-	for _, msg := range chain.SessionHistory(addrA) {
-		if msg.Role == model.RoleTool && msg.ToolID == "call-deny-2" {
-			if msg.Content == "" || strings.Contains(msg.Content, "executed:danger_op") {
-				t.Fatalf("denied hold reentry tool receipt = %q, want refusal content", msg.Content)
+	for _, fact := range chain.SessionFacts(addrA) {
+		if fact.Type == event.TypeGovernance && fact.CallID == "call-deny-2" {
+			if fact.Message.Content == "" || strings.Contains(fact.Message.Content, "executed:danger_op") {
+				t.Fatalf("denied hold reentry tool receipt = %q, want refusal content", fact.Message.Content)
 			}
 			sawDeniedToolReceipt = true
 		}
@@ -581,9 +569,9 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 		t.Fatalf("denied hold reentry missing tool refusal receipt for call-deny-2")
 	}
 
-	unwiredLoop := NewLoop(bindings, state.NewOccupancy(), "inst-unwired", nil)
+	unwiredLoop := NewLoop(bindings, state.NewOccupancy(), "inst-unwired")
 	unwiredChain := newC6StoreChain(mustNewCheckpointConsumer(t, tier.Store), tier.Store)
-	unwiredLoop.SetHistory(unwiredChain)
+	unwiredLoop.SetChain(unwiredChain)
 	unwiredLoop.SetFactCommitter(unwiredChain.commit)
 	addrUnwired := event.Address{AgentID: "main", SessionID: "session-unwired"}
 	if _, err := unwiredLoop.drive(ctx, Invocation{
@@ -778,7 +766,7 @@ func TestLoopApprovalBookHoldReentrySessionFuseAndModelObservation(t *testing.T)
 			Message: model.Message{Role: model.RoleUser, Content: "cancel-model"},
 		}},
 	})
-	if losses := loop.RecordingLosses(); len(losses) != 0 {
+	if losses := loop.recordingLosses(); len(losses) != 0 {
 		t.Fatalf("RecordingLosses after cancelled model request = %+v, want none", losses)
 	}
 	mu.Lock()
@@ -919,7 +907,7 @@ func TestGovernanceBudgetSymmetrySyncAndAsyncAdmission(t *testing.T) {
 		t.Fatalf("NewBindings: %v", err)
 	}
 
-	fusedLoop := NewLoop(bindings, state.NewOccupancy(), "inst-fuse-sym", nil)
+	fusedLoop := NewLoop(bindings, state.NewOccupancy(), "inst-fuse-sym")
 	fusedLoop.SetFuseLimits(FuseLimits{CallCap: 2})
 	if _, err := fusedLoop.drive(ctx, Invocation{
 		InvocationID: "inv-fuse-sym",
@@ -938,25 +926,15 @@ func TestGovernanceBudgetSymmetrySyncAndAsyncAdmission(t *testing.T) {
 			syncTool.calls.Load(), asyncFresh.calls.Load(), asyncDedup.calls.Load())
 	}
 
-	loop := NewLoop(bindings, state.NewOccupancy(), "inst-budget-sym", nil)
-	asyncFresh.onCall = func(callCtx context.Context, receipt task.AdmissionReceipt) {
-		if frame, ok := task.CallFrameFrom(callCtx); ok {
-			_ = loop.Backflow(frame.Identity.InvocationID, task.Notice{
-				TaskID: receipt.TaskID,
-				Round:  1,
-				Kind:   task.NoticeSettled,
-				Event:  "evt-async-done",
-			})
-		}
-	}
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-budget-sym")
 	var mu sync.Mutex
 	var committed []event.Event
-	loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+	loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
 		mu.Lock()
 		committed = append(committed, evt)
 		mu.Unlock()
 		return evt.Key, nil
-	})
+	}))
 	if _, err := loop.drive(ctx, Invocation{
 		InvocationID: "inv-budget-sym",
 		Address:      addr,
@@ -1001,14 +979,14 @@ func TestGovernanceBudgetSymmetrySyncAndAsyncAdmission(t *testing.T) {
 	}
 
 	asyncFresh.onCall = nil
-	failLoop := NewLoop(bindings, state.NewOccupancy(), "inst-budget-fail", nil)
+	failLoop := NewLoop(bindings, state.NewOccupancy(), "inst-budget-fail")
 	commitErr := errors.New("budget fact write failed")
-	failLoop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+	failLoop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
 		if evt.Type == event.TypeActionCommand && evt.Meta["tool"] == "async_fresh" {
 			return "", commitErr
 		}
 		return evt.Key, nil
-	})
+	}))
 	if _, err := failLoop.drive(ctx, Invocation{
 		InvocationID: "inv-budget-fail",
 		Address:      addr,

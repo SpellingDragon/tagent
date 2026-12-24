@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
@@ -29,6 +30,9 @@ type RunTool struct {
 	// resource it acquires is tracked for the range that named it after the
 	// call returned.
 	owner OwnerResolver
+	// user is the operating-system account bound to this run tool by the host
+	// assembly; model arguments cannot name or override it.
+	user string
 }
 
 // ReleaseTool is the callable tool face of one explicit release: it stops the
@@ -48,6 +52,12 @@ type RunToolOption func(*RunTool)
 // under this rhythm instead of the framework default.
 func WithRunMonitor(rhythm MonitorConfig) RunToolOption {
 	return func(t *RunTool) { t.monitor = rhythm }
+}
+
+// WithRunUser binds the operating-system account every execution started by the
+// run tool runs under. An empty value keeps the host process's effective user.
+func WithRunUser(user string) RunToolOption {
+	return func(t *RunTool) { t.user = strings.TrimSpace(user) }
 }
 
 // NewRunTool returns the run tool over the given execution resource manager and
@@ -199,6 +209,7 @@ func (t *RunTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 		Command:  args.Command,
 		Args:     args.Args,
 		Dir:      args.Dir,
+		User:     strings.TrimSpace(t.user),
 		Resource: ResourceKey{Kind: args.Kind, Key: args.Resource},
 	}
 	rhythm, err := MonitorConfigWith(t.monitor, args.Monitor)

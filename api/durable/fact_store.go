@@ -114,9 +114,13 @@ func (s Scope) Validate() error {
 	}
 }
 
-// Matches answers nil when the original owner a fact carries belongs to the
-// range the scope names, and otherwise the named mismatch.
+// Matches answers nil when the scope is valid and the original owner a fact
+// carries belongs to the range the scope names, and otherwise the named scope
+// refusal or mismatch.
 func (s Scope) Matches(owner event.Address) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
 	if s.kind == scopeFramework {
 		if owner.SessionID != "" {
 			return fmt.Errorf("%w: framework scope, owner session %q", ErrScopeOwnerMismatch, owner.SessionID)
@@ -184,14 +188,18 @@ type FactRecord struct {
 	Body   []byte
 }
 
-// Validate answers nil for a record a store may append, and otherwise the named
-// refusal of a missing identity or an invalid scope.
+// Validate answers nil for a record a store may hold or append, and otherwise
+// the named refusal of a missing identity, an invalid scope, a negative
+// sequence, or a mismatched body length.
 func (r FactRecord) Validate() error {
 	if err := r.Header.Scope.Validate(); err != nil {
 		return err
 	}
 	if r.Header.ID == "" {
 		return ErrEventKeyRequired
+	}
+	if r.Header.Seq < 0 {
+		return fmt.Errorf("durable: record %q sequence %d is negative", r.Header.ID, r.Header.Seq)
 	}
 	if r.Header.BodyLen < 0 || int64(len(r.Body)) != r.Header.BodyLen {
 		return fmt.Errorf("durable: record %q body length %d disagrees with header length %d",
@@ -249,7 +257,7 @@ type CommittedFact struct {
 //
 //   - AppendCommitted commits one batch atomically within scope and returns the assigned headers and freshness flags in input order; a repeated identity with identical content is idempotent and other content answers ErrConflict;
 //   - Get reads one fact by identity within scope and verifies its checksum, answering a corrupt record as ErrArchiveCorrupt;
-//   - Scan filters the headers of one Scope, reading bodies only for matched records when HeadersOnly is false;
+//   - Scan filters the headers of one Scope in ascending Seq order, reading bodies only for matched records when HeadersOnly is false;
 //   - ListScopes enumerates the scopes currently held by the store;
 //   - SaveCheckpoint stores one derived checkpoint payload at cutSeq for scope;
 //   - LoadCheckpoint reads the derived checkpoint snapshot for scope, reporting whether one exists;
@@ -328,6 +336,10 @@ func (g *guardedFactStore) AppendCommitted(ctx context.Context, scope Scope, rec
 		}
 		if err := rec.Validate(); err != nil {
 			return nil, err
+		}
+		if rec.Header.Seq != 0 {
+			return nil, fmt.Errorf("durable: record %q preset sequence %d is not allowed on append",
+				rec.Header.ID, rec.Header.Seq)
 		}
 		hexSum := payloadSHA256(rec.Body)
 		if rec.Header.PayloadSHA256 != "" && rec.Header.PayloadSHA256 != hexSum {

@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -177,6 +178,7 @@ type ApprovalManager struct {
 	required  map[string]bool
 	requests  map[string]*ApprovalRequest
 	byKey     map[string]string
+	onPending []func(ApprovalRequest)
 }
 
 var (
@@ -585,8 +587,13 @@ func (a *ApprovalManager) RequestIn(ctx context.Context, address event.Address, 
 		id = mintApprovalID()
 	}
 	digest := ArgsDigest(jsonArgs)
+	writeLocked := true
 	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
+	defer func() {
+		if writeLocked {
+			a.writeMu.Unlock()
+		}
+	}()
 	a.mu.Lock()
 	if a.requests == nil {
 		a.requests = map[string]*ApprovalRequest{}
@@ -635,7 +642,11 @@ func (a *ApprovalManager) RequestIn(ctx context.Context, address event.Address, 
 	a.mu.Lock()
 	a.recordCommittedLocked(req)
 	out := cloneRequest(&req)
+	callbacks := slices.Clone(a.onPending)
 	a.mu.Unlock()
+	writeLocked = false
+	a.writeMu.Unlock()
+	notifyPending(callbacks, out)
 	return out, nil
 }
 
@@ -674,8 +685,13 @@ func (a *ApprovalManager) ResolveHold(ctx context.Context, addr event.Address, t
 		return nil, err
 	}
 	digest := ArgsDigest(args)
+	writeLocked := true
 	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
+	defer func() {
+		if writeLocked {
+			a.writeMu.Unlock()
+		}
+	}()
 	a.mu.Lock()
 	if a.requests == nil {
 		a.requests = map[string]*ApprovalRequest{}
@@ -726,7 +742,11 @@ func (a *ApprovalManager) ResolveHold(ctx context.Context, addr event.Address, t
 	a.mu.Lock()
 	a.recordCommittedLocked(req)
 	out := cloneRequest(&req)
+	callbacks := slices.Clone(a.onPending)
 	a.mu.Unlock()
+	writeLocked = false
+	a.writeMu.Unlock()
+	notifyPending(callbacks, out)
 	return out, nil
 }
 
@@ -872,6 +892,28 @@ func (a *ApprovalManager) BindFactCommitter(fn func(ctx context.Context, record 
 	a.mu.Lock()
 	a.committer = fn
 	a.mu.Unlock()
+}
+
+// OnPending registers a callback invoked after a new pending approval request is persisted.
+func (a *ApprovalManager) OnPending(fn func(ApprovalRequest)) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onPending = append(a.onPending, fn)
+	a.mu.Unlock()
+}
+
+// notifyPending invokes a snapshot of pending callbacks outside manager locks.
+func notifyPending(callbacks []func(ApprovalRequest), req *ApprovalRequest) {
+	if req == nil || len(callbacks) == 0 {
+		return
+	}
+	for _, fn := range callbacks {
+		if fn != nil {
+			fn(*cloneRequest(req))
+		}
+	}
 }
 
 // LookupIn reports the request matching (addr, tool, argsDigest) within the given scope.

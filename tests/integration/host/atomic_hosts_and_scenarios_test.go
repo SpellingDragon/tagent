@@ -147,13 +147,6 @@ func writeIsolatedWeChatBootCopy(t *testing.T, wechatDir, srcYAML string) string
 						fileMap["base_dir"] = isolatedBase
 					}
 				}
-				if roots, ok := fileMap["read_roots"].([]any); ok {
-					for i, item := range roots {
-						if rootStr, ok := item.(string); ok && rootStr != "" && !filepath.IsAbs(rootStr) {
-							roots[i] = filepath.Join(wechatDir, filepath.FromSlash(rootStr))
-						}
-					}
-				}
 			}
 		}
 	}

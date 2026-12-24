@@ -28,8 +28,8 @@ SNAP=/tmp/tagent_env.snapshot
 NEWBIN=/tmp/wechat-bot.new
 DONEDIR="$BASE/run"
 DONEF="$DONEDIR/restart.done"
-# 端口与宿主 HTTP 面同源（env TAGENT_HTTP_PORT，缺省 8089）。
-PORT="${TAGENT_HTTP_PORT:-8089}"
+# 外部探针端口由部署方按需通过 TAGENT_HTTP_PORT 注入；未配置时仅做进程存活校验。
+PORT="${TAGENT_HTTP_PORT:-}"
 mkdir -p "$DONEDIR" 2>/dev/null
 log(){ echo "[$(date '+%F %T')] $*"; }
 
@@ -43,10 +43,7 @@ trap on_exit58 EXIT TERM INT
 log(){ echo "[$(date '+%F %T')] $*"; S58_LAST="$*"; }
 
 # 0-pre. mutual exclusion vs the cron insurance (restart-maintenance.sh is
-# wrapped in flock -n on this same lock path by crontab). 2026-09-12 00:23
-# lesson: the two scripts interleaved — the dogfood swap SIGTERMed the bot the
-# insurance had just spawned, both raced on /tmp/tagent_env.snapshot, and the
-# spawn came up without ZAI_API_KEY (healthz down 60s, insurance re-engaged).
+# wrapped in flock -n on this same lock path by crontab).
 exec 9>/tmp/tagent_maintenance.lock
 flock -n 9 || { log "FATAL: another restart/insurance holds the lock - abort (no interference)"; exit 1; }
 
@@ -58,17 +55,13 @@ log "=== restart session start (target pid=$OLD_PID, shell $$) ==="
 # 类别枚举：healthy(200) / auth_fail(401|403) / timeout(curl 28) / unavailable(拒连 curl 7 及其他)
 # 分支语义：healthy→继续；auth_fail→AUTH_FAIL 告警并中止判定（**不 kill、不重建、不回滚**）；
 #          unavailable|timeout→等待窗口内视为正常状态（进程可能仍在初始化）。
-# 注释口径与 healthz 鉴权契约一致（08/8.1 裁决，已实测对齐）：healthz 在
-# assembly/host_face.go 经与 /task 同一个 authorize 判定——配了 TAGENT_RL_AUTH_TOKEN
-# 就必须带 Bearer，未配则只放行回环对端；因此未带凭据的探针收到 401 +
-# WWW-Authenticate，落上面的 auth_fail 类别，绝不被读成健康。
 HEALTH_URL="http://127.0.0.1:$PORT/healthz"
 PROBE_WAIT_TRIES="${PROBE_WAIT_TRIES:-3}"
 PROBE_WAIT_INTERVAL="${PROBE_WAIT_INTERVAL:-2}"
 PROBE_MAX_TIME="${PROBE_MAX_TIME:-3}"
 PROBE_CODE=""
 PROBE_CLASS=""
-RL_TOKEN="${TAGENT_RL_AUTH_TOKEN:-}"
+RL_TOKEN="${TAGENT_HEALTH_TOKEN:-}"
 AUTH_ARGS=()
 [ -n "$RL_TOKEN" ] && AUTH_ARGS=(-H "Authorization: Bearer $RL_TOKEN")
 probe_classify(){ # $1=http_code $2=curl 退出码 → stdout 类别
@@ -95,7 +88,7 @@ probe_guard(){ # 前置守卫：0=继续（healthy 或等待窗口走完）；3=
     for i in $(seq 1 "$PROBE_WAIT_TRIES"); do
         probe_healthz
         if [ "$PROBE_CLASS" = "auth_fail" ]; then
-            log "AUTH_FAIL: healthz returned $PROBE_CODE — token missing/mismatch (TAGENT_RL_AUTH_TOKEN). NOT killing; manual fix required"
+            log "AUTH_FAIL: healthz returned $PROBE_CODE — token missing/mismatch (TAGENT_HEALTH_TOKEN). NOT killing; manual fix required"
             return 3
         fi
         if [ "$PROBE_CLASS" = "healthy" ]; then return 0; fi
@@ -109,17 +102,18 @@ probe_guard(){ # 前置守卫：0=继续（healthy 或等待窗口走完）；3=
 
 # 0. preflight
 kill -0 "$OLD_PID" 2>/dev/null || { log "FATAL: pid $OLD_PID not alive, abort"; exit 1; }
-ss -tlnp 2>/dev/null | grep -q ":$PORT .*pid=$OLD_PID," || { log "FATAL: pid $OLD_PID does not hold :$PORT, abort"; exit 1; }
-log "preflight ok: pid alive and holds :$PORT"
-
-# 0b. 五态前置探测（R6 / D12）：鉴权失败绝不视作进程失效。401/403 在
-#     任何换装/杀进程动作之前中止；超时/拒连在等待窗口内视为正常；200 继续。
-probe_guard; PROBE_RC=$?
-if [ "$PROBE_RC" = 3 ]; then
-    log "=== restart session end (AUTH_FAIL) ==="
-    exit 3
+if [ -n "$PORT" ]; then
+    ss -tlnp 2>/dev/null | grep -q ":$PORT .*pid=$OLD_PID," || { log "FATAL: pid $OLD_PID does not hold :$PORT, abort"; exit 1; }
+    log "preflight ok: pid alive and holds :$PORT"
+    probe_guard; PROBE_RC=$?
+    if [ "$PROBE_RC" = 3 ]; then
+        log "=== restart session end (AUTH_FAIL) ==="
+        exit 3
+    fi
+    log "preflight probe: proceed (class=$PROBE_CLASS http=$PROBE_CODE)"
+else
+    log "preflight ok: pid $OLD_PID alive (no external health port configured)"
 fi
-log "preflight probe: proceed (class=$PROBE_CLASS http=$PROBE_CODE)"
 
 # 1. env snapshot (contains secrets -> chmod 600, removed after success)
 tr '\0' '\n' < "/proc/$OLD_PID/environ" > "$SNAP" || { log "FATAL: env snapshot failed"; exit 1; }
@@ -217,17 +211,29 @@ echo "$NEW_PID" > "$PIDF"
 log "launched pid=$NEW_PID (env re-injected)"
 
 # 6. health check loop
-# hardening-review-batch2 4.4：healthz 受 token 保护——探针与 Go 侧同源（assembly
-# 的 hostFaceTokenEnv 读 env TAGENT_RL_AUTH_TOKEN，host_face.go 的 healthz 经
-# authorize 判定）。401=AUTH_FAIL：
-# 告警且不误判新进程死亡（不 kill、不回滚），等人工/凭据修复。
-# N5/D12：分类与分支统一走 health-probe-block（与前置探测同一套判定）。
+# 分类与分支统一走 health-probe-block（与前置探测同一套判定）；未配置外部探针端口时以进程存活为准。
 PROBE_OUT=/tmp/tagent_healthz.json
 for i in $(seq 1 90); do
     sleep 2
+    if [ -z "$PORT" ]; then
+        if kill -0 "$NEW_PID" 2>/dev/null; then
+            echo "$NEW_PID" > "$DONEF"
+            touch /tmp/tagent_restart.done; log "RESTART OK: pid=$NEW_PID alive after ~$((i*2))s"
+            if [ "$SNAP" != "$DONEDIR/env.snapshot" ]; then
+                cp -f "$SNAP" "$DONEDIR/env.snapshot" 2>/dev/null && chmod 600 "$DONEDIR/env.snapshot"
+            fi
+            rm -f "$SNAP"
+            S58_OK=1
+            log "=== restart session end (SUCCESS) ==="
+            exit 0
+        fi
+        touch /tmp/tagent_restart.failed; log "FAIL: new process $NEW_PID died during startup - see tail of $LOGF; rollback hint: cp wechat-bot.prev wechat-bot && restart"
+        log "=== restart session end (FAILED) ==="
+        exit 1
+    fi
     probe_healthz
     if [ "$PROBE_CLASS" = "auth_fail" ]; then
-        log "AUTH_FAIL: healthz returned $PROBE_CODE — token missing/mismatch (TAGENT_RL_AUTH_TOKEN). NOT killing; manual fix required"
+        log "AUTH_FAIL: healthz returned $PROBE_CODE — token missing/mismatch (TAGENT_HEALTH_TOKEN). NOT killing; manual fix required"
         rm -f /tmp/tagent_restart.done
         log "=== restart session end (AUTH_FAIL) ==="
         exit 3

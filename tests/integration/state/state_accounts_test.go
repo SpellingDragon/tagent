@@ -29,8 +29,11 @@ func TestStaticBindingsAndAuthorityRefusals(t *testing.T) {
 		t.Fatalf("NewBindings failed: %v", err)
 	}
 	input["injected"] = state.AgentBinding{Model: native}
-	if bindings.Len() != 1 || len(bindings.AgentIDs()) != 1 || bindings.AgentIDs()[0] != "user" {
-		t.Fatalf("bindings summary = (%d, %+v), want one immutable user binding", bindings.Len(), bindings.AgentIDs())
+	if ids := bindings.AgentIDs(); len(ids) != 1 || ids[0] != "user" {
+		t.Fatalf("bindings AgentIDs = %+v, want one immutable user binding", ids)
+	}
+	if got, err := bindings.Get("user"); err != nil || got.Model == nil {
+		t.Fatalf("bindings.Get(user) = (%+v, %v), want live user binding", got, err)
 	}
 	if _, err := bindings.Get("injected"); !errors.Is(err, state.ErrAgentUnknown) {
 		t.Fatalf("mutated input agent error = %v, want ErrAgentUnknown", err)
@@ -68,17 +71,31 @@ func TestStaticBindingsAndAuthorityRefusals(t *testing.T) {
 	}
 
 	resources := state.NewToolResources("user-tools")
-	resources.SetVisible(state.VisibleSelection{
-		Tools:  []string{"read_file"},
-		MCP:    []string{"docs"},
-		Skills: []string{"audit"},
-	})
-	visible := resources.Visible()
-	if len(visible.Tools) != 1 || visible.Tools[0] != "read_file" || len(visible.MCP) != 1 || visible.MCP[0] != "docs" {
-		t.Fatalf("Visible = %+v, want narrowed selection", visible)
+	if resources.Name() != "user-tools" || len(resources.Tools(context.Background())) != 0 {
+		t.Fatalf("ToolResources initial = (%q, %d tools), want (user-tools, 0)", resources.Name(), len(resources.Tools(context.Background())))
 	}
 	if _, err := resources.FixateSkillLoad("req-1", "user", "audit", nil); !errors.Is(err, state.ErrSkillReadMissing) {
 		t.Fatalf("FixateSkillLoad with nil reader = %v, want ErrSkillReadMissing", err)
+	}
+	reads := 0
+	readAudit := func(name string) (state.SkillLoad, error) {
+		reads++
+		return state.SkillLoad{Body: "body-v" + string(rune('0'+reads)), Version: "v" + string(rune('0'+reads))}, nil
+	}
+	firstLoad, err := resources.FixateSkillLoad("req-1", "user", "audit", readAudit)
+	if err != nil || !firstLoad.Loaded || firstLoad.Version != "v1" {
+		t.Fatalf("first FixateSkillLoad = (%+v, %v), want loaded v1", firstLoad, err)
+	}
+	cachedLoad, err := resources.FixateSkillLoad("req-1", "user", "audit", readAudit)
+	if err != nil || cachedLoad.Version != "v1" || reads != 1 {
+		t.Fatalf("same-request FixateSkillLoad = (%+v, %v, reads=%d), want fixed v1 with 1 read", cachedLoad, err, reads)
+	}
+	nextLoad, err := resources.FixateSkillLoad("req-2", "user", "audit", readAudit)
+	if err != nil || nextLoad.Version != "v2" || reads != 2 {
+		t.Fatalf("next-request FixateSkillLoad = (%+v, %v, reads=%d), want refreshed v2 with 2 reads", nextLoad, err, reads)
+	}
+	if recorded := resources.SkillLoads(); len(recorded) != 1 || recorded[0].Skill != "audit" || recorded[0].Version != "v2" {
+		t.Fatalf("SkillLoads = %+v, want latest audit v2", recorded)
 	}
 	if err := resources.Close(); err != nil {
 		t.Fatalf("first ToolResources.Close failed: %v", err)
@@ -232,10 +249,16 @@ func TestSingleLedgerTaskConsumerAndSiteRegistry(t *testing.T) {
 	if err := occupancy.Occupy(event.Address{AgentID: "user"}, instance, "inv-3", "dec-3"); !errors.Is(err, state.ErrIncompleteAddress) {
 		t.Fatalf("incomplete address Occupy error = %v, want ErrIncompleteAddress", err)
 	}
-	if inv, dec, held := occupancy.Slot(addr, instance); !held || inv != "inv-1" || dec != "dec-1" {
-		t.Fatalf("Slot = (%q, %q, %v), want (inv-1, dec-1, true)", inv, dec, held)
+	if err := occupancy.Vacate(addr, instance, "inv-2"); !errors.Is(err, state.ErrSlotNotHeld) {
+		t.Fatalf("non-holder Vacate error = %v, want ErrSlotNotHeld", err)
 	}
 	if err := occupancy.Vacate(addr, instance, "inv-1"); err != nil {
 		t.Fatalf("Vacate failed: %v", err)
+	}
+	if err := occupancy.Occupy(addr, instance, "inv-2", "dec-2"); err != nil {
+		t.Fatalf("Occupy after vacate failed: %v", err)
+	}
+	if err := occupancy.Vacate(addr, instance, "inv-2"); err != nil {
+		t.Fatalf("second Vacate failed: %v", err)
 	}
 }

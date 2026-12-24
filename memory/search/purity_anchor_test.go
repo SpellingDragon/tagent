@@ -14,7 +14,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/memory/ledger"
-	"github.com/SpellingDragon/tagent/memory/replay"
 )
 
 // TestStoreIndexBoundedLRUCacheEvictsOldestEntry pins fixed-capacity LRU eviction ordering and digest invalidation.
@@ -136,26 +135,6 @@ func TestStoreIndexPaginationCursorBindingAndOverflowClamp(t *testing.T) {
 	if err != nil || len(extreme) != 0 {
 		t.Fatalf("max-offset cursor Search = (%d, %v), want (0, nil)", len(extreme), err)
 	}
-
-	projection := replay.NewReplayProjection()
-	for i := 0; i < 3; i++ {
-		projection.Append(ctx, replay.ProjectionEntry{
-			Key:     event.EventID(fmt.Sprintf("replay-huge-%d", i)),
-			Type:    event.TypeAgentOutput,
-			Summary: "summary",
-			Content: strings.Repeat("r", 200),
-			Time:    base,
-		})
-	}
-	for _, budget := range []int{math.MaxInt, math.MaxInt/4 + 1, math.MaxInt / 4, math.MaxInt / 2} {
-		assembled, err := assembleNoPanic(projection, ctx, budget)
-		if err != nil || len(assembled) != 3 {
-			t.Errorf("AssembleBudget(%d) = (%d, %v), want (3, nil)", budget, len(assembled), err)
-		}
-	}
-	if prefixed, err := assemblePrefixNoPanic(projection, ctx, math.MaxInt, 2); err != nil || len(prefixed) != 2 {
-		t.Errorf("AssembleBudgetPrefix(math.MaxInt, 2) = (%d, %v), want (2, nil)", len(prefixed), err)
-	}
 }
 
 // TestSearchPackagePurityNoRetiredStructures asserts production files carry no CMS, SLRU, or retired ledger symbols and expose MemoryIndex.
@@ -222,22 +201,4 @@ func searchNoPanic(idx *StoreIndex, ctx context.Context, scopes []durable.Scope,
 		}
 	}()
 	return idx.Search(ctx, scopes, q)
-}
-
-func assembleNoPanic(projection *replay.ReplayProjection, ctx context.Context, budget int) (entries []replay.ProjectionEntry, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("AssembleBudget panicked: %v", recovered)
-		}
-	}()
-	return projection.AssembleBudget(ctx, budget)
-}
-
-func assemblePrefixNoPanic(projection *replay.ReplayProjection, ctx context.Context, budget, prefix int) (entries []replay.ProjectionEntry, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("AssembleBudgetPrefix panicked: %v", recovered)
-		}
-	}()
-	return projection.AssembleBudgetPrefix(ctx, budget, prefix)
 }

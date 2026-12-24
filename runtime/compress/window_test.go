@@ -2,7 +2,6 @@ package compress_test
 
 import (
 	"context"
-	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -36,42 +35,33 @@ func TestFoldWindowDefaultsAndVolumeThreshold(t *testing.T) {
 	}
 }
 
-// TestCompressWindowConsumerSnapshotAndRestore verifies the zero-storage consumer contract and corrupt payload rejection.
-func TestCompressWindowConsumerSnapshotAndRestore(t *testing.T) {
+// TestCompressModuleHasNoWindowConsumer verifies compress exposes only its stateless RequestHook and Diagnostics.
+func TestCompressModuleHasNoWindowConsumer(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "session-main"}
-	mod := compress.NewModule(compress.WithWindow(compress.FoldWindow{
+	want := compress.FoldWindow{
 		ContextWindow:     4096,
 		CompressThreshold: 0.75,
 		KeepRecentTasks:   2,
-	}))
+	}
+	mod := compress.NewModule(compress.WithWindow(want))
 	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addr.AgentID}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if len(bundle.Consumers) != 1 {
-		t.Fatalf("Consumers = %d, want 1", len(bundle.Consumers))
+	if len(bundle.Consumers) != 0 {
+		t.Fatalf("Consumers = %d, want 0", len(bundle.Consumers))
 	}
-	consumer := bundle.Consumers[0]
-	if consumer.Name() != compress.ModuleName {
-		t.Fatalf("consumer.Name() = %q, want %q", consumer.Name(), compress.ModuleName)
+	if len(bundle.RequestHooks) != 1 {
+		t.Fatalf("RequestHooks = %d, want 1", len(bundle.RequestHooks))
 	}
-	if err := consumer.Apply(ctx, addr, plugin.CommittedFact{ID: "evt-1", Type: event.TypeExternalInput}); err != nil {
-		t.Fatalf("Apply: %v", err)
+	raw, err := bundle.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics: %v", err)
 	}
-	snap, err := consumer.Snapshot(ctx, addr)
-	if err != nil || strings.TrimSpace(string(snap)) != "{}" {
-		t.Fatalf("Snapshot = (%q, %v), want explicit empty JSON object", snap, err)
-	}
-	for _, valid := range [][]byte{nil, []byte(""), []byte("  "), []byte("{}"), []byte(`{"ignored":1}`)} {
-		if err := consumer.Restore(ctx, addr, valid); err != nil {
-			t.Fatalf("Restore(%q) unexpected error: %v", valid, err)
-		}
-	}
-	for _, corrupt := range [][]byte{[]byte("null"), []byte("{bad"), []byte("[]"), []byte("123"), []byte(`"str"`)} {
-		if err := consumer.Restore(ctx, addr, corrupt); !errors.Is(err, compress.ErrCorruptSnapshot) {
-			t.Fatalf("Restore(%q) error = %v, want ErrCorruptSnapshot", corrupt, err)
-		}
+	got, ok := raw.(compress.FoldWindow)
+	if !ok || got != want {
+		t.Fatalf("Diagnostics = (%T, %+v), want %+v", raw, raw, want)
 	}
 }
 

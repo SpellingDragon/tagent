@@ -38,8 +38,8 @@ var ErrInvalidBundle = errors.New("plugin: invalid bundle")
 // ErrDuplicateBundle reports two bundles carrying one name.
 var ErrDuplicateBundle = errors.New("plugin: bundle declared twice")
 
-// ErrScopeUnauthorized reports a fact read or wake request whose target scope
-// lies outside the agent's static authorization boundary.
+// ErrScopeUnauthorized reports a fact read, fact commit or wake request whose
+// target scope lies outside the agent's static authorization boundary.
 var ErrScopeUnauthorized = errors.New("plugin: target scope outside static authorization")
 
 // DiagnosticsFunc answers a read-only diagnostic reading for one mounted module.
@@ -63,6 +63,25 @@ type ScopedFactReader interface {
 	Scan(ctx context.Context, session event.Address, filter FactFilter) ([]CommittedFact, error)
 }
 
+// PendingFact carries one fact an authorized module requests to commit outside
+// StatefulConsumer in-memory folding. A zero Target commits to the framework
+// scope; a complete Target commits to that session scope.
+type PendingFact struct {
+	ID        event.EventID
+	Target    event.Address
+	Timestamp time.Time
+	Type      string
+	Summary   string
+	Meta      map[string]string
+	Body      []byte
+}
+
+// ScopedFactCommitter commits facts through the coordinator fence within one
+// mounted agent's static authorization boundary.
+type ScopedFactCommitter interface {
+	CommitFact(ctx context.Context, fact PendingFact) (CommittedFact, error)
+}
+
 // WakeInput carries one governed wake request routed through the target agent's full Loop.
 type WakeInput struct {
 	Target        event.Address
@@ -81,7 +100,8 @@ type ScopedWaker interface {
 // ModuleEnv is the set of base dependencies and statically scoped capability
 // handles the composition root hands every module at startup: the agent the
 // module is mounted for, its working and prompt directories, its context window
-// size, and its read-only fact reader and governed waker.
+// size, its read-only fact reader, its governed waker and its scoped fact
+// committer.
 type ModuleEnv struct {
 	AgentID       event.AgentID
 	WorkDir       string
@@ -89,23 +109,27 @@ type ModuleEnv struct {
 	ContextWindow int
 	Facts         ScopedFactReader
 	Waker         ScopedWaker
+	Committer     ScopedFactCommitter
 }
 
-// Bundle is the capability set one module Build answers: the hooks of the three
-// pipeline stages, the post-commit and model observers, the stateful consumers,
-// the tools, the optional diagnostics reader and the close hook that releases
+// Bundle is the capability set one module Build answers: the bundle name,
+// declared phase order and background sessions, the hooks of the three pipeline
+// stages, the post-commit and model observers, the stateful consumers, the
+// tools, the optional diagnostics reader and the close hook that releases
 // module resources.
 type Bundle struct {
-	Name           string
-	RequestHooks   []RequestHook
-	CallHooks      []CallHook
-	DeliveryHooks  []DeliveryHook
-	FactObservers  []FactObserver
-	ModelObservers []ModelObserver
-	Consumers      []StatefulConsumer
-	Tools          []trpctool.Tool
-	Diagnostics    DiagnosticsFunc
-	Close          func(context.Context) error
+	Name               string
+	Order              int
+	BackgroundSessions []event.SessionID
+	RequestHooks       []RequestHook
+	CallHooks          []CallHook
+	DeliveryHooks      []DeliveryHook
+	FactObservers      []FactObserver
+	ModelObservers     []ModelObserver
+	Consumers          []StatefulConsumer
+	Tools              []trpctool.Tool
+	Diagnostics        DiagnosticsFunc
+	Close              func(context.Context) error
 }
 
 // Module is one statically mounted plugin: the stable name the registry keys it

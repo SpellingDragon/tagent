@@ -1,7 +1,6 @@
 package task
 
 import (
-	"context"
 	"fmt"
 	"sort"
 	"time"
@@ -20,49 +19,32 @@ func (r *MemoryRegistry) Get(taskID event.TaskID) (TaskEntry, bool) {
 	return entry, ok
 }
 
-// Status returns the current status of taskID, or StatusUnknown and
-// ErrTaskNotFound when no record exists.
-func (r *MemoryRegistry) Status(ctx context.Context, taskID event.TaskID) (Status, error) {
-	if err := ctx.Err(); err != nil {
-		return StatusUnknown, err
-	}
-	entry, ok := r.Get(taskID)
-	if !ok {
-		return StatusUnknown, ErrTaskNotFound
-	}
-	return entry.Status, nil
-}
-
-// SessionTasks returns value copies of all tasks owned by source, ordered by TaskID.
-func (r *MemoryRegistry) SessionTasks(source event.Address) []TaskEntry {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	bucket := r.tasks[source]
-	out := make([]TaskEntry, 0, len(bucket))
-	for _, entry := range bucket {
-		out = append(out, entry)
-	}
-	r.mu.RUnlock()
-	sortByTaskID(out)
-	return out
-}
-
-// AllTasks returns value copies of all tasks across all sessions, ordered by TaskID.
+// AllTasks returns value copies of all tasks across all sessions, ordered by
+// owning source address, LastSeq, and TaskID.
 func (r *MemoryRegistry) AllTasks() []TaskEntry {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
-	out := make([]TaskEntry, 0)
+	var out []TaskEntry
 	for _, bucket := range r.tasks {
 		for _, entry := range bucket {
 			out = append(out, entry)
 		}
 	}
 	r.mu.RUnlock()
-	sortByTaskID(out)
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Spec.Source != out[j].Spec.Source {
+			return addressLess(out[i].Spec.Source, out[j].Spec.Source)
+		}
+		if out[i].LastSeq != out[j].LastSeq {
+			return out[i].LastSeq < out[j].LastSeq
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
 	return out
 }
 

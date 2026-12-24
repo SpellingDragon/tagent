@@ -93,54 +93,13 @@ type ObjectRef struct {
 	TaskID event.TaskID
 }
 
-// Cursor is the opaque continuation token of one bounded, paged read.
-//
-// A cursor is minted together with the read that produced it and stays bound to
-// that read's revision, authorization scope and filter. Presenting it under
-// another authorization scope or under another filter is refused by name
-// (ErrCursorScopeChanged, ErrCursorFilterChanged), replaying it at another
-// revision is refused by name (ErrCursorRevisionMismatch), and presenting one
-// whose bounded read window has expired is refused as ErrCursorWindowExpired.
-// The token is opaque and cannot be constructed or inspected outside this
-// package: it exposes no field, the zero value is not a usable cursor, and
-// carrying a cursor never widens the scope it was minted under.
-type Cursor struct {
-	bound cursorBinding
-}
+// Cursor is an opaque placeholder token retained in the Snapshot, List and
+// Detail signatures.
+type Cursor struct{}
 
-// cursorBinding is the identity one cursor answers for: the revision, the
-// authorization scope and the filter of the read that minted it. It is kept
-// unexported so no caller can forge a cursor or read its binding.
-type cursorBinding struct {
-	// Revision is the snapshot revision the minting read was anchored to.
-	Revision Revision
-	// Scope is the authorization scope the minting read ran under.
-	Scope AuthorizationScope
-	// Filter is the dimension filter the minting read ran under.
-	Filter ListFilter
-}
-
-// ErrCursorRevisionMismatch, ErrCursorScopeChanged, ErrCursorFilterChanged and
-// ErrCursorWindowExpired are the named cursor refusals: a cursor that does not
-// match the read it is presented with is refused by name and never answered
-// with a wrong page.
-var (
-	// ErrCursorRevisionMismatch refuses a cursor replayed at another revision
-	// than the one it was minted at.
-	ErrCursorRevisionMismatch = errors.New("query: the cursor was minted at another revision")
-	// ErrCursorScopeChanged refuses a cursor presented under another
-	// authorization scope than the one it was minted under.
-	ErrCursorScopeChanged = errors.New("query: the cursor was minted under another authorization scope")
-	// ErrCursorFilterChanged refuses a cursor presented under another filter
-	// than the one it was minted under.
-	ErrCursorFilterChanged = errors.New("query: the cursor was minted under another filter")
-	// ErrCursorWindowExpired refuses a cursor whose bounded read window has
-	// expired.
-	ErrCursorWindowExpired = errors.New("query: the cursor's read window has expired")
-	// ErrSnapshotBudgetExceeded refuses a read whose demand is larger than the
-	// single-snapshot object budget can hold faithfully.
-	ErrSnapshotBudgetExceeded = errors.New("query: the request exceeds the single-snapshot budget")
-)
+// ErrSnapshotBudgetExceeded refuses a read whose demand is larger than the
+// single-snapshot object budget can hold faithfully.
+var ErrSnapshotBudgetExceeded = errors.New("query: the request exceeds the single-snapshot budget")
 
 // Budget bounds what one snapshot read materializes: the largest number of
 // snapshot objects and the largest number of estimated bytes of snapshot

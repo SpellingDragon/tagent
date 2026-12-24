@@ -96,7 +96,7 @@ func NewBindings(entries map[event.AgentID]AgentBinding) (*Bindings, error) {
 	out := &Bindings{
 		agents: make(map[event.AgentID]AgentBinding, len(entries)),
 		order:  make([]event.AgentID, 0, len(entries)),
-		skills: NewSkillLedger(),
+		skills: newSkillLedger(),
 	}
 	for _, id := range ids {
 		if id == "" {
@@ -134,24 +134,14 @@ func (b *Bindings) SkillLedger() *SkillLedger {
 // the table holds no entry for it. The returned binding carries its own slice
 // copies, so a caller's edits never reach the table.
 func (b *Bindings) Get(id event.AgentID) (AgentBinding, error) {
-	binding, ok := b.Lookup(id)
-	if !ok {
-		return AgentBinding{}, fmt.Errorf("%w: %s", ErrAgentUnknown, id)
-	}
-	return binding, nil
-}
-
-// Lookup returns the binding held for the given agent and whether the table
-// holds one. The returned binding carries its own slice copies.
-func (b *Bindings) Lookup(id event.AgentID) (AgentBinding, bool) {
 	if b == nil {
-		return AgentBinding{}, false
+		return AgentBinding{}, fmt.Errorf("%w: %s", ErrAgentUnknown, id)
 	}
 	binding, ok := b.agents[id]
 	if !ok {
-		return AgentBinding{}, false
+		return AgentBinding{}, fmt.Errorf("%w: %s", ErrAgentUnknown, id)
 	}
-	return cloneAgentBinding(binding), true
+	return cloneAgentBinding(binding), nil
 }
 
 // AgentIDs returns the agent identities the table holds in sorted order as a
@@ -163,14 +153,6 @@ func (b *Bindings) AgentIDs() []event.AgentID {
 	return slices.Clone(b.order)
 }
 
-// Len reports how many agent bindings the table holds.
-func (b *Bindings) Len() int {
-	if b == nil {
-		return 0
-	}
-	return len(b.order)
-}
-
 // ToolFace reports the native tools one binding's request carries beside the
 // order their definitions are emitted in: the tools carried with the binding
 // in name order first, then the tools registered on its resources after the
@@ -180,15 +162,6 @@ func (b *Bindings) Len() int {
 // binding's own ones also keeps the provider-side prefix cache valid for the
 // larger stable part of the request.
 func ToolFace(binding AgentBinding, _ ...event.SessionID) (map[string]trpctool.Tool, []string) {
-	var visible []string
-	var narrowed bool
-	if resources, ok := binding.Set.(*ToolResources); ok {
-		selection := resources.Visible()
-		if selection.Tools != nil {
-			visible = selection.Tools
-			narrowed = true
-		}
-	}
 	tools := make(map[string]trpctool.Tool, len(binding.Tools))
 	stable := make([]string, 0, len(binding.Tools))
 	for _, t := range binding.Tools {
@@ -196,9 +169,6 @@ func ToolFace(binding AgentBinding, _ ...event.SessionID) (map[string]trpctool.T
 			continue
 		}
 		name := t.Declaration().Name
-		if narrowed && !slices.Contains(visible, name) {
-			continue
-		}
 		if _, held := tools[name]; held {
 			continue
 		}
@@ -214,9 +184,6 @@ func ToolFace(binding AgentBinding, _ ...event.SessionID) (map[string]trpctool.T
 				continue
 			}
 			name := t.Declaration().Name
-			if narrowed && !slices.Contains(visible, name) {
-				continue
-			}
 			if _, held := tools[name]; held {
 				continue
 			}

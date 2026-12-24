@@ -73,8 +73,8 @@ func TestUniformModulesRegistryComposesFlowAndValidatesParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildAll failed: %v", err)
 	}
-	if flow == nil || flow.Request == nil || len(flow.Consumers) != 2 {
-		t.Fatalf("flow = %v, want non-nil Request hook and two stateful consumers", flow)
+	if flow == nil || flow.Request == nil || len(flow.Consumers) != 1 {
+		t.Fatalf("flow = %v, want non-nil Request hook and one stateful consumer", flow)
 	}
 	if _, verdict, err := flow.Request(ctx, plugin.RequestPayload{AgentID: "user"}); err != nil || !verdict.IsAllow() {
 		t.Fatalf("flow.Request = (%+v, %v), want allow", verdict, err)

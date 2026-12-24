@@ -172,18 +172,6 @@ func (c *c7Chain) land(evt event.Event) {
 	c.byAddr[evt.Owner] = append(c.byAddr[evt.Owner], evt)
 }
 
-func (c *c7Chain) SessionHistory(addr event.Address) []model.Message {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]model.Message(nil), c.history[addr]...)
-}
-
-func (c *c7Chain) CommitHistory(addr event.Address, msgs []model.Message) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.history[addr] = append(c.history[addr], msgs...)
-}
-
 func (c *c7Chain) SessionFacts(addr event.Address) []event.Event {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -451,11 +439,11 @@ func TestLoopDispatchEnforcesKernelGovernanceSinglePostHookAndTailSystem(t *test
 		t.Fatalf("build bindings A: %v", err)
 	}
 	chainA := newC7Chain("a")
-	loopA := NewLoop(bindingsA, state.NewOccupancy(), "instance-a", nil)
-	loopA.SetHistory(chainA)
-	loopA.SetFactCommit(chainA.commit)
+	loopA := NewLoop(bindingsA, state.NewOccupancy(), "instance-a")
+	loopA.SetChain(chainA)
+	loopA.SetFactCommitter(factCommitterOf(chainA.commit))
 	loopA.SetApprovalBook(approval.NewApprovalManager(time.Hour))
-	t.Cleanup(loopA.StopResidents)
+	t.Cleanup(func() { stopLoopAndJoin(loopA) })
 
 	mainReady := []event.Event{{
 		Key:       event.EventID("input-main-1"),
@@ -650,10 +638,10 @@ func TestLoopDispatchEnforcesKernelGovernanceSinglePostHookAndTailSystem(t *test
 		t.Fatalf("bindings B skill ledger inherited skills from bindings A")
 	}
 	chainB := newC7Chain("b")
-	loopB := NewLoop(bindingsB, state.NewOccupancy(), "instance-b", nil)
-	loopB.SetHistory(chainB)
-	loopB.SetFactCommit(chainB.commit)
-	t.Cleanup(loopB.StopResidents)
+	loopB := NewLoop(bindingsB, state.NewOccupancy(), "instance-b")
+	loopB.SetChain(chainB)
+	loopB.SetFactCommitter(factCommitterOf(chainB.commit))
+	t.Cleanup(func() { stopLoopAndJoin(loopB) })
 	if _, err := loopB.drive(ctx, Invocation{
 		InvocationID: "inv-b-1",
 		Address:      mainAddr,
@@ -800,10 +788,10 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 		t.Fatalf("build negative bindings: %v", err)
 	}
 	chain := newC7Chain("neg")
-	loop := NewLoop(bindings, state.NewOccupancy(), "neg-instance", nil)
-	loop.SetHistory(chain)
-	loop.SetFactCommit(chain.commit)
-	t.Cleanup(loop.StopResidents)
+	loop := NewLoop(bindings, state.NewOccupancy(), "neg-instance")
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+	t.Cleanup(func() { stopLoopAndJoin(loop) })
 
 	if _, err := loop.drive(ctx, Invocation{
 		InvocationID: "inv-neg-main",
@@ -882,14 +870,30 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build backflow bindings: %v", err)
 	}
-	backflowLoop := NewLoop(backflowBindings, state.NewOccupancy(), "neg-backflow-inst", nil)
-	backflowLoop.SetHistory(backflowChain)
-	backflowLoop.SetFactCommit(backflowChain.commit)
-	t.Cleanup(backflowLoop.StopResidents)
+	backflowLoop := NewLoop(backflowBindings, state.NewOccupancy(), "neg-backflow-inst")
+	backflowLoop.SetChain(backflowChain)
+	backflowLoop.SetFactCommitter(factCommitterOf(backflowChain.commit))
+	t.Cleanup(func() { stopLoopAndJoin(backflowLoop) })
+
+	registry := task.NewMemoryRegistry()
+	taskLedger := NewLedgerTasks(registry, task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		return plugin.CommittedFact{ID: id, Type: factType, Body: body, Timestamp: time.Now().UTC()}, nil
+	})
+	backflowLoop.SetTaskLedger(taskLedger)
+	const backflowTaskID = event.TaskID("task-backflow")
+	if _, err := taskLedger.Admit(ctx, task.Spec{TaskID: backflowTaskID, CallID: "call-backflow", Source: backflowAddr, Target: backflowAddr}); err != nil {
+		t.Fatalf("admit backflow task: %v", err)
+	}
+	if err := taskLedger.Settle(ctx, backflowAddr, backflowTaskID, task.StatusSettled, "settled-backflow-body", "result-backflow-fact"); err != nil {
+		t.Fatalf("settle backflow task: %v", err)
+	}
 
 	consumers := NewConsumers(backflowLoop, ctx, nil)
 	backflowLoop.SetConsumers(consumers)
-	t.Cleanup(consumers.Stop)
+	t.Cleanup(func() { stopConsumersAndJoin(consumers) })
+	reflowKey := event.EventID("task-reflow-" + string(backflowTaskID))
+	injected := errors.New("c7 injected backflow commit failure")
+	backflowChain.setFail(true, injected)
 	consumer := consumers.Ensure(backflowAddr)
 	if consumer == nil {
 		t.Fatalf("mount backflow consumer failed")
@@ -898,6 +902,20 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 	for !consumer.Resting() && time.Now().Before(waitRest) {
 		time.Sleep(2 * time.Millisecond)
 	}
+	if backflowChain.hasFact(reflowKey) {
+		t.Fatalf("failed reflow stage fabricated fact %s", reflowKey)
+	}
+	if len(taskLedger.PendingReflow(backflowAddr)) != 1 {
+		t.Fatalf("failed reflow stage consumed task %s prematurely", backflowTaskID)
+	}
+	if backflowModel.requestCount() != 0 {
+		t.Fatalf("failed reflow stage woke %d model decision(s), want 0", backflowModel.requestCount())
+	}
+	if observer.countOf(reflowKey) != 0 {
+		t.Fatalf("failed reflow stage observed %s %d times, want 0", reflowKey, observer.countOf(reflowKey))
+	}
+
+	backflowChain.setFail(false, nil)
 	backflowChain.land(event.Event{
 		Key:       "input-backflow-unanswered",
 		Type:      event.TypeExternalInput,
@@ -908,51 +926,26 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 		Message:   model.Message{Role: model.RoleUser, Content: "UNANSWERED_INPUT_MARKER"},
 		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
 	})
-	invocationID := event.InvocationID("inv-backflow-failed")
-	backflowLoop.intakeFor(invocationID).setAddress(backflowAddr)
-	notice := task.Notice{TaskID: "task-backflow", Round: 1, Kind: task.NoticeSettled, Seq: 0, Event: "result-backflow-fact"}
-	injected := errors.New("c7 injected backflow commit failure")
-	backflowChain.setFail(true, injected)
-	if err := backflowLoop.Backflow(invocationID, notice); !errors.Is(err, injected) {
-		t.Fatalf("Backflow under commit failure = %v, want %v", err, injected)
-	}
-	deliveryKey := task.DeliveryFactKey(notice)
-	if backflowChain.hasFact(deliveryKey) {
-		t.Fatalf("failed Backflow fabricated settled delivery fact %s", deliveryKey)
-	}
-	intake := backflowLoop.intakeFor(invocationID)
-	intake.mu.Lock()
-	settledLen := len(intake.settled)
-	intake.mu.Unlock()
-	if settledLen != 0 {
-		t.Fatalf("failed Backflow advanced memory intake with %d settled entries, want 0", settledLen)
-	}
-	if backflowModel.requestCount() != 0 {
-		t.Fatalf("failed Backflow woke %d model decision(s), want 0", backflowModel.requestCount())
-	}
-	if observer.countOf(deliveryKey) != 0 {
-		t.Fatalf("failed Backflow observed delivery fact %s %d times, want 0", deliveryKey, observer.countOf(deliveryKey))
-	}
-
-	backflowChain.setFail(false, nil)
-	if err := backflowLoop.Backflow(invocationID, notice); err != nil {
-		t.Fatalf("Backflow after recovery = %v, want nil", err)
-	}
-	if !backflowChain.hasFact(deliveryKey) {
-		t.Fatalf("Backflow after recovery missed delivery fact %s", deliveryKey)
-	}
-	deliveryFacts := 0
-	for _, evt := range backflowChain.allFacts() {
-		if evt.Key == deliveryKey {
-			deliveryFacts++
-		}
-	}
-	if deliveryFacts != 1 {
-		t.Fatalf("delivery fact %s landed %d times, want 1", deliveryKey, deliveryFacts)
-	}
+	consumer.Wake()
 	deadline := time.Now().Add(5 * time.Second)
 	for backflowModel.requestCount() < 1 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
+	}
+	waitRest = time.Now().Add(2 * time.Second)
+	for !consumer.Resting() && time.Now().Before(waitRest) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !backflowChain.hasFact(reflowKey) {
+		t.Fatalf("reflow after recovery missed fact %s", reflowKey)
+	}
+	reflowFacts := 0
+	for _, evt := range backflowChain.allFacts() {
+		if evt.Key == reflowKey {
+			reflowFacts++
+		}
+	}
+	if reflowFacts != 1 {
+		t.Fatalf("reflow fact %s landed %d times, want 1", reflowKey, reflowFacts)
 	}
 	if backflowModel.requestCount() != 1 {
 		t.Fatalf("resumed consumption model requests = %d, want 1", backflowModel.requestCount())
@@ -960,6 +953,12 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 	backflowReqs := backflowModel.requests()
 	if !c7containsMessage(backflowReqs[0].Messages, "UNANSWERED_INPUT_MARKER") {
 		t.Fatalf("resumed request misses the real unanswered input fact: %+v", backflowReqs[0].Messages)
+	}
+	if !c7containsMessage(backflowReqs[0].Messages, "settled-backflow-body") {
+		t.Fatalf("resumed request misses the staged reflow body: %+v", backflowReqs[0].Messages)
+	}
+	if left := taskLedger.PendingReflow(backflowAddr); len(left) != 0 {
+		t.Fatalf("PendingReflow after completed turn = %+v, want empty", left)
 	}
 	outputCount := 0
 	for _, evt := range backflowChain.allFacts() {
@@ -970,8 +969,8 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 	if outputCount != 1 {
 		t.Fatalf("resumed consumption output facts = %d, want 1", outputCount)
 	}
-	if got := observer.countOf(deliveryKey); got != 1 {
-		t.Fatalf("recovered delivery fact %s observed %d times, want 1", deliveryKey, got)
+	if got := observer.countOf(reflowKey); got != 1 {
+		t.Fatalf("recovered reflow fact %s observed %d times, want 1", reflowKey, got)
 	}
 	if got := observer.countOf("input-backflow-unanswered"); got != 1 {
 		t.Fatalf("unanswered input fact observed %d times, want 1", got)
@@ -1003,10 +1002,10 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 		t.Fatalf("build pre-request bindings: %v", err)
 	}
 	preChain := newC7Chain("pre")
-	preLoop := NewLoop(preBindings, state.NewOccupancy(), "neg-pre-inst", nil)
-	preLoop.SetHistory(preChain)
-	preLoop.SetFactCommit(preChain.commit)
-	t.Cleanup(preLoop.StopResidents)
+	preLoop := NewLoop(preBindings, state.NewOccupancy(), "neg-pre-inst")
+	preLoop.SetChain(preChain)
+	preLoop.SetFactCommitter(factCommitterOf(preChain.commit))
+	t.Cleanup(func() { stopLoopAndJoin(preLoop) })
 	_, preErr := preLoop.drive(ctx, Invocation{
 		InvocationID: "inv-pre-denied",
 		Address:      preAddr,
@@ -1047,10 +1046,10 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 		t.Fatalf("build observer bindings: %v", err)
 	}
 	obsChain := newC7Chain("obs")
-	obsLoop := NewLoop(obsBindings, state.NewOccupancy(), "neg-obs-inst", nil)
-	obsLoop.SetHistory(obsChain)
-	obsLoop.SetFactCommit(obsChain.commit)
-	t.Cleanup(obsLoop.StopResidents)
+	obsLoop := NewLoop(obsBindings, state.NewOccupancy(), "neg-obs-inst")
+	obsLoop.SetChain(obsChain)
+	obsLoop.SetFactCommitter(factCommitterOf(obsChain.commit))
+	t.Cleanup(func() { stopLoopAndJoin(obsLoop) })
 	if _, err := obsLoop.drive(ctx, Invocation{
 		InvocationID: "inv-obs-error",
 		Address:      obsAddr,
@@ -1062,7 +1061,7 @@ func TestLoopRefusesUnwrappedBypassAndBackflowCommitFailure(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("observer error drive = %v, want the committed turn", err)
 	}
-	losses := obsLoop.RecordingLosses()
+	losses := obsLoop.recordingLosses()
 	if len(losses) == 0 || losses[0].Kind != "fact-observer" || !errors.Is(losses[0].Err, observerErr) {
 		t.Fatalf("RecordingLosses = %+v, want the fact-observer loss wrapping %v", losses, observerErr)
 	}

@@ -292,10 +292,11 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		}
 	}
 	return plugin.Bundle{
-		Name:        ModuleName,
-		Consumers:   []plugin.StatefulConsumer{consumer},
-		Diagnostics: rt.diagnostics,
-		Close:       closeFn,
+		Name:               ModuleName,
+		BackgroundSessions: []event.SessionID{reflectionAddr.SessionID},
+		Consumers:          []plugin.StatefulConsumer{consumer},
+		Diagnostics:        rt.diagnostics,
+		Close:              closeFn,
 	}, nil
 }
 

@@ -117,8 +117,8 @@ func TestDomainVocabularyIsNotResidue(t *testing.T) {
 	domain := dir + "/domain.go"
 	require.NoError(t, os.WriteFile(domain, []byte(
 		"package p\n\n"+
-			"// LegacyRecord is one legacy row held read-only: SchemaLegacyV1 and SchemaLegacyV2\n"+
-			"// rows are classified by classifyLegacyRow, the legacy import never writes them back\n"+
+			"// LegacyRecord is one legacy row held read-only: ErrLegacySchemaLine and ErrJournalLegacyLayout\n"+
+			"// rows are classified by legacyMarkerFields, the legacy import never writes them back\n"+
 			"// in their legacy shape, and a current record is never projected into a legacy one.\n"+
 			"type LegacyRecord struct{}\n"), 0o644))
 	require.Equal(t, 0, rulesIn(t, domain)["audit-marker"],

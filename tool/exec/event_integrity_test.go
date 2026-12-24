@@ -47,7 +47,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 		}
 		eventIntegrityAssertNoCompletionVerdict(t, "exec_run answer after the call returned", answer)
 
-		if held := manager.Held(); held != 1 {
+		if held := manager.heldCount(); held != 1 {
 			t.Fatalf("held after the call returned = %d, want the resource still held", held)
 		}
 		observed, err := manager.Observe(context.Background(), key)
@@ -68,7 +68,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 			t.Fatalf("explain.renewed = %d, want the one renewal this test drove", explanation.Renewed)
 		}
 		t.Logf("STATE returned-call: answer=%q alive=%v held=%d renewed=%d",
-			answer, observed.State, manager.Held(), explanation.Renewed)
+			answer, observed.State, manager.heldCount(), explanation.Renewed)
 	})
 
 	t.Run("partial_output_is_not_completion", func(t *testing.T) {
@@ -86,7 +86,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 		}
 		eventIntegrityAssertNoCompletionVerdict(t, "exec_run answer over a partial frame", answer)
 
-		if held := manager.Held(); held != 1 {
+		if held := manager.heldCount(); held != 1 {
 			t.Fatalf("held after the partial frame = %d, want the process still held", held)
 		}
 		observed, err := manager.Observe(context.Background(), key)
@@ -112,7 +112,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 			t.Fatalf("first monitor status over the partial frame = %q, want %q", status, MonitorWatch)
 		}
 		t.Logf("STATE partial-output: answer=%q status=%q alive=%v held=%d; no query face reports completion",
-			answer, status, observed.State, manager.Held())
+			answer, status, observed.State, manager.heldCount())
 	})
 
 	t.Run("same_key_capture_sees_more_output", func(t *testing.T) {
@@ -150,17 +150,17 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 		if strings.Contains(second, "exit=") || strings.Contains(second, "released") {
 			t.Fatalf("second exec_run answer = %q claims an ending the query never observed", second)
 		}
-		if acquired := manager.Acquired(); acquired != 1 {
+		if acquired := manager.acquiredCount(); acquired != 1 {
 			t.Fatalf("acquired = %d, want one execution started", acquired)
 		}
-		if reused := manager.Reused(); reused != 1 {
+		if reused := manager.reusedCount(); reused != 1 {
 			t.Fatalf("reused = %d, want the second acquisition answered from the held resource", reused)
 		}
-		if held := manager.Held(); held != 1 {
+		if held := manager.heldCount(); held != 1 {
 			t.Fatalf("held = %d, want the resource still held", held)
 		}
 		t.Logf("STATE same-key: first=%q second=%q acquired=%d reused=%d",
-			first, second, manager.Acquired(), manager.Reused())
+			first, second, manager.acquiredCount(), manager.reusedCount())
 	})
 
 	t.Run("release_reports_exit_code", func(t *testing.T) {
@@ -197,16 +197,16 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 		if !strings.Contains(released, "exit=7") {
 			t.Fatalf("exec_release answer = %q, want the observed exit code 7", released)
 		}
-		if held := manager.Held(); held != 0 {
+		if held := manager.heldCount(); held != 0 {
 			t.Fatalf("held after the confirmed release = %d, want nothing held", held)
 		}
-		if freed := manager.Released(); freed != 1 {
+		if freed := manager.releasedCount(); freed != 1 {
 			t.Fatalf("released = %d, want the one confirmed release", freed)
 		}
 		if _, err := manager.Explain(key); !errors.Is(err, ErrResourceUnknown) {
 			t.Fatalf("explain after the confirmed release = %v, want ErrResourceUnknown", err)
 		}
-		t.Logf("STATE exit-code: run=%q release=%q held=%d", answer, released, manager.Held())
+		t.Logf("STATE exit-code: run=%q release=%q held=%d", answer, released, manager.heldCount())
 	})
 
 	t.Run("released_or_named_unknown", func(t *testing.T) {
@@ -229,7 +229,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 		if !strings.Contains(released, "exit=-1") {
 			t.Fatalf("exec_release answer = %q, want the unobserved live exit reported as -1", released)
 		}
-		if held := manager.Held(); held != 0 {
+		if held := manager.heldCount(); held != 0 {
 			t.Fatalf("held after the confirmed release = %d, want nothing held", held)
 		}
 		unknownAnswer, err := eventIntegrityRelease(t, release, key)
@@ -269,10 +269,10 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 		if !strings.Contains(retained, "the executor did not observe an ending") {
 			t.Fatalf("exec_release answer = %q, want the reason the stop stayed unconfirmed", retained)
 		}
-		if held := retainedManager.Held(); held != 1 {
+		if held := retainedManager.heldCount(); held != 1 {
 			t.Fatalf("held after the unconfirmed stop = %d, want the resource retained", held)
 		}
-		if freed := retainedManager.Released(); freed != 0 {
+		if freed := retainedManager.releasedCount(); freed != 0 {
 			t.Fatalf("released = %d, want no release beside an unconfirmed stop", freed)
 		}
 		retainedExplanation, err := retainedManager.Explain(retainedKey)
@@ -286,7 +286,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 			t.Fatalf("scripted stops = %d, want the one stop the release drove", backend.stopCount())
 		}
 		t.Logf("STATE released: release=%q unknown=%v retained=%q held=%d",
-			released, ErrResourceUnknown, retained, retainedManager.Held())
+			released, ErrResourceUnknown, retained, retainedManager.heldCount())
 	})
 
 	t.Run("stable_is_not_success", func(t *testing.T) {
@@ -315,7 +315,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 			t.Fatalf("first monitor status = %q, want %q", first, MonitorWatch)
 		}
 		status := eventIntegrityAwaitMonitor(t, monitor, key, MonitorStable, 5*time.Second)
-		stored, observedAtAll := monitor.Status(key)
+		stored, observedAtAll := monitor.status(key)
 		if !observedAtAll || stored != MonitorStable {
 			t.Fatalf("monitor status = (%q, %v), want (%q, true)", stored, observedAtAll, MonitorStable)
 		}
@@ -327,7 +327,7 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 		if observed.State != ProbeAlive {
 			t.Fatalf("observed state beside the stable frame = %v, want %v", observed.State, ProbeAlive)
 		}
-		if held := manager.Held(); held != 1 {
+		if held := manager.heldCount(); held != 1 {
 			t.Fatalf("held beside the stable frame = %d, want the resource still held", held)
 		}
 		eventIntegrityAssertUnsettled(t, manager, key)
@@ -341,14 +341,14 @@ func TestEventIntegrityExecLifecycle(t *testing.T) {
 
 		t.Logf("STATE stable: status=%q alive=%v held=%d same-key=%q; "+
 			"the package exposes no success/completion report face",
-			status, observed.State, manager.Held(), sameKey)
+			status, observed.State, manager.heldCount(), sameKey)
 	})
 }
 
 // eventIntegrityManager returns the manager over a real tmux executor.
 func eventIntegrityManager(t *testing.T) (*Manager, *TmuxExecutor) {
 	t.Helper()
-	executor, err := NewTmuxExecutor()
+	executor, err := newTestTmuxExecutor()
 	if err != nil {
 		t.Fatalf("executor construction = %v, want a tmux executor", err)
 	}

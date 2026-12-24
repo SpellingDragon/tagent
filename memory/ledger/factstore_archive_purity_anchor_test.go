@@ -424,3 +424,298 @@ func verifyCorruptFrameRefusals(t *testing.T, ctx context.Context, base time.Tim
 	assertLedgerLogUnchanged(t, activePath, corrupted, "damaged payload checksum active.log")
 	_ = store.Close()
 }
+
+// TestFactStoreSeqOrderConflictGuardAndResidentHeadersOnly checks Seq ordering, conflict guards, HeadersOnly scans, and scope concurrency.
+func TestFactStoreSeqOrderConflictGuardAndResidentHeadersOnly(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+
+	verifySeqOrderAndConflictGuards := func(t *testing.T, label string, store durable.FactStore) {
+		t.Helper()
+		scope := durable.Session(event.Address{AgentID: "agent-order", SessionID: event.SessionID("session-" + label)})
+
+		r1 := testFactRecord(scope, "z-first", "alpha", base.Add(10*time.Second), []byte("one"), "first")
+		r1.Header.Meta = map[string]string{"k": "v1"}
+		r2 := testFactRecord(scope, "a-second", "beta", base.Add(-10*time.Second), []byte("two"), "second")
+		r2.Header.Meta = nil
+		r3 := testFactRecord(scope, "m-third", "alpha", base, []byte("three"), "third")
+		r3.Header.Meta = map[string]string{"k": "v3"}
+
+		committed, err := store.AppendCommitted(ctx, scope, r1, r2)
+		if err != nil {
+			t.Fatalf("%s: append first batch: %v", label, err)
+		}
+		if len(committed) != 2 || committed[0].Header.Seq != 1 || committed[1].Header.Seq != 2 {
+			t.Fatalf("%s: first batch = %+v, want seqs [1, 2]", label, committed)
+		}
+		if _, err := store.AppendCommitted(ctx, scope, r3); err != nil {
+			t.Fatalf("%s: append third record: %v", label, err)
+		}
+
+		assertSeqIDs := func(name string, got []durable.FactRecord, want []event.EventID) {
+			t.Helper()
+			if len(got) != len(want) {
+				t.Fatalf("%s/%s len = %d, want %d", label, name, len(got), len(want))
+			}
+			for i, id := range want {
+				if got[i].Header.ID != id {
+					t.Errorf("%s/%s[%d] = (seq=%d, id=%q), want id=%q", label, name, i, got[i].Header.Seq, got[i].Header.ID, id)
+				}
+			}
+		}
+
+		all, err := store.Scan(ctx, durable.ScanQuery{Scope: scope})
+		if err != nil {
+			t.Fatalf("%s: full scan: %v", label, err)
+		}
+		assertSeqIDs("all", all, []event.EventID{"z-first", "a-second", "m-third"})
+
+		headers, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
+		if err != nil {
+			t.Fatalf("%s: headers scan: %v", label, err)
+		}
+		assertSeqIDs("headers", headers, []event.EventID{"z-first", "a-second", "m-third"})
+
+		paged, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, Offset: 1, Limit: 2})
+		if err != nil {
+			t.Fatalf("%s: paged scan: %v", label, err)
+		}
+		assertSeqIDs("paged", paged, []event.EventID{"a-second", "m-third"})
+
+		windowed, err := store.Scan(ctx, durable.ScanQuery{
+			Scope: scope,
+			Since: base,
+			Until: base.Add(10 * time.Second),
+		})
+		if err != nil {
+			t.Fatalf("%s: windowed scan: %v", label, err)
+		}
+		assertSeqIDs("windowed", windowed, []event.EventID{"z-first", "m-third"})
+
+		typed, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, Types: []string{"alpha"}})
+		if err != nil {
+			t.Fatalf("%s: typed scan: %v", label, err)
+		}
+		assertSeqIDs("typed", typed, []event.EventID{"z-first", "m-third"})
+
+		emptyMetaReplay := testFactRecord(scope, "a-second", "beta", base.Add(-10*time.Second), []byte("two"), "second")
+		emptyMetaReplay.Header.Meta = map[string]string{}
+		replayed, err := store.AppendCommitted(ctx, scope, emptyMetaReplay)
+		if err != nil || len(replayed) != 1 || replayed[0].Fresh || replayed[0].Header.Seq != 2 {
+			t.Fatalf("%s: nil vs empty meta replay = (%+v, %v), want non-fresh seq 2", label, replayed, err)
+		}
+
+		diffType := testFactRecord(scope, "z-first", "gamma", base.Add(10*time.Second), []byte("one"), "first")
+		diffType.Header.Meta = map[string]string{"k": "v1"}
+		diffMetaVal := testFactRecord(scope, "z-first", "alpha", base.Add(10*time.Second), []byte("one"), "first")
+		diffMetaVal.Header.Meta = map[string]string{"k": "other"}
+		diffMetaExtra := testFactRecord(scope, "z-first", "alpha", base.Add(10*time.Second), []byte("one"), "first")
+		diffMetaExtra.Header.Meta = map[string]string{"k": "v1", "extra": "x"}
+		diffMetaMissing := testFactRecord(scope, "z-first", "alpha", base.Add(10*time.Second), []byte("one"), "first")
+		diffMetaMissing.Header.Meta = nil
+		for _, tc := range []struct {
+			name string
+			rec  durable.FactRecord
+		}{
+			{"type", diffType},
+			{"meta-value", diffMetaVal},
+			{"meta-extra", diffMetaExtra},
+			{"meta-missing", diffMetaMissing},
+		} {
+			if _, err := store.AppendCommitted(ctx, scope, tc.rec); !errors.Is(err, durable.ErrConflict) {
+				t.Errorf("%s: conflict(%s) err = %v, want ErrConflict", label, tc.name, err)
+			}
+		}
+
+		batchNew := testFactRecord(scope, "batch-new", "alpha", base.Add(20*time.Second), []byte("same"), "new")
+		batchNew.Header.Meta = map[string]string{"k": "a"}
+		batchDupConflict := testFactRecord(scope, "batch-new", "alpha", base.Add(20*time.Second), []byte("same"), "new")
+		batchDupConflict.Header.Meta = map[string]string{"k": "b"}
+		if _, err := store.AppendCommitted(ctx, scope, batchNew, batchDupConflict); !errors.Is(err, durable.ErrConflict) {
+			t.Errorf("%s: intra-batch meta conflict err = %v, want ErrConflict", label, err)
+		}
+
+		presetPos := testFactRecord(scope, "preset-pos", "alpha", base.Add(30*time.Second), []byte("pos"), "pos")
+		presetPos.Header.Seq = 10
+		if _, err := store.AppendCommitted(ctx, scope, presetPos); err == nil {
+			t.Errorf("%s: preset positive seq succeeded, want error", label)
+		}
+		presetNeg := testFactRecord(scope, "preset-neg", "alpha", base.Add(31*time.Second), []byte("neg"), "neg")
+		presetNeg.Header.Seq = -1
+		if _, err := store.AppendCommitted(ctx, scope, presetNeg); err == nil {
+			t.Errorf("%s: preset negative seq succeeded, want error", label)
+		}
+
+		afterRefusals, err := store.Scan(ctx, durable.ScanQuery{Scope: scope})
+		if err != nil {
+			t.Fatalf("%s: scan after refusals: %v", label, err)
+		}
+		assertSeqIDs("after-refusals", afterRefusals, []event.EventID{"z-first", "a-second", "m-third"})
+
+		next := testFactRecord(scope, "seq-four", "alpha", base.Add(40*time.Second), []byte("four"), "four")
+		nextOut, err := store.AppendCommitted(ctx, scope, next)
+		if err != nil || len(nextOut) != 1 || nextOut[0].Header.Seq != 4 {
+			t.Fatalf("%s: follow-up after refusals = (%+v, %v), want seq 4", label, nextOut, err)
+		}
+	}
+
+	memStore := NewMemoryFactStore()
+	defer memStore.Close()
+	verifySeqOrderAndConflictGuards(t, "memory", memStore)
+
+	fileRoot := t.TempDir()
+	fileStore, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: fileRoot, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open file store: %v", err)
+	}
+	defer fileStore.Close()
+	verifySeqOrderAndConflictGuards(t, "file", fileStore)
+
+	dupRoot, dupScope, dupPath, dupFrames := buildCleanFactRoot(t, ctx)
+	dupRec := testFactRecord(dupScope, "corrupt-2", "different_type", base.Add(time.Second), []byte("body-two"), "two")
+	dupRec.Header.Seq = 2
+	dupRec.Header.BodyLen = int64(len(dupRec.Body))
+	dupRec.Header.PayloadSHA256 = payloadSHA256(dupRec.Body)
+	dupFrame, err := encodeFactFrame(dupRec)
+	if err != nil {
+		t.Fatalf("encode conflicting dup frame: %v", err)
+	}
+	writeLedgerLog(t, dupPath, concatLedgerBytes(dupFrames[0], dupFrames[1], dupFrame))
+	dupStore, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: dupRoot})
+	if err != nil {
+		t.Fatalf("open dup store: %v", err)
+	}
+	if _, err := dupStore.Scan(ctx, durable.ScanQuery{Scope: dupScope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("cold load conflicting header frame err = %v, want ErrArchiveCorrupt", err)
+	}
+	_ = dupStore.Close()
+
+	bigRoot := t.TempDir()
+	bigStore, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: bigRoot, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open big store: %v", err)
+	}
+	bigAddr := event.Address{AgentID: "agent-hdr", SessionID: "session-hdr"}
+	bigScope := durable.Session(bigAddr)
+	bigBody := bytes.Repeat([]byte("H"), 256<<10)
+	bigRec := testFactRecord(bigScope, "big-1", "agent_output", base, bigBody, "big")
+	if _, err := bigStore.AppendCommitted(ctx, bigScope, bigRec); err != nil {
+		t.Fatalf("append big record: %v", err)
+	}
+	if err := bigStore.Close(); err != nil {
+		t.Fatalf("close big writer: %v", err)
+	}
+	bigReader, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: bigRoot})
+	if err != nil {
+		t.Fatalf("open big reader: %v", err)
+	}
+	defer bigReader.Close()
+	if _, err := bigReader.Scan(ctx, durable.ScanQuery{Scope: bigScope, HeadersOnly: true}); err != nil {
+		t.Fatalf("cold HeadersOnly scan: %v", err)
+	}
+	bigActivePath := filepath.Join(bigRoot, filepath.FromSlash(SessionRangeKey(bigAddr)), activeLogFileName)
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(bigActivePath, 0o000); err != nil {
+			t.Fatalf("chmod active.log 0000: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(bigActivePath, 0o644) })
+	}
+	for i := 0; i < 4; i++ {
+		hdrs, err := bigReader.Scan(ctx, durable.ScanQuery{Scope: bigScope, HeadersOnly: true})
+		if err != nil {
+			t.Fatalf("resident HeadersOnly scan[%d] failed (reopened active.log?): %v", i, err)
+		}
+		if len(hdrs) != 1 || hdrs[0].Header.ID != "big-1" || hdrs[0].Body != nil {
+			t.Fatalf("resident HeadersOnly scan[%d] = %+v, want single header without body", i, hdrs)
+		}
+		hdrs[0].Header.Meta["mutated"] = "yes"
+	}
+	checkHdrs, err := bigReader.Scan(ctx, durable.ScanQuery{Scope: bigScope, HeadersOnly: true})
+	if err != nil || checkHdrs[0].Header.Meta["mutated"] != "" {
+		t.Errorf("resident header meta mutated across calls: (%+v, %v)", checkHdrs, err)
+	}
+	if err := os.Remove(bigActivePath); err != nil {
+		t.Fatalf("remove active.log: %v", err)
+	}
+	if _, err := bigReader.Scan(ctx, durable.ScanQuery{Scope: bigScope, HeadersOnly: true}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Errorf("resident HeadersOnly after active.log removal err = %v, want ErrArchiveCorrupt", err)
+	}
+
+	concRoot := t.TempDir()
+	concFile, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: concRoot, WriteRights: true})
+	if err != nil {
+		t.Fatalf("open concurrent file store: %v", err)
+	}
+	defer concFile.Close()
+	concMem := NewMemoryFactStore()
+	defer concMem.Close()
+	runConcurrent := func(t *testing.T, label string, store durable.FactStore) {
+		t.Helper()
+		const workers = 8
+		const perWorker = 8
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers*2)
+		for w := 0; w < workers; w++ {
+			scope := durable.Session(event.Address{
+				AgentID:   "agent-conc",
+				SessionID: event.SessionID(fmt.Sprintf("session-%s-%02d", label, w)),
+			})
+			wg.Add(1)
+			go func(w int, scope durable.Scope) {
+				defer wg.Done()
+				for i := 0; i < perWorker; i++ {
+					id := event.EventID(fmt.Sprintf("w%02d-r%02d", w, i))
+					body := []byte(fmt.Sprintf("payload-%d-%d", w, i))
+					rec := testFactRecord(scope, id, "agent_output", base.Add(time.Duration(perWorker-i)*time.Second), body, "conc")
+					if _, err := store.AppendCommitted(ctx, scope, rec); err != nil {
+						errCh <- err
+						return
+					}
+					if err := store.SaveCheckpoint(ctx, scope, int64(i+1), body); err != nil {
+						errCh <- err
+						return
+					}
+					if _, ok, err := store.LoadCheckpoint(ctx, scope); err != nil || !ok {
+						errCh <- fmt.Errorf("load checkpoint %s/%d: ok=%v err=%v", scope, i, ok, err)
+						return
+					}
+				}
+			}(w, scope)
+			wg.Add(1)
+			go func(scope durable.Scope) {
+				defer wg.Done()
+				for i := 0; i < perWorker; i++ {
+					hdrs, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					for idx := 1; idx < len(hdrs); idx++ {
+						if hdrs[idx-1].Header.Seq >= hdrs[idx].Header.Seq {
+							errCh <- fmt.Errorf("non-increasing seq in %s: %d >= %d", scope, hdrs[idx-1].Header.Seq, hdrs[idx].Header.Seq)
+							return
+						}
+					}
+					if _, err := store.ListScopes(ctx); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}(scope)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Errorf("%s concurrent error: %v", label, err)
+		}
+	}
+	runConcurrent(t, "file", concFile)
+	runConcurrent(t, "memory", concMem)
+
+	if fs := concFile.(*fileFactStore); len(fs.gates) != 0 {
+		t.Errorf("fileFactStore leaked %d idle scope gates", len(fs.gates))
+	}
+	if len(concMem.gates) != 0 {
+		t.Errorf("MemoryFactStore leaked %d idle scope gates", len(concMem.gates))
+	}
+}

@@ -169,6 +169,16 @@ func (c *matrixConsumer) setRestoreErr(scope event.Address, err error) {
 	c.restoreErrs[scope] = err
 }
 
+func (c *matrixConsumer) setApplyErr(scope event.Address, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		delete(c.applyErrs, scope)
+		return
+	}
+	c.applyErrs[scope] = err
+}
+
 func sameIDs(got, want []event.EventID) bool {
 	if len(got) != len(want) {
 		return false
@@ -326,6 +336,11 @@ func assertCheckpointPackageHygiene(t *testing.T) {
 		"TypeCheckpoint":            true,
 		"WriteCheckpoint":           true,
 		"ErrScopeListerUnsupported": true,
+		"CheckpointDirty":           true,
+		"LastCheckpointError":       true,
+		"AddFactObservers":          true,
+		"SortAddresses":             true,
+		"lastSaveErr":               true,
 	}
 	forbiddenProdImports := []string{
 		"github.com/SpellingDragon/tagent/memory/ledger",

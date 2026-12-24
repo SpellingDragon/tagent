@@ -44,10 +44,6 @@ func Deny(reason, rule string) Verdict {
 // IsAllow reports whether the verdict lets the pass continue.
 func (v Verdict) IsAllow() bool { return v.Kind == VerdictAllow }
 
-// IsBlocking reports whether the verdict stops the pass: every kind other than
-// VerdictAllow blocks, so an empty or unknown kind fails closed.
-func (v Verdict) IsBlocking() bool { return !v.IsAllow() }
-
 // String renders the verdict kind beside the matched rule and reason.
 func (v Verdict) String() string {
 	if v.Rule == "" && v.Reason == "" {

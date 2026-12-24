@@ -92,14 +92,6 @@ type StateEvent struct {
 // ending. An observer MUST NOT call back into the manager synchronously.
 type StateObserver func(StateEvent)
 
-// WithStateObserver attaches the lifecycle observer of one manager. Only a
-// manager carrying an observer starts the post-return tracker; a manager beside
-// none keeps the call-scoped renewal and the query face of the resource
-// exactly as they were.
-func WithStateObserver(observer StateObserver) ManagerOption {
-	return func(m *Manager) { m.observer = observer }
-}
-
 // withOwner binds the responsibility range one acquisition is tracked for. It
 // is the option the run tool fills from its owner resolver and never a public
 // acquisition option: an owner names the caller's own frame, not a choice the

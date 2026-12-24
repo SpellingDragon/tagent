@@ -24,6 +24,10 @@ const maxAuditRecords = 512
 // maxSeenRecords bounds the fact identifiers one scope tracks for idempotency.
 const maxSeenRecords = 4096
 
+// defaultPendingAdmitTTL bounds how long an uncommitted pre-call budget
+// reservation remains active before automatic reclamation.
+const defaultPendingAdmitTTL = 2 * time.Minute
+
 const (
 	taskRecordFactType     = "tagent.task.fact"
 	taskTransitionAdmitted = "admitted"
@@ -56,13 +60,91 @@ type DenialRecord struct {
 	Timestamp  int64     `json:"ts"`
 }
 
+type pendingAdmit struct {
+	callID string
+	level  RiskLevel
+	at     time.Time
+}
+
 type scopeState struct {
-	budget        *BudgetManager
-	audits        []DenialRecord
-	seen          map[string]bool
-	seenOrder     []string
-	seenHead      int
-	pendingAdmits map[RiskLevel]int
+	budget    *BudgetManager
+	audits    []DenialRecord
+	seen      map[string]bool
+	seenOrder []string
+	seenHead  int
+	pending   []pendingAdmit
+}
+
+func (s *scopeState) prunePending(now time.Time, ttl time.Duration) {
+	if len(s.pending) == 0 {
+		return
+	}
+	kept := s.pending[:0]
+	for _, entry := range s.pending {
+		if ttl > 0 && !now.IsZero() && !entry.at.IsZero() {
+			if entry.at.After(now) || now.Sub(entry.at) >= ttl {
+				continue
+			}
+		}
+		kept = append(kept, entry)
+	}
+	s.pending = kept
+}
+
+func (s *scopeState) pendingCount(level RiskLevel) int64 {
+	var count int64
+	for _, entry := range s.pending {
+		if entry.level == level {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *scopeState) consumePending(callID string, level RiskLevel) bool {
+	if callID != "" {
+		for i, entry := range s.pending {
+			if entry.callID == callID {
+				s.pending = append(s.pending[:i], s.pending[i+1:]...)
+				return true
+			}
+		}
+		for i, entry := range s.pending {
+			if entry.callID == "" && entry.level == level {
+				s.pending = append(s.pending[:i], s.pending[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+	for i, entry := range s.pending {
+		if entry.level == level {
+			s.pending = append(s.pending[:i], s.pending[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *scopeState) releasePendingByCallID(callID string) {
+	if callID == "" || len(s.pending) == 0 {
+		return
+	}
+	kept := s.pending[:0]
+	for _, entry := range s.pending {
+		if entry.callID == callID {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	s.pending = kept
+}
+
+func (s *scopeState) hasSeen(id string) bool {
+	if id == "" || s.seen == nil {
+		return false
+	}
+	return s.seen[id]
 }
 
 func (s *scopeState) markSeen(factID string) bool {
@@ -89,12 +171,57 @@ func (s *scopeState) markSeen(factID string) bool {
 
 type taskFactWire struct {
 	Transition string `json:"transition"`
+	CallID     string `json:"call_id"`
 	Tool       string `json:"tool"`
 	Level      string `json:"level"`
 	Spec       struct {
+		CallID      string `json:"CallID"`
+		CallIDSnake string `json:"call_id"`
 		Tool        string `json:"tool"`
 		Description string `json:"description"`
 	} `json:"spec"`
+}
+
+type callIDBodyWire struct {
+	CallID      string `json:"call_id"`
+	CallIDCamel string `json:"CallID"`
+	Spec        struct {
+		CallID      string `json:"CallID"`
+		CallIDSnake string `json:"call_id"`
+	} `json:"spec"`
+	Message struct {
+		ToolID     string `json:"tool_id"`
+		ToolCallID string `json:"tool_call_id"`
+	} `json:"message"`
+}
+
+func extractCallID(record plugin.CommittedFact) string {
+	for _, key := range []string{"governance.call_id", "call_id"} {
+		if v := strings.TrimSpace(record.Meta[key]); v != "" {
+			return v
+		}
+	}
+	trimmed := bytes.TrimSpace(record.Body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var wire callIDBodyWire
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return ""
+	}
+	for _, candidate := range []string{
+		wire.CallID,
+		wire.CallIDCamel,
+		wire.Spec.CallID,
+		wire.Spec.CallIDSnake,
+		wire.Message.ToolID,
+		wire.Message.ToolCallID,
+	} {
+		if v := strings.TrimSpace(candidate); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 type stateWire struct {
@@ -157,7 +284,15 @@ func (c *Consumer) stateForLocked(scope event.Address) *scopeState {
 	return state
 }
 
-func (c *Consumer) canAdmit(scope event.Address, level RiskLevel) error {
+func (c *Consumer) pendingTTL() time.Duration {
+	ttl := defaultPendingAdmitTTL
+	if c != nil && c.budgetCfg != nil && c.budgetCfg.Window > 0 && c.budgetCfg.Window < ttl {
+		ttl = c.budgetCfg.Window
+	}
+	return ttl
+}
+
+func (c *Consumer) checkAdmit(scope event.Address, level RiskLevel) error {
 	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
 		return nil
 	}
@@ -167,47 +302,96 @@ func (c *Consumer) canAdmit(scope event.Address, level RiskLevel) error {
 	if state.budget == nil {
 		return nil
 	}
-	if err := state.budget.Check(level); err != nil {
+	now := state.budget.Now()
+	state.prunePending(now, c.pendingTTL())
+	return state.budget.CheckWithPending(level, state.pendingCount(level))
+}
+
+func (c *Consumer) reserveAdmit(scope event.Address, callID string, level RiskLevel) error {
+	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
+		return nil
+	}
+	callID = strings.TrimSpace(callID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.stateForLocked(scope)
+	if state.budget == nil {
+		return nil
+	}
+	now := state.budget.Now()
+	state.prunePending(now, c.pendingTTL())
+	if callID != "" {
+		for i, entry := range state.pending {
+			if entry.callID != callID {
+				continue
+			}
+			if entry.level == level {
+				state.pending[i].at = now
+				return nil
+			}
+			state.pending = append(state.pending[:i], state.pending[i+1:]...)
+			break
+		}
+	}
+	if err := state.budget.CheckWithPending(level, state.pendingCount(level)); err != nil {
 		return err
 	}
-	if state.pendingAdmits == nil {
-		state.pendingAdmits = map[RiskLevel]int{}
-	}
-	state.pendingAdmits[level]++
+	state.pending = append(state.pending, pendingAdmit{
+		callID: callID,
+		level:  level,
+		at:     now,
+	})
 	return nil
 }
 
-func (c *Consumer) chargeBudgetAt(scope event.Address, factID string, level RiskLevel, at time.Time) {
-	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
+func (c *Consumer) releasePending(scope event.Address, callID string) {
+	if c == nil || callID == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	state := c.stateForLocked(scope)
-	if !state.markSeen(factID) {
+	state := c.scopes[scope]
+	if state == nil {
 		return
+	}
+	state.releasePendingByCallID(callID)
+}
+
+func (c *Consumer) chargeBudgetAt(scope event.Address, factID, callID string, level RiskLevel, at time.Time) {
+	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
+		return
+	}
+	callID = strings.TrimSpace(callID)
+	callKey := ""
+	if callID != "" {
+		callKey = "call:" + callID
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.stateForLocked(scope)
+	if state.hasSeen(factID) || state.hasSeen(callKey) {
+		if callID != "" {
+			state.releasePendingByCallID(callID)
+		}
+		return
+	}
+	state.markSeen(factID)
+	if callKey != "" {
+		state.markSeen(callKey)
 	}
 	budget := state.budget
 	if budget == nil {
 		return
 	}
 	now := budget.Now()
+	state.prunePending(now, c.pendingTTL())
+	hadPending := state.consumePending(callID, level)
 	effectiveAt := at
 	switch {
 	case effectiveAt.IsZero():
-		if state.pendingAdmits[level] > 0 {
-			state.pendingAdmits[level]--
-		}
 		effectiveAt = now
-	case effectiveAt.Before(now.Add(-budget.cfg.Window)):
-		if state.pendingAdmits[level] > 0 {
-			state.pendingAdmits[level]--
-			effectiveAt = now
-		}
-	default:
-		if state.pendingAdmits[level] > 0 {
-			state.pendingAdmits[level]--
-		}
+	case effectiveAt.Before(now.Add(-budget.cfg.Window)) && hadPending:
+		effectiveAt = now
 	}
 	_ = budget.AdmitAt(level, effectiveAt)
 }
@@ -292,11 +476,11 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 		c.observe(scope, record)
 	case event.TypeActionCommand:
 		if level, ok := c.levelForCommand(record); ok {
-			c.chargeBudgetAt(scope, string(record.ID), level, record.Timestamp)
+			c.chargeBudgetAt(scope, string(record.ID), extractCallID(record), level, record.Timestamp)
 		}
 	case taskRecordFactType:
 		if level, ok := c.levelForTaskFact(record); ok {
-			c.chargeBudgetAt(scope, string(record.ID), level, record.Timestamp)
+			c.chargeBudgetAt(scope, string(record.ID), extractCallID(record), level, record.Timestamp)
 		}
 	}
 	return nil
@@ -420,6 +604,11 @@ func (c *Consumer) observe(scope event.Address, record plugin.CommittedFact) {
 	}
 	digest := record.Meta["args_digest"]
 	agent := record.Meta["agent"]
+	if subtype == SubtypeDenial || subtype == SubtypeApproval {
+		if callID := extractCallID(record); callID != "" {
+			c.releasePending(scope, callID)
+		}
+	}
 	c.appendAudit(scope, DenialRecord{
 		Subtype:    subtype,
 		ToolName:   tool,

@@ -24,19 +24,26 @@
 | **read_multiple_files** | 批量读取多个文件或匹配 glob |
 | **replace_content** | 替换文件中的指定内容 |
 
-### 其他工具
+### 外部命令执行工具（`exec` 预设）
 
 | 工具 | 适用场景 |
 |------|---------|
-| **exec** | 简单的 shell 命令执行。当指令足够简单（如 `ls`、`pwd`、`whoami`），不需要专门的文件操作时，直接用 exec 执行 |
+| **exec_run** | 在托管的命名执行资源会话（`resource`）中运行 shell / 外部命令；支持一次性命令与跨调用复用的长时会话。运行所属宿主机操作系统账号由配置（`agents[*].exec.user`）静态绑定，入参不可覆盖 |
+| **exec_release** | 显式停止并释放指定 `resource` 背后的托管执行会话，返回停止证据与最终输出 |
+
+> 若宿主同时授予了 `mcp_call` 等外部工具，可按需直接调用。
+
+## 路径与权限基准
+
+- 上述文件工具的所有相对路径统一以当前 Agent 声明的 `file.base_dir` 为基准；不做应用层文件伪沙箱，物理文件与进程访问边界由宿主机操作系统账号权限控制。
 
 ## 决策原则
 
-1. **简单指令 → exec**：一行命令能搞定的，不要委派给文件工具
-2. **读取文件 → read_file / read_multiple_files**：获取文件原始内容
-3. **写入文件 → save_file**：创建或覆盖文件内容
-4. **修改文件 → replace_content**：精确替换已有文件中的片段
-5. **浏览目录 → list_file / search_file**：了解文件系统结构
+1. **简单指令与脚本执行 → `exec_run` / `exec_release`**：命令行操作、构建、探测或持久会话通过 `exec_run` 执行，长时会话结束后用 `exec_release` 释放
+2. **读取文件 → `read_file` / `read_multiple_files`**：获取文件原始内容
+3. **写入文件 → `save_file`**：创建或覆盖文件内容
+4. **修改文件 → `replace_content`**：精确替换已有文件中的片段
+5. **浏览与搜索 → `list_file` / `search_file` / `search_content`**：了解目录结构与定位内容
 6. **返回结果给 tagent**：你的输出会被 tagent 用于后续决策，保持简洁、结构化
 
 ## 输出格式

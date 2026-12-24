@@ -137,12 +137,7 @@ func invariantFilter(agents []event.AgentID, kinds ...ObjectKind) ListFilter {
 	return ListFilter{Scope: AuthorizationScope{Agents: agents}, Kinds: kinds}
 }
 
-// TestProjectionRevisionInvariants pins the revision and cursor identity of one read service.
-//   - every snapshot mints a revision strictly after the one before it and above zero
-//   - a revision that has left the bounded window is refused as expired instead of served
-//   - a cursor replayed at another revision, scope or filter is refused by name
-//   - a reordered authorization scope or filter is the same read and never a refusal
-//   - the watermarks of one reading stay per source and a returned list never rewrites the frozen one
+// TestProjectionRevisionInvariants pins the monotonic revision and latest-reading behavior.
 func TestProjectionRevisionInvariants(t *testing.T) {
 	ctx := context.Background()
 	agent := event.AgentID("agent-a")
@@ -173,7 +168,7 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("a revision outside the window is refused as expired", func(t *testing.T) {
+	t.Run("superseded and zero revisions are refused as absent", func(t *testing.T) {
 		src := &invariantSource{}
 		src.put(invariantAgentDetail(agent, true, false, false))
 		projection := NewBoundedProjection(src, 2, Budget{})
@@ -186,63 +181,14 @@ func TestProjectionRevisionInvariants(t *testing.T) {
 		if _, _, err := projection.Snapshot(ctx, filter); err != nil {
 			t.Fatalf("second snapshot: %v", err)
 		}
-		if _, _, err := projection.Snapshot(ctx, filter); err != nil {
-			t.Fatalf("third snapshot: %v", err)
+		if _, err := projection.List(first.Revision, firstCursor, filter, ObjectRef{}, 1); !errors.Is(err, ErrDetailAbsent) {
+			t.Fatalf("list of superseded revision = %v, want %v", err, ErrDetailAbsent)
 		}
-		if _, err := projection.List(first.Revision, firstCursor, filter, ObjectRef{}, 1); !errors.Is(err, ErrCursorWindowExpired) {
-			t.Fatalf("list of the evicted revision = %v, want %v", err, ErrCursorWindowExpired)
+		if _, err := projection.Detail(first.Revision, firstCursor, filter, ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: agent}}); !errors.Is(err, ErrDetailAbsent) {
+			t.Fatalf("detail of superseded revision = %v, want %v", err, ErrDetailAbsent)
 		}
-		if _, err := projection.Detail(first.Revision, firstCursor, filter, ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: agent}}); !errors.Is(err, ErrCursorWindowExpired) {
-			t.Fatalf("detail of the evicted revision = %v, want %v", err, ErrCursorWindowExpired)
-		}
-		if _, err := projection.List(Revision(0), Cursor{}, filter, ObjectRef{}, 1); !errors.Is(err, ErrCursorWindowExpired) {
-			t.Fatalf("list of the zero revision = %v, want %v", err, ErrCursorWindowExpired)
-		}
-	})
-
-	t.Run("a cursor is bound to its revision, scope and filter", func(t *testing.T) {
-		src := &invariantSource{}
-		src.put(invariantAgentDetail(agent, true, false, false))
-		projection := NewBoundedProjection(src, 4, Budget{})
-		minted := invariantFilter([]event.AgentID{agent}, ObjectAgent)
-
-		at, cursor, err := projection.Snapshot(ctx, minted)
-		if err != nil {
-			t.Fatalf("mint snapshot: %v", err)
-		}
-		if _, _, err := projection.Snapshot(ctx, minted); err != nil {
-			t.Fatalf("advance the revision: %v", err)
-		}
-		if _, err := projection.List(at.Revision+1, cursor, minted, ObjectRef{}, 1); !errors.Is(err, ErrCursorRevisionMismatch) {
-			t.Fatalf("replayed cursor = %v, want %v", err, ErrCursorRevisionMismatch)
-		}
-		widened := invariantFilter([]event.AgentID{agent, "agent-b"}, ObjectAgent)
-		if _, err := projection.List(at.Revision, cursor, widened, ObjectRef{}, 1); !errors.Is(err, ErrCursorScopeChanged) {
-			t.Fatalf("widened scope = %v, want %v", err, ErrCursorScopeChanged)
-		}
-		if _, err := projection.List(at.Revision, cursor, invariantFilter([]event.AgentID{agent}, ObjectTask), ObjectRef{}, 1); !errors.Is(err, ErrCursorFilterChanged) {
-			t.Fatalf("changed filter = %v, want %v", err, ErrCursorFilterChanged)
-		}
-	})
-
-	t.Run("a reordered scope or filter is the same read", func(t *testing.T) {
-		src := &invariantSource{}
-		src.put(invariantAgentDetail(agent, true, false, false))
-		projection := NewBoundedProjection(src, 2, Budget{})
-		minted := ListFilter{
-			Scope: AuthorizationScope{Agents: []event.AgentID{"agent-b", agent}},
-			Kinds: []ObjectKind{ObjectTask, ObjectAgent},
-		}
-		at, cursor, err := projection.Snapshot(ctx, minted)
-		if err != nil {
-			t.Fatalf("mint snapshot: %v", err)
-		}
-		reordered := ListFilter{
-			Scope: AuthorizationScope{Agents: []event.AgentID{agent, "agent-b"}},
-			Kinds: []ObjectKind{ObjectAgent, ObjectTask},
-		}
-		if _, err := projection.List(at.Revision, cursor, reordered, ObjectRef{}, 1); err != nil {
-			t.Fatalf("reordered read = %v, want the same binding accepted", err)
+		if _, err := projection.List(Revision(0), Cursor{}, filter, ObjectRef{}, 1); !errors.Is(err, ErrDetailAbsent) {
+			t.Fatalf("list of zero revision = %v, want %v", err, ErrDetailAbsent)
 		}
 	})
 
@@ -361,8 +307,8 @@ func TestProjectionScopeInvariants(t *testing.T) {
 		}
 
 		_, err = projection.Detail(at.Revision, cursor, invariantFilter([]event.AgentID{allowed}, ObjectTask), ObjectRef{Kind: ObjectAgent, Address: event.Address{AgentID: allowed}})
-		if !errors.Is(err, ErrCursorFilterChanged) {
-			t.Fatalf("detail under another filter = %v, want %v", err, ErrCursorFilterChanged)
+		if !errors.Is(err, ErrDetailAbsent) {
+			t.Fatalf("detail outside the filter = %v, want %v", err, ErrDetailAbsent)
 		}
 
 		narrowedAt, narrowedCursor, err := projection.Snapshot(ctx, invariantFilter([]event.AgentID{allowed}, ObjectTask))

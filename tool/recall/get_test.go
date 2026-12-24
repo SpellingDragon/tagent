@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
@@ -66,5 +68,44 @@ func TestRecallGetRejectsUnknownAndTrailingArgsAndPropagatesCorrupt(t *testing.T
 	facts.failGetOn("parented", durable.ErrArchiveCorrupt)
 	if _, err := tool.Call(ctx, []byte(`{"key":"parented"}`)); !errors.Is(err, durable.ErrArchiveCorrupt) {
 		t.Fatalf("recall_get under archive failure returned %v, want %v", err, durable.ErrArchiveCorrupt)
+	}
+}
+
+// TestRecallGetSliceBodyUTF8Safe verifies multi-byte UTF-8 bodies are sliced on rune boundaries and reassemble identically.
+func TestRecallGetSliceBodyUTF8Safe(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "session-utf8"}
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	facts := newRecallTestFacts()
+	raw := facts.add(t, addr, "zh-1", event.TypeExternalInput, at, "中文摘要", "中文内容测试🚀继续验证")
+	tool := &getTool{base: newBase(Reads{Facts: facts}, []string{"agent-a"})}
+
+	for _, maxBytes := range []int64{1, 5, 11} {
+		var rebuilt strings.Builder
+		var offset int64
+		for step := 0; step < len(raw)+2; step++ {
+			answered, err := tool.Call(ctx, []byte(fmt.Sprintf(`{"key":"zh-1","offset":%d,"max_bytes":%d}`, offset, maxBytes)))
+			if err != nil {
+				t.Fatalf("max_bytes=%d offset=%d: %v", maxBytes, offset, err)
+			}
+			var answer getAnswer
+			if err := json.Unmarshal([]byte(answered.(string)), &answer); err != nil {
+				t.Fatalf("decode answer: %v", err)
+			}
+			if !utf8.ValidString(answer.Body) || strings.ContainsRune(answer.Body, utf8.RuneError) {
+				t.Fatalf("max_bytes=%d offset=%d returned invalid UTF-8 body %q", maxBytes, offset, answer.Body)
+			}
+			rebuilt.WriteString(answer.Body)
+			if answer.EOF {
+				break
+			}
+			if answer.Next <= offset {
+				t.Fatalf("max_bytes=%d offset=%d made no progress: next=%d", maxBytes, offset, answer.Next)
+			}
+			offset = answer.Next
+		}
+		if rebuilt.String() != string(raw) {
+			t.Fatalf("max_bytes=%d rebuilt mismatch: got %q, want %q", maxBytes, rebuilt.String(), string(raw))
+		}
 	}
 }

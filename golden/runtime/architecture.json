@@ -215,24 +215,6 @@
       "reason": "公开基准面（吞吐/恢复时延/内存基线）：只测公共入口，不进运行时依赖闭合；位于 internal/ 下，外部 module 不得 import。"
     },
     {
-      "pattern": "bench",
-      "role": "benchmark",
-      "required": true,
-      "reason": "真实任务对照的共享根包（boundary-closure 06.1a）：任务声明 Task、机读验收器 Verifier、12 任务夹具装载与 setup/verify API，供 07 训练样本直接复用；不依赖任何 runner 或运行时包。"
-    },
-    {
-      "pattern": "bench/tasks",
-      "role": "benchmark-fixtures",
-      "required": true,
-      "reason": "12 个真实任务夹具的嵌入资产包（boundary-closure 06.1a）：只持有 JSON 与只读 FS，不 import 任何一方包。"
-    },
-    {
-      "pattern": "bench/runners",
-      "role": "benchmark-runners",
-      "required": true,
-      "reason": "三方对照 runner 的落点（boundary-closure 06.1a 登记，1.3/1.4 落地）：只 import bench 根包的任务接口，不反向被 bench 依赖。"
-    },
-    {
       "pattern": "tool/subagent",
       "role": "adapter",
       "required": true,
@@ -242,31 +224,19 @@
       "pattern": "tool/recall",
       "role": "adapter",
       "required": true,
-      "reason": "召回工具面：四工具（recall_query/get/recent/trace）只做端口转换，检索与读取走 memory/search 与 runtime/query 的既有读面，不重造检索。"
+      "reason": "召回工具面：三工具（recall_query/get/recent）只做端口转换，检索与读取走 api/durable、memory 与 memory/search 的既有读面，不重造检索。"
     },
     {
       "pattern": "tool/knowledge",
       "role": "adapter",
       "required": true,
-      "reason": "知识工具面：三工具（skill_search/skill_load/read_file）只把 tRPC 的技能仓库与文件面适配到模型读的声明上，自己不持有仓库与文件系统，也不重造检索。"
+      "reason": "知识工具面：二工具（skill_search/skill_load）只把 tRPC 的技能仓库适配到模型读的声明上，自己不持有仓库，也不重造检索。"
     },
     {
       "pattern": "tool/spec",
       "role": "adapter",
       "required": true,
       "reason": "计划工具面：七操作闭集（init/new/status/validate/archive/instructions/list）只把 typed Request 映射成 openspec CLI 的固定 argv，模型控制参数值而控制不了命令结构；后端可替换，工具面与提示词不随之改变。"
-    },
-    {
-      "pattern": "bench/metrics",
-      "role": "benchmark-metrics",
-      "required": true,
-      "reason": "三方对照的五指标聚合与运行文档校验（boundary-closure 06.1.2）：只吃 runner 产出的 attempt 记录，不 import 任何 runner，保持可单测的纯数据面。"
-    },
-    {
-      "pattern": "bench/report",
-      "role": "benchmark-report",
-      "required": true,
-      "reason": "运行目录里的 Markdown 对照报告渲染（boundary-closure 06.1.2）：只读 metrics 文档，不 import 任何 runner。"
     },
     {
       "pattern": "runtime/compress",
@@ -323,15 +293,10 @@
         "memory/replay",
         "features/evolution/meditation",
         "internal/bench",
-        "bench",
-        "bench/tasks",
-        "bench/runners",
         "tool/subagent",
         "tool/recall",
         "tool/knowledge",
         "tool/spec",
-        "bench/metrics",
-        "bench/report",
         "runtime/compress",
         "runtime/delivery",
         "runtime/checkpoint",
@@ -757,27 +722,6 @@
       "reason": "基准只经公共入口（根组合面）驱动，不直连内部包。"
     },
     {
-      "from": "bench",
-      "allow": [
-        "bench/tasks"
-      ],
-      "reason": "bench 根包只从 bench/tasks 读嵌入夹具；runner 只向下依赖任务接口，根包不反向依赖 runner（防环）。"
-    },
-    {
-      "from": "bench/tasks",
-      "allow": [],
-      "reason": "夹具资产包是纯叶子：只持有 embed.FS，不 import 任何一方包。"
-    },
-    {
-      "from": "bench/runners",
-      "allow": [
-        "bench",
-        "bench/metrics",
-        "bench/report"
-      ],
-      "reason": "runner 只消费 bench 根包的任务/验收器接口，把 attempt 交给 bench/metrics 聚合、把运行文档交给 bench/report 渲染；不反向被 bench 依赖。"
-    },
-    {
       "from": "tool/subagent",
       "allow": [
         "api/event",
@@ -810,16 +754,6 @@
       "from": "tool/spec",
       "allow": [],
       "reason": "计划工具面只做 typed 操作到 openspec CLI 固定参数的映射，不依赖任何一方包，也不向核心包反向依赖。"
-    },
-    {
-      "from": "bench/metrics",
-      "allow": [],
-      "reason": "五指标聚合与运行文档校验是纯数据面：只读 attempt JSON，不 import 任何 runner 或运行时包。"
-    },
-    {
-      "from": "bench/report",
-      "allow": [],
-      "reason": "Markdown 对照报告只读 metrics 文档，不 import 任何 runner 或运行时包。"
     },
     {
       "from": "resources/prompts",
@@ -981,16 +915,6 @@
         "reason": "查询单账本中仍未结算的在途委派任务。"
       },
       {
-        "id": "consume.backflow",
-        "pkg": "runtime/agent",
-        "receivers": [
-          "Loop"
-        ],
-        "method": "Backflow",
-        "role": "logical-consumption-read",
-        "reason": "把已结算任务通知回灌发起 invocation 的下一决策。"
-      },
-      {
         "id": "host.trigger-delivery",
         "pkg": "assembly",
         "receivers": [
@@ -1044,7 +968,6 @@
           "ledger.pending-reflow",
           "ledger.consume",
           "ledger.unsettled",
-          "consume.backflow",
           "host.trigger-delivery",
           "host.settle-interrupted",
           "host.commit-task-fact"
@@ -1073,7 +996,6 @@
           "ledger.pending-reflow",
           "ledger.consume",
           "ledger.unsettled",
-          "consume.backflow",
           "host.trigger-delivery",
           "host.settle-interrupted",
           "host.commit-task-fact"
@@ -1098,8 +1020,7 @@
           "ledger.settle",
           "ledger.pending-reflow",
           "ledger.consume",
-          "ledger.unsettled",
-          "consume.backflow"
+          "ledger.unsettled"
         ],
         "forbidden": [
           "task.registry-new",
@@ -1119,7 +1040,6 @@
           "task.encode-settled",
           "task.registry-unsettled",
           "ledger.new",
-          "consume.backflow",
           "host.trigger-delivery",
           "host.settle-interrupted",
           "host.commit-task-fact"

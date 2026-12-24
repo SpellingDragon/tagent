@@ -3,7 +3,6 @@ package subagent
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -69,9 +68,6 @@ func TestDeclaredHandoffEnvelope(t *testing.T) {
 		if schema.Properties[key] == nil {
 			t.Fatalf("handoff schema carries no %q field", key)
 		}
-	}
-	if !strings.Contains(envelope.ExternalContext(), "[handoff envelope]") {
-		t.Fatalf("external context = %q, want the handoff heading", envelope.ExternalContext())
 	}
 	var _ *trpctool.Schema = handoffSchema()
 }

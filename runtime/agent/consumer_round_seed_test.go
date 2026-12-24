@@ -2,15 +2,14 @@ package agent
 
 import (
 	"testing"
-	"time"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
 // TestRestartContinuesTheRoundCounter pins the round identity a restarted process mints over a chain that already committed a segment.
-//   - the chain carries a closed segment under #c1 beside the final_round.request of that range
+//   - the chain carries a closed segment under #c1
 //   - positive: the first segment of the restarted process mints #c2, so the range the chain already used is never reused
-//   - negative: the judgment of #c1 closes nothing of the new segment, so the round the restart runs is the ordinary one
+//   - negative: the restarted segment runs as an ordinary round with no closing round forced
 func TestRestartContinuesTheRoundCounter(t *testing.T) {
 	before := newResidentInstanceRig(t)
 	addr := before.otherAddress()
@@ -27,7 +26,6 @@ func TestRestartContinuesTheRoundCounter(t *testing.T) {
 	if want := event.InvocationID(string(addr.SessionID) + "#c1"); closed.Turn.InvocationID != want {
 		t.Fatalf("the first segment of %s answered under %q, want the identity of a chain beside no range (%q)", addr.SessionID, closed.Turn.InvocationID, want)
 	}
-	before.landFinalRoundRequest(addr, closed.Turn.InvocationID, FinalRoundRounds)
 	chain := before.history.SessionFacts(addr)
 
 	after := newResidentInstanceRig(t)
@@ -47,8 +45,7 @@ func TestRestartContinuesTheRoundCounter(t *testing.T) {
 		t.Fatalf("the segment of the restarted %s closed beside %v, want a completed turn", addr.SessionID, resumed.Err)
 	}
 	if resumed.Turn.FinalRound != FinalRoundNone {
-		t.Fatalf("the restarted segment of %s ran the closing round %q, want none: the judgment of #c1 closes no round of another range",
-			addr.SessionID, resumed.Turn.FinalRound)
+		t.Fatalf("the restarted segment of %s ran the closing round %q, want none", addr.SessionID, resumed.Turn.FinalRound)
 	}
 	if resumed.Turn.DecisionCount != 1 {
 		t.Fatalf("decisions of the restarted segment of %s = %d, want the one ordinary round it drove",
@@ -58,24 +55,4 @@ func TestRestartContinuesTheRoundCounter(t *testing.T) {
 		t.Fatalf("the restarted segment of %s answered under %q, want the identity %q of a range the chain never carried",
 			addr.SessionID, resumed.Turn.InvocationID, want)
 	}
-}
-
-// landFinalRoundRequest commits the judgment one producer files for a range, the
-// way the final round planner lands the closing round it judged.
-func (r *residentInstanceRig) landFinalRoundRequest(addr event.Address, rangeID event.InvocationID, reason FinalRoundReason) event.EventID {
-	key := r.mint(addr)
-	r.history.land(event.Event{
-		Key:          key,
-		Type:         event.FinalRoundRequestType,
-		Timestamp:    time.Now(),
-		Owner:        addr,
-		Source:       addr,
-		Target:       addr,
-		InvocationID: rangeID,
-		Meta: map[string]string{
-			finalRoundRangeKey:  string(rangeID),
-			finalRoundReasonKey: string(reason),
-		},
-	})
-	return key
 }

@@ -6,16 +6,17 @@ package exec
 import (
 	"context"
 	"fmt"
+	osuser "os/user"
 	"strings"
 )
 
-// sessionNames lists the session names tmux reports, with a server that is not
-// running read as an empty list: a refusal is retried at the server cadence,
-// so a busy server's refusal or a server that left mid-read is never read as an
-// empty list before the retries pass.
-func (e *TmuxExecutor) sessionNames(ctx context.Context) ([]string, error) {
+// sessionNames lists the session names tmux reports for target, with a server
+// that is not running read as an empty list: a refusal is retried at the server
+// cadence, so a busy server's refusal or a server that left mid-read is never
+// read as an empty list before the retries pass.
+func (e *TmuxExecutor) sessionNames(ctx context.Context, target *osuser.User) ([]string, error) {
 	for attempt := 1; ; attempt++ {
-		out, err := e.tmux(ctx, "list-sessions", "-F", "#{session_name}")
+		out, err := e.tmuxFor(ctx, target, "list-sessions", "-F", "#{session_name}")
 		if err == nil {
 			lines := strings.Split(out, "\n")
 			names := make([]string, 0, len(lines))
@@ -36,8 +37,8 @@ func (e *TmuxExecutor) sessionNames(ctx context.Context) ([]string, error) {
 }
 
 // sessionExists reports whether one named session is present in the session list.
-func (e *TmuxExecutor) sessionExists(ctx context.Context, name string) (bool, error) {
-	names, err := e.sessionNames(ctx)
+func (e *TmuxExecutor) sessionExists(ctx context.Context, target *osuser.User, name string) (bool, error) {
+	names, err := e.sessionNames(ctx, target)
 	if err != nil {
 		return false, err
 	}
@@ -45,8 +46,8 @@ func (e *TmuxExecutor) sessionExists(ctx context.Context, name string) (bool, er
 }
 
 // sessionAbsent reports whether one named session left the session list.
-func (e *TmuxExecutor) sessionAbsent(ctx context.Context, name string) (bool, error) {
-	names, err := e.sessionNames(ctx)
+func (e *TmuxExecutor) sessionAbsent(ctx context.Context, target *osuser.User, name string) (bool, error) {
+	names, err := e.sessionNames(ctx, target)
 	if err != nil {
 		return false, err
 	}

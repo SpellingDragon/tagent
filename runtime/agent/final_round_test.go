@@ -24,7 +24,9 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 			closingRoundStep{calls: []model.ToolCall{closingRoundCall("call-2", "echo-a")}},
 		)
 		loop, history, marks := closingRoundLoop(t, script)
-		loop.SetFinalRound(FinalRoundPolicy{MaxRounds: 1, Timeout: 5 * time.Second, Prompt: "close it out"})
+		loop.SetAgentFinalRounds(map[event.AgentID]FinalRoundPolicy{
+			closingRoundAddress.AgentID: {MaxRounds: 1, Timeout: 5 * time.Second, Prompt: "close it out"},
+		})
 
 		turn, err := loop.drive(context.Background(), closingRoundInvocation())
 		if err != nil {
@@ -48,12 +50,18 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 		if invariantCarries(ordinary, "close it out") {
 			t.Fatalf("tool round request carries the closing instruction before the budget was spent: %+v", ordinary)
 		}
-		committed := history.SessionHistory(closingRoundAddress)
-		if answer := closingRoundAnswer(committed, "call-2"); answer != finalRoundRefusal {
-			t.Fatalf("answer of the closing round's call = %q, want the refusal that admits nothing", answer)
+		chain := history.SessionFacts(closingRoundAddress)
+		if hasToolCallFact(chain, "call-2") {
+			t.Fatalf("closing round's call-2 was committed onto the chain, want no admission or call fact: %+v", chain)
 		}
-		if answer := closingRoundAnswer(committed, "call-1"); answer == finalRoundRefusal {
-			t.Fatalf("answer of the tool round's call = %q, want the ordinary admission path of that round", answer)
+		if refused := refuseClosingCalls([]model.ToolCall{closingRoundCall("call-2", "echo-a")}); len(refused) != 1 || refused[0].Content != finalRoundRefusal {
+			t.Fatalf("refuseClosingCalls(call-2) = %+v, want %q", refused, finalRoundRefusal)
+		}
+		if !hasToolCallFact(chain, "call-1") {
+			t.Fatalf("ordinary round's call-1 was not committed onto the chain: %+v", chain)
+		}
+		if hasToolResult(chain, "call-1", finalRoundRefusal) {
+			t.Fatalf("ordinary round's call-1 must not carry finalRoundRefusal: %+v", chain)
 		}
 	})
 
@@ -65,7 +73,9 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 			closingRoundStep{calls: []model.ToolCall{closingRoundCall("call-4", "echo-a")}},
 		)
 		loop, _, _ := closingRoundLoop(t, script)
-		loop.SetFinalRound(FinalRoundPolicy{MaxRounds: 2, Timeout: 5 * time.Second})
+		loop.SetAgentFinalRounds(map[event.AgentID]FinalRoundPolicy{
+			closingRoundAddress.AgentID: {MaxRounds: 2, Timeout: 5 * time.Second},
+		})
 
 		turn, err := loop.drive(context.Background(), closingRoundInvocation())
 		if err != nil {
@@ -88,7 +98,9 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 			closingRoundStep{answer: "delivered"},
 		)
 		loop, history, marks := closingRoundLoop(t, script)
-		loop.SetFinalRound(FinalRoundPolicy{Budget: 20 * time.Millisecond, Timeout: 5 * time.Second})
+		loop.SetAgentFinalRounds(map[event.AgentID]FinalRoundPolicy{
+			closingRoundAddress.AgentID: {Budget: 20 * time.Millisecond, Timeout: 5 * time.Second},
+		})
 
 		turn, err := loop.drive(context.Background(), closingRoundInvocation())
 		if err != nil {
@@ -103,8 +115,8 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 		if got := marks.recorded(); len(got) != 2 || got[0] || !got[1] {
 			t.Fatalf("closing-round marks of the request boundaries = %v, want only the closing round marked", got)
 		}
-		if committed := history.SessionHistory(closingRoundAddress); !invariantCarries(committed, "delivered") {
-			t.Fatalf("committed transcript = %+v, want the closing round's answer kept as the drive's last word", committed)
+		if !chainCarries(history.SessionFacts(closingRoundAddress), "delivered") {
+			t.Fatalf("committed chain = %+v, want the closing round's answer kept as the drive's last word", history.SessionFacts(closingRoundAddress))
 		}
 	})
 
@@ -114,7 +126,9 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 			closingRoundStep{hang: true},
 		)
 		loop, _, _ := closingRoundLoop(t, script)
-		loop.SetFinalRound(FinalRoundPolicy{MaxRounds: 1, Timeout: 150 * time.Millisecond})
+		loop.SetAgentFinalRounds(map[event.AgentID]FinalRoundPolicy{
+			closingRoundAddress.AgentID: {MaxRounds: 1, Timeout: 150 * time.Millisecond},
+		})
 
 		started := time.Now()
 		turn, err := loop.drive(context.Background(), closingRoundInvocation())
@@ -161,8 +175,8 @@ func TestFinalRoundClosingSemantics(t *testing.T) {
 // TestSubAgentFinalRoundBounds drives three agents of one loop under their own watchdog budgets:
 // - a drive of an agent declaring a round budget of one runs one tool round beside its closing round
 // - a drive of an agent declaring a round budget of two runs two tool rounds beside its closing round
-// - a drive of an agent declaring no budget reads the loop's default
-// - every drive carries the closing instruction of the policy it ran under
+// - a drive of an agent absent from the table runs unbounded and ends on its own terminal
+// - every bounded drive carries the closing instruction of the policy it ran under
 func TestSubAgentFinalRoundBounds(t *testing.T) {
 	script := newClosingRoundScript(
 		closingRoundStep{calls: []model.ToolCall{closingRoundCall("call-a1", "echo-a")}},
@@ -174,35 +188,39 @@ func TestSubAgentFinalRoundBounds(t *testing.T) {
 		closingRoundStep{answer: "c delivered"},
 	)
 	loop, _ := finalRoundBoundsLoop(t, script)
-	loop.SetFinalRound(FinalRoundPolicy{MaxRounds: 1, Timeout: 5 * time.Second, Prompt: "close the default"})
-	loop.SetAgentFinalRound("agent-a", FinalRoundPolicy{MaxRounds: 1, Timeout: 5 * time.Second, Prompt: "close agent a"})
-	loop.SetAgentFinalRound("agent-b", FinalRoundPolicy{MaxRounds: 2, Timeout: 5 * time.Second, Prompt: "close agent b"})
+	loop.SetAgentFinalRounds(map[event.AgentID]FinalRoundPolicy{
+		"agent-a": {MaxRounds: 1, Timeout: 5 * time.Second, Prompt: "close agent a"},
+		"agent-b": {MaxRounds: 2, Timeout: 5 * time.Second, Prompt: "close agent b"},
+	})
 
 	cases := []struct {
 		agent     event.AgentID
 		decision  string
 		decisions int
+		reason    FinalRoundReason
 		closing   string
 	}{
-		{agent: "agent-a", decision: "a", decisions: 2, closing: "close agent a"},
-		{agent: "agent-b", decision: "b", decisions: 3, closing: "close agent b"},
-		{agent: "agent-c", decision: "c", decisions: 2, closing: "close the default"},
+		{agent: "agent-a", decision: "a", decisions: 2, reason: FinalRoundRounds, closing: "close agent a"},
+		{agent: "agent-b", decision: "b", decisions: 3, reason: FinalRoundRounds, closing: "close agent b"},
+		{agent: "agent-c", decision: "c", decisions: 2, reason: FinalRoundNone},
 	}
 	for _, tc := range cases {
 		turn, err := loop.drive(context.Background(), finalRoundBoundsInvocation(tc.agent, tc.decision))
 		if err != nil {
-			t.Fatalf("drive of %q = %v, want the closing round delivered", tc.agent, err)
+			t.Fatalf("drive of %q = %v, want the round delivered", tc.agent, err)
 		}
-		if turn.FinalRound != FinalRoundRounds {
-			t.Fatalf("final round reason of %q = %q, want %q beside its own spent round budget", tc.agent, turn.FinalRound, FinalRoundRounds)
+		if turn.FinalRound != tc.reason {
+			t.Fatalf("final round reason of %q = %q, want %q", tc.agent, turn.FinalRound, tc.reason)
 		}
 		if turn.DecisionCount != tc.decisions {
 			t.Fatalf("decisions of %q = %d, want %d beside its own round budget", tc.agent, turn.DecisionCount, tc.decisions)
 		}
-		requests := script.handed()
-		closing := requests[len(requests)-1].Messages
-		if last := closing[len(closing)-1]; last.Role != model.RoleUser || last.Content != tc.closing {
-			t.Fatalf("closing instruction of %q = %+v, want %q", tc.agent, last, tc.closing)
+		if tc.closing != "" {
+			requests := script.handed()
+			closing := requests[len(requests)-1].Messages
+			if last := closing[len(closing)-1]; last.Role != model.RoleUser || last.Content != tc.closing {
+				t.Fatalf("closing instruction of %q = %+v, want %q", tc.agent, last, tc.closing)
+			}
 		}
 	}
 }
@@ -231,9 +249,10 @@ func finalRoundBoundsLoop(t *testing.T, m model.Model) (*Loop, *invariantLoopHis
 		held[id] = state.AgentBinding{Model: m, PromptSource: state.PromptSource{Version: "v1"}}
 	}
 	bindings := testBindings(t, held)
-	loop := NewLoop(bindings, state.NewOccupancy(), "instance-a", nil)
+	loop := NewLoop(bindings, state.NewOccupancy(), "instance-a")
 	history := newInvariantLoopHistory()
-	loop.SetHistory(history)
+	loop.SetChain(history)
+	loop.SetFactCommitter(factCommitterOf(history.commit))
 	return loop, history
 }
 
@@ -333,14 +352,19 @@ func closingRoundCall(id, name string) model.ToolCall {
 	}
 }
 
-// closingRoundAnswer reports the content of the message one transcript carries in answer of the named call.
-func closingRoundAnswer(msgs []model.Message, callID string) string {
-	for _, msg := range msgs {
-		if msg.Role == model.RoleTool && msg.ToolID == callID {
-			return msg.Content
+// hasToolCallFact reports whether the chain committed a ThinkingPlan referencing callID.
+func hasToolCallFact(facts []event.Event, callID string) bool {
+	for _, evt := range facts {
+		if evt.Type != event.TypeThinkingPlan {
+			continue
+		}
+		for _, call := range evt.Message.ToolCalls {
+			if call.ID == callID {
+				return true
+			}
 		}
 	}
-	return ""
+	return false
 }
 
 // closingRoundInvocation returns the one range the closing-round drives run.
@@ -356,18 +380,39 @@ func closingRoundInvocation() Invocation {
 	}
 }
 
+// hasToolResult reports whether the chain records a tool result event for callID with want.
+func hasToolResult(facts []event.Event, callID, want string) bool {
+	for _, evt := range facts {
+		if evt.Message.Role == model.RoleTool && evt.Message.ToolID == callID && evt.Message.Content == want {
+			return true
+		}
+	}
+	return false
+}
+
+// chainCarries reports whether any event message on the chain contains fragment.
+func chainCarries(facts []event.Event, fragment string) bool {
+	for _, evt := range facts {
+		if evt.Message.Content == fragment {
+			return true
+		}
+	}
+	return false
+}
+
 // closingRoundLoop returns one loop over the model named, beside the session
-// transcript face the drives commit into and the boundary face that records
+// fact chain the drives commit into and the boundary face that records
 // the closing-round marks.
 func closingRoundLoop(t *testing.T, m model.Model) (*Loop, *invariantLoopHistory, *closingRoundMarks) {
 	t.Helper()
 	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
 		"agent-a": {Model: m, PromptSource: state.PromptSource{Version: "v1"}},
 	})
-	loop := NewLoop(bindings, state.NewOccupancy(), "instance-a", nil)
+	loop := NewLoop(bindings, state.NewOccupancy(), "instance-a")
 	history := newInvariantLoopHistory()
 	marks := &closingRoundMarks{}
-	loop.SetHistory(history)
+	loop.SetChain(history)
+	loop.SetFactCommitter(factCommitterOf(history.commit))
 	loop.SetRequestFace(marks.face)
 	return loop, history, marks
 }

@@ -175,30 +175,6 @@ func withReuseProbe(observed ProbeResult) AcquireOption {
 // ManagerOption configures one manager at construction.
 type ManagerOption func(*Manager)
 
-// WithClock sets the time source the leases and sweeps read.
-func WithClock(now func() time.Time) ManagerOption {
-	return func(m *Manager) { m.now = now }
-}
-
-// WithAvailability sets the capability probe an acquisition consults before it
-// starts a resource of any kind.
-func WithAvailability(available func(ResourceKey) bool) ManagerOption {
-	return func(m *Manager) { m.available = available }
-}
-
-// WithDefaultTTL sets the floor lease of an acquisition that declares no TTL.
-func WithDefaultTTL(ttl time.Duration) ManagerOption {
-	return func(m *Manager) { m.defaultTTL = ttl }
-}
-
-// WithFinalOutputCaptureWindow bounds the final-output capture one release
-// drives, beside the package default: the save is best-effort, so a capture
-// that never answers inside the window loses its record instead of holding the
-// release of the resource hostage.
-func WithFinalOutputCaptureWindow(window time.Duration) ManagerOption {
-	return func(m *Manager) { m.finalCaptureWindow = window }
-}
-
 // NewManager returns the execution resource manager over one executor: every
 // acquisition, probe, sweep and release runs through the executor behind it.
 func NewManager(backend Executor, opts ...ManagerOption) *Manager {
@@ -760,13 +736,6 @@ func (m *Manager) proofOf(key ResourceKey) (string, bool) {
 	return prover.proofOf(key)
 }
 
-// Held reports how many resources the manager currently holds.
-func (m *Manager) Held() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.resources)
-}
-
 // FinalOutput is the output one released execution recorded beside its ending:
 // the frame saved before the release freed the resource, kept readable after
 // the resource itself is gone. It is an observation of what the execution
@@ -817,40 +786,4 @@ func (m *Manager) held(key ResourceKey) bool {
 	defer m.mu.Unlock()
 	_, ok := m.resources[key]
 	return ok
-}
-
-// Acquired reports how many resources the manager started.
-func (m *Manager) Acquired() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.acquired
-}
-
-// Adopted reports how many resources the manager reattached.
-func (m *Manager) Adopted() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.adopted
-}
-
-// Reused reports how many acquisitions answered from a resource already held
-// instead of starting a second one.
-func (m *Manager) Reused() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.reused
-}
-
-// Released reports how many resources were freed beside a confirmed stop.
-func (m *Manager) Released() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.released
-}
-
-// Escalated reports how many diagnosis escalations undecidable probes raised.
-func (m *Manager) Escalated() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.escalations
 }

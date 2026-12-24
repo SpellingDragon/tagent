@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
@@ -380,19 +381,19 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 	}
 
 	allow := plugin.Allow()
-	if allow.Kind != plugin.VerdictAllow || !allow.IsAllow() || allow.IsBlocking() {
+	if allow.Kind != plugin.VerdictAllow || !allow.IsAllow() {
 		t.Fatalf("Allow() = %+v, want allow verdict", allow)
 	}
 	hold := plugin.Hold("needs approval", "rule-hold", "approval-7")
-	if hold.Kind != plugin.VerdictHold || hold.IsAllow() || !hold.IsBlocking() || hold.Reason != "needs approval" || hold.Rule != "rule-hold" || hold.Ref != "approval-7" {
+	if hold.Kind != plugin.VerdictHold || hold.IsAllow() || hold.Reason != "needs approval" || hold.Rule != "rule-hold" || hold.Ref != "approval-7" {
 		t.Fatalf("Hold() = %+v, want hold verdict beside reason, rule and approval reference", hold)
 	}
 	deny := plugin.Deny("refused", "rule-deny")
-	if deny.Kind != plugin.VerdictDeny || deny.IsAllow() || !deny.IsBlocking() || deny.Reason != "refused" || deny.Rule != "rule-deny" {
+	if deny.Kind != plugin.VerdictDeny || deny.IsAllow() || deny.Reason != "refused" || deny.Rule != "rule-deny" {
 		t.Fatalf("Deny() = %+v, want deny verdict beside reason and rule", deny)
 	}
-	if (plugin.Verdict{}).IsAllow() || !(plugin.Verdict{}).IsBlocking() {
-		t.Fatalf("zero Verdict must block fail-closed")
+	if (plugin.Verdict{}).IsAllow() {
+		t.Fatalf("zero Verdict must not allow")
 	}
 	if string(plugin.VerdictAllow) != "allow" || string(plugin.VerdictHold) != "hold" || string(plugin.VerdictDeny) != "deny" {
 		t.Fatalf("verdict kinds = (%q, %q, %q), want allow/hold/deny", plugin.VerdictAllow, plugin.VerdictHold, plugin.VerdictDeny)
@@ -679,6 +680,7 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 		"PromptDir":     reflect.TypeOf(""),
 		"Facts":         reflect.TypeOf((*plugin.ScopedFactReader)(nil)).Elem(),
 		"Waker":         reflect.TypeOf((*plugin.ScopedWaker)(nil)).Elem(),
+		"Committer":     reflect.TypeOf((*plugin.ScopedFactCommitter)(nil)).Elem(),
 		"ContextWindow": reflect.TypeOf(0),
 	}
 	if envType.Kind() != reflect.Struct || envType.NumField() != len(wantEnvFields) {
@@ -689,6 +691,33 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 		if !ok || field.Type != wantType {
 			t.Fatalf("plugin.ModuleEnv.%s = (%v, %v), want %v", name, field.Type, ok, wantType)
 		}
+	}
+	pendingFactType := reflect.TypeOf(plugin.PendingFact{})
+	wantPendingFields := map[string]reflect.Type{
+		"ID":        eventIDType,
+		"Target":    reflect.TypeOf(event.Address{}),
+		"Timestamp": reflect.TypeOf(time.Time{}),
+		"Type":      reflect.TypeOf(""),
+		"Summary":   reflect.TypeOf(""),
+		"Meta":      reflect.TypeOf(map[string]string(nil)),
+		"Body":      bytesType,
+	}
+	if pendingFactType.Kind() != reflect.Struct || pendingFactType.NumField() != len(wantPendingFields) {
+		t.Fatalf("plugin.PendingFact fields = %d, want %d", pendingFactType.NumField(), len(wantPendingFields))
+	}
+	for name, wantType := range wantPendingFields {
+		field, ok := pendingFactType.FieldByName(name)
+		if !ok || field.Type != wantType {
+			t.Fatalf("plugin.PendingFact.%s = (%v, %v), want %v", name, field.Type, ok, wantType)
+		}
+	}
+	committerType := reflect.TypeOf((*plugin.ScopedFactCommitter)(nil)).Elem()
+	if committerType.Kind() != reflect.Interface || committerType.NumMethod() != 1 {
+		t.Fatalf("plugin.ScopedFactCommitter = (%v, %d methods), want interface with 1 method", committerType.Kind(), committerType.NumMethod())
+	}
+	commitFactMethod, ok := committerType.MethodByName("CommitFact")
+	if !ok || commitFactMethod.Type.NumIn() != 2 || commitFactMethod.Type.In(0) != ctxType || commitFactMethod.Type.In(1) != pendingFactType || commitFactMethod.Type.NumOut() != 2 || commitFactMethod.Type.Out(0) != reflect.TypeOf(plugin.CommittedFact{}) || commitFactMethod.Type.Out(1) != errType {
+		t.Fatalf("plugin.ScopedFactCommitter.CommitFact signature = %v (ok=%v), want func(context.Context, plugin.PendingFact) (plugin.CommittedFact, error)", commitFactMethod.Type, ok)
 	}
 	factReaderType := reflect.TypeOf((*plugin.ScopedFactReader)(nil)).Elem()
 	if factReaderType.Kind() != reflect.Interface || factReaderType.NumMethod() != 3 {
@@ -764,7 +793,7 @@ func TestUniformCoreContractsComposeHooksAndParameterizedModules(t *testing.T) {
 		t.Fatalf("governance module params = %#v, want the decoded risk_rules list", governanceParams)
 	}
 	blocked, verdict, err := builtFlow.Call(ctx, plugin.CallPayload{ToolName: "skill_load", CallID: "call-guard"})
-	if err != nil || !verdict.IsBlocking() || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "governance.risk_rule" || blocked.ToolName != "skill_load" {
+	if err != nil || verdict.IsAllow() || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "governance.risk_rule" || blocked.ToolName != "skill_load" {
 		t.Fatalf("governance CallHook on skill_load = (%+v, %+v, %v), want fail-closed deny", blocked, verdict, err)
 	}
 	passed, verdict, err := builtFlow.Call(ctx, plugin.CallPayload{ToolName: "read_file", CallID: "call-ok"})
@@ -786,7 +815,10 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 			t.Fatalf("api/plugin still declares retired type %s", retired)
 		}
 	}
-	for _, name := range []string{"Verdict", "Module", "ModuleEnv", "ScopedFactReader", "ScopedWaker", "Bundle", "Pipeline", "NewFlow", "PreHook", "PostHook", "RequestHook", "CallHook", "DeliveryHook", "FactObserver", "StatefulConsumer"} {
+	if pluginDecls.methods["Verdict"]["IsBlocking"] {
+		t.Fatalf("api/plugin still declares retired method Verdict.IsBlocking")
+	}
+	for _, name := range []string{"Verdict", "Module", "ModuleEnv", "PendingFact", "ScopedFactReader", "ScopedFactCommitter", "ScopedWaker", "Bundle", "Pipeline", "NewFlow", "PreHook", "PostHook", "RequestHook", "CallHook", "DeliveryHook", "FactObserver", "StatefulConsumer"} {
 		if pluginDecls.types[name] == nil && !pluginDecls.funcs[name] {
 			t.Fatalf("api/plugin is missing %s", name)
 		}
@@ -823,7 +855,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(deny) = %v, want nil", err)
 	}
 	_, verdict, err := denyFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-deny"})
-	if err != nil || verdict.Kind != plugin.VerdictDeny || !verdict.IsBlocking() || verdict.Rule != "rule-deny" || nextCalls != 0 {
+	if err != nil || verdict.Kind != plugin.VerdictDeny || verdict.IsAllow() || verdict.Rule != "rule-deny" || nextCalls != 0 {
 		t.Fatalf("deny chain = (verdict %+v, err %v, next %d), want fail-closed deny with no later hook", verdict, err, nextCalls)
 	}
 
@@ -838,7 +870,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(hold) = %v, want nil", err)
 	}
 	_, verdict, err = holdFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-hold"})
-	if err != nil || verdict.Kind != plugin.VerdictHold || !verdict.IsBlocking() || verdict.Ref != "approval-9" || nextCalls != 1 {
+	if err != nil || verdict.Kind != plugin.VerdictHold || verdict.IsAllow() || verdict.Ref != "approval-9" || nextCalls != 1 {
 		t.Fatalf("hold chain = (verdict %+v, err %v, next %d), want hold after running later allow hook", verdict, err, nextCalls)
 	}
 
@@ -856,7 +888,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(hold-deny) = %v, want nil", err)
 	}
 	_, verdict, err = holdDenyFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-hold-deny"})
-	if err != nil || verdict.Kind != plugin.VerdictDeny || !verdict.IsBlocking() || verdict.Rule != "rule-deny" || nextCalls != 0 {
+	if err != nil || verdict.Kind != plugin.VerdictDeny || verdict.IsAllow() || verdict.Rule != "rule-deny" || nextCalls != 0 {
 		t.Fatalf("hold-deny chain = (verdict %+v, err %v, next %d), want deny with trailing hook skipped", verdict, err, nextCalls)
 	}
 
@@ -872,7 +904,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(error) = %v, want nil", err)
 	}
 	_, verdict, err = errFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-err"})
-	if !errors.Is(err, boom) || !verdict.IsBlocking() || verdict.Kind != plugin.VerdictDeny || nextCalls != 0 {
+	if !errors.Is(err, boom) || verdict.IsAllow() || verdict.Kind != plugin.VerdictDeny || nextCalls != 0 {
 		t.Fatalf("error chain = (verdict %+v, err %v, next %d), want fail-closed deny wrapping the hook error", verdict, err, nextCalls)
 	}
 
@@ -887,7 +919,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(empty-verdict) = %v, want nil", err)
 	}
 	_, verdict, err = emptyVerdictFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-empty"})
-	if !errors.Is(err, plugin.ErrInvalidVerdict) || !verdict.IsBlocking() || nextCalls != 0 {
+	if !errors.Is(err, plugin.ErrInvalidVerdict) || verdict.IsAllow() || verdict.Kind != plugin.VerdictDeny || nextCalls != 0 {
 		t.Fatalf("empty verdict chain = (verdict %+v, err %v, next %d), want fail-closed ErrInvalidVerdict", verdict, err, nextCalls)
 	}
 
@@ -902,7 +934,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 	}
 	nextCalls = 0
 	_, verdict, err = unknownKindFlow.Call(ctx, plugin.CallPayload{ToolName: "exec", CallID: "c-unknown"})
-	if !errors.Is(err, plugin.ErrInvalidVerdict) || !verdict.IsBlocking() || nextCalls != 0 {
+	if !errors.Is(err, plugin.ErrInvalidVerdict) || verdict.IsAllow() || verdict.Kind != plugin.VerdictDeny || nextCalls != 0 {
 		t.Fatalf("unknown verdict chain = (verdict %+v, err %v, next %d), want fail-closed ErrInvalidVerdict", verdict, err, nextCalls)
 	}
 
@@ -936,7 +968,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(call-mutate-identity) = %v, want nil", err)
 	}
 	mutatedCall, verdict, err := callMutateFlow.Call(ctx, plugin.CallPayload{Address: event.Address{AgentID: "agent-a", SessionID: "s-1"}, AgentID: "agent-a", CallID: "c-mutate", ToolName: "read_file"})
-	if !errors.Is(err, plugin.ErrIdentityMutated) || !verdict.IsBlocking() || verdict.Kind != plugin.VerdictDeny || nextCalls != 0 || mutatedCall.ToolName != "read_file" {
+	if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.IsAllow() || verdict.Kind != plugin.VerdictDeny || nextCalls != 0 || mutatedCall.ToolName != "read_file" {
 		t.Fatalf("call identity mutation chain = (payload %+v, verdict %+v, err %v, next %d), want fail-closed Deny wrapping ErrIdentityMutated", mutatedCall, verdict, err, nextCalls)
 	}
 
@@ -955,7 +987,7 @@ func TestUniformPipelineFailsClosedOnDenyHoldAndModuleBuildError(t *testing.T) {
 		t.Fatalf("NewFlow(request-mutate-identity) = %v, want nil", err)
 	}
 	mutatedReq, verdict, err := reqMutateFlow.Request(ctx, plugin.RequestPayload{Address: event.Address{AgentID: "agent-a", SessionID: "s-1"}, AgentID: "agent-a", DecisionID: "dec-1"})
-	if !errors.Is(err, plugin.ErrIdentityMutated) || !verdict.IsBlocking() || verdict.Kind != plugin.VerdictDeny || requestNext != 0 || mutatedReq.AgentID != "agent-a" {
+	if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.IsAllow() || verdict.Kind != plugin.VerdictDeny || requestNext != 0 || mutatedReq.AgentID != "agent-a" {
 		t.Fatalf("request identity mutation chain = (payload %+v, verdict %+v, err %v, next %d), want fail-closed Deny wrapping ErrIdentityMutated", mutatedReq, verdict, err, requestNext)
 	}
 

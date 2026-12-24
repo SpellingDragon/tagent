@@ -33,14 +33,6 @@
 !run.sh
 !tagent.yaml
 !tagent.rl.yaml
-
-# Live-benchmark bridge main (W3 06.1.2a): whitelist mode must name it explicitly.
-!cmd/
-!cmd/bench-bridge/
-!cmd/bench-bridge/main.go
-!cmd/bench-bridge/config.go
-!cmd/bench-bridge/protocol.go
-!cmd/bench-bridge/bridge_test.go
 !exec_tool_desc.md
 !train_tagent.py
 !train_rl_config.yaml
@@ -101,25 +93,8 @@ data/
 logs/
 *.log
 wechat-bot
-.wechat-config/
-.wechat-context-tokens/
-.weixin-token.json
-logs/
-*.log
-wechat-bot
-data/
 openspec/
 
-# ---- mail-poller (openspec: agentmail-email-inbound-channel) ----
-# 白名单制补充: 拉取器代码/文档/部署单元入库; .env 与 data/ 运行态保持忽略
-!mail-poller/
-!mail-poller/mail_poller.py
-!mail-poller/README.md
-!mail-poller/.env.example
-!deploy/tagent-mail-poller.service
-!docs/
-!docs/notes/
-!docs/notes/mail-poller-notes.md
 # Tracked source that the whitelist must name explicitly (tracked ⇒ must not be ignored).
 !skills/
 !skills/url-fetcher/

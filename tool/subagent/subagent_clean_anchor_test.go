@@ -310,8 +310,8 @@ func c8MessagesContain(msgs []model.Message, marker string) bool {
 	return false
 }
 
-// c8Chain is the in-memory fact chain and transcript face the resident loop
-// commits through: facts are appended in commit order and read back by address.
+// c8Chain is the in-memory fact chain face the resident loop commits through:
+// facts are appended in commit order and read back by address.
 type c8Chain struct {
 	mu    sync.Mutex
 	next  int
@@ -336,13 +336,6 @@ func (c *c8Chain) commit(evt event.Event) (event.EventID, error) {
 	c.facts = append(c.facts, evt)
 	return evt.Key, nil
 }
-
-// SessionHistory reports no separate transcript: the drive reads its material
-// off the fact chain.
-func (c *c8Chain) SessionHistory(event.Address) []model.Message { return nil }
-
-// CommitHistory keeps no second transcript copy.
-func (c *c8Chain) CommitHistory(event.Address, []model.Message) {}
 
 // SessionFacts reports the facts of one address in commit order.
 func (c *c8Chain) SessionFacts(addr event.Address) []event.Event {
@@ -821,12 +814,25 @@ func TestAllToolAdaptersCleanWithSubagentZeroRLImportAndSpecRetained(t *testing.
 		Flow: flow,
 	}
 	chain := &c8Chain{}
-	loop := agent.NewLoop(nil, state.NewOccupancy(), "c8-instance", nil)
-	loop.SetHistory(chain)
-	loop.SetFactCommit(chain.commit)
-	loop.SetFinalRound(agent.FinalRoundPolicy{MaxRounds: 1, Timeout: 5 * time.Second, Prompt: "DEFAULT_WINDOW_CLOSING_MARKER"})
+	loop := agent.NewLoop(nil, state.NewOccupancy(), "c8-instance")
+	loop.SetChain(chain)
+	loop.SetFactCommitter(func(_ context.Context, evt event.Event, scope durable.Scope) (durable.CommittedFact, error) {
+		if !scope.IsZero() {
+			return durable.CommittedFact{}, nil
+		}
+		id, err := chain.commit(evt)
+		if err != nil || id == "" {
+			return durable.CommittedFact{}, err
+		}
+		return durable.CommittedFact{Header: durable.FactHeader{ID: id}, Fresh: true}, nil
+	})
+	closingPolicy := agent.FinalRoundPolicy{MaxRounds: 1, Timeout: 5 * time.Second, Prompt: "DEFAULT_WINDOW_CLOSING_MARKER"}
+	loop.SetAgentFinalRounds(map[event.AgentID]agent.FinalRoundPolicy{
+		"c8-tool-sub":   closingPolicy,
+		"c8-target-sub": closingPolicy,
+	})
 	loop.SetConsumers(agent.NewConsumers(loop, context.Background(), nil))
-	t.Cleanup(loop.StopResidents)
+	t.Cleanup(func() { loop.StopResidentsWithin(time.Now().Add(5 * time.Second)) })
 	delegation := &c8Delegation{resident: loop}
 	parent := &Assembly{Definition: Definition{Name: "c8-caller", Description: "caller", Model: "model-caller", Tools: []string{"c8-tool-sub"}}}
 
@@ -1035,9 +1041,8 @@ func TestSubagentPropagatesMCPAndSettlementErrorsFailClosed(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(serveErr), "task-c8-settle-fail") {
 		t.Errorf("serve under settlement failure = %v, want the failed task named", serveErr)
 	}
-	recorded := faces.lifecycle.settlementErrorsSnapshot()
-	if len(recorded) != 1 || recorded[0].TaskID != "task-c8-settle-fail" || !errors.Is(recorded[0].Err, settleFailure) {
-		t.Errorf("settlement failures recorded = %+v, want the failed task beside %v", recorded, settleFailure)
+	if closeErr := faces.lifecycle.close(ctx); !errors.Is(closeErr, settleFailure) || !strings.Contains(fmt.Sprint(closeErr), "task-c8-settle-fail") {
+		t.Errorf("close under settlement failure = %v, want task-c8-settle-fail beside %v", closeErr, settleFailure)
 	}
 	if settleOpens.Load() == 0 || settleOpens.Load() != settleCloses.Load() {
 		t.Errorf("settlement failure left ToolResources handles open: opened=%d closed=%d", settleOpens.Load(), settleCloses.Load())

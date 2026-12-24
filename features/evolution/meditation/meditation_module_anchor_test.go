@@ -348,6 +348,9 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err != nil {
 		t.Fatalf("BuildAll feature modules = %v, want nil", err)
 	}
+	if !slices.Contains(flow.BackgroundSessions, event.SessionID(meditation.DefaultSession)) {
+		t.Fatalf("flow.BackgroundSessions = %v, want %q", flow.BackgroundSessions, meditation.DefaultSession)
+	}
 
 	addr := event.Address{AgentID: "worker", SessionID: "sess-1"}
 	_, blocked, err := flow.Call(ctx, plugin.CallPayload{
@@ -356,7 +359,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err != nil {
 		t.Fatalf("governance CallHook on skill_load = %v", err)
 	}
-	if !blocked.IsBlocking() || (blocked.Kind != plugin.VerdictDeny && blocked.Kind != plugin.VerdictHold) {
+	if blocked.IsAllow() || (blocked.Kind != plugin.VerdictDeny && blocked.Kind != plugin.VerdictHold) {
 		t.Fatalf("governance CallHook on skill_load = %+v, want a blocking deny or hold", blocked)
 	}
 	passed, verdict, err := flow.Call(ctx, plugin.CallPayload{
@@ -380,7 +383,7 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err != nil {
 		t.Fatalf("NewFlow short-circuit probe = %v", err)
 	}
-	if _, probeVerdict, err := shortFlow.Call(ctx, plugin.CallPayload{Address: addr, ToolName: "skill_load", CallID: "probe-1"}); err != nil || !probeVerdict.IsBlocking() {
+	if _, probeVerdict, err := shortFlow.Call(ctx, plugin.CallPayload{Address: addr, ToolName: "skill_load", CallID: "probe-1"}); err != nil || probeVerdict.IsAllow() {
 		t.Fatalf("short-circuit probe blocked verdict = (%+v, %v)", probeVerdict, err)
 	}
 	if trackerCalls != 0 {
@@ -458,12 +461,19 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err := coordinator.ApplyFact(ctx, scope, checkpoint.CommittedFactOf(storedA)); err != nil {
 		t.Fatalf("apply fact A: %v", err)
 	}
-	charged, err := medConsumer.State(reflectionAddr)
+	businessCharged, err := medConsumer.State(addr)
 	if err != nil {
-		t.Fatalf("read meditation state after fact A: %v", err)
+		t.Fatalf("read business meditation state after fact A: %v", err)
 	}
-	if charged.Energy.Charges != 1 || !charged.Watermark.IsZero() {
-		t.Fatalf("meditation state after fact A = %+v, want charge 1 and zero watermark", charged)
+	if businessCharged.Energy.Charges != 1 || !businessCharged.Watermark.IsZero() {
+		t.Fatalf("business meditation state after fact A = %+v, want charge 1 and zero watermark", businessCharged)
+	}
+	reflBeforeFire, err := medConsumer.State(reflectionAddr)
+	if err != nil {
+		t.Fatalf("read reflection state after business fact A: %v", err)
+	}
+	if reflBeforeFire.Energy.Charges != 0 || !reflBeforeFire.Watermark.IsZero() {
+		t.Fatalf("reflection state polluted by business scope = %+v, want isolated empty state", reflBeforeFire)
 	}
 
 	facts := newAnchorObservedFacts("worker")
@@ -569,8 +579,15 @@ func TestGovernanceTelemetryAndMeditationMountViaModuleWithoutAnchorsFile(t *tes
 	if err != nil {
 		t.Fatalf("read meditation state before checkpoint: %v", err)
 	}
-	if before.Energy.Charges != 1 || !before.Watermark.Equal(factATime) {
-		t.Fatalf("meditation state before checkpoint = %+v, want charge 1 and watermark %s", before, factATime)
+	if before.Energy.Charges != 0 || !before.Watermark.Equal(factATime) {
+		t.Fatalf("reflection state before checkpoint = %+v, want isolated charge 0 and watermark %s", before, factATime)
+	}
+	beforeBusiness, err := medConsumer.State(addr)
+	if err != nil {
+		t.Fatalf("read business state before checkpoint: %v", err)
+	}
+	if beforeBusiness.Energy.Charges != 2 || !beforeBusiness.Watermark.IsZero() {
+		t.Fatalf("business state before checkpoint = %+v, want charge 2 and zero watermark", beforeBusiness)
 	}
 	beforeSnapshot, err := medConsumer.Snapshot(ctx, reflectionAddr)
 	if err != nil {
@@ -831,7 +848,19 @@ func TestFeatureModulesRefuseInvalidParamsAndCorruptState(t *testing.T) {
 		Type:      event.TypeExternalInput,
 		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
 	}); err != nil {
-		t.Fatalf("meditation Apply = %v", err)
+		t.Fatalf("meditation Apply(business) = %v", err)
+	}
+	if err := medConsumer.Apply(ctx, medReflectionScope, plugin.CommittedFact{
+		ID:        "med-refl-out-one",
+		Timestamp: factAt.Add(time.Minute),
+		Type:      event.TypeAgentOutput,
+		Meta: map[string]string{
+			event.MetaKeyTriggerSource:  meditation.LineageReflection,
+			meditation.MetaKeyWatermark: factAt.UTC().Format(time.RFC3339Nano),
+			"terminal":                  "completed",
+		},
+	}); err != nil {
+		t.Fatalf("meditation Apply(reflection) = %v", err)
 	}
 	medGood, err := medConsumer.Snapshot(ctx, medReflectionScope)
 	if err != nil {

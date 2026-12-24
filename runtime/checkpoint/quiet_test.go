@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -165,18 +166,6 @@ func TestScopeAndCommittedFactHelpers(t *testing.T) {
 	var unnamed durable.Scope
 	if _, err := checkpoint.AddressOfScope(unnamed); !errors.Is(err, durable.ErrInvalidScope) {
 		t.Fatalf("AddressOfScope(zero scope) = %v, want ErrInvalidScope", err)
-	}
-
-	addresses := []event.Address{
-		{AgentID: "agent-b", SessionID: "session-a"},
-		{AgentID: "agent-a", SessionID: "session-z"},
-		{AgentID: "agent-a", SessionID: "session-a"},
-	}
-	checkpoint.SortAddresses(addresses)
-	if addresses[0].AgentID != "agent-a" || addresses[0].SessionID != "session-a" ||
-		addresses[1].AgentID != "agent-a" || addresses[1].SessionID != "session-z" ||
-		addresses[2].AgentID != "agent-b" {
-		t.Fatalf("SortAddresses = %+v, want agent-a/session-a, agent-a/session-z, agent-b/session-a", addresses)
 	}
 
 	stamp := time.UnixMilli(123456)
@@ -354,9 +343,6 @@ func TestBestEffortAutoCheckpointFailurePreservesCommittedFact(t *testing.T) {
 	if mark, ok := coordinator.Watermark("alpha", scope); !ok || mark.Seq != 2 || mark.EventID != "f-2" {
 		t.Fatalf("watermark = (%+v, %v), want Seq=2 EventID=f-2", mark, ok)
 	}
-	if !errors.Is(coordinator.LastCheckpointError(scope), injected) {
-		t.Fatalf("LastCheckpointError = %v, want %v", coordinator.LastCheckpointError(scope), injected)
-	}
 	if dirty := coordinator.DirtyScopes(); len(dirty) != 1 || dirty[0] != scope {
 		t.Fatalf("DirtyScopes = %v, want [%s]", dirty, scope)
 	}
@@ -369,9 +355,6 @@ func TestBestEffortAutoCheckpointFailurePreservesCommittedFact(t *testing.T) {
 	store.mu.Unlock()
 	if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-3", "3", nil)); err != nil {
 		t.Fatalf("CommitFact(f-3) = %v", err)
-	}
-	if err := coordinator.LastCheckpointError(scope); err != nil {
-		t.Fatalf("LastCheckpointError after retry = %v, want nil", err)
 	}
 	if dirty := coordinator.DirtyScopes(); len(dirty) != 0 {
 		t.Fatalf("DirtyScopes after retry = %v, want empty", dirty)
@@ -390,11 +373,13 @@ func TestBestEffortAutoCheckpointFailurePreservesCommittedFact(t *testing.T) {
 	if _, err := coordinator.CommitFact(ctx, scopeOther, makeBizRecord(scopeOther, "o-1", "1", nil)); err != nil {
 		t.Fatalf("CommitFact(o-1) = %v", err)
 	}
-	if err := coordinator.CheckpointDirty(ctx); err != nil {
-		t.Fatalf("CheckpointDirty = %v", err)
+	for _, dirtyScope := range coordinator.DirtyScopes() {
+		if _, err := coordinator.CheckpointScope(ctx, dirtyScope); err != nil {
+			t.Fatalf("CheckpointScope(%s) = %v", dirtyScope, err)
+		}
 	}
 	if dirty := coordinator.DirtyScopes(); len(dirty) != 0 {
-		t.Fatalf("DirtyScopes after CheckpointDirty = %v, want empty", dirty)
+		t.Fatalf("DirtyScopes after flushing dirty scopes = %v, want empty", dirty)
 	}
 }
 
@@ -606,12 +591,11 @@ func TestFactObserversDrainOutsideFenceInMonotonicSeqOrder(t *testing.T) {
 	coordinator, err = checkpoint.NewConsumer(
 		store,
 		[]plugin.StatefulConsumer{consumer},
-		checkpoint.WithFactObservers(observerOne),
+		checkpoint.WithFactObservers(observerOne, observerTwo),
 	)
 	if err != nil {
 		t.Fatalf("NewConsumer = %v", err)
 	}
-	coordinator.AddFactObservers(observerTwo)
 
 	rec1 := makeBizRecord(scope, "r-1", "1", map[string]string{"origin": "stored"})
 	c1, err := coordinator.CommitFact(ctx, scope, rec1, checkpoint.CommitMeta{Meta: map[string]string{"trace": "t-1"}})
@@ -705,4 +689,955 @@ func TestFactObserversDrainOutsideFenceInMonotonicSeqOrder(t *testing.T) {
 			t.Fatalf("concurrent observed seqs = %v, want strictly monotonic 1..%d", concSeqs, workers)
 		}
 	}
+}
+
+type applyHookConsumer struct {
+	*matrixConsumer
+	onApply func(plugin.CommittedFact)
+}
+
+func (c *applyHookConsumer) Apply(ctx context.Context, scope event.Address, record plugin.CommittedFact) error {
+	if err := c.matrixConsumer.Apply(ctx, scope, record); err != nil {
+		return err
+	}
+	if c.onApply != nil {
+		c.onApply(record)
+	}
+	return nil
+}
+
+// TestFactObserverPanicRecoversAndWakesConcurrentCommitters checks observer panic recovery and queue wakeups.
+func TestFactObserverPanicRecoversAndWakesConcurrentCommitters(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-panic", SessionID: "session-panic"}
+	scope := durable.Session(addr)
+
+	f1Entered := make(chan struct{})
+	f2Applied := make(chan struct{})
+	var f2AppliedOnce sync.Once
+
+	hook := &applyHookConsumer{
+		matrixConsumer: newMatrixConsumer("alpha"),
+		onApply: func(fact plugin.CommittedFact) {
+			if fact.ID == "f-2" {
+				f2AppliedOnce.Do(func() { close(f2Applied) })
+			}
+		},
+	}
+
+	var mu sync.Mutex
+	var obs0Seen []event.EventID
+	var obs1Seen []event.EventID
+	var coordinator *checkpoint.Consumer
+
+	observer0 := func(obsCtx context.Context, obs plugin.FactObservation) error {
+		mu.Lock()
+		obs0Seen = append(obs0Seen, obs.Record.ID)
+		mu.Unlock()
+		if obs.Record.ID == "f-1" {
+			close(f1Entered)
+			<-f2Applied
+			if err := coordinator.ApplyFact(obsCtx, scope, plugin.CommittedFact{ID: "f-2", Seq: 2}); err != nil {
+				return err
+			}
+			panic("boom on f1")
+		}
+		return nil
+	}
+	observer1 := func(_ context.Context, obs plugin.FactObservation) error {
+		mu.Lock()
+		obs1Seen = append(obs1Seen, obs.Record.ID)
+		mu.Unlock()
+		return nil
+	}
+
+	var err error
+	coordinator, err = checkpoint.NewConsumer(
+		ledger.NewMemoryFactStore(),
+		[]plugin.StatefulConsumer{hook},
+		checkpoint.WithFactObservers(observer0, observer1),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer = %v", err)
+	}
+
+	f1Done := make(chan error, 1)
+	f2Done := make(chan error, 1)
+	go func() {
+		_, commitErr := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil))
+		f1Done <- commitErr
+	}()
+	go func() {
+		<-f1Entered
+		_, commitErr := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-2", "2", nil))
+		f2Done <- commitErr
+	}()
+
+	select {
+	case err1 := <-f1Done:
+		if !errors.Is(err1, checkpoint.ErrObserverPanic) || !strings.Contains(err1.Error(), "boom on f1") {
+			t.Fatalf("CommitFact(f-1) error = %v, want wrapped ErrObserverPanic mentioning boom on f1", err1)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("CommitFact(f-1) deadlocked after observer panic")
+	}
+
+	select {
+	case err2 := <-f2Done:
+		if err2 != nil {
+			t.Fatalf("CommitFact(f-2) error = %v, want nil", err2)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("CommitFact(f-2) deadlocked waiting on panicking drainer")
+	}
+
+	if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-3", "3", nil)); err != nil {
+		t.Fatalf("CommitFact(f-3) after panic recovery = %v, want nil", err)
+	}
+
+	mu.Lock()
+	gotObs0 := append([]event.EventID(nil), obs0Seen...)
+	gotObs1 := append([]event.EventID(nil), obs1Seen...)
+	mu.Unlock()
+	want := []event.EventID{"f-1", "f-2", "f-3"}
+	if !sameIDs(gotObs0, want) {
+		t.Fatalf("observer0 seen = %v, want %v", idStrings(gotObs0), idStrings(want))
+	}
+	if !sameIDs(gotObs1, want) {
+		t.Fatalf("observer1 seen = %v, want %v", idStrings(gotObs1), idStrings(want))
+	}
+
+	t.Run("delegated item panic stays isolated to its caller", func(t *testing.T) {
+		subScope := durable.Session(event.Address{AgentID: "agent-panic", SessionID: "session-delegated"})
+		d1Entered := make(chan struct{})
+		d2Applied := make(chan struct{})
+		d3Applied := make(chan struct{})
+		var d2Once, d3Once sync.Once
+		subHook := &applyHookConsumer{
+			matrixConsumer: newMatrixConsumer("alpha"),
+			onApply: func(fact plugin.CommittedFact) {
+				switch fact.ID {
+				case "d-2":
+					d2Once.Do(func() { close(d2Applied) })
+				case "d-3":
+					d3Once.Do(func() { close(d3Applied) })
+				}
+			},
+		}
+		var subCoord *checkpoint.Consumer
+		subObs := func(obsCtx context.Context, obs plugin.FactObservation) error {
+			switch obs.Record.ID {
+			case "d-1":
+				close(d1Entered)
+				<-d2Applied
+				<-d3Applied
+				if err := subCoord.ApplyFact(obsCtx, subScope, plugin.CommittedFact{ID: "d-2", Seq: 2}); err != nil {
+					return err
+				}
+				return subCoord.ApplyFact(obsCtx, subScope, plugin.CommittedFact{ID: "d-3", Seq: 3})
+			case "d-2":
+				panic("boom on delegated d2")
+			}
+			return nil
+		}
+		subCoord, err = checkpoint.NewConsumer(
+			ledger.NewMemoryFactStore(),
+			[]plugin.StatefulConsumer{subHook},
+			checkpoint.WithFactObservers(subObs),
+		)
+		if err != nil {
+			t.Fatalf("NewConsumer(delegated) = %v", err)
+		}
+		d1Done := make(chan error, 1)
+		d2Done := make(chan error, 1)
+		d3Done := make(chan error, 1)
+		go func() {
+			_, e := subCoord.CommitFact(ctx, subScope, makeBizRecord(subScope, "d-1", "1", nil))
+			d1Done <- e
+		}()
+		go func() {
+			<-d1Entered
+			_, e := subCoord.CommitFact(ctx, subScope, makeBizRecord(subScope, "d-2", "2", nil))
+			d2Done <- e
+		}()
+		go func() {
+			<-d2Applied
+			_, e := subCoord.CommitFact(ctx, subScope, makeBizRecord(subScope, "d-3", "3", nil))
+			d3Done <- e
+		}()
+		if err := <-d1Done; err != nil {
+			t.Fatalf("CommitFact(d-1) = %v, want nil", err)
+		}
+		if err := <-d2Done; !errors.Is(err, checkpoint.ErrObserverPanic) || !strings.Contains(err.Error(), "boom on delegated d2") {
+			t.Fatalf("CommitFact(d-2) = %v, want ErrObserverPanic", err)
+		}
+		if err := <-d3Done; err != nil {
+			t.Fatalf("CommitFact(d-3) = %v, want nil", err)
+		}
+	})
+}
+
+// TestCrossScopeReentrantObserversDoNotDeadlock checks AB-BA and nested A-B-A cross-scope commits.
+func TestCrossScopeReentrantObserversDoNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	addrA := event.Address{AgentID: "agent-cross", SessionID: "scope-a"}
+	addrB := event.Address{AgentID: "agent-cross", SessionID: "scope-b"}
+	scopeA := durable.Session(addrA)
+	scopeB := durable.Session(addrB)
+
+	enteredA := make(chan struct{})
+	enteredB := make(chan struct{})
+	var mu sync.Mutex
+	seenByScope := map[event.Address][]event.EventID{}
+	seqByScope := map[event.Address][]int64{}
+	var coordinator *checkpoint.Consumer
+
+	observer := func(obsCtx context.Context, obs plugin.FactObservation) error {
+		mu.Lock()
+		seenByScope[obs.Scope] = append(seenByScope[obs.Scope], obs.Record.ID)
+		seqByScope[obs.Scope] = append(seqByScope[obs.Scope], obs.Record.Seq)
+		mu.Unlock()
+		switch obs.Record.ID {
+		case "a-1":
+			close(enteredA)
+			<-enteredB
+			if _, err := coordinator.CommitFact(obsCtx, scopeB, makeBizRecord(scopeB, "b-from-a", "2", nil)); err != nil {
+				return fmt.Errorf("cross commit b-from-a: %w", err)
+			}
+		case "b-1":
+			close(enteredB)
+			<-enteredA
+			if _, err := coordinator.CommitFact(obsCtx, scopeA, makeBizRecord(scopeA, "a-from-b", "2", nil)); err != nil {
+				return fmt.Errorf("cross commit a-from-b: %w", err)
+			}
+		case "b-from-a":
+			if _, err := coordinator.CommitFact(obsCtx, scopeA, makeBizRecord(scopeA, "a-bounce", "3", nil)); err != nil {
+				return fmt.Errorf("cross bounce a-bounce: %w", err)
+			}
+		}
+		return nil
+	}
+
+	var err error
+	coordinator, err = checkpoint.NewConsumer(
+		ledger.NewMemoryFactStore(),
+		[]plugin.StatefulConsumer{newMatrixConsumer("alpha")},
+		checkpoint.WithFactObservers(observer),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer = %v", err)
+	}
+
+	doneA := make(chan error, 1)
+	doneB := make(chan error, 1)
+	go func() {
+		_, commitErr := coordinator.CommitFact(ctx, scopeA, makeBizRecord(scopeA, "a-1", "1", nil))
+		doneA <- commitErr
+	}()
+	go func() {
+		_, commitErr := coordinator.CommitFact(ctx, scopeB, makeBizRecord(scopeB, "b-1", "1", nil))
+		doneB <- commitErr
+	}()
+
+	select {
+	case errA := <-doneA:
+		if errA != nil {
+			t.Fatalf("CommitFact(a-1) = %v, want nil", errA)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("AB-BA cross-scope CommitFact(a-1) deadlocked")
+	}
+	select {
+	case errB := <-doneB:
+		if errB != nil {
+			t.Fatalf("CommitFact(b-1) = %v, want nil", errB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("AB-BA cross-scope CommitFact(b-1) deadlocked")
+	}
+
+	mu.Lock()
+	gotA := append([]event.EventID(nil), seenByScope[addrA]...)
+	gotB := append([]event.EventID(nil), seenByScope[addrB]...)
+	gotSeqA := append([]int64(nil), seqByScope[addrA]...)
+	gotSeqB := append([]int64(nil), seqByScope[addrB]...)
+	mu.Unlock()
+	if len(gotA) != 3 || gotA[0] != "a-1" {
+		t.Fatalf("scopeA observed = %v, want 3 items starting with a-1", idStrings(gotA))
+	}
+	if !sameIDs(gotB, []event.EventID{"b-1", "b-from-a"}) {
+		t.Fatalf("scopeB observed = %v, want [b-1 b-from-a]", idStrings(gotB))
+	}
+	if rawA, _ := json.Marshal(gotSeqA); string(rawA) != "[1,2,3]" {
+		t.Fatalf("scopeA seq order = %s, want [1,2,3]", rawA)
+	}
+	if rawB, _ := json.Marshal(gotSeqB); string(rawB) != "[1,2]" {
+		t.Fatalf("scopeB seq order = %s, want [1,2]", rawB)
+	}
+
+	loopErr := errors.New("nested a-b-a failure")
+	var loopCoord *checkpoint.Consumer
+	var loopMu sync.Mutex
+	var loopOrder []event.EventID
+	loopObserver := func(obsCtx context.Context, obs plugin.FactObservation) error {
+		loopMu.Lock()
+		loopOrder = append(loopOrder, obs.Record.ID)
+		loopMu.Unlock()
+		switch obs.Record.ID {
+		case "loop-a-1":
+			_, commitErr := loopCoord.CommitFact(obsCtx, scopeB, makeBizRecord(scopeB, "loop-b-1", "1", nil))
+			return commitErr
+		case "loop-b-1":
+			_, commitErr := loopCoord.CommitFact(obsCtx, scopeA, makeBizRecord(scopeA, "loop-a-2", "2", nil))
+			return commitErr
+		case "loop-a-2":
+			return loopErr
+		}
+		return nil
+	}
+	loopCoord, err = checkpoint.NewConsumer(
+		ledger.NewMemoryFactStore(),
+		[]plugin.StatefulConsumer{newMatrixConsumer("alpha")},
+		checkpoint.WithFactObservers(loopObserver),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer(loop) = %v", err)
+	}
+	if _, err := loopCoord.CommitFact(ctx, scopeA, makeBizRecord(scopeA, "loop-a-1", "1", nil)); !errors.Is(err, loopErr) {
+		t.Fatalf("nested A-B-A CommitFact(loop-a-1) = %v, want wrapped %v", err, loopErr)
+	}
+	loopMu.Lock()
+	gotLoop := append([]event.EventID(nil), loopOrder...)
+	loopMu.Unlock()
+	if !sameIDs(gotLoop, []event.EventID{"loop-a-1", "loop-b-1", "loop-a-2"}) {
+		t.Fatalf("nested A-B-A order = %v, want [loop-a-1 loop-b-1 loop-a-2]", idStrings(gotLoop))
+	}
+}
+
+// TestReentrantObservationFenceAndErrorAttributionIsolation isolates re-entrant barriers and errors per commit.
+func TestReentrantObservationFenceAndErrorAttributionIsolation(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-iso", SessionID: "session-iso"}
+	scope := durable.Session(addr)
+
+	f1Entered := make(chan struct{})
+	f2Applied := make(chan struct{})
+	var f2AppliedOnce sync.Once
+	f3Err := errors.New("reentrant f-3 observer failure")
+
+	hook := &applyHookConsumer{
+		matrixConsumer: newMatrixConsumer("alpha"),
+		onApply: func(fact plugin.CommittedFact) {
+			if fact.ID == "f-2" {
+				f2AppliedOnce.Do(func() { close(f2Applied) })
+			}
+		},
+	}
+
+	var mu sync.Mutex
+	var observedOrder []event.EventID
+	f3Drained := false
+	f4Drained := false
+	var coordinator *checkpoint.Consumer
+
+	observer := func(obsCtx context.Context, obs plugin.FactObservation) error {
+		mu.Lock()
+		observedOrder = append(observedOrder, obs.Record.ID)
+		mu.Unlock()
+		switch obs.Record.ID {
+		case "f-1":
+			close(f1Entered)
+			<-f2Applied
+			return coordinator.ApplyFact(obsCtx, scope, plugin.CommittedFact{ID: "f-2", Seq: 2})
+		case "f-2":
+			_, commitErr := coordinator.CommitFact(obsCtx, scope, makeBizRecord(scope, "f-3", "3", nil))
+			return commitErr
+		case "f-3":
+			if _, commitErr := coordinator.CommitFact(obsCtx, scope, makeBizRecord(scope, "f-4", "4", nil)); commitErr != nil {
+				return commitErr
+			}
+			mu.Lock()
+			f3Drained = true
+			mu.Unlock()
+			return f3Err
+		case "f-4":
+			mu.Lock()
+			f4Drained = true
+			mu.Unlock()
+			return nil
+		}
+		return nil
+	}
+
+	var err error
+	coordinator, err = checkpoint.NewConsumer(
+		ledger.NewMemoryFactStore(),
+		[]plugin.StatefulConsumer{hook},
+		checkpoint.WithFactObservers(observer),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer = %v", err)
+	}
+
+	f1Done := make(chan error, 1)
+	f2Done := make(chan error, 1)
+	f2SawChildren := make(chan bool, 1)
+	go func() {
+		_, commitErr := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil))
+		f1Done <- commitErr
+	}()
+	go func() {
+		<-f1Entered
+		_, commitErr := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-2", "2", nil))
+		mu.Lock()
+		bothDone := f3Drained && f4Drained
+		mu.Unlock()
+		f2SawChildren <- bothDone
+		f2Done <- commitErr
+	}()
+
+	select {
+	case err1 := <-f1Done:
+		if err1 != nil {
+			t.Fatalf("CommitFact(f-1) error = %v, want nil (must not inherit f-2 re-entrant error)", err1)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("CommitFact(f-1) deadlocked")
+	}
+
+	select {
+	case err2 := <-f2Done:
+		if !errors.Is(err2, f3Err) {
+			t.Fatalf("CommitFact(f-2) error = %v, want wrapped %v", err2, f3Err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("CommitFact(f-2) deadlocked")
+	}
+
+	if bothDone := <-f2SawChildren; !bothDone {
+		t.Fatalf("CommitFact(f-2) returned before re-entrant children f-3 and f-4 finished draining")
+	}
+
+	mu.Lock()
+	gotOrder := append([]event.EventID(nil), observedOrder...)
+	mu.Unlock()
+	wantOrder := []event.EventID{"f-1", "f-2", "f-3", "f-4"}
+	if !sameIDs(gotOrder, wantOrder) {
+		t.Fatalf("observed order = %v, want %v", idStrings(gotOrder), idStrings(wantOrder))
+	}
+}
+
+// TestPartialConsumerApplyFailureRollsBackAndPreventsSplitSnapshot checks rollback and taint on Apply errors.
+func TestPartialConsumerApplyFailureRollsBackAndPreventsSplitSnapshot(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-split", SessionID: "session-split"}
+	scope := durable.Session(addr)
+
+	t.Run("rollback restores first consumer and keeps checkpoint consistent", func(t *testing.T) {
+		store := ledger.NewMemoryFactStore()
+		alpha := newMatrixConsumer("alpha")
+		beta := newMatrixConsumer("beta")
+		coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{alpha, beta})
+		if err != nil {
+			t.Fatalf("NewConsumer = %v", err)
+		}
+		if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil)); err != nil {
+			t.Fatalf("CommitFact(f-1) = %v", err)
+		}
+
+		applyBoom := errors.New("beta apply failed on f-2")
+		beta.setApplyErr(addr, applyBoom)
+		if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-2", "2", nil)); !errors.Is(err, applyBoom) {
+			t.Fatalf("CommitFact(f-2) = %v, want wrapped %v", err, applyBoom)
+		}
+
+		for _, name := range []string{"alpha", "beta"} {
+			mark, ok := coordinator.Watermark(name, scope)
+			if !ok || mark.Seq != 1 || mark.EventID != "f-1" {
+				t.Fatalf("Watermark(%s) after partial failure = (%+v, %v), want Seq=1 EventID=f-1", name, mark, ok)
+			}
+		}
+		if got := alpha.state(addr); !sameIDs(got, []event.EventID{"f-1"}) {
+			t.Fatalf("alpha state after rollback = %v, want [f-1]", idStrings(got))
+		}
+		if got := beta.state(addr); !sameIDs(got, []event.EventID{"f-1"}) {
+			t.Fatalf("beta state after failure = %v, want [f-1]", idStrings(got))
+		}
+
+		snap, err := coordinator.CheckpointScope(ctx, scope)
+		if err != nil {
+			t.Fatalf("CheckpointScope after rollback = %v, want nil", err)
+		}
+		if snap.CutSeq != 1 {
+			t.Fatalf("snapshot CutSeq = %d, want 1", snap.CutSeq)
+		}
+		var env struct {
+			CutSeq int64                      `json:"cut_seq"`
+			Slices map[string][]event.EventID `json:"slices"`
+		}
+		if err := json.Unmarshal(snap.Payload, &env); err != nil {
+			t.Fatalf("unmarshal snapshot: %v", err)
+		}
+		if !sameIDs(env.Slices["alpha"], []event.EventID{"f-1"}) || !sameIDs(env.Slices["beta"], []event.EventID{"f-1"}) {
+			t.Fatalf("snapshot slices = %+v, want both [f-1] without split state", env.Slices)
+		}
+
+		beta.setApplyErr(addr, nil)
+		if err := coordinator.RestoreScope(ctx, scope); err != nil {
+			t.Fatalf("RestoreScope after clearing beta error = %v", err)
+		}
+		wantAll := []event.EventID{"f-1", "f-2"}
+		if got := alpha.state(addr); !sameIDs(got, wantAll) {
+			t.Fatalf("alpha restored state = %v, want %v", idStrings(got), idStrings(wantAll))
+		}
+		if got := beta.state(addr); !sameIDs(got, wantAll) {
+			t.Fatalf("beta restored state = %v, want %v", idStrings(got), idStrings(wantAll))
+		}
+		for _, name := range []string{"alpha", "beta"} {
+			mark, ok := coordinator.Watermark(name, scope)
+			if !ok || mark.Seq != 2 || mark.EventID != "f-2" {
+				t.Fatalf("Watermark(%s) after RestoreScope = (%+v, %v), want Seq=2 EventID=f-2", name, mark, ok)
+			}
+		}
+	})
+
+	t.Run("first fact partial failure resets mutated consumer to empty state", func(t *testing.T) {
+		store := ledger.NewMemoryFactStore()
+		alpha := newMatrixConsumer("alpha")
+		beta := newMatrixConsumer("beta")
+		coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{alpha, beta})
+		if err != nil {
+			t.Fatalf("NewConsumer = %v", err)
+		}
+		applyBoom := errors.New("beta apply failed on first fact")
+		beta.setApplyErr(addr, applyBoom)
+		if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil)); !errors.Is(err, applyBoom) {
+			t.Fatalf("CommitFact(f-1) = %v, want wrapped %v", err, applyBoom)
+		}
+		if _, ok := coordinator.Watermark("alpha", scope); ok {
+			t.Fatalf("alpha watermark recorded despite partial failure on first fact")
+		}
+		if got := alpha.state(addr); len(got) != 0 {
+			t.Fatalf("alpha state after rollback to empty = %v, want empty", idStrings(got))
+		}
+		snap, err := coordinator.CheckpointScope(ctx, scope)
+		if err != nil {
+			t.Fatalf("CheckpointScope after empty rollback = %v", err)
+		}
+		if snap.CutSeq != 0 || !strings.Contains(string(snap.Payload), `"alpha":[]`) || !strings.Contains(string(snap.Payload), `"beta":[]`) {
+			t.Fatalf("empty rollback snapshot = (cut=%d payload=%s), want cut=0 and both []", snap.CutSeq, snap.Payload)
+		}
+	})
+
+	t.Run("failed rollback taints scope until explicit RestoreScope succeeds", func(t *testing.T) {
+		store := ledger.NewMemoryFactStore()
+		alpha := newMatrixConsumer("alpha")
+		beta := newMatrixConsumer("beta")
+		coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{alpha, beta})
+		if err != nil {
+			t.Fatalf("NewConsumer = %v", err)
+		}
+		if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil)); err != nil {
+			t.Fatalf("CommitFact(f-1) = %v", err)
+		}
+		baseline, err := coordinator.CheckpointScope(ctx, scope)
+		if err != nil {
+			t.Fatalf("baseline CheckpointScope = %v", err)
+		}
+
+		applyBoom := errors.New("beta apply boom")
+		restoreBoom := errors.New("alpha restore boom")
+		alpha.setRestoreErr(addr, restoreBoom)
+		beta.setApplyErr(addr, applyBoom)
+
+		_, err = coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-2", "2", nil))
+		if !errors.Is(err, applyBoom) || !errors.Is(err, restoreBoom) {
+			t.Fatalf("CommitFact(f-2) with failed rollback = %v, want both %v and %v", err, applyBoom, restoreBoom)
+		}
+
+		if _, err := coordinator.CheckpointScope(ctx, scope); !errors.Is(err, checkpoint.ErrScopeTainted) || !errors.Is(err, restoreBoom) {
+			t.Fatalf("CheckpointScope on tainted scope = %v, want ErrScopeTainted wrapping %v", err, restoreBoom)
+		}
+		stored, found, loadErr := store.LoadCheckpoint(ctx, scope)
+		if loadErr != nil || !found || stored.CutSeq != baseline.CutSeq || string(stored.Payload) != string(baseline.Payload) {
+			t.Fatalf("stored baseline checkpoint altered while tainted: (%+v, found=%v, err=%v)", stored, found, loadErr)
+		}
+
+		alpha.setRestoreErr(addr, nil)
+		beta.setApplyErr(addr, nil)
+		if err := coordinator.RestoreScope(ctx, scope); err != nil {
+			t.Fatalf("RestoreScope to clear taint = %v", err)
+		}
+		snap, err := coordinator.CheckpointScope(ctx, scope)
+		if err != nil {
+			t.Fatalf("CheckpointScope after RestoreScope cleared taint = %v", err)
+		}
+		if snap.CutSeq != 2 {
+			t.Fatalf("post-recovery snapshot CutSeq = %d, want 2", snap.CutSeq)
+		}
+	})
+
+	t.Run("first consumer ApplyFact error keeps scope clean without rollback", func(t *testing.T) {
+		store := ledger.NewMemoryFactStore()
+		alpha := newMatrixConsumer("alpha")
+		beta := newMatrixConsumer("beta")
+		coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{alpha, beta})
+		if err != nil {
+			t.Fatalf("NewConsumer = %v", err)
+		}
+		if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil)); err != nil {
+			t.Fatalf("CommitFact(f-1) = %v", err)
+		}
+		if _, err := coordinator.CheckpointScope(ctx, scope); err != nil {
+			t.Fatalf("CheckpointScope = %v", err)
+		}
+		applyBoom := errors.New("alpha apply failed")
+		alpha.setApplyErr(addr, applyBoom)
+		if err := coordinator.ApplyFact(ctx, scope, plugin.CommittedFact{ID: "f-2", Seq: 2}); !errors.Is(err, applyBoom) {
+			t.Fatalf("ApplyFact(f-2) = %v, want %v", err, applyBoom)
+		}
+		if dirty := coordinator.DirtyScopes(); len(dirty) != 0 {
+			t.Fatalf("DirtyScopes after failed ApplyFact = %v, want empty", dirty)
+		}
+		if alpha.restoredFor(addr) {
+			t.Fatalf("unexpected rollback restore when first consumer failed before mutating state")
+		}
+	})
+}
+
+type seqOverrideStore struct {
+	durable.FactStore
+	mu   sync.Mutex
+	byID map[event.EventID]int64
+}
+
+func (s *seqOverrideStore) AppendCommitted(ctx context.Context, scope durable.Scope, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
+	res, err := s.FactStore.AppendCommitted(ctx, scope, records...)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	for i := range res {
+		if seq, ok := s.byID[res[i].Header.ID]; ok {
+			res[i].Header.Seq = seq
+		}
+	}
+	s.mu.Unlock()
+	return res, nil
+}
+
+type mutableNameConsumer struct {
+	*matrixConsumer
+	nameMu   sync.Mutex
+	name     string
+	override bool
+}
+
+func (c *mutableNameConsumer) Name() string {
+	c.nameMu.Lock()
+	defer c.nameMu.Unlock()
+	if c.override {
+		return c.name
+	}
+	return c.matrixConsumer.Name()
+}
+
+func (c *mutableNameConsumer) setName(name string) {
+	c.nameMu.Lock()
+	c.name = name
+	c.override = true
+	c.nameMu.Unlock()
+}
+
+func TestFactObserverErrorAndOrderUseCommittedSeq(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("error and panic messages include committed seq and sentinel text", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-seq", SessionID: "session-diag"}
+		scope := durable.Session(addr)
+		obsErr := errors.New("observer failed")
+
+		coordinator, err := checkpoint.NewConsumer(
+			ledger.NewMemoryFactStore(),
+			[]plugin.StatefulConsumer{newMatrixConsumer("alpha")},
+			checkpoint.WithFactObservers(func(_ context.Context, obs plugin.FactObservation) error {
+				switch obs.Record.ID {
+				case "f-1":
+					return obsErr
+				case "f-2":
+					panic("boom-2")
+				}
+				return nil
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewConsumer = %v", err)
+		}
+
+		_, err = coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil))
+		if !errors.Is(err, obsErr) || !strings.Contains(err.Error(), "seq 1:") {
+			t.Fatalf("CommitFact(f-1) error = %v, want wrapped %v with seq 1", err, obsErr)
+		}
+
+		_, err = coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-2", "2", nil))
+		if !errors.Is(err, checkpoint.ErrObserverPanic) ||
+			!strings.Contains(err.Error(), "checkpoint: fact observer panicked") ||
+			!strings.Contains(err.Error(), "seq 2:") ||
+			!strings.Contains(err.Error(), "boom-2") {
+			t.Fatalf("CommitFact(f-2) error = %v, want ErrObserverPanic text with seq 2 and boom-2", err)
+		}
+	})
+
+	t.Run("out-of-order queued commits drain in ascending seq order", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-seq", SessionID: "session-order"}
+		scope := durable.Session(addr)
+		store := &seqOverrideStore{
+			FactStore: ledger.NewMemoryFactStore(),
+			byID: map[event.EventID]int64{
+				"s-1": 1,
+				"s-5": 5,
+				"s-3": 3,
+			},
+		}
+
+		var mu sync.Mutex
+		var observedSeqs []int64
+		var coordinator *checkpoint.Consumer
+		observer := func(obsCtx context.Context, obs plugin.FactObservation) error {
+			mu.Lock()
+			observedSeqs = append(observedSeqs, obs.Record.Seq)
+			mu.Unlock()
+			if obs.Record.ID == "s-1" {
+				if _, err := coordinator.CommitFact(obsCtx, scope, makeBizRecord(scope, "s-5", "5", nil)); err != nil {
+					return err
+				}
+				if _, err := coordinator.CommitFact(obsCtx, scope, makeBizRecord(scope, "s-3", "3", nil)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		var err error
+		coordinator, err = checkpoint.NewConsumer(store, nil, checkpoint.WithFactObservers(observer))
+		if err != nil {
+			t.Fatalf("NewConsumer = %v", err)
+		}
+		if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "s-1", "1", nil)); err != nil {
+			t.Fatalf("CommitFact(s-1) = %v", err)
+		}
+
+		mu.Lock()
+		raw, _ := json.Marshal(observedSeqs)
+		mu.Unlock()
+		if string(raw) != "[1,3,5]" {
+			t.Fatalf("observed seqs = %s, want [1,3,5]", raw)
+		}
+	})
+}
+
+func TestObservationDrainAbortWakesCurrentAndQueuedCommitters(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-abort", SessionID: "session-abort"}
+	scope := durable.Session(addr)
+
+	f1Entered := make(chan struct{})
+	f2Applied := make(chan struct{})
+	f3Applied := make(chan struct{})
+	var f2Once, f3Once sync.Once
+
+	hook := &applyHookConsumer{
+		matrixConsumer: newMatrixConsumer("alpha"),
+		onApply: func(fact plugin.CommittedFact) {
+			switch fact.ID {
+			case "f-2":
+				f2Once.Do(func() { close(f2Applied) })
+			case "f-3":
+				f3Once.Do(func() { close(f3Applied) })
+			}
+		},
+	}
+
+	var mu sync.Mutex
+	var sawF4 bool
+	var coordinator *checkpoint.Consumer
+	observer := func(obsCtx context.Context, obs plugin.FactObservation) error {
+		switch obs.Record.ID {
+		case "f-1":
+			close(f1Entered)
+			<-f2Applied
+			<-f3Applied
+			if err := coordinator.ApplyFact(obsCtx, scope, plugin.CommittedFact{ID: "f-2", Seq: 2}); err != nil {
+				return err
+			}
+			return coordinator.ApplyFact(obsCtx, scope, plugin.CommittedFact{ID: "f-3", Seq: 3})
+		case "f-2":
+			runtime.Goexit()
+		case "f-4":
+			mu.Lock()
+			sawF4 = true
+			mu.Unlock()
+		}
+		return nil
+	}
+
+	var err error
+	coordinator, err = checkpoint.NewConsumer(
+		ledger.NewMemoryFactStore(),
+		[]plugin.StatefulConsumer{hook},
+		checkpoint.WithFactObservers(observer),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer = %v", err)
+	}
+
+	f1Exited := make(chan struct{})
+	f2Done := make(chan error, 1)
+	f3Done := make(chan error, 1)
+
+	go func() {
+		defer close(f1Exited)
+		_, _ = coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil))
+	}()
+	go func() {
+		<-f1Entered
+		waitCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		_, commitErr := coordinator.CommitFact(waitCtx, scope, makeBizRecord(scope, "f-2", "2", nil))
+		f2Done <- commitErr
+	}()
+	go func() {
+		<-f2Applied
+		waitCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		_, commitErr := coordinator.CommitFact(waitCtx, scope, makeBizRecord(scope, "f-3", "3", nil))
+		f3Done <- commitErr
+	}()
+
+	select {
+	case <-f1Exited:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("drainer goroutine did not exit after Goexit")
+	}
+
+	err2 := <-f2Done
+	if !errors.Is(err2, checkpoint.ErrObserverPanic) ||
+		!strings.Contains(err2.Error(), "checkpoint: fact observer panicked") ||
+		!strings.Contains(err2.Error(), "observation drain aborted") {
+		t.Fatalf("CommitFact(f-2) error = %v, want ErrObserverPanic drain abort", err2)
+	}
+
+	err3 := <-f3Done
+	if !errors.Is(err3, checkpoint.ErrObserverPanic) ||
+		!strings.Contains(err3.Error(), "observation drain aborted") {
+		t.Fatalf("CommitFact(f-3) error = %v, want ErrObserverPanic drain abort", err3)
+	}
+
+	if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-4", "4", nil)); err != nil {
+		t.Fatalf("CommitFact(f-4) after drain abort = %v, want nil", err)
+	}
+	mu.Lock()
+	gotF4 := sawF4
+	mu.Unlock()
+	if !gotF4 {
+		t.Fatalf("observer did not observe f-4 after drain abort recovery")
+	}
+}
+
+func TestCheckpointScopeFailureMarksCleanScopeDirty(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-dirty", SessionID: "session-dirty"}
+	scope := durable.Session(addr)
+
+	setupClean := func(t *testing.T, consumer plugin.StatefulConsumer) (*checkpoint.Consumer, *faultInjectStore) {
+		t.Helper()
+		store := &faultInjectStore{FactStore: ledger.NewMemoryFactStore()}
+		coordinator, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{consumer})
+		if err != nil {
+			t.Fatalf("NewConsumer = %v", err)
+		}
+		if _, err := coordinator.CommitFact(ctx, scope, makeBizRecord(scope, "f-1", "1", nil)); err != nil {
+			t.Fatalf("CommitFact(f-1) = %v", err)
+		}
+		if _, err := coordinator.CheckpointScope(ctx, scope); err != nil {
+			t.Fatalf("baseline CheckpointScope = %v", err)
+		}
+		if dirty := coordinator.DirtyScopes(); len(dirty) != 0 {
+			t.Fatalf("baseline DirtyScopes = %v, want empty", dirty)
+		}
+		return coordinator, store
+	}
+
+	assertDirtyThenClean := func(t *testing.T, coordinator *checkpoint.Consumer, clearFault func()) {
+		t.Helper()
+		dirty := coordinator.DirtyScopes()
+		if len(dirty) != 1 || dirty[0] != scope {
+			t.Fatalf("DirtyScopes after failed CheckpointScope = %v, want [%s]", dirty, scope)
+		}
+		clearFault()
+		if _, err := coordinator.CheckpointScope(ctx, scope); err != nil {
+			t.Fatalf("retry CheckpointScope = %v, want nil", err)
+		}
+		if dirty := coordinator.DirtyScopes(); len(dirty) != 0 {
+			t.Fatalf("DirtyScopes after retry = %v, want empty", dirty)
+		}
+	}
+
+	t.Run("snapshot error", func(t *testing.T) {
+		alpha := newMatrixConsumer("alpha")
+		coordinator, _ := setupClean(t, alpha)
+		snapBoom := errors.New("snapshot backend failed")
+		alpha.setSnapshotFn(func(event.Address) ([]byte, error) { return nil, snapBoom })
+		if _, err := coordinator.CheckpointScope(ctx, scope); !errors.Is(err, snapBoom) {
+			t.Fatalf("CheckpointScope = %v, want wrapped %v", err, snapBoom)
+		}
+		assertDirtyThenClean(t, coordinator, func() { alpha.setSnapshotFn(nil) })
+	})
+
+	t.Run("empty slice payload", func(t *testing.T) {
+		alpha := newMatrixConsumer("alpha")
+		coordinator, _ := setupClean(t, alpha)
+		alpha.setSnapshotFn(func(event.Address) ([]byte, error) { return []byte("null"), nil })
+		if _, err := coordinator.CheckpointScope(ctx, scope); !errors.Is(err, checkpoint.ErrEmptySlicePayload) {
+			t.Fatalf("CheckpointScope = %v, want ErrEmptySlicePayload", err)
+		}
+		assertDirtyThenClean(t, coordinator, func() { alpha.setSnapshotFn(nil) })
+	})
+
+	t.Run("corrupt slice json", func(t *testing.T) {
+		alpha := newMatrixConsumer("alpha")
+		coordinator, _ := setupClean(t, alpha)
+		alpha.setSnapshotFn(func(event.Address) ([]byte, error) { return []byte("{broken"), nil })
+		if _, err := coordinator.CheckpointScope(ctx, scope); !errors.Is(err, checkpoint.ErrCorruptSlice) {
+			t.Fatalf("CheckpointScope = %v, want ErrCorruptSlice", err)
+		}
+		assertDirtyThenClean(t, coordinator, func() { alpha.setSnapshotFn(nil) })
+	})
+
+	t.Run("envelope encode error", func(t *testing.T) {
+		alpha := &mutableNameConsumer{matrixConsumer: newMatrixConsumer("alpha")}
+		coordinator, _ := setupClean(t, alpha)
+		alpha.setName("")
+		if _, err := coordinator.CheckpointScope(ctx, scope); !errors.Is(err, checkpoint.ErrCorruptSlice) {
+			t.Fatalf("CheckpointScope = %v, want ErrCorruptSlice from encodeCheckpoint", err)
+		}
+		assertDirtyThenClean(t, coordinator, func() { alpha.setName("alpha") })
+	})
+
+	t.Run("save checkpoint error", func(t *testing.T) {
+		alpha := newMatrixConsumer("alpha")
+		coordinator, store := setupClean(t, alpha)
+		saveBoom := errors.New("save checkpoint failed")
+		store.mu.Lock()
+		store.saveErr = saveBoom
+		store.mu.Unlock()
+		if _, err := coordinator.CheckpointScope(ctx, scope); !errors.Is(err, saveBoom) {
+			t.Fatalf("CheckpointScope = %v, want wrapped %v", err, saveBoom)
+		}
+		assertDirtyThenClean(t, coordinator, func() {
+			store.mu.Lock()
+			store.saveErr = nil
+			store.mu.Unlock()
+		})
+	})
 }

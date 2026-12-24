@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 
@@ -105,8 +106,8 @@ func TestCompressModuleBuildFromEnvAndParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compress Build with ContextWindow only failed: %v", err)
 	}
-	if len(defaultBundle.Consumers) != 1 || defaultBundle.Consumers[0].Name() != compress.ModuleName {
-		t.Fatalf("default Build Consumers = %+v, want 1 compress consumer", defaultBundle.Consumers)
+	if len(defaultBundle.Consumers) != 0 {
+		t.Fatalf("default Build Consumers = %+v, want 0", defaultBundle.Consumers)
 	}
 	wantDefault := compress.FoldWindow{
 		ContextWindow:     8192,
@@ -194,8 +195,8 @@ func TestCompressModuleBuildFromEnvAndParams(t *testing.T) {
 			if buildErr != nil {
 				t.Fatalf("Build failed: %v", buildErr)
 			}
-			if len(b.Consumers) != 1 || b.Consumers[0].Name() != compress.ModuleName {
-				t.Fatalf("Consumers = %+v, want 1 compress consumer", b.Consumers)
+			if len(b.Consumers) != 0 {
+				t.Fatalf("Consumers = %+v, want 0", b.Consumers)
 			}
 			if len(b.RequestHooks) != 1 {
 				t.Fatalf("RequestHooks = %d, want 1", len(b.RequestHooks))
@@ -674,5 +675,185 @@ func TestCompressRequestHookFoldsToolProcessDetailFromFacts(t *testing.T) {
 	}
 	if last := out.Messages[len(out.Messages)-1]; last.Role != trpcmodel.RoleUser || last.Content != "next question" {
 		t.Fatalf("in-flight tail = %+v, want next question", last)
+	}
+}
+
+// TestCompressHistorySummaryHardCapAndUTF8Safety verifies folded old summaries stay bounded and valid UTF-8 across many turns.
+func TestCompressHistorySummaryHardCapAndUTF8Safety(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "bot", SessionID: "s-cap"}
+	at := time.UnixMilli(1700000000000).UTC()
+
+	// Fact-backed path: 40 turns with long Chinese summaries must cap history_summary within window share.
+	var facts []plugin.CommittedFact
+	var msgs []trpcmodel.Message
+	for i := range 40 {
+		uContent := strings.Repeat("历史问题中文内容验证", 12)
+		aContent := strings.Repeat("历史回复中文内容验证", 12)
+		uEvt := event.Event{
+			Key:       event.EventID("u-" + strings.Repeat("0", 2) + string(rune('a'+(i%26))) + "-" + string(rune('A'+(i/26)))),
+			Type:      event.TypeExternalInput,
+			Timestamp: at.Add(time.Duration(i*2) * time.Second),
+			Owner:     addr,
+			Meta:      map[string]string{event.MetaKeyEventSummary: strings.Repeat("摘要中文测试", 14)},
+			Message:   trpcmodel.Message{Role: trpcmodel.RoleUser, Content: uContent},
+		}
+		aEvt := event.Event{
+			Key:       event.EventID("a-" + strings.Repeat("0", 2) + string(rune('a'+(i%26))) + "-" + string(rune('A'+(i/26)))),
+			Type:      event.TypeAgentOutput,
+			Timestamp: at.Add(time.Duration(i*2+1) * time.Second),
+			Owner:     addr,
+			Meta:      map[string]string{event.MetaKeyEventSummary: strings.Repeat("回复中文测试", 14)},
+			Message:   trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: aContent},
+		}
+		facts = append(facts, committedFactOfEvent(t, int64(i*2+1), uEvt), committedFactOfEvent(t, int64(i*2+2), aEvt))
+		msgs = append(msgs, uEvt.Message, aEvt.Message)
+	}
+	msgs = append(msgs, trpcmodel.Message{Role: trpcmodel.RoleUser, Content: "最新在途问题"})
+
+	window := compress.FoldWindow{ContextWindow: 200, CompressThreshold: 0.5, KeepRecentTasks: 1}
+	threshold := window.VolumeThresholdBytes()
+	summaryCap := threshold * 3 / 4
+
+	factBundle, err := compress.NewModule().Build(ctx, plugin.ModuleEnv{
+		AgentID:       addr.AgentID,
+		ContextWindow: window.ContextWindow,
+		Facts:         &stubFactReader{facts: facts},
+	}, map[string]any{"compress_threshold": window.CompressThreshold, "keep_recent_tasks": window.KeepRecentTasks})
+	if err != nil {
+		t.Fatalf("Build(fact cap): %v", err)
+	}
+	factOut, verdict, err := factBundle.RequestHooks[0](ctx, plugin.RequestPayload{
+		Address:  addr,
+		AgentID:  addr.AgentID,
+		Messages: msgs,
+	})
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("fact hook = (%+v, %v), want allow", verdict, err)
+	}
+	first := factOut.Messages[0].Content
+	if !strings.HasPrefix(first, "[folded]") {
+		t.Fatalf("fact folded head = %q, want [folded] prefix", first)
+	}
+	if len(first) > summaryCap {
+		t.Fatalf("fact history_summary bytes = %d, want <= %d: %q", len(first), summaryCap, first)
+	}
+	if !utf8.ValidString(first) || strings.ContainsRune(first, utf8.RuneError) {
+		t.Fatalf("fact history_summary invalid UTF-8: %q", first)
+	}
+	if gotLast := factOut.Messages[len(factOut.Messages)-1].Content; gotLast != "最新在途问题" {
+		t.Fatalf("fact in-flight tail lost: %q", gotLast)
+	}
+
+	memBundle, err := compress.NewModule().Build(ctx, plugin.ModuleEnv{
+		AgentID:       addr.AgentID,
+		ContextWindow: window.ContextWindow,
+	}, map[string]any{"compress_threshold": window.CompressThreshold, "keep_recent_tasks": window.KeepRecentTasks})
+	if err != nil {
+		t.Fatalf("Build(mem cap): %v", err)
+	}
+	memOut, verdict, err := memBundle.RequestHooks[0](ctx, plugin.RequestPayload{
+		Address:  addr,
+		AgentID:  addr.AgentID,
+		Messages: msgs,
+	})
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("mem hook = (%+v, %v), want allow", verdict, err)
+	}
+	foldedBytes := 0
+	for _, m := range memOut.Messages {
+		if strings.HasPrefix(m.Content, "[folded]") {
+			foldedBytes += len(m.Content)
+			if !utf8.ValidString(m.Content) || strings.ContainsRune(m.Content, utf8.RuneError) {
+				t.Fatalf("in-memory folded message invalid UTF-8: %q", m.Content)
+			}
+		}
+	}
+	if foldedBytes == 0 || foldedBytes > summaryCap {
+		t.Fatalf("in-memory folded bytes = %d, want in (0, %d]", foldedBytes, summaryCap)
+	}
+}
+
+// TestCompressExtractInFlightTailMisalignedHistory verifies misaligned messages never drop or duplicate in-flight turns.
+func TestCompressExtractInFlightTailMisalignedHistory(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "bot", SessionID: "s-misalign"}
+	at := time.UnixMilli(1700000000000).UTC()
+
+	events := []event.Event{
+		{Key: "m-u1", Type: event.TypeExternalInput, Timestamp: at, Owner: addr, Meta: map[string]string{event.MetaKeyEventSummary: "turn 1"}, Message: trpcmodel.Message{Role: trpcmodel.RoleUser, Content: "OLD_1 " + strings.Repeat("a", 300)}},
+		{Key: "m-a1", Type: event.TypeAgentOutput, Timestamp: at.Add(time.Second), Owner: addr, Meta: map[string]string{event.MetaKeyEventSummary: "reply 1"}, Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "REPLY_1 " + strings.Repeat("b", 300)}},
+		{Key: "m-u2", Type: event.TypeExternalInput, Timestamp: at.Add(2 * time.Second), Owner: addr, Meta: map[string]string{event.MetaKeyEventSummary: "turn 2"}, Message: trpcmodel.Message{Role: trpcmodel.RoleUser, Content: "RECENT_2"}},
+		{Key: "m-a2", Type: event.TypeAgentOutput, Timestamp: at.Add(3 * time.Second), Owner: addr, Meta: map[string]string{event.MetaKeyEventSummary: "reply 2"}, Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "REPLY_2"}},
+	}
+	facts := make([]plugin.CommittedFact, 0, len(events))
+	for i, evt := range events {
+		facts = append(facts, committedFactOfEvent(t, int64(i+1), evt))
+	}
+	bundle, err := compress.NewModule().Build(ctx, plugin.ModuleEnv{
+		AgentID:       addr.AgentID,
+		ContextWindow: 100,
+		Facts:         &stubFactReader{facts: facts},
+	}, map[string]any{"compress_threshold": 0.5, "keep_recent_tasks": 1})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	shifted := []trpcmodel.Message{
+		{Role: trpcmodel.RoleUser, Content: "[folded] earlier turn"},
+		{Role: trpcmodel.RoleUser, Content: "RECENT_2"},
+		{Role: trpcmodel.RoleAssistant, Content: "REPLY_2"},
+		{Role: trpcmodel.RoleUser, Content: "IN_FLIGHT_USER"},
+		{Role: trpcmodel.RoleAssistant, ToolCalls: []trpcmodel.ToolCall{{ID: "c1", Function: trpcmodel.FunctionDefinitionParam{Name: "lookup", Arguments: []byte(`{}`)}}}},
+		{Role: trpcmodel.RoleTool, ToolID: "c1", ToolName: "lookup", Content: "IN_FLIGHT_TOOL_RESULT"},
+	}
+	out, verdict, err := bundle.RequestHooks[0](ctx, plugin.RequestPayload{
+		Address:  addr,
+		AgentID:  addr.AgentID,
+		Messages: shifted,
+	})
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("shifted hook = (%+v, %v), want allow", verdict, err)
+	}
+	var gotTail []string
+	for _, m := range out.Messages[len(out.Messages)-3:] {
+		if m.Content != "" {
+			gotTail = append(gotTail, m.Content)
+		} else if len(m.ToolCalls) == 1 {
+			gotTail = append(gotTail, m.ToolCalls[0].Function.Name)
+		}
+	}
+	wantTail := []string{"IN_FLIGHT_USER", "lookup", "IN_FLIGHT_TOOL_RESULT"}
+	if !reflect.DeepEqual(gotTail, wantTail) {
+		t.Fatalf("misaligned in-flight tail = %v, want %v (full=%+v)", gotTail, wantTail, out.Messages)
+	}
+
+	prepended := []trpcmodel.Message{
+		{Role: trpcmodel.RoleUser, Content: "INJECTED_NOTE"},
+		events[0].Message,
+		events[1].Message,
+		events[2].Message,
+		events[3].Message,
+		{Role: trpcmodel.RoleUser, Content: "ONLY_TAIL"},
+	}
+	out2, verdict, err := bundle.RequestHooks[0](ctx, plugin.RequestPayload{
+		Address:  addr,
+		AgentID:  addr.AgentID,
+		Messages: prepended,
+	})
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("prepended hook = (%+v, %v), want allow", verdict, err)
+	}
+	reply2Count := 0
+	for _, m := range out2.Messages {
+		if m.Content == "REPLY_2" {
+			reply2Count++
+		}
+	}
+	if reply2Count != 1 {
+		t.Fatalf("REPLY_2 appeared %d times after prepended alignment, want 1 (full=%+v)", reply2Count, out2.Messages)
+	}
+	if last := out2.Messages[len(out2.Messages)-1].Content; last != "ONLY_TAIL" {
+		t.Fatalf("prepended tail = %q, want ONLY_TAIL", last)
 	}
 }

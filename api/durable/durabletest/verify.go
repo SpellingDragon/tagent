@@ -32,6 +32,7 @@ func VerifyFactStore(t testing.TB, open func() (durable.FactStore, func())) {
 	}
 
 	verifyMonotonicSeq(t, open)
+	verifySeqOrderUnderClockSkew(t, open)
 	verifyIdempotencyAndConflict(t, open)
 	verifyScopeIsolationAndScan(t, open)
 	verifyListScopes(t, open)
@@ -171,6 +172,90 @@ func assertCommittedBatch(
 	}
 }
 
+func verifySeqOrderUnderClockSkew(t testing.TB, open func() (durable.FactStore, func())) {
+	t.Helper()
+	store, cleanup := openFresh(t, open)
+	defer cleanup()
+
+	ctx := context.Background()
+	scope := durable.Session(addrAlpha)
+
+	recFirst := makeRecord(scope, "evt-skew-z-first", event.TypeExternalInput, baseTimestamp.Add(10*time.Second), "first-future", []byte(`{"order":1}`), nil)
+	recSecond := makeRecord(scope, "evt-skew-a-second", event.TypeAgentOutput, baseTimestamp.Add(-10*time.Second), "second-past", []byte(`{"order":2}`), nil)
+	recThird := makeRecord(scope, "evt-skew-m-third", event.TypeActionCommand, baseTimestamp, "third-mid", []byte(`{"order":3}`), nil)
+
+	firstBatch, err := store.AppendCommitted(ctx, scope, recFirst, recSecond)
+	if err != nil {
+		t.Fatalf("clock-skew: append first batch failed: %v", err)
+	}
+	assertCommittedBatch(t, "clock-skew/batch-1", scope, []durable.FactRecord{recFirst, recSecond}, firstBatch, []int64{1, 2}, []bool{true, true})
+
+	secondBatch, err := store.AppendCommitted(ctx, scope, recThird)
+	if err != nil {
+		t.Fatalf("clock-skew: append second batch failed: %v", err)
+	}
+	assertCommittedBatch(t, "clock-skew/batch-2", scope, []durable.FactRecord{recThird}, secondBatch, []int64{3}, []bool{true})
+
+	wantOrder := []durable.FactRecord{recFirst, recSecond, recThird}
+	scanned, err := store.Scan(ctx, durable.ScanQuery{Scope: scope})
+	if err != nil {
+		t.Fatalf("clock-skew: full scan failed: %v", err)
+	}
+	if len(scanned) != len(wantOrder) {
+		t.Fatalf("clock-skew: full scan len = %d, want %d", len(scanned), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		assertFullRecord(t, "clock-skew/scan-all", scope, want, int64(i+1), scanned[i])
+	}
+
+	headers, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, HeadersOnly: true})
+	if err != nil {
+		t.Fatalf("clock-skew: headers-only scan failed: %v", err)
+	}
+	if len(headers) != len(wantOrder) {
+		t.Fatalf("clock-skew: headers-only scan len = %d, want %d", len(headers), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if headers[i].Header.Seq != int64(i+1) || headers[i].Header.ID != want.Header.ID {
+			t.Errorf("clock-skew/headers[%d] = (seq=%d, id=%q), want (seq=%d, id=%q)",
+				i, headers[i].Header.Seq, headers[i].Header.ID, i+1, want.Header.ID)
+		}
+	}
+
+	firstPage, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, Offset: 0, Limit: 1})
+	if err != nil {
+		t.Fatalf("clock-skew: first page scan failed: %v", err)
+	}
+	if len(firstPage) != 1 {
+		t.Fatalf("clock-skew: first page len = %d, want 1", len(firstPage))
+	}
+	assertFullRecord(t, "clock-skew/page-0", scope, recFirst, 1, firstPage[0])
+
+	tailPage, err := store.Scan(ctx, durable.ScanQuery{Scope: scope, Offset: 1, Limit: 2})
+	if err != nil {
+		t.Fatalf("clock-skew: tail page scan failed: %v", err)
+	}
+	if len(tailPage) != 2 {
+		t.Fatalf("clock-skew: tail page len = %d, want 2", len(tailPage))
+	}
+	assertFullRecord(t, "clock-skew/page-1", scope, recSecond, 2, tailPage[0])
+	assertFullRecord(t, "clock-skew/page-2", scope, recThird, 3, tailPage[1])
+
+	windowed, err := store.Scan(ctx, durable.ScanQuery{
+		Scope: scope,
+		Since: baseTimestamp,
+		Until: baseTimestamp.Add(10 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("clock-skew: windowed scan failed: %v", err)
+	}
+	if len(windowed) != 2 {
+		t.Fatalf("clock-skew: windowed scan len = %d, want 2", len(windowed))
+	}
+	assertFullRecord(t, "clock-skew/window-0", scope, recFirst, 1, windowed[0])
+	assertFullRecord(t, "clock-skew/window-1", scope, recThird, 3, windowed[1])
+}
+
 func verifyIdempotencyAndConflict(t testing.TB, open func() (durable.FactStore, func())) {
 	t.Helper()
 	store, cleanup := openFresh(t, open)
@@ -196,9 +281,29 @@ func verifyIdempotencyAndConflict(t testing.TB, open func() (durable.FactStore, 
 	}
 	assertCommittedBatch(t, "idempotency/duplicate", scopeA, []durable.FactRecord{dupInput}, dupOut, []int64{1}, []bool{false})
 
-	conflict := makeRecord(scopeA, "evt-idem-target", event.TypeExternalInput, baseTimestamp, "orig", []byte(`{"payload":"mutated"}`), meta)
-	if _, err := store.AppendCommitted(ctx, scopeA, conflict); !errors.Is(err, durable.ErrConflict) {
-		t.Fatalf("idempotency: conflicting append got err = %v, want ErrConflict", err)
+	conflictBody := makeRecord(scopeA, "evt-idem-target", event.TypeExternalInput, baseTimestamp, "orig", []byte(`{"payload":"mutated"}`), meta)
+	if _, err := store.AppendCommitted(ctx, scopeA, conflictBody); !errors.Is(err, durable.ErrConflict) {
+		t.Fatalf("idempotency: conflicting body append got err = %v, want ErrConflict", err)
+	}
+
+	conflictType := makeRecord(scopeA, "evt-idem-target", event.TypeAgentOutput, baseTimestamp, "orig", []byte(`{"payload":"original"}`), meta)
+	if _, err := store.AppendCommitted(ctx, scopeA, conflictType); !errors.Is(err, durable.ErrConflict) {
+		t.Fatalf("idempotency: conflicting type append with identical body got err = %v, want ErrConflict", err)
+	}
+
+	conflictMetaValue := makeRecord(scopeA, "evt-idem-target", event.TypeExternalInput, baseTimestamp, "orig", []byte(`{"payload":"original"}`), map[string]string{"source": "mutated"})
+	if _, err := store.AppendCommitted(ctx, scopeA, conflictMetaValue); !errors.Is(err, durable.ErrConflict) {
+		t.Fatalf("idempotency: conflicting meta value append with identical body got err = %v, want ErrConflict", err)
+	}
+
+	conflictMetaExtra := makeRecord(scopeA, "evt-idem-target", event.TypeExternalInput, baseTimestamp, "orig", []byte(`{"payload":"original"}`), map[string]string{"source": "contract", "extra": "unexpected"})
+	if _, err := store.AppendCommitted(ctx, scopeA, conflictMetaExtra); !errors.Is(err, durable.ErrConflict) {
+		t.Fatalf("idempotency: conflicting extra meta key append with identical body got err = %v, want ErrConflict", err)
+	}
+
+	conflictMetaMissing := makeRecord(scopeA, "evt-idem-target", event.TypeExternalInput, baseTimestamp, "orig", []byte(`{"payload":"original"}`), nil)
+	if _, err := store.AppendCommitted(ctx, scopeA, conflictMetaMissing); !errors.Is(err, durable.ErrConflict) {
+		t.Fatalf("idempotency: conflicting missing meta append with identical body got err = %v, want ErrConflict", err)
 	}
 
 	got, ok, err := store.Get(ctx, scopeA, orig.Header.ID)
@@ -207,6 +312,12 @@ func verifyIdempotencyAndConflict(t testing.TB, open func() (durable.FactStore, 
 	}
 	if !bytes.Equal(got.Body, orig.Body) {
 		t.Errorf("idempotency: stored body changed after conflict: got %q, want %q", got.Body, orig.Body)
+	}
+	if got.Header.Type != orig.Header.Type {
+		t.Errorf("idempotency: stored type changed after conflict: got %q, want %q", got.Header.Type, orig.Header.Type)
+	}
+	if len(got.Header.Meta) != len(orig.Header.Meta) || got.Header.Meta["source"] != orig.Header.Meta["source"] {
+		t.Errorf("idempotency: stored meta changed after conflict: got %v, want %v", got.Header.Meta, orig.Header.Meta)
 	}
 
 	scanned, err := store.Scan(ctx, durable.ScanQuery{Scope: scopeA})
@@ -556,6 +667,26 @@ func verifyDigestGuard(t testing.TB, open func() (durable.FactStore, func())) {
 	if _, err := guarded.AppendCommitted(ctx, scopeA, corrupt); !errors.Is(err, durable.ErrArchiveCorrupt) {
 		t.Fatalf("digest-guard: append with mismatched sha256 got err = %v, want ErrArchiveCorrupt", err)
 	}
+
+	presetSeq := makeRecord(scopeA, "evt-seq-preset", event.TypeExternalInput, baseTimestamp.Add(2*time.Second), "preset-seq", []byte(`{"seq":5}`), nil)
+	presetSeq.Header.Seq = 5
+	if _, err := guarded.AppendCommitted(ctx, scopeA, presetSeq); err == nil {
+		t.Fatalf("digest-guard: append with preset positive seq succeeded, want refusal")
+	}
+
+	negativeSeq := makeRecord(scopeA, "evt-seq-negative", event.TypeExternalInput, baseTimestamp.Add(3*time.Second), "negative-seq", []byte(`{"seq":-1}`), nil)
+	negativeSeq.Header.Seq = -1
+	if _, err := guarded.AppendCommitted(ctx, scopeA, negativeSeq); err == nil {
+		t.Fatalf("digest-guard: append with negative seq succeeded, want refusal")
+	}
+
+	scanned, err := guarded.Scan(ctx, durable.ScanQuery{Scope: scopeA})
+	if err != nil {
+		t.Fatalf("digest-guard: scan after refusals failed: %v", err)
+	}
+	if len(scanned) != 1 || scanned[0].Header.ID != withoutDigest.Header.ID || scanned[0].Header.Seq != 1 {
+		t.Fatalf("digest-guard: scan after refusals = %+v, want only seq 1 record %q", scanned, withoutDigest.Header.ID)
+	}
 }
 
 func verifyInputAndClose(t testing.TB, open func() (durable.FactStore, func())) {
@@ -565,8 +696,16 @@ func verifyInputAndClose(t testing.TB, open func() (durable.FactStore, func())) 
 
 	ctx := context.Background()
 	scopeA := durable.Session(addrAlpha)
-	incomplete := durable.Session(event.Address{AgentID: "agent-only"})
+	incompleteOwner := event.Address{AgentID: "agent-only"}
+	incomplete := durable.Session(incompleteOwner)
 	validRec := makeRecord(scopeA, "evt-close-seed", event.TypeExternalInput, baseTimestamp, "seed", []byte(`{"ok":true}`), nil)
+
+	if err := (durable.Scope{}).Matches(event.Address{}); !errors.Is(err, durable.ErrInvalidScope) {
+		t.Errorf("guard-and-close: zero Scope.Matches(zero Address) got err = %v, want ErrInvalidScope", err)
+	}
+	if err := incomplete.Matches(incompleteOwner); !errors.Is(err, durable.ErrInvalidScope) {
+		t.Errorf("guard-and-close: incomplete Scope.Matches(same incomplete Address) got err = %v, want ErrInvalidScope", err)
+	}
 
 	if _, err := store.AppendCommitted(ctx, durable.Scope{}, validRec); err == nil {
 		t.Errorf("guard-and-close: AppendCommitted with zero scope succeeded, want error")

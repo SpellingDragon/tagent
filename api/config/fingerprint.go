@@ -128,12 +128,12 @@ type canonicalEmbedding struct {
 
 // canonicalFile is one file face in canonical field order.
 type canonicalFile struct {
-	BaseDir   string   `json:"base_dir"`
-	ReadRoots []string `json:"read_roots"`
+	BaseDir string `json:"base_dir"`
 }
 
 // canonicalExec is one execution face in canonical field order.
 type canonicalExec struct {
+	User    string            `json:"user,omitempty"`
 	Monitor *canonicalMonitor `json:"monitor,omitempty"`
 }
 
@@ -302,12 +302,12 @@ func (s FileSpec) canonical() *canonicalFile {
 	if s.isZero() {
 		return nil
 	}
-	return &canonicalFile{BaseDir: s.BaseDir, ReadRoots: canonicalStrings(s.ReadRoots)}
+	return &canonicalFile{BaseDir: s.BaseDir}
 }
 
 // isZero reports whether the file declaration names no face at all.
 func (s FileSpec) isZero() bool {
-	return s.BaseDir == "" && len(s.ReadRoots) == 0
+	return s.BaseDir == ""
 }
 
 // canonical maps one execution face onto its canonical form.
@@ -315,11 +315,13 @@ func (s ExecSpec) canonical() *canonicalExec {
 	if s.isZero() {
 		return nil
 	}
-	return &canonicalExec{Monitor: s.Monitor.canonical()}
+	return &canonicalExec{User: s.User, Monitor: s.Monitor.canonical()}
 }
 
-// isZero reports whether the execution face names no rhythm at all.
-func (s ExecSpec) isZero() bool { return s.Monitor == MonitorSpec{} }
+// isZero reports whether the execution face names neither an account nor a rhythm.
+func (s ExecSpec) isZero() bool {
+	return s.User == "" && s.Monitor == MonitorSpec{}
+}
 
 // canonical maps one monitor rhythm onto its canonical form.
 func (s MonitorSpec) canonical() *canonicalMonitor {

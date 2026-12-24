@@ -33,9 +33,10 @@ cd examples/wechat-bot
 
 ## 治理审批与消息链路
 
-1. **入站审批与去重**：顶层 `plugins:` 挂载 `approval` 后，宿主经 `host.Approvals()` 暴露唯一受围栏审批账本，应用侧通过 `gateway.BindManager(host.Approvals())` 绑定（不再读取已退场的 `app.wechat.approval_*` 双轨键，也不自建第二份 `ApprovalManager`）。审批单落盘后由守护进程在线实时推送给 `app.wechat.approvers` 白名单审批人，消息先经 `approvalGateway.Resolve` 识别审批指令（`approve/reject <digest>`，统一收敛至在线微信白名单通道），再按消息去重键受理。
-2. **入站分类与落盘**：媒体附件与超长文本经 `wechat_files.go` 流式落盘到 `workspace_dir`，随后按显式会址加锁驱动 `host.Invoke`。
-3. **出站交付**：未投递的 assistant 正文经 `deliverTurn` 分段发送，文件候选经安全检查后投递（拒绝发送可执行文件）。
+1. **入站去重与审批**：顶层 `plugins:` 挂载 `approval` 后，宿主经 `host.Approvals()` 暴露唯一受围栏审批账本，应用侧通过 `gateway.BindManager(host.Approvals())` 绑定并订阅 `OnPending` 事件回调（不再读取已退场的 `app.wechat.approval_*` 双轨键，也不自建轮询器或第二份账本）。挂起审批落盘后通过事件驱动实时推送给 `app.wechat.approvers` 白名单审批人，冷启动恢复的挂起单由 `NotifyPending` 补推一次。入站消息先经 `host.Admit(DedupKey(msg))` 去重，再经 `approvalGateway.Resolve` 识别严格审批指令（单动词或 `<verb> <token>`，带尾随自然语言的日常短语按普通聊天继续路由）。
+2. **启动恢复通知**：重启标记（`REINCARNATION_NOTICE` / `SYSTEM_ALERT`）直接构造稳定幂等 `InvocationID` 经 `WakeNotice` 驱动 `ops` 会话，仅在受理成功后重命名消费标记，尾现场块经 `HeadersOnly` 只读有界扫描获取。
+3. **入站分类与落盘**：媒体附件与超长文本经 `wechat_files.go` 流式落盘到 `workspace_dir`，随后按显式会址加锁驱动 `host.Invoke`。
+4. **出站交付**：未投递的 assistant 正文经唯一出站通路分段发送，文件候选经安全检查后投递（拒绝发送可执行文件）；投递失败回执由有界内存缓冲在下一回合附带注入。
 
 ## 目录结构
 
@@ -44,13 +45,12 @@ cd examples/wechat-bot
 | 路径 | 说明 |
 |---|---|
 | `main.go` | 宿主启动：加载应用配置 → 通道准备 → `assembly.Boot` → `gateway.BindManager(host.Approvals())` → 绑定微信运行循环 |
-| `wechat.go` | 宿主运行态：消息受理、会址串行化、`assembly.MessageSender` 投递实现 |
-| `wechat_files.go` / `wechat_approval.go` / `wechat_notice.go` | 附件/长文本落盘、审批网关、重启恢复通知 |
+| `wechat.go` | 宿主运行态：去重、消息受理、会址串行化、有界内存回执、`assembly.MessageSender` 投递实现 |
+| `wechat_files.go` / `wechat_approval.go` / `wechat_notice.go` | 附件/长文本落盘、事件驱动审批网关、启动标记直驱恢复通知 |
 | `tagent.yaml` / `tagent.rl.yaml` | 主配置文件与 RL 采集参数基线（均遵循 strict schema） |
 | `wizard.sh` / `run.sh` / `.env.example` | 初始化向导、运行控制脚本与环境变量模板 |
 | `resources/prompts/` | 各 Agent 运行期提示词资产（`USER.md` 属部署侧个人文件不入库） |
 | `deploy/`、`Dockerfile`、`docker-compose.yml`、`entrypoint.sh` | 裸机 systemd 单元模板与容器部署资产 |
-| `mail-poller/` | 可选邮件轮询伴随服务 |
 | `skills/` | 入库技能目录 |
 | `static_host_test.go`、`symptom_anchors_test.go`、`wechat_test.go`、`wechat_notice_test.go` | 静态宿主单测与 `-tags smoke` 用户体感症状锚 |
 

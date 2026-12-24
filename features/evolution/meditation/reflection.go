@@ -189,14 +189,34 @@ func (r *Reflection) Tick(ctx context.Context, now time.Time) TickOutcome {
 			Digest: digest,
 		}
 	}
-	if recent := scan.Verdict.Recent; recent != nil && r.cfg.Cadence.MinGap > 0 && now.Sub(recent.Content.Timestamp) < r.cfg.Cadence.MinGap {
-		return TickOutcome{
-			Decision: TickDecision{
-				Disposition: TickRhythm,
-				Reason:      fmt.Sprintf("the rhythm floor %s since the host-facing fact recorded at %s has not elapsed", r.cfg.Cadence.MinGap, recent.Content.Timestamp.UTC().Format(time.RFC3339Nano)),
-			},
-			Scan:   scan,
-			Digest: digest,
+	if r.cfg.Cadence.MinGap > 0 {
+		if !watermark.Moment.IsZero() {
+			lastActiveAt := watermark.Moment
+			if r.consumer != nil {
+				if st, stateErr := r.consumer.State(r.addr); stateErr == nil && !st.Energy.LastActiveAt.IsZero() && !st.Energy.LastActiveAt.Before(watermark.Moment) {
+					lastActiveAt = st.Energy.LastActiveAt
+				}
+			}
+			if now.Sub(lastActiveAt) < r.cfg.Cadence.MinGap {
+				return TickOutcome{
+					Decision: TickDecision{
+						Disposition: TickRhythm,
+						Reason:      fmt.Sprintf("the rhythm floor %s since the last consumed reflection at %s has not elapsed", r.cfg.Cadence.MinGap, lastActiveAt.UTC().Format(time.RFC3339Nano)),
+					},
+					Scan:   scan,
+					Digest: digest,
+				}
+			}
+		}
+		if recent := scan.Verdict.Recent; recent != nil && now.Sub(recent.Content.Timestamp) < r.cfg.Cadence.MinGap {
+			return TickOutcome{
+				Decision: TickDecision{
+					Disposition: TickRhythm,
+					Reason:      fmt.Sprintf("the rhythm floor %s since the host-facing fact recorded at %s has not elapsed", r.cfg.Cadence.MinGap, recent.Content.Timestamp.UTC().Format(time.RFC3339Nano)),
+				},
+				Scan:   scan,
+				Digest: digest,
+			}
 		}
 	}
 	discharge, ok := r.machine.evaluate(now, r.cfg.Cadence.Interval)

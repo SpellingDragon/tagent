@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
 	"github.com/SpellingDragon/tagent/api/durable"
@@ -111,11 +110,7 @@ func (t *guardedSkillLoad) Call(ctx context.Context, jsonArgs []byte) (any, erro
 		return answer, err
 	}
 	sum := sha256.Sum256([]byte(got.Body))
-	if err := state.RecordLoadedSkill(ctx, state.LoadedSkill{
-		Name:    in.Skill,
-		Body:    got.Body,
-		Version: hex.EncodeToString(sum[:]),
-	}); err != nil {
+	if err := state.RecordLoadedSkill(ctx, state.LoadedSkill{Name: in.Skill, Body: got.Body, Version: hex.EncodeToString(sum[:])}); err != nil {
 		return nil, fmt.Errorf("tagent: record loaded skill %q: %w", in.Skill, err)
 	}
 	return answer, nil
@@ -251,31 +246,18 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 		}
 		graph := delegationGraphOf(decl)
 		fallback, err := subagent.NewTool(subagent.ToolOptions{
-			Parent:          parentAssembly,
-			Targets:         targets,
-			DelegationGraph: graph,
-			Builder:         builder,
-			Delegation:      proxy,
-			Lifecycle:       r.ctx,
+			Parent: parentAssembly, Targets: targets, DelegationGraph: graph,
+			Builder: builder, Delegation: proxy, Lifecycle: r.ctx,
 		})
 		if err != nil {
 			return nil, err
 		}
 		wrapper := &declaredSubagentTool{
-			fallback:    fallback,
-			parent:      parentAssembly,
-			targets:     targets,
-			graph:       graph,
-			run:         r,
-			decl:        decl,
-			agents:      agents,
-			proxy:       proxy,
-			modelTable:  modelTable,
-			byModelName: byModelName,
-			repos:       repos,
-			declared:    map[event.AgentID]*subagent.Tool{},
+			fallback: fallback, parent: parentAssembly, targets: targets, graph: graph,
+			run: r, decl: decl, agents: agents, proxy: proxy, modelTable: modelTable,
+			byModelName: byModelName, repos: repos, declared: map[event.AgentID]*subagent.Tool{},
 		}
-		r.subagentClosers = append(r.subagentClosers, subagentCloser{close: wrapper.Close})
+		r.addSubagentCloser(wrapper.Close)
 		appendToolUnique(&tools, wrapper)
 	}
 
@@ -288,6 +270,16 @@ func (r *Run) buildAgentTools(ctx context.Context, decl *config.Declaration, age
 	return tools, nil
 }
 
+// addSubagentCloser appends one subagent close callback under r.toolsMu.
+func (r *Run) addSubagentCloser(fn func(context.Context) error) {
+	if fn == nil {
+		return
+	}
+	r.toolsMu.Lock()
+	r.subagentClosers = append(r.subagentClosers, fn)
+	r.toolsMu.Unlock()
+}
+
 // errAgentReferenceCycle reports an agent reference that closes a cycle.
 var errAgentReferenceCycle = errors.New("tagent: the agent reference closes a cycle")
 
@@ -295,35 +287,15 @@ var errAgentReferenceCycle = errors.New("tagent: the agent reference closes a cy
 // assembly carrying one is refused before any agent binds.
 var ErrPromptFileUnreadable = errors.New("tagent: the declared prompt file cannot be read")
 
-// subagentCloseTimeout bounds the wait one run close spends on a subagent tool.
-const subagentCloseTimeout = 2 * time.Second
-
-// subagentCloser adapts a subagent tool's Close to the run's closer ledger.
-type subagentCloser struct {
-	close func(context.Context) error
-}
-
-// CloseContext closes the wrapped subagent tool inside the caller context.
-func (c subagentCloser) CloseContext(ctx context.Context) error {
-	if c.close == nil {
-		return nil
-	}
-	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), subagentCloseTimeout)
-		defer cancel()
-	}
-	return c.close(ctx)
-}
-
-// execPresetTools builds the declared execution preset of one agent under its
-// monitor rhythm.
+// execPresetTools builds the declared execution preset of one agent under its monitor rhythm and OS user.
 func (r *Run) execPresetTools(spec config.AgentSpec) []trpctool.Tool {
-	manager := r.ensureExecManager()
-	monitor := spec.Exec.Monitor
-	rhythm := tagentexec.MonitorConfigFromBase(
-		monitor.Interval, monitor.StableDuration, monitor.InteractiveStableDuration, monitor.FakeDeadDuration,
-	)
+	norm := strings.TrimSpace(spec.Exec.User)
+	manager := r.ensureExecManager(norm)
+	m := spec.Exec.Monitor
+	rhythm := tagentexec.MonitorConfigFromBase(m.Interval, m.StableDuration, m.InteractiveStableDuration, m.FakeDeadDuration)
+	if norm != "" {
+		return tagentexec.NewPreset(manager, rhythm, tagentexec.WithRunUser(norm))
+	}
 	return tagentexec.NewPreset(manager, rhythm)
 }
 
@@ -357,13 +329,13 @@ func trimmedSet(items []string) map[string]bool {
 	return out
 }
 
-// agentHasMCPTool reports whether spec declares an MCP gateway tool.
-func agentHasMCPTool(spec config.AgentSpec) bool {
+// agentHasMCPCall reports whether spec declares the executable mcp_call gateway tool.
+func agentHasMCPCall(spec config.AgentSpec) bool {
 	for _, ref := range spec.Tools {
 		if agentRef(ref) != "" {
 			continue
 		}
-		if name := refAlias(ref, ""); name == "mcp_call" || name == "mcp_discover" {
+		if refAlias(ref, "") == "mcp_call" {
 			return true
 		}
 	}
@@ -456,34 +428,20 @@ func (r *Run) buildFileTools(ctx context.Context, spec config.AgentSpec) (map[st
 	if strings.TrimSpace(baseDir) == "" {
 		baseDir = "."
 	}
-	readRoots := make([]string, 0, len(spec.File.ReadRoots)+len(spec.SkillDirs))
-	seenRoot := map[string]bool{}
-	addReadRoot := func(raw string) {
-		anchored := anchorPath(baseDir, raw)
-		if anchored == "" || seenRoot[anchored] {
-			return
-		}
-		seenRoot[anchored] = true
-		readRoots = append(readRoots, anchored)
-	}
-	for _, root := range spec.File.ReadRoots {
-		addReadRoot(root)
-	}
-	for _, dir := range spec.SkillDirs {
-		addReadRoot(dir)
-	}
 	hasWrite := seen[tagentfile.SaveFileToolName] || seen[tagentfile.ReplaceContentToolName]
 	var base string
 	if strings.TrimSpace(spec.File.BaseDir) != "" {
 		base = anchorPath(baseDir, spec.File.BaseDir)
 	} else if hasWrite {
-		return nil, fmt.Errorf("%w: agent %q: %w", ErrDeclarationInvalid, spec.ID, tagentfile.ErrWriteRequiresBaseDir)
+		return nil, fmt.Errorf("%w: agent %q file write tools require explicit file.base_dir", ErrDeclarationInvalid, spec.ID)
 	}
-	surface, err := tagentfile.New(tagentfile.Options{BaseDir: base, ReadRoots: readRoots, Tools: granted})
+	surface, err := tagentfile.New(tagentfile.Options{BaseDir: base, Tools: granted})
 	if err != nil {
 		return nil, fmt.Errorf("tagent: construct the file surface of agent %q: %w", spec.ID, err)
 	}
+	r.toolsMu.Lock()
 	r.fileClosers = append(r.fileClosers, surface)
+	r.toolsMu.Unlock()
 	out := map[string]trpctool.Tool{}
 	for _, candidate := range surface.Tools(ctx) {
 		if declaration := candidate.Declaration(); declaration != nil && declaration.Name != "" {
@@ -501,8 +459,10 @@ type scopedRecallReader struct {
 	internal map[event.Address]bool
 }
 
-var _ recall.FactReader = (*scopedRecallReader)(nil)
-var _ search.FactScanReader = (*scopedRecallReader)(nil)
+var (
+	_ recall.FactReader     = (*scopedRecallReader)(nil)
+	_ search.FactScanReader = (*scopedRecallReader)(nil)
+)
 
 func (s *scopedRecallReader) admits(scope durable.Scope) bool {
 	if s == nil || s.store == nil {
@@ -561,8 +521,8 @@ func (r *Run) buildRecallTools(agentID string, spec config.AgentSpec) map[string
 	}
 	out := map[string]trpctool.Tool{}
 	for _, candidate := range recall.New(recall.Reads{Index: memIndex, Facts: facts}, partitions) {
-		if declaration := candidate.Declaration(); declaration != nil && declaration.Name != "" {
-			out[declaration.Name] = candidate
+		if decl := candidate.Declaration(); decl != nil && decl.Name != "" {
+			out[decl.Name] = candidate
 		}
 	}
 	return out
@@ -576,18 +536,30 @@ func (r *Run) embedder() memory.Embedder {
 	if r.emb != nil {
 		return r.emb
 	}
-	if r.cfg == nil {
-		return nil
+	if r.cfg != nil {
+		return r.cfg.embedder
 	}
-	return r.cfg.embedder
+	return nil
 }
 
-// ensureExecManager opens the execution resource manager on first use.
-func (r *Run) ensureExecManager() *tagentexec.Manager {
-	if r.execManager == nil {
-		r.execManager = tagentexec.NewManager(tagentexec.NewDeferredTmuxExecutor())
+// ensureExecManager opens and caches the execution manager bucketed by OS user under r.toolsMu.
+func (r *Run) ensureExecManager(user string) *tagentexec.Manager {
+	norm := strings.TrimSpace(user)
+	r.toolsMu.Lock()
+	defer r.toolsMu.Unlock()
+	if r.execManagers == nil {
+		r.execManagers = map[string]*tagentexec.Manager{}
 	}
-	return r.execManager
+	if manager := r.execManagers[norm]; manager != nil {
+		return manager
+	}
+	executor := tagentexec.NewDeferredTmuxExecutor()
+	if norm != "" {
+		executor = tagentexec.NewDeferredTmuxExecutorForUser(norm)
+	}
+	manager := tagentexec.NewManager(executor)
+	r.execManagers[norm] = manager
+	return manager
 }
 
 // buildTargetTool resolves one declared agent reference into a target tool.
@@ -618,21 +590,15 @@ func (r *Run) buildTargetTool(ctx context.Context, decl *config.Declaration, age
 	}
 	name := refAlias(ref, target)
 	targetTool, err := subagent.NewTarget(subagent.TargetOptions{
-		Name:            name,
-		Description:     targetDescriptionOr(name, ref.Description),
+		Name: name, Description: targetDescriptionOr(name, ref.Description),
 		DescriptionFile: strings.TrimSpace(ref.Params[subagent.ParamDescriptionFile]),
-		Parent:          parentAssembly,
-		Assembly:        assembly,
-		DelegationGraph: delegationGraphOf(decl),
-		Builder:         builder,
-		Delegation:      proxy,
-		EventParams:     splitList(ref.Params[subagent.ParamEventParams]),
-		Lifecycle:       r.ctx,
+		Parent:          parentAssembly, Assembly: assembly, DelegationGraph: delegationGraphOf(decl),
+		Builder: builder, Delegation: proxy, EventParams: splitList(ref.Params[subagent.ParamEventParams]), Lifecycle: r.ctx,
 	})
 	if err != nil {
 		return nil, err
 	}
-	r.subagentClosers = append(r.subagentClosers, subagentCloser{close: targetTool.Close})
+	r.addSubagentCloser(targetTool.Close)
 	return targetTool, nil
 }
 
@@ -661,14 +627,42 @@ func (r *filteredSkillRepo) Get(name string) (*skill.Skill, error) {
 	if key := strings.TrimSpace(name); r != nil && r.inner != nil && r.allowed[key] {
 		return r.inner.Get(key)
 	}
-	return nil, fmt.Errorf("%w: %q", subagent.ErrSkillEscalation, name)
+	return nil, fmt.Errorf("%w: skill %q", subagent.ErrResolverMissing, name)
 }
 
 func (r *filteredSkillRepo) Path(name string) (string, error) {
 	if key := strings.TrimSpace(name); r != nil && r.inner != nil && r.allowed[key] {
 		return r.inner.Path(key)
 	}
-	return "", fmt.Errorf("%w: %q", subagent.ErrSkillEscalation, name)
+	return "", fmt.Errorf("%w: skill %q", subagent.ErrResolverMissing, name)
+}
+
+// scopedCommittedEvent reads one committed event only within allowed agent namespaces, excluding background sessions.
+func (r *Run) scopedCommittedEvent(ctx context.Context, allowed map[string]bool, id event.EventID) (event.Event, error) {
+	if evt, ok := r.lookupCachedEvent(id); ok {
+		if evt.Owner.IsComplete() && allowed[string(evt.Owner.AgentID)] && !r.reflectionSessions[evt.Owner] {
+			return evt, nil
+		}
+		return event.Event{}, fmt.Errorf("%w: event %s", plugin.ErrScopeUnauthorized, id)
+	}
+	if r.store == nil {
+		return event.Event{}, ErrRetrievalUnwired
+	}
+	for _, addr := range r.trackedAddresses(ctx) {
+		if !allowed[string(addr.AgentID)] || r.reflectionSessions[addr] {
+			continue
+		}
+		rec, ok, err := r.store.Get(ctx, durable.Session(addr), id)
+		if err != nil {
+			return event.Event{}, err
+		}
+		if ok {
+			if evt, decoded := eventOfRecord(rec); decoded {
+				return evt, nil
+			}
+		}
+	}
+	return event.Event{}, fmt.Errorf("%w: %s", ErrCommittedFactMissing, id)
 }
 
 // builderFor builds the subagent builder; dynamic call_subagent leaves Flow nil so declared target or issuer flow applies.
@@ -679,15 +673,18 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 	allowedSkillSet := trimmedSet(repo.Names)
 	allowedMCPSet := trimmedSet(allowedMCP)
 	allowedModelSet := trimmedSet(allowedModels)
+	allowedNamespaces := trimmedSet(memory.PartitionsOf(string(agentID), targetSpec.Memory.ReadNamespaces))
 	builder := subagent.Builder{
-		Facts: r.CommittedEvent,
+		Facts: func(ctx context.Context, id event.EventID) (event.Event, error) {
+			return r.scopedCommittedEvent(ctx, allowedNamespaces, id)
+		},
 		Model: func(_ context.Context, name string) (model.Model, error) {
 			trimmed := strings.TrimSpace(name)
 			if trimmed == "" {
 				return nil, subagent.ErrModelMissing
 			}
 			if len(allowedModelSet) > 0 && !allowedModelSet[trimmed] {
-				return nil, fmt.Errorf("%w: %q", subagent.ErrModelEscalation, name)
+				return nil, fmt.Errorf("%w: %q", subagent.ErrModelUnresolved, name)
 			}
 			if targetModel != nil && targetSpec.Model == trimmed {
 				return targetModel, nil
@@ -710,7 +707,7 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 			for _, raw := range names {
 				name := strings.TrimSpace(raw)
 				if name == "" || !allowedSkillSet[name] {
-					return nil, fmt.Errorf("%w: %q", subagent.ErrSkillEscalation, raw)
+					return nil, fmt.Errorf("%w: skill %q", subagent.ErrResolverMissing, raw)
 				}
 				selected[name] = true
 			}
@@ -757,7 +754,7 @@ func (r *Run) builderFor(agentID event.AgentID, decl *config.Declaration, agents
 		MCP: func(ctx context.Context, names []string) ([]trpctool.ToolSet, error) {
 			for _, raw := range names {
 				if name := strings.TrimSpace(raw); name == "" || !allowedMCPSet[name] {
-					return nil, fmt.Errorf("%w: mcp %q", subagent.ErrMCPEscalation, raw)
+					return nil, fmt.Errorf("%w: mcp %q", subagent.ErrMCPUnresolved, raw)
 				}
 			}
 			out := make([]trpctool.ToolSet, 0, len(names))
@@ -838,9 +835,6 @@ func (r *Run) targetAssembliesOf(decl *config.Declaration, spec config.AgentSpec
 		if err != nil {
 			return nil, err
 		}
-		if len(targetSpec.Tools) == 0 && agentHasMCPTool(spec) {
-			asm.MCP = declaredMCPServers(decl)
-		}
 		if targets == nil {
 			targets = map[string]*subagent.Assembly{}
 		}
@@ -878,15 +872,11 @@ func (t *declaredSubagentTool) Call(ctx context.Context, jsonArgs []byte) (any, 
 	var header struct {
 		Name string `json:"name"`
 	}
-	if err := json.Unmarshal(jsonArgs, &header); err != nil {
+	if err := json.Unmarshal(jsonArgs, &header); err != nil || strings.TrimSpace(header.Name) == "" {
 		return t.fallback.Call(ctx, jsonArgs)
 	}
-	name := strings.TrimSpace(header.Name)
-	if name == "" {
-		return t.fallback.Call(ctx, jsonArgs)
-	}
-	targetAsm, authorized := t.targets[name]
-	if !authorized || targetAsm == nil {
+	targetAsm := t.targets[strings.TrimSpace(header.Name)]
+	if targetAsm == nil {
 		return t.fallback.Call(ctx, jsonArgs)
 	}
 	targetID := event.AgentID(strings.TrimSpace(targetAsm.Name))
@@ -914,15 +904,10 @@ func (t *declaredSubagentTool) toolFor(targetID event.AgentID, targetSpec config
 	if targetAsm != nil {
 		allowedMCP = targetAsm.MCP
 	}
-	allowedModels := []string{targetSpec.Model}
-	targetBuilder := t.run.builderFor(targetID, t.decl, t.agents, t.modelTable, t.byModelName, t.repos, map[event.AgentID]bool{}, false, allowedMCP, allowedModels)
+	targetBuilder := t.run.builderFor(targetID, t.decl, t.agents, t.modelTable, t.byModelName, t.repos, map[event.AgentID]bool{}, false, allowedMCP, []string{targetSpec.Model})
 	created, err := subagent.NewTool(subagent.ToolOptions{
-		Parent:          t.parent,
-		Targets:         t.targets,
-		DelegationGraph: t.graph,
-		Builder:         targetBuilder,
-		Delegation:      t.proxy,
-		Lifecycle:       t.run.ctx,
+		Parent: t.parent, Targets: t.targets, DelegationGraph: t.graph,
+		Builder: targetBuilder, Delegation: t.proxy, Lifecycle: t.run.ctx,
 	})
 	if err != nil {
 		return nil, err
@@ -951,42 +936,32 @@ func (r *Run) assemblyOf(spec config.AgentSpec, repo skillRepository) (*subagent
 	if err := r.checkPromptFiles(spec); err != nil {
 		return nil, err
 	}
-	skills := make([]string, len(repo.Names))
-	copy(skills, repo.Names)
+	skills := append([]string(nil), repo.Names...)
+	if skills == nil {
+		skills = []string{}
+	}
 	mcpServers := []string{}
-	if agentHasMCPTool(spec) && r != nil {
+	if agentHasMCPCall(spec) && r != nil {
 		mcpServers = declaredMCPServers(r.decl)
 	}
 	definition := subagent.Definition{
-		Name:            spec.ID,
-		Description:     targetDescription(spec.ID),
-		Model:           spec.Model,
-		Skills:          skills,
-		MCP:             mcpServers,
-		Temperature:     spec.Temperature,
-		ThinkingEnabled: spec.ThinkingEnabled,
-		ReasoningEffort: spec.ReasoningEffort,
-		MaxTokens:       spec.MaxTokens,
+		Name: spec.ID, Description: targetDescriptionOr(spec.ID, ""), Model: spec.Model,
+		Skills: skills, MCP: mcpServers, Temperature: spec.Temperature,
+		ThinkingEnabled: spec.ThinkingEnabled, ReasoningEffort: spec.ReasoningEffort, MaxTokens: spec.MaxTokens,
 	}
 	for _, ref := range spec.Tools {
 		if target := agentRef(ref); target != "" {
 			definition.Tools = append(definition.Tools, refAlias(ref, target))
-			continue
+		} else if ref.Name != subagent.CallSubagentRef {
+			definition.Tools = append(definition.Tools, ref.Name)
 		}
-		if ref.Name == subagent.CallSubagentRef {
-			continue
-		}
-		definition.Tools = append(definition.Tools, ref.Name)
 	}
 	var promptSource state.PromptSource
 	hasInline := r != nil && r.inlinePrompts != nil && r.inlinePrompts[event.AgentID(spec.ID)] != ""
 	if !hasInline && spec.SystemPrompt.Text == "" {
 		promptSource = state.PromptSource{Files: append([]config.FileRef(nil), spec.Files...)}
 	}
-	return &subagent.Assembly{
-		Definition:   definition,
-		PromptSource: promptSource,
-	}, nil
+	return &subagent.Assembly{Definition: definition, PromptSource: promptSource}, nil
 }
 
 // checkPromptFiles refuses an agent whose declared prompt files or builtin templates cannot be read.
@@ -1019,11 +994,6 @@ func targetDescriptionOr(name, custom string) string {
 	if trimmed := strings.TrimSpace(custom); trimmed != "" {
 		return trimmed
 	}
-	return targetDescription(name)
-}
-
-// targetDescription renders the declared purpose of one agent target.
-func targetDescription(name string) string {
 	return "delegate one turn to the declared agent " + name
 }
 
@@ -1032,9 +1002,8 @@ func splitList(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
 		if trimmed := strings.TrimSpace(part); trimmed != "" {
 			out = append(out, trimmed)
 		}
@@ -1044,12 +1013,11 @@ func splitList(raw string) []string {
 
 // specOf finds one declared agent specification by identity.
 func specOf(decl *config.Declaration, id event.AgentID) (config.AgentSpec, bool) {
-	if decl == nil {
-		return config.AgentSpec{}, false
-	}
-	for _, spec := range decl.Agents {
-		if spec.ID == string(id) {
-			return spec, true
+	if decl != nil {
+		for _, spec := range decl.Agents {
+			if spec.ID == string(id) {
+				return spec, true
+			}
 		}
 	}
 	return config.AgentSpec{}, false

@@ -433,6 +433,468 @@ func TestRLCancelledFramesAndCustomSinkLossAccounting(t *testing.T) {
 	}
 }
 
+// TestRLFixedViewMultiReadToolOrderIsolationAndSharedOutputDir verifies non-destructive view reads, per-session tool ordering, and NewModule sharing.
+// - fixedRequestView survives early fact observations and multiple model attempts for the same decision
+// - toolOrder counters remain isolated per session address under concurrent observations
+// - NewModule anchors relative output_dir paths, refuses conflicting parameters, and closes shared sinks on the last bundle
+func TestRLFixedViewMultiReadToolOrderIsolationAndSharedOutputDir(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fixed_view_persists_across_retries_and_out_of_order_observations", func(t *testing.T) {
+		sink := &testSink{}
+		bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer func() { _ = bundle.Close(ctx) }()
+		flow, err := plugin.NewFlow(bundle)
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		addr := event.Address{AgentID: "bot", SessionID: "sess-retry"}
+		temp := 0.4
+		inEventsRaw, _ := json.Marshal([]event.EventID{"evt-retry-in"})
+		if _, _, err := flow.Request(ctx, plugin.RequestPayload{
+			Address:          addr,
+			AgentID:          "bot",
+			DecisionID:       "dec-multi-read",
+			Model:            "model-r",
+			Messages:         []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "retry prompt"}},
+			Tools:            []string{"lookup"},
+			ToolDeclarations: []*trpctool.Declaration{{Name: "lookup", Description: "lookup"}},
+			Sampling:         trpcmodel.GenerationConfig{Temperature: &temp},
+			Meta:             map[string]string{"prompt_version": "pv-r", event.MetaKeyInputEvents: string(inEventsRaw)},
+		}); err != nil {
+			t.Fatalf("Request: %v", err)
+		}
+		if err := flow.Observe(ctx, plugin.FactObservation{
+			Scope:      addr,
+			AgentID:    "bot",
+			SessionID:  addr.SessionID,
+			DecisionID: "dec-multi-read",
+			Record:     plugin.CommittedFact{ID: "evt-early-obs", Type: event.TypeActionCommand, Meta: map[string]string{"tool": "lookup"}, Timestamp: time.Now().UTC()},
+		}); err != nil {
+			t.Fatalf("Observe before ModelObserve: %v", err)
+		}
+		for _, attID := range []event.AttemptID{"att-1", "att-2"} {
+			if err := flow.ModelObserve(ctx, plugin.ModelObservation{
+				Address:    addr,
+				AgentID:    "bot",
+				DecisionID: "dec-multi-read",
+				AttemptID:  attID,
+				Model:      "model-r",
+				Response:   trpcmodel.Response{Choices: []trpcmodel.Choice{{Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: string(attID)}}}},
+				Usage:      trpcmodel.Usage{TotalTokens: 3},
+				Terminal:   "completed",
+				Timestamp:  time.Now().UTC(),
+			}); err != nil {
+				t.Fatalf("ModelObserve %s: %v", attID, err)
+			}
+		}
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		attemptsSeen := 0
+		for _, line := range sink.lines {
+			if line.Kind == rl.RecordKindAttempt && line.Attempt != nil {
+				attemptsSeen++
+				if len(line.Attempt.Messages) != 1 || line.Attempt.Messages[0].Content != "retry prompt" ||
+					len(line.Attempt.Tools) != 1 || line.Attempt.Sampling == nil || len(line.Attempt.InputEvents) != 1 {
+					t.Fatalf("attempt %s lost fixedRequestView: %+v", line.Attempt.ID, line.Attempt)
+				}
+			}
+		}
+		if attemptsSeen != 2 {
+			t.Fatalf("attemptsSeen = %d, want 2", attemptsSeen)
+		}
+	})
+
+	t.Run("tool_order_is_isolated_per_session_under_concurrency", func(t *testing.T) {
+		sink := &testSink{}
+		bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer func() { _ = bundle.Close(ctx) }()
+		flow, err := plugin.NewFlow(bundle)
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		sessA := event.Address{AgentID: "bot", SessionID: "sess-a"}
+		sessB := event.Address{AgentID: "bot", SessionID: "sess-b"}
+
+		var wg sync.WaitGroup
+		for _, sc := range []event.Address{sessA, sessB} {
+			wg.Add(1)
+			go func(addr event.Address) {
+				defer wg.Done()
+				for i := 0; i < 4; i++ {
+					if err := flow.Observe(ctx, plugin.FactObservation{
+						Scope:      addr,
+						AgentID:    addr.AgentID,
+						SessionID:  addr.SessionID,
+						DecisionID: event.DecisionID("dec-" + string(addr.SessionID)),
+						Record: plugin.CommittedFact{
+							ID:        event.EventID(string(addr.SessionID) + "-" + strconv.Itoa(i)),
+							Type:      event.TypeActionCommand,
+							Meta:      map[string]string{"tool": "op"},
+							Timestamp: time.Now().UTC(),
+						},
+					}); err != nil {
+						t.Errorf("Observe %v #%d: %v", addr, i, err)
+					}
+				}
+			}(sc)
+		}
+		wg.Wait()
+
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		ordersByScope := map[event.Address][]int{}
+		for _, line := range sink.lines {
+			if line.Kind == rl.RecordKindObservation && line.Observation() != nil {
+				obs := line.Observation()
+				ordersByScope[obs.Scope] = append(ordersByScope[obs.Scope], obs.ToolOrder)
+			}
+		}
+		for _, sc := range []event.Address{sessA, sessB} {
+			got := ordersByScope[sc]
+			if len(got) != 4 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 {
+				t.Fatalf("scope %v tool orders = %v, want [1 2 3 4]", sc, got)
+			}
+		}
+	})
+
+	t.Run("new_module_shares_anchored_output_dir_detects_conflicts_and_refcounts_close", func(t *testing.T) {
+		workDir := t.TempDir()
+		mod := rl.NewModule()
+		if mod.Name() != rl.ModuleName {
+			t.Fatalf("Name() = %q, want %q", mod.Name(), rl.ModuleName)
+		}
+		b1, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "alpha", WorkDir: workDir}, map[string]any{
+			"output_dir":       "shared/capture",
+			"max_record_bytes": 8192,
+		})
+		if err != nil {
+			t.Fatalf("Build alpha: %v", err)
+		}
+		b2, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "beta", WorkDir: workDir}, map[string]any{
+			"output_dir":       filepath.Join(workDir, "shared", "capture"),
+			"max_record_bytes": 8192,
+		})
+		if err != nil {
+			_ = b1.Close(ctx)
+			t.Fatalf("Build beta same dir: %v", err)
+		}
+		if _, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "gamma", WorkDir: workDir}, map[string]any{
+			"output_dir":       "shared/capture",
+			"max_record_bytes": 4096,
+		}); !errors.Is(err, rl.ErrModuleParams) {
+			t.Fatalf("conflicting params err = %v, want ErrModuleParams", err)
+		}
+
+		f1, err := plugin.NewFlow(b1)
+		if err != nil {
+			t.Fatalf("NewFlow b1: %v", err)
+		}
+		f2, err := plugin.NewFlow(b2)
+		if err != nil {
+			t.Fatalf("NewFlow b2: %v", err)
+		}
+		if err := f1.ModelObserve(ctx, plugin.ModelObservation{
+			Address:    event.Address{AgentID: "alpha", SessionID: "s1"},
+			AgentID:    "alpha",
+			DecisionID: "dec-alpha",
+			Model:      "m1",
+			Response:   trpcmodel.Response{Choices: []trpcmodel.Choice{{Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "a"}}}},
+			Usage:      trpcmodel.Usage{TotalTokens: 1},
+			Terminal:   "completed",
+			Timestamp:  time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("f1 ModelObserve: %v", err)
+		}
+		if err := f1.Close(ctx); err != nil {
+			t.Fatalf("f1 Close: %v", err)
+		}
+		if err := b1.Close(ctx); err != nil {
+			t.Fatalf("b1 duplicate Close: %v", err)
+		}
+		if err := f2.ModelObserve(ctx, plugin.ModelObservation{
+			Address:    event.Address{AgentID: "beta", SessionID: "s2"},
+			AgentID:    "beta",
+			DecisionID: "dec-beta",
+			Model:      "m2",
+			Response:   trpcmodel.Response{Choices: []trpcmodel.Choice{{Message: trpcmodel.Message{Role: trpcmodel.RoleAssistant, Content: "b"}}}},
+			Usage:      trpcmodel.Usage{TotalTokens: 2},
+			Terminal:   "completed",
+			Timestamp:  time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("f2 ModelObserve after f1 Close failed: %v", err)
+		}
+		if err := f2.Close(ctx); err != nil {
+			t.Fatalf("f2 Close: %v", err)
+		}
+
+		streamPath := filepath.Join(workDir, "shared", "capture", rl.SinkRecordsFile)
+		lines := readParsedLines(t, streamPath)
+		var sawAlpha, sawBeta bool
+		for _, line := range lines {
+			if line.Kind == rl.RecordKindAttempt && line.Attempt != nil {
+				if line.Attempt.DecisionID == "dec-alpha" {
+					sawAlpha = true
+				}
+				if line.Attempt.DecisionID == "dec-beta" {
+					sawBeta = true
+				}
+			}
+		}
+		if !sawAlpha || !sawBeta {
+			t.Fatalf("shared attempts.jsonl missing entries: alpha=%t beta=%t", sawAlpha, sawBeta)
+		}
+	})
+}
+
+func TestRLFixedViewCapToolOrderScopeFallbackEvictionAndCloseReset(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fixed_view_evicts_at_exact_512_bound", func(t *testing.T) {
+		sink := &testSink{}
+		bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer func() { _ = bundle.Close(ctx) }()
+		flow, err := plugin.NewFlow(bundle)
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		addr := event.Address{AgentID: "bot", SessionID: "sess-cap-512"}
+		for i := 0; i < 513; i++ {
+			id := event.DecisionID("dec-cap-" + strconv.Itoa(i))
+			if _, _, err := flow.Request(ctx, plugin.RequestPayload{
+				Address:    addr,
+				AgentID:    "bot",
+				DecisionID: id,
+				Model:      "model-cap",
+				Messages:   []trpcmodel.Message{{Role: trpcmodel.RoleUser, Content: "msg-" + strconv.Itoa(i)}},
+			}); err != nil {
+				t.Fatalf("Request %d: %v", i, err)
+			}
+		}
+		for _, id := range []event.DecisionID{"dec-cap-0", "dec-cap-1"} {
+			if err := flow.ModelObserve(ctx, plugin.ModelObservation{
+				Address:    addr,
+				AgentID:    "bot",
+				DecisionID: id,
+				Terminal:   "completed",
+				Usage:      trpcmodel.Usage{TotalTokens: 1},
+			}); err != nil {
+				t.Fatalf("ModelObserve %s: %v", id, err)
+			}
+		}
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		var got0, got1 *rl.AttemptRecord
+		for _, line := range sink.lines {
+			if line.Kind == rl.RecordKindAttempt && line.Attempt != nil {
+				if line.Attempt.DecisionID == "dec-cap-0" {
+					cp := *line.Attempt
+					got0 = &cp
+				}
+				if line.Attempt.DecisionID == "dec-cap-1" {
+					cp := *line.Attempt
+					got1 = &cp
+				}
+			}
+		}
+		if got0 == nil || got1 == nil {
+			t.Fatalf("missing attempts: got0=%v got1=%v", got0 != nil, got1 != nil)
+		}
+		if len(got0.Messages) != 0 {
+			t.Fatalf("dec-cap-0 should be evicted at 512 bound, got messages %+v", got0.Messages)
+		}
+		if len(got1.Messages) != 1 || got1.Messages[0].Content != "msg-1" {
+			t.Fatalf("dec-cap-1 should remain buffered at 512 bound, got messages %+v", got1.Messages)
+		}
+	})
+
+	t.Run("tool_order_preserves_scope_agent_and_falls_back_when_empty", func(t *testing.T) {
+		sink := &testSink{}
+		bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer func() { _ = bundle.Close(ctx) }()
+		flow, err := plugin.NewFlow(bundle)
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		observations := []plugin.FactObservation{
+			{
+				Scope:      event.Address{AgentID: "agent-a", SessionID: "shared-sess"},
+				AgentID:    "",
+				SessionID:  "shared-sess",
+				DecisionID: "dec-scope-a",
+				Record:     plugin.CommittedFact{ID: "ev-scope-a", Type: event.TypeActionCommand, Meta: map[string]string{"tool": "op"}, Timestamp: now},
+			},
+			{
+				Scope:      event.Address{AgentID: "agent-b", SessionID: "shared-sess"},
+				AgentID:    "",
+				SessionID:  "shared-sess",
+				DecisionID: "dec-scope-b",
+				Record:     plugin.CommittedFact{ID: "ev-scope-b", Type: event.TypeActionCommand, Meta: map[string]string{"tool": "op"}, Timestamp: now},
+			},
+			{
+				Scope:      event.Address{SessionID: "fallback-sess"},
+				AgentID:    "agent-c",
+				SessionID:  "fallback-sess",
+				DecisionID: "dec-fallback-c",
+				Record:     plugin.CommittedFact{ID: "ev-fallback-c", Type: event.TypeActionCommand, Meta: map[string]string{"tool": "op"}, Timestamp: now},
+			},
+			{
+				Scope:      event.Address{SessionID: "fallback-sess"},
+				AgentID:    "agent-d",
+				SessionID:  "fallback-sess",
+				DecisionID: "dec-fallback-d",
+				Record:     plugin.CommittedFact{ID: "ev-fallback-d", Type: event.TypeActionCommand, Meta: map[string]string{"tool": "op"}, Timestamp: now},
+			},
+		}
+		for _, obs := range observations {
+			if err := flow.Observe(ctx, obs); err != nil {
+				t.Fatalf("Observe %s: %v", obs.Record.ID, err)
+			}
+		}
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		orderByEvent := map[event.EventID]int{}
+		for _, line := range sink.lines {
+			if line.Kind == rl.RecordKindObservation && line.Observation() != nil {
+				orderByEvent[line.Observation().EventID] = line.Observation().ToolOrder
+			}
+		}
+		for _, id := range []event.EventID{"ev-scope-a", "ev-scope-b", "ev-fallback-c", "ev-fallback-d"} {
+			if got := orderByEvent[id]; got != 1 {
+				t.Fatalf("event %s ToolOrder = %d, want 1", id, got)
+			}
+		}
+	})
+
+	t.Run("tool_order_fifo_evicts_oldest_session_at_4096_bound", func(t *testing.T) {
+		sink := &testSink{}
+		bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer func() { _ = bundle.Close(ctx) }()
+		flow, err := plugin.NewFlow(bundle)
+		if err != nil {
+			t.Fatalf("NewFlow: %v", err)
+		}
+		now := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC)
+		for i := 0; i < 4097; i++ {
+			sess := event.SessionID("s-" + strconv.Itoa(i))
+			if err := flow.Observe(ctx, plugin.FactObservation{
+				Scope:      event.Address{AgentID: "bot", SessionID: sess},
+				AgentID:    "bot",
+				SessionID:  sess,
+				DecisionID: "dec-shared",
+				Record: plugin.CommittedFact{
+					ID:        event.EventID("ev-" + strconv.Itoa(i)),
+					Type:      event.TypeActionCommand,
+					Meta:      map[string]string{"tool": "op"},
+					Timestamp: now,
+				},
+			}); err != nil {
+				t.Fatalf("Observe %d: %v", i, err)
+			}
+		}
+		rechecks := []struct {
+			sess      event.SessionID
+			eventID   event.EventID
+			wantOrder int
+		}{
+			{sess: "s-1", eventID: "ev-recheck-1", wantOrder: 2},
+			{sess: "s-0", eventID: "ev-recheck-0", wantOrder: 1},
+		}
+		for _, tc := range rechecks {
+			if err := flow.Observe(ctx, plugin.FactObservation{
+				Scope:      event.Address{AgentID: "bot", SessionID: tc.sess},
+				AgentID:    "bot",
+				SessionID:  tc.sess,
+				DecisionID: "dec-shared",
+				Record: plugin.CommittedFact{
+					ID:        tc.eventID,
+					Type:      event.TypeActionCommand,
+					Meta:      map[string]string{"tool": "op"},
+					Timestamp: now,
+				},
+			}); err != nil {
+				t.Fatalf("recheck Observe %s: %v", tc.eventID, err)
+			}
+		}
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		gotOrder := map[event.EventID]int{}
+		for _, line := range sink.lines {
+			if line.Kind == rl.RecordKindObservation && line.Observation() != nil {
+				id := line.Observation().EventID
+				if id == "ev-recheck-0" || id == "ev-recheck-1" {
+					gotOrder[id] = line.Observation().ToolOrder
+				}
+			}
+		}
+		for _, tc := range rechecks {
+			if got := gotOrder[tc.eventID]; got != tc.wantOrder {
+				t.Fatalf("%s ToolOrder = %d, want %d", tc.eventID, got, tc.wantOrder)
+			}
+		}
+	})
+
+	t.Run("close_clears_tool_order_state", func(t *testing.T) {
+		sink := &testSink{}
+		bundle, err := rl.NewModuleWithSink(sink).Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		obsHook := bundle.FactObservers[0]
+		addr := event.Address{AgentID: "bot", SessionID: "sess-close-reset"}
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+		if err := obsHook(ctx, plugin.FactObservation{
+			Scope:      addr,
+			AgentID:    "bot",
+			SessionID:  addr.SessionID,
+			DecisionID: "dec-before-close",
+			Record:     plugin.CommittedFact{ID: "ev-before-close", Type: event.TypeActionCommand, Meta: map[string]string{"tool": "op"}, Timestamp: now},
+		}); err != nil {
+			t.Fatalf("Observe before close: %v", err)
+		}
+		if err := bundle.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := obsHook(ctx, plugin.FactObservation{
+			Scope:      addr,
+			AgentID:    "bot",
+			SessionID:  addr.SessionID,
+			DecisionID: "dec-after-close",
+			Record:     plugin.CommittedFact{ID: "ev-after-close", Type: event.TypeActionCommand, Meta: map[string]string{"tool": "op"}, Timestamp: now},
+		}); err != nil {
+			t.Fatalf("Observe after close: %v", err)
+		}
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		gotOrder := map[event.EventID]int{}
+		for _, line := range sink.lines {
+			if line.Kind == rl.RecordKindObservation && line.Observation() != nil {
+				gotOrder[line.Observation().EventID] = line.Observation().ToolOrder
+			}
+		}
+		if gotOrder["ev-before-close"] != 1 || gotOrder["ev-after-close"] != 1 {
+			t.Fatalf("tool orders across close = %v, want before=1 and after=1", gotOrder)
+		}
+	})
+}
+
 func assertPureRLDirectory(t *testing.T, dir string) {
 	t.Helper()
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {

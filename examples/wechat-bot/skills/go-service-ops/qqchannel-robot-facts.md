@@ -64,11 +64,10 @@ timeout 120 /tmp/bili-login verify -cookie /home/lighthouse/QQchannelRobot/cooki
 - `local-admin` 无条件放行（host 侧合成身份，QQ 消息伪造不出——作者 ID 来自网关 JSON，但 local-admin 非合法 QQ openid 格式）。实测 QQ 侧伪造面：网关消息 Author 字段来自平台，本地无法注入。
 - 测试位置：whitelist_ext_test.go（**主包**而非 service 包——repo init() 用仓库根相对路径读 dict.txt，service 包测试二进制必死，教训见 jieba.go）。
 
-### robot → agent 事件上报（双向链路的"上行"）
-- 契约：`POST 127.0.0.1:8089/task`，body `{"messages":[{"role":"user","content":"[qqrobot-guard][level] msg"}],"user_id":"qqrobot-guard","session_id":"qqrobot-ops"}` → 202 注入 tagent 事件循环（tagent/rl/http_api.go handlePostTask）。
-- check.shell notify_agent()：拉起成功→info；拉起失败→crit；healthz 无响应→warn；cookie >26h→warn；**健康→完全静默**（没事不吵）。
-- 端到端自测已通：curl 发 payload→202→消息出现在 agent 会话。
-- crontab 已从每小时改 `*/30 * * * *`。
+### robot 监控与日志上报
+- tagent 微信宿主不暴露进程内 HTTP 注入端口；运维巡检结果统一写入本地 `cron.log` 与服务日志，需要人工核查时通过微信会话按需检索日志实证。
+- `check.shell` 守护维持静默原则：健康→完全静默（没事不吵），异常拉起与 cookie 过龄记录到 `cron.log`。
+- crontab 调度保持 `*/30 * * * *`。
 
 ### robot.log..gz 双点 bug（根因+修复）
 - 根因：2026-09-08 上午重写 check.shell 时把 `DATE=` 赋值行弄丢（注释里还留着 $DATE 引用），cron 环境 DATE 空 → `robot.log.${DATE}` → `robot.log.` → gzip 出 `robot.log..gz`，且 gzip "already exists; not overwritten" 每小时刷 cron.log。

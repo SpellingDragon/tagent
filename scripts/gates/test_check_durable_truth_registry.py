@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKER = os.path.join(HERE, "check_durable_truth_registry.py")
@@ -245,6 +246,10 @@ def add_comments_and_strings(root):
 
 
 def main():
+    global CASES
+    FAILURES.clear()
+    CASES = 0
+
     case("registered durable and non-truth surfaces pass")
 
     case(
@@ -428,11 +433,28 @@ def main():
         contains=["check_durable_truth_registry: ok"],
     )
 
+    retired_bench_reg = registry()
+    retired_bench_reg["non_truth_files"].append({
+        "file": "bench/path.go",
+        "reason": "retired bench entry must not pass product scope validation",
+    })
+    case(
+        "a retired bench path in non_truth_files is rejected",
+        data=retired_bench_reg,
+        expected_rc=1,
+        contains=["bench/path.go", "is not a production Go file under the product packages"],
+    )
+
     if FAILURES:
         print("test_check_durable_truth_registry: {} case(s) FAILED".format(len(FAILURES)))
         return 1
     print("test_check_durable_truth_registry: {} case(s) PASS".format(CASES))
     return 0
+
+
+class TestCheckDurableTruthRegistry(unittest.TestCase):
+    def test_selftests(self):
+        self.assertEqual(main(), 0, "\n".join(FAILURES))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,11 @@ package replay
 
 import (
 	"context"
+	"encoding/json"
+	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -372,18 +376,14 @@ func TestAgeFoldFoldsTheMiddleBandIntoOneProduct(t *testing.T) {
 	if got[6].Time != ageBase.Add(20*time.Minute) {
 		t.Fatalf("new band opens at %v, want the newest turn untouched at its own moment", got[6].Time)
 	}
-	assembled, err := projection.AssembleBudget(ctx, 1000)
-	if err != nil {
-		t.Fatalf("AssembleBudget: %v", err)
-	}
 	sawProduct := false
-	for _, entry := range assembled {
+	for _, entry := range got {
 		if entry.Type == ProjectionTypeSegmentFold && foldAnchorLine.MatchString(entry.Content) {
 			sawProduct = true
 		}
 	}
 	if !sawProduct {
-		t.Fatalf("assembly = %+v, want the segment-fold product presented in the request", assembled)
+		t.Fatalf("entries = %+v, want the segment-fold product carrying provenance anchors", got)
 	}
 }
 
@@ -1065,31 +1065,28 @@ func TestFoldProvenanceConsumerPath(t *testing.T) {
 	if _, err := projection.FoldByAge(ctx, plan); err != nil {
 		t.Fatalf("second FoldByAge: %v", err)
 	}
-	assembled, err := projection.AssembleBudget(ctx, 1<<20)
-	if err != nil {
-		t.Fatalf("AssembleBudget: %v", err)
-	}
+	entriesAfter := projection.Entries()
 	var summary *ProjectionEntry
 	generations := map[string]bool{}
-	for i := range assembled {
-		switch assembled[i].Type {
+	for i := range entriesAfter {
+		switch entriesAfter[i].Type {
 		case ProjectionTypeHistorySummary:
-			summary = &assembled[i]
+			summary = &entriesAfter[i]
 		case ProjectionTypeSegmentFold:
-			if !foldAnchorLine.MatchString(assembled[i].Content) {
-				t.Fatalf("assembled segment product = %q, want the anchor at the head of the material the model reads", assembled[i].Content)
+			if !foldAnchorLine.MatchString(entriesAfter[i].Content) {
+				t.Fatalf("segment product = %q, want the anchor at the head of the material the model reads", entriesAfter[i].Content)
 			}
-			for _, line := range strings.Split(assembled[i].Content, "; ") {
+			for _, line := range strings.Split(entriesAfter[i].Content, "; ") {
 				match := foldAnchorLine.FindStringSubmatch(line)
 				if match == nil {
-					t.Fatalf("assembled segment line = %q, want a [MM-DD HH:MM|gen:…] prefix", line)
+					t.Fatalf("segment line = %q, want a [MM-DD HH:MM|gen:…] prefix", line)
 				}
 				generations[match[2]] = true
 			}
 		}
 	}
 	if summary == nil {
-		t.Fatalf("assembled = %+v, want the history summary in the material the model reads", assembled)
+		t.Fatalf("entries = %+v, want the history summary in the material the model reads", entriesAfter)
 	}
 	if summary.Content == "" || summary.Content[0] != '[' {
 		t.Fatalf("assembled history summary = %q, want the anchor at the first character", summary.Content)
@@ -1240,18 +1237,78 @@ type widenedProbe struct {
 	Legacy  bool
 }
 
-// foldOnce judges and executes one age fold the way the production pair does:
-// the producer judges through PlanByAge and the consumer executes through
-// ApplyProducts, so the invariants below read the path the model-visible
-// projection is actually built on rather than a test-only shortcut.
-func foldOnce(t *testing.T, projection *ReplayProjection, plan AgeFoldPlan) []FoldProduct {
+// foldedProduct describes one product minted by FoldByAge together with the
+// entry keys it consumed, computed from the projection snapshot before folding.
+type foldedProduct struct {
+	Entry   ProjectionEntry
+	Covered []event.EventID
+	Reason  string
+}
+
+// foldOnce judges and executes one age fold through FoldByAge and captures the
+// covered keys for each product from the pre-fold segment partition.
+func foldOnce(t *testing.T, projection *ReplayProjection, plan AgeFoldPlan) []foldedProduct {
 	t.Helper()
-	report, err := projection.PlanByAge(context.Background(), plan)
-	if err != nil {
-		t.Fatalf("PlanByAge: %v", err)
+	before := projection.Entries()
+	keepRecent := plan.KeepRecent
+	if keepRecent < 1 {
+		keepRecent = DefaultAgeKeepRecent
 	}
-	projection.ApplyProducts(report.Products)
-	return report.Products
+	report, err := projection.FoldByAge(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("FoldByAge: %v", err)
+	}
+	if !report.Triggered || len(report.Products) == 0 {
+		return nil
+	}
+	return matchFoldedProducts(before, keepRecent, report.Products)
+}
+
+func matchFoldedProducts(before []ProjectionEntry, keepRecent int, minted []ProjectionEntry) []foldedProduct {
+	meta := make(map[event.EventID]struct {
+		covered []event.EventID
+		reason  string
+	}, len(minted))
+	var oldest []ProjectionEntry
+	for _, segment := range SegmentsOf(before, keepRecent) {
+		switch segment.Band {
+		case BandOld:
+			oldest = append(oldest, segment.Entries...)
+		case BandMid:
+			_, product := foldProcessDetail(segment.Entries, segment.Complete)
+			if product == nil {
+				oldest = append(oldest, segment.Entries...)
+				continue
+			}
+			covered := make([]event.EventID, 0, len(segment.Entries))
+			for _, entry := range segment.Entries {
+				if isProcessDetail(entry) {
+					covered = append(covered, entry.Key)
+				}
+			}
+			meta[product.Key] = struct {
+				covered []event.EventID
+				reason  string
+			}{covered: covered, reason: AgeReasonSegmentFold}
+		}
+	}
+	if len(oldest) > 0 {
+		summary := historySummaryOf(oldest)
+		covered := make([]event.EventID, 0, len(oldest))
+		for _, entry := range oldest {
+			covered = append(covered, entry.Key)
+		}
+		meta[summary.Key] = struct {
+			covered []event.EventID
+			reason  string
+		}{covered: covered, reason: AgeReasonHistorySummary}
+	}
+	out := make([]foldedProduct, 0, len(minted))
+	for _, product := range minted {
+		info := meta[product.Key]
+		out = append(out, foldedProduct{Entry: product, Covered: info.covered, Reason: info.reason})
+	}
+	return out
 }
 
 // TestSymptomAnchorCompressionStaysBounded pins the bound the compressed projection carries.
@@ -1259,7 +1316,7 @@ func foldOnce(t *testing.T, projection *ReplayProjection, plan AgeFoldPlan) []Fo
 // - 轨迹症状：长程会话里每次折叠都把上一份 history summary 的正文整段抄进下一份，压缩产物随回合数线性膨胀（88MB，超日志帧上限）。
 // - 钉住底线：任意回合数之后，投影里恰好一条 history summary，其行数不超过该次折叠吃掉的条目数；被摘要吃掉的原条目身份全部出现在产品的 Covered 里，原文按 key 仍可从链上读回。
 // - 收敛形态：站在投影里的摘要再参与一次折叠时只贡献一条按键引用行，摘要不随折叠次数增行。
-// - 取数面：PlanByAge（生产判据）＋ ApplyProducts（生产执行）之后的投影本身。
+// - 取数面：FoldByAge 之后的投影本身。
 func TestSymptomAnchorCompressionStaysBounded(t *testing.T) {
 	plan := AgeFoldPlan{KeepRecent: DefaultAgeKeepRecent, VolumeThreshold: 600}
 	projection := NewReplayProjection()
@@ -1342,8 +1399,8 @@ func standingSummaryOf(projection *ReplayProjection) ProjectionEntry {
 	return ProjectionEntry{}
 }
 
-// coversKey reports whether one fold product consumed the entry under a key.
-func coversKey(product FoldProduct, key event.EventID) bool {
+// coversKey reports whether one folded product consumed the entry under a key.
+func coversKey(product foldedProduct, key event.EventID) bool {
 	for _, covered := range product.Covered {
 		if covered == key {
 			return true
@@ -1353,12 +1410,8 @@ func coversKey(product FoldProduct, key event.EventID) bool {
 }
 
 // summaryGrown reports how one fold let the compressed view grow past the
-// material it stands for: a projection carrying more than one history summary, or
-// a summary stating more lines than the entries of the fold that minted it. A
-// summary states one line per covered entry and nothing of the text behind them,
-// so those two counts are what keeps the view bounded however often it is folded
-// again. An empty answer states the fold kept the compression the axis promises.
-func summaryGrown(projection *ReplayProjection, products []FoldProduct) string {
+// material it stands for.
+func summaryGrown(projection *ReplayProjection, products []foldedProduct) string {
 	summaries := 0
 	for _, entry := range projection.Entries() {
 		if entry.Type == ProjectionTypeHistorySummary {
@@ -1481,7 +1534,7 @@ func TestGlobalSummaryStandsApartFromTheRecentTurn(t *testing.T) {
 // - 钉住底线：站在投影里的摘要被下一份摘要引用时只贡献一条按键引用行，产出的摘要行数不超过它吃掉的条目数、不含它上一层的正文。
 // - 晋升节奏：摘要自成一后才折它后面离开窗口的 turn（中段骨架），最老带把该摘要连同那些骨架折进下一份摘要的那一轮才诞生新摘要。
 // - 收敛（r49 裁定）：世代递推下第一次折叠把材料晋一级、第二次再晋一级，故 fold² 不必等于 fold¹；不变量是迭代终有稳定不动点——某轮起产出零产品、投影逐字不变，且摘要行数全程不超它覆盖的条目数。
-// - 取数面：PlanByAge ＋ ApplyProducts 之后的投影本身。
+// - 取数面：FoldByAge 之后的投影本身。
 func TestSymptomAnchorCompressionConverges(t *testing.T) {
 	const standingText = "旧回合的一行摘要。"
 	plan := AgeFoldPlan{KeepRecent: 1, VolumeThreshold: 600}
@@ -1498,7 +1551,7 @@ func TestSymptomAnchorCompressionConverges(t *testing.T) {
 	}
 	projection := ageProjection(t, entries)
 
-	var summary *FoldProduct
+	var summary *foldedProduct
 	for round := 0; round < 6 && summary == nil; round++ {
 		products := foldOnce(t, projection, plan)
 		for _, product := range products {
@@ -1665,4 +1718,306 @@ func TestSegmentFoldNamesNoSyntheticKey(t *testing.T) {
 			t.Fatalf("product content = %q carries the synthetic-key ticket %q: a fold product is not an address", product.Content, form)
 		}
 	}
+}
+
+// TestFoldByAgeDropsTheMaterialOfTheCoveredEntries pins per-key map cleanup on FoldByAge.
+func TestFoldByAgeDropsTheMaterialOfTheCoveredEntries(t *testing.T) {
+	ctx := context.Background()
+	entries := append(ageTurn("t1", 0, 2), ageTurn("t2", 1, 2)...)
+	projection := ageProjection(t, entries)
+	before := make(map[event.EventID]struct{}, len(entries))
+	for _, entry := range entries {
+		before[entry.Key] = struct{}{}
+	}
+	report, err := projection.FoldByAge(ctx, AgeFoldPlan{KeepRecent: 1, VolumeThreshold: 1})
+	if err != nil {
+		t.Fatalf("FoldByAge: %v", err)
+	}
+	if !report.Triggered || len(report.Products) == 0 {
+		t.Fatalf("report = %+v, want the material folded", report)
+	}
+
+	carried := make(map[event.EventID]struct{}, projection.Len())
+	for _, entry := range projection.Entries() {
+		carried[entry.Key] = struct{}{}
+	}
+	for key := range before {
+		if _, still := carried[key]; still {
+			continue
+		}
+		projection.mu.Lock()
+		original, kept := projection.originals[key]
+		_, seen := projection.seen[key]
+		_, consumed := projection.consumed[key]
+		projection.mu.Unlock()
+		if kept || seen || consumed {
+			t.Fatalf("the folded key %q still speaks for material the projection dropped (original=%q kept=%v seen=%v consumed=%v)", key, original, kept, seen, consumed)
+		}
+	}
+	for _, kept := range []event.EventID{"t2-in", "t2-out"} {
+		projection.mu.Lock()
+		original, holds := projection.originals[kept]
+		projection.mu.Unlock()
+		if !holds || original == "" {
+			t.Fatalf("kept key %q original = %q kept=%v, want the text of the entry the projection still carries", kept, original, holds)
+		}
+	}
+	assertMapsSpeakForEntries(t, projection)
+}
+
+func assertMapsSpeakForEntries(t *testing.T, projection *ReplayProjection) {
+	t.Helper()
+	carried := make(map[event.EventID]struct{}, projection.Len())
+	for _, entry := range projection.Entries() {
+		carried[entry.Key] = struct{}{}
+	}
+	projection.mu.Lock()
+	defer projection.mu.Unlock()
+	for key := range projection.originals {
+		if _, holds := carried[key]; !holds {
+			t.Fatalf("the kept originals still answer the key %q, want a key of an entry the projection carries", key)
+		}
+	}
+	for key := range projection.seen {
+		if _, holds := carried[key]; !holds {
+			t.Fatalf("the dedup keys still hold %q, want a key of an entry the projection carries", key)
+		}
+	}
+	for key := range projection.consumed {
+		if _, holds := carried[key]; !holds {
+			t.Fatalf("the consumed marks still hold %q, want a key of an entry the projection carries", key)
+		}
+	}
+}
+
+func capacityTurn(seed string, payload, process int) []ProjectionEntry {
+	entries := []ProjectionEntry{{
+		Key:     event.EventID(seed + "-in"),
+		Type:    event.TypeExternalInput,
+		Summary: "input " + seed,
+		Content: strings.Repeat("input "+seed+" ", payload),
+	}}
+	for i := 0; i < process; i++ {
+		suffix := string(rune('a' + i))
+		entries = append(entries,
+			ProjectionEntry{
+				Key:     event.EventID(seed + "-plan-" + suffix),
+				Type:    event.TypeThinkingPlan,
+				Summary: "plan " + seed + suffix,
+				Content: "small plan " + seed + suffix,
+			},
+			ProjectionEntry{
+				Key:     event.EventID(seed + "-cmd-" + suffix),
+				Type:    event.TypeActionCommand,
+				Summary: "call " + seed + suffix,
+				Content: "small call " + seed + suffix,
+			},
+		)
+	}
+	return append(entries, ProjectionEntry{
+		Key:     event.EventID(seed + "-out"),
+		Type:    event.TypeAgentOutput,
+		Summary: "output " + seed,
+		Content: strings.Repeat("output "+seed+" ", payload),
+	})
+}
+
+func assertProjectionUnchanged(t *testing.T, projection *ReplayProjection, wantRendered string, wantEntries []ProjectionEntry, when string) {
+	t.Helper()
+	nowEntries := projection.Entries()
+	nowRendered := string(RenderProjection(nowEntries))
+	if nowRendered != wantRendered {
+		t.Fatalf("%s rewrote the rendered projection: before %q after %q", when, wantRendered, nowRendered)
+	}
+	if !reflect.DeepEqual(nowEntries, wantEntries) {
+		t.Fatalf("%s rewrote the entries: before %+v after %+v", when, wantEntries, nowEntries)
+	}
+}
+
+// TestFoldCapacityEarlyExitDecision pins the capacity gate and zero-allocation early exit of FoldByAge.
+func TestFoldCapacityEarlyExitDecision(t *testing.T) {
+	ctx := context.Background()
+	entries := append(capacityTurn("early-1", 48, 2), capacityTurn("early-2", 48, 2)...)
+	entries = append(entries, capacityTurn("early-3", 48, 2)...)
+	threshold := len(RenderProjection(entries))
+	plan := AgeFoldPlan{KeepRecent: 2, VolumeThreshold: threshold}
+
+	t.Run("inside capacity answers with zero allocations and leaves projection untouched", func(t *testing.T) {
+		projection := ageProjection(t, entries)
+		beforeEntries := projection.Entries()
+		beforeRendered := string(RenderProjection(beforeEntries))
+
+		foldAllocs := testing.AllocsPerRun(50, func() {
+			_, _ = projection.FoldByAge(ctx, plan)
+		})
+		if foldAllocs != 0 {
+			t.Fatalf("FoldByAge inside capacity allocated %.1f objects per run, want 0", foldAllocs)
+		}
+		assertProjectionUnchanged(t, projection, beforeRendered, beforeEntries, "FoldByAge inside capacity")
+	})
+
+	t.Run("past threshold with no candidate is a no-op", func(t *testing.T) {
+		noCandidate := capacityTurn("no-candidate", 2048, 0)
+		noCandPlan := AgeFoldPlan{KeepRecent: 2, VolumeThreshold: len(RenderProjection(noCandidate)) / 2}
+		projection := ageProjection(t, noCandidate)
+		beforeEntries := projection.Entries()
+		beforeRendered := string(RenderProjection(beforeEntries))
+
+		report, err := projection.FoldByAge(ctx, noCandPlan)
+		if err != nil {
+			t.Fatalf("FoldByAge without a candidate: %v", err)
+		}
+		if report.Triggered || report.NewFolded != 0 || report.MidFolded != 0 || len(report.Products) != 0 {
+			t.Fatalf("fold = %+v, want no product without a candidate", report)
+		}
+		assertProjectionUnchanged(t, projection, beforeRendered, beforeEntries, "FoldByAge without a candidate")
+	})
+
+	t.Run("past threshold scans and folds candidates", func(t *testing.T) {
+		projection := ageProjection(t, entries)
+		over := plan
+		over.VolumeThreshold = threshold / 2
+
+		report, err := projection.FoldByAge(ctx, over)
+		if err != nil {
+			t.Fatalf("FoldByAge past the threshold: %v", err)
+		}
+		if !report.Triggered || len(report.Products) == 0 {
+			t.Fatalf("fold = %+v, want the material past the threshold folded", report)
+		}
+		if report.NewFolded == 0 && report.MidFolded == 0 {
+			t.Fatalf("fold = %+v, want the scanned material counted", report)
+		}
+		if report.Volume != threshold || report.Volume <= report.Threshold {
+			t.Fatalf("report volume = %d (threshold %d), want volume past threshold", report.Volume, report.Threshold)
+		}
+	})
+}
+
+var updateFoldGolden = flag.Bool("update-fold-golden", false, "rewrite the fold plan golden")
+
+type foldGoldenSegment struct {
+	Index    int    `json:"index"`
+	Age      int    `json:"age"`
+	Level    int    `json:"level"`
+	Band     string `json:"band"`
+	Complete bool   `json:"complete"`
+	Entries  int    `json:"entries"`
+}
+
+type foldGoldenProduct struct {
+	Type    string   `json:"type"`
+	Key     string   `json:"key"`
+	Summary string   `json:"summary"`
+	Content string   `json:"content"`
+	TimeMS  int64    `json:"time_ms"`
+	Covered []string `json:"covered"`
+	Reason  string   `json:"reason"`
+}
+
+type foldGoldenReport struct {
+	KeepRecent int                 `json:"keep_recent"`
+	Triggered  bool                `json:"triggered"`
+	Volume     int                 `json:"volume"`
+	Threshold  int                 `json:"threshold"`
+	Segment    int                 `json:"segment"`
+	Middle     int                 `json:"middle"`
+	Segments   []foldGoldenSegment `json:"segments"`
+	Products   []foldGoldenProduct `json:"products"`
+}
+
+func foldGoldenEntry(key, typ, content, summary string, at time.Time) ProjectionEntry {
+	return ProjectionEntry{
+		Key:     event.EventID(key),
+		Type:    typ,
+		Summary: summary,
+		Content: content,
+		Time:    at,
+	}
+}
+
+func foldGoldenProjection(t *testing.T) *ReplayProjection {
+	t.Helper()
+	ctx := context.Background()
+	projection := NewReplayProjection()
+	at := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	next := func() time.Time {
+		at = at.Add(time.Minute)
+		return at
+	}
+	for index := 1; index <= 6; index++ {
+		segment := fmt.Sprintf("s%d", index)
+		projection.Append(ctx, foldGoldenEntry("in-"+segment, event.TypeExternalInput, "input "+segment, "question "+segment, next()))
+		projection.Append(ctx, foldGoldenEntry("plan-"+segment, event.TypeThinkingPlan, "reasoning "+segment, "plan "+segment, next()))
+		projection.Append(ctx, foldGoldenEntry("cmd-"+segment, event.TypeActionCommand, "command "+segment, "call "+segment, next()))
+		projection.Append(ctx, foldGoldenEntry("out-"+segment, event.TypeAgentOutput, "answer "+segment, "reply "+segment, next()))
+	}
+	projection.Append(ctx, foldGoldenEntry("in-tail", event.TypeExternalInput, "input tail", "question tail", next()))
+	projection.Append(ctx, foldGoldenEntry("cmd-tail", event.TypeActionCommand, "command tail", "call tail", next()))
+	return projection
+}
+
+func foldGoldenJudgment(t *testing.T, projection *ReplayProjection) foldGoldenReport {
+	t.Helper()
+	ctx := context.Background()
+	const keepRecent = 2
+	before := projection.Entries()
+	preSegments := SegmentsOf(before, keepRecent)
+	report, err := projection.FoldByAge(ctx, AgeFoldPlan{KeepRecent: keepRecent, VolumeThreshold: 1})
+	if err != nil {
+		t.Fatalf("fold the projection: %v", err)
+	}
+	golden := foldGoldenReport{
+		KeepRecent: keepRecent,
+		Triggered:  report.Triggered,
+		Volume:     report.Volume,
+		Threshold:  report.Threshold,
+		Segment:    report.NewFolded,
+		Middle:     report.MidFolded,
+	}
+	for _, segment := range preSegments {
+		golden.Segments = append(golden.Segments, foldGoldenSegment{
+			Index: segment.Index, Age: segment.Age, Level: segment.Level,
+			Band: segment.Band.String(), Complete: segment.Complete, Entries: len(segment.Entries),
+		})
+	}
+	for _, product := range matchFoldedProducts(before, keepRecent, report.Products) {
+		covered := make([]string, 0, len(product.Covered))
+		for _, key := range product.Covered {
+			covered = append(covered, string(key))
+		}
+		golden.Products = append(golden.Products, foldGoldenProduct{
+			Type: product.Entry.Type, Key: string(product.Entry.Key),
+			Summary: product.Entry.Summary, Content: product.Entry.Content,
+			TimeMS: product.Entry.Time.UnixMilli(), Covered: covered,
+			Reason: product.Reason,
+		})
+	}
+	return golden
+}
+
+// TestFoldPlanGolden pins FoldByAge against the recorded segment-age golden file.
+func TestFoldPlanGolden(t *testing.T) {
+	projection := foldGoldenProjection(t)
+	got := foldGoldenJudgment(t, projection)
+	encoded, err := json.MarshalIndent(got, "", "  ")
+	if err != nil {
+		t.Fatalf("encode the fold plan golden: %v", err)
+	}
+	encoded = append(encoded, '\n')
+	path := filepath.Join("..", "..", "golden", "runtime", "fold_plan_golden.json")
+	if *updateFoldGolden {
+		if err := os.WriteFile(path, encoded, 0o644); err != nil {
+			t.Fatalf("rewrite the fold plan golden: %v", err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the fold plan golden: %v", err)
+	}
+	if string(want) == string(encoded) {
+		return
+	}
+	t.Fatalf("the fold plan golden drifted; rerun with -update-fold-golden only for an intended rule change\nwant:\n%s\ngot:\n%s", want, encoded)
 }

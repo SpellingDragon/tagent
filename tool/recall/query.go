@@ -5,7 +5,6 @@ package recall
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -104,8 +103,8 @@ func (t *queryTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if t.reads.Facts == nil || t.reads.Index == nil {
 		return nil, unwired(QueryToolName)
 	}
-	var args queryArgs
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
+	args, err := decodeArgs[queryArgs](jsonArgs)
+	if err != nil {
 		return nil, fmt.Errorf("%s: malformed arguments: %w", QueryToolName, err)
 	}
 	query := t.query(args)

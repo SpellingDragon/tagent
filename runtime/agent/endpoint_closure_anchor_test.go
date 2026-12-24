@@ -146,18 +146,6 @@ func (c *w3Chain) commit(evt event.Event) (event.EventID, error) {
 	return evt.Key, nil
 }
 
-func (c *w3Chain) SessionHistory(addr event.Address) []model.Message {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]model.Message(nil), c.history[addr]...)
-}
-
-func (c *w3Chain) CommitHistory(addr event.Address, msgs []model.Message) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.history[addr] = append(c.history[addr], msgs...)
-}
-
 func (c *w3Chain) SessionFacts(addr event.Address) []event.Event {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -688,10 +676,10 @@ func TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded(t *testing.T) {
 		t.Fatalf("build bindings: %v", err)
 	}
 	chain := newW3Chain("w3")
-	loop := NewLoop(bindings, state.NewOccupancy(), "w3-instance", nil)
-	loop.SetHistory(chain)
-	loop.SetFactCommit(chain.commit)
-	t.Cleanup(loop.StopResidents)
+	loop := NewLoop(bindings, state.NewOccupancy(), "w3-instance")
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+	t.Cleanup(func() { stopLoopAndJoin(loop) })
 	delegator := NewDelegator(&w3Tasks{}, bindings, "w3-instance")
 	delegator.SetResident(loop)
 
@@ -942,15 +930,15 @@ func TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded(t *testing.T) {
 			t.Errorf("%s site %+v committed no fact", label, addr)
 		}
 	}
-	if losses := loop.RecordingLosses(); len(losses) != 0 {
+	if losses := loop.recordingLosses(); len(losses) != 0 {
 		t.Errorf("main loop recorded losses: %+v", losses)
 	}
 
 	chain2 := newW3Chain("w3r")
-	loop2 := NewLoop(bindings, state.NewOccupancy(), "w3-instance-2", nil)
-	loop2.SetHistory(chain2)
-	loop2.SetFactCommit(chain2.commit)
-	t.Cleanup(loop2.StopResidents)
+	loop2 := NewLoop(bindings, state.NewOccupancy(), "w3-instance-2")
+	loop2.SetChain(chain2)
+	loop2.SetFactCommitter(factCommitterOf(chain2.commit))
+	t.Cleanup(func() { stopLoopAndJoin(loop2) })
 	delegator2 := NewDelegator(&w3Tasks{}, bindings, "w3-instance-2")
 	delegator2.SetResident(loop2)
 	restartAnswer, err := delegator2.Submit(ctx, DelegatedInput{
@@ -987,7 +975,7 @@ func TestLoopDelegatedSubagentObservesAllFactsAndDrainsBounded(t *testing.T) {
 		t.Errorf("restart hook counts = (request %d, allowed %d, denied %d), want all >= 1", reqCount, allowed, denied)
 	}
 	w3ValidateChain(t, "restart-loop", chain2, observer)
-	if losses := loop2.RecordingLosses(); len(losses) != 0 {
+	if losses := loop2.recordingLosses(); len(losses) != 0 {
 		t.Errorf("restart loop recorded losses: %+v", losses)
 	}
 	unsettled2 := loop2.StopResidentsWithin(time.Now().Add(time.Second))
@@ -1017,7 +1005,7 @@ func TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build fallback bindings: %v", err)
 	}
-	fallbackLoop := NewLoop(fallbackBindings, state.NewOccupancy(), "w3-neg-fallback-instance", nil)
+	fallbackLoop := NewLoop(fallbackBindings, state.NewOccupancy(), "w3-neg-fallback-instance")
 	fallbackAddr := event.Address{AgentID: "w3-neg-fallback", SessionID: "w3-neg-session"}
 	handle, err := fallbackLoop.decisionHandle(ctx, Invocation{
 		InvocationID: "w3-neg-inv",
@@ -1044,7 +1032,7 @@ func TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel(t *testing.T) {
 		Type:  event.TypeExternalInput,
 		Owner: event.Address{AgentID: "w3-neg-unknown", SessionID: "w3-neg-session"},
 	})
-	if losses := fallbackLoop.RecordingLosses(); len(losses) != 0 {
+	if losses := fallbackLoop.recordingLosses(); len(losses) != 0 {
 		t.Errorf("empty-flow observation recorded losses: %+v", losses)
 	}
 
@@ -1061,12 +1049,12 @@ func TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel(t *testing.T) {
 		t.Fatalf("build blocking bindings: %v", err)
 	}
 	chain := newW3Chain("w3n")
-	loop := NewLoop(blockingBindings, state.NewOccupancy(), "w3-neg-instance", nil)
-	loop.SetHistory(chain)
-	loop.SetFactCommit(chain.commit)
+	loop := NewLoop(blockingBindings, state.NewOccupancy(), "w3-neg-instance")
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
 	t.Cleanup(func() {
 		releaseFn()
-		loop.StopResidents()
+		stopLoopAndJoin(loop)
 	})
 	delegator := NewDelegator(&w3Tasks{}, blockingBindings, "w3-neg-instance")
 	delegator.SetResident(loop)
@@ -1109,7 +1097,7 @@ func TestLoopBoundedDrainReturnsUnsettledWhenStreamIgnoresCancel(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	go func() {
-		loop.StopResidents()
+		stopLoopAndJoin(loop)
 		close(stopped)
 	}()
 	select {

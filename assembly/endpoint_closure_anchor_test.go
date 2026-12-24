@@ -1181,8 +1181,16 @@ func TestModuleEnvWiresCompressMeditationRLWithoutBackdoors(t *testing.T) {
 	if env.ContextWindow != 16384 {
 		t.Errorf("ModuleEnv.ContextWindow = %d, want 16384", env.ContextWindow)
 	}
-	if env.Facts == nil || env.Waker == nil {
-		t.Fatalf("ModuleEnv missing Facts (%v) or Waker (%v)", env.Facts != nil, env.Waker != nil)
+	if env.Facts == nil || env.Waker == nil || env.Committer == nil {
+		t.Fatalf("ModuleEnv missing Facts (%v), Waker (%v), or Committer (%v)", env.Facts != nil, env.Waker != nil, env.Committer != nil)
+	}
+	if _, err := env.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:     "unauth-fact",
+		Target: event.Address{AgentID: "other", SessionID: "s1"},
+		Type:   "custom.probe",
+		Body:   []byte(`{}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("Committer.CommitFact(other) err = %v, want ErrScopeUnauthorized", err)
 	}
 	if _, err := env.Facts.ListSessions(ctx, "other"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
 		t.Errorf("Facts.ListSessions(other) err = %v, want ErrScopeUnauthorized", err)
@@ -1276,8 +1284,8 @@ func TestFileWriteToolsRequireExplicitBaseDir(t *testing.T) {
 			t.Errorf("%s without file.base_dir succeeded, want ErrWriteRequiresBaseDir", toolName)
 			continue
 		}
-		if !errors.Is(err, ErrDeclarationInvalid) || !errors.Is(err, tagentfile.ErrWriteRequiresBaseDir) {
-			t.Errorf("%s without file.base_dir err = %v, want ErrDeclarationInvalid wrapping ErrWriteRequiresBaseDir", toolName, err)
+		if !errors.Is(err, ErrDeclarationInvalid) || !strings.Contains(err.Error(), "file.base_dir") {
+			t.Errorf("%s without file.base_dir err = %v, want ErrDeclarationInvalid naming file.base_dir", toolName, err)
 		}
 	}
 }

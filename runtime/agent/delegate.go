@@ -445,14 +445,6 @@ func NewDelegator(tasks DelegationTasks, bindings *state.Bindings, instance even
 	}
 }
 
-// PendingReflow returns settled unconsumed tasks owned by source.
-func (d *Delegator) PendingReflow(source event.Address) []task.TaskEntry {
-	if d == nil || d.tasks == nil {
-		return nil
-	}
-	return d.tasks.PendingReflow(source)
-}
-
 // Delegate admits one delegated call as a task on Session(issuer) and returns
 // its admission receipt.
 //
@@ -729,35 +721,6 @@ func (d *Delegator) complete(ctx context.Context, taskID event.TaskID, status ta
 	delegateInfo("tagent: delegation settled task=%s agent=%s status=%s elapsed=%s",
 		taskID, agentID, delegationStatusName(status), elapsed.Round(time.Microsecond))
 	return notice, nil
-}
-
-// Reconcile synchronizes one delegation entry from the single task ledger and
-// returns its current status.
-func (d *Delegator) Reconcile(ctx context.Context, taskID event.TaskID) (task.Status, error) {
-	if err := ctx.Err(); err != nil {
-		return task.StatusUnknown, err
-	}
-	d.mu.Lock()
-	entry, ok := d.entries[taskID]
-	if !ok {
-		d.mu.Unlock()
-		return task.StatusUnknown, fmt.Errorf("%w: %s", ErrDelegationUnknown, taskID)
-	}
-	issuer := entry.record.Sites.Issuer
-	status := entry.record.Status
-	d.mu.Unlock()
-	if !status.IsTerminal() && d.tasks != nil {
-		for _, pending := range d.tasks.PendingReflow(issuer) {
-			if pending.TaskID == taskID {
-				d.mu.Lock()
-				entry.record.Status = pending.Status
-				status = pending.Status
-				d.mu.Unlock()
-				break
-			}
-		}
-	}
-	return status, nil
 }
 
 // Pending reports the number of unsettled admitted tasks on the single task ledger.

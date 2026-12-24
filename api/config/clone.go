@@ -22,18 +22,6 @@ func (d *Declaration) Clone() *Declaration {
 	return out
 }
 
-// AgentSpecs returns the declared agents as a deep copy, so callers may mutate
-// the result without touching the declaration.
-func (d *Declaration) AgentSpecs() []AgentSpec {
-	return cloneAgents(d.Agents)
-}
-
-// RawDocument returns the decoded source document as a deep copy, so callers may
-// mutate the result without touching the declaration.
-func (d *Declaration) RawDocument() map[string]any {
-	return cloneRawMap(d.Raw)
-}
-
 // cloneProviderSpecs deep copies declared provider connections.
 func cloneProviderSpecs(in map[string]ProviderSpec) map[string]ProviderSpec {
 	if in == nil {
@@ -70,7 +58,6 @@ func cloneAgentSpec(in AgentSpec) AgentSpec {
 	out.Plugins = clonePluginMounts(in.Plugins)
 	out.Files = cloneFileRefs(in.Files)
 	out.Memory.ReadNamespaces = cloneStrings(in.Memory.ReadNamespaces)
-	out.File.ReadRoots = cloneStrings(in.File.ReadRoots)
 	out.Temperature = cloneFloat64(in.Temperature)
 	out.ThinkingEnabled = cloneBool(in.ThinkingEnabled)
 	return out

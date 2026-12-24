@@ -52,34 +52,6 @@
   ],
   "non_truth_files": [
     {
-      "file": "bench/path.go",
-      "reason": "Benchmark workspace path preparation; verifier scratch data, not product truth."
-    },
-    {
-      "file": "bench/task.go",
-      "reason": "Benchmark task setup writes fixture files into the ephemeral run workspace."
-    },
-    {
-      "file": "bench/harness.go",
-      "reason": "Benchmark run artifacts are ephemeral evidence, not a durable truth surface read back as system state."
-    },
-    {
-      "file": "bench/runners/baseline.go",
-      "reason": "Benchmark run artifacts are ephemeral evidence, not a durable truth surface read back as system state."
-    },
-    {
-      "file": "bench/runners/dsh.go",
-      "reason": "Benchmark run artifacts are ephemeral evidence, not a durable truth surface read back as system state."
-    },
-    {
-      "file": "bench/runners/run.go",
-      "reason": "Benchmark run artifacts are ephemeral evidence, not a durable truth surface read back as system state."
-    },
-    {
-      "file": "bench/runners/tagent.go",
-      "reason": "Benchmark run artifacts are ephemeral evidence, not a durable truth surface read back as system state."
-    },
-    {
       "file": "tool/exec/tmux_command.go",
       "reason": "The generation-bound exit-status record is a user-cache hint read and removed per stop; the tmux pane is the authority."
     },
@@ -100,6 +72,12 @@
       "name": "batchApprovalIDPrefix",
       "value": "approval-batch-",
       "reason": "In-memory approval batch identity, not a durable prefix."
+    },
+    {
+      "file": "runtime/compress/module.go",
+      "name": "foldedPrefix",
+      "value": "[folded] ",
+      "reason": "In-memory folded summary display prefix rendered into compressed request messages, not a durable ledger key namespace."
     },
     {
       "file": "tool/recall/key.go",

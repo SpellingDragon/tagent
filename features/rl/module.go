@@ -25,8 +25,9 @@ import (
 const ModuleName = "rl"
 
 const (
-	maxFixedViews       = 512
-	maxTrackedDecisions = 4096
+	maxFixedViews               = 512
+	maxTrackedDecisions         = 4096
+	maxTrackedToolOrderSessions = 4096
 )
 
 // DiagnosticsSnapshot is the read-only diagnostics reading reported by the RL
@@ -64,6 +65,113 @@ type ModuleParams struct {
 var Module plugin.Module = plugin.ModuleFunc{
 	ModuleName: ModuleName,
 	BuildFunc:  buildModule,
+}
+
+type sharedEntry struct {
+	observer *streamObserver
+	params   ModuleParams
+	refs     int
+}
+
+type sharedModule struct {
+	mu    sync.Mutex
+	byDir map[string]*sharedEntry
+}
+
+// NewModule returns an RL observation module instance that anchors relative
+// explicit output_dir values to env.WorkDir, refuses conflicting parameters
+// for the same explicit directory, and shares one underlying sink across
+// bundles targeting that directory until the last bundle closes.
+func NewModule() plugin.Module {
+	return &sharedModule{byDir: map[string]*sharedEntry{}}
+}
+
+func (m *sharedModule) Name() string { return ModuleName }
+
+func (m *sharedModule) Build(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
+	if err := ctx.Err(); err != nil {
+		return plugin.Bundle{}, err
+	}
+	decoded, err := DecodeModuleParams(params)
+	if err != nil {
+		return plugin.Bundle{}, err
+	}
+	rawDir := strings.TrimSpace(decoded.OutputDir)
+	if rawDir == "" {
+		return buildDecodedModule(env, decoded)
+	}
+	absDir := anchorOutputDir(env.WorkDir, rawDir)
+	if absDir == "" {
+		return buildDecodedModule(env, decoded)
+	}
+	decoded.OutputDir = absDir
+
+	m.mu.Lock()
+	if m.byDir == nil {
+		m.byDir = map[string]*sharedEntry{}
+	}
+	if existing, ok := m.byDir[absDir]; ok {
+		if existing.params != decoded {
+			m.mu.Unlock()
+			return plugin.Bundle{}, fmt.Errorf("%w: conflicting rl parameters for output_dir %q", ErrModuleParams, absDir)
+		}
+		existing.refs++
+		entry := existing
+		m.mu.Unlock()
+		return m.sharedBundle(absDir, entry), nil
+	}
+	sinkPath := filepath.Join(absDir, SinkRecordsFile)
+	sink, err := NewFileSink(sinkPath, decoded.MaxRecordBytes)
+	if err != nil {
+		m.mu.Unlock()
+		return plugin.Bundle{}, err
+	}
+	if decoded.MaxBytes > 0 {
+		sink.maxBytes = decoded.MaxBytes
+	}
+	observer := newStreamObserver(resolveCaptureID(env, decoded), absDir, sink)
+	entry := &sharedEntry{
+		observer: observer,
+		params:   decoded,
+		refs:     1,
+	}
+	m.byDir[absDir] = entry
+	m.mu.Unlock()
+	return m.sharedBundle(absDir, entry), nil
+}
+
+func (m *sharedModule) sharedBundle(dir string, entry *sharedEntry) plugin.Bundle {
+	var (
+		closeOnce sync.Once
+		closeErr  error
+	)
+	return plugin.Bundle{
+		Name:           ModuleName,
+		RequestHooks:   []plugin.RequestHook{entry.observer.onRequest},
+		FactObservers:  []plugin.FactObserver{entry.observer.observe},
+		ModelObservers: []plugin.ModelObserver{entry.observer.onModel},
+		Diagnostics:    entry.observer.diagnostics,
+		Close: func(closeCtx context.Context) error {
+			closeOnce.Do(func() {
+				var shouldClose bool
+				m.mu.Lock()
+				if entry.refs > 0 {
+					entry.refs--
+				}
+				if entry.refs == 0 {
+					if m.byDir[dir] == entry {
+						delete(m.byDir, dir)
+					}
+					shouldClose = true
+				}
+				m.mu.Unlock()
+				if shouldClose {
+					closeErr = entry.observer.close(closeCtx)
+				}
+			})
+			return closeErr
+		},
+	}
 }
 
 // NewModuleWithSink returns an RL observation module that streams all emitted
@@ -188,6 +296,10 @@ func buildModule(ctx context.Context, env plugin.ModuleEnv, params map[string]an
 	if err != nil {
 		return plugin.Bundle{}, err
 	}
+	return buildDecodedModule(env, decoded)
+}
+
+func buildDecodedModule(env plugin.ModuleEnv, decoded ModuleParams) (plugin.Bundle, error) {
 	dir := resolveOutputDir(env, decoded)
 	if dir == "" {
 		return plugin.Bundle{}, fmt.Errorf("%w: output_dir is required when no work directory is stated", ErrModuleParams)
@@ -216,9 +328,25 @@ func buildBundle(captureID, outputDir string, sink Sink) plugin.Bundle {
 	}
 }
 
+func anchorOutputDir(workDir, rawDir string) string {
+	trimmed := strings.TrimSpace(rawDir)
+	if trimmed == "" {
+		return ""
+	}
+	native := filepath.FromSlash(trimmed)
+	if filepath.IsAbs(native) {
+		return filepath.Clean(native)
+	}
+	base := strings.TrimSpace(workDir)
+	if base == "" {
+		return filepath.Clean(native)
+	}
+	return filepath.Clean(filepath.Join(base, native))
+}
+
 func resolveOutputDir(env plugin.ModuleEnv, decoded ModuleParams) string {
 	if strings.TrimSpace(decoded.OutputDir) != "" {
-		return decoded.OutputDir
+		return anchorOutputDir(env.WorkDir, decoded.OutputDir)
 	}
 	if strings.TrimSpace(env.WorkDir) == "" {
 		return ""
@@ -259,7 +387,8 @@ type streamObserver struct {
 	sink      Sink
 
 	mu                sync.Mutex
-	toolOrder         int
+	toolOrders        map[event.Address]int
+	toolOrderScopes   []event.Address
 	decisions         map[event.DecisionID]bool
 	decisionOrder     []event.DecisionID
 	fixedViews        map[event.DecisionID]fixedRequestView
@@ -280,6 +409,7 @@ func newStreamObserver(captureID, outputDir string, sink Sink) *streamObserver {
 		captureID:  captureID,
 		outputDir:  outputDir,
 		sink:       sink,
+		toolOrders: map[event.Address]int{},
 		decisions:  map[event.DecisionID]bool{},
 		fixedViews: map[event.DecisionID]fixedRequestView{},
 	}
@@ -331,10 +461,17 @@ func (o *streamObserver) storeFixedView(decisionID event.DecisionID, view fixedR
 	o.fixedViews[decisionID] = view
 }
 
-func (o *streamObserver) takeFixedViewLocked(decisionID event.DecisionID) (fixedRequestView, bool) {
+func (o *streamObserver) lookupFixedViewLocked(decisionID event.DecisionID) (fixedRequestView, bool) {
 	view, ok := o.fixedViews[decisionID]
 	if !ok {
 		return fixedRequestView{}, false
+	}
+	return view, true
+}
+
+func (o *streamObserver) dropFixedViewLocked(decisionID event.DecisionID) {
+	if _, ok := o.fixedViews[decisionID]; !ok {
+		return
 	}
 	delete(o.fixedViews, decisionID)
 	for i, id := range o.fixedOrder {
@@ -343,7 +480,6 @@ func (o *streamObserver) takeFixedViewLocked(decisionID event.DecisionID) (fixed
 			break
 		}
 	}
-	return view, true
 }
 
 func (o *streamObserver) onModel(ctx context.Context, obs plugin.ModelObservation) error {
@@ -355,36 +491,22 @@ func (o *streamObserver) onModel(ctx context.Context, obs plugin.ModelObservatio
 	}
 	terminal := strings.TrimSpace(obs.Terminal)
 	emptyResp := len(obs.Response.Choices) == 0 && obs.Usage.TotalTokens == 0 && obs.Responses == 0
-	var (
-		preTakenView  fixedRequestView
-		preTakenFound bool
-		preTaken      bool
-	)
-	if terminal == "cancelled" || (terminal == "rejected" && emptyResp) {
+	if (terminal == "cancelled" || terminal == "rejected") && emptyResp {
 		o.mu.Lock()
-		preTakenView, preTakenFound = o.takeFixedViewLocked(obs.DecisionID)
+		o.dropFixedViewLocked(obs.DecisionID)
 		o.mu.Unlock()
-		if emptyResp {
-			return nil
-		}
-		preTaken = true
+		return nil
+	}
+	if terminal == "cancelled" {
 		ctx = context.WithoutCancel(ctx)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, first := o.advance(obs.DecisionID, 0, false)
-	var (
-		view  fixedRequestView
-		found bool
-	)
-	if preTaken {
-		view, found = preTakenView, preTakenFound
-	} else {
-		o.mu.Lock()
-		view, found = o.takeFixedViewLocked(obs.DecisionID)
-		o.mu.Unlock()
-	}
+	first := o.markDecisionFirst(obs.DecisionID)
+	o.mu.Lock()
+	view, found := o.lookupFixedViewLocked(obs.DecisionID)
+	o.mu.Unlock()
 	agentID := view.agentID
 	if agentID == "" {
 		agentID = obs.AgentID
@@ -500,11 +622,18 @@ func (o *streamObserver) observe(ctx context.Context, observation plugin.FactObs
 	decoded := decodeObservedEvent(observation.Record.Body)
 	toolAction := observation.Record.Type == event.TypeActionCommand || observation.Record.Type == event.TypeGovernance
 	toolName, callID := observedTool(decoded, observation, toolAction)
-	order, first := o.advance(observation.DecisionID, observation.ToolOrder, toolAction)
+	sessionAddr := observation.Scope
+	if sessionAddr.AgentID == "" {
+		sessionAddr.AgentID = observation.AgentID
+	}
+	if sessionAddr.SessionID == "" {
+		sessionAddr.SessionID = observation.SessionID
+	}
+	order, first := o.advance(sessionAddr, observation.DecisionID, observation.ToolOrder, toolAction)
 	var errs []error
 	if first {
 		o.mu.Lock()
-		view, found := o.takeFixedViewLocked(observation.DecisionID)
+		view, found := o.lookupFixedViewLocked(observation.DecisionID)
 		o.mu.Unlock()
 		agentID := view.agentID
 		if agentID == "" {
@@ -598,19 +727,13 @@ func (o *streamObserver) emit(ctx context.Context, kind string, decision event.D
 	return nil
 }
 
-func (o *streamObserver) advance(decision event.DecisionID, observedOrder int, toolAction bool) (int, bool) {
+func (o *streamObserver) markDecisionFirst(decision event.DecisionID) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	order := o.toolOrder
-	if observedOrder > 0 {
-		order = observedOrder
-		if observedOrder > o.toolOrder {
-			o.toolOrder = observedOrder
-		}
-	} else if toolAction {
-		o.toolOrder++
-		order = o.toolOrder
-	}
+	return o.markDecisionFirstLocked(decision)
+}
+
+func (o *streamObserver) markDecisionFirstLocked(decision event.DecisionID) bool {
 	first := !o.decisions[decision]
 	if first {
 		o.decisions[decision] = true
@@ -621,7 +744,44 @@ func (o *streamObserver) advance(decision event.DecisionID, observedOrder int, t
 			delete(o.decisions, evicted)
 		}
 	}
+	return first
+}
+
+func (o *streamObserver) advance(scope event.Address, decision event.DecisionID, observedOrder int, toolAction bool) (int, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.toolOrders == nil {
+		o.toolOrders = map[event.Address]int{}
+	}
+	cur, tracked := o.toolOrders[scope]
+	order := cur
+	if observedOrder > 0 {
+		order = observedOrder
+		if observedOrder > cur {
+			if !tracked {
+				o.trackToolOrderScopeLocked(scope)
+			}
+			o.toolOrders[scope] = observedOrder
+		}
+	} else if toolAction {
+		if !tracked {
+			o.trackToolOrderScopeLocked(scope)
+		}
+		cur++
+		o.toolOrders[scope] = cur
+		order = cur
+	}
+	first := o.markDecisionFirstLocked(decision)
 	return order, first
+}
+
+func (o *streamObserver) trackToolOrderScopeLocked(scope event.Address) {
+	o.toolOrderScopes = append(o.toolOrderScopes, scope)
+	for len(o.toolOrderScopes) > maxTrackedToolOrderSessions {
+		evicted := o.toolOrderScopes[0]
+		o.toolOrderScopes = o.toolOrderScopes[1:]
+		delete(o.toolOrders, evicted)
+	}
 }
 
 func (o *streamObserver) noteLoss(kind string, decision event.DecisionID, err error) error {
@@ -640,6 +800,8 @@ func (o *streamObserver) close(context.Context) error {
 		o.mu.Lock()
 		clear(o.fixedViews)
 		o.fixedOrder = nil
+		clear(o.toolOrders)
+		o.toolOrderScopes = nil
 		o.mu.Unlock()
 		o.closeErr = o.sink.Close()
 	})

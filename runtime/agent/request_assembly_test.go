@@ -12,6 +12,8 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
+
+	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // TestRoleTableIsClosedAndSingleValued pins the role table the replay path renders under.
@@ -113,16 +115,26 @@ func TestSettlementRoleMapped(t *testing.T) {
 }
 
 // TestSingleTrailingRoleSystemAcrossAllPaths verifies one trailing RoleSystem per model request.
-//   - stale RoleSystem messages in SessionHistory, BoundaryView.Messages, and PreRequest hooks collapse into one trailing RoleSystem
+//   - stale RoleSystem messages in replayed chain facts, BoundaryView.Messages, and PreRequest hooks collapse into one trailing RoleSystem
 //   - regular turns, async task reflow turns, and final_round closing turns each send exactly one trailing RoleSystem
-//   - commitTranscript strips RoleSystem messages so SessionHistory retains zero RoleSystem entries
 func TestSingleTrailingRoleSystemAcrossAllPaths(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "main", SessionID: "single-system"}
 	history := newInvariantLoopHistory()
-	history.CommitHistory(addr, []model.Message{
-		{Role: model.RoleSystem, Content: "stale-history-system"},
-		{Role: model.RoleUser, Content: "earlier-user"},
+	history.land(event.Event{
+		Key: "stale-sys-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleSystem, Content: "stale-history-system"},
+	})
+	history.land(event.Event{
+		Key: "earlier-user-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "earlier-user"},
+	})
+	history.land(event.Event{
+		Key: "earlier-out-1", Type: event.TypeAgentOutput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleAssistant, Content: "earlier-answer"},
 	})
 
 	flow, err := plugin.NewFlow(plugin.Bundle{
@@ -150,8 +162,9 @@ func TestSingleTrailingRoleSystemAcrossAllPaths(t *testing.T) {
 	tasks := NewLedgerTasks(registry, task.NewMemoryAdmission(), func(_ context.Context, _ event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
 		return plugin.CommittedFact{ID: id, Type: factType, Body: body, Timestamp: time.Now().UTC()}, nil
 	})
-	loop := NewLoop(bindings, state.NewOccupancy(), "inst-system", nil)
-	loop.SetHistory(history)
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-system")
+	loop.SetChain(history)
+	loop.SetFactCommitter(factCommitterOf(history.commit))
 	loop.SetTaskLedger(tasks)
 	loop.SetRequestFace(func(_ context.Context, boundary RequestBoundary) (BoundaryView, error) {
 		return BoundaryView{
@@ -183,9 +196,10 @@ func TestSingleTrailingRoleSystemAcrossAllPaths(t *testing.T) {
 		t.Fatalf("regular drive: %v", err)
 	}
 
-	loop.SetFinalRound(FinalRoundPolicy{MaxRounds: 1, Prompt: "close now"})
+	loop.SetAgentFinalRounds(map[event.AgentID]FinalRoundPolicy{
+		addr.AgentID: {MaxRounds: 1, Prompt: "close now"},
+	})
 	consumer := newConsumer(addr, loop, nil)
-	consumer.explicit = true
 	seg := consumer.openSegmentFor(ctx, "inv-sys-final", []event.Event{{
 		Key: "in-sys-2", Type: event.TypeExternalInput, Timestamp: time.Now(),
 		Owner: addr, Source: addr, Target: addr,
@@ -194,7 +208,7 @@ func TestSingleTrailingRoleSystemAcrossAllPaths(t *testing.T) {
 		Key: "in-sys-2", Type: event.TypeExternalInput, Timestamp: time.Now(),
 		Owner: addr, Source: addr, Target: addr,
 		Message: model.Message{Role: model.RoleUser, Content: "final-turn"},
-	}}, true)
+	}})
 	seg.rounds = 1
 	consumer.consume(ctx)
 
@@ -223,14 +237,88 @@ func TestSingleTrailingRoleSystemAcrossAllPaths(t *testing.T) {
 	if !w3Contains(requests[1], "close now") {
 		t.Fatalf("final_round request missing closing prompt: %+v", requests[1])
 	}
+}
 
-	loop.commitTranscript(addr, []model.Message{
-		{Role: model.RoleSystem, Content: "must-not-persist"},
-		{Role: model.RoleAssistant, Content: "saved"},
+// TestAssembleRequestDeepCopiesToolDeclarations pins that Request PreHook mutations to nested schemas never leak into shared declarations.
+func TestAssembleRequestDeepCopiesToolDeclarations(t *testing.T) {
+	shared := &trpctool.Declaration{
+		Name:        "exec",
+		Description: "original",
+		InputSchema: &trpctool.Schema{
+			Type:     "object",
+			Required: []string{"cmd"},
+			Properties: map[string]*trpctool.Schema{
+				"cmd": {
+					Type:    "string",
+					Enum:    []any{"ls", map[string]any{"mode": "safe"}},
+					Default: map[string]any{"nested": []string{"a", "b"}},
+				},
+			},
+			AdditionalProperties: map[string]any{"allowed": []any{"x"}},
+		},
+		OutputSchema: &trpctool.Schema{
+			Type:  "array",
+			Items: &trpctool.Schema{Type: "string", Description: "line"},
+			Defs: map[string]*trpctool.Schema{
+				"entry": {Type: "object", Required: []string{"id"}},
+			},
+		},
+	}
+	flow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "mutating-request-hook",
+		RequestHooks: []plugin.RequestHook{
+			func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+				decl := in.ToolDeclarations[0]
+				decl.Description = "mutated"
+				decl.InputSchema.Required[0] = "evil"
+				decl.InputSchema.Properties["extra"] = &trpctool.Schema{Type: "number"}
+				decl.InputSchema.Properties["cmd"].Enum[1].(map[string]any)["mode"] = "mutated"
+				decl.InputSchema.Properties["cmd"].Default.(map[string]any)["nested"].([]string)[0] = "z"
+				decl.InputSchema.AdditionalProperties.(map[string]any)["allowed"].([]any)[0] = "y"
+				decl.OutputSchema.Items.Description = "tampered"
+				decl.OutputSchema.Defs["entry"].Required[0] = "tampered"
+				return in, plugin.Allow(), nil
+			},
+		},
 	})
-	for _, msg := range history.SessionHistory(addr) {
-		if msg.Content == "must-not-persist" && msg.Role == model.RoleSystem {
-			t.Fatalf("commitTranscript persisted RoleSystem message: %+v", msg)
-		}
+	if err != nil {
+		t.Fatalf("NewFlow: %v", err)
+	}
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-clone")
+	payload, verdict, err := loop.AssembleRequest(context.Background(), AssembleRequest{
+		Address:          event.Address{AgentID: "main", SessionID: "s1"},
+		DecisionID:       "d1",
+		Binding:          state.AgentBinding{Flow: flow},
+		ToolDeclarations: []*trpctool.Declaration{shared},
+	})
+	if err != nil || !verdict.IsAllow() {
+		t.Fatalf("AssembleRequest = (%+v, %v), want allow", verdict, err)
+	}
+	if payload.ToolDeclarations[0].Description != "mutated" {
+		t.Fatalf("hook mutation did not reach returned payload: %+v", payload.ToolDeclarations[0])
+	}
+	if shared.Description != "original" {
+		t.Fatalf("shared.Description mutated to %q", shared.Description)
+	}
+	if shared.InputSchema.Required[0] != "cmd" {
+		t.Fatalf("shared.InputSchema.Required mutated to %v", shared.InputSchema.Required)
+	}
+	if _, leaked := shared.InputSchema.Properties["extra"]; leaked {
+		t.Fatalf("shared.InputSchema.Properties leaked extra key: %+v", shared.InputSchema.Properties)
+	}
+	if mode := shared.InputSchema.Properties["cmd"].Enum[1].(map[string]any)["mode"]; mode != "safe" {
+		t.Fatalf("shared Enum nested map mutated to %v", mode)
+	}
+	if first := shared.InputSchema.Properties["cmd"].Default.(map[string]any)["nested"].([]string)[0]; first != "a" {
+		t.Fatalf("shared Default nested slice mutated to %q", first)
+	}
+	if first := shared.InputSchema.AdditionalProperties.(map[string]any)["allowed"].([]any)[0]; first != "x" {
+		t.Fatalf("shared AdditionalProperties mutated to %v", first)
+	}
+	if shared.OutputSchema.Items.Description != "line" {
+		t.Fatalf("shared.OutputSchema.Items.Description mutated to %q", shared.OutputSchema.Items.Description)
+	}
+	if shared.OutputSchema.Defs["entry"].Required[0] != "id" {
+		t.Fatalf("shared.OutputSchema.Defs mutated to %v", shared.OutputSchema.Defs["entry"].Required)
 	}
 }

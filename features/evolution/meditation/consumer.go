@@ -109,11 +109,7 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	targetScope := scope
-	if c.reflectionAddr.IsComplete() && scope.AgentID == c.reflectionAddr.AgentID {
-		targetScope = c.reflectionAddr
-	}
-	st := c.stateForLocked(targetScope)
+	st := c.stateForLocked(scope)
 	if st.poisoned != nil {
 		return fmt.Errorf("%w: %v", ErrCorruptState, st.poisoned)
 	}

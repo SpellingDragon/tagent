@@ -86,13 +86,22 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// WithFactCommitter attaches the scoped fact committer used to persist settlement facts.
+func WithFactCommitter(committer plugin.ScopedFactCommitter) Option {
+	return func(c *Consumer) {
+		if c != nil {
+			c.committer = committer
+		}
+	}
+}
+
 // Consumer is the delivery stateful consumer and obligation executor. It
 // composes the single-layer fact store, the outbound sender and the delivery
 // hook pipeline directly without a host callback bag.
 type Consumer struct {
 	mu          sync.Mutex
 	store       durable.FactStore
-	commitFact  func(context.Context, durable.FactRecord) (durable.CommittedFact, error)
+	committer   plugin.ScopedFactCommitter
 	sender      Sender
 	hook        plugin.DeliveryHook
 	flow        *plugin.Flow
@@ -101,20 +110,10 @@ type Consumer struct {
 	now         func() time.Time
 	obligations map[string]*obligation
 	retries     map[string]*retryEntry
-	inflight    map[string]struct{}
+	inflight    map[string]chan struct{}
 }
 
 var _ plugin.StatefulConsumer = (*Consumer)(nil)
-
-// BindFactCommitter attaches the fenced commit function used to persist settlement facts.
-func (c *Consumer) BindFactCommitter(commit func(context.Context, durable.FactRecord) (durable.CommittedFact, error)) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.commitFact = commit
-	c.mu.Unlock()
-}
 
 // NewConsumer constructs one delivery consumer over store, sender and options.
 func NewConsumer(store durable.FactStore, sender Sender, opts ...Option) *Consumer {
@@ -126,7 +125,7 @@ func NewConsumer(store durable.FactStore, sender Sender, opts ...Option) *Consum
 		now:         time.Now,
 		obligations: map[string]*obligation{},
 		retries:     map[string]*retryEntry{},
-		inflight:    map[string]struct{}{},
+		inflight:    map[string]chan struct{}{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -134,11 +133,6 @@ func NewConsumer(store durable.FactStore, sender Sender, opts ...Option) *Consum
 		}
 	}
 	return c
-}
-
-// NewHost constructs the delivery host consumer over store, sender and options.
-func NewHost(store durable.FactStore, sender Sender, opts ...Option) *Consumer {
-	return NewConsumer(store, sender, opts...)
 }
 
 // Name reports the stateful consumer name of the delivery ledger.
@@ -442,41 +436,56 @@ func (c *Consumer) recordSettlement(ctx context.Context, rec SettlementRecord) e
 		return fmt.Errorf("%w: obligation %q names no complete target", ErrCorruptRecord, rec.Obligation)
 	}
 	c.mu.Lock()
-	commit := c.commitFact
+	if cur := c.obligations[rec.Obligation]; cur != nil && StateSettled(cur.state) {
+		c.mu.Unlock()
+		return nil
+	}
+	committer := c.committer
 	store := c.store
 	c.mu.Unlock()
 	var committedSeq int64
-	if commit != nil || store != nil {
+	if committer != nil || store != nil {
 		body, err := json.Marshal(rec)
 		if err != nil {
 			return err
 		}
 		factID := rec.FactID()
-		record := durable.FactRecord{
-			Header: durable.FactHeader{
-				ID:        factID,
-				Scope:     durable.Session(rec.Target),
-				Timestamp: c.now().UTC(),
-				Type:      SettlementType,
-				BodyLen:   int64(len(body)),
-				Summary:   SettlementSummary + " " + rec.Obligation + " " + rec.State,
-				Meta: map[string]string{
-					MetaIdentity:      rec.Obligation,
-					MetaState:         rec.State,
-					MetaReason:        rec.Reason,
-					MetaTargetAgent:   string(rec.Target.AgentID),
-					MetaTargetSession: string(rec.Target.SessionID),
-				},
-			},
-			Body: body,
+		ts := c.now().UTC()
+		summary := SettlementSummary + " " + rec.Obligation + " " + rec.State
+		meta := map[string]string{
+			MetaIdentity:      rec.Obligation,
+			MetaState:         rec.State,
+			MetaReason:        rec.Reason,
+			MetaTargetAgent:   string(rec.Target.AgentID),
+			MetaTargetSession: string(rec.Target.SessionID),
 		}
-		if commit != nil {
-			committed, err := commit(ctx, record)
+		if committer != nil {
+			committed, err := committer.CommitFact(ctx, plugin.PendingFact{
+				ID:        factID,
+				Target:    rec.Target,
+				Timestamp: ts,
+				Type:      SettlementType,
+				Summary:   summary,
+				Meta:      meta,
+				Body:      body,
+			})
 			if err != nil {
 				return fmt.Errorf("delivery: record settlement %s: %w", factID, err)
 			}
-			committedSeq = committed.Header.Seq
+			committedSeq = committed.Seq
 		} else {
+			record := durable.FactRecord{
+				Header: durable.FactHeader{
+					ID:        factID,
+					Scope:     durable.Session(rec.Target),
+					Timestamp: ts,
+					Type:      SettlementType,
+					BodyLen:   int64(len(body)),
+					Summary:   summary,
+					Meta:      meta,
+				},
+				Body: body,
+			}
 			committed, err := store.AppendCommitted(ctx, record.Header.Scope, record)
 			if err != nil {
 				return fmt.Errorf("delivery: record settlement %s: %w", factID, err)
@@ -490,6 +499,16 @@ func (c *Consumer) recordSettlement(ctx context.Context, rec SettlementRecord) e
 	c.adoptLocked(rec, committedSeq, time.Time{})
 	c.mu.Unlock()
 	return nil
+}
+
+// releaseInflight removes obligation's in-flight barrier and wakes waiters.
+func (c *Consumer) releaseInflight(obligation string, done chan struct{}) {
+	c.mu.Lock()
+	if cur, ok := c.inflight[obligation]; ok && cur == done {
+		delete(c.inflight, obligation)
+	}
+	c.mu.Unlock()
+	close(done)
 }
 
 // StateOf answers the current state of one obligation, including terminal states.
@@ -650,50 +669,96 @@ func (c *Consumer) Settle(ctx context.Context, obligation string, d plugin.Deliv
 	if c == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if obligation == "" {
 		return fmt.Errorf("%w: empty identity", ErrDeliveryNotFound)
 	}
 	d.ObligationID = obligation
-	if st, ok := c.StateOf(obligation); ok && st == StateSent {
-		return nil
+	for {
+		c.mu.Lock()
+		if c.inflight == nil {
+			c.inflight = map[string]chan struct{}{}
+		}
+		if wait, busy := c.inflight[obligation]; busy {
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if ob := c.obligations[obligation]; ob != nil && StateSettled(ob.state) {
+			c.mu.Unlock()
+			return nil
+		}
+		done := make(chan struct{})
+		c.inflight[obligation] = done
+		c.mu.Unlock()
+		defer c.releaseInflight(obligation, done)
+		return c.recordSettlement(ctx, SettlementRecord{
+			Obligation:    obligation,
+			State:         StateSent,
+			Target:        d.Target,
+			Content:       d.Content,
+			TriggerSource: d.TriggerSource,
+			Meta:          cloneMeta(d.Meta),
+		})
 	}
-	return c.recordSettlement(ctx, SettlementRecord{
-		Obligation:    obligation,
-		State:         StateSent,
-		Target:        d.Target,
-		Content:       d.Content,
-		TriggerSource: d.TriggerSource,
-		Meta:          cloneMeta(d.Meta),
-	})
 }
 
 // Refuse records a terminal operator refusal for one held obligation.
+// When the obligation is currently in flight, Refuse waits for that execution
+// to finish (or ctx to cancel) and becomes a no-op if a terminal state landed,
+// preserving the single-terminal invariant.
 func (c *Consumer) Refuse(ctx context.Context, obligation string) error {
 	if c == nil {
 		return nil
 	}
-	c.mu.Lock()
-	ob := c.obligations[obligation]
-	if ob == nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for {
+		c.mu.Lock()
+		if c.inflight == nil {
+			c.inflight = map[string]chan struct{}{}
+		}
+		if wait, busy := c.inflight[obligation]; busy {
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		ob := c.obligations[obligation]
+		if ob == nil {
+			c.mu.Unlock()
+			return fmt.Errorf("%w: %s", ErrDeliveryNotFound, obligation)
+		}
+		if StateSettled(ob.state) {
+			c.mu.Unlock()
+			return nil
+		}
+		d := ob.delivery
+		reason := ob.reason
+		done := make(chan struct{})
+		c.inflight[obligation] = done
 		c.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrDeliveryNotFound, obligation)
+		defer c.releaseInflight(obligation, done)
+		return c.recordSettlement(ctx, SettlementRecord{
+			Obligation:    obligation,
+			State:         StateRefused,
+			Reason:        reason,
+			Target:        d.Target,
+			Content:       d.Content,
+			TriggerSource: d.TriggerSource,
+			Meta:          cloneMeta(d.Meta),
+		})
 	}
-	d := ob.delivery
-	reason := ob.reason
-	state := ob.state
-	c.mu.Unlock()
-	if StateSettled(state) {
-		return nil
-	}
-	return c.recordSettlement(ctx, SettlementRecord{
-		Obligation:    obligation,
-		State:         StateRefused,
-		Reason:        reason,
-		Target:        d.Target,
-		Content:       d.Content,
-		TriggerSource: d.TriggerSource,
-		Meta:          cloneMeta(d.Meta),
-	})
 }
 
 // Approve reruns one held obligation through the pipeline and sends it when allowed.

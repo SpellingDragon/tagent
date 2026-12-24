@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,7 +100,7 @@ func TestGovernanceCallHookRulesBudgetAndAudit(t *testing.T) {
 	addr := event.Address{AgentID: "worker", SessionID: "sess-1"}
 
 	_, verdict, err := hook(ctx, plugin.CallPayload{Address: addr, ToolName: "skill_load", CallID: "call-1"})
-	if err != nil || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "governance.risk_rule" || !verdict.IsBlocking() {
+	if err != nil || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "governance.risk_rule" || verdict.IsAllow() {
 		t.Fatalf("critical call verdict = (%+v, %v), want deny", verdict, err)
 	}
 	consumer := bundle.Consumers[0].(*Consumer)
@@ -114,7 +117,7 @@ func TestGovernanceCallHookRulesBudgetAndAudit(t *testing.T) {
 		t.Fatalf("consumer.Apply(act-2) = %v", err)
 	}
 	_, verdict, err = hook(ctx, plugin.CallPayload{Address: addr, ToolName: "send", CallID: "call-3"})
-	if err != nil || verdict.Kind != plugin.VerdictDeny || !verdict.IsBlocking() {
+	if err != nil || verdict.Kind != plugin.VerdictDeny || verdict.IsAllow() {
 		t.Fatalf("second high call verdict = (%+v, %v), want budget deny", verdict, err)
 	}
 	_, verdict, err = hook(ctx, plugin.CallPayload{Address: addr, ToolName: "hold_tool", CallID: "call-4-exhausted"})
@@ -389,4 +392,448 @@ func TestGovernanceIgnoresRiskMetaBackdoorAndUnwiredHoldFailsClosed(t *testing.T
 			t.Errorf("folded[%d] = %+v, want fact=%s subtype=%s level=%s tool=%s rule=%s reason=%s", i, rec, f.id, f.wantSub, f.level, f.tool, f.rule, f.reason)
 		}
 	}
+}
+
+// TestGovernanceAsyncSingleChargeAndPendingAdmitBounds verifies async deduplication, concurrent reservation caps, and leak reclamation.
+// - TypeActionCommand and admitted task facts sharing a call_id consume one budget unit in either arrival order
+// - concurrent PreCall requests never exceed MaxHighRisk via pending reservations
+// - hold verdicts, downstream denials, and expired reservations release pending slots without leaking
+func TestGovernanceAsyncSingleChargeAndPendingAdmitBounds(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "worker", SessionID: "sess-async"}
+
+	t.Run("async_action_and_task_admitted_share_single_budget_charge", func(t *testing.T) {
+		now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{
+				{Tool: "async_exec", Level: RiskHigh},
+			},
+			Budget: &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 2, MaxMediumRisk: 5},
+			Clock:  func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		consumer := policy.Consumer()
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-async-1",
+			Timestamp: now,
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "async_exec", "governance.level": string(RiskHigh)},
+			Body:      []byte(`{"key":"cmd-async-1","type":"action_command","call_id":"call-async-1","message":{"role":"tool","tool_id":"call-async-1"}}`),
+		}); err != nil {
+			t.Fatalf("Apply action command 1 = %v", err)
+		}
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-admit-1",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-1","spec":{"CallID":"call-async-1","Description":"async_exec"}}`),
+		}); err != nil {
+			t.Fatalf("Apply task fact 1 = %v", err)
+		}
+		if got, err := consumer.BudgetUsage(ctx, addr, RiskHigh); err != nil || got != 1 {
+			t.Fatalf("usage after command+task for call-async-1 = (%d, %v), want 1", got, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-admit-2",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-2","spec":{"CallID":"call-async-2","Description":"async_exec"}}`),
+		}); err != nil {
+			t.Fatalf("Apply task fact 2 = %v", err)
+		}
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-async-2",
+			Timestamp: now,
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "async_exec", "governance.level": string(RiskHigh), "call_id": "call-async-2"},
+		}); err != nil {
+			t.Fatalf("Apply action command 2 = %v", err)
+		}
+		if got, err := consumer.BudgetUsage(ctx, addr, RiskHigh); err != nil || got != 2 {
+			t.Fatalf("usage after task+command for call-async-2 = (%d, %v), want 2", got, err)
+		}
+
+		standaloneScope := event.Address{AgentID: "worker", SessionID: "sess-standalone"}
+		if err := consumer.Apply(ctx, standaloneScope, plugin.CommittedFact{
+			ID:        "task-only-1",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-only","spec":{"Description":"async_exec"}}`),
+		}); err != nil {
+			t.Fatalf("Apply standalone task fact = %v", err)
+		}
+		if err := consumer.Apply(ctx, standaloneScope, plugin.CommittedFact{
+			ID:        "task-only-1",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-only","spec":{"Description":"async_exec"}}`),
+		}); err != nil {
+			t.Fatalf("Apply duplicate standalone task fact = %v", err)
+		}
+		if got, err := consumer.BudgetUsage(ctx, standaloneScope, RiskHigh); err != nil || got != 1 {
+			t.Fatalf("standalone usage = (%d, %v), want 1", got, err)
+		}
+	})
+
+	t.Run("concurrent_precall_enforces_pending_budget_cap", func(t *testing.T) {
+		now := time.Date(2026, 5, 1, 11, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{
+				{Tool: "danger", Level: RiskHigh},
+			},
+			Budget: &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 2, MaxMediumRisk: 10},
+			Clock:  func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+
+		const workers = 16
+		var allowed atomic.Int32
+		var denied atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, verdict, callErr := policy.PreCall(ctx, plugin.CallPayload{
+					Address:  addr,
+					ToolName: "danger",
+					CallID:   fmt.Sprintf("conc-call-%d", idx),
+				})
+				if callErr != nil {
+					t.Errorf("PreCall %d error = %v", idx, callErr)
+					return
+				}
+				if verdict.Kind == plugin.VerdictAllow {
+					allowed.Add(1)
+				} else if verdict.Kind == plugin.VerdictDeny && verdict.Reason == budgetGateReason {
+					denied.Add(1)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if allowed.Load() != 2 || denied.Load() != workers-2 {
+			t.Fatalf("concurrent verdicts = (allow=%d deny=%d), want allow=2 deny=%d", allowed.Load(), denied.Load(), workers-2)
+		}
+	})
+
+	t.Run("hold_denial_and_aborted_reservations_never_leak", func(t *testing.T) {
+		var clockMu sync.Mutex
+		now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{
+				{Tool: "hold_op", Level: RiskHigh, Action: "hold", Reason: "needs approval"},
+				{Tool: "run_op", Level: RiskHigh},
+			},
+			Budget: &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 1, MaxMediumRisk: 10},
+			Clock:  clock,
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		consumer := policy.Consumer()
+
+		for i := 0; i < 3; i++ {
+			_, verdict, callErr := policy.PreCall(ctx, plugin.CallPayload{
+				Address:  addr,
+				ToolName: "hold_op",
+				CallID:   fmt.Sprintf("hold-%d", i),
+			})
+			if callErr != nil || verdict.Kind != plugin.VerdictHold {
+				t.Fatalf("hold_op #%d = (%+v, %v), want hold", i, verdict, callErr)
+			}
+		}
+
+		_, verdict, err := policy.PreCall(ctx, plugin.CallPayload{
+			Address:  addr,
+			ToolName: "run_op",
+			CallID:   "call-downstream-denied",
+		})
+		if err != nil || verdict.Kind != plugin.VerdictAllow {
+			t.Fatalf("run_op after holds = (%+v, %v), want allow", verdict, err)
+		}
+		_, blocked, err := policy.PreCall(ctx, plugin.CallPayload{
+			Address:  addr,
+			ToolName: "run_op",
+			CallID:   "call-while-reserved",
+		})
+		if err != nil || blocked.Kind != plugin.VerdictDeny || blocked.Reason != budgetGateReason {
+			t.Fatalf("run_op while reserved = (%+v, %v), want budget deny", blocked, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "gov-deny-downstream",
+			Timestamp: clock(),
+			Type:      event.TypeGovernance,
+			Meta: map[string]string{
+				MetaKeySubtype:       SubtypeDenial,
+				"governance.verdict": string(plugin.VerdictDeny),
+				"governance.level":   string(RiskHigh),
+				"governance.tool":    "run_op",
+				"governance.call_id": "call-downstream-denied",
+			},
+		}); err != nil {
+			t.Fatalf("Apply downstream denial = %v", err)
+		}
+
+		_, resumed, err := policy.PreCall(ctx, plugin.CallPayload{
+			Address:  addr,
+			ToolName: "run_op",
+			CallID:   "call-aborted-in-flight",
+		})
+		if err != nil || resumed.Kind != plugin.VerdictAllow {
+			t.Fatalf("run_op after downstream denial release = (%+v, %v), want allow", resumed, err)
+		}
+
+		clockMu.Lock()
+		now = now.Add(defaultPendingAdmitTTL + time.Second)
+		clockMu.Unlock()
+
+		_, reclaimed, err := policy.PreCall(ctx, plugin.CallPayload{
+			Address:  addr,
+			ToolName: "run_op",
+			CallID:   "call-after-ttl",
+		})
+		if err != nil || reclaimed.Kind != plugin.VerdictAllow {
+			t.Fatalf("run_op after reservation TTL = (%+v, %v), want allow", reclaimed, err)
+		}
+	})
+}
+
+func TestGovernancePendingAdmitTTLIdempotencyAndChargeBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("default_pending_ttl_reclaims_at_two_minutes", func(t *testing.T) {
+		now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{{Tool: "run_op", Level: RiskHigh}},
+			Budget:    &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 1, MaxMediumRisk: 10},
+			Clock:     func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		addr := event.Address{AgentID: "worker", SessionID: "sess-default-ttl"}
+
+		_, v1, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "call-1"})
+		if err != nil || v1.Kind != plugin.VerdictAllow {
+			t.Fatalf("initial PreCall = (%+v, %v), want allow", v1, err)
+		}
+
+		now = now.Add(2*time.Minute - time.Second)
+		_, v2, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "call-2"})
+		if err != nil || v2.Kind != plugin.VerdictDeny || v2.Reason != budgetGateReason {
+			t.Fatalf("PreCall before 2m TTL = (%+v, %v), want budget deny", v2, err)
+		}
+
+		now = now.Add(time.Second)
+		_, v3, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "call-3"})
+		if err != nil || v3.Kind != plugin.VerdictAllow {
+			t.Fatalf("PreCall at 2m TTL = (%+v, %v), want allow", v3, err)
+		}
+	})
+
+	t.Run("short_window_clamps_pending_ttl", func(t *testing.T) {
+		now := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{{Tool: "run_op", Level: RiskHigh}},
+			Budget:    &BudgetConfig{Window: 30 * time.Second, BucketCount: 3, MaxHighRisk: 1, MaxMediumRisk: 10},
+			Clock:     func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		addr := event.Address{AgentID: "worker", SessionID: "sess-short-ttl"}
+
+		_, v1, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "short-1"})
+		if err != nil || v1.Kind != plugin.VerdictAllow {
+			t.Fatalf("initial PreCall = (%+v, %v), want allow", v1, err)
+		}
+
+		now = now.Add(29 * time.Second)
+		_, v2, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "short-2"})
+		if err != nil || v2.Kind != plugin.VerdictDeny || v2.Reason != budgetGateReason {
+			t.Fatalf("PreCall before 30s window TTL = (%+v, %v), want budget deny", v2, err)
+		}
+
+		now = now.Add(time.Second)
+		_, v3, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "short-3"})
+		if err != nil || v3.Kind != plugin.VerdictAllow {
+			t.Fatalf("PreCall at 30s window TTL = (%+v, %v), want allow", v3, err)
+		}
+	})
+
+	t.Run("reserve_admit_reuses_same_call_id_and_isolates_empty_call_id", func(t *testing.T) {
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{{Tool: "run_op", Level: RiskHigh}},
+			Budget:    &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 1, MaxMediumRisk: 10},
+			Clock:     func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+
+		addrNamed := event.Address{AgentID: "worker", SessionID: "sess-idem-named"}
+		_, v1, err := policy.PreCall(ctx, plugin.CallPayload{Address: addrNamed, ToolName: "run_op", CallID: "call-same"})
+		if err != nil || v1.Kind != plugin.VerdictAllow {
+			t.Fatalf("first named PreCall = (%+v, %v), want allow", v1, err)
+		}
+		_, v2, err := policy.PreCall(ctx, plugin.CallPayload{Address: addrNamed, ToolName: "run_op", CallID: "call-same"})
+		if err != nil || v2.Kind != plugin.VerdictAllow {
+			t.Fatalf("re-entrant same CallID PreCall = (%+v, %v), want allow", v2, err)
+		}
+		_, v3, err := policy.PreCall(ctx, plugin.CallPayload{Address: addrNamed, ToolName: "run_op", CallID: "call-other"})
+		if err != nil || v3.Kind != plugin.VerdictDeny || v3.Reason != budgetGateReason {
+			t.Fatalf("distinct CallID while reserved = (%+v, %v), want budget deny", v3, err)
+		}
+
+		addrEmpty := event.Address{AgentID: "worker", SessionID: "sess-idem-empty"}
+		_, e1, err := policy.PreCall(ctx, plugin.CallPayload{Address: addrEmpty, ToolName: "run_op", CallID: ""})
+		if err != nil || e1.Kind != plugin.VerdictAllow {
+			t.Fatalf("first empty CallID PreCall = (%+v, %v), want allow", e1, err)
+		}
+		_, e2, err := policy.PreCall(ctx, plugin.CallPayload{Address: addrEmpty, ToolName: "run_op", CallID: ""})
+		if err != nil || e2.Kind != plugin.VerdictDeny || e2.Reason != budgetGateReason {
+			t.Fatalf("second empty CallID PreCall = (%+v, %v), want budget deny", e2, err)
+		}
+	})
+
+	t.Run("duplicate_charge_releases_matching_pending_slot", func(t *testing.T) {
+		now := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{{Tool: "run_op", Level: RiskHigh}},
+			Budget:    &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 2, MaxMediumRisk: 10},
+			Clock:     func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		consumer := policy.Consumer()
+		addr := event.Address{AgentID: "worker", SessionID: "sess-dup-release"}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-dup-1",
+			Timestamp: now,
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "run_op", "governance.level": string(RiskHigh), "call_id": "call-dup"},
+		}); err != nil {
+			t.Fatalf("Apply initial command = %v", err)
+		}
+
+		_, vRes, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "call-dup"})
+		if err != nil || vRes.Kind != plugin.VerdictAllow {
+			t.Fatalf("PreCall reserving second slot = (%+v, %v), want allow", vRes, err)
+		}
+		_, vFull, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "call-probe"})
+		if err != nil || vFull.Kind != plugin.VerdictDeny || vFull.Reason != budgetGateReason {
+			t.Fatalf("PreCall while full = (%+v, %v), want budget deny", vFull, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-dup-1",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","call_id":"call-dup","spec":{"CallID":"call-dup","Description":"run_op"}}`),
+		}); err != nil {
+			t.Fatalf("Apply duplicate task fact = %v", err)
+		}
+
+		_, vAfter, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "run_op", CallID: "call-after-release"})
+		if err != nil || vAfter.Kind != plugin.VerdictAllow {
+			t.Fatalf("PreCall after duplicate charge released pending slot = (%+v, %v), want allow", vAfter, err)
+		}
+		if got, err := consumer.BudgetUsage(ctx, addr, RiskHigh); err != nil || got != 1 {
+			t.Fatalf("BudgetUsage = (%d, %v), want 1", got, err)
+		}
+	})
+
+	t.Run("charge_prunes_expired_pending_and_ignores_out_of_window_replays", func(t *testing.T) {
+		t0 := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+		now := t0
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{{Tool: "run_op", Level: RiskHigh}},
+			Budget:    &BudgetConfig{Window: time.Minute, BucketCount: 6, MaxHighRisk: 2, MaxMediumRisk: 10},
+			Clock:     func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		consumer := policy.Consumer()
+
+		addrExpired := event.Address{AgentID: "worker", SessionID: "sess-prune-on-charge"}
+		_, v1, err := policy.PreCall(ctx, plugin.CallPayload{Address: addrExpired, ToolName: "run_op", CallID: "call-expired"})
+		if err != nil || v1.Kind != plugin.VerdictAllow {
+			t.Fatalf("PreCall call-expired = (%+v, %v), want allow", v1, err)
+		}
+		now = t0.Add(2 * time.Minute)
+		if err := consumer.Apply(ctx, addrExpired, plugin.CommittedFact{
+			ID:        "cmd-expired",
+			Timestamp: t0,
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "run_op", "governance.level": string(RiskHigh), "call_id": "call-expired"},
+		}); err != nil {
+			t.Fatalf("Apply cmd-expired = %v", err)
+		}
+		if got, err := consumer.BudgetUsage(ctx, addrExpired, RiskHigh); err != nil || got != 0 {
+			t.Fatalf("usage for stale fact after expired pending = (%d, %v), want 0", got, err)
+		}
+
+		addrHistoric := event.Address{AgentID: "worker", SessionID: "sess-historic-replay"}
+		if err := consumer.Apply(ctx, addrHistoric, plugin.CommittedFact{
+			ID:        "cmd-historic",
+			Timestamp: now.Add(-2 * time.Minute),
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "run_op", "governance.level": string(RiskHigh), "call_id": "call-historic"},
+		}); err != nil {
+			t.Fatalf("Apply cmd-historic = %v", err)
+		}
+		if got, err := consumer.BudgetUsage(ctx, addrHistoric, RiskHigh); err != nil || got != 0 {
+			t.Fatalf("usage for out-of-window replay without pending = (%d, %v), want 0", got, err)
+		}
+
+		addrLive := event.Address{AgentID: "worker", SessionID: "sess-live-pending-old-ts"}
+		_, vLive, err := policy.PreCall(ctx, plugin.CallPayload{Address: addrLive, ToolName: "run_op", CallID: "call-live"})
+		if err != nil || vLive.Kind != plugin.VerdictAllow {
+			t.Fatalf("PreCall call-live = (%+v, %v), want allow", vLive, err)
+		}
+		if err := consumer.Apply(ctx, addrLive, plugin.CommittedFact{
+			ID:        "cmd-live-old-ts",
+			Timestamp: now.Add(-2 * time.Minute),
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "run_op", "governance.level": string(RiskHigh), "call_id": "call-live"},
+		}); err != nil {
+			t.Fatalf("Apply cmd-live-old-ts = %v", err)
+		}
+		if got, err := consumer.BudgetUsage(ctx, addrLive, RiskHigh); err != nil || got != 1 {
+			t.Fatalf("usage for live pending with old fact timestamp = (%d, %v), want 1", got, err)
+		}
+	})
+
+	t.Run("task_fact_wire_decodes_call_id_contract", func(t *testing.T) {
+		raw := []byte(`{"transition":"admitted","call_id":"call-top","tool":"run_op","level":"high","spec":{"CallID":"call-spec-camel","call_id":"call-spec-snake","tool":"spec_op","description":"run_op"}}`)
+		var wire taskFactWire
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatalf("json.Unmarshal(taskFactWire) = %v", err)
+		}
+		if wire.Transition != taskTransitionAdmitted || wire.CallID != "call-top" || wire.Tool != "run_op" || wire.Level != "high" {
+			t.Fatalf("taskFactWire top-level fields = %+v, want call-top/run_op/high", wire)
+		}
+		if wire.Spec.CallID != "call-spec-camel" || wire.Spec.CallIDSnake != "call-spec-snake" || wire.Spec.Tool != "spec_op" || wire.Spec.Description != "run_op" {
+			t.Fatalf("taskFactWire spec fields = %+v, want call-spec-camel/call-spec-snake/spec_op/run_op", wire.Spec)
+		}
+	})
 }

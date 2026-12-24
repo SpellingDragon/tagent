@@ -3,12 +3,14 @@ package assembly_test
 import (
 	"bytes"
 	"encoding/json"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func gatesRepoRoot(t *testing.T) string {
@@ -58,7 +60,7 @@ func writeGateFixtureFile(t *testing.T, root, rel, body string) {
 	}
 }
 
-// TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers runs every static gate against the repository and checks zero-exception registries.
+// TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers runs every static gate and validates all gate registries.
 func TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers(t *testing.T) {
 	root := gatesRepoRoot(t)
 	checks := [][]string{
@@ -82,9 +84,9 @@ func TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers(t *tes
 		rel   string
 		field string
 	}{
+		{"golden/runtime/assembly_symbols.json", "symbols"},
 		{"golden/runtime/schema_allowlist.json", "exceptions"},
 		{"golden/runtime/plugin_mounts.json", "exceptions"},
-		{"golden/runtime/dead_producers.json", "exemptions"},
 	}
 	for _, reg := range registries {
 		data, err := os.ReadFile(filepath.Join(root, reg.rel))
@@ -101,6 +103,39 @@ func TestGatesPassOnCleanRepositoryWithZeroStaleEdgesAndZeroDeadProducers(t *tes
 		}
 		if len(items) != 0 {
 			t.Errorf("%s#%s has %d entries, want 0", reg.rel, reg.field, len(items))
+		}
+	}
+
+	deadData, err := os.ReadFile(filepath.Join(root, "golden/runtime/dead_producers.json"))
+	if err != nil {
+		t.Fatalf("read golden/runtime/dead_producers.json: %v", err)
+	}
+	var deadDoc map[string]json.RawMessage
+	if err := json.Unmarshal(deadData, &deadDoc); err != nil {
+		t.Fatalf("parse golden/runtime/dead_producers.json: %v", err)
+	}
+	var exemptions []struct {
+		Package  string `json:"package"`
+		Producer string `json:"producer"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal(deadDoc["exemptions"], &exemptions); err != nil {
+		t.Fatalf("parse golden/runtime/dead_producers.json#exemptions: %v", err)
+	}
+	for i, ex := range exemptions {
+		parts := strings.Split(ex.Producer, ".")
+		exported := len(parts) == 1 || len(parts) == 2
+		for _, part := range parts {
+			if !token.IsIdentifier(part) || !token.IsExported(part) {
+				exported = false
+				break
+			}
+		}
+		if !exported {
+			t.Errorf("golden/runtime/dead_producers.json#exemptions[%d] (%s/%s): producer is not an exported symbol", i, ex.Package, ex.Producer)
+		}
+		if n := utf8.RuneCountInString(strings.TrimSpace(ex.Reason)); n < 20 {
+			t.Errorf("golden/runtime/dead_producers.json#exemptions[%d] (%s/%s): trimmed reason length %d, want >= 20", i, ex.Package, ex.Producer, n)
 		}
 	}
 }
@@ -134,6 +169,8 @@ func foreignNameHelper() {}
 
 func UnimportedExported() {}
 
+func TestOnlyExported() {}
+
 func ExportedEntry() {
 	l := &liveReceiver{}
 	l.Run()
@@ -145,6 +182,7 @@ import "testing"
 
 func TestAlpha(t *testing.T) {
 	testOnlyHelper()
+	TestOnlyExported()
 	ExportedEntry()
 }
 `)
@@ -176,11 +214,13 @@ func helper() {}
 	writeGateFixtureFile(t, deadSandbox, "caller/caller.go", `package caller
 
 import (
+	"example.com/sandbox/alpha"
 	"example.com/sandbox/beta"
 	"example.com/sandbox/parent"
 )
 
 func main() {
+	alpha.ExportedEntry()
 	beta.UseBeta()
 	parent.KeepParent()
 }
@@ -199,6 +239,7 @@ func main() {
 		{"alpha", "testOnlyHelper"},
 		{"alpha", "foreignNameHelper"},
 		{"alpha", "UnimportedExported"},
+		{"alpha", "TestOnlyExported"},
 		{"alpha", "deadReceiver"},
 		{"parent", "helper"},
 	}
@@ -229,6 +270,9 @@ func main() {
 		for _, row := range deadPayload.Dead {
 			if row.Package == "alpha" && strings.Contains(row.Producer, "liveReceiver") {
 				t.Errorf("liveReceiver.Run was falsely reported dead: %+v", row)
+			}
+			if row.Package == "alpha" && row.Producer == "ExportedEntry" {
+				t.Errorf("ExportedEntry was falsely reported dead: %+v", row)
 			}
 			if row.Package == "parent/child" && strings.Contains(row.Producer, "helper") {
 				t.Errorf("parent/child helper was falsely reported dead: %+v", row)

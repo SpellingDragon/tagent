@@ -37,22 +37,17 @@ type deliveryFlowBinder interface {
 	SetFlow(flow *plugin.Flow)
 }
 
-// moduleDelivery names the delivery module; sibling constants name the other standard modules.
+// moduleDelivery and moduleApproval name the two host-shared singleton modules.
 const (
-	moduleDelivery   = "delivery"
-	moduleCompress   = "compress"
-	moduleApproval   = "approval"
-	moduleGovernance = "governance"
-	moduleMeditation = "meditation"
-	moduleTelemetry  = "telemetry"
-	moduleRL         = "rl"
+	moduleDelivery = "delivery"
+	moduleApproval = "approval"
 )
 
 // ErrModuleParams reports module parameters this host cannot decode.
 var ErrModuleParams = errors.New("tagent: invalid module parameters")
 
 // buildModuleRegistry registers the seven standard modules over one store and run context.
-func buildModuleRegistry(store durable.FactStore, sender delivery.Sender, r *Run) (*plugin.Registry, error) {
+func buildModuleRegistry(store durable.FactStore, sender delivery.Sender, r *Run, approvalCommitter func(context.Context, durable.FactRecord) (durable.CommittedFact, error)) (*plugin.Registry, error) {
 	registry := plugin.NewRegistry()
 	var deliveryModule plugin.Module
 	if sender != nil {
@@ -72,11 +67,11 @@ func buildModuleRegistry(store durable.FactStore, sender delivery.Sender, r *Run
 	modules := []plugin.Module{
 		deliveryModule,
 		compress.NewModule(),
-		approvalModule(store, approvals),
+		approvalModule(store, approvals, approvalCommitter),
 		governance.NewModule(),
-		meditationModule(r),
+		meditation.NewModule(),
 		telemetry.NewModule(),
-		sharedRLModule(),
+		rl.NewModule(),
 	}
 	for _, module := range modules {
 		if err := registry.Register(module); err != nil {
@@ -86,9 +81,54 @@ func buildModuleRegistry(store durable.FactStore, sender delivery.Sender, r *Run
 	return registry, nil
 }
 
+// routedDeliveryCommitter dispatches shared delivery settlement commits through each mounted agent's own committer.
+type routedDeliveryCommitter struct {
+	mu      sync.Mutex
+	byAgent map[event.AgentID]plugin.ScopedFactCommitter
+}
+
+var _ plugin.ScopedFactCommitter = (*routedDeliveryCommitter)(nil)
+
+func (c *routedDeliveryCommitter) bind(agentID event.AgentID, committer plugin.ScopedFactCommitter) {
+	if agentID == "" || committer == nil {
+		return
+	}
+	c.mu.Lock()
+	c.byAgent[agentID] = committer
+	c.mu.Unlock()
+}
+
+func (c *routedDeliveryCommitter) CommitFact(ctx context.Context, fact plugin.PendingFact) (plugin.CommittedFact, error) {
+	c.mu.Lock()
+	var target plugin.ScopedFactCommitter
+	switch {
+	case fact.Target.IsComplete():
+		target = c.byAgent[fact.Target.AgentID]
+	case fact.Target.IsZero():
+		for _, candidate := range c.byAgent {
+			if candidate != nil {
+				target = candidate
+				break
+			}
+		}
+	default:
+		c.mu.Unlock()
+		return plugin.CommittedFact{}, durable.ErrScopeIncomplete
+	}
+	c.mu.Unlock()
+	if target == nil {
+		if fact.Target.IsZero() {
+			return plugin.CommittedFact{}, ErrHostStorageMissing
+		}
+		return plugin.CommittedFact{}, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, fact.Target.AgentID)
+	}
+	return target.CommitFact(ctx, fact)
+}
+
 // sharedDeliveryModule builds one delivery consumer shared across all agents mounting delivery.
 func sharedDeliveryModule(store durable.FactStore, sender delivery.Sender) plugin.ModuleFunc {
 	base := delivery.NewModule(store, sender)
+	router := &routedDeliveryCommitter{byAgent: map[event.AgentID]plugin.ScopedFactCommitter{}}
 	var (
 		mu          sync.Mutex
 		built       bool
@@ -107,71 +147,25 @@ func sharedDeliveryModule(store durable.FactStore, sender delivery.Sender) plugi
 				if !sameParams(firstParams, params) {
 					return plugin.Bundle{}, fmt.Errorf("%w: conflicting delivery parameters", ErrModuleParams)
 				}
+				router.bind(env.AgentID, env.Committer)
 				return plugin.Bundle{
 					Name:        first.Name,
 					Consumers:   first.Consumers,
 					Diagnostics: first.Diagnostics,
 				}, nil
 			}
-			bundle, err := base.Build(ctx, env, params)
+			routedEnv := env
+			if env.Committer != nil {
+				router.bind(env.AgentID, env.Committer)
+				routedEnv.Committer = router
+			}
+			bundle, err := base.Build(ctx, routedEnv, params)
 			if err != nil {
 				return plugin.Bundle{}, err
 			}
 			first = bundle
 			firstParams = cloneParamMap(params)
 			built = true
-			return bundle, nil
-		},
-	}
-}
-
-// sharedRLModule anchors explicit output_dir to env.WorkDir and reuses one bundle per explicit directory.
-func sharedRLModule() plugin.ModuleFunc {
-	var (
-		mu          sync.Mutex
-		byDir       = map[string]plugin.Bundle{}
-		paramsByDir = map[string]rl.ModuleParams{}
-	)
-	return plugin.ModuleFunc{
-		ModuleName: moduleRL,
-		BuildFunc: func(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
-			if err := ctx.Err(); err != nil {
-				return plugin.Bundle{}, err
-			}
-			cloned := cloneParamMap(params)
-			rawDir, hasDir := cloned["output_dir"].(string)
-			if !hasDir || rawDir == "" {
-				return rl.Module.Build(ctx, env, cloned)
-			}
-			absDir := anchorPath(env.WorkDir, rawDir)
-			if absDir == "" {
-				return rl.Module.Build(ctx, env, cloned)
-			}
-			cloned["output_dir"] = absDir
-			decoded, err := rl.DecodeModuleParams(cloned)
-			if err != nil {
-				return plugin.Bundle{}, err
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if existing, ok := byDir[absDir]; ok {
-				if paramsByDir[absDir] != decoded {
-					return plugin.Bundle{}, fmt.Errorf("%w: conflicting rl parameters for output_dir %q", ErrModuleParams, absDir)
-				}
-				return plugin.Bundle{
-					Name:           existing.Name,
-					RequestHooks:   existing.RequestHooks,
-					FactObservers:  existing.FactObservers,
-					ModelObservers: existing.ModelObservers,
-					Diagnostics:    existing.Diagnostics,
-				}, nil
-			}
-			bundle, err := rl.Module.Build(ctx, env, cloned)
-			if err != nil {
-				return plugin.Bundle{}, err
-			}
-			byDir[absDir] = bundle
-			paramsByDir[absDir] = decoded
 			return bundle, nil
 		},
 	}
@@ -198,7 +192,7 @@ func cloneParamMap(in map[string]any) map[string]any {
 }
 
 // approvalModule adapts the shared approval manager onto the standard module contract.
-func approvalModule(store durable.FactStore, provided *approval.ApprovalManager) plugin.ModuleFunc {
+func approvalModule(store durable.FactStore, provided *approval.ApprovalManager, committer func(context.Context, durable.FactRecord) (durable.CommittedFact, error)) plugin.ModuleFunc {
 	return plugin.ModuleFunc{
 		ModuleName: moduleApproval,
 		BuildFunc: func(ctx context.Context, _ plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
@@ -211,7 +205,11 @@ func approvalModule(store durable.FactStore, provided *approval.ApprovalManager)
 			}
 			manager := provided
 			if manager == nil {
-				manager = approval.NewApprovalManager(ttl, approval.WithApprovalStore(store))
+				opts := []approval.ApprovalOption{approval.WithApprovalStore(store)}
+				if committer != nil {
+					opts = append(opts, approval.WithApprovalFactCommitter(committer))
+				}
+				manager = approval.NewApprovalManager(ttl, opts...)
 			}
 			if manager.Name() != moduleApproval {
 				return plugin.Bundle{}, fmt.Errorf("%w: approval manager carries another name", plugin.ErrInvalidBundle)
@@ -251,9 +249,12 @@ func approvalTTL(params map[string]any) (time.Duration, error) {
 	return ttl, nil
 }
 
-// sharedApprovalManager lazily creates one shared ApprovalManager when any merged agent mounts approval.
-func sharedApprovalManager(store durable.FactStore, provided *approval.ApprovalManager, mergedByAgent map[event.AgentID][]config.PluginMount, ids []event.AgentID) (*approval.ApprovalManager, error) {
+// sharedApprovalManager creates or binds the shared ApprovalManager when any merged agent mounts approval.
+func sharedApprovalManager(store durable.FactStore, provided *approval.ApprovalManager, mergedByAgent map[event.AgentID][]config.PluginMount, ids []event.AgentID, committer func(context.Context, durable.FactRecord) (durable.CommittedFact, error)) (*approval.ApprovalManager, error) {
 	if provided != nil {
+		if committer != nil {
+			provided.BindFactCommitter(committer)
+		}
 		return provided, nil
 	}
 	enabled := false
@@ -279,7 +280,17 @@ func sharedApprovalManager(store durable.FactStore, provided *approval.ApprovalM
 	if !enabled {
 		return nil, nil
 	}
-	return approval.NewApprovalManager(chosenTTL, approval.WithApprovalStore(store)), nil
+	opts := []approval.ApprovalOption{approval.WithApprovalStore(store)}
+	if committer != nil {
+		opts = append(opts, approval.WithApprovalFactCommitter(committer))
+	}
+	return approval.NewApprovalManager(chosenTTL, opts...), nil
+}
+
+// isDeliveryConsumer reports whether consumer implements the host delivery account surface.
+func isDeliveryConsumer(consumer plugin.StatefulConsumer) bool {
+	_, ok := consumer.(deliveryAccount)
+	return ok
 }
 
 // mountSpecs maps config plugin mounts onto registry mount specs.
@@ -289,36 +300,6 @@ func mountSpecs(mounts []config.PluginMount) []plugin.MountSpec {
 		out = append(out, plugin.MountSpec{Name: mount.Name, Disabled: mount.Disabled, With: mount.With})
 	}
 	return out
-}
-
-// meditationModule wraps meditation so its background goroutine stops cleanly before final checkpoints run.
-func meditationModule(r *Run) plugin.ModuleFunc {
-	base := meditation.NewModule()
-	return plugin.ModuleFunc{
-		ModuleName: moduleMeditation,
-		BuildFunc: func(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
-			bundle, err := base.Build(ctx, env, params)
-			if err != nil {
-				return plugin.Bundle{}, err
-			}
-			if bundle.Close != nil && r != nil {
-				rawClose := bundle.Close
-				var (
-					once     sync.Once
-					closeErr error
-				)
-				idempotentClose := func(closeCtx context.Context) error {
-					once.Do(func() {
-						closeErr = rawClose(closeCtx)
-					})
-					return closeErr
-				}
-				bundle.Close = idempotentClose
-				r.recordBGCloser(idempotentClose)
-			}
-			return bundle, nil
-		},
-	}
 }
 
 // scopedConsumer keys one per-agent consumer under a scoped name and isolates session facts by AgentID.
@@ -362,7 +343,7 @@ var errApprovalDisabled = errors.New("tagent: approval is disabled for this agen
 
 // scopedApprovalBook restricts an approval manager to the agents enabled for approval.
 type scopedApprovalBook struct {
-	inner   agent.ApprovalBook
+	inner   *approval.ApprovalManager
 	allowed map[event.AgentID]bool
 }
 
@@ -397,30 +378,17 @@ func (b *scopedApprovalBook) LookupByID(id string) *approval.ApprovalRequest {
 	if b == nil || b.inner == nil {
 		return nil
 	}
-	byID, ok := b.inner.(interface {
-		LookupByID(id string) *approval.ApprovalRequest
-	})
-	if !ok {
-		return nil
+	if req := b.inner.LookupByID(id); req != nil && b.permits(req.Address) {
+		return req
 	}
-	req := byID.LookupByID(id)
-	if req != nil && !b.permits(req.Address) {
-		return nil
-	}
-	return req
+	return nil
 }
 
 func (b *scopedApprovalBook) ConsumeApproved(ctx context.Context, addr event.Address, id string) (*approval.ApprovalRequest, error) {
 	if !b.permits(addr) {
 		return nil, fmt.Errorf("%w: agent %q", errApprovalDisabled, addr.AgentID)
 	}
-	consumer, ok := b.inner.(interface {
-		ConsumeApproved(ctx context.Context, addr event.Address, id string) (*approval.ApprovalRequest, error)
-	})
-	if !ok {
-		return nil, fmt.Errorf("%w: agent %q", errApprovalDisabled, addr.AgentID)
-	}
-	return consumer.ConsumeApproved(ctx, addr, id)
+	return b.inner.ConsumeApproved(ctx, addr, id)
 }
 
 // bindDeliveryFlow locates the shared delivery consumer and binds a dispatcher preserving per-agent delivery hooks.

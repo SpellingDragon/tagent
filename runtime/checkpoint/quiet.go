@@ -25,9 +25,6 @@ import (
 // checkpointFormatVersion is the envelope layout version this build writes and reads.
 const checkpointFormatVersion = 1
 
-// StatefulConsumer is the plugin stateful consumer contract the coordinator drives.
-type StatefulConsumer = plugin.StatefulConsumer
-
 // WaterMark names the confirmed position of one consumer inside one scope: the
 // sequence and identity of the newest business fact whose state the consumer
 // holds.
@@ -61,6 +58,10 @@ var (
 	ErrDuplicateConsumer = errors.New("checkpoint: duplicate consumer name")
 	// ErrNoStore reports a Consumer created without a fact store.
 	ErrNoStore = errors.New("checkpoint: no fact store is attached")
+	// ErrObserverPanic reports a fact observer that panicked while draining an observation.
+	ErrObserverPanic = errors.New("checkpoint: fact observer panicked")
+	// ErrScopeTainted reports a scope whose in-memory consumer state failed rollback and cannot be snapshotted until RestoreScope succeeds.
+	ErrScopeTainted = errors.New("checkpoint: scope memory state is tainted")
 )
 
 type markKey struct {
@@ -68,17 +69,33 @@ type markKey struct {
 	scope    durable.Scope
 }
 
-type activeDrainKey struct {
-	scope durable.Scope
+type drainFrameKey struct{}
+
+type drainFrame struct {
+	scope             durable.Scope
+	root              *pendingObservation
+	triggeredByParent bool
+	prev              *drainFrame
+}
+
+type appliedConsumerRecord struct {
+	consumer  plugin.StatefulConsumer
+	name      string
+	priorMark WaterMark
+	hadPrior  bool
 }
 
 type pendingObservation struct {
-	seq       int64
-	ctx       context.Context
-	reentrant bool
-	obs       plugin.FactObservation
-	done      chan struct{}
-	err       error
+	seq             int64
+	ctx             context.Context
+	owner           *pendingObservation
+	obs             plugin.FactObservation
+	done            chan struct{}
+	doneClosed      bool
+	selfDone        bool
+	pendingChildren int
+	errs            []error
+	err             error
 }
 
 // checkpointEnvelope is the JSON payload stored for one derived checkpoint in
@@ -98,16 +115,16 @@ type checkpointEnvelope struct {
 type Consumer struct {
 	store durable.FactStore
 
-	mu          sync.Mutex
-	consumers   []plugin.StatefulConsumer
-	byName      map[string]plugin.StatefulConsumer
-	marks       map[markKey]WaterMark
-	fence       *scopeFence
-	everyN      int
-	dirtyScopes map[durable.Scope]struct{}
-	pendingN    map[durable.Scope]int
-	lastSaveErr map[durable.Scope]error
-	observers   []plugin.FactObserver
+	mu            sync.Mutex
+	consumers     []plugin.StatefulConsumer
+	byName        map[string]plugin.StatefulConsumer
+	marks         map[markKey]WaterMark
+	fence         *scopeFence
+	everyN        int
+	dirtyScopes   map[durable.Scope]struct{}
+	pendingN      map[durable.Scope]int
+	taintedScopes map[durable.Scope]error
+	observers     []plugin.FactObserver
 
 	obsMu     sync.Mutex
 	obsQueues map[durable.Scope][]*pendingObservation
@@ -138,7 +155,11 @@ func WithFactObservers(observers ...plugin.FactObserver) ConsumerOption {
 		if c == nil {
 			return
 		}
-		c.appendObserversLocked(observers)
+		for _, observer := range observers {
+			if observer != nil {
+				c.observers = append(c.observers, observer)
+			}
+		}
 	}
 }
 
@@ -149,15 +170,15 @@ func NewConsumer(store durable.FactStore, consumers []plugin.StatefulConsumer, o
 		return nil, ErrNoStore
 	}
 	c := &Consumer{
-		store:       store,
-		byName:      map[string]plugin.StatefulConsumer{},
-		marks:       map[markKey]WaterMark{},
-		fence:       newScopeFence(),
-		dirtyScopes: map[durable.Scope]struct{}{},
-		pendingN:    map[durable.Scope]int{},
-		lastSaveErr: map[durable.Scope]error{},
-		obsQueues:   map[durable.Scope][]*pendingObservation{},
-		obsDrain:    map[durable.Scope]bool{},
+		store:         store,
+		byName:        map[string]plugin.StatefulConsumer{},
+		marks:         map[markKey]WaterMark{},
+		fence:         newScopeFence(),
+		dirtyScopes:   map[durable.Scope]struct{}{},
+		pendingN:      map[durable.Scope]int{},
+		taintedScopes: map[durable.Scope]error{},
+		obsQueues:     map[durable.Scope][]*pendingObservation{},
+		obsDrain:      map[durable.Scope]bool{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -170,25 +191,6 @@ func NewConsumer(store durable.FactStore, consumers []plugin.StatefulConsumer, o
 		}
 	}
 	return c, nil
-}
-
-// AddFactObservers appends post-commit fact observers after construction.
-func (c *Consumer) AddFactObservers(observers ...plugin.FactObserver) {
-	if c == nil || len(observers) == 0 {
-		return
-	}
-	c.mu.Lock()
-	c.appendObserversLocked(observers)
-	c.mu.Unlock()
-}
-
-// appendObserversLocked appends non-nil observers while c.mu is held or during construction.
-func (c *Consumer) appendObserversLocked(observers []plugin.FactObserver) {
-	for _, observer := range observers {
-		if observer != nil {
-			c.observers = append(c.observers, observer)
-		}
-	}
 }
 
 // lockScope acquires the scope fence and answers its unlock function.
@@ -283,16 +285,6 @@ func (c *Consumer) DirtyScopes() []durable.Scope {
 	return scopes
 }
 
-// LastCheckpointError answers the most recent checkpoint failure recorded for scope.
-func (c *Consumer) LastCheckpointError(scope durable.Scope) error {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lastSaveErr[scope]
-}
-
 // noteDirtyLocked marks scope as awaiting a checkpoint save.
 func (c *Consumer) noteDirtyLocked(scope durable.Scope) {
 	if c.dirtyScopes == nil {
@@ -301,54 +293,143 @@ func (c *Consumer) noteDirtyLocked(scope durable.Scope) {
 	c.dirtyScopes[scope] = struct{}{}
 }
 
-// noteSaveErrLocked records the latest checkpoint failure for scope and keeps scope dirty.
-func (c *Consumer) noteSaveErrLocked(scope durable.Scope, err error) {
-	if err == nil {
-		return
-	}
-	c.noteDirtyLocked(scope)
-	if c.lastSaveErr == nil {
-		c.lastSaveErr = map[durable.Scope]error{}
-	}
-	c.lastSaveErr[scope] = err
-}
-
-// clearSaveStateLocked clears dirty, pending count, and error state for scope after a successful save.
+// clearSaveStateLocked clears dirty and pending count state for scope after a successful save.
 func (c *Consumer) clearSaveStateLocked(scope durable.Scope) {
 	delete(c.dirtyScopes, scope)
-	delete(c.lastSaveErr, scope)
 	if c.pendingN != nil {
 		delete(c.pendingN, scope)
 	}
 }
 
-// applyFactLocked delivers one business fact to registered consumers under the scope fence.
+// applyFactLocked delivers one business fact to registered consumers under the
+// scope fence, committing watermarks only when every consumer succeeds and
+// rolling back already-applied consumers (or tainting scope) on partial failure.
 func (c *Consumer) applyFactLocked(ctx context.Context, scope durable.Scope, addr event.Address, record plugin.CommittedFact) (bool, error) {
 	c.mu.Lock()
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
+	priorMarks := make([]WaterMark, len(consumers))
+	hadPriors := make([]bool, len(consumers))
+	for i, consumer := range consumers {
+		priorMarks[i], hadPriors[i] = c.marks[markKey{consumer: consumer.Name(), scope: scope}]
+	}
 	c.mu.Unlock()
-	advanced := false
-	for _, consumer := range consumers {
+
+	applied := make([]appliedConsumerRecord, 0, len(consumers))
+	for i, consumer := range consumers {
 		name := consumer.Name()
-		c.mu.Lock()
-		prior, seen := c.marks[markKey{consumer: name, scope: scope}]
-		c.mu.Unlock()
-		if seen && record.Seq > 0 && record.Seq <= prior.Seq {
+		if hadPriors[i] && record.Seq > 0 && record.Seq <= priorMarks[i].Seq {
 			continue
 		}
 		if err := consumer.Apply(ctx, addr, record); err != nil {
-			return advanced, fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.ID, name, scope, err)
+			applyErr := fmt.Errorf("checkpoint: apply fact %q to consumer %q in %s: %w", record.ID, name, scope, err)
+			if len(applied) > 0 {
+				rollbackCtx := context.WithoutCancel(ctx)
+				if rollbackErr := c.rollbackAppliedConsumersLocked(rollbackCtx, scope, addr, applied); rollbackErr != nil {
+					c.mu.Lock()
+					if c.taintedScopes == nil {
+						c.taintedScopes = map[durable.Scope]error{}
+					}
+					c.taintedScopes[scope] = rollbackErr
+					c.mu.Unlock()
+					return false, errors.Join(applyErr, rollbackErr)
+				}
+			}
+			return false, applyErr
 		}
-		c.mu.Lock()
-		if c.marks == nil {
-			c.marks = map[markKey]WaterMark{}
-		}
-		c.marks[markKey{consumer: name, scope: scope}] = WaterMark{Seq: record.Seq, EventID: record.ID}
-		c.noteDirtyLocked(scope)
-		c.mu.Unlock()
-		advanced = true
+		applied = append(applied, appliedConsumerRecord{
+			consumer:  consumer,
+			name:      name,
+			priorMark: priorMarks[i],
+			hadPrior:  hadPriors[i],
+		})
 	}
-	return advanced, nil
+	if len(applied) == 0 {
+		return false, nil
+	}
+	c.mu.Lock()
+	if c.marks == nil {
+		c.marks = map[markKey]WaterMark{}
+	}
+	for _, entry := range applied {
+		c.marks[markKey{consumer: entry.name, scope: scope}] = WaterMark{Seq: record.Seq, EventID: record.ID}
+	}
+	c.noteDirtyLocked(scope)
+	c.mu.Unlock()
+	return true, nil
+}
+
+// rollbackAppliedConsumersLocked restores consumers mutated earlier in a failed
+// applyFactLocked pass back to their pre-call confirmed watermarks under the scope fence.
+func (c *Consumer) rollbackAppliedConsumersLocked(ctx context.Context, scope durable.Scope, addr event.Address, applied []appliedConsumerRecord) error {
+	if c.store == nil {
+		return ErrNoStore
+	}
+	records, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope})
+	if err != nil {
+		return fmt.Errorf("checkpoint: scan scope %s for rollback: %w", scope, err)
+	}
+	sortRecordsBySeq(records)
+	var maxFactSeq int64
+	for _, rec := range records {
+		if rec.Header.Seq > maxFactSeq {
+			maxFactSeq = rec.Header.Seq
+		}
+	}
+	env, hasEnv, err := c.loadValidCheckpoint(ctx, scope, records, maxFactSeq)
+	if err != nil {
+		return err
+	}
+	for _, entry := range applied {
+		targetSeq := int64(0)
+		if entry.hadPrior {
+			targetSeq = entry.priorMark.Seq
+		}
+		if targetSeq > 0 && !hasFactAt(records, entry.priorMark.Seq, entry.priorMark.EventID) {
+			return fmt.Errorf("checkpoint: rollback consumer %q in %s: missing confirmed fact seq %d id %q",
+				entry.name, scope, entry.priorMark.Seq, entry.priorMark.EventID)
+		}
+		if err := restoreConsumerUpTo(ctx, scope, addr, entry.consumer, records, env, hasEnv, targetSeq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// restoreConsumerUpTo resets one consumer from a valid checkpoint slice (when
+// its cut does not exceed targetSeq) or "{}" and replays facts through targetSeq.
+func restoreConsumerUpTo(ctx context.Context, scope durable.Scope, addr event.Address, consumer plugin.StatefulConsumer, records []durable.FactRecord, env checkpointEnvelope, hasEnv bool, targetSeq int64) error {
+	name := consumer.Name()
+	startSeq := int64(0)
+	usedSnapshot := false
+	if hasEnv && env.CutSeq <= targetSeq {
+		if slice, ok := env.Slices[name]; ok {
+			sliceCopy := append([]byte(nil), slice...)
+			if err := consumer.Restore(ctx, addr, sliceCopy); err == nil {
+				usedSnapshot = true
+				startSeq = env.CutSeq
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+	}
+	if !usedSnapshot {
+		if err := consumer.Restore(ctx, addr, []byte("{}")); err != nil {
+			return fmt.Errorf("checkpoint: rollback reset consumer %q in %s: %w", name, scope, err)
+		}
+		startSeq = 0
+	}
+	for _, record := range records {
+		if record.Header.Seq <= startSeq {
+			continue
+		}
+		if record.Header.Seq > targetSeq {
+			break
+		}
+		if err := consumer.Apply(ctx, addr, CommittedFactOf(record)); err != nil {
+			return fmt.Errorf("checkpoint: rollback replay fact %q to consumer %q in %s: %w", record.Header.ID, name, scope, err)
+		}
+	}
+	return nil
 }
 
 // CommitFact appends one fact to scope, folds it into registered consumers,
@@ -437,10 +518,10 @@ func (c *Consumer) CommitFact(ctx context.Context, scope durable.Scope, record d
 					decisionID = event.DecisionID(id)
 				}
 			}
+			_, owner, _ := reentrantDrainInfo(ctx, scope)
 			obsItem = &pendingObservation{
-				seq:       item.Header.Seq,
-				ctx:       ctx,
-				reentrant: isActiveDrain(ctx, scope),
+				seq: item.Header.Seq,
+				ctx: ctx,
 				obs: plugin.FactObservation{
 					Scope:         addr,
 					Record:        obsFact,
@@ -452,7 +533,7 @@ func (c *Consumer) CommitFact(ctx context.Context, scope durable.Scope, record d
 				},
 				done: make(chan struct{}),
 			}
-			c.enqueueObservation(scope, obsItem)
+			c.enqueueObservation(scope, obsItem, owner)
 		}
 	}
 	unlock()
@@ -485,20 +566,48 @@ func mergeCommitMeta(base map[string]string, extras []CommitMeta) map[string]str
 	return out
 }
 
-// isActiveDrain reports whether ctx belongs to the goroutine already draining scope.
-func isActiveDrain(ctx context.Context, scope durable.Scope) bool {
+// drainFrameOf extracts the calling goroutine's active observation drain stack from ctx.
+func drainFrameOf(ctx context.Context) *drainFrame {
 	if ctx == nil {
-		return false
+		return nil
 	}
-	active, _ := ctx.Value(activeDrainKey{scope: scope}).(bool)
-	return active
+	frame, _ := ctx.Value(drainFrameKey{}).(*drainFrame)
+	return frame
 }
 
-// enqueueObservation inserts item into scope's pending queue in monotonic Seq order.
-func (c *Consumer) enqueueObservation(scope durable.Scope, item *pendingObservation) {
+// reentrantDrainInfo classifies whether ctx is executing inside an active
+// observer drain on scope or on any other scope of the calling goroutine.
+func reentrantDrainInfo(ctx context.Context, scope durable.Scope) (sameScope bool, owner *pendingObservation, anyActive bool) {
+	frame := drainFrameOf(ctx)
+	if frame == nil {
+		return false, nil, false
+	}
+	anyActive = true
+	ownChain := true
+	for f := frame; f != nil; f = f.prev {
+		if f.scope == scope {
+			if ownChain {
+				return true, f.root, true
+			}
+			return true, nil, true
+		}
+		if !f.triggeredByParent {
+			ownChain = false
+		}
+	}
+	return false, nil, true
+}
+
+// enqueueObservation inserts item into scope's pending queue in monotonic Seq
+// order and links it to owner when the commit re-entered scope.
+func (c *Consumer) enqueueObservation(scope durable.Scope, item *pendingObservation, owner *pendingObservation) {
 	c.obsMu.Lock()
 	if c.obsQueues == nil {
 		c.obsQueues = map[durable.Scope][]*pendingObservation{}
+	}
+	if owner != nil {
+		item.owner = owner
+		owner.pendingChildren++
 	}
 	queue := c.obsQueues[scope]
 	insertAt := len(queue)
@@ -516,13 +625,59 @@ func (c *Consumer) enqueueObservation(scope durable.Scope, item *pendingObservat
 	c.obsMu.Unlock()
 }
 
+// invokeFactObserver runs one observer and converts panics into wrapped ErrObserverPanic errors.
+func invokeFactObserver(ctx context.Context, observer plugin.FactObserver, scope durable.Scope, seq int64, index int, obs plugin.FactObservation) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("%w: fact observer %d on %s seq %d: %v", ErrObserverPanic, index, scope, seq, recovered)
+		}
+	}()
+	if callErr := observer(ctx, obs); callErr != nil {
+		return fmt.Errorf("checkpoint: fact observer %d on %s seq %d: %w", index, scope, seq, callErr)
+	}
+	return nil
+}
+
+// closePendingLocked finalizes item.err and closes item.done once while c.obsMu is held.
+func closePendingLocked(item *pendingObservation) {
+	if item == nil || item.doneClosed {
+		return
+	}
+	item.err = errors.Join(item.errs...)
+	item.doneClosed = true
+	close(item.done)
+}
+
+// completeObservationLocked attributes errs to head and closes its root barrier
+// once the root and every re-entrant child observation have drained.
+func completeObservationLocked(head *pendingObservation, errs []error) {
+	if head.owner == nil {
+		head.errs = append(head.errs, errs...)
+		head.selfDone = true
+		if head.pendingChildren == 0 {
+			closePendingLocked(head)
+		}
+		return
+	}
+	root := head.owner
+	root.errs = append(root.errs, errs...)
+	if root.pendingChildren > 0 {
+		root.pendingChildren--
+	}
+	head.errs = append(head.errs, errs...)
+	head.selfDone = true
+	closePendingLocked(head)
+	if root.selfDone && root.pendingChildren == 0 {
+		closePendingLocked(root)
+	}
+}
+
 // drainObservations runs queued observations for scope synchronously on the
-// calling goroutine, returning immediately on re-entrant calls carrying
-// activeDrainKey for scope and waiting for self.done when another goroutine
-// already owns draining. Errors from re-entrant items drained by the active
-// loop are joined with self.err on return.
+// calling goroutine, returning immediately on same-scope re-entry or when a
+// goroutine already draining another scope encounters an occupied target queue.
 func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, self *pendingObservation) error {
-	if isActiveDrain(ctx, scope) {
+	sameScope, _, anyActive := reentrantDrainInfo(ctx, scope)
+	if sameScope {
 		return nil
 	}
 	c.obsMu.Lock()
@@ -531,6 +686,9 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 	}
 	if c.obsDrain[scope] {
 		c.obsMu.Unlock()
+		if anyActive {
+			return nil
+		}
 		select {
 		case <-self.done:
 			return self.err
@@ -541,21 +699,43 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 	c.obsDrain[scope] = true
 	c.obsMu.Unlock()
 
+	drainerBaseFrame := drainFrameOf(ctx)
 	finished := false
 	var current *pendingObservation
 	defer func() {
 		if finished {
 			return
 		}
-		if current != nil {
-			close(current.done)
-		}
+		abortErr := fmt.Errorf("%w: observation drain aborted on %s", ErrObserverPanic, scope)
 		c.obsMu.Lock()
+		remaining := c.obsQueues[scope]
+		delete(c.obsQueues, scope)
 		delete(c.obsDrain, scope)
+		if current != nil {
+			root := current
+			if current.owner != nil {
+				root = current.owner
+			}
+			root.errs = append(root.errs, abortErr)
+			root.selfDone = true
+			root.pendingChildren = 0
+			closePendingLocked(current)
+			closePendingLocked(root)
+		}
+		for _, item := range remaining {
+			root := item
+			if item.owner != nil {
+				root = item.owner
+			}
+			root.errs = append(root.errs, abortErr)
+			root.selfDone = true
+			root.pendingChildren = 0
+			closePendingLocked(item)
+			closePendingLocked(root)
+		}
 		c.obsMu.Unlock()
 	}()
 
-	var reentrantErrs []error
 	for {
 		c.obsMu.Lock()
 		queue := c.obsQueues[scope]
@@ -563,11 +743,9 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 			delete(c.obsQueues, scope)
 			delete(c.obsDrain, scope)
 			finished = true
+			resultErr := self.err
 			c.obsMu.Unlock()
-			if len(reentrantErrs) == 0 {
-				return self.err
-			}
-			return errors.Join(append([]error{self.err}, reentrantErrs...)...)
+			return resultErr
 		}
 		head := queue[0]
 		c.obsQueues[scope] = queue[1:]
@@ -578,21 +756,29 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 		observers := append([]plugin.FactObserver(nil), c.observers...)
 		c.mu.Unlock()
 
-		obsCtx := context.WithValue(head.ctx, activeDrainKey{scope: scope}, true)
+		root := head
+		if head.owner != nil {
+			root = head.owner
+		}
+		triggeredByParent := head == self || (self != nil && head.owner == self)
+		obsCtx := context.WithValue(head.ctx, drainFrameKey{}, &drainFrame{
+			scope:             scope,
+			root:              root,
+			triggeredByParent: triggeredByParent,
+			prev:              drainerBaseFrame,
+		})
 		var errs []error
 		for i, observer := range observers {
 			if observer == nil {
 				continue
 			}
-			if err := observer(obsCtx, head.obs); err != nil {
-				errs = append(errs, fmt.Errorf("checkpoint: fact observer %d on %s seq %d: %w", i, scope, head.seq, err))
+			if err := invokeFactObserver(obsCtx, observer, scope, head.seq, i, head.obs); err != nil {
+				errs = append(errs, err)
 			}
 		}
-		head.err = errors.Join(errs...)
-		if head.reentrant && head.err != nil {
-			reentrantErrs = append(reentrantErrs, head.err)
-		}
-		close(head.done)
+		c.obsMu.Lock()
+		completeObservationLocked(head, errs)
+		c.obsMu.Unlock()
 		current = nil
 	}
 }
@@ -642,26 +828,14 @@ func (c *Consumer) CheckpointScope(ctx context.Context, scope durable.Scope) (du
 	return c.checkpointScopeLocked(ctx, scope, addr)
 }
 
-// CheckpointDirty saves checkpoints for every currently dirty scope in stable order.
-func (c *Consumer) CheckpointDirty(ctx context.Context) error {
-	if c == nil || c.store == nil {
-		return ErrNoStore
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var errs []error
-	for _, scope := range c.DirtyScopes() {
-		if _, err := c.CheckpointScope(ctx, scope); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // checkpointScopeLocked snapshots consumers and calls SaveCheckpoint while scopeFence is held.
 func (c *Consumer) checkpointScopeLocked(ctx context.Context, scope durable.Scope, addr event.Address) (durable.CheckpointSnapshot, error) {
 	c.mu.Lock()
+	if taintErr := c.taintedScopes[scope]; taintErr != nil {
+		c.noteDirtyLocked(scope)
+		c.mu.Unlock()
+		return durable.CheckpointSnapshot{}, fmt.Errorf("%w: scope %s: %w", ErrScopeTainted, scope, taintErr)
+	}
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
 	cutSeq, cutID := c.confirmedCutLocked(scope, consumers)
 	c.mu.Unlock()
@@ -673,7 +847,7 @@ func (c *Consumer) checkpointScopeLocked(ctx context.Context, scope durable.Scop
 		if err != nil {
 			wrapped := fmt.Errorf("checkpoint: snapshot consumer %q in %s: %w", name, scope, err)
 			c.mu.Lock()
-			c.noteSaveErrLocked(scope, wrapped)
+			c.noteDirtyLocked(scope)
 			c.mu.Unlock()
 			return durable.CheckpointSnapshot{}, wrapped
 		}
@@ -681,14 +855,14 @@ func (c *Consumer) checkpointScopeLocked(ctx context.Context, scope durable.Scop
 		if len(payload) == 0 || len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			wrapped := fmt.Errorf("%w: consumer %q in %s", ErrEmptySlicePayload, name, scope)
 			c.mu.Lock()
-			c.noteSaveErrLocked(scope, wrapped)
+			c.noteDirtyLocked(scope)
 			c.mu.Unlock()
 			return durable.CheckpointSnapshot{}, wrapped
 		}
 		if !json.Valid(trimmed) {
 			wrapped := fmt.Errorf("%w: consumer %q in %s carries unreadable JSON", ErrCorruptSlice, name, scope)
 			c.mu.Lock()
-			c.noteSaveErrLocked(scope, wrapped)
+			c.noteDirtyLocked(scope)
 			c.mu.Unlock()
 			return durable.CheckpointSnapshot{}, wrapped
 		}
@@ -703,14 +877,14 @@ func (c *Consumer) checkpointScopeLocked(ctx context.Context, scope durable.Scop
 	})
 	if err != nil {
 		c.mu.Lock()
-		c.noteSaveErrLocked(scope, err)
+		c.noteDirtyLocked(scope)
 		c.mu.Unlock()
 		return durable.CheckpointSnapshot{}, err
 	}
 	if err := c.store.SaveCheckpoint(ctx, scope, cutSeq, body); err != nil {
 		wrapped := fmt.Errorf("checkpoint: save checkpoint for %s at seq %d: %w", scope, cutSeq, err)
 		c.mu.Lock()
-		c.noteSaveErrLocked(scope, wrapped)
+		c.noteDirtyLocked(scope)
 		c.mu.Unlock()
 		return durable.CheckpointSnapshot{}, wrapped
 	}
@@ -903,6 +1077,27 @@ func (c *Consumer) confirmedCutLocked(scope durable.Scope, consumers []plugin.St
 	return minSeq, minID
 }
 
+// loadValidCheckpoint loads and validates the saved checkpoint envelope for
+// scope against records up to maxFactSeq. Unreadable or out-of-range snapshots
+// answer ok=false so callers fall back to replay from Seq 1.
+func (c *Consumer) loadValidCheckpoint(ctx context.Context, scope durable.Scope, records []durable.FactRecord, maxFactSeq int64) (checkpointEnvelope, bool, error) {
+	snap, found, loadErr := c.store.LoadCheckpoint(ctx, scope)
+	if err := ctx.Err(); err != nil {
+		return checkpointEnvelope{}, false, err
+	}
+	if loadErr != nil || !found || snap.CutSeq < 0 || snap.CutSeq > maxFactSeq {
+		return checkpointEnvelope{}, false, nil
+	}
+	env, decErr := decodeCheckpoint(snap.Payload)
+	if decErr != nil || env.CutSeq != snap.CutSeq {
+		return checkpointEnvelope{}, false, nil
+	}
+	if env.CutSeq > 0 && !hasFactAt(records, env.CutSeq, env.CutEventID) {
+		return checkpointEnvelope{}, false, nil
+	}
+	return env, true, nil
+}
+
 // RestoreScope scans the authoritative fact chain of scope and restores every
 // registered consumer from the saved checkpoint snapshot when valid; any
 // missing, unreadable, out-of-range, incomplete, or rejected snapshot is
@@ -924,7 +1119,12 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 
 	unlock := c.lockScope(scope)
 	defer unlock()
+	return c.restoreScopeLocked(ctx, scope, addr)
+}
 
+// restoreScopeLocked restores every registered consumer for scope under the
+// scope fence and clears any taint recorded on scope once restoration succeeds.
+func (c *Consumer) restoreScopeLocked(ctx context.Context, scope durable.Scope, addr event.Address) error {
 	records, err := c.store.Scan(ctx, durable.ScanQuery{Scope: scope})
 	if err != nil {
 		return fmt.Errorf("checkpoint: scan scope %s for restore: %w", scope, err)
@@ -941,41 +1141,38 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 	consumers := append([]plugin.StatefulConsumer(nil), c.consumers...)
 	c.mu.Unlock()
 
-	snap, found, loadErr := c.store.LoadCheckpoint(ctx, scope)
-	if err := ctx.Err(); err != nil {
+	env, hasEnv, err := c.loadValidCheckpoint(ctx, scope, records, maxFactSeq)
+	if err != nil {
 		return err
 	}
 
 	usedSnapshot := false
 	cutSeq := int64(0)
 	cutID := event.EventID("")
-	if loadErr == nil && found && snap.CutSeq >= 0 && snap.CutSeq <= maxFactSeq {
-		if env, decErr := decodeCheckpoint(snap.Payload); decErr == nil && env.CutSeq == snap.CutSeq {
-			anchorOK := env.CutSeq == 0 || hasFactAt(records, env.CutSeq, env.CutEventID)
-			allSlicesPresent := true
+	if hasEnv {
+		allSlicesPresent := true
+		for _, consumer := range consumers {
+			if _, ok := env.Slices[consumer.Name()]; !ok {
+				allSlicesPresent = false
+				break
+			}
+		}
+		if allSlicesPresent {
+			restoredOK := true
 			for _, consumer := range consumers {
-				if _, ok := env.Slices[consumer.Name()]; !ok {
-					allSlicesPresent = false
+				sliceCopy := append([]byte(nil), env.Slices[consumer.Name()]...)
+				if err := consumer.Restore(ctx, addr, sliceCopy); err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+					restoredOK = false
 					break
 				}
 			}
-			if anchorOK && allSlicesPresent {
-				restoredOK := true
-				for _, consumer := range consumers {
-					sliceCopy := append([]byte(nil), env.Slices[consumer.Name()]...)
-					if err := consumer.Restore(ctx, addr, sliceCopy); err != nil {
-						if ctxErr := ctx.Err(); ctxErr != nil {
-							return ctxErr
-						}
-						restoredOK = false
-						break
-					}
-				}
-				if restoredOK {
-					usedSnapshot = true
-					cutSeq = env.CutSeq
-					cutID = env.CutEventID
-				}
+			if restoredOK {
+				usedSnapshot = true
+				cutSeq = env.CutSeq
+				cutID = env.CutEventID
 			}
 		}
 	}
@@ -1016,6 +1213,7 @@ func (c *Consumer) RestoreScope(ctx context.Context, scope durable.Scope) error 
 	for i, consumer := range consumers {
 		c.marks[markKey{consumer: consumer.Name(), scope: scope}] = nextMarks[i]
 	}
+	delete(c.taintedScopes, scope)
 	if !usedSnapshot || tailCount > 0 {
 		c.noteDirtyLocked(scope)
 	}
@@ -1112,14 +1310,4 @@ func AddressOfScope(scope durable.Scope) (event.Address, error) {
 		return addr, nil
 	}
 	return event.Address{}, nil
-}
-
-// SortAddresses orders addresses lexicographically by AgentID then SessionID.
-func SortAddresses(addresses []event.Address) {
-	sort.Slice(addresses, func(i, j int) bool {
-		if addresses[i].AgentID != addresses[j].AgentID {
-			return addresses[i].AgentID < addresses[j].AgentID
-		}
-		return addresses[i].SessionID < addresses[j].SessionID
-	})
 }

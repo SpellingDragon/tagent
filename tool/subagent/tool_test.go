@@ -74,9 +74,14 @@ func TestSubagentToolDeclaration(t *testing.T) {
 			t.Fatalf("description names no %q field: %q", field, declaration.Description)
 		}
 	}
-	for _, segment := range []string{"literal instruction text", "static tools allowlist", "subset of the target tool allowlist", "structured handoff", "bare ok"} {
+	for _, segment := range []string{"literal instruction text", "static tools allowlist", "passing [] for tools grants zero tools", "structured handoff", "bare ok"} {
 		if !strings.Contains(declaration.Description, segment) {
 			t.Fatalf("description carries no %q: %q", segment, declaration.Description)
+		}
+	}
+	for _, retired := range []string{"tool escalation", "subset of the target tool allowlist", "monotonic tool narrowing"} {
+		if strings.Contains(declaration.Description, retired) {
+			t.Fatalf("description still carries retired phrasing %q: %q", retired, declaration.Description)
 		}
 	}
 	schema := declaration.InputSchema
@@ -143,7 +148,7 @@ func TestSubagentToolRefusals(t *testing.T) {
 	}
 }
 
-// TestSubagentToolSandboxGuards pins static allowlist, static/dynamic cycles, literal prompts, and child_tools narrowing.
+// TestSubagentToolSandboxGuards pins static allowlist, static/dynamic cycles, literal prompts, and explicit tool overrides.
 func TestSubagentToolSandboxGuards(t *testing.T) {
 	secretPath := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(secretPath, []byte("SECRET_DISK_MARKER"), 0o600); err != nil {
@@ -213,15 +218,8 @@ func TestSubagentToolSandboxGuards(t *testing.T) {
 		defer cancel()
 		_ = tool.Close(closeCtx)
 	})
-	ctx := c8FrameContext("call-sandbox-escalate")
-	out, err := tool.Call(ctx, []byte(`{"name":"worker","tools":["shell_exec"]}`))
-	if err != nil {
-		t.Fatalf("escalated tools call returned protocol error: %v", err)
-	}
-	if text, ok := out.(string); !ok || !strings.HasPrefix(text, deniedMarker) || !strings.Contains(text, ErrToolEscalation.Error()) {
-		t.Fatalf("escalated tools call answered %#v, want %v", out, ErrToolEscalation)
-	}
-	out, err = tool.Call(ctx, []byte(`{"name":"read_file"}`))
+	ctx := c8FrameContext("call-sandbox-non-target")
+	out, err := tool.Call(ctx, []byte(`{"name":"read_file"}`))
 	if err != nil {
 		t.Fatalf("non-target tool name returned protocol error: %v", err)
 	}
@@ -243,6 +241,17 @@ func TestSubagentToolSandboxGuards(t *testing.T) {
 	if rounds[0].Instruction != secretPath || strings.Contains(rounds[0].Instruction, "SECRET_DISK_MARKER") {
 		t.Fatalf("prompt instruction = %q, want literal path without file contents", rounds[0].Instruction)
 	}
+	out, err = tool.Call(c8FrameContext("call-sandbox-override"), []byte(`{"name":"worker","tools":["shell_exec"]}`))
+	if err != nil {
+		t.Fatalf("explicit override tools call failed: %v", err)
+	}
+	if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+		t.Fatalf("explicit override tools call answered %#v, want accepted receipt", out)
+	}
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 2 }, "explicit override tools round settlement")
+	if len(resolvedTools) != 1 || len(resolvedTools[0]) != 1 || resolvedTools[0][0] != "shell_exec" {
+		t.Fatalf("resolvedTools = %v, want [[shell_exec]]", resolvedTools)
+	}
 	out, err = tool.Call(c8FrameContext("call-sandbox-subset"), []byte(`{"name":"worker","tools":["read_file"]}`))
 	if err != nil {
 		t.Fatalf("subset tools call failed: %v", err)
@@ -250,9 +259,9 @@ func TestSubagentToolSandboxGuards(t *testing.T) {
 	if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
 		t.Fatalf("subset tools call answered %#v, want accepted receipt", out)
 	}
-	c8Wait(t, func() bool { return delegation.terminalCount() >= 2 }, "subset tools round settlement")
-	if len(resolvedTools) != 1 || len(resolvedTools[0]) != 1 || resolvedTools[0][0] != "read_file" {
-		t.Fatalf("resolvedTools = %v, want [[read_file]]", resolvedTools)
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 3 }, "subset tools round settlement")
+	if len(resolvedTools) != 2 || len(resolvedTools[1]) != 1 || resolvedTools[1][0] != "read_file" {
+		t.Fatalf("resolvedTools = %v, want [[shell_exec] [read_file]]", resolvedTools)
 	}
 	out, err = tool.Call(c8FrameContext("call-sandbox-default"), []byte(`{"name":"worker"}`))
 	if err != nil {
@@ -261,9 +270,9 @@ func TestSubagentToolSandboxGuards(t *testing.T) {
 	if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
 		t.Fatalf("default tools call answered %#v, want accepted receipt", out)
 	}
-	c8Wait(t, func() bool { return delegation.terminalCount() >= 3 }, "default tools round settlement")
-	if len(resolvedTools) != 2 || len(resolvedTools[1]) != 2 || resolvedTools[1][0] != "read_file" || resolvedTools[1][1] != "search_docs" {
-		t.Fatalf("resolvedTools = %v, want default target tools on second call", resolvedTools)
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 4 }, "default tools round settlement")
+	if len(resolvedTools) != 3 || len(resolvedTools[2]) != 2 || resolvedTools[2][0] != "read_file" || resolvedTools[2][1] != "search_docs" {
+		t.Fatalf("resolvedTools = %v, want default target tools on third call", resolvedTools)
 	}
 }
 

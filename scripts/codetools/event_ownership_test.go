@@ -247,10 +247,6 @@ type TaskEntry struct {
 	Spec   Spec
 }
 
-type Notice struct {
-	TaskID string
-}
-
 type MemoryRegistry struct{}
 
 func NewMemoryRegistry() *MemoryRegistry { return &MemoryRegistry{} }
@@ -331,8 +327,6 @@ type Loop struct {
 	ledger DelegationTasks
 }
 
-func (l *Loop) Backflow(invocationID string, notice task.Notice) error { return nil }
-
 func (l *Loop) step(ctx context.Context, source string) {
 	_ = l.slots.Occupy(source, "inst", "inv", "dec")
 	_, _ = l.ledger.Admit(ctx, task.Spec{TaskID: "t1", Source: source})
@@ -377,7 +371,6 @@ func assemble(ctx context.Context, r *Run) error {
 	if err := r.settleInterruptedTasks(ctx); err != nil {
 		return err
 	}
-	_ = r.loop.Backflow("inv", task.Notice{TaskID: "t1"})
 	r.triggerDelivery(ctx, "out")
 	return nil
 }

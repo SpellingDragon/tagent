@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -529,17 +530,23 @@ func embeddingField(source, field string, e *sourceEntry) (EmbeddingSpec, error)
 	return spec, nil
 }
 
+// maxExecUserLen caps an operating-system account name or numeric UID accepted
+// in exec.user.
+const maxExecUserLen = 64
+
+// execUserPattern matches a valid POSIX-style operating-system account name
+// (optional trailing $ for machine accounts) or a decimal numeric UID, rejecting
+// whitespace, path separators, colons and leading hyphens.
+var execUserPattern = regexp.MustCompile(`\A(?:[a-zA-Z_][a-zA-Z0-9_.-]*\$?|[0-9]+)\z`)
+
 // fileField maps one file section mapping onto its declaration.
 func fileField(source, field string, e *sourceEntry) (FileSpec, error) {
 	spec := FileSpec{}
-	fields, declared, err := sectionFields(source, field, e, "base_dir", "read_roots")
+	fields, declared, err := sectionFields(source, field, e, "base_dir")
 	if err != nil || !declared {
 		return spec, err
 	}
 	if spec.BaseDir, err = stringField(source, joinField(field, "base_dir"), fields["base_dir"]); err != nil {
-		return FileSpec{}, err
-	}
-	if spec.ReadRoots, err = stringSeqField(source, joinField(field, "read_roots"), fields["read_roots"]); err != nil {
 		return FileSpec{}, err
 	}
 	return spec, nil
@@ -548,10 +555,25 @@ func fileField(source, field string, e *sourceEntry) (FileSpec, error) {
 // execField maps one exec section mapping onto its declaration.
 func execField(source, field string, e *sourceEntry) (ExecSpec, error) {
 	spec := ExecSpec{}
-	fields, declared, err := sectionFields(source, field, e, "monitor")
+	fields, declared, err := sectionFields(source, field, e, "user", "monitor")
 	if err != nil || !declared {
 		return spec, err
 	}
+	userField := joinField(field, "user")
+	rawUser, err := stringField(source, userField, fields["user"])
+	if err != nil {
+		return ExecSpec{}, err
+	}
+	user := strings.TrimSpace(rawUser)
+	if user != "" && (len(user) > maxExecUserLen || !execUserPattern.MatchString(user)) {
+		return ExecSpec{}, &decodeError{
+			source: source,
+			line:   entryLine(fields["user"]),
+			field:  userField,
+			reason: fmt.Sprintf("invalid operating-system user %q", user),
+		}
+	}
+	spec.User = user
 	if spec.Monitor, err = monitorField(source, joinField(field, "monitor"), fields["monitor"]); err != nil {
 		return ExecSpec{}, err
 	}

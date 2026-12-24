@@ -30,13 +30,16 @@ func commandLineWithDrain(decl ExecutionDecl, record, token string) string {
 		strconv.FormatFloat(tmuxDrainWindow.Seconds(), 'f', -1, 64))
 }
 
-// newExitRecord prepares the exit record of one named session generation: every
-// record an earlier generation under the same name left behind is cleared, so no
-// stop reads a status this generation did not write, and a record that cannot be
-// prepared answers no path, so the session runs beside the status tmux keeps
-// alone. The record's name carries the generation token, so a reader asks for the
-// generation it started instead of guessing between generations.
-func newExitRecord(name, token string) string {
+// newExitRecordForUser prepares the exit record of one named session
+// generation: every record an earlier generation under the same name left
+// behind is cleared, so no stop reads a status this generation did not write,
+// and a record that cannot be prepared answers no path, so the session runs
+// beside the status tmux keeps alone. Cross-account executions skip the host's
+// private user cache directory and rely on tmux pane_dead_status instead.
+func newExitRecordForUser(name, token string, crossAccount bool) string {
+	if crossAccount {
+		return ""
+	}
 	path, err := exitRecordPath(name, token)
 	if err != nil {
 		return ""

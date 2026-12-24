@@ -357,9 +357,9 @@ func TestWechatHoldNotifiesApproverAndResumesAfterApproval(t *testing.T) {
 		t.Fatalf("pending after first Drive = %+v, want one held read_file", pending)
 	}
 	reqID := pending[0].ID
-	if !channel.has("text", "boss", reqID) {
-		t.Fatalf("approver notices = %+v, want request ID %s", channel.texts(), reqID)
-	}
+	waitFor(t, "approver notice pushed via OnPending", func() bool {
+		return channel.has("text", "boss", reqID)
+	})
 	if err := gateway.NotifyPending(ctx); err != nil {
 		t.Fatalf("repeat NotifyPending: %v", err)
 	}
@@ -396,7 +396,7 @@ func TestWechatHoldNotifiesApproverAndResumesAfterApproval(t *testing.T) {
 	})
 }
 
-// TestWeChatOnlineApprovalDuringBlockedFuseCall verifies pending batch approval notifications fire while h.invoke blocks inside the storm fuse.
+// TestWeChatOnlineApprovalDuringBlockedFuseCall verifies pending batch approval notifications fire via OnPending while h.invoke blocks inside the storm fuse.
 func TestWeChatOnlineApprovalDuringBlockedFuseCall(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_SESSION_ID", "fuse-live")
@@ -484,14 +484,14 @@ func TestWeChatOnlineApprovalDuringBlockedFuseCall(t *testing.T) {
 		return turn.Terminal == tagentmodel.KindFailed, nil
 	}
 	channel := newFakeChannel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	gateway.SetContext(ctx)
 	gateway.BindManager(host.Approvals())
 	gateway.SetSender(channel)
 	typing := bindChannel(app.host, channel, cfg.App.Wechat)
 	registerHandlers(app.host, channel, gateway, cfg.App.Wechat, typing)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	go gateway.StartNotifier(ctx)
 	driveDone := make(chan error, 1)
 	go func() {
 		_, err := app.host.Drive(ctx, inboundMessage{ChatID: "chat-f", Text: "burst read"})
@@ -695,17 +695,6 @@ func bootProductionConfigInSandbox(t *testing.T, srcPath string) {
 						fileSpec["base_dir"] = isolatedBase
 					}
 				}
-				if roots, ok := fileSpec["read_roots"].([]any); ok {
-					anchored := make([]any, 0, len(roots))
-					for _, item := range roots {
-						if s, ok := item.(string); ok {
-							anchored = append(anchored, anchor(s))
-						} else {
-							anchored = append(anchored, item)
-						}
-					}
-					fileSpec["read_roots"] = anchored
-				}
 			}
 			if memSpec, ok := spec["memory"].(map[string]any); ok {
 				if _, hasPath := memSpec["path"]; hasPath {
@@ -769,10 +758,16 @@ func TestWeChatApprovalConcurrentSameArgsMatchByID(t *testing.T) {
 	if handled, _, err := gateway.Resolve("boss", "approve appr-"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
 		t.Fatalf("shared prefix ruling = (%v, %v), want ErrApprovalAmbiguous", handled, err)
 	}
-	if handled, reply, err := gateway.Resolve("boss", "批准 1111 确认通过"); !handled || err != nil || !strings.Contains(reply, req1.ID) {
+	if handled, _, err := gateway.Resolve("boss", "批准 1111 确认通过"); handled || err != nil {
+		t.Fatalf("trailing-words approval phrase = (%v, %v), want unhandled", handled, err)
+	}
+	if handled, _, err := gateway.Resolve("boss", "reject "+req2.ID+" 拒绝执行"); handled || err != nil {
+		t.Fatalf("trailing-words rejection phrase = (%v, %v), want unhandled", handled, err)
+	}
+	if handled, reply, err := gateway.Resolve("boss", "批准 1111"); !handled || err != nil || !strings.Contains(reply, req1.ID) {
 		t.Fatalf("approve req1 by stripped prefix = (%v, %q, %v)", handled, reply, err)
 	}
-	if handled, reply, err := gateway.Resolve("boss", "reject "+req2.ID+" 拒绝执行"); !handled || err != nil || !strings.Contains(reply, req2.ID) {
+	if handled, reply, err := gateway.Resolve("boss", "reject "+req2.ID); !handled || err != nil || !strings.Contains(reply, req2.ID) {
 		t.Fatalf("reject req2 by full ID = (%v, %q, %v)", handled, reply, err)
 	}
 	if got := manager.LookupByID(req1.ID); got == nil || got.Status != approval.ApprovalApproved {
@@ -886,30 +881,15 @@ func (s *flakyApproverSender) snapshot() (attempts map[string]int, sent map[stri
 	return attempts, sent
 }
 
-// TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8 checks per-approver idempotency, backoff, UTF-8 preview and triggered notifier.
+// TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8 checks OnPending event delivery, per-approver idempotency, UTF-8 preview and settled cleanup.
 func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
 	ctx := context.Background()
-	var clockMu sync.Mutex
-	now := time.Date(2026, 12, 23, 18, 0, 0, 0, time.UTC)
-	advance := func(d time.Duration) {
-		clockMu.Lock()
-		now = now.Add(d)
-		clockMu.Unlock()
-	}
-
 	gateway := newApprovalGateway([]string{"approver-a", "approver-b"})
-	gateway.now = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
-	}
-	gateway.retryBase = 100 * time.Millisecond
-	gateway.retryMax = 30 * time.Second
-
 	manager := approval.NewApprovalManager(10 * time.Minute)
 	sender := &flakyApproverSender{
-		failLeft: map[string]int{"approver-b": 2},
+		failLeft: map[string]int{"approver-b": 1},
 	}
+	gateway.SetContext(ctx)
 	gateway.BindManager(manager)
 	gateway.SetSender(sender)
 
@@ -919,15 +899,14 @@ func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
 		t.Fatalf("register utf8 req: %v", err)
 	}
 
-	if err := gateway.NotifyPending(ctx); err == nil {
-		t.Fatal("first NotifyPending succeeded despite approver-b transient failure")
-	}
+	waitFor(t, "event-driven OnPending delivery attempt", func() bool {
+		attempts, _ := sender.snapshot()
+		return attempts["approver-a"] == 1 && attempts["approver-b"] == 1
+	})
 	attempts, sent := sender.snapshot()
-	if attempts["approver-a"] != 1 || len(sent["approver-a"]) != 1 {
-		t.Fatalf("approver-a after pass 1: attempts=%d sent=%d, want 1/1", attempts["approver-a"], len(sent["approver-a"]))
-	}
-	if attempts["approver-b"] != 1 || len(sent["approver-b"]) != 0 {
-		t.Fatalf("approver-b after pass 1: attempts=%d sent=%d, want 1/0", attempts["approver-b"], len(sent["approver-b"]))
+	if len(sent["approver-a"]) != 1 || len(sent["approver-b"]) != 0 {
+		t.Fatalf("after OnPending pass: attempts=%+v sentA=%d sentB=%d, want a=1/1 b=1/0",
+			attempts, len(sent["approver-a"]), len(sent["approver-b"]))
 	}
 	body := sent["approver-a"][0]
 	if !utf8.ValidString(body) || strings.ContainsRune(body, utf8.RuneError) {
@@ -939,46 +918,15 @@ func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
 		}
 	}
 
-	advance(50 * time.Millisecond)
 	if err := gateway.NotifyPending(ctx); err != nil {
-		t.Fatalf("NotifyPending inside first backoff window returned %v, want nil (deferred)", err)
-	}
-	attempts, _ = sender.snapshot()
-	if attempts["approver-a"] != 1 || attempts["approver-b"] != 1 {
-		t.Fatalf("attempts inside 100ms window = %+v, want a=1 b=1", attempts)
-	}
-
-	advance(60 * time.Millisecond)
-	if err := gateway.NotifyPending(ctx); err == nil {
-		t.Fatal("second attempt for approver-b succeeded, want second transient failure")
+		t.Fatalf("NotifyPending retry for approver-b failed: %v", err)
 	}
 	attempts, sent = sender.snapshot()
 	if attempts["approver-a"] != 1 || len(sent["approver-a"]) != 1 {
-		t.Fatalf("approver-a was re-sent on approver-b retry: attempts=%d sent=%d", attempts["approver-a"], len(sent["approver-a"]))
+		t.Fatalf("approver-a was re-sent on NotifyPending: attempts=%d sent=%d", attempts["approver-a"], len(sent["approver-a"]))
 	}
-	if attempts["approver-b"] != 2 || len(sent["approver-b"]) != 0 {
-		t.Fatalf("approver-b after pass 2: attempts=%d sent=%d, want 2/0", attempts["approver-b"], len(sent["approver-b"]))
-	}
-
-	advance(150 * time.Millisecond)
-	if err := gateway.NotifyPending(ctx); err != nil {
-		t.Fatalf("NotifyPending inside doubled 200ms window returned %v, want nil", err)
-	}
-	attempts, _ = sender.snapshot()
-	if attempts["approver-b"] != 2 {
-		t.Fatalf("approver-b retried before doubled 200ms backoff: attempts=%d", attempts["approver-b"])
-	}
-
-	advance(60 * time.Millisecond)
-	if err := gateway.NotifyPending(ctx); err != nil {
-		t.Fatalf("third attempt for approver-b failed: %v", err)
-	}
-	attempts, sent = sender.snapshot()
-	if attempts["approver-a"] != 1 || len(sent["approver-a"]) != 1 {
-		t.Fatalf("approver-a final count = %d/%d, want 1/1", attempts["approver-a"], len(sent["approver-a"]))
-	}
-	if attempts["approver-b"] != 3 || len(sent["approver-b"]) != 1 {
-		t.Fatalf("approver-b final count = %d/%d, want 3/1", attempts["approver-b"], len(sent["approver-b"]))
+	if attempts["approver-b"] != 2 || len(sent["approver-b"]) != 1 {
+		t.Fatalf("approver-b final count = %d/%d, want 2/1", attempts["approver-b"], len(sent["approver-b"]))
 	}
 
 	if handled, _, err := gateway.Resolve("approver-a", "approve "+req.ID); !handled || err != nil {
@@ -989,41 +937,17 @@ func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
 	}
 	gateway.mu.Lock()
 	_, hasDelivered := gateway.delivered[req.ID]
-	_, hasRetries := gateway.retries[req.ID]
+	_, hasInflight := gateway.inflight[req.ID]
 	gateway.mu.Unlock()
-	if hasDelivered || hasRetries {
-		t.Fatalf("settled request %s retained gateway state (delivered=%v retries=%v)", req.ID, hasDelivered, hasRetries)
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	doneFirst := make(chan struct{})
-	go func() {
-		gateway.StartNotifier(runCtx)
-		close(doneFirst)
-	}()
-	waitFor(t, "single notifier active", func() bool {
-		gateway.mu.Lock()
-		defer gateway.mu.Unlock()
-		return gateway.notifierRunning
-	})
-	dupReturned := make(chan struct{})
-	go func() {
-		gateway.StartNotifier(runCtx)
-		close(dupReturned)
-	}()
-	select {
-	case <-dupReturned:
-	case <-time.After(time.Second):
-		t.Fatal("second StartNotifier call did not return immediately")
+	if hasDelivered || hasInflight {
+		t.Fatalf("settled request %s retained gateway state (delivered=%v inflight=%v)", req.ID, hasDelivered, hasInflight)
 	}
 
 	reqLive, err := manager.Request(ctx, "appr-wake-002", "exec", []byte(`{"cmd":"date"}`), "high", "r-wake", "wake")
 	if err != nil {
 		t.Fatalf("register wake req: %v", err)
 	}
-	gateway.Trigger()
-	waitFor(t, "triggered notifier delivery", func() bool {
+	waitFor(t, "OnPending live event delivery", func() bool {
 		_, s := sender.snapshot()
 		for _, msg := range s["approver-a"] {
 			if strings.Contains(msg, reqLive.ID) {
@@ -1032,12 +956,6 @@ func TestWeChatApprovalPerApproverIdempotentBackoffAndUTF8(t *testing.T) {
 		}
 		return false
 	})
-	cancel()
-	select {
-	case <-doneFirst:
-	case <-time.After(time.Second):
-		t.Fatal("StartNotifier did not stop after ctx cancel")
-	}
 }
 
 // TestSessionRouterPrewarmFromActiveSessions checks cold-start router prewarming from persisted ActiveSessions with escaped chat IDs and sub-session filtering.
@@ -1173,13 +1091,13 @@ func TestSessionRouterPrewarmFromActiveSessions(t *testing.T) {
 	}
 }
 
-// TestStaticHostOpsSceneFiltersByAgentName checks opsScene reads recent events by exact AgentID in descending time order without partition hashing.
+// TestStaticHostOpsSceneFiltersByAgentName checks opsScene reads recent events via HeadersOnly by exact AgentID in descending time order.
 func TestStaticHostOpsSceneFiltersByAgentName(t *testing.T) {
 	t.Setenv("TAGENT_TEST_API_KEY", "test-key")
 	t.Setenv("TAGENT_SESSION_ID", "ops-scene-test")
 
-	if _, err := fetchWALTail(context.Background(), opsScene(nil), "user", 4); !errors.Is(err, errSceneUnwired) {
-		t.Fatalf("opsScene(nil) err = %v, want errSceneUnwired", err)
+	if _, err := fetchWALTail(context.Background(), opsScene(nil, ""), "user", 4); !errors.Is(err, errSceneUnwired) {
+		t.Fatalf("opsScene(nil, empty) err = %v, want errSceneUnwired", err)
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1189,6 +1107,7 @@ func TestStaticHostOpsSceneFiltersByAgentName(t *testing.T) {
 	defer server.Close()
 
 	root := t.TempDir()
+	dataRoot := filepath.Join(root, "data")
 	configPath := filepath.Join(root, "tagent.yaml")
 	body := "entry: user\n" +
 		"provider: local\n" +
@@ -1198,11 +1117,18 @@ func TestStaticHostOpsSceneFiltersByAgentName(t *testing.T) {
 		"  local: { provider: openai, api_endpoint: \"" + server.URL + "/v1\", api_key_env: TAGENT_TEST_API_KEY }\n" +
 		"agents:\n" +
 		"  user:\n" +
-		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n" +
+		"    memory: { type: journal, path: " + dataRoot + " }\n" +
 		"  other:\n" +
-		"    memory: { type: journal, path: " + filepath.Join(root, "data") + " }\n"
+		"    memory: { type: journal, path: " + dataRoot + " }\n"
 	if err := os.WriteFile(configPath, []byte(body), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := loadWechatConfig(configPath)
+	if err != nil {
+		t.Fatalf("loadWechatConfig: %v", err)
+	}
+	if cfg.MemoryRoot != dataRoot {
+		t.Fatalf("cfg.MemoryRoot = %q, want %q", cfg.MemoryRoot, dataRoot)
 	}
 	host, err := assembly.Boot(configPath)
 	if err != nil {
@@ -1224,7 +1150,11 @@ func TestStaticHostOpsSceneFiltersByAgentName(t *testing.T) {
 		t.Fatalf("Invoke user: %v", err)
 	}
 
-	scene := opsScene(host)
+	if _, err := fetchWALTail(ctx, opsScene(host, ""), "user", 2); !errors.Is(err, errSceneUnwired) {
+		t.Fatalf("opsScene(host, empty) err = %v, want errSceneUnwired", err)
+	}
+
+	scene := opsScene(host, cfg.MemoryRoot)
 	refs, err := fetchWALTail(ctx, scene, "user", 2)
 	if err != nil {
 		t.Fatalf("fetchWALTail(user): %v", err)

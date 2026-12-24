@@ -92,8 +92,8 @@ agents:
     model: glm-5.3
     system_prompt:
       files: [plan_agent.md]
-    # RL 基线使用仓库根 "." 作为写沙箱基准,确保无 openspec/ 运行期目录的纯净检出可直接 Boot;
-    # 生产隔离部署可改为 base_dir: openspec 并配合 read_roots: ["."]
+    # RL 基线使用仓库根 "." 作为相对路径基准,确保无 openspec/ 运行期目录的纯净检出可直接 Boot;
+    # 生产部署可改为 base_dir: openspec 并配合操作系统账号权限隔离。
     file:
       base_dir: .
     tools:

@@ -89,29 +89,6 @@ func (m *invariantMeter) additions() []invariantAdd {
 	return append([]invariantAdd(nil), m.adds...)
 }
 
-type invariantAudit struct {
-	mu      sync.Mutex
-	records []AuditRecord
-	err     error
-}
-
-func (a *invariantAudit) Audit(_ context.Context, record AuditRecord) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.records = append(a.records, record)
-	return a.err
-}
-
-func (a *invariantAudit) only(t *testing.T) AuditRecord {
-	t.Helper()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.records) != 1 {
-		t.Fatalf("audit records = %d, want 1", len(a.records))
-	}
-	return a.records[0]
-}
-
 func invariantObservation(key event.EventID, kind string) plugin.FactObservation {
 	return plugin.FactObservation{
 		Record: plugin.CommittedFact{ID: key, Type: kind, Timestamp: time.Unix(1700000000, 0).UTC()},
@@ -132,8 +109,7 @@ func TestSDKObserverLayersAndSwitch(t *testing.T) {
 
 	tracer := &invariantTracer{}
 	meter := &invariantMeter{}
-	audit := &invariantAudit{}
-	closed, err := NewSDKObserver(audit, WithOTelDisabled(), WithSDKTracer(tracer), WithSDKMeter(meter))
+	closed, err := NewSDKObserver(WithOTelDisabled(), WithSDKTracer(tracer), WithSDKMeter(meter))
 	if err != nil {
 		t.Fatalf("NewSDKObserver closed = %v", err)
 	}
@@ -146,18 +122,10 @@ func TestSDKObserverLayersAndSwitch(t *testing.T) {
 	if tracer.count() != 0 || len(meter.additions()) != 0 {
 		t.Fatalf("closed layers recorded trace=%d metric=%d, want none", tracer.count(), len(meter.additions()))
 	}
-	record := audit.only(t)
-	if record.Fact != "event-1" || len(record.Attempts) != 2 {
-		t.Fatalf("audit record = %+v, want fact and two attempts", record)
-	}
-	if record.Attempts[0].Layer != LayerTrace || record.Attempts[1].Layer != LayerMetric || !record.Attempts[0].Skipped || !record.Attempts[1].Skipped {
-		t.Fatalf("attempts = %+v, want skipped trace then metric", record.Attempts)
-	}
 
 	openTracer := &invariantTracer{}
 	openMeter := &invariantMeter{}
-	openAudit := &invariantAudit{}
-	openObserver, err := NewSDKObserver(openAudit, WithSDKTracer(openTracer), WithSDKMeter(openMeter))
+	openObserver, err := NewSDKObserver(WithSDKTracer(openTracer), WithSDKMeter(openMeter))
 	if err != nil {
 		t.Fatalf("NewSDKObserver open = %v", err)
 	}
@@ -181,10 +149,6 @@ func TestSDKObserverLayersAndSwitch(t *testing.T) {
 	if value, ok := invariantAttr(adds[0].attrs, attrEventType); !ok || value.AsString() != "turn.completed" || len(adds[0].attrs) != 1 {
 		t.Fatalf("counter attrs = %v, want only event type", adds[0].attrs)
 	}
-	openRecord := openAudit.only(t)
-	if openRecord.Fact != "event-1" || openRecord.Attempts[0].Skipped || openRecord.Attempts[1].Skipped {
-		t.Fatalf("open audit record = %+v, want both layers made", openRecord)
-	}
 
 	for _, key := range []event.EventID{"event-a", "event-b"} {
 		if err := openObserver.Observe(ctx, invariantObservation(key, "turn.completed")); err != nil {
@@ -199,19 +163,8 @@ func TestSDKObserverLayersAndSwitch(t *testing.T) {
 		}
 	}
 
-	refused := errors.New("audit refused")
-	failingAudit := &invariantAudit{err: refused}
-	failingObserver, err := NewSDKObserver(failingAudit, WithSDKTracer(&invariantTracer{}), WithSDKMeter(&invariantMeter{}))
-	if err != nil {
-		t.Fatalf("NewSDKObserver failing audit = %v", err)
-	}
-	err = failingObserver.Observe(ctx, invariantObservation("event-1", "turn.completed"))
-	if !errors.Is(err, refused) || !strings.Contains(err.Error(), "telemetry: audit layer:") {
-		t.Fatalf("Observe with failing audit = %v, want wrapped audit failure", err)
-	}
-
 	badMeter := &invariantMeter{counterErr: errors.New("no meter provider")}
-	if observer, err := NewSDKObserver(&invariantAudit{}, WithSDKMeter(badMeter)); err == nil || observer != nil || !strings.Contains(err.Error(), counterName) {
+	if observer, err := NewSDKObserver(WithSDKMeter(badMeter)); err == nil || observer != nil || !strings.Contains(err.Error(), counterName) {
 		t.Fatalf("NewSDKObserver bad meter = (%v, %v), want named counter error", observer, err)
 	}
 	var nilObserver *SDKObserver

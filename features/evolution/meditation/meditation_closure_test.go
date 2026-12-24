@@ -3,6 +3,7 @@ package meditation_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -238,5 +239,75 @@ func TestMeditationRefusesUnauthorizedNamespaceAndRLRefusesConcurrentDirLock(t *
 		"prompt_file": "builtin:meditation.md",
 	}); !errors.Is(err, meditation.ErrInvalidParams) {
 		t.Fatalf("mutually exclusive prompt/prompt_file error = %v, want ErrInvalidParams", err)
+	}
+}
+
+func TestMeditationObservationTimestampPrecisionAndFloatMillis(t *testing.T) {
+	ctx := context.Background()
+	userAddr := event.Address{AgentID: "bot", SessionID: "chat-ts"}
+	reflectionAddr := event.Address{AgentID: "bot", SessionID: "reflection"}
+	harness := newMeditationEnvHarness("bot", userAddr, reflectionAddr)
+	harness.wakeFn = func(context.Context, plugin.WakeInput) error { return nil }
+
+	recTS := time.Date(2026, 6, 1, 10, 0, 0, 123456789, time.UTC)
+	rfc3339TS := time.Date(2026, 6, 1, 10, 0, 0, 123111111, time.UTC)
+
+	rfcBody := []byte(fmt.Sprintf(
+		`{"key":"evt-rfc3339","type":"external_input","timestamp":%q,"meta":{"tagent.trigger_source":"user"},"message":{"role":"user","content":"rfc3339-fact"}}`,
+		rfc3339TS.Format(time.RFC3339Nano),
+	))
+	floatMsBody := []byte(fmt.Sprintf(
+		`{"key":"evt-float-ms","type":"external_input","timestamp":%d.0,"meta":{"tagent.trigger_source":"user"},"message":{"role":"user","content":"float-ms-fact"}}`,
+		recTS.UnixMilli(),
+	))
+
+	harness.factsByScope[userAddr] = []plugin.CommittedFact{
+		{
+			ID:        "evt-rfc3339",
+			Seq:       1,
+			Timestamp: recTS,
+			Type:      event.TypeExternalInput,
+			BodyLen:   int64(len(rfcBody)),
+			Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+			Body:      rfcBody,
+		},
+		{
+			ID:        "evt-float-ms",
+			Seq:       2,
+			Timestamp: recTS,
+			Type:      event.TypeExternalInput,
+			BodyLen:   int64(len(floatMsBody)),
+			Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+			Body:      floatMsBody,
+		},
+	}
+
+	consumer := meditation.NewConsumer()
+	refl, err := meditation.NewWakerReflection(meditation.ReflectionConfig{
+		Loop:    meditation.ReflectionLoop{Agent: "bot", Session: "reflection"},
+		Face:    meditation.ReflectionFace{ObservedNamespaces: []string{"bot"}, ReadNamespaces: []string{"bot"}},
+		Cadence: meditation.ReflectionCadence{Interval: time.Minute, MinGap: 0},
+		Prompt:  "reflect",
+	}, consumer, harness, harness)
+	if err != nil {
+		t.Fatalf("NewWakerReflection = %v", err)
+	}
+
+	outcome := refl.Tick(ctx, recTS.Add(time.Second))
+	if outcome.Scan == nil {
+		t.Fatalf("Tick outcome.Scan = nil, decision = %+v", outcome.Decision)
+	}
+	gotByID := map[event.EventID]time.Time{}
+	for _, fact := range outcome.Scan.Facts {
+		gotByID[fact.Identity.Key] = fact.Content.Timestamp
+	}
+
+	gotRFC, ok := gotByID["evt-rfc3339"]
+	if !ok || !gotRFC.Equal(rfc3339TS) {
+		t.Fatalf("evt-rfc3339 timestamp = (%v, %v), want %v", gotRFC, ok, rfc3339TS)
+	}
+	gotFloat, ok := gotByID["evt-float-ms"]
+	if !ok || !gotFloat.Equal(recTS) {
+		t.Fatalf("evt-float-ms timestamp = (%v, %v), want %v", gotFloat, ok, recTS)
 	}
 }

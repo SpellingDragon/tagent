@@ -175,9 +175,9 @@ type scopedRecord struct {
 }
 
 // observe runs one pass over the authorized agent namespaces via ScopedFactReader:
-// it lists authorized sessions per namespace, excludes reflectionAddr, scans
-// incremental facts strictly newer than watermark, drops checkpoint and silent
-// records, prioritizes negative feedback, and stops at the newest novel fact.
+// it lists authorized sessions per namespace, excludes reflectionAddr, scans the
+// full window strictly newer than watermark, sorts newest-first before bounding
+// by pageLimit, prioritizes negative feedback, and tallies the bounded sample.
 func observe(ctx context.Context, scope ReflectionScope, reflectionAddr event.Address, facts ObservedFacts, req ObservationScanRequest) (*ObservationScan, error) {
 	if facts == nil {
 		return nil, ErrObservedFaceUnwired
@@ -218,7 +218,6 @@ func observe(ctx context.Context, scope ReflectionScope, reflectionAddr event.Ad
 			seenSessions[addr] = true
 			records, err := facts.Scan(ctx, addr, plugin.FactFilter{
 				Since: req.Since,
-				Limit: pageLimit,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("evolution: scan observed session %s/%s: %w", addr.AgentID, addr.SessionID, err)
@@ -301,7 +300,7 @@ func observe(ctx context.Context, scope ReflectionScope, reflectionAddr event.Ad
 		}
 	}
 	for _, entry := range collected {
-		if len(scan.Facts) >= factLimit {
+		if len(scan.Facts) >= factLimit && scan.Verdict.Novelty {
 			break
 		}
 		fact, body, ok := hydrate(entry)
@@ -324,20 +323,26 @@ func observe(ctx context.Context, scope ReflectionScope, reflectionAddr event.Ad
 		stamp := fact.Meta[event.MetaKeyTriggerSource]
 		novel := NoveltyPolicy{}.Novel(fact)
 		scanned := scannedFact(entry.fact, fact, body, scan.Partitions[at].Name)
-		scan.Counts.HydratedTotal++
-		scan.Facts = append(scan.Facts, scanned)
-		if !novel {
-			scan.Partitions[at].SelfManaged++
-			if stamp == "" {
-				scan.Counts.UnknownLineage++
+		if len(scan.Facts) < factLimit {
+			scan.Counts.HydratedTotal++
+			scan.Facts = append(scan.Facts, scanned)
+			if !novel {
+				scan.Partitions[at].SelfManaged++
+				if stamp == "" {
+					scan.Counts.UnknownLineage++
+				}
+			} else {
+				scan.Partitions[at].External++
 			}
-			continue
+		} else if novel {
+			scan.Counts.HydratedTotal++
+			scan.Partitions[at].External++
 		}
-		scan.Partitions[at].External++
-		recent := scanned
-		scan.Verdict.Recent = &recent
-		scan.Verdict.Novelty = true
-		break
+		if novel && !scan.Verdict.Novelty {
+			recent := scanned
+			scan.Verdict.Recent = &recent
+			scan.Verdict.Novelty = true
+		}
 	}
 	return scan, nil
 }
@@ -353,40 +358,40 @@ type committedEventWire struct {
 	Target    event.Address     `json:"target"`
 }
 
-func parseCommittedTimestamp(raw json.RawMessage) time.Time {
+func parseCommittedTimestamp(raw json.RawMessage) (time.Time, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return time.Time{}
+		return time.Time{}, false
 	}
 	if trimmed[0] == '"' {
 		var text string
 		if err := json.Unmarshal(trimmed, &text); err != nil || text == "" {
-			return time.Time{}
+			return time.Time{}, false
 		}
 		if parsed, err := time.Parse(time.RFC3339Nano, text); err == nil {
-			return parsed
+			return parsed, false
 		}
 		if parsed, err := time.Parse(time.RFC3339, text); err == nil {
-			return parsed
+			return parsed, false
 		}
-		return time.Time{}
+		return time.Time{}, false
 	}
 	var ms int64
 	if err := json.Unmarshal(trimmed, &ms); err == nil {
 		if ms == 0 || ms == (time.Time{}).UnixMilli() {
-			return time.Time{}
+			return time.Time{}, false
 		}
-		return time.UnixMilli(ms).UTC()
+		return time.UnixMilli(ms).UTC(), true
 	}
 	var f float64
 	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f {
 		ms = int64(f)
 		if ms == 0 || ms == (time.Time{}).UnixMilli() {
-			return time.Time{}
+			return time.Time{}, false
 		}
-		return time.UnixMilli(ms).UTC()
+		return time.UnixMilli(ms).UTC(), true
 	}
-	return time.Time{}
+	return time.Time{}, false
 }
 
 // decodeCommittedEvent converts one committed fact into an event and its display body.
@@ -409,10 +414,14 @@ func decodeCommittedEvent(rec plugin.CommittedFact) (event.Event, string) {
 		if wire.Key == "" && wire.Type == "" && wire.Message.Content == "" && wire.Message.Role == "" && len(wire.Message.ToolCalls) == 0 && len(wire.Meta) == 0 {
 			return evt, ""
 		}
+		ts, fromMillis := parseCommittedTimestamp(wire.Timestamp)
+		if fromMillis && !rec.Timestamp.IsZero() && rec.Timestamp.UnixMilli() == ts.UnixMilli() {
+			ts = rec.Timestamp
+		}
 		decoded := event.Event{
 			Key:       wire.Key,
 			Type:      wire.Type,
-			Timestamp: parseCommittedTimestamp(wire.Timestamp),
+			Timestamp: ts,
 			Meta:      wire.Meta,
 			Message:   wire.Message,
 			Owner:     wire.Owner,

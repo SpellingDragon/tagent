@@ -45,24 +45,11 @@ type StorageConfig struct {
 	WriteRights bool
 }
 
-// StoreCapabilities names what one opened tier guarantees.
-type StoreCapabilities struct {
-	// Tier is the tier the capabilities describe.
-	Tier StorageType
-	// Durable reports whether a successful commit outlives the process that made it.
-	Durable bool
-	// AtomicBatch reports whether a commit carrying several records lands whole
-	// or not at all.
-	AtomicBatch bool
-}
-
-// Tier is one opened storage tier: the FactStore of its backend, the
-// capabilities that backend guarantees and the close handle both share.
+// Tier is one opened storage tier: the FactStore of its backend and the close
+// handle both share.
 type Tier struct {
 	// Store is the FactStore this tier opens.
 	Store durable.FactStore
-	// Capabilities names what the backend guarantees.
-	Capabilities StoreCapabilities
 	// mu makes Close one event across concurrent callers.
 	mu sync.Mutex
 	// closed reports whether Close already ended this tier.
@@ -75,25 +62,8 @@ var ErrUnknownTier = errors.New("memory: unknown storage tier")
 // ErrRootRequired reports a persistent tier opened without the directory it persists under.
 var ErrRootRequired = errors.New("memory: persistent tiers require a root directory")
 
-// ErrJournalLegacyLayout and its sibling error aliases mirror the durable
-// contract sentinels they report, so a caller matching either name sees one
-// error.
-var (
-	// ErrJournalLegacyLayout reports a root holding the retired multi-key layout.
-	ErrJournalLegacyLayout = durable.ErrJournalLegacyLayout
-	// ErrRootWriteLocked reports a second write-rights open of a held root.
-	ErrRootWriteLocked = durable.ErrRootWriteLocked
-	// ErrArchiveCorrupt reports a frame or archive that fails its checks.
-	ErrArchiveCorrupt = durable.ErrArchiveCorrupt
-	// ErrConflict reports one fact identity stored with different content.
-	ErrConflict = durable.ErrConflict
-	// ErrEventKeyRequired reports a fact operation without an identity.
-	ErrEventKeyRequired = durable.ErrEventKeyRequired
-	// ErrClosed reports an operation on a closed store.
-	ErrClosed = durable.ErrClosed
-	// ErrReadWithoutWriteRights reports a mutating call on a read-only view.
-	ErrReadWithoutWriteRights = durable.ErrReadWithoutWriteRights
-)
+// ErrJournalLegacyLayout reports a root holding the retired multi-key layout.
+var ErrJournalLegacyLayout = durable.ErrJournalLegacyLayout
 
 const (
 	sessionRangeDirName    = "sessions"
@@ -125,11 +95,16 @@ func sessionRangeKey(addr event.Address) string {
 	return sessionRangeDirName + "/" + rangePartOf(string(addr.AgentID)) + "/" + rangePartOf(string(addr.SessionID))
 }
 
-// rangePartOf escapes one address part into one directory name: every byte a
-// file name may carry as itself is kept and every other byte is written as an
-// underscore beside two hex digits, so a part holding a separator, a parent
-// directory or an escape character states one child of the directory it is
-// filed under and no part reaches a directory above the root.
+// isRangeLiteral reports whether byte c stays unescaped in a range directory name.
+func isRangeLiteral(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+// rangePartOf escapes one address part into one lowercase-safe directory name:
+// lowercase ASCII letters, digits and hyphens stay unescaped, and every other
+// byte (including uppercase ASCII letters, path separators, dots and
+// underscores) is written as an underscore beside two lowercase hex digits. An
+// empty part encodes as a single underscore.
 func rangePartOf(part string) string {
 	if part == "" {
 		return rangeEmptyPart
@@ -138,21 +113,24 @@ func rangePartOf(part string) string {
 	out.Grow(len(part))
 	for at := 0; at < len(part); at++ {
 		c := part[at]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-':
+		if isRangeLiteral(c) {
 			out.WriteByte(c)
-		default:
-			out.WriteByte('_')
-			out.WriteByte(rangeHexDigits[c>>4])
-			out.WriteByte(rangeHexDigits[c&0x0f])
+			continue
 		}
+		out.WriteByte('_')
+		out.WriteByte(rangeHexDigits[c>>4])
+		out.WriteByte(rangeHexDigits[c&0x0f])
 	}
 	return out.String()
 }
 
-// unrangePartOf reverses rangePartOf, reporting false for a segment that does
-// not decode to one address part.
+// unrangePartOf reverses rangePartOf, reporting false for an empty segment, any
+// unescaped byte outside the literal set (including bare uppercase ASCII
+// letters), any malformed escape, or an escaped literal byte.
 func unrangePartOf(part string) (string, bool) {
+	if part == "" {
+		return "", false
+	}
 	if part == rangeEmptyPart {
 		return "", true
 	}
@@ -160,6 +138,9 @@ func unrangePartOf(part string) (string, bool) {
 	for at := 0; at < len(part); {
 		c := part[at]
 		if c != '_' {
+			if !isRangeLiteral(c) {
+				return "", false
+			}
 			out = append(out, c)
 			at++
 			continue
@@ -172,7 +153,11 @@ func unrangePartOf(part string) (string, bool) {
 		if !okHi || !okLo {
 			return "", false
 		}
-		out = append(out, hi<<4|lo)
+		decoded := hi<<4 | lo
+		if isRangeLiteral(decoded) {
+			return "", false
+		}
+		out = append(out, decoded)
 		at += 3
 	}
 	return string(out), true
@@ -321,8 +306,7 @@ func OpenTier(ctx context.Context, cfg StorageConfig) (*Tier, error) {
 		return nil, err
 	}
 	return &Tier{
-		Store:        store,
-		Capabilities: StoreCapabilities{Tier: cfg.Type, Durable: cfg.Type != StorageMemory, AtomicBatch: true},
+		Store: store,
 	}, nil
 }
 

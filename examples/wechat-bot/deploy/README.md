@@ -131,7 +131,7 @@ sudo -u tagent CGO_ENABLED=0 ./run.sh build
 sudo systemctl restart tagent-wechat
 ```
 
-**更新配置(静态装配)**:运行期热更(500ms+1s 轮询、`/reload`、`config reload refused`)已移除,`tagent.yaml` 或其引用的提示词/技能文件均在 Boot 期一次性装载校验;修改配置后须执行 `sudo systemctl restart tagent-wechat` 生效。文件工具沙箱根现统一由 `file.base_dir` 与 `file.read_roots` 声明。
+**更新配置(静态装配)**:`tagent.yaml` 或其引用的提示词/技能文件均在 Boot 期一次性装载校验;修改配置后须执行 `sudo systemctl restart tagent-wechat` 生效。文件工具相对路径基准由 `file.base_dir` 声明，物理隔离边界归宿主机操作系统账号权限管理。
 
 重启时提示词正文由既有文件面在请求边界投影;存储、请求超时、观测面、插件挂载以及各 agent 的工具、技能根、文件面、执行面、记忆段与冥想段均在启动期静态构造。
 
@@ -178,12 +178,12 @@ sudo systemctl restart tagent-wechat
 
 ---
 
-## 九、systemd unit 撰写通用陷阱（mail-poller 实战复盘）
+## 九、systemd unit 撰写通用注意要点
 
-新增 unit（如 `tagent-mail-poller.service`）时，以下三类坑均已实战踩过，撰写/排障先对照：
+撰写或调整自定义 systemd unit 时，以下三类坑需对照核验：
 
 1. **行内注释静默吞值**：`ProtectSystem=full  # 注释` 整值解析失败被忽略（`systemd-analyze verify` 仅告警不拦截）。
    纪律：unit 文件注释一律独立成行；verify 有输出即视为失败，逐条清零。
 2. **service PATH ≠ 交互 shell PATH**：`/usr/bin/env <interpreter>` shebang 的可执行（node/python venv 等）在 systemd 最小 PATH 下 exit 127。
    纪律：unit 显式 `Environment=PATH=<解释器所在目录>:/usr/bin:/bin`；交互 shell 手测通过 ≠ service 环境通过，**验收必须以 `systemctl status` + 服务日志为证**。
-3. **崩溃自愈须实测**：`Restart=always` 写了不算数，`sudo systemctl kill -s SIGKILL` 后确认 MainPID 更换、子进程重拉、持久化状态完好（参照 mail-poller notes 5.1 场景 5）。
+3. **崩溃自愈须实测**：`Restart=always` 写了不算数，`sudo systemctl kill -s SIGKILL` 后确认 MainPID 更换、子进程重拉、持久化状态完好。

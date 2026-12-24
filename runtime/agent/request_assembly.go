@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -143,7 +144,6 @@ const (
 // The settled result and the replay products each render under the one role their
 // entry type declares:
 // - a replayed settled fact is history replayed as it stood, so it renders under the tool role its result fact answered a call with
-// - the live settled observation a dispatch feeds the next decision is input of the range, and it renders under its call identity (see observationOf)
 // - the recovery hint, the folded segment and the history summary render as user input material, the history a range reads
 func RoleOf(eventType string) (model.Role, error) {
 	switch eventType {
@@ -208,7 +208,7 @@ func (l *Loop) AssembleRequest(ctx context.Context, in AssembleRequest) (plugin.
 		Messages:         append([]model.Message(nil), in.Messages...),
 		DynamicSystem:    append([]string(nil), in.DynamicSystem...),
 		Tools:            append([]string(nil), in.Tools...),
-		ToolDeclarations: append([]*trpctool.Declaration(nil), in.ToolDeclarations...),
+		ToolDeclarations: cloneToolDeclarations(in.ToolDeclarations),
 		Sampling:         in.Sampling,
 		Meta:             meta,
 	}
@@ -297,22 +297,6 @@ func collapseSystemMessages(messages []model.Message, segments []string) ([]mode
 	return clean, collected
 }
 
-// stripSystemMessages removes RoleSystem messages before transcript storage so
-// persisted session history never retains stale dynamic system prompts.
-func stripSystemMessages(messages []model.Message) []model.Message {
-	if len(messages) == 0 {
-		return nil
-	}
-	out := make([]model.Message, 0, len(messages))
-	for _, msg := range messages {
-		if msg.Role == model.RoleSystem {
-			continue
-		}
-		out = append(out, msg)
-	}
-	return out
-}
-
 // joinDynamicSystem renders the trailing dynamic segments as the one RoleSystem
 // message body.
 func joinDynamicSystem(segments []string) string {
@@ -346,4 +330,173 @@ func mergeSkillNames(left, right []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// cloneToolDeclarations returns deep copies of every declaration so Request
+// PreHooks cannot mutate shared static binding schemas.
+func cloneToolDeclarations(decls []*trpctool.Declaration) []*trpctool.Declaration {
+	if decls == nil {
+		return nil
+	}
+	out := make([]*trpctool.Declaration, len(decls))
+	for i, decl := range decls {
+		out[i] = cloneToolDeclaration(decl)
+	}
+	return out
+}
+
+// cloneToolDeclaration deep-copies one tool declaration and its nested schemas.
+func cloneToolDeclaration(decl *trpctool.Declaration) *trpctool.Declaration {
+	if decl == nil {
+		return nil
+	}
+	visited := map[*trpctool.Schema]*trpctool.Schema{}
+	return &trpctool.Declaration{
+		Name:         decl.Name,
+		Description:  decl.Description,
+		InputSchema:  cloneSchema(decl.InputSchema, visited),
+		OutputSchema: cloneSchema(decl.OutputSchema, visited),
+	}
+}
+
+// cloneSchema deep-copies one JSON schema node while guarding against cycles.
+func cloneSchema(schema *trpctool.Schema, visited map[*trpctool.Schema]*trpctool.Schema) *trpctool.Schema {
+	if schema == nil {
+		return nil
+	}
+	if cached, ok := visited[schema]; ok {
+		return cached
+	}
+	copied := &trpctool.Schema{
+		Type:        schema.Type,
+		Description: schema.Description,
+		Pattern:     schema.Pattern,
+		Ref:         schema.Ref,
+	}
+	visited[schema] = copied
+	if schema.Required != nil {
+		copied.Required = append([]string(nil), schema.Required...)
+	}
+	if schema.Properties != nil {
+		copied.Properties = make(map[string]*trpctool.Schema, len(schema.Properties))
+		for k, v := range schema.Properties {
+			copied.Properties[k] = cloneSchema(v, visited)
+		}
+	}
+	if schema.Defs != nil {
+		copied.Defs = make(map[string]*trpctool.Schema, len(schema.Defs))
+		for k, v := range schema.Defs {
+			copied.Defs[k] = cloneSchema(v, visited)
+		}
+	}
+	copied.Items = cloneSchema(schema.Items, visited)
+	copied.AdditionalProperties = cloneSchemaAny(schema.AdditionalProperties, visited)
+	copied.Default = cloneSchemaAny(schema.Default, visited)
+	if schema.Enum != nil {
+		copied.Enum = make([]any, len(schema.Enum))
+		for i, item := range schema.Enum {
+			copied.Enum[i] = cloneSchemaAny(item, visited)
+		}
+	}
+	return copied
+}
+
+// cloneSchemaAny deep-copies arbitrary nested JSON schema values.
+func cloneSchemaAny(value any, visited map[*trpctool.Schema]*trpctool.Schema) any {
+	switch typed := value.(type) {
+	case nil:
+		return nil
+	case *trpctool.Schema:
+		return cloneSchema(typed, visited)
+	case trpctool.Schema:
+		copied := cloneSchema(&typed, visited)
+		return *copied
+	case map[string]any:
+		if typed == nil {
+			return map[string]any(nil)
+		}
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			out[k] = cloneSchemaAny(v, visited)
+		}
+		return out
+	case []any:
+		if typed == nil {
+			return []any(nil)
+		}
+		out := make([]any, len(typed))
+		for i, v := range typed {
+			out[i] = cloneSchemaAny(v, visited)
+		}
+		return out
+	case []string:
+		if typed == nil {
+			return []string(nil)
+		}
+		return append([]string(nil), typed...)
+	case []byte:
+		if typed == nil {
+			return []byte(nil)
+		}
+		return append([]byte(nil), typed...)
+	default:
+		rv := reflect.ValueOf(value)
+		switch rv.Kind() {
+		case reflect.Map, reflect.Slice, reflect.Pointer:
+			return cloneReflectValue(rv, visited).Interface()
+		default:
+			return value
+		}
+	}
+}
+
+// cloneReflectValue deep-copies composite map, slice, and pointer values.
+func cloneReflectValue(rv reflect.Value, visited map[*trpctool.Schema]*trpctool.Schema) reflect.Value {
+	if !rv.IsValid() {
+		return rv
+	}
+	switch rv.Kind() {
+	case reflect.Interface:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		elem := rv.Elem()
+		copied := cloneSchemaAny(elem.Interface(), visited)
+		out := reflect.New(rv.Type()).Elem()
+		if copied != nil {
+			out.Set(reflect.ValueOf(copied))
+		}
+		return out
+	case reflect.Map:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			out.SetMapIndex(cloneReflectValue(iter.Key(), visited), cloneReflectValue(iter.Value(), visited))
+		}
+		return out
+	case reflect.Slice:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out.Index(i).Set(cloneReflectValue(rv.Index(i), visited))
+		}
+		return out
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		if rv.Type() == reflect.TypeOf((*trpctool.Schema)(nil)) {
+			return reflect.ValueOf(cloneSchema(rv.Interface().(*trpctool.Schema), visited))
+		}
+		out := reflect.New(rv.Type().Elem())
+		out.Elem().Set(cloneReflectValue(rv.Elem(), visited))
+		return out
+	default:
+		return rv
+	}
 }

@@ -192,7 +192,7 @@ agents:
   action:
     system_prompt:
       files: [action_agent.md]
-    # 文件面:base_dir 是全部相对路径的沙箱根,read_roots 追加只读根;
+    # 文件面:base_dir 是全部相对路径基准,物理隔离边界由宿主机操作系统账号权限控制;
     # tools[] 列出的 file 工具即授权,未列出的不进入模型请求。
     file:
       base_dir: .
@@ -221,10 +221,9 @@ agents:
     model: glm-5.3                       # 覆盖全局 flash(plan 需更强推理)
     system_prompt:
       files: [plan_agent.md]
-    # 文件面:写根为计划后端交出的工作区根;read_roots: ["."] 允许只读部署根。
+    # 文件面:相对路径以计划后端工作区根 openspec 为基准;物理访问边界归宿主机操作系统账号权限。
     file:
       base_dir: openspec
-      read_roots: ["."]
     tools:
       # spec 工具:闭集操作(init/new/status/validate/archive/instructions/list),
       # 后端为计划后端 CLI(argv 直调,无 shell);计划文件本身经 file 面读写。

@@ -132,16 +132,22 @@ func (p *Policy) PreCall(ctx context.Context, in plugin.CallPayload) (plugin.Cal
 		return annotated, withVerdictLevel(plugin.Deny(reason, ruleID), level), nil
 	}
 
-	if (level == RiskHigh || level == RiskMedium) && p.consumer != nil {
-		if err := p.consumer.canAdmit(scope, level); err != nil {
-			return annotated, withVerdictLevel(plugin.Deny(budgetGateReason, ruleID), level), nil
-		}
-	}
 	if action == "hold" {
+		if (level == RiskHigh || level == RiskMedium) && p.consumer != nil {
+			if err := p.consumer.checkAdmit(scope, level); err != nil {
+				return annotated, withVerdictLevel(plugin.Deny(budgetGateReason, ruleID), level), nil
+			}
+		}
 		if reason == "" {
 			reason = "risk rule held the call for approval"
 		}
 		return annotated, withVerdictLevel(plugin.Hold(reason, ruleID, ""), level), nil
+	}
+
+	if (level == RiskHigh || level == RiskMedium) && p.consumer != nil {
+		if err := p.consumer.reserveAdmit(scope, in.CallID, level); err != nil {
+			return annotated, withVerdictLevel(plugin.Deny(budgetGateReason, ruleID), level), nil
+		}
 	}
 
 	audit := false

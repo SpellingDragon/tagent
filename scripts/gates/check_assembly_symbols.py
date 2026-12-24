@@ -3,11 +3,15 @@
 
 Rule: declarations in the composition root (assembly/) whose names have the
 resolve<Feature>, validate<Feature>, with<Feature>Resolver/With<Feature>Resolver,
-With|with|Register|Mount|Bind|Wire followed by Meditation/Governance/Telemetry/
-Compress/RL, or <feature>Port/<feature>Resolver shape are a feature-specific
-resolution path: the assembly root is then parsing a feature's name instead of
-mounting a generic plugin. Every such declaration is red unless it is registered
-in golden/runtime/assembly_symbols.json with the landing review that accepted it.
+[Ww]ith|[Rr]egister|[Mm]ount|[Bb]ind|[Ww]ire followed by Meditation/Governance/
+Telemetry/Compress/RL/Delivery/Approval/Approver, unexported feature module or
+backdoor helpers (sharedRLModule, meditationModule, record*Closer,
+ordered*Mount*, approver*Hook), or <feature>Port/<feature>Resolver/private
+binder interface shapes (e.g. factCommitterBinder) are a feature-specific
+resolution or backdoor path: the assembly root is then coupling to a feature's
+internals instead of mounting a generic plugin. Every such declaration is red
+unless it is registered in golden/runtime/assembly_symbols.json with the landing
+review that accepted it.
 
 The registry is a reviewed allowlist, not a learned baseline: --write-baseline
 is deliberately absent. Adding a symbol means editing the registry (and carrying
@@ -38,10 +42,20 @@ FUNC_RE = re.compile(
     r"^[ \t]*func[ \t]+(?:\([^)\n]*\)[ \t]*)?"
     r"((?:resolve|validate)[A-Z][A-Za-z0-9_]*"
     r"|[Ww]ith[A-Z][A-Za-z0-9_]*Resolver"
-    r"|(?:[Ww]ith|Register|Mount|Bind|Wire)(?:Meditation|Governance|Telemetry|Compress|RL)[A-Za-z0-9_]*)\b",
+    r"|(?:With|Register|Mount|Bind|Wire)(?:Meditation|Governance|Telemetry|Compress|RL|Delivery|Approver|Approval(?!s\b))[A-Za-z0-9_]*"
+    r"|(?:with|register|mount|wire)(?:Meditation|Governance|Telemetry|Compress|RL|Delivery|Approver|Approval)[A-Za-z0-9_]*"
+    r"|bind(?:Meditation|Governance|Telemetry|Compress|RL|Approver|Approval|Delivery(?!Flow\b))[A-Za-z0-9_]*"
+    r"|(?:shared)?(?:Meditation|Governance|Telemetry|Compress|RL)Module[A-Za-z0-9_]*"
+    r"|(?:meditation|governance|telemetry|compress|rl)Module[A-Za-z0-9_]*"
+    r"|record[A-Za-z0-9_]*Closer"
+    r"|ordered[A-Za-z0-9_]*Mount[A-Za-z0-9_]*"
+    r"|(?:approver|meditation|governance|telemetry|compress|rl)[A-Za-z0-9_]*Hook[A-Za-z0-9_]*)\b",
     re.M,
 )
-PORT_RE = re.compile(r"^[ \t]*type[ \t]+([A-Za-z_][A-Za-z0-9_]*(?:Port|Resolver))\b", re.M)
+PORT_RE = re.compile(
+    r"^[ \t]*type[ \t]+((?!deliveryFlowBinder\b)[A-Za-z_][A-Za-z0-9_]*Binder|[A-Za-z_][A-Za-z0-9_]*(?:Port|Resolver))\b",
+    re.M,
+)
 
 
 def load_registry(root, path):

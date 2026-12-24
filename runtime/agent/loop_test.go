@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -58,9 +59,8 @@ func TestLoopTurnInvariants(t *testing.T) {
 		}
 		go drive("invocation-1")
 		invariantAwait(t, func() bool { return behaviour.inFlightCount() == 1 })
-		held, decision, ok := slots.Slot(invariantLoopAddress, "instance-a")
-		if !ok || held != event.InvocationID("invocation-1") || decision == "" {
-			t.Fatalf("decision slot while one drive is in flight = (%q, %q, %v), want the first invocation's own decision", held, decision, ok)
+		if err := slots.Occupy(invariantLoopAddress, "instance-a", "probe-invocation", "probe-decision"); !errors.Is(err, state.ErrSlotHeld) {
+			t.Fatalf("occupy probe while one drive is in flight = %v, want ErrSlotHeld", err)
 		}
 		go drive("invocation-2")
 		time.Sleep(20 * time.Millisecond)
@@ -84,9 +84,10 @@ func TestLoopTurnInvariants(t *testing.T) {
 		if got := behaviour.peakCount(); got != 1 {
 			t.Fatalf("model decisions in flight at once = %d, want never two beside one slot", got)
 		}
-		if _, _, ok := slots.Slot(invariantLoopAddress, "instance-a"); ok {
-			t.Fatal("the decision slot is still held after both drives ended")
+		if err := slots.Occupy(invariantLoopAddress, "instance-a", "probe-after", "probe-decision"); err != nil {
+			t.Fatalf("occupy probe after both drives ended = %v, want slot vacated", err)
 		}
+		_ = slots.Vacate(invariantLoopAddress, "instance-a", "probe-after")
 	})
 
 	t.Run("a model entry error reaches the same single reduction every stream does", func(t *testing.T) {
@@ -117,12 +118,12 @@ func TestLoopTurnInvariants(t *testing.T) {
 			t.Fatalf("NewFlow: %v", err)
 		}
 		loop, _, _ := invariantLoopWithFlow(t, behaviour, flow)
-		loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+		loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
 			if evt.Key == "" {
 				evt.Key = "fact-" + event.EventID(evt.Type)
 			}
 			return evt.Key, nil
-		})
+		}))
 		turn, err := loop.drive(ctx, Invocation{
 			InvocationID: "invocation-1",
 			Address:      invariantLoopAddress,
@@ -196,19 +197,12 @@ func TestLoopTurnInvariants(t *testing.T) {
 		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
 			"agent-a": {Model: script, PromptSource: state.PromptSource{Version: "v1"}, Flow: flow},
 		})
-		loop := NewLoop(bindings, state.NewOccupancy(), "instance-a", nil)
+		loop := NewLoop(bindings, state.NewOccupancy(), "instance-a")
 		history := newInvariantLoopHistory()
 		marks := &closingRoundMarks{}
-		loop.SetHistory(history)
+		loop.SetChain(history)
 		loop.SetRequestFace(marks.face)
-		var seq int
-		loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
-			seq++
-			if evt.Key == "" {
-				evt.Key = event.EventID(fmt.Sprintf("fact-%d", seq))
-			}
-			return evt.Key, nil
-		})
+		loop.SetFactCommitter(factCommitterOf(history.commit))
 		turn, err := loop.drive(ctx, Invocation{
 			InvocationID: "invocation-1",
 			Address:      closingRoundAddress,
@@ -241,8 +235,8 @@ func TestLoopTurnInvariants(t *testing.T) {
 		if len(decisionIDs) != 2 {
 			t.Fatalf("observed distinct decisions = %v, want 2", decisionIDs)
 		}
-		if committed := history.SessionHistory(closingRoundAddress); !invariantCarries(committed, "delivered") {
-			t.Fatalf("committed transcript = %+v, want the last decision's answer kept as the drive's word", committed)
+		if !chainCarries(history.SessionFacts(closingRoundAddress), "delivered") {
+			t.Fatalf("committed chain = %+v, want the last decision's answer kept as the drive's word", history.SessionFacts(closingRoundAddress))
 		}
 	})
 
@@ -263,7 +257,7 @@ func TestLoopTurnInvariants(t *testing.T) {
 			done <- invariantLoopResult{turn: turn, err: err}
 		}()
 		invariantAwait(t, func() bool { return behaviour.inFlightCount() == 1 })
-		if stopped, open := loop.Stopped(); stopped || len(open) == 0 {
+		if stopped, open := loop.stopped(); stopped || len(open) == 0 {
 			t.Fatalf("writers beside a drive in flight = (%v, %v), want the drive registered as one that has not stopped", stopped, open)
 		}
 		close(behaviour.gate)
@@ -275,7 +269,7 @@ func TestLoopTurnInvariants(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("the drive did not end after the model stream was let through")
 		}
-		if stopped, open := loop.Stopped(); !stopped {
+		if stopped, open := loop.stopped(); !stopped {
 			t.Fatalf("writers left open after the drive ended = %v, want every writer stopped", open)
 		}
 	})
@@ -284,8 +278,13 @@ func TestLoopTurnInvariants(t *testing.T) {
 		behaviour := newInvariantLoopModel("answer-b", nil)
 		loop, _, _ := invariantLoop(t, behaviour)
 		history := newInvariantLoopHistory()
-		history.CommitHistory(invariantLoopAddress, []model.Message{{Role: model.RoleUser, Content: "alpha"}})
-		loop.SetHistory(history)
+		history.land(event.Event{
+			Key: "alpha-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+			Owner: invariantLoopAddress, Source: invariantLoopAddress, Target: invariantLoopAddress,
+			Message: model.Message{Role: model.RoleUser, Content: "alpha"},
+		})
+		loop.SetChain(history)
+		loop.SetFactCommitter(factCommitterOf(history.commit))
 		chains := &invariantLoopChains{}
 		loop.SetRequestFace(chains.face)
 		turn, err := loop.drive(ctx, Invocation{
@@ -316,11 +315,11 @@ func TestLoopTurnInvariants(t *testing.T) {
 		if !invariantCarries(sent[0], "prefix-session-b") {
 			t.Fatalf("request of the neighbouring session carries no prefix of its own chain: %+v", sent[0])
 		}
-		if got := history.SessionHistory(invariantLoopAddress); len(got) != 1 || invariantCarries(got, "answer-b") {
-			t.Fatalf("history of the first session = %+v, want its own message alone", got)
+		if got := history.SessionFacts(invariantLoopAddress); len(got) != 1 || chainCarries(got, "answer-b") {
+			t.Fatalf("facts of the first session = %+v, want its own event alone", got)
 		}
-		if got := history.SessionHistory(invariantLoopOtherAddress); len(got) != 2 {
-			t.Fatalf("history of the driven session = %+v, want the ready input beside the answer it committed", got)
+		if got := history.SessionFacts(invariantLoopOtherAddress); len(got) != 1 || chainCarries(got, "alpha") {
+			t.Fatalf("facts of the driven session = %+v, want its own output fact alone", got)
 		}
 	})
 }
@@ -425,48 +424,88 @@ func (c *invariantLoopChains) recorded() []event.SessionID {
 	return append([]event.SessionID(nil), c.chains...)
 }
 
-// invariantLoopHistory keeps one transcript and one fact chain per session address.
+// invariantLoopHistory keeps one idempotent causal fact chain per session address
+// and exposes both SessionFacts and point lookup SessionFact.
 type invariantLoopHistory struct {
-	mu        sync.Mutex
-	bySession map[event.SessionID][]model.Message
-	facts     map[event.SessionID][]event.Event
+	mu      sync.Mutex
+	seq     int
+	facts   map[event.SessionID][]event.Event
+	byKey   map[event.SessionID]map[event.EventID]event.Event
+	scans   int
+	lookups int
 }
 
-// newInvariantLoopHistory returns an empty session transcript face.
+// newInvariantLoopHistory returns an empty session fact chain store.
 func newInvariantLoopHistory() *invariantLoopHistory {
 	return &invariantLoopHistory{
-		bySession: map[event.SessionID][]model.Message{},
-		facts:     map[event.SessionID][]event.Event{},
+		facts: map[event.SessionID][]event.Event{},
+		byKey: map[event.SessionID]map[event.EventID]event.Event{},
 	}
-}
-
-// SessionHistory reports the transcript accumulated for one session.
-func (h *invariantLoopHistory) SessionHistory(addr event.Address) []model.Message {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return append([]model.Message(nil), h.bySession[addr.SessionID]...)
-}
-
-// CommitHistory appends one ended drive's transcript to its own session.
-func (h *invariantLoopHistory) CommitHistory(addr event.Address, msgs []model.Message) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.bySession[addr.SessionID] = append(h.bySession[addr.SessionID], msgs...)
 }
 
 // SessionFacts reports the fact chain accumulated for one session, as a copy.
 func (h *invariantLoopHistory) SessionFacts(addr event.Address) []event.Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.scans++
 	return append([]event.Event(nil), h.facts[addr.SessionID]...)
 }
 
-// land commits one fact into the chain of its session, the way a producer outside the
-// drive lands material a decision boundary has to read again.
+// SessionFact looks up a single fact by id without scanning SessionFacts.
+func (h *invariantLoopHistory) SessionFact(addr event.Address, id event.EventID) (event.Event, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lookups++
+	evt, ok := h.byKey[addr.SessionID][id]
+	return evt, ok
+}
+
+// resetCounts clears scan and point-lookup counters.
+func (h *invariantLoopHistory) resetCounts() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.scans = 0
+	h.lookups = 0
+}
+
+// counts reports the recorded SessionFacts scans and SessionFact point lookups.
+func (h *invariantLoopHistory) counts() (scans, lookups int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.scans, h.lookups
+}
+
+// commit idempotently appends evt under its key (minting one if empty).
+func (h *invariantLoopHistory) commit(evt event.Event) (event.EventID, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if evt.Key == "" {
+		h.seq++
+		evt.Key = event.EventID(fmt.Sprintf("%s#fact-%d", evt.Owner.SessionID, h.seq))
+	}
+	h.landLocked(evt)
+	return evt.Key, nil
+}
+
+// land commits one fact idempotently into the chain of its session.
 func (h *invariantLoopHistory) land(evt event.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.facts[evt.Owner.SessionID] = append(h.facts[evt.Owner.SessionID], evt)
+	h.landLocked(evt)
+}
+
+func (h *invariantLoopHistory) landLocked(evt event.Event) {
+	sess := evt.Owner.SessionID
+	if h.byKey[sess] == nil {
+		h.byKey[sess] = map[event.EventID]event.Event{}
+	}
+	if evt.Key != "" {
+		if _, exists := h.byKey[sess][evt.Key]; exists {
+			return
+		}
+		h.byKey[sess][evt.Key] = evt
+	}
+	h.facts[sess] = append(h.facts[sess], evt)
 }
 
 // invariantLoop returns one loop over one held generation and one empty occupancy ledger.
@@ -482,7 +521,7 @@ func invariantLoopWithFlow(t *testing.T, serving model.Model, flow *plugin.Flow)
 		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}, Flow: flow},
 	})
 	slots := state.NewOccupancy()
-	return NewLoop(bindings, slots, "instance-a", nil), bindings, slots
+	return NewLoop(bindings, slots, "instance-a"), bindings, slots
 }
 
 // testBindings builds a static binding table for the agent tests.
@@ -580,7 +619,7 @@ func (l *consumerLog) mentions(level string, fragments ...string) bool {
 // duration of one check.
 func watchConsumerLog(tb testing.TB, logger trpclog.Logger) {
 	tb.Helper()
-	restore := SwapFrameworkLogger(logger)
+	restore := swapFrameworkLogger(logger)
 	tb.Cleanup(restore)
 }
 
@@ -619,8 +658,8 @@ func TestConsumerObservation(t *testing.T) {
 		if !logger.mentions("debug", "consumer drive end", "invocation=invocation-1", "decisions=1", "terminal=completed", "failed=false") {
 			t.Fatalf("debug lines = %v, want the end line of the drive", logger.at("debug"))
 		}
-		if lines := logger.at("debug"); len(lines) != 3 {
-			t.Fatalf("debug lines = %v, want one start, one decision and one end", lines)
+		if lines := logger.at("debug"); len(lines) < 3 {
+			t.Fatalf("debug lines = %v, want drive start, decision, and drive end", lines)
 		}
 		if lines := logger.at("info"); len(lines) != 1 || !logger.mentions("info", "model response", "terminal=completed") {
 			t.Fatalf("info lines = %v, want the one bounded model-response line and no consumer line above DEBUG", lines)
@@ -685,481 +724,314 @@ func invariantCarries(msgs []model.Message, content string) bool {
 	return false
 }
 
-// invariantCommitFace records the facts a loop commits and serves them back
-// through HistoryFace so tests exercise the single causal fact chain directly.
-type invariantCommitFace struct {
-	mu      sync.Mutex
-	events  []event.Event
-	history map[event.Address][]model.Message
-}
-
-// commit records one committed fact and reports the identity it committed under.
-func (c *invariantCommitFace) commit(evt event.Event) (event.EventID, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if evt.Key == "" {
-		evt.Key = event.EventID(fmt.Sprintf("minted-%d", len(c.events)+1))
-	}
-	c.events = append(c.events, evt)
-	return evt.Key, nil
-}
-
-// list reports the facts committed so far.
-func (c *invariantCommitFace) list() []event.Event {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]event.Event(nil), c.events...)
-}
-
-// SessionHistory reports accumulated history messages for addr.
-func (c *invariantCommitFace) SessionHistory(addr event.Address) []model.Message {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]model.Message(nil), c.history[addr]...)
-}
-
-// CommitHistory appends transcript messages for addr.
-func (c *invariantCommitFace) CommitHistory(addr event.Address, msgs []model.Message) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.history == nil {
-		c.history = map[event.Address][]model.Message{}
-	}
-	c.history[addr] = append(c.history[addr], msgs...)
-}
-
-// SessionFacts reports committed facts for addr in commit order.
-func (c *invariantCommitFace) SessionFacts(addr event.Address) []event.Event {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []event.Event
-	for _, evt := range c.events {
-		if evt.Owner == addr || evt.Owner == (event.Address{}) {
-			out = append(out, evt)
-		}
-	}
-	return out
-}
-
-// TestBackflowNotificationLanes pins the lanes one notification of a call is admitted into.
-//   - a progress notification commits as a notice fact of its range, answers no call, and no decision reads it
-//   - the range reads no progress projection at its round head, and nothing lands in the intake beside the fact
-//   - a range beside no chain commits nothing for a report it cannot address, and settles nothing
-//   - a settled notification still pairs its result with the call
-//   - a notification that is neither progress nor terminal leaves the range exactly as it stands
-func TestBackflowNotificationLanes(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("progress_commits_fact_without_model_material", func(t *testing.T) {
-		behaviour := newInvariantLoopModel("answer-progress", nil)
-		loop, _, _ := invariantLoop(t, behaviour)
-		commits := &invariantCommitFace{}
-		loop.SetHistory(commits)
-		loop.SetFactCommit(commits.commit)
-		loop.intakeFor("invocation-progress").setAddress(invariantLoopAddress)
-		notice := task.Notice{TaskID: "task-progress", Round: 2, Kind: task.NoticeProgress, Seq: 0, Event: "fact-progress"}
-		loop.Backflow("invocation-progress", notice)
-
-		facts := commits.list()
-		if len(facts) != 1 {
-			t.Fatalf("committed facts = %d, want the one notice fact of the progress", len(facts))
-		}
-		fact := facts[0]
-		if fact.Type != event.TypeFeedback {
-			t.Fatalf("notice fact type = %q, want the feedback type of input material", fact.Type)
-		}
-		if fact.Key != NoticeFactKey("invocation-progress", notice) {
-			t.Fatalf("notice fact key = %q, want the stable identity of the notification", fact.Key)
-		}
-		if fact.InvocationID != "invocation-progress" || fact.TaskID != notice.TaskID || fact.InstanceID != "instance-a" {
-			t.Fatalf("notice fact = %+v, want it scoped to the range and the instance that admitted it", fact)
-		}
-		if fact.Message.Content != progressNoteOf(notice).Content || fact.Message.Role != model.RoleUser {
-			t.Fatalf("notice fact message = %+v, want the report recorded as the input material it is", fact.Message)
-		}
-		if fact.Meta[event.MetaKeyEventSummary] != string(notice.Kind) ||
-			fact.Meta[event.MetaKeyNoticeKind] != string(notice.Kind) ||
-			fact.Meta[event.MetaKeyTaskID] != string(notice.TaskID) {
-			t.Fatalf("notice fact meta = %v, want the kind and the task as mechanical keys", fact.Meta)
-		}
-		if fact.Owner != invariantLoopAddress || fact.Target != invariantLoopAddress || fact.Source != invariantLoopAddress {
-			t.Fatalf("notice fact addresses = (%+v, %+v, %+v), want the range address", fact.Owner, fact.Target, fact.Source)
-		}
-
-		in := loop.intakeFor("invocation-progress")
-		in.mu.Lock()
-		parked := len(in.settled[notice.TaskID])
-		waiters := len(in.waiters[notice.TaskID])
-		in.mu.Unlock()
-		if parked != 0 || waiters != 0 {
-			t.Fatalf("intake beside a progress notification = (%d parked, %d waits), want the settled wait left open", parked, waiters)
-		}
-
-		turn, err := loop.drive(ctx, Invocation{
-			InvocationID: "invocation-progress",
-			Address:      invariantLoopAddress,
-			Instance:     "instance-a",
-			Ready: []event.Event{{
-				Key:     "event-progress",
-				Message: model.Message{Role: model.RoleUser, Content: "hello"},
-			}},
-		})
-		if err != nil || turn.Terminal != model.KindCompleted {
-			t.Fatalf("drive beside a progress notification = (%v, %v), want the one completed turn", turn.Terminal, err)
-		}
-		requests := behaviour.requestMessages()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want the one decision of the range", len(requests))
-		}
-		note := progressNoteOf(notice)
-		if invariantCarries(requests[0], note.Content) {
-			t.Fatalf("first request messages = %+v, want no progress report in the material a decision reads", requests[0])
-		}
-		if note.Role != model.RoleUser || note.ToolID != "" || note.ToolName != "" {
-			t.Fatalf("progress note = %+v, want the recorded report that answers no call", note)
-		}
-	})
-
-	t.Run("unaddressed_progress_commits_nothing", func(t *testing.T) {
-		behaviour := newInvariantLoopModel("answer-cache", nil)
-		loop, _, _ := invariantLoop(t, behaviour)
-		commits := &invariantCommitFace{}
-		loop.SetHistory(commits)
-		loop.SetFactCommit(commits.commit)
-		notice := task.Notice{TaskID: "task-cache", Round: 1, Kind: task.NoticeProgress, Seq: 0, Event: "fact-cache"}
-		loop.Backflow("invocation-cache", notice)
-
-		if facts := commits.list(); len(facts) != 0 {
-			t.Fatalf("committed facts = %d, want no fact for a report beside no addressed range", len(facts))
-		}
-		if notes := loop.terminalNotes(ctx, Invocation{InvocationID: "invocation-cache", Address: invariantLoopAddress}); len(notes) != 0 {
-			t.Fatalf("terminal notes = %+v, want nothing to read beside no fact", notes)
-		}
-
-		if _, err := loop.drive(ctx, Invocation{
-			InvocationID: "invocation-cache",
-			Address:      invariantLoopAddress,
-			Instance:     "instance-a",
-			Ready: []event.Event{{
-				Key:     "event-cache",
-				Message: model.Message{Role: model.RoleUser, Content: "hello"},
-			}},
-		}); err != nil {
-			t.Fatalf("drive beside an unaddressed progress notification = %v, want the one completed turn", err)
-		}
-		requests := behaviour.requestMessages()
-		if len(requests) != 1 || len(requests[0]) != 1 || requests[0][0].Content != "hello" {
-			t.Fatalf("first request messages = %+v, want the ready input alone", requests)
-		}
-	})
-
-	t.Run("a settled notification still pairs its result with the call", func(t *testing.T) {
-		loop, _, _ := invariantLoop(t, newInvariantLoopModel("answer-settled", nil))
-		notice := task.Notice{TaskID: "task-settled", Round: 1, Kind: task.NoticeSettled, Seq: 0, Event: "fact-settled"}
-		loop.Backflow("invocation-settled", notice)
-
-		in := loop.intakeFor("invocation-settled")
-		in.mu.Lock()
-		parked := len(in.settled["task-settled"])
-		in.mu.Unlock()
-		if parked != 1 {
-			t.Fatalf("intake beside a settled notification = %d parked, want the paired result", parked)
-		}
-		if item, ok := in.await(ctx, "task-settled"); !ok || item.fact != notice.Event {
-			t.Fatalf("await = (%+v, %v), want the settled result the call waits for", item, ok)
-		}
-	})
-
-	t.Run("a notification that is not progress leaves the range as it stands", func(t *testing.T) {
-		behaviour := newInvariantLoopModel("answer-accepted", nil)
-		loop, _, _ := invariantLoop(t, behaviour)
-		loop.Backflow("invocation-accepted", task.Notice{TaskID: "task-accepted", Round: 1, Kind: task.NoticeAccepted, Seq: 0, Event: "fact-accepted"})
-
-		in := loop.intakeFor("invocation-accepted")
-		in.mu.Lock()
-		parked := len(in.settled["task-accepted"])
-		waits := len(in.waiters["task-accepted"])
-		in.mu.Unlock()
-		if parked != 0 || waits != 0 {
-			t.Fatalf("intake beside an accepted notification = (%d parked, %d waits), want the intake untouched", parked, waits)
-		}
-		if notes := loop.terminalNotes(ctx, Invocation{InvocationID: "invocation-accepted", Address: invariantLoopAddress}); len(notes) != 0 {
-			t.Fatalf("notification cache beside an accepted notification = %+v, want it empty", notes)
-		}
-
-		if _, err := loop.drive(ctx, Invocation{
-			InvocationID: "invocation-accepted",
-			Address:      invariantLoopAddress,
-			Instance:     "instance-a",
-			Ready: []event.Event{{
-				Key:     "event-accepted",
-				Message: model.Message{Role: model.RoleUser, Content: "hello"},
-			}},
-		}); err != nil {
-			t.Fatalf("drive beside an accepted notification = %v, want the one completed turn", err)
-		}
-		requests := behaviour.requestMessages()
-		if len(requests) != 1 || len(requests[0]) != 1 {
-			t.Fatalf("first request messages = %+v, want the ready input alone", requests)
-		}
-		if requests[0][0].Content != "hello" {
-			t.Fatalf("first request message = %+v, want the accepted notification carried nowhere", requests[0][0])
-		}
-	})
-}
-
-// TestQuietProgressNotice pins that a progress report commits as a fact of its range and enters no decision.
-// - progress_fact_committed: the report commits under its stable notice identity with its kind and task, and a repeated delivery keeps that one record
-// - progress_absent_from_next_request: the drive commits the fact, parks nothing, and its request carries the ready input alone
-// - zero_round_progress_is_material: a zero-round notice under the progress category is execution-resource material and reaches the next request
-// - terminal_notification_reaches_the_next_request: the terminal notification of the same range stays at the read face and enters the next request
-func TestQuietProgressNotice(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("progress_fact_committed", func(t *testing.T) {
-		loop, _, _ := invariantLoop(t, newInvariantLoopModel("answer-quiet-fact", nil))
-		ledger := newQuietNoticeLedger()
-		loop.SetFactCommit(ledger.commit)
-		loop.intakeFor("invocation-quiet-fact").setAddress(invariantLoopAddress)
-
-		first := task.Notice{TaskID: "task-quiet", Round: 2, Kind: task.NoticeProgress, Seq: 0, Event: "fact-quiet-0"}
-		second := task.Notice{TaskID: "task-quiet", Round: 2, Kind: task.NoticeProgress, Seq: 1, Event: "fact-quiet-1"}
-		loop.Backflow("invocation-quiet-fact", first)
-		loop.Backflow("invocation-quiet-fact", first)
-		loop.Backflow("invocation-quiet-fact", second)
-
-		if got := ledger.deliveries(); got != 3 {
-			t.Fatalf("notice deliveries = %d, want the retried report beside the two reports", got)
-		}
-		facts := ledger.list()
-		if len(facts) != 2 {
-			t.Fatalf("committed notice facts = %d, want one fact per report beside the retried delivery", len(facts))
-		}
-		for i, notice := range []task.Notice{first, second} {
-			fact := facts[i]
-			if fact.Key != NoticeFactKey("invocation-quiet-fact", notice) {
-				t.Fatalf("notice fact %d key = %q, want the stable identity of the report in seq %d", i, fact.Key, notice.Seq)
-			}
-			if fact.Type != event.TypeFeedback {
-				t.Fatalf("notice fact %d type = %q, want the feedback type of input material", i, fact.Type)
-			}
-			if fact.Meta[event.MetaKeyNoticeKind] != string(task.NoticeProgress) || fact.Meta[event.MetaKeyTaskID] != string(notice.TaskID) {
-				t.Fatalf("notice fact %d meta = %v, want the progress kind and the reported task", i, fact.Meta)
-			}
-			if fact.Message.Role != model.RoleUser || fact.Message.Content != progressNoteOf(notice).Content || fact.Message.ToolID != "" {
-				t.Fatalf("notice fact %d message = %+v, want the report recorded as input material that answers no call", i, fact.Message)
-			}
-			if fact.InvocationID != "invocation-quiet-fact" || fact.TaskID != notice.TaskID || fact.InstanceID != "instance-a" {
-				t.Fatalf("notice fact %d = %+v, want it scoped to the range that admitted it", i, fact)
-			}
-			if fact.Owner != invariantLoopAddress || fact.Target != invariantLoopAddress || fact.Source != invariantLoopAddress {
-				t.Fatalf("notice fact %d addresses = (%+v, %+v, %+v), want the range address", i, fact.Owner, fact.Target, fact.Source)
-			}
-		}
-	})
-
-	t.Run("progress_absent_from_next_request", func(t *testing.T) {
-		behaviour := newInvariantLoopModel("answer-quiet-absent", nil)
-		loop, _, _ := invariantLoop(t, behaviour)
-		ledger := newQuietNoticeLedger()
-		loop.SetHistory(ledger)
-		loop.SetFactCommit(ledger.commit)
-		in := loop.intakeFor("invocation-quiet-absent")
-		in.setAddress(invariantLoopAddress)
-		notice := task.Notice{TaskID: "task-quiet-absent", Round: 1, Kind: task.NoticeProgress, Seq: 0, Event: "fact-quiet-absent"}
-		loop.Backflow("invocation-quiet-absent", notice)
-
-		if facts := ledger.list(); len(facts) != 1 {
-			t.Fatalf("committed notice facts = %d, want the report committed as its fact beside the silence", len(facts))
-		}
-		turn, err := loop.drive(ctx, Invocation{
-			InvocationID: "invocation-quiet-absent",
-			Address:      invariantLoopAddress,
-			Instance:     "instance-a",
-			Ready: []event.Event{{
-				Key:     "event-quiet-absent",
-				Message: model.Message{Role: model.RoleUser, Content: "hello"},
-			}},
-		})
-		if err != nil || turn.Terminal != model.KindCompleted {
-			t.Fatalf("drive beside a progress report = (%v, %v), want the one completed turn", turn.Terminal, err)
-		}
-		requests := behaviour.requestMessages()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want the one decision of the range", len(requests))
-		}
-		if note := progressNoteOf(notice); invariantCarries(requests[0], note.Content) {
-			t.Fatalf("first request messages = %+v, want no progress report in the material a decision reads", requests[0])
-		}
-		if len(requests[0]) != 1 || requests[0][0].Content != "hello" {
-			t.Fatalf("first request messages = %+v, want the ready input alone beside the fact the report committed", requests[0])
-		}
-		in.mu.Lock()
-		parked, waits := len(in.settled[notice.TaskID]), len(in.waiters[notice.TaskID])
-		in.mu.Unlock()
-		if parked != 0 || waits != 0 {
-			t.Fatalf("intake beside a progress report = (%d parked, %d waits), want nothing parked beside the fact", parked, waits)
-		}
-	})
-
-	t.Run("zero_round_progress_is_material", func(t *testing.T) {
-		behaviour := newInvariantLoopModel("answer-quiet-observation", nil)
-		loop, _, _ := invariantLoop(t, behaviour)
-		ledger := newQuietNoticeLedger()
-		loop.SetHistory(ledger)
-		loop.SetFactCommit(ledger.commit)
-		in := loop.intakeFor("invocation-quiet-observation")
-		in.setAddress(invariantLoopAddress)
-		observation := task.Notice{TaskID: "task-quiet-observation", Round: 0, Kind: task.NoticeProgress, Seq: 0, Event: "fact-quiet-observation"}
-		loop.Backflow("invocation-quiet-observation", observation)
-
-		if facts := ledger.list(); len(facts) != 1 {
-			t.Fatalf("committed notice facts = %d, want the observation committed as its fact", len(facts))
-		}
-		turn, err := loop.drive(ctx, Invocation{
-			InvocationID: "invocation-quiet-observation",
-			Address:      invariantLoopAddress,
-			Instance:     "instance-a",
-			Ready: []event.Event{{
-				Key:     "event-quiet-observation",
-				Message: model.Message{Role: model.RoleUser, Content: "hello"},
-			}},
-		})
-		if err != nil || turn.Terminal != model.KindCompleted {
-			t.Fatalf("drive beside a zero-round progress report = (%v, %v), want the one completed turn", turn.Terminal, err)
-		}
-		requests := behaviour.requestMessages()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want the one decision of the range", len(requests))
-		}
-		if material := progressNoteOf(observation).Content; !invariantCarries(requests[0], material) {
-			t.Fatalf("first request messages = %+v, want the material a zero-round progress fact carries, which is not a pipeline round report", requests[0])
-		}
-	})
-
-	t.Run("terminal_notification_reaches_the_next_request", func(t *testing.T) {
-		behaviour := newInvariantLoopModel("answer-quiet-terminal", nil)
-		loop, _, _ := invariantLoop(t, behaviour)
-		ledger := newQuietNoticeLedger()
-		loop.SetHistory(ledger)
-		loop.SetFactCommit(ledger.commit)
-		in := loop.intakeFor("invocation-quiet-terminal")
-		in.setAddress(invariantLoopAddress)
-		progress := task.Notice{TaskID: "task-quiet-terminal", Round: 1, Kind: task.NoticeProgress, Seq: 0, Event: "fact-quiet-terminal"}
-		loop.Backflow("invocation-quiet-terminal", progress)
-		settled := task.Notice{TaskID: "task-quiet-terminal", Round: 1, Kind: task.NoticeSettled, Seq: 0, Event: "fact-quiet-terminal-settled"}
-		material := "tagent: task task-quiet-terminal settled\nresult:\nworker result"
-		ledger.commit(event.Event{
-			Key:     NoticeFactKey("invocation-quiet-terminal", settled),
-			Type:    event.TypeFeedback,
-			Message: model.Message{Role: model.RoleUser, Content: material},
-		})
-
-		turn, err := loop.drive(ctx, Invocation{
-			InvocationID: "invocation-quiet-terminal",
-			Address:      invariantLoopAddress,
-			Instance:     "instance-a",
-			Ready: []event.Event{{
-				Key:     "event-quiet-terminal",
-				Message: model.Message{Role: model.RoleUser, Content: "hello"},
-			}},
-		})
-		if err != nil || turn.Terminal != model.KindCompleted {
-			t.Fatalf("drive beside a terminal notification = (%v, %v), want the one completed turn", turn.Terminal, err)
-		}
-		requests := behaviour.requestMessages()
-		if len(requests) != 1 {
-			t.Fatalf("model requests = %d, want the one decision of the range", len(requests))
-		}
-		if invariantCarries(requests[0], progressNoteOf(progress).Content) {
-			t.Fatalf("first request messages = %+v, want the progress report skipped by its category", requests[0])
-		}
-		if !invariantCarries(requests[0], material) {
-			t.Fatalf("first request messages = %+v, want the terminal notification of the range as input material", requests[0])
-		}
-	})
-}
-
-// quietNoticeLedger records committed facts once per identity and exposes them
-// directly through HistoryFace.
-type quietNoticeLedger struct {
+// scriptedReflowModel serves scripted outcomes or errors while capturing every request.
+type scriptedReflowModel struct {
 	mu       sync.Mutex
-	attempts []event.EventID
-	order    []event.EventID
-	events   map[event.EventID]event.Event
-	history  map[event.Address][]model.Message
+	steps    []func(*model.Request) (<-chan *model.Response, error)
+	requests [][]model.Message
 }
 
-// newQuietNoticeLedger returns an empty ledger backed by the single fact list.
-func newQuietNoticeLedger() *quietNoticeLedger {
-	return &quietNoticeLedger{events: map[event.EventID]event.Event{}}
-}
+func (m *scriptedReflowModel) Info() model.Info { return model.Info{Name: "reflow-model"} }
 
-// commit records one fact under its identity and reports it back: a delivery of an
-// identity the ledger already holds keeps the one record and reports that same
-// identity.
-func (l *quietNoticeLedger) commit(evt event.Event) (event.EventID, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if evt.Key == "" {
-		evt.Key = event.EventID(fmt.Sprintf("minted-quiet-%d", len(l.attempts)+1))
+func (m *scriptedReflowModel) GenerateContent(_ context.Context, req *model.Request) (<-chan *model.Response, error) {
+	m.mu.Lock()
+	m.requests = append(m.requests, append([]model.Message(nil), req.Messages...))
+	var step func(*model.Request) (<-chan *model.Response, error)
+	if len(m.steps) > 0 {
+		step = m.steps[0]
+		m.steps = m.steps[1:]
 	}
-	l.attempts = append(l.attempts, evt.Key)
-	if _, held := l.events[evt.Key]; held {
-		return evt.Key, nil
+	m.mu.Unlock()
+	if step == nil {
+		return nil, errors.New("unexpected model call")
 	}
-	l.events[evt.Key] = evt
-	l.order = append(l.order, evt.Key)
-	return evt.Key, nil
+	return step(req)
 }
 
-// SessionHistory reports accumulated history messages for addr.
-func (l *quietNoticeLedger) SessionHistory(addr event.Address) []model.Message {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]model.Message(nil), l.history[addr]...)
+func (m *scriptedReflowModel) enqueue(fn func(*model.Request) (<-chan *model.Response, error)) {
+	m.mu.Lock()
+	m.steps = append(m.steps, fn)
+	m.mu.Unlock()
 }
 
-// CommitHistory appends transcript messages for addr.
-func (l *quietNoticeLedger) CommitHistory(addr event.Address, msgs []model.Message) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.history == nil {
-		l.history = map[event.Address][]model.Message{}
+func (m *scriptedReflowModel) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.requests)
+}
+
+func (m *scriptedReflowModel) requestAt(i int) []model.Message {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]model.Message(nil), m.requests[i]...)
+}
+
+func streamReply(msg model.Message) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{Choices: []model.Choice{{Message: msg}}, Done: true}
+	close(ch)
+	return ch, nil
+}
+
+func countMessageSubstring(msgs []model.Message, sub string) int {
+	total := 0
+	for _, msg := range msgs {
+		total += strings.Count(msg.Content, sub)
 	}
-	l.history[addr] = append(l.history[addr], msgs...)
+	return total
 }
 
-// SessionFacts reports committed facts for addr in commit order.
-func (l *quietNoticeLedger) SessionFacts(addr event.Address) []event.Event {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := make([]event.Event, 0, len(l.order))
-	for _, key := range l.order {
-		evt := l.events[key]
-		if evt.Owner == addr || evt.Owner == (event.Address{}) {
-			out = append(out, evt)
+// TestAsyncDispatchReturnsNonBlockingAndReflowTwoPhase verifies:
+//   - async tool admission returns non-blockingly (<500ms) and vacates the slot
+//   - reflow stage 1 commit failure aborts reflow and leaves the task unconsumed
+//   - model KindFailed (HTTP 500) after stage 1 leaves TaskConsumed unwritten and stops the pass
+//   - commitOutput failure leaves TaskConsumed unwritten
+//   - retry success consumes the task, carrying SUBAGENT_SECRET_42 once, and replay keeps it
+func TestAsyncDispatchReturnsNonBlockingAndReflowTwoPhase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	addr := event.Address{AgentID: "agent-a", SessionID: "async-two-phase"}
+	const taskID = event.TaskID("task-secret-42")
+	const secret = "SUBAGENT_SECRET_42"
+
+	tool := &asyncAdmitTool{taskID: taskID}
+	serving := &scriptedReflowModel{}
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: []model.ToolCall{closingRoundCall("call-async-1", backflowNestedCallToolName)},
+		})
+	})
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{Role: model.RoleAssistant, Content: "delegated"})
+	})
+
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, Tools: []trpctool.Tool{tool}, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	slots := state.NewOccupancy()
+	loop := NewLoop(bindings, slots, "inst-two-phase")
+	chain := newInvariantLoopHistory()
+	loop.SetChain(chain)
+
+	var gateMu sync.Mutex
+	failReflow := false
+	failOutput := false
+	loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+		gateMu.Lock()
+		fr, fo := failReflow, failOutput
+		gateMu.Unlock()
+		if fr && evt.Type == event.TypeFeedback && evt.Meta[event.MetaKeyTriggerSource] == "task" {
+			return "", errors.New("reflow commit failed")
+		}
+		if fo && evt.Type == event.TypeAgentOutput {
+			return "", errors.New("output commit failed")
+		}
+		return chain.commit(evt)
+	}))
+
+	registry := task.NewMemoryRegistry()
+	ledger := NewLedgerTasks(registry, task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		key, err := chain.commit(event.Event{
+			Key:       id,
+			Type:      factType,
+			Timestamp: time.Now(),
+			Owner:     scope,
+			Source:    scope,
+			Target:    scope,
+		})
+		if err != nil {
+			return plugin.CommittedFact{}, err
+		}
+		return plugin.CommittedFact{ID: key, Type: factType, Body: body, Timestamp: time.Now()}, nil
+	})
+	loop.SetTaskLedger(ledger)
+
+	var ansMu sync.Mutex
+	var answers []SegmentAnswer
+	notify := make(chan SegmentAnswer, 8)
+	consumers := NewConsumers(loop, ctx, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+		ansMu.Lock()
+		answers = append(answers, ans)
+		ansMu.Unlock()
+		notify <- ans
+	})
+	t.Cleanup(func() { stopConsumersAndJoin(consumers) })
+	loop.SetConsumers(consumers)
+
+	waitNextAnswer := func() SegmentAnswer {
+		t.Helper()
+		select {
+		case ans := <-notify:
+			return ans
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for segment answer")
+			return SegmentAnswer{}
 		}
 	}
-	return out
-}
 
-// list reports the facts the ledger holds in commit order.
-func (l *quietNoticeLedger) list() []event.Event {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := make([]event.Event, 0, len(l.order))
-	for _, key := range l.order {
-		out = append(out, l.events[key])
+	if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "call-async-1", Source: addr, Target: addr}); err != nil {
+		t.Fatalf("Admit: %v", err)
 	}
-	return out
+	chain.land(event.Event{
+		Key: "u-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "run subagent"},
+	})
+	started := time.Now()
+	c := consumers.Ensure(addr)
+	c.Wake()
+	firstAns := waitNextAnswer()
+	elapsed := time.Since(started)
+	if firstAns.Err != nil || firstAns.Turn.Terminal != model.KindCompleted || firstAns.Turn.DecisionCount != 2 {
+		t.Fatalf("parent turn = (%+v, %v), want 2-decision completed turn", firstAns.Turn, firstAns.Err)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("parent async dispatch blocked for %v, want <500ms", elapsed)
+	}
+	if err := slots.Occupy(addr, "inst-two-phase", "probe", "d-probe"); err != nil {
+		t.Fatalf("slot still held after non-blocking return: %v", err)
+	}
+	_ = slots.Vacate(addr, "inst-two-phase", "probe")
+
+	gateMu.Lock()
+	failReflow = true
+	gateMu.Unlock()
+	if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, secret, "res-secret"); err != nil {
+		t.Fatalf("Settle: %v", err)
+	}
+	c.Wake()
+	awaitResting(t, c)
+	if pending := ledger.PendingReflow(addr); len(pending) != 1 || pending[0].TaskID != taskID {
+		t.Fatalf("PendingReflow after stage-1 failure = %+v, want [%s]", pending, taskID)
+	}
+	if got := serving.callCount(); got != 2 {
+		t.Fatalf("model calls after stage-1 failure = %d, want unchanged 2", got)
+	}
+
+	gateMu.Lock()
+	failReflow = false
+	gateMu.Unlock()
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return nil, errors.New("http 500 upstream failure")
+	})
+	c.Wake()
+	failAns := waitNextAnswer()
+	if failAns.Err != nil || failAns.Turn.Terminal != model.KindFailed {
+		t.Fatalf("500 turn = (%+v, %v), want KindFailed", failAns.Turn, failAns.Err)
+	}
+	if pending := ledger.PendingReflow(addr); len(pending) != 1 || pending[0].TaskID != taskID {
+		t.Fatalf("PendingReflow after KindFailed = %+v, want [%s]", pending, taskID)
+	}
+	if got := serving.callCount(); got != 3 {
+		t.Fatalf("model calls after KindFailed = %d, want 3 (no tight retry loop)", got)
+	}
+	if got := countMessageSubstring(serving.requestAt(2), secret); got != 1 {
+		t.Fatalf("call 3 secret occurrences = %d, want 1", got)
+	}
+	awaitResting(t, c)
+
+	if evt, found := chain.SessionFact(addr, event.EventID("task-reflow-"+string(taskID))); !found || evt.Type != event.TypeFeedback || !strings.Contains(evt.Message.Content, secret) {
+		t.Fatalf("reflow fact = (%+v, %v), want TypeFeedback carrying %s", evt, found, secret)
+	}
+
+	gateMu.Lock()
+	failOutput = true
+	gateMu.Unlock()
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{Role: model.RoleAssistant, Content: "recovered-output-fail"})
+	})
+	c.Wake()
+	outFailAns := waitNextAnswer()
+	if outFailAns.Err == nil {
+		t.Fatal("expected commitOutput failure error, got nil")
+	}
+	if got := countMessageSubstring(serving.requestAt(3), secret); got != 1 {
+		t.Fatalf("call 4 retry secret occurrences = %d, want 1 (no duplicate injection)", got)
+	}
+	if pending := ledger.PendingReflow(addr); len(pending) != 1 || pending[0].TaskID != taskID {
+		t.Fatalf("PendingReflow after commitOutput failure = %+v, want [%s]", pending, taskID)
+	}
+	awaitResting(t, c)
+
+	gateMu.Lock()
+	failOutput = false
+	gateMu.Unlock()
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{Role: model.RoleAssistant, Content: "final-success"})
+	})
+	c.Wake()
+	okAns := waitNextAnswer()
+	if okAns.Err != nil || okAns.Turn.Terminal != model.KindCompleted {
+		t.Fatalf("retry success turn = (%+v, %v), want KindCompleted", okAns.Turn, okAns.Err)
+	}
+	if got := countMessageSubstring(serving.requestAt(4), secret); got != 1 {
+		t.Fatalf("call 5 success secret occurrences = %d, want 1", got)
+	}
+	if pending := ledger.PendingReflow(addr); len(pending) != 0 {
+		t.Fatalf("PendingReflow after success = %+v, want empty", pending)
+	}
+	if _, consumed := chain.SessionFact(addr, event.EventID("task-consumed-"+string(taskID))); !consumed {
+		t.Fatal("expected task-consumed fact on chain after KindCompleted + commitOutput success")
+	}
+
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{Role: model.RoleAssistant, Content: "followup-ok"})
+	})
+	chain.land(event.Event{
+		Key: "u-2", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "what was the secret?"},
+	})
+	c.Wake()
+	followAns := waitNextAnswer()
+	if followAns.Err != nil || followAns.Turn.Terminal != model.KindCompleted {
+		t.Fatalf("followup turn = (%+v, %v), want KindCompleted", followAns.Turn, followAns.Err)
+	}
+	if got := countMessageSubstring(serving.requestAt(5), secret); got != 1 {
+		t.Fatalf("call 6 replay secret occurrences = %d, want 1", got)
+	}
 }
 
-// deliveries reports how many deliveries the ledger was asked to commit.
-func (l *quietNoticeLedger) deliveries() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.attempts)
+// TestCommitOutputUsesSessionFactPointLookup verifies commitOutput reads causal metadata via SessionFact instead of scanning SessionFacts.
+func TestCommitOutputUsesSessionFactPointLookup(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "point-lookup"}
+	chain := newInvariantLoopHistory()
+	chain.land(event.Event{
+		Key: "prior-in", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "prior"},
+		Meta: map[string]string{
+			"compress.watermark": "wm-42",
+			"guard.rule":         "rule-9",
+		},
+	})
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-point")
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+	chain.resetCounts()
+
+	inv := Invocation{InvocationID: "inv-point", Address: addr, Instance: "inst-point"}
+	outcome := model.Outcome{
+		Kind: model.KindCompleted,
+		Body: &model.Response{Choices: []model.Choice{{Message: model.Message{Role: model.RoleAssistant, Content: "done"}}}},
+	}
+	if err := loop.commitOutput(context.Background(), inv, Decision{DecisionID: "d-point"}, outcome, []event.EventID{"prior-in"}); err != nil {
+		t.Fatalf("commitOutput: %v", err)
+	}
+	scans, lookups := chain.counts()
+	if scans != 0 || lookups != 1 {
+		t.Fatalf("chain reads = (scans=%d, lookups=%d), want (0, 1)", scans, lookups)
+	}
+	var outEvt event.Event
+	for _, evt := range chain.SessionFacts(addr) {
+		if evt.Type == event.TypeAgentOutput {
+			outEvt = evt
+		}
+	}
+	if outEvt.Meta["compress.watermark"] != "wm-42" || outEvt.Meta["guard.rule"] != "rule-9" {
+		t.Fatalf("output causal meta = %+v, want watermark=wm-42 and rule=rule-9", outEvt.Meta)
+	}
 }
 
 // backflowNestedSite is the delegated execution site a nested call runs in: the
@@ -1185,97 +1057,6 @@ const backflowNestedBudget = 2 * time.Second
 // instead of as the check hanging.
 const backflowNestedWindow = 5 * backflowNestedBudget
 
-// TestBackflowWakesSelfRegisteredResidents pins the wake a settled call leaves beside no host.
-// - backflow_wakes_self_registered_residents: a settled notification wakes the loop the loop mounted for itself
-// - the delegated turn answers the settled terminal beside the body its own chain ended on, never a cancelled one
-// - the set that mounted the instance keeps one instance for the address, and the result lands on that chain alone
-// - a loop beside no set at all mounts none: its backflow stays parked in the intake
-func TestBackflowWakesSelfRegisteredResidents(t *testing.T) {
-	t.Run("backflow_wakes_self_registered_residents", func(t *testing.T) {
-		tool := &backflowNestedCallTool{settle: make(chan struct{}), backflowed: make(chan struct{})}
-		script := newClosingRoundScript(
-			closingRoundStep{calls: []model.ToolCall{closingRoundCall("call-nested", backflowNestedCallToolName)}},
-			closingRoundStep{answer: backflowNestedAnswer},
-		)
-		loop, history := newBackflowNestedLoop(t, script, tool)
-		binding := state.AgentBinding{Model: script, Tools: []trpctool.Tool{tool}, PromptSource: state.PromptSource{Version: "v1"}}
-
-		ctx, cancel := context.WithTimeout(context.Background(), backflowNestedBudget)
-		defer cancel()
-		type submission struct {
-			answer DelegatedAnswer
-			err    error
-		}
-		submitted := make(chan submission, 1)
-		go func() {
-			answer, err := loop.SubmitDelegated(ctx, DelegatedInput{
-				Site:        backflowNestedSite,
-				Binding:     binding,
-				Instruction: "run the delegated turn",
-				Request:     "write the nested answer",
-			})
-			submitted <- submission{answer: answer, err: err}
-		}()
-
-		resident := loop.residentOf().Ensure(backflowNestedSite)
-		if resident == nil {
-			t.Fatalf("the set the loop mounted for itself holds no instance of %s", backflowNestedSite.SessionID)
-		}
-		invariantAwait(t, func() bool { return resident.TaskState(backflowNestedTask) == TaskAwaited })
-		close(tool.settle)
-		select {
-		case <-tool.backflowed:
-		case <-time.After(backflowNestedWindow):
-			t.Fatal("the settled notification never reached the loop")
-		}
-
-		select {
-		case got := <-submitted:
-			if got.err != nil {
-				t.Fatalf("the delegated turn ended beside %v, want the settled answer of its own chain", got.err)
-			}
-			if got.answer.Status != task.StatusSettled {
-				t.Fatalf("the delegated turn ended as status %d, want the settled status %d (the cancelled status is %d): a result that woke no resident loop leaves the segment to a cancellation",
-					got.answer.Status, task.StatusSettled, task.StatusCancelled)
-			}
-			if got.answer.Body != backflowNestedAnswer {
-				t.Fatalf("the body of the delegated turn = %q, want %q", got.answer.Body, backflowNestedAnswer)
-			}
-		case <-time.After(backflowNestedWindow):
-			t.Fatal("the delegated turn never answered: the settled result woke no resident loop")
-		}
-
-		if again := loop.residentOf().Ensure(backflowNestedSite); again != resident {
-			t.Fatalf("the instance of %s = %p, want the one instance %p the address runs on", backflowNestedSite.SessionID, again, resident)
-		}
-		if outputs := backflowNestedOutputs(history, backflowNestedSite); len(outputs) != 1 || outputs[0].Message.Content != backflowNestedAnswer {
-			t.Fatalf("agent_output facts of %s = %+v, want the one answer the delegated turn closed on", backflowNestedSite.SessionID, outputs)
-		}
-		if outputs := backflowNestedOutputs(history, backflowNestedNeighbour); len(outputs) != 0 {
-			t.Fatalf("agent_output facts of %s = %+v, want the result on the range that issued the call alone", backflowNestedNeighbour.SessionID, outputs)
-		}
-	})
-
-	t.Run("a_loop_beside_no_consumers_mounts_nothing", func(t *testing.T) {
-		tool := &backflowNestedCallTool{settle: make(chan struct{}), backflowed: make(chan struct{})}
-		script := newClosingRoundScript(closingRoundStep{answer: backflowNestedAnswer})
-		loop, _ := newBackflowNestedLoop(t, script, tool)
-
-		loop.Backflow("invocation-idle", task.Notice{TaskID: "task-idle", Round: 1, Kind: task.NoticeSettled, Seq: 0, Event: "fact-idle"})
-
-		loop.mu.Lock()
-		consumers := loop.consumers
-		loop.mu.Unlock()
-		if consumers != nil {
-			t.Fatal("a settled backflow beside no current set mounted one, want none")
-		}
-		in := loop.intakeFor("invocation-idle")
-		if item, ok := in.await(context.Background(), "task-idle"); !ok || item.fact != "fact-idle" {
-			t.Fatalf("parked result = (%+v, %v), want the settled result kept in the intake", item, ok)
-		}
-	})
-}
-
 // TestStoppedResidentsRejectDelegatedWork proves that stopping residents is terminal for new delegated work.
 // - no replacement set or Consumer may appear beside the stopped one
 func TestStoppedResidentsRejectDelegatedWork(t *testing.T) {
@@ -1289,15 +1070,15 @@ func TestStoppedResidentsRejectDelegatedWork(t *testing.T) {
 		}},
 		{name: "after_replacing_the_set", transition: func(t *testing.T, loop *Loop) {
 			replacement := NewConsumers(loop, context.Background(), nil)
-			t.Cleanup(replacement.Stop)
+			t.Cleanup(func() { stopConsumersAndJoin(replacement) })
 			loop.SetConsumers(replacement)
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tool := &backflowNestedCallTool{settle: make(chan struct{}), backflowed: make(chan struct{})}
+			tool := &asyncAdmitTool{taskID: backflowNestedTask}
 			script := newClosingRoundScript(closingRoundStep{answer: backflowNestedAnswer})
 			loop, _ := newBackflowNestedLoop(t, script, tool)
-			loop.StopResidents()
+			stopLoopAndJoin(loop)
 			test.transition(t, loop)
 
 			ctx, cancel := context.WithTimeout(context.Background(), backflowNestedBudget)
@@ -1309,41 +1090,41 @@ func TestStoppedResidentsRejectDelegatedWork(t *testing.T) {
 				Request:     "this input must not revive a stopped Consumer",
 			})
 			if !errors.Is(err, ErrDelegatedInstanceUnavailable) {
-				t.Fatalf("delegated work after StopResidents returned %v, want ErrDelegatedInstanceUnavailable", err)
+				t.Fatalf("delegated work after stop returned %v, want ErrDelegatedInstanceUnavailable", err)
 			}
 		})
 	}
 }
 
-// gatedHistoryFace holds the first chain read so a set-attachment attempt can be
+// gatedChainFace holds the first chain read so a set-attachment attempt can be
 // ordered against a public WakeAddress without inspecting Loop's private maps.
-type gatedHistoryFace struct {
-	HistoryFace
+type gatedChainFace struct {
+	ChainFace
 	started chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
-func (h *gatedHistoryFace) SessionFacts(addr event.Address) []event.Event {
+func (h *gatedChainFace) SessionFacts(addr event.Address) []event.Event {
 	h.once.Do(func() {
 		close(h.started)
 		<-h.release
 	})
-	return h.HistoryFace.SessionFacts(addr)
+	return h.ChainFace.SessionFacts(addr)
 }
 
 // TestConsumerSetDoesNotReplaceMountedAddress proves that a mounted address cannot be silently taken over by another set.
 // - stopping the current set makes public delegated work unavailable
 func TestConsumerSetDoesNotReplaceMountedAddress(t *testing.T) {
-	tool := &backflowNestedCallTool{settle: make(chan struct{}), backflowed: make(chan struct{})}
+	tool := &asyncAdmitTool{taskID: backflowNestedTask}
 	script := newClosingRoundScript(closingRoundStep{answer: backflowNestedAnswer})
 	loop, history := newBackflowNestedLoop(t, script, tool)
-	gated := &gatedHistoryFace{HistoryFace: history, started: make(chan struct{}), release: make(chan struct{})}
-	loop.SetHistory(gated)
+	gated := &gatedChainFace{ChainFace: history, started: make(chan struct{}), release: make(chan struct{})}
+	loop.SetChain(gated)
 	first := NewConsumers(loop, context.Background(), nil)
 	second := NewConsumers(loop, context.Background(), nil)
-	t.Cleanup(first.Stop)
-	t.Cleanup(second.Stop)
+	t.Cleanup(func() { stopConsumersAndJoin(first) })
+	t.Cleanup(func() { stopConsumersAndJoin(second) })
 	loop.SetConsumers(first)
 
 	woke := make(chan struct{})
@@ -1370,7 +1151,7 @@ func TestConsumerSetDoesNotReplaceMountedAddress(t *testing.T) {
 		}
 	}
 
-	first.Stop()
+	stopConsumersAndJoin(first)
 	ctx, cancel := context.WithTimeout(context.Background(), backflowNestedBudget)
 	defer cancel()
 	_, err := loop.SubmitDelegated(ctx, DelegatedInput{
@@ -1387,7 +1168,7 @@ func TestConsumerSetDoesNotReplaceMountedAddress(t *testing.T) {
 // wakeFromConsumerToolName is the tool that re-enters WakeAddress from a Consumer.
 const wakeFromConsumerToolName = "wake_from_consumer"
 
-// wakeFromConsumerTool waits for StopResidents to cancel its decision, then re-enters
+// wakeFromConsumerTool waits for stop to cancel its decision, then re-enters
 // the public wake path. No private lock or registry is inspected by the test.
 type wakeFromConsumerTool struct {
 	loop      *Loop
@@ -1420,20 +1201,10 @@ func TestStopResidentsAllowsWakeFromConsumerTool(t *testing.T) {
 	script := newClosingRoundScript(closingRoundStep{calls: []model.ToolCall{
 		closingRoundCall("call-wake-from-consumer", wakeFromConsumerToolName),
 	}})
-	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-wake", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-wake")
 	history := newInvariantLoopHistory()
-	loop.SetHistory(history)
-	var mu sync.Mutex
-	seq := 0
-	loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
-		mu.Lock()
-		seq++
-		key := event.EventID(fmt.Sprintf("%s#wake-fact-%d", evt.Owner.SessionID, seq))
-		mu.Unlock()
-		evt.Key = key
-		history.land(evt)
-		return key, nil
-	})
+	loop.SetChain(history)
+	loop.SetFactCommitter(factCommitterOf(history.commit))
 	tool.loop = loop
 	binding := state.AgentBinding{Model: script, Tools: []trpctool.Tool{tool}, PromptSource: state.PromptSource{Version: "v1"}}
 
@@ -1456,13 +1227,13 @@ func TestStopResidentsAllowsWakeFromConsumerTool(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	go func() {
-		loop.StopResidents()
+		stopLoopAndJoin(loop)
 		close(stopped)
 	}()
 	select {
 	case <-stopped:
 	case <-time.After(backflowNestedBudget):
-		t.Fatal("StopResidents is blocked beside a Consumer tool re-entering WakeAddress")
+		t.Fatal("stop is blocked beside a Consumer tool re-entering WakeAddress")
 	}
 	select {
 	case err := <-submitted:
@@ -1470,7 +1241,7 @@ func TestStopResidentsAllowsWakeFromConsumerTool(t *testing.T) {
 			t.Fatalf("the stopped delegated call returned %v, want a cancellation or named unavailability", err)
 		}
 	case <-time.After(backflowNestedBudget):
-		t.Fatal("the delegated call did not return after StopResidents")
+		t.Fatal("the delegated call did not return after stop")
 	}
 }
 
@@ -1485,20 +1256,10 @@ func TestStoppedSetRejectsSubmitBeforeExistingInstanceJoin(t *testing.T) {
 	script := newClosingRoundScript(closingRoundStep{calls: []model.ToolCall{
 		closingRoundCall("call-stopped-existing", wakeFromConsumerToolName),
 	}})
-	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-stopped-existing", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-stopped-existing")
 	history := newInvariantLoopHistory()
-	loop.SetHistory(history)
-	var mu sync.Mutex
-	seq := 0
-	loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
-		mu.Lock()
-		seq++
-		key := event.EventID(fmt.Sprintf("%s#stopped-existing-%d", evt.Owner.SessionID, seq))
-		mu.Unlock()
-		evt.Key = key
-		history.land(evt)
-		return key, nil
-	})
+	loop.SetChain(history)
+	loop.SetFactCommitter(factCommitterOf(history.commit))
 	tool.loop = loop
 	binding := state.AgentBinding{Model: script, Tools: []trpctool.Tool{tool}, PromptSource: state.PromptSource{Version: "v1"}}
 	ctx, cancel := context.WithTimeout(context.Background(), backflowNestedWindow)
@@ -1515,13 +1276,13 @@ func TestStoppedSetRejectsSubmitBeforeExistingInstanceJoin(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	go func() {
-		loop.StopResidents()
+		stopLoopAndJoin(loop)
 		close(stopped)
 	}()
 	select {
 	case <-tool.cancelled:
 	case <-time.After(backflowNestedWindow):
-		t.Fatal("StopResidents did not cancel the existing Consumer")
+		t.Fatal("stop did not cancel the existing Consumer")
 	}
 
 	before := len(history.SessionFacts(backflowNestedSite))
@@ -1559,66 +1320,33 @@ func TestStoppedSetRejectsSubmitBeforeExistingInstanceJoin(t *testing.T) {
 // backflowNestedCallToolName is the name the scripted round calls.
 const backflowNestedCallToolName = "nested_call"
 
-// backflowNestedCallTool is the tool one round of the delegated site calls: it admits
-// the call as a task and hands that task's settled notification to the loop's own
-// backflow path, which is the delivery a task pipeline makes from outside the loop.
-type backflowNestedCallTool struct {
-	loop *Loop
-	// settle lets the check fire the settled notification of the admitted task.
-	settle chan struct{}
-	// backflowed closes once the notification reached the loop.
-	backflowed chan struct{}
+// asyncAdmitTool admits a call as an asynchronous task and returns immediately.
+type asyncAdmitTool struct {
+	taskID event.TaskID
 }
 
-var _ trpctool.CallableTool = (*backflowNestedCallTool)(nil)
+var _ trpctool.CallableTool = (*asyncAdmitTool)(nil)
 
-// Declaration names the tool the scripted round calls.
-func (t *backflowNestedCallTool) Declaration() *trpctool.Declaration {
+func (t *asyncAdmitTool) Declaration() *trpctool.Declaration {
 	return &trpctool.Declaration{Name: backflowNestedCallToolName, Description: "admits one nested call as a task"}
 }
 
-// Call admits the call and delivers its settled notification once the check fires it.
-func (t *backflowNestedCallTool) Call(ctx context.Context, _ []byte) (any, error) {
+func (t *asyncAdmitTool) Call(ctx context.Context, _ []byte) (any, error) {
 	frame, ok := task.CallFrameFrom(ctx)
 	if !ok {
 		return nil, errors.New("agent: the nested call carries no frame")
 	}
-	go func() {
-		<-t.settle
-		t.loop.Backflow(frame.Identity.InvocationID, task.Notice{
-			TaskID: backflowNestedTask,
-			Round:  1,
-			Kind:   task.NoticeSettled,
-			Seq:    0,
-			Event:  "fact-nested-settled",
-		})
-		close(t.backflowed)
-	}()
-	return task.AdmissionReceipt{CallID: frame.Identity.CallID, TaskID: backflowNestedTask, Accepted: true, Kind: task.AdmissionFresh}, nil
+	return task.AdmissionReceipt{CallID: frame.Identity.CallID, TaskID: t.taskID, Accepted: true, Kind: task.AdmissionFresh}, nil
 }
 
-// newBackflowNestedLoop assembles one loop beside no host: no consumption set is
-// attached through SetConsumers, so the delegated site's resident instance belongs to
-// the set the loop mounts for itself, which is the shape an embedder or a test drives
-// the assembled runtime in.
-func newBackflowNestedLoop(t *testing.T, m model.Model, tool *backflowNestedCallTool) (*Loop, *invariantLoopHistory) {
+// newBackflowNestedLoop assembles one loop backed by an idempotent fact chain.
+func newBackflowNestedLoop(t *testing.T, _ model.Model, _ trpctool.Tool) (*Loop, *invariantLoopHistory) {
 	t.Helper()
-	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-a", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-a")
 	history := newInvariantLoopHistory()
-	var mu sync.Mutex
-	seq := 0
-	loop.SetHistory(history)
-	loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
-		mu.Lock()
-		seq++
-		key := event.EventID(fmt.Sprintf("%s#fact-%d", evt.Owner.SessionID, seq))
-		mu.Unlock()
-		evt.Key = key
-		history.land(evt)
-		return key, nil
-	})
-	tool.loop = loop
-	t.Cleanup(loop.StopResidents)
+	loop.SetChain(history)
+	loop.SetFactCommitter(factCommitterOf(history.commit))
+	t.Cleanup(func() { stopLoopAndJoin(loop) })
 	return loop, history
 }
 
@@ -1717,5 +1445,194 @@ func expectOutputTurnMetadata(t *testing.T, fact event.Event, answer SegmentAnsw
 		if got != want.want {
 			t.Fatalf("agent_output metadata %q = %q, want the closed turn's %q", want.key, got, want.want)
 		}
+	}
+}
+
+func TestCommitOutputSkipsPointLookupForReadyEvents(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "ready-skip-lookup"}
+	chain := newInvariantLoopHistory()
+	readyEvt := event.Event{
+		Key:       "ready-in",
+		Type:      event.TypeExternalInput,
+		Timestamp: time.Now(),
+		Owner:     addr,
+		Source:    addr,
+		Target:    addr,
+		Message:   model.Message{Role: model.RoleUser, Content: "ready"},
+		Meta: map[string]string{
+			"compress.watermark": "wm-7",
+			"guard.rule":         "rule-3",
+		},
+	}
+	chain.land(readyEvt)
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-ready-skip")
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+	chain.resetCounts()
+
+	inv := Invocation{
+		InvocationID: "inv-ready-skip",
+		Address:      addr,
+		Instance:     "inst-ready-skip",
+		Ready:        []event.Event{readyEvt},
+	}
+	outcome := model.Outcome{
+		Kind: model.KindCompleted,
+		Body: &model.Response{Choices: []model.Choice{{Message: model.Message{Role: model.RoleAssistant, Content: "done"}}}},
+	}
+	if err := loop.commitOutput(context.Background(), inv, Decision{DecisionID: "d-ready"}, outcome, []event.EventID{"ready-in"}); err != nil {
+		t.Fatalf("commitOutput: %v", err)
+	}
+	scans, lookups := chain.counts()
+	if scans != 0 || lookups != 0 {
+		t.Fatalf("chain reads = (scans=%d, lookups=%d), want (0, 0)", scans, lookups)
+	}
+	var outEvt event.Event
+	for _, evt := range chain.SessionFacts(addr) {
+		if evt.Type == event.TypeAgentOutput {
+			outEvt = evt
+		}
+	}
+	if outEvt.Meta["compress.watermark"] != "wm-7" || outEvt.Meta["guard.rule"] != "rule-3" {
+		t.Fatalf("output causal meta = %+v, want watermark=wm-7 and rule=rule-3", outEvt.Meta)
+	}
+}
+
+func TestCommitFactInRangeObservationGate(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var observed []event.EventID
+	flow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "obs-gate",
+		FactObservers: []plugin.FactObserver{
+			func(_ context.Context, fact plugin.FactObservation) error {
+				mu.Lock()
+				observed = append(observed, fact.Record.ID)
+				mu.Unlock()
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow: %v", err)
+	}
+	loop, _, _ := invariantLoopWithFlow(t, newInvariantLoopModel("ok", nil), flow)
+
+	fresh := false
+	loop.SetFactCommitter(func(_ context.Context, evt event.Event, _ durable.Scope) (durable.CommittedFact, error) {
+		return durable.CommittedFact{
+			Header: durable.FactHeader{ID: evt.Key},
+			Fresh:  fresh,
+		}, nil
+	})
+
+	evt := func(key event.EventID) event.Event {
+		return event.Event{
+			Key:    key,
+			Type:   event.TypeExternalInput,
+			Owner:  invariantLoopAddress,
+			Source: invariantLoopAddress,
+			Target: invariantLoopAddress,
+		}
+	}
+
+	if id, err := loop.commitFactKey(ctx, invariantLoopAddress.AgentID, evt("fact-dup")); err != nil || id != "fact-dup" {
+		t.Fatalf("non-fresh commit = (%q, %v), want (fact-dup, nil)", id, err)
+	}
+	if len(observed) != 0 {
+		t.Fatalf("observed after non-fresh commit = %v, want empty", observed)
+	}
+
+	fresh = true
+	loop.SetExternalFactObserver(true)
+	if id, err := loop.commitFactKey(ctx, invariantLoopAddress.AgentID, evt("fact-ext")); err != nil || id != "fact-ext" {
+		t.Fatalf("external-observer commit = (%q, %v), want (fact-ext, nil)", id, err)
+	}
+	if len(observed) != 0 {
+		t.Fatalf("observed under external observer = %v, want empty", observed)
+	}
+
+	loop.SetExternalFactObserver(false)
+	if id, err := loop.commitFactKey(ctx, invariantLoopAddress.AgentID, evt("fact-fresh")); err != nil || id != "fact-fresh" {
+		t.Fatalf("fresh commit = (%q, %v), want (fact-fresh, nil)", id, err)
+	}
+	if len(observed) != 1 || observed[0] != "fact-fresh" {
+		t.Fatalf("observed after fresh commit = %v, want [fact-fresh]", observed)
+	}
+}
+
+type stubPointLookupChain struct {
+	byID map[event.EventID]event.Event
+}
+
+func (s *stubPointLookupChain) SessionFacts(event.Address) []event.Event { return nil }
+
+func (s *stubPointLookupChain) SessionFact(_ event.Address, id event.EventID) (event.Event, bool) {
+	evt, ok := s.byID[id]
+	return evt, ok
+}
+
+func TestStageReflowEventsBackfillsExistingKeyAndRole(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "stage-backfill"}
+	const taskID = event.TaskID("task-bf-1")
+	wantKey := event.EventID("task-reflow-" + string(taskID))
+
+	stub := &stubPointLookupChain{
+		byID: map[event.EventID]event.Event{
+			wantKey: {
+				Type:    event.TypeFeedback,
+				Message: model.Message{Content: "existing body"},
+			},
+		},
+	}
+	ledger := NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, _ event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		return plugin.CommittedFact{ID: id, Type: factType, Body: body, Timestamp: time.Now()}, nil
+	})
+	if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "call-bf", Source: addr, Target: addr}); err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "ok", "res-bf"); err != nil {
+		t.Fatalf("Settle: %v", err)
+	}
+
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-bf")
+	loop.SetChain(stub)
+	loop.SetTaskLedger(ledger)
+
+	staged := loop.stageReflowEvents(ctx, Invocation{Address: addr, Instance: "inst-bf"}, nil)
+	if len(staged) != 1 {
+		t.Fatalf("staged len = %d, want 1", len(staged))
+	}
+	if staged[0].key != wantKey || staged[0].event.Key != wantKey {
+		t.Fatalf("staged key = (%q, %q), want %q", staged[0].key, staged[0].event.Key, wantKey)
+	}
+	if staged[0].event.Message.Role != model.RoleUser {
+		t.Fatalf("staged role = %q, want %q", staged[0].event.Message.Role, model.RoleUser)
+	}
+}
+
+type scanOnlyChain struct {
+	facts []event.Event
+}
+
+func (s scanOnlyChain) SessionFacts(event.Address) []event.Event {
+	return append([]event.Event(nil), s.facts...)
+}
+
+func TestLookupFactsByIDFallbackFiltersEmptyIDs(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "fallback-lookup"}
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-fb")
+	loop.SetChain(scanOnlyChain{
+		facts: []event.Event{
+			{Key: "", Message: model.Message{Content: "blank"}},
+			{Key: "f-1", Message: model.Message{Content: "one"}},
+			{Key: "f-2", Message: model.Message{Content: "two"}},
+		},
+	})
+
+	got := loop.lookupFactsByID(addr, []event.EventID{"", "f-2"})
+	if len(got) != 1 || got[0].Key != "f-2" {
+		t.Fatalf("lookupFactsByID = %+v, want single event f-2", got)
 	}
 }

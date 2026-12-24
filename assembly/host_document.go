@@ -186,15 +186,6 @@ func normalizeDeclaration(decl *config.Declaration, baseDir string) (*config.Dec
 		if strings.TrimSpace(spec.File.BaseDir) != "" {
 			spec.File.BaseDir = anchorPath(absBase, spec.File.BaseDir)
 		}
-		if len(spec.File.ReadRoots) > 0 {
-			roots := make([]string, 0, len(spec.File.ReadRoots))
-			for _, root := range spec.File.ReadRoots {
-				if anchored := anchorPath(absBase, root); anchored != "" {
-					roots = append(roots, anchored)
-				}
-			}
-			spec.File.ReadRoots = roots
-		}
 		if spec.FinalRound.Prompt != "" && strings.TrimSpace(spec.FinalRound.PromptFile) != "" {
 			return nil, nil, fmt.Errorf("%w: agent %q sets both final_round.prompt and final_round.prompt_file", ErrDeclarationInvalid, spec.ID)
 		}
@@ -435,15 +426,13 @@ func nativeModelsFor(ctx context.Context, decl *config.Declaration) (map[event.A
 		opts := []trpcopenai.Option{
 			trpcopenai.WithAPIKey(key),
 			trpcopenai.WithOptimizeForCache(false),
+			trpcopenai.WithOpenAIOptions(option.WithHTTPClient(client)),
 		}
 		if spec.ID == entry {
 			opts = append(opts, trpcopenai.WithChatTelemetry(true))
 		}
 		if endpoint != "" {
 			opts = append(opts, trpcopenai.WithBaseURL(endpoint))
-		}
-		if client != nil {
-			opts = append(opts, trpcopenai.WithOpenAIOptions(option.WithHTTPClient(client)))
 		}
 		out[event.AgentID(spec.ID)] = trpcopenai.New(modelName, opts...)
 	}

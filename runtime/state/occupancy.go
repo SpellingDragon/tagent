@@ -90,22 +90,6 @@ func (o *Occupancy) Vacate(addr event.Address, instance event.InstanceID, invoca
 	return nil
 }
 
-// Slot reports the invocation and decision holding the session decision slot of
-// one site, or that no decision is in flight there.
-func (o *Occupancy) Slot(addr event.Address, instance event.InstanceID) (event.InvocationID, event.DecisionID, bool) {
-	key, err := occupancyKey(addr, instance)
-	if err != nil {
-		return "", "", false
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	held, ok := o.slots[key]
-	if !ok {
-		return "", "", false
-	}
-	return held.invocation, held.decision, true
-}
-
 // occupancyKey returns the site identity one occupancy operation names, or the
 // error naming why no site identity answers.
 func occupancyKey(addr event.Address, instance event.InstanceID) (siteKey, error) {

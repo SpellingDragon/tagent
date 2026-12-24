@@ -10,8 +10,6 @@ import (
 type RecordKind string
 
 const (
-	// RecordKindEpisode names a line carrying one EpisodeRecord.
-	RecordKindEpisode RecordKind = "episode"
 	// RecordKindDecision names a line carrying one DecisionRecord.
 	RecordKindDecision RecordKind = "decision"
 	// RecordKindAttempt names a line carrying one AttemptRecord.
@@ -49,6 +47,9 @@ var (
 	ErrSchemaMisuse = errors.New("rl: the record line declares the current schema over a legacy capture shape")
 	// ErrLineShape reports a line whose kind and payload do not agree.
 	ErrLineShape = errors.New("rl: the record line kind and payload do not agree")
+	// ErrLogprobsSourceMissing reports an attempt carrying a LogprobsUnsupported
+	// state with no provider declaration source named.
+	ErrLogprobsSourceMissing = errors.New("rl: the logprobs unsupported state carries no declaration source")
 	// ErrObservationDecisionMissing reports a chain observation that carries no
 	// decision identity.
 	ErrObservationDecisionMissing = errors.New("rl: the chain observation carries no decision identity")
@@ -59,7 +60,6 @@ var (
 type Line struct {
 	Schema      SchemaVersion   `json:"schema"`
 	Kind        RecordKind      `json:"kind"`
-	Episode     *EpisodeRecord  `json:"episode,omitempty"`
 	Decision    *DecisionRecord `json:"decision,omitempty"`
 	Attempt     *AttemptRecord  `json:"attempt,omitempty"`
 	observation *ChainObservationRecord
@@ -68,7 +68,6 @@ type Line struct {
 type lineWire struct {
 	Schema      SchemaVersion           `json:"schema"`
 	Kind        RecordKind              `json:"kind"`
-	Episode     *EpisodeRecord          `json:"episode,omitempty"`
 	Decision    *DecisionRecord         `json:"decision,omitempty"`
 	Attempt     *AttemptRecord          `json:"attempt,omitempty"`
 	Observation *ChainObservationRecord `json:"observation,omitempty"`
@@ -79,7 +78,6 @@ func (l Line) MarshalJSON() ([]byte, error) {
 	return json.Marshal(lineWire{
 		Schema:      l.Schema,
 		Kind:        l.Kind,
-		Episode:     l.Episode,
 		Decision:    l.Decision,
 		Attempt:     l.Attempt,
 		Observation: l.observation,
@@ -95,7 +93,6 @@ func (l *Line) UnmarshalJSON(data []byte) error {
 	*l = Line{
 		Schema:      wire.Schema,
 		Kind:        wire.Kind,
-		Episode:     wire.Episode,
 		Decision:    wire.Decision,
 		Attempt:     wire.Attempt,
 		observation: wire.Observation,
@@ -107,12 +104,6 @@ func (l *Line) UnmarshalJSON(data []byte) error {
 // another record kind.
 func (l Line) Observation() *ChainObservationRecord {
 	return l.observation
-}
-
-// NewEpisodeLine builds a versioned episode line.
-func NewEpisodeLine(record EpisodeRecord) Line {
-	record.Schema = SchemaCurrent
-	return Line{Schema: SchemaCurrent, Kind: RecordKindEpisode, Episode: &record}
 }
 
 // NewDecisionLine builds a versioned decision line.
@@ -147,20 +138,19 @@ func MarshalLine(line Line) ([]byte, error) {
 		return nil, fmt.Errorf("%w: a line carries exactly one record payload, this one carries %d", ErrLineShape, payloads)
 	}
 	switch {
-	case line.Kind == RecordKindEpisode && line.Episode != nil,
-		line.Kind == RecordKindDecision && line.Decision != nil,
+	case line.Kind == RecordKindDecision && line.Decision != nil,
 		line.Kind == RecordKindAttempt && line.Attempt != nil,
 		line.Kind == RecordKindObservation && line.observation != nil:
 	default:
 		return nil, fmt.Errorf("%w: kind %q", ErrLineShape, line.Kind)
 	}
 	if line.Attempt != nil {
-		if err := ValidateAttempt(*line.Attempt); err != nil {
+		if err := validateAttempt(*line.Attempt); err != nil {
 			return nil, err
 		}
 	}
 	if line.observation != nil {
-		if err := ValidateObservation(*line.observation); err != nil {
+		if err := validateObservation(*line.observation); err != nil {
 			return nil, err
 		}
 	}
@@ -200,16 +190,15 @@ func ParseLine(data []byte) (Line, error) {
 		return Line{}, fmt.Errorf("%w: a line carries exactly one record payload, this one carries %d", ErrLineShape, payloads)
 	}
 	switch {
-	case line.Kind == RecordKindEpisode && line.Episode != nil,
-		line.Kind == RecordKindDecision && line.Decision != nil:
+	case line.Kind == RecordKindDecision && line.Decision != nil:
 		return line, nil
 	case line.Kind == RecordKindAttempt && line.Attempt != nil:
-		if err := ValidateAttempt(*line.Attempt); err != nil {
+		if err := validateAttempt(*line.Attempt); err != nil {
 			return Line{}, err
 		}
 		return line, nil
 	case line.Kind == RecordKindObservation && line.observation != nil:
-		if err := ValidateObservation(*line.observation); err != nil {
+		if err := validateObservation(*line.observation); err != nil {
 			return Line{}, err
 		}
 		return line, nil
@@ -218,9 +207,14 @@ func ParseLine(data []byte) (Line, error) {
 	}
 }
 
-// ValidateObservation reports whether a chain observation record carries the
-// required decision identity.
-func ValidateObservation(record ChainObservationRecord) error {
+func validateAttempt(record AttemptRecord) error {
+	if record.Logprobs == LogprobsUnsupported && record.LogprobsSource == "" {
+		return ErrLogprobsSourceMissing
+	}
+	return nil
+}
+
+func validateObservation(record ChainObservationRecord) error {
 	if record.DecisionID == "" {
 		return ErrObservationDecisionMissing
 	}
@@ -229,7 +223,7 @@ func ValidateObservation(record ChainObservationRecord) error {
 
 func linePayloads(line Line) int {
 	payloads := 0
-	for _, present := range []bool{line.Episode != nil, line.Decision != nil, line.Attempt != nil, line.observation != nil} {
+	for _, present := range []bool{line.Decision != nil, line.Attempt != nil, line.observation != nil} {
 		if present {
 			payloads++
 		}

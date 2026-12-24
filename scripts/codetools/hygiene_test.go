@@ -58,8 +58,11 @@ func TestTrackedHygienePassesACleanIndex(t *testing.T) {
 }
 
 func TestTrackedHygieneReportsOneFindingPerTopDir(t *testing.T) {
-	got := rules(t, []string{"bogus/a.go", "bogus/b.go"}, map[string]int64{"bogus/a.go": 1, "bogus/b.go": 1})
-	require.Len(t, got, 1, "an unregistered top directory is reported once, not per file")
+	got := rules(t, []string{"bogus/a.go", "bogus/b.go", "bench/task.go"}, map[string]int64{"bogus/a.go": 1, "bogus/b.go": 1, "bench/task.go": 1})
+	assert.ElementsMatch(t, []string{
+		"bogus/a.go=unregistered-top-level",
+		"bench/task.go=unregistered-top-level",
+	}, got, "each unregistered top directory is reported once, including retired bench/")
 }
 
 func unnamed(t *testing.T, entries []string) []string {

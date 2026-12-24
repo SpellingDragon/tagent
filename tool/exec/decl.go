@@ -27,6 +27,10 @@ type ExecutionDecl struct {
 	// not apply.
 	Dir string
 
+	// User is the operating-system account the command runs under. An empty User
+	// runs under the host process's effective user without switching accounts.
+	User string
+
 	// Resource is the declared identity of the execution resource this
 	// declaration occupies.
 	Resource ResourceKey

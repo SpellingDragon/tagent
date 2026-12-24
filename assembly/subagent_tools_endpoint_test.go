@@ -12,15 +12,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SpellingDragon/tagent/api/config"
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
+	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/memory/ledger"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/state"
+	"github.com/SpellingDragon/tagent/runtime/task"
+	tagentexec "github.com/SpellingDragon/tagent/tool/exec"
 	"github.com/SpellingDragon/tagent/tool/subagent"
+
+	"trpc.group/trpc-go/trpc-agent-go/skill"
+	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // w4RepoRoot locates the repository root from the assembly package test directory.
@@ -431,6 +441,9 @@ func TestSubagentSingleTurnIsomorphicToolsWithoutContinuationOrCaptureIslands(t 
 	if !w4HasName(knowledgeAssembly.Tools, "mcp_discover") {
 		t.Errorf("knowledge assembly tools = %v, want mcp_discover declared", knowledgeAssembly.Tools)
 	}
+	if len(knowledgeAssembly.MCP) != 0 {
+		t.Errorf("knowledge assembly MCP = %v, want empty for read-only mcp_discover", knowledgeAssembly.MCP)
+	}
 	mainSpec, found := specOf(decl, event.AgentID("main"))
 	if !found {
 		t.Fatal("declared main spec missing")
@@ -645,5 +658,325 @@ func TestSubagentRefusesMissingPromptFileAndPropagatesSettlementFailure(t *testi
 	expectedFileFact := event.FileFactFor("action", wantPromptPath, "prompt", version, description)
 	if committed, lookupErr := run2.CommittedEvent(ctx, expectedFileFact.ID); lookupErr != nil || committed.Type != event.TypeFileFact {
 		t.Errorf("repaired prompt file_fact lookup = (%+v, %v), want committed file_fact %s", committed, lookupErr, expectedFileFact.ID)
+	}
+}
+
+type stubSkillRepo struct {
+	skills map[string]string
+}
+
+func (r *stubSkillRepo) Summaries() []skill.Summary {
+	out := make([]skill.Summary, 0, len(r.skills))
+	for name := range r.skills {
+		out = append(out, skill.Summary{Name: name})
+	}
+	return out
+}
+
+func (r *stubSkillRepo) Get(name string) (*skill.Skill, error) {
+	body, ok := r.skills[name]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return &skill.Skill{Summary: skill.Summary{Name: name}, Body: body}, nil
+}
+
+func (r *stubSkillRepo) Path(name string) (string, error) {
+	if _, ok := r.skills[name]; !ok {
+		return "", os.ErrNotExist
+	}
+	return name, nil
+}
+
+type stubCallableTool struct {
+	name string
+}
+
+func (t *stubCallableTool) Declaration() *trpctool.Declaration {
+	return &trpctool.Declaration{Name: t.name}
+}
+
+func (t *stubCallableTool) Call(context.Context, []byte) (any, error) {
+	return "loaded-skill-ok", nil
+}
+
+func TestToolWiringSkillLoadExecUserEmbedderScopedFactsAndSubagentLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	const skillBody = "skill instructions body"
+	skillTool := &guardedSkillLoad{
+		inner: &stubCallableTool{name: "skill_load"},
+		repo:  &stubSkillRepo{skills: map[string]string{"ops": skillBody}},
+	}
+	skillLedger := &state.SkillLedger{}
+	skillAddr := event.Address{AgentID: "main", SessionID: "sk-1"}
+	ctxWithLedger := state.WithSkillLedger(ctx, skillLedger, skillAddr)
+	ans, err := skillTool.Call(ctxWithLedger, []byte(`{"skill":"ops"}`))
+	if err != nil || ans != "loaded-skill-ok" {
+		t.Fatalf("guardedSkillLoad with ledger = (%v, %v), want (loaded-skill-ok, nil)", ans, err)
+	}
+	recorded, ok := skillLedger.Get(skillAddr, "ops")
+	wantHash := sha256.Sum256([]byte(skillBody))
+	if !ok || recorded.Body != skillBody || recorded.Version != hex.EncodeToString(wantHash[:]) {
+		t.Fatalf("recorded skill = (%+v, %v), want body+sha256", recorded, ok)
+	}
+	if _, err := skillTool.Call(ctx, []byte(`{"skill":"ops"}`)); err == nil {
+		t.Fatal("guardedSkillLoad without ledger succeeded, want recording error")
+	}
+
+	cycleDecl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{
+			{ID: "main", Model: "m", Tools: []config.ToolRef{{Name: subagent.CallSubagentRef}}},
+			{ID: "b", Model: "m", Tools: []config.ToolRef{{Name: "c", Params: map[string]string{subagent.ParamAgent: "c"}}}},
+			{ID: "c", Model: "m", Tools: []config.ToolRef{{Name: "b", Params: map[string]string{subagent.ParamAgent: "b"}}}},
+		},
+	}
+	cycleRun := &Run{ctx: ctx, decl: cycleDecl, toolCache: map[event.AgentID][]trpctool.Tool{}}
+	cycleAgents := map[event.AgentID]NativeAgent{
+		"main": {Model: &w4Model{name: "m"}},
+		"b":    {Model: &w4Model{name: "m"}},
+		"c":    {Model: &w4Model{name: "m"}},
+	}
+	if _, err := cycleRun.buildAgentTools(ctx, cycleDecl, cycleAgents, cycleDecl.Agents[0], &delegationProxy{}, map[event.AgentID]model.Model{"main": cycleAgents["main"].Model}, map[string]model.Model{"m": cycleAgents["main"].Model}, map[event.AgentID]skillRepository{}, map[event.AgentID]bool{}); !errors.Is(err, subagent.ErrDelegationCycle) {
+		t.Fatalf("buildAgentTools with cyclic delegation graph err = %v, want subagent.ErrDelegationCycle", err)
+	}
+
+	callOnlyDecl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{{
+			ID:    "main",
+			Model: "model-main",
+			Tools: []config.ToolRef{{Name: subagent.CallSubagentRef}},
+		}},
+	}
+	callOnlyRun, err := Assemble(ctx, callOnlyDecl, map[event.AgentID]NativeAgent{
+		"main": {Model: &w4Model{name: "model-main"}},
+	})
+	if err != nil {
+		t.Fatalf("Assemble call_subagent only: %v", err)
+	}
+	if len(callOnlyRun.subagentClosers) != 1 {
+		t.Fatalf("call_subagent-only subagentClosers = %d, want 1", len(callOnlyRun.subagentClosers))
+	}
+	var wrapperTool *declaredSubagentTool
+	for _, tool := range callOnlyRun.toolCache["main"] {
+		if w, ok := tool.(*declaredSubagentTool); ok {
+			wrapperTool = w
+		}
+	}
+	if wrapperTool == nil {
+		t.Fatal("declaredSubagentTool missing from main toolCache")
+	}
+	w4CloseRun(t, callOnlyRun)
+	wrapperTool.mu.Lock()
+	wrapperClosed := wrapperTool.closed
+	wrapperTool.mu.Unlock()
+	if !wrapperClosed {
+		t.Fatal("Run.Close did not close declaredSubagentTool wrapper")
+	}
+
+	targetOnlyDecl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{
+			{ID: "main", Model: "model-main", Tools: []config.ToolRef{{Name: "worker", Params: map[string]string{subagent.ParamAgent: "worker"}}}},
+			{ID: "worker", Model: "model-worker"},
+		},
+	}
+	targetOnlyRun, err := Assemble(ctx, targetOnlyDecl, map[event.AgentID]NativeAgent{
+		"main":   {Model: &w4Model{name: "model-main"}},
+		"worker": {Model: &w4Model{name: "model-worker"}},
+	})
+	if err != nil {
+		t.Fatalf("Assemble target-only: %v", err)
+	}
+	if len(targetOnlyRun.subagentClosers) != 1 {
+		t.Fatalf("target-only subagentClosers = %d, want 1", len(targetOnlyRun.subagentClosers))
+	}
+	var targetTool *subagent.Target
+	for _, tool := range targetOnlyRun.toolCache["main"] {
+		if tt, ok := tool.(*subagent.Target); ok {
+			targetTool = tt
+		}
+	}
+	if targetTool == nil {
+		t.Fatal("subagent.Target missing from main toolCache")
+	}
+	w4CloseRun(t, targetOnlyRun)
+	frameCtx := task.WithCallFrame(ctx, task.CallFrame{
+		Identity: task.CallIdentity{CallID: "c-after-close"},
+		Address:  event.Address{AgentID: "main", SessionID: "s1"},
+	})
+	closedOut, err := targetTool.Call(frameCtx, []byte(`{"input":"late"}`))
+	if err != nil {
+		t.Fatalf("closed targetTool.Call returned error %v, want denial string", err)
+	}
+	if text, ok := closedOut.(string); !ok || !strings.Contains(text, subagent.ErrToolClosed.Error()) {
+		t.Fatalf("closed targetTool.Call = %q, want %q", closedOut, subagent.ErrToolClosed.Error())
+	}
+
+	spyExec := &spyExecExecutor{}
+	execRun := &Run{
+		execManagers: map[string]*tagentexec.Manager{
+			"alice": tagentexec.NewManager(spyExec),
+		},
+	}
+	preset := execRun.execPresetTools(config.AgentSpec{Exec: config.ExecSpec{User: " alice "}})
+	runTool, ok := preset[0].(trpctool.CallableTool)
+	if !ok {
+		t.Fatalf("preset[0] is not CallableTool: %T", preset[0])
+	}
+	if _, err := runTool.Call(ctx, []byte(`{"command":"echo","resource":"u-probe"}`)); err != nil {
+		t.Fatalf("execPresetTools RunTool.Call: %v", err)
+	}
+	spyExec.mu.Lock()
+	gotExecUser := spyExec.lastUser
+	spyExec.mu.Unlock()
+	if gotExecUser != "alice" {
+		t.Fatalf("execPresetTools bound user = %q, want alice", gotExecUser)
+	}
+
+	if tagentexec.IsTmuxAvailable() {
+		userExecRun := &Run{}
+		badMgr := userExecRun.ensureExecManager("bad;user")
+		if _, err := badMgr.Query(ctx, tagentexec.ResourceKey{Key: "probe-bad-user"}); !errors.Is(err, tagentexec.ErrExecUserUnavailable) {
+			t.Fatalf("ensureExecManager(bad;user).Query err = %v, want ErrExecUserUnavailable", err)
+		}
+	}
+
+	emb := &surfaceEmbedder{}
+	if got := (&Run{cfg: &assemblyConfig{embedder: emb}}).embedder(); got != emb {
+		t.Fatalf("Run.embedder cfg fallback = %v, want %v", got, emb)
+	}
+	if got := (&Run{}).embedder(); got != nil {
+		t.Fatalf("Run.embedder nil cfg = %v, want nil", got)
+	}
+
+	memStore := ledger.NewMemoryFactStore()
+	scopedAddr := event.Address{AgentID: "beta", SessionID: "store-only"}
+	scopedEvt := event.Event{
+		Key:       "evt-store-only",
+		Type:      event.TypeExternalInput,
+		Timestamp: time.Now().UTC(),
+		Owner:     scopedAddr,
+		Source:    scopedAddr,
+		Target:    scopedAddr,
+		Message:   model.Message{Role: model.RoleUser, Content: "from-store"},
+	}
+	evBody, err := memory.BodyFromEvent(scopedEvt, eventFormat)
+	if err != nil {
+		t.Fatalf("BodyFromEvent: %v", err)
+	}
+	evRaw, err := evBody.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if _, err := memStore.AppendCommitted(ctx, durable.Session(scopedAddr), durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:        scopedEvt.Key,
+			Scope:     durable.Session(scopedAddr),
+			Timestamp: scopedEvt.Timestamp,
+			Type:      scopedEvt.Type,
+			BodyLen:   int64(len(evRaw)),
+		},
+		Body: evRaw,
+	}); err != nil {
+		t.Fatalf("AppendCommitted: %v", err)
+	}
+	storeOnlyRun := &Run{store: memStore, sites: map[event.Address]struct{}{}}
+	if got, err := storeOnlyRun.scopedCommittedEvent(ctx, map[string]bool{"beta": true}, scopedEvt.Key); err != nil || got.Key != scopedEvt.Key {
+		t.Fatalf("scopedCommittedEvent from store = (%+v, %v), want %s", got, err, scopedEvt.Key)
+	}
+	if _, err := (&Run{}).scopedCommittedEvent(ctx, map[string]bool{"beta": true}, scopedEvt.Key); !errors.Is(err, ErrRetrievalUnwired) {
+		t.Fatalf("scopedCommittedEvent nil store err = %v, want ErrRetrievalUnwired", err)
+	}
+
+	asmRun := &Run{}
+	withSkills, err := asmRun.assemblyOf(config.AgentSpec{ID: "a", Model: "m"}, skillRepository{Names: []string{"s1", "s2"}})
+	if err != nil || len(withSkills.Skills) != 2 || withSkills.Skills[0] != "s1" || withSkills.Skills[1] != "s2" {
+		t.Fatalf("assemblyOf with skills = (%+v, %v), want [s1 s2]", withSkills, err)
+	}
+	emptySkills, err := asmRun.assemblyOf(config.AgentSpec{ID: "a", Model: "m"}, skillRepository{})
+	if err != nil || emptySkills.Skills == nil || len(emptySkills.Skills) != 0 {
+		t.Fatalf("assemblyOf empty skills = (%#v, %v), want non-nil empty slice", emptySkills.Skills, err)
+	}
+
+	var origFlowCalls, staleFlowCalls atomic.Int32
+	origFlowMod := plugin.ModuleFunc{
+		ModuleName: "orig-flow",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			return plugin.Bundle{
+				Name: "orig-flow",
+				RequestHooks: []plugin.RequestHook{
+					func(_ context.Context, req plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+						origFlowCalls.Add(1)
+						return req, plugin.Allow(), nil
+					},
+				},
+			}, nil
+		},
+	}
+	flowMainModel := &w4Model{name: "model-main", step: func(_ int, req model.Request) model.Message {
+		if !w4TranscriptCalledID(req.Messages, "call-worker-dyn") {
+			return w4ToolCall("call-worker-dyn", "call_subagent", `{"name":"worker","prompt":"use binding flow","tools":[],"input":"go"}`)
+		}
+		return model.Message{Role: model.RoleAssistant, Content: "main-flow-done"}
+	}}
+	flowWorkerModel := &w4Model{name: "model-worker", step: func(int, model.Request) model.Message {
+		return model.Message{Role: model.RoleAssistant, Content: "worker-flow-done"}
+	}}
+	flowDecl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{
+			{
+				ID:    "main",
+				Model: "model-main",
+				Tools: []config.ToolRef{
+					{Name: "worker", Params: map[string]string{subagent.ParamAgent: "worker"}},
+					{Name: subagent.CallSubagentRef},
+				},
+			},
+			{
+				ID:      "worker",
+				Model:   "model-worker",
+				Plugins: []config.PluginMount{{Name: "orig-flow"}},
+			},
+		},
+	}
+	flowRun, err := Assemble(ctx, flowDecl, map[event.AgentID]NativeAgent{
+		"main":   {Model: flowMainModel},
+		"worker": {Model: flowWorkerModel},
+	}, WithModules(origFlowMod))
+	if err != nil {
+		t.Fatalf("Assemble flow inheritance run: %v", err)
+	}
+	defer w4CloseRun(t, flowRun)
+	staleFlow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "stale-flow",
+		RequestHooks: []plugin.RequestHook{
+			func(_ context.Context, req plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+				staleFlowCalls.Add(1)
+				return req, plugin.Allow(), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow stale: %v", err)
+	}
+	flowRun.combinedFlows["worker"] = staleFlow
+	turn, err := flowRun.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-flow-inh",
+		Address:      event.Address{AgentID: "main", SessionID: "s-flow"},
+		Input:        []model.Message{{Role: model.RoleUser, Content: "delegate worker"}},
+	})
+	if err != nil || turn.Terminal != model.KindCompleted {
+		t.Fatalf("Invoke flowRun = (%+v, %v), want completed", turn, err)
+	}
+	w4Wait(t, func() bool {
+		return w4HasFactType(flowRun.SessionFacts(event.Address{AgentID: "worker"}), event.TypeAgentOutput)
+	}, "worker delegated output")
+	if origFlowCalls.Load() == 0 || staleFlowCalls.Load() != 0 {
+		t.Fatalf("dynamic call_subagent flow calls = (orig=%d, stale=%d), want (>0, 0)", origFlowCalls.Load(), staleFlowCalls.Load())
 	}
 }

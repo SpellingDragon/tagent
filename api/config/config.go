@@ -141,12 +141,12 @@ type AgentSpec struct {
 	// declares no memory binding.
 	Memory MemorySpec
 	// File is the file surface this agent declares: the root every relative
-	// path of its file tools resolves under and the extra roots an absolute
-	// read path may name. The zero value declares no file surface.
+	// path of its file tools resolves under. The zero value declares no file
+	// surface.
 	File FileSpec
-	// Exec is the execution face this agent declares: the monitor rhythm every
-	// run of its execution tools starts from. The zero value declares no
-	// rhythm, which is the runtime default.
+	// Exec is the execution face this agent declares: the operating-system
+	// account and monitor rhythm its execution tools run under. The zero value
+	// uses the host process account and runtime default rhythm.
 	Exec ExecSpec
 }
 
@@ -191,21 +191,20 @@ type EmbeddingSpec struct {
 	APIEndpoint string `yaml:"api_endpoint"`
 }
 
-// FileSpec is the file face one agent declares: the root every relative path of
-// its file tools resolves under and the extra roots an absolute read path may
-// name.
+// FileSpec is the file face one agent declares: the root directory every
+// relative path of its file tools resolves under.
 type FileSpec struct {
-	// BaseDir is the directory every relative path resolves under; empty takes
-	// the working directory when the face is declared some other way.
+	// BaseDir is the directory every relative path resolves under; empty
+	// declares no file surface.
 	BaseDir string `yaml:"base_dir"`
-	// ReadRoots lists the extra roots an absolute read path may name beside the
-	// base directory itself.
-	ReadRoots []string `yaml:"read_roots"`
 }
 
-// ExecSpec is the execution face one agent declares: the monitor rhythm every
-// run of its execution tools starts from.
+// ExecSpec is the execution face one agent declares: the operating-system
+// account and monitor rhythm every run of its execution tools starts from.
 type ExecSpec struct {
+	// User names the operating-system account external commands of this agent
+	// run under; empty runs under the host process account.
+	User string `yaml:"user"`
 	// Monitor is the rhythm a run starts from; its zero fields take the
 	// runtime defaults.
 	Monitor MonitorSpec `yaml:"monitor"`

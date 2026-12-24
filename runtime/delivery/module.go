@@ -10,21 +10,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// BindFlow attaches one composed flow as the delivery pipeline of the delivery
-// consumer the flow carries.
-func BindFlow(flow *plugin.Flow) error {
-	if flow == nil {
-		return fmt.Errorf("%w: nil flow", ErrDeliveryNotFound)
-	}
-	for _, consumer := range flow.Consumers {
-		if dc, ok := consumer.(*Consumer); ok {
-			dc.SetFlow(flow)
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: flow carries no delivery consumer", ErrDeliveryNotFound)
-}
-
 // Module is the standard plugin module registered under the delivery name. It
 // validates its build parameters and answers a bundle carrying the delivery
 // stateful consumer.
@@ -44,11 +29,10 @@ func (m *Module) Name() string { return ModuleName }
 
 // Build validates params and builds the delivery bundle.
 func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[string]any) (plugin.Bundle, error) {
-	_ = env
 	if err := ctx.Err(); err != nil {
 		return plugin.Bundle{}, err
 	}
-	if m == nil || m.store == nil {
+	if m == nil || (m.store == nil && env.Committer == nil) {
 		return plugin.Bundle{}, ErrNoStore
 	}
 	if m.sender == nil {
@@ -59,13 +43,16 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		return plugin.Bundle{}, err
 	}
 	opts := append([]Option(nil), m.opts...)
+	if env.Committer != nil {
+		opts = append(opts, WithFactCommitter(env.Committer))
+	}
 	if limit > 0 {
 		opts = append(opts, WithRetryLimit(limit))
 	}
 	if backoff > 0 {
 		opts = append(opts, WithBackoff(backoff))
 	}
-	consumer := NewHost(m.store, m.sender, opts...)
+	consumer := NewConsumer(m.store, m.sender, opts...)
 	return plugin.Bundle{
 		Name:      ModuleName,
 		Consumers: []plugin.StatefulConsumer{consumer},

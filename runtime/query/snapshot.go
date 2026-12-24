@@ -9,9 +9,7 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// Revision is the bounded snapshot revision one read is anchored to. Every list,
-// detail and cursor of that read shares it, so paging stays on one stable
-// sequence instead of drifting as the underlying sources advance.
+// Revision is the monotonic snapshot revision one read is anchored to.
 type Revision uint64
 
 // Snapshot is one bounded, immutable view of the projection: the revision the
@@ -96,13 +94,13 @@ type TaskState struct {
 }
 
 // ErrDetailOutsideScope and ErrDetailAbsent are the named refusals of the
-// bounded read service beside the cursor refusals already declared.
+// bounded read service.
 var (
 	// ErrDetailOutsideScope refuses a detail read of an object outside the
 	// authorization scope of the read it is presented under.
 	ErrDetailOutsideScope = errors.New("query: the object lies outside the authorization scope of the read")
-	// ErrDetailAbsent refuses a detail read of an object the bounded snapshot at
-	// the presented revision does not hold under the presented filter.
+	// ErrDetailAbsent refuses a detail read of an object the latest bounded
+	// snapshot does not hold under the presented revision and filter.
 	ErrDetailAbsent = errors.New("query: the bounded snapshot at this revision holds no such object")
 )
 
@@ -148,35 +146,30 @@ type reading struct {
 }
 
 // Projection is the bounded snapshot service over the read-only inventory: it
-// takes one immutable reading of the owners at a time, keeps a bounded window
-// of recent readings under monotonically increasing snapshot revisions, and
-// serves snapshots, pages and details of those revisions.
+// takes one immutable reading of the owners at a time, keeps the latest reading
+// under a monotonically increasing snapshot revision, and serves snapshots,
+// pages and details of that revision.
 type Projection struct {
-	mu       sync.Mutex
-	src      ReadingSource
-	window   int
-	budget   Budget
-	readings []*reading
-	next     Revision
+	mu     sync.Mutex
+	src    ReadingSource
+	budget Budget
+	latest *reading
+	next   Revision
 }
 
 // NewProjection returns the bounded snapshot service over one inventory using
-// DefaultBudget. A window below one is held at one reading.
+// DefaultBudget. The window argument is retained for signature compatibility.
 func NewProjection(inv *Inventory, window int) *Projection {
 	return NewBoundedProjection(NewInventorySource(inv), window, DefaultBudget)
 }
 
 // NewBoundedProjection returns the bounded snapshot service over one frozen
-// reading source under the single-snapshot budget named. A window below one is
-// held at one reading and a Budget with both bounds zero reads the complete
-// view.
-func NewBoundedProjection(src ReadingSource, window int, budget Budget) *Projection {
-	if window < 1 {
-		window = 1
-	}
+// reading source under the single-snapshot budget named. A Budget with both
+// bounds zero reads the complete view. The window argument is retained for
+// signature compatibility.
+func NewBoundedProjection(src ReadingSource, _ int, budget Budget) *Projection {
 	return &Projection{
 		src:    src,
-		window: window,
 		budget: budget,
 		next:   1,
 	}
@@ -197,31 +190,23 @@ func (p *Projection) read(ctx context.Context) (*reading, error) {
 		source:   frozen,
 	}
 	p.next++
-	p.readings = append(p.readings, r)
-	if len(p.readings) > p.window {
-		kept := make([]*reading, p.window)
-		copy(kept, p.readings[len(p.readings)-p.window:])
-		p.readings = kept
-	}
+	p.latest = r
 	return r, nil
 }
 
-// retained returns the frozen reading one revision describes, or refuses the
-// read as ErrCursorWindowExpired once that revision has left the bounded
-// window.
+// retained returns the latest frozen reading when its revision matches at, or
+// refuses the read as ErrDetailAbsent.
 func (p *Projection) retained(at Revision) (*reading, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, r := range p.readings {
-		if r.revision == at {
-			return r, nil
-		}
+	if p.latest == nil || p.latest.revision != at {
+		return nil, ErrDetailAbsent
 	}
-	return nil, ErrCursorWindowExpired
+	return p.latest, nil
 }
 
 // Snapshot takes one fresh bounded reading and answers with its immutable,
-// filtered view beside the cursor bound to it.
+// filtered view.
 func (p *Projection) Snapshot(ctx context.Context, filter ListFilter) (Snapshot, Cursor, error) {
 	r, err := p.read(ctx)
 	if err != nil {
@@ -234,19 +219,15 @@ func (p *Projection) Snapshot(ctx context.Context, filter ListFilter) (Snapshot,
 		Details:    details,
 		Truncated:  trunc,
 	}
-	return snap, mintCursor(r.revision, filter), nil
+	return snap, Cursor{}, nil
 }
 
-// List serves one page of the filtered detail sequence of the bounded snapshot
-// at the presented revision, continued by the presented cursor. A non-positive
-// limit returns an empty page, and a limit above the object budget returns
-// ErrSnapshotBudgetExceeded.
-func (p *Projection) List(at Revision, cursor Cursor, filter ListFilter, after ObjectRef, limit int) ([]Detail, error) {
+// List serves one page of the filtered detail sequence of the latest bounded
+// snapshot when its revision matches at. A non-positive limit returns an empty
+// page, and a limit above the object budget returns ErrSnapshotBudgetExceeded.
+func (p *Projection) List(at Revision, _ Cursor, filter ListFilter, after ObjectRef, limit int) ([]Detail, error) {
 	r, err := p.retained(at)
 	if err != nil {
-		return nil, err
-	}
-	if err := checkBinding(cursor, at, filter); err != nil {
 		return nil, err
 	}
 	if limit < 1 {
@@ -259,17 +240,13 @@ func (p *Projection) List(at Revision, cursor Cursor, filter ListFilter, after O
 	return page, nil
 }
 
-// Detail serves one object of the bounded snapshot at the presented revision,
-// continued by the presented cursor under the same authorization scope and
-// filter the cursor was minted with. An object outside the authorization scope
-// is refused as ErrDetailOutsideScope and an object absent from the filtered
-// view is refused as ErrDetailAbsent.
-func (p *Projection) Detail(at Revision, cursor Cursor, filter ListFilter, ref ObjectRef) (Detail, error) {
+// Detail serves one object of the latest bounded snapshot when its revision
+// matches at. An object outside the authorization scope is refused as
+// ErrDetailOutsideScope and an object absent from the filtered view or from a
+// superseded revision is refused as ErrDetailAbsent.
+func (p *Projection) Detail(at Revision, _ Cursor, filter ListFilter, ref ObjectRef) (Detail, error) {
 	r, err := p.retained(at)
 	if err != nil {
-		return Detail{}, err
-	}
-	if err := checkBinding(cursor, at, filter); err != nil {
 		return Detail{}, err
 	}
 	stored, ok := r.source.DetailOf(ref)

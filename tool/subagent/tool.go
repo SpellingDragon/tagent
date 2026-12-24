@@ -1,7 +1,6 @@
 // call_subagent is the model-visible face of one explicit sub-agent delegation:
-// a call validates the static target allowlist, delegation cycle guards, and
-// monotonic tool narrowing, admits the turn as a task, and answers with its
-// admission receipt.
+// a call validates the static target allowlist and delegation cycle guards,
+// admits the turn as a task, and answers with its admission receipt.
 package subagent
 
 import (
@@ -52,13 +51,14 @@ var ErrArguments = errors.New("call_subagent: the arguments do not match the dec
 // its lifecycle was cancelled.
 var ErrToolClosed = errors.New("subagent: the delegation tool is closed")
 
-// SettlementFailure pairs one delegated task whose terminal settlement write
+// errDelegationAbandoned reports a settlement attempt rejected after close timed out.
+var errDelegationAbandoned = errors.New("subagent: delegation lifecycle abandoned after close timeout")
+
+// settlementFailure pairs one delegated task whose terminal settlement write
 // failed with the cause the settlement returned.
-type SettlementFailure struct {
-	// TaskID is the delegated task whose settlement failed.
-	TaskID event.TaskID
-	// Err is the cause the settlement write returned.
-	Err error
+type settlementFailure struct {
+	taskID event.TaskID
+	err    error
 }
 
 // Delegation is the task face one sub-agent call is admitted through: the admission that
@@ -127,7 +127,7 @@ type ToolOptions struct {
 	Parent *Assembly
 	// Targets maps static authorized target names to their declared assemblies.
 	// When non-empty, delegated names must exist in both Parent.Tools and Targets,
-	// and dynamic tools are narrowed against the matched target assembly.
+	// and undeclared fields inherit the matched target assembly.
 	Targets map[string]*Assembly
 	// DelegationGraph is the optional static delegation graph validated for cycles
 	// at construction time alongside edges derived from Parent and Targets.
@@ -144,8 +144,8 @@ type ToolOptions struct {
 	OnSettlementError func(event.TaskID, error)
 }
 
-// Tool is the call_subagent tool enforcing static target allowlist, cycle
-// detection, and monotonic tool narrowing over explicit sub-agent calls.
+// Tool is the call_subagent tool enforcing static target allowlist and
+// delegation cycle guards over explicit sub-agent calls.
 type Tool struct {
 	parent  *Assembly
 	targets map[string]*Assembly
@@ -177,11 +177,13 @@ type delegationLifecycle struct {
 	mu                sync.Mutex
 	ctx               context.Context
 	cancel            context.CancelFunc
+	settleCtx         context.Context
+	settleCancel      context.CancelFunc
 	closed            bool
 	abandoned         bool
 	wg                sync.WaitGroup
 	onSettlementError func(event.TaskID, error)
-	settlementErrors  []SettlementFailure
+	settlementErrors  []settlementFailure
 }
 
 // newDelegationLifecycle returns the lifecycle of one tool over the parent context.
@@ -190,7 +192,14 @@ func newDelegationLifecycle(parent context.Context, onSettlementError func(event
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	return &delegationLifecycle{ctx: ctx, cancel: cancel, onSettlementError: onSettlementError}
+	settleCtx, settleCancel := context.WithCancel(context.Background())
+	return &delegationLifecycle{
+		ctx:               ctx,
+		cancel:            cancel,
+		settleCtx:         settleCtx,
+		settleCancel:      settleCancel,
+		onSettlementError: onSettlementError,
+	}
 }
 
 // accepting reports whether the lifecycle admits a new delegation.
@@ -239,8 +248,8 @@ func (l *delegationLifecycle) begin(callCtx context.Context) (context.Context, f
 }
 
 // close refuses new delegations, cancels the lifecycle context and waits for every
-// tracked delegated goroutine inside the ctx budget, returning the wait error beside
-// every recorded settlement failure.
+// tracked delegated goroutine inside the ctx budget, cancelling the settlement fence
+// on drain or timeout and returning the wait error beside every recorded settlement failure.
 func (l *delegationLifecycle) close(ctx context.Context) error {
 	if l == nil {
 		return nil
@@ -260,18 +269,52 @@ func (l *delegationLifecycle) close(ctx context.Context) error {
 	var errs []error
 	select {
 	case <-done:
+		l.mu.Lock()
+		if l.settleCancel != nil {
+			l.settleCancel()
+		}
+		l.mu.Unlock()
 	case <-ctx.Done():
 		l.mu.Lock()
 		l.abandoned = true
+		if l.settleCancel != nil {
+			l.settleCancel()
+		}
 		l.mu.Unlock()
 		errs = append(errs, fmt.Errorf("subagent: close timed out waiting for in-flight delegated rounds: %w", ctx.Err()))
 	}
 	l.mu.Lock()
 	for _, failure := range l.settlementErrors {
-		errs = append(errs, fmt.Errorf("subagent: settlement of delegated task %s failed: %w", failure.TaskID, failure.Err))
+		errs = append(errs, fmt.Errorf("subagent: settlement of delegated task %s failed: %w", failure.taskID, failure.err))
 	}
 	l.mu.Unlock()
 	return errors.Join(errs...)
+}
+
+// beginSettlement derives a bounded settlement context under the lifecycle fence,
+// refusing settlement once a timed-out close has abandoned the lifecycle.
+func (l *delegationLifecycle) beginSettlement(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	if l == nil {
+		if ctx == nil || ctx.Err() != nil {
+			settleCtx, cancel := context.WithTimeout(context.Background(), delegationSettleTimeout)
+			return settleCtx, cancel, nil
+		}
+		return ctx, func() {}, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.abandoned {
+		return nil, nil, errDelegationAbandoned
+	}
+	base := l.settleCtx
+	if base == nil {
+		base = context.Background()
+	}
+	if base.Err() != nil {
+		return nil, nil, errDelegationAbandoned
+	}
+	settleCtx, cancel := context.WithTimeout(base, delegationSettleTimeout)
+	return settleCtx, cancel, nil
 }
 
 // isAbandoned reports whether a bounded close returned before this lifecycle's
@@ -286,7 +329,7 @@ func (l *delegationLifecycle) isAbandoned() bool {
 }
 
 // recordSettlementError reports one failed settlement write through the log and
-// observer and keeps the failure readable on the tool.
+// observer and keeps the failure readable on Close.
 func (l *delegationLifecycle) recordSettlementError(taskID event.TaskID, err error) {
 	if err == nil {
 		return
@@ -296,23 +339,13 @@ func (l *delegationLifecycle) recordSettlementError(taskID event.TaskID, err err
 		return
 	}
 	l.mu.Lock()
-	l.settlementErrors = append(l.settlementErrors, SettlementFailure{TaskID: taskID, Err: err})
+	l.settlementErrors = append(l.settlementErrors, settlementFailure{taskID: taskID, err: err})
 	observer := l.onSettlementError
 	l.mu.Unlock()
 	reportDelegatedFailure(taskID, err)
 	if observer != nil {
 		observer(taskID, err)
 	}
-}
-
-// settlementErrorsSnapshot reports the recorded settlement failures as a copy.
-func (l *delegationLifecycle) settlementErrorsSnapshot() []SettlementFailure {
-	if l == nil {
-		return nil
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]SettlementFailure(nil), l.settlementErrors...)
 }
 
 // The tool satisfies the native callable tool port.
@@ -357,17 +390,8 @@ func (t *Tool) Close(ctx context.Context) error {
 	return t.faces.lifecycle.close(ctx)
 }
 
-// SettlementErrors reports the delegated settlement writes that failed.
-func (t *Tool) SettlementErrors() []SettlementFailure {
-	if t == nil || t.faces.lifecycle == nil {
-		return nil
-	}
-	return t.faces.lifecycle.settlementErrorsSnapshot()
-}
-
 // Declaration implements the native callable tool port using only explicit
-// parameters constrained by the parent static allowlist and monotonic tool
-// narrowing.
+// parameters constrained by the parent static allowlist and cycle guards.
 func (t *Tool) Declaration() *trpctool.Declaration {
 	return &trpctool.Declaration{
 		Name: ToolName,
@@ -375,10 +399,10 @@ func (t *Tool) Declaration() *trpctool.Declaration {
 			"the receipt is a bare ok; the terminal of that task arrives as a notification in a follow-up turn of this session. " +
 			"only explicit parameters (name/description/prompt/model/skills/tools/mcp and optional sampling temperature/thinking_enabled/reasoning_effort) are accepted; " +
 			"name must appear in the parent static tools allowlist, delegation cycles are rejected, and prompt is strictly literal instruction text with no disk reads. " +
-			"tools must be a subset of the target tool allowlist (passing [] grants zero tools); undeclared fields inherit the resolved target or parent defaults, and undeclared sampling is omitted. " +
+			"passing [] for tools grants zero tools; undeclared fields inherit the resolved target or parent defaults, and undeclared sampling is omitted. " +
 			"a call may declare a structured handoff beside the request: the intent it serves, the acceptance constraints its result is held to, " +
 			"the decisions it may not take on its own and the stored facts it starts from, while its grants are the tool, skill and MCP references the assembled sub-agent declares. " +
-			"every refusal - an unknown field, an unauthorized target, a delegation cycle, tool escalation, a missing name, an unresolvable model or reference list, a refused delegation, " +
+			"every refusal - an unknown field, an unauthorized target, a delegation cycle, a missing name, an unresolvable model or reference list, a refused delegation, " +
 			"a handoff naming no intent or no acceptance constraint - " +
 			"answers " + deniedMarker + " beside no task.",
 		InputSchema: &trpctool.Schema{
@@ -408,7 +432,7 @@ func (t *Tool) Declaration() *trpctool.Declaration {
 				"tools": {
 					Type:        "array",
 					Items:       &trpctool.Schema{Type: "string"},
-					Description: "the tool references the sub-agent may call; must be a subset of target tools, and [] grants zero tools",
+					Description: "the tool references the sub-agent may call; passing [] grants zero tools",
 				},
 				"mcp": {
 					Type:        "array",
@@ -512,8 +536,8 @@ func (t *Tool) authorizeTarget(targetKey string) (*Assembly, error) {
 }
 
 // Call implements the native callable tool port: it validates explicit
-// arguments strictly, checks the static allowlist and cycle guards, narrows
-// tools monotonically, and admits the sub-agent as a task.
+// arguments strictly, checks the static allowlist and cycle guards, and admits
+// the sub-agent as a task.
 //   - refusals return a named denial text beside no task so the turn continues
 //   - errors are reserved for missing call frames or malformed JSON
 func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
@@ -552,9 +576,6 @@ func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	base := t.parent
 	pinnedName := targetKey
 	if targetAsm != nil {
-		if err := EnforceTargetSubset(targetAsm, def); err != nil {
-			return t.denied(err), nil
-		}
 		base = targetAsm
 		pinnedName = targetID
 	} else if t.parent != nil {
@@ -680,16 +701,15 @@ const delegationSettleTimeout = 2 * time.Second
 // settlement failure reaches the observer and Close beside the caller's log.
 func (d delegationFaces) serve(ctx context.Context, builder Builder, taskID event.TaskID, assembly *Assembly, site event.Address, bound *state.AgentBinding, input string, refs []event.EventID) error {
 	status, body := d.runRound(ctx, builder, assembly, site, bound, input, refs, nil)
-	if d.lifecycle.isAbandoned() {
+	settleCtx, cancel, err := d.lifecycle.beginSettlement(ctx)
+	if err != nil {
 		return fmt.Errorf("subagent: task %s settlement skipped after close timeout", taskID)
 	}
-	settleCtx := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		settleCtx, cancel = context.WithTimeout(context.Background(), delegationSettleTimeout)
-		defer cancel()
-	}
+	defer cancel()
 	if err := d.completeDelegation(settleCtx, taskID, status, body); err != nil {
+		if d.lifecycle.isAbandoned() && settleCtx.Err() != nil {
+			return fmt.Errorf("subagent: task %s settlement cancelled after close timeout: %w", taskID, err)
+		}
 		wrapped := fmt.Errorf("subagent: settle delegated task %s: %w", taskID, err)
 		d.lifecycle.recordSettlementError(taskID, wrapped)
 		return wrapped
@@ -815,6 +835,9 @@ func roundStart(started func(error)) func(error) {
 // does not is settled through Complete alone. The refusal is returned so the caller
 // records that the outcome it produced was not persisted.
 func (d delegationFaces) completeDelegation(ctx context.Context, taskID event.TaskID, status task.Status, body string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("subagent: settle task %s: %w", taskID, err)
+	}
 	if result, ok := d.delegation.(ResultDelegation); ok {
 		if _, err := result.CompleteWithResult(ctx, taskID, status, "", body); err != nil {
 			return fmt.Errorf("subagent: settle task %s: %w", taskID, err)

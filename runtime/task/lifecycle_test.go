@@ -114,8 +114,8 @@ func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 
 	reg := NewMemoryRegistry(WithConcurrencyLimit(2), WithTerminalTTL(time.Hour))
 
-	if _, err := reg.Status(ctx, "missing"); !errors.Is(err, ErrTaskNotFound) {
-		t.Fatalf("Status(missing) = %v, want ErrTaskNotFound", err)
+	if _, ok := reg.Get("missing"); ok {
+		t.Fatalf("Get(missing) succeeded, want false")
 	}
 	if StatusInterrupted.String() != "interrupted" || !StatusInterrupted.IsTerminal() {
 		t.Fatalf("StatusInterrupted metadata = (%q, %v), want (\"interrupted\", true)", StatusInterrupted.String(), StatusInterrupted.IsTerminal())
@@ -208,9 +208,9 @@ func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 	if err := reg.CheckConcurrencyLimit(addr); err != nil {
 		t.Fatalf("CheckConcurrencyLimit after settling = %v, want nil", err)
 	}
-	st, err := reg.Status(ctx, "t1")
-	if err != nil || st != StatusSettled {
-		t.Fatalf("Status(t1) = (%v, %v), want StatusSettled", st, err)
+	entry, ok := reg.Get("t1")
+	if !ok || entry.Status != StatusSettled {
+		t.Fatalf("Get(t1) = (%+v, %v), want StatusSettled", entry, ok)
 	}
 	pending := reg.PendingReflow(addr)
 	if len(pending) != 2 || pending[0].TaskID != "t2" || pending[1].TaskID != "t1" {
@@ -239,10 +239,113 @@ func TestSingleLedgerLifecycleAndInvalidTransitions(t *testing.T) {
 	if _, ok := reg.Get("t-other"); !ok {
 		t.Fatalf("active task t-other was swept")
 	}
-	if got := len(reg.SessionTasks(addr)); got != 1 {
-		t.Fatalf("SessionTasks(addr) = %d, want 1", got)
+	if got := len(reg.PendingReflow(addr)); got != 1 {
+		t.Fatalf("PendingReflow(addr) = %d, want 1", got)
 	}
 	if got := len(reg.AllTasks()); got != 2 {
 		t.Fatalf("AllTasks() = %d, want 2", got)
+	}
+}
+
+// TestMemoryRegistryAllTasksDeterministicOrder verifies cross-session enumeration order and empty nil return.
+// - nil or empty registry returns nil
+// - AllTasks includes unsettled, unconsumed terminal, and consumed terminal entries across all sessions
+// - entries are ordered deterministically by (Source.AgentID, Source.SessionID, LastSeq, TaskID)
+func TestMemoryRegistryAllTasksDeterministicOrder(t *testing.T) {
+	ctx := context.Background()
+	var nilReg *MemoryRegistry
+	if got := nilReg.AllTasks(); got != nil {
+		t.Fatalf("nil AllTasks() = %#v, want nil", got)
+	}
+
+	reg := NewMemoryRegistry()
+	if got := reg.AllTasks(); got != nil {
+		t.Fatalf("empty AllTasks() = %#v, want nil", got)
+	}
+
+	addrB2 := event.Address{AgentID: "agent-b", SessionID: "s-2"}
+	addrA2 := event.Address{AgentID: "agent-a", SessionID: "s-2"}
+	addrA1 := event.Address{AgentID: "agent-a", SessionID: "s-1"}
+	base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+
+	apply := func(scope event.Address, id event.EventID, seq int64, body []byte) {
+		t.Helper()
+		if err := reg.Apply(ctx, scope, plugin.CommittedFact{
+			ID:        id,
+			Seq:       seq,
+			Timestamp: base.Add(time.Duration(seq) * time.Second),
+			Type:      TaskRecordFactType,
+			Body:      body,
+		}); err != nil {
+			t.Fatalf("Apply(%s): %v", id, err)
+		}
+	}
+	admit := func(scope event.Address, taskID event.TaskID, seq int64) {
+		t.Helper()
+		raw, err := EncodeAdmittedFact(taskID, Spec{TaskID: taskID, Source: scope})
+		if err != nil {
+			t.Fatalf("EncodeAdmittedFact(%s): %v", taskID, err)
+		}
+		apply(scope, event.EventID("adm-"+taskID), seq, raw)
+	}
+	settle := func(scope event.Address, taskID event.TaskID, st Status, seq int64) {
+		t.Helper()
+		raw, err := EncodeSettledFact(taskID, st, "res-"+string(taskID), event.EventID("ev-"+taskID))
+		if err != nil {
+			t.Fatalf("EncodeSettledFact(%s): %v", taskID, err)
+		}
+		apply(scope, event.EventID("set-"+taskID), seq, raw)
+	}
+	consume := func(scope event.Address, taskID event.TaskID, seq int64) {
+		t.Helper()
+		raw, err := EncodeConsumedFact(taskID, event.EventID("con-"+taskID))
+		if err != nil {
+			t.Fatalf("EncodeConsumedFact(%s): %v", taskID, err)
+		}
+		apply(scope, event.EventID("con-"+taskID), seq, raw)
+	}
+
+	admit(addrB2, "b-open", 10)
+	admit(addrA2, "a2-settled-unconsumed", 1)
+	settle(addrA2, "a2-settled-unconsumed", StatusSettled, 5)
+	admit(addrA1, "a1-consumed", 2)
+	settle(addrA1, "a1-consumed", StatusSettled, 4)
+	consume(addrA1, "a1-consumed", 9)
+	admit(addrA1, "a1-tie-b", 5)
+	admit(addrA1, "a1-tie-a", 5)
+	admit(addrA1, "a1-unconsumed", 1)
+	settle(addrA1, "a1-unconsumed", StatusSettled, 3)
+
+	got := reg.AllTasks()
+	wantIDs := []event.TaskID{
+		"a1-unconsumed",
+		"a1-tie-a",
+		"a1-tie-b",
+		"a1-consumed",
+		"a2-settled-unconsumed",
+		"b-open",
+	}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("AllTasks() count = %d, want %d: %+v", len(got), len(wantIDs), got)
+	}
+	for i, want := range wantIDs {
+		if got[i].TaskID != want {
+			t.Fatalf("AllTasks()[%d] = (%s, src=%v, seq=%d), want %s", i, got[i].TaskID, got[i].Spec.Source, got[i].LastSeq, want)
+		}
+	}
+	if got[0].Status != StatusSettled || got[0].Consumed {
+		t.Fatalf("AllTasks()[0] = %+v, want settled unconsumed", got[0])
+	}
+	if got[3].Status != StatusSettled || !got[3].Consumed {
+		t.Fatalf("AllTasks()[3] = %+v, want settled consumed", got[3])
+	}
+	if got[5].Status.IsTerminal() {
+		t.Fatalf("AllTasks()[5] = %+v, want non-terminal", got[5])
+	}
+
+	got[0].ResultText = "mutated"
+	fresh, ok := reg.Get("a1-unconsumed")
+	if !ok || fresh.ResultText != "res-a1-unconsumed" {
+		t.Fatalf("registry state mutated through AllTasks snapshot: %+v", fresh)
 	}
 }

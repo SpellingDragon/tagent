@@ -258,3 +258,59 @@ func TestLocalSmokeSymptomRejectsRLSwapDir(t *testing.T) {
 		t.Fatalf("Boot with rl swap_dir error = %v, want rl.ErrModuleParams", err)
 	}
 }
+
+// TestLocalSmokeSymptomApprovalDedupEventPushAndStrictParse checks C09 approval dedup, OnPending push and strict parsing.
+func TestLocalSmokeSymptomApprovalDedupEventPushAndStrictParse(t *testing.T) {
+	ctx := context.Background()
+	rig := newRoutingRig(t)
+	channel := newFakeChannel()
+	gateway := newApprovalGateway([]string{"boss"})
+	manager := approval.NewApprovalManager(5 * time.Minute)
+	gateway.SetContext(ctx)
+	gateway.BindManager(manager)
+	gateway.SetSender(channel)
+	cfg := WechatAppConfig{WorkspaceDir: t.TempDir()}
+	typing := bindChannel(rig.host, channel, cfg)
+	registerHandlers(rig.host, channel, gateway, cfg, typing)
+
+	req1, err := manager.Request(ctx, "appr-live-1111", "exec", []byte(`{"cmd":"ls"}`), "high", "r1", "need approval 1")
+	if err != nil {
+		t.Fatalf("register req1: %v", err)
+	}
+	waitFor(t, "OnPending pushes req1 without any polling loop", func() bool {
+		return channel.has("text", "boss", req1.ID)
+	})
+
+	rig.then("chat-reply-for-phrase")
+	phraseMsg := textMessage("boss", "同意 你的方案")
+	phraseMsg.ClientID = "cid-phrase-1"
+	if err := channel.emit(ctx, phraseMsg); err != nil {
+		t.Fatalf("emit natural phrase: %v", err)
+	}
+	waitFor(t, "natural phrase routed to chat turn", func() bool {
+		return channel.has("text", "boss", "chat-reply-for-phrase")
+	})
+	if got := manager.LookupByID(req1.ID); got == nil || got.Status != approval.ApprovalPending {
+		t.Fatalf("natural phrase ruled pending approval: %+v", got)
+	}
+
+	approveMsg := textMessage("boss", "同意")
+	approveMsg.ClientID = "cid-approve-1"
+	if err := channel.emit(ctx, approveMsg); err != nil {
+		t.Fatalf("emit first approve: %v", err)
+	}
+	if got := manager.LookupByID(req1.ID); got == nil || got.Status != approval.ApprovalApproved {
+		t.Fatalf("req1 after strict approve = %+v, want approved", got)
+	}
+
+	req2, err := manager.Request(ctx, "appr-live-2222", "exec", []byte(`{"cmd":"pwd"}`), "high", "r2", "need approval 2")
+	if err != nil {
+		t.Fatalf("register req2: %v", err)
+	}
+	if err := channel.emit(ctx, approveMsg); err != nil {
+		t.Fatalf("emit duplicate approve: %v", err)
+	}
+	if got := manager.LookupByID(req2.ID); got == nil || got.Status != approval.ApprovalPending {
+		t.Fatalf("duplicate approve message bypassed dedup and ruled req2: %+v", got)
+	}
+}

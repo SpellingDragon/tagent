@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKER = os.path.join(HERE, "check_plugin_mounting.py")
@@ -367,6 +368,10 @@ def case(name, expected_rc=0, contains=(), excludes=(), **overrides):
 
 
 def main():
+    global CASES
+    FAILURES.clear()
+    CASES = 0
+
     case("the base fixture is accepted")
     case("a concrete member appended outside the registry is rejected", expected_rc=1,
          contains=("R5a", "concrete member"), sources={"assembly/fixture.go": ASSEMBLY_MEMBER})
@@ -450,6 +455,11 @@ def main():
         return 1
     print("check_plugin_mounting selftest: ok ({} cases)".format(CASES))
     return 0
+
+
+class TestCheckPluginMounting(unittest.TestCase):
+    def test_selftests(self):
+        self.assertEqual(main(), 0, "\n".join(FAILURES))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ package recall
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/SpellingDragon/tagent/memory"
@@ -85,8 +84,8 @@ func (t *recentTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if t.reads.Facts == nil {
 		return nil, unwired(RecentToolName)
 	}
-	var args recentArgs
-	if err := json.Unmarshal(jsonArgs, &args); err != nil {
+	args, err := decodeArgs[recentArgs](jsonArgs)
+	if err != nil {
 		return nil, fmt.Errorf("%s: malformed arguments: %w", RecentToolName, err)
 	}
 	authorizedScopes, err := t.authorizedScopes(ctx)

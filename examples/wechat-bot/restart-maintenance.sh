@@ -29,9 +29,8 @@ SNAP=/tmp/tagent_env.snapshot
 NEWBIN=/tmp/wechat-bot.new
 DONEDIR="$BASE/run"
 DONEF="$DONEDIR/restart.done"
-# 端口与宿主 HTTP 面同源（env TAGENT_HTTP_PORT，缺省 8089）：改端口后探针与
-# 监听校验都跟着改，不在脚本里另存一份默认值。
-PORT="${TAGENT_HTTP_PORT:-8089}"
+# 外部探针端口由部署方按需通过 TAGENT_HTTP_PORT 注入；未配置时仅做进程存活校验。
+PORT="${TAGENT_HTTP_PORT:-}"
 log(){ echo "[$(date '+%F %T')] $*"; }
 
 # 5.8 system-alert dead-man switch (mirror of restart-tagent.sh)
@@ -42,25 +41,17 @@ trap on_exit58 EXIT TERM INT
 log(){ echo "[$(date '+%F %T')] $*"; S58_LAST="$*"; }
 mkdir -p "$DONEDIR" 2>/dev/null
 
-# hardening-review-batch2 4.4：healthz 受 token 保护——探针与 Go 侧同源（assembly
-# 的 hostFaceTokenEnv 读 env TAGENT_RL_AUTH_TOKEN，host_face.go 的 healthz 经
-# authorize 判定）；401 视为 AUTH_FAIL，
-# 不判死进程、不触发重启。
 # >>> health-probe-block（五态探测 R6/D12；tests/gates/test_health_probe_states.sh 逐字提取本区间断言）
 # 类别枚举：healthy(200) / auth_fail(401|403) / timeout(curl 28) / unavailable(拒连 curl 7 及其他)
 # 分支语义：healthy→继续；auth_fail→AUTH_FAIL 告警并中止判定（**不 kill、不重建、不回滚**）；
 #          unavailable|timeout→等待窗口内视为正常状态（进程可能仍在初始化）。
-# 注释口径与 healthz 鉴权契约一致（08/8.1 裁决，已实测对齐）：healthz 在
-# assembly/host_face.go 经与 /task 同一个 authorize 判定——配了 TAGENT_RL_AUTH_TOKEN
-# 就必须带 Bearer，未配则只放行回环对端；因此未带凭据的探针收到 401 +
-# WWW-Authenticate，落上面的 auth_fail 类别，绝不被读成健康。
 HEALTH_URL="http://127.0.0.1:$PORT/healthz"
 PROBE_WAIT_TRIES="${PROBE_WAIT_TRIES:-3}"
 PROBE_WAIT_INTERVAL="${PROBE_WAIT_INTERVAL:-2}"
 PROBE_MAX_TIME="${PROBE_MAX_TIME:-3}"
 PROBE_CODE=""
 PROBE_CLASS=""
-RL_TOKEN="${TAGENT_RL_AUTH_TOKEN:-}"
+RL_TOKEN="${TAGENT_HEALTH_TOKEN:-}"
 AUTH_ARGS=()
 [ -n "$RL_TOKEN" ] && AUTH_ARGS=(-H "Authorization: Bearer $RL_TOKEN")
 probe_classify(){ # $1=http_code $2=curl 退出码 → stdout 类别
@@ -87,7 +78,7 @@ probe_guard(){ # 前置守卫：0=继续（healthy 或等待窗口走完）；3=
     for i in $(seq 1 "$PROBE_WAIT_TRIES"); do
         probe_healthz
         if [ "$PROBE_CLASS" = "auth_fail" ]; then
-            log "AUTH_FAIL: healthz returned $PROBE_CODE — token missing/mismatch (TAGENT_RL_AUTH_TOKEN). NOT killing; manual fix required"
+            log "AUTH_FAIL: healthz returned $PROBE_CODE — token missing/mismatch (TAGENT_HEALTH_TOKEN). NOT killing; manual fix required"
             return 3
         fi
         if [ "$PROBE_CLASS" = "healthy" ]; then return 0; fi
@@ -103,6 +94,9 @@ probe_guard(){ # 前置守卫：0=继续（healthy 或等待窗口走完）；3=
 if [ -f "$DONEF" ]; then
     BPID=$(cat "$DONEF" 2>/dev/null)
     if [ -n "$BPID" ] && kill -0 "$BPID" 2>/dev/null; then
+        if [ -z "$PORT" ]; then
+            exit 0
+        fi
         PROBE_RC=0; probe_guard || PROBE_RC=$?
         if [ "$PROBE_RC" = 3 ]; then log "=== insurance session end (AUTH_FAIL) ==="; exit 3; fi
         if [ "$PROBE_CLASS" = "healthy" ]; then
@@ -118,13 +112,17 @@ if [ -s "$PIDF" ]; then
     C=$(cat "$PIDF" 2>/dev/null)
     [ -n "$C" ] && kill -0 "$C" 2>/dev/null && OLD_PID="$C"
 fi
-if [ -z "$OLD_PID" ]; then
+if [ -z "$OLD_PID" ] && [ -n "$PORT" ]; then
     OLD_PID=$(ss -tlnp 2>/dev/null | grep ":$PORT " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
 fi
 
 # bot 活着且健康 → 一切正常, 静默退出（含首次部署场景）；401/403 → AUTH_FAIL
 # 告警后退出判定，绝不进入重建/杀进程路径（R6/D12）。
 if [ -n "$OLD_PID" ]; then
+    if [ -z "$PORT" ]; then
+        echo "$OLD_PID" > "$DONEF" 2>/dev/null
+        exit 0
+    fi
     PROBE_RC=0; probe_guard || PROBE_RC=$?
     if [ "$PROBE_RC" = 3 ]; then log "=== insurance session end (AUTH_FAIL) ==="; exit 3; fi
     if [ "$PROBE_CLASS" = "healthy" ]; then
@@ -222,6 +220,20 @@ log "launched bot pid=$SPAWN_PID (real child from posix_spawn; fds 3+ closed bef
 # ---- 6. 健康门控 ----
 for i in $(seq 1 90); do
     sleep 2
+    if [ -z "$PORT" ]; then
+        if [ -n "$SPAWN_PID" ] && [ "$SPAWN_PID" != "?" ] && kill -0 "$SPAWN_PID" 2>/dev/null; then
+            echo "$SPAWN_PID" > "$DONEDIR/restart.done"
+            log "RESTART OK: pid=$SPAWN_PID alive after ~$((i*2))s"
+            if [ "$SNAP" != "$BASE/run/env.snapshot" ]; then
+                cp -f "$SNAP" "$BASE/run/env.snapshot" 2>/dev/null && chmod 600 "$BASE/run/env.snapshot"
+                rm -f "$SNAP"
+            fi
+            S58_OK=1
+            log "=== insurance session end (SUCCESS) ==="
+            exit 0
+        fi
+        continue
+    fi
     probe_healthz
     if [ "$PROBE_CLASS" = "auth_fail" ]; then
         log "AUTH_FAIL: healthz returned $PROBE_CODE — token missing/mismatch. NOT killing; manual fix required"

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 )
 
 // TestLineCodecRoundTripAndRejections verifies versioned JSONL round-trips and rejects malformed or invalid lines.
-// - episode, decision, attempt and observation lines round-trip through MarshalLine and ParseLine
+// - decision, attempt and observation lines round-trip through MarshalLine and ParseLine
 // - self-contained decision and attempt fields preserve input events, sampling, tools, messages and response
 // - missing schema, unknown schema, legacy capture shapes, kind mismatches and missing declarations fail by named error
 func TestLineCodecRoundTripAndRejections(t *testing.T) {
@@ -41,17 +42,6 @@ func TestLineCodecRoundTripAndRejections(t *testing.T) {
 		name string
 		line rl.Line
 	}{
-		{
-			name: "episode",
-			line: rl.NewEpisodeLine(rl.EpisodeRecord{
-				ID:        "ep-1",
-				ParentID:  "ep-root",
-				RootID:    "ep-root",
-				Sessions:  []event.SessionID{"s-1"},
-				Lineage:   rl.LineageKnown,
-				Timestamp: now,
-			}),
-		},
 		{
 			name: "decision",
 			line: rl.NewDecisionLine(rl.DecisionRecord{
@@ -189,12 +179,16 @@ func TestLineCodecRoundTripAndRejections(t *testing.T) {
 				t.Fatalf("%s: ParseLine err = %v, want %v", tc.name, err, tc.want)
 			}
 		}
-		if _, err := rl.MarshalLine(rl.NewAttemptLine(rl.AttemptRecord{
+		_, marshalErr := rl.MarshalLine(rl.NewAttemptLine(rl.AttemptRecord{
 			ID:         "a1",
 			DecisionID: "d1",
 			Logprobs:   rl.LogprobsUnsupported,
-		})); !errors.Is(err, rl.ErrLogprobsSourceMissing) {
-			t.Fatalf("MarshalLine unsupported without source err = %v, want ErrLogprobsSourceMissing", err)
+		}))
+		if !errors.Is(marshalErr, rl.ErrLogprobsSourceMissing) {
+			t.Fatalf("MarshalLine unsupported without source err = %v, want ErrLogprobsSourceMissing", marshalErr)
+		}
+		if msg := marshalErr.Error(); !strings.Contains(msg, "logprobs") || !strings.Contains(msg, "declaration source") {
+			t.Fatalf("ErrLogprobsSourceMissing message = %q, want logprobs and declaration source details", msg)
 		}
 		if _, err := rl.MarshalLine(rl.NewObservationLine(rl.ChainObservationRecord{EventID: "e1"})); !errors.Is(err, rl.ErrObservationDecisionMissing) {
 			t.Fatalf("MarshalLine observation without decision err = %v, want ErrObservationDecisionMissing", err)

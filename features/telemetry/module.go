@@ -172,7 +172,7 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 		if m != nil && m.meter != nil {
 			opts = append(opts, WithSDKMeter(m.meter))
 		}
-		sdk, err := NewSDKObserver(nil, opts...)
+		sdk, err := NewSDKObserver(opts...)
 		if err != nil {
 			return plugin.Bundle{}, err
 		}

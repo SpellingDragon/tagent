@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -418,5 +420,158 @@ func TestApprovalTruncateArgsUTF8Safe(t *testing.T) {
 	wantPrefix := string([]rune(string(longChinese))[:500])
 	if !strings.HasPrefix(longReq.ArgsPreview, wantPrefix) {
 		t.Fatalf("longReq.ArgsPreview prefix mismatch")
+	}
+}
+
+// TestApprovalOnPendingEventNotification verifies event-driven pending callbacks across RequestIn, ResolveHold, persistence failure, reentrancy, and concurrency.
+func TestApprovalOnPendingEventNotification(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-notify", SessionID: "session-notify"}
+
+	var nilMgr *approval.ApprovalManager
+	nilMgr.OnPending(func(approval.ApprovalRequest) {
+		t.Fatalf("nil manager must not invoke OnPending callback")
+	})
+
+	now := time.Unix(70000, 0)
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
+	mgr := approval.NewApprovalManager(time.Minute,
+		approval.WithApprovalStore(store),
+		approval.WithApprovalClock(func() time.Time { return now }),
+	)
+	mgr.OnPending(nil)
+
+	var mu sync.Mutex
+	var events []approval.ApprovalRequest
+	mgr.OnPending(func(req approval.ApprovalRequest) {
+		mu.Lock()
+		events = append(events, req)
+		mu.Unlock()
+		if got := mgr.LookupByID(req.ID); got == nil || got.ID != req.ID {
+			t.Errorf("LookupByID(%s) inside OnPending = %+v, want persisted request", req.ID, got)
+		}
+		if len(mgr.Pending()) == 0 {
+			t.Errorf("Pending() inside OnPending returned empty for %s", req.ID)
+		}
+	})
+
+	reqArgs := []byte(`{"cmd":"echo hi"}`)
+	req1, err := mgr.RequestIn(ctx, addr, "appr-ev-1", "exec", reqArgs, "high", "r-1", "need confirm")
+	if err != nil {
+		t.Fatalf("RequestIn first: %v", err)
+	}
+	if _, err := mgr.RequestIn(ctx, addr, "appr-ev-1", "exec", reqArgs, "high", "r-1", "need confirm"); err != nil {
+		t.Fatalf("RequestIn repeat ID: %v", err)
+	}
+	if _, err := mgr.RequestIn(ctx, addr, "", "exec", reqArgs, "high", "r-1", "need confirm"); err != nil {
+		t.Fatalf("RequestIn repeat subject: %v", err)
+	}
+	mu.Lock()
+	if len(events) != 1 || events[0].ID != req1.ID || events[0].Status != approval.ApprovalPending || events[0].Address != addr {
+		mu.Unlock()
+		t.Fatalf("OnPending events after RequestIn repeats = %+v, want single %s", events, req1.ID)
+	}
+	mu.Unlock()
+
+	holdArgs := []byte(`{"cmd":"rm -rf /tmp/x"}`)
+	hold1, err := mgr.ResolveHold(ctx, addr, "exec", holdArgs, "critical", "r-2", "danger", "")
+	if err != nil {
+		t.Fatalf("ResolveHold first: %v", err)
+	}
+	if _, err := mgr.ResolveHold(ctx, addr, "exec", holdArgs, "critical", "r-2", "danger", ""); err != nil {
+		t.Fatalf("ResolveHold repeat: %v", err)
+	}
+	mu.Lock()
+	if len(events) != 2 || events[1].ID != hold1.ID || events[1].Status != approval.ApprovalPending {
+		mu.Unlock()
+		t.Fatalf("OnPending events after ResolveHold repeat = %+v, want 2 with second=%s", events, hold1.ID)
+	}
+	mu.Unlock()
+
+	if _, err := mgr.Decide(hold1.ID, approval.ApprovalApproved, "ops"); err != nil {
+		t.Fatalf("Decide hold1: %v", err)
+	}
+	if _, err := mgr.ResolveHold(ctx, addr, "exec", holdArgs, "critical", "r-2", "danger", ""); err != nil {
+		t.Fatalf("ResolveHold consume approved: %v", err)
+	}
+	hold2, err := mgr.ResolveHold(ctx, addr, "exec", holdArgs, "critical", "r-2", "danger", "")
+	if err != nil || hold2.ID == hold1.ID {
+		t.Fatalf("ResolveHold after consume = (%+v, %v), want fresh id", hold2, err)
+	}
+	mu.Lock()
+	if len(events) != 3 || events[2].ID != hold2.ID {
+		mu.Unlock()
+		t.Fatalf("OnPending events after renewal = %+v, want 3 with third=%s", events, hold2.ID)
+	}
+	mu.Unlock()
+
+	reentrantMgr := approval.NewApprovalManager(time.Minute)
+	var decidedInCallback atomic.Bool
+	reentrantMgr.OnPending(func(req approval.ApprovalRequest) {
+		if _, err := reentrantMgr.Decide(req.ID, approval.ApprovalApproved, "sync-callback"); err != nil {
+			t.Errorf("Decide inside OnPending: %v", err)
+			return
+		}
+		decidedInCallback.Store(true)
+	})
+	reentrantReq, err := reentrantMgr.ResolveHold(ctx, addr, "exec", []byte(`{"sync":1}`), "high", "r-sync", "sync", "")
+	if err != nil {
+		t.Fatalf("reentrant ResolveHold: %v", err)
+	}
+	if !decidedInCallback.Load() {
+		t.Fatalf("OnPending did not execute synchronous Decide")
+	}
+	if got := reentrantMgr.LookupByID(reentrantReq.ID); got == nil || got.Status != approval.ApprovalApproved {
+		t.Fatalf("LookupByID after callback Decide = %+v, want approved", got)
+	}
+
+	failErr := errors.New("disk full")
+	var failNotified atomic.Int32
+	failMgr := approval.NewApprovalManager(time.Minute, approval.WithApprovalFactCommitter(
+		func(context.Context, durable.FactRecord) (durable.CommittedFact, error) {
+			return durable.CommittedFact{}, failErr
+		},
+	))
+	failMgr.OnPending(func(approval.ApprovalRequest) {
+		failNotified.Add(1)
+	})
+	if _, err := failMgr.RequestIn(ctx, addr, "fail-1", "exec", []byte(`{"fail":1}`), "high", "r-f", "fail"); !errors.Is(err, failErr) {
+		t.Fatalf("RequestIn persist error = %v, want %v", err, failErr)
+	}
+	if _, err := failMgr.ResolveHold(ctx, addr, "exec", []byte(`{"fail":2}`), "high", "r-f", "fail", ""); !errors.Is(err, failErr) {
+		t.Fatalf("ResolveHold persist error = %v, want %v", err, failErr)
+	}
+	if failNotified.Load() != 0 {
+		t.Fatalf("OnPending fired %d times after persistence failure, want 0", failNotified.Load())
+	}
+
+	raceMgr := approval.NewApprovalManager(time.Minute)
+	var baseCount atomic.Int64
+	raceMgr.OnPending(func(req approval.ApprovalRequest) {
+		if req.Status == approval.ApprovalPending {
+			baseCount.Add(1)
+		}
+	})
+	const workers = 8
+	const perWorker = 10
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			raceMgr.OnPending(func(approval.ApprovalRequest) {})
+			for step := range perWorker {
+				args := []byte(strings.Repeat("x", id+1) + string(rune('a'+step)))
+				if step%2 == 0 {
+					_, _ = raceMgr.RequestIn(ctx, addr, "", "exec", args, "high", "r-race", "race")
+				} else {
+					_, _ = raceMgr.ResolveHold(ctx, addr, "exec", args, "high", "r-race", "race", "")
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	if got := baseCount.Load(); got != workers*perWorker {
+		t.Fatalf("concurrent OnPending base callback count = %d, want %d", got, workers*perWorker)
 	}
 }

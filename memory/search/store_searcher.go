@@ -1,6 +1,7 @@
 // StoreIndex implements MemoryIndex over a durable FactScanReader by scanning
-// a bounded recent window per authorized scope and keeping derived candidate
-// embeddings in a fixed-capacity LRU cache.
+// a bounded recent window per authorized scope, warming embeddings through a
+// bounded async queue, and keeping derived candidate embeddings in a
+// fixed-capacity scope-fair LRU cache.
 package search
 
 import (
@@ -32,7 +33,11 @@ var ErrCursorUnbound = errors.New("search: continuation cursor does not bind to 
 // StoreIndex scans when serving a query.
 const DefaultCandidateWindow = 256
 
-const defaultMaxCachedVectors = 256
+const (
+	defaultMaxCachedVectors  = 256
+	defaultIndexQueueCap     = 256
+	defaultAsyncEmbedTimeout = 30 * time.Second
+)
 
 type cursorToken struct {
 	Offset int    `json:"offset"`
@@ -81,13 +86,17 @@ type vectorCacheEntry struct {
 	key    vectorCacheKey
 	digest [32]byte
 	vector []float32
+	seq    uint64
 }
 
-// boundedVectorCache stores derived candidate embeddings in a single fixed-cap
-// LRU list, evicting the oldest tail entry when full.
+// boundedVectorCache stores derived candidate embeddings up to maxEntries in
+// per-scope LRU lists. On eviction, it removes the oldest entry from the scope
+// holding the most entries (breaking ties by oldest global access sequence) so
+// a bursty scope cannot flush warm embeddings belonging to quieter scopes.
 type boundedVectorCache struct {
 	maxEntries int
-	order      *list.List
+	clock      uint64
+	buckets    map[durable.Scope]*list.List
 	items      map[vectorCacheKey]*list.Element
 }
 
@@ -97,9 +106,14 @@ func newBoundedVectorCache(maxEntries int) *boundedVectorCache {
 	}
 	return &boundedVectorCache{
 		maxEntries: maxEntries,
-		order:      list.New(),
+		buckets:    map[durable.Scope]*list.List{},
 		items:      map[vectorCacheKey]*list.Element{},
 	}
+}
+
+func (c *boundedVectorCache) nextSeq() uint64 {
+	c.clock++
+	return c.clock
 }
 
 func (c *boundedVectorCache) get(key vectorCacheKey, digest [32]byte) ([]float32, bool) {
@@ -112,7 +126,10 @@ func (c *boundedVectorCache) get(key vectorCacheKey, digest [32]byte) ([]float32
 		c.removeElement(elem)
 		return nil, false
 	}
-	c.order.MoveToFront(elem)
+	entry.seq = c.nextSeq()
+	if bucket := c.buckets[key.scope]; bucket != nil {
+		bucket.MoveToFront(elem)
+	}
 	return append([]float32(nil), entry.vector...), true
 }
 
@@ -133,18 +150,58 @@ func (c *boundedVectorCache) put(key vectorCacheKey, digest [32]byte, vector []f
 		entry := elem.Value.(*vectorCacheEntry)
 		entry.digest = digest
 		entry.vector = copied
-		c.order.MoveToFront(elem)
+		entry.seq = c.nextSeq()
+		if bucket := c.buckets[key.scope]; bucket != nil {
+			bucket.MoveToFront(elem)
+		}
 		return true
 	}
 	for len(c.items) >= c.maxEntries {
-		tail := c.order.Back()
-		if tail == nil {
+		if !c.evictOne() {
 			break
 		}
-		c.removeElement(tail)
 	}
-	entry := &vectorCacheEntry{key: key, digest: digest, vector: copied}
-	c.items[key] = c.order.PushFront(entry)
+	bucket := c.buckets[key.scope]
+	if bucket == nil {
+		bucket = list.New()
+		c.buckets[key.scope] = bucket
+	}
+	entry := &vectorCacheEntry{
+		key:    key,
+		digest: digest,
+		vector: copied,
+		seq:    c.nextSeq(),
+	}
+	c.items[key] = bucket.PushFront(entry)
+	return true
+}
+
+func (c *boundedVectorCache) evictOne() bool {
+	var (
+		victim *list.Element
+		maxLen int
+		minSeq uint64
+	)
+	for _, bucket := range c.buckets {
+		n := bucket.Len()
+		if n == 0 {
+			continue
+		}
+		tail := bucket.Back()
+		if tail == nil {
+			continue
+		}
+		seq := tail.Value.(*vectorCacheEntry).seq
+		if victim == nil || n > maxLen || (n == maxLen && seq < minSeq) {
+			victim = tail
+			maxLen = n
+			minSeq = seq
+		}
+	}
+	if victim == nil {
+		return false
+	}
+	c.removeElement(victim)
 	return true
 }
 
@@ -156,8 +213,19 @@ func (c *boundedVectorCache) remove(key vectorCacheKey) {
 
 func (c *boundedVectorCache) removeElement(elem *list.Element) {
 	entry := elem.Value.(*vectorCacheEntry)
-	c.order.Remove(elem)
+	if bucket := c.buckets[entry.key.scope]; bucket != nil {
+		bucket.Remove(elem)
+		if bucket.Len() == 0 {
+			delete(c.buckets, entry.key.scope)
+		}
+	}
 	delete(c.items, entry.key)
+}
+
+type indexTask struct {
+	key    vectorCacheKey
+	digest [32]byte
+	text   string
 }
 
 // StoreIndex is the built-in bounded-window MemoryIndex over FactScanReader.
@@ -169,10 +237,19 @@ type StoreIndex struct {
 	fusion          Fusion
 	candidateWindow int
 	vectorCacheCap  int
+	queueCap        int
 	vectorTopK      int
 	keywordTopK     int
 	mu              sync.Mutex
 	vectors         *boundedVectorCache
+	queue           []indexTask
+	queueHead       int
+	queueLen        int
+	pending         map[vectorCacheKey][32]byte
+	workerRunning   bool
+	workerCancel    context.CancelFunc
+	closed          bool
+	wg              sync.WaitGroup
 }
 
 // NewStoreIndex constructs a StoreIndex backed by store, optional embedder,
@@ -187,6 +264,7 @@ func NewStoreIndex(store FactScanReader, embedder memory.Embedder, fusion Fusion
 		fusion:          fusion,
 		candidateWindow: DefaultCandidateWindow,
 		vectorCacheCap:  defaultMaxCachedVectors,
+		queueCap:        defaultIndexQueueCap,
 		vectorTopK:      DefaultLimit,
 		keywordTopK:     DefaultLimit,
 	}
@@ -207,6 +285,99 @@ func (s *StoreIndex) ensureVectorCacheLocked() {
 	}
 }
 
+// Close stops the background embedding worker, cancels any in-flight warmup
+// embed call, drops queued warmup items, and waits for the worker goroutine to
+// exit. Repeated calls are safe no-ops.
+func (s *StoreIndex) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.closed = true
+	s.queue = nil
+	s.queueHead = 0
+	s.queueLen = 0
+	s.pending = nil
+	cancel := s.workerCancel
+	s.workerCancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+	return nil
+}
+
+func (s *StoreIndex) enqueueIndexTaskLocked(task indexTask) {
+	if s.queueCap <= 0 {
+		return
+	}
+	if s.queue == nil {
+		s.queue = make([]indexTask, s.queueCap)
+	}
+	if s.queueLen >= s.queueCap {
+		dropped := s.queue[s.queueHead]
+		s.queue[s.queueHead] = indexTask{}
+		s.queueHead = (s.queueHead + 1) % s.queueCap
+		s.queueLen--
+		if s.pending[dropped.key] == dropped.digest {
+			delete(s.pending, dropped.key)
+		}
+	}
+	tail := (s.queueHead + s.queueLen) % s.queueCap
+	s.queue[tail] = task
+	s.queueLen++
+	if s.pending == nil {
+		s.pending = map[vectorCacheKey][32]byte{}
+	}
+	s.pending[task.key] = task.digest
+	if !s.workerRunning {
+		workerCtx, cancel := context.WithCancel(context.Background())
+		s.workerRunning = true
+		s.workerCancel = cancel
+		s.wg.Add(1)
+		go s.runIndexWorker(workerCtx)
+	}
+}
+
+func (s *StoreIndex) runIndexWorker(workerCtx context.Context) {
+	defer s.wg.Done()
+	for {
+		s.mu.Lock()
+		if s.closed || s.queueLen == 0 {
+			if s.workerCancel != nil {
+				s.workerCancel()
+				s.workerCancel = nil
+			}
+			s.workerRunning = false
+			s.queue = nil
+			s.queueHead = 0
+			s.queueLen = 0
+			s.mu.Unlock()
+			return
+		}
+		task := s.queue[s.queueHead]
+		s.queue[s.queueHead] = indexTask{}
+		s.queueHead = (s.queueHead + 1) % s.queueCap
+		s.queueLen--
+		s.mu.Unlock()
+
+		taskCtx, taskCancel := context.WithTimeout(workerCtx, defaultAsyncEmbedTimeout)
+		computed, embedErr := s.embedder.Embed(taskCtx, task.text)
+		taskCancel()
+
+		s.mu.Lock()
+		if s.pending != nil && s.pending[task.key] == task.digest {
+			delete(s.pending, task.key)
+			if !s.closed && embedErr == nil && len(computed) > 0 {
+				s.ensureVectorCacheLocked()
+				s.vectors.put(task.key, task.digest, computed)
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
 type searchCandidate struct {
 	ref       ledger.OriginalRef
 	key       event.EventID
@@ -217,9 +388,10 @@ type searchCandidate struct {
 	timestamp int64
 }
 
-// Index incrementally warms the bounded embedding cache for one committed fact.
-// Invalid scopes and mismatched record scopes are refused; non-event bodies and
-// transient embedder failures degrade silently so commit observation succeeds.
+// Index validates the scope and enqueues a cache warmup task onto the bounded
+// async queue without waiting on the embedder. Invalid scopes and mismatched
+// record scopes are refused; non-event bodies, full queues, and closed indexes
+// degrade silently so commit observation never blocks.
 func (s *StoreIndex) Index(ctx context.Context, scope durable.Scope, fact durable.FactRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -249,14 +421,18 @@ func (s *StoreIndex) Index(ctx context.Context, scope durable.Scope, fact durabl
 	}
 	cacheKey := vectorCacheKey{scope: scope, id: fact.Header.ID}
 	digest := sha256.Sum256([]byte(text))
-	if s.hasCachedDigest(cacheKey, digest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return nil
 	}
-	computed, embedErr := s.embedder.Embed(ctx, text)
-	if embedErr != nil || len(computed) == 0 {
+	if s.vectors != nil && s.vectors.hasDigest(cacheKey, digest) {
 		return nil
 	}
-	s.storeVector(cacheKey, digest, computed)
+	if s.pending != nil && s.pending[cacheKey] == digest {
+		return nil
+	}
+	s.enqueueIndexTaskLocked(indexTask{key: cacheKey, digest: digest, text: text})
 	return nil
 }
 
@@ -708,15 +884,6 @@ func (s *StoreIndex) cachedVector(key vectorCacheKey, digest [32]byte) ([]float3
 		return nil, false
 	}
 	return s.vectors.get(key, digest)
-}
-
-func (s *StoreIndex) hasCachedDigest(key vectorCacheKey, digest [32]byte) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.vectors == nil {
-		return false
-	}
-	return s.vectors.hasDigest(key, digest)
 }
 
 func (s *StoreIndex) storeVector(key vectorCacheKey, digest [32]byte, vector []float32) {

@@ -12,12 +12,6 @@
 // is the oldest band, which folds into the one history summary. Every fold
 // promotes the material outside the window one band, so the promotion follows
 // the folds and never the absolute distance a segment sits from the newest one.
-//
-// The fold is segment-grained while AssembleBudget is entry-grained: the
-// assembly decides how one entry is presented under its budget and never
-// removes an entry, and a fold decides which material a segment still carries
-// and replaces the consumed entries with the product it minted. Both read the
-// same projection and neither writes the fact chain.
 package replay
 
 import (
@@ -26,9 +20,115 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"sync"
 
 	"github.com/SpellingDragon/tagent/api/event"
 )
+
+// BudgetCharsPerToken is the conservative character-to-token ratio shared by
+// consumers measuring a projection's rendered volume against a model window.
+const BudgetCharsPerToken = 4
+
+// ReplayProjection is the replayable projection: the ordered model view of one
+// fact chain. A cold start replays a chain into it and FoldByAge compacts old
+// segments into synthetic products without writing back to the fact chain.
+type ReplayProjection struct {
+	mu        sync.Mutex
+	entries   []ProjectionEntry
+	seen      map[event.EventID]struct{}
+	originals map[event.EventID]string
+	consumed  map[event.EventID]struct{}
+	// volume caches the rendered byte length of entries so threshold checks
+	// return immediately when inside capacity.
+	volume int
+}
+
+// NewReplayProjection returns an empty replayable projection.
+func NewReplayProjection() *ReplayProjection {
+	return &ReplayProjection{
+		seen:      map[event.EventID]struct{}{},
+		originals: map[event.EventID]string{},
+		consumed:  map[event.EventID]struct{}{},
+	}
+}
+
+// Append adds the canonical entry of one committed fact: a keyed entry already
+// present is appended once, and a keyless entry is always appended. It reports
+// whether the entry was newly carried.
+func (p *ReplayProjection) Append(_ context.Context, entry ProjectionEntry) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if entry.Key != "" {
+		if _, dup := p.seen[entry.Key]; dup {
+			return false
+		}
+		p.seen[entry.Key] = struct{}{}
+		p.originals[entry.Key] = entry.Content
+		if entry.Type == event.TypeThinkingPlan {
+			p.consumed[entry.Key] = struct{}{}
+		}
+	}
+	p.entries = append(p.entries, entry)
+	p.volume += renderedEntryVolume(entry)
+	return true
+}
+
+// Len returns how many entries the projection holds.
+func (p *ReplayProjection) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.entries)
+}
+
+// Entries returns a copy of the projection entries in their canonical form.
+func (p *ReplayProjection) Entries() []ProjectionEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]ProjectionEntry, len(p.entries))
+	copy(out, p.entries)
+	return out
+}
+
+// recomputeVolumeLocked reseeds the rendered volume after a rewrite of the
+// entries the projection holds.
+func (p *ReplayProjection) recomputeVolumeLocked() {
+	p.volume = len(RenderProjection(p.entries))
+}
+
+// forgetDroppedLocked drops the per-key material of every entry absent from
+// p.entries so originals, seen, and consumed match the current entries.
+func (p *ReplayProjection) forgetDroppedLocked() {
+	kept := make(map[event.EventID]struct{}, len(p.entries))
+	for _, entry := range p.entries {
+		if entry.Key != "" {
+			kept[entry.Key] = struct{}{}
+		}
+	}
+	for key := range p.originals {
+		if _, carries := kept[key]; !carries {
+			delete(p.originals, key)
+		}
+	}
+	for key := range p.seen {
+		if _, carries := kept[key]; !carries {
+			delete(p.seen, key)
+		}
+	}
+	for key := range p.consumed {
+		if _, carries := kept[key]; !carries {
+			delete(p.consumed, key)
+		}
+	}
+}
+
+// TicketOf renders the recall ticket [evt_<key>|<type>] for a committed fact
+// key. Empty and synthetic keys return an empty string.
+func TicketOf(key event.EventID, typ string) string {
+	if key == "" || SyntheticKey(key) {
+		return ""
+	}
+	return "[evt_" + string(key) + "|" + typ + "]"
+}
 
 // Band names one band of the segment-age axis a segment belongs to.
 type Band int
@@ -83,10 +183,6 @@ const (
 	AgeReasonSegmentFold = "the process detail of the middle band is over its volume threshold"
 	// AgeReasonHistorySummary states why the oldest band is folded away.
 	AgeReasonHistorySummary = "the oldest band is over its volume threshold"
-
-	// ageSummaryLineJoin is the separator two folded lines are joined under, in
-	// bytes.
-	ageSummaryLineJoin = len("; ")
 )
 
 // LevelOfAge reports the compress level the age of one closed segment reads
@@ -623,32 +719,6 @@ func foldTicketLineOf(entry ProjectionEntry) string {
 		return foldLineOf(entry)
 	}
 	return provenancePrefixOf(entry) + ticket + " " + entry.Type + ": " + entry.Summary
-}
-
-// productTextWithin reports the leading whole lines of one fold product that fit
-// the room the assembly leaves, and whether any line fits at all. The lines are
-// the reads the fold joined, so a truncated view carries complete reads: the
-// model is never handed half a ticket it cannot hand back, and a room too small
-// for one line answers no view so the caller degrades the product to its summary.
-func productTextWithin(content string, room int) (string, bool) {
-	lines := strings.Split(content, "; ")
-	kept := make([]string, 0, len(lines))
-	used := 0
-	for _, line := range lines {
-		size := len(line)
-		if len(kept) > 0 {
-			size += ageSummaryLineJoin
-		}
-		if used+size > room {
-			break
-		}
-		kept = append(kept, line)
-		used += size
-	}
-	if len(kept) == 0 {
-		return "", false
-	}
-	return strings.Join(kept, "; "), true
 }
 
 // provenancePrefixOf renders the anchor a folded line opens with:

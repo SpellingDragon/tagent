@@ -151,14 +151,3 @@ func DecodeTaskFact(data []byte) (TaskFact, error) {
 		return TaskFact{}, fmt.Errorf("%w: unknown task transition %q", ErrIllegalTransition, fact.Transition)
 	}
 }
-
-// FactKey returns the notice's canonical four-part identity "%s:%d:%s:%d".
-func (n Notice) FactKey() string {
-	return fmt.Sprintf("%s:%d:%s:%d", n.TaskID, n.Round, n.Kind, n.Seq)
-}
-
-// FactType returns the notification category as the fact type.
-func (n Notice) FactType() string { return string(n.Kind) }
-
-// Notice satisfies the event.Fact contract.
-var _ event.Fact = Notice{}

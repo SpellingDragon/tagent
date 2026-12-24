@@ -542,8 +542,8 @@ func TestReflectionDeliveryFiltersNonCompletedEmptyAndRetriesTransientWakeFailur
 	})
 }
 
-// TestConsumerRoutesBusinessSessionChargesGuardsTerminalAndResetsEmptyObject pins consumer charge routing, terminal guards, and state resets.
-func TestConsumerRoutesBusinessSessionChargesGuardsTerminalAndResetsEmptyObject(t *testing.T) {
+// TestConsumerIsolatesScopesGuardsTerminalAndResetsEmptyObject pins single-scope isolation, terminal guards, and state resets.
+func TestConsumerIsolatesScopesGuardsTerminalAndResetsEmptyObject(t *testing.T) {
 	ctx := context.Background()
 	reflAddr := event.Address{AgentID: "user", SessionID: "reflection"}
 	chat1 := event.Address{AgentID: "user", SessionID: "chat-1"}
@@ -567,12 +567,27 @@ func TestConsumerRoutesBusinessSessionChargesGuardsTerminalAndResetsEmptyObject(
 	}); err != nil {
 		t.Fatalf("Apply chat-2: %v", err)
 	}
+	chat1State, err := consumer.State(chat1)
+	if err != nil || chat1State.Energy.Charges != 1 || !chat1State.Watermark.IsZero() {
+		t.Fatalf("state(chat1) = (%+v, %v), want 1 charge and zero watermark", chat1State, err)
+	}
+	chat2State, err := consumer.State(chat2)
+	if err != nil || chat2State.Energy.Charges != 1 || !chat2State.Watermark.IsZero() {
+		t.Fatalf("state(chat2) = (%+v, %v), want 1 charge and zero watermark", chat2State, err)
+	}
 	st, err := consumer.State(reflAddr)
 	if err != nil {
 		t.Fatalf("State(reflAddr): %v", err)
 	}
-	if st.Energy.Charges != 2 || len(st.Energy.Charged) != 2 || !st.Watermark.IsZero() {
-		t.Fatalf("state after business session charges = %+v, want 2 charges and zero watermark", st)
+	if st.Energy.Charges != 0 || len(st.Energy.Charged) != 0 || !st.Watermark.IsZero() {
+		t.Fatalf("state(reflAddr) polluted by business sessions = %+v, want isolated empty state", st)
+	}
+
+	if err := consumer.Gate(reflAddr).(energyStore).SaveEnergy(EnergyState{
+		Charges: 2,
+		Charged: []string{"f-chat-1", "f-chat-2"},
+	}); err != nil {
+		t.Fatalf("SaveEnergy(reflAddr): %v", err)
 	}
 
 	for _, terminal := range []string{"failed", "cancelled"} {
@@ -620,20 +635,27 @@ func TestConsumerRoutesBusinessSessionChargesGuardsTerminalAndResetsEmptyObject(
 		t.Fatalf("state after completed = %+v, want watermark=%s and 0 charges", afterOK, candidateWM)
 	}
 
+	reflSnapBefore, err := consumer.Snapshot(ctx, reflAddr)
+	if err != nil {
+		t.Fatalf("Snapshot(reflAddr) before chat1 replay: %v", err)
+	}
+	if err := consumer.Restore(ctx, chat1, []byte("{}")); err != nil {
+		t.Fatalf("Restore(chat1, {}): %v", err)
+	}
 	if err := consumer.Apply(ctx, chat1, plugin.CommittedFact{
 		ID:        "f-in-flight",
 		Timestamp: base.Add(5 * time.Second),
 		Type:      event.TypeExternalInput,
 		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
 	}); err != nil {
-		t.Fatalf("Apply concurrent business fact: %v", err)
+		t.Fatalf("Apply replayed business fact: %v", err)
 	}
-	afterConcurrent, err := consumer.State(reflAddr)
+	reflSnapAfter, err := consumer.Snapshot(ctx, reflAddr)
 	if err != nil {
-		t.Fatalf("State after concurrent fact: %v", err)
+		t.Fatalf("Snapshot(reflAddr) after chat1 replay: %v", err)
 	}
-	if afterConcurrent.Energy.Charges != 1 {
-		t.Fatalf("charges after concurrent fact = %d, want 1", afterConcurrent.Energy.Charges)
+	if string(reflSnapAfter) != string(reflSnapBefore) {
+		t.Fatalf("chat1 replay mutated reflAddr snapshot:\nbefore=%s\nafter=%s", reflSnapBefore, reflSnapAfter)
 	}
 
 	zeroSnap, err := consumer.Snapshot(ctx, event.Address{})
@@ -650,7 +672,7 @@ func TestConsumerRoutesBusinessSessionChargesGuardsTerminalAndResetsEmptyObject(
 		t.Fatalf("Restore(zero, missing version) = %v, want ErrCorruptState", err)
 	}
 	stillIntact, err := consumer.State(reflAddr)
-	if err != nil || stillIntact.Energy.Charges != 1 || !stillIntact.Watermark.Equal(candidateWM) {
+	if err != nil || stillIntact.Energy.Charges != 0 || !stillIntact.Watermark.Equal(candidateWM) {
 		t.Fatalf("zero-address operations polluted reflAddr state: (%+v, %v)", stillIntact, err)
 	}
 
@@ -667,4 +689,151 @@ func TestConsumerRoutesBusinessSessionChargesGuardsTerminalAndResetsEmptyObject(
 	if err != nil || !resetState.Watermark.IsZero() || resetState.Energy.Charges != 0 || resetState.Version != stateVersion {
 		t.Fatalf("state after {} reset = (%+v, %v), want clean emptyState", resetState, err)
 	}
+}
+
+// TestObserveFullWindowMinGapAndNanosecondWatermark pins observation windowing, reflection rhythm, and nanosecond precision.
+// - observe scans the full window beyond PageLimit and tallies all novel facts up to FactLimit
+// - MinGap blocks a second reflection before the interval since LastActiveAt elapses
+// - sub-millisecond facts sharing UnixMilli with the watermark remain observable at nanosecond precision
+func TestObserveFullWindowMinGapAndNanosecondWatermark(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("full_window_scan_sees_newest_facts_and_tallies_all_novel_samples", func(t *testing.T) {
+		facts := newUnitScopedFacts()
+		chat := event.Address{AgentID: "bot", SessionID: "long-chat"}
+		facts.addSession(chat)
+		base := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+
+		for i := 0; i < 5; i++ {
+			ts := base.Add(time.Duration(i) * time.Second)
+			facts.appendFact(chat, plugin.CommittedFact{
+				ID:        event.EventID("old-self-" + string(rune('a'+i))),
+				Timestamp: ts,
+				Type:      event.TypeExternalInput,
+				Meta:      map[string]string{event.MetaKeyTriggerSource: LineageReflection},
+			})
+		}
+		for i := 0; i < 5; i++ {
+			ts := base.Add(time.Duration(10+i) * time.Second)
+			facts.appendFact(chat, plugin.CommittedFact{
+				ID:        event.EventID("new-user-" + string(rune('a'+i))),
+				Timestamp: ts,
+				Type:      event.TypeExternalInput,
+				Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+			})
+		}
+
+		scope := ReflectionScope{Own: "bot", Names: []event.AgentID{"bot"}}
+		scan, err := observe(ctx, scope, event.Address{AgentID: "bot", SessionID: "reflection"}, facts, ObservationScanRequest{
+			Since:     base.Add(-time.Second),
+			PageLimit: 4,
+			FactLimit: 3,
+		})
+		if err != nil {
+			t.Fatalf("observe = %v", err)
+		}
+		if !scan.Verdict.Novelty || scan.Verdict.Recent == nil || scan.Verdict.Recent.Identity.Key != "new-user-e" {
+			t.Fatalf("verdict = %+v, want newest fact new-user-e", scan.Verdict)
+		}
+		if len(scan.Facts) != 3 || scan.Partitions[0].External != 3 {
+			t.Fatalf("scan facts=%d external=%d, want 3 each without breaking on first novel", len(scan.Facts), scan.Partitions[0].External)
+		}
+	})
+
+	t.Run("min_gap_enforces_floor_between_two_consumed_reflections", func(t *testing.T) {
+		facts := newUnitScopedFacts()
+		reflAddr := event.Address{AgentID: "bot", SessionID: "reflection"}
+		chat := event.Address{AgentID: "bot", SessionID: "chat-1"}
+		facts.addSession(reflAddr)
+		facts.addSession(chat)
+		consumer := newScopedConsumer(reflAddr)
+
+		base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		if err := consumer.Apply(ctx, reflAddr, plugin.CommittedFact{
+			ID:        "prev-refl-out",
+			Timestamp: base.Add(15 * time.Minute),
+			Type:      event.TypeAgentOutput,
+			Meta: map[string]string{
+				event.MetaKeyTriggerSource: LineageReflection,
+				MetaKeyWatermark:           base.UTC().Format(time.RFC3339Nano),
+				"terminal":                 "completed",
+			},
+		}); err != nil {
+			t.Fatalf("Apply prev reflection: %v", err)
+		}
+		facts.appendFact(chat, plugin.CommittedFact{
+			ID:        "new-fact-1",
+			Timestamp: base.Add(5 * time.Minute),
+			Type:      event.TypeExternalInput,
+			Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+		})
+		var wakes int
+		waker := &unitScopedWaker{wakeFn: func(context.Context, plugin.WakeInput) error {
+			wakes++
+			return nil
+		}}
+		refl, err := newWakerReflection(ReflectionConfig{
+			Loop:    ReflectionLoop{Agent: "bot", Session: "reflection"},
+			Face:    ReflectionFace{ObservedNamespaces: []string{"bot"}, ReadNamespaces: []string{"bot"}},
+			Cadence: ReflectionCadence{Interval: time.Minute, MinGap: 10 * time.Minute},
+			Prompt:  "reflect",
+		}, consumer, facts, waker)
+		if err != nil {
+			t.Fatalf("newWakerReflection = %v", err)
+		}
+
+		early := refl.Tick(ctx, base.Add(20*time.Minute))
+		if early.Decision.Disposition != TickRhythm || wakes != 0 {
+			t.Fatalf("early tick = (%+v, wakes=%d), want TickRhythm and 0 wakes", early.Decision, wakes)
+		}
+
+		due := refl.Tick(ctx, base.Add(25*time.Minute))
+		if due.Decision.Disposition != TickFired || wakes != 1 {
+			t.Fatalf("due tick = (%+v, wakes=%d), want TickFired and 1 wake", due.Decision, wakes)
+		}
+	})
+
+	t.Run("nanosecond_watermark_precision_preserves_same_millisecond_ordering", func(t *testing.T) {
+		facts := newUnitScopedFacts()
+		reflAddr := event.Address{AgentID: "bot", SessionID: "reflection"}
+		chat := event.Address{AgentID: "bot", SessionID: "chat-nano"}
+		facts.addSession(reflAddr)
+		facts.addSession(chat)
+		consumer := newScopedConsumer(reflAddr)
+
+		t1 := time.Date(2026, 6, 1, 12, 0, 0, 1_100_000, time.UTC)
+		t2 := time.Date(2026, 6, 1, 12, 0, 0, 1_750_000, time.UTC)
+		if t1.UnixMilli() != t2.UnixMilli() {
+			t.Fatalf("test setup error: t1 and t2 must share UnixMilli")
+		}
+		if err := consumer.AdvanceWatermark(ctx, reflAddr, t1); err != nil {
+			t.Fatalf("AdvanceWatermark: %v", err)
+		}
+		body, _ := json.Marshal(map[string]any{
+			"key":       "nano-fact-2",
+			"type":      event.TypeExternalInput,
+			"timestamp": t2.UnixMilli(),
+			"meta":      map[string]string{event.MetaKeyTriggerSource: "user"},
+			"message":   model.Message{Role: model.RoleUser, Content: "sub-millisecond follow-up"},
+		})
+		facts.appendFact(chat, plugin.CommittedFact{
+			ID:        "nano-fact-2",
+			Timestamp: t2,
+			Type:      event.TypeExternalInput,
+			Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+			Body:      body,
+		})
+
+		scope := ReflectionScope{Own: "bot", Names: []event.AgentID{"bot"}}
+		scan, err := observe(ctx, scope, reflAddr, facts, ObservationScanRequest{Since: t1})
+		if err != nil {
+			t.Fatalf("observe = %v", err)
+		}
+		if !scan.Verdict.Novelty || scan.Verdict.Recent == nil || scan.Verdict.Recent.Identity.Key != "nano-fact-2" {
+			t.Fatalf("same-millisecond nanosecond fact missed: verdict=%+v", scan.Verdict)
+		}
+		if !scan.Verdict.Recent.Content.Timestamp.Equal(t2) {
+			t.Fatalf("recent timestamp = %s, want full nanosecond precision %s", scan.Verdict.Recent.Content.Timestamp.Format(time.RFC3339Nano), t2.Format(time.RFC3339Nano))
+		}
+	})
 }

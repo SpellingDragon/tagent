@@ -156,15 +156,14 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		delivery.WithBackoff(10*time.Millisecond),
 	)
 	compBundle1, err := compress.NewModule(compress.WithWindow(compress.FoldWindow{ContextWindow: 4096})).Build(ctx, plugin.ModuleEnv{AgentID: sessionA.AgentID}, nil)
-	if err != nil || len(compBundle1.Consumers) != 1 {
-		t.Fatalf("compress module Build(1) = (%d consumers, %v), want 1 consumer", len(compBundle1.Consumers), err)
+	if err != nil || len(compBundle1.Consumers) != 0 {
+		t.Fatalf("compress module Build(1) = (%d consumers, %v), want 0 consumers", len(compBundle1.Consumers), err)
 	}
-	comp1 := compBundle1.Consumers[0]
 	appr1 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(store),
 		approval.WithApprovalClock(clock),
 	)
-	cp1, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{del1, comp1, appr1})
+	cp1, err := checkpoint.NewConsumer(store, []plugin.StatefulConsumer{del1, appr1})
 	if err != nil {
 		t.Fatalf("checkpoint.NewConsumer(cp1): %v", err)
 	}
@@ -201,11 +200,11 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("CheckpointScope(old): %v", err)
 	}
 	oldSlices := checkpointSlicesOf(t, oldCP)
-	if !strings.Contains(string(oldSlices["delivery"]), "obl-retrying") {
+	if strings.TrimSpace(string(oldSlices["delivery"])) == "" || !strings.Contains(string(oldSlices["delivery"]), "obl-retrying") {
 		t.Fatalf("old delivery slice = %s, want unsettled obligation", oldSlices["delivery"])
 	}
-	if strings.TrimSpace(string(oldSlices["compress"])) != "{}" {
-		t.Fatalf("old compress slice = %s, want empty JSON object", oldSlices["compress"])
+	if _, hasCompress := oldSlices["compress"]; hasCompress {
+		t.Fatalf("old checkpoint unexpectedly carries stateless compress slice: %s", oldSlices["compress"])
 	}
 	if !strings.Contains(string(oldSlices["approval"]), "approval-old") {
 		t.Fatalf("old approval slice = %s, want pending request", oldSlices["approval"])
@@ -239,14 +238,6 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if strings.TrimSpace(string(delSnap)) != `{"obligations":[]}` {
 		t.Fatalf("delivery empty snapshot = %q, want explicit empty obligations", string(delSnap))
 	}
-	compSnap, err := comp1.Snapshot(ctx, sessionA)
-	if err != nil {
-		t.Fatalf("compress Snapshot: %v", err)
-	}
-	if strings.TrimSpace(string(compSnap)) != "{}" {
-		t.Fatalf("compress empty snapshot = %q, want empty JSON object", string(compSnap))
-	}
-
 	newCP, err := cp1.CheckpointScope(ctx, scopeA)
 	if err != nil {
 		t.Fatalf("CheckpointScope(new): %v", err)
@@ -255,8 +246,8 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if strings.TrimSpace(string(newSlices["delivery"])) != `{"obligations":[]}` {
 		t.Fatalf("new delivery slice = %s, want explicit empty obligations", newSlices["delivery"])
 	}
-	if strings.TrimSpace(string(newSlices["compress"])) != "{}" {
-		t.Fatalf("new compress slice = %s, want empty JSON object", newSlices["compress"])
+	if _, hasCompress := newSlices["compress"]; hasCompress {
+		t.Fatalf("new checkpoint unexpectedly carries stateless compress slice: %s", newSlices["compress"])
 	}
 
 	if err := store.Close(); err != nil {
@@ -280,10 +271,9 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		delivery.WithBackoff(10*time.Millisecond),
 	)
 	compBundle2, err := compress.NewModule(compress.WithWindow(compress.FoldWindow{ContextWindow: 4096})).Build(ctx, plugin.ModuleEnv{AgentID: sessionA.AgentID}, nil)
-	if err != nil || len(compBundle2.Consumers) != 1 {
-		t.Fatalf("compress module Build(2) = (%d consumers, %v), want 1 consumer", len(compBundle2.Consumers), err)
+	if err != nil || len(compBundle2.Consumers) != 0 {
+		t.Fatalf("compress module Build(2) = (%d consumers, %v), want 0 consumers", len(compBundle2.Consumers), err)
 	}
-	comp2 := compBundle2.Consumers[0]
 	appr2 := approval.NewApprovalManager(time.Hour,
 		approval.WithApprovalStore(spyStore),
 		approval.WithApprovalClock(clock),
@@ -294,9 +284,6 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if len(del2.Obligations()) != 1 || len(del2.PendingRetries()) != 1 {
 		t.Fatalf("stale delivery state was not seated")
 	}
-	if err := comp2.Restore(ctx, sessionA, []byte("{}")); err != nil {
-		t.Fatalf("Restore(empty compress): %v", err)
-	}
 	if err := appr2.Restore(ctx, sessionA, []byte(`{"requests":[{"id":"stale-approval","tool":"danger-tool","args_digest":"deadbeef","status":"pending","address":{"AgentID":"agent-a","SessionID":"session-main"}}]}`)); err != nil {
 		t.Fatalf("Restore(stale approval): %v", err)
 	}
@@ -304,7 +291,7 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("stale approval state was not seated")
 	}
 
-	reloaded, err := checkpoint.NewConsumer(spyStore, []plugin.StatefulConsumer{del2, comp2, appr2})
+	reloaded, err := checkpoint.NewConsumer(spyStore, []plugin.StatefulConsumer{del2, appr2})
 	if err != nil {
 		t.Fatalf("checkpoint.NewConsumer(reloaded): %v", err)
 	}
@@ -338,14 +325,6 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("settled sent obligations resent after restore: %d", sender2.Count())
 	}
 
-	compSnap2, err := comp2.Snapshot(ctx, sessionA)
-	if err != nil {
-		t.Fatalf("compress Snapshot after restore: %v", err)
-	}
-	if strings.TrimSpace(string(compSnap2)) != "{}" {
-		t.Fatalf("restored compress snapshot = %q, want empty JSON object", string(compSnap2))
-	}
-
 	if got := appr2.Pending(); len(got) != 0 {
 		t.Fatalf("restored approval pending = %+v, want no pending request", got)
 	}
@@ -370,9 +349,6 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	spyStore.reset()
 	if _, err := del2.Snapshot(ctx, sessionA); err != nil {
 		t.Fatalf("delivery Snapshot after reset: %v", err)
-	}
-	if _, err := comp2.Snapshot(ctx, sessionA); err != nil {
-		t.Fatalf("compress Snapshot after reset: %v", err)
 	}
 	if got := spyStore.Scans(); len(got) != 0 {
 		t.Fatalf("snapshots triggered store scans: %+v", got)
@@ -503,8 +479,8 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 	if err != nil {
 		t.Fatalf("compress module Build: %v", err)
 	}
-	if compBundle.Name != "compress" || len(compBundle.RequestHooks) != 1 || len(compBundle.Consumers) != 1 || compBundle.Consumers[0].Name() != "compress" || len(compBundle.FactObservers) != 0 {
-		t.Fatalf("compress bundle = %+v, want named compress request hook and consumer without fact observers", compBundle)
+	if compBundle.Name != "compress" || len(compBundle.RequestHooks) != 1 || len(compBundle.Consumers) != 0 || len(compBundle.FactObservers) != 0 {
+		t.Fatalf("compress bundle = %+v, want named compress request hook without consumers or fact observers", compBundle)
 	}
 	registry := plugin.NewRegistry()
 	if err := registry.Register(delModule); err != nil {
@@ -518,12 +494,14 @@ func TestDeliveryCompressAndApprovalReassembleAsUniformConsumersWithoutResurrect
 		t.Fatalf("BuildAll(delivery, compress): %v", err)
 	}
 	defer func() { _ = flow.Close(ctx) }()
-	if len(flow.Consumers) != 2 || flow.Consumers[0].Name() != "delivery" || flow.Consumers[1].Name() != "compress" {
-		t.Fatalf("registry flow consumers = %+v, want delivery then compress", flow.Consumers)
+	if len(flow.Consumers) != 1 || flow.Consumers[0].Name() != "delivery" {
+		t.Fatalf("registry flow consumers = %+v, want delivery only", flow.Consumers)
 	}
-	if err := delivery.BindFlow(flow); err != nil {
-		t.Fatalf("BindFlow(registry flow): %v", err)
+	dc, ok := flow.Consumers[0].(*delivery.Consumer)
+	if !ok {
+		t.Fatalf("flow consumer type = %T, want *delivery.Consumer", flow.Consumers[0])
 	}
+	dc.SetFlow(flow)
 }
 
 func TestDeliveryFailsClosedOnPipelineErrorWithoutHostCallbackBag(t *testing.T) {

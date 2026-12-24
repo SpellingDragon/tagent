@@ -49,9 +49,6 @@ var ErrTaskNotFound = errors.New("task: no task with that identity")
 // ErrConcurrencyLimit reports an admission exceeding the configured active-task cap.
 var ErrConcurrencyLimit = errors.New("task: the concurrency limit is reached")
 
-// ErrTerminalState reports an attempt to move a task that already holds a terminal status.
-var ErrTerminalState = errors.New("task: the task already holds its terminal fact")
-
 // ErrStatusUnknown reports an attempt to record StatusUnknown on a task.
 var ErrStatusUnknown = errors.New("task: the unknown status is never recorded")
 
@@ -60,9 +57,6 @@ var ErrIllegalTransition = errors.New("task: the status change is outside the st
 
 // ErrSpecMissing reports an admission fact carrying no complete owning Source address.
 var ErrSpecMissing = errors.New("task: the admission fact carries no owning source address")
-
-// DefaultTerminalTTL is the default retention duration for consumed terminal task entries.
-const DefaultTerminalTTL = 2 * time.Hour
 
 // TaskEntry is a read-only value snapshot of one task owned by Spec.Source.
 type TaskEntry struct {

@@ -1,8 +1,8 @@
 // wechat_test.go 钉住应用侧仍然自有的微信语义：入站分类与落盘、文件投递规则、去重与
-// 会话路由、唯一出站通路、审批裁决与审批席位、两条启动通知，以及 registerHandlers 的
-// 真实挂点链路（审批→去重→分类→typing→Drive→清理）。
+// 会话路由、唯一出站通路、审批裁决与事件推送、两条启动标记直驱通知，以及 registerHandlers
+// 的真实挂点链路（去重→审批→分类→typing→Drive→清理）。
 //
-// 装配（声明→agents→models→工具面→storage→meditation→注入面）已由 assembly.Boot 承担，
+// 装配（声明→agents→models→工具面→storage→meditation→注入面）由 assembly.Boot 承担，
 // 其核心测试在根包；这里只驱动应用侧运行时，模型回答以脚本替身给出。
 package main
 
@@ -20,10 +20,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	tagentmodel "github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/assembly"
 	"github.com/SpellingDragon/tagent/memory"
+	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 	"github.com/SpellingDragon/wechat-robot-go/wechat"
 	"trpc.group/trpc-go/trpc-agent-go/log"
@@ -232,12 +234,12 @@ func newRoutingRig(t *testing.T) *routingRig {
 		t.Fatalf("new router: %v", err)
 	}
 	out := &mockOutbound{}
-	inbox := memoryInbox(t)
+	receipts := newReceiptBuffer()
 	sender := &hostSender{
 		bot:          out,
 		router:       router,
 		typingActive: &sync.Map{},
-		inj:          inbox,
+		inj:          receipts,
 		workspaceDir: t.TempDir(),
 		longText: func(_ context.Context, chatID, content, _ string) error {
 			out.record("long", chatID, fmt.Sprintf("%d bytes", len(content)))
@@ -246,10 +248,10 @@ func newRoutingRig(t *testing.T) *routingRig {
 	}
 	rig := &routingRig{out: out}
 	rig.host = &hostRuntime{
-		router: router,
-		inbox:  inbox,
-		sender: sender,
-		seen:   NewSeenStore(t.TempDir(), discardLogger()),
+		router:   router,
+		receipts: receipts,
+		sender:   sender,
+		seen:     NewSeenStore(t.TempDir(), discardLogger()),
 	}
 	rig.host.invoke = func(ctx context.Context, req assembly.InvokeRequest) (bool, error) {
 		rig.mu.Lock()
@@ -287,28 +289,6 @@ func (r *routingRig) recorded() []assembly.InvokeRequest {
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
-
-// memoryInbox opens an inbox that keeps its admission records in memory alone: a
-// check that reads the inbox inside one process needs no directory.
-func memoryInbox(t *testing.T) *internalInbox {
-	t.Helper()
-	inbox, err := newInternalInbox("")
-	if err != nil {
-		t.Fatalf("open the memory inbox: %v", err)
-	}
-	return inbox
-}
-
-// durableInbox opens the inbox under the named directory, the way a restarted
-// process opens the one its predecessor left behind.
-func durableInbox(t *testing.T, dir string) *internalInbox {
-	t.Helper()
-	inbox, err := newInternalInbox(dir)
-	if err != nil {
-		t.Fatalf("open the notice inbox %s: %v", dir, err)
-	}
-	return inbox
 }
 
 func textMessage(from, text string) *wechat.Message {
@@ -646,16 +626,16 @@ func TestHostSenderIsTheOnlyOutboundPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr, _ := router.AddressFor("chat-a")
-	inbox := memoryInbox(t)
+	receipts := newReceiptBuffer()
 	out := &mockOutbound{}
-	sender := &hostSender{bot: out, router: router, typingActive: &sync.Map{}, inj: inbox, workspaceDir: t.TempDir()}
+	sender := &hostSender{bot: out, router: router, typingActive: &sync.Map{}, inj: receipts, workspaceDir: t.TempDir()}
 
 	if _, err := sender.sendToUser(ctx, sendRequest{addr: addr, triggerSource: sendToolLineage, content: "hi"}); !errors.Is(err, errNoSendTarget) {
 		t.Fatalf("unbound send = %v, want errNoSendTarget", err)
 	}
-	receipts := inbox.Drain(addr)
-	if len(receipts) != 1 || !strings.Contains(receipts[0].Content, "no-target") {
-		t.Fatalf("unbound receipts = %+v, want one no-target receipt", receipts)
+	drained := receipts.Drain(addr)
+	if len(drained) != 1 || !strings.Contains(drained[0].msg.Content, "no-target") {
+		t.Fatalf("unbound receipts = %+v, want one no-target receipt", drained)
 	}
 
 	if err := router.Bind(addr, "chat-a"); err != nil {
@@ -716,11 +696,22 @@ func TestHostSenderIsTheOnlyOutboundPath(t *testing.T) {
 	if _, err := sender.sendToUser(ctx, sendRequest{addr: addr, triggerSource: sendToolLineage, content: "fail"}); err == nil {
 		t.Fatal("a failed text send reported success")
 	}
-	receipts = inbox.Drain(addr)
-	if len(receipts) != 1 || !strings.Contains(receipts[0].Content, "send-failed") {
-		t.Fatalf("failed-send receipts = %+v, want one send-failed receipt", receipts)
+	drained = receipts.Drain(addr)
+	if len(drained) != 1 || !strings.Contains(drained[0].msg.Content, "send-failed") {
+		t.Fatalf("failed-send receipts = %+v, want one send-failed receipt", drained)
 	}
 	out.failText = nil
+
+	emitReceipt(receipts, addr, "send-failed", "ERROR", receiptLineage, "chat-a", "loop-guard")
+	if got := receipts.Drain(addr); len(got) != 0 {
+		t.Fatalf("receipt lineage emitted recursive receipt: %+v", got)
+	}
+	for i := 0; i < maxReceiptsPerAddress+10; i++ {
+		receipts.InjectInternal(addr, receiptLineage, tagentmodel.Message{Content: fmt.Sprintf("receipt-%d", i)})
+	}
+	if bounded := receipts.Drain(addr); len(bounded) != maxReceiptsPerAddress {
+		t.Fatalf("bounded receipt len = %d, want %d", len(bounded), maxReceiptsPerAddress)
+	}
 
 	file := filepath.Join(sender.workspaceDir, "report.txt")
 	if err := os.WriteFile(file, []byte("r"), 0o644); err != nil {
@@ -734,7 +725,7 @@ func TestHostSenderIsTheOnlyOutboundPath(t *testing.T) {
 	}
 }
 
-// TestApprovalGateway covers the approval book rulings, unique request ID prefix matching and whitelist refusal.
+// TestApprovalGateway covers the approval book rulings, unique request ID prefix matching, strict parsing and whitelist refusal.
 func TestApprovalGateway(t *testing.T) {
 	ctx := context.Background()
 	gateway := newApprovalGateway([]string{"boss"})
@@ -759,6 +750,26 @@ func TestApprovalGateway(t *testing.T) {
 	}
 	if handled, _, err := gateway.Resolve("boss", "你好"); handled || err != nil {
 		t.Fatalf("a plain chat message = (%v, %v), want it to continue as a chat turn", handled, err)
+	}
+	for _, phrase := range []string{
+		"同意 你的方案",
+		"同意 明天继续处理",
+		"拒绝 这个建议吧",
+		"批准 req-unique 确认通过",
+		"approve req-unique extra",
+		"approve 单号!",
+		"approve ok.",
+	} {
+		if _, _, ok := parseApprovalReply(phrase); ok {
+			t.Fatalf("natural-language phrase %q parsed as an approval ruling", phrase)
+		}
+		if handled, _, err := gateway.Resolve("boss", phrase); handled || err != nil {
+			t.Fatalf("natural-language phrase %q = (%v, %v), want unhandled chat message", phrase, handled, err)
+		}
+	}
+	batchID := "approval-batch-0123456789abcdef-wechat-session:tagent:wxid_123@im.wechat#1#d1"
+	if status, tok, ok := parseApprovalReply("approve " + batchID); !ok || status != approval.ApprovalApproved || tok != batchID {
+		t.Fatalf("batch approval ID parse = (%v, %q, %v), want ok with full ID", status, tok, ok)
 	}
 	if handled, _, err := gateway.Resolve("boss", "approve zzzz"); !handled || !errors.Is(err, approval.ErrApprovalNotFound) {
 		t.Fatalf("an unknown request ID = (%v, %v), want ErrApprovalNotFound", handled, err)
@@ -798,11 +809,11 @@ func TestApprovalGateway(t *testing.T) {
 	}
 }
 
-// TestReincarnationNoticePreserved pins the body of the reincarnation notice: every word the deployment reads survives the move to the fixed ops target.
+// TestReincarnationNoticePreserved pins the body and marker-driven wakeup of the reincarnation notice.
 // - the freshness window decides what a reincarnation is: a marker new at the window is one, a marker older than the window is not (restartDoneFreshWindow)
 // - the body keeps its three sections: the [转世通报] opening, the == 元数据 == archive (pid: …) and the scene block, degraded by name when no face reads it
 // - the log keeps the [reincarnation] keyword the deployment greps for
-// - the consumed marker is the confirmation's word alone, and a redelivery after the confirmation opens no second record
+// - the consumed marker is renamed only after a successful wake, and a replay after retirement invokes nothing
 func TestReincarnationNoticePreserved(t *testing.T) {
 	ops := opsNoticeAddress(t)
 	dir := t.TempDir()
@@ -822,30 +833,39 @@ func TestReincarnationNoticePreserved(t *testing.T) {
 	}
 
 	logs := captureNoticeLogs(t)
-	inbox := memoryInbox(t)
-	injectRestartNotice(inbox, noticeOps{address: ops}, nil, "tagent", dir, 0)
-	msgs, ids := inbox.take(ops)
-	if len(msgs) != 1 {
-		t.Fatalf("reincarnation notices the ops session reads = %d, want one", len(msgs))
+	rig := newNoticeDriveRig(t)
+	rig.refuseNext(errors.New("temporary host refusal"))
+	injectRestartNotice(noticeOps{address: ops, wake: rig.host}, nil, "tagent", dir, 0)
+	if _, err := os.Stat(notice + noticeConsumedSuffix); err == nil {
+		t.Fatal("the consumed marker was written after a failed wake")
+	}
+	if _, err := os.Stat(notice); err != nil {
+		t.Fatalf("the source marker disappeared after a failed wake: %v", err)
+	}
+	failedReq := rig.lastRequest(t)
+
+	injectRestartNotice(noticeOps{address: ops, wake: rig.host}, nil, "tagent", dir, 0)
+	okReq := rig.lastRequest(t)
+	if okReq.InvocationID != failedReq.InvocationID || okReq.InvocationID == "" {
+		t.Fatalf("replayed marker minted different InvocationID: first=%q retry=%q", failedReq.InvocationID, okReq.InvocationID)
+	}
+	if len(okReq.Input) != 1 {
+		t.Fatalf("reincarnation notice input count = %d, want 1", len(okReq.Input))
 	}
 	for _, want := range []string{"[转世通报]", "== 元数据 ==", "pid: 42", "现场块不可用"} {
-		if !strings.Contains(msgs[0].Content, want) {
-			t.Fatalf("notice = %q, missing %q", msgs[0].Content, want)
+		if !strings.Contains(okReq.Input[0].Content, want) {
+			t.Fatalf("notice = %q, missing %q", okReq.Input[0].Content, want)
 		}
 	}
 	if !strings.Contains(logs.String(), "[reincarnation]") {
 		t.Fatalf("the log carried no [reincarnation] keyword: %s", logs.String())
 	}
-	if _, err := os.Stat(notice + noticeConsumedSuffix); err == nil {
-		t.Fatal("the consumed marker was written beside the admission, want it only after the confirmation")
-	}
-	inbox.Confirm(ids)
 	if _, err := os.Stat(notice + noticeConsumedSuffix); err != nil {
-		t.Fatalf("the consumed marker was not written by the confirmation: %v", err)
+		t.Fatalf("the consumed marker was not written after successful wake: %v", err)
 	}
-	injectRestartNotice(inbox, noticeOps{address: ops}, nil, "tagent", dir, 0)
-	if got := len(inbox.Drain(ops)); got != 0 {
-		t.Fatalf("a consumed notice was injected again (%d messages)", got)
+	injectRestartNotice(noticeOps{address: ops, wake: rig.host}, nil, "tagent", dir, 0)
+	if got := rig.turns("[转世通报]"); got != 2 {
+		t.Fatalf("consumed notice drove extra turn (total=%d, want 2)", got)
 	}
 
 	if got := buildNoticeText(map[string]string{"pid": "1"}, []memory.EventReference{{
@@ -901,29 +921,34 @@ func TestSystemAlertConsumption(t *testing.T) {
 	ops := opsNoticeAddress(t)
 	dir := t.TempDir()
 	alert := writeNoticeMarker(t, dir, "SYSTEM_ALERT", "raw failure")
-	inbox := memoryInbox(t)
-	maybeConsumeSystemAlert(inbox, noticeOps{address: ops}, dir, 0)
-	msgs, ids := inbox.take(ops)
-	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "raw failure") {
-		t.Fatalf("system alerts = %+v, want the staged failure", msgs)
-	}
+	rig := newNoticeDriveRig(t)
+
+	rig.refuseNext(errors.New("host down"))
+	maybeConsumeSystemAlert(noticeOps{address: ops, wake: rig.host}, dir, 0)
 	if _, err := os.Stat(alert + systemAlertConsumedSuffix); err == nil {
-		t.Fatal("the consumed marker was written beside the admission, want it only after the confirmation")
+		t.Fatal("consumed marker was written after a failed wake")
 	}
-	inbox.Confirm(ids)
+	firstInv := rig.lastRequest(t).InvocationID
+
+	maybeConsumeSystemAlert(noticeOps{address: ops, wake: rig.host}, dir, 0)
+	req := rig.lastRequest(t)
+	if req.InvocationID != firstInv {
+		t.Fatalf("retry InvocationID = %q, want stable %q", req.InvocationID, firstInv)
+	}
+	if len(req.Input) != 1 || !strings.Contains(req.Input[0].Content, "raw failure") {
+		t.Fatalf("system alert input = %+v, want staged failure", req.Input)
+	}
 	if _, err := os.Stat(alert + systemAlertConsumedSuffix); err != nil {
-		t.Fatalf("the consumed marker was not written by the confirmation: %v", err)
+		t.Fatalf("consumed marker missing after successful wake: %v", err)
 	}
-	maybeConsumeSystemAlert(inbox, noticeOps{address: ops}, dir, 0)
-	if got := len(inbox.Drain(ops)); got != 0 {
-		t.Fatalf("a consumed alert was injected again (%d messages)", got)
+	maybeConsumeSystemAlert(noticeOps{address: ops, wake: rig.host}, dir, 0)
+	if got := rig.turns("raw failure"); got != 2 {
+		t.Fatalf("consumed alert was re-injected (%d turns, want 2)", got)
 	}
 }
 
-// opsNoticeAddress is the address the two startup notices are admitted for: the
-// ops session every chat address of this host is spelled beside. The check
-// spells it from the same prefix rule the router uses, so a production resolver
-// that drifts from that rule is red here.
+// opsNoticeAddress is the address the two startup notices are driven at: the
+// ops session every chat address of this host is spelled beside.
 func opsNoticeAddress(t *testing.T) event.Address {
 	t.Helper()
 	t.Setenv("TAGENT_SESSION_ID", "routing-test")
@@ -931,40 +956,28 @@ func opsNoticeAddress(t *testing.T) event.Address {
 }
 
 // TestNoticeOpsFixedTarget pins the fixed target of the two startup notices: the ops session address this host declares.
-// - both startup notices wait for the ops session, and an unaddressed read takes none of them
-// - the declared ops session spells its address from the one prefix rule a chat of this host gets its session from
-// - 负锚 no_pending_for_ops_notice: an admission that names no complete address is refused by name instead of landing in a pending queue
-// - the target is the one production wiring reports, so a resolver that drifts from the ops session is red here
-// - the declared ops session is the session its chat identity gets: a document naming a chat as its ops session lands the notices in that chat
-// - it is never the empty address a later reading session would take by arrival order
 func TestNoticeOpsFixedTarget(t *testing.T) {
 	ops := opsNoticeAddress(t)
 	dir := t.TempDir()
 	writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\ngen: 2\n")
 	writeNoticeMarker(t, dir, "SYSTEM_ALERT", "raw failure")
-	inbox := durableInbox(t, filepath.Join(dir, testNoticeInboxDir))
-	app := &wechatApp{cfg: wechatConfig{Entry: "tagent"}}
-	app.host = &hostRuntime{}
+	rig := newNoticeDriveRig(t)
+	app := &wechatApp{cfg: wechatConfig{Entry: "tagent"}, host: rig.host}
 	target, scene := app.noticeWiring(nil)
 
-	injectRestartNotice(inbox, target, scene, "tagent", dir, 0)
-	maybeConsumeSystemAlert(inbox, target, dir, 0)
+	injectRestartNotice(target, scene, "tagent", dir, 0)
+	maybeConsumeSystemAlert(target, dir, 0)
 
-	if got := len(inbox.Drain(event.Address{})); got != 0 {
-		t.Fatalf("an unaddressed read took %d notices, want the fixed target to decide", got)
-	}
-	msgs, ids := inbox.take(ops)
-	if len(msgs) != 2 || len(ids) != 2 {
-		t.Fatalf("the ops session reads %d notices under %d records, want the two startup notices", len(msgs), len(ids))
+	reqs := rig.allRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("startup notices drove %d turns, want 2", len(reqs))
 	}
 	for i, want := range []string{"[转世通报]", "raw failure"} {
-		if !strings.Contains(msgs[i].Content, want) {
-			t.Fatalf("notice %d = %q, missing %q", i, msgs[i].Content, want)
+		if reqs[i].Address != ops {
+			t.Fatalf("notice %d addressed %v, want ops %v", i, reqs[i].Address, ops)
 		}
-	}
-	for _, id := range ids {
-		if addr := inbox.records[id].addressOf(); addr != ops {
-			t.Fatalf("the notice %s waits for %v, want the ops session %v", id, addr, ops)
+		if !requestCarries(reqs[i], want) {
+			t.Fatalf("notice %d missing %q: %+v", i, want, reqs[i].Input)
 		}
 	}
 
@@ -977,42 +990,31 @@ func TestNoticeOpsFixedTarget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the chat address: %v", err)
 		}
-		declaring := &wechatApp{cfg: wechatConfig{Entry: "tagent"}}
-		declaring.host = &hostRuntime{}
+		declaring := &wechatApp{cfg: wechatConfig{Entry: "tagent"}, host: &hostRuntime{}}
 		declaring.cfg.App.Wechat.OpsSession = "wxid_ops"
 		declared, _ := declaring.noticeWiring(nil)
 		if declared.address != chat {
-			t.Fatalf("the declared ops session = %v, want the address that chat identity gets %v", declared.address, chat)
+			t.Fatalf("the declared ops session = %v, want %v", declared.address, chat)
 		}
 		if own := opsSessionAddress("tagent", ""); own != ops {
 			t.Fatalf("the ops session of a document that declares none = %v, want %v", own, ops)
 		}
 	})
 
-	t.Run("no_pending_for_ops_notice", func(t *testing.T) {
-		fresh := memoryInbox(t)
-		_, err := fresh.AdmitNotice(event.Address{}, "reincarnation", tagentmodel.Message{Content: "the notice"}, "", "")
-		if err == nil {
-			t.Fatal("an admission naming no complete address was accepted, want the named refusal")
+	t.Run("incomplete_address_refused", func(t *testing.T) {
+		err := rig.host.WakeNotice(context.Background(), event.Address{}, "", "reincarnation", tagentmodel.Message{Content: "the notice"})
+		if !errors.Is(err, ErrOpsWakeAddressMissing) {
+			t.Fatalf("WakeNotice with incomplete address = %v, want ErrOpsWakeAddressMissing", err)
 		}
-		if !errors.Is(err, ErrNoticeAddressIncomplete) {
-			t.Fatalf("the refusal = %v, want it named as an incomplete address", err)
-		}
-		fresh.InjectInternal(event.Address{}, "delivery_receipt", tagentmodel.Message{Content: "the receipt"})
-		if got := fresh.Drain(event.Address{}); len(got) != 0 {
-			t.Fatalf("an unaddressed admission landed %d notices in a pending queue", len(got))
-		}
-		if len(fresh.records) != 0 {
-			t.Fatalf("records after two refused admissions = %d, want none", len(fresh.records))
+		buf := newReceiptBuffer()
+		buf.InjectInternal(event.Address{}, receiptLineage, tagentmodel.Message{Content: "the receipt"})
+		if got := buf.Drain(event.Address{}); len(got) != 0 {
+			t.Fatalf("unaddressed receipt landed %d entries", len(got))
 		}
 	})
 }
 
-// TestNoticeSymptomOpsWakeupFixedTarget is the symptom anchor N2.
-// - without any user input, a startup notice drives the ops session through one round
-// - the session that reads it is the declared one rather than whichever session spoke last
-// - the notice alone drives one round, at the ops address, carrying the notice and the source it came from
-// - 负锚 arrival_order_does_not_decide_target: two sessions drive in one order and the notice still reaches the ops session, in either order
+// TestNoticeSymptomOpsWakeupFixedTarget pins that startup notices drive the fixed ops address regardless of chat arrival order.
 func TestNoticeSymptomOpsWakeupFixedTarget(t *testing.T) {
 	ops := opsNoticeAddress(t)
 
@@ -1021,7 +1023,7 @@ func TestNoticeSymptomOpsWakeupFixedTarget(t *testing.T) {
 		marker := writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\ngen: 2\n")
 		rig := newRoutingRig(t)
 
-		injectRestartNotice(rig.host.inbox, noticeOps{address: ops, wake: rig.host}, nil, "tagent", dir, 0)
+		injectRestartNotice(noticeOps{address: ops, wake: rig.host}, nil, "tagent", dir, 0)
 
 		waitFor(t, "the ops session turn", func() bool { return rig.callCount() == 1 })
 		req := rig.recorded()[0]
@@ -1035,7 +1037,7 @@ func TestNoticeSymptomOpsWakeupFixedTarget(t *testing.T) {
 			t.Fatalf("the ops turn carried no notice: %+v", req.Input)
 		}
 		if got := req.InputMeta[0][event.MetaKeyNoticeSource]; got != "reincarnation" {
-			t.Fatalf("notice source handed to the host = %q, want the source it was admitted from", got)
+			t.Fatalf("notice source handed to the host = %q, want reincarnation", got)
 		}
 		if _, err := os.Stat(marker + noticeConsumedSuffix); err != nil {
 			t.Fatalf("the woken ops turn wrote no consumed marker: %v", err)
@@ -1055,7 +1057,7 @@ func TestNoticeSymptomOpsWakeupFixedTarget(t *testing.T) {
 				}
 			}
 
-			injectRestartNotice(rig.host.inbox, noticeOps{address: ops, wake: rig.host}, nil, "tagent", dir, 0)
+			injectRestartNotice(noticeOps{address: ops, wake: rig.host}, nil, "tagent", dir, 0)
 			waitFor(t, "the ops session turn beside two active sessions", func() bool { return rig.callCount() == 3 })
 
 			for _, req := range rig.recorded() {
@@ -1070,97 +1072,124 @@ func TestNoticeSymptomOpsWakeupFixedTarget(t *testing.T) {
 	})
 }
 
-// TestNoticeSymptomSceneRealOrDegraded is the symptom anchor N4.
-// - the notice the next generation reads carries the recent scene of the previous one: real events, restricted to a few
-// - it says by name what it could not read instead of printing an empty block
-// - the real store answers the tail: the block carries the last walTailEventLimit events of the agent, newest first
-// - 负锚 nil_scene_path_absent: the production wiring never leaves the notices beside a nil face, and a run that observes no tier refuses the read by name
-// - 负锚 degraded_reported_clearly: a read that fails is reported in the block with its cause, never silently omitted
+type headerCheckingFactReader struct {
+	mu      sync.Mutex
+	queries []durable.ScanQuery
+	byScope map[durable.Scope][]durable.FactRecord
+}
+
+func (f *headerCheckingFactReader) Get(context.Context, durable.Scope, event.EventID) (durable.FactRecord, bool, error) {
+	return durable.FactRecord{}, false, errors.New("unexpected full Get")
+}
+
+func (f *headerCheckingFactReader) Scan(_ context.Context, q durable.ScanQuery) ([]durable.FactRecord, error) {
+	f.mu.Lock()
+	f.queries = append(f.queries, q)
+	f.mu.Unlock()
+	if !q.HeadersOnly {
+		return nil, errors.New("expected HeadersOnly=true scan")
+	}
+	return append([]durable.FactRecord(nil), f.byScope[q.Scope]...), nil
+}
+
+// TestNoticeSymptomSceneRealOrDegraded pins bounded HeadersOnly WAL tail reading and named degradation reporting.
 func TestNoticeSymptomSceneRealOrDegraded(t *testing.T) {
 	ops := opsNoticeAddress(t)
 
 	t.Run("nil_scene_path_absent", func(t *testing.T) {
-		app := &wechatApp{cfg: wechatConfig{Entry: "tagent"}}
-		app.host = &hostRuntime{}
+		app := &wechatApp{cfg: wechatConfig{Entry: "tagent"}, host: &hostRuntime{}}
 		for _, host := range []*assembly.Host{nil, {}} {
 			target, scene := app.noticeWiring(host)
 			if scene == nil {
-				t.Fatal("the notices were started beside a nil scene face, want a face that reports the degradation")
+				t.Fatal("the notices were started beside a nil scene face")
 			}
 			if target.wake == nil {
-				t.Fatal("the notices were started beside no wake path, want the host drive face")
+				t.Fatal("the notices were started beside no wake path")
 			}
 			if target.address != ops {
-				t.Fatalf("the notices wait for %v, want the ops session %v", target.address, ops)
+				t.Fatalf("the notices target %v, want ops %v", target.address, ops)
 			}
 			if _, err := fetchWALTail(context.Background(), scene, "tagent", walTailEventLimit); !errors.Is(err, errSceneUnwired) {
-				t.Fatalf("the read of a run that observes no tier = %v, want the named degradation", err)
+				t.Fatalf("unwired scene read = %v, want errSceneUnwired", err)
 			}
 		}
 	})
 
-	t.Run("real_tail_restricted", func(t *testing.T) {
-		dir := t.TempDir()
-		writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\ngen: 2\n")
-		now := time.Now().UnixMilli()
-		type agentEvent struct {
-			agentID string
-			ref     memory.EventReference
-		}
-		records := make([]agentEvent, 0, walTailEventLimit+4)
+	t.Run("headers_only_tail_bounded_and_isolated", func(t *testing.T) {
+		base := time.Now().UTC()
+		addrTagent := testAddress("chat-a")
+		addrOther := event.Address{AgentID: "other-agent", SessionID: "routing-test:other-agent:chat-b"}
+		recs := make([]durable.FactRecord, 0, walTailEventLimit+5)
 		for i := 0; i < walTailEventLimit+3; i++ {
-			records = append(records, agentEvent{
-				agentID: "tagent",
-				ref: memory.EventReference{
-					Key:       event.EventID(fmt.Sprintf("scene-%02d", i)),
+			recs = append(recs, durable.FactRecord{
+				Header: durable.FactHeader{
+					ID:        event.EventID(fmt.Sprintf("scene-%02d", i)),
+					Scope:     durable.Session(addrTagent),
+					Seq:       int64(i + 1),
+					Timestamp: base.Add(time.Duration(i) * time.Millisecond),
 					Type:      "agent_output",
 					Summary:   fmt.Sprintf("the work of %02d", i),
-					Timestamp: now + int64(i),
 				},
 			})
 		}
-		records = append(records, agentEvent{
-			agentID: "other-agent",
-			ref: memory.EventReference{
-				Key:       event.EventID("other-99"),
-				Type:      "agent_output",
-				Summary:   "other agent isolated event",
-				Timestamp: now + int64(walTailEventLimit+100),
+		recs = append(recs, durable.FactRecord{
+			Header: durable.FactHeader{
+				ID:        "task-record-skip",
+				Scope:     durable.Session(addrTagent),
+				Seq:       int64(walTailEventLimit + 10),
+				Timestamp: base.Add(time.Second),
+				Type:      task.TaskRecordFactType,
+				Summary:   "internal task record",
 			},
 		})
-		byAgent := sceneFace{readAgent: func(_ context.Context, agentName string, limit int) ([]memory.EventReference, error) {
-			refs := make([]memory.EventReference, 0, walTailEventLimit)
-			for i := len(records) - 1; i >= 0; i-- {
-				if records[i].agentID != agentName {
-					continue
-				}
-				refs = append(refs, records[i].ref)
-				if limit > 0 && len(refs) >= limit {
-					break
-				}
-			}
-			return refs, nil
-		}}
-
-		inbox := memoryInbox(t)
-		injectRestartNotice(inbox, noticeOps{address: ops}, byAgent, "tagent", dir, 0)
-		msgs, _ := inbox.take(ops)
-		if len(msgs) != 1 {
-			t.Fatalf("the ops session reads %d notices, want the one reincarnation notice", len(msgs))
+		reader := &headerCheckingFactReader{
+			byScope: map[durable.Scope][]durable.FactRecord{
+				durable.Session(addrTagent): recs,
+				durable.Session(addrOther): {{
+					Header: durable.FactHeader{
+						ID:        "other-99",
+						Scope:     durable.Session(addrOther),
+						Seq:       1,
+						Timestamp: base.Add(2 * time.Second),
+						Type:      "agent_output",
+						Summary:   "other agent isolated event",
+					},
+				}},
+			},
 		}
-		block := msgs[0].Content
-		if strings.Contains(block, "现场块不可用") {
-			t.Fatalf("the notice of a readable store degraded: %q", block)
+		refs, err := scanBoundedHeaderTail(context.Background(), reader, []event.Address{addrTagent, addrOther}, "tagent", walTailEventLimit)
+		if err != nil {
+			t.Fatalf("scanBoundedHeaderTail failed: %v", err)
+		}
+		if len(reader.queries) != 1 || !reader.queries[0].HeadersOnly {
+			t.Fatalf("queries = %+v, want one HeadersOnly scan for tagent", reader.queries)
+		}
+		if len(refs) != walTailEventLimit {
+			t.Fatalf("refs len = %d, want %d", len(refs), walTailEventLimit)
+		}
+		wantNewest := fmt.Sprintf("the work of %02d", walTailEventLimit+2)
+		if refs[0].Summary != wantNewest {
+			t.Fatalf("newest ref = %+v, want summary %q", refs[0], wantNewest)
+		}
+		for _, r := range refs {
+			if r.Type == task.TaskRecordFactType || strings.Contains(r.Summary, "other agent") {
+				t.Fatalf("unexpected leaked/task record in scene tail: %+v", r)
+			}
+		}
+
+		dir := t.TempDir()
+		writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\ngen: 2\n")
+		rig := newNoticeDriveRig(t)
+		byAgent := sceneFace{readAgent: func(ctx context.Context, agentName string, limit int) ([]memory.EventReference, error) {
+			return scanBoundedHeaderTail(ctx, reader, []event.Address{addrTagent, addrOther}, event.AgentID(agentName), limit)
+		}}
+		injectRestartNotice(noticeOps{address: ops, wake: rig.host}, byAgent, "tagent", dir, 0)
+		block := rig.lastRequest(t).Input[0].Content
+		if strings.Contains(block, "现场块不可用") || !strings.Contains(block, wantNewest) || strings.Contains(block, "other agent isolated event") {
+			t.Fatalf("scene block mismatch: %q", block)
 		}
 		if got := strings.Count(block, "- [evt_"); got != walTailEventLimit {
-			t.Fatalf("the scene block carried %d events, want the last %d", got, walTailEventLimit)
-		}
-		newest := fmt.Sprintf("the work of %02d", walTailEventLimit+2)
-		if !strings.Contains(block, newest) {
-			t.Fatalf("the scene block = %q, missing the newest event %q", block, newest)
-		}
-		if strings.Contains(block, "other agent isolated event") {
-			t.Fatalf("the scene block leaked another agent's event: %q", block)
+			t.Fatalf("scene block carried %d events, want %d", got, walTailEventLimit)
 		}
 	})
 
@@ -1170,24 +1199,18 @@ func TestNoticeSymptomSceneRealOrDegraded(t *testing.T) {
 		down := sceneFace{read: func(context.Context, memory.QueryOptions) ([]memory.EventReference, error) {
 			return nil, errors.New("wal down")
 		}}
-		inbox := memoryInbox(t)
-		injectRestartNotice(inbox, noticeOps{address: ops}, down, "tagent", dir, 0)
-		msgs, _ := inbox.take(ops)
-		if len(msgs) != 1 {
-			t.Fatalf("the degraded notice = %d messages, want the one the ops session reads", len(msgs))
-		}
+		rig := newNoticeDriveRig(t)
+		injectRestartNotice(noticeOps{address: ops, wake: rig.host}, down, "tagent", dir, 0)
+		req := rig.lastRequest(t)
 		for _, want := range []string{"现场块不可用", "wal down"} {
-			if !strings.Contains(msgs[0].Content, want) {
-				t.Fatalf("degraded notice = %q, missing %q", msgs[0].Content, want)
+			if !strings.Contains(req.Input[0].Content, want) {
+				t.Fatalf("degraded notice = %q, missing %q", req.Input[0].Content, want)
 			}
 		}
 	})
 }
 
-// TestRegisteredHandlersDriveTheChannel 钉住真实挂点链路：去重、长文落盘与审批裁决。
-//
-//   - A long text is tokenized into a file before the turn reads it.
-//   - A ruling from the whitelisted approver is answered and never becomes a turn.
+// TestRegisteredHandlersDriveTheChannel pins dedup-before-approval, long-text saving and ruling isolation.
 func TestRegisteredHandlersDriveTheChannel(t *testing.T) {
 	rig := newRoutingRig(t)
 	channel := newFakeChannel()
@@ -1235,7 +1258,9 @@ func TestRegisteredHandlersDriveTheChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register a held call: %v", err)
 	}
-	if err := channel.emit(context.Background(), textMessage("boss", "approve "+held.ID)); err != nil {
+	approveMsg := textMessage("boss", "approve "+held.ID)
+	approveMsg.ClientID = "cid-approve-hook"
+	if err := channel.emit(context.Background(), approveMsg); err != nil {
 		t.Fatalf("approval delivery: %v", err)
 	}
 	if !channel.has("text", "boss", "审批已记录") {
@@ -1244,13 +1269,16 @@ func TestRegisteredHandlersDriveTheChannel(t *testing.T) {
 	if got := rig.callCount(); got != 2 {
 		t.Fatalf("an approval ruling drove %d model turns, want none", got-2)
 	}
+	textsBeforeDup := len(channel.texts())
+	if err := channel.emit(context.Background(), approveMsg); err != nil {
+		t.Fatalf("duplicate approval delivery: %v", err)
+	}
+	if len(channel.texts()) != textsBeforeDup {
+		t.Fatalf("duplicate approval message triggered a second reply: %+v", channel.texts())
+	}
 }
 
-// TestASecondWechatMessageIsNotHeldByTheChannelLock 钉住同一会话的第二条消息不被渠道锁挡在门外。
-//
-//   - the second delivery of one chat reaches the host while the first turn is still running
-//   - that delivery answers no error and no failed turn, which the channel never reads as a failure
-//   - the chain read is pinned where the real host runs: TestInflightUserMessageIsAcceptedNotQueued, since this rig fakes the host
+// TestASecondWechatMessageIsNotHeldByTheChannelLock pins that concurrent deliveries of one chat are not blocked by the intake lock.
 func TestASecondWechatMessageIsNotHeldByTheChannelLock(t *testing.T) {
 	rig := newRoutingRig(t)
 	ctx := context.Background()
@@ -1290,17 +1318,17 @@ func TestASecondWechatMessageIsNotHeldByTheChannelLock(t *testing.T) {
 	select {
 	case err := <-secondDone:
 		if err != nil {
-			t.Fatalf("the second delivery beside the running turn = %v, want the accepted receipt beside no error", err)
+			t.Fatalf("the second delivery beside the running turn = %v, want nil", err)
 		}
 	case <-time.After(wechatDeliveryWindow):
-		t.Fatal("the second delivery of one chat waited for the first turn to end: the channel lock still spans the whole turn")
+		t.Fatal("the second delivery of one chat waited for the first turn to end")
 	}
 
 	close(release)
 	select {
 	case err := <-firstDone:
 		if err != nil {
-			t.Fatalf("the first delivery = %v, want the turn it drove answered beside no error", err)
+			t.Fatalf("the first delivery = %v, want nil", err)
 		}
 	case <-time.After(wechatDeliveryWindow):
 		t.Fatal("the first delivery never ended after its turn was released")
@@ -1310,17 +1338,14 @@ func TestASecondWechatMessageIsNotHeldByTheChannelLock(t *testing.T) {
 	recorded := append([]assembly.InvokeRequest(nil), calls...)
 	mu.Unlock()
 	if len(recorded) != 2 {
-		t.Fatalf("invocations = %d, want the two deliveries of one chat", len(recorded))
+		t.Fatalf("invocations = %d, want 2", len(recorded))
 	}
 	if !requestCarries(recorded[0], "第一句") || !requestCarries(recorded[1], "第二句") {
-		t.Fatalf("requests = %+v, want each delivery admitted with its own text", recorded)
+		t.Fatalf("requests = %+v, want both messages", recorded)
 	}
 }
 
-// TestHostDrivesSessionsAndTheActiveChannel 钉住会话隔离与唯一发送面。
-//
-//   - Internal notices wait for the session they name.
-//   - The one sender reaches only its own chat.
+// TestHostDrivesSessionsAndTheActiveChannel pins session isolation, bounded in-memory receipt delivery and single outbound routing.
 func TestHostDrivesSessionsAndTheActiveChannel(t *testing.T) {
 	rig := newRoutingRig(t)
 	ctx := context.Background()
@@ -1353,20 +1378,27 @@ func TestHostDrivesSessionsAndTheActiveChannel(t *testing.T) {
 		t.Fatalf("two chats collapsed onto one session address: %v", requests[0].Address)
 	}
 
-	rig.host.inbox.InjectInternal(a, receiptLineage, tagentmodel.Message{Content: "notice-for-a"})
+	rig.host.receipts.InjectInternal(a, receiptLineage, tagentmodel.Message{Content: "notice-for-a"})
 	rig.then("answer-b2")
 	if _, err := rig.host.Drive(ctx, inboundMessage{ChatID: "chat-b", Text: "q-b2"}); err != nil {
 		t.Fatalf("drive chat-b again: %v", err)
 	}
 	if requestCarries(rig.recorded()[2], "notice-for-a") {
-		t.Fatal("a notice addressed to chat-a entered the chat-b request")
+		t.Fatal("a receipt addressed to chat-a entered the chat-b request")
 	}
 	rig.then("answer-a2")
 	if _, err := rig.host.Drive(ctx, inboundMessage{ChatID: "chat-a", Text: "q-a2"}); err != nil {
 		t.Fatalf("drive chat-a again: %v", err)
 	}
-	if !requestCarries(rig.recorded()[3], "notice-for-a") {
-		t.Fatal("the notice did not reach its own session")
+	reqA2 := rig.recorded()[3]
+	if !requestCarries(reqA2, "notice-for-a") {
+		t.Fatal("the receipt did not reach its own session")
+	}
+	if got := reqA2.InputMeta[0][event.MetaKeyNoticeSource]; got != receiptLineage {
+		t.Fatalf("receipt meta source = %q, want %q", got, receiptLineage)
+	}
+	if _, hasUserSource := reqA2.InputMeta[1][event.MetaKeyNoticeSource]; hasUserSource {
+		t.Fatalf("user message carried unexpected notice source meta: %+v", reqA2.InputMeta[1])
 	}
 
 	if err := rig.host.sender.Send(ctx, a, "poke-a"); err != nil {
@@ -1378,18 +1410,12 @@ func TestHostDrivesSessionsAndTheActiveChannel(t *testing.T) {
 	if rig.out.has("text", "chat-b", "poke-a") {
 		t.Fatalf("the chat-a send leaked into chat-b: %+v", rig.out.recorded())
 	}
-
 	if b == a {
 		t.Fatal("two chats collapsed onto one address")
 	}
 }
 
-// testNoticeInboxDir is the directory under one check's root that keeps the
-// admission records, the way the configuration directory keeps them.
-const testNoticeInboxDir = "inbox"
-
-// writeNoticeMarker lands one startup marker the way the restart script left it:
-// fresh, at the path the notice hook polls.
+// writeNoticeMarker lands one startup marker the way the restart script writes it.
 func writeNoticeMarker(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -1399,31 +1425,27 @@ func writeNoticeMarker(t *testing.T, dir, name, body string) string {
 	return path
 }
 
-// noticeDriveRig is one application-side runtime whose turns answer beside the
-// material they read: a check counts the turns that read a notice instead of
-// trusting the inbox the notices were taken from.
+// noticeDriveRig records host invocations driven by startup notices or chat turns.
 type noticeDriveRig struct {
-	inbox *internalInbox
-	host  *hostRuntime
+	host *hostRuntime
 
 	mu       sync.Mutex
 	requests []assembly.InvokeRequest
 	refusal  error
 }
 
-// newNoticeDriveRig builds the runtime over the inbox under check.
-func newNoticeDriveRig(t *testing.T, inbox *internalInbox) *noticeDriveRig {
+// newNoticeDriveRig builds one application runtime for notice wakeup tests.
+func newNoticeDriveRig(t *testing.T) *noticeDriveRig {
 	t.Helper()
-	t.Setenv("TAGENT_SESSION_ID", "notice-drive-test")
 	router, err := NewSessionRouter("tagent", testSessionPrefix)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}
-	rig := &noticeDriveRig{inbox: inbox}
+	rig := &noticeDriveRig{}
 	rig.host = &hostRuntime{
-		router: router,
-		inbox:  inbox,
-		seen:   NewSeenStore(t.TempDir(), discardLogger()),
+		router:   router,
+		receipts: newReceiptBuffer(),
+		seen:     NewSeenStore(t.TempDir(), discardLogger()),
 	}
 	rig.host.invoke = func(_ context.Context, req assembly.InvokeRequest) (bool, error) {
 		rig.mu.Lock()
@@ -1439,14 +1461,12 @@ func newNoticeDriveRig(t *testing.T, inbox *internalInbox) *noticeDriveRig {
 	return rig
 }
 
-// refuseNext makes the next turn answer the named host error.
 func (r *noticeDriveRig) refuseNext(err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.refusal = err
 }
 
-// turns counts the turns whose material carried the named body.
 func (r *noticeDriveRig) turns(body string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1459,226 +1479,12 @@ func (r *noticeDriveRig) turns(body string) int {
 	return count
 }
 
-// drive runs one delivery of the named chat through the runtime.
-func (r *noticeDriveRig) drive(t *testing.T, chat, text string) error {
-	t.Helper()
-	_, err := r.host.Drive(context.Background(), inboundMessage{ChatID: chat, Text: text})
-	return err
+func (r *noticeDriveRig) allRequests() []assembly.InvokeRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]assembly.InvokeRequest(nil), r.requests...)
 }
 
-// TestNoticeDurableAdmission pins the durable admission of one startup notice: the notice is a record under a stable identity before any turn reads it.
-// - the consumed marker is written only by the confirmation of the turn that read it
-// - the marker stays where the admission left it, so the consumed suffix is the confirmation's word alone (负锚 rename_before_confirm_absent)
-// - a second process opened on the same directory reads the owed notice back, body and source alike
-// - a redelivery of one notice opens no second record
-// - a restarted hook rebuilds the same marker with a body the last process never wrote, and the marker rather than the body is the identity
-// - a receipt carries no marker: its identity is the source beside the body, and the same receipt read twice is one record
-func TestNoticeDurableAdmission(t *testing.T) {
-	ops := opsNoticeAddress(t)
-	t.Run("rename_before_confirm_absent", func(t *testing.T) {
-		dir := t.TempDir()
-		marker := writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\ngen: 2\n")
-		inbox := durableInbox(t, filepath.Join(dir, testNoticeInboxDir))
-		injectRestartNotice(inbox, noticeOps{address: ops}, nil, "tagent", dir, 0)
-
-		if _, err := os.Stat(marker + noticeConsumedSuffix); err == nil {
-			t.Fatal("the consumed marker was written beside the admission, want the confirmation to write it")
-		}
-		msgs, ids := inbox.take(ops)
-		if len(msgs) != 1 || len(ids) != 1 {
-			t.Fatalf("the admitted notice = %d messages under %d records, want one", len(msgs), len(ids))
-		}
-		if _, err := os.Stat(marker + noticeConsumedSuffix); err == nil {
-			t.Fatal("the read wrote the consumed marker, want the confirmation to write it")
-		}
-		inbox.Confirm(ids)
-		if _, err := os.Stat(marker + noticeConsumedSuffix); err != nil {
-			t.Fatalf("the confirmation wrote no consumed marker: %v", err)
-		}
-		if _, err := os.Stat(marker); err == nil {
-			t.Fatal("the source marker survived its confirmation")
-		}
-	})
-
-	t.Run("the owed notice reads back in the next process", func(t *testing.T) {
-		dir := t.TempDir()
-		inboxDir := filepath.Join(dir, testNoticeInboxDir)
-		marker := writeNoticeMarker(t, dir, "SYSTEM_ALERT", "raw failure")
-		first := durableInbox(t, inboxDir)
-		if _, err := first.AdmitNotice(testAddress("chat-a"), "system_alert", tagentmodel.Message{Content: "the staged failure"}, marker, systemAlertConsumedSuffix); err != nil {
-			t.Fatalf("admit the alert: %v", err)
-		}
-
-		second := durableInbox(t, inboxDir)
-		msgs, ids := second.take(testAddress("chat-a"))
-		if len(msgs) != 1 || msgs[0].Content != "the staged failure" {
-			t.Fatalf("the notice a second process read = %+v, want the one the first admitted", msgs)
-		}
-		if got := second.records[ids[0]].Source; got != "system_alert" {
-			t.Fatalf("the admitted source = %q, want the source the notice came from", got)
-		}
-	})
-
-	t.Run("a redelivery opens no second record", func(t *testing.T) {
-		dir := t.TempDir()
-		marker := writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\n")
-		inbox := durableInbox(t, filepath.Join(dir, testNoticeInboxDir))
-		admit := func(source, body, at string) string {
-			id, err := inbox.AdmitNotice(testAddress("chat-a"), source, tagentmodel.Message{Content: body}, at, noticeConsumedSuffix)
-			if err != nil {
-				t.Fatalf("admit the %s notice: %v", source, err)
-			}
-			return id
-		}
-
-		first := admit("reincarnation", "the notice of the previous generation", marker)
-		second := admit("reincarnation", "the notice of the previous generation, rebuilt", marker)
-		if first != second {
-			t.Fatalf("the redelivery opened a second record (%s then %s)", first, second)
-		}
-		receipt := admit("delivery_receipt", "the receipt of an undelivered body", "")
-		if again := admit("delivery_receipt", "the receipt of an undelivered body", ""); again != receipt {
-			t.Fatalf("the receipt redelivery opened a second record (%s then %s)", receipt, again)
-		}
-		if len(inbox.records) != 2 {
-			t.Fatalf("records = %d, want the startup notice and the receipt", len(inbox.records))
-		}
-	})
-}
-
-// TestNoticeRedeliveryIdempotent pins the idempotence of the redelivery: the same notice admitted again keeps one record and reaches exactly one turn.
-// - the duplicate admission in this process and the one in the next process both keep the single record
-// - the process stops after the admission and before the confirmation, and the next one admits the same marker again to read the notice it owes
-func TestNoticeRedeliveryIdempotent(t *testing.T) {
-	const body = "the notice the previous generation owed"
-
-	t.Run("duplicate_admission_single_effect", func(t *testing.T) {
-		dir := t.TempDir()
-		inboxDir := filepath.Join(dir, testNoticeInboxDir)
-		marker := writeNoticeMarker(t, dir, "REINCARNATION_NOTICE", "pid: 42\n")
-
-		first := durableInbox(t, inboxDir)
-		if _, err := first.AdmitNotice(testAddress("chat-a"), "reincarnation", tagentmodel.Message{Content: body}, marker, noticeConsumedSuffix); err != nil {
-			t.Fatalf("admit the notice: %v", err)
-		}
-		second := durableInbox(t, inboxDir)
-		if _, err := second.AdmitNotice(testAddress("chat-a"), "reincarnation", tagentmodel.Message{Content: body + " (rebuilt)"}, marker, noticeConsumedSuffix); err != nil {
-			t.Fatalf("admit the redelivery: %v", err)
-		}
-		if len(second.records) != 1 {
-			t.Fatalf("records after the redelivery = %d, want the one the first process admitted", len(second.records))
-		}
-
-		rig := newNoticeDriveRig(t, second)
-		if err := rig.drive(t, "chat-a", "the question after the restart"); err != nil {
-			t.Fatalf("drive the recovered turn: %v", err)
-		}
-		if got := rig.turns(body); got != 1 {
-			t.Fatalf("turns that read the redelivered notice = %d, want exactly one effective processing", got)
-		}
-		if _, err := os.Stat(marker + noticeConsumedSuffix); err != nil {
-			t.Fatalf("the recovered notice wrote no consumed marker: %v", err)
-		}
-
-		third := durableInbox(t, inboxDir)
-		if len(third.records) != 0 {
-			t.Fatalf("records read back after the confirmation = %d, want none", len(third.records))
-		}
-		injectRestartNotice(third, noticeOps{address: opsNoticeAddress(t)}, nil, "tagent", dir, 0)
-		if len(third.records) != 0 {
-			t.Fatalf("a consumed notice was admitted again (%d records)", len(third.records))
-		}
-	})
-
-	t.Run("a consumed notice reads back once across restarts", func(t *testing.T) {
-		dir := t.TempDir()
-		inboxDir := filepath.Join(dir, testNoticeInboxDir)
-		marker := writeNoticeMarker(t, dir, "SYSTEM_ALERT", "raw failure")
-		inbox := durableInbox(t, inboxDir)
-		if _, err := inbox.AdmitNotice(testAddress("chat-a"), "system_alert", tagentmodel.Message{Content: body}, marker, systemAlertConsumedSuffix); err != nil {
-			t.Fatalf("admit the alert: %v", err)
-		}
-		rig := newNoticeDriveRig(t, inbox)
-		if err := rig.drive(t, "chat-a", "the first question"); err != nil {
-			t.Fatalf("the first turn: %v", err)
-		}
-		if err := rig.drive(t, "chat-a", "the second question"); err != nil {
-			t.Fatalf("the second turn: %v", err)
-		}
-		if got := rig.turns(body); got != 1 {
-			t.Fatalf("turns that read the consumed notice = %d, want the one turn that took it", got)
-		}
-	})
-}
-
-// TestNoticeDrainAckSemantics pins the three steps of one notice.
-// - the drain hands back copies and leaves the record admitted
-// - a host that refuses the material keeps the notice owed
-// - only the confirmation of a turn the host took retires the record and writes the consumed marker
-// - the notice waits for the session the turn drives, so the ack semantics are the subject here rather than the address a startup notice is fixed to
-func TestNoticeDrainAckSemantics(t *testing.T) {
-	t.Run("failed_invoke_keeps_notice", func(t *testing.T) {
-		dir := t.TempDir()
-		marker := writeNoticeMarker(t, dir, "SYSTEM_ALERT", "raw failure")
-		inbox := durableInbox(t, filepath.Join(dir, testNoticeInboxDir))
-		if _, err := inbox.AdmitNotice(testAddress("chat-a"), "system_alert", tagentmodel.Message{Content: "raw failure"}, marker, systemAlertConsumedSuffix); err != nil {
-			t.Fatalf("admit the alert: %v", err)
-		}
-		rig := newNoticeDriveRig(t, inbox)
-
-		rig.refuseNext(errors.New("the host refused the material"))
-		if err := rig.drive(t, "chat-a", "the first question"); err == nil {
-			t.Fatal("a refused submit answered no error")
-		}
-		if got := rig.turns("raw failure"); got != 1 {
-			t.Fatalf("turns that read the notice beside the refused submit = %d, want the one that was refused", got)
-		}
-		if len(inbox.records) != 1 {
-			t.Fatalf("records after a refused submit = %d, want the notice still admitted", len(inbox.records))
-		}
-		if _, err := os.Stat(marker + systemAlertConsumedSuffix); err == nil {
-			t.Fatal("a refused submit wrote the consumed marker")
-		}
-
-		if err := rig.drive(t, "chat-a", "the second question"); err != nil {
-			t.Fatalf("the accepted submit: %v", err)
-		}
-		if got := rig.turns("raw failure"); got != 2 {
-			t.Fatalf("turns that read the notice = %d, want the refused one and the one that took it", got)
-		}
-		if len(inbox.records) != 0 {
-			t.Fatalf("records after the accepted submit = %d, want the notice confirmed", len(inbox.records))
-		}
-		if _, err := os.Stat(marker + systemAlertConsumedSuffix); err != nil {
-			t.Fatalf("the confirmation wrote no consumed marker: %v", err)
-		}
-	})
-
-	t.Run("the drain hands back copies and keeps the record admitted", func(t *testing.T) {
-		inbox := memoryInbox(t)
-		if _, err := inbox.AdmitNotice(testAddress("chat-a"), "delivery_receipt", tagentmodel.Message{Content: "the receipt"}, "", ""); err != nil {
-			t.Fatalf("admit the receipt: %v", err)
-		}
-		msgs, ids := inbox.take(testAddress("chat-a"))
-		if len(msgs) != 1 || len(ids) != 1 {
-			t.Fatalf("the drain = %d messages under %d records, want one", len(msgs), len(ids))
-		}
-		msgs[0].Content = "tampered"
-		if got := inbox.records[ids[0]].Content; got != "the receipt" {
-			t.Fatalf("the drain handed back the record itself: %q", got)
-		}
-		if again, _ := inbox.take(testAddress("chat-a")); len(again) != 0 {
-			t.Fatalf("a second turn read the notice the first one holds: %+v", again)
-		}
-		inbox.Release(ids)
-		replayed, _ := inbox.take(testAddress("chat-a"))
-		if len(replayed) != 1 || replayed[0].Content != "the receipt" {
-			t.Fatalf("the released notice reads = %+v, want the one the failed turn left owed", replayed)
-		}
-	})
-}
-
-// lastRequest answers the request of the last turn the rig drove.
 func (r *noticeDriveRig) lastRequest(t *testing.T) assembly.InvokeRequest {
 	t.Helper()
 	r.mu.Lock()
@@ -1687,31 +1493,4 @@ func (r *noticeDriveRig) lastRequest(t *testing.T) assembly.InvokeRequest {
 		t.Fatal("the rig drove no turn")
 	}
 	return r.requests[len(r.requests)-1]
-}
-
-// TestNoticeSourceReachesTheTurnMeta pins the app side of the source split: the notice a turn reads reaches the host beside its admitted source.
-// - one entry per message, while the round trigger source stays the user lineage
-// - the user message of the same delivery carries no notice source
-func TestNoticeSourceReachesTheTurnMeta(t *testing.T) {
-	inbox := memoryInbox(t)
-	if _, err := inbox.AdmitNotice(testAddress("chat-a"), "reincarnation", tagentmodel.Message{Content: "the notice"}, "", ""); err != nil {
-		t.Fatalf("admit the notice: %v", err)
-	}
-	rig := newNoticeDriveRig(t, inbox)
-	if err := rig.drive(t, "chat-a", "the question"); err != nil {
-		t.Fatalf("drive the turn: %v", err)
-	}
-	req := rig.lastRequest(t)
-	if len(req.Input) != 2 || len(req.InputMeta) != 2 {
-		t.Fatalf("the turn carried %d messages under %d meta entries, want the notice and the question", len(req.Input), len(req.InputMeta))
-	}
-	if got := req.InputMeta[0][event.MetaKeyNoticeSource]; got != "reincarnation" {
-		t.Fatalf("notice source handed to the host = %q, want the source it was admitted from", got)
-	}
-	if got, ok := req.InputMeta[1][event.MetaKeyNoticeSource]; ok {
-		t.Fatalf("the user message carried the notice source %q", got)
-	}
-	if req.TriggerSource != "user" {
-		t.Fatalf("round trigger source = %q, want the user lineage", req.TriggerSource)
-	}
 }

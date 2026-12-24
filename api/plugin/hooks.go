@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -13,8 +14,11 @@ import (
 	"github.com/SpellingDragon/tagent/api/event"
 )
 
-// ErrIdentityMutated reports a pre-hook that altered a frozen identity field on
-// RequestPayload, CallPayload, or DeliveryPayload.
+const metaKeyGovernanceAudit = "governance.audit"
+
+// ErrIdentityMutated reports a pre-hook that altered a frozen identity field or
+// downgraded the governance.audit marker on RequestPayload, CallPayload, or
+// DeliveryPayload.
 var ErrIdentityMutated = errors.New("plugin: pre-hook mutated frozen identity")
 
 // PreHook transforms one input before its side effect and answers the ruling
@@ -148,12 +152,13 @@ type StatefulConsumer interface {
 // answered. A Hold records the first pending hold verdict and lets later hooks
 // keep running so payload transforms complete and a later Deny, error, nil hook
 // or unknown verdict kind still takes precedence. After every non-error hook
-// return, frozen identity fields on RequestPayload, CallPayload, and
-// DeliveryPayload are verified; any mutation fails closed immediately with
-// ErrIdentityMutated regardless of verdict kind. A nil hook, a hook error, a
-// Deny or a verdict kind outside the three declared kinds stops the chain
-// immediately: no later hook runs. When the chain completes without a Deny or
-// error, a recorded Hold is returned; otherwise Allow is returned.
+// return, frozen identity fields and the monotonic governance.audit marker on
+// RequestPayload, CallPayload, and DeliveryPayload are verified; any mutation
+// or downgrade fails closed immediately with ErrIdentityMutated regardless of
+// verdict kind. A nil hook, a hook error, a Deny or a verdict kind outside the
+// three declared kinds stops the chain immediately: no later hook runs. When
+// the chain completes without a Deny or error, a recorded Hold is returned;
+// otherwise Allow is returned.
 func ComposePre[T any](hooks ...PreHook[T]) PreHook[T] {
 	chain := slices.Clone(hooks)
 	return func(ctx context.Context, in T) (T, Verdict, error) {
@@ -164,7 +169,7 @@ func ComposePre[T any](hooks ...PreHook[T]) PreHook[T] {
 			if hook == nil {
 				return current, Deny(fmt.Sprintf("pre-hook %d is nil", i), "fail-closed"), fmt.Errorf("%w: index %d", ErrHookNil, i)
 			}
-			next, verdict, err := hook(ctx, current)
+			next, verdict, err := hook(ctx, clonePayloadMeta(current))
 			if err != nil {
 				denied := Deny(err.Error(), "error")
 				denied.Meta = verdict.Meta
@@ -195,17 +200,42 @@ func ComposePre[T any](hooks ...PreHook[T]) PreHook[T] {
 	}
 }
 
+func clonePayloadMeta[T any](in T) T {
+	switch v := any(in).(type) {
+	case RequestPayload:
+		if v.Meta != nil {
+			v.Meta = maps.Clone(v.Meta)
+			return any(v).(T)
+		}
+	case CallPayload:
+		if v.Meta != nil {
+			v.Meta = maps.Clone(v.Meta)
+			return any(v).(T)
+		}
+	case DeliveryPayload:
+		if v.Meta != nil {
+			v.Meta = maps.Clone(v.Meta)
+			return any(v).(T)
+		}
+	}
+	return in
+}
+
+func auditDowngraded(before, after map[string]string) bool {
+	return before[metaKeyGovernanceAudit] == "true" && after[metaKeyGovernanceAudit] != "true"
+}
+
 func identityMutated[T any](before, after T) bool {
 	switch prev := any(before).(type) {
 	case RequestPayload:
 		next, ok := any(after).(RequestPayload)
-		return !ok || prev.Address != next.Address || prev.AgentID != next.AgentID || prev.DecisionID != next.DecisionID
+		return !ok || prev.Address != next.Address || prev.AgentID != next.AgentID || prev.DecisionID != next.DecisionID || prev.Model != next.Model || auditDowngraded(prev.Meta, next.Meta)
 	case CallPayload:
 		next, ok := any(after).(CallPayload)
-		return !ok || prev.Address != next.Address || prev.AgentID != next.AgentID || prev.CallID != next.CallID || prev.ToolName != next.ToolName
+		return !ok || prev.Address != next.Address || prev.AgentID != next.AgentID || prev.CallID != next.CallID || prev.ToolName != next.ToolName || prev.TriggerSource != next.TriggerSource || auditDowngraded(prev.Meta, next.Meta)
 	case DeliveryPayload:
 		next, ok := any(after).(DeliveryPayload)
-		return !ok || prev.ObligationID != next.ObligationID || prev.Target != next.Target
+		return !ok || prev.ObligationID != next.ObligationID || prev.Target != next.Target || prev.TriggerSource != next.TriggerSource || auditDowngraded(prev.Meta, next.Meta)
 	default:
 		return false
 	}

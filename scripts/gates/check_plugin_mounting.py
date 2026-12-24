@@ -66,7 +66,6 @@ PRODUCT_DIRS = (
     "tool",
     "cli",
     "internal",
-    "bench",
 )
 
 ANCHOR = r"\[\]plugin\.Module"

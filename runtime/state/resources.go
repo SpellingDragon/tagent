@@ -11,9 +11,8 @@ import (
 )
 
 // ErrSkillReadMissing and ErrToolSetClosed are the named failures of the tool-resource face of the
-// effective binding: the registration records of the native tools the composition root registered —
-// which tool, of which native family, read from which source — beside the skill load state those
-// tools leave in the state owner.
+// effective binding: the registered native tools beside the skill load state those tools leave in
+// the state owner.
 //
 // - A skill load is a state fact of the binding generation the request borrowed, so it is recorded on the tool-set connection that binding carries and read back from it.
 // - The body and the content version are fixed at one request boundary and kept as that request's fixed view: a file rewritten while a request is under way is never spliced into it, and the next request boundary reads the rewritten content anew.
@@ -39,32 +38,6 @@ const (
 	ToolKindFunction ToolKind = "function"
 )
 
-// VisibleSelection narrows the face one agent may see from the next request
-// boundary on: the lists name the subset of the configured tools, MCP
-// references and skills, and a nil list keeps the full configured face for that
-// class. The zero selection is the full face, which is the default a
-// declaration that narrows nothing carries.
-type VisibleSelection struct {
-	// Tools names the visible tool subset; nil keeps every configured tool.
-	Tools []string
-	// MCP names the visible MCP reference subset by reference name; nil keeps
-	// every configured reference.
-	MCP []string
-	// Skills names the visible skill subset; nil keeps every visible skill.
-	Skills []string
-}
-
-// ToolResource is the registration record of one native tool: the name the
-// model sees beside the family it belongs to and the source it was read from.
-type ToolResource struct {
-	// Name is the tool name the request carries.
-	Name string
-	// Kind is the native family the tool belongs to.
-	Kind ToolKind
-	// Source names where the tool was constructed from.
-	Source string
-}
-
 // SkillLoad is the load state one skill load left in the state owner: the
 // skill and agent it names, whether it loaded, the content version it fixed at
 // that request boundary beside the body fixed with it, and the reason a load
@@ -86,24 +59,22 @@ type SkillLoad struct {
 }
 
 // ToolResources aggregates the registered native tools of one agent behind the
-// tool-set slot of its effective binding: the registration records of every
-// tool that entered the request beside the skill load state those tools write
-// back, and the tool sets whose Close one resource lease governs.
+// tool-set slot of its effective binding: every registered tool that enters the
+// request beside the skill load state those tools write back, and the tool sets
+// whose Close one resource lease governs.
 //
 // The skill load view is fixed per request boundary: the first load of one
 // skill in a request reads and fixes the body, the loads that follow in the
 // same request reuse that fixed view, and the request after it reads anew.
 type ToolResources struct {
-	mu      sync.Mutex
-	name    string
-	tools   []trpctool.Tool
-	sets    []trpctool.ToolSet
-	records []ToolResource
-	loads   map[string]SkillLoad
-	views   map[string]SkillLoad
-	order   []string
-	visible VisibleSelection
-	closed  bool
+	mu     sync.Mutex
+	name   string
+	tools  []trpctool.Tool
+	sets   []trpctool.ToolSet
+	loads  map[string]SkillLoad
+	views  map[string]SkillLoad
+	order  []string
+	closed bool
 }
 
 // skillViewLimit bounds how many request boundaries keep their fixed skill
@@ -120,37 +91,24 @@ func NewToolResources(name string, sets ...trpctool.ToolSet) *ToolResources {
 		loads: map[string]SkillLoad{},
 		views: map[string]SkillLoad{},
 	}
-	r.Attach(sets...)
-	return r
-}
-
-// Attach registers tool sets beside the resources: their tools stay wherever
-// the caller registered them, while their Close runs with these resources.
-func (r *ToolResources) Attach(sets ...trpctool.ToolSet) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, set := range sets {
 		if set != nil {
 			r.sets = append(r.sets, set)
 		}
 	}
+	return r
 }
 
-// Register records the given native tools as belonging to one family and
-// makes them the tools the request carries. A nil tool is skipped.
-func (r *ToolResources) Register(kind ToolKind, source string, tools ...trpctool.Tool) {
+// Register records the given native tools on these resources so the request
+// carries them. A nil tool is skipped.
+func (r *ToolResources) Register(_ ToolKind, _ string, tools ...trpctool.Tool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, tool := range tools {
 		if tool == nil {
 			continue
 		}
-		name := ""
-		if declaration := tool.Declaration(); declaration != nil {
-			name = declaration.Name
-		}
 		r.tools = append(r.tools, tool)
-		r.records = append(r.records, ToolResource{Name: name, Kind: kind, Source: source})
 	}
 }
 
@@ -234,44 +192,6 @@ func (r *ToolResources) SkillLoads() []SkillLoad {
 		loads = append(loads, r.loads[name])
 	}
 	return loads
-}
-
-// SetVisible narrows the face these resources expose from the next request
-// boundary on, or opens it again when the selection carries no list: the
-// binding is never republished, so a tool that becomes visible in one boundary
-// is visible to the request the next boundary assembles. The host and the
-// plugins that guard one agent call this; the request's tools, the environment
-// block and the capture view all read the narrowed face.
-func (r *ToolResources) SetVisible(selection VisibleSelection) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.visible = VisibleSelection{
-		Tools:  cloneNames(selection.Tools),
-		MCP:    cloneNames(selection.MCP),
-		Skills: cloneNames(selection.Skills),
-	}
-}
-
-// Visible reports the face these resources narrow to the request boundary: the
-// zero selection keeps the full configured face.
-func (r *ToolResources) Visible() VisibleSelection {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return VisibleSelection{
-		Tools:  cloneNames(r.visible.Tools),
-		MCP:    cloneNames(r.visible.MCP),
-		Skills: cloneNames(r.visible.Skills),
-	}
-}
-
-// cloneNames copies one narrowing list and keeps its emptiness: a nil list is
-// the full face, an empty list is a face that exposes nothing, and append onto
-// a nil slice would collapse the second into the first.
-func cloneNames(list []string) []string {
-	if list == nil {
-		return nil
-	}
-	return append(make([]string, 0, len(list)), list...)
 }
 
 // Tools reports the registered native tools of these resources in

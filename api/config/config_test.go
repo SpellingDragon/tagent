@@ -39,10 +39,13 @@ func TestRegisteredSectionsLoadOneDocument(t *testing.T) {
 	}
 
 	files := agent.File
-	if files.BaseDir != "/srv/workspace" || len(files.ReadRoots) != 1 || files.ReadRoots[0] != "/srv/workspace" {
-		t.Fatalf("file section = %+v, want the declared base and read roots", files)
+	if files.BaseDir != "/srv/workspace" {
+		t.Fatalf("file section = %+v, want the declared base directory", files)
 	}
 
+	if agent.Exec.User != "tagent-worker" {
+		t.Fatalf("exec user = %q, want %q", agent.Exec.User, "tagent-worker")
+	}
 	monitor := agent.Exec.Monitor
 	if monitor.Interval != 2*time.Second || monitor.StableDuration != 3*time.Second {
 		t.Fatalf("exec monitor = %+v, want the declared rhythm", monitor)
@@ -107,18 +110,15 @@ agents:
           api_key_env: OPENAI_API_KEY
     file:
       base_dir: /srv/workspace
-      read_roots:
-        - /srv/workspace
     exec:
+      user: tagent-worker
       monitor:
         interval: 2s
         stable_duration: 3s
 `
 
 // sectionsFingerprint is the canonical fingerprint of sectionsCanonical.
-// It updates whenever the always-encoded canonical declaration keys change
-// (here after removing refs, parent_id and task_policy).
-const sectionsFingerprint = "1c9af76d0951d893b5b74fa120c2d911768903cd0f585ee592056f98769af1b4"
+const sectionsFingerprint = "c97465b71080713f2cfafeea3a5c1b4aa5cab9469e00bb735f18f642433ab753"
 
 // TestRequestBudgetFieldsDecodeAndFingerprint pins the two optional budget fields end to end.
 // - both decode from an agent mapping by their declared keys

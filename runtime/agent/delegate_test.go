@@ -312,7 +312,7 @@ func (o *delegationObserver) mentions(level string, fragments ...string) bool {
 // its own face and leaves the package logger as it found it.
 func watchDelegationLog(t *testing.T, observer trpclog.Logger) func() {
 	t.Helper()
-	restore := SwapFrameworkLogger(observer)
+	restore := swapFrameworkLogger(observer)
 	t.Cleanup(restore)
 	return restore
 }
@@ -325,17 +325,17 @@ func watchDelegationLog(t *testing.T, observer trpclog.Logger) func() {
 func TestDelegatedTaskCommitFailureLeavesNoSegment(t *testing.T) {
 	refused := errors.New("agent: the ledger refused the task fact")
 	site := event.Address{AgentID: "agent-reviewer", SessionID: "session-caller#sub:call-review"}
-	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-batch", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-batch")
 	history := newInvariantLoopHistory()
-	loop.SetHistory(history)
+	loop.SetChain(history)
 	ledger := &batchCommitFace{history: history, refuse: delegatedPartTask, cause: refused}
-	loop.SetFactCommit(ledger.commit)
+	loop.SetFactCommitter(factCommitterOf(ledger.commit))
 
 	script := newInvariantLoopModel("the round must not run", nil)
 	binding := state.AgentBinding{Model: script, PromptSource: state.PromptSource{Version: "v1"}}
 	consumers := NewConsumers(loop, context.Background(), nil)
 	loop.SetConsumers(consumers)
-	t.Cleanup(consumers.Stop)
+	t.Cleanup(func() { stopLoopAndJoin(loop) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), backflowNestedBudget)
 	defer cancel()
@@ -378,30 +378,19 @@ func TestDelegatedTaskCommitFailureLeavesNoSegment(t *testing.T) {
 	}
 	invariantAwait(t, resident.Resting)
 
-	restarted := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-batch-restart", nil)
-	restarted.SetHistory(history)
+	restarted := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-batch-restart")
+	restarted.SetChain(history)
 	restartedScript := newInvariantLoopModel("the restarted round must not run", nil)
 	restartedBinding := state.AgentBinding{Model: restartedScript, PromptSource: state.PromptSource{Version: "v1"}}
 	restartedScripts := NewConsumers(restarted, context.Background(), nil)
 	restarted.SetConsumers(restartedScripts)
-	t.Cleanup(restartedScripts.Stop)
-	mounted := make(chan struct{}, 4)
-	restartedScripts.SetProgress(func() {
-		select {
-		case mounted <- struct{}{}:
-		default:
-		}
-	})
+	t.Cleanup(func() { stopLoopAndJoin(restarted) })
 	instance := restartedScripts.mount(site, &restartedBinding)
 	if instance == nil {
 		t.Fatalf("the restarted loop mounted no instance for %s", site.SessionID)
 	}
 	instance.Wake()
-	select {
-	case <-mounted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the restarted loop never finished its first read of the chain")
-	}
+	invariantAwait(t, instance.Resting)
 	if requests := restartedScript.requestMessages(); len(requests) != 0 {
 		t.Fatalf("model requests = %d after the restart, want the orphan facts to drive nothing: %+v", len(requests), requests)
 	}
@@ -442,17 +431,17 @@ func (f *batchCommitFace) commit(evt event.Event) (event.EventID, error) {
 func TestDelegatedInstructionLandsOncePerSite(t *testing.T) {
 	const instruction = "record every finding beside the file it names"
 	site := event.Address{AgentID: "agent-reviewer", SessionID: "session-caller#sub:call-review"}
-	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-instruction", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-instruction")
 	history := newInvariantLoopHistory()
-	loop.SetHistory(history)
+	loop.SetChain(history)
 	ledger := newDelegatedBatchLedger(history)
-	loop.SetFactCommit(ledger.commit)
+	loop.SetFactCommitter(factCommitterOf(ledger.commit))
 
 	script := newInvariantLoopModel("review recorded", nil)
 	binding := state.AgentBinding{Model: script, PromptSource: state.PromptSource{Version: "v1"}}
 	consumers := NewConsumers(loop, context.Background(), nil)
 	loop.SetConsumers(consumers)
-	t.Cleanup(consumers.Stop)
+	t.Cleanup(func() { stopLoopAndJoin(loop) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), backflowNestedBudget)
 	defer cancel()
@@ -610,22 +599,22 @@ func (l *delegatedBatchLedger) landed(part string) int {
 func TestDelegatedInputRefusalLandsNothing(t *testing.T) {
 	refused := errors.New("agent: the ledger refused the delegated input")
 	site := event.Address{AgentID: "agent-refused", SessionID: "session-refused"}
-	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-refused", nil)
+	loop := NewLoop(placeholderBindings(t), state.NewOccupancy(), "instance-refused")
 	history := newInvariantLoopHistory()
-	loop.SetHistory(history)
+	loop.SetChain(history)
 
 	var mu sync.Mutex
 	var attempts []event.Event
-	loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+	loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
 		mu.Lock()
 		attempts = append(attempts, evt)
 		mu.Unlock()
 		return "", refused
-	})
+	}))
 
 	consumers := NewConsumers(loop, context.Background(), nil)
 	loop.SetConsumers(consumers)
-	t.Cleanup(consumers.Stop)
+	t.Cleanup(func() { stopLoopAndJoin(loop) })
 	script := newInvariantLoopModel("the delegated turn must not run", nil)
 	binding := state.AgentBinding{Model: script, PromptSource: state.PromptSource{Version: "v1"}}
 
@@ -793,9 +782,16 @@ func TestSingleLedgerDelegationLifecycleAndInterruptedReflow(t *testing.T) {
 	if err := registry.Apply(ctx, issuer, interruptedRec); err != nil {
 		t.Fatalf("Apply interrupted fact: %v", err)
 	}
-	reconciledStatus, err := delegator.Reconcile(ctx, receipt2.TaskID)
-	if err != nil || reconciledStatus != task.StatusInterrupted {
-		t.Fatalf("Reconcile(interrupted) = (%v, %v), want StatusInterrupted", reconciledStatus, err)
+	pendingBeforeReflow := tasks.PendingReflow(issuer)
+	foundInterrupted := false
+	for _, entry := range pendingBeforeReflow {
+		if entry.TaskID == receipt2.TaskID && entry.Status == task.StatusInterrupted {
+			foundInterrupted = true
+			break
+		}
+	}
+	if !foundInterrupted {
+		t.Fatalf("PendingReflow before consumption = %+v, want %s as StatusInterrupted", pendingBeforeReflow, receipt2.TaskID)
 	}
 	if got := delegator.Pending(); got != 0 {
 		t.Fatalf("Pending after settled+interrupted = %d, want 0", got)
@@ -808,11 +804,11 @@ func TestSingleLedgerDelegationLifecycleAndInterruptedReflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBindings: %v", err)
 	}
-	loop := NewLoop(bindings, state.NewOccupancy(), "inst-single", nil)
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-single")
 	loop.SetTaskLedger(tasks)
 	consumers := NewConsumers(loop, ctx, nil)
 	loop.SetConsumers(consumers)
-	t.Cleanup(consumers.Stop)
+	t.Cleanup(func() { stopLoopAndJoin(loop) })
 
 	consumer := consumers.Ensure(issuer)
 	consumer.Wake()
@@ -823,11 +819,11 @@ func TestSingleLedgerDelegationLifecycleAndInterruptedReflow(t *testing.T) {
 	if !w3Contains(reqs[0], "worker finished") || !w3Contains(reqs[0], "interrupted") {
 		t.Fatalf("reflow request messages = %+v, want both settled result and interrupted status", reqs[0])
 	}
-	if leftover := delegator.PendingReflow(issuer); len(leftover) != 0 {
+	if leftover := tasks.PendingReflow(issuer); len(leftover) != 0 {
 		t.Fatalf("PendingReflow after consumption = %+v, want empty", leftover)
 	}
-	if second := loop.reflowPendingTasks(ctx, Invocation{Address: issuer, InvocationID: "inv-single"}); len(second) != 0 {
-		t.Fatalf("second reflowPendingTasks = %+v, want empty (idempotent)", second)
+	if second := loop.stageReflowEvents(ctx, Invocation{Address: issuer, InvocationID: "inv-single"}, nil); len(second) != 0 {
+		t.Fatalf("second stageReflowEvents = %+v, want empty (idempotent)", second)
 	}
 	mu.Lock()
 	factCount := len(committed)

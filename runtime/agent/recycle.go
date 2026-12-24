@@ -17,24 +17,6 @@ import (
 // is rebuilt from the chain on the next input, exactly as a fresh mount is.
 const defaultIdleAddressTTL = 10 * time.Minute
 
-// SetIdleTTL changes the idle bound of this set. A negative bound keeps every
-// instance for the life of the set; a zero restores defaultIdleAddressTTL.
-func (cs *Consumers) SetIdleTTL(ttl time.Duration) {
-	if cs == nil {
-		return
-	}
-	cs.mu.Lock()
-	switch {
-	case ttl < 0:
-		cs.idleTTL = -1
-	case ttl == 0:
-		cs.idleTTL = defaultIdleAddressTTL
-	default:
-		cs.idleTTL = ttl
-	}
-	cs.mu.Unlock()
-}
-
 // SetDeliveryPending registers the predicate the sweep reads before it reclaims
 // an address: true names a delivery account that still owes a target (a held or
 // owed delivery fact), so the instance stays however long it rests. A nil

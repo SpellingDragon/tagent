@@ -24,7 +24,7 @@ checker has no auto-write mode. Registered prefixes are compared against their
 source value, so renaming a value cannot reuse an old registration.
 
 Scope: production Go sources under the product packages (assembly, api, cli,
-features, internal, memory, runtime, tool, bench); tests and the example
+features, internal, memory, runtime, tool); tests and the example
 modules are excluded. The scan is static: an adapter that reaches storage only
 through an injected, unnamed interface is outside its reach and is covered by
 review, not by this gate.
@@ -43,7 +43,7 @@ import guard_checklib as lib
 
 DEFAULT_REGISTRY = "golden/runtime/durable_truth.json"
 REGISTRY_LABEL = "durable truth registry"
-PRODUCT_DIRS = ("assembly", "api", "cli", "features", "internal", "memory", "runtime", "tool", "bench")
+PRODUCT_DIRS = ("assembly", "api", "cli", "features", "internal", "memory", "runtime", "tool")
 ALLOWED_KINDS = {"filesystem-store", "kv-store", "external-kv", "fact-key", "ledger"}
 
 PERSISTENCE_RE = re.compile(

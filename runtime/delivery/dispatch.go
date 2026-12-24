@@ -46,7 +46,7 @@ func executeObligation(ctx context.Context, c *Consumer, obligation string, d pl
 
 	c.mu.Lock()
 	if c.inflight == nil {
-		c.inflight = map[string]struct{}{}
+		c.inflight = map[string]chan struct{}{}
 	}
 	if _, busy := c.inflight[obligation]; busy {
 		c.mu.Unlock()
@@ -81,13 +81,10 @@ func executeObligation(ctx context.Context, c *Consumer, obligation string, d pl
 			d.Meta = cloneMeta(existing.delivery.Meta)
 		}
 	}
-	c.inflight[obligation] = struct{}{}
+	done := make(chan struct{})
+	c.inflight[obligation] = done
 	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.inflight, obligation)
-		c.mu.Unlock()
-	}()
+	defer c.releaseInflight(obligation, done)
 
 	if state, ok, err := c.terminalStateInStore(ctx, d.Target, obligation); err != nil {
 		return OutcomeRefused, "the delivery settlement state cannot be read: " + err.Error()
@@ -299,6 +296,9 @@ func (c *Consumer) markTerminalLocal(id string, d plugin.DeliveryPayload, state 
 	if ob == nil {
 		ob = &obligation{id: id, heldAt: c.now().UTC()}
 		c.obligations[id] = ob
+	}
+	if StateSettled(ob.state) {
+		return
 	}
 	ob.state = state
 	ob.delivery = d

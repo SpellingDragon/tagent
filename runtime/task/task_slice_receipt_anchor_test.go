@@ -68,10 +68,9 @@ func TestMemoryAdmissionDedupAndForget(t *testing.T) {
 	}
 }
 
-// TestCallFrameAndApprovalValueContracts verifies pure CallFrame context helpers and approval value types.
+// TestCallFrameAndApprovalValueContracts verifies CallFrame context helpers and approval hold value types.
 // - WithCallFrame and CallFrameFrom round-trip the frame without mutating the parent context
-// - Denied.PairedResult pairs callID with the refusal metadata
-// - NewApprovalID mints distinct "approval-" prefixed identities and DigestArgs deterministically hashes exact bytes
+// - Hold, Denied, and HoldReceipt preserve their call and approval metadata
 func TestCallFrameAndApprovalValueContracts(t *testing.T) {
 	base := context.Background()
 	if _, ok := task.CallFrameFrom(base); ok {
@@ -88,39 +87,17 @@ func TestCallFrameAndApprovalValueContracts(t *testing.T) {
 	}
 
 	denied := task.Denied{Tool: "exec_run", Reason: "blocked"}
-	paired := denied.PairedResult("call-9")
-	if paired.CallID != "call-9" || paired.Tool != "exec_run" || paired.Denied == nil || *paired.Denied != denied {
-		t.Fatalf("PairedResult = %+v, want paired denial", paired)
+	result := task.Result{CallID: "call-9", Tool: denied.Tool, Denied: &denied}
+	if result.CallID != "call-9" || result.Tool != "exec_run" || result.Denied == nil || *result.Denied != denied {
+		t.Fatalf("Result = %+v, want paired denial", result)
 	}
 
-	idOne := task.NewApprovalID()
-	idTwo := task.NewApprovalID()
-	if !strings.HasPrefix(idOne, "approval-") || idOne == idTwo {
-		t.Fatalf("NewApprovalID produced (%q, %q), want distinct approval- IDs", idOne, idTwo)
-	}
-	if task.DigestArgs([]byte(`{"a":1}`)) != task.DigestArgs([]byte(`{"a":1}`)) {
-		t.Fatalf("DigestArgs is not deterministic")
-	}
-	if task.DigestArgs([]byte(`{"a":1}`)) == task.DigestArgs([]byte(`{"a":2}`)) {
-		t.Fatalf("DigestArgs collided on distinct inputs")
-	}
-
-	hold := task.Hold{TaskID: "task-h", Reason: "confirm", ApprovalID: idOne, ExpectedDigest: task.DigestArgs([]byte(`{}`))}
+	hold := task.Hold{TaskID: "task-h", Reason: "confirm", ApprovalID: "approval-1", ExpectedDigest: "digest-1"}
 	receipt := task.HoldReceipt{CallID: "call-9", Hold: hold}
-	answer := task.ApprovalAnswer{ApprovalID: idOne, ExpectedDigest: hold.ExpectedDigest, Granted: true, Reason: "approved"}
-	ruling := task.Ruling{Kind: task.RulingHold, Reason: "manual review"}
-	if receipt.Hold.ApprovalID != answer.ApprovalID || ruling.Kind != task.RulingHold {
-		t.Fatalf("approval value mismatch: receipt=%+v answer=%+v ruling=%+v", receipt, answer, ruling)
+	if receipt.CallID != "call-9" || receipt.Hold != hold {
+		t.Fatalf("HoldReceipt = %+v, want call-9 with %+v", receipt, hold)
 	}
-	for _, err := range []error{
-		task.ErrCallFrameMissing,
-		task.ErrDenied,
-		task.ErrRulingUnknown,
-		task.ErrApprovalIdentityMismatch,
-		task.ErrApprovalDigestMismatch,
-	} {
-		if err == nil {
-			t.Fatalf("approval sentinel error is nil")
-		}
+	if task.ErrCallFrameMissing == nil {
+		t.Fatalf("ErrCallFrameMissing is nil")
 	}
 }

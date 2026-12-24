@@ -8,12 +8,11 @@ roots (init/main, file-level references, live interface implementations, and
 consumed exported declarations); no *_test.go file or foreign same-name token may
 keep an unexported symbol alive.
 
-Exported functions and methods accept consumers from:
-  * another directory (or a same-directory `package <pkg>_test` file) that
-    imports the target package's full module path (from go.mod when present, or
-    exact package directory path otherwise), excluding blank (`_`) imports,
-    skeleton_assert* files, and Go files under examples/contract;
-  * a same-directory `package <pkg>` test file (excluding skeleton_assert*).
+Exported functions and methods accept consumers only from non-test production Go
+files in another directory that import the target package's full module path
+(from go.mod when present, or exact package directory path otherwise), excluding
+blank (`_`) imports and skeleton_assert* files. No *_test.go file (whether same
+package or external `<pkg>_test`) may keep a production symbol alive.
 
 Methods are tracked per `(receiver_type, method_name)` rather than by bare name.
 A receiver type must itself be reachable in production code (or imported
@@ -93,7 +92,6 @@ IMPLICIT_INTERFACE_METHODS = frozenset({
     "MarshalText", "UnmarshalText", "Error", "String", "Unwrap",
 })
 SKELETON_PREFIX = "skeleton_assert"
-CONTRACT_EXAMPLES_DIR = "examples/contract"
 ALWAYS_ROOT = frozenset(("init", "main"))
 REASON_MIN_CHARS = 20
 
@@ -102,19 +100,9 @@ class CheckError(RuntimeError):
     """The checker cannot judge: an input it reads is missing or unusable."""
 
 
-def skeleton(path, root=None):
-    """Whether the file is a skeleton assertion or contract example rather than a consumer."""
-    if os.path.basename(path).startswith(SKELETON_PREFIX):
-        return True
-    if root is not None:
-        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root)).replace("\\", "/")
-        return rel == CONTRACT_EXAMPLES_DIR or rel.startswith(CONTRACT_EXAMPLES_DIR + "/")
-    normalized = path.replace("\\", "/")
-    return (
-        normalized == CONTRACT_EXAMPLES_DIR
-        or normalized.startswith(CONTRACT_EXAMPLES_DIR + "/")
-        or ("/" + CONTRACT_EXAMPLES_DIR + "/") in normalized
-    )
+def skeleton(path):
+    """Whether the file is a skeleton assertion rather than a production consumer."""
+    return os.path.basename(path).startswith(SKELETON_PREFIX)
 
 
 def files_under(root, names, include_tests=False):
@@ -417,6 +405,9 @@ def parse_struct_info(text):
                     if tok not in GO_BUILTINS and tok not in GO_KEYWORDS:
                         type_refs[type_name].add(tok)
 
+    for match in INTERFACE_START_RE.finditer(text):
+        declared_types.add(match.group(1))
+
     for match in TYPE_DECL_RE.finditer(text):
         type_name = match.group(1)
         rhs = match.group(2).strip()
@@ -499,7 +490,7 @@ def package_dirs(root, roots):
     for name in roots:
         if not os.path.isdir(os.path.join(root, name)):
             raise CheckError("the scanned package {!r} does not exist".format(name))
-        files = [path for path in files_under(root, [name]) if not skeleton(path, root)]
+        files = [path for path in files_under(root, [name]) if not skeleton(path)]
         if not files:
             skipped.append(name)
         for path in files:
@@ -514,7 +505,7 @@ def scan(root, roots):
     directories, skipped = package_dirs(root, roots)
     packages = collections.OrderedDict()
     for directory in directories:
-        files = [path for path in direct_go_files(root, directory, include_tests=False) if not skeleton(path, root)]
+        files = [path for path in direct_go_files(root, directory, include_tests=False) if not skeleton(path)]
         table = collections.OrderedDict()
         pkg_name = ""
         all_types = set()
@@ -570,7 +561,7 @@ def load_external_interfaces(root, mod_path, import_paths):
         return {}, []
     targets = sorted(
         ip for ip in import_paths
-        if ip in ("flag", "errors") or ip.startswith("trpc.group/trpc-go/trpc-agent-go/")
+        if ip in ("io", "flag", "errors") or ip.startswith("trpc.group/trpc-go/trpc-agent-go/")
     )
     if not targets:
         return {}, []
@@ -682,9 +673,15 @@ def iter_selector_steps(text):
             if head in GO_KEYWORDS:
                 i = pos
                 continue
-            if pos + 1 < n and text[pos:pos + 2] == "{}":
-                expr = head + "{}"
-                pos += 2
+            if pos < n and text[pos] == "{":
+                cb0 = matching_delim(text, pos, "{", "}")
+                if cb0 is not None and cb0 + 1 < n and text[cb0 + 1] == ".":
+                    yield from iter_selector_steps(text[pos + 1:cb0])
+                    expr = head + "{}"
+                    pos = cb0 + 1
+                else:
+                    i = pos + 1
+                    continue
             elif pos < n and text[pos] == "[":
                 cb = matching_delim(text, pos, "[", "]")
                 if cb is not None and cb + 1 < n and text[cb + 1] == ".":
@@ -729,6 +726,13 @@ def iter_selector_steps(text):
                             break
                         yield from iter_selector_steps(text[pos + 1:cb2])
                         expr = "{}.{}".format(expr, member)
+                        pos = cb2 + 1
+                    elif pos < n and text[pos] == "{":
+                        cb2 = matching_delim(text, pos, "{", "}")
+                        if cb2 is None:
+                            break
+                        yield from iter_selector_steps(text[pos + 1:cb2])
+                        expr = "{}.{}{{}}".format(expr, member)
                         pos = cb2 + 1
                     else:
                         expr = "{}.{}".format(expr, member)
@@ -955,11 +959,105 @@ def consumer_import_qualifiers(imports, directory, mod_path):
     return None
 
 
-def dead_producers(root, roots):
-    """Every producer of the scanned packages that no legitimate consumer reaches."""
+def _propagate_package(
+    table,
+    pkg_types,
+    fields,
+    embeds,
+    type_refs,
+    func_returns,
+    methods_by_type,
+    asserted_ifaces,
+    named_interfaces,
+    external_interface_names,
+    anon_interfaces,
+    ext_anon_interfaces,
+    global_method_calls,
+    live_funcs,
+    live_types,
+):
+    """Fixpoint propagation over pure same-package production code."""
+    changed = True
+    while changed:
+        changed = False
+
+        # Propagate live types -> embedded/field/referenced types, implicit interface methods, and satisfied interfaces
+        for tname in list(live_types):
+            for ref_t in type_refs.get(tname, ()):
+                if ref_t in pkg_types and ref_t not in live_types:
+                    live_types.add(ref_t)
+                    changed = True
+            for mname in IMPLICIT_INTERFACE_METHODS:
+                if (tname, mname) in table and (tname, mname) not in live_funcs:
+                    live_funcs.add((tname, mname))
+                    changed = True
+            mset = full_method_set(tname, methods_by_type, embeds)
+            # Explicit compile-time assertions `var _ I = (*T)(nil)`
+            for iname in asserted_ifaces.get(tname, ()):
+                imethods = named_interfaces.get(iname)
+                if imethods and imethods.issubset(mset):
+                    for mname in imethods:
+                        owner = method_owner(tname, mname, table, embeds)
+                        if owner and owner not in live_funcs:
+                            live_funcs.add(owner)
+                            changed = True
+            # Structural interface satisfaction for live types (external interfaces, live exported package interfaces, or invoked methods)
+            if mset:
+                for iname, imethods in named_interfaces.items():
+                    if imethods.issubset(mset):
+                        live_pkg_iface = iname in live_types and is_exported(iname)
+                        for mname in imethods:
+                            if iname in external_interface_names or live_pkg_iface or mname in global_method_calls:
+                                owner = method_owner(tname, mname, table, embeds)
+                                if owner and owner not in live_funcs:
+                                    live_funcs.add(owner)
+                                    changed = True
+                for imethods in anon_interfaces:
+                    if imethods.issubset(mset):
+                        for mname in imethods:
+                            if imethods in ext_anon_interfaces or mname in global_method_calls:
+                                owner = method_owner(tname, mname, table, embeds)
+                                if owner and owner not in live_funcs:
+                                    live_funcs.add(owner)
+                                    changed = True
+
+        # Propagate live functions/methods -> types, top-level callees, and disambiguated method callees
+        for key in list(live_funcs):
+            for _, d in table[key]:
+                # Referenced package types in signature and body (excluding receiver declaration itself)
+                sig_no_recv = re.sub(r"^func[ \t]+\([^)]*\)", "func ", d["sig"])
+                for tok in TOKEN.findall(sig_no_recv + " " + d["body"]):
+                    if tok in pkg_types and tok not in live_types:
+                        live_types.add(tok)
+                        changed = True
+                # Top-level function calls / values (bare identifiers not preceded by '.')
+                for tok in BARE_IDENT.findall(d["body"]):
+                    if ("", tok) in table and ("", tok) not in live_funcs:
+                        live_funcs.add(("", tok))
+                        changed = True
+                # Disambiguated method calls via receiver type inference
+                vtypes = infer_local_var_types(
+                    d["sig"] + d["body"], d["params"], fields, embeds, func_returns, None, pkg_types
+                )
+                for expr, mname in iter_selector_steps(d["body"]):
+                    resolved = resolve_expr_type(expr, vtypes, fields, embeds, None, func_returns, pkg_types)
+                    if resolved and resolved in pkg_types:
+                        owner = method_owner(resolved, mname, table, embeds)
+                        if owner and owner not in live_funcs:
+                            live_funcs.add(owner)
+                            changed = True
+                    elif d["recv"] and expr == d["recv_var"]:
+                        owner = method_owner(d["recv"], mname, table, embeds)
+                        if owner and owner not in live_funcs:
+                            live_funcs.add(owner)
+                            changed = True
+
+
+def analyze_dead_producers(root, roots, registry=None):
+    """Scan product packages, validate reviewed exemptions, and propagate live reachability from exempted roots."""
     mod_path = parse_go_mod_module(root)
     packages, skipped = scan(root, roots)
-    every_go = [path for path in files_under(root, ["."], include_tests=True) if not skeleton(path, root)]
+    every_go = [path for path in files_under(root, ["."], include_tests=False) if not skeleton(path)]
 
     file_pkg_name = {}
     file_imports = {}
@@ -968,11 +1066,10 @@ def dead_producers(root, roots):
     file_fields = collections.defaultdict(dict)
     file_embeds = collections.defaultdict(set)
     file_func_returns = {}
-    test_fields_by_dir = collections.defaultdict(lambda: collections.defaultdict(dict))
-    test_embeds_by_dir = collections.defaultdict(lambda: collections.defaultdict(set))
-    test_returns_by_dir = collections.defaultdict(dict)
     all_import_paths = set()
     for path in every_go:
+        if path.endswith("_test.go"):
+            continue
         raw = lib.read_text(path)
         no_comments = lib.strip_go_comments(raw)
         file_pkg_name[path] = parse_package_name(no_comments)
@@ -984,27 +1081,15 @@ def dead_producers(root, roots):
         decls = declarations(masked_text)
         file_decls[path] = decls
         _, t_fields, t_embeds, _ = parse_struct_info(masked_text)
-        if not path.endswith("_test.go"):
-            for tn, fmap in t_fields.items():
-                file_fields[tn].update(fmap)
-            for tn, eset in t_embeds.items():
-                file_embeds[tn].update(eset)
-            for d in decls:
-                if not d["recv"] and d["returns"]:
-                    file_func_returns.setdefault(d["name"], d["returns"])
-                elif d["recv"] and d["returns"]:
-                    file_func_returns.setdefault("{}.{}".format(d["recv"], d["name"]), d["returns"])
-        else:
-            pdir = os.path.normpath(os.path.dirname(path))
-            for tn, fmap in t_fields.items():
-                test_fields_by_dir[pdir][tn].update(fmap)
-            for tn, eset in t_embeds.items():
-                test_embeds_by_dir[pdir][tn].update(eset)
-            for d in decls:
-                if not d["recv"] and d["returns"]:
-                    test_returns_by_dir[pdir].setdefault(d["name"], d["returns"])
-                elif d["recv"] and d["returns"]:
-                    test_returns_by_dir[pdir].setdefault("{}.{}".format(d["recv"], d["name"]), d["returns"])
+        for tn, fmap in t_fields.items():
+            file_fields[tn].update(fmap)
+        for tn, eset in t_embeds.items():
+            file_embeds[tn].update(eset)
+        for d in decls:
+            if not d["recv"] and d["returns"]:
+                file_func_returns.setdefault(d["name"], d["returns"])
+            elif d["recv"] and d["returns"]:
+                file_func_returns.setdefault("{}.{}".format(d["recv"], d["name"]), d["returns"])
 
     named_interfaces, anon_interfaces = collect_interfaces(file_texts)
     ext_named_interfaces, ext_anon_interfaces = load_external_interfaces(root, mod_path, all_import_paths)
@@ -1017,12 +1102,11 @@ def dead_producers(root, roots):
     global_method_calls = set()
     dir_imports = collections.defaultdict(lambda: collections.defaultdict(set))
     for path, text in file_texts.items():
-        if skeleton(path, root):
+        if skeleton(path) or path.endswith("_test.go"):
             continue
         pdir = os.path.normpath(os.path.dirname(path))
-        if not path.endswith("_test.go"):
-            for ip, aliases in file_imports[path].items():
-                dir_imports[pdir][ip].update(aliases)
+        for ip, aliases in file_imports[path].items():
+            dir_imports[pdir][ip].update(aliases)
         for _, mname in iter_selector_steps(text):
             global_method_calls.add(mname)
 
@@ -1037,6 +1121,7 @@ def dead_producers(root, roots):
 
     dead = []
     judged = 0
+    pkg_states = {}
     for directory, info in packages.items():
         table = info["table"]
         judged += len(table)
@@ -1074,7 +1159,7 @@ def dead_producers(root, roots):
                 if tok in pkg_types:
                     live_types.add(tok)
 
-        # 3. Legitimate external consumers (must import full module path) and same-package tests (exported only)
+        # 3. Legitimate external production consumers (must import full module path; *_test.go excluded)
         all_func_returns = dict(file_func_returns)
         all_func_returns.update(func_returns)
         all_fields = collections.defaultdict(dict)
@@ -1090,52 +1175,36 @@ def dead_producers(root, roots):
 
         external_iface_asserts = []
         for path in every_go:
-            if skeleton(path, root):
+            if skeleton(path) or path.endswith("_test.go"):
                 continue
             path_dir = os.path.normpath(os.path.dirname(path))
-            is_same_dir = (path_dir == pkg_abs_dir)
-            is_test = path.endswith("_test.go")
-            if is_same_dir and not is_test:
+            if path_dir == pkg_abs_dir:
                 continue
 
             text = file_texts[path]
-            pname = file_pkg_name[path]
-            is_same_pkg_test = is_same_dir and is_test and (pname == target_pkg_name)
-            qualifiers = None
-            dot_import = False
-            pkg_imports_target = False
-            if is_same_pkg_test:
-                qualifiers = set()
-                dot_import = True
-                pkg_imports_target = True
-            else:
-                raw_quals = consumer_import_qualifiers(file_imports[path], directory, mod_path)
-                if raw_quals is not None:
-                    qualifiers = set()
-                    pkg_imports_target = True
-                    for q in raw_quals:
-                        if q == ".":
-                            dot_import = True
-                        elif q == "":
-                            qualifiers.add(target_pkg_name)
-                        else:
-                            qualifiers.add(q)
-                else:
-                    # Same-package production files can invoke methods on a field whose type
-                    # another production file in that package imported from the target package.
-                    if not is_test and consumer_import_qualifiers(dir_imports[path_dir], directory, mod_path) is not None:
-                        qualifiers = set()
-                        pkg_imports_target = True
+            qualifiers = set()
+            star_import = False
+            raw_quals = consumer_import_qualifiers(file_imports[path], directory, mod_path)
+            if raw_quals is not None:
+                for q in raw_quals:
+                    if q == ".":
+                        star_import = True
+                    elif q == "":
+                        qualifiers.add(target_pkg_name)
                     else:
-                        continue
+                        qualifiers.add(q)
+            elif consumer_import_qualifiers(dir_imports[path_dir], directory, mod_path) is None:
+                # Same-package production files can invoke methods on a field whose type
+                # another production file in that package imported from the target package.
+                continue
 
-            # Collect compile-time interface assertions from non-skeleton external consumers / same-pkg tests
+            # Collect compile-time interface assertions from non-skeleton external production consumers
             for iname, tname in parse_iface_assertions(text):
                 if tname in pkg_types and is_exported(tname):
                     external_iface_asserts.append((iname, tname))
 
-            # Consume exported top-level functions and exported types via qualifiers (or bare in same-pkg test / dot import)
-            if dot_import:
+            # Consume exported top-level functions and exported types via qualifiers (or unqualified dot import)
+            if star_import:
                 for tok in BARE_IDENT.findall(text):
                     if is_exported(tok):
                         if ("", tok) in table:
@@ -1154,33 +1223,16 @@ def dead_producers(root, roots):
 
             # Consume exported methods via typed receiver resolution
             decls_in_file = file_decls.get(path, [])
-            if is_test:
-                local_fields = collections.defaultdict(dict)
-                for tn, fmap in all_fields.items():
-                    local_fields[tn].update(fmap)
-                for tn, fmap in test_fields_by_dir[path_dir].items():
-                    local_fields[tn].update(fmap)
-                local_embeds = collections.defaultdict(set)
-                for tn, eset in all_embeds.items():
-                    local_embeds[tn].update(eset)
-                for tn, eset in test_embeds_by_dir[path_dir].items():
-                    local_embeds[tn].update(eset)
-                local_returns = dict(all_func_returns)
-                local_returns.update(test_returns_by_dir[path_dir])
-            else:
-                local_fields = all_fields
-                local_embeds = all_embeds
-                local_returns = all_func_returns
             for d in decls_in_file:
                 vtypes = infer_local_var_types(
-                    d["sig"] + d["body"], d["params"], local_fields, local_embeds, local_returns, qualifiers, pkg_types
+                    d["sig"] + d["body"], d["params"], all_fields, all_embeds, all_func_returns, qualifiers, pkg_types
                 )
                 for expr, mname in iter_selector_steps(d["body"]):
                     if not is_exported(mname):
                         continue
                     if expr in qualifiers:
                         continue
-                    resolved = resolve_expr_type(expr, vtypes, local_fields, local_embeds, qualifiers, local_returns, pkg_types)
+                    resolved = resolve_expr_type(expr, vtypes, all_fields, all_embeds, qualifiers, all_func_returns, pkg_types)
                     if resolved and resolved in pkg_types:
                         owner = method_owner(resolved, mname, table, embeds)
                         if owner and is_exported(owner[1]):
@@ -1203,79 +1255,35 @@ def dead_producers(root, roots):
             asserted_ifaces[tname].add(iname)
 
         # 4. Fixpoint propagation over pure same-package production code
-        changed = True
-        while changed:
-            changed = False
-
-            # Propagate live types -> embedded/field/referenced types, implicit interface methods, and satisfied interfaces
-            for tname in list(live_types):
-                for ref_t in type_refs.get(tname, ()):
-                    if ref_t in pkg_types and ref_t not in live_types:
-                        live_types.add(ref_t)
-                        changed = True
-                for mname in IMPLICIT_INTERFACE_METHODS:
-                    if (tname, mname) in table and (tname, mname) not in live_funcs:
-                        live_funcs.add((tname, mname))
-                        changed = True
-                mset = full_method_set(tname, methods_by_type, embeds)
-                # Explicit compile-time assertions `var _ I = (*T)(nil)`
-                for iname in asserted_ifaces.get(tname, ()):
-                    imethods = named_interfaces.get(iname)
-                    if imethods and imethods.issubset(mset):
-                        for mname in imethods:
-                            owner = method_owner(tname, mname, table, embeds)
-                            if owner and owner not in live_funcs:
-                                live_funcs.add(owner)
-                                changed = True
-                # Structural interface satisfaction for live types (external framework interfaces or invoked methods)
-                if mset:
-                    for iname, imethods in named_interfaces.items():
-                        if imethods.issubset(mset):
-                            for mname in imethods:
-                                if iname in external_interface_names or mname in global_method_calls:
-                                    owner = method_owner(tname, mname, table, embeds)
-                                    if owner and owner not in live_funcs:
-                                        live_funcs.add(owner)
-                                        changed = True
-                    for imethods in anon_interfaces:
-                        if imethods.issubset(mset):
-                            for mname in imethods:
-                                if imethods in ext_anon_interfaces or mname in global_method_calls:
-                                    owner = method_owner(tname, mname, table, embeds)
-                                    if owner and owner not in live_funcs:
-                                        live_funcs.add(owner)
-                                        changed = True
-
-            # Propagate live functions/methods -> types, top-level callees, and disambiguated method callees
-            for key in list(live_funcs):
-                for _, d in table[key]:
-                    # Referenced package types in signature and body (excluding receiver declaration itself)
-                    sig_no_recv = re.sub(r"^func[ \t]+\([^)]*\)", "func ", d["sig"])
-                    for tok in TOKEN.findall(sig_no_recv + " " + d["body"]):
-                        if tok in pkg_types and tok not in live_types:
-                            live_types.add(tok)
-                            changed = True
-                    # Top-level function calls / values (bare identifiers not preceded by '.')
-                    for tok in BARE_IDENT.findall(d["body"]):
-                        if ("", tok) in table and ("", tok) not in live_funcs:
-                            live_funcs.add(("", tok))
-                            changed = True
-                    # Disambiguated method calls via receiver type inference
-                    vtypes = infer_local_var_types(
-                        d["sig"] + d["body"], d["params"], fields, embeds, func_returns, None, pkg_types
-                    )
-                    for expr, mname in iter_selector_steps(d["body"]):
-                        resolved = resolve_expr_type(expr, vtypes, fields, embeds, None, func_returns, pkg_types)
-                        if resolved and resolved in pkg_types:
-                            owner = method_owner(resolved, mname, table, embeds)
-                            if owner and owner not in live_funcs:
-                                live_funcs.add(owner)
-                                changed = True
-                        elif d["recv"] and expr == d["recv_var"]:
-                            owner = method_owner(d["recv"], mname, table, embeds)
-                            if owner and owner not in live_funcs:
-                                live_funcs.add(owner)
-                                changed = True
+        _propagate_package(
+            table,
+            pkg_types,
+            fields,
+            embeds,
+            type_refs,
+            func_returns,
+            methods_by_type,
+            asserted_ifaces,
+            named_interfaces,
+            external_interface_names,
+            anon_interfaces,
+            ext_anon_interfaces,
+            global_method_calls,
+            live_funcs,
+            live_types,
+        )
+        pkg_states[directory] = (
+            table,
+            pkg_types,
+            fields,
+            embeds,
+            type_refs,
+            func_returns,
+            methods_by_type,
+            asserted_ifaces,
+            live_funcs,
+            live_types,
+        )
 
         for key in sorted(set(table) - live_funcs, key=lambda item: (producer_name(*item), item[0], item[1])):
             dead.append({
@@ -1285,7 +1293,70 @@ def dead_producers(root, roots):
             })
     if judged == 0:
         raise CheckError("the scan found no production function; the rule has no object")
-    return dead, judged, skipped, list(packages)
+    directories = list(packages)
+    if registry is None:
+        return dead, judged, skipped, directories, set(), []
+    errors = []
+    granted = exemptions(registry, directories, dead, errors)
+    if not granted:
+        return dead, judged, skipped, directories, granted, errors
+    granted_by_pkg = collections.defaultdict(set)
+    for pkg, prod in granted:
+        granted_by_pkg[pkg].add(prod)
+    remaining = []
+    for directory in directories:
+        state = pkg_states.get(directory)
+        if state is None:
+            continue
+        (
+            table,
+            pkg_types,
+            fields,
+            embeds,
+            type_refs,
+            func_returns,
+            methods_by_type,
+            asserted_ifaces,
+            live_funcs,
+            live_types,
+        ) = state
+        if directory in granted_by_pkg:
+            pkg_roots = granted_by_pkg[directory]
+            for key in table:
+                if producer_name(*key) in pkg_roots:
+                    live_funcs.add(key)
+                    if key[0]:
+                        live_types.add(key[0])
+            _propagate_package(
+                table,
+                pkg_types,
+                fields,
+                embeds,
+                type_refs,
+                func_returns,
+                methods_by_type,
+                asserted_ifaces,
+                named_interfaces,
+                external_interface_names,
+                anon_interfaces,
+                ext_anon_interfaces,
+                global_method_calls,
+                live_funcs,
+                live_types,
+            )
+        for key in sorted(set(table) - live_funcs, key=lambda item: (producer_name(*item), item[0], item[1])):
+            remaining.append({
+                "package": directory,
+                "producer": producer_name(*key),
+                "file": lib.rel_path(root, table[key][0][0]),
+            })
+    return remaining, judged, skipped, directories, granted, errors
+
+
+def dead_producers(root, roots):
+    """Every producer of the scanned packages that no legitimate production consumer reaches."""
+    dead, judged, skipped, directories, _, _ = analyze_dead_producers(root, roots, registry=None)
+    return dead, judged, skipped, directories
 
 
 def exemptions(registry, directories, dead, errors):
@@ -1367,13 +1438,12 @@ def main(argv=None):
     try:
         registry = load_registry(root, args.registry)
         roots = list(registry["packages"])
-        dead, judged, skipped, directories = dead_producers(root, roots)
+        remaining, judged, skipped, directories, granted, errors = analyze_dead_producers(
+            root, roots, registry=registry
+        )
     except CheckError as exc:
         print("dead_producers: {}".format(exc), file=sys.stderr)
         return 1
-    errors = []
-    granted = exemptions(registry, directories, dead, errors)
-    remaining = [row for row in dead if (row["package"], row["producer"]) not in granted]
     if args.json:
         print(json.dumps({
             "scanned": roots,

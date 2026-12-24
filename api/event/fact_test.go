@@ -16,7 +16,6 @@ func TestFactCategoryContract(t *testing.T) {
 	facts := []event.Fact{
 		event.Event{Key: "evt-1", Type: event.TypeAgentOutput},
 		event.FileFactFor("agent-1", "prompts/system.md", "prompt", "v1", "file \"prompts/system.md\" kind=prompt version=v1\nhello"),
-		event.FinalRoundRequestFor("session-a#7", "budget", 3, time.Minute),
 	}
 
 	seen := map[string]string{}
@@ -44,9 +43,6 @@ func TestFactCategorySeals(t *testing.T) {
 	fileBase := event.FileFactFor("agent-1", "prompts/system.md", "prompt", "v1", "file \"prompts/system.md\" kind=prompt version=v1\nhello")
 	fileRestated := fileBase
 	fileRestated.Description = "another description under the same identity"
-	finalRound := event.FinalRoundRequestFor("session-a#7", "budget", 3, time.Minute)
-	finalRoundRestated := finalRound
-	finalRoundRestated.Rounds = 9
 	cases := []struct {
 		family       string
 		fact         event.Fact
@@ -67,13 +63,6 @@ func TestFactCategorySeals(t *testing.T) {
 			restated:     fileRestated,
 			reidentified: event.FileFactFor("agent-1", "prompts/other.md", "prompt", "v1", "file \"prompts/other.md\" kind=prompt version=v1\nhello"),
 			kind:         event.TypeFileFact,
-		},
-		{
-			family:       "final round request",
-			fact:         finalRound,
-			restated:     finalRoundRestated,
-			reidentified: event.FinalRoundRequestFor("session-a#8", "budget", 3, time.Minute),
-			kind:         "final_round.request",
 		},
 	}
 

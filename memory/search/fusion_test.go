@@ -26,8 +26,8 @@ func TestRRFFusionKeywordFallbackAndRefusals(t *testing.T) {
 	if err != nil || len(fallback.Refs) != 2 || fallback.Refs[0] != keyword[0] {
 		t.Fatalf("hybrid empty-vector fallback = (%+v, %v), want keyword order", fallback, err)
 	}
-	if _, err := fusion.Fuse(ctx, StrategyVectorOnly, keyword, nil); !errors.Is(err, ErrStrategyUnwired) {
-		t.Fatalf("vector-only fusion error = %v, want ErrStrategyUnwired", err)
+	if _, err := fusion.Fuse(ctx, Strategy("vector_only"), keyword, nil); !errors.Is(err, ErrStrategyUnknown) {
+		t.Fatalf("vector-only fusion error = %v, want ErrStrategyUnknown", err)
 	}
 	if _, err := fusion.Fuse(ctx, Strategy("custom"), nil, nil); !errors.Is(err, ErrStrategyUnknown) {
 		t.Fatalf("unknown strategy fusion error = %v, want ErrStrategyUnknown", err)
@@ -244,8 +244,8 @@ func TestStoreIndexSinglePassFusesSummaryAndContentWithoutLockViolation(t *testi
 	emb.index = &idx
 	idx = NewStoreIndex(reader, emb, nil, WithVectorCacheCap(4))
 
-	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "alpha", Strategy: StrategyVectorOnly}); !errors.Is(err, ErrStrategyUnwired) {
-		t.Fatalf("Search(vector_only) = %v, want ErrStrategyUnwired", err)
+	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "alpha", Strategy: Strategy("vector_only")}); !errors.Is(err, ErrStrategyUnknown) {
+		t.Fatalf("Search(vector_only) = %v, want ErrStrategyUnknown", err)
 	}
 	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "alpha", Strategy: Strategy("custom")}); !errors.Is(err, ErrStrategyUnknown) {
 		t.Fatalf("Search(unknown) = %v, want ErrStrategyUnknown", err)

@@ -3,11 +3,9 @@
 package recall
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
+	"unicode/utf8"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
@@ -96,7 +94,7 @@ func (t *getTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if t.reads.Facts == nil {
 		return nil, unwired(GetToolName)
 	}
-	args, err := decodeGetArgs(jsonArgs)
+	args, err := decodeArgs[getArgs](jsonArgs)
 	if err != nil {
 		return nil, fmt.Errorf("%s: malformed arguments: %w", GetToolName, err)
 	}
@@ -134,26 +132,9 @@ func (t *getTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	return encode(GetToolName, answer)
 }
 
-// decodeGetArgs rejects unknown fields and trailing JSON tokens.
-func decodeGetArgs(jsonArgs []byte) (getArgs, error) {
-	var args getArgs
-	dec := json.NewDecoder(bytes.NewReader(jsonArgs))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return getArgs{}, err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return getArgs{}, fmt.Errorf("unexpected trailing JSON value")
-		}
-		return getArgs{}, err
-	}
-	return args, nil
-}
-
 // sliceBody returns one overflow-safe byte window from raw beside its resume
-// offset and EOF flag.
+// offset and EOF flag. Valid UTF-8 bodies are cut on rune boundaries, advancing
+// one full rune when limit is smaller than the next rune so callers make progress.
 func sliceBody(raw []byte, offset, limit int64) ([]byte, int64, bool) {
 	total := int64(len(raw))
 	if offset >= total {
@@ -162,6 +143,15 @@ func sliceBody(raw []byte, offset, limit int64) ([]byte, int64, bool) {
 	end := total
 	if limit < total-offset {
 		end = offset + limit
+	}
+	if end < total && utf8.Valid(raw) && utf8.RuneStart(raw[offset]) {
+		for end > offset && !utf8.RuneStart(raw[end]) {
+			end--
+		}
+		if end == offset {
+			_, size := utf8.DecodeRune(raw[offset:])
+			end = offset + int64(size)
+		}
 	}
 	return raw[offset:end], end, end >= total
 }

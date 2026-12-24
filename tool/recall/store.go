@@ -5,6 +5,7 @@ package recall
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -109,15 +110,41 @@ func isNonMemoryFactType(typ string) bool {
 	}
 }
 
+// isEventBodyFactType reports whether typ names a core event type expected to
+// carry an EventBody payload.
+func isEventBodyFactType(typ string) bool {
+	switch typ {
+	case event.TypeExternalInput,
+		event.TypeAgentOutput,
+		event.TypeActionCommand,
+		event.TypeThinkingPlan,
+		event.TypeContextCompress,
+		event.TypeTaskSettled,
+		event.TypeFeedback,
+		event.TypeGovernance,
+		event.TypeAttentionQuestion,
+		event.TypeAttentionAnswer,
+		event.TypeAttentionClearance:
+		return true
+	default:
+		return false
+	}
+}
+
 // decodeAuthorizedRecord decodes one stored body and verifies its key and owner
-// match the scope it was read from. Non-memory internal facts report
-// visible=false so callers skip them cleanly without decoding EventBody.
+// match the scope it was read from. Internal non-memory facts and custom plugin
+// facts whose body does not follow EventBody report visible=false so callers
+// skip them without crashing, while corrupt core event bodies and mismatched
+// decoded keys or owners still fail closed.
 func decodeAuthorizedRecord(scope durable.Scope, record durable.FactRecord) (memory.EventBody, bool, error) {
 	if isNonMemoryFactType(record.Header.Type) {
 		return memory.EventBody{}, false, nil
 	}
 	body, err := memory.DecodeEventBody(record.Body)
 	if err != nil {
+		if errors.Is(err, memory.ErrEventBody) && !isEventBodyFactType(record.Header.Type) {
+			return memory.EventBody{}, false, nil
+		}
 		return memory.EventBody{}, false, err
 	}
 	if body.Key != record.Header.ID {

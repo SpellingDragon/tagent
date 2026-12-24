@@ -22,60 +22,44 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 )
 
-// admittedCall is one tool call a decision admitted as a background task: the
-// call identity the next decision pairs the settled result under, the tool name
-// it was admitted as, and the task identity its settlement carries.
-type admittedCall struct {
-	callID string
-	tool   string
-	taskID event.TaskID
-	// batch marks a call admitted as part of one whole response the fuse held for
-	// an approver and the approval released: the follow-up decision of the
-	// segment waits for every call of that batch and reads their results as one.
-	batch bool
-}
-
 // segment is one in-flight consumption segment of an address: the range
-// identity the segment mints, the transcript it accumulated past the session
-// history it opened on, the decisions it ran, and the calls it admitted whose
-// results have not paired yet. A segment opens on driving events, continues on
-// each settled result and each input that arrives while it flies, and closes
-// when the model answers without a tool call — the agent_output fact that
-// landing closes is the boundary the projection folds by.
-//
-// The segment is owned by the one consumption goroutine of its address: the
-// fields below the mutex of the consumer guard only what a waiting entry reads
-// (the closed results and the notify channel), never the segment itself.
+// identity the segment mints, the transcript it accumulated past the chain
+// history it opened on, the decisions it ran, and the unconsumed task reflows
+// awaiting post-commit consumption. A segment opens on driving events or pending
+// task reflows, continues immediately on tool-call admission receipts and any
+// input arriving while it flies, and closes when the model answers without a
+// tool call — the agent_output fact closes the boundary replay folds by.
 type segment struct {
-	inv        Invocation
-	policy     FinalRoundPolicy
-	history    []model.Message
-	transcript []model.Message
-	decisions  []Decision
-	consumed   []event.EventID
-	pending    map[event.TaskID]admittedCall
-	// whole counts the calls of one approved batch whose settled results this
-	// segment has not paired yet: the follow-up decision fires once, after the
-	// last of them lands, so the decision reads every result as one batch.
-	whole int
-	// paired names the tasks whose settled result this segment took: the
-	// consumption of each is written beside the delivery of this segment, never
-	// beside the pairing alone.
-	paired  []event.TaskID
-	started time.Time
-	rounds  int
-	dirty   bool
+	inv         Invocation
+	policy      FinalRoundPolicy
+	transcript  []model.Message
+	decisions   []Decision
+	consumed    []event.EventID
+	reflowTasks []event.TaskID
+	reflowSeen  map[event.TaskID]bool
+	started     time.Time
+	rounds      int
+	dirty       bool
 	// trigger is the trigger-source stamp of the material the segment opened
 	// on: the lineage its closing answer leaves under.
 	trigger string
-	// explicit marks the segment an explicit drive submitted: the synchronous
-	// face that submitted it owns the answer, so no delivery face is called and
-	// the capture is sealed once when that face returns.
-	explicit bool
-	// answered reports whether the closing decision's assistant message already
-	// entered the transcript: a tool-call round appends it before the segment
-	// continues, so the closing answer of that round is not committed twice.
-	answered bool
+}
+
+// attachReflow records taskID on the segment once so closeSegment consumes it
+// only after a KindCompleted close whose commitOutput succeeded.
+func (s *segment) attachReflow(taskID event.TaskID) bool {
+	if s == nil || taskID == "" {
+		return false
+	}
+	if s.reflowSeen == nil {
+		s.reflowSeen = map[event.TaskID]bool{}
+	}
+	if s.reflowSeen[taskID] {
+		return false
+	}
+	s.reflowSeen[taskID] = true
+	s.reflowTasks = append(s.reflowTasks, taskID)
+	return true
 }
 
 // Consumer is the resident consumption loop of one address. It is the only
@@ -103,18 +87,10 @@ type Consumer struct {
 	wake   chan struct{}
 	done   chan struct{}
 	cancel context.CancelFunc
-	// progress reports that this loop moved toward its fixed point: a segment
-	// closed, a result paired or a pull that drove nothing returned to the wait.
-	// A close waiting on the criterion of the run reads this instead of polling
-	// for the movement, so the wait is an event and the budget its only clock.
-	progress func()
 
-	mu sync.Mutex
-	// awaited names the tasks the flying segment admitted and has not paired
-	// yet; a settled result of one of them belongs to the segment.
-	awaited sync.Map
-	cursor  event.EventID
-	read    map[event.EventID]bool
+	mu     sync.Mutex
+	cursor event.EventID
+	read   map[event.EventID]bool
 	// taken names the driving facts a segment of this process pulled, so a name
 	// that arrives for one of them knows its material was already driven here.
 	taken map[event.EventID]bool
@@ -158,19 +134,12 @@ type Consumer struct {
 	// forgotten from that set and from the loop's registry when its loop ends.
 	set    *Consumers
 	notify chan struct{}
-	// explicit marks the consumer an explicit drive assembled for one invocation
-	// and never mounted: it flies that segment synchronously on the caller's
-	// goroutine, so no second driver may wake it.
-	explicit bool
 	// quiet marks a consumer mounted for a delegated batch: the first read is
 	// suppressed, because the batch is committed after the mount and woken on
 	// once it is whole, so a read that ran in between could take one fact of it
 	// and drive half a round. Every later input of the address reaches the loop
 	// through the wake its producer sends after the commit.
 	quiet bool
-	// closed is the answer of the last segment this consumer settled, kept so the
-	// explicit drive that flew it answers the very turn the segment closed on.
-	closed *SegmentAnswer
 }
 
 // answerWindow bounds how many closed answers stay readable by their input
@@ -234,7 +203,6 @@ func (c *Consumer) run(ctx context.Context) {
 			c.drainWake()
 			return
 		}
-		c.noteProgress()
 	} else {
 		c.takePass()
 	}
@@ -267,7 +235,6 @@ func (c *Consumer) run(ctx context.Context) {
 			c.drainWake()
 			return
 		}
-		c.noteProgress()
 		if c.set.halted() && c.Resting() {
 			return
 		}
@@ -303,30 +270,6 @@ func (c *Consumer) drainWake() {
 			c.mu.Unlock()
 			return
 		}
-	}
-}
-
-// SetProgress attaches the pulse this loop reports each movement through, or
-// detaches it beside nil. The pulse is a report, never a judgment: a close reads
-// it to re-read its criterion at the moment the account moved and keeps its own
-// reading as the answer.
-func (c *Consumer) SetProgress(pulse func()) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.progress = pulse
-}
-
-// noteProgress reports one movement of this loop, or nothing while no pulse is
-// attached.
-func (c *Consumer) noteProgress() {
-	c.mu.Lock()
-	pulse := c.progress
-	c.mu.Unlock()
-	if pulse != nil {
-		pulse()
 	}
 }
 
@@ -388,19 +331,10 @@ func (c *Consumer) Drive(keys ...event.EventID) {
 	}
 }
 
-// consume drives the address until no arrived event drives it further: the
-// flying segment continues on each harvested result and each fresh input, a
-// closed segment hands the address to the next pull, and a pull that reports
-// no driving event returns the loop to its wait.
-//
-// The whole pass is registered as one writer of the run's writer ledger, named
-// by the entry invocation the driving material of its first pull names — the
-// drive of that invocation is this pass, its queueing waits included — or by
-// the address alone beside material no invocation claims. The registration
-// opens before the first segment of the pass does and closes when the pass
-// returns, so a close that reads the ledger while the pass flies names the
-// production that holds it open. A loop beside no writer ledger registers
-// nothing.
+// consume drives the address until no arrived event or unattempted task reflow
+// drives it further: a closed segment hands the address to the next pull, and a
+// failed segment stops this pass from re-driving the same unconsumed reflows in
+// a tight loop.
 func (c *Consumer) consume(ctx context.Context) {
 	c.takePass()
 	c.setBusy(true)
@@ -411,64 +345,127 @@ func (c *Consumer) consume(ctx context.Context) {
 			confirm()
 		}
 	}()
+	attemptedReflow := map[event.TaskID]bool{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		if c.explicit && c.flyingSegment() == nil {
-			return
-		}
 		if c.flyingSegment() == nil {
+			staged := c.loop.stageReflowEvents(ctx, Invocation{
+				Address:  c.addr,
+				Instance: c.loop.instance,
+			}, nil)
 			pull := c.pullDriving()
+			lastOutput := lastAnswerIndex(pull.chain)
 			if !pull.drove() {
-				reflow := c.loop.reflowPendingTasks(ctx, Invocation{
-					Address:  c.addr,
-					Instance: c.loop.instance,
-				})
-				if len(reflow) == 0 {
+				retry := unattemptedReflow(staged, attemptedReflow)
+				if len(retry) == 0 {
 					return
 				}
-				if confirm == nil {
-					confirm = c.loop.beginWriter(passWriterName(reflow, c.addr))
+				driving := make([]event.Event, 0, len(retry))
+				material := make([]event.Event, 0, len(retry))
+				for _, item := range retry {
+					driving = append(driving, item.event)
+					if !factPresentAtOrBefore(pull.chain, item.key, lastOutput) {
+						material = append(material, item.event)
+					}
 				}
-				c.openSegment(ctx, reflow, reflow)
+				if confirm == nil {
+					confirm = c.loop.beginWriter(passWriterName(driving, c.addr))
+				}
+				seg := c.openSegment(ctx, driving, material)
+				for _, item := range retry {
+					seg.attachReflow(item.taskID)
+					c.markRead(item.key)
+				}
 			} else {
-				if confirm == nil {
-					confirm = c.loop.beginWriter(passWriterName(pull.driving, c.addr))
+				driving := pull.driving
+				material := pull.material
+				pulledKeys := eventKeySet(driving)
+				for _, item := range staged {
+					if pulledKeys[item.key] || factPresentAtOrBefore(pull.chain, item.key, lastOutput) {
+						continue
+					}
+					driving = append(driving, item.event)
+					material = append(material, item.event)
+					if item.key != "" {
+						pulledKeys[item.key] = true
+					}
 				}
-				c.openSegment(ctx, pull.driving, pull.material)
+				if confirm == nil {
+					confirm = c.loop.beginWriter(passWriterName(driving, c.addr))
+				}
+				seg := c.openSegment(ctx, driving, material)
+				for _, item := range staged {
+					seg.attachReflow(item.taskID)
+					c.markRead(item.key)
+				}
 			}
 		}
-		if !c.driveSegment(ctx, c.flyingSegment()) {
-			if c.explicit {
-				if seg := c.flyingSegment(); seg != nil && len(seg.pending) > 0 {
-					c.waitSettled(ctx, seg)
-					continue
-				}
+		advanced, failedReflow := c.driveSegment(ctx, c.flyingSegment())
+		if len(failedReflow) > 0 {
+			for _, taskID := range failedReflow {
+				attemptedReflow[taskID] = true
 			}
+			return
+		}
+		if !advanced {
 			return
 		}
 	}
 }
 
-// waitSettled waits for the settled result of every call the explicit segment
-// still admits: the synchronous face that submitted the segment runs its whole
-// multi-round exchange under one call, so each result is paired before the next
-// decision reads. The wait hands each arrival back to the intake once it lands,
-// and the harvest of the next round is what pairs it, so the observation keeps
-// the one pairing path the resident loop runs. A wait the context ended leaves
-// the calls to the abandonment the caller's return drives.
-func (c *Consumer) waitSettled(ctx context.Context, seg *segment) {
-	in := c.loop.intakeFor(seg.inv.InvocationID)
-	for taskID := range seg.pending {
-		arrival, ok := in.await(ctx, taskID)
-		if !ok {
-			return
-		}
-		in.deliver(taskID, arrival)
+// markRead records key in the consumer's read set when non-empty.
+func (c *Consumer) markRead(key event.EventID) {
+	if key == "" {
+		return
 	}
+	c.mu.Lock()
+	c.read[key] = true
+	c.mu.Unlock()
+}
+
+// unattemptedReflow returns staged reflows not yet attempted in the current pass.
+func unattemptedReflow(staged []stagedReflow, attempted map[event.TaskID]bool) []stagedReflow {
+	if len(staged) == 0 {
+		return nil
+	}
+	var out []stagedReflow
+	for _, item := range staged {
+		if !attempted[item.taskID] {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// eventKeySet returns the set of non-empty event keys in events.
+func eventKeySet(events []event.Event) map[event.EventID]bool {
+	out := make(map[event.EventID]bool, len(events))
+	for _, evt := range events {
+		if evt.Key != "" {
+			out[evt.Key] = true
+		}
+	}
+	return out
+}
+
+// factPresentAtOrBefore reports whether key appears in chain at or before bound.
+func factPresentAtOrBefore(chain []event.Event, key event.EventID, bound int) bool {
+	if key == "" || bound < 0 || len(chain) == 0 {
+		return false
+	}
+	if bound >= len(chain) {
+		bound = len(chain) - 1
+	}
+	for at := 0; at <= bound; at++ {
+		if chain[at].Key == key {
+			return true
+		}
+	}
+	return false
 }
 
 // passWriterName names the production one consumption pass runs: the drive of
@@ -519,38 +516,6 @@ func (c *Consumer) setBusy(busy bool) {
 	c.mu.Unlock()
 }
 
-// TaskState names what became of one settled result on this address: a flying
-// segment still awaits it, a segment delivered the answer that paired it, or a
-// closed segment left it unpaired. The notice-driven follow-up reads the state to
-// know whether any consumer already took the result.
-type TaskState string
-
-const (
-	// TaskAwaited: the flying segment admitted the task and its delivery that
-	// pairs it has not landed yet.
-	TaskAwaited TaskState = "awaited"
-	// TaskConsumed: a segment paired the result and delivered the answer of it.
-	// The pairing alone never answers this state, and the round leaves it once
-	// the pull receives the terminal notice the delivery answered: the state
-	// never outlives the round it reports, so a later round of the same task is
-	// not read as one this book already took.
-	TaskConsumed TaskState = "consumed"
-	// TaskOrphaned: the segment that admitted the task closed without pairing it.
-	TaskOrphaned TaskState = "orphaned"
-)
-
-// TaskState reports what became of the named task on this address. A task this
-// address never admitted answers empty, which the notice-driven follow-up reads
-// as unattended and drives.
-func (c *Consumer) TaskState(taskID event.TaskID) TaskState {
-	value, held := c.awaited.Load(taskID)
-	if !held {
-		return ""
-	}
-	state, _ := value.(TaskState)
-	return state
-}
-
 // flyingSegment reports the segment this address flies, or none.
 func (c *Consumer) flyingSegment() *segment {
 	c.mu.Lock()
@@ -598,7 +563,6 @@ func (c *Consumer) pullDriving() pulledEvents {
 		return pulledEvents{}
 	}
 	lastOutput := lastAnswerIndex(facts)
-	shown, byPrefix := c.loop.sessionPresented(c.addr)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.seeded {
@@ -622,23 +586,6 @@ func (c *Consumer) pullDriving() pulledEvents {
 		if evt.Key == "" {
 			continue
 		}
-		if named && evt.TaskID != "" {
-			switch c.TaskState(evt.TaskID) {
-			case TaskAwaited:
-				if terminalTaskNotice(evt) {
-					continue
-				}
-				delete(c.named, evt.Key)
-				continue
-			case TaskConsumed:
-				if terminalTaskNotice(evt) {
-					c.releaseClosedRoundLocked(evt)
-				} else {
-					delete(c.named, evt.Key)
-				}
-				continue
-			}
-		}
 		if !startsRange(evt) && !(named && relatedToAddress(evt, c.addr)) {
 			continue
 		}
@@ -648,112 +595,13 @@ func (c *Consumer) pullDriving() pulledEvents {
 		delete(c.named, evt.Key)
 		c.read[evt.Key] = true
 		c.taken[evt.Key] = true
-		if evt.TaskID != "" && terminalTaskNotice(evt) {
-			c.awaited.Delete(evt.TaskID)
-		}
 		pull.driving = append(pull.driving, evt)
-		carries := at > lastOutput
-		if byPrefix {
-			carries = !shown[evt.Key]
+		if at > lastOutput {
+			pull.material = append(pull.material, evt)
 		}
-		if !carries {
-			continue
-		}
-		if evt.Type == event.TypeTaskSettled && !carriesSettledBody(evt.Message) {
-			result, resultAt, held := resultFactOf(facts, evt.TaskID)
-			if held && !presentedFact(result, resultAt, lastOutput, shown, byPrefix) {
-				pull.material = append(pull.material, result)
-				continue
-			}
-			if evt.Message.Content == "" {
-				continue
-			}
-		}
-		pull.material = append(pull.material, evt)
 	}
 	c.cursor = facts[len(facts)-1].Key
 	return pull
-}
-
-// releaseClosedRoundLocked accounts the terminal notice of one closed round as
-// read and releases the round's book entry: the notice was answered by the
-// segment that paired its result, so it drives no segment of its own, and the
-// next round of the same task must find the book free to drive again. The fact
-// is named taken, so a retried wake that names the same notice never reads it as
-// material. The caller holds the loop's book lock.
-func (c *Consumer) releaseClosedRoundLocked(evt event.Event) {
-	delete(c.named, evt.Key)
-	c.read[evt.Key] = true
-	c.taken[evt.Key] = true
-	c.awaited.Delete(evt.TaskID)
-}
-
-// terminalTaskNotice reports whether one fact is the terminal notification of
-// its task: the delivery fact a settled round commits, whose type is the task
-// settle, and the notice material a follow-up turn reads, stamped with a
-// terminal kind. A progress report is no terminal notice: the book it meets
-// stays as it stands.
-func terminalTaskNotice(evt event.Event) bool {
-	if evt.TaskID == "" {
-		return false
-	}
-	if evt.Type == event.TypeTaskSettled {
-		return true
-	}
-	switch task.NoticeKind(evt.Meta[event.MetaKeyNoticeKind]) {
-	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled, task.NoticeInterrupted:
-		return true
-	}
-	switch task.NoticeKind(evt.Meta[event.MetaKeySettleTriggerSource]) {
-	case task.NoticeSettled, task.NoticeFailed, task.NoticeCancelled, task.NoticeInterrupted:
-		return true
-	}
-	return false
-}
-
-// resultBodyMarker opens the result section a delivery fact renders its settled
-// body under. It is spelled here as the frozen word it is: the family is
-// rendered by task.DeliveryFactOf (deliveryFactText), and the two spellings must
-// stay byte-identical or a settle fact that carries its own body reads as one
-// that names it elsewhere.
-const resultBodyMarker = "\nresult:\n"
-
-// carriesSettledBody reports whether one delivery fact states the settled body
-// itself: the settle line of a notification carries no result section, so the
-// body stands at the result fact the notification names instead. A settle the
-// chain holds no readable result beside still names what settled, so a settle
-// line with an empty body drives no material of its own — the pull leaves it
-// out rather than hand the range a fact with nothing to read.
-func carriesSettledBody(msg model.Message) bool {
-	return strings.Contains(msg.Content, resultBodyMarker)
-}
-
-// resultFactOf reports the result fact a delivery fact points at, beside its
-// position in the chain read: a task settles under the one result fact that
-// carries its body, so the delivery never needs a second copy to drive on.
-func resultFactOf(facts []event.Event, taskID event.TaskID) (event.Event, int, bool) {
-	if taskID == "" {
-		return event.Event{}, 0, false
-	}
-	for at := len(facts) - 1; at >= 0; at-- {
-		evt := facts[at]
-		if evt.TaskID == taskID && evt.Type == event.TypeActionCommand {
-			return evt, at, true
-		}
-	}
-	return event.Event{}, 0, false
-}
-
-// presentedFact reports whether the request prefix of one session already
-// presents one chain fact at its own text: the position past the last answer
-// when the loop assembles no prefix, and the presented read of the request
-// boundary otherwise. The segment that drives on the fact carries it only when
-// the prefix carries it nowhere.
-func presentedFact(evt event.Event, at, lastOutput int, shown map[event.EventID]bool, byPrefix bool) bool {
-	if byPrefix {
-		return shown[evt.Key]
-	}
-	return at <= lastOutput
 }
 
 // relatedToAddress reports whether one committed fact belongs to the address it
@@ -776,28 +624,6 @@ func lastAnswerIndex(facts []event.Event) int {
 		}
 	}
 	return last
-}
-
-// PendingInputs reports the driving facts one session chain holds with no round
-// answered for them: the facts that start a range and stand past the last
-// agent_output the chain committed, in commit order. It is the consumption
-// position of a chain read back from the chain itself, never from a ledger kept
-// beside it: the answer a round closes on is the one boundary the chain records,
-// so an input the chain committed and no answer closed on is still owed a drive.
-//
-// - A chain beside no agent_output is one range in flight from its head, so every driving fact it holds is pending.
-// - A fact that starts no range belongs to the range that committed it and is pending never, since its range's answer is what closes it.
-func PendingInputs(facts []event.Event) []event.Event {
-	last := lastAnswerIndex(facts)
-	pending := make([]event.Event, 0, len(facts))
-	for at := last + 1; at < len(facts); at++ {
-		evt := facts[at]
-		if evt.Key == "" || !startsRange(evt) {
-			continue
-		}
-		pending = append(pending, evt)
-	}
-	return pending
 }
 
 // seedAnsweredLocked marks the driving facts one boot finds inside a closed
@@ -825,19 +651,10 @@ func (c *Consumer) seedAnsweredLocked(facts []event.Event, lastOutput int) {
 
 // seedRoundsLocked starts the segment counter of this consumer past every range
 // the chain already committed facts under, so the identity it mints next is one
-// the chain never carried. The counter lives in this process alone, so a
-// restarted loop that minted from zero would name a range the chain still holds
-// a judgment for, and the final_round.request of that earlier range would close
-// the new segment before its own budget was spent.
-//
-// - The identities are read off the facts the chain committed under them, and a judgment is read past: a producer files the closing round of a range before that segment lands a fact, so counting the range a request names would push the next segment off the very range the judgment was filed for.
-// - A chain that dropped its oldest facts by the boot trim keeps its newest identities: the trim cuts a prefix of commit order and the counter grows with that order, so the surviving suffix holds the highest range.
+// the chain never carried.
 func (c *Consumer) seedRoundsLocked(facts []event.Event) {
 	prefix := string(c.addr.SessionID) + "#c"
 	for _, evt := range facts {
-		if evt.Type == event.FinalRoundRequestType {
-			continue
-		}
 		count, held := mintedRoundOf(prefix, evt.InvocationID)
 		if held && count > c.segCount {
 			c.segCount = count
@@ -865,18 +682,13 @@ func mintedRoundOf(prefix string, id event.InvocationID) (int, bool) {
 // it opens on and the material those facts carry, and observes each driving fact
 // once. The address now flies this segment until it closes.
 func (c *Consumer) openSegment(ctx context.Context, driving, material []event.Event) *segment {
-	return c.openSegmentFor(ctx, "", driving, material, false)
+	return c.openSegmentFor(ctx, "", driving, material)
 }
 
 // openSegmentFor opens one segment under the invocation identity the caller
-// names, or one this consumer mints beside an empty name. An explicit drive
-// names its invocation and marks the segment explicit: the synchronous face that
-// submitted it owns the answer, the capture seals when it returns, and the
-// segment logs the drive's start and end rather than the resident open and
-// close. The ready facts of an explicit drive are marked read beside the open,
-// so a chain that carries them does not hand them to the first pull a second
-// time.
-func (c *Consumer) openSegmentFor(ctx context.Context, invocationID event.InvocationID, driving, material []event.Event, explicit bool) *segment {
+// names, or one this consumer mints beside an empty name. The driving facts are
+// marked read beside the open so a chain carrying them does not pull them twice.
+func (c *Consumer) openSegmentFor(ctx context.Context, invocationID event.InvocationID, driving, material []event.Event) *segment {
 	c.mu.Lock()
 	c.segCount++
 	count := c.segCount
@@ -893,42 +705,35 @@ func (c *Consumer) openSegmentFor(ctx context.Context, invocationID event.Invoca
 	}
 	c.loop.intakeFor(id).setAddress(c.addr)
 	seg := &segment{
-		inv:      inv,
-		policy:   c.loop.finalRoundFor(c.addr.AgentID),
-		history:  c.loop.sessionHistory(c.addr),
-		pending:  map[event.TaskID]admittedCall{},
-		started:  time.Now(),
-		dirty:    true,
-		trigger:  drivingTrigger(driving),
-		explicit: explicit,
+		inv:     inv,
+		policy:  c.loop.finalRoundFor(c.addr.AgentID),
+		started: time.Now(),
+		dirty:   true,
+		trigger: drivingTrigger(driving),
 	}
 	if ready, err := aggregateReady(material); err != nil {
 		consumerWarn("tagent: the opening events of %s did not aggregate: %v", id, err)
 	} else {
 		seg.transcript = append(seg.transcript, ready...)
 	}
+	c.mu.Lock()
+	for _, evt := range driving {
+		if evt.Key != "" {
+			c.read[evt.Key] = true
+		}
+	}
+	c.mu.Unlock()
 	for _, evt := range driving {
 		if evt.Key != "" {
 			seg.consumed = append(seg.consumed, evt.Key)
 		}
 		c.loop.observeFact(ctx, inv, evt)
 	}
-	if explicit {
-		c.mu.Lock()
-		for _, evt := range driving {
-			if evt.Key != "" {
-				c.read[evt.Key] = true
-			}
-		}
-		c.mu.Unlock()
-	}
 	c.mu.Lock()
 	c.flying = seg
 	c.mu.Unlock()
-	if !explicit {
-		consumerDebug("tagent: consumer segment open agent=%s session=%s invocation=%s ready=%d",
-			c.addr.AgentID, c.addr.SessionID, id, len(driving))
-	}
+	consumerDebug("tagent: consumer segment open agent=%s session=%s invocation=%s ready=%d",
+		c.addr.AgentID, c.addr.SessionID, id, len(driving))
 	return seg
 }
 
@@ -947,8 +752,9 @@ func drivingTrigger(events []event.Event) string {
 }
 
 // segmentDelegationAncestors extracts the ordered delegation ancestor chain
-// recorded on the driving inputs of seg.
-func segmentDelegationAncestors(seg *segment, chain []event.Event) []string {
+// recorded on the driving inputs of seg, reusing seg.inv.Ready and chain before
+// falling back to point lookups through loop.
+func segmentDelegationAncestors(seg *segment, loop *Loop, chain []event.Event) []string {
 	if seg == nil {
 		return nil
 	}
@@ -972,19 +778,36 @@ func segmentDelegationAncestors(seg *segment, chain []event.Event) []string {
 			out = append(out, id)
 		}
 	}
+	readySeen := make(map[event.EventID]bool, len(seg.inv.Ready))
 	for _, evt := range seg.inv.Ready {
+		if evt.Key != "" {
+			readySeen[evt.Key] = true
+		}
 		appendMeta(evt)
 	}
-	if len(seg.consumed) > 0 && len(chain) > 0 {
-		consumed := make(map[event.EventID]bool, len(seg.consumed))
+	if len(seg.consumed) > 0 {
+		var missing []event.EventID
 		for _, key := range seg.consumed {
-			if key != "" {
-				consumed[key] = true
+			if key == "" || readySeen[key] {
+				continue
 			}
+			missing = append(missing, key)
 		}
-		for _, evt := range chain {
-			if consumed[evt.Key] {
-				appendMeta(evt)
+		if len(missing) > 0 {
+			if len(chain) > 0 {
+				consumed := make(map[event.EventID]bool, len(missing))
+				for _, key := range missing {
+					consumed[key] = true
+				}
+				for _, evt := range chain {
+					if consumed[evt.Key] {
+						appendMeta(evt)
+					}
+				}
+			} else if loop != nil {
+				for _, evt := range loop.lookupFactsByID(seg.inv.Address, missing) {
+					appendMeta(evt)
+				}
 			}
 		}
 	}
@@ -1008,97 +831,66 @@ func mergeUniqueStrings(lists ...[]string) []string {
 	return out
 }
 
-// driveSegment advances the flying segment by one pull: the results that
-// arrived harvest into observations, the inputs that landed append as material
-// the next decision reads, and a segment that stands beside no new material
-// returns to the wait — its calls still run, and each settlement wakes the
-// loop again. A decision that answers a tool call leaves its receipts as the
-// material of the next round; a decision that answers none closes the segment.
-//
-// - The decision runs under the lineage the material that opened the segment named, so a body a call of it sends names the line its turn names instead of the send tool's own default.
-// - The receipts alone drive the next round only when no call is running: a decision whose every call was refused owes the model the refusal it reads, so it decides again at once, while a decision with calls in flight parks — each settlement and each input that lands wakes the loop, and the next decision reads the result beside whatever else arrived.
-// - The calls of an approved batch are the one exception to the park: the follow-up decision waits until every call of the batch has settled, so one decision reads the whole batch as the set the approver released instead of one turn per settled result.
-// - The closing round admits none of the calls it issued: the receipts it leaves are the refusals the model reads, and no further round may read them, so the segment closes on the closing round exactly as the direct drive ends on the one it ran.
-// - An explicit drive reads the address the same way a resident segment does:
-// every related fact past the boundary may open or continue the segment, so the
-// face that submits one invocation does not run a second boundary rule beside
-// the consumer's.
-func (c *Consumer) driveSegment(ctx context.Context, seg *segment) bool {
-	harvested := seg.harvest(ctx, c.loop)
-	if len(harvested) > 0 {
-		seg.transcript = append(seg.transcript, harvested...)
-		seg.dirty = true
-	}
+// driveSegment advances the flying segment by one model decision: staged task
+// reflows and newly committed inputs join the transcript, tool-call admission
+// receipts continue immediately into the next decision, and a terminal non-tool
+// answer closes the segment. When closeSegment does not complete successfully,
+// the segment's attached reflow tasks are returned so the caller stops retrying
+// them within the same consumption pass.
+func (c *Consumer) driveSegment(ctx context.Context, seg *segment) (bool, []event.TaskID) {
+	staged := c.loop.stageReflowEvents(ctx, seg.inv, seg.reflowSeen)
 	pull := c.pullDriving()
 	c.applyPull(ctx, seg, pull)
-	if seg.explicit {
-		if notes := c.loop.terminalNotes(ctx, seg.inv); len(notes) > 0 {
-			seg.transcript = append(seg.transcript, notes...)
+	lastOutput := lastAnswerIndex(pull.chain)
+	pulledKeys := eventKeySet(pull.driving)
+	for _, item := range staged {
+		if !seg.attachReflow(item.taskID) {
+			continue
+		}
+		c.markRead(item.key)
+		if !pulledKeys[item.key] && !factPresentAtOrBefore(pull.chain, item.key, lastOutput) {
+			seg.transcript = append(seg.transcript, item.event.Message)
+			if item.key != "" {
+				seg.consumed = append(seg.consumed, item.key)
+			}
 			seg.dirty = true
 		}
-	} else if reflow := c.loop.reflowPendingTasks(ctx, seg.inv); len(reflow) > 0 {
-		for _, evt := range reflow {
-			seg.transcript = append(seg.transcript, evt.Message)
-			if evt.Key != "" {
-				seg.consumed = append(seg.consumed, evt.Key)
-			}
-		}
-		seg.dirty = true
-	}
-	if seg.whole > 0 {
-		return false
 	}
 	if !seg.dirty {
-		return false
+		return false, nil
 	}
 	round := closingRound(seg.policy, seg.rounds, time.Since(seg.started))
-	if !seg.explicit {
-		round = c.closingRoundOf(seg, pull.chain)
-	}
-	transcript := append(append([]model.Message{}, seg.history...), seg.transcript...)
-	if ancestors := segmentDelegationAncestors(seg, pull.chain); len(ancestors) > 0 {
+	transcript := append([]model.Message(nil), seg.transcript...)
+	if ancestors := segmentDelegationAncestors(seg, c.loop, pull.chain); len(ancestors) > 0 {
 		ctx = task.WithDelegationChain(ctx, mergeUniqueStrings(task.DelegationChainFromContext(ctx), ancestors)...)
 	}
 	if c.turnContext != nil {
 		ctx = c.turnContext(ctx, seg.trigger)
 	}
-	decision, outcome, receipts, running, err := c.loop.decideOn(ctx, seg.inv, seg.consumed, transcript, round, c.binding())
+	decision, outcome, receipts, err := c.loop.decideOn(ctx, seg.inv, seg.consumed, transcript, round, c.binding())
 	if err != nil {
 		c.closeSegment(ctx, seg, decision, outcome, round, err)
-		return true
+		return true, append([]event.TaskID(nil), seg.reflowTasks...)
 	}
 	seg.dirty = false
 	seg.decisions = append(seg.decisions, decision)
-	seg.answered = false
-	for _, adm := range running {
-		seg.pending[adm.taskID] = adm
-		if adm.batch {
-			seg.whole++
-		}
-		c.awaited.Store(adm.taskID, TaskAwaited)
-	}
 	if outcome.Kind == model.KindCompleted && outcome.Body != nil && outcome.Body.IsToolCallResponse() {
 		seg.transcript = append(seg.transcript, assistantOf(outcome))
 		seg.transcript = append(seg.transcript, receipts...)
-		seg.answered = true
 		seg.rounds++
 		if round.final {
-			c.closeSegment(ctx, seg, decision, outcome, round, nil)
-			return true
+			if !c.closeSegment(ctx, seg, decision, outcome, round, nil) {
+				return true, append([]event.TaskID(nil), seg.reflowTasks...)
+			}
+			return true, nil
 		}
-		if len(running) == 0 {
-			seg.dirty = true
-		}
-		return true
-	}
-	late := seg.harvest(ctx, c.loop)
-	if len(late) > 0 {
-		seg.transcript = append(seg.transcript, late...)
 		seg.dirty = true
-		return true
+		return true, nil
 	}
-	c.closeSegment(ctx, seg, decision, outcome, round, nil)
-	return true
+	if !c.closeSegment(ctx, seg, decision, outcome, round, nil) {
+		return true, append([]event.TaskID(nil), seg.reflowTasks...)
+	}
+	return true, nil
 }
 
 // applyPull lands one pull on a segment: every driving fact is observed and
@@ -1124,44 +916,11 @@ func (c *Consumer) applyPull(ctx context.Context, seg *segment, pull pulledEvent
 	}
 }
 
-// closingRoundOf reports the round the next decision of one segment runs: the
-// closing round the final_round.request fact of the segment's range names once
-// it stands on the chain, and the closing round the segment's own spent budget
-// owes while no request stands there yet. The fact is the judgment, so a reader
-// that finds one never re-judges the budget the producer already spent; the
-// range identity keeps a request of a closed range from closing the next one,
-// and a segment closes on its closing round, so one range reads one judgment.
-// The instruction and the timeout the round runs under stay the policy's: the
-// fact states why the budget is spent, never how the closing round speaks.
-// The chain is the one the pull of this boundary read, so the judgment and the
-// material that drove the round are read off one snapshot of the same chain.
-func (c *Consumer) closingRoundOf(seg *segment, chain []event.Event) decisionRound {
-	if request, held := finalRoundRequestOf(chain, seg.inv.InvocationID); held {
-		return decisionRound{
-			final:   true,
-			reason:  FinalRoundReason(request.Reason),
-			prompt:  seg.policy.closingPrompt(),
-			timeout: seg.policy.closingTimeout(),
-		}
-	}
-	return closingRound(seg.policy, seg.rounds, time.Since(seg.started))
-}
-
-// closeSegment lands the closing answer of one segment: the transcript it
-// accumulated joins the session history, the agent_output fact commits under
-// the range identity the segment minted, the fresh bodies of the answer leave
-// through the delivery face of the address, and the closed result — the keys of
-// the inputs it consumed beside the aggregated turn — wakes the entries that
-// wait on them. The delivery stands before the waiters are answered for the
-// reason the drive it replaces delivered before it returned: an answer reaches
-// the outbound face once per segment, whether an entry waited on that segment
-// or a notification drove it into being. A segment that closed beside a named
-// failure reports that cause to its waiters and commits no output fact. The tasks
-// whose settled result the segment paired turn consumed inside that same delivery:
-// the consumption is written after the answer left and never before it, so a
-// segment that never delivers leaves them awaited and the entry of a settlement is
-// never closed on a turn nobody read.
-func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Decision, outcome model.Outcome, round decisionRound, cause error) {
+// closeSegment commits the closing agent_output fact, consumes attached task
+// reflows only after a KindCompleted close whose commitOutput succeeded,
+// delivers the SegmentAnswer, and returns whether task reflows were eligible
+// for consumption.
+func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Decision, outcome model.Outcome, round decisionRound, cause error) bool {
 	turn := Turn{
 		InvocationID:  seg.inv.InvocationID,
 		DecisionCount: len(seg.decisions),
@@ -1175,15 +934,16 @@ func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Deci
 			turn.Failure = strings.TrimSpace(err.Error())
 		}
 	}
-	transcript := seg.transcript
-	if seg.explicit && !seg.answered {
-		transcript = append(transcript, assistantOf(outcome))
-	}
-	c.loop.commitTranscript(c.addr, transcript)
+	var outputErr error
 	if cause == nil {
 		if err := c.loop.commitOutput(ctx, seg.inv, decision, outcome, seg.consumed); err != nil {
+			outputErr = err
 			cause = fmt.Errorf("tagent: the output fact of the segment did not commit: %w", err)
 		}
+	}
+	consumedOK := cause == nil && outputErr == nil && outcome.Kind == model.KindCompleted
+	if consumedOK {
+		c.loop.consumeReflowTasks(ctx, c.addr, seg.reflowTasks)
 	}
 	if cause != nil {
 		turn.Terminal = model.KindFailed
@@ -1197,10 +957,9 @@ func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Deci
 		Body:     assistantOf(outcome).Content,
 	}
 	c.settleSegment(ctx, seg, answer, true)
-	if !seg.explicit {
-		consumerDebug("tagent: consumer segment close invocation=%s decisions=%d terminal=%s consumed=%d",
-			seg.inv.InvocationID, turn.DecisionCount, turn.Terminal, len(seg.consumed))
-	}
+	consumerDebug("tagent: consumer segment close invocation=%s decisions=%d terminal=%s consumed=%d",
+		seg.inv.InvocationID, turn.DecisionCount, turn.Terminal, len(seg.consumed))
+	return consumedOK
 }
 
 // abandonIfFlying settles the segment an abnormal exit left flying — a panic
@@ -1215,13 +974,8 @@ func (c *Consumer) abandonIfFlying() {
 }
 
 // abandonSegment closes the segment this loop still flies when the loop itself is
-// cancelled: the stop of the address is answered by closing what it left flying,
-// so no segment outlives the loop that drove it and no entry waiting on one
-// blocks on a driver that already returned.
-//
-// - The abandoned answer is a cancellation by name: the entries waiting on the segment read the named cause instead of the result that never arrived.
-// - It writes nothing: the transcript the segment accumulated is not committed and no output fact lands, because the input that segment read stays owed on the chain for the restart, and a committed transcript beside an uncommitted input would read one fact as two.
-// - It hands nothing to the delivery face: no turn was committed, so no entry's settle account closes behind an answer nobody produced. The results it paired are read as orphaned exactly as the ones still awaited, so the notice of each drives the follow-up that settles it.
+// cancelled: no output fact commits, no task reflow is consumed, and waiting
+// callers observe ErrSegmentCancelled.
 func (c *Consumer) abandonSegment() {
 	seg := c.flyingSegment()
 	if seg == nil {
@@ -1239,48 +993,24 @@ func (c *Consumer) abandonSegment() {
 		Consumed: append([]event.EventID(nil), seg.consumed...),
 	}
 	c.settleSegment(context.Background(), seg, answer, false)
-	if !seg.explicit {
-		consumerDebug("tagent: consumer segment abandoned invocation=%s decisions=%d consumed=%d",
-			seg.inv.InvocationID, len(seg.decisions), len(seg.consumed))
-	}
+	consumerDebug("tagent: consumer segment abandoned invocation=%s decisions=%d consumed=%d",
+		seg.inv.InvocationID, len(seg.decisions), len(seg.consumed))
 }
 
-// settleSegment lands the one answer of a closed segment and hands the address back
-// to the next pull: a committed answer leaves through the delivery face of the
-// address, the closed answer is indexed by the inputs it consumed so the entries
-// waiting on them read it, and the tasks the segment admitted but never paired are
-// read as orphaned. A segment that committed nothing (committed false) answers its
-// waiters and the book, and leaves the delivery face beside it.
-//
-// - A committed answer beside no delivery face leaves the paired results awaited: the pairing a segment takes before it closes never answers consumed by itself.
-// - The capture is sealed before the waiters wake; an explicit drive seals when the face that submitted it returns.
+// settleSegment hands a committed answer to deliver, indexes the answer by its
+// consumed input keys, clears flying, wakes waiters, and retires the intake.
 func (c *Consumer) settleSegment(ctx context.Context, seg *segment, answer SegmentAnswer, committed bool) {
 	if committed && c.deliver != nil {
 		c.deliver(ctx, c.addr, answer)
-		for _, taskID := range seg.paired {
-			c.awaited.Store(taskID, TaskConsumed)
-		}
-	} else if !committed {
-		for _, taskID := range seg.paired {
-			c.awaited.Store(taskID, TaskOrphaned)
-		}
-	}
-	for taskID := range seg.pending {
-		c.awaited.Store(taskID, TaskOrphaned)
 	}
 	c.mu.Lock()
 	c.flying = nil
 	c.indexAnswerLocked(answer)
-	if c.explicit {
-		closed := answer
-		c.closed = &closed
-	}
 	notify := c.notify
 	c.notify = make(chan struct{})
 	c.mu.Unlock()
 	close(notify)
 	c.loop.retireIntake(seg.inv.InvocationID)
-	c.noteProgress()
 }
 
 // indexAnswerLocked records one closed answer by the key of every input its segment
@@ -1338,50 +1068,6 @@ func (c *Consumer) forgetAnswerLocked(closed *closedAnswer) {
 			break
 		}
 	}
-}
-
-// harvest pairs the results that arrived for the calls this segment admitted:
-// each settled delivery the intake parked becomes the observation of its call,
-// observed through the pipeline of the decision that admitted it. The harvest
-// never waits: a call whose result has not arrived stays pending, and the loop
-// returns to the pull beside it. The tasks it paired stay awaited in the book
-// until this segment delivers, so a result that was paired but never delivered
-// is never read as consumed.
-func (s *segment) harvest(ctx context.Context, l *Loop) []model.Message {
-	if len(s.pending) == 0 {
-		return nil
-	}
-	in := l.intakeFor(s.inv.InvocationID)
-	type pairing struct {
-		call admittedCall
-		item delivered
-	}
-	var paired []pairing
-	in.mu.Lock()
-	for taskID, call := range s.pending {
-		items := in.settled[taskID]
-		if len(items) == 0 {
-			continue
-		}
-		item := items[0]
-		if len(items) > 1 {
-			in.settled[taskID] = items[1:]
-		} else {
-			delete(in.settled, taskID)
-		}
-		delete(s.pending, taskID)
-		s.paired = append(s.paired, taskID)
-		paired = append(paired, pairing{call: call, item: item})
-	}
-	in.mu.Unlock()
-	var out []model.Message
-	for _, pair := range paired {
-		if pair.call.batch {
-			s.whole--
-		}
-		out = append(out, observationOf(pair.item.msg, pair.call.callID, pair.call.tool))
-	}
-	return out
 }
 
 // SegmentDelivery is the face the host hands one closed segment's fresh answer
@@ -1619,9 +1305,6 @@ func anyInputIn(consumed []event.EventID, wanted map[event.EventID]bool) bool {
 	return false
 }
 
-// Done reports the channel that closes when the consumption loop ended.
-func (c *Consumer) Done() <-chan struct{} { return c.done }
-
 // Consumers owns the resident consumption loops of a run: exactly one per
 // complete agent address, each the only driver of the model decisions of its
 // address. The set is address-blind — an instance mounts at the first activity
@@ -1651,9 +1334,6 @@ type Consumers struct {
 	// every mounted loop parks beside, so a set marked from the outside ends
 	// the loops it already holds without cancelling anything they fly.
 	stopping chan struct{}
-	// progress is the pulse every loop of this set reports its movement
-	// through; nil reports nothing.
-	progress func()
 	// idleTTL is how long a resting address with no unsettled delivery keeps its
 	// instance before the boundary sweep reclaims it; zero uses
 	// defaultIdleAddressTTL and a negative value keeps every instance for the life
@@ -1668,21 +1348,6 @@ type Consumers struct {
 	// unsettled delivery anywhere. The sweep reads it outside the set lock, so a
 	// predicate that reads the run's ledger never nests under this one.
 	deliveryPending func(event.Address) bool
-}
-
-// SetProgress attaches the pulse every loop of this set reports its movement
-// through, the mounted ones included. The setter is separate from the
-// constructor so the declared construction shape of the set stays as it is.
-func (cs *Consumers) SetProgress(pulse func()) {
-	if cs == nil {
-		return
-	}
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cs.progress = pulse
-	for _, consumer := range cs.live {
-		consumer.SetProgress(pulse)
-	}
 }
 
 // NewConsumers assembles the consumption loops of one run over the loop that
@@ -1755,7 +1420,6 @@ func (cs *Consumers) mountLocked(l *Loop, addr event.Address, cursor event.Event
 	consumer.quiet = quiet
 	consumer.bound = bound
 	consumer.turnContext = cs.turnContext
-	consumer.progress = cs.progress
 	consumer.cursor = cursor
 	consumer.queuePass()
 	ctx, cancel := context.WithCancel(cs.base)
@@ -1801,81 +1465,6 @@ func (cs *Consumers) mount(addr event.Address, bound *state.AgentBinding) *Consu
 		return nil
 	}
 	return cs.loop.instanceFor(addr, cs, true, bound)
-}
-
-// Wake signals the consumption loop of one address; an address beside no loop
-// wakes nothing, and the entry that owns its facts ensures the loop itself.
-func (cs *Consumers) Wake(addr event.Address) {
-	if cs == nil || !addr.IsComplete() {
-		return
-	}
-	cs.mu.Lock()
-	consumer := cs.live[addr]
-	cs.mu.Unlock()
-	if consumer != nil {
-		consumer.Wake()
-	}
-}
-
-// wakeFact wakes the live consumer of one address and names the fact whose
-// commit asks for the wake, so the pull of that address reads a fact no position
-// of its chain would open a segment on. An address beside no live consumer wakes
-// nothing: a settled result never starts a driver the run did not already hold.
-// A result the flying segment still awaits, or one already consumed, is dropped
-// by the pull that meets it as material — the harvest of that segment pairs the
-// first, and the second drives nothing.
-func (cs *Consumers) wakeFact(addr event.Address, key event.EventID) {
-	if cs == nil || !addr.IsComplete() {
-		return
-	}
-	cs.mu.Lock()
-	consumer := cs.live[addr]
-	cs.mu.Unlock()
-	if consumer == nil {
-		return
-	}
-	if key != "" {
-		consumer.Drive(key)
-	}
-	consumer.Wake()
-}
-
-// Stop ends every consumption loop this set owns and answers only once each of
-// them returned: the loops answer their done channels, the segment a loop still
-// flew is closed by that loop — the answer of it reached to the entries waiting on
-// it and its calls read as orphaned — and no further instance mounts for any
-// address. The segments the ended loops left flying stay on the chain for a restart,
-// and the instances they mounted leave the registry of their loop once they really
-// ended, so the address that mounts next is a new driver instead of the dead one this
-// set stopped behind.
-//
-// The join is the stop itself, not a courtesy beside it: a loop is the writer of
-// its own address, so a set that returned while a loop still unwound a segment
-// would answer a stopped set over writes that have not landed yet, and a close
-// that read that answer would leave those writes behind it. The wait is
-// unbounded for the same reason the settle driver's stop is: the cancellation is
-// the request, and only the loop's own return is the confirmation. This hard stop
-// belongs to the teardown of a run whose close already judged it; the close
-// itself marks the set and awaits it inside its own budget through
-// StopResidentsWithin instead.
-func (cs *Consumers) Stop() {
-	if cs == nil {
-		return
-	}
-	cs.markStopped()
-	cs.mu.Lock()
-	loops := make([]*Consumer, 0, len(cs.live))
-	for _, consumer := range cs.live {
-		loops = append(loops, consumer)
-		if consumer.cancel != nil {
-			consumer.cancel()
-		}
-	}
-	cs.mu.Unlock()
-	for _, consumer := range loops {
-		<-consumer.done
-	}
-	cs.loop.forgetInstancesOf(cs)
 }
 
 // markStopped closes the terminal marker of this set once: no further instance
@@ -2009,10 +1598,6 @@ var (
 	ErrDrainUnsettled = errors.New("agent: the close did not reach real termination")
 )
 
-// reasonWriterNotStopped is the named reason beside a writer that has not
-// confirmed its stop when a close reports what stayed open.
-const reasonWriterNotStopped = "this writer has not confirmed its stop"
-
 // writer is one production a run started: the name a close reports it under.
 // The registration itself is the confirmation — a writer is live from the moment
 // its work began and stopped only at the moment that work really ended.
@@ -2020,21 +1605,8 @@ type writer struct {
 	name string
 }
 
-// writers is the ledger of the writers one run started: the whole drive of one
-// invocation, the model stream of each of its decisions, and the tool production
-// of each admitted call. The loop builds it for itself and the close reads it
-// through the loop, so it never becomes a second public mechanism beside the
-// productions it names: a run writes nothing more only once every writer
-// confirmed its stop, and the ones that did not are named in the report beside
-// the work they were running. A writer is not a task: the model stream in flight
-// holds no task identity at all, so the ledger names the production itself rather
-// than minting an identity the task account would have to carry, and the stop is
-// confirmed by the production alone.
-//
-// The redline list (3 rules):
-// MUST register a writer when its work really starts and confirm its stop only when that work really ended.
-// MUST NOT read a cancelled request, an emptied queue or an elapsed budget as a stop.
-// MUST NOT report a writer stopped for one whose confirmation still answers false.
+// writers tracks the in-flight productions one loop started: the consumption pass,
+// the model stream of each decision, and the tool production of each admitted call.
 type writers struct {
 	mu   sync.Mutex
 	seq  int
@@ -2068,29 +1640,4 @@ func (w *writers) Begin(name string) func() {
 			w.mu.Unlock()
 		})
 	}
-}
-
-// Stopped reports whether every registered writer confirmed its stop, and names
-// the ones that did not in registration order. A writer whose registration is
-// still open has not stopped: the work it runs began and its end was never
-// confirmed, whatever the state of the request that started it.
-func (w *writers) Stopped() (bool, []string) {
-	if w == nil {
-		return true, nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if len(w.live) == 0 {
-		return true, nil
-	}
-	slots := make([]int, 0, len(w.live))
-	for slot := range w.live {
-		slots = append(slots, slot)
-	}
-	sort.Ints(slots)
-	names := make([]string, 0, len(slots))
-	for _, slot := range slots {
-		names = append(names, w.live[slot].name)
-	}
-	return false, names
 }

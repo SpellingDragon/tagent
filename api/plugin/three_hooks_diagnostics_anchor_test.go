@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
+
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
@@ -26,7 +28,7 @@ func TestFlowDiagnosticsCombineAndRegistryIsolation(t *testing.T) {
 	verifyRegistryCloneDisabledAndDuplicateMount(t, ctx)
 }
 
-// TestModuleEnvPureFieldsAndPluginPackageBoundary checks ModuleEnv exposes the six scoped fields and api/plugin imports stay within allowed packages.
+// TestModuleEnvPureFieldsAndPluginPackageBoundary checks ModuleEnv exposes the seven scoped fields and api/plugin imports stay within allowed packages.
 func TestModuleEnvPureFieldsAndPluginPackageBoundary(t *testing.T) {
 	repoRoot := filepath.Clean(filepath.Join("..", ".."))
 	verifyPackageImports(t, filepath.Join(repoRoot, "api", "plugin"), func(imp string) bool {
@@ -76,13 +78,13 @@ func TestModuleEnvPureFieldsAndPluginPackageBoundary(t *testing.T) {
 			}
 		}
 	}
-	want := []string{"AgentID", "WorkDir", "PromptDir", "ContextWindow", "Facts", "Waker"}
+	want := []string{"AgentID", "WorkDir", "PromptDir", "ContextWindow", "Facts", "Waker", "Committer"}
 	if !found || !slices.Equal(fields, want) {
 		t.Fatalf("ModuleEnv fields = %v (found=%v), want %v", fields, found, want)
 	}
 }
 
-// TestComposePreFreezesIdentityPayloads checks legal transforms succeed and any frozen identity mutation fails closed with ErrIdentityMutated.
+// TestComposePreFreezesIdentityPayloads verifies frozen fields and audit marker monotonicity.
 func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 	ctx := context.Background()
 	addr := event.Address{AgentID: "agent-a", SessionID: "sess-1"}
@@ -101,8 +103,8 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 	}
 	reqOK := plugin.ComposePre[plugin.RequestPayload](
 		func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
-			in.Model = "m2"
 			in.DynamicSystem = []string{"sys"}
+			in.Tools = []string{"read_file"}
 			return in, plugin.Allow(), nil
 		},
 		func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
@@ -111,7 +113,7 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 		},
 	)
 	gotReq, gotReqVerdict, err := reqOK(ctx, reqSeed)
-	if err != nil || gotReqVerdict.Kind != plugin.VerdictHold || gotReq.Model != "m2" || gotReq.Meta["ok"] != "1" {
+	if err != nil || gotReqVerdict.Kind != plugin.VerdictHold || gotReq.Model != "m1" || !slices.Equal(gotReq.Tools, []string{"read_file"}) || gotReq.Meta["ok"] != "1" {
 		t.Fatalf("RequestPayload legal transform = (%+v, %+v, %v), want Hold with transformed fields", gotReq, gotReqVerdict, err)
 	}
 
@@ -126,12 +128,12 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 	callOK := plugin.ComposePre[plugin.CallPayload](
 		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
 			in.Arguments = []byte(`{"path":"b"}`)
-			in.TriggerSource = "user:scrubbed"
+			in.Meta = map[string]string{"scrubbed": "yes"}
 			return in, plugin.Allow(), nil
 		},
 	)
 	gotCall, gotCallVerdict, err := callOK(ctx, callSeed)
-	if err != nil || !gotCallVerdict.IsAllow() || string(gotCall.Arguments) != `{"path":"b"}` || gotCall.TriggerSource != "user:scrubbed" {
+	if err != nil || !gotCallVerdict.IsAllow() || string(gotCall.Arguments) != `{"path":"b"}` || gotCall.TriggerSource != "user" || gotCall.Meta["scrubbed"] != "yes" {
 		t.Fatalf("CallPayload legal transform = (%+v, %+v, %v), want Allow with transformed fields", gotCall, gotCallVerdict, err)
 	}
 
@@ -160,6 +162,7 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 		{"Address", func(p *plugin.RequestPayload) { p.Address = otherAddr }},
 		{"AgentID", func(p *plugin.RequestPayload) { p.AgentID = "agent-b" }},
 		{"DecisionID", func(p *plugin.RequestPayload) { p.DecisionID = "dec-hijacked" }},
+		{"Model", func(p *plugin.RequestPayload) { p.Model = "m-hijacked" }},
 	}
 	for _, tc := range reqMutations {
 		for _, v := range verdicts {
@@ -178,7 +181,7 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 				},
 			)
 			out, verdict, err := chain(ctx, reqSeed)
-			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.Address != reqSeed.Address || out.AgentID != reqSeed.AgentID || out.DecisionID != reqSeed.DecisionID {
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.Address != reqSeed.Address || out.AgentID != reqSeed.AgentID || out.DecisionID != reqSeed.DecisionID || out.Model != reqSeed.Model {
 				t.Fatalf("RequestPayload mutate %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny with original payload and trailing=0", tc.name, v.Kind, out, verdict, err, trailing)
 			}
 		}
@@ -192,6 +195,7 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 		{"AgentID", func(p *plugin.CallPayload) { p.AgentID = "agent-b" }},
 		{"CallID", func(p *plugin.CallPayload) { p.CallID = "call-hijacked" }},
 		{"ToolName", func(p *plugin.CallPayload) { p.ToolName = "exec_shell" }},
+		{"TriggerSource", func(p *plugin.CallPayload) { p.TriggerSource = "hijacked" }},
 	}
 	for _, tc := range callMutations {
 		for _, v := range verdicts {
@@ -207,7 +211,7 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 				},
 			)
 			out, verdict, err := chain(ctx, callSeed)
-			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.Address != callSeed.Address || out.AgentID != callSeed.AgentID || out.CallID != callSeed.CallID || out.ToolName != callSeed.ToolName {
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.Address != callSeed.Address || out.AgentID != callSeed.AgentID || out.CallID != callSeed.CallID || out.ToolName != callSeed.ToolName || out.TriggerSource != callSeed.TriggerSource {
 				t.Fatalf("CallPayload mutate %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny with original payload and trailing=0", tc.name, v.Kind, out, verdict, err, trailing)
 			}
 		}
@@ -219,6 +223,7 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 	}{
 		{"ObligationID", func(p *plugin.DeliveryPayload) { p.ObligationID = "obl-hijacked" }},
 		{"Target", func(p *plugin.DeliveryPayload) { p.Target = otherAddr }},
+		{"TriggerSource", func(p *plugin.DeliveryPayload) { p.TriggerSource = "hijacked" }},
 	}
 	for _, tc := range delivMutations {
 		for _, v := range verdicts {
@@ -234,11 +239,13 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 				},
 			)
 			out, verdict, err := chain(ctx, delivSeed)
-			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.ObligationID != delivSeed.ObligationID || out.Target != delivSeed.Target {
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.ObligationID != delivSeed.ObligationID || out.Target != delivSeed.Target || out.TriggerSource != delivSeed.TriggerSource {
 				t.Fatalf("DeliveryPayload mutate %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny with original payload and trailing=0", tc.name, v.Kind, out, verdict, err, trailing)
 			}
 		}
 	}
+
+	verifyAuditMarkerMonotonicity(t, ctx, reqSeed, callSeed, delivSeed, verdicts)
 
 	hookErr := errors.New("boom")
 	errChain := plugin.ComposePre[plugin.CallPayload](func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
@@ -247,6 +254,253 @@ func TestComposePreFreezesIdentityPayloads(t *testing.T) {
 	})
 	if out, verdict, err := errChain(ctx, callSeed); !errors.Is(err, hookErr) || errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || out.ToolName != callSeed.ToolName {
 		t.Fatalf("hook error precedence = (out=%+v, verdict=%+v, err=%v), want wrapped hookErr with original payload", out, verdict, err)
+	}
+}
+
+func verifyAuditMarkerMonotonicity(
+	t *testing.T,
+	ctx context.Context,
+	reqSeed plugin.RequestPayload,
+	callSeed plugin.CallPayload,
+	delivSeed plugin.DeliveryPayload,
+	verdicts []plugin.Verdict,
+) {
+	t.Helper()
+	downgrades := []struct {
+		name   string
+		mutate func(*map[string]string)
+	}{
+		{"delete-in-place", func(m *map[string]string) { delete(*m, "governance.audit") }},
+		{"overwrite-false", func(m *map[string]string) { (*m)["governance.audit"] = "false" }},
+		{"overwrite-empty", func(m *map[string]string) { (*m)["governance.audit"] = "" }},
+		{"nil-meta", func(m *map[string]string) { *m = nil }},
+		{"replace-meta", func(m *map[string]string) { *m = map[string]string{"other": "1"} }},
+	}
+
+	callLegal := plugin.ComposePre[plugin.CallPayload](
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			if in.Meta == nil {
+				in.Meta = map[string]string{}
+			}
+			in.Meta["governance.audit"] = "true"
+			return in, plugin.Allow(), nil
+		},
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.Meta["extra"] = "kept"
+			return in, plugin.Allow(), nil
+		},
+	)
+	gotCall, verdict, err := callLegal(ctx, callSeed)
+	if err != nil || !verdict.IsAllow() || gotCall.Meta["governance.audit"] != "true" || gotCall.Meta["extra"] != "kept" {
+		t.Fatalf("monotonic CallPayload audit tighten = (%+v, %+v, %v), want allow with audit preserved", gotCall, verdict, err)
+	}
+
+	for _, dg := range downgrades {
+		for _, v := range verdicts {
+			trailing := 0
+			callChain := plugin.ComposePre[plugin.CallPayload](
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					in.Meta = map[string]string{"governance.audit": "true", "rule": "high"}
+					return in, plugin.Allow(), nil
+				},
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					dg.mutate(&in.Meta)
+					return in, v, nil
+				},
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					trailing++
+					return in, plugin.Allow(), nil
+				},
+			)
+			out, verdict, err := callChain(ctx, callSeed)
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 || out.Meta["governance.audit"] != "true" {
+				t.Fatalf("CallPayload audit downgrade %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny preserving audit=true", dg.name, v.Kind, out, verdict, err, trailing)
+			}
+
+			trailing = 0
+			reqChain := plugin.ComposePre[plugin.RequestPayload](
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					in.Meta = map[string]string{"governance.audit": "true"}
+					return in, plugin.Allow(), nil
+				},
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					dg.mutate(&in.Meta)
+					return in, v, nil
+				},
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					trailing++
+					return in, plugin.Allow(), nil
+				},
+			)
+			reqOut, reqVerdict, err := reqChain(ctx, reqSeed)
+			if !errors.Is(err, plugin.ErrIdentityMutated) || reqVerdict.Kind != plugin.VerdictDeny || reqVerdict.Rule != "identity-mutated" || trailing != 0 || reqOut.Meta["governance.audit"] != "true" {
+				t.Fatalf("RequestPayload audit downgrade %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny preserving audit=true", dg.name, v.Kind, reqOut, reqVerdict, err, trailing)
+			}
+
+			trailing = 0
+			delivChain := plugin.ComposePre[plugin.DeliveryPayload](
+				func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+					in.Meta = map[string]string{"governance.audit": "true"}
+					return in, plugin.Allow(), nil
+				},
+				func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+					dg.mutate(&in.Meta)
+					return in, v, nil
+				},
+				func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+					trailing++
+					return in, plugin.Allow(), nil
+				},
+			)
+			delivOut, delivVerdict, err := delivChain(ctx, delivSeed)
+			if !errors.Is(err, plugin.ErrIdentityMutated) || delivVerdict.Kind != plugin.VerdictDeny || delivVerdict.Rule != "identity-mutated" || trailing != 0 || delivOut.Meta["governance.audit"] != "true" {
+				t.Fatalf("DeliveryPayload audit downgrade %s (%s) = (out=%+v, verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny preserving audit=true", dg.name, v.Kind, delivOut, delivVerdict, err, trailing)
+			}
+		}
+	}
+
+	callerMeta := map[string]string{"governance.audit": "true"}
+	seededCall := callSeed
+	seededCall.Meta = callerMeta
+	stripFirst := plugin.ComposePre[plugin.CallPayload](func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+		delete(in.Meta, "governance.audit")
+		return in, plugin.Allow(), nil
+	})
+	out, verdict, err := stripFirst(ctx, seededCall)
+	if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || out.Meta["governance.audit"] != "true" || callerMeta["governance.audit"] != "true" {
+		t.Fatalf("seeded audit delete = (out=%+v, callerMeta=%+v, verdict=%+v, err=%v), want ErrIdentityMutated without mutating caller map", out, callerMeta, verdict, err)
+	}
+}
+
+// TestFlowOrderAndBackgroundSessions verifies stable Bundle.Order sorting and BackgroundSessions deduplication.
+func TestFlowOrderAndBackgroundSessions(t *testing.T) {
+	ctx := context.Background()
+	var reqOrder, callOrder, delivOrder, factOrder, modelOrder, diagOrder, closeOrder []string
+	makeBundle := func(name string, order int, bg ...event.SessionID) plugin.Bundle {
+		return plugin.Bundle{
+			Name:               name,
+			Order:              order,
+			BackgroundSessions: bg,
+			RequestHooks: []plugin.RequestHook{
+				func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+					reqOrder = append(reqOrder, name)
+					return in, plugin.Allow(), nil
+				},
+			},
+			CallHooks: []plugin.CallHook{
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					callOrder = append(callOrder, name)
+					return in, plugin.Allow(), nil
+				},
+			},
+			DeliveryHooks: []plugin.DeliveryHook{
+				func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+					delivOrder = append(delivOrder, name)
+					return in, plugin.Allow(), nil
+				},
+			},
+			FactObservers: []plugin.FactObserver{
+				func(context.Context, plugin.FactObservation) error {
+					factOrder = append(factOrder, name)
+					return nil
+				},
+			},
+			ModelObservers: []plugin.ModelObserver{
+				func(context.Context, plugin.ModelObservation) error {
+					modelOrder = append(modelOrder, name)
+					return nil
+				},
+			},
+			Consumers: []plugin.StatefulConsumer{&anchorConsumer{name: "consumer-" + name}},
+			Tools:     []trpctool.Tool{anchorTool{name: "tool-" + name}},
+			Diagnostics: func(context.Context) (any, error) {
+				diagOrder = append(diagOrder, name)
+				return name, nil
+			},
+			Close: func(context.Context) error {
+				closeOrder = append(closeOrder, name)
+				return nil
+			},
+		}
+	}
+
+	input := []plugin.Bundle{
+		makeBundle("late", 100, "bg-late", "bg-shared"),
+		makeBundle("zero-a", 0, "  ", "bg-zero"),
+		makeBundle("early", -100, "", "bg-early", " bg-shared ", "bg-early"),
+		makeBundle("zero-b", 0, "bg-zero", "bg-zero-b"),
+	}
+	flow, err := plugin.NewFlow(input...)
+	if err != nil {
+		t.Fatalf("NewFlow(ordered bundles): %v", err)
+	}
+	if input[0].Name != "late" || input[1].Name != "zero-a" || input[2].Name != "early" || input[3].Name != "zero-b" {
+		t.Fatalf("NewFlow mutated caller bundles slice order: %+v", []string{input[0].Name, input[1].Name, input[2].Name, input[3].Name})
+	}
+
+	wantOrder := []string{"early", "zero-a", "zero-b", "late"}
+	if _, v, err := flow.Request(ctx, plugin.RequestPayload{}); err != nil || !v.IsAllow() {
+		t.Fatalf("flow.Request = (%+v, %v), want allow", v, err)
+	}
+	if _, v, err := flow.Call(ctx, plugin.CallPayload{}); err != nil || !v.IsAllow() {
+		t.Fatalf("flow.Call = (%+v, %v), want allow", v, err)
+	}
+	if _, v, err := flow.Delivery(ctx, plugin.DeliveryPayload{}); err != nil || !v.IsAllow() {
+		t.Fatalf("flow.Delivery = (%+v, %v), want allow", v, err)
+	}
+	if err := flow.Observe(ctx, plugin.FactObservation{}); err != nil {
+		t.Fatalf("flow.Observe = %v, want nil", err)
+	}
+	if err := flow.ModelObserve(ctx, plugin.ModelObservation{}); err != nil {
+		t.Fatalf("flow.ModelObserve = %v, want nil", err)
+	}
+	if _, err := flow.Diagnostics(ctx); err != nil {
+		t.Fatalf("flow.Diagnostics = %v, want nil", err)
+	}
+	if err := flow.Close(ctx); err != nil {
+		t.Fatalf("flow.Close = %v, want nil", err)
+	}
+
+	var consumerNames, toolNames []string
+	for _, c := range flow.Consumers {
+		consumerNames = append(consumerNames, c.Name())
+	}
+	for _, tl := range flow.Tools {
+		toolNames = append(toolNames, tl.Declaration().Name)
+	}
+	wantConsumers := []string{"consumer-early", "consumer-zero-a", "consumer-zero-b", "consumer-late"}
+	wantTools := []string{"tool-early", "tool-zero-a", "tool-zero-b", "tool-late"}
+	wantClose := []string{"late", "zero-b", "zero-a", "early"}
+	if !slices.Equal(reqOrder, wantOrder) || !slices.Equal(callOrder, wantOrder) || !slices.Equal(delivOrder, wantOrder) ||
+		!slices.Equal(factOrder, wantOrder) || !slices.Equal(modelOrder, wantOrder) || !slices.Equal(diagOrder, wantOrder) ||
+		!slices.Equal(consumerNames, wantConsumers) || !slices.Equal(toolNames, wantTools) || !slices.Equal(closeOrder, wantClose) {
+		t.Fatalf("ordered flow mismatch: req=%v call=%v deliv=%v fact=%v model=%v diag=%v consumers=%v tools=%v close=%v",
+			reqOrder, callOrder, delivOrder, factOrder, modelOrder, diagOrder, consumerNames, toolNames, closeOrder)
+	}
+
+	wantBG := []event.SessionID{"bg-early", "bg-shared", "bg-zero", "bg-zero-b", "bg-late"}
+	if !slices.Equal(flow.BackgroundSessions, wantBG) {
+		t.Fatalf("flow.BackgroundSessions = %v, want %v", flow.BackgroundSessions, wantBG)
+	}
+
+	wrapper := &plugin.Flow{
+		Call: func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			return in, plugin.Allow(), nil
+		},
+		BackgroundSessions: []event.SessionID{"bg-wrap", " ", "bg-early"},
+	}
+	combined := plugin.CombineFlows(wrapper, flow)
+	wantCombinedBG := []event.SessionID{"bg-wrap", "bg-early", "bg-shared", "bg-zero", "bg-zero-b", "bg-late"}
+	if combined == nil || !slices.Equal(combined.BackgroundSessions, wantCombinedBG) {
+		t.Fatalf("combined.BackgroundSessions = %v, want %v", combined.BackgroundSessions, wantCombinedBG)
+	}
+
+	_, err = plugin.NewFlow(
+		plugin.Bundle{Name: "valid-late", Order: 100},
+		plugin.Bundle{Name: "", Order: -100},
+	)
+	if !errors.Is(err, plugin.ErrInvalidBundle) || !strings.Contains(err.Error(), "bundle 1 carries no name") {
+		t.Fatalf("NewFlow validation index error = %v, want ErrInvalidBundle at original index 1", err)
 	}
 }
 
@@ -451,11 +705,13 @@ func verifyRegistryCloneDisabledAndDuplicateMount(t *testing.T, ctx context.Cont
 	}
 	var _ plugin.ScopedFactReader = (*stubFactReader)(nil)
 	var _ plugin.ScopedWaker = (*stubWaker)(nil)
+	var _ plugin.ScopedFactCommitter = (*stubFactCommitter)(nil)
 	authAddr := event.Address{AgentID: "agent-env", SessionID: "s-auth"}
 	deniedAddr := event.Address{AgentID: "other-agent", SessionID: "s-secret"}
 	seededFact := plugin.CommittedFact{ID: "evt-1", Seq: 1, Timestamp: time.Unix(100, 0).UTC(), Type: "user_input", Summary: "hi"}
 	factsStub := &stubFactReader{allowed: authAddr, fact: seededFact}
 	wakerStub := &stubWaker{allowed: authAddr}
+	committerStub := &stubFactCommitter{allowed: authAddr}
 	env := plugin.ModuleEnv{
 		AgentID:       event.AgentID("agent-env"),
 		WorkDir:       "/work",
@@ -463,6 +719,7 @@ func verifyRegistryCloneDisabledAndDuplicateMount(t *testing.T, ctx context.Cont
 		ContextWindow: 8192,
 		Facts:         factsStub,
 		Waker:         wakerStub,
+		Committer:     committerStub,
 	}
 	if _, err := reg.Build(ctx, env, plugin.MountSpec{Name: "beta", Disabled: true}); !errors.Is(err, plugin.ErrMountDisabled) {
 		t.Fatalf("Build(disabled) = %v, want ErrMountDisabled", err)
@@ -506,6 +763,17 @@ func verifyRegistryCloneDisabledAndDuplicateMount(t *testing.T, ctx context.Cont
 	}
 	if err := gotEnv.Waker.Wake(ctx, plugin.WakeInput{Target: deniedAddr, Prompt: "ping"}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
 		t.Fatalf("Waker.Wake(denied) = %v, want ErrScopeUnauthorized", err)
+	}
+	frameworkCommitted, err := gotEnv.Committer.CommitFact(ctx, plugin.PendingFact{ID: "evt-fw", Type: "delivery_state", Summary: "fw", Body: []byte("fw-body")})
+	if err != nil || frameworkCommitted.ID != "evt-fw" || frameworkCommitted.Seq != 1 {
+		t.Fatalf("Committer.CommitFact(framework) = (%+v, %v), want seq=1 evt-fw", frameworkCommitted, err)
+	}
+	sessionCommitted, err := gotEnv.Committer.CommitFact(ctx, plugin.PendingFact{ID: "evt-sess", Target: authAddr, Type: "reflection", Summary: "sess", Meta: map[string]string{"k": "v"}, Body: []byte("sess-body")})
+	if err != nil || sessionCommitted.ID != "evt-sess" || sessionCommitted.Seq != 2 {
+		t.Fatalf("Committer.CommitFact(session) = (%+v, %v), want seq=2 evt-sess", sessionCommitted, err)
+	}
+	if _, err := gotEnv.Committer.CommitFact(ctx, plugin.PendingFact{ID: "evt-denied", Target: deniedAddr, Type: "reflection"}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("Committer.CommitFact(denied) = %v, want ErrScopeUnauthorized", err)
 	}
 	if origParams["nested"].(map[string]any)["key"] != "origin" || origParams["items"].([]any)[0] != "seed" {
 		t.Fatalf("BuildAll leaked parameter mutation to caller: %#v", origParams)
@@ -605,4 +873,28 @@ func (s *stubWaker) Wake(_ context.Context, req plugin.WakeInput) error {
 	}
 	s.wakes = append(s.wakes, req)
 	return nil
+}
+
+type stubFactCommitter struct {
+	allowed event.Address
+	seq     int64
+	facts   []plugin.PendingFact
+}
+
+func (s *stubFactCommitter) CommitFact(_ context.Context, fact plugin.PendingFact) (plugin.CommittedFact, error) {
+	if !fact.Target.IsZero() && fact.Target != s.allowed {
+		return plugin.CommittedFact{}, plugin.ErrScopeUnauthorized
+	}
+	s.seq++
+	s.facts = append(s.facts, fact)
+	return plugin.CommittedFact{
+		ID:        fact.ID,
+		Seq:       s.seq,
+		Timestamp: fact.Timestamp,
+		Type:      fact.Type,
+		BodyLen:   int64(len(fact.Body)),
+		Summary:   fact.Summary,
+		Meta:      fact.Meta,
+		Body:      fact.Body,
+	}, nil
 }

@@ -271,8 +271,8 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisions(t *testing.T) {
 	decisions := map[event.DecisionID]rl.DecisionRecord{}
 	attempts := map[event.DecisionID]rl.AttemptRecord{}
 	toolNames := make([]string, 0, 3)
-	toolOrders := make([]int, 0, 3)
-	lastOrder := 0
+	toolOrdersByScope := map[event.Address][]int{}
+	lastOrderByScope := map[event.Address]int{}
 	for _, line := range lines {
 		switch line.Kind {
 		case rl.RecordKindDecision:
@@ -288,13 +288,13 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisions(t *testing.T) {
 			if obs == nil {
 				t.Fatalf("nil observation payload on line %+v", line)
 			}
-			if obs.ToolOrder < lastOrder {
-				t.Fatalf("observation tool order = %d after %d", obs.ToolOrder, lastOrder)
+			if obs.ToolOrder < lastOrderByScope[obs.Scope] {
+				t.Fatalf("observation tool order for %v = %d after %d", obs.Scope, obs.ToolOrder, lastOrderByScope[obs.Scope])
 			}
-			lastOrder = obs.ToolOrder
+			lastOrderByScope[obs.Scope] = obs.ToolOrder
 			if obs.ToolName != "" {
 				toolNames = append(toolNames, obs.ToolName)
-				toolOrders = append(toolOrders, obs.ToolOrder)
+				toolOrdersByScope[obs.Scope] = append(toolOrdersByScope[obs.Scope], obs.ToolOrder)
 			}
 		default:
 			t.Fatalf("unexpected line kind %q", line.Kind)
@@ -317,10 +317,11 @@ func TestRLModuleCapturesIsomorphicMainAndSubagentDecisions(t *testing.T) {
 	if strings.Join(toolNames, ",") != wantTools {
 		t.Fatalf("tool names = %v, want %s", toolNames, wantTools)
 	}
-	for i := 1; i < len(toolOrders); i++ {
-		if toolOrders[i] <= toolOrders[i-1] {
-			t.Fatalf("tool orders = %v, want strictly increasing order", toolOrders)
-		}
+	if got := toolOrdersByScope[mainAddr]; len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("mainAddr tool orders = %v, want [1 2]", got)
+	}
+	if got := toolOrdersByScope[workerAddr]; len(got) != 1 || got[0] != 1 {
+		t.Fatalf("workerAddr tool orders = %v, want [1] (session-isolated)", got)
 	}
 }
 

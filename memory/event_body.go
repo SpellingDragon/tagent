@@ -19,7 +19,6 @@
 package memory
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,12 +82,6 @@ var ErrEventBody = errors.New("memory: event body does not decode under the body
 // ErrBodyKeyMismatch reports a committed body whose canonical key disagrees
 // with the key it is stored under, so the body cannot stand for that event.
 var ErrBodyKeyMismatch = errors.New("memory: event body key disagrees with the stored event key")
-
-// ErrFactKeyConflict reports a commit whose canonical key already names
-// another fact: one identity stands for one immutable fact, so a second,
-// different content under one key is refused by name instead of overwriting
-// the fact a reader already holds.
-var ErrFactKeyConflict = errors.New("memory: the event key already names another fact")
 
 // BodyFromEvent derives the body of one event: its canonical key, frozen type,
 // its event time on the millisecond axis, the whole metadata projection, native
@@ -169,24 +162,6 @@ func DecodeEventBody(body []byte) (EventBody, error) {
 	return decoded, nil
 }
 
-// Record returns the query record of the body under the partition and segment
-// window its event is committed into. The summary and the content of the record
-// are derived on read — the summary out of the metadata projection, the content
-// out of the native payload — because the body stores neither beside the event
-// it carries: a record therefore reads the very fields the event committed with,
-// and no second copy of them can stand for them.
-func (b EventBody) Record(partitionID int, windowTS int64) EventRecord {
-	return EventRecord{
-		Key:         b.Key,
-		PartitionID: partitionID,
-		Type:        b.Type,
-		Summary:     b.Meta[event.MetaKeyEventSummary],
-		Content:     b.Message.Content,
-		Timestamp:   b.Timestamp,
-		WindowTS:    windowTS,
-	}
-}
-
 // Ref returns the reference of the body: the key it names and the owner and
 // format its reference is registered under. The single-layer FactStore records
 // the payload digest over the bytes it stores, so a derived reference carries
@@ -225,85 +200,4 @@ func (b EventBody) Event() event.Event {
 		CallID:       b.CallID,
 		ApprovalID:   b.ApprovalID,
 	}
-}
-
-// SameFact reports whether one body names the same fact as another: one
-// identity stands for one immutable fact, so a second commit under an identity
-// is answered as the fact it already names only when nothing of the fact
-// itself moved. The stamps the commit protocol generates beside a fact — the
-// record time, the invocation identity, the runtime instance and the format —
-// describe the commit rather than the fact and decide nothing here; the format
-// describes the reference registered beside it, likewise. The stamps a caller
-// may declare — the source, the target and the task — join the judgment only
-// where both sides declare them: a stamp one body left unstated matches
-// anything, and two different declared stamps never name the same fact.
-func (b EventBody) SameFact(other EventBody) bool {
-	left, err := b.canonical()
-	if err != nil {
-		return false
-	}
-	right, err := other.canonical()
-	if err != nil {
-		return false
-	}
-	if !bytes.Equal(left, right) {
-		return false
-	}
-	return sameRangeStamp(b.Source, b.Owner, other.Source, other.Owner) &&
-		sameRangeStamp(b.Target, b.Owner, other.Target, other.Owner) &&
-		sameTaskStamp(b.TaskID, other.TaskID)
-}
-
-// sameRangeStamp reports whether one caller-declared range stamp — a source or
-// a target — names the same range as the other: a stamp one side left unstated
-// is the wildcard of the comparison and matches anything, and two stamps both
-// declared answer equal only when they name the same address. The owner of the
-// fact is the backfill default of the commit paths, so a stamp reading the
-// owner is exactly an unstated one.
-func sameRangeStamp(left, leftOwner, right, rightOwner event.Address) bool {
-	if unstatedRange(left, leftOwner) || unstatedRange(right, rightOwner) {
-		return true
-	}
-	return left == right
-}
-
-// unstatedRange reports whether one source or target stamp names no range of
-// its own: the zero address, or the owner of the fact itself — the value the
-// commit paths backfill a stamp the caller left unstated to.
-func unstatedRange(stamp, owner event.Address) bool {
-	return stamp.IsZero() || stamp == owner
-}
-
-// sameTaskStamp reports whether one caller-declared task stamp names the same
-// task as the other: a stamp one side left empty is the wildcard of the
-// comparison and matches anything, and two stamps both declared answer equal
-// only when they name the same task.
-func sameTaskStamp(left, right event.TaskID) bool {
-	if left == "" || right == "" {
-		return true
-	}
-	return left == right
-}
-
-// canonical returns the encoded fact content of one body: the body the event
-// behind it projects to with every protocol-generated stamp and reference
-// registration removed — the record time, the invocation identity, the runtime
-// instance and the format — beside the caller-declared range and task stamps,
-// which SameFact judges pairwise instead. Two bodies compare as the facts they
-// name and never as two commits or two references beside them. The projection
-// runs through the event the body restores, so the comparison is over the event
-// itself and not over any copy of it stored beside.
-func (b EventBody) canonical() ([]byte, error) {
-	body, err := BodyFromEvent(b.Event(), b.Format)
-	if err != nil {
-		return nil, err
-	}
-	body.Timestamp = 0
-	body.InvocationID = ""
-	body.InstanceID = ""
-	body.Format = ""
-	body.Source = event.Address{}
-	body.Target = event.Address{}
-	body.TaskID = ""
-	return body.Encode()
 }

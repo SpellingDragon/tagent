@@ -629,7 +629,9 @@ func TestSymptomCheckpointAtomicCutAndApprovalNoResurrection(t *testing.T) {
 			if rec.Header.Seq > maxSeq {
 				break
 			}
-			prefix = append(prefix, rec)
+			copyRec := rec
+			copyRec.Header.Seq = 0
+			prefix = append(prefix, copyRec)
 			if rec.Header.Type == symptomOrdinalType {
 				wantCount++
 			}

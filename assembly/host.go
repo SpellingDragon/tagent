@@ -60,16 +60,12 @@ func Boot(configPath string, opts ...HostOption) (*Host, error) {
 		id := event.AgentID(spec.ID)
 		natives[id] = NativeAgent{Model: models[id]}
 	}
-	options := append([]HostOption(nil), opts...)
-	options = append(options, withWorkDir(baseDir))
+	options := append(append([]HostOption(nil), opts...), withWorkDir(baseDir))
 	run, err := Assemble(context.Background(), prepared, natives, options...)
 	if err != nil {
 		return nil, err
 	}
-	return &Host{
-		run:   run,
-		entry: event.AgentID(prepared.Entry),
-	}, nil
+	return &Host{run: run, entry: event.AgentID(prepared.Entry)}, nil
 }
 
 // Invoke drives one invocation at the explicit address and waits for its first consumed segment.

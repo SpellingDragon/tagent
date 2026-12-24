@@ -42,10 +42,10 @@ git config core.hooksPath scripts/hooks
 | `policy` | 事件体前缀解析扫描 | 生产 Go 源码 | 生产代码禁止对 `.Content`/`.Summary`/`Meta[` 使用 `HasPrefix`/`TrimPrefix`/`strings.Split` 做文本协议解析 |
 | `guards` | `check_feature_boundary.py` | `api/config/decode.go`、`golden/runtime/assembly_symbols.json` | ADR-0006 R1/R2/R3：`runtime/` 生产代码不得出现 `meditation`/`reflection` 特性分支 |
 | `guards` | `check_schema_allowlist.py` | `golden/runtime/schema_allowlist.json` | ADR-0006 R1 / ADR-0010：agent 配置只允许通用配置节（顶层 `compress_threshold` / `keep_recent_tasks` 收拢至 `compress` 插件 `with` 参数），特性专属节须经正式突破协议登记 |
-| `guards` | `check_assembly_symbols.py` | `golden/runtime/assembly_symbols.json` | ADR-0006 R2 / ADR-0010：`assembly/` 不得新增 `resolve<Feature>`/`validate<Feature>`/`With*Resolver`/`*Port`/`*Resolver` 及 `(With\|with\|Register\|Mount\|Bind\|Wire)(Meditation\|Governance\|Telemetry\|Compress\|RL)*` 等特性耦合构造符号与模块专属后门 |
+| `guards` | `check_assembly_symbols.py` | `golden/runtime/assembly_symbols.json` | ADR-0006 R2 / ADR-0010：`assembly/` 不得新增 `resolve<Feature>`/`validate<Feature>`/`[Ww]ith*Resolver`/`*Port`/`*Resolver`、私有 `*Binder` 接口（除 `deliveryFlowBinder`）、`(With\|with\|Register\|register\|Mount\|mount\|Bind\|bind\|Wire\|wire)(Meditation\|Governance\|Telemetry\|Compress\|RL\|Delivery\|Approval\|Approver)*` 及私有模块/关闭器/排序/钩子后门（`shared*Module`/`*Module`/`record*Closer`/`ordered*Mount*`/`*Hook`） |
 | `guards` | `check_durable_truth_registry.py` | `golden/runtime/durable_truth.json` | ADR-0006 R3 / ADR-0010：新增持久存储或持久键前缀必须登记在统一真相表中，守护 `Session(Source)` 单账本异步 `task` 与纯派生可丢弃快照，禁止私设旁路账本 |
-| `guards` | `check_plugin_mounting.py` | `golden/runtime/plugin_mounts.json`、`architecture.json` | ADR-0006 R5 / ADR-0010：模块集合只允许在 `assembly/modules.go` 登记，内置模块仅经公开 `ModuleEnv{Facts, Waker, ContextWindow}` 与 `plugins:` 声明平权挂载 |
-| `guards` | `check_dead_producers.py` | `golden/runtime/dead_producers.json` | 产品包中不存在无消费方的悬空生产函数（非导出函数严禁由 `*_test.go` 自证，跨包消费者须真实 import 目标包并按同包接收者消歧，`examples/contract` 契约示例不计入消费者资格；仅外部接口回调允许显式豁免，过期豁免判红） |
+| `guards` | `check_plugin_mounting.py` | `golden/runtime/plugin_mounts.json`、`architecture.json` | ADR-0006 R5 / ADR-0010：模块集合只允许在 `assembly/modules.go` 登记，内置模块仅经公开 `ModuleEnv{Facts, Waker, Committer, ContextWindow}` 与 `plugins:` 声明平权挂载 |
+| `guards` | `check_dead_producers.py` | `golden/runtime/dead_producers.json` | 产品包中不存在无消费方的悬空生产函数（`*_test.go` 彻底不计入生产消费方，非导出符号仅由同包生产活根保活，导出符号须由其他目录非测试生产文件真实 import 目标包并按同包接收者消歧；仅公开外部宿主/SDK/契约入口允许显式豁免，过期豁免判红） |
 | `guards` | `test_race_check.sh`、`test_verify_restart_prefix.py` | 内置正反样例 | 保证竞态门禁与重启前缀校验器自身不会把编译失败、空跑或截断误判为绿 |
 | `contracts` | `check_runtime_architecture.py` | `golden/runtime/architecture.json` | 校验包 DAG 无环、无通配符豁免、所有一方产品包（含 `resources/prompts`，已移除 `api/document` 与 `features/rl/sample` 等旧重型包）均已登记且无越界 import 或陈旧 allow 边 |
 | `contracts` | `codetools event-ownership --check` | `golden/runtime/architecture.json`（`event_ownership`） | 基于 `go/types` 对象身份核验通知身份、邮箱时点与消费记账的直接调用归属面 |
@@ -83,5 +83,5 @@ git config core.hooksPath scripts/hooks
 | `durable_truth.json` | `check_durable_truth_registry.py` | ADR-0006 R3 持久存储与键前缀唯一真相登记表 |
 | `plugin_mounts.json` | `check_plugin_mounting.py` | ADR-0006 R5 模块挂载受审例外表（当前为零例外） |
 | `dead_producers.json` | `check_dead_producers.py` | 扫描包范围与外部接口回调豁免表 |
-| `fold_plan_golden.json`、`fold_contract.json` | `memory/replay/age_plan_test.go#TestFoldPlanGolden` | 段龄折叠计划的逐字段金样与规则说明 |
+| `fold_plan_golden.json`、`fold_contract.json` | `memory/replay/age_segments_test.go#TestFoldPlanGolden` | 段龄折叠计划的逐字段金样与规则说明 |
 | `scenarios.json` | `tests/integration/acceptance/scenario_contract.go` | 确定性契约验收场景合同（加载时以 Go AST 校验全部 `test_package:test_name` 与 `anchor_tests` 存在性） |

@@ -254,6 +254,44 @@ func fencedDecodeEnvelope(t *testing.T, body []byte) (int64, event.EventID, map[
 	return env.CutSeq, env.CutEventID, env.Slices
 }
 
+type checkpointFactCommitter struct {
+	cp *checkpoint.Consumer
+}
+
+func (c checkpointFactCommitter) CommitFact(ctx context.Context, fact plugin.PendingFact) (plugin.CommittedFact, error) {
+	scope := durable.Framework()
+	if fact.Target.IsComplete() {
+		scope = durable.Session(fact.Target)
+	}
+	rec := durable.FactRecord{
+		Header: durable.FactHeader{
+			ID:        fact.ID,
+			Scope:     scope,
+			Timestamp: fact.Timestamp,
+			Type:      fact.Type,
+			BodyLen:   int64(len(fact.Body)),
+			Summary:   fact.Summary,
+			Meta:      fact.Meta,
+		},
+		Body: fact.Body,
+	}
+	committed, err := c.cp.CommitFact(ctx, scope, rec)
+	if err != nil {
+		return plugin.CommittedFact{}, err
+	}
+	return plugin.CommittedFact{
+		ID:            committed.Header.ID,
+		Seq:           committed.Header.Seq,
+		Timestamp:     committed.Header.Timestamp,
+		Type:          committed.Header.Type,
+		PayloadSHA256: committed.Header.PayloadSHA256,
+		BodyLen:       committed.Header.BodyLen,
+		Summary:       committed.Header.Summary,
+		Meta:          committed.Header.Meta,
+		Body:          fact.Body,
+	}, nil
+}
+
 // TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate verifies fenced commits, ABA safety, periodic snapshots, and corrupt replay.
 func TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate(t *testing.T) {
 	ctx := context.Background()
@@ -268,17 +306,26 @@ func TestFencedCommitSaltedCheckpointNoABAResurrectionAndAutoRotate(t *testing.T
 	addr := event.Address{AgentID: "agent-fenced", SessionID: "session-main"}
 	scope := durable.Session(addr)
 	sender := newSendSpy(1)
-	dc := delivery.NewConsumer(counted, sender, delivery.WithBackoff(time.Millisecond))
 	taskReg := task.NewMemoryRegistry()
 	tracker := newFencedTrackerConsumer("tracker")
-	cp, err := checkpoint.NewConsumer(counted, []plugin.StatefulConsumer{dc, taskReg, tracker})
+	cp, err := checkpoint.NewConsumer(counted, []plugin.StatefulConsumer{taskReg, tracker})
 	if err != nil {
 		_ = raw1.Close()
 		t.Fatalf("checkpoint.NewConsumer main #1: %v", err)
 	}
-	dc.BindFactCommitter(func(ctx context.Context, rec durable.FactRecord) (durable.CommittedFact, error) {
-		return cp.CommitFact(ctx, rec.Header.Scope, rec)
-	})
+	delBundle, err := delivery.NewModule(counted, sender, delivery.WithBackoff(time.Millisecond)).Build(ctx, plugin.ModuleEnv{
+		AgentID:   addr.AgentID,
+		Committer: checkpointFactCommitter{cp: cp},
+	}, nil)
+	if err != nil {
+		_ = raw1.Close()
+		t.Fatalf("delivery.NewModule.Build main #1: %v", err)
+	}
+	dc := delBundle.Consumers[0].(*delivery.Consumer)
+	if err := cp.Register(dc); err != nil {
+		_ = raw1.Close()
+		t.Fatalf("cp.Register(dc): %v", err)
+	}
 
 	counted.reset()
 	seedCommitted, err := cp.CommitFact(ctx, scope, fencedSeedRecord(scope, "evt-seed-1", "seed", baseTime))
@@ -656,16 +703,23 @@ func TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure(t *testing.T)
 	freshScope := durable.Session(event.Address{AgentID: "agent-neg", SessionID: "session-fresh"})
 
 	sender := newSendSpy(1)
-	dc := delivery.NewConsumer(fsStore, sender, delivery.WithBackoff(time.Millisecond))
 	taskReg := task.NewMemoryRegistry()
 	tracker := newFencedTrackerConsumer("neg_tracker")
-	cp, err := checkpoint.NewConsumer(fsStore, []plugin.StatefulConsumer{dc, taskReg, tracker})
+	cp, err := checkpoint.NewConsumer(fsStore, []plugin.StatefulConsumer{taskReg, tracker})
 	if err != nil {
 		t.Fatalf("checkpoint.NewConsumer: %v", err)
 	}
-	dc.BindFactCommitter(func(ctx context.Context, rec durable.FactRecord) (durable.CommittedFact, error) {
-		return cp.CommitFact(ctx, rec.Header.Scope, rec)
-	})
+	delBundle, err := delivery.NewModule(fsStore, sender, delivery.WithBackoff(time.Millisecond)).Build(ctx, plugin.ModuleEnv{
+		AgentID:   addr.AgentID,
+		Committer: checkpointFactCommitter{cp: cp},
+	}, nil)
+	if err != nil {
+		t.Fatalf("delivery.NewModule.Build: %v", err)
+	}
+	dc := delBundle.Consumers[0].(*delivery.Consumer)
+	if err := cp.Register(dc); err != nil {
+		t.Fatalf("cp.Register(dc): %v", err)
+	}
 
 	if _, err := cp.CommitFact(ctx, scope, fencedSeedRecord(scope, "evt-neg-seed", "seed", baseTime)); err != nil {
 		t.Fatalf("seed CommitFact: %v", err)
@@ -764,15 +818,22 @@ func TestFencedCommitRejectsBypassAndPreservesStateOnAppendFailure(t *testing.T)
 	if err := closedStore.Close(); err != nil {
 		t.Fatalf("Close closedStore: %v", err)
 	}
-	closedDC := delivery.NewConsumer(closedStore, newSendSpy(0))
 	closedTaskReg := task.NewMemoryRegistry()
-	closedCP, err := checkpoint.NewConsumer(closedStore, []plugin.StatefulConsumer{closedDC, closedTaskReg})
+	closedCP, err := checkpoint.NewConsumer(closedStore, []plugin.StatefulConsumer{closedTaskReg})
 	if err != nil {
 		t.Fatalf("checkpoint.NewConsumer closed: %v", err)
 	}
-	closedDC.BindFactCommitter(func(ctx context.Context, rec durable.FactRecord) (durable.CommittedFact, error) {
-		return closedCP.CommitFact(ctx, rec.Header.Scope, rec)
-	})
+	closedBundle, err := delivery.NewModule(nil, newSendSpy(0)).Build(ctx, plugin.ModuleEnv{
+		AgentID:   addr.AgentID,
+		Committer: checkpointFactCommitter{cp: closedCP},
+	}, nil)
+	if err != nil {
+		t.Fatalf("delivery.NewModule.Build closed: %v", err)
+	}
+	closedDC := closedBundle.Consumers[0].(*delivery.Consumer)
+	if err := closedCP.Register(closedDC); err != nil {
+		t.Fatalf("closedCP.Register(closedDC): %v", err)
+	}
 	if _, err := closedCP.CommitFact(ctx, scope, fencedSeedRecord(scope, "evt-closed", "closed", baseTime)); !errors.Is(err, durable.ErrClosed) {
 		t.Fatalf("CommitFact on closed store = %v, want ErrClosed", err)
 	}

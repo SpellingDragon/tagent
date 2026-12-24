@@ -1,0 +1,326 @@
+{
+  "core_suite": {
+    "case_paths": [
+      "golden/runtime",
+      "tests/integration",
+      "assembly"
+    ],
+    "ci_manifests": [
+      ".github/workflows/ci.yml"
+    ],
+    "ci_match_tokens": [
+      "bash scripts/lint.sh",
+      "GOMAXPROCS=1 go test ./tests/integration/execution ./assembly -count=1"
+    ],
+    "min_mutation_kill_rate": 0.8,
+    "runner_command": "bash scripts/lint.sh && GOMAXPROCS=1 go test ./tests/integration/execution ./assembly -count=1"
+  },
+  "forbidden_edges": [
+    [
+      "api_contracts",
+      "agent_async_loop"
+    ],
+    [
+      "api_contracts",
+      "thin_assembly_hosts"
+    ],
+    [
+      "durable_ledger",
+      "thin_assembly_hosts"
+    ],
+    [
+      "open_plugins",
+      "thin_assembly_hosts"
+    ]
+  ],
+  "laws": [],
+  "modules": [
+    {
+      "id": "agent_async_loop",
+      "path_prefix": "runtime/agent",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "02-async-task-single-ledger#02.4"
+          ],
+          "name": "SingleLedgerLoopAndConsumer",
+          "op": "modify",
+          "signature": "func NewLoop(...) *Loop; func NewConsumers(...) *Consumers",
+          "symbols": [
+            "Loop",
+            "Consumer",
+            "Consumers",
+            "NewLedgerTasks",
+            "DelegationTasks"
+          ]
+        },
+        {
+          "breaking": true,
+          "leaves": [
+            "02-async-task-single-ledger#02.4"
+          ],
+          "name": "RetiredBackflowAndHistoryFace",
+          "op": "remove",
+          "signature": "retired Loop.Backflow / HistoryFace / PresentedHistoryFace / Agent / DataPart",
+          "symbols": [
+            "Backflow",
+            "HistoryFace",
+            "PresentedHistoryFace",
+            "Agent",
+            "FromDataPart"
+          ]
+        }
+      ],
+      "role": "主子同构决策循环、非阻塞异步委派收束、回流事实落盘与回答后置消费核销核心。",
+      "symbol_count": 371
+    },
+    {
+      "id": "api_contracts",
+      "path_prefix": "api",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "03-osuser-exec-file-subagent#03.1"
+          ],
+          "name": "DeclAndExecUserConfig",
+          "op": "modify",
+          "signature": "type ExecSpec struct { User string; Monitor MonitorSpec }",
+          "symbols": [
+            "Declaration",
+            "AgentSpec",
+            "ExecSpec",
+            "FileSpec",
+            "LoadDeclaration"
+          ]
+        },
+        {
+          "breaking": false,
+          "leaves": [
+            "01-durable-ledger-checkpoint#01.1"
+          ],
+          "name": "DurableScopeAndGuard",
+          "op": "modify",
+          "signature": "func (s Scope) Matches(owner event.Address) error",
+          "symbols": [
+            "FactStore",
+            "Scope",
+            "GuardFactStore",
+            "VerifyFactStore"
+          ]
+        },
+        {
+          "breaking": false,
+          "leaves": [
+            "04-open-plugin-parity-hotpath#04.1"
+          ],
+          "name": "PluginOpenEnvAndFreeze",
+          "op": "modify",
+          "signature": "type ModuleEnv struct { AgentID event.AgentID; Facts ScopedFactReader; Waker ScopedWaker; Committer ScopedFactCommitter; ContextWindow int }",
+          "symbols": [
+            "Module",
+            "Bundle",
+            "ModuleEnv",
+            "ComposePre"
+          ]
+        },
+        {
+          "breaking": true,
+          "leaves": [
+            "02-async-task-single-ledger#02.1"
+          ],
+          "name": "RetiredEventFactAndFinalRound",
+          "op": "remove",
+          "signature": "retired event.Fact / FinalRoundRequestFor / ParseEventMeta / ReduceSeq",
+          "symbols": [
+            "Fact",
+            "FinalRoundRequestFor",
+            "ParseEventMeta",
+            "ReduceSeq"
+          ]
+        }
+      ],
+      "role": "纯声明词汇、持久事实存储护栏、事件定义与三挂点插件公开契约层，零反向运行时依赖。",
+      "symbol_count": 469
+    },
+    {
+      "id": "checkpoint_fence",
+      "path_prefix": "runtime/checkpoint",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "01-durable-ledger-checkpoint#01.4"
+          ],
+          "name": "FencedCommitAndTrampoline",
+          "op": "modify",
+          "signature": "func NewConsumer(store durable.FactStore, consumers []plugin.StatefulConsumer, opts ...ConsumerOption) (*Consumer, error)",
+          "symbols": [
+            "Consumer",
+            "NewConsumer",
+            "WithEveryN",
+            "WithFactObservers"
+          ]
+        }
+      ],
+      "role": "单范围互斥折叠协调器、一致水位周期快照与锁外防恐慌重入观察排空器。",
+      "symbol_count": 64
+    },
+    {
+      "id": "durable_ledger",
+      "path_prefix": "memory/ledger",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "01-durable-ledger-checkpoint#01.2",
+            "01-durable-ledger-checkpoint#01.3"
+          ],
+          "name": "ShardedSeqFactStore",
+          "op": "modify",
+          "signature": "func OpenFactStore(ctx context.Context, cfg StorageConfig) (durable.FactStore, error)",
+          "symbols": [
+            "OpenFactStore",
+            "NewMemoryFactStore",
+            "StorageConfig"
+          ]
+        }
+      ],
+      "role": "单层追加帧日志与内存事实存储实现，提供大小写安全编码、单调序号扫描与按范围分片并发锁。",
+      "symbol_count": 131
+    },
+    {
+      "id": "open_plugins",
+      "path_prefix": "features",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "04-open-plugin-parity-hotpath#04.4"
+          ],
+          "name": "UniformFeatureModules",
+          "op": "modify",
+          "signature": "governance.NewModule / meditation.NewModule / rl.NewModule / telemetry.NewModule",
+          "symbols": [
+            "NewModule"
+          ]
+        }
+      ],
+      "role": "完全通过公开插件环境装配运行的治理、冥想、强化学习流式发射与遥测标准模块集。",
+      "symbol_count": 468
+    },
+    {
+      "id": "os_exec_and_tools",
+      "path_prefix": "tool",
+      "ports": [
+        {
+          "breaking": false,
+          "leaves": [
+            "03-osuser-exec-file-subagent#03.3"
+          ],
+          "name": "OSAccountIsolatedExec",
+          "op": "modify",
+          "signature": "func NewPreset(manager *Manager, rhythm MonitorConfig, opts ...RunToolOption) []trpctool.Tool",
+          "symbols": [
+            "Manager",
+            "ExecutionDecl",
+            "NewPreset",
+            "WithRunUser",
+            "NewDeferredTmuxExecutor"
+          ]
+        },
+        {
+          "breaking": true,
+          "leaves": [
+            "03-osuser-exec-file-subagent#03.2",
+            "03-osuser-exec-file-subagent#03.4"
+          ],
+          "name": "ThinFileAndSubagentTools",
+          "op": "modify",
+          "signature": "file.New(opts) & subagent.NewTool / subagent.NewTarget",
+          "symbols": [
+            "New",
+            "Tools",
+            "NewTool",
+            "NewTarget",
+            "ValidateDelegationGraph"
+          ]
+        }
+      ],
+      "role": "支持操作系统账号切换隔离的外部终端执行器、极薄文件挂载面、受权容错召回与无伪提权审查的委派工具。",
+      "symbol_count": 578
+    },
+    {
+      "id": "thin_assembly_hosts",
+      "path_prefix": "assembly",
+      "ports": [
+        {
+          "breaking": true,
+          "leaves": [
+            "05-assembly-and-hosts#05.1"
+          ],
+          "name": "StaticBootAndAssemble",
+          "op": "modify",
+          "signature": "func Boot(configPath string, opts ...HostOption) (*Host, error)",
+          "symbols": [
+            "Boot",
+            "Assemble",
+            "Host",
+            "Run",
+            "WithFactStore",
+            "WithMemoryIndex",
+            "WithModules"
+          ]
+        },
+        {
+          "breaking": true,
+          "leaves": [
+            "05-assembly-and-hosts#05.1"
+          ],
+          "name": "RetiredWithApprover",
+          "op": "remove",
+          "signature": "retired WithApprover private hook",
+          "symbols": [
+            "WithApprover"
+          ]
+        }
+      ],
+      "role": "零私灶静态组合根、按序号增量历史缓存、分阶段停机协调与去第二收件箱的轻量示例宿主。",
+      "symbol_count": 236
+    }
+  ],
+  "schema_version": 3,
+  "state_ownership": [
+    {
+      "carrier": "FactStore single-file frame log (active.log)",
+      "derived_from": "authoritative user inputs, model outputs, task transitions, approvals, and deliveries",
+      "id": "STATE-CAUSAL-FACT-LOG",
+      "invalidated_by": "never invalidated; append-only monotonic Seq authority",
+      "kind": "authority",
+      "op": "modify",
+      "owner_module": "durable_ledger",
+      "rebuilt_by": "primary durable source of truth verified by CRC32C and PayloadSHA256"
+    },
+    {
+      "carrier": "FactStore checkpoint.json per scope",
+      "derived_from": "STATE-CAUSAL-FACT-LOG folded across all StatefulConsumers at consistent watermark",
+      "id": "STATE-DERIVED-CHECKPOINT",
+      "invalidated_by": "partial consumer Apply failure, corrupt snapshot payload, or CutSeq > maxFactSeq",
+      "kind": "projection",
+      "op": "modify",
+      "owner_module": "checkpoint_fence",
+      "rebuilt_by": "deterministic full or incremental replay from STATE-CAUSAL-FACT-LOG starting at Seq=1"
+    },
+    {
+      "carrier": "in-memory per-scope Seq-aligned history & async vector cache",
+      "derived_from": "STATE-CAUSAL-FACT-LOG monotonic Seq records and asynchronous embedding worker",
+      "id": "STATE-INCREMENTAL-HISTORY-CACHE",
+      "invalidated_by": "new committed Seq gap, scope restore/reset, or archive corruption error",
+      "kind": "projection",
+      "op": "add",
+      "owner_module": "thin_assembly_hosts",
+      "rebuilt_by": "incremental Scan from last cached Seq or on-demand authorized hydration"
+    }
+  ]
+}

@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKER = os.path.join(HERE, "check_assembly_symbols.py")
@@ -124,6 +125,10 @@ def case(name, assembly=None, data=None, expected_rc=0, contains=(), excludes=()
 
 
 def main():
+    global CASES
+    FAILURES.clear()
+    CASES = 0
+
     case("registered declarations pass")
 
     case(
@@ -176,17 +181,75 @@ def main():
     )
 
     case(
+        "Delivery, Approval, and Approver options and wiring helpers are rejected",
+        assembly=CLEAN_ASSEMBLY
+        + "\nfunc WithDelivery() {}\n"
+        + "func WithApproval() {}\n"
+        + "func WithApprover() {}\n"
+        + "func withDeliveryHook() {}\n"
+        + "func bindApprovalPolicy() {}\n"
+        + "func bindDeliveryPolicy() {}\n"
+        + "func registerApprover() {}\n"
+        + "func wireDelivery() {}\n",
+        expected_rc=1,
+        contains=[
+            "WithDelivery",
+            "WithApproval",
+            "WithApprover",
+            "withDeliveryHook",
+            "bindApprovalPolicy",
+            "bindDeliveryPolicy",
+            "registerApprover",
+            "wireDelivery",
+            "R2",
+        ],
+    )
+
+    case(
+        "unexported private backdoor helpers and binder interfaces are rejected",
+        assembly=CLEAN_ASSEMBLY
+        + "\ntype factCommitterBinder interface{}\n"
+        + "type storeBinder interface{}\n"
+        + "func (r *Run) recordBGCloser() {}\n"
+        + "func orderedMountSpecs() {}\n"
+        + "func sharedRLModule() {}\n"
+        + "func meditationModule() {}\n"
+        + "func approverCallHook() {}\n",
+        expected_rc=1,
+        contains=[
+            "factCommitterBinder",
+            "storeBinder",
+            "recordBGCloser",
+            "orderedMountSpecs",
+            "sharedRLModule",
+            "meditationModule",
+            "approverCallHook",
+            "R2",
+        ],
+    )
+
+    case(
         "non-feature helpers and report types remain accepted",
         assembly=CLEAN_ASSEMBLY
         + "\ntype DiagnosticReport struct{}\n"
         + "type CloseReport struct{}\n"
+        + "type deliveryFlowBinder interface{}\n"
         + "func ResolveHold() {}\n"
         + "func WithSender() {}\n"
+        + "func WithApprovals() {}\n"
         + "func WithModules() {}\n"
-        + "func sharedRLModule() {}\n"
-        + "func meditationModule() {}\n",
+        + "func (r *Run) bindDeliveryFlow() {}\n",
         contains=["check_assembly_symbols: ok"],
-        excludes=["DiagnosticReport", "CloseReport", "ResolveHold", "WithSender", "WithModules", "sharedRLModule", "meditationModule"],
+        excludes=[
+            "DiagnosticReport",
+            "CloseReport",
+            "deliveryFlowBinder",
+            "ResolveHold",
+            "WithSender",
+            "WithApprovals",
+            "WithModules",
+            "bindDeliveryFlow",
+        ],
     )
 
     case(
@@ -268,6 +331,11 @@ def main():
         return 1
     print("test_check_assembly_symbols: {} case(s) PASS".format(CASES))
     return 0
+
+
+class TestCheckAssemblySymbols(unittest.TestCase):
+    def test_selftests(self):
+        self.assertEqual(main(), 0, "\n".join(FAILURES))
 
 
 if __name__ == "__main__":

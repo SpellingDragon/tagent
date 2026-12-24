@@ -262,11 +262,11 @@ next_steps() {
   ${C_BLU}远端常驻部署（裸机 systemd）${C_RST}
     • ./run.sh systemd    打印 systemd 部署指引（unit 模板见 deploy/tagent-wechat.service）
     • 部署指南：deploy/README.md（依赖 / 步骤 / 数据目录备份 / 运维 / 故障排查）
-    • 存活探针：curl -fsS http://127.0.0.1:${TAGENT_HTTP_PORT:-8089}/healthz
+    • 运行观测：systemctl status tagent-wechat && journalctl -u tagent-wechat -f
 
   ${C_BLU}说明${C_RST}
     • run.sh 启动时自动加载本目录 .env（无需手动 export）
-    • 宿主 HTTP 面：/healthz 探活 + POST /task 注入（只绑 127.0.0.1；mail-poller 走它）
+    • 宿主不监听进程内 HTTP 端口，运维探活以进程状态与日志为准
     • RL 训练模式：./run.sh rl 已退役（rl 包只留 capture/export/reward）；参数基线见 tagent.rl.yaml
     • 容器部署（可选）：见 Dockerfile / docker-compose.yml（podman/docker 均兼容）
     • 重新配置：再次运行 ./wizard.sh（会备份旧 .env）

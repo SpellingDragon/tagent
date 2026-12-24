@@ -49,10 +49,10 @@ func TestLeaseLifecycleKeepsOneHolderFromAcquireToSweep(t *testing.T) {
 		if got := backend.startCount(); got != 1 {
 			t.Fatalf("backend started %d executions, want 1", got)
 		}
-		if got := manager.Reused(); got != 1 {
+		if got := manager.reusedCount(); got != 1 {
 			t.Fatalf("reused = %d, want 1", got)
 		}
-		if got := manager.Held(); got != 1 {
+		if got := manager.heldCount(); got != 1 {
 			t.Fatalf("held = %d, want 1", got)
 		}
 		if got := backend.declarationAt(t, 0); got.Command != decl.Command || got.Dir != decl.Dir || len(got.Args) != len(decl.Args) {
@@ -74,7 +74,7 @@ func TestLeaseLifecycleKeepsOneHolderFromAcquireToSweep(t *testing.T) {
 			t.Fatalf("deadline = %s, want %s", explanation.Deadline, want)
 		}
 
-		floorManager, _, floorClock := newLeaseTestManager(t, WithDefaultTTL(2*time.Minute))
+		floorManager, _, floorClock := newLeaseTestManager(t, withDefaultTTL(2*time.Minute))
 		floorDecl := testExecutionDecl("floor")
 		if _, err := floorManager.Acquire(ctx, floorDecl); err != nil {
 			t.Fatalf("acquisition under the manager floor = %v", err)
@@ -144,8 +144,8 @@ func TestLeaseLifecycleKeepsOneHolderFromAcquireToSweep(t *testing.T) {
 		if !after.Deadline.Equal(before.Deadline) {
 			t.Fatalf("refused renewal moved the deadline from %s to %s", before.Deadline, after.Deadline)
 		}
-		if manager.Held() != 1 {
-			t.Fatalf("held after expiry = %d, want the resource still held", manager.Held())
+		if manager.heldCount() != 1 {
+			t.Fatalf("held after expiry = %d, want the resource still held", manager.heldCount())
 		}
 		if got := backend.stopCount(); got != 0 {
 			t.Fatalf("expiry drove %d stops, want none before the sweep", got)
@@ -170,8 +170,8 @@ func TestLeaseLifecycleKeepsOneHolderFromAcquireToSweep(t *testing.T) {
 		if report.Evidence.Stop.ExitCode != testExitCode {
 			t.Fatalf("released exit code = %d, want %d", report.Evidence.Stop.ExitCode, testExitCode)
 		}
-		if manager.Held() != 1 || manager.Released() != 1 {
-			t.Fatalf("held=%d released=%d, want the fresh resource held and one release", manager.Held(), manager.Released())
+		if manager.heldCount() != 1 || manager.releasedCount() != 1 {
+			t.Fatalf("held=%d released=%d, want the fresh resource held and one release", manager.heldCount(), manager.releasedCount())
 		}
 		if _, err := manager.Explain(freshDecl.Resource); err != nil {
 			t.Fatalf("the unexpired resource left the table: %v", err)
@@ -279,8 +279,8 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 		if evidence.Released || evidence.Reason != "the process ignored the signal" {
 			t.Fatalf("release evidence = %+v, want a retained resource beside its reason", evidence)
 		}
-		if manager.Held() != 1 {
-			t.Fatalf("held = %d, want the resource retained", manager.Held())
+		if manager.heldCount() != 1 {
+			t.Fatalf("held = %d, want the resource retained", manager.heldCount())
 		}
 		explanation, err := manager.Explain(decl.Resource)
 		if err != nil {
@@ -310,8 +310,8 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 		if !evidence.Released || evidence.Stop.ExitCode != 3 {
 			t.Fatalf("confirmed release evidence = %+v, want the freed resource beside exit 3", evidence)
 		}
-		if manager.Held() != 0 || manager.Released() != 1 {
-			t.Fatalf("held=%d released=%d, want the resource freed once", manager.Held(), manager.Released())
+		if manager.heldCount() != 0 || manager.releasedCount() != 1 {
+			t.Fatalf("held=%d released=%d, want the resource freed once", manager.heldCount(), manager.releasedCount())
 		}
 	})
 
@@ -332,8 +332,8 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 		if evidence.Released || evidence.Reason != stopFailed.Error() {
 			t.Fatalf("release evidence = %+v, want a retained resource beside the error", evidence)
 		}
-		if manager.Held() != 1 {
-			t.Fatalf("held = %d, want the resource retained", manager.Held())
+		if manager.heldCount() != 1 {
+			t.Fatalf("held = %d, want the resource retained", manager.heldCount())
 		}
 	})
 
@@ -357,8 +357,8 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 		if observed != nil {
 			t.Fatalf("the stop observed a cancelled context: %v", observed)
 		}
-		if !evidence.Released || manager.Held() != 0 {
-			t.Fatalf("release evidence = %+v, held = %d, want a confirmed release", evidence, manager.Held())
+		if !evidence.Released || manager.heldCount() != 0 {
+			t.Fatalf("release evidence = %+v, held = %d, want a confirmed release", evidence, manager.heldCount())
 		}
 	})
 
@@ -387,11 +387,11 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 				t.Fatalf("after observe %d: unknowns=%d escalations=%d", i, explanation.ConsecutiveUnknowns, explanation.Escalations)
 			}
 		}
-		if manager.Escalated() != 2 {
-			t.Fatalf("manager escalations = %d, want 2", manager.Escalated())
+		if manager.escalatedCount() != 2 {
+			t.Fatalf("manager escalations = %d, want 2", manager.escalatedCount())
 		}
-		if manager.Held() != 1 {
-			t.Fatalf("undecidable probes freed the resource: held = %d", manager.Held())
+		if manager.heldCount() != 1 {
+			t.Fatalf("undecidable probes freed the resource: held = %d", manager.heldCount())
 		}
 		backend.probeFn = func() (ProbeResult, error) { return ProbeResult{State: ProbeAlive}, nil }
 		if _, err := manager.Observe(ctx, decl.Resource); err != nil {
@@ -413,8 +413,8 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 		if err := manager.Adopt(ctx, adopted, WithTTL(time.Minute)); err != nil {
 			t.Fatalf("adoption = %v", err)
 		}
-		if manager.Adopted() != 1 || backend.startCount() != 0 || manager.Held() != 1 {
-			t.Fatalf("adopted=%d started=%d held=%d, want one adoption and no start", manager.Adopted(), backend.startCount(), manager.Held())
+		if manager.adoptedCount() != 1 || backend.startCount() != 0 || manager.heldCount() != 1 {
+			t.Fatalf("adopted=%d started=%d held=%d, want one adoption and no start", manager.adoptedCount(), backend.startCount(), manager.heldCount())
 		}
 		explanation, err := manager.Explain(adopted)
 		if err != nil {
@@ -438,13 +438,13 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 		if err := unknownManager.Adopt(ctx, undecided, WithTTL(time.Minute)); !errors.Is(err, ErrAdoptUnconfirmed) {
 			t.Fatalf("adoption beside an undecidable probe = %v, want ErrAdoptUnconfirmed", err)
 		}
-		if unknownManager.Held() != 0 {
-			t.Fatalf("refused adoption held %d resources, want none", unknownManager.Held())
+		if unknownManager.heldCount() != 0 {
+			t.Fatalf("refused adoption held %d resources, want none", unknownManager.heldCount())
 		}
 	})
 
 	t.Run("availability refusal carries the rhythm", func(t *testing.T) {
-		manager, backend, _ := newLeaseTestManager(t, WithAvailability(func(ResourceKey) bool { return false }))
+		manager, backend, _ := newLeaseTestManager(t, withAvailability(func(ResourceKey) bool { return false }))
 		rhythm := MonitorConfig{Interval: time.Second, StableDuration: 2 * time.Second}
 		decl := testExecutionDecl("degraded")
 		_, err := manager.Acquire(ctx, decl, WithMonitorConfig(rhythm))
@@ -511,7 +511,7 @@ func TestLeaseRetentionFollowsStopEvidence(t *testing.T) {
 		if got := backend.startCount(); got != 1 {
 			t.Fatalf("backend started %d executions, want 1", got)
 		}
-		if got := manager.Reused(); got != callers-1 {
+		if got := manager.reusedCount(); got != callers-1 {
 			t.Fatalf("reused = %d, want %d", got, callers-1)
 		}
 	})
@@ -619,7 +619,7 @@ func newLeaseTestManager(t *testing.T, options ...ManagerOption) (*Manager, *scr
 	t.Helper()
 	backend := &scriptedExecutor{}
 	clock := newTestClock()
-	manager := NewManager(backend, append([]ManagerOption{WithClock(clock.Now)}, options...)...)
+	manager := NewManager(backend, append([]ManagerOption{withClock(clock.Now)}, options...)...)
 	return manager, backend, clock
 }
 
@@ -991,7 +991,7 @@ func TestExecFinalOutputSurvivesTheExit(t *testing.T) {
 	t.Run("the_exit_saves_the_final_output", func(t *testing.T) {
 		backend := &exitFrameExecutor{}
 		exited := make(chan StateEvent, 8)
-		manager := NewManager(backend, WithStateObserver(func(evt StateEvent) {
+		manager := NewManager(backend, withStateObserver(func(evt StateEvent) {
 			if evt.Phase == StateExited {
 				exited <- evt
 			}
@@ -1081,7 +1081,7 @@ func TestExecFinalOutputSurvivesTheExit(t *testing.T) {
 	t.Run("a_hung_capture_never_holds_the_release", func(t *testing.T) {
 		backend := &exitFrameExecutor{}
 		backend.hangCaptures()
-		manager := NewManager(backend, WithFinalOutputCaptureWindow(50*time.Millisecond))
+		manager := NewManager(backend, withFinalOutputCaptureWindow(50*time.Millisecond))
 		key := ResourceKey{Kind: "probe", Key: "final-hung"}
 		decl := ExecutionDecl{Command: "sh", Args: []string{"-c", "echo alpha"}, Resource: key}
 		if _, err := manager.Acquire(context.Background(), decl, WithTTL(time.Minute)); err != nil {
@@ -1125,10 +1125,10 @@ func TestExecTakeoverOrNamedReport(t *testing.T) {
 		if got := backend.startCount(); got != 0 {
 			t.Fatalf("backend started %d executions, want none: a takeover must not open a second execution", got)
 		}
-		if got := manager.Adopted(); got != 1 {
+		if got := manager.adoptedCount(); got != 1 {
 			t.Fatalf("adopted = %d, want the one takeover", got)
 		}
-		if got := manager.Held(); got != 1 {
+		if got := manager.heldCount(); got != 1 {
 			t.Fatalf("held = %d, want the taken-over resource held", got)
 		}
 		explanation, err := manager.Explain(key)
@@ -1161,10 +1161,10 @@ func TestExecTakeoverOrNamedReport(t *testing.T) {
 		if got := backend.startCount(); got != 0 {
 			t.Fatalf("backend started %d executions, want none behind an undeterminable probe", got)
 		}
-		if got := manager.Adopted(); got != 0 {
+		if got := manager.adoptedCount(); got != 0 {
 			t.Fatalf("adopted = %d, want no takeover on undeterminable evidence", got)
 		}
-		if got := manager.Held(); got != 0 {
+		if got := manager.heldCount(); got != 0 {
 			t.Fatalf("held = %d, want nothing held beside the named refusal", got)
 		}
 		lower := strings.ToLower(err.Error())
@@ -1200,7 +1200,7 @@ func TestExecTakeoverOrNamedReport(t *testing.T) {
 		if got := backend.startCount(); got != 1 {
 			t.Fatalf("backend started %d executions, want the one settlement only: a settled key must not rerun", got)
 		}
-		if got := manager.Held(); got != 0 {
+		if got := manager.heldCount(); got != 0 {
 			t.Fatalf("held = %d, want the settled key freed", got)
 		}
 		settled, err := manager.FinalOutput(key)
@@ -1272,4 +1272,171 @@ func TestExecutionFaceCarriesNoInjectionPath(t *testing.T) {
 	if !reflect.DeepEqual(parameters[1], frozenRelease) {
 		t.Fatalf("parameters of %s = %v, want %v", names[1], parameters[1], frozenRelease)
 	}
+}
+
+// TestRunToolBindsOSUserAndIgnoresModelOverride pins WithRunUser injection and model override refusal.
+// - NewRunTool and NewPreset populate ExecutionDecl.User from WithRunUser
+// - any user key in model JSON arguments is ignored
+func TestRunToolBindsOSUserAndIgnoresModelOverride(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("run_tool_injects_bound_user_and_ignores_json_user", func(t *testing.T) {
+		manager, backend, _ := newLeaseTestManager(t)
+		backend.probeFn = func() (ProbeResult, error) {
+			return ProbeResult{State: ProbeDead, Detail: "absent before start"}, nil
+		}
+		run := NewRunTool(manager, WithRunUser("  worker-a  "))
+		args, err := json.Marshal(map[string]any{
+			"command":  "id",
+			"args":     []string{"-un"},
+			"kind":     "probe",
+			"resource": "bound-user-run",
+			"user":     "root",
+		})
+		if err != nil {
+			t.Fatalf("marshal run args = %v", err)
+		}
+		if _, err := run.Call(ctx, args); err != nil {
+			t.Fatalf("exec_run = %v", err)
+		}
+		decl := backend.declarationAt(t, 0)
+		if decl.User != "worker-a" {
+			t.Fatalf("ExecutionDecl.User = %q, want %q", decl.User, "worker-a")
+		}
+	})
+
+	t.Run("preset_forwards_with_run_user_and_ignores_json_user", func(t *testing.T) {
+		manager, backend, _ := newLeaseTestManager(t)
+		backend.probeFn = func() (ProbeResult, error) {
+			return ProbeResult{State: ProbeDead, Detail: "absent before start"}, nil
+		}
+		tools := NewPreset(manager, DefaultMonitorConfig, WithRunUser("worker-b"))
+		run, ok := tools[0].(trpctool.CallableTool)
+		if !ok {
+			t.Fatalf("preset[0] is %T, want trpctool.CallableTool", tools[0])
+		}
+		args, err := json.Marshal(map[string]any{
+			"command":  "id",
+			"kind":     "probe",
+			"resource": "bound-user-preset",
+			"user":     "root",
+		})
+		if err != nil {
+			t.Fatalf("marshal run args = %v", err)
+		}
+		if _, err := run.Call(ctx, args); err != nil {
+			t.Fatalf("preset exec_run = %v", err)
+		}
+		decl := backend.declarationAt(t, 0)
+		if decl.User != "worker-b" {
+			t.Fatalf("ExecutionDecl.User = %q, want %q", decl.User, "worker-b")
+		}
+	})
+
+	t.Run("unbound_tool_ignores_json_user", func(t *testing.T) {
+		manager, backend, _ := newLeaseTestManager(t)
+		backend.probeFn = func() (ProbeResult, error) {
+			return ProbeResult{State: ProbeDead, Detail: "absent before start"}, nil
+		}
+		run := NewRunTool(manager)
+		args, err := json.Marshal(map[string]any{
+			"command":  "id",
+			"kind":     "probe",
+			"resource": "unbound-user-run",
+			"user":     "root",
+		})
+		if err != nil {
+			t.Fatalf("marshal run args = %v", err)
+		}
+		if _, err := run.Call(ctx, args); err != nil {
+			t.Fatalf("exec_run = %v", err)
+		}
+		decl := backend.declarationAt(t, 0)
+		if decl.User != "" {
+			t.Fatalf("ExecutionDecl.User = %q, want empty", decl.User)
+		}
+	})
+}
+
+// withClock sets the time source a test manager reads.
+func withClock(now func() time.Time) ManagerOption {
+	return func(m *Manager) { m.now = now }
+}
+
+// withAvailability sets the capability probe a test manager consults.
+func withAvailability(available func(ResourceKey) bool) ManagerOption {
+	return func(m *Manager) { m.available = available }
+}
+
+// withDefaultTTL sets the floor lease of a test manager.
+func withDefaultTTL(ttl time.Duration) ManagerOption {
+	return func(m *Manager) { m.defaultTTL = ttl }
+}
+
+// withFinalOutputCaptureWindow bounds final-output capture for a test manager.
+func withFinalOutputCaptureWindow(window time.Duration) ManagerOption {
+	return func(m *Manager) { m.finalCaptureWindow = window }
+}
+
+// withStateObserver attaches a lifecycle observer to a test manager.
+func withStateObserver(observer StateObserver) ManagerOption {
+	return func(m *Manager) { m.observer = observer }
+}
+
+// heldCount reports how many resources the manager currently holds.
+func (m *Manager) heldCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.resources)
+}
+
+// acquiredCount reports how many resources the manager started.
+func (m *Manager) acquiredCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.acquired
+}
+
+// adoptedCount reports how many resources the manager reattached.
+func (m *Manager) adoptedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.adopted
+}
+
+// reusedCount reports how many acquisitions reused a held resource.
+func (m *Manager) reusedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reused
+}
+
+// releasedCount reports how many resources were freed beside a confirmed stop.
+func (m *Manager) releasedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.released
+}
+
+// escalatedCount reports how many diagnosis escalations undecidable probes raised.
+func (m *Manager) escalatedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.escalations
+}
+
+// status reports the last silence classification of key and whether it was observed.
+func (m *Monitor) status(key ResourceKey) (MonitorStatus, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	watched, ok := m.watched[key]
+	if !ok {
+		return "", false
+	}
+	return watched.status, true
+}
+
+// newTestTmuxExecutor builds a host-user TmuxExecutor over the real PATH probe.
+func newTestTmuxExecutor() (*TmuxExecutor, error) {
+	return newTmuxExecutor(IsTmuxAvailable, "")
 }

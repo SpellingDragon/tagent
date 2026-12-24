@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -606,14 +607,14 @@ func TestSubagentPackageTreatsPromptAsLiteralAndPropagatesSettlementFailure(t *t
 		state := newW4DelegationState()
 		state.setSettleErr(settleErr)
 		var hookMu sync.Mutex
-		var observed []SettlementFailure
+		var observed []settlementFailure
 		tool, err := NewTool(ToolOptions{
 			Parent:     parent,
 			Builder:    builder,
 			Delegation: &w4ResultDelegation{state: state},
 			OnSettlementError: func(taskID event.TaskID, err error) {
 				hookMu.Lock()
-				observed = append(observed, SettlementFailure{TaskID: taskID, Err: err})
+				observed = append(observed, settlementFailure{taskID: taskID, err: err})
 				hookMu.Unlock()
 			},
 		})
@@ -628,15 +629,15 @@ func TestSubagentPackageTreatsPromptAsLiteralAndPropagatesSettlementFailure(t *t
 		if !ok || !receipt.Accepted {
 			t.Fatalf("settlement-failure call answered %#v, want an admission receipt", out)
 		}
-		c8Wait(t, func() bool { return len(tool.SettlementErrors()) >= 1 }, "recorded settlement failure")
-		recorded := tool.SettlementErrors()
-		if len(recorded) != 1 || recorded[0].TaskID != receipt.TaskID || !errors.Is(recorded[0].Err, settleErr) {
-			t.Errorf("recorded settlement failures = %+v, want task %s beside %v", recorded, receipt.TaskID, settleErr)
-		}
+		c8Wait(t, func() bool {
+			hookMu.Lock()
+			defer hookMu.Unlock()
+			return len(observed) >= 1
+		}, "observed settlement failure")
 		hookMu.Lock()
-		gotObserved := append([]SettlementFailure(nil), observed...)
+		gotObserved := append([]settlementFailure(nil), observed...)
 		hookMu.Unlock()
-		if len(gotObserved) != 1 || gotObserved[0].TaskID != receipt.TaskID || !errors.Is(gotObserved[0].Err, settleErr) {
+		if len(gotObserved) != 1 || gotObserved[0].taskID != receipt.TaskID || !errors.Is(gotObserved[0].err, settleErr) {
 			t.Errorf("observed settlement failures = %+v, want task %s beside %v", gotObserved, receipt.TaskID, settleErr)
 		}
 		if got := state.terminalAt(0); got != task.StatusSettled {
@@ -654,14 +655,14 @@ func TestSubagentPackageTreatsPromptAsLiteralAndPropagatesSettlementFailure(t *t
 		state := newW4DelegationState()
 		state.setSettleErr(settleErr)
 		var hookMu sync.Mutex
-		var observed []SettlementFailure
+		var observed []settlementFailure
 		tool, err := NewTool(ToolOptions{
 			Parent:     parent,
 			Builder:    builder,
 			Delegation: &w4PlainDelegation{state: state},
 			OnSettlementError: func(taskID event.TaskID, err error) {
 				hookMu.Lock()
-				observed = append(observed, SettlementFailure{TaskID: taskID, Err: err})
+				observed = append(observed, settlementFailure{taskID: taskID, err: err})
 				hookMu.Unlock()
 			},
 		})
@@ -676,15 +677,15 @@ func TestSubagentPackageTreatsPromptAsLiteralAndPropagatesSettlementFailure(t *t
 		if !ok || !receipt.Accepted {
 			t.Fatalf("plain settlement-failure call answered %#v, want an admission receipt", out)
 		}
-		c8Wait(t, func() bool { return len(tool.SettlementErrors()) >= 1 }, "recorded plain settlement failure")
-		recorded := tool.SettlementErrors()
-		if len(recorded) != 1 || recorded[0].TaskID != receipt.TaskID || !errors.Is(recorded[0].Err, settleErr) {
-			t.Errorf("recorded plain settlement failures = %+v, want task %s beside %v", recorded, receipt.TaskID, settleErr)
-		}
+		c8Wait(t, func() bool {
+			hookMu.Lock()
+			defer hookMu.Unlock()
+			return len(observed) >= 1
+		}, "observed plain settlement failure")
 		hookMu.Lock()
-		gotObserved := append([]SettlementFailure(nil), observed...)
+		gotObserved := append([]settlementFailure(nil), observed...)
 		hookMu.Unlock()
-		if len(gotObserved) != 1 || gotObserved[0].TaskID != receipt.TaskID || !errors.Is(gotObserved[0].Err, settleErr) {
+		if len(gotObserved) != 1 || gotObserved[0].taskID != receipt.TaskID || !errors.Is(gotObserved[0].err, settleErr) {
 			t.Errorf("observed plain settlement failures = %+v, want task %s beside %v", gotObserved, receipt.TaskID, settleErr)
 		}
 		if got := state.terminalAt(0); got != task.StatusSettled {
@@ -696,4 +697,198 @@ func TestSubagentPackageTreatsPromptAsLiteralAndPropagatesSettlementFailure(t *t
 			t.Errorf("plain Close error = %v, want it to carry %v", closeErr, settleErr)
 		}
 	}()
+}
+
+// settleFenceDelegation models a delegation ledger whose settlement write blocks
+// on its context so tests can verify immediate cancellation on Close timeout.
+type settleFenceDelegation struct {
+	mu              sync.Mutex
+	next            int
+	submitBlock     bool
+	settleBlock     bool
+	settleDelay     time.Duration
+	closeReturned   *atomic.Bool
+	enteredSettle   chan struct{}
+	enteredOnce     sync.Once
+	cancelledSettle chan struct{}
+	cancelledOnce   sync.Once
+	driftedWrites   atomic.Int64
+	cancelledWrites atomic.Int64
+	committedWrites atomic.Int64
+}
+
+// Delegate admits one fresh task for the call.
+func (d *settleFenceDelegation) Delegate(_ context.Context, req agent.Delegation) (task.AdmissionReceipt, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.next++
+	return task.AdmissionReceipt{
+		CallID:   req.CallID,
+		TaskID:   event.TaskID(fmt.Sprintf("fence-task-%d", d.next)),
+		Accepted: true,
+		Kind:     task.AdmissionFresh,
+	}, nil
+}
+
+// Complete forwards one settlement write through CompleteWithResult.
+func (d *settleFenceDelegation) Complete(ctx context.Context, taskID event.TaskID, status task.Status, fact event.EventID) (task.Notice, error) {
+	return d.CompleteWithResult(ctx, taskID, status, fact, "")
+}
+
+// CompleteWithResult blocks until settlement cancellation or commit, recording any
+// write whose context remained live after Close returned.
+func (d *settleFenceDelegation) CompleteWithResult(ctx context.Context, _ event.TaskID, _ task.Status, _ event.EventID, _ string) (task.Notice, error) {
+	d.enteredOnce.Do(func() {
+		if d.enteredSettle != nil {
+			close(d.enteredSettle)
+		}
+	})
+	if d.settleBlock {
+		select {
+		case <-ctx.Done():
+			d.cancelledWrites.Add(1)
+			d.cancelledOnce.Do(func() {
+				if d.cancelledSettle != nil {
+					close(d.cancelledSettle)
+				}
+			})
+			return task.Notice{}, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+			d.driftedWrites.Add(1)
+			return task.Notice{}, nil
+		}
+	}
+	if d.settleDelay > 0 {
+		timer := time.NewTimer(d.settleDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			d.cancelledWrites.Add(1)
+			return task.Notice{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() != nil {
+		d.cancelledWrites.Add(1)
+		return task.Notice{}, ctx.Err()
+	}
+	if d.closeReturned != nil && d.closeReturned.Load() {
+		d.driftedWrites.Add(1)
+	}
+	d.committedWrites.Add(1)
+	return task.Notice{}, nil
+}
+
+// Submit answers immediately or waits for cancellation before returning into settlement.
+func (d *settleFenceDelegation) Submit(ctx context.Context, _ agent.DelegatedInput) (agent.DelegatedAnswer, error) {
+	if d.submitBlock {
+		<-ctx.Done()
+		return agent.DelegatedAnswer{Status: task.StatusCancelled}, nil
+	}
+	return agent.DelegatedAnswer{Status: task.StatusSettled, Body: "done"}, nil
+}
+
+// TestCloseTimeoutCancelsInFlightSettlement verifies that a timed-out Close synchronously cancels in-flight settlements without post-close drift writes.
+func TestCloseTimeoutCancelsInFlightSettlement(t *testing.T) {
+	parent := &Assembly{Definition: Definition{Name: "caller", Model: "model-caller", Tools: []string{"worker"}}}
+	builder := w4Builder()
+	callArgs := []byte(`{"name":"worker","model":"model-worker","prompt":"work","input":"start"}`)
+
+	t.Run("in-flight settlement cancels immediately on Close timeout", func(t *testing.T) {
+		var observedErrors atomic.Int64
+		stub := &settleFenceDelegation{
+			settleBlock:     true,
+			enteredSettle:   make(chan struct{}),
+			cancelledSettle: make(chan struct{}),
+		}
+		tool, err := NewTool(ToolOptions{
+			Parent:     parent,
+			Builder:    builder,
+			Delegation: stub,
+			OnSettlementError: func(event.TaskID, error) {
+				observedErrors.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("construct tool: %v", err)
+		}
+		out, err := tool.Call(c8FrameContext("call-fence-inflight"), callArgs)
+		if err != nil {
+			t.Fatalf("call tool: %v", err)
+		}
+		if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+			t.Fatalf("call answered %#v, want accepted receipt", out)
+		}
+		select {
+		case <-stub.enteredSettle:
+		case <-time.After(2 * time.Second):
+			t.Fatal("serve goroutine never reached CompleteWithResult")
+		}
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer shortCancel()
+		if closeErr := tool.Close(shortCtx); closeErr == nil {
+			t.Fatal("Close under expired budget = nil, want timeout error")
+		}
+		select {
+		case <-stub.cancelledSettle:
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("in-flight settlement context was not cancelled after Close timeout")
+		}
+		if got := stub.driftedWrites.Load(); got != 0 {
+			t.Fatalf("drifted settlement writes = %d, want 0", got)
+		}
+		if got := stub.cancelledWrites.Load(); got != 1 {
+			t.Fatalf("cancelled settlement writes = %d, want 1", got)
+		}
+		finalCtx, finalCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer finalCancel()
+		if err := tool.Close(finalCtx); err != nil {
+			t.Fatalf("final Close after cancelled settlement = %v, want nil", err)
+		}
+		if got := observedErrors.Load(); got != 0 {
+			t.Fatalf("OnSettlementError count = %d, want 0 for close-timeout cancellation", got)
+		}
+	})
+
+	t.Run("concurrent rounds racing Close timeout never drift-write after Close returns", func(t *testing.T) {
+		const rounds = 16
+		var closeReturned atomic.Bool
+		stub := &settleFenceDelegation{
+			submitBlock:   true,
+			settleDelay:   40 * time.Millisecond,
+			closeReturned: &closeReturned,
+		}
+		tool, err := NewTool(ToolOptions{
+			Parent:     parent,
+			Builder:    builder,
+			Delegation: stub,
+		})
+		if err != nil {
+			t.Fatalf("construct racing tool: %v", err)
+		}
+		for i := range rounds {
+			out, callErr := tool.Call(c8FrameContext(fmt.Sprintf("call-fence-race-%d", i)), callArgs)
+			if callErr != nil {
+				t.Fatalf("call %d: %v", i, callErr)
+			}
+			if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+				t.Fatalf("call %d answered %#v, want accepted receipt", i, out)
+			}
+		}
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer shortCancel()
+		closeErr := tool.Close(shortCtx)
+		closeReturned.Store(true)
+		if closeErr == nil {
+			t.Fatal("racing Close under expired budget = nil, want timeout error")
+		}
+		finalCtx, finalCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer finalCancel()
+		if err := tool.Close(finalCtx); err != nil {
+			t.Fatalf("final Close after racing rounds drained = %v, want nil", err)
+		}
+		if got := stub.driftedWrites.Load(); got != 0 {
+			t.Fatalf("drifted settlement writes after Close returned = %d, want 0", got)
+		}
+	})
 }

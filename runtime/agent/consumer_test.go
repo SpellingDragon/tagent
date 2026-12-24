@@ -11,6 +11,7 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
+	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
@@ -120,9 +121,9 @@ func TestConsumersResidentEveryAddress(t *testing.T) {
 		if consumer == nil {
 			t.Fatalf("the resident instance of %s/%s = nil, want one instance for every declared agent address", addr.AgentID, addr.SessionID)
 		}
-		rig.consumers.Stop()
+		stopLoopAndJoin(rig.loop)
 		select {
-		case <-consumer.Done():
+		case <-consumer.done:
 		case <-time.After(5 * time.Second):
 			t.Fatalf("the instance of %s did not end beside the run that stopped", addr.SessionID)
 		}
@@ -157,7 +158,7 @@ func TestConsumersStopJoinsTheWriter(t *testing.T) {
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
-			rig.consumers.Stop()
+			stopLoopAndJoin(rig.loop)
 		}()
 		select {
 		case <-stopped:
@@ -172,7 +173,7 @@ func TestConsumersStopJoinsTheWriter(t *testing.T) {
 			t.Fatal("the stop of the set never returned beside the loop it cancelled")
 		}
 		select {
-		case <-consumer.Done():
+		case <-consumer.done:
 		default:
 			t.Fatal("the set answered its stop beside a loop that still runs, want every loop returned before the stop does")
 		}
@@ -337,17 +338,17 @@ func newResidentInstanceRigWithModel(t *testing.T, behaviour model.Model) *resid
 		residentInstanceOther: {Model: behaviour, PromptSource: state.PromptSource{Version: "v1"}},
 	})
 	history := newInvariantLoopHistory()
-	loop := NewLoop(bindings, state.NewOccupancy(), "instance-resident", nil)
-	loop.SetHistory(history)
+	loop := NewLoop(bindings, state.NewOccupancy(), "instance-resident")
+	loop.SetChain(history)
 	rig := &residentInstanceRig{
 		entry:   residentInstanceEntry,
 		loop:    loop,
 		history: history,
 		answers: make(chan SegmentAnswer, 8),
 	}
-	loop.SetFactCommit(rig.commit)
+	loop.SetFactCommitter(factCommitterOf(rig.commit))
 	rig.consumers = NewConsumers(loop, context.Background(), rig.deliver)
-	t.Cleanup(rig.consumers.Stop)
+	t.Cleanup(func() { stopConsumersAndJoin(rig.consumers) })
 	return rig
 }
 
@@ -441,7 +442,7 @@ func (r *residentInstanceRig) landResult(addr event.Address, key event.EventID, 
 func (r *residentInstanceRig) restart(t *testing.T) *Consumers {
 	t.Helper()
 	set := NewConsumers(r.loop, context.Background(), r.deliver)
-	t.Cleanup(set.Stop)
+	t.Cleanup(func() { stopConsumersAndJoin(set) })
 	return set
 }
 
@@ -583,158 +584,6 @@ const (
 	receiptNextRoundAnswer = "the answer the next round of the task is closed on"
 )
 
-// TestConsumerWritesConsumptionBesideDelivery pins when one settled result is read as consumed.
-// - negative: a segment that paired the settled result of a task and has not delivered yet leaves the task awaited, so nothing may write the receipt of its entry
-// - negative: the delivery face reads the task awaited at the moment it is handed the answer, so the receipt never precedes the delivery that closes it
-// - positive: the consumption is written beside that delivery, and the entry the notice drove is closed on a turn that really delivered
-// - the paired result is the observation of its call in the next decision, so the pairing the check holds is the one the segment really took
-func TestConsumerWritesConsumptionBesideDelivery(t *testing.T) {
-	t.Run("notice_receipt_waits_for_segment_delivery", func(t *testing.T) {
-		behaviour := newReceiptScript(
-			receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}},
-			receiptStep{park: true, answer: receiptAnswer},
-		)
-		admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1)}
-		rig := newReceiptRig(t, behaviour, []trpctool.Tool{admit})
-		addr := receiptAddress()
-		rig.landInput(addr, receiptInput)
-		consumer := rig.consumers.Ensure(addr)
-		if consumer == nil {
-			t.Fatalf("the instance of %s/%s = nil, want one instance to drive the material", addr.AgentID, addr.SessionID)
-		}
-		rig.read(consumer)
-		consumer.Wake()
-		admit.awaitAdmission(t)
-
-		rig.awaitState(t, consumer, TaskAwaited)
-
-		rig.loop.Backflow(event.InvocationID(string(addr.SessionID)+"#c1"), task.Notice{
-			TaskID: receiptTask,
-			Kind:   task.NoticeSettled,
-			Event:  event.EventID("fact-receipt"),
-		})
-		consumer.Wake()
-		behaviour.awaitRound(t, 2, "the decision the paired result drove")
-
-		paired := behaviour.requestRound(1)
-		if !receiptObservation(paired, receiptCallID) {
-			t.Fatalf("the decision after the settled result carries no observation of %q: %+v", receiptCallID, paired)
-		}
-		if read := consumer.TaskState(receiptTask); read != TaskAwaited {
-			t.Fatalf("the settled result of %s reads %q beside the segment that paired it and has not delivered, want %q",
-				receiptTask, read, TaskAwaited)
-		}
-		rig.expectNoAnswer(t, "the entry was closed beside a segment that had not delivered")
-
-		behaviour.release()
-		answer := rig.awaitAnswer(t, addr)
-		if answer.Err != nil || answer.Turn.Terminal != model.KindCompleted {
-			t.Fatalf("the segment of %s closed = (%+v, %v), want one completed turn", addr.SessionID, answer, answer.Err)
-		}
-		if at := rig.stateAtDelivery(); at != TaskAwaited {
-			t.Fatalf("the task read %q beside the delivery face, want %q: a receipt written before the answer left closes an entry nobody read",
-				at, TaskAwaited)
-		}
-		rig.awaitReleased(t, consumer, receiptTask)
-	})
-}
-
-// TestAwaitedBookReleasesClosedRound pins that the book of a consumed result releases its round when the terminal notice is received.
-// - positive: the delivery fact of the closed round is the notice the pull receives, and receiving it releases the round's entry
-// - negative: a kept consumed entry reads the next round of the same task as one already answered
-// - negative: the delivery fact of the closed round drives no second segment, however often a wake names it
-func TestAwaitedBookReleasesClosedRound(t *testing.T) {
-	behaviour := newReceiptScript(
-		receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}},
-		receiptStep{answer: receiptAnswer},
-	)
-	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1)}
-	rig := newReceiptRig(t, behaviour, []trpctool.Tool{admit})
-	addr := receiptAddress()
-	rig.landInput(addr, receiptInput)
-	consumer := rig.consumers.Ensure(addr)
-	if consumer == nil {
-		t.Fatalf("the instance of %s/%s = nil, want one instance to drive the material", addr.AgentID, addr.SessionID)
-	}
-	rig.read(consumer)
-	consumer.Wake()
-	admit.awaitAdmission(t)
-	rig.loop.Backflow(event.InvocationID(string(addr.SessionID)+"#c1"), task.Notice{
-		TaskID: receiptTask,
-		Round:  1,
-		Kind:   task.NoticeSettled,
-		Event:  event.EventID("fact-receipt-round-1"),
-	})
-	closed := rig.awaitAnswer(t, addr)
-	if closed.Err != nil || closed.Turn.Terminal != model.KindCompleted {
-		t.Fatalf("the segment of %s closed = (%+v, %v), want one completed turn", addr.SessionID, closed, closed.Err)
-	}
-	delivery := rig.lastDeliveryOf(t, addr, receiptTask)
-	rig.awaitReleased(t, consumer, receiptTask)
-
-	consumer.Drive(delivery.Key)
-	consumer.Wake()
-	rig.expectNoAnswer(t, "the delivery fact of the closed round drove a second segment")
-	if got := receiptOutputFacts(rig.history, addr); got != 1 {
-		t.Fatalf("agent_output facts of %s = %d, want the one turn the closed round answered", addr.SessionID, got)
-	}
-}
-
-// TestAwaitedBookDoesNotSuppressNextRoundNotice pins that a released round's book does not drop the next round's terminal notice.
-// - positive: the next round lands its own delivery fact, and the pull drives a segment on it because the round before it was released
-// - negative: a book that keeps the consumed state reads the next round's fact as material already read, so the result never reaches the model
-func TestAwaitedBookDoesNotSuppressNextRoundNotice(t *testing.T) {
-	behaviour := newReceiptScript(
-		receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}},
-		receiptStep{answer: receiptAnswer},
-		receiptStep{answer: receiptNextRoundAnswer},
-	)
-	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1)}
-	rig := newReceiptRig(t, behaviour, []trpctool.Tool{admit})
-	addr := receiptAddress()
-	rig.landInput(addr, receiptInput)
-	consumer := rig.consumers.Ensure(addr)
-	if consumer == nil {
-		t.Fatalf("the instance of %s/%s = nil, want one instance to drive the material", addr.AgentID, addr.SessionID)
-	}
-	rig.read(consumer)
-	consumer.Wake()
-	admit.awaitAdmission(t)
-	invocation := event.InvocationID(string(addr.SessionID) + "#c1")
-	rig.loop.Backflow(invocation, task.Notice{
-		TaskID: receiptTask,
-		Round:  1,
-		Kind:   task.NoticeSettled,
-		Event:  event.EventID("fact-receipt-round-1"),
-	})
-	closed := rig.awaitAnswer(t, addr)
-	if closed.Err != nil || closed.Turn.Terminal != model.KindCompleted {
-		t.Fatalf("the segment of %s closed = (%+v, %v), want one completed turn", addr.SessionID, closed, closed.Err)
-	}
-
-	rig.loop.Backflow(invocation, task.Notice{
-		TaskID: receiptTask,
-		Round:  2,
-		Kind:   task.NoticeSettled,
-		Event:  event.EventID("fact-receipt-round-2"),
-	})
-	nextDelivery := rig.lastDeliveryOf(t, addr, receiptTask)
-	next := rig.awaitAnswer(t, addr)
-	if next.Err != nil || next.Turn.Terminal != model.KindCompleted {
-		t.Fatalf("the next round of %s closed = (%+v, %v), want one completed turn", addr.SessionID, next, next.Err)
-	}
-	if !consumedContains(next.Consumed, nextDelivery.Key) {
-		t.Fatalf("the next round's turn consumed %v, want the delivery fact of the round it answers (%q)",
-			next.Consumed, nextDelivery.Key)
-	}
-	if next.Body != receiptNextRoundAnswer {
-		t.Fatalf("the next round's turn answered %q, want the body its own decision produced (%q)", next.Body, receiptNextRoundAnswer)
-	}
-	if got := receiptOutputFacts(rig.history, addr); got != 2 {
-		t.Fatalf("agent_output facts of %s = %d, want one turn per round the task answered", addr.SessionID, got)
-	}
-}
-
 // consumedContains reports whether one turn names the fact among the inputs it consumed.
 func consumedContains(consumed []event.EventID, key event.EventID) bool {
 	for _, held := range consumed {
@@ -855,10 +704,11 @@ func (m *receiptScript) release() { m.once.Do(func() { close(m.gate) }) }
 // receiptAdmit admits one native call as the task it names, the way an
 // asynchronous tool answers its admission receipt.
 type receiptAdmit struct {
-	mu       sync.Mutex
-	taskID   event.TaskID
-	calls    int
-	admitted chan struct{}
+	mu         sync.Mutex
+	taskID     event.TaskID
+	calls      int
+	admitted   chan struct{}
+	holdCancel bool
 }
 
 // Declaration returns the declaration of the admitting tool.
@@ -878,6 +728,9 @@ func (a *receiptAdmit) Call(ctx context.Context, _ []byte) (any, error) {
 	select {
 	case a.admitted <- struct{}{}:
 	default:
+	}
+	if a.holdCancel {
+		<-ctx.Done()
 	}
 	return task.AdmissionReceipt{CallID: frame.Identity.CallID, TaskID: a.taskID, Accepted: true, Kind: task.AdmissionFresh}, nil
 }
@@ -910,8 +763,6 @@ type receiptRig struct {
 	answers   chan SegmentAnswer
 	mu        sync.Mutex
 	seq       int
-	consumer  *Consumer
-	atDeliver TaskState
 }
 
 // newReceiptRig assembles the consumption set of one run over the model and the
@@ -922,20 +773,13 @@ func newReceiptRig(t *testing.T, behaviour model.Model, tools []trpctool.Tool) *
 		receiptEntryAgent: {Model: behaviour, Tools: tools, PromptSource: state.PromptSource{Version: "v1"}},
 	})
 	history := newInvariantLoopHistory()
-	loop := NewLoop(bindings, state.NewOccupancy(), "instance-receipt", nil)
-	loop.SetHistory(history)
+	loop := NewLoop(bindings, state.NewOccupancy(), "instance-receipt")
+	loop.SetChain(history)
 	rig := &receiptRig{loop: loop, history: history, answers: make(chan SegmentAnswer, 8)}
-	loop.SetFactCommit(rig.commit)
+	loop.SetFactCommitter(factCommitterOf(rig.commit))
 	rig.consumers = NewConsumers(loop, context.Background(), rig.deliver)
-	t.Cleanup(rig.consumers.Stop)
+	t.Cleanup(func() { stopConsumersAndJoin(rig.consumers) })
 	return rig
-}
-
-// read records the instance the delivery face reads the task state of.
-func (r *receiptRig) read(consumer *Consumer) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.consumer = consumer
 }
 
 // commit lands one fact the loop produced in the chain of its own session and
@@ -971,21 +815,9 @@ func (r *receiptRig) mint(addr event.Address) string {
 	return fmt.Sprintf("%s#receipt-fact-%d", addr.SessionID, r.seq)
 }
 
-// deliver reads the task state beside the delivery face and records the answer.
+// deliver records the closed segment answer.
 func (r *receiptRig) deliver(_ context.Context, _ event.Address, answer SegmentAnswer) {
-	r.mu.Lock()
-	if r.consumer != nil {
-		r.atDeliver = r.consumer.TaskState(receiptTask)
-	}
-	r.mu.Unlock()
 	r.answers <- answer
-}
-
-// stateAtDelivery reports the task state the delivery face read.
-func (r *receiptRig) stateAtDelivery() TaskState {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.atDeliver
 }
 
 // expectNoAnswer reports that no segment closed inside the quiet window.
@@ -998,66 +830,6 @@ func (r *receiptRig) expectNoAnswer(t *testing.T, gap string) {
 	}
 }
 
-// awaitAnswer waits for the closed segment of the named address.
-func (r *receiptRig) awaitAnswer(t *testing.T, addr event.Address) SegmentAnswer {
-	t.Helper()
-	select {
-	case answer := <-r.answers:
-		return answer
-	case <-time.After(20 * time.Second):
-		t.Fatalf("the instance of %s/%s closed no segment", addr.AgentID, addr.SessionID)
-		return SegmentAnswer{}
-	}
-}
-
-// lastDeliveryOf reports the newest terminal delivery fact one address holds for
-// the named task: the fact a settled round lands its notice as.
-func (r *receiptRig) lastDeliveryOf(t *testing.T, addr event.Address, taskID event.TaskID) event.Event {
-	t.Helper()
-	facts := r.history.SessionFacts(addr)
-	for at := len(facts) - 1; at >= 0; at-- {
-		if facts[at].Type == event.TypeTaskSettled && facts[at].TaskID == taskID {
-			return facts[at]
-		}
-	}
-	t.Fatalf("the chain of %s holds no terminal delivery of %s", addr.SessionID, taskID)
-	return event.Event{}
-}
-
-// awaitReleased waits until the book of the named task releases the round it
-// closed: the terminal notice the round landed is the account the release is
-// written beside.
-func (r *receiptRig) awaitReleased(t *testing.T, consumer *Consumer, taskID event.TaskID) {
-	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		if got := consumer.TaskState(taskID); got == "" {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the book of %s still reads %q, want the closed round released once its terminal notice was received",
-				taskID, consumer.TaskState(taskID))
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-// awaitState waits until the named task reads the state the check expects.
-func (r *receiptRig) awaitState(t *testing.T, consumer *Consumer, want TaskState) {
-	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		if got := consumer.TaskState(receiptTask); got == want {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the settled result of %s reads %q, want %q beside the delivered answer",
-				receiptTask, consumer.TaskState(receiptTask), want)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 // receiptAddress reports the address the receipt run drives.
 func receiptAddress() event.Address {
 	return event.Address{AgentID: receiptEntryAgent, SessionID: receiptSession}
@@ -1066,11 +838,12 @@ func receiptAddress() event.Address {
 // TestWaitAnswerEscapesTheLoopThatEnded pins the closure a stop promises to the entries waiting on the segment its loop flew:
 // - negative: a loop that ended bears no wait that blocks on it — a wait for an input no segment will ever consume answers instead of standing there
 // - positive: the segment the loop left flying is closed by that loop, so the input it consumed answers the named cancellation
-// - the calls the abandoned segment admitted read orphaned, because no delivery closes a turn that never committed
 // - the abandoned segment writes nothing: no output fact lands and the delivery face is handed nothing, so a restart still owes the input it read
 func TestWaitAnswerEscapesTheLoopThatEnded(t *testing.T) {
-	behaviour := newReceiptScript(receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}})
-	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1)}
+	behaviour := newReceiptScript(
+		receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}},
+	)
+	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1), holdCancel: true}
 	rig := newReceiptRig(t, behaviour, []trpctool.Tool{admit})
 	addr := receiptAddress()
 	key := rig.landInput(addr, receiptInput)
@@ -1078,26 +851,20 @@ func TestWaitAnswerEscapesTheLoopThatEnded(t *testing.T) {
 	if consumer == nil {
 		t.Fatalf("the instance of %s/%s = nil, want one instance to fly the material", addr.AgentID, addr.SessionID)
 	}
-	rig.read(consumer)
 	consumer.Wake()
 	admit.awaitAdmission(t)
-	rig.awaitState(t, consumer, TaskAwaited)
 	if consumer.Resting() {
 		t.Fatal("the address reads resting while the segment that admitted the call still flies")
 	}
 
-	rig.consumers.Stop()
+	stopLoopAndJoin(rig.loop)
 	select {
-	case <-consumer.Done():
+	case <-consumer.done:
 	default:
 		t.Fatal("the stop of the set returned beside a loop that still runs")
 	}
 	if !consumer.Resting() {
 		t.Fatal("the loop reads not resting after it closed the segment it flew")
-	}
-	if got := consumer.TaskState(receiptTask); got != TaskOrphaned {
-		t.Fatalf("the admitted task of the abandoned segment reads %q, want %q: no delivery closed a turn that never committed",
-			got, TaskOrphaned)
 	}
 
 	answer, err := consumer.WaitAnswer(context.Background(), []event.EventID{key})
@@ -1488,12 +1255,12 @@ func TestEvictionKeepsUnrecoverableAnswers(t *testing.T) {
 	t.Run("the ttl keeps the only copy of a refused turn", func(t *testing.T) {
 		rig := newResidentInstanceRig(t)
 		addr := rig.otherAddress()
-		rig.loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+		rig.loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
 			if evt.Type == event.TypeAgentOutput {
 				return "", errors.New("the ledger refused the turn-end fact")
 			}
 			return rig.commit(evt)
-		})
+		}))
 		key := rig.landInput(addr, residentInstanceInput)
 		consumer := rig.consumers.Ensure(addr)
 		if consumer == nil {
@@ -1537,13 +1304,13 @@ func TestEvictionKeepsUnrecoverableAnswers(t *testing.T) {
 		rig := newResidentInstanceRig(t)
 		addr := rig.otherAddress()
 		refused := false
-		rig.loop.SetFactCommit(func(evt event.Event) (event.EventID, error) {
+		rig.loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
 			if evt.Type == event.TypeAgentOutput && !refused {
 				refused = true
 				return "", errors.New("the ledger refused the first turn-end fact")
 			}
 			return rig.commit(evt)
-		})
+		}))
 		key := rig.landInput(addr, residentInstanceInput)
 		consumer := rig.consumers.Ensure(addr)
 		if consumer == nil {
@@ -1670,8 +1437,10 @@ func evictAnswers(consumer *Consumer) {
 // - the address mounts nothing after the stop, and the wait on the input the segment consumed answers the named cancellation
 // - the resident set a loop mounted for itself is the set the close of a run stops before it reads that criterion
 func TestStopResidentsClosesWhatTheLoopMounted(t *testing.T) {
-	behaviour := newReceiptScript(receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}})
-	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1)}
+	behaviour := newReceiptScript(
+		receiptStep{calls: []model.ToolCall{receiptCall(receiptCallID, receiptAdmitName)}},
+	)
+	admit := &receiptAdmit{taskID: receiptTask, admitted: make(chan struct{}, 1), holdCancel: true}
 	rig := newReceiptRig(t, behaviour, []trpctool.Tool{admit})
 	addr := receiptAddress()
 	residents := rig.loop.residentOf()
@@ -1683,10 +1452,8 @@ func TestStopResidentsClosesWhatTheLoopMounted(t *testing.T) {
 	if consumer == nil {
 		t.Fatalf("the resident set mounted no instance for %s/%s", addr.AgentID, addr.SessionID)
 	}
-	rig.read(consumer)
 	consumer.Wake()
 	admit.awaitAdmission(t)
-	rig.awaitState(t, consumer, TaskAwaited)
 	if consumer.Resting() {
 		t.Fatal("the resident loop reads resting while the segment it flies still admits a call")
 	}
@@ -1694,7 +1461,7 @@ func TestStopResidentsClosesWhatTheLoopMounted(t *testing.T) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		rig.loop.StopResidents()
+		stopLoopAndJoin(rig.loop)
 	}()
 	select {
 	case <-stopped:
@@ -1702,7 +1469,7 @@ func TestStopResidentsClosesWhatTheLoopMounted(t *testing.T) {
 		t.Fatal("the stop of the residents never returned beside the loop it cancelled")
 	}
 	select {
-	case <-consumer.Done():
+	case <-consumer.done:
 	default:
 		t.Fatal("the stop of the residents answered beside a loop that still runs")
 	}
@@ -1746,7 +1513,7 @@ func TestTheConsumersTurnIsAWriterOfTheRun(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("no model decision of %s/%s started: the material that landed drove nothing", addr.AgentID, addr.SessionID)
 	}
-	stopped, names := rig.loop.Stopped()
+	stopped, names := rig.loop.stopped()
 	if stopped {
 		t.Fatal("the ledger reports every writer stopped while a consumer loop holds a decision in flight")
 	}
@@ -1764,7 +1531,7 @@ func TestTheConsumersTurnIsAWriterOfTheRun(t *testing.T) {
 	joined := make(chan struct{})
 	go func() {
 		defer close(joined)
-		rig.consumers.Stop()
+		stopLoopAndJoin(rig.loop)
 	}()
 	behaviour.release()
 	select {
@@ -1773,11 +1540,11 @@ func TestTheConsumersTurnIsAWriterOfTheRun(t *testing.T) {
 		t.Fatal("the stop of the set never returned beside the loop it cancelled")
 	}
 	select {
-	case <-consumer.Done():
+	case <-consumer.done:
 	default:
 		t.Fatal("the set answered its stop beside a loop that still runs")
 	}
-	if stopped, names := rig.loop.Stopped(); !stopped {
+	if stopped, names := rig.loop.stopped(); !stopped {
 		t.Fatalf("the ledger still names the writers %v after every loop returned, want every registration closed", names)
 	}
 }
@@ -1786,30 +1553,44 @@ func TestTheConsumersTurnIsAWriterOfTheRun(t *testing.T) {
 // - every driving fact past the last agent_output the chain committed is a round with no answer
 // - a consumption position kept in memory alone answers no round for a restarted process
 func TestPendingInputsReadsTheChainBack(t *testing.T) {
+	pullPending := func(facts []event.Event) []event.Event {
+		addr := event.Address{AgentID: "pending-agent", SessionID: "pending-session"}
+		history := newInvariantLoopHistory()
+		for _, evt := range facts {
+			evt.Owner = addr
+			evt.Source = addr
+			evt.Target = addr
+			history.land(evt)
+		}
+		loop := NewLoop(nil, state.NewOccupancy(), "instance-pending")
+		loop.SetChain(history)
+		return newConsumer(addr, loop, nil).pullDriving().driving
+	}
+
 	t.Run("a chain beside no answer drives every input round it holds", func(t *testing.T) {
 		facts := []event.Event{drivingInput("input-1"), drivingNotice("notice-1")}
-		if got := keysOf(PendingInputs(facts)); len(got) != 2 || got[0] != "input-1" || got[1] != "notice-1" {
+		if got := keysOf(pullPending(facts)); len(got) != 2 || got[0] != "input-1" || got[1] != "notice-1" {
 			t.Fatalf("pending inputs = %v, want both rounds the chain opened at its head", got)
 		}
 	})
 
 	t.Run("an input past the last answer is a round with no answer", func(t *testing.T) {
 		facts := []event.Event{drivingInput("input-1"), answerOf("answer-1"), drivingInput("input-2")}
-		if got := keysOf(PendingInputs(facts)); len(got) != 1 || got[0] != "input-2" {
+		if got := keysOf(pullPending(facts)); len(got) != 1 || got[0] != "input-2" {
 			t.Fatalf("pending inputs = %v, want only the round the answer did not close", got)
 		}
 	})
 
 	t.Run("an answer that closes the round leaves nothing pending", func(t *testing.T) {
 		facts := []event.Event{drivingInput("input-1"), answerOf("answer-1")}
-		if got := keysOf(PendingInputs(facts)); len(got) != 0 {
+		if got := keysOf(pullPending(facts)); len(got) != 0 {
 			t.Fatalf("pending inputs = %v, want none: the answer closed the round", got)
 		}
 	})
 
 	t.Run("a fact that starts no range is pending never", func(t *testing.T) {
 		facts := []event.Event{answerOf("answer-1"), reasoningOf("reasoning-1"), noticeOf("notice-material")}
-		if got := keysOf(PendingInputs(facts)); len(got) != 0 {
+		if got := keysOf(pullPending(facts)); len(got) != 0 {
 			t.Fatalf("pending inputs = %v, want none: these facts belong to the round that committed them", got)
 		}
 	})
@@ -1900,72 +1681,6 @@ func keysOf(events []event.Event) []string {
 		out = append(out, string(evt.Key))
 	}
 	return out
-}
-
-// TestOrphanSettlementDrivesNewSegment pins that a late settlement fact alone opens the next segment of its address.
-// - an address closes its first segment on the input it was handed
-// - a settlement fact lands after that segment closed, and nothing else lands
-// - the fact alone wakes the consumer and opens the next segment
-// - the delivery fact states the settle line alone, so the observation of that segment is read back from the result fact the notification names
-func TestOrphanSettlementDrivesNewSegment(t *testing.T) {
-	rig := newResidentInstanceRig(t)
-	addr := rig.otherAddress()
-	firstKey := rig.landInput(addr, "the input of the segment that closes first")
-	consumer := rig.consumers.Ensure(addr)
-	if consumer == nil {
-		t.Fatalf("the instance of %s/%s = nil, want the resident consumer of the address", addr.AgentID, addr.SessionID)
-	}
-	consumer.Wake()
-	first := rig.awaitAnswer(t, addr)
-	if first.Err != nil || first.Turn.Terminal != model.KindCompleted {
-		t.Fatalf("the first segment of %s = (%+v, %v), want one completed turn", addr.SessionID, first, first.Err)
-	}
-	if len(first.Consumed) != 1 || first.Consumed[0] != firstKey {
-		t.Fatalf("the first segment of %s consumed %v, want the input it was handed (%q)", addr.SessionID, first.Consumed, firstKey)
-	}
-	if served := len(rig.behaviour.requestMessages()); served != 1 {
-		t.Fatalf("model requests after the first segment = %d, want the one decision that closed it", served)
-	}
-
-	const lateFact = event.EventID("fact-late-settlement")
-	const lateTask = event.TaskID("task-late-settlement")
-	const observation = "the observation the late settlement carries"
-	rig.landResult(addr, lateFact, lateTask, model.Message{
-		Role:     model.RoleTool,
-		Content:  observation,
-		ToolID:   "call-late",
-		ToolName: "late",
-	})
-	rig.loop.Backflow(first.Turn.InvocationID, task.Notice{
-		TaskID: lateTask,
-		Kind:   task.NoticeSettled,
-		Event:  lateFact,
-	})
-
-	second := rig.awaitAnswer(t, addr)
-	if second.Err != nil || second.Turn.Terminal != model.KindCompleted {
-		t.Fatalf("the segment the late settlement drove = (%+v, %v), want one completed turn", second, second.Err)
-	}
-	if want := event.InvocationID(string(addr.SessionID) + "#c2"); second.Turn.InvocationID != want {
-		t.Fatalf("the late settlement opened the segment %q, want the next segment of the address (%q)", second.Turn.InvocationID, want)
-	}
-	requests := rig.behaviour.requestMessages()
-	if len(requests) != 2 {
-		t.Fatalf("model requests of %s = %d, want the closing answer beside the one the late settlement drove", addr.SessionID, len(requests))
-	}
-	result, _, held := resultFactOf(rig.history.SessionFacts(addr), lateTask)
-	if !held || result.Key != lateFact || result.Message.Content != observation || result.Message.ToolID != "call-late" {
-		t.Fatalf("the result fact of %q = (%+v, %v), want the observation read back from the fact the notification names (%q)",
-			lateTask, result, held, lateFact)
-	}
-	settled := rig.settledFactsOf(addr, lateTask)
-	if len(settled) != 1 || settled[0].Message.ToolID != "" {
-		t.Fatalf("the delivery facts of %q = %+v, want the one settle line beside no tool result: the observation stands at the result fact alone",
-			lateTask, settled)
-	}
-	if got := len(rig.outputs(addr)); got != 2 {
-		t.Fatalf("agent_output facts of %s = %d, want the closed segment beside the one the settlement drove", addr.SessionID, got)
-	}
 }
 
 // TestIdleMountConsumesFirstEvent pins that a fact which arrived before its address was mounted needs no second event.
@@ -2089,7 +1804,7 @@ func TestDecisionResourcesReleaseBesideAnAbnormalExit(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if stopped, live := rig.loop.Stopped(); stopped {
+		if stopped, live := rig.loop.stopped(); stopped {
 			if len(live) != 0 {
 				t.Fatalf("writers = %v, want none beside an ended goroutine", live)
 			}
@@ -2097,7 +1812,7 @@ func TestDecisionResourcesReleaseBesideAnAbnormalExit(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if stopped, live := rig.loop.Stopped(); !stopped {
+	if stopped, live := rig.loop.stopped(); !stopped {
 		t.Fatalf("writers = %v, want the model writer of the dead decision released", live)
 	}
 	fresh := rig.consumers.Ensure(addr)
@@ -2115,23 +1830,539 @@ func TestDecisionResourcesReleaseBesideAnAbnormalExit(t *testing.T) {
 	}
 }
 
-// TestDeliveryFactRenderMatchesSettledBodyMarker pins the marker the reader shares with the writer of delivery facts.
-// - with body: task.DeliveryFactOf renders a fact carrying the result section, and carriesSettledBody answers true
-// - bare: a notice whose body is blank renders no section, and the answer is false
-func TestDeliveryFactRenderMatchesSettledBodyMarker(t *testing.T) {
-	addr := event.Address{AgentID: "agent-a", SessionID: "session"}
-	withBody := task.DeliveryFactOf(
-		task.Notice{TaskID: "task-1", Kind: task.NoticeSettled, Text: "the settled body"},
-		addr, event.InstanceID("instance-1"), event.InvocationID("inv-1"),
-	)
-	if !carriesSettledBody(withBody.Message) {
-		t.Fatalf("a delivery fact carrying its settled body reads as one naming it elsewhere: %q", withBody.Message.Content)
+func newTestTaskLedger(chain *invariantLoopHistory) *LedgerTasks {
+	return NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		key, err := chain.commit(event.Event{
+			Key:       id,
+			Type:      factType,
+			Timestamp: time.Now(),
+			Owner:     scope,
+			Source:    scope,
+			Target:    scope,
+		})
+		if err != nil {
+			return plugin.CommittedFact{}, err
+		}
+		return plugin.CommittedFact{ID: key, Type: factType, Body: body, Timestamp: time.Now()}, nil
+	})
+}
+
+func TestConsumerReflowRetryRegistersPassWriter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addr := event.Address{AgentID: "agent-a", SessionID: "reflow-retry-writer"}
+	const taskID = event.TaskID("task-retry-writer")
+	reflowKey := event.EventID("task-reflow-" + string(taskID))
+
+	behaviour := newParkingLoopModel()
+	defer behaviour.release()
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: behaviour, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-reflow-writer")
+	chain := newInvariantLoopHistory()
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+	ledger := newTestTaskLedger(chain)
+	loop.SetTaskLedger(ledger)
+
+	consumers := NewConsumers(loop, ctx, nil)
+	t.Cleanup(func() { stopConsumersAndJoin(consumers) })
+	loop.SetConsumers(consumers)
+
+	c := consumers.Ensure(addr)
+	awaitResting(t, c)
+
+	if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "call-rw-1", Source: addr, Target: addr}); err != nil {
+		t.Fatalf("Admit: %v", err)
 	}
-	bare := task.DeliveryFactOf(
-		task.Notice{TaskID: "task-2", Kind: task.NoticeSettled, Text: "  "},
-		addr, event.InstanceID("instance-1"), event.InvocationID("inv-1"),
-	)
-	if carriesSettledBody(bare.Message) {
-		t.Fatalf("a delivery fact carrying no body reads as one carrying it: %q", bare.Message.Content)
+	if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "retry-body", "res-rw-1"); err != nil {
+		t.Fatalf("Settle: %v", err)
+	}
+	chain.land(event.Event{
+		Key:       reflowKey,
+		Type:      event.TypeFeedback,
+		Timestamp: time.Now(),
+		Meta: map[string]string{
+			event.MetaKeyTriggerSource: "task",
+			event.MetaKeyTaskID:        string(taskID),
+		},
+		Message: model.Message{Role: model.RoleUser, Content: "reflow retry"},
+		Owner:   addr,
+		Source:  addr,
+		Target:  addr,
+		TaskID:  taskID,
+	})
+	c.markRead(reflowKey)
+	c.Wake()
+
+	select {
+	case <-behaviour.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reflow retry did not enter model decision")
+	}
+
+	stopped, names := loop.stopped()
+	if stopped {
+		t.Fatal("loop reported stopped while reflow retry decision is in flight")
+	}
+	want := "consumer:" + string(addr.AgentID) + "/" + string(addr.SessionID)
+	found := false
+	for _, name := range names {
+		if name == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("open writers = %v, want %q registered for reflow retry pass", names, want)
+	}
+
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		stopLoopAndJoin(loop)
+	}()
+	behaviour.release()
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopLoopAndJoin did not return after releasing reflow retry model")
+	}
+	if stopped, names := loop.stopped(); !stopped {
+		t.Fatalf("open writers after reflow retry stopped = %v, want none", names)
+	}
+}
+
+func TestConsumerMarkReadAndFactBoundaryHelpers(t *testing.T) {
+	t.Run("markRead records non-empty keys and ignores empty keys", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "mark-read"}
+		chain := newInvariantLoopHistory()
+		chain.land(event.Event{
+			Key:       "ev-1",
+			Type:      event.TypeExternalInput,
+			Timestamp: time.Now(),
+			Owner:     addr,
+			Source:    addr,
+			Target:    addr,
+			Message:   model.Message{Role: model.RoleUser, Content: "hi"},
+		})
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-mr")
+		loop.SetChain(chain)
+		c := newConsumer(addr, loop, nil)
+
+		c.markRead("")
+		c.markRead("ev-1")
+
+		c.mu.Lock()
+		emptyRead := c.read[""]
+		evRead := c.read["ev-1"]
+		c.mu.Unlock()
+		if emptyRead {
+			t.Fatal("markRead recorded empty key")
+		}
+		if !evRead {
+			t.Fatal("markRead did not record ev-1")
+		}
+		if pull := c.pullDriving(); len(pull.driving) != 0 {
+			t.Fatalf("pullDriving after markRead = %v, want empty", keysOf(pull.driving))
+		}
+	})
+
+	t.Run("factPresentAtOrBefore reports exact boundary membership", func(t *testing.T) {
+		chain := []event.Event{{Key: "k-0"}, {Key: "k-1"}, {Key: "k-2"}}
+		if !factPresentAtOrBefore(chain, "k-0", 0) {
+			t.Fatal("expected k-0 at bound 0")
+		}
+		if !factPresentAtOrBefore(chain, "k-1", 1) {
+			t.Fatal("expected k-1 at bound 1")
+		}
+		if factPresentAtOrBefore(chain, "k-2", 1) {
+			t.Fatal("k-2 after bound 1 must report false")
+		}
+		if factPresentAtOrBefore(chain, "absent", 5) {
+			t.Fatal("absent key must report false")
+		}
+		if factPresentAtOrBefore(chain, "", 1) {
+			t.Fatal("empty key must report false")
+		}
+		if factPresentAtOrBefore(chain, "k-0", -1) {
+			t.Fatal("negative bound must report false")
+		}
+		if factPresentAtOrBefore(nil, "k-0", 0) {
+			t.Fatal("empty chain must report false")
+		}
+	})
+}
+
+func TestOpenSegmentMarksDrivingReadAndLogsReadyCount(t *testing.T) {
+	logger := &consumerLog{}
+	watchConsumerLog(t, logger)
+	addr := event.Address{AgentID: "agent-a", SessionID: "open-seg-read"}
+	chain := newInvariantLoopHistory()
+	ev := event.Event{
+		Key:       "open-1",
+		Type:      event.TypeExternalInput,
+		Timestamp: time.Now(),
+		Owner:     addr,
+		Source:    addr,
+		Target:    addr,
+		Message:   model.Message{Role: model.RoleUser, Content: "hello"},
+	}
+	chain.land(ev)
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-open-seg")
+	loop.SetChain(chain)
+	c := newConsumer(addr, loop, nil)
+
+	seg := c.openSegment(context.Background(), []event.Event{ev}, []event.Event{ev})
+	if seg == nil {
+		t.Fatal("openSegment returned nil")
+	}
+	if pull := c.pullDriving(); len(pull.driving) != 0 {
+		t.Fatalf("pullDriving after openSegment = %v, want empty", keysOf(pull.driving))
+	}
+	if !logger.mentions("debug", "consumer segment open", "agent=agent-a", "session=open-seg-read", "ready=1") {
+		t.Fatalf("debug lines = %v, want consumer segment open with ready=1", logger.at("debug"))
+	}
+}
+
+func TestSegmentDelegationAncestorsResolution(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "anc-res"}
+	chain := newInvariantLoopHistory()
+	readyEvt := event.Event{
+		Key:   "k-ready",
+		Owner: addr, Source: addr, Target: addr,
+		Meta: map[string]string{delegatedAncestorsMeta: `["root-ready"]`},
+	}
+	chainEvt := event.Event{
+		Key:   "k-chain",
+		Owner: addr, Source: addr, Target: addr,
+		Meta: map[string]string{delegatedAncestorsMeta: `["root-chain"]`},
+	}
+	loopEvt := event.Event{
+		Key:   "k-loop",
+		Owner: addr, Source: addr, Target: addr,
+		Meta: map[string]string{delegatedAncestorsMeta: `["root-loop"]`},
+	}
+	chain.land(readyEvt)
+	chain.land(chainEvt)
+	chain.land(loopEvt)
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-anc")
+	loop.SetChain(chain)
+
+	t.Run("ready events suppress redundant loop lookup", func(t *testing.T) {
+		seg := &segment{
+			inv:      Invocation{Address: addr, Ready: []event.Event{readyEvt}},
+			consumed: []event.EventID{"k-ready"},
+		}
+		chain.resetCounts()
+		got := segmentDelegationAncestors(seg, loop, nil)
+		if len(got) != 1 || got[0] != "root-ready" {
+			t.Fatalf("ancestors = %v, want [root-ready]", got)
+		}
+		scans, lookups := chain.counts()
+		if scans != 0 || lookups != 0 {
+			t.Fatalf("chain reads = (scans=%d, lookups=%d), want (0, 0)", scans, lookups)
+		}
+	})
+
+	t.Run("missing consumed keys resolve from supplied chain without loop reads", func(t *testing.T) {
+		supplied := chain.SessionFacts(addr)
+		seg := &segment{
+			inv:      Invocation{Address: addr},
+			consumed: []event.EventID{"", "k-chain"},
+		}
+		chain.resetCounts()
+		got := segmentDelegationAncestors(seg, loop, supplied)
+		if len(got) != 1 || got[0] != "root-chain" {
+			t.Fatalf("ancestors = %v, want [root-chain]", got)
+		}
+		scans, lookups := chain.counts()
+		if scans != 0 || lookups != 0 {
+			t.Fatalf("chain reads = (scans=%d, lookups=%d), want (0, 0)", scans, lookups)
+		}
+	})
+
+	t.Run("missing consumed keys fall back to loop point lookup when chain is empty", func(t *testing.T) {
+		seg := &segment{
+			inv:      Invocation{Address: addr},
+			consumed: []event.EventID{"", "k-loop"},
+		}
+		chain.resetCounts()
+		got := segmentDelegationAncestors(seg, loop, nil)
+		if len(got) != 1 || got[0] != "root-loop" {
+			t.Fatalf("ancestors = %v, want [root-loop]", got)
+		}
+		scans, lookups := chain.counts()
+		if scans != 0 || lookups != 1 {
+			t.Fatalf("chain reads = (scans=%d, lookups=%d), want (0, 1)", scans, lookups)
+		}
+	})
+
+	t.Run("nil loop with empty chain returns nil safely", func(t *testing.T) {
+		seg := &segment{
+			inv:      Invocation{Address: addr},
+			consumed: []event.EventID{"k-loop"},
+		}
+		if got := segmentDelegationAncestors(seg, nil, nil); len(got) != 0 {
+			t.Fatalf("ancestors = %v, want empty", got)
+		}
+	})
+}
+
+func TestDriveSegmentStagesUnpulledReflowAndRespectsDirty(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "drive-reflow-mid"}
+	serving := &scriptedReflowModel{}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-drive-reflow")
+	chain := newInvariantLoopHistory()
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+	ledger := newTestTaskLedger(chain)
+	loop.SetTaskLedger(ledger)
+
+	var delivered []SegmentAnswer
+	c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+		delivered = append(delivered, ans)
+	})
+
+	t.Run("clean segment without pull or reflow does not advance", func(t *testing.T) {
+		seg := &segment{
+			inv:   Invocation{InvocationID: "inv-clean", Address: addr, Instance: loop.instance},
+			dirty: false,
+		}
+		advanced, failed := c.driveSegment(ctx, seg)
+		if advanced || len(failed) != 0 {
+			t.Fatalf("driveSegment(clean) = (%v, %v), want (false, nil)", advanced, failed)
+		}
+		if serving.callCount() != 0 {
+			t.Fatalf("model calls = %d, want 0", serving.callCount())
+		}
+	})
+
+	t.Run("staged unpulled reflow marks segment dirty records consumed key and drives model", func(t *testing.T) {
+		const taskID = event.TaskID("task-mid-flight")
+		const secret = "MID_FLIGHT_SECRET_7"
+		reflowKey := event.EventID("task-reflow-" + string(taskID))
+
+		chain.land(event.Event{
+			Key:       "out-prior",
+			Type:      event.TypeAgentOutput,
+			Timestamp: time.Now(),
+			Owner:     addr,
+			Source:    addr,
+			Target:    addr,
+			Message:   model.Message{Role: model.RoleAssistant, Content: "prior"},
+		})
+		if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "call-mf-1", Source: addr, Target: addr}); err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, secret, "res-mf-1"); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+		chain.land(event.Event{
+			Key:       reflowKey,
+			Type:      event.TypeFeedback,
+			Timestamp: time.Now(),
+			Meta: map[string]string{
+				event.MetaKeyTriggerSource: "task",
+				event.MetaKeyTaskID:        string(taskID),
+			},
+			Message: model.Message{Role: model.RoleUser, Content: "result: " + secret},
+			Owner:   addr,
+			Source:  addr,
+			Target:  addr,
+			TaskID:  taskID,
+		})
+		_ = c.pullDriving()
+
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{Role: model.RoleAssistant, Content: "mid-done"})
+		})
+		seg := &segment{
+			inv:   Invocation{InvocationID: "inv-mid", Address: addr, Instance: loop.instance},
+			dirty: false,
+		}
+		c.mu.Lock()
+		c.flying = seg
+		c.mu.Unlock()
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if !advanced || len(failed) != 0 {
+			t.Fatalf("driveSegment = (%v, %v), want (true, nil)", advanced, failed)
+		}
+		if serving.callCount() != 1 {
+			t.Fatalf("model calls = %d, want 1", serving.callCount())
+		}
+		if got := countMessageSubstring(serving.requestAt(0), secret); got != 1 {
+			t.Fatalf("request secret count = %d, want 1", got)
+		}
+		if len(delivered) != 1 || delivered[0].Err != nil || delivered[0].Turn.Terminal != model.KindCompleted {
+			t.Fatalf("delivered = %+v, want 1 completed answer", delivered)
+		}
+		if !consumedContains(delivered[0].Consumed, reflowKey) {
+			t.Fatalf("consumed = %v, want %q", delivered[0].Consumed, reflowKey)
+		}
+		if pending := ledger.PendingReflow(addr); len(pending) != 0 {
+			t.Fatalf("PendingReflow = %+v, want empty", pending)
+		}
+	})
+}
+
+type ctxAncestorsModel struct {
+	mu       sync.Mutex
+	observed []string
+}
+
+func (m *ctxAncestorsModel) GenerateContent(ctx context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	m.mu.Lock()
+	m.observed = append([]string(nil), task.DelegationChainFromContext(ctx)...)
+	m.mu.Unlock()
+	return streamReply(model.Message{Role: model.RoleAssistant, Content: "ok"})
+}
+
+func (m *ctxAncestorsModel) Info() model.Info { return model.Info{Name: "ctx-ancestors-model"} }
+
+func TestDriveSegmentPropagatesDelegationAncestorsToContext(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "ctx-ancestors"}
+	serving := &ctxAncestorsModel{}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-ctx-anc")
+	chain := newInvariantLoopHistory()
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+
+	chain.land(event.Event{
+		Key:       "in-anc",
+		Type:      event.TypeExternalInput,
+		Timestamp: time.Now(),
+		Meta:      map[string]string{delegatedAncestorsMeta: `["agent-root","agent-mid"]`},
+		Message:   model.Message{Role: model.RoleUser, Content: "work"},
+		Owner:     addr,
+		Source:    addr,
+		Target:    addr,
+	})
+
+	c := newConsumer(addr, loop, nil)
+	c.consume(ctx)
+
+	serving.mu.Lock()
+	got := append([]string(nil), serving.observed...)
+	serving.mu.Unlock()
+	if len(got) != 2 || got[0] != "agent-root" || got[1] != "agent-mid" {
+		t.Fatalf("delegation chain in context = %v, want [agent-root agent-mid]", got)
+	}
+}
+
+func TestDriveSegmentErrorAndFinalRoundCommitFailureReturnAdvanced(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("decideOn error returns advanced with attached reflow tasks", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-missing", SessionID: "err-adv"}
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-err-adv")
+		var delivered []SegmentAnswer
+		c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+			delivered = append(delivered, ans)
+		})
+		seg := &segment{
+			inv:   Invocation{InvocationID: "inv-err-adv", Address: addr, Instance: loop.instance},
+			dirty: true,
+		}
+		seg.attachReflow("task-err-1")
+		c.mu.Lock()
+		c.flying = seg
+		c.mu.Unlock()
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if !advanced {
+			t.Fatal("driveSegment on decideOn error returned advanced=false, want true")
+		}
+		if len(failed) != 1 || failed[0] != "task-err-1" {
+			t.Fatalf("failed reflows = %v, want [task-err-1]", failed)
+		}
+		if len(delivered) != 1 || delivered[0].Err == nil || delivered[0].Turn.Terminal != model.KindFailed {
+			t.Fatalf("delivered = %+v, want 1 failed answer", delivered)
+		}
+		if c.flyingSegment() != nil {
+			t.Fatal("flying segment not cleared after decideOn error")
+		}
+	})
+
+	t.Run("final round tool call with output commit failure returns advanced with attached reflows", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "final-commit-fail"}
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{
+				Role:      model.RoleAssistant,
+				ToolCalls: []model.ToolCall{closingRoundCall("call-final-1", "noop")},
+			})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-final-fail")
+		chain := newInvariantLoopHistory()
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+			if evt.Type == event.TypeAgentOutput {
+				return "", errors.New("output commit rejected")
+			}
+			return chain.commit(evt)
+		}))
+
+		var delivered []SegmentAnswer
+		c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+			delivered = append(delivered, ans)
+		})
+		seg := &segment{
+			inv:    Invocation{InvocationID: "inv-final-fail", Address: addr, Instance: loop.instance},
+			policy: FinalRoundPolicy{MaxRounds: 1},
+			rounds: 1,
+			dirty:  true,
+		}
+		seg.attachReflow("task-final-1")
+		c.mu.Lock()
+		c.flying = seg
+		c.mu.Unlock()
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if !advanced {
+			t.Fatal("driveSegment on final-round commitOutput failure returned advanced=false, want true")
+		}
+		if len(failed) != 1 || failed[0] != "task-final-1" {
+			t.Fatalf("failed reflows = %v, want [task-final-1]", failed)
+		}
+		if len(delivered) != 1 || delivered[0].Err == nil || delivered[0].Turn.FinalRound != FinalRoundRounds {
+			t.Fatalf("delivered = %+v, want 1 failed final-round answer", delivered)
+		}
+		if c.flyingSegment() != nil {
+			t.Fatal("flying segment not cleared after final-round close failure")
+		}
+	})
+}
+
+func TestAbandonSegmentLogsDecisionCount(t *testing.T) {
+	logger := &consumerLog{}
+	watchConsumerLog(t, logger)
+	addr := event.Address{AgentID: "agent-a", SessionID: "abandon-log"}
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-abandon-log")
+	c := newConsumer(addr, loop, nil)
+	c.mu.Lock()
+	c.flying = &segment{
+		inv:      Invocation{InvocationID: "inv-ab-0", Address: addr, Instance: loop.instance},
+		consumed: []event.EventID{"in-1"},
+	}
+	c.mu.Unlock()
+
+	c.abandonSegment()
+
+	if !logger.mentions("debug", "consumer segment abandoned", "invocation=inv-ab-0", "decisions=0", "consumed=1") {
+		t.Fatalf("debug lines = %v, want consumer segment abandoned with decisions=0", logger.at("debug"))
 	}
 }

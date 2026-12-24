@@ -169,11 +169,29 @@ func newFactOffsetHeaderIndex() *factOffsetHeaderIndex {
 	return &factOffsetHeaderIndex{byID: make(map[event.EventID]*factFrameRef)}
 }
 
+func equalStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		other, ok := b[key]
+		if !ok || other != value {
+			return false
+		}
+	}
+	return true
+}
+
+func sameFactIdentityHeader(a, b durable.FactHeader) bool {
+	return a.BodyLen == b.BodyLen &&
+		strings.EqualFold(a.PayloadSHA256, b.PayloadSHA256) &&
+		a.Type == b.Type &&
+		equalStringMap(a.Meta, b.Meta)
+}
+
 func (idx *factOffsetHeaderIndex) register(ref *factFrameRef) error {
 	if existing, held := idx.byID[ref.header.ID]; held {
-		if existing.header.Seq != ref.header.Seq ||
-			existing.header.BodyLen != ref.header.BodyLen ||
-			!strings.EqualFold(existing.header.PayloadSHA256, ref.header.PayloadSHA256) {
+		if existing.header.Seq != ref.header.Seq || !sameFactIdentityHeader(existing.header, ref.header) {
 			return fmt.Errorf("%w: fact %q appears with conflicting headers in %s", durable.ErrArchiveCorrupt, ref.header.ID, activeLogFileName)
 		}
 		return nil
@@ -191,6 +209,11 @@ type logFileStamp struct {
 	modTimeNano int64
 }
 
+type scopeGate struct {
+	mu   sync.RWMutex
+	refs int
+}
+
 type scopeLogState struct {
 	scope       durable.Scope
 	key         string
@@ -203,15 +226,52 @@ type scopeLogState struct {
 const defaultResidentScopeLimit = 64
 
 type fileFactStore struct {
+	// closeMu serializes idempotent Close calls until in-flight operations drain.
+	closeMu sync.Mutex
+	// mu protects closed, gates, scopes, hottest, coldest, lock, and LRU links.
+	// File I/O runs outside mu under the per-scope gate lock.
 	mu          sync.Mutex
+	opWG        sync.WaitGroup
 	root        string
 	writeRights bool
 	lock        *rootWriteLock
 	closed      bool
+	gates       map[string]*scopeGate
 	scopes      map[string]*scopeLogState
 	hottest     *scopeLogState
 	coldest     *scopeLogState
 	residentCap int
+}
+
+type scopeLease struct {
+	store *fileFactStore
+	key   string
+	gate  *scopeGate
+	write bool
+}
+
+func (l *scopeLease) upgradeToWrite() {
+	if l.write {
+		return
+	}
+	l.gate.mu.RUnlock()
+	l.gate.mu.Lock()
+	l.write = true
+}
+
+func (l *scopeLease) release() {
+	if l.write {
+		l.gate.mu.Unlock()
+	} else {
+		l.gate.mu.RUnlock()
+	}
+	l.store.mu.Lock()
+	l.gate.refs--
+	if l.gate.refs == 0 && l.store.gates != nil {
+		delete(l.store.gates, l.key)
+	}
+	l.store.mu.Unlock()
+	l.store.opWG.Done()
 }
 
 var _ durable.FactStore = (*fileFactStore)(nil)
@@ -221,9 +281,45 @@ func newFileFactStore(root string, writeRights bool, lock *rootWriteLock) *fileF
 		root:        root,
 		writeRights: writeRights,
 		lock:        lock,
+		gates:       make(map[string]*scopeGate),
 		scopes:      make(map[string]*scopeLogState),
 		residentCap: defaultResidentScopeLimit,
 	}
+}
+
+func (s *fileFactStore) checkOpen() error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return durable.ErrClosed
+	}
+	return nil
+}
+
+func (s *fileFactStore) acquireScope(key string, write bool) (*scopeLease, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, durable.ErrClosed
+	}
+	if s.gates == nil {
+		s.gates = make(map[string]*scopeGate)
+	}
+	gate := s.gates[key]
+	if gate == nil {
+		gate = &scopeGate{}
+		s.gates[key] = gate
+	}
+	gate.refs++
+	s.opWG.Add(1)
+	s.mu.Unlock()
+	if write {
+		gate.mu.Lock()
+	} else {
+		gate.mu.RLock()
+	}
+	return &scopeLease{store: s, key: key, gate: gate, write: write}, nil
 }
 
 func normalizeFactRecord(scope durable.Scope, raw durable.FactRecord) (durable.FactRecord, error) {
@@ -241,8 +337,8 @@ func normalizeFactRecord(scope durable.Scope, raw durable.FactRecord) (durable.F
 	if err := rec.Validate(); err != nil {
 		return durable.FactRecord{}, err
 	}
-	if rec.Header.Seq < 0 {
-		return durable.FactRecord{}, fmt.Errorf("ledger: fact %q sequence %d is negative", rec.Header.ID, rec.Header.Seq)
+	if rec.Header.Seq != 0 {
+		return durable.FactRecord{}, fmt.Errorf("ledger: fact %q preset sequence %d is not allowed on append", rec.Header.ID, rec.Header.Seq)
 	}
 	digest := payloadSHA256(rec.Body)
 	if rec.Header.PayloadSHA256 == "" {
@@ -289,43 +385,36 @@ func committedBatchResult(prepared []durable.FactRecord, selected []durable.Fact
 	return out, nil
 }
 
-func selectFactBatch(prepared []durable.FactRecord, storedSHA func(event.EventID) (string, bool)) ([]durable.FactRecord, error) {
-	seen := make(map[event.EventID]string, len(prepared))
+func selectFactBatch(prepared []durable.FactRecord, existing func(event.EventID) (durable.FactHeader, bool)) ([]durable.FactRecord, error) {
+	seen := make(map[event.EventID]durable.FactHeader, len(prepared))
 	out := make([]durable.FactRecord, 0, len(prepared))
 	for _, rec := range prepared {
 		if prior, dup := seen[rec.Header.ID]; dup {
-			if !strings.EqualFold(prior, rec.Header.PayloadSHA256) {
+			if !sameFactIdentityHeader(prior, rec.Header) {
 				return nil, fmt.Errorf("%w: fact %q appears with different content in one batch", durable.ErrConflict, rec.Header.ID)
 			}
 			continue
 		}
-		if stored, held := storedSHA(rec.Header.ID); held {
-			if !strings.EqualFold(stored, rec.Header.PayloadSHA256) {
+		if stored, held := existing(rec.Header.ID); held {
+			if !sameFactIdentityHeader(stored, rec.Header) {
 				return nil, fmt.Errorf("%w: fact %q is stored with different content", durable.ErrConflict, rec.Header.ID)
 			}
 			seen[rec.Header.ID] = stored
 			continue
 		}
-		seen[rec.Header.ID] = rec.Header.PayloadSHA256
+		seen[rec.Header.ID] = rec.Header
 		out = append(out, rec)
 	}
 	return out, nil
 }
 
-func assignSequences(records []durable.FactRecord, maxSeq int64) (int64, error) {
+func assignSequences(records []durable.FactRecord, maxSeq int64) int64 {
 	next := maxSeq + 1
 	for i := range records {
-		seq := records[i].Header.Seq
-		if seq == 0 {
-			seq = next
-		} else if seq < next {
-			return maxSeq, fmt.Errorf("ledger: fact %q sequence %d is not greater than the previous sequence %d",
-				records[i].Header.ID, seq, next-1)
-		}
-		records[i].Header.Seq = seq
-		next = seq + 1
+		records[i].Header.Seq = next
+		next++
 	}
-	return next - 1, nil
+	return next - 1
 }
 
 func factFrameSize(rec durable.FactRecord) (int64, error) {
@@ -829,41 +918,56 @@ func (s *fileFactStore) dropScopeLocked(key string) {
 	}
 }
 
-func (s *fileFactStore) loadScopeLocked(scope durable.Scope) (*scopeLogState, bool, error) {
-	key, err := scopeRangeKey(scope)
-	if err != nil {
-		return nil, false, err
-	}
-	dir := filepath.Join(s.root, filepath.FromSlash(key))
-	if state, held := s.scopes[key]; held {
-		if s.writeRights {
+func (s *fileFactStore) loadScopeState(scope durable.Scope, key, dir string, lease *scopeLease) (*scopeLogState, error) {
+	activePath := filepath.Join(dir, activeLogFileName)
+	for {
+		s.mu.Lock()
+		state, held := s.scopes[key]
+		if held {
 			s.touchScopeLocked(state)
-			return state, false, nil
 		}
-		activeStamp, err := fileStampOf(filepath.Join(dir, activeLogFileName))
+		s.mu.Unlock()
+
+		if held {
+			activeStamp, err := fileStampOf(activePath)
+			if err != nil {
+				return nil, err
+			}
+			if !activeStamp.exists && len(state.index.byID) > 0 {
+				return nil, fmt.Errorf("%w: %s is missing", durable.ErrArchiveCorrupt, activePath)
+			}
+			if activeStamp == state.activeStamp {
+				return state, nil
+			}
+			if !lease.write {
+				lease.upgradeToWrite()
+				continue
+			}
+			s.mu.Lock()
+			s.dropScopeLocked(key)
+			s.mu.Unlock()
+		} else if !lease.write {
+			lease.upgradeToWrite()
+			continue
+		}
+
+		idx, activeStamp, err := s.buildScopeIndex(scope, dir)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		if activeStamp == state.activeStamp {
-			s.touchScopeLocked(state)
-			return state, false, nil
+		fresh := &scopeLogState{
+			scope:       scope,
+			key:         key,
+			index:       idx,
+			activeStamp: activeStamp,
 		}
-		s.dropScopeLocked(key)
+		s.mu.Lock()
+		s.scopes[key] = fresh
+		s.touchScopeLocked(fresh)
+		s.evictColdScopesLocked()
+		s.mu.Unlock()
+		return fresh, nil
 	}
-	idx, activeStamp, err := s.buildScopeIndex(scope, dir)
-	if err != nil {
-		return nil, false, err
-	}
-	state := &scopeLogState{
-		scope:       scope,
-		key:         key,
-		index:       idx,
-		activeStamp: activeStamp,
-	}
-	s.scopes[key] = state
-	s.touchScopeLocked(state)
-	s.evictColdScopesLocked()
-	return state, true, nil
 }
 
 type frameFileCache struct {
@@ -910,46 +1014,6 @@ func (c *frameFileCache) read(ref *factFrameRef) (durable.FactRecord, error) {
 	return decodeFactFrame(c.scope, buf, ref)
 }
 
-func (c *frameFileCache) verify(ref *factFrameRef, scratch []byte) error {
-	file, err := c.openFile()
-	if err != nil {
-		return err
-	}
-	var fixed [factFrameFixedBytes]byte
-	if n, err := file.ReadAt(fixed[:], ref.frameOffset); n != len(fixed) {
-		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return fmt.Errorf("%w: frame at %d is truncated", durable.ErrArchiveCorrupt, ref.frameOffset)
-		}
-		return fmt.Errorf("ledger: read frame prefix at %d: %w", ref.frameOffset, err)
-	}
-	if !bytes.Equal(fixed[0:4], factFrameMagic[:]) {
-		return fmt.Errorf("%w: frame at %d carries an invalid magic", durable.ErrArchiveCorrupt, ref.frameOffset)
-	}
-	totalLen := int64(binary.LittleEndian.Uint32(fixed[4:8]))
-	headerLen := int64(binary.LittleEndian.Uint32(fixed[8:12]))
-	if totalLen != ref.frameLen || headerLen <= 0 || headerLen > factMaxHeaderBytes ||
-		int64(factFrameFixedBytes)+headerLen+4 > totalLen {
-		return fmt.Errorf("%w: frame at %d carries an invalid length", durable.ErrArchiveCorrupt, ref.frameOffset)
-	}
-	headerBytes := make([]byte, headerLen)
-	if n, err := file.ReadAt(headerBytes, ref.frameOffset+factFrameFixedBytes); int64(n) != headerLen {
-		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return fmt.Errorf("%w: frame header at %d is truncated", durable.ErrArchiveCorrupt, ref.frameOffset)
-		}
-		return fmt.Errorf("ledger: read frame header at %d: %w", ref.frameOffset, err)
-	}
-	var wire factWireHeader
-	if err := json.Unmarshal(headerBytes, &wire); err != nil {
-		return fmt.Errorf("%w: frame at %d carries an unreadable header: %v", durable.ErrArchiveCorrupt, ref.frameOffset, err)
-	}
-	bodyLen := totalLen - factFrameFixedBytes - headerLen - 4
-	if wire.ID != ref.header.ID || wire.BodyLen != bodyLen || wire.BodyLen != ref.bodyLen ||
-		!strings.EqualFold(wire.PayloadSHA256, ref.header.PayloadSHA256) || wire.Seq != ref.header.Seq {
-		return fmt.Errorf("%w: frame at %d disagrees with its indexed header", durable.ErrArchiveCorrupt, ref.frameOffset)
-	}
-	return verifyFrameTail(file, c.path, ref.frameOffset, fixed, headerBytes, wire, scratch)
-}
-
 func (c *frameFileCache) close() {
 	if c.file != nil {
 		_ = c.file.Close()
@@ -960,10 +1024,8 @@ func (c *frameFileCache) close() {
 // AppendCommitted commits records atomically into scope's active.log and
 // returns the assigned header and freshness flag of every input record in order.
 func (s *fileFactStore) AppendCommitted(ctx context.Context, scope durable.Scope, records ...durable.FactRecord) ([]durable.CommittedFact, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, durable.ErrClosed
+	if err := s.checkOpen(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -981,7 +1043,16 @@ func (s *fileFactStore) AppendCommitted(ctx context.Context, scope durable.Scope
 	if err != nil {
 		return nil, err
 	}
-	state, _, err := s.loadScopeLocked(scope)
+	dir, key, err := s.scopeDir(scope)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := s.acquireScope(key, true)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+	state, err := s.loadScopeState(scope, key, dir, lease)
 	if err != nil {
 		return nil, err
 	}
@@ -993,23 +1064,14 @@ func (s *fileFactStore) AppendCommitted(ctx context.Context, scope durable.Scope
 		}
 		return ref.header, true
 	}
-	selected, err := selectFactBatch(prepared, func(id event.EventID) (string, bool) {
-		header, held := existingHeader(id)
-		if !held {
-			return "", false
-		}
-		return header.PayloadSHA256, true
-	})
+	selected, err := selectFactBatch(prepared, existingHeader)
 	if err != nil {
 		return nil, err
 	}
 	if len(selected) == 0 {
 		return committedBatchResult(prepared, nil, existingHeader)
 	}
-	maxSeq, err := assignSequences(selected, idx.maxSeq)
-	if err != nil {
-		return nil, err
-	}
+	maxSeq := assignSequences(selected, idx.maxSeq)
 	frames := make([][]byte, len(selected))
 	totalBytes := 0
 	for i, rec := range selected {
@@ -1019,10 +1081,6 @@ func (s *fileFactStore) AppendCommitted(ctx context.Context, scope durable.Scope
 		}
 		frames[i] = frame
 		totalBytes += len(frame)
-	}
-	dir, key, err := s.scopeDir(scope)
-	if err != nil {
-		return nil, err
 	}
 	if err := ensureDirectoryHierarchy(s.root, dir); err != nil {
 		return nil, err
@@ -1034,7 +1092,9 @@ func (s *fileFactStore) AppendCommitted(ctx context.Context, scope durable.Scope
 	activePath := filepath.Join(dir, activeLogFileName)
 	newSize, err := appendFileBytesSynced(dir, activePath, buf)
 	if err != nil {
+		s.mu.Lock()
 		s.dropScopeLocked(key)
+		s.mu.Unlock()
 		return nil, err
 	}
 	offset := newSize - int64(totalBytes)
@@ -1061,10 +1121,8 @@ func (s *fileFactStore) AppendCommitted(ctx context.Context, scope durable.Scope
 // Get reads one fact by identity within scope, verifying its frame CRC32C and
 // body SHA-256 before answering it.
 func (s *fileFactStore) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return durable.FactRecord{}, false, durable.ErrClosed
+	if err := s.checkOpen(); err != nil {
+		return durable.FactRecord{}, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return durable.FactRecord{}, false, err
@@ -1075,17 +1133,22 @@ func (s *fileFactStore) Get(ctx context.Context, scope durable.Scope, id event.E
 	if id == "" {
 		return durable.FactRecord{}, false, durable.ErrEventKeyRequired
 	}
-	state, _, err := s.loadScopeLocked(scope)
+	dir, key, err := s.scopeDir(scope)
+	if err != nil {
+		return durable.FactRecord{}, false, err
+	}
+	lease, err := s.acquireScope(key, false)
+	if err != nil {
+		return durable.FactRecord{}, false, err
+	}
+	defer lease.release()
+	state, err := s.loadScopeState(scope, key, dir, lease)
 	if err != nil {
 		return durable.FactRecord{}, false, err
 	}
 	ref, held := state.index.byID[id]
 	if !held {
 		return durable.FactRecord{}, false, nil
-	}
-	dir, _, err := s.scopeDir(scope)
-	if err != nil {
-		return durable.FactRecord{}, false, err
 	}
 	path := filepath.Join(dir, activeLogFileName)
 	data, err := readFileRange(path, ref.frameOffset, ref.frameLen)
@@ -1100,14 +1163,13 @@ func (s *fileFactStore) Get(ctx context.Context, scope durable.Scope, id event.E
 }
 
 // Scan filters the compact frame headers of query.Scope, orders matched
-// records by (Timestamp, ID), pages them with Offset and Limit, verifies the
-// trailing CRC32C and payload SHA-256 of matched frames when HeadersOnly is
-// true without keeping bodies, and reads bodies when HeadersOnly is false.
+// records by ascending Seq (tie-breaking on ID), pages them with Offset and
+// Limit, returns cloned verified headers when HeadersOnly is true without
+// re-reading frame bodies, and reads and verifies bodies when HeadersOnly is
+// false.
 func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, durable.ErrClosed
+	if err := s.checkOpen(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1115,7 +1177,16 @@ func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 	if err := query.Validate(); err != nil {
 		return nil, err
 	}
-	state, freshActive, err := s.loadScopeLocked(query.Scope)
+	dir, key, err := s.scopeDir(query.Scope)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := s.acquireScope(key, false)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+	state, err := s.loadScopeState(query.Scope, key, dir, lease)
 	if err != nil {
 		return nil, err
 	}
@@ -1132,8 +1203,8 @@ func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 	}
 	sort.Slice(matched, func(i, j int) bool {
 		a, b := matched[i].header, matched[j].header
-		if !a.Timestamp.Equal(b.Timestamp) {
-			return a.Timestamp.Before(b.Timestamp)
+		if a.Seq != b.Seq {
+			return a.Seq < b.Seq
 		}
 		return a.ID < b.ID
 	})
@@ -1146,28 +1217,18 @@ func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 	if query.Limit > 0 && query.Limit < len(matched) {
 		matched = matched[:query.Limit]
 	}
-	dir, _, err := s.scopeDir(query.Scope)
-	if err != nil {
-		return nil, err
-	}
-	cache := newFrameFileCache(query.Scope, dir)
-	defer cache.close()
 	out := make([]durable.FactRecord, 0, len(matched))
 	if query.HeadersOnly {
-		verifyBuf := make([]byte, factVerifyChunkBytes)
 		for _, ref := range matched {
 			if err := ctx.Err(); err != nil {
 				return nil, err
-			}
-			if !freshActive {
-				if err := cache.verify(ref, verifyBuf); err != nil {
-					return nil, err
-				}
 			}
 			out = append(out, durable.FactRecord{Header: cloneFactHeader(ref.header)})
 		}
 		return out, nil
 	}
+	cache := newFrameFileCache(query.Scope, dir)
+	defer cache.close()
 	for _, ref := range matched {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1185,10 +1246,13 @@ func (s *fileFactStore) Scan(ctx context.Context, query durable.ScanQuery) ([]du
 // checkpoint.json, enumerating the storage root with ReadDir and Stat alone.
 func (s *fileFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, durable.ErrClosed
 	}
+	s.opWG.Add(1)
+	s.mu.Unlock()
+	defer s.opWG.Done()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1244,10 +1308,8 @@ func (s *fileFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error)
 // SaveCheckpoint atomically replaces checkpoint.json inside scope's directory
 // without touching active.log.
 func (s *fileFactStore) SaveCheckpoint(ctx context.Context, scope durable.Scope, cutSeq int64, payload []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return durable.ErrClosed
+	if err := s.checkOpen(); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1270,10 +1332,15 @@ func (s *fileFactStore) SaveCheckpoint(ctx context.Context, scope durable.Scope,
 	if err != nil {
 		return err
 	}
-	dir, _, err := s.scopeDir(scope)
+	dir, key, err := s.scopeDir(scope)
 	if err != nil {
 		return err
 	}
+	lease, err := s.acquireScope(key, true)
+	if err != nil {
+		return err
+	}
+	defer lease.release()
 	if err := ensureDirectoryHierarchy(s.root, dir); err != nil {
 		return err
 	}
@@ -1293,10 +1360,8 @@ func (s *fileFactStore) SaveCheckpoint(ctx context.Context, scope durable.Scope,
 // LoadCheckpoint reads checkpoint.json from scope's directory, reporting false
 // when absent and wrapping durable.ErrArchiveCorrupt when damaged.
 func (s *fileFactStore) LoadCheckpoint(ctx context.Context, scope durable.Scope) (durable.CheckpointSnapshot, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return durable.CheckpointSnapshot{}, false, durable.ErrClosed
+	if err := s.checkOpen(); err != nil {
+		return durable.CheckpointSnapshot{}, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return durable.CheckpointSnapshot{}, false, err
@@ -1304,10 +1369,15 @@ func (s *fileFactStore) LoadCheckpoint(ctx context.Context, scope durable.Scope)
 	if err := scope.Validate(); err != nil {
 		return durable.CheckpointSnapshot{}, false, err
 	}
-	dir, _, err := s.scopeDir(scope)
+	dir, key, err := s.scopeDir(scope)
 	if err != nil {
 		return durable.CheckpointSnapshot{}, false, err
 	}
+	lease, err := s.acquireScope(key, false)
+	if err != nil {
+		return durable.CheckpointSnapshot{}, false, err
+	}
+	defer lease.release()
 	checkpointPath := filepath.Join(dir, checkpointFileName)
 	raw, err := os.ReadFile(checkpointPath)
 	if err != nil {
@@ -1343,16 +1413,23 @@ func (s *fileFactStore) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
+	s.mu.Unlock()
+	s.opWG.Wait()
+	s.mu.Lock()
 	s.scopes = nil
+	s.gates = nil
 	s.hottest = nil
 	s.coldest = nil
-	err := s.lock.release()
+	lock := s.lock
 	s.lock = nil
-	return err
+	s.mu.Unlock()
+	return lock.release()
 }

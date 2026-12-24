@@ -37,7 +37,7 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 						in.Meta = map[string]string{}
 					}
 					in.Meta["transformed"] = "yes"
-					in.TriggerSource += ":allow"
+					in.Arguments = append(slices.Clone(in.Arguments), []byte(":allow")...)
 					return in, plugin.Allow(), nil
 				},
 			},
@@ -53,7 +53,7 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 						in.Meta = map[string]string{}
 					}
 					in.Meta["held_by"] = "hold-rule"
-					in.TriggerSource += ":hold"
+					in.Arguments = append(slices.Clone(in.Arguments), []byte(":hold")...)
 					return in, wantHold, nil
 				},
 			},
@@ -65,16 +65,16 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFlow(allow, hold): %v", err)
 	}
-	outA, verdictA, err := flowAllowFirst.Call(ctx, plugin.CallPayload{ToolName: "deploy", TriggerSource: "seed"})
+	outA, verdictA, err := flowAllowFirst.Call(ctx, plugin.CallPayload{ToolName: "deploy", Arguments: []byte("seed"), TriggerSource: "seed"})
 	if err != nil || !reflect.DeepEqual(verdictA, wantHold) {
 		t.Errorf("allow->hold verdict = (%+v, %v), want %+v", verdictA, err, wantHold)
 	}
 	if allowCallsA != 1 || holdCallsA != 1 {
 		t.Errorf("allow->hold call counts = (allow=%d, hold=%d), want (1, 1)", allowCallsA, holdCallsA)
 	}
-	if outA.Meta["transformed"] != "yes" || outA.Meta["held_by"] != "hold-rule" ||
-		!strings.Contains(outA.TriggerSource, ":allow") || !strings.Contains(outA.TriggerSource, ":hold") {
-		t.Errorf("allow->hold payload = (trigger=%q, meta=%+v), want both hook transforms applied", outA.TriggerSource, outA.Meta)
+	if outA.Meta["transformed"] != "yes" || outA.Meta["held_by"] != "hold-rule" || outA.TriggerSource != "seed" ||
+		!strings.Contains(string(outA.Arguments), ":allow") || !strings.Contains(string(outA.Arguments), ":hold") {
+		t.Errorf("allow->hold payload = (trigger=%q, args=%q, meta=%+v), want both hook transforms applied with frozen trigger", outA.TriggerSource, string(outA.Arguments), outA.Meta)
 	}
 
 	var allowCallsB, holdCallsB int
@@ -82,16 +82,16 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFlow(hold, allow): %v", err)
 	}
-	outB, verdictB, err := flowHoldFirst.Call(ctx, plugin.CallPayload{ToolName: "deploy", TriggerSource: "seed"})
+	outB, verdictB, err := flowHoldFirst.Call(ctx, plugin.CallPayload{ToolName: "deploy", Arguments: []byte("seed"), TriggerSource: "seed"})
 	if err != nil || !reflect.DeepEqual(verdictB, wantHold) {
 		t.Errorf("hold->allow verdict = (%+v, %v), want %+v", verdictB, err, wantHold)
 	}
 	if allowCallsB != 1 || holdCallsB != 1 {
 		t.Errorf("hold->allow call counts = (allow=%d, hold=%d), want (1, 1)", allowCallsB, holdCallsB)
 	}
-	if outB.Meta["transformed"] != "yes" || outB.Meta["held_by"] != "hold-rule" ||
-		!strings.Contains(outB.TriggerSource, ":allow") || !strings.Contains(outB.TriggerSource, ":hold") {
-		t.Errorf("hold->allow payload = (trigger=%q, meta=%+v), want both hook transforms applied", outB.TriggerSource, outB.Meta)
+	if outB.Meta["transformed"] != "yes" || outB.Meta["held_by"] != "hold-rule" || outB.TriggerSource != "seed" ||
+		!strings.Contains(string(outB.Arguments), ":allow") || !strings.Contains(string(outB.Arguments), ":hold") {
+		t.Errorf("hold->allow payload = (trigger=%q, args=%q, meta=%+v), want both hook transforms applied with frozen trigger", outB.TriggerSource, string(outB.Arguments), outB.Meta)
 	}
 	if !reflect.DeepEqual(verdictA, verdictB) {
 		t.Errorf("verdict order mismatch: allow->hold=%+v hold->allow=%+v", verdictA, verdictB)
@@ -353,6 +353,7 @@ func verifyPurePluginSurfaceAST(t *testing.T, dir string) {
 		"FactQuery":                true,
 		"FactReference":            true,
 		"InjectReceipt":            true,
+		"IsBlocking":               true,
 		"MetaHoldRequested":        true,
 		"MetaHoldReason":           true,
 		"MetaHoldRule":             true,
@@ -420,7 +421,7 @@ func verifyPurePluginSurfaceAST(t *testing.T, dir string) {
 			}
 		}
 	}
-	wantFields := []string{"AgentID", "WorkDir", "PromptDir", "ContextWindow", "Facts", "Waker"}
+	wantFields := []string{"AgentID", "WorkDir", "PromptDir", "ContextWindow", "Facts", "Waker", "Committer"}
 	if !foundModuleEnv || !slices.Equal(moduleEnvFields, wantFields) {
 		t.Errorf("ModuleEnv fields = %v (found=%v), want %v", moduleEnvFields, foundModuleEnv, wantFields)
 	}

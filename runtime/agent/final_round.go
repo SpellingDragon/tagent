@@ -66,31 +66,8 @@ type FinalRoundPolicy struct {
 	Prompt string
 }
 
-// SetFinalRound attaches the watchdog budget the drives of this loop run under
-// while their agent declares none of its own. A zero policy keeps every drive
-// unbounded. The setter is separate from the constructor so the declared
-// construction shape of the loop stays as it is.
-func (l *Loop) SetFinalRound(policy FinalRoundPolicy) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.final = policy
-}
-
-// SetAgentFinalRound attaches the watchdog budget the drives of one agent run
-// under: a drive whose address names this agent reads the policy set here, and
-// every other drive reads the loop's default. The budget is per agent, so two
-// agents of one declaration close their own drives on their own bounds.
-func (l *Loop) SetAgentFinalRound(agent event.AgentID, policy FinalRoundPolicy) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.finals == nil {
-		l.finals = map[event.AgentID]FinalRoundPolicy{}
-	}
-	l.finals[agent] = policy
-}
-
 // SetAgentFinalRounds replaces the per-agent budgets of this loop with the
-// table given: an agent the table does not name reads the loop's default, so a
+// table given: an agent the table does not name runs unbounded, so a
 // publication that drops a budget leaves no earlier entry behind. A nil or
 // empty table clears every per-agent entry.
 func (l *Loop) SetAgentFinalRounds(policies map[event.AgentID]FinalRoundPolicy) {
@@ -108,15 +85,15 @@ func (l *Loop) SetAgentFinalRounds(policies map[event.AgentID]FinalRoundPolicy) 
 }
 
 // finalRoundFor reports the watchdog budget the drives of one agent run under:
-// the policy the agent declares for itself, or the loop's default while it
-// declares none.
+// the policy the agent declares for itself, or the zero unbounded policy while
+// it declares none.
 func (l *Loop) finalRoundFor(agent event.AgentID) FinalRoundPolicy {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if policy, ok := l.finals[agent]; ok {
 		return policy
 	}
-	return l.final
+	return FinalRoundPolicy{}
 }
 
 // closingPrompt reports the instruction the closing round carries.
@@ -150,10 +127,9 @@ type decisionRound struct {
 }
 
 // FinalRoundDue reports why the closing round of one range is due at the budget
-// it has spent, or FinalRoundNone while the range may continue: the judgment the
-// loop reads at its own decision boundary, and the one a producer files as the
-// final_round.request fact of the range it judged. Both budgets are read at a
-// round boundary, so a decision already in flight is never cut by this reading.
+// it has spent, or FinalRoundNone while the range may continue. Both budgets are
+// read at a round boundary, so a decision already in flight is never cut by
+// this reading.
 func FinalRoundDue(policy FinalRoundPolicy, rounds int, elapsed time.Duration) FinalRoundReason {
 	if policy.MaxRounds > 0 && rounds >= policy.MaxRounds {
 		return FinalRoundRounds

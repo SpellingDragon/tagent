@@ -755,8 +755,6 @@ agents:
       path: data
     file:
       base_dir: .
-      read_roots:
-        - %q
     tools:
       - read_file
       - skill_search
@@ -769,7 +767,7 @@ agents:
       path: data
     tools:
       - mcp_call
-`, provider.endpoint(), mcpServer.URL, extraReadRoot)
+`, provider.endpoint(), mcpServer.URL)
 	writeHostDocumentFile(t, cfgPath, doc)
 
 	origCwd, err := os.Getwd()
@@ -831,7 +829,7 @@ agents:
 		t.Errorf("system prompt did not contain ANCHOR-SYSTEM-PROMPT when booted from unrelated CWD")
 	}
 	if !strings.Contains(gotRead, "MULTI-ROOT-SECRET-OK") {
-		t.Errorf("read_file across file.read_roots = %q, want MULTI-ROOT-SECRET-OK", gotRead)
+		t.Errorf("read_file for absolute outside path = %q, want MULTI-ROOT-SECRET-OK", gotRead)
 	}
 	if !strings.Contains(gotSkill, "demo-skill") {
 		t.Errorf("skill_search result = %q, want demo-skill anchored to config dir", gotSkill)
@@ -1482,7 +1480,8 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 			t.Fatalf("append seed %d: %v", i, err)
 		}
 	}
-	for i := 0; i < 48; i++ {
+	const workCount = 24
+	for i := 0; i < workCount; i++ {
 		rec := atomicSymptomEventFactRecord(
 			t,
 			workScope,
@@ -1499,13 +1498,15 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 
 	embedder := &atomicSymptomCountingEmbedder{}
 	index := search.NewStoreIndex(tier.Store, embedder, search.NewRRFFusion(), search.WithVectorCacheCap(64))
+	defer func() { _ = index.Close() }()
 
-	if _, _, err := index.Search(ctx, []durable.Scope{seedScope}, search.Query{
+	seedQuery := search.Query{
 		Text:     "seed warmup",
 		Strategy: search.StrategyHybrid,
 		Scopes:   []durable.Scope{seedScope},
 		Limit:    20,
-	}); err != nil {
+	}
+	if _, _, err := index.Search(ctx, []durable.Scope{seedScope}, seedQuery); err != nil {
 		_ = tier.Close()
 		t.Fatalf("warmup search failed: %v", err)
 	}
@@ -1518,24 +1519,30 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 	}
 	if _, _, err := index.Search(ctx, []durable.Scope{workScope}, workQuery); err != nil {
 		_ = tier.Close()
-		t.Fatalf("round 1 search failed: %v", err)
+		t.Fatalf("initial work search failed: %v", err)
 	}
-	if _, _, err := index.Search(ctx, []durable.Scope{workScope}, workQuery); err != nil {
-		_ = tier.Close()
-		t.Fatalf("round 2 search failed: %v", err)
-	}
-	beforeRound3 := embedder.calls.Load()
+	beforeWarmWork := embedder.calls.Load()
 	workHits, _, err := index.Search(ctx, []durable.Scope{workScope}, workQuery)
 	if err != nil {
 		_ = tier.Close()
-		t.Fatalf("round 3 search failed: %v", err)
+		t.Fatalf("warm work search failed: %v", err)
 	}
-	round3Calls := embedder.calls.Load() - beforeRound3
-	if round3Calls > 2 {
-		t.Errorf("round 3 embedder calls = %d for 48 candidates with vectorCacheCap=64, want <= 2", round3Calls)
+	warmWorkCalls := embedder.calls.Load() - beforeWarmWork
+	if warmWorkCalls > 2 {
+		t.Errorf("warm work search embedder calls = %d for %d candidates with vectorCacheCap=64, want <= 2", warmWorkCalls, workCount)
 	}
 	if len(workHits) == 0 {
 		t.Fatalf("workScope search returned no hits")
+	}
+
+	beforeSeedRecheck := embedder.calls.Load()
+	if _, _, err := index.Search(ctx, []durable.Scope{seedScope}, seedQuery); err != nil {
+		_ = tier.Close()
+		t.Fatalf("seed recheck search failed: %v", err)
+	}
+	seedRecheckCalls := embedder.calls.Load() - beforeSeedRecheck
+	if seedRecheckCalls <= 2 {
+		t.Errorf("seed recheck embedder calls = %d, want > 2 proving real bounded eviction above vectorCacheCap=64", seedRecheckCalls)
 	}
 
 	mixedHits := append([]search.IndexHit{

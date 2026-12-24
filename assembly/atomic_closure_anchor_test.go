@@ -375,13 +375,18 @@ func TestAtomicBootSingleBuildAllBorrowedMCPAndOrderedDirtyScopeClose(t *testing
 			mu.Unlock()
 			return atomicReply("dyn-sub-done")
 		}
-		if strings.Contains(latestUser, "read-held-reentry") {
-			if res, ok := atomicFindToolResult(req, "call-read-reentry"); ok {
-				mu.Lock()
+		if res, ok := atomicFindToolResult(req, "call-read-reentry"); ok {
+			mu.Lock()
+			firstCapture := readOut == ""
+			if firstCapture {
 				readOut = res
-				mu.Unlock()
+			}
+			mu.Unlock()
+			if firstCapture {
 				return atomicReply("reentry-done")
 			}
+		}
+		if strings.Contains(latestUser, "read-held-reentry") {
 			return atomicMultiToolReply([][3]string{{"call-read-reentry", "read_file", readArgs}})
 		}
 		if strings.Contains(latestUser, "call-mcp-after-sub") {
@@ -531,8 +536,6 @@ agents:
       path: data
     file:
       base_dir: .
-      read_roots:
-        - extra_ro
     tools:
       - read_file
       - skill_search
@@ -556,8 +559,6 @@ agents:
       path: data
     file:
       base_dir: .
-      read_roots:
-        - extra_ro
     tools:
       - read_file
     plugins:
@@ -566,6 +567,8 @@ agents:
     memory:
       type: journal
       path: data
+    tools:
+      - mcp_call
     plugins:
       - -approval
 `, provider.server.URL+"/v1", mcpServer.URL)
@@ -663,7 +666,7 @@ agents:
 		t.Errorf("main model request missing one of temperature=0.2, thinking_enabled=false, reasoning_effort=low, max_tokens=321")
 	}
 	if !strings.Contains(gotRead, "REL-READ-ROOT-OK") {
-		t.Errorf("read_file across relative read_roots = %q, want REL-READ-ROOT-OK", gotRead)
+		t.Errorf("read_file across absolute path outside base_dir = %q, want REL-READ-ROOT-OK", gotRead)
 	}
 	if !strings.Contains(gotSkill, "boot-skill") {
 		t.Errorf("skill_search result = %q, want boot-skill", gotSkill)

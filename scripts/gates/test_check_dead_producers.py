@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKER = os.path.join(HERE, "check_dead_producers.py")
@@ -218,16 +219,80 @@ IMPLICIT_METHODS = {
 
 EXPORTED = {"alpha/exported.go": "package alpha\n\nfunc Exported() {}\n"}
 
-CONTRACT_EXAMPLE_FILES = {
+EXTERNAL_TEST_CONSUMER = {
     "go.mod": "module example.com/repo\n\ngo 1.24\n",
     "alpha/a.go": FILES["alpha/a.go"],
     "alpha/exported.go": "package alpha\n\nfunc Exported() {}\n",
-    "examples/contract/alpha/Alpha_example.go": (
+    "alpha/exported_ext_test.go": (
         "package alpha_test\n"
+        "\n"
+        "import (\n"
+        "\t\"testing\"\n"
+        "\n"
+        "\t\"example.com/repo/alpha\"\n"
+        ")\n"
+        "\n"
+        "func TestExported(t *testing.T) { alpha.Exported() }\n"
+    ),
+}
+
+CROSS_PKG_TEST_CONSUMER = {
+    "go.mod": "module example.com/repo\n\ngo 1.24\n",
+    "alpha/a.go": FILES["alpha/a.go"],
+    "alpha/exported.go": "package alpha\n\nfunc Exported() {}\n",
+    "beta/b_test.go": (
+        "package beta\n"
+        "\n"
+        "import (\n"
+        "\t\"testing\"\n"
+        "\n"
+        "\t\"example.com/repo/alpha\"\n"
+        ")\n"
+        "\n"
+        "func TestExported(t *testing.T) { alpha.Exported() }\n"
+    ),
+}
+
+EXEMPT_WITH_HELPER_AND_ORPHAN = {
+    "alpha/a.go": FILES["alpha/a.go"],
+    "alpha/port.go": (
+        "package alpha\n"
+        "\n"
+        "func PublicEntry() { internalHelper() }\n"
+        "\n"
+        "func internalHelper() {}\n"
+        "\n"
+        "func orphanHelper() {}\n"
+    ),
+}
+
+EXEMPT_WITH_HELPER_ONLY = {
+    "alpha/a.go": FILES["alpha/a.go"],
+    "alpha/port.go": (
+        "package alpha\n"
+        "\n"
+        "func PublicEntry() { internalHelper() }\n"
+        "\n"
+        "func internalHelper() {}\n"
+    ),
+}
+
+COMPOSITE_LITERAL_CROSS_PKG = {
+    "go.mod": "module example.com/repo\n\ngo 1.24\n",
+    "alpha/a.go": FILES["alpha/a.go"],
+    "alpha/id.go": (
+        "package alpha\n"
+        "\n"
+        "type CallID struct { Name string }\n"
+        "\n"
+        "func (c CallID) Key() string { return c.Name }\n"
+    ),
+    "beta/b.go": (
+        "package beta\n"
         "\n"
         "import \"example.com/repo/alpha\"\n"
         "\n"
-        "func ExampleExported() { alpha.Exported() }\n"
+        "func init() { _ = alpha.CallID{\n\tName: \"x\",\n}.Key() }\n"
     ),
 }
 
@@ -248,6 +313,10 @@ NO_GO = {"alpha/notes.md": "the package holds no Go file\n"}
 
 
 def main():
+    global CASES
+    FAILURES.clear()
+    CASES = 0
+
     run("a producer a consumer reaches is green", None)
 
     run("a family whose members only call each other is red",
@@ -259,8 +328,14 @@ def main():
     run("a same-package test call cannot rescue an unexported helper",
         "alpha/helper has no consumer", with_files(dict(HELPER, **CONSUMERS)))
 
-    run("a same-package test call can consume an exported symbol",
-        None, with_files(dict(EXPORTED, **EXPORTED_TEST_CONSUMER)))
+    run("a same-package test call cannot rescue an exported symbol",
+        "alpha/Exported has no consumer", with_files(dict(EXPORTED, **EXPORTED_TEST_CONSUMER)))
+
+    run("an external _test package call cannot rescue an exported symbol",
+        "alpha/Exported has no consumer", EXTERNAL_TEST_CONSUMER)
+
+    run("a cross-package *_test.go call cannot rescue an exported symbol",
+        "alpha/Exported has no consumer", CROSS_PKG_TEST_CONSUMER)
 
     run("an unimported foreign same-name token cannot rescue an exported symbol",
         "alpha/Exported has no consumer", with_files(dict(EXPORTED, **UNIMPORTED_CROSS_PACKAGE)))
@@ -294,8 +369,18 @@ def main():
     run("a call from another package with full module path import is a consumer",
         None, MODULE_CROSS_PACKAGE_FILES)
 
-    run("a call from examples/contract alone is not a consumer",
-        "alpha/Exported has no consumer", CONTRACT_EXAMPLE_FILES)
+    run("a cross-package multiline composite literal method call is a consumer",
+        None, COMPOSITE_LITERAL_CROSS_PKG)
+
+    run("a reviewed exemption for an outside consumer keeps reachable unexported helpers alive",
+        None,
+        EXEMPT_WITH_HELPER_ONLY,
+        golden=registry(exemptions=[exemption("alpha", "PublicEntry")]))
+
+    run("a reviewed exemption does not rescue an unreachable unexported orphan",
+        "alpha/orphanHelper has no consumer",
+        EXEMPT_WITH_HELPER_AND_ORPHAN,
+        golden=registry(exemptions=[exemption("alpha", "PublicEntry")]))
 
     run("a reviewed exemption for an outside consumer is green", None,
         with_files(HELPER),
@@ -332,6 +417,11 @@ def main():
         return 1
     print("%d/%d cases passed" % (CASES, CASES))
     return 0
+
+
+class TestCheckDeadProducers(unittest.TestCase):
+    def test_selftests(self):
+        self.assertEqual(main(), 0, "\n".join(FAILURES))
 
 
 if __name__ == "__main__":

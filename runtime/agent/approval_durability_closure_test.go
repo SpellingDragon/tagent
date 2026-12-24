@@ -177,8 +177,8 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	if err != nil {
 		t.Fatalf("NewBindings: %v", err)
 	}
-	loop := NewLoop(bindings, state.NewOccupancy(), "inst-c12", nil)
-	loop.SetHistory(chain)
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-c12")
+	loop.SetChain(chain)
 	loop.SetFactCommitter(chain.commit)
 	loop.SetApprovalBook(mgr)
 	loop.SetFuseLimits(FuseLimits{CallCap: 2})
@@ -293,8 +293,8 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	if err != nil {
 		t.Fatalf("NewBindings req-agent: %v", err)
 	}
-	reqLoop := NewLoop(reqBindings, state.NewOccupancy(), "inst-req", nil)
-	reqLoop.SetHistory(chain)
+	reqLoop := NewLoop(reqBindings, state.NewOccupancy(), "inst-req")
+	reqLoop.SetChain(chain)
 	reqLoop.SetFactCommitter(chain.commit)
 	reqLoop.SetApprovalBook(mgr)
 	reqAddr := event.Address{AgentID: "req-agent", SessionID: "c12-req-sess"}
@@ -423,8 +423,8 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	if err != nil {
 		t.Fatalf("NewBindings gov-agent: %v", err)
 	}
-	govLoop := NewLoop(govBindings, state.NewOccupancy(), "inst-gov", nil)
-	govLoop.SetHistory(govChain)
+	govLoop := NewLoop(govBindings, state.NewOccupancy(), "inst-gov")
+	govLoop.SetChain(govChain)
 	govLoop.SetFactCommitter(govChain.commit)
 	govLoop.SetApprovalBook(mgr)
 	govAddr := event.Address{AgentID: "gov-agent", SessionID: "c12-gov-sess"}
@@ -618,8 +618,8 @@ func TestApprovalOneTimeConsumeTTLBatchIDGovernanceEventBudgetAndStreamDeltaFold
 	if err != nil {
 		t.Fatalf("NewBindings ext-agent: %v", err)
 	}
-	extLoop := NewLoop(extBindings, state.NewOccupancy(), "inst-ext", nil)
-	extLoop.SetHistory(chain)
+	extLoop := NewLoop(extBindings, state.NewOccupancy(), "inst-ext")
+	extLoop.SetChain(chain)
 	extLoop.SetFactCommitter(chain.commit)
 	extAddr := event.Address{AgentID: "ext-agent", SessionID: "c12-ext-sess"}
 	extEvt := event.Event{

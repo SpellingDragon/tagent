@@ -1,7 +1,6 @@
 // Package rl is the training observation surface of the runtime: it declares the
-// versioned records emitted through the three plugin hooks, the episode and
-// dependency vocabulary those records split on, and the open streaming Sink port
-// backed by a single append-only JSONL file.
+// versioned records emitted through the three plugin hooks and the open
+// streaming Sink port backed by a single append-only JSONL file.
 //
 // Record identities come from the event package, the observed response is the
 // native model response, and no type here derives a second identity or owns a
@@ -24,54 +23,9 @@ type SchemaVersion string
 
 const (
 	// SchemaCurrent is the record schema version this package writes: the
-	// versioned episode, decision, attempt and observation records.
+	// versioned decision, attempt and observation records.
 	SchemaCurrent SchemaVersion = "tagent.record.v1"
-	// SchemaLegacyV2 names the legacy capture v2 record schema.
-	SchemaLegacyV2 SchemaVersion = "capture.v2"
-	// SchemaLegacyV1 names the legacy v1 trajectory dump schema.
-	SchemaLegacyV1 SchemaVersion = "trajectory.v1"
-	// SchemaUnknown names a line whose schema version is not recognised.
-	SchemaUnknown SchemaVersion = "unknown"
 )
-
-// Lineage states how certain a record's lineage is.
-type Lineage int
-
-const (
-	// LineageUnknown is the zero value: the record's origin could not be read.
-	LineageUnknown Lineage = iota
-	// LineageKnown is a lineage read from the application's own episode boundary.
-	LineageKnown
-)
-
-var lineageNames = map[Lineage]string{
-	LineageUnknown: "unknown",
-	LineageKnown:   "known",
-}
-
-// MarshalJSON writes one lineage as its explicit wire name.
-func (l Lineage) MarshalJSON() ([]byte, error) {
-	name, ok := lineageNames[l]
-	if !ok {
-		return nil, errUnknownState("lineage", int(l))
-	}
-	return json.Marshal(name)
-}
-
-// UnmarshalJSON reads one lineage from its explicit wire name.
-func (l *Lineage) UnmarshalJSON(data []byte) error {
-	var name string
-	if err := json.Unmarshal(data, &name); err != nil {
-		return err
-	}
-	for state, known := range lineageNames {
-		if known == name {
-			*l = state
-			return nil
-		}
-	}
-	return errUnknownState("lineage", name)
-}
 
 // LogprobsState states how the logprobs of one attempt are known.
 type LogprobsState int
@@ -161,20 +115,6 @@ type ModelViewRef struct {
 	PromptVersion string          `json:"prompt_version,omitempty"`
 	VisibleTools  []VersionedName `json:"visible_tools,omitempty"`
 	VisibleSkills []VersionedName `json:"visible_skills,omitempty"`
-}
-
-// EpisodeRecord is one business process as data: its lineage, its parent and the
-// dependencies that decide which records may be split apart from it.
-type EpisodeRecord struct {
-	Schema    SchemaVersion       `json:"schema"`
-	ID        event.EpisodeID     `json:"episode_id"`
-	ParentID  event.EpisodeID     `json:"parent_id,omitempty"`
-	RootID    event.EpisodeID     `json:"root_id,omitempty"`
-	Ancestors []event.EpisodeID   `json:"ancestors,omitempty"`
-	Sessions  []event.SessionID   `json:"sessions,omitempty"`
-	DependsOn []EpisodeDependency `json:"depends_on,omitempty"`
-	Lineage   Lineage             `json:"lineage"`
-	Timestamp time.Time           `json:"timestamp"`
 }
 
 // DecisionRecord is one self-contained model decision record aligned with its

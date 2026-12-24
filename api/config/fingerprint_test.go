@@ -171,7 +171,7 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 		{name: "memory tier", mutate: func(s *AgentSpec) { s.Memory.Type = "localfile" }},
 		{name: "embedding connection", mutate: func(s *AgentSpec) { s.Memory.Engine.Embedding.Model = "embedding-3" }},
 		{name: "base directory", mutate: func(s *AgentSpec) { s.File.BaseDir = "/tmp/base" }},
-		{name: "read root", mutate: func(s *AgentSpec) { s.File.ReadRoots = []string{"/tmp/a"} }},
+		{name: "exec user", mutate: func(s *AgentSpec) { s.Exec.User = "worker" }},
 		{name: "monitor interval", mutate: func(s *AgentSpec) { s.Exec.Monitor.Interval = time.Second }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -182,6 +182,15 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 			}
 		})
 	}
+	alice := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n    exec:\n      user: alice\n")
+	bob := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n    exec:\n      user: bob\n")
+	if gotAlice, gotBob := fingerprintOf(t, *alice), fingerprintOf(t, *bob); gotAlice == gotBob {
+		t.Fatalf("distinct exec.user values shared one fingerprint: %q", gotAlice)
+	}
+	blankUser := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n    exec:\n      user: \"   \"\n")
+	if got := fingerprintOf(t, *blankUser); got != bare {
+		t.Fatalf("whitespace-only exec.user moved the fingerprint: %q, want bare %q", got, bare)
+	}
 	spelled := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n    exec:\n      monitor:\n        interval: 60s\n")
 	compact := loadConfigDeclaration(t, "entry: main\nagents:\n  - id: main\n    model: m1\n    exec:\n      monitor:\n        interval: 1m\n")
 	if got, want := fingerprintOf(t, *spelled), fingerprintOf(t, *compact); got != want {
@@ -190,31 +199,24 @@ func TestFingerprintNamesSectionsOnlyWhenDeclared(t *testing.T) {
 }
 
 // TestCloneOwnsTheSectionSlices pins that a copied declaration shares no section slice with its source.
-// - mutating the read namespaces or the read roots of a copy reaches none of the original
+// - mutating the read namespaces of a copy reaches none of the original
 func TestCloneOwnsTheSectionSlices(t *testing.T) {
 	decl := loadConfigDeclaration(t, `entry: main
 agents:
   - id: main
     memory:
       read_namespaces: [audit]
-    file:
-      read_roots: [/tmp/a]
 `)
 	clone := decl.Clone()
 	clone.Agents[0].Memory.ReadNamespaces[0] = "changed"
-	clone.Agents[0].File.ReadRoots[0] = "changed"
 	agent := decl.Agents[0]
 	if got := agent.Memory.ReadNamespaces[0]; got != "audit" {
 		t.Fatalf("mutating a clone reached the source read face: %q", got)
-	}
-	if got := agent.File.ReadRoots[0]; got != "/tmp/a" {
-		t.Fatalf("mutating a clone reached the source read roots: %q", got)
 	}
 }
 
 // TestCloneOwnsEveryNestedValue pins that a copied declaration shares no map or slice with its source.
 // - mutating a copy's agent, tool, plugin, file, parameter and raw values reaches none of the original
-// - the accessor forms hand out copies with the same isolation
 func TestCloneOwnsEveryNestedValue(t *testing.T) {
 	const source = `entry: main
 agents:
@@ -250,17 +252,6 @@ agents:
 	}
 	if got := original.Raw["entry"]; got != "main" {
 		t.Fatalf("original raw entry = %v, want %q", got, "main")
-	}
-
-	agents := original.AgentSpecs()
-	agents[0].Plugins[0].Name = "changed"
-	raw := original.RawDocument()
-	raw["entry"] = "other"
-	if got := original.Agents[0].Plugins[0].Name; got != "audit" {
-		t.Fatalf("AgentSpecs handed out a shared plugin slice: %q", got)
-	}
-	if got := original.Raw["entry"]; got != "main" {
-		t.Fatalf("RawDocument handed out a shared document: %v", got)
 	}
 }
 

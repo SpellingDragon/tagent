@@ -24,8 +24,6 @@ const (
 	ConsumerName = "delivery"
 	// ModuleName is the plugin registry name the delivery module answers.
 	ModuleName = "delivery"
-	// CheckpointSliceName is the state slice key of the delivery consumer.
-	CheckpointSliceName = ConsumerName
 	// SettlementType is the committed fact type of delivery state transitions.
 	SettlementType = "delivery.settlement"
 	// RetryLimit is the default number of automatic redelivery attempts.

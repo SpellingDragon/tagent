@@ -513,8 +513,15 @@ agents:
 	if !firstSawReflow {
 		t.Errorf("first turn after cold boot did not receive interrupted task reflow for %s: %+v", taskID, reqs[0].Messages)
 	}
-	if atomicSymptomHasMessageContaining(reqs[1], "", string(taskID)) {
-		t.Errorf("second turn replayed already-consumed interrupted task %s", taskID)
+	lastReq := reqs[len(reqs)-1]
+	reflowMatches := 0
+	for _, msg := range lastReq.Messages {
+		if strings.Contains(msg.Content, string(taskID)) {
+			reflowMatches++
+		}
+	}
+	if reflowMatches != 1 {
+		t.Errorf("subsequent turn carried %d messages mentioning %s, want 1 durable history reflow (no amnesia and no duplicate injection)", reflowMatches, taskID)
 	}
 
 	verifyStore, err := ledger.OpenFactStore(ctx, ledger.StorageConfig{
@@ -530,7 +537,7 @@ agents:
 	if err != nil {
 		t.Fatalf("scan task records: %v", err)
 	}
-	var sawSettled, sawConsumed bool
+	var settledCount, consumedCount int
 	for _, rec := range records {
 		fact, decErr := task.DecodeTaskFact(rec.Body)
 		if decErr != nil {
@@ -540,14 +547,28 @@ agents:
 			continue
 		}
 		if fact.Transition == task.TransitionSettled && fact.Status == task.StatusInterrupted {
-			sawSettled = true
+			settledCount++
 		}
 		if fact.Transition == task.TransitionConsumed {
-			sawConsumed = true
+			consumedCount++
 		}
 	}
-	if !sawSettled || !sawConsumed {
-		t.Errorf("durable task chain transitions = (settled=%v, consumed=%v), want both true", sawSettled, sawConsumed)
+	if settledCount != 1 || consumedCount != 1 {
+		t.Errorf("durable task chain transitions = (settled=%d, consumed=%d), want (1, 1)", settledCount, consumedCount)
+	}
+	feedbacks, err := verifyStore.Scan(ctx, durable.ScanQuery{Scope: scope, Types: []string{event.TypeFeedback}})
+	if err != nil {
+		t.Fatalf("scan feedback records: %v", err)
+	}
+	reflowFacts := 0
+	wantReflowKey := event.EventID("task-reflow-" + string(taskID))
+	for _, rec := range feedbacks {
+		if rec.Header.ID == wantReflowKey {
+			reflowFacts++
+		}
+	}
+	if reflowFacts != 1 {
+		t.Errorf("durable %s feedback facts = %d, want 1", wantReflowKey, reflowFacts)
 	}
 }
 
@@ -697,8 +718,8 @@ agents:
       - %s
 `, provider.endpoint(), writeTool)
 		writeHostDocumentFile(t, cfgPath, doc)
-		if _, err := assembly.Boot(cfgPath); !errors.Is(err, assembly.ErrDeclarationInvalid) || !errors.Is(err, tagentfile.ErrWriteRequiresBaseDir) {
-			t.Errorf("Boot with %s without file.base_dir = %v, want ErrDeclarationInvalid wrapping ErrWriteRequiresBaseDir", writeTool, err)
+		if _, err := assembly.Boot(cfgPath); !errors.Is(err, assembly.ErrDeclarationInvalid) {
+			t.Errorf("Boot with %s without file.base_dir = %v, want ErrDeclarationInvalid", writeTool, err)
 		}
 	}
 
@@ -728,8 +749,7 @@ agents:
       type: journal
       path: data
     file:
-      read_roots:
-        - readonly
+      base_dir: readonly
     tools:
       - read_file
 `, provider.endpoint())
@@ -760,19 +780,27 @@ agents:
 	gotTools := append([]string(nil), observedTools...)
 	mu.Unlock()
 	if symptomContainsTool(gotTools, tagentfile.SaveFileToolName) || symptomContainsTool(gotTools, tagentfile.ReplaceContentToolName) {
-		t.Errorf("agent without file.base_dir exposed write tools: %v", gotTools)
+		t.Errorf("read-only agent exposed write tools: %v", gotTools)
 	}
 	if !symptomContainsTool(gotTools, tagentfile.ReadFileToolName) {
 		t.Errorf("agent with read_file missing read_file tool: %v", gotTools)
 	}
 
-	defaultTools, err := tagentfile.Tools(tagentfile.Options{ReadRoots: []string{roReadRoot}})
+	emptyTools, err := tagentfile.Tools(tagentfile.Options{})
 	if err != nil {
 		t.Fatalf("default file tools without base_dir failed: %v", err)
 	}
-	for _, tool := range defaultTools {
-		if decl := tool.Declaration(); decl != nil && (decl.Name == tagentfile.SaveFileToolName || decl.Name == tagentfile.ReplaceContentToolName) {
-			t.Errorf("default file surface without base_dir mounted write tool %q", decl.Name)
-		}
+	if len(emptyTools) != 0 {
+		t.Errorf("default file surface without base_dir mounted %d tools, want 0", len(emptyTools))
+	}
+	readOnlyTools, err := tagentfile.Tools(tagentfile.Options{
+		BaseDir: roReadRoot,
+		Tools:   []string{tagentfile.ReadFileToolName},
+	})
+	if err != nil {
+		t.Fatalf("read-only file tools failed: %v", err)
+	}
+	if len(readOnlyTools) != 1 || readOnlyTools[0].Declaration().Name != tagentfile.ReadFileToolName {
+		t.Errorf("read-only file surface = %d tools, want only %s", len(readOnlyTools), tagentfile.ReadFileToolName)
 	}
 }

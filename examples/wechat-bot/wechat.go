@@ -127,8 +127,9 @@ func (c *WechatAppConfig) EnsureDirs() error {
 // as approval) is read by assembly.Boot, which refuses an unknown key before
 // anything starts.
 type wechatConfig struct {
-	Entry string `yaml:"entry"`
-	App   struct {
+	Entry      string `yaml:"entry"`
+	MemoryRoot string
+	App        struct {
 		Wechat WechatAppConfig `yaml:"wechat"`
 	} `yaml:"app"`
 }
@@ -148,13 +149,20 @@ func loadWechatConfig(path string) (wechatConfig, error) {
 		return wechatConfig{}, fmt.Errorf("wechat-bot: read %s: %w", path, err)
 	}
 	var source struct {
-		Entry string    `yaml:"entry"`
-		App   yaml.Node `yaml:"app"`
+		Entry  string    `yaml:"entry"`
+		App    yaml.Node `yaml:"app"`
+		Agents map[string]struct {
+			Memory struct {
+				Type string `yaml:"type"`
+				Path string `yaml:"path"`
+			} `yaml:"memory"`
+		} `yaml:"agents"`
 	}
 	if err := yaml.Unmarshal(raw, &source); err != nil {
 		return wechatConfig{}, fmt.Errorf("wechat-bot: %w", err)
 	}
 	cfg := wechatConfig{Entry: strings.TrimSpace(source.Entry)}
+	cfg.MemoryRoot = resolveDurableMemoryRoot(baseDir, cfg.Entry, source.Agents)
 	if source.App.Kind != 0 {
 		section, err := strictWechatSection(source.App)
 		if err != nil {
@@ -180,6 +188,47 @@ func loadWechatConfig(path string) (wechatConfig, error) {
 		cfg.App.Wechat.WorkspaceDir = anchorConfigPath(baseDir, cfg.App.Wechat.WorkspaceDir)
 	}
 	return cfg, nil
+}
+
+// resolveDurableMemoryRoot locates the anchored persistent fact-store root
+// declared under agents[*].memory, returning empty for in-memory configurations.
+func resolveDurableMemoryRoot(baseDir, entry string, agents map[string]struct {
+	Memory struct {
+		Type string `yaml:"type"`
+		Path string `yaml:"path"`
+	} `yaml:"memory"`
+}) string {
+	pick := func(id string) string {
+		spec, ok := agents[id]
+		if !ok {
+			return ""
+		}
+		typ := strings.ToLower(strings.TrimSpace(spec.Memory.Type))
+		path := strings.TrimSpace(spec.Memory.Path)
+		if path == "" || typ == "memory" {
+			return ""
+		}
+		if typ == "" || typ == "journal" || typ == "localfile" {
+			return anchorConfigPath(baseDir, path)
+		}
+		return ""
+	}
+	if root := pick(entry); root != "" {
+		return root
+	}
+	ids := make([]string, 0, len(agents))
+	for id := range agents {
+		if id != entry {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if root := pick(id); root != "" {
+			return root
+		}
+	}
+	return ""
 }
 
 // anchorConfigPath resolves a non-empty relative path against the config file directory.
@@ -225,17 +274,17 @@ func dieIf(err error, what string) {
 }
 
 // hostRuntime is the application side of one assembled host: the one outbound
-// path, the session router and the internal inbox the channel drives. The
-// runtime itself (models, tools, storage, meditation, injection face) belongs to
-// assembly.Host.
+// path, the session router and the bounded in-memory receipt buffer the channel
+// drives. The runtime itself (models, tools, storage, meditation, injection face)
+// belongs to assembly.Host.
 type hostRuntime struct {
-	invoke  invokeFunc
-	router  *SessionRouter
-	inbox   *internalInbox
-	sender  *hostSender
-	seen    *SeenStore
-	gateway *approvalGateway
-	gates   sync.Map
+	invoke   invokeFunc
+	router   *SessionRouter
+	receipts *receiptBuffer
+	sender   *hostSender
+	seen     *SeenStore
+	gateway  *approvalGateway
+	gates    sync.Map
 }
 
 // invokeFunc drives one admitted delivery through the assembled host and reports
@@ -266,15 +315,10 @@ func (h *hostRuntime) Admit(key string) error {
 // host's own failure notice: this layer holds no cause and writes no second
 // wording, so the user reads one raw error instead of a canned sentence.
 //
-// The per-session lock covers the intake alone: the notices a session still has
-// to read and the text of this delivery are taken into one request under it, so
-// two deliveries of one chat never read the inbox for each other. The turn itself
-// runs outside the lock, because the host's own address gate orders the drives
-// and takes a message that arrives while one runs onto the chain of that turn: a
-// channel lock around the whole turn would park the second message behind the
-// first one again, which is the queue this runtime does not keep. A delivery the
-// host accepted beside a running turn answers no decision and no error, and that
-// silence is the accepted message: it is never read here as a failed turn.
+// The per-session lock covers the intake alone: pending in-memory delivery
+// receipts and the text of this delivery are taken into one request under it,
+// while the turn itself runs outside the lock so the host's own address gate
+// orders concurrent drives without channel-level queueing.
 func (h *hostRuntime) Drive(ctx context.Context, in inboundMessage) (event.Address, error) {
 	addr, err := h.router.AddressFor(in.ChatID)
 	if err != nil {
@@ -283,96 +327,95 @@ func (h *hostRuntime) Drive(ctx context.Context, in inboundMessage) (event.Addre
 	if err := h.router.Bind(addr, in.ChatID); err != nil {
 		return event.Address{}, err
 	}
-	return addr, h.drive(ctx, addr, "user", in)
+	return addr, h.drive(ctx, addr, "", "user", tagentmodel.Message{
+		Role:    tagentmodel.RoleUser,
+		Content: strings.TrimSpace(in.Text),
+	}, "")
 }
 
-// Wake drives the ops session once for the notices that already landed in its
-// inbox: no user input opens this round, so the notice is the whole material of
-// the turn. The address is the fixed target those notices were admitted for, and
-// the source is the one they were admitted from — an incomplete target is refused
-// by name instead of driving whichever session spoke last.
-func (h *hostRuntime) Wake(ctx context.Context, addr event.Address, source string) error {
+// WakeNotice drives one startup notice directly at the fixed ops address under
+// a deterministic invocation identity through the same host invoke path used by
+// chat deliveries. An incomplete address is refused by name.
+func (h *hostRuntime) WakeNotice(ctx context.Context, addr event.Address, invocationID event.InvocationID, source string, msg tagentmodel.Message) error {
 	if !addr.IsComplete() {
 		return fmt.Errorf("%w: %v", ErrOpsWakeAddressMissing, addr)
 	}
-	return h.drive(ctx, addr, source, inboundMessage{})
+	msg.Content = strings.TrimSpace(msg.Content)
+	if msg.Content == "" {
+		return nil
+	}
+	if msg.Role == "" {
+		msg.Role = tagentmodel.RoleUser
+	}
+	if invocationID == "" {
+		invocationID = stableNoticeInvocationID(addr, source, "", time.Time{}, []byte(msg.Content))
+	}
+	return h.drive(ctx, addr, invocationID, source, msg, source)
 }
 
-// drive hands one round of the named session to the host: the notices the session
-// still owes beside the text of the delivery that opened it. Every round this
-// runtime drives — a chat delivery and the wakeup of the ops session — leaves
-// through here, so the notices read under a round are confirmed by the same three
-// steps whichever arrival opened it, and there is no second wake path.
-// - A host that did not take the material leaves the notices admitted, so the next delivery reads them again instead of losing them beside a turn that never ran.
-// - A host that took the material confirms them: the records retire and the consumed markers are renamed.
-// - A failed terminal still took the material — the turn ran and read the notices — so only a host error leaves them owed.
-func (h *hostRuntime) drive(ctx context.Context, addr event.Address, source string, in inboundMessage) error {
-	input := h.intake(addr, in)
+// drive hands one round of the named session to the host: pending delivery
+// receipts beside the message that opened the round.
+func (h *hostRuntime) drive(ctx context.Context, addr event.Address, invID event.InvocationID, source string, msg tagentmodel.Message, noticeSource string) error {
+	input := h.intake(addr, msg, noticeSource)
 	if len(input.msgs) == 0 {
 		return nil
 	}
 	if h.invoke == nil {
-		h.inbox.Release(input.ids)
 		return errors.New("wechat-bot: the host runtime is not bound")
 	}
-	stopDrive := h.gateway.TrackDrive()
-	defer stopDrive()
+	if invID == "" {
+		invID = h.router.NextInvocation(addr)
+	}
 	failed, err := h.invoke(ctx, assembly.InvokeRequest{
-		InvocationID:  h.router.NextInvocation(addr),
+		InvocationID:  invID,
 		Address:       addr,
 		TriggerSource: source,
 		Input:         input.msgs,
 		InputMeta:     input.meta(),
 	})
 	if err != nil {
-		h.inbox.Release(input.ids)
-		_ = h.gateway.NotifyPending(ctx)
-		h.gateway.Trigger()
 		return err
 	}
-	h.inbox.Confirm(input.ids)
-	_ = h.gateway.NotifyPending(ctx)
-	h.gateway.Trigger()
 	if failed {
 		log.Debugf("[host] the turn of %s ended failed; the failure notice is delivered by the host", addr.SessionID)
 	}
 	return nil
 }
 
-// intakeBatch is the material one delivery admits: the notices the session still
-// has to read beside the admissions they were read under, so the confirmation
-// after the turn names the records it retires.
+// intakeBatch is the material one delivery admits: drained in-memory receipts
+// beside the triggering message and their per-message notice source labels.
 type intakeBatch struct {
 	msgs    []tagentmodel.Message
-	ids     []string
 	sources []string
 }
 
-// intake takes the material one delivery admits: the notices the session still
-// has to read beside the text of this delivery, read and composed under the
-// intake lock of the session so two deliveries of one chat never read the inbox
-// for each other. The turn is not held under that lock: the host orders the
-// drives of the session and takes a message that arrives beside a running turn
-// onto that turn's chain.
-func (h *hostRuntime) intake(addr event.Address, in inboundMessage) intakeBatch {
+// intake composes pending delivery receipts for addr with the triggering
+// message under the per-address intake lock.
+func (h *hostRuntime) intake(addr event.Address, msg tagentmodel.Message, noticeSource string) intakeBatch {
 	unlock := h.lockAddress(addr)
 	defer unlock()
-	msgs, ids := h.inbox.take(addr)
-	sources := make([]string, 0, len(ids)+1)
-	for _, id := range ids {
-		sources = append(sources, h.inbox.sourceOf(id))
+	queued := h.receipts.Drain(addr)
+	msgs := make([]tagentmodel.Message, 0, len(queued)+1)
+	sources := make([]string, 0, len(queued)+1)
+	for _, item := range queued {
+		msgs = append(msgs, item.msg)
+		sources = append(sources, item.source)
 	}
-	if text := strings.TrimSpace(in.Text); text != "" {
-		msgs = append(msgs, tagentmodel.Message{Role: tagentmodel.RoleUser, Content: text})
-		sources = append(sources, "")
+	if text := strings.TrimSpace(msg.Content); text != "" {
+		role := msg.Role
+		if role == "" {
+			role = tagentmodel.RoleUser
+		}
+		msgs = append(msgs, tagentmodel.Message{Role: role, Content: text})
+		sources = append(sources, noticeSource)
 	}
-	return intakeBatch{msgs: msgs, ids: ids, sources: sources}
+	return intakeBatch{msgs: msgs, sources: sources}
 }
 
 // meta names the source each message was admitted from, one entry per message
 // and in the same order, so a notice reads in the facts of its turn by the
 // source it came from while the round trigger source is left as declared. A
-// message the delivery itself carried names no source and stamps nothing.
+// plain user message names no source and stamps nothing.
 func (b intakeBatch) meta() []map[string]string {
 	meta := make([]map[string]string, len(b.msgs))
 	for i, source := range b.sources {
@@ -384,8 +427,7 @@ func (b intakeBatch) meta() []map[string]string {
 	return meta
 }
 
-// lockAddress serializes the intake of one session: the take of the notices it
-// still has to read beside the text of the delivery that is being admitted.
+// lockAddress serializes the intake of one session.
 func (h *hostRuntime) lockAddress(addr event.Address) func() {
 	value, _ := h.gates.LoadOrStore(addr, &sync.Mutex{})
 	mu := value.(*sync.Mutex)
@@ -393,19 +435,9 @@ func (h *hostRuntime) lockAddress(addr event.Address) func() {
 	return mu.Unlock
 }
 
-// noticeInboxDir is the directory under the configuration directory that keeps
-// the admitted notices: one file per admission, removed only when the turn that
-// read the notice is confirmed.
-const noticeInboxDir = "notice-inbox"
-
-// noticeRecordSuffix is the suffix of one durable admission record.
-const noticeRecordSuffix = ".json"
-
 var (
 	// ErrNoticeAddressIncomplete names the refusal of an admission that names no
-	// complete address: a notice no session is named for has no reader, and the
-	// pending queue the arrival order decided is the mechanism the fixed target
-	// deleted.
+	// complete address.
 	ErrNoticeAddressIncomplete = errors.New("wechat-bot: the notice names no complete address")
 
 	// ErrOpsWakeAddressMissing names the refusal to wake an ops target that is
@@ -413,416 +445,72 @@ var (
 	ErrOpsWakeAddressMissing = errors.New("wechat-bot: the ops session is declared beside no complete address")
 )
 
-// internalInbox holds the internal notices a session has to read on its next
-// turn. Every notice is admitted as a durable record under a stable identity —
-// the source it came from, a digest of its body and the admission ordinal — so a
-// notice admitted before a stop is still in the inbox after the next start. The
-// three steps are separate: an admitted notice is not delivered, a delivered
-// notice is not consumed, and only the confirmation of the turn that read it
-// retires the record and writes the consumed marker. An admission is therefore
-// retryable: a redelivery answers the record already in the inbox instead of
-// opening a second one.
-type internalInbox struct {
-	mu      sync.Mutex
-	dir     string
-	records map[string]*noticeRecord
-	order   []string
-	byAddr  map[event.Address][]string
-	claimed map[string]bool
-	seq     int
+// maxReceiptsPerAddress caps buffered in-memory delivery receipts per session address.
+const maxReceiptsPerAddress = 32
 
-	// observe is the fault-injection seam one crash check reads at each durable
-	// step; production leaves it nil and pays one nil check per step.
-	observe func(step string)
+// queuedReceipt is one buffered in-memory delivery receipt paired with its source tag.
+type queuedReceipt struct {
+	source string
+	msg    tagentmodel.Message
 }
 
-// noticeRecord is one durable admission: the stable identity of a notice, its
-// body, the address it waits for and the marker file its confirmation retires.
-type noticeRecord struct {
-	ID      string           `json:"id"`
-	Source  string           `json:"source"`
-	Seq     int              `json:"seq"`
-	Role    tagentmodel.Role `json:"role,omitempty"`
-	Content string           `json:"content"`
-	Agent   string           `json:"agent,omitempty"`
-	Session string           `json:"session,omitempty"`
-	Marker  string           `json:"marker,omitempty"`
-	Suffix  string           `json:"suffix,omitempty"`
+// receiptBuffer holds bounded per-address delivery receipts in memory until the
+// session's next turn drains them. Incomplete addresses are dropped with a log.
+type receiptBuffer struct {
+	mu     sync.Mutex
+	byAddr map[event.Address][]queuedReceipt
 }
 
-// addressOf reports the address the record waits for. A record that names an
-// incomplete address is one a previous version admitted without a fixed target:
-// it is readable by no session and the load warns about it by name.
-func (rec *noticeRecord) addressOf() event.Address {
-	return event.Address{AgentID: event.AgentID(rec.Agent), SessionID: event.SessionID(rec.Session)}
+// newReceiptBuffer returns an empty bounded in-memory receipt buffer.
+func newReceiptBuffer() *receiptBuffer {
+	return &receiptBuffer{byAddr: make(map[event.Address][]queuedReceipt)}
 }
 
-// newInternalInbox opens the inbox under the named directory: the records a
-// previous process left behind are read back, and an empty directory keeps the
-// inbox in memory alone.
-func newInternalInbox(dir string) (*internalInbox, error) {
-	in := &internalInbox{
-		dir:     dir,
-		records: map[string]*noticeRecord{},
-		byAddr:  map[event.Address][]string{},
-		claimed: map[string]bool{},
-	}
-	if dir == "" {
-		return in, nil
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("wechat-bot: prepare the notice inbox %s: %w", dir, err)
-	}
-	if err := in.load(); err != nil {
-		return nil, err
-	}
-	return in, nil
-}
-
-// load reads back the admissions a previous process left behind, in the order
-// their ordinals name, so the next start reads the notices the last one owed.
-func (in *internalInbox) load() error {
-	entries, err := os.ReadDir(in.dir)
-	if err != nil {
-		return fmt.Errorf("wechat-bot: read the notice inbox %s: %w", in.dir, err)
-	}
-	records := make([]*noticeRecord, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), noticeRecordSuffix) {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(in.dir, entry.Name()))
-		if err != nil {
-			return fmt.Errorf("wechat-bot: read the notice record %s: %w", entry.Name(), err)
-		}
-		rec := &noticeRecord{}
-		if err := json.Unmarshal(raw, rec); err != nil {
-			return fmt.Errorf("wechat-bot: parse the notice record %s: %w", entry.Name(), err)
-		}
-		records = append(records, rec)
-	}
-	sort.Slice(records, func(i, j int) bool { return records[i].Seq < records[j].Seq })
-	for _, rec := range records {
-		in.index(rec)
-		if rec.Seq > in.seq {
-			in.seq = rec.Seq
-		}
-	}
-	return nil
-}
-
-// index files one admitted record in the order and the address queue it belongs
-// to. A record that names no complete address is filed in no queue: the pending
-// queue the arrival order decided was deleted with the fixed target, so such a
-// record is readable by no session and the warning names it instead.
-func (in *internalInbox) index(rec *noticeRecord) {
-	in.records[rec.ID] = rec
-	in.order = append(in.order, rec.ID)
-	addr := rec.addressOf()
-	if !addr.IsComplete() {
-		log.Warnf("[inbox] the record %s names no complete address; no session reads it", rec.ID)
+// InjectInternal appends one delivery receipt for addr, bounding memory per
+// address and deduplicating identical standing entries.
+func (b *receiptBuffer) InjectInternal(addr event.Address, source string, msg tagentmodel.Message) {
+	if b == nil {
 		return
 	}
-	in.byAddr[addr] = append(in.byAddr[addr], rec.ID)
-}
-
-// InjectInternal admits one internal notice for the named address without a
-// consumed marker. An address that is not complete is refused by name: a notice
-// no session is named for has no reader, and the pending queue the arrival order
-// decided is gone with the fixed target. A notice the inbox already holds under
-// the same identity is not admitted twice.
-func (in *internalInbox) InjectInternal(addr event.Address, source string, msg tagentmodel.Message) {
-	if _, err := in.AdmitNotice(addr, source, msg, "", ""); err != nil {
-		log.Errorf("[inbox] admit the %s notice for %s: %v", source, addr.SessionID, err)
-	}
-}
-
-// AdmitNotice admits one internal notice for the named address and names the
-// marker file whose consumed suffix is written when the notice is confirmed. The
-// address is the fixed target the notice waits for, so an address that is not
-// complete is refused by name instead of being admitted for whichever session
-// reads first. A redelivery answers the record already in the inbox — the same
-// marker for a startup notice, the same source beside the same body otherwise —
-// so a notice relanded after a stop opens no second record.
-func (in *internalInbox) AdmitNotice(addr event.Address, source string, msg tagentmodel.Message, marker, suffix string) (string, error) {
-	if in == nil {
-		return "", nil
-	}
 	if !addr.IsComplete() {
-		return "", fmt.Errorf("%w: the %s notice names %v", ErrNoticeAddressIncomplete, source, addr)
+		log.Errorf("[receipt] reject %s receipt for incomplete address %v: %v", source, addr, ErrNoticeAddressIncomplete)
+		return
 	}
 	if msg.Role == "" {
 		msg.Role = tagentmodel.RoleUser
 	}
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	if id := in.find(source, msg.Content, marker); id != "" {
-		log.Infof("[inbox] the %s notice is already admitted as %s; no second record", source, id)
-		return id, nil
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.byAddr == nil {
+		b.byAddr = make(map[event.Address][]queuedReceipt)
 	}
-	rec := &noticeRecord{
-		ID:      fmt.Sprintf("%s-%s-%d", noticeSourceSlug(source), noticeDigest(msg.Content), in.seq+1),
-		Source:  source,
-		Seq:     in.seq + 1,
-		Role:    msg.Role,
-		Content: msg.Content,
-		Marker:  marker,
-		Suffix:  suffix,
-		Agent:   string(addr.AgentID),
-		Session: string(addr.SessionID),
-	}
-	if err := in.persist(rec); err != nil {
-		return "", err
-	}
-	in.seq = rec.Seq
-	in.index(rec)
-	log.Infof("[inbox] admitted the %s notice for %s as %s", source, addr.SessionID, rec.ID)
-	in.step("admitted")
-	return rec.ID, nil
-}
-
-// find answers the record a redelivery answers: the same marker in the inbox, or
-// the same source beside a body of the same digest.
-func (in *internalInbox) find(source, content, marker string) string {
-	if marker != "" {
-		for _, id := range in.order {
-			if rec := in.records[id]; rec != nil && rec.Marker == marker {
-				return id
-			}
-		}
-	}
-	digest := noticeDigest(content)
-	for _, id := range in.order {
-		rec := in.records[id]
-		if rec == nil || rec.Source != source {
-			continue
-		}
-		if noticeDigest(rec.Content) == digest {
-			return id
-		}
-	}
-	return ""
-}
-
-// persist lands one admission on disk; an inbox without a directory keeps the
-// record in memory alone. The record is written beside its final name and
-// renamed into place, so a stop mid-write leaves no half record to read back.
-func (in *internalInbox) persist(rec *noticeRecord) error {
-	if in.dir == "" {
-		return nil
-	}
-	body, err := json.Marshal(rec)
-	if err != nil {
-		return fmt.Errorf("wechat-bot: encode the notice record %s: %w", rec.ID, err)
-	}
-	path := in.path(rec.ID)
-	if err := os.WriteFile(path+".tmp", body, 0o644); err != nil {
-		return fmt.Errorf("wechat-bot: write the notice record %s: %w", rec.ID, err)
-	}
-	if err := os.Rename(path+".tmp", path); err != nil {
-		return fmt.Errorf("wechat-bot: land the notice record %s: %w", rec.ID, err)
-	}
-	return nil
-}
-
-// path names the file one record is kept under.
-func (in *internalInbox) path(id string) string {
-	return filepath.Join(in.dir, id+noticeRecordSuffix)
-}
-
-// take returns the notices waiting for the named address as copies beside
-// the records they were read under, and marks them read by this turn. The
-// records stay admitted until Confirm retires them, so a stop between the read
-// and the confirmation leaves the notice to be read again by the next turn.
-func (in *internalInbox) take(addr event.Address) ([]tagentmodel.Message, []string) {
-	if in == nil {
-		return nil, nil
-	}
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	var out []tagentmodel.Message
-	var ids []string
-	collect := func(id string) {
-		rec := in.records[id]
-		if rec == nil || in.claimed[id] {
+	queue := b.byAddr[addr]
+	for _, existing := range queue {
+		if existing.source == source && existing.msg.Content == msg.Content {
 			return
 		}
-		role := rec.Role
-		if role == "" {
-			role = tagentmodel.RoleUser
-		}
-		out = append(out, tagentmodel.Message{Role: role, Content: rec.Content})
-		in.claimed[id] = true
-		ids = append(ids, id)
 	}
-	for _, id := range in.byAddr[addr] {
-		collect(id)
+	if len(queue) >= maxReceiptsPerAddress {
+		queue = append([]queuedReceipt(nil), queue[len(queue)-maxReceiptsPerAddress+1:]...)
 	}
-	if len(ids) > 0 {
-		in.step("drained")
-	}
-	return out, ids
+	b.byAddr[addr] = append(queue, queuedReceipt{source: source, msg: msg})
 }
 
-// sourceOf answers the source one admitted record names, so the material read
-// from it carries that source into the facts of its turn instead of reading as
-// one anonymous input beside the text of the delivery it came with.
-func (in *internalInbox) sourceOf(id string) string {
-	if in == nil {
-		return ""
+// Drain returns and clears the buffered receipts waiting for addr.
+func (b *receiptBuffer) Drain(addr event.Address) []queuedReceipt {
+	if b == nil || !addr.IsComplete() {
+		return nil
 	}
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	if rec := in.records[id]; rec != nil {
-		return rec.Source
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	queue := b.byAddr[addr]
+	if len(queue) == 0 {
+		return nil
 	}
-	return ""
-}
-
-// Drain returns the notices waiting for the named address as copies. It retires
-// nothing: the records stay admitted until Confirm, which is what keeps a notice
-// owed across a failed or stopped turn. An incomplete address names no session
-// and therefore reads nothing back.
-func (in *internalInbox) Drain(addr event.Address) []tagentmodel.Message {
-	msgs, _ := in.take(addr)
-	return msgs
-}
-
-// Release hands back the notices a turn read but never handed over to the host:
-// the records stay admitted and the next turn reads them again.
-func (in *internalInbox) Release(ids []string) {
-	if in == nil {
-		return
-	}
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	for _, id := range ids {
-		delete(in.claimed, id)
-	}
-	if len(ids) > 0 {
-		in.step("released")
-	}
-}
-
-// Confirm retires the records the named notices were read under. The consumed
-// marker is renamed first and the record is removed only beside a marker that is
-// already gone: a rename that fails keeps the notice admitted for the next turn
-// instead of losing it, and a confirmation repeated after a stop retires the
-// record instead of reporting the rename twice.
-func (in *internalInbox) Confirm(ids []string) {
-	if in == nil {
-		return
-	}
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	for _, id := range ids {
-		delete(in.claimed, id)
-		rec := in.records[id]
-		if rec == nil {
-			continue
-		}
-		if !in.retireMarker(rec) {
-			continue
-		}
-		in.remove(rec)
-	}
-}
-
-// retireMarker renames the marker the notice was admitted for and reports
-// whether the record may retire: a marker an earlier confirmation already
-// renamed reads as done, because the consumed suffix is the only completion
-// word this inbox writes.
-func (in *internalInbox) retireMarker(rec *noticeRecord) bool {
-	if rec.Marker == "" || rec.Suffix == "" {
-		return true
-	}
-	if _, err := os.Stat(rec.Marker); err != nil {
-		if os.IsNotExist(err) {
-			return true
-		}
-		log.Warnf("[inbox] notice %s stays admitted: the marker %s is unreadable: %v", rec.ID, rec.Marker, err)
-		return false
-	}
-	consumed := rec.Marker + rec.Suffix
-	if err := os.Rename(rec.Marker, consumed); err != nil {
-		log.Warnf("[inbox] notice %s stays admitted: the consumed marker rename failed: %v", rec.ID, err)
-		return false
-	}
-	log.Infof("[inbox] notice %s renamed its marker → %s", rec.ID, consumed)
-	in.step("marker-renamed")
-	return true
-}
-
-// remove drops one confirmed record from the index and from the disk; a removal
-// the disk refuses is reported, and the record then reads back on the next start
-// rather than being lost.
-func (in *internalInbox) remove(rec *noticeRecord) {
-	delete(in.records, rec.ID)
-	delete(in.claimed, rec.ID)
-	for i, id := range in.order {
-		if id == rec.ID {
-			in.order = append(in.order[:i], in.order[i+1:]...)
-			break
-		}
-	}
-	addr := rec.addressOf()
-	if addr.IsComplete() {
-		in.byAddr[addr] = dropNoticeID(in.byAddr[addr], rec.ID)
-		if len(in.byAddr[addr]) == 0 {
-			delete(in.byAddr, addr)
-		}
-	}
-	if in.dir != "" {
-		if err := os.Remove(in.path(rec.ID)); err != nil && !os.IsNotExist(err) {
-			log.Warnf("[inbox] the confirmed record %s was not removed from %s: %v", rec.ID, in.dir, err)
-		}
-	}
-	log.Infof("[inbox] notice %s confirmed", rec.ID)
-	in.step("retired")
-}
-
-// step hands one durable step to the fault-injection seam; production runs with
-// no seam and reaches no branch here.
-func (in *internalInbox) step(name string) {
-	if in.observe != nil {
-		in.observe(name)
-	}
-}
-
-// dropNoticeID removes one identity from a queue and keeps the queue order.
-func dropNoticeID(ids []string, id string) []string {
-	for i, got := range ids {
-		if got == id {
-			return append(ids[:i], ids[i+1:]...)
-		}
-	}
-	return ids
-}
-
-// noticeDigest is the body digest of the identity: two notices of one source
-// with the same body answer the same identity and are admitted once.
-func noticeDigest(content string) string {
-	sum := sha256.Sum256([]byte(content))
-	return hex.EncodeToString(sum[:])[:12]
-}
-
-// noticeSourceSlug keeps the source readable in the record name: every byte a
-// file name does not take becomes a dash.
-func noticeSourceSlug(source string) string {
-	slug := make([]byte, 0, len(source))
-	for i := 0; i < len(source); i++ {
-		c := source[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
-			slug = append(slug, c)
-		default:
-			slug = append(slug, '-')
-		}
-	}
-	if len(slug) == 0 {
-		return "notice"
-	}
-	return string(slug)
+	out := make([]queuedReceipt, len(queue))
+	copy(out, queue)
+	delete(b.byAddr, addr)
+	return out
 }
 
 // sendToolLineage 是主动通道回执的血统标注：与投递终态回执同族，落在门内——只留痕，不自达。
@@ -945,8 +633,8 @@ func (h *hostSender) deliverFiles(ctx context.Context, req sendRequest, target, 
 // address that produced it.
 const receiptLineage = "delivery_receipt"
 
-// receiptInjector is the narrow host-side view of the inbox a receipt is queued
-// into; *internalInbox satisfies it.
+// receiptInjector is the narrow host-side view of the receipt buffer a delivery
+// receipt is queued into; *receiptBuffer satisfies it.
 type receiptInjector interface {
 	InjectInternal(addr event.Address, source string, msg tagentmodel.Message)
 }
@@ -1377,18 +1065,18 @@ func bindChannel(host *hostRuntime, bot wechatChannel, cfg WechatAppConfig) *syn
 	return typingActive
 }
 
-// registerHandlers registers the inbound hook of the channel: approval rulings
-// first, then dedup, classification, media intake and the drive.
+// registerHandlers registers the inbound hook of the channel: dedup first, then
+// approval rulings, classification, media intake and the drive.
 func registerHandlers(host *hostRuntime, bot wechatChannel, gateway *approvalGateway, cfg WechatAppConfig, typingActive *sync.Map) {
 	bot.OnMessage(func(ctx context.Context, msg *wechat.Message) error {
+		if err := host.Admit(DedupKey(msg)); err != nil {
+			log.Warnf("[Dedup] duplicate message dropped (chat=%s)", msg.FromUserID)
+			return nil
+		}
 		if handled, reply, _ := gateway.Resolve(msg.FromUserID, msg.Text()); handled {
 			if reply != "" {
 				_ = bot.SendTextToUser(ctx, msg.FromUserID, reply)
 			}
-			return nil
-		}
-		if err := host.Admit(DedupKey(msg)); err != nil {
-			log.Warnf("[Dedup] duplicate message dropped (chat=%s)", msg.FromUserID)
 			return nil
 		}
 
@@ -1461,27 +1149,23 @@ func newWechatApp(cfg wechatConfig, gateway *approvalGateway) (*wechatApp, error
 	if err != nil {
 		return nil, err
 	}
+	receipts := newReceiptBuffer()
 	app := &wechatApp{cfg: cfg, gateway: gateway}
 	app.host = &hostRuntime{
-		router:  router,
-		gateway: gateway,
-		sender:  &hostSender{router: router, typingActive: &sync.Map{}, workspaceDir: cfg.App.Wechat.WorkspaceDir},
+		router:   router,
+		receipts: receipts,
+		gateway:  gateway,
+		sender:   &hostSender{router: router, typingActive: &sync.Map{}, inj: receipts, workspaceDir: cfg.App.Wechat.WorkspaceDir},
 	}
 	return app, nil
 }
 
-// prepare creates channel directories and opens durable stores after Boot succeeds.
+// prepare creates channel directories and opens the dedup store after Boot succeeds.
 func (a *wechatApp) prepare() error {
 	if err := a.cfg.App.Wechat.EnsureDirs(); err != nil {
 		return err
 	}
-	inbox, err := newInternalInbox(filepath.Join(a.cfg.App.Wechat.ConfigDir, noticeInboxDir))
-	if err != nil {
-		return err
-	}
 	seen := NewSeenStore(a.cfg.App.Wechat.ConfigDir, slog.Default())
-	a.host.inbox = inbox
-	a.host.sender.inj = inbox
 	a.host.seen = seen
 	return nil
 }
@@ -1496,19 +1180,17 @@ func (a *wechatApp) options() []assembly.HostOption {
 
 // noticeWiring reports the fixed target and the scene face of the two startup
 // notices: the ops session this document declares beside this host's own wake
-// path, and the tail of the fact chain the assembled run observes. It is the one
-// place that decision is made, so the notices can never start beside a nil scene
-// face or beside a second wake path.
+// path, and the bounded HeadersOnly tail reader of the durable fact store.
 func (a *wechatApp) noticeWiring(host *assembly.Host) (noticeOps, tailQuerier) {
 	return noticeOps{
 		address: opsSessionAddress(a.cfg.Entry, a.cfg.App.Wechat.OpsSession),
 		wake:    a.host,
-	}, opsScene(host)
+	}, opsScene(host, a.cfg.MemoryRoot)
 }
 
 // bindWechat completes the application side once Boot assembled the runtime: the bot
-// logs in, the one outbound path and the inbound hooks are bound, and the
-// one-shot startup notices wait beside them.
+// logs in, the one outbound path and the inbound hooks are bound, pending approvals
+// recovered at boot are announced once, and the one-shot startup notices wait beside them.
 func (a *wechatApp) bindWechat(ctx context.Context, host *assembly.Host) error {
 	if a.bot == nil {
 		a.bot = newWechatBot(a.cfg.App.Wechat)
@@ -1523,18 +1205,18 @@ func (a *wechatApp) bindWechat(ctx context.Context, host *assembly.Host) error {
 	if host != nil && host.Run() != nil && a.host != nil && a.host.router != nil {
 		a.host.router.Prewarm(host.Run().ActiveSessions(""))
 	}
+	a.gateway.SetContext(ctx)
 	a.gateway.BindManager(host.Approvals())
 	a.gateway.SetSender(a.bot)
 	if err := login(ctx, a.bot); err != nil {
 		return err
 	}
 	_ = a.gateway.NotifyPending(ctx)
-	go a.gateway.StartNotifier(ctx)
 	a.typing = bindChannel(a.host, a.bot, a.cfg.App.Wechat)
 	registerHandlers(a.host, a.bot, a.gateway, a.cfg.App.Wechat, a.typing)
 	ops, scene := a.noticeWiring(host)
-	go injectRestartNotice(a.host.inbox, ops, scene, a.cfg.Entry, "run", noticeWaitMax)
-	go maybeConsumeSystemAlert(a.host.inbox, ops, "run", 5*time.Second)
+	go injectRestartNotice(ops, scene, a.cfg.Entry, "run", noticeWaitMax)
+	go maybeConsumeSystemAlert(ops, "run", 5*time.Second)
 	return nil
 }
 

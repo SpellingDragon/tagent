@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 
@@ -29,16 +30,15 @@ const (
 	paramCompressThreshold = "compress_threshold"
 	paramKeepRecentTasks   = "keep_recent_tasks"
 
-	foldedSnippetRunes  = 48
-	summarySnippetRunes = 96
+	foldedSnippetRunes     = 48
+	summarySnippetRunes    = 96
+	maxHistorySummaryBytes = 4096
+	foldedPrefix           = "[folded] "
+	bareFoldedMarker       = "[folded]"
 )
 
-var (
-	// ErrInvalidParams reports module parameters outside the declared fields.
-	ErrInvalidParams = errors.New("compress: invalid module params")
-	// ErrCorruptSnapshot reports a snapshot payload that cannot be restored.
-	ErrCorruptSnapshot = errors.New("compress: corrupt snapshot payload")
-)
+// ErrInvalidParams reports module parameters outside the declared fields.
+var ErrInvalidParams = errors.New("compress: invalid module params")
 
 // Option configures one compress module at construction.
 type Option func(*Module)
@@ -115,62 +115,16 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 		}
 		window = window.Normalized()
 	}
-	var (
-		consumers []plugin.StatefulConsumer
-		consumer  *windowConsumer
-	)
-	if windowed {
-		consumer = &windowConsumer{window: window}
-		consumers = []plugin.StatefulConsumer{consumer}
-	}
 	return plugin.Bundle{
 		Name:         ModuleName,
 		RequestHooks: []plugin.RequestHook{ageFoldHook(env.Facts, window)},
-		Consumers:    consumers,
 		Diagnostics: func(diagCtx context.Context) (any, error) {
 			if err := diagCtx.Err(); err != nil {
 				return nil, err
 			}
-			if consumer != nil {
-				return consumer.window, nil
-			}
 			return window, nil
 		},
 	}, nil
-}
-
-// windowConsumer is a zero-storage stateful consumer that participates in
-// checkpoint registration for windowed compress mounts without persisting state.
-type windowConsumer struct {
-	window FoldWindow
-}
-
-var _ plugin.StatefulConsumer = (*windowConsumer)(nil)
-
-// Name answers the canonical compress consumer name.
-func (c *windowConsumer) Name() string { return ModuleName }
-
-// Apply is a no-op because compress computes folds deterministically from facts.
-func (c *windowConsumer) Apply(context.Context, event.Address, plugin.CommittedFact) error {
-	return nil
-}
-
-// Snapshot returns an explicit empty JSON object because no mutable state is held.
-func (c *windowConsumer) Snapshot(context.Context, event.Address) ([]byte, error) {
-	return []byte("{}"), nil
-}
-
-// Restore accepts empty payloads and valid JSON objects, rejecting malformed payloads.
-func (c *windowConsumer) Restore(_ context.Context, _ event.Address, raw []byte) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return fmt.Errorf("%w: snapshot payload must be a JSON object", ErrCorruptSnapshot)
-	}
-	return nil
 }
 
 // ageFoldHook returns a deterministic request hook that folds older task turns
@@ -196,7 +150,7 @@ func ageFoldHook(facts plugin.ScopedFactReader, window FoldWindow) plugin.Reques
 				return folded, plugin.Allow(), nil
 			}
 		}
-		return foldInMemory(payload, window), plugin.Allow(), nil
+		return foldInMemory(payload, window, threshold), plugin.Allow(), nil
 	}
 }
 
@@ -226,7 +180,7 @@ func foldFromFacts(ctx context.Context, facts plugin.ScopedFactReader, payload p
 	}
 	proj := replay.NewReplayProjection()
 	msgByKey := make(map[event.EventID]trpcmodel.Message, lastOut+1)
-	rawClosedCount := 0
+	closedMsgs := make([]trpcmodel.Message, 0, lastOut+1)
 	for _, rec := range ordered[:lastOut+1] {
 		if isNonConversationalFactType(rec.Type) || rec.Meta["delegated_part"] == "instruction" {
 			continue
@@ -249,11 +203,11 @@ func foldFromFacts(ctx context.Context, facts plugin.ScopedFactReader, payload p
 				msgByKey[key] = msg
 			}
 			if msg.Role != trpcmodel.RoleSystem {
-				rawClosedCount++
+				closedMsgs = append(closedMsgs, msg)
 			}
 		}
 	}
-	if rawClosedCount == 0 {
+	if len(closedMsgs) == 0 {
 		return payload, false, nil
 	}
 
@@ -261,8 +215,9 @@ func foldFromFacts(ctx context.Context, facts plugin.ScopedFactReader, payload p
 	if keepRecent < 1 {
 		keepRecent = DefaultKeepRecentTasks
 	}
+	summaryLimit := historySummaryLimitBytes(threshold)
 	leadingSys, bodyMsgs := splitLeadingSystem(payload.Messages)
-	tail := extractInFlightTail(bodyMsgs, rawClosedCount)
+	tail := extractInFlightTail(bodyMsgs, closedMsgs)
 
 	triggered := false
 	for range 2 {
@@ -277,7 +232,7 @@ func foldFromFacts(ctx context.Context, facts plugin.ScopedFactReader, payload p
 			break
 		}
 		triggered = true
-		candidate := rebuildFoldedPayload(payload, leadingSys, proj.Entries(), msgByKey, tail)
+		candidate := rebuildFoldedPayload(payload, leadingSys, proj.Entries(), msgByKey, tail, summaryLimit)
 		if requestVolumeBytes(candidate) <= threshold {
 			return candidate, true, nil
 		}
@@ -285,12 +240,12 @@ func foldFromFacts(ctx context.Context, facts plugin.ScopedFactReader, payload p
 	if !triggered {
 		return payload, true, nil
 	}
-	return rebuildFoldedPayload(payload, leadingSys, proj.Entries(), msgByKey, tail), true, nil
+	return rebuildFoldedPayload(payload, leadingSys, proj.Entries(), msgByKey, tail, summaryLimit), true, nil
 }
 
 // foldInMemory partitions payload messages into turns, keeps the in-flight tail
 // and the most recent completed turns whole, and folds older completed turns.
-func foldInMemory(payload plugin.RequestPayload, window FoldWindow) plugin.RequestPayload {
+func foldInMemory(payload plugin.RequestPayload, window FoldWindow, threshold int) plugin.RequestPayload {
 	if len(payload.Messages) == 0 {
 		return payload
 	}
@@ -330,12 +285,41 @@ func foldInMemory(payload plugin.RequestPayload, window FoldWindow) plugin.Reque
 	older := completed[:len(completed)-keep]
 	recent := completed[len(completed)-keep:]
 
+	summaryLimit := historySummaryLimitBytes(threshold)
+	foldedSummaries := make([]string, 0, len(older))
+	totalSummaryBytes := 0
+	for _, turn := range older {
+		s := foldTurnSummary(turn)
+		foldedSummaries = append(foldedSummaries, s)
+		totalSummaryBytes += len(s)
+	}
+
 	out := make([]trpcmodel.Message, 0, len(leading)+len(older)+len(payload.Messages))
 	out = append(out, leading...)
-	for _, turn := range older {
+	if totalSummaryBytes <= summaryLimit {
+		for _, s := range foldedSummaries {
+			out = append(out, trpcmodel.Message{
+				Role:    trpcmodel.RoleUser,
+				Content: s,
+			})
+		}
+	} else {
+		bodies := make([]string, 0, len(foldedSummaries))
+		for _, s := range foldedSummaries {
+			body := strings.TrimPrefix(s, foldedPrefix)
+			body = strings.TrimPrefix(body, bareFoldedMarker)
+			body = strings.TrimSpace(body)
+			if body != "" {
+				bodies = append(bodies, body)
+			}
+		}
+		merged := bareFoldedMarker
+		if len(bodies) > 0 {
+			merged = capFoldedText(foldedPrefix, strings.Join(bodies, "; "), summaryLimit)
+		}
 		out = append(out, trpcmodel.Message{
 			Role:    trpcmodel.RoleUser,
-			Content: foldTurnSummary(turn),
+			Content: merged,
 		})
 	}
 	for _, turn := range recent {
@@ -395,6 +379,7 @@ func rebuildFoldedPayload(
 	entries []replay.ProjectionEntry,
 	msgByKey map[event.EventID]trpcmodel.Message,
 	tail []trpcmodel.Message,
+	summaryLimit int,
 ) plugin.RequestPayload {
 	foldedMsgs := make([]trpcmodel.Message, 0, len(entries))
 	for _, entry := range entries {
@@ -404,7 +389,15 @@ func rebuildFoldedPayload(
 			}
 			continue
 		}
-		foldedMsgs = append(foldedMsgs, messageFromEntry(entry))
+		msg := messageFromEntry(entry)
+		if entry.Type == replay.ProjectionTypeHistorySummary && len(msg.Content) > summaryLimit {
+			raw := entry.Content
+			if raw == "" {
+				raw = entry.Summary
+			}
+			msg.Content = capFoldedText(foldedPrefix, raw, summaryLimit)
+		}
+		foldedMsgs = append(foldedMsgs, msg)
 	}
 	out := make([]trpcmodel.Message, 0, len(leadingSys)+len(foldedMsgs)+len(tail))
 	out = append(out, leadingSys...)
@@ -414,6 +407,61 @@ func rebuildFoldedPayload(
 	next := payload
 	next.Messages = out
 	return next
+}
+
+// historySummaryLimitBytes returns the deterministic byte ceiling for folded
+// history summaries, bounded by both maxHistorySummaryBytes and the window threshold.
+func historySummaryLimitBytes(threshold int) int {
+	limit := maxHistorySummaryBytes
+	if threshold > 0 {
+		share := threshold * 3 / 4
+		if share < limit {
+			limit = share
+		}
+	}
+	if limit < len(bareFoldedMarker) {
+		return len(bareFoldedMarker)
+	}
+	return limit
+}
+
+// capFoldedText formats prefix+body within maxBytes on UTF-8 rune boundaries.
+func capFoldedText(prefix, body string, maxBytes int) string {
+	if maxBytes <= len(prefix) {
+		return bareFoldedMarker
+	}
+	if len(prefix)+len(body) <= maxBytes {
+		return prefix + body
+	}
+	return prefix + truncateUTF8Bytes(body, maxBytes-len(prefix))
+}
+
+// truncateUTF8Bytes trims s to at most maxBytes without splitting multi-byte UTF-8 runes.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	useEllipsis := maxBytes > len(ellipsis)
+	budget := maxBytes
+	if useEllipsis {
+		budget -= len(ellipsis)
+	}
+	end := 0
+	for end < len(s) {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		if end+size > budget {
+			break
+		}
+		end += size
+	}
+	if useEllipsis {
+		return s[:end] + ellipsis
+	}
+	return s[:end]
 }
 
 // splitLeadingSystem separates leading system messages from conversational messages.
@@ -428,10 +476,13 @@ func splitLeadingSystem(messages []trpcmodel.Message) (leadingSys, rest []trpcmo
 	return append([]trpcmodel.Message(nil), messages[:idx]...), messages[idx:]
 }
 
-// extractInFlightTail returns the trailing messages that belong to an unclosed turn.
-func extractInFlightTail(messages []trpcmodel.Message, rawClosedCount int) []trpcmodel.Message {
-	if len(messages) >= rawClosedCount {
-		return append([]trpcmodel.Message(nil), messages[rawClosedCount:]...)
+// extractInFlightTail returns the trailing messages belonging to an unclosed turn.
+// Positional slicing runs only when messages starts with the exact replayed closed
+// sequence ending in an assistant message; otherwise it scans backward for the last
+// final assistant message so filtered or shifted histories never lose in-flight messages.
+func extractInFlightTail(messages, closed []trpcmodel.Message) []trpcmodel.Message {
+	if closedPrefixAligned(messages, closed) {
+		return append([]trpcmodel.Message(nil), messages[len(closed):]...)
 	}
 	lastFinal := -1
 	for i := len(messages) - 1; i >= 0; i-- {
@@ -453,6 +504,31 @@ func extractInFlightTail(messages []trpcmodel.Message, rawClosedCount int) []trp
 		}
 	}
 	return nil
+}
+
+// closedPrefixAligned reports whether messages begins with the exact replayed closed
+// prefix and terminates that prefix with an assistant message.
+func closedPrefixAligned(messages, closed []trpcmodel.Message) bool {
+	if len(closed) == 0 || len(messages) < len(closed) {
+		return false
+	}
+	if closed[len(closed)-1].Role != trpcmodel.RoleAssistant || messages[len(closed)-1].Role != trpcmodel.RoleAssistant {
+		return false
+	}
+	for i, want := range closed {
+		got := messages[i]
+		if got.Role != want.Role || got.Content != want.Content || got.ToolName != want.ToolName || got.ToolID != want.ToolID || len(got.ToolCalls) != len(want.ToolCalls) {
+			return false
+		}
+		for j := range want.ToolCalls {
+			if got.ToolCalls[j].ID != want.ToolCalls[j].ID ||
+				got.ToolCalls[j].Function.Name != want.ToolCalls[j].Function.Name ||
+				!bytes.Equal(got.ToolCalls[j].Function.Arguments, want.ToolCalls[j].Function.Arguments) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // normalizedMessage returns the event body's message with a deterministic role fallback.

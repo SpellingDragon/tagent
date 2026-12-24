@@ -9,10 +9,12 @@
 package recall
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/SpellingDragon/tagent/api/durable"
@@ -156,6 +158,24 @@ func itemOf(ref memory.EventReference) eventItem {
 // unwired refuses one tool whose read face the deployment left unwired.
 func unwired(tool string) error {
 	return fmt.Errorf("%s: %w", tool, ErrRecallUnwired)
+}
+
+// decodeArgs rejects unknown JSON fields and trailing tokens.
+func decodeArgs[T any](jsonArgs []byte) (T, error) {
+	var args T
+	dec := json.NewDecoder(bytes.NewReader(jsonArgs))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&args); err != nil {
+		return args, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return args, fmt.Errorf("unexpected trailing JSON value")
+		}
+		return args, err
+	}
+	return args, nil
 }
 
 // encode renders one answer as the JSON text a tool call returns.

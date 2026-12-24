@@ -40,18 +40,11 @@ const (
 	// StrategyKeywordOnly keeps the keyword ranking alone, the path a query
 	// whose vector leg returned nothing falls to.
 	StrategyKeywordOnly Strategy = "keyword_only"
-	// StrategyVectorOnly keeps the vector ranking alone.
-	StrategyVectorOnly Strategy = "vector_only"
 )
 
 // RRFRankConstant is the rank constant of the reciprocal rank rule, the
 // canonical value the hybrid strategy uses.
 const RRFRankConstant = 60
-
-// ErrStrategyUnwired reports a query naming the vector-only strategy: retrieval
-// runs hybrid or keyword-only, so a query that names the vector leg alone is
-// refused by name rather than answered by a rule no caller asked for.
-var ErrStrategyUnwired = errors.New("search: the vector-only strategy has no consumer and is not implemented")
 
 // ErrStrategyUnknown reports a query naming a strategy outside the declared
 // vocabulary, so no rule could decide how its legs combine.
@@ -100,8 +93,6 @@ func (f RRFFusion) Fuse(ctx context.Context, strategy Strategy, vector, keyword 
 			return keywordOnly(keyword), nil
 		}
 		return reciprocalRank(vector, keyword, f.rankConstant()), nil
-	case StrategyVectorOnly:
-		return Result{}, ErrStrategyUnwired
 	default:
 		return Result{}, ErrStrategyUnknown
 	}

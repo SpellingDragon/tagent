@@ -86,18 +86,6 @@ func (m *Monitor) Poll(ctx context.Context, key ResourceKey) (MonitorStatus, err
 	return watched.status, nil
 }
 
-// Status reports the last classification of one execution and whether it was
-// observed at all.
-func (m *Monitor) Status(key ResourceKey) (MonitorStatus, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	watched, ok := m.watched[key]
-	if !ok {
-		return "", false
-	}
-	return watched.status, true
-}
-
 // classify reports the silence classification of one observation: a live
 // execution quiet for its fake-dead threshold is suspect, a quiet frame that
 // reached the stable threshold is stable, and every other observation is watched.

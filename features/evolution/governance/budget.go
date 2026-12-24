@@ -90,10 +90,14 @@ func (b *BudgetManager) Now() time.Time {
 	return b.now()
 }
 
-// Check reports whether the window budget currently has capacity for level without incrementing usage.
-func (b *BudgetManager) Check(level RiskLevel) error {
+// CheckWithPending reports whether the window budget has capacity for level
+// after accounting for pending in-flight admissions, without incrementing usage.
+func (b *BudgetManager) CheckWithPending(level RiskLevel, pending int64) error {
 	if b == nil || (level != RiskHigh && level != RiskMedium) {
 		return nil
+	}
+	if pending < 0 {
+		pending = 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -107,7 +111,7 @@ func (b *BudgetManager) Check(level RiskLevel) error {
 	for _, c := range b.buckets[level] {
 		total += c
 	}
-	if total >= int64(limit) {
+	if total+pending >= int64(limit) {
 		return ErrBudgetExhausted
 	}
 	return nil

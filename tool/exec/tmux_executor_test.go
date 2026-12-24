@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	osexec "os/exec"
+	osuser "os/user"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +24,7 @@ func TestTmuxExecutorRunsCommand(t *testing.T) {
 		t.Skip("tmux is not available on this system")
 	}
 	isolateTmuxServer(t)
-	executor, err := NewTmuxExecutor()
+	executor, err := newTestTmuxExecutor()
 	if err != nil {
 		t.Fatalf("executor construction = %v, want a tmux executor", err)
 	}
@@ -81,7 +83,7 @@ func TestTmuxExecutorKeepsImmediateExitStatus(t *testing.T) {
 		t.Skip("tmux is not available on this system")
 	}
 	isolateTmuxServer(t)
-	executor, err := NewTmuxExecutor()
+	executor, err := newTestTmuxExecutor()
 	if err != nil {
 		t.Fatalf("executor construction = %v, want a tmux executor", err)
 	}
@@ -107,7 +109,7 @@ func TestTmuxExecutorKeepsImmediateExitStatus(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	names, err := executor.sessionNames(ctx)
+	names, err := executor.sessionNames(ctx, nil)
 	if err != nil {
 		t.Fatalf("list the sessions after the exit = %v", err)
 	}
@@ -146,7 +148,7 @@ func TestTmuxStopReadsTheStatusTheRecordKept(t *testing.T) {
 		t.Skip("tmux is not available on this system")
 	}
 	isolateTmuxServer(t)
-	executor, err := NewTmuxExecutor()
+	executor, err := newTestTmuxExecutor()
 	if err != nil {
 		t.Fatalf("executor construction = %v, want a tmux executor", err)
 	}
@@ -187,7 +189,7 @@ func TestTmuxStopKeepsTheUnobservedStatusBesideNoRecord(t *testing.T) {
 		t.Skip("tmux is not available on this system")
 	}
 	isolateTmuxServer(t)
-	executor, err := NewTmuxExecutor()
+	executor, err := newTestTmuxExecutor()
 	if err != nil {
 		t.Fatalf("executor construction = %v, want a tmux executor", err)
 	}
@@ -256,7 +258,7 @@ func TestTmuxSessionListRetriesBusyServer(t *testing.T) {
 	t.Setenv("TMUX_REAL_BINARY", real)
 
 	executor := &TmuxExecutor{}
-	names, err := executor.sessionNames(ctx)
+	names, err := executor.sessionNames(ctx, nil)
 	if err != nil {
 		t.Fatalf("list the sessions beside the refused read = %v", err)
 	}
@@ -343,7 +345,7 @@ func TestMonitorSuspectAfterQuiet(t *testing.T) {
 		t.Skip("tmux is not available on this system")
 	}
 	isolateTmuxServer(t)
-	executor, err := NewTmuxExecutor()
+	executor, err := newTestTmuxExecutor()
 	if err != nil {
 		t.Fatalf("executor construction = %v, want a tmux executor", err)
 	}
@@ -375,7 +377,7 @@ func TestMonitorSuspectAfterQuiet(t *testing.T) {
 // - a PATH carrying no tmux binary refuses the same way, without panicking
 func TestExecWithoutTmuxNamesRefusal(t *testing.T) {
 	t.Run("injected probe", func(t *testing.T) {
-		executor, err := newTmuxExecutor(func() bool { return false })
+		executor, err := newTmuxExecutor(func() bool { return false }, "")
 		if executor != nil {
 			t.Fatalf("executor = %+v, want none", executor)
 		}
@@ -385,7 +387,7 @@ func TestExecWithoutTmuxNamesRefusal(t *testing.T) {
 	})
 	t.Run("path without tmux", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
-		executor, err := NewTmuxExecutor()
+		executor, err := newTestTmuxExecutor()
 		if executor != nil {
 			t.Fatalf("executor = %+v, want none", executor)
 		}
@@ -403,7 +405,7 @@ func TestRunToolExecutesThroughTmuxExecutor(t *testing.T) {
 		t.Skip("tmux is not available on this system")
 	}
 	isolateTmuxServer(t)
-	executor, err := NewTmuxExecutor()
+	executor, err := newTestTmuxExecutor()
 	if err != nil {
 		t.Fatalf("executor construction = %v", err)
 	}
@@ -525,4 +527,393 @@ func waitForMonitorStatus(t *testing.T, monitor *Monitor, key ResourceKey, want 
 	}
 	t.Fatalf("monitor status = %q after %s, want %q", last, timeout, want)
 	return last
+}
+
+// TestDeferredTmuxExecutorForCurrentUserRunsDirect pins the direct tmux path for the host process's effective user.
+// - binding the effective user by username runs directly over tmux without account switching
+// - binding the effective user by numeric UID resolves to the direct host path without sudo or -L
+func TestDeferredTmuxExecutorForCurrentUserRunsDirect(t *testing.T) {
+	if !IsTmuxAvailable() {
+		t.Skip("tmux is not available on this system")
+	}
+	cur, err := osuser.Current()
+	if err != nil {
+		t.Skipf("os/user.Current unavailable: %v", err)
+	}
+	isolateTmuxServer(t)
+
+	t.Run("username_runs_direct", func(t *testing.T) {
+		executor := NewDeferredTmuxExecutorForUser(cur.Username)
+		ctx := context.Background()
+		key := tmuxTestKey()
+		decl := ExecutionDecl{
+			Command:  "echo",
+			Args:     []string{"same-user-direct-ok"},
+			User:     cur.Username,
+			Resource: key,
+		}
+		if _, err := executor.Start(ctx, decl); err != nil {
+			t.Fatalf("start for current user %q = %v", cur.Username, err)
+		}
+		t.Cleanup(func() { _, _ = executor.Stop(context.Background(), key) })
+
+		frame, err := executor.Capture(ctx, key)
+		if err != nil {
+			t.Fatalf("capture for current user %q = %v", cur.Username, err)
+		}
+		if !strings.Contains(string(frame), "same-user-direct-ok") {
+			t.Fatalf("captured frame = %q, want same-user-direct-ok", frame)
+		}
+		evidence, err := executor.Stop(ctx, key)
+		if err != nil || !evidence.Confirmed {
+			t.Fatalf("stop = (%+v, %v), want confirmed stop", evidence, err)
+		}
+	})
+
+	t.Run("uid_resolves_to_direct_path", func(t *testing.T) {
+		executor := &TmuxExecutor{user: cur.Uid, gens: map[ResourceKey]tmuxGeneration{}}
+		target, err := executor.resolveTargetForDecl(cur.Uid)
+		if err != nil || target != nil {
+			t.Fatalf("resolveTargetForDecl(%q) = (%+v, %v), want (nil, nil)", cur.Uid, target, err)
+		}
+		cmd, usedSudo, err := executor.prepareTmuxCommand(context.Background(), target, []string{"list-sessions"})
+		if err != nil || usedSudo {
+			t.Fatalf("prepareTmuxCommand(nil) = (usedSudo=%v, err=%v), want direct tmux", usedSudo, err)
+		}
+		if !reflect.DeepEqual(cmd.Args, []string{"tmux", "list-sessions"}) {
+			t.Fatalf("cmd.Args = %v, want [tmux list-sessions]", cmd.Args)
+		}
+	})
+}
+
+// TestTmuxExecutorFailClosedOnUnavailableUser pins fail-closed refusal for unavailable operating-system accounts.
+// - missing accounts, unsafe username syntax, and conflicting bound/declared users return ErrExecUserUnavailable
+func TestTmuxExecutorFailClosedOnUnavailableUser(t *testing.T) {
+	const missingUser = "tagent_nonexistent_os_user_99"
+	ctx := context.Background()
+
+	t.Run("missing_os_user_on_start", func(t *testing.T) {
+		var invoked int
+		executor := &TmuxExecutor{
+			user: missingUser,
+			runCmd: func(*osexec.Cmd) (string, string, error) {
+				invoked++
+				return "", "", nil
+			},
+			gens: map[ResourceKey]tmuxGeneration{},
+		}
+		_, err := executor.Start(ctx, ExecutionDecl{
+			Command:  "echo",
+			Args:     []string{"never-run"},
+			User:     missingUser,
+			Resource: ResourceKey{Kind: KindTmux, Key: "missing-user-start"},
+		})
+		if !errors.Is(err, ErrExecUserUnavailable) {
+			t.Fatalf("start error = %v, want ErrExecUserUnavailable", err)
+		}
+		if invoked != 0 {
+			t.Fatalf("tmux command invocations = %d, want 0 when account lookup fails", invoked)
+		}
+	})
+
+	t.Run("missing_os_user_via_deferred_and_run_tool", func(t *testing.T) {
+		if !IsTmuxAvailable() {
+			t.Skip("tmux is not available on this system")
+		}
+		executor := NewDeferredTmuxExecutorForUser(missingUser)
+		_, err := executor.Start(ctx, ExecutionDecl{
+			Command:  "echo",
+			Args:     []string{"never-run"},
+			User:     missingUser,
+			Resource: ResourceKey{Kind: KindTmux, Key: "missing-user-deferred"},
+		})
+		if !errors.Is(err, ErrExecUserUnavailable) {
+			t.Fatalf("deferred start error = %v, want ErrExecUserUnavailable", err)
+		}
+
+		manager := NewManager(executor)
+		run := NewRunTool(manager, WithRunUser(missingUser))
+		raw, err := json.Marshal(map[string]any{
+			"command":  "echo",
+			"args":     []string{"never-run"},
+			"kind":     KindTmux,
+			"resource": "missing-user-tool",
+		})
+		if err != nil {
+			t.Fatalf("marshal args = %v", err)
+		}
+		_, err = run.Call(ctx, raw)
+		if !errors.Is(err, ErrExecUserUnavailable) {
+			t.Fatalf("exec_run error = %v, want ErrExecUserUnavailable", err)
+		}
+	})
+
+	t.Run("invalid_username_syntax", func(t *testing.T) {
+		for _, bad := range []string{"-root", "root;id", "$", "bad user", "a/b", "a$b"} {
+			executor := &TmuxExecutor{user: bad, gens: map[ResourceKey]tmuxGeneration{}}
+			_, err := executor.Start(ctx, ExecutionDecl{
+				Command:  "echo",
+				User:     bad,
+				Resource: ResourceKey{Kind: KindTmux, Key: "bad-user"},
+			})
+			if !errors.Is(err, ErrExecUserUnavailable) {
+				t.Fatalf("start for invalid user %q = %v, want ErrExecUserUnavailable", bad, err)
+			}
+		}
+	})
+
+	t.Run("conflicting_declaration_and_bound_user", func(t *testing.T) {
+		executor := &TmuxExecutor{user: "worker-a", gens: map[ResourceKey]tmuxGeneration{}}
+		_, err := executor.Start(ctx, ExecutionDecl{
+			Command:  "echo",
+			User:     "worker-b",
+			Resource: ResourceKey{Kind: KindTmux, Key: "conflict-user"},
+		})
+		if !errors.Is(err, ErrExecUserUnavailable) {
+			t.Fatalf("start for conflicting user = %v, want ErrExecUserUnavailable", err)
+		}
+	})
+}
+
+// TestTmuxExecutorCrossAccountCommandConstructionAndFailClosed pins privileged credential drop and non-privileged sudo -n switching.
+// - privileged euid=0 drops kernel credentials and isolates the -L socket without leaking host tmux env
+// - non-privileged euid!=0 invokes sudo -n -H -u with numeric UID resolution and never falls back on failure
+func TestTmuxExecutorCrossAccountCommandConstructionAndFailClosed(t *testing.T) {
+	hostUser := &osuser.User{Uid: "1000", Gid: "1000", Username: "hostuser", HomeDir: "/home/hostuser"}
+	workerUser := &osuser.User{Uid: "1001", Gid: "1002", Username: "svc.worker", HomeDir: "/home/svc.worker"}
+	ctx := context.Background()
+
+	newMockExecutor := func(boundUser string, euid int, run func(*osexec.Cmd) (string, string, error)) *TmuxExecutor {
+		return &TmuxExecutor{
+			startWindow:   50 * time.Millisecond,
+			pollInterval:  5 * time.Millisecond,
+			commandWindow: time.Second,
+			user:          boundUser,
+			currentUser:   func() (*osuser.User, error) { return hostUser, nil },
+			lookupUser: func(name string) (*osuser.User, error) {
+				if name == workerUser.Username {
+					return workerUser, nil
+				}
+				return nil, osuser.UnknownUserError(name)
+			},
+			lookupUserID: func(uid string) (*osuser.User, error) {
+				if uid == workerUser.Uid {
+					return workerUser, nil
+				}
+				return nil, osuser.UnknownUserIdError(1001)
+			},
+			geteuid: func() int { return euid },
+			runCmd:  run,
+			gens:    map[ResourceKey]tmuxGeneration{},
+		}
+	}
+
+	t.Run("privileged_euid_zero_drops_credentials_and_isolates_socket", func(t *testing.T) {
+		t.Setenv("TMUX", "/tmp/tmux-0/host,1,0")
+		t.Setenv("TMUX_TMPDIR", "/tmp/host-private")
+		t.Setenv("PATH", "/usr/bin:/bin")
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("LANG", "C.UTF-8")
+
+		var cmds []*osexec.Cmd
+		var sessionAlive, paneDead bool
+		var markerLine string
+		executor := newMockExecutor(workerUser.Username, 0, func(cmd *osexec.Cmd) (string, string, error) {
+			cmds = append(cmds, cmd)
+			if len(cmd.Args) < 4 {
+				return "", "short args", errors.New("exit status 1")
+			}
+			subcmd := cmd.Args[3]
+			switch subcmd {
+			case "list-sessions":
+				if !sessionAlive {
+					return "", "no server running on /tmp/tmux-1001/tagent-svc_worker", errors.New("exit status 1")
+				}
+				return "job-priv\n", "", nil
+			case "new-session":
+				sessionAlive = true
+				return "", "", nil
+			case "set-option":
+				return "", "", nil
+			case "show-options":
+				return "on\n", "", nil
+			case "respawn-pane":
+				shellLine := cmd.Args[len(cmd.Args)-1]
+				if strings.Contains(shellLine, tmuxExitRecordDir) {
+					t.Errorf("cross-account respawn-pane wrote host exit record: %q", shellLine)
+				}
+				if start := strings.Index(shellLine, generationMarkerPrefix); start >= 0 {
+					rest := shellLine[start:]
+					if end := strings.Index(rest, generationMarkerSuffix); end >= 0 {
+						markerLine = rest[:end+len(generationMarkerSuffix)]
+					}
+				}
+				return "", "", nil
+			case "capture-pane":
+				return markerLine + "\nworker-output\n" + markerLine + "\n", "", nil
+			case "display-message":
+				format := cmd.Args[len(cmd.Args)-1]
+				if strings.Contains(format, "pane_dead_status") {
+					return "1 7\n", "", nil
+				}
+				if paneDead {
+					return "1\n", "", nil
+				}
+				return "0\n", "", nil
+			case "kill-session":
+				sessionAlive = false
+				return "", "", nil
+			default:
+				return "", "unexpected subcmd: " + subcmd, errors.New("exit status 1")
+			}
+		})
+
+		key := ResourceKey{Kind: KindTmux, Key: "job-priv"}
+		if _, err := executor.Start(ctx, ExecutionDecl{Command: "id", User: workerUser.Username, Resource: key}); err != nil {
+			t.Fatalf("privileged start = %v", err)
+		}
+		probe, err := executor.Probe(ctx, key)
+		if err != nil || probe.State != ProbeAlive {
+			t.Fatalf("privileged probe = (%+v, %v), want alive", probe, err)
+		}
+		frame, err := executor.Capture(ctx, key)
+		if err != nil || strings.TrimSpace(string(frame)) != "worker-output" {
+			t.Fatalf("privileged capture = (%q, %v), want worker-output", frame, err)
+		}
+		paneDead = true
+		evidence, err := executor.Stop(ctx, key)
+		if err != nil || !evidence.Confirmed || evidence.ExitCode != 7 {
+			t.Fatalf("privileged stop = (%+v, %v), want confirmed exit 7", evidence, err)
+		}
+		if len(cmds) == 0 {
+			t.Fatal("expected recorded tmux commands, got none")
+		}
+		for i, cmd := range cmds {
+			wantPrefix := []string{"tmux", "-L", "tagent-svc_worker"}
+			if len(cmd.Args) < len(wantPrefix) || !reflect.DeepEqual(cmd.Args[:3], wantPrefix) {
+				t.Fatalf("cmd[%d].Args = %v, want leading %v", i, cmd.Args, wantPrefix)
+			}
+			if cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential == nil {
+				t.Fatalf("cmd[%d] missing SysProcAttr.Credential", i)
+			}
+			cred := cmd.SysProcAttr.Credential
+			if cred.Uid != 1001 || cred.Gid != 1002 {
+				t.Fatalf("cmd[%d] credential = (uid=%d gid=%d), want (1001, 1002)", i, cred.Uid, cred.Gid)
+			}
+			envMap := map[string]string{}
+			for _, kv := range cmd.Env {
+				if k, v, ok := strings.Cut(kv, "="); ok {
+					envMap[k] = v
+				}
+			}
+			for k, want := range map[string]string{
+				"HOME":    workerUser.HomeDir,
+				"USER":    workerUser.Username,
+				"LOGNAME": workerUser.Username,
+				"TMPDIR":  "/tmp",
+				"PATH":    "/usr/bin:/bin",
+				"TERM":    "xterm-256color",
+				"LANG":    "C.UTF-8",
+			} {
+				if envMap[k] != want {
+					t.Fatalf("cmd[%d] env %s = %q, want %q", i, k, envMap[k], want)
+				}
+			}
+			if _, leaked := envMap["TMUX"]; leaked {
+				t.Fatalf("cmd[%d] leaked host TMUX env", i)
+			}
+			if _, leaked := envMap["TMUX_TMPDIR"]; leaked {
+				t.Fatalf("cmd[%d] leaked host TMUX_TMPDIR env", i)
+			}
+		}
+	})
+
+	t.Run("non_privileged_uses_sudo_n_and_numeric_uid_lookup", func(t *testing.T) {
+		var cmds []*osexec.Cmd
+		var sessionAlive bool
+		var markerLine string
+		executor := newMockExecutor("1001", 1000, func(cmd *osexec.Cmd) (string, string, error) {
+			cmds = append(cmds, cmd)
+			subcmd := cmd.Args[9]
+			switch subcmd {
+			case "list-sessions":
+				if !sessionAlive {
+					return "", "no server running on /tmp/tmux-1001/tagent-svc_worker", errors.New("exit status 1")
+				}
+				return "job-sudo\n", "", nil
+			case "new-session":
+				sessionAlive = true
+				return "", "", nil
+			case "set-option":
+				return "", "", nil
+			case "show-options":
+				return "on\n", "", nil
+			case "respawn-pane":
+				shellLine := cmd.Args[len(cmd.Args)-1]
+				if start := strings.Index(shellLine, generationMarkerPrefix); start >= 0 {
+					rest := shellLine[start:]
+					if end := strings.Index(rest, generationMarkerSuffix); end >= 0 {
+						markerLine = rest[:end+len(generationMarkerSuffix)]
+					}
+				}
+				return "", "", nil
+			case "capture-pane":
+				return markerLine + "\nsudo-ok\n" + markerLine + "\n", "", nil
+			default:
+				return "", "", nil
+			}
+		})
+
+		key := ResourceKey{Kind: KindTmux, Key: "job-sudo"}
+		if _, err := executor.Start(ctx, ExecutionDecl{Command: "id", User: "1001", Resource: key}); err != nil {
+			t.Fatalf("non-privileged start = %v", err)
+		}
+		if len(cmds) == 0 {
+			t.Fatal("expected recorded sudo commands, got none")
+		}
+		wantPrefix := []string{"sudo", "-n", "-H", "-u", "svc.worker", "--", "tmux", "-L", "tagent-svc_worker"}
+		for i, cmd := range cmds {
+			if len(cmd.Args) < len(wantPrefix) || !reflect.DeepEqual(cmd.Args[:len(wantPrefix)], wantPrefix) {
+				t.Fatalf("cmd[%d].Args = %v, want leading %v", i, cmd.Args, wantPrefix)
+			}
+			if cmd.SysProcAttr != nil {
+				t.Fatalf("cmd[%d].SysProcAttr = %+v, want nil for non-privileged sudo path", i, cmd.SysProcAttr)
+			}
+		}
+	})
+
+	t.Run("sudo_failure_fails_closed_without_host_fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			stderr string
+			err    error
+		}{
+			{name: "password_required", stderr: "sudo: a password is required", err: errors.New("exit status 1")},
+			{name: "no_new_privileges", stderr: "sudo: The \"no new privileges\" flag is set, which prevents sudo from running as root.", err: errors.New("exit status 1")},
+			{name: "sudo_missing_file_not_misread_as_absent_server", stderr: "sudo: /etc/sudoers: No such file or directory", err: errors.New("exit status 1")},
+			{name: "sudo_binary_not_found", stderr: "", err: osexec.ErrNotFound},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls int
+				executor := newMockExecutor(workerUser.Username, 1000, func(cmd *osexec.Cmd) (string, string, error) {
+					calls++
+					if len(cmd.Args) == 0 || cmd.Args[0] != "sudo" {
+						t.Fatalf("unexpected fallback to non-sudo command: %v", cmd.Args)
+					}
+					return "", tc.stderr, tc.err
+				})
+				_, err := executor.Start(ctx, ExecutionDecl{
+					Command:  "id",
+					User:     workerUser.Username,
+					Resource: ResourceKey{Kind: KindTmux, Key: "job-denied"},
+				})
+				if !errors.Is(err, ErrExecUserUnavailable) {
+					t.Fatalf("start error = %v, want ErrExecUserUnavailable", err)
+				}
+				if calls != 1 {
+					t.Fatalf("command invocations = %d, want 1 with zero fallback", calls)
+				}
+			})
+		}
+	})
 }

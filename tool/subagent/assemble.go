@@ -1,5 +1,5 @@
 // assemble resolves one explicit sub-agent declaration against its base
-// assembly with literal prompt handling and monotonic capability narrowing.
+// assembly with literal prompt handling and explicit inheritance.
 package subagent
 
 import (
@@ -24,39 +24,9 @@ type Assembly struct {
 	PromptSource state.PromptSource
 }
 
-// Assemble resolves one explicit declaration against parent: undeclared fields
-// inherit parent values, Prompt is kept verbatim as literal text, an empty
-// list clears inherited entries, and non-empty Tools and MaxTokens must stay
-// within parent bounds when parent is non-nil.
-func Assemble(ctx context.Context, parent *Assembly, src Source) (*Assembly, error) {
-	return assembleWithBase(ctx, parent, "", src)
-}
-
-// EnforceTargetSubset verifies that def narrows target tools, skills, MCP servers, and max_tokens within target bounds.
-func EnforceTargetSubset(target *Assembly, def *Definition) error {
-	if target == nil || def == nil {
-		return nil
-	}
-	if len(def.Tools) > 0 {
-		if err := enforceToolSubset(def.Tools, target.Tools); err != nil {
-			return err
-		}
-	}
-	if len(def.Skills) > 0 {
-		if err := enforceSubset(def.Skills, target.Skills, ErrSkillEscalation); err != nil {
-			return err
-		}
-	}
-	if len(def.MCP) > 0 {
-		if err := enforceSubset(def.MCP, target.MCP, ErrMCPEscalation); err != nil {
-			return err
-		}
-	}
-	return enforceMaxTokens(def.MaxTokens, target.MaxTokens)
-}
-
-// assembleWithBase resolves src against base, enforcing capability subset and
-// max_tokens bounds when base is non-nil and optionally pinning the resolved Name.
+// assembleWithBase resolves src against base: undeclared fields inherit base
+// values, Prompt is kept verbatim as literal text, an explicit empty list clears
+// inherited entries, and pinnedName overrides the resolved Name when non-empty.
 func assembleWithBase(ctx context.Context, base *Assembly, pinnedName string, src Source) (*Assembly, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -67,26 +37,6 @@ func assembleWithBase(ctx context.Context, base *Assembly, pinnedName string, sr
 	}
 	if pinnedName != "" {
 		def.Name = pinnedName
-	}
-	if base != nil {
-		if len(def.Tools) > 0 {
-			if err := enforceToolSubset(def.Tools, base.Tools); err != nil {
-				return nil, err
-			}
-		}
-		if err := enforceMaxTokens(def.MaxTokens, base.MaxTokens); err != nil {
-			return nil, err
-		}
-		if pinnedName != "" && base.Skills != nil && len(def.Skills) > 0 {
-			if err := enforceSubset(def.Skills, base.Skills, ErrSkillEscalation); err != nil {
-				return nil, err
-			}
-		}
-		if pinnedName != "" && base.MCP != nil && len(def.MCP) > 0 {
-			if err := enforceSubset(def.MCP, base.MCP, ErrMCPEscalation); err != nil {
-				return nil, err
-			}
-		}
 	}
 	a := &Assembly{Definition: *def}
 	if a.Prompt != "" {

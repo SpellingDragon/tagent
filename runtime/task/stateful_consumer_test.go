@@ -213,7 +213,7 @@ func TestMemoryRegistryCrossSessionRestoreIsolation(t *testing.T) {
 	if err := reg.Restore(ctx, addrA, []byte(`{}`)); err != nil {
 		t.Fatalf("Restore(addrA, empty): %v", err)
 	}
-	if len(reg.SessionTasks(addrA)) != 0 {
+	if countTasksForSource(reg.AllTasks(), addrA) != 0 {
 		t.Fatalf("empty Restore(addrA) kept session A tasks")
 	}
 	if len(reg.UnsettledTasks(addrB)) != 1 || len(reg.PendingReflow(addrB)) != 1 {
@@ -223,8 +223,8 @@ func TestMemoryRegistryCrossSessionRestoreIsolation(t *testing.T) {
 	if err := reg.Restore(ctx, event.Address{}, []byte(`{}`)); err != nil {
 		t.Fatalf("Restore(zero, empty): %v", err)
 	}
-	if len(reg.SessionTasks(addrA)) != 0 {
-		t.Fatalf("zero-scope empty Restore unexpectedly populated session A: %+v", reg.SessionTasks(addrA))
+	if countTasksForSource(reg.AllTasks(), addrA) != 0 {
+		t.Fatalf("zero-scope empty Restore unexpectedly populated session A: %+v", reg.AllTasks())
 	}
 	if len(reg.UnsettledTasks(addrB)) != 1 || len(reg.PendingReflow(addrB)) != 1 {
 		t.Fatalf("zero-scope empty Restore disturbed session B tasks: unsettled=%+v pending=%+v", reg.UnsettledTasks(addrB), reg.PendingReflow(addrB))
@@ -242,12 +242,22 @@ func TestMemoryRegistryCrossSessionRestoreIsolation(t *testing.T) {
 			}
 		}
 	}
-	if len(reg.SessionTasks(addrA)) != 0 {
-		t.Fatalf("rejected Restore polluted session A: %+v", reg.SessionTasks(addrA))
+	if countTasksForSource(reg.AllTasks(), addrA) != 0 {
+		t.Fatalf("rejected Restore polluted session A: %+v", reg.AllTasks())
 	}
 	if len(reg.UnsettledTasks(addrB)) != 1 || len(reg.PendingReflow(addrB)) != 1 {
 		t.Fatalf("rejected Restore disturbed session B tasks: unsettled=%+v pending=%+v", reg.UnsettledTasks(addrB), reg.PendingReflow(addrB))
 	}
+}
+
+func countTasksForSource(entries []task.TaskEntry, source event.Address) int {
+	n := 0
+	for _, entry := range entries {
+		if entry.Spec.Source == source {
+			n++
+		}
+	}
+	return n
 }
 
 // TestMemoryRegistryConcurrentAccessAndSnapshotRace verifies race-free concurrent Apply, Snapshot, Restore, and read queries.
@@ -280,8 +290,6 @@ func TestMemoryRegistryConcurrentAccessAndSnapshotRace(t *testing.T) {
 				_ = reg.Apply(ctx, addr, plugin.CommittedFact{ID: event.EventID(fmt.Sprintf("s-%d-%d", w, step)), Seq: int64(step*3 + 2), Timestamp: now, Type: task.TaskRecordFactType, Body: settle})
 				_ = reg.Apply(ctx, addr, plugin.CommittedFact{ID: event.EventID(fmt.Sprintf("c-%d-%d", w, step)), Seq: int64(step*3 + 3), Timestamp: now, Type: task.TaskRecordFactType, Body: consume})
 				_, _ = reg.Get(taskID)
-				_, _ = reg.Status(ctx, taskID)
-				_ = reg.SessionTasks(addr)
 				_ = reg.AllTasks()
 				_ = reg.SweepExpired(now.Add(2 * time.Minute))
 			}

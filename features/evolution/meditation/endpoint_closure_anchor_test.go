@@ -19,6 +19,7 @@ import (
 
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -650,14 +651,22 @@ func verifyRLModulePureThreeHooksCapture(t *testing.T, ctx context.Context) {
 		t.Fatalf("NewBindings: %v", err)
 	}
 	chain := newThreeHooksChain()
-	loop := agent.NewLoop(bindings, state.NewOccupancy(), "instance-three-hooks", nil)
-	loop.SetHistory(chain)
-	loop.SetFactCommit(chain.commit)
+	loop := agent.NewLoop(bindings, state.NewOccupancy(), "instance-three-hooks")
+	loop.SetChain(chain)
+	loop.SetFactCommitter(func(_ context.Context, evt event.Event, scope durable.Scope) (durable.CommittedFact, error) {
+		if !scope.IsZero() {
+			return durable.CommittedFact{}, nil
+		}
+		id, err := chain.commit(evt)
+		if err != nil || id == "" {
+			return durable.CommittedFact{}, err
+		}
+		return durable.CommittedFact{Header: durable.FactHeader{ID: id}, Fresh: true}, nil
+	})
 	consumers := agent.NewConsumers(loop, ctx, nil)
 	loop.SetConsumers(consumers)
 	defer func() {
-		consumers.Stop()
-		loop.StopResidents()
+		loop.StopResidentsWithin(time.Now().Add(5 * time.Second))
 	}()
 
 	mainInput := event.Event{

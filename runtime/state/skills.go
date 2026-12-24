@@ -38,8 +38,8 @@ type SkillLedger struct {
 	entries map[event.Address]map[string]LoadedSkill
 }
 
-// NewSkillLedger returns an empty instance-scoped skill ledger.
-func NewSkillLedger() *SkillLedger {
+// newSkillLedger returns an empty instance-scoped skill ledger.
+func newSkillLedger() *SkillLedger {
 	return &SkillLedger{entries: map[event.Address]map[string]LoadedSkill{}}
 }
 
@@ -119,25 +119,6 @@ func (l *SkillLedger) SkillsFor(addr event.Address) []LoadedSkill {
 		out = append(out, cloneLoadedSkill(held[name]))
 	}
 	return out
-}
-
-// Names answers the loaded skill names of one address in name order.
-func (l *SkillLedger) Names(addr event.Address) []string {
-	if l == nil {
-		return nil
-	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	held := l.entries[addr]
-	if len(held) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(held))
-	for name := range held {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
 }
 
 // skillScope is the context-carried ledger and address one tool call runs

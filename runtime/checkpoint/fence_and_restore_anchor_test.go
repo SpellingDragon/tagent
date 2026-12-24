@@ -354,10 +354,27 @@ func TestCheckpointAtomicCutUnderConcurrentApplyAndHeaderFirstRestore(t *testing
 	sort.Slice(allRecords, func(i, j int) bool {
 		return allRecords[i].Header.Seq < allRecords[j].Header.Seq
 	})
+	copyRecords := make([]durable.FactRecord, len(allRecords))
+	for i, rec := range allRecords {
+		if rec.Header.Seq != int64(i+1) {
+			t.Fatalf("concurrent fact[%d] seq = %d, want %d", i, rec.Header.Seq, i+1)
+		}
+		rec.Header.Seq = 0
+		copyRecords[i] = rec
+	}
 	for _, snap := range snapshots {
 		verifyStore := ledger.NewMemoryFactStore()
-		if _, err := verifyStore.AppendCommitted(ctx, scope, allRecords...); err != nil {
+		committed, err := verifyStore.AppendCommitted(ctx, scope, copyRecords...)
+		if err != nil {
 			t.Fatalf("copy records for cut %d: %v", snap.CutSeq, err)
+		}
+		if len(committed) != len(allRecords) {
+			t.Fatalf("copy records for cut %d returned %d committed facts, want %d", snap.CutSeq, len(committed), len(allRecords))
+		}
+		for i, c := range committed {
+			if c.Header.Seq != allRecords[i].Header.Seq {
+				t.Fatalf("copy records for cut %d fact[%d] seq = %d, want %d", snap.CutSeq, i, c.Header.Seq, allRecords[i].Header.Seq)
+			}
 		}
 		if err := verifyStore.SaveCheckpoint(ctx, scope, snap.CutSeq, snap.Payload); err != nil {
 			t.Fatalf("save snapshot for cut %d: %v", snap.CutSeq, err)

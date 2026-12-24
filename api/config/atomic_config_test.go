@@ -246,6 +246,7 @@ func TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts(t *testi
 		{name: "endpoint", body: "entry: main\nagents:\n  main:\n    tools:\n      - name: read_file\n        endpoint: http://example\n"},
 		{name: "max_tool_iterations", body: "entry: main\nagents:\n  main:\n    max_tool_iterations: 4\n"},
 		{name: "read_root", body: "entry: main\nagents:\n  main:\n    read_root: /tmp\n"},
+		{name: "file_read_roots", body: "entry: main\nagents:\n  main:\n    file:\n      read_roots: [/tmp]\n"},
 		{name: "map_agent_id", body: "entry: main\nagents:\n  main:\n    id: main\n"},
 		{name: "compress_threshold", body: "entry: main\nagents:\n  main:\n    compress_threshold: 0.8\n"},
 		{name: "keep_recent_tasks", body: "entry: main\nagents:\n  main:\n    keep_recent_tasks: 2\n"},
@@ -330,5 +331,120 @@ func TestAtomicConfigRefusesRemovedGhostKeysAndMutuallyExclusivePrompts(t *testi
 	}
 	if _, err := config.MergePluginMounts(nil, []config.PluginMount{{Name: " "}}, 0); !errors.Is(err, config.ErrInvalidPluginMount) {
 		t.Fatalf("empty plugin name error = %v, want ErrInvalidPluginMount", err)
+	}
+}
+
+// TestLoadDeclarationExecUserAndRetiredReadRoots checks exec.user decoding, validation, fingerprinting, and strict rejection of retired file.read_roots.
+func TestLoadDeclarationExecUserAndRetiredReadRoots(t *testing.T) {
+	dir := t.TempDir()
+
+	validYAML := `entry: main
+agents:
+  - id: main
+    model: m1
+    file:
+      base_dir: /srv/workspace
+    exec:
+      user: "  agent_worker-1.0  "
+  - id: numeric
+    model: m1
+    exec:
+      user: "1000"
+  - id: host
+    model: m1
+    exec:
+      user: "   "
+`
+	validPath := filepath.Join(dir, "valid.yaml")
+	if err := os.WriteFile(validPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatalf("write valid yaml: %v", err)
+	}
+	decl, err := config.LoadDeclaration(validPath)
+	if err != nil {
+		t.Fatalf("LoadDeclaration(valid exec.user) = %v, want nil error", err)
+	}
+	if decl.Agents[0].Exec.User != "agent_worker-1.0" {
+		t.Fatalf("agents[0].exec.user = %q, want %q", decl.Agents[0].Exec.User, "agent_worker-1.0")
+	}
+	if decl.Agents[1].Exec.User != "1000" {
+		t.Fatalf("agents[1].exec.user = %q, want %q", decl.Agents[1].Exec.User, "1000")
+	}
+	if decl.Agents[2].Exec.User != "" {
+		t.Fatalf("agents[2].exec.user = %q, want empty host account", decl.Agents[2].Exec.User)
+	}
+
+	other := decl.Clone()
+	other.Agents[0].Exec.User = "other_worker"
+	fp1, err := config.Fingerprint(*decl)
+	if err != nil {
+		t.Fatalf("Fingerprint(decl) = %v", err)
+	}
+	fp2, err := config.Fingerprint(*other)
+	if err != nil {
+		t.Fatalf("Fingerprint(other) = %v", err)
+	}
+	if fp1 == fp2 {
+		t.Fatalf("distinct exec.user values yielded identical fingerprint %q", fp1)
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "option_injection", raw: `"-u root"`},
+		{name: "leading_hyphen", raw: `"-root"`},
+		{name: "path_separator", raw: `"a/b"`},
+		{name: "colon_uid_pair", raw: `"root:0"`},
+		{name: "internal_whitespace", raw: `"agent worker"`},
+		{name: "over_length_limit", raw: `"` + strings.Repeat("a", 65) + `"`},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+".yaml")
+			body := "entry: main\nagents:\n  - id: main\n    exec:\n      user: " + tc.raw + "\n"
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatalf("write invalid exec.user yaml: %v", err)
+			}
+			_, err := config.LoadDeclaration(path)
+			if err == nil {
+				t.Fatalf("LoadDeclaration(%s) unexpectedly succeeded", tc.name)
+			}
+			if errors.Is(err, config.ErrUnknownConfigKey) {
+				t.Fatalf("LoadDeclaration(%s) error = %v, want value validation error rather than ErrUnknownConfigKey", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), "agents[0].exec.user") {
+				t.Fatalf("LoadDeclaration(%s) error = %q, want field path agents[0].exec.user", tc.name, err.Error())
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		file string
+		body string
+	}{
+		{
+			name: "yaml_read_roots",
+			file: "read_roots.yaml",
+			body: "entry: main\nagents:\n  - id: main\n    file:\n      base_dir: /srv/workspace\n      read_roots:\n        - /srv/readonly\n",
+		},
+		{
+			name: "json_read_roots",
+			file: "read_roots.json",
+			body: `{"entry":"main","agents":[{"id":"main","file":{"base_dir":"/srv/workspace","read_roots":["/srv/readonly"]}}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.file)
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", tc.file, err)
+			}
+			_, err := config.LoadDeclaration(path)
+			if !errors.Is(err, config.ErrUnknownConfigKey) {
+				t.Fatalf("LoadDeclaration(%s) error = %v, want ErrUnknownConfigKey", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), "file.read_roots") {
+				t.Fatalf("LoadDeclaration(%s) error = %q, want field name file.read_roots", tc.name, err.Error())
+			}
+		})
 	}
 }

@@ -50,6 +50,13 @@ func (l *recycleLog) warned(fragments ...string) bool {
 	return false
 }
 
+// setIdleTTL adjusts the idle TTL of cs for reclamation tests.
+func setIdleTTL(cs *Consumers, ttl time.Duration) {
+	cs.mu.Lock()
+	cs.idleTTL = ttl
+	cs.mu.Unlock()
+}
+
 // awaitResting waits until one consumer stands between passes.
 func awaitResting(t *testing.T, consumer *Consumer) {
 	t.Helper()
@@ -73,7 +80,7 @@ func TestIdleAddressReclaimed(t *testing.T) {
 		t.Fatal("the address mounted no instance")
 	}
 	awaitResting(t, consumer)
-	rig.consumers.SetIdleTTL(30 * time.Second)
+	setIdleTTL(rig.consumers, 30*time.Second)
 	now := time.Now()
 	if got := rig.consumers.RecycleIdle(now); got != 0 {
 		t.Fatalf("the first sweep reclaimed %d instances, want it to only record the first resting moment", got)
@@ -85,7 +92,7 @@ func TestIdleAddressReclaimed(t *testing.T) {
 		t.Fatalf("the sweep past the TTL reclaimed %d instances, want the one resting address", got)
 	}
 	select {
-	case <-consumer.Done():
+	case <-consumer.done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the reclaimed instance did not end")
 	}
@@ -119,7 +126,7 @@ func TestActiveAddressNotReclaimed(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the segment of the address never flew")
 	}
-	flying.consumers.SetIdleTTL(30 * time.Second)
+	setIdleTTL(flying.consumers, 30*time.Second)
 	now := time.Now()
 	for at := 0; at < 3; at++ {
 		if got := flying.consumers.RecycleIdle(now.Add(time.Duration(at) * time.Minute)); got != 0 {
@@ -135,7 +142,7 @@ func TestActiveAddressNotReclaimed(t *testing.T) {
 		t.Fatal("the address mounted no instance")
 	}
 	awaitResting(t, consumer)
-	rig.consumers.SetIdleTTL(30 * time.Second)
+	setIdleTTL(rig.consumers, 30*time.Second)
 	rig.consumers.SetDeliveryPending(func(probe event.Address) bool { return probe == addr })
 	now = time.Now()
 	for at := 0; at < 3; at++ {
@@ -165,7 +172,7 @@ func TestRecycleObservable(t *testing.T) {
 		t.Fatal("the address mounted no instance")
 	}
 	awaitResting(t, consumer)
-	rig.consumers.SetIdleTTL(30 * time.Second)
+	setIdleTTL(rig.consumers, 30*time.Second)
 	now := time.Now()
 	rig.consumers.RecycleIdle(now)
 	if got := rig.consumers.RecycleIdle(now.Add(31 * time.Second)); got != 1 {
@@ -190,7 +197,7 @@ func TestIdleReclaimRunsOnTheInputBoundary(t *testing.T) {
 		t.Fatal("the address mounted no instance")
 	}
 	awaitResting(t, consumer)
-	rig.consumers.SetIdleTTL(20 * time.Millisecond)
+	setIdleTTL(rig.consumers, 20*time.Millisecond)
 	if got := rig.consumers.Ensure(addr); got != consumer {
 		t.Fatal("an input beside the resting instance mounted a second driver of the address")
 	}
@@ -200,7 +207,7 @@ func TestIdleReclaimRunsOnTheInputBoundary(t *testing.T) {
 		t.Fatalf("the input boundary answered rebuilt=%v old=%v, want a fresh instance", rebuilt, consumer)
 	}
 	select {
-	case <-consumer.Done():
+	case <-consumer.done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the reclaimed instance did not end")
 	}

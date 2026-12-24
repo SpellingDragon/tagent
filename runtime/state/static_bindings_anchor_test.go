@@ -227,9 +227,6 @@ func TestADR0007HotReloadColumnPurgedAndBindingsImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBindings: %v", err)
 	}
-	if bindings.Len() != 2 {
-		t.Fatalf("Len() = %d, want 2", bindings.Len())
-	}
 	if ids := bindings.AgentIDs(); !reflect.DeepEqual(ids, []event.AgentID{"agent-a", "agent-b"}) {
 		t.Fatalf("AgentIDs() = %v, want sorted [agent-a agent-b]", ids)
 	}
@@ -238,8 +235,8 @@ func TestADR0007HotReloadColumnPurgedAndBindingsImmutable(t *testing.T) {
 	entries["agent-a"] = state.AgentBinding{Model: modelB}
 	toolsA[0] = anchorStubTool{name: "mutated"}
 	filesA[0] = config.FileRef{Path: "prompts/mutated.md", Kind: config.FileKindPrompt}
-	if bindings.Len() != 2 {
-		t.Fatalf("Len() after mutating the caller's map = %d, want 2", bindings.Len())
+	if ids := bindings.AgentIDs(); !reflect.DeepEqual(ids, []event.AgentID{"agent-a", "agent-b"}) {
+		t.Fatalf("AgentIDs() after mutating the caller's map = %v, want [agent-a agent-b]", ids)
 	}
 	gotA, err := bindings.Get("agent-a")
 	if err != nil {
@@ -288,17 +285,9 @@ func TestADR0007HotReloadColumnPurgedAndBindingsImmutable(t *testing.T) {
 						errCh <- fmt.Errorf("worker %d Get(%s) returned nil model", worker, id)
 						return
 					}
-					if _, ok := bindings.Lookup(id); !ok {
-						errCh <- fmt.Errorf("worker %d Lookup(%s) answered false", worker, id)
-						return
-					}
 				}
 				if ids := bindings.AgentIDs(); len(ids) != 2 || ids[0] != "agent-a" || ids[1] != "agent-b" {
 					errCh <- fmt.Errorf("worker %d AgentIDs = %v", worker, ids)
-					return
-				}
-				if bindings.Len() != 2 {
-					errCh <- fmt.Errorf("worker %d Len = %d", worker, bindings.Len())
 					return
 				}
 			}
@@ -365,19 +354,13 @@ func TestStaticBindingsRefuseUnknownAgentAndNilEntry(t *testing.T) {
 	if !errors.Is(err, state.ErrAgentUnknown) || unknown.Model != nil {
 		t.Fatalf("Get(agent-ghost) = (%+v, %v), want ErrAgentUnknown with zero binding", unknown, err)
 	}
-	if got, ok := valid.Lookup("agent-ghost"); ok || got.Model != nil {
-		t.Fatalf("Lookup(agent-ghost) = (%+v, %v), want (zero, false)", got, ok)
-	}
 
 	var nilBindings *state.Bindings
 	if _, err := nilBindings.Get("agent-a"); !errors.Is(err, state.ErrAgentUnknown) {
 		t.Fatalf("nil.Get(agent-a) = %v, want ErrAgentUnknown", err)
 	}
-	if _, ok := nilBindings.Lookup("agent-a"); ok {
-		t.Fatal("nil.Lookup(agent-a) = true, want false")
-	}
-	if nilBindings.Len() != 0 || nilBindings.AgentIDs() != nil {
-		t.Fatalf("nil table Len/AgentIDs = (%d, %v), want (0, nil)", nilBindings.Len(), nilBindings.AgentIDs())
+	if nilBindings.AgentIDs() != nil {
+		t.Fatalf("nil table AgentIDs = %v, want nil", nilBindings.AgentIDs())
 	}
 }
 
@@ -411,8 +394,9 @@ func TestSkillLedgerIsolatedPerBindingsInstance(t *testing.T) {
 	if err := state.RecordLoadedSkill(ctx, state.LoadedSkill{Name: "second", Body: "RIGHT_BODY"}); err != nil {
 		t.Fatalf("RecordLoadedSkill: %v", err)
 	}
-	if names := right.SkillLedger().Names(addr); len(names) != 1 || names[0] != "second" {
-		t.Fatalf("right ledger names = %v, want [second]", names)
+	rightSkills := right.SkillLedger().SkillsFor(addr)
+	if len(rightSkills) != 1 || rightSkills[0].Name != "second" || rightSkills[0].Body != "RIGHT_BODY" {
+		t.Fatalf("right ledger skills = %+v, want [second]", rightSkills)
 	}
 	if err := state.RecordLoadedSkill(context.Background(), state.LoadedSkill{Name: "none"}); err == nil {
 		t.Fatalf("RecordLoadedSkill without a carried ledger succeeded, want an error")
