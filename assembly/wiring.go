@@ -280,13 +280,20 @@ type scopedFactCommitter struct {
 
 var _ plugin.ScopedFactCommitter = (*scopedFactCommitter)(nil)
 
-func isReservedKernelFactType(typ string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(typ))
-	switch normalized {
+func isCoreKernelEventType(typ string) bool {
+	switch typ {
 	case event.TypeExternalInput, event.TypeAgentOutput, event.TypeActionCommand, event.TypeThinkingPlan,
 		event.TypeContextCompress, event.TypeTaskSettled, event.TypeFeedback, event.TypeGovernance,
-		event.TypeFileFact, event.TypeAttentionQuestion, event.TypeAttentionAnswer, event.TypeAttentionClearance,
-		"recovery_hint", replay.ProjectionTypeSegmentFold, replay.ProjectionTypeHistorySummary:
+		event.TypeFileFact, event.TypeAttentionQuestion, event.TypeAttentionAnswer, event.TypeAttentionClearance:
+		return true
+	}
+	return false
+}
+
+func isReservedKernelFactType(typ string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(typ))
+	if isCoreKernelEventType(normalized) || normalized == "recovery_hint" ||
+		normalized == replay.ProjectionTypeSegmentFold || normalized == replay.ProjectionTypeHistorySummary {
 		return true
 	}
 	for _, prefix := range []string{"tagent.", "delivery.", "compress.", "checkpoint.", "attention.", "final_round."} {
@@ -777,13 +784,13 @@ func (r *Run) SessionFactHeader(addr event.Address, id event.EventID) (durable.F
 	return rec.Header, true
 }
 
-// eventOfRecord decodes one fact record as an event; non-event records decode as false.
+// eventOfRecord decodes one core kernel event record; non-event or type-mismatched records decode as false.
 func eventOfRecord(rec durable.FactRecord) (event.Event, bool) {
-	if rec.Header.Type == task.TaskRecordFactType {
+	if !isCoreKernelEventType(rec.Header.Type) {
 		return event.Event{}, false
 	}
 	body, err := memory.DecodeEventBody(rec.Body)
-	if err != nil || body.Key != rec.Header.ID {
+	if err != nil || body.Key != rec.Header.ID || body.Type != rec.Header.Type {
 		return event.Event{}, false
 	}
 	evt := body.Event()

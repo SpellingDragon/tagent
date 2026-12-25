@@ -1,19 +1,25 @@
-# OpenSpec 变更与归档纪律（tagent）
+# OpenSpec 与定长拓扑折叠纪律（tagent）
 
-自 [ADR-0008](../docs/adr/0008-static-assembly-and-uniform-contracts.md) 起，本仓库不再维护 `openspec/specs/` 长期主规格副本；自 [ADR-0010](../docs/adr/0010-minimal-open-kernel.md) 起，本仓库亦不保留冗余衍生规格与历史归档债。架构与行为真源统一为：
+根据 [ADR-0008](../docs/adr/0008-static-assembly-and-uniform-contracts.md) 与 [ADR-0010](../docs/adr/0010-minimal-open-kernel.md)，本仓库不维护 `openspec/specs/` 衍生规格副本，也不在 `openspec/changes/archive/` 中堆积历史归档目录。全仓架构、契约与行为真源固定为以下四项：
 
-- 架构裁决：`docs/adr/0001..0010.md` 与 `docs/ARCHITECTURE.md`
-- 机械守卫与契约注册表：`golden/runtime/*.json` 与 `scripts/lint.sh`
-- 行为测试：各包单测与 `tests/integration/...`
+1. **架构裁决与总览**：`docs/adr/0001..0010.md` 与 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)
+2. **定长拓扑基线**：`openspec/topology.json`（记录模块边界、公开端口、禁止依赖边、状态归属与核心门禁套件 `core_suite`）
+3. **机械守卫注册表**：`golden/runtime/*.json` 与 `scripts/lint.sh`
+4. **可执行行为验证**：各包单元/竞态测试、`tests/integration/...` 与宿主 `-tags smoke` 症状锚测试
 
-`openspec/changes/` 仅用于组织正在进行中的大型变更提案、计划与验收证据，并通过 `openspec/changes/.gitkeep` 保持目录骨架受控（在清空历史归档或完成变更收口后不丢失目录）。完成后经 ADR、守卫与测试落地即可收口清理，不在 `openspec/changes/archive/` 中堆积冗余衍生规格副本或历史归档债。
+## 目录职责
 
-## 收口与归档流程
+- `openspec/AGENTS.md`：本文件，定义变更管理与归档折叠规范。
+- `openspec/topology.json`：全仓定长架构拓扑基线（Schema v3），每次多级规划变更收口时通过定长折叠就地更新，使仓库规划元数据体积恒定为 $O(1)$。
+- `openspec/changes/<change-name>/`：仅在大型进行中变更执行期间临时存在；变更收口折叠后立即物理清空，不提交 0 字节占位文件（`scripts/codetools tracked-hygiene` 强制拒绝空文件入库）。
 
-1. 确认变更全部验收门禁、三模块 `bash scripts/lint.sh` 与 `bash scripts/gates/race_check.sh` 均已通过，且架构裁决已同步至 `docs/adr/` 与 `docs/ARCHITECTURE.md`。
-2. 如需调用 OpenSpec 归档命令，须跳过主规格同步并避免重新生成已废止的 `openspec/specs/` 目录：
+## 变更收口与归档流程
+
+1. **全量门禁验真**：确认变更涉及的全部单测、三模块竞态检查与五阶段预检通过：
    ```bash
-   openspec archive <change-name> --skip-specs -y
+   bash scripts/preflight.sh
    ```
-   收口完成后清理不再需要的衍生归档目录，仅保留 `openspec/changes/.gitkeep` 与进行中变更。
-3. 归档或清理后运行 `bash scripts/preflight.sh` 确认全量门禁与追踪卫生均保持绿色。
+2. **定长折叠与文档同步**：
+   - 使用 OSMP 多级规划引擎执行的变更，在 `synth` 验证通过后执行 `osmp fold` 将端口与状态演进折叠回 `openspec/topology.json`，自动清理临时 `openspec/changes/<change-name>/` 目录；
+   - 手工局部补丁无需新建临时变更目录，若触及公开端口或架构说明，直接同步更新 `docs/ARCHITECTURE.md`、`docs/LINT_AND_CI.md` 或新增 ADR。
+3. **追踪卫生复核**：提交前确认 `openspec/` 下仅保留受管非空文件（`openspec/AGENTS.md` 与 `openspec/topology.json`），不重新生成 `openspec/specs/` 或 `openspec/changes/archive/`，且 `go run ./scripts/codetools tracked-hygiene` 零告警通过。

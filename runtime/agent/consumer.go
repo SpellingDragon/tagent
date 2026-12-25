@@ -1666,10 +1666,10 @@ func (cs *Consumers) haltSignal() <-chan struct{} {
 // or the named deadline arrived. Before the deadline nothing is cancelled, so a
 // turn that finishes inside the budget runs to completion and exits on its own.
 // Once the deadline arrives every loop whose done channel is still open has
-// its context cancelled and is named unsettled in deterministic address order;
-// the wait returns immediately beside those loops instead of blocking on a
-// stream or blocked segment that ignores cancellation. A zero deadline waits
-// without a bound and cancels nothing.
+// its context cancelled, is named unsettled in deterministic address order, and
+// is awaited for up to settleCancelGrace so cancellation-aware loops exit
+// before teardown without blocking indefinitely on a stuck stream. A zero
+// deadline waits without a bound and cancels nothing.
 func (cs *Consumers) awaitStopped(deadline time.Time) []string {
 	if cs == nil {
 		return nil

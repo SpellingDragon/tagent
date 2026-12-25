@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -532,31 +533,23 @@ func isNonMemoryFactType(typ string) bool {
 	}
 }
 
-// decodeEventBodyCandidate decodes raw as memory.EventBody and reports whether
-// the payload declares the EventBody schema.
-func decodeEventBodyCandidate(raw []byte) (memory.EventBody, bool, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
-			return memory.EventBody{}, false, nil
-		}
-		return memory.EventBody{}, true, err
+func isEventBodyFactType(typ string) bool {
+	switch typ {
+	case event.TypeExternalInput,
+		event.TypeAgentOutput,
+		event.TypeActionCommand,
+		event.TypeThinkingPlan,
+		event.TypeContextCompress,
+		event.TypeTaskSettled,
+		event.TypeFeedback,
+		event.TypeGovernance,
+		event.TypeAttentionQuestion,
+		event.TypeAttentionAnswer,
+		event.TypeAttentionClearance:
+		return true
+	default:
+		return false
 	}
-	if fields == nil {
-		return memory.EventBody{}, false, nil
-	}
-	_, hasKey := fields["key"]
-	_, hasMessage := fields["message"]
-	_, hasFormat := fields["format"]
-	if !hasKey || (!hasMessage && !hasFormat) {
-		return memory.EventBody{}, false, nil
-	}
-	body, err := memory.DecodeEventBody(raw)
-	if err != nil {
-		return memory.EventBody{}, true, err
-	}
-	return body, true, nil
 }
 
 func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durable.Scope) ([]searchCandidate, error) {
@@ -646,16 +639,28 @@ func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durab
 				invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
 				continue
 			}
-			if isNonMemoryFactType(record.Header.Type) {
+			factType := record.Header.Type
+			if factType == "" {
+				factType = hdr.Type
+			}
+			if isNonMemoryFactType(factType) {
 				continue
 			}
-			body, isEvent, decodeErr := decodeEventBodyCandidate(record.Body)
-			if !isEvent {
-				continue
-			}
-			if decodeErr != nil || body.Key != hdr.ID || scope.Matches(body.Owner) != nil {
+			body, decodeErr := memory.DecodeEventBody(record.Body)
+			if decodeErr != nil {
+				if errors.Is(decodeErr, memory.ErrEventBody) && !isEventBodyFactType(factType) {
+					continue
+				}
 				invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
-				continue
+				return nil, decodeErr
+			}
+			if body.Key != hdr.ID {
+				invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
+				return nil, fmt.Errorf("%w: stored under %s, body names %s", memory.ErrBodyKeyMismatch, hdr.ID, body.Key)
+			}
+			if err := scope.Matches(body.Owner); err != nil {
+				invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
+				return nil, fmt.Errorf("%w: %v", memory.ErrBodyKeyMismatch, err)
 			}
 			if isNonMemoryFactType(body.Type) {
 				continue

@@ -1,72 +1,70 @@
-# tagent WeChat Bot — 完整宿主示例
+# tagent WeChat Bot — 多 Agent 常驻微信宿主
 
-独立 Go module 常驻微信机器人宿主，演示如何通过静态组合根入口 `assembly.Boot` 装配多 Agent 编排、参数化 `plugins:` 模块、单层 `FactStore` 持久化与真实消息通道（入站去重、媒体/长文本落盘、显式会址投递、审批闸与重启恢复通报）。
+独立 Go module 生产级常驻微信助手宿主，完整演示如何基于静态组合根入口 `assembly.Boot` 装配多 Agent 静态委派、参数化 `plugins:` 模块、单层帧日志 `FactStore` 持久化、宿主机 OS 账号边界以及真实消息通道（入站去重、附件/长文本落盘、事件驱动审批推送、工作区安全文件外发与重启恢复通报）。
 
-> 部署指南（裸机 systemd / 容器）见 [deploy/README.md](deploy/README.md)；核心架构与 Lint/CI 契约见 [../../docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)、[../../docs/LINT_AND_CI.md](../../docs/LINT_AND_CI.md)、[../../docs/adr/0008-static-assembly-and-uniform-contracts.md](../../docs/adr/0008-static-assembly-and-uniform-contracts.md) 与 [../../docs/adr/0010-minimal-open-kernel.md](../../docs/adr/0010-minimal-open-kernel.md)。
+> 远端服务器部署指南（裸机 `systemd` 与容器）见 [deploy/README.md](deploy/README.md)；内核架构与门禁契约见 [../../docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md)、[../../docs/LINT_AND_CI.md](../../docs/LINT_AND_CI.md) 与 [../../docs/adr/0010-minimal-open-kernel.md](../../docs/adr/0010-minimal-open-kernel.md)。
 
 ## 快速开始
 
+需要 Go `>= 1.24.1` 与 `tmux`（`action` 子 Agent 的 `exec` 工具与 `-tags smoke` 烟雾测试依赖），并在 `.env` 中配置 `tagent.yaml` 引用的 Provider API Key（如 `ZAI_API_KEY`、`DEEPSEEK_API_KEY`）。
+
 ```bash
 cd examples/wechat-bot
-./wizard.sh    # 环境检查 → 写入 .env（chmod 600）→ 运行目录初始化 → 连通性检查
-./run.sh       # 前台启动（./run.sh --help 查看全部命令）
+./wizard.sh    # 依赖检查 → 生成 .env（chmod 600）→ 初始化运行目录 → 连通性自检
+./run.sh       # 前台启动（执行 ./run.sh --help 查看构建、后台与 systemd 辅助命令）
 ```
 
-需要 Go `>= 1.24.1`（以及 `tmux` 用于 `exec` 异步工具与烟雾测试），并在 `.env` 中配置 `tagent.yaml` 所引用的模型 provider 密钥（如 `ZAI_API_KEY`、`DEEPSEEK_API_KEY`）。
+## 静态装配与配置纪律
 
-## 静态装配与配置纪律（ADR-0008 / ADR-0010）
+- **一次性 strict 启动**：`main.go` 调用 `assembly.Boot(path, app.options()...)` 按 `api/config` strict 规则解码 `tagent.yaml`。任何未知字段、缺失的声明提示词文件或缺失的 `skill_dirs` 均在创建工作目录前直接拒启。
+- **排空重启换配置**：运行期不设热重载或文件监听；修改 `tagent.yaml`、`.env` 或提示词文件后，通过 `./run.sh restart` 或 `systemctl restart tagent-wechat` 触发两阶段优雅排空重启生效。
+- **平权 `plugins:` 挂载**：`approval`、`meditation`、`compress`、`rl` 等模块统一在顶层或 Agent 级 `plugins:` 节声明并经 `with:` 传参（例如 `compress` 的 `compress_threshold` / `keep_recent_tasks`，`rl` 的 `output_dir`，见 `tagent.yaml` 与 `tagent.rl.yaml`）。
+- **单层帧日志存储**：`memory.type: journal` 在 `.wechat-config/data/` 下按 `framework/` 与 `sessions/<agent>/<session>/` 维护只追加帧日志 `active.log` 与派生检查点 `checkpoint.json`；若指向不兼容旧布局，启动以 `durable.ErrJournalLegacyLayout` 具名拒启且不篡改原目录。
 
-- **一次性静态启动**：`main.go` 经 `assembly.Boot(path, app.options()...)` 按 `api/config` strict 规则解码 `tagent.yaml` 并构建不可变绑定表；未知配置键或已退场键（如 `reload`、`config_watch`、`archive`、`retention_windows`、Agent 顶层 `compress_threshold`/`keep_recent_tasks`）在创建工作目录前直接拒启。
-- **配置变更方式**：不再提供运行期热更新或文件监听；修改 `tagent.yaml`（含 `plugins:` 中 `compress` 的 `with.compress_threshold`/`with.keep_recent_tasks`）或提示词后，通过 `./run.sh restart` / `systemctl restart tagent-wechat` 优雅排空重启生效。
-- **参数化插件挂载**：能力模块（如 `approval`、`delivery`、`compress`、`governance`、`meditation`、`telemetry`、`rl`）统一在 `tagent.yaml` 的 `plugins:` 节声明并由 `assembly/modules.go` 统一注册表解析；其中 `compress` 经 `with` 接收 `compress_threshold` / `keep_recent_tasks`，`rl` 经 `with.output_dir` 写单流追加 JSONL。
-- **单层持久存储**：数据根目录使用 `memory/ledger` 单一追加帧日志 `FactStore`（每个 Scope 目录 `framework/` 与 `sessions/<agent>/<session>/` 下持 `active.log` 权威帧日志与 `checkpoint.json` 派生检查点）；如指向旧版共享日志布局，启动会以 `ledger.ErrJournalLegacyLayout` 具名拒绝，请配置全新数据目录。
+## 多 Agent 编排拓扑（`tagent.yaml`）
 
-## Agent 与工具编排（`tagent.yaml`）
-
-| Agent | 角色 | 工具面 |
+| Agent | 职责定位 | 授权工具面与隔离基准 |
 |---|---|---|
-| `tagent` | 入口主 Agent：接收消息、编排委派、自动投递回复 | `{agent: <id>}` 委派（`knowledge`/`recall`/`plan`/`action`） |
-| `knowledge` | 知识获取与检索 | `skill_search`、`skill_load`、`read_file`、`mcp_discover` |
-| `recall` | 跨会话记忆召回 | `recall_query`、`recall_get`、`recall_recent` |
-| `action` | 文件与命令执行 | 文件工具集、`exec`、`mcp_call` |
-| `plan` | 计划拆解与规格管理 | `spec` + 文件工具集 |
+| `tagent` | 入口主 Agent：受理用户会话、编排异步子任务、汇聚回复 | 静态委派 `knowledge`、`recall`、`plan`、`action`；挂载 `meditation` 与 `compress` |
+| `knowledge` | 只读知识研究、技能发现与 MCP 元数据检索 | `skill_search`、`skill_load`、`read_file`（`file.base_dir: .`）、`mcp_discover` |
+| `recall` | 跨会话历史记忆检索与原文按块回读 | `recall_query`、`recall_get`、`recall_recent`（受 `read_namespaces` 约束） |
+| `action` | 文件增删改查、托管终端命令与外部 MCP 调用执行 | 文件 7 工具（锚定 `file.base_dir`）、`exec_run`/`exec_release`（支持 `exec.user` OS 账号绑定）、`mcp_call` |
+| `plan` | 复杂任务拆解与工作计划管理 | `spec` 与文件工具集（锚定 `file.base_dir`） |
 
-## 治理审批与消息链路
+## 消息、审批与外发安全链路
 
-1. **入站去重与审批**：顶层 `plugins:` 挂载 `approval` 后，宿主经 `host.Approvals()` 暴露唯一受围栏审批账本，应用侧通过 `gateway.BindManager(host.Approvals())` 绑定并订阅 `OnPending` 事件回调（不再读取已退场的 `app.wechat.approval_*` 双轨键，也不自建轮询器或第二份账本）。挂起审批落盘后通过事件驱动实时推送给 `app.wechat.approvers` 白名单审批人，冷启动恢复的挂起单由 `NotifyPending` 补推一次。入站消息先经 `host.Admit(DedupKey(msg))` 去重，再经 `approvalGateway.Resolve` 识别严格审批指令（单动词或 `<verb> <token>`，带尾随自然语言的日常短语按普通聊天继续路由）。
-2. **启动恢复通知**：重启标记（`REINCARNATION_NOTICE` / `SYSTEM_ALERT`）直接构造稳定幂等 `InvocationID` 经 `WakeNotice` 驱动 `ops` 会话，仅在受理成功后重命名消费标记，尾现场块经 `HeadersOnly` 只读有界扫描获取。
-3. **入站分类与落盘**：媒体附件与超长文本经 `wechat_files.go` 流式落盘到 `workspace_dir`，随后按显式会址加锁驱动 `host.Invoke`。
-4. **出站交付**：未投递的 assistant 正文经唯一出站通路分段发送，文件候选经安全检查后投递（拒绝发送可执行文件）；投递失败回执由有界内存缓冲在下一回合附带注入。
+1. **入站去重与严格审批指令**：顶层 `plugins:` 启用 `approval` 后，宿主通过 `gateway.BindManager(host.Approvals())` 绑定唯一审批账本并订阅 `OnPending` 事件回调，将挂起审批实时推送给 `app.wechat.approvers` 白名单审批人（冷启动未决单由 `NotifyPending` 补推）。入站消息先经 `host.Admit(DedupKey(msg))` 去重，再由 `approvalGateway.Resolve` 匹配严格审批语法（裸审批词或 `<审批词> <单号>`；带自然语言从句的日常对话不误触发审批，正常进入聊天链路）。
+2. **启动恢复通报**：进程恢复标记（`REINCARNATION_NOTICE` / `SYSTEM_ALERT`）构造幂等 `InvocationID` 经 `WakeNotice` 注入 `ops` 会话，仅在受理成功后归档标记文件，尾现场摘要通过 `HeadersOnly` 有界只读扫描生成。
+3. **媒体与长文本落盘**：入站媒体附件与超长文本由 `wechat_files.go` 流式落盘至 `workspace_dir`，随后按显式 `{AgentID, SessionID}` 串行驱动 `host.Invoke`。
+4. **出站分段与工作区外发边界**：助手文本回复经唯一出站通道分段投递；回复中引用的本地文件路径必须经 `filepath.EvalSymlinks` 真实路径核验严格位于 `workspace_dir` 目录树内（软链越界或目录外路径一律忽略），且硬性拒绝任何带可执行权限位或可执行扩展名（`.sh`、`.exe`、`.bin` 等）的文件外发。投递失败回执保存在有界内存队列中，随下一回合输入附带告知模型。
 
 ## 目录结构
 
-**入库源码与配置**：
-
 | 路径 | 说明 |
 |---|---|
-| `main.go` | 宿主启动：加载应用配置 → 通道准备 → `assembly.Boot` → `gateway.BindManager(host.Approvals())` → 绑定微信运行循环 |
-| `wechat.go` | 宿主运行态：去重、消息受理、会址串行化、有界内存回执、`assembly.MessageSender` 投递实现 |
-| `wechat_files.go` / `wechat_approval.go` / `wechat_notice.go` | 附件/长文本落盘、事件驱动审批网关、启动标记直驱恢复通知 |
-| `tagent.yaml` / `tagent.rl.yaml` | 主配置文件与 RL 采集参数基线（均遵循 strict schema） |
-| `wizard.sh` / `run.sh` / `.env.example` | 初始化向导、运行控制脚本与环境变量模板 |
-| `resources/prompts/` | 各 Agent 运行期提示词资产（`USER.md` 属部署侧个人文件不入库） |
-| `deploy/`、`Dockerfile`、`docker-compose.yml`、`entrypoint.sh` | 裸机 systemd 单元模板与容器部署资产 |
-| `skills/` | 入库技能目录 |
-| `static_host_test.go`、`symptom_anchors_test.go`、`wechat_test.go`、`wechat_notice_test.go` | 静态宿主单测与 `-tags smoke` 用户体感症状锚 |
+| `main.go` | 宿主入口：加载配置 → 准备微信通道 → `assembly.Boot` → 绑定 `Approvals()` → 运行消息循环与信号优雅停机 |
+| `wechat.go` | 会话路由、入站去重、会址级串行锁、有界回执缓冲与 `assembly.MessageSender` 实现 |
+| `wechat_approval.go` | 事件驱动审批通知网关与严格审批口令解析 |
+| `wechat_files.go` | 入站媒体/长文本落盘与出站 `workspace_dir` 真实路径边界 + 可执行文件拒发检查 |
+| `wechat_notice.go` | 重启与告警标记幂等唤醒 |
+| `tagent.yaml` / `tagent.rl.yaml` | 标准运行配置与启用 `rl` 单流 JSONL 轨迹采集的配置基线 |
+| `resources/prompts/` | 各 Agent 提示词与工具描述文件（`USER.md.example` 为部署侧可选个人上下文模板） |
+| `skills/` | 本地入库技能包集合 |
+| `wizard.sh` / `run.sh` / `.env.example` | 交互初始化向导、构建运行脚本与环境变量模板 |
+| `deploy/`、`Dockerfile`、`docker-compose.yml`、`entrypoint.sh` | 裸机 `systemd` 服务单元、部署手册与容器镜像构建资产 |
+| `*_test.go` | 宿主单元/竞态测试与 `-tags smoke` 用户体感症状锚测试 |
 
-**运行期生成（由 `.gitignore` 忽略）**：`.env`、`.wechat-config/`、`.wechat-context-tokens/`、`workspace/`、`data/`、`logs/`、`.tagent-workspace/`、`wechat-bot`。
+运行期目录（`.env`、`.wechat-config/`、`.wechat-context-tokens/`、`workspace/`、`.tagent-workspace/`、`data/`、`logs/` 与编译产物 `wechat-bot`）均已由 `.gitignore` 排除，不进入版本库。
 
-## 运行与测试
+## 本地验证
 
 ```bash
-# 本地单测与竞态测试
+# 单元与数据竞争测试
 go test -race -count=1 ./...
 
-# 用户体感症状烟雾锚（CI 必跑，需安装 tmux）
+# 用户体感症状烟雾测试（CI 必跑，需安装 tmux）
 go test -tags smoke -run '^TestLocalSmokeSymptom' -count=1 -v .
 
-# 构建二进制
-go build ./...
+# 静态编译检查
+CGO_ENABLED=0 go build ./...
 ```
-
-部署至远端服务器请参见 [deploy/README.md](deploy/README.md)。

@@ -1251,3 +1251,82 @@ func TestStoreIndexSkipsCustomNonEventBodyPluginFacts(t *testing.T) {
 		t.Fatalf("Search hits = %v, want only [evt-valid]", hitKeysOf(hits))
 	}
 }
+
+func TestStoreIndexSearchFailClosedOnCorruptCoreEventBodyAndKeyMismatch(t *testing.T) {
+	ctx := context.Background()
+	scope := durable.Session(event.Address{AgentID: "agent-strict", SessionID: "s1"})
+	otherAddr := event.Address{AgentID: "agent-other", SessionID: "s2"}
+	base := time.UnixMilli(7000)
+
+	t.Run("corrupt core event body fails closed and evicts vector", func(t *testing.T) {
+		reader := newScriptedFactReader(scope)
+		valid := anchorEventRecord(t, scope, "evt-ok", event.TypeAgentOutput, base, "ok", "needle alpha")
+		target := anchorEventRecord(t, scope, "evt-bad-json", event.TypeAgentOutput, base.Add(time.Millisecond), "bad", "needle beta")
+		reader.put(valid)
+		reader.put(target)
+
+		emb := newTestEmbedder()
+		idx := NewStoreIndex(reader, emb, nil)
+		defer func() { _ = idx.Close() }()
+
+		q := Query{Text: "needle", Strategy: StrategyHybrid, Limit: 10}
+		if _, _, err := idx.Search(ctx, []durable.Scope{scope}, q); err != nil {
+			t.Fatalf("warmup Search: %v", err)
+		}
+		reader.put(durable.FactRecord{
+			Header: durable.FactHeader{ID: "evt-bad-json", Scope: scope, Timestamp: base.Add(time.Millisecond), Type: event.TypeAgentOutput, BodyLen: 9},
+			Body:   []byte("{not-json"),
+		})
+		if hits, _, err := idx.Search(ctx, []durable.Scope{scope}, q); !errors.Is(err, memory.ErrEventBody) {
+			t.Fatalf("Search on corrupt core event body = (%v, %v), want memory.ErrEventBody", hitKeysOf(hits), err)
+		}
+		for _, key := range cachedKeysOf(idx) {
+			if key == "evt-bad-json" {
+				t.Fatal("corrupt core event vector remained cached after fail-closed decode error")
+			}
+		}
+	})
+
+	t.Run("mismatched body key fails closed and evicts vector", func(t *testing.T) {
+		reader := newScriptedFactReader(scope)
+		target := anchorEventRecord(t, scope, "evt-key-target", event.TypeAgentOutput, base, "ok", "needle gamma")
+		reader.put(target)
+
+		emb := newTestEmbedder()
+		idx := NewStoreIndex(reader, emb, nil)
+		defer func() { _ = idx.Close() }()
+
+		q := Query{Text: "needle", Strategy: StrategyHybrid, Limit: 10}
+		if _, _, err := idx.Search(ctx, []durable.Scope{scope}, q); err != nil {
+			t.Fatalf("warmup Search: %v", err)
+		}
+		forged := anchorEventRecord(t, scope, "evt-other-key", event.TypeAgentOutput, base, "forged", "needle gamma")
+		reader.put(durable.FactRecord{
+			Header: durable.FactHeader{ID: "evt-key-target", Scope: scope, Timestamp: base, Type: event.TypeAgentOutput, BodyLen: int64(len(forged.Body))},
+			Body:   forged.Body,
+		})
+		if hits, _, err := idx.Search(ctx, []durable.Scope{scope}, q); !errors.Is(err, memory.ErrBodyKeyMismatch) {
+			t.Fatalf("Search on mismatched body key = (%v, %v), want memory.ErrBodyKeyMismatch", hitKeysOf(hits), err)
+		}
+		for _, key := range cachedKeysOf(idx) {
+			if key == "evt-key-target" {
+				t.Fatal("key-mismatched core event vector remained cached after fail-closed error")
+			}
+		}
+	})
+
+	t.Run("mismatched body owner fails closed", func(t *testing.T) {
+		reader := newScriptedFactReader(scope)
+		forgedOwner := anchorEventRecord(t, durable.Session(otherAddr), "evt-owner-target", event.TypeAgentOutput, base, "forged", "needle delta")
+		reader.put(durable.FactRecord{
+			Header: durable.FactHeader{ID: "evt-owner-target", Scope: scope, Timestamp: base, Type: event.TypeAgentOutput, BodyLen: int64(len(forgedOwner.Body))},
+			Body:   forgedOwner.Body,
+		})
+		idx := NewStoreIndex(reader, nil, nil)
+		defer func() { _ = idx.Close() }()
+
+		if hits, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "needle", Strategy: StrategyHybrid, Limit: 10}); !errors.Is(err, memory.ErrBodyKeyMismatch) {
+			t.Fatalf("Search on mismatched body owner = (%v, %v), want memory.ErrBodyKeyMismatch", hitKeysOf(hits), err)
+		}
+	})
+}

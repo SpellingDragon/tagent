@@ -186,6 +186,9 @@ func sameFactIdentityHeader(a, b durable.FactHeader) bool {
 	return a.BodyLen == b.BodyLen &&
 		strings.EqualFold(a.PayloadSHA256, b.PayloadSHA256) &&
 		a.Type == b.Type &&
+		a.Summary == b.Summary &&
+		a.CausationID == b.CausationID &&
+		a.CorrelationID == b.CorrelationID &&
 		equalStringMap(a.Meta, b.Meta)
 }
 

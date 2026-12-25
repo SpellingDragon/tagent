@@ -1,100 +1,113 @@
 # tagent 架构总览
 
-本文档描述 tagent 当前主线代码态的极简开放内核架构（由 [ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md)、[ADR-0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) 演进并由 [ADR-0010](adr/0010-minimal-open-kernel.md) 落地收口）：以**启动期单一原子化 `api/config` 静态不可变装配**取代运行期多代热更，在 [ADR-0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) 三挂点之上落地七方法单一 `FactStore` + `GuardFactStore`、`MemoryIndex` + `HydrateAuthorizedHits`、`Session(Source)` 单账本异步 `task`、受权 `ModuleEnv{Facts, Waker, Committer, ContextWindow}`、宿主机 OS 账号隔离与零私有后门。
+本文档描述 tagent 当前主线的极简开放内核架构（以 [ADR-0006](adr/0006-three-hooks-is-the-core-iteration-principle.md)、[ADR-0008](adr/0008-static-assembly-and-uniform-contracts.md)、[ADR-0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) 与 [ADR-0010](adr/0010-minimal-open-kernel.md) 为准绳）：内核聚焦于**不可变静态装配、单一受护栏事实账本、三挂点同构管线与单账本异步任务闭环**，对外通过平权端口开放存储、索引与插件扩展，并将文件与进程物理访问隔离归位宿主机操作系统账号。
 
-## 1. 设计总纲
+## 1. 核心设计原则
 
-1. **静态装配，进程排空重启换配置**：宿主文档经单一 `api/config` strict 解码一次（已移除 `api/document`），相对路径在加载期一次性锚定到配置文件目录 `baseDir`，启动期构建不可变只读绑定表 `runtime/state.Bindings`；不存在 `(*Host).Reload`、代际状态机或候选期全局污染。配置修改通过进程级优雅排空重启生效。
-2. **三挂点唯一轨道与零私有后门（ADR-0006 / ADR-0010）**：所有功能演进收敛于事件生产 $x$、插件管线 $f(x)$ 与事实消费 $g(x)$。未登记旁路账本、特性专属配置节、装配根专属解析与绑定符号均由 `scripts/gates/` 机械拦截；内置 7 个标准模块 100% 经公开 `api/` 契约平权装配。
-3. **单一事实因果链、单账本异步 `task` 与静态能力边界**：事实链是唯一持久真相，检查点是纯派生可丢弃缓存；核心异步 `task` 唯一归属 `Session(Source)` 且采用非阻塞两阶段回流；命名空间读取、写工具基目录要求与静态委派白名单/环检测由内核层强制执行，物理文件与进程访问隔离归位宿主机操作系统账号管理（`agents[*].exec.user`）。
+1. **小而精美的静态内核**：配置经 `api/config` 在启动期 strict 解码一次，所有相对路径一次性锚定到配置目录 `baseDir`，生成不可变绑定表 `runtime/state.Bindings`；运行期不保留热重载或代际切换状态机，配置变更通过进程优雅排空重启生效。
+2. **三挂点唯一扩展轨道（ADR-0006）**：全部特性收敛于事件生产 $x$、前置/后置钩子管线 $f(x)$ 与确定性事实消费 $g(x)$。`runtime/` 不含具体业务特性分支，`assembly/` 不为内置模块开设私有注入后门；内置 7 个标准模块与外部模块完全通过同一公开 `api/plugin` 契约平权挂载。
+3. **单一事实真相与可丢弃派生投影**：作用域事实链是唯一持久权威真相；检查点快照、会话历史缓存与向量索引均为纯派生投影，损坏或失配时可随时从事实链 `Seq=1` 确定性重放重建，而事实帧本身损坏一律 fail-closed 拒读上抛。
+4. **有所接受，物理隔离归位操作系统（ADR-0010）**：不在应用层构造路径字符串伪沙箱或环境模拟层；内核负责强制执行命名空间读授权、未声明 `file.base_dir` 禁挂写工具、静态子代理白名单与跨账号委派封堵，真实文件系统与进程权限边界交由宿主机 OS 账号（`agents[*].exec.user`）与系统服务单元强制隔离。
 
-## 2. 极简开放内核契约（ADR-0010）
+## 2. 模块拓扑与包依赖边界
 
-### 2.1 七方法单一 `FactStore`、`GuardFactStore` 与派生检索 `MemoryIndex`（`api/durable`、`memory/`）
+仓库由三个独立 Go Module 组成，单向无环依赖关系登记于 `golden/runtime/architecture.json` 并由 `check_runtime_architecture.py` 机械守护：
 
-`api/durable.FactStore`（`api/durable/fact_store.go`）是全仓唯一的事实与快照同源端口，由 `memory/ledger` 单文件日志实现或经 `assembly.WithFactStore` 注入的外部引擎承接：
+```text
+examples/cli-host   (独立 go.mod) ──┐
+examples/wechat-bot (独立 go.mod) ──┼──► assembly (静态组合根: Boot / Assemble / Host / Run / Diagnostics)
+cli (可选命令与鉴权诊断壳) ─────────┘       │
+                                            ├──► runtime/{agent,checkpoint,compress,delivery,query,state,task}
+                                            ├──► features/{evolution/{governance,meditation},telemetry,rl}
+                                            ├──► tool/{exec,file,knowledge,mcp,recall,spec,subagent}
+                                            ├──► memory/{ledger,replay,search,embedder}
+                                            ├──► resources/prompts (builtin:<name> 嵌入提示词模板)
+                                            └──► api/{config,durable,event,model,plugin,view} (零反向运行时依赖)
+```
 
-- **单一七方法契约**：收敛为 `AppendCommitted(ctx, scope, records...)`、`Get(ctx, scope, id)`、`Scan(ctx, query)`（严格按单调 `Seq` 升序返回）、`ListScopes(ctx context.Context) ([]Scope, error)`、`SaveCheckpoint(ctx, scope, cutSeq, payload)`、`LoadCheckpoint(ctx, scope)` 与 `Close()`；物理移除 `RotateToHistory`、`ReadSlice` 及 `memory/ledger.ScopeLister` 私有类型断言后门。
-- **外层安全护栏与准入契约**：全部 `FactStore` 实例统一由内核 `GuardFactStore` 包裹——入站强制 `FactRecord.Validate()` 并计算绑定 `PayloadSHA256`，出站强制校验 `Header.Scope == query.Scope`、单调递增 `Seq` 且正文摘要一致（异常 fail-closed 返回 `ErrArchiveCorrupt`）；公开黑盒测试套件 `durabletest.VerifyFactStore` 作为内置与外部适配器的准入验真标准。
-- **单文件诚实日志与坏快照可丢弃重放**：每个 `Scope` 仅维护单一只追加事实日志与同目录原子快照（卸除 `active.log`/`history.log` 在线双文件轮转与 `rotate.intent`）；当 `LoadCheckpoint` 未命中、反序列化/版本校验失败或 `CutSeq > maxFactSeq` 时，丢弃坏快照并退回 `Seq=1` 全链重放重建内存状态；冷启动重放与会话闭合历史增量重放遇到事实帧损坏或 `Scope`/SHA256 不符时一律 fail-closed 上抛 `ErrArchiveCorrupt`；`SaveCheckpoint` 写失败绝不伪报为业务事实提交失败（保留脏标记与诊断待后续重试）。
-- **派生检索读写闭环与二次核验水合**（`memory/replay`、`memory/search`、`memory/embedder`）：`memory/replay` 按段龄规则执行有界重折（金样钉在 `golden/runtime/fold_plan_golden.json`）；`memory/search.MemoryIndex` 提供增量 `Index(ctx, scope, fact)` 与仅返回 `(Scope, EventID, Score)` 引用的 `Search(ctx, authorizedScopes, query)`，经 `assembly.WithMemoryIndex` 开放扩展。内置 `StoreIndex` 扫描有界近期窗口并经**有界异步队列**预热按作用域公平淘汰的固定容量向量缓存（不阻塞提交观察流，任意索引失败统一转 `NoteRecordingLoss` 记损隔离）；内核统一通过 `HydrateAuthorizedHits` 先强验 `hit.Scope ∈ authorizedScopes` 再经受权 `FactReader.Get` 回源水合权威正文，`tool/recall` 对外部插件写入的非 `EventBody` 事实容错跳过（核心事件体损坏仍 fail-closed）；`memory/embedder` 统一继承顶层 `decl.Providers` 的端点与密钥声明。
+- **`api/` 纯契约层**：仅依赖标准库与底层模型消息结构，不反向依赖 `runtime/`、`assembly/`、`memory/`、`features/` 或 `tool/`。
+- **`assembly/` 极薄静态组合根**：仅含 `host.go`、`host_document.go`、`run.go`、`wiring.go`、`modules.go`、`tools.go`、`diagnostics.go` 七个文件，负责配置归一化、开放端口注入（`WithFactStore`、`WithStorage`、`WithMemoryIndex`、`WithEmbedder`、`WithModules`、`WithSender`）、模块注册表构建与生命周期编排。
 
-### 2.2 同构三挂点管线、受权 `ModuleEnv` 与薄流式 `features/rl`（`api/plugin`、`features/rl`）
+## 3. 持久事实底座与派生检索（`api/durable`、`memory/`）
 
-`api/plugin/hooks.go`、`material.go` 与 `module.go` 将前置拦截、后置观察与裁决合成统一到泛型签名与全序格：
+### 3.1 七方法 `FactStore`、`GuardFactStore` 与幂等冲突契约
+
+`api/durable.FactStore` 是全仓唯一的持久事实与检查点端口：
+
+- **七方法统一接口**：`AppendCommitted(ctx, scope, records...)`、`Get(ctx, scope, id)`、`Scan(ctx, query)`（严格按单调 `Seq` 升序返回，支持 `HeadersOnly`、`Types`、时间窗与分页）、`ListScopes(ctx)`、`SaveCheckpoint(ctx, scope, cutSeq, payload)`、`LoadCheckpoint(ctx, scope)` 与 `Close()`。
+- **`GuardFactStore` 边界护栏**：所有内置与外部 `FactStore` 实例统一经 `GuardFactStore` 包裹——入站执行 `FactRecord.Validate()`、防御性深拷贝与 SHA-256 摘要绑定；出站核验 `Header.Scope` 一致性、`Seq` 严格单调递增与正文 SHA-256 完整性，违例立即返回 `durable.ErrArchiveCorrupt`。外部存储适配器以公开黑盒套件 `durabletest.VerifyFactStore` 作为准入验真标准。
+- **`memory/ledger` 单层帧日志实现**：`StorageJournal` 按作用域目录（`framework/` 与大小写安全编码的 `sessions/<agent>/<session>/`）各维护单一只追加帧日志 `active.log`（帧级 CRC32C + `PayloadSHA256`）与同目录原子快照 `checkpoint.json`，并以作用域分片读写锁支持并发访问。重复提交同一 `ID` 时，`sameFactIdentityHeader` 全量比对 `BodyLen`、`PayloadSHA256`、`Type`、`Summary`、`CausationID`、`CorrelationID` 与 `Meta`：完全一致则幂等返回原记录（`Fresh: false`），任一身份头字段或正文不同则原子拒绝并返回 `durable.ErrConflict`。
+
+### 3.2 段龄折叠与二次核验水合检索
+
+- **段龄确定性折叠（`memory/replay`）**：按段龄规则将历史交互折叠为有界投影摘要与近期原文（规则与金样固定于 `golden/runtime/fold_contract.json` 与 `fold_plan_golden.json`）。
+- **派生检索与 fail-closed 解码（`memory/search`、`tool/recall`）**：`MemoryIndex` 暴露增量预热 `Index(ctx, scope, fact)` 与仅返回 `(Scope, EventID, Score)` 引用的 `Search(ctx, authorizedScopes, query)`。内置 `StoreIndex` 对每个受权作用域扫描最近窗口（默认 256 条），通过有界异步队列预热跨作用域公平淘汰的向量缓存（默认容量 1024，嵌入错误转 `NoteRecordingLoss` 记损而不阻塞主链路）。扫描候选与 `tool/recall` 共享一致解码护栏：自定义非 `EventBody` 插件事实容错跳过，而核心事件帧若内部 `EventBody` JSON 损坏或 `body.Key` / `body.Owner` 与帧头失配则立即逐出缓存并 fail-closed 返回错误。
+- **二次核验水合（`HydrateAuthorizedHits`）**：所有索引命中必须经 `HydrateAuthorizedHits` 先校验 `hit.Scope` 属于调用方静态授权集合，再通过 `FactPointReader.Get` 回源读取权威记录并核对 `Header.Scope` 与 `Header.ID`，彻底阻断跨命名空间侧信道泄漏。
+
+## 4. 三挂点管线与受权平权模块（`api/plugin`、`assembly/modules.go`、`features/`）
+
+### 4.1 全序格裁决与钩子隔离
 
 ```go
 type PreHook[T any] func(ctx context.Context, in T) (T, Verdict, error)
 type PostHook[T any] func(ctx context.Context, fact T) error
 ```
 
-- **全序格 `Verdict` 与身份主键冻结**：`{Allow < Hold < Deny}` 构成顺序无关的全序格；`ComposePre` 每步返回后由内核强制核验 `Address`、`AgentID`、`DecisionID`、`CallID`、`ToolName` 等身份主键未被篡改（篡改即 fail-closed 拒绝）。单工具与请求级 `Hold` 经 `Host.Approvals()` 会话级账本建单并单次核销。
-- **受权 `ModuleEnv`、`Bundle` 统一协议与零私有后门**：`api/plugin.ModuleEnv` 正式提供内核按当前 `AgentID` 静态焊死白名单的能力句柄 `Facts ScopedFactReader`（`self + read_namespaces` 精确集合）、`Waker ScopedWaker`（仅可向 `self + deliver_to` 提交标准输入唤醒走完整 `Loop`）、`Committer ScopedFactCommitter`（按静态授权范围经统一围栏提交事实）与 `ContextWindow int`；`api/plugin.Bundle` 统一提供 `Bundle.Order`（稳定阶段排序）、`Bundle.BackgroundSessions`（声明后台会话）与 `Bundle.Close`（停机前统一关闭）。内置 7 个标准模块全部经公开契约平权装配，物理清零组合根模块专属后门。
-- **核心载荷与薄流式 `features/rl`**：`RequestHook`、`CallHook`（`governance` 只读查额配合 `StatefulConsumer.Apply` 对称计量同步工具与异步 `task` 准入）、`DeliveryHook`、`FactObserver` 与 `ModelObserver` 维持单通道观测；`features/rl` 收敛为三挂点薄流式单 JSONL `Sink` 发射器（物理移除在线 `swap` 换页、`gen-NNNNNN` 目录状态机、`seal.json` 在线校验器与 `features/rl/sample`）；可选模块经 `Bundle.Diagnostics` 汇总至 `Run.Diagnostics(ctx, filter)` 通用 `Modules` 表。
+- **顺序无关全序格**：`Verdict` 满足 `{Allow < Hold < Deny}` 全序合成。
+- **深拷贝、主键冻结与 `Hold` 锁定**：`ComposePre` 在调用每个前置钩子前对载荷（含消息、工具调用参数与嵌套元数据）执行全结构深拷贝；每步返回后核验 `Address`、`AgentID`、`DecisionID`、`CallID`、`ToolName` 等身份主键未被篡改（篡改即 fail-closed 拒绝）；一旦某钩子返回 `VerdictHold`，立即冻结该步输出快照，后续钩子仅可升级为 `VerdictDeny` 而无法覆写挂起载荷。
 
-### 2.3 `Session(Source)` 单账本异步 `task`、锁外 `trampoline` 排空与单次核销审批（`runtime/checkpoint`、`runtime/task`）
+### 4.2 按挂载隔离的 `ModuleEnv` 与双向事实护栏
 
-`api/plugin.StatefulConsumer` 严格定义为无写盘句柄的纯内存确定性状态转换（`Name`、`Apply`、`Snapshot`、`Restore`），由 `runtime/checkpoint.Consumer` 统一编排：
+每个模块挂载在 `Build(ctx, env, params)` 时仅接收按当前 `AgentID` 与挂载身份静态焊死权限的 `ModuleEnv`：
 
-- **核心异步 `task` 单账本与两阶段回流闭环**：物理裁除 `DurableCommit` 与 `Mailbox` 第二、第三账本及跨 `Scope` 反向索引，收敛为唯一归属发起会话 `Session(Source)` 的单一 `StatefulConsumer`，仅围绕 `TaskAdmitted -> TaskSettled -> TaskConsumed` 三类链上事实运转；非阻塞委派完成后，父会话严格按两阶段回流——先幂等落盘 `TypeFeedback` 反馈并完成父回合输出落盘，成功后再提交 `TaskConsumed` 核销（前阶段失败保留未消费态以供重试）；进程冷启动恢复时，内核对已 `TaskAdmitted` 未 `TaskSettled` 的在途任务补写 `TaskSettled(StatusInterrupted)`，并**同时唤醒中断任务与重启前已终态未消费（`PendingReflow`）任务的源会话**。
-- **受围栏提交与锁外同协程 `trampoline` 同步排空**：同一 `Scope` 写围栏内原子执行 `FactStore.AppendCommitted -> ApplyFact -> 推进水位与脏 Scope 集`；`FactObserver` 必须在释放 `scopeFence` 互斥锁之后，于当前调用协程内按真实落盘 `Seq` 单调顺序以 `trampoline` 方式同步排空该 `Scope` 待观测队列（既消除持锁回调重入 `CommitFact` 死锁，又避免后台异步 goroutine 造成 `Invoke` 返回时尚未索引完毕的可见性竞态）。
-- **单作用域单次核销审批与统一停机收口**：`ApprovalManager`（经 `Host.Approvals()` / `Run.Approvals()` 唯一暴露，并向宿主提供事件驱动 `OnPending` 回调）将审批事实归位 `durable.Session(addr)`，批准单单次核销（`ApprovalConsumed` 上链防重放）且拒绝单/逾期批准单受 TTL 失效约束；`Run.Close` / `Host.Close` 在 `CloseRequest` 预算内停止后台协程并排空子任务，再以独立有界 `cleanupCtx` **先统一执行全部插件 `Bundle.Close`（前置于最终检查点）**，随后零吞错落盘最终 `SaveCheckpoint` 并依次关闭 `exec` 管理器、索引、MCP 与存储句柄。
+- **`Facts ScopedFactReader`**：仅可读 `self + read_namespaces` 授权范围内的会话事实。
+- **`Waker ScopedWaker`**：仅可向 `self + deliver_to` 授权目标提交标准输入唤醒，统一进入完整决策 `Loop`，并在停机内部排空完成后自动关闭。
+- **`Committer ScopedFactCommitter`**：第三方模块仅可向授权会话写入自定义非保留 `fact.Type`（禁止写入 `Framework()` 作用域，禁止冒用内核保留事件类型及 `tagent.` / `delivery.` / `compress.` / `checkpoint.` / `attention.` / `final_round.` 前缀）；回放侧 `eventOfRecord` 同时强验 `isCoreKernelEventType(rec.Header.Type)` 与 `body.Type == rec.Header.Type`，双向封死借自定义头类型注入伪造对话消息的路径。
+- **`Bundle` 生命周期**：支持 `Order` 稳定排序、`BackgroundSessions` 后台会话登记、`Diagnostics` 只读自报（汇总至 `Run.Diagnostics` 的 `Modules` 表）与停机前置 `Close`。
 
-### 2.4 原子化全可选 `api/config` 与 `Module` 注册表（`api/config`、`api/plugin`、`assembly/modules.go`）
+### 4.3 七个标准平权模块
 
-- **单一真源声明形态**（`api/config/{config,decode,plugin_mount}.go`）：
-  - 工具引用支持裸宿主工具名（如 `- read_file`、`- exec`）与委派简写（`- { agent: <id>, description_file: ..., event_params: ... }`）；
-  - 提示词与描述支持 `builtin:<name>` 内建嵌入模板（真源 `resources/prompts/`），加载期校验声明提示词文件与 `skill_dirs` 存在可读；
-  - `memory/embedder` 统一继承顶层 `decl.Providers` 的端点与密钥声明；
-  - 顶层与 agent 级 `plugins:` 经 `MergePluginMounts` 消减（顶层 `-compress` 不会被正数 `context_window` 强行加回）；顶层 `compress_threshold` / `keep_recent_tasks` 收拢至 `compress` 插件 `with` 参数；
-  - `file.base_dir` 为文件工具统一相对路径基准（未显式声明时严禁挂载文件写工具）；`agents[*].exec.user` 原生声明外部命令所属宿主机 OS 账号（不做应用层文件/进程伪沙箱）。
-- **模块注册表与作用域隔离**（`api/plugin/module.go`、`assembly/modules.go`）：七个标准模块（`delivery`、`compress`、`approval`、`governance`、`meditation`、`telemetry`、`rl`）统一经 `Registry.BuildAll` 单次构建，仅消费公开 `ModuleEnv{Facts, Waker, Committer, ContextWindow}` 与 `plugins[].with` 参数；`compress` 仅挂载请求边界纯函数 `PreHook` 按段龄确定性折叠上下文（无多余消费者，不向链上回写派生摘要）；`meditation` 经 `ModuleEnv.Committer` 与 `ScopedWaker` 落盘链上反思事实并将非空反思结论受权投递至 `deliver_to` 目标会话。
+| 模块名 | 核心职责与挂点形态 |
+|---|---|
+| `delivery` | 出站消息义务账本（`StatefulConsumer` + `DeliveryHook` + 定时重试），将待发、挂起审批与送达回执建模为链上结算事实 |
+| `compress` | 请求边界纯函数 `RequestHook`，依据 `ModuleEnv.ContextWindow` 与 `with.{compress_threshold,keep_recent_tasks}` 按段龄确定性折叠上下文，不向链上回写派生摘要 |
+| `approval` | 会话级与框架级审批账本（`StatefulConsumer` + `Host.Approvals()`），支持 `OnPending` 事件驱动回调、批准单 `ApprovalConsumed` 单次核销防重放与 TTL 过期失效 |
+| `governance` | 请求与调用治理（`RequestHook` + `CallHook` + `StatefulConsumer`），对称计量同步工具与异步委派风险预算，支持频率限制与高风险自动升级挂起 |
+| `meditation` | 链上触发状态机与后台自省调度，仅消费 `ModuleEnv.Facts` 与 `ScopedWaker` 观测受权会话、唤醒专属 `reflection` 会话并将非空结论受权投递至 `deliver_to` |
+| `telemetry` | `FactObserver` + `ModelObserver` 单通道观测，直接对接全局 OpenTelemetry TracerProvider / MeterProvider 输出 span 与指标 |
+| `rl` | 三挂点薄流式轨迹采集器，将尝试、工具动作与回执直接追加写入单一 JSONL `Sink` |
 
-## 3. 同构执行核与工具面（`runtime/agent`、`tool/`）
+## 5. 检查点围栏、单账本异步任务与两阶段停机（`runtime/`、`assembly/`）
 
-- **主/子 Agent 纯粹单轮同构执行与单链读取面 `ChainFace`**：`runtime/agent/loop.go` 将全序格治理裁决、`FailClosed` 工具结果事实落盘、多帧流式 `Delta` 增量聚合、真实 `Seq` 保序 `FactObserver` 观测与单点 `RoleSystem` 组装内聚在内核 `Loop` 中，并通过单一会话事实链面 `ChainFace`（`SessionFacts` 配合可选点查 `SessionFact` / `SessionFactHeader`）读取闭合历史与因果元数据，且 `tool/subagent -> features/rl` 显式禁止。
-- **共享 MCP 借用、静态能力边界与 OS 账号隔离**：`borrowedToolSet` 经 `ServerRegistry.Borrow` 持有共享 MCP 引用计数并在关闭时归还；未显式配置 `file.base_dir` 的 Agent 严禁挂载任何文件写工具，物理文件与进程访问隔离归位宿主机 OS 账号（`agents[*].exec.user`）；`tool/subagent` 物理移除 `agentsfile.go` 及 `agents_file` 动态读盘面，保留静态已声明目标白名单（`ErrTargetUnauthorized`）、静动态委托环检测（`ErrDelegationCycle`）、显式空工具（`tools: []`）与只读 `mcp_discover` / `read_namespaces` 能力边界。
-- **实例绑定技能账本**：`runtime/state.SkillLedger`（`runtime/state/skills.go`）挂载在不可变 `Bindings` 实例上，通过上下文 `WithSkillLedger` 按会话地址记录已加载技能，彻底消除进程级全局可变映射。
-- **工具包职责**：
-  - `tool/exec`：受控命令执行与 `tmux` 异步会话生命周期（预设暴露 `exec_run`、`exec_release`），按 `agents[*].exec.user` 宿主机 OS 账号分桶构造 `NewDeferredTmuxExecutorForUser` 并经 `WithRunUser` 静态焊死账号（切换失败 fail-closed 返回 `ErrExecUserUnavailable`，严禁静默降级）。
-  - `tool/file`：读写、列举、搜索与替换 7 件文件工具，以 `file.base_dir` 为相对路径基准（未声明 `base_dir` 禁挂写工具），不做应用层路径伪沙箱，物理访问边界归宿主机 OS 账号管理。
-  - `tool/knowledge`：纯技能工具面（`skill_search`、`skill_load`）；文件读写统一归属 `tool/file`。
-  - `tool/mcp`：MCP 惰性注册、只读发现（`mcp_discover`）与受权调用（`mcp_call`）桥接。
-  - `tool/recall`：基于 `MemoryIndex` 与 `HydrateAuthorizedHits` 二次核验水合的受权零侧信道记忆召回三工具（`recall_query`、`recall_get`、`recall_recent`），对外部非 `EventBody` 插件事实容错跳过。
-  - `tool/spec`：规格与工作计划管理工具（按 ADR-0008 保留）。
-  - `tool/subagent`：基于静态已声明目标白名单（`ErrTargetUnauthorized`）与静动态委托环检测（`ErrDelegationCycle`）的非阻塞子 Agent 委派器（已裁除 `agents_file` 动态读盘面）。
+- **围栏折叠与锁外同协程 `trampoline`（`runtime/checkpoint`）**：`Consumer.CommitFact` 在单 `Scope` 互斥围栏内执行 `AppendCommitted -> Apply -> 推进水位与脏集合`；若某 `StatefulConsumer.Apply` 瞬态失败，下次提交或重试前通过 `loadPendingTailLocked` 自动补齐未折叠尾巴并以单调 `observedSeq` 保证观察不重不漏；跨协程争用前通过等待图环检测（`wouldWaitCycleLocked`）阻断同域重入自死锁；全部 `FactObserver` 在释放 `scopeFence` 后于当前调用协程内以 `trampoline` 同步按 `Seq` 顺序排空。`LoadCheckpoint` 遇未命中、载荷损坏或 `CutSeq > maxFactSeq` 时自动丢弃快照并回退 `Seq=1` 全链重放；`SaveCheckpoint` 失败仅保留脏标记待重试，不伪报已提交事实失败。
+- **`Session(Source)` 单账本异步 `task` 与两阶段回流（`runtime/task`、`runtime/agent`）**：异步子代理委派全部记录在发起会话 `Session(Source)` 的单一 `StatefulConsumer` 上，仅围绕 `TaskAdmitted -> TaskSettled -> TaskConsumed` 三类链上事实流转。子任务终态到达后，父会话先幂等落盘 `TypeFeedback` 与本轮 `TypeAgentOutput`，成功后再提交 `TaskConsumed` 核销（前序失败保留 `PendingReflow` 供下次唤醒幂等重试）；混合输入段中途失败时仅闭合已消费用户消息，重放历史自动剥离未配对孤儿 `TypeThinkingPlan` 工具调用。冷启动恢复时，内核对未结算任务补写 `TaskSettled(StatusInterrupted)`，并同时唤醒中断任务与 `PendingReflow` 的源会话。
+- **增量历史锚点与两阶段优雅停机（`assembly`）**：`SessionFactsSince` 与 `replayClosedHistory` 采用双偏移锚点增量扫描（兼容尾部非事件事实并在存储损坏时 fail-closed）。`Run.Close` 分两阶段执行：第一阶段置 `closing = true` 拒收外部新 `Invoke`，同时保持内部回流唤醒开放，在截止预算内排空投递重试、`waitTaskDrain`（含未决任务与 `PendingReflow`）、子代理关闭器与常驻消费协程（超时转 `CloseCut` 时对取消的消费协程与投递重试协程执行 250ms 有界收束等待）；第二阶段置 `internalClosed = true` 封死内部唤醒，以独立有界 `cleanupCtx` **先执行全部模块 `Bundle.Close`**，再零吞错刷盘最终 `CheckpointScope`，最后依次关闭 `exec` 管理器、文件句柄、索引、MCP 注册表与底层 `FactStore`。
 
-## 4. 极薄静态组合根与三 Go Module 拓扑
+## 6. 同构执行核、工具面与 OS 账号隔离（`api/config`、`tool/`）
 
-```
-examples/cli-host  (独立 go.mod) ──┐
-examples/wechat-bot (独立 go.mod) ─┼──► assembly (静态组合根: Boot / Assemble / Run / Diagnostics)
-cli (宿主命令壳) ───────────────────┘       │
-                                           ├──► runtime/{agent,checkpoint,compress,delivery,query,state,task}
-                                           ├──► features/{evolution/{governance,meditation},telemetry,rl}
-                                           ├──► tool/{exec,file,knowledge,mcp,recall,spec,subagent}
-                                           ├──► memory/{ledger,replay,search,embedder}
-                                           ├──► resources/prompts (嵌入 builtin:<name> 模板叶包)
-                                           └──► api/{config,durable,event,model,plugin,view}
-```
+- **配置归一与资源借用**：`api/config` 支持全局默认 `provider`/`model` 继承、`memory/embedder` 复用顶层 `providers` 声明、裸工具名与 `{ agent: <id>, description_file: ..., event_params: ... }` 委派简写、`builtin:<name>` 嵌入模板与 `MergePluginMounts` 插件消减（正数 `context_window` 默认挂载 `compress`，显式 `-compress` 继承禁用）。MCP 连接经 `ServerRegistry.Borrow` 引用计数安全借用；已加载技能记录于绑定实例的 `state.SkillLedger`，无进程级全局可变态。
+- **工具包边界**：
+  - `tool/subagent`：基于静态已声明目标白名单（`ErrTargetUnauthorized`）与静动态委托环检测（`ErrDelegationCycle`）的非阻塞委派器；显式 `tools: []` 时彻底清零工具、MCP、Skills 与绑定面；`handoff.refs` 严格按发起方 `callerID` 的 `read_namespaces` 授权水合；严禁跨不同 `exec.user` 经动态 `call_subagent` 或静态委派越权逃逸。
+  - `tool/file`：读写、列举、搜索与替换 7 件文件工具，相对路径统一锚定 `file.base_dir`；未显式声明 `file.base_dir` 的 Agent 严禁挂载任何文件写工具。
+  - `tool/exec`：`exec_run` / `exec_release` 托管 `tmux` 异步执行会话，按 `agents[*].exec.user` 分桶构造执行器并经 `WithRunUser` 静态焊死宿主机 OS 账号（root 下走 `SysProcAttr.Credential` 降权，非 root 下走清洗环境的 `sudo -n -H -u`；账号不可用或切换失败一律 fail-closed 返回 `ErrExecUserUnavailable`）。
+  - `tool/knowledge`：只读技能发现与装载（`skill_search`、`skill_load`）。
+  - `tool/mcp`：惰性连接、只读元数据发现（`mcp_discover`）与受权外部工具调用（`mcp_call`）。
+  - `tool/recall`：受权零侧信道记忆检索三工具（`recall_query`、`recall_get`、`recall_recent`）。
+  - `tool/spec`：工作计划与规格管理工具。
 
-- **单向无环 DAG**：全部一方产品包及其允许依赖边显式登记在 `golden/runtime/architecture.json`，由 `scripts/gates/check_runtime_architecture.py` 在每次 Lint 与 CI 中机械核验，禁止通配符豁免。
-- **组合根边界**：`assembly/` 仅含极薄静态装配文件（`host.go`、`host_document.go`、`run.go`、`wiring.go`、`modules.go`、`tools.go`、`diagnostics.go`），仅负责规范化路径锚定、开放端口注入（`WithFactStore` / `WithMemoryIndex` / `WithModules` 等）与模块注册表装配，零模块专属私有注入与绑定后门。
-- **三个独立 Go Module 与极简薄宿主**：根模块 `.` 与两个宿主示例 `examples/cli-host`、`examples/wechat-bot` 各自维护独立 `go.mod`（通过 `replace` 指向主仓），不将宿主传输依赖引入核心框架；其中 `examples/wechat-bot` 作为极简薄宿主直接托管于 `assembly.Boot`（无自建内部收件箱与 100ms 轮询状态机，审批通知经 `ApprovalManager.OnPending` 事件驱动非阻塞推送）。构建、静态检查与竞态测试显式覆盖全部三个模块。
+## 7. 架构裁决索引
 
-## 5. 架构裁决索引
-
-长期架构决策保存在 `docs/adr/`，历史 ADR 原样保留并以状态声明取代关系：
+历史 ADR 原样保留于 `docs/adr/`，演进取代关系如下：
 
 | ADR | 主题 | 状态 |
 |---|---|---|
 | [0001](adr/0001-dev-reverse-sync.md) | `dev` 分支反向同步纪律 | accepted |
 | [0002](adr/0002-delivery-obligations-as-chain-facts.md) | 交付义务作为链上事实 | accepted |
 | [0003](adr/0003-meditation-trigger-is-a-state-machine.md) | 冥想触发是状态机 | accepted |
-| [0004](adr/0004-feature-mounting-is-a-plugin-registry.md) | 特性挂载是插件注册表 | accepted（ADR-0008 恢复其启动期静态语义） |
+| [0004](adr/0004-feature-mounting-is-a-plugin-registry.md) | 特性挂载是插件注册表 | accepted（ADR-0008 恢复启动期静态语义） |
 | [0005](adr/0005-reflection-subject-is-the-host-itself.md) | 反思对象是宿主自身 | accepted |
 | [0006](adr/0006-three-hooks-is-the-core-iteration-principle.md) | 三挂点是核心迭代原则 | accepted |
-| [0007](adr/0007-generation-scoped-runtime-plugin-lifecycle.md) | 运行期代际插件生命周期 | **superseded by ADR-0008** |
+| [0007](adr/0007-generation-scoped-runtime-plugin-lifecycle.md) | 运行期代际插件生命周期 | superseded by ADR-0008 |
 | [0008](adr/0008-static-assembly-and-uniform-contracts.md) | 静态装配与统一度量衡契约 | accepted |
-| [0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) | 特性终点收敛与纯三挂点闭合 | accepted（附 atomic-config-and-dataflow-closure 修订节；冲突内置重型状态机条款已由 ADR-0010 取代） |
-| [0010](adr/0010-minimal-open-kernel.md) | 极简开放内核与有所接受的能力护栏 | accepted（当前代码态） |
+| [0009](adr/0009-feature-endpoint-and-pure-three-hooks.md) | 特性终点收敛与纯三挂点闭合 | accepted（重型内置状态机条款由 ADR-0010 取代） |
+| [0010](adr/0010-minimal-open-kernel.md) | 极简开放内核与有所接受的能力护栏 | accepted（当前主线基线） |

@@ -1125,3 +1125,83 @@ func TestRangePartCaseInsensitiveIsolation(t *testing.T) {
 		t.Fatalf("OpenTier with unescaped uppercase dir error = %v, want durable.ErrJournalLegacyLayout", err)
 	}
 }
+
+func TestFactStoreConflictOnSummaryCausationAndCorrelationMismatch(t *testing.T) {
+	ctx := context.Background()
+	scope := durable.Session(event.Address{AgentID: "agent-hdr", SessionID: "s1"})
+	base := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)
+
+	makeHeaderRec := func(id event.EventID, summary string, causation event.EventID, correlation string) durable.FactRecord {
+		rec := testFactRecord(scope, id, "agent_output", base, []byte(`{"same":"body"}`), summary)
+		rec.Header.Meta = map[string]string{"k": "v"}
+		rec.Header.CausationID = causation
+		rec.Header.CorrelationID = correlation
+		return rec
+	}
+
+	stores := []struct {
+		name string
+		open func(t *testing.T) durable.FactStore
+	}{
+		{
+			name: "journal",
+			open: func(t *testing.T) durable.FactStore {
+				t.Helper()
+				s, err := OpenFactStore(ctx, StorageConfig{Type: StorageJournal, Root: t.TempDir(), WriteRights: true})
+				if err != nil {
+					t.Fatalf("OpenFactStore(journal): %v", err)
+				}
+				return s
+			},
+		},
+		{
+			name: "memory",
+			open: func(t *testing.T) durable.FactStore {
+				t.Helper()
+				return NewMemoryFactStore()
+			},
+		},
+	}
+
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.open(t)
+			defer func() { _ = store.Close() }()
+
+			orig := makeHeaderRec("hdr-id-1", "sum-a", "cause-a", "corr-a")
+			if committed, err := store.AppendCommitted(ctx, scope, orig); err != nil || len(committed) != 1 || !committed[0].Fresh {
+				t.Fatalf("initial AppendCommitted = (%+v, %v), want fresh", committed, err)
+			}
+			if replay, err := store.AppendCommitted(ctx, scope, orig); err != nil || len(replay) != 1 || replay[0].Fresh {
+				t.Fatalf("idempotent AppendCommitted = (%+v, %v), want non-fresh", replay, err)
+			}
+
+			for _, variant := range []struct {
+				label string
+				rec   durable.FactRecord
+			}{
+				{label: "summary", rec: makeHeaderRec("hdr-id-1", "sum-b", "cause-a", "corr-a")},
+				{label: "causation", rec: makeHeaderRec("hdr-id-1", "sum-a", "cause-b", "corr-a")},
+				{label: "correlation", rec: makeHeaderRec("hdr-id-1", "sum-a", "cause-a", "corr-b")},
+			} {
+				if _, err := store.AppendCommitted(ctx, scope, variant.rec); !errors.Is(err, durable.ErrConflict) {
+					t.Errorf("stored conflict on %s = %v, want durable.ErrConflict", variant.label, err)
+				}
+			}
+
+			first := makeHeaderRec("hdr-batch-1", "sum-1", "cause-1", "corr-1")
+			for _, variant := range []struct {
+				label string
+				rec   durable.FactRecord
+			}{
+				{label: "summary", rec: makeHeaderRec("hdr-batch-1", "sum-2", "cause-1", "corr-1")},
+				{label: "causation", rec: makeHeaderRec("hdr-batch-1", "sum-1", "cause-2", "corr-1")},
+				{label: "correlation", rec: makeHeaderRec("hdr-batch-1", "sum-1", "cause-1", "corr-2")},
+			} {
+				if _, err := store.AppendCommitted(ctx, scope, first, variant.rec); !errors.Is(err, durable.ErrConflict) {
+					t.Errorf("in-batch conflict on %s = %v, want durable.ErrConflict", variant.label, err)
+				}
+			}
+		})
+	}
+}

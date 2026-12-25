@@ -807,6 +807,12 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 		}
 
 		r.cancel()
+		graceCtx, graceCancel := context.WithTimeout(cleanupCtx, 250*time.Millisecond)
+		select {
+		case <-waitDone:
+		case <-graceCtx.Done():
+		}
+		graceCancel()
 		if flowErr := r.closeFlows(cleanupCtx); flowErr != nil {
 			errs = append(errs, flowErr)
 		}

@@ -56,6 +56,26 @@ func TestEmbeddedTemplatesLookupAndNames(t *testing.T) {
 		}
 	}
 
+	knowledgePrompt := prompts.MustLookup("builtin:knowledge_agent")
+	for _, want := range []string{"file.base_dir", "mcp_discover"} {
+		if !strings.Contains(knowledgePrompt, want) {
+			t.Errorf("builtin:knowledge_agent missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"web-search-prime", "duckduckgo_search", "does NOT accept absolute paths"} {
+		if strings.Contains(knowledgePrompt, forbidden) {
+			t.Errorf("builtin:knowledge_agent still contains stale instruction %q", forbidden)
+		}
+	}
+
+	actionDesc := prompts.MustLookup("builtin:action_tool_desc")
+	if !strings.Contains(actionDesc, "file.base_dir") {
+		t.Errorf("builtin:action_tool_desc missing file.base_dir")
+	}
+	if strings.Contains(actionDesc, "sandboxed file tools") {
+		t.Errorf("builtin:action_tool_desc still contains stale phrase sandboxed file tools")
+	}
+
 	defer func() {
 		recovered := recover()
 		if recovered == nil {

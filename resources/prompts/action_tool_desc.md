@@ -1,6 +1,6 @@
 Action executor — delegate a single-turn behavioral execution on real-world resources (filesystem operations, external commands, builds, scripts, and MCP calls).
 
-Describe in natural language (via `input`, with optional structured `handoff`) what you want done and the `action` sub-agent runs it using its own declared tools (sandboxed file tools, `exec_run` / `exec_release`, and the MCP gateway). Use this AFTER knowledge has found the right approach.
+Describe in natural language (via `input`, with optional structured `handoff`) what you want done and the `action` sub-agent runs it using its own declared tools (file tools rooted at its configured `file.base_dir`, `exec_run` / `exec_release`, and the MCP gateway). Use this AFTER knowledge has found the right approach.
 
 **Execution model (single-turn isomorphic delegation):**
 - Each `action` call admits one asynchronous single-turn sub-agent task and immediately answers with a bare `ok` admission receipt; its final outcome arrives later as a `task_settled` terminal notification in a follow-up turn.

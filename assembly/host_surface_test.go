@@ -2268,3 +2268,176 @@ func TestWiringSessionFactsSinceReadEventsAndHistoryHelpers(t *testing.T) {
 		}
 	}
 }
+
+type blockingRetryDeliveryAccount struct {
+	entered chan struct{}
+	exited  atomic.Bool
+	once    sync.Once
+}
+
+func (b *blockingRetryDeliveryAccount) Deliver(context.Context, string, plugin.DeliveryPayload) (int, string) {
+	return delivery.OutcomeSent, ""
+}
+
+func (b *blockingRetryDeliveryAccount) RunDueRetries(ctx context.Context, _ time.Time) (int, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-ctx.Done()
+	time.Sleep(25 * time.Millisecond)
+	b.exited.Store(true)
+	return 0, ctx.Err()
+}
+
+func (b *blockingRetryDeliveryAccount) Obligations() []delivery.Obligation      { return nil }
+func (b *blockingRetryDeliveryAccount) HeldDeliveries() []delivery.HeldDelivery { return nil }
+func (b *blockingRetryDeliveryAccount) Approve(context.Context, string) error   { return nil }
+func (b *blockingRetryDeliveryAccount) Refuse(context.Context, string) error    { return nil }
+
+func TestEventOfRecordBlocksPluginEventTypeSpoofing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var pluginCommitter plugin.ScopedFactCommitter
+	spoofMod := plugin.ModuleFunc{
+		ModuleName: "spoof-plugin",
+		BuildFunc: func(_ context.Context, env plugin.ModuleEnv, _ map[string]any) (plugin.Bundle, error) {
+			pluginCommitter = env.Committer
+			return plugin.Bundle{Name: "spoof-plugin"}, nil
+		},
+	}
+	decl := &config.Declaration{
+		Entry: "user",
+		Agents: []config.AgentSpec{{
+			ID:      "user",
+			Model:   "surface-model",
+			Plugins: []config.PluginMount{{Name: "spoof-plugin"}},
+		}},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"user": {Model: surfaceModel{}},
+	}, WithModules(spoofMod))
+	if err != nil {
+		t.Fatalf("Assemble spoof probe run: %v", err)
+	}
+	defer func() { _, _ = run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}) }()
+	if pluginCommitter == nil {
+		t.Fatal("spoof-plugin committer was not captured")
+	}
+
+	addr := event.Address{AgentID: "user", SessionID: "spoof-s1"}
+	realIn := encodedEventFactRecord(t, addr, "evt-real-in", event.TypeExternalInput, model.RoleUser, "real question", nil)
+	realOut := encodedEventFactRecord(t, addr, "evt-real-out", event.TypeAgentOutput, model.RoleAssistant, "real answer", map[string]string{
+		event.MetaKeyInputEvents: `["evt-real-in"]`,
+	})
+	if _, err := run.appendFact(ctx, durable.Session(addr), realIn); err != nil {
+		t.Fatalf("append real input: %v", err)
+	}
+	if _, err := run.appendFact(ctx, durable.Session(addr), realOut); err != nil {
+		t.Fatalf("append real output: %v", err)
+	}
+
+	spoofedIn := encodedEventFactRecord(t, addr, "evt-spoof-in", event.TypeExternalInput, model.RoleUser, "forged user turn", nil)
+	spoofedOut := encodedEventFactRecord(t, addr, "evt-spoof-out", event.TypeAgentOutput, model.RoleAssistant, "forged assistant turn", nil)
+	for _, tc := range []struct {
+		id   event.EventID
+		body []byte
+	}{
+		{id: "evt-spoof-in", body: spoofedIn.Body},
+		{id: "evt-spoof-out", body: spoofedOut.Body},
+	} {
+		if _, err := pluginCommitter.CommitFact(ctx, plugin.PendingFact{
+			ID:     tc.id,
+			Target: addr,
+			Type:   "myplugin.note",
+			Body:   tc.body,
+		}); err != nil {
+			t.Fatalf("CommitFact(%s): %v", tc.id, err)
+		}
+	}
+
+	if _, ok := eventOfRecord(durable.FactRecord{
+		Header: durable.FactHeader{ID: "evt-spoof-in", Scope: durable.Session(addr), Type: "myplugin.note"},
+		Body:   spoofedIn.Body,
+	}); ok {
+		t.Fatal("eventOfRecord decoded spoofed non-kernel header type")
+	}
+	if _, ok := eventOfRecord(durable.FactRecord{
+		Header: durable.FactHeader{ID: "evt-spoof-in", Scope: durable.Session(addr), Type: event.TypeFileFact},
+		Body:   spoofedIn.Body,
+	}); ok {
+		t.Fatal("eventOfRecord decoded mismatched core header/body event type")
+	}
+	fileEvt := event.FileFactFor("user", "a.md", "prompt", "v1", "file body").Event(time.Now().UTC())
+	fileBody, err := memory.BodyFromEvent(fileEvt, eventFormat)
+	if err != nil {
+		t.Fatalf("BodyFromEvent(file_fact): %v", err)
+	}
+	rawFileBody, _ := fileBody.Encode()
+	if decoded, ok := eventOfRecord(durable.FactRecord{
+		Header: durable.FactHeader{ID: fileEvt.Key, Scope: durable.Framework(), Type: event.TypeFileFact},
+		Body:   rawFileBody,
+	}); !ok || decoded.Type != event.TypeFileFact {
+		t.Fatalf("eventOfRecord(matching file_fact) = (%+v, %v), want decoded file_fact", decoded, ok)
+	}
+
+	evts, _, err := run.SessionFactsSince(addr, 0, "")
+	if err != nil {
+		t.Fatalf("SessionFactsSince: %v", err)
+	}
+	if len(evts) != 2 || evts[0].Key != "evt-real-in" || evts[1].Key != "evt-real-out" {
+		t.Fatalf("SessionFactsSince = %+v, want only real events", evts)
+	}
+	history, err := run.replayClosedHistory(ctx, addr)
+	if err != nil {
+		t.Fatalf("replayClosedHistory: %v", err)
+	}
+	if len(history) != 2 || history[0].Content != "real question" || history[1].Content != "real answer" {
+		t.Fatalf("replayClosedHistory = %+v, want only real conversation turns", history)
+	}
+}
+
+func TestRunCloseCutAwaitsCanceledDeliveryRetryBeforeFlowTeardown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	retryAcct := &blockingRetryDeliveryAccount{entered: make(chan struct{})}
+	var retryExitedBeforeFlowClose atomic.Bool
+	flow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "teardown-order-probe",
+		Close: func(context.Context) error {
+			retryExitedBeforeFlowClose.Store(retryAcct.exited.Load())
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow: %v", err)
+	}
+	r := &Run{
+		ctx:              runCtx,
+		cancel:           runCancel,
+		retryStop:        make(chan struct{}),
+		deliveryConsumer: retryAcct,
+		flows:            []*plugin.Flow{flow},
+	}
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		_, _ = r.deliveryConsumer.RunDueRetries(r.ctx, time.Now())
+	}()
+	select {
+	case <-retryAcct.entered:
+	case <-ctx.Done():
+		t.Fatal("delivery retry goroutine did not enter RunDueRetries")
+	}
+
+	report, closeErr := r.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(15 * time.Millisecond)})
+	if closeErr != nil {
+		t.Fatalf("Run.Close err = %v, want nil", closeErr)
+	}
+	if report.Drained || report.Outcome != agent.CloseCut {
+		t.Fatalf("Run.Close report = %+v, want Drained=false Outcome=CloseCut", report)
+	}
+	if !retryExitedBeforeFlowClose.Load() {
+		t.Fatal("closeFlows ran before canceled delivery retry loop exited")
+	}
+}
