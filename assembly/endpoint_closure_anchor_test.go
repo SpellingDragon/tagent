@@ -39,6 +39,7 @@ import (
 	"github.com/SpellingDragon/tagent/runtime/task"
 	"github.com/SpellingDragon/tagent/runtime/task/approval"
 	tagentfile "github.com/SpellingDragon/tagent/tool/file"
+	"github.com/SpellingDragon/tagent/tool/subagent"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -360,7 +361,7 @@ func anchorVerifyGenericDiagnosticsAndCrossLayerHold(t *testing.T, ctx context.C
 	}
 	memRun.mu.Lock()
 	cachedLen := len(memRun.events)
-	_, stillInCache := memRun.events[firstKey]
+	_, stillInCache := memRun.events[scopedEventKey{addr: cacheAddr, id: firstKey}]
 	memRun.mu.Unlock()
 	if cachedLen > 4096 {
 		t.Errorf("Run.events cached len = %d after %d commits, want bounded <= 4096", cachedLen, cacheProbeCount)
@@ -1191,6 +1192,23 @@ func TestModuleEnvWiresCompressMeditationRLWithoutBackdoors(t *testing.T) {
 	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
 		t.Errorf("Committer.CommitFact(other) err = %v, want ErrScopeUnauthorized", err)
 	}
+	if _, err := env.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:   "unauth-framework",
+		Type: "custom.probe",
+		Body: []byte(`{}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("Committer.CommitFact(framework) err = %v, want ErrScopeUnauthorized", err)
+	}
+	for _, reserved := range []string{approval.ApprovalRecordType, task.TaskRecordFactType, event.TypeExternalInput} {
+		if _, err := env.Committer.CommitFact(ctx, plugin.PendingFact{
+			ID:     event.EventID("unauth-reserved-" + reserved),
+			Target: event.Address{AgentID: "main", SessionID: "s1"},
+			Type:   reserved,
+			Body:   []byte(`{}`),
+		}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+			t.Errorf("Committer.CommitFact(%q) err = %v, want ErrScopeUnauthorized", reserved, err)
+		}
+	}
 	if _, err := env.Facts.ListSessions(ctx, "other"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
 		t.Errorf("Facts.ListSessions(other) err = %v, want ErrScopeUnauthorized", err)
 	}
@@ -1351,4 +1369,141 @@ func TestCrossAccountExecUserRefusesInProcessFileAndSpecTools(t *testing.T) {
 		t.Fatalf("same-account UID exec.user with read_file + spec = %v, want nil", err)
 	}
 	_, _ = sameRun.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+}
+
+func TestCrossAccountExecUserBlocksPrivilegeEscalationDelegation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	workDir := t.TempDir()
+	hostEUID := fmt.Sprintf("%d", os.Geteuid())
+
+	refusedCases := []struct {
+		name string
+		decl *config.Declaration
+	}{
+		{
+			name: "cross-account caller with dynamic call_subagent",
+			decl: &config.Declaration{
+				Entry: "worker",
+				Agents: []config.AgentSpec{
+					{
+						ID:    "worker",
+						Model: "surface-model",
+						Exec:  config.ExecSpec{User: "cross-worker-a"},
+						Tools: []config.ToolRef{{Name: subagent.CallSubagentRef}},
+					},
+				},
+			},
+		},
+		{
+			name: "cross-account caller delegating to host empty exec.user",
+			decl: &config.Declaration{
+				Entry: "worker",
+				Agents: []config.AgentSpec{
+					{
+						ID:    "worker",
+						Model: "surface-model",
+						Exec:  config.ExecSpec{User: "cross-worker-a"},
+						Tools: []config.ToolRef{{Agent: "host"}},
+					},
+					{ID: "host", Model: "surface-model"},
+				},
+			},
+		},
+		{
+			name: "cross-account caller delegating to host numeric euid",
+			decl: &config.Declaration{
+				Entry: "worker",
+				Agents: []config.AgentSpec{
+					{
+						ID:    "worker",
+						Model: "surface-model",
+						Exec:  config.ExecSpec{User: "cross-worker-a"},
+						Tools: []config.ToolRef{{Agent: "host"}},
+					},
+					{ID: "host", Model: "surface-model", Exec: config.ExecSpec{User: hostEUID}},
+				},
+			},
+		},
+		{
+			name: "cross-account caller delegating to distinct cross-account target",
+			decl: &config.Declaration{
+				Entry: "worker_a",
+				Agents: []config.AgentSpec{
+					{
+						ID:    "worker_a",
+						Model: "surface-model",
+						Exec:  config.ExecSpec{User: "cross-worker-a"},
+						Tools: []config.ToolRef{{Agent: "worker_b"}},
+					},
+					{ID: "worker_b", Model: "surface-model", Exec: config.ExecSpec{User: "cross-worker-b"}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range refusedCases {
+		agents := make(map[event.AgentID]NativeAgent, len(tc.decl.Agents))
+		for _, spec := range tc.decl.Agents {
+			agents[event.AgentID(spec.ID)] = NativeAgent{Model: surfaceModel{}}
+		}
+		run, err := Assemble(ctx, tc.decl, agents, withWorkDir(workDir))
+		if err == nil {
+			_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+			t.Errorf("%s succeeded, want ErrDeclarationInvalid", tc.name)
+			continue
+		}
+		if !errors.Is(err, ErrDeclarationInvalid) {
+			t.Errorf("%s err = %v, want ErrDeclarationInvalid", tc.name, err)
+		}
+	}
+
+	allowedCases := []struct {
+		name string
+		decl *config.Declaration
+	}{
+		{
+			name: "host-UID caller dropping privilege to cross-account worker and holding call_subagent",
+			decl: &config.Declaration{
+				Entry: "host",
+				Agents: []config.AgentSpec{
+					{
+						ID:    "host",
+						Model: "surface-model",
+						Tools: []config.ToolRef{{Agent: "worker"}, {Name: subagent.CallSubagentRef}},
+					},
+					{ID: "worker", Model: "surface-model", Exec: config.ExecSpec{User: "cross-worker-a"}},
+				},
+			},
+		},
+		{
+			name: "same cross-account caller delegating to same cross-account target",
+			decl: &config.Declaration{
+				Entry: "worker_a1",
+				Agents: []config.AgentSpec{
+					{
+						ID:    "worker_a1",
+						Model: "surface-model",
+						Exec:  config.ExecSpec{User: "cross-worker-a"},
+						Tools: []config.ToolRef{{Agent: "worker_a2"}},
+					},
+					{ID: "worker_a2", Model: "surface-model", Exec: config.ExecSpec{User: "cross-worker-a"}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range allowedCases {
+		agents := make(map[event.AgentID]NativeAgent, len(tc.decl.Agents))
+		for _, spec := range tc.decl.Agents {
+			agents[event.AgentID(spec.ID)] = NativeAgent{Model: surfaceModel{}}
+		}
+		run, err := Assemble(ctx, tc.decl, agents, withWorkDir(workDir))
+		if err != nil {
+			t.Errorf("%s err = %v, want nil", tc.name, err)
+			continue
+		}
+		_, _ = run.Close(context.Background(), agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)})
+	}
 }

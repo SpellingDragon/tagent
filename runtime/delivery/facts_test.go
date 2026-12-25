@@ -249,3 +249,72 @@ func TestDeliveryConcurrentDeliverAndRefuseSingleTerminal(t *testing.T) {
 		}
 	})
 }
+
+func TestDeliveryModuleRoutedCommitterRoutingAndRefusal(t *testing.T) {
+	ctx := context.Background()
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
+	committerA := &spyScopedCommitter{}
+	committerB := &spyScopedCommitter{}
+	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
+	addrRogue := event.Address{AgentID: "agent-rogue", SessionID: "session-rogue"}
+
+	if _, err := delivery.NewModule(nil, newSendSpy(0)).Build(ctx, plugin.ModuleEnv{AgentID: addrA.AgentID}, nil); !errors.Is(err, delivery.ErrNoStore) {
+		t.Fatalf("Build without store or committer = %v, want ErrNoStore", err)
+	}
+	if _, err := delivery.NewModule(nil, newSendSpy(0)).Build(ctx, plugin.ModuleEnv{Committer: committerA}, nil); !errors.Is(err, delivery.ErrNoStore) {
+		t.Fatalf("Build without store or bound agent = %v, want ErrNoStore", err)
+	}
+
+	mod := delivery.NewModule(store, newSendSpy(0), delivery.WithBackoff(time.Millisecond))
+	bA, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addrA.AgentID, Committer: committerA}, nil)
+	if err != nil {
+		t.Fatalf("Build agent-a: %v", err)
+	}
+	bB, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addrB.AgentID, Committer: committerB}, nil)
+	if err != nil {
+		t.Fatalf("Build agent-b: %v", err)
+	}
+	if len(bA.Consumers) != 1 || len(bB.Consumers) != 1 || bA.Consumers[0] != bB.Consumers[0] {
+		t.Fatalf("shared delivery consumer did not converge")
+	}
+	dc := bA.Consumers[0].(*delivery.Consumer)
+
+	if outcome, cause := dc.Deliver(ctx, "obl-a", plugin.DeliveryPayload{Target: addrA, Content: "hello-a"}); outcome != delivery.OutcomeSent || cause != "" {
+		t.Fatalf("Deliver agent-a = (%d, %q), want sent", outcome, cause)
+	}
+	if outcome, cause := dc.Deliver(ctx, "obl-b", plugin.DeliveryPayload{Target: addrB, Content: "hello-b"}); outcome != delivery.OutcomeSent || cause != "" {
+		t.Fatalf("Deliver agent-b = (%d, %q), want sent", outcome, cause)
+	}
+	if states := committerA.terminalStates("obl-a"); len(states) != 1 || states[0] != delivery.StateSent {
+		t.Fatalf("committerA states = %v, want [sent]", states)
+	}
+	if states := committerB.terminalStates("obl-b"); len(states) != 1 || states[0] != delivery.StateSent {
+		t.Fatalf("committerB states = %v, want [sent]", states)
+	}
+	if len(committerA.facts) != 1 || len(committerB.facts) != 1 {
+		t.Fatalf("routed commit counts = (%d, %d), want (1, 1)", len(committerA.facts), len(committerB.facts))
+	}
+
+	rogueHeld := []byte(`{"obligations":[{"id":"obl-rogue-refuse","state":"held.approval","target":{"AgentID":"agent-rogue","SessionID":"session-rogue"},"content":"blocked"}]}`)
+	if err := dc.Restore(ctx, addrRogue, rogueHeld); err != nil {
+		t.Fatalf("Restore rogue held obligation: %v", err)
+	}
+	if err := dc.Refuse(ctx, "obl-rogue-refuse"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("Refuse unauthorized scope = %v, want ErrScopeUnauthorized", err)
+	}
+
+	if _, cause := dc.Deliver(ctx, "obl-rogue-deliver", plugin.DeliveryPayload{Target: addrRogue, Content: "rogue"}); !strings.Contains(cause, plugin.ErrScopeUnauthorized.Error()) {
+		t.Fatalf("Deliver unauthorized scope cause = %q, want ErrScopeUnauthorized", cause)
+	}
+	if len(committerA.facts) != 1 || len(committerB.facts) != 1 {
+		t.Fatalf("unauthorized scope mutated bound committers: (%d, %d)", len(committerA.facts), len(committerB.facts))
+	}
+	scopes, err := store.ListScopes(ctx)
+	if err != nil {
+		t.Fatalf("ListScopes: %v", err)
+	}
+	if len(scopes) != 0 {
+		t.Fatalf("raw store received %d scopes %v, want 0", len(scopes), scopes)
+	}
+}

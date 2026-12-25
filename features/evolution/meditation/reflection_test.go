@@ -837,3 +837,111 @@ func TestObserveFullWindowMinGapAndNanosecondWatermark(t *testing.T) {
 		}
 	})
 }
+
+func TestMinGapAllowsActiveSessionWithFreshFacts(t *testing.T) {
+	ctx := context.Background()
+	facts := newUnitScopedFacts()
+	reflAddr := event.Address{AgentID: "bot", SessionID: "reflection"}
+	chat := event.Address{AgentID: "bot", SessionID: "active-chat"}
+	facts.addSession(reflAddr)
+	facts.addSession(chat)
+	consumer := newScopedConsumer(reflAddr)
+
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	minGap := 10 * time.Minute
+
+	var wakes int
+	waker := &unitScopedWaker{wakeFn: func(context.Context, plugin.WakeInput) error {
+		wakes++
+		return nil
+	}}
+	refl, err := newWakerReflection(ReflectionConfig{
+		Loop:    ReflectionLoop{Agent: "bot", Session: "reflection"},
+		Face:    ReflectionFace{ObservedNamespaces: []string{"bot"}, ReadNamespaces: []string{"bot"}},
+		Cadence: ReflectionCadence{Interval: time.Minute, MinGap: minGap},
+		Prompt:  "reflect",
+	}, consumer, facts, waker)
+	if err != nil {
+		t.Fatalf("newWakerReflection = %v", err)
+	}
+
+	firstFactAt := base.Add(9*time.Minute + 50*time.Second)
+	facts.appendFact(chat, plugin.CommittedFact{
+		ID:        "fresh-first",
+		Timestamp: firstFactAt,
+		Type:      event.TypeExternalInput,
+		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+	})
+
+	firstTickAt := base.Add(10 * time.Minute)
+	first := refl.Tick(ctx, firstTickAt)
+	if first.Decision.Disposition != TickFired || wakes != 1 {
+		t.Fatalf("first tick with fresh fact inside MinGap = (%+v, wakes=%d), want TickFired and 1 wake", first.Decision, wakes)
+	}
+
+	firstSettledAt := firstTickAt.Add(5 * time.Second)
+	if err := consumer.Apply(ctx, reflAddr, plugin.CommittedFact{
+		ID:        "refl-out-1",
+		Timestamp: firstSettledAt,
+		Type:      event.TypeAgentOutput,
+		Meta: map[string]string{
+			event.MetaKeyTriggerSource: LineageReflection,
+			MetaKeyWatermark:           firstFactAt.UTC().Format(time.RFC3339Nano),
+			"terminal":                 "completed",
+		},
+	}); err != nil {
+		t.Fatalf("Apply first reflection output: %v", err)
+	}
+
+	midFactAt := firstSettledAt.Add(4 * time.Minute)
+	facts.appendFact(chat, plugin.CommittedFact{
+		ID:        "fresh-mid",
+		Timestamp: midFactAt,
+		Type:      event.TypeExternalInput,
+		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+	})
+
+	early := refl.Tick(ctx, firstSettledAt.Add(5*time.Minute))
+	if early.Decision.Disposition != TickRhythm || wakes != 1 {
+		t.Fatalf("second tick within MinGap of lastActiveAt = (%+v, wakes=%d), want TickRhythm and 1 wake", early.Decision, wakes)
+	}
+
+	secondTickAt := firstSettledAt.Add(minGap)
+	recentFactAt := secondTickAt.Add(-time.Second)
+	facts.appendFact(chat, plugin.CommittedFact{
+		ID:        "fresh-ongoing",
+		Timestamp: recentFactAt,
+		Type:      event.TypeExternalInput,
+		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+	})
+
+	due := refl.Tick(ctx, secondTickAt)
+	if due.Decision.Disposition != TickFired || wakes != 2 {
+		t.Fatalf("subsequent tick after MinGap with ongoing fresh fact = (%+v, wakes=%d), want TickFired and 2 wakes", due.Decision, wakes)
+	}
+
+	secondSettledAt := secondTickAt.Add(5 * time.Second)
+	if err := consumer.Apply(ctx, reflAddr, plugin.CommittedFact{
+		ID:        "refl-out-2",
+		Timestamp: secondSettledAt,
+		Type:      event.TypeAgentOutput,
+		Meta: map[string]string{
+			event.MetaKeyTriggerSource: LineageReflection,
+			MetaKeyWatermark:           recentFactAt.UTC().Format(time.RFC3339Nano),
+			"terminal":                 "completed",
+		},
+	}); err != nil {
+		t.Fatalf("Apply second reflection output: %v", err)
+	}
+
+	facts.appendFact(chat, plugin.CommittedFact{
+		ID:        "fresh-after-second",
+		Timestamp: secondSettledAt.Add(2 * time.Minute),
+		Type:      event.TypeExternalInput,
+		Meta:      map[string]string{event.MetaKeyTriggerSource: "user"},
+	})
+	blockedAgain := refl.Tick(ctx, secondSettledAt.Add(3*time.Minute))
+	if blockedAgain.Decision.Disposition != TickRhythm || wakes != 2 {
+		t.Fatalf("third tick within MinGap of second lastActiveAt = (%+v, wakes=%d), want TickRhythm and 2 wakes", blockedAgain.Decision, wakes)
+	}
+}

@@ -829,6 +829,14 @@ func TestTmuxExecutorCrossAccountCommandConstructionAndFailClosed(t *testing.T) 
 	})
 
 	t.Run("non_privileged_uses_sudo_n_and_numeric_uid_lookup", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "secret")
+		t.Setenv("TMUX", "/tmp/host-tmux")
+		t.Setenv("TMUX_PANE", "%9")
+		t.Setenv("TMPDIR", "/tmp/host-private")
+		t.Setenv("PATH", "/usr/bin:/bin")
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("LANG", "C.UTF-8")
+
 		var cmds []*osexec.Cmd
 		var sessionAlive bool
 		var markerLine string
@@ -872,12 +880,16 @@ func TestTmuxExecutorCrossAccountCommandConstructionAndFailClosed(t *testing.T) 
 			t.Fatal("expected recorded sudo commands, got none")
 		}
 		wantPrefix := []string{"sudo", "-n", "-H", "-u", "svc.worker", "--", "tmux", "-L", "tagent-svc_worker"}
+		wantEnv := execUserEnv(workerUser)
 		for i, cmd := range cmds {
 			if len(cmd.Args) < len(wantPrefix) || !reflect.DeepEqual(cmd.Args[:len(wantPrefix)], wantPrefix) {
 				t.Fatalf("cmd[%d].Args = %v, want leading %v", i, cmd.Args, wantPrefix)
 			}
 			if cmd.SysProcAttr != nil {
 				t.Fatalf("cmd[%d].SysProcAttr = %+v, want nil for non-privileged sudo path", i, cmd.SysProcAttr)
+			}
+			if !reflect.DeepEqual(cmd.Env, wantEnv) {
+				t.Fatalf("cmd[%d].Env = %v, want %v", i, cmd.Env, wantEnv)
 			}
 		}
 	})
@@ -914,6 +926,102 @@ func TestTmuxExecutorCrossAccountCommandConstructionAndFailClosed(t *testing.T) 
 					t.Fatalf("command invocations = %d, want 1 with zero fallback", calls)
 				}
 			})
+		}
+	})
+}
+
+func TestTmuxExecutorSudoSanitizesEnvironment(t *testing.T) {
+	target := &osuser.User{Uid: "1001", Gid: "1002", Username: "svc.worker", HomeDir: "/home/svc.worker"}
+	executor := &TmuxExecutor{geteuid: func() int { return 1000 }}
+
+	t.Run("sanitizes_host_secrets_and_tmux_vars", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "secret")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+		t.Setenv("TMUX", "/tmp/host-tmux")
+		t.Setenv("TMUX_PANE", "%9")
+		t.Setenv("TMUX_TMPDIR", "/tmp/host-private")
+		t.Setenv("TMPDIR", "/tmp/host-private-tmp")
+		t.Setenv("PATH", "/usr/bin:/bin")
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("LANG", "C.UTF-8")
+
+		cmd, usedSudo, err := executor.prepareTmuxCommand(context.Background(), target, []string{"list-sessions"})
+		if err != nil {
+			t.Fatalf("prepareTmuxCommand() error = %v", err)
+		}
+		if !usedSudo {
+			t.Fatal("prepareTmuxCommand() usedSudo = false, want true for non-zero euid")
+		}
+		wantArgs := []string{"sudo", "-n", "-H", "-u", target.Username, "--", "tmux", "-L", "tagent-svc_worker", "list-sessions"}
+		if !reflect.DeepEqual(cmd.Args, wantArgs) {
+			t.Fatalf("cmd.Args = %v, want %v", cmd.Args, wantArgs)
+		}
+		if cmd.Env == nil {
+			t.Fatal("cmd.Env = nil, want explicit sanitized environment")
+		}
+		if wantEnv := execUserEnv(target); !reflect.DeepEqual(cmd.Env, wantEnv) {
+			t.Fatalf("cmd.Env = %v, want %v", cmd.Env, wantEnv)
+		}
+
+		envMap := make(map[string]string, len(cmd.Env))
+		for _, kv := range cmd.Env {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				t.Fatalf("malformed env entry %q", kv)
+			}
+			if _, dup := envMap[k]; dup {
+				t.Fatalf("duplicate env key %q in %v", k, cmd.Env)
+			}
+			envMap[k] = v
+		}
+
+		wantMap := map[string]string{
+			"HOME":    target.HomeDir,
+			"USER":    target.Username,
+			"LOGNAME": target.Username,
+			"TMPDIR":  "/tmp",
+			"PATH":    "/usr/bin:/bin",
+			"TERM":    "xterm-256color",
+			"LANG":    "C.UTF-8",
+		}
+		if !reflect.DeepEqual(envMap, wantMap) {
+			t.Fatalf("sanitized env map = %v, want %v", envMap, wantMap)
+		}
+
+		for _, forbiddenKey := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TMUX", "TMUX_PANE", "TMUX_TMPDIR"} {
+			if _, leaked := envMap[forbiddenKey]; leaked {
+				t.Fatalf("sudo cmd.Env leaked %s", forbiddenKey)
+			}
+		}
+		joined := strings.Join(cmd.Env, "\n")
+		for _, forbiddenVal := range []string{"secret", "sk-ant-secret", "/tmp/host-tmux", "%9", "/tmp/host-private"} {
+			if strings.Contains(joined, forbiddenVal) {
+				t.Fatalf("sudo cmd.Env leaked host value %q in %v", forbiddenVal, cmd.Env)
+			}
+		}
+	})
+
+	t.Run("omits_empty_optional_vars_without_leaking_secrets", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "secret")
+		t.Setenv("TMUX", "/tmp/host-tmux")
+		t.Setenv("TMUX_PANE", "%9")
+		t.Setenv("TMPDIR", "/tmp/host-private")
+		t.Setenv("PATH", "")
+		t.Setenv("TERM", "")
+		t.Setenv("LANG", "")
+
+		cmd, usedSudo, err := executor.prepareTmuxCommand(context.Background(), target, []string{"list-sessions"})
+		if err != nil || !usedSudo {
+			t.Fatalf("prepareTmuxCommand() = (usedSudo=%v, err=%v), want (true, nil)", usedSudo, err)
+		}
+		wantEnv := []string{
+			"HOME=" + target.HomeDir,
+			"USER=" + target.Username,
+			"LOGNAME=" + target.Username,
+			"TMPDIR=/tmp",
+		}
+		if !reflect.DeepEqual(cmd.Env, wantEnv) {
+			t.Fatalf("cmd.Env = %v, want %v", cmd.Env, wantEnv)
 		}
 	})
 }

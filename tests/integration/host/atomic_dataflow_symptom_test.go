@@ -1451,27 +1451,32 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 	if err != nil {
 		t.Fatalf("open search tier: %v", err)
 	}
-	seedAddr := event.Address{AgentID: "seed", SessionID: "warmup"}
-	seedScope := durable.Session(seedAddr)
+	const seedCount = search.DefaultCandidateWindow
+	const numSeedScopes = search.DefaultMaxCachedVectors / search.DefaultCandidateWindow
 	workAddr := event.Address{AgentID: "work", SessionID: "active"}
 	workScope := durable.Session(workAddr)
 	baseTime := time.Now().UTC().Add(-time.Hour)
 
-	const seedCount = 256
-	seedBatch := make([]durable.FactRecord, seedCount)
-	for i := 0; i < seedCount; i++ {
-		seedBatch[i] = atomicSymptomEventFactRecord(
-			t,
-			seedScope,
-			seedAddr,
-			event.EventID(fmt.Sprintf("seed-%03d", i)),
-			fmt.Sprintf("seed warmup document number %d", i),
-			baseTime.Add(time.Duration(i)*time.Second),
-		)
-	}
-	if _, err := tier.Store.AppendCommitted(ctx, seedScope, seedBatch...); err != nil {
-		_ = tier.Close()
-		t.Fatalf("append seed batch: %v", err)
+	seedScopes := make([]durable.Scope, numSeedScopes)
+	for s := 0; s < numSeedScopes; s++ {
+		seedAddr := event.Address{AgentID: "seed", SessionID: event.SessionID(fmt.Sprintf("warmup-%02d", s))}
+		seedScope := durable.Session(seedAddr)
+		seedScopes[s] = seedScope
+		seedBatch := make([]durable.FactRecord, seedCount)
+		for i := 0; i < seedCount; i++ {
+			seedBatch[i] = atomicSymptomEventFactRecord(
+				t,
+				seedScope,
+				seedAddr,
+				event.EventID(fmt.Sprintf("seed-%03d", i)),
+				fmt.Sprintf("seed %02d warmup document number %d", s, i),
+				baseTime.Add(time.Duration(i)*time.Second),
+			)
+		}
+		if _, err := tier.Store.AppendCommitted(ctx, seedScope, seedBatch...); err != nil {
+			_ = tier.Close()
+			t.Fatalf("append seed batch %d: %v", s, err)
+		}
 	}
 	const workCount = 24
 	workBatch := make([]durable.FactRecord, workCount)
@@ -1494,15 +1499,17 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 	index := search.NewStoreIndex(tier.Store, embedder, search.NewRRFFusion())
 	defer func() { _ = index.Close() }()
 
-	seedQuery := search.Query{
-		Text:     "seed warmup",
-		Strategy: search.StrategyHybrid,
-		Scopes:   []durable.Scope{seedScope},
-		Limit:    20,
-	}
-	if _, _, err := index.Search(ctx, []durable.Scope{seedScope}, seedQuery); err != nil {
-		_ = tier.Close()
-		t.Fatalf("warmup search failed: %v", err)
+	for s, seedScope := range seedScopes {
+		seedQuery := search.Query{
+			Text:     "seed warmup",
+			Strategy: search.StrategyHybrid,
+			Scopes:   []durable.Scope{seedScope},
+			Limit:    20,
+		}
+		if _, _, err := index.Search(ctx, []durable.Scope{seedScope}, seedQuery); err != nil {
+			_ = tier.Close()
+			t.Fatalf("warmup search seedScopes[%d] failed: %v", s, err)
+		}
 	}
 
 	workQuery := search.Query{
@@ -1523,24 +1530,30 @@ func TestSymptomStoreSearcherAdmissionAboveCapacityAndOrderedDrain(t *testing.T)
 	}
 	warmWorkCalls := embedder.calls.Load() - beforeWarmWork
 	if warmWorkCalls > 2 {
-		t.Errorf("warm work search embedder calls = %d for %d candidates with vectorCacheCap=64, want <= 2", warmWorkCalls, workCount)
+		t.Errorf("warm work search embedder calls = %d for %d candidates with DefaultMaxCachedVectors=%d, want <= 2", warmWorkCalls, workCount, search.DefaultMaxCachedVectors)
 	}
 	if len(workHits) == 0 {
 		t.Fatalf("workScope search returned no hits")
 	}
 
 	beforeSeedRecheck := embedder.calls.Load()
-	if _, _, err := index.Search(ctx, []durable.Scope{seedScope}, seedQuery); err != nil {
+	seedRecheckQuery := search.Query{
+		Text:     "seed warmup",
+		Strategy: search.StrategyHybrid,
+		Scopes:   seedScopes,
+		Limit:    20,
+	}
+	if _, _, err := index.Search(ctx, seedScopes, seedRecheckQuery); err != nil {
 		_ = tier.Close()
 		t.Fatalf("seed recheck search failed: %v", err)
 	}
 	seedRecheckCalls := embedder.calls.Load() - beforeSeedRecheck
 	if seedRecheckCalls <= 2 {
-		t.Errorf("seed recheck embedder calls = %d, want > 2 proving real bounded eviction above vectorCacheCap=64", seedRecheckCalls)
+		t.Errorf("seed recheck embedder calls = %d, want > 2 proving real bounded eviction above DefaultMaxCachedVectors=%d", seedRecheckCalls, search.DefaultMaxCachedVectors)
 	}
 
 	mixedHits := append([]search.IndexHit{
-		{Scope: seedScope, EventID: "seed-000", Score: 0.99},
+		{Scope: seedScopes[0], EventID: "seed-000", Score: 0.99},
 		{Scope: workScope, EventID: "work-ghost-missing", Score: 0.95},
 	}, workHits...)
 	hydrated, dropped, err := search.HydrateAuthorizedHits(ctx, tier.Store, []durable.Scope{workScope}, mixedHits)

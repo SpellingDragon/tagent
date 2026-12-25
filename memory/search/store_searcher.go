@@ -33,8 +33,11 @@ var ErrCursorUnbound = errors.New("search: continuation cursor does not bind to 
 // StoreIndex scans when serving a query.
 const DefaultCandidateWindow = 256
 
+// DefaultMaxCachedVectors caps how many derived candidate embeddings StoreIndex
+// retains across all scopes before scope-fair LRU eviction triggers.
+const DefaultMaxCachedVectors = 4 * DefaultCandidateWindow
+
 const (
-	defaultMaxCachedVectors  = 256
 	defaultIndexQueueCap     = 256
 	defaultAsyncEmbedTimeout = 30 * time.Second
 )
@@ -240,7 +243,7 @@ func NewStoreIndex(store FactScanReader, embedder memory.Embedder, fusion Fusion
 		embedder:        embedder,
 		fusion:          fusion,
 		candidateWindow: DefaultCandidateWindow,
-		vectorCacheCap:  defaultMaxCachedVectors,
+		vectorCacheCap:  DefaultMaxCachedVectors,
 		queueCap:        defaultIndexQueueCap,
 		vectorTopK:      DefaultLimit,
 		keywordTopK:     DefaultLimit,
@@ -516,6 +519,7 @@ func isNonMemoryFactType(typ string) bool {
 	switch typ {
 	case "compress.request",
 		"compress.product",
+		"checkpoint.slice",
 		"tagent.task.fact",
 		"delivery.settlement",
 		"tagent.approval.fact",
@@ -562,6 +566,18 @@ func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durab
 	}
 	candidates := make([]searchCandidate, 0)
 	var invalid []vectorCacheKey
+	defer func() {
+		if len(invalid) == 0 {
+			return
+		}
+		s.mu.Lock()
+		if s.vectors != nil {
+			for _, key := range invalid {
+				s.vectors.remove(key)
+			}
+		}
+		s.mu.Unlock()
+	}()
 	for _, scope := range scopes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -618,7 +634,6 @@ func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durab
 			if err != nil {
 				if errors.Is(err, durable.ErrArchiveCorrupt) {
 					invalid = append(invalid, vectorCacheKey{scope: scope, id: hdr.ID})
-					continue
 				}
 				return nil, err
 			}
@@ -689,15 +704,6 @@ func (s *StoreIndex) readCandidates(ctx context.Context, q Query, scopes []durab
 		}
 		seen[ck] = struct{}{}
 		unique = append(unique, candidate)
-	}
-	if len(invalid) > 0 {
-		s.mu.Lock()
-		if s.vectors != nil {
-			for _, key := range invalid {
-				s.vectors.remove(key)
-			}
-		}
-		s.mu.Unlock()
 	}
 	return unique, nil
 }

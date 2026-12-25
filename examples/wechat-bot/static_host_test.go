@@ -834,8 +834,11 @@ func TestWeChatApprovalShorthandAndVerbs(t *testing.T) {
 	if handled, _, err := gateway.Resolve("boss", "approve"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
 		t.Fatalf("shorthand with 2 pending = (%v, %v), want ErrApprovalAmbiguous", handled, err)
 	}
-	if handled, _, err := gateway.Resolve("boss", "同意"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
+	if handled, _, err := gateway.Resolve("boss", "批准"); !handled || !errors.Is(err, ErrApprovalAmbiguous) {
 		t.Fatalf("Chinese shorthand with 2 pending = (%v, %v), want ErrApprovalAmbiguous", handled, err)
+	}
+	if handled, reply, err := gateway.Resolve("boss", "同意"); handled || reply != "" || err != nil {
+		t.Fatalf("bare 同意 = (%v, %q, %v), want unhandled", handled, reply, err)
 	}
 	if got := len(manager.Pending()); got != 2 {
 		t.Fatalf("pending after ambiguous shorthand = %d, want 2", got)

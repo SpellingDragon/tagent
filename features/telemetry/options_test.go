@@ -2,32 +2,60 @@ package telemetry
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
+	"time"
+
+	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// TestModuleOptionsAttachTracerAndMeterHandles pins the SDK handles wired through module options.
-func TestModuleOptionsAttachTracerAndMeterHandles(t *testing.T) {
+func TestModuleGlobalOTelProvidersWireFactAndModelObservers(t *testing.T) {
+	ctx := context.Background()
 	tracer := &invariantTracer{}
 	meter := &invariantMeter{}
-	module := &Module{tracer: tracer, meter: meter}
-	bundle, err := module.Build(context.Background(), plugin.ModuleEnv{}, map[string]any{"otel_enabled": true})
+	withTestOTelProviders(t, tracer, meter)
+	withTestDefaultLogger(t, &recordingLogger{})
+
+	bundle, err := NewModule().Build(ctx, plugin.ModuleEnv{}, map[string]any{"otel_enabled": true})
 	if err != nil {
 		t.Fatalf("build telemetry module: %v", err)
 	}
-	if len(bundle.FactObservers) == 0 {
-		t.Fatalf("observers = %d, want the OTel observer", len(bundle.FactObservers))
+	if len(bundle.FactObservers) != 2 {
+		t.Fatalf("fact observers = %d, want 2 (log + otel)", len(bundle.FactObservers))
+	}
+	if len(bundle.ModelObservers) != 2 {
+		t.Fatalf("model observers = %d, want 2 (log + otel)", len(bundle.ModelObservers))
 	}
 	for _, observe := range bundle.FactObservers {
-		if err := observe(context.Background(), invariantObservation("event-1", "turn.completed")); err != nil {
+		if err := observe(ctx, invariantObservation("event-1", "turn.completed")); err != nil {
 			t.Fatalf("observe fact: %v", err)
 		}
 	}
-	if tracer.count() == 0 {
-		t.Fatal("tracer spans = 0, want the injected tracer used")
+	for _, observe := range bundle.ModelObservers {
+		if err := observe(ctx, plugin.ModelObservation{
+			AgentID:    "bot",
+			DecisionID: "dec-opt-1",
+			Model:      "model-opt",
+			Terminal:   "completed",
+			Usage:      trpcmodel.Usage{PromptTokens: 4, CompletionTokens: 6, TotalTokens: 10},
+			Latency:    5 * time.Millisecond,
+		}); err != nil {
+			t.Fatalf("observe model: %v", err)
+		}
 	}
-	if len(meter.additions()) == 0 {
-		t.Fatal("meter additions = 0, want the injected meter used")
+	if tracer.count() != 2 {
+		t.Fatalf("tracer spans = %d, want 2 (fact + model)", tracer.count())
+	}
+	if len(meter.additions()) != 3 {
+		t.Fatalf("meter additions = %d, want 3 (fact + model calls + model tokens)", len(meter.additions()))
+	}
+
+	badMeter := &invariantMeter{counterErr: errors.New("provider failed")}
+	withTestOTelProviders(t, &invariantTracer{}, badMeter)
+	if _, err := NewModule().Build(ctx, plugin.ModuleEnv{}, map[string]any{"otel_enabled": true}); err == nil || !strings.Contains(err.Error(), counterName) {
+		t.Fatalf("Build with failing global meter = %v, want named counter error", err)
 	}
 }

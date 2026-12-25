@@ -546,12 +546,17 @@ func TestSessionRouter(t *testing.T) {
 }
 
 func TestFileDeliveryRules(t *testing.T) {
-	ws := t.TempDir()
-	abs := filepath.Join(t.TempDir(), "report.txt")
-	if err := os.WriteFile(abs, []byte("r"), 0o644); err != nil {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	if err := os.MkdirAll(filepath.Join(ws, "out"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(ws, "out"), 0o755); err != nil {
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(ws, "report.txt")
+	if err := os.WriteFile(report, []byte("r"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	note := filepath.Join(ws, "out", "note.txt")
@@ -563,19 +568,57 @@ func TestFileDeliveryRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	text := fmt.Sprintf("attach %s and ./out/note.txt, again ./out/note.txt, then ./run.sh", abs)
+	outsideDir := t.TempDir()
+	outside := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parentEnv := filepath.Join(parent, ".env")
+	if err := os.WriteFile(parentEnv, []byte("KEY=val"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingDir := filepath.Join(parent, "ws-sibling")
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(siblingDir, "leak.txt")
+	if err := os.WriteFile(sibling, []byte("sibling"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(ws, "escape.txt")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	envLink := filepath.Join(ws, "envlink.txt")
+	if err := os.Symlink(parentEnv, envLink); err != nil {
+		t.Fatal(err)
+	}
+
+	text := fmt.Sprintf(
+		"attach %s, %s, %s, ../.env, ../ws-sibling/leak.txt, /etc/passwd, ./escape.txt, %s, ./envlink.txt, ./out/note.txt, again ./out/note.txt, then ./run.sh",
+		outside, parentEnv, report, escapeLink,
+	)
 	got := classifyFilePaths(text, ws)
+	wantReport := filepath.Join(realWS, "report.txt")
+	wantNote := filepath.Join(realWS, "out", "note.txt")
+	wantScript := filepath.Join(realWS, "run.sh")
 	if len(got) != 3 {
-		t.Fatalf("candidates = %+v, want the three distinct files", got)
+		t.Fatalf("candidates = %+v, want only the three workspace files", got)
 	}
-	if got[0].Path != abs || got[1].Path != note {
-		t.Fatalf("candidate order = %+v, want first-seen order", got)
+	if got[0].Path != wantReport || got[1].Path != wantNote {
+		t.Fatalf("candidate order = %+v, want [%s, %s]", got, wantReport, wantNote)
 	}
-	if got[2].Path != script || got[2].Refusal != executableRefusal {
+	if got[2].Path != wantScript || got[2].Refusal != executableRefusal {
 		t.Fatalf("executable candidate = %+v, want the named refusal", got[2])
 	}
 	if bare := classifyFilePaths("./out/note.txt", ""); len(bare) != 0 {
 		t.Fatalf("relative candidate beside no workspace = %+v, want none", bare)
+	}
+	if noRoot := classifyFilePaths(report, ""); len(noRoot) != 0 {
+		t.Fatalf("absolute candidate beside no workspace = %+v, want none", noRoot)
+	}
+	if missingRoot := classifyFilePaths(report, filepath.Join(parent, "missing")); len(missingRoot) != 0 {
+		t.Fatalf("candidate beside missing workspace = %+v, want none", missingRoot)
 	}
 
 	ctx := context.Background()
@@ -752,6 +795,7 @@ func TestApprovalGateway(t *testing.T) {
 		t.Fatalf("a plain chat message = (%v, %v), want it to continue as a chat turn", handled, err)
 	}
 	for _, phrase := range []string{
+		"同意",
 		"同意 你的方案",
 		"同意 明天继续处理",
 		"拒绝 这个建议吧",
@@ -806,6 +850,56 @@ func TestApprovalGateway(t *testing.T) {
 	}
 	if still := manager.LookupIn(event.Address{}, "exec", approval.ArgsDigest(cliArgs)); still == nil || still.Status != approval.ApprovalPending {
 		t.Fatalf("lookup after refused cli ruling = %+v, want pending", still)
+	}
+
+	soloGateway := newApprovalGateway([]string{"boss"})
+	soloManager := approval.NewApprovalManager(0)
+	soloGateway.BindManager(soloManager)
+	solo1, err := soloManager.RequestIn(ctx, event.Address{}, "req-solo-1", "exec", []byte(`{"cmd":"id"}`), "high", "r1", "solo 1")
+	if err != nil {
+		t.Fatalf("register solo1: %v", err)
+	}
+	if handled, _, err := soloGateway.Resolve("boss", "同意"); handled || err != nil {
+		t.Fatalf("bare 同意 with 1 pending = (%v, %v), want unhandled chat message", handled, err)
+	}
+	if got := soloManager.LookupByID(solo1.ID); got == nil || got.Status != approval.ApprovalPending {
+		t.Fatalf("solo1 after bare 同意 = %+v, want pending", got)
+	}
+	if handled, reply, err := soloGateway.Resolve("boss", "批准"); !handled || err != nil || !strings.Contains(reply, solo1.ID) {
+		t.Fatalf("bare 批准 with 1 pending = (%v, %q, %v)", handled, reply, err)
+	}
+	if got := soloManager.LookupByID(solo1.ID); got == nil || got.Status != approval.ApprovalApproved {
+		t.Fatalf("solo1 after 批准 = %+v, want approved", got)
+	}
+	solo2, err := soloManager.RequestIn(ctx, event.Address{}, "req-solo-2", "exec", []byte(`{"cmd":"uname"}`), "high", "r2", "solo 2")
+	if err != nil {
+		t.Fatalf("register solo2: %v", err)
+	}
+	if handled, reply, err := soloGateway.Resolve("boss", "approve"); !handled || err != nil || !strings.Contains(reply, solo2.ID) {
+		t.Fatalf("bare approve with 1 pending = (%v, %q, %v)", handled, reply, err)
+	}
+	if got := soloManager.LookupByID(solo2.ID); got == nil || got.Status != approval.ApprovalApproved {
+		t.Fatalf("solo2 after approve = %+v, want approved", got)
+	}
+	tok1, err := soloManager.RequestIn(ctx, event.Address{}, "req-tok-1", "exec", []byte(`{"cmd":"date"}`), "high", "r3", "tok 1")
+	if err != nil {
+		t.Fatalf("register tok1: %v", err)
+	}
+	tok2, err := soloManager.RequestIn(ctx, event.Address{}, "req-tok-2", "exec", []byte(`{"cmd":"env"}`), "high", "r4", "tok 2")
+	if err != nil {
+		t.Fatalf("register tok2: %v", err)
+	}
+	if handled, reply, err := soloGateway.Resolve("boss", "批准 "+tok1.ID); !handled || err != nil || !strings.Contains(reply, tok1.ID) {
+		t.Fatalf("批准 <token> = (%v, %q, %v)", handled, reply, err)
+	}
+	if got := soloManager.LookupByID(tok1.ID); got == nil || got.Status != approval.ApprovalApproved {
+		t.Fatalf("tok1 after 批准 <token> = %+v, want approved", got)
+	}
+	if handled, reply, err := soloGateway.Resolve("boss", "拒绝 "+tok2.ID); !handled || err != nil || !strings.Contains(reply, tok2.ID) {
+		t.Fatalf("拒绝 <token> = (%v, %q, %v)", handled, reply, err)
+	}
+	if got := soloManager.LookupByID(tok2.ID); got == nil || got.Status != approval.ApprovalDenied {
+		t.Fatalf("tok2 after 拒绝 <token> = %+v, want denied", got)
 	}
 }
 

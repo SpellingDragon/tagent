@@ -882,7 +882,7 @@ func (l *Loop) stageReflowEvents(ctx context.Context, inv Invocation, skip map[e
 		committedKey, err := l.commitFactKey(ctx, inv.Address.AgentID, reflowEvt)
 		if err != nil {
 			consumerWarn("tagent: task reflow fact commit failed task=%s err=%v", entry.TaskID, err)
-			return nil
+			continue
 		}
 		if committedKey != "" {
 			reflowEvt.Key = committedKey
@@ -892,16 +892,16 @@ func (l *Loop) stageReflowEvents(ctx context.Context, inv Invocation, skip map[e
 	return out
 }
 
-// consumeReflowTasks records TaskConsumed for each taskID after the closing
-// agent_output of a KindCompleted segment has committed.
-func (l *Loop) consumeReflowTasks(ctx context.Context, addr event.Address, taskIDs []event.TaskID) {
+func (l *Loop) consumeReflowTasks(ctx context.Context, addr event.Address, taskIDs []event.TaskID) ([]event.TaskID, error) {
 	if len(taskIDs) == 0 || !addr.IsComplete() {
-		return
+		return nil, nil
 	}
 	ledger := l.taskLedgerOf()
 	if ledger == nil {
-		return
+		return nil, nil
 	}
+	var failed []event.TaskID
+	var errs []error
 	for _, taskID := range taskIDs {
 		if taskID == "" {
 			continue
@@ -909,8 +909,11 @@ func (l *Loop) consumeReflowTasks(ctx context.Context, addr event.Address, taskI
 		consumedKey := event.EventID("task-consumed-" + string(taskID))
 		if err := ledger.Consume(ctx, addr, taskID, consumedKey); err != nil {
 			consumerWarn("tagent: task reflow consume failed task=%s err=%v", taskID, err)
+			failed = append(failed, taskID)
+			errs = append(errs, fmt.Errorf("task %s: %w", taskID, err))
 		}
 	}
+	return failed, errors.Join(errs...)
 }
 
 // SetRequestFace attaches the request-boundary face this loop assembles each
@@ -967,7 +970,11 @@ func (l *Loop) requestBoundary(ctx context.Context, inv Invocation, binding stat
 	face := l.boundary
 	l.mu.Unlock()
 	if face == nil {
-		return BoundaryView{Messages: l.replayClosedHistory(inv.Address)}, nil
+		return BoundaryView{
+			Messages:                     l.replayClosedHistory(inv.Address),
+			DelegatedInstruction:         l.delegatedInstructionByKey(inv.Address, true),
+			DelegatedInstructionResolved: true,
+		}, nil
 	}
 	return face(ctx, RequestBoundary{
 		Agent:      inv.Address.AgentID,
@@ -975,6 +982,35 @@ func (l *Loop) requestBoundary(ctx context.Context, inv Invocation, binding stat
 		Binding:    binding,
 		FinalRound: final,
 	})
+}
+
+func (l *Loop) delegatedInstructionByKey(addr event.Address, allowScanFallback bool) string {
+	if !addr.IsComplete() {
+		return ""
+	}
+	key := event.EventID("delegated-" + delegatedSiteStamp(addr) + "-instruction")
+	if !allowScanFallback {
+		reader, ok := l.chainReader().(factByIDReader)
+		if !ok {
+			return ""
+		}
+		fact, found := reader.SessionFact(addr, key)
+		if !found {
+			return ""
+		}
+		if fact.Meta[delegatedPartMeta] == delegatedPartInstruction && fact.Message.Role == model.RoleSystem {
+			return strings.TrimSpace(fact.Message.Content)
+		}
+		return ""
+	}
+	for _, fact := range l.lookupFactsByID(addr, []event.EventID{key}) {
+		if fact.Meta[delegatedPartMeta] == delegatedPartInstruction && fact.Message.Role == model.RoleSystem {
+			if content := strings.TrimSpace(fact.Message.Content); content != "" {
+				return content
+			}
+		}
+	}
+	return ""
 }
 
 // assembledRequest assembles the one request a decision sends through the
@@ -1001,12 +1037,12 @@ func (l *Loop) assembledRequest(ctx context.Context, inv Invocation, consumed []
 	if strings.TrimSpace(view.DynamicSystem) != "" {
 		segments = append(segments, view.DynamicSystem)
 	}
-	for _, fact := range l.sessionFacts(inv.Address) {
-		if fact.Meta[delegatedPartMeta] == delegatedPartInstruction && fact.Message.Role == model.RoleSystem {
-			if content := strings.TrimSpace(fact.Message.Content); content != "" {
-				segments = append(segments, content)
-			}
-		}
+	delegatedInstruction := strings.TrimSpace(view.DelegatedInstruction)
+	if !view.DelegatedInstructionResolved && delegatedInstruction == "" && strings.Contains(string(inv.Address.SessionID), "#sub:") {
+		delegatedInstruction = l.delegatedInstructionByKey(inv.Address, false)
+	}
+	if delegatedInstruction != "" {
+		segments = append(segments, delegatedInstruction)
 	}
 	base, segments = collapseSystemMessages(base, segments)
 	if version == "" {
@@ -1935,6 +1971,7 @@ func (l *Loop) dispatch(ctx context.Context, inv Invocation, decision Decision, 
 			Execution: executionSerialization,
 		}
 		callCtx := task.WithCallFrame(ctx, frame)
+		callCtx = withCallToolName(callCtx, name)
 		if l.bindings != nil {
 			if ledger := l.bindings.SkillLedger(); ledger != nil {
 				callCtx = state.WithSkillLedger(callCtx, ledger, inv.Address)
@@ -2728,12 +2765,25 @@ type factHeaderReader interface {
 	SessionFactHeader(addr event.Address, id event.EventID) (durable.FactHeader, bool)
 }
 
-// incrementalChainReader is the optional anchor-based incremental scan
-// capability on a ChainFace. When offset > 0 and anchor matches the fact at
-// offset-1, only facts past offset-1 are returned with reset=false; otherwise
-// the full chain is returned with reset=true.
+type callToolNameKey struct{}
+
+func withCallToolName(ctx context.Context, name string) context.Context {
+	if ctx == nil || strings.TrimSpace(name) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callToolNameKey{}, strings.TrimSpace(name))
+}
+
+func callToolNameFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	name, _ := ctx.Value(callToolNameKey{}).(string)
+	return name
+}
+
 type incrementalChainReader interface {
-	SessionFactsSince(addr event.Address, offset int, anchor event.EventID) (delta []event.Event, reset bool)
+	SessionFactsSince(addr event.Address, offset int, anchor event.EventID) (delta []event.Event, reset bool, err error)
 }
 
 // SetChain attaches the session fact chain reader used for closed-turn replay
@@ -2764,21 +2814,19 @@ func (l *Loop) sessionFacts(addr event.Address) []event.Event {
 	return face.SessionFacts(addr)
 }
 
-// sessionFactsSince fetches facts incrementally past (offset, anchor) when the
-// attached ChainFace supports incrementalChainReader, or slices SessionFacts.
-func (l *Loop) sessionFactsSince(addr event.Address, offset int, anchor event.EventID) ([]event.Event, bool) {
+func (l *Loop) sessionFactsSince(addr event.Address, offset int, anchor event.EventID) ([]event.Event, bool, error) {
 	face := l.chainReader()
 	if face == nil {
-		return nil, offset > 0
+		return nil, offset > 0, nil
 	}
 	if inc, ok := face.(incrementalChainReader); ok {
 		return inc.SessionFactsSince(addr, offset, anchor)
 	}
 	facts := face.SessionFacts(addr)
 	if offset > 0 && anchor != "" && len(facts) >= offset && facts[offset-1].Key == anchor {
-		return append([]event.Event(nil), facts[offset:]...), false
+		return append([]event.Event(nil), facts[offset:]...), false, nil
 	}
-	return facts, true
+	return facts, true, nil
 }
 
 // lookupFactsByID fetches each requested event id via SessionFact when the
@@ -2849,10 +2897,6 @@ func causallyConsumedInputs(facts []event.Event) map[event.EventID]bool {
 	return consumed
 }
 
-// replayClosedHistory replays closed-turn conversation facts up to and
-// including lastAnswerIndex(facts), skipping internal mechanism facts,
-// delegated instruction parts, driving inputs left unconsumed by every closing
-// output, and empty agent_output records.
 func (l *Loop) replayClosedHistory(addr event.Address) []model.Message {
 	facts := l.sessionFacts(addr)
 	lastOutput := lastAnswerIndex(facts)
@@ -2860,7 +2904,12 @@ func (l *Loop) replayClosedHistory(addr event.Address) []model.Message {
 		return nil
 	}
 	consumed := causallyConsumedInputs(facts)
-	msgs := make([]model.Message, 0, lastOutput+1)
+	type projectedFact struct {
+		eventType string
+		toolID    string
+		msg       model.Message
+	}
+	projected := make([]projectedFact, 0, lastOutput+1)
 	for _, evt := range facts[:lastOutput+1] {
 		if evt.Meta[delegatedPartMeta] == delegatedPartInstruction {
 			continue
@@ -2881,6 +2930,41 @@ func (l *Loop) replayClosedHistory(addr event.Address) []model.Message {
 		msg := evt.Message
 		if msg.Role == "" {
 			msg.Role = role
+		}
+		toolID := msg.ToolID
+		if toolID == "" {
+			toolID = evt.CallID
+		}
+		projected = append(projected, projectedFact{
+			eventType: evt.Type,
+			toolID:    toolID,
+			msg:       msg,
+		})
+	}
+	lastToolPos := make(map[string]int)
+	for i, item := range projected {
+		if item.msg.Role == model.RoleTool && item.toolID != "" {
+			lastToolPos[item.toolID] = i
+		}
+	}
+	msgs := make([]model.Message, 0, len(projected))
+	for i, item := range projected {
+		msg := item.msg
+		if item.eventType == event.TypeThinkingPlan && len(msg.ToolCalls) > 0 {
+			paired := make([]model.ToolCall, 0, len(msg.ToolCalls))
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" && lastToolPos[tc.ID] > i {
+					paired = append(paired, tc)
+				}
+			}
+			if len(paired) == 0 {
+				if strings.TrimSpace(msg.Content) == "" {
+					continue
+				}
+				msg.ToolCalls = nil
+			} else if len(paired) != len(msg.ToolCalls) {
+				msg.ToolCalls = paired
+			}
 		}
 		msgs = append(msgs, msg)
 	}

@@ -48,15 +48,26 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=tagent-wechat
 
-# ===== 安全加固(对标 docker-compose.yml)=====
-NoNewPrivileges=true              # 禁止 setuid 提权(= compose no-new-privileges)
-ProtectSystem=strict              # 整个 / 只读,仅 ReadWritePaths 白名单可写(= compose read_only)
-ProtectHome=true                  # /home /root /run/user 不可见(HOME 已收敛到部署目录内)
-PrivateTmp=true                   # 私有 /tmp(服务间隔离)
-ProtectKernelTunables=true        # 禁改内核参数(/proc/sys 等只读)
-ProtectKernelModules=true         # 禁加载内核模块
-ProtectControlGroups=true         # cgroup 只读
-RestrictSUIDSGID=true             # 禁创建 SUID/SGID 文件
+# ===== 安全加固(对标 docker-compose.yml;面向单账号部署)=====
+# 若启用跨账号 agents[*].exec.user 且以非 root 的 sudo 切换账号,Linux 内核的
+# NoNewPrivileges 会阻止 sudo setuid 提权;此时须注释掉 NoNewPrivileges=true
+# 与 RestrictSUIDSGID=true 并配置最小化 sudoers(或改以 root 启动并由 exec 降权)。
+# 禁止 setuid 提权(= compose no-new-privileges)
+NoNewPrivileges=true
+# 整个 / 只读,仅 ReadWritePaths 白名单可写(= compose read_only)
+ProtectSystem=strict
+# /home /root /run/user 不可见(HOME 已收敛到部署目录内)
+ProtectHome=true
+# 私有 /tmp(服务间隔离)
+PrivateTmp=true
+# 禁改内核参数(/proc/sys 等只读)
+ProtectKernelTunables=true
+# 禁加载内核模块
+ProtectKernelModules=true
+# cgroup 只读
+ProtectControlGroups=true
+# 禁创建 SUID/SGID 文件
+RestrictSUIDSGID=true
 # 可写白名单(ProtectSystem=strict 下仅此列可写)——登录态与事实账本/轨迹/计划工作区/附件暂存/HOME
 ReadWritePaths=/opt/tagent/wechat-bot/.wechat-config \
                /opt/tagent/wechat-bot/data \
@@ -66,8 +77,10 @@ ReadWritePaths=/opt/tagent/wechat-bot/.wechat-config \
                /opt/tagent/wechat-bot/.home
 # 资源上限(= compose deploy.resources:防 fork 炸弹 / 内存爆)
 LimitNOFILE=65536
-TasksMax=256                      # 进程/线程上限(防 exec 派生失控)
-MemoryMax=1G                      # 内存硬上限(超限 OOM-kill → Restart 自愈)
+# 进程/线程上限(防 exec 派生失控)
+TasksMax=256
+# 内存硬上限(超限 OOM-kill → Restart 自愈)
+MemoryMax=1G
 
 [Install]
 WantedBy=multi-user.target
@@ -75,8 +88,13 @@ WantedBy=multi-user.target
 # ============================================================================
 # 可选进一步加固(按需取消注释;启用前验证业务命令)
 # ============================================================================
-# RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX   # 限制 socket 家族(仅需 TCP/UDP/unix)
-# RestrictNamespaces=true                            # 禁 namespace 创建(挡容器内套娃)
-# LockPersonality=true                               # 禁切换执行域
-# CapabilityBoundingSet=                             # 清空 capability(= compose cap_drop ALL)
-# SystemCallFilter=@system-service                   # seccomp 白名单(最严,启用前逐条验证)
+# 限制 socket 家族(仅需 TCP/UDP/unix)
+# RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# 禁 namespace 创建(挡容器内套娃)
+# RestrictNamespaces=true
+# 禁切换执行域
+# LockPersonality=true
+# 清空 capability(= compose cap_drop ALL)
+# CapabilityBoundingSet=
+# seccomp 白名单(最严,启用前逐条验证)
+# SystemCallFilter=@system-service

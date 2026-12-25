@@ -5,11 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/trace"
-	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
@@ -18,11 +17,9 @@ import (
 // and model calls.
 type SDKObserver struct {
 	tracer      trace.Tracer
-	meter       metric.Meter
 	counter     metric.Int64Counter
 	modelCalls  metric.Int64Counter
 	modelTokens metric.Int64Counter
-	enabled     bool
 }
 
 const (
@@ -43,76 +40,43 @@ var (
 	attrLatencyMs     = attribute.Key("tagent.latency_ms")
 )
 
-// SDKOption configures one SDKObserver at construction.
-type SDKOption func(*SDKObserver)
-
-// WithSDKTracer injects the tracer handle the trace layer records through.
-func WithSDKTracer(tracer trace.Tracer) SDKOption {
-	return func(o *SDKObserver) {
-		if tracer != nil {
-			o.tracer = tracer
-		}
-	}
-}
-
-// WithSDKMeter injects the meter handle the metric layer records through.
-func WithSDKMeter(meter metric.Meter) SDKOption {
-	return func(o *SDKObserver) {
-		if meter != nil {
-			o.meter = meter
-		}
-	}
-}
-
-// NewSDKObserver assembles one OTel observer over the configured handles.
-func NewSDKObserver(opts ...SDKOption) (*SDKObserver, error) {
-	o := &SDKObserver{
-		tracer:  tracenoop.NewTracerProvider().Tracer(meterName),
-		meter:   metricnoop.NewMeterProvider().Meter(meterName),
-		enabled: true,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(o)
-		}
-	}
-	if !o.enabled {
-		return o, nil
-	}
-	counter, err := o.meter.Int64Counter(counterName,
+// NewSDKObserver assembles one OTel observer using the global OpenTelemetry providers.
+func NewSDKObserver() (*SDKObserver, error) {
+	tracer := otel.GetTracerProvider().Tracer(meterName)
+	meter := otel.GetMeterProvider().Meter(meterName)
+	counter, err := meter.Int64Counter(counterName,
 		metric.WithDescription("Committed facts observed through the post-commit bypass"),
 		metric.WithUnit("1"),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: counter %s: %w", counterName, err)
 	}
-	modelCalls, err := o.meter.Int64Counter(modelCallsName,
+	modelCalls, err := meter.Int64Counter(modelCallsName,
 		metric.WithDescription("Model decision calls observed"),
 		metric.WithUnit("1"),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: counter %s: %w", modelCallsName, err)
 	}
-	modelTokens, err := o.meter.Int64Counter(modelTokensName,
+	modelTokens, err := meter.Int64Counter(modelTokensName,
 		metric.WithDescription("Model tokens observed"),
 		metric.WithUnit("1"),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: counter %s: %w", modelTokensName, err)
 	}
-	o.counter = counter
-	o.modelCalls = modelCalls
-	o.modelTokens = modelTokens
-	return o, nil
+	return &SDKObserver{
+		tracer:      tracer,
+		counter:     counter,
+		modelCalls:  modelCalls,
+		modelTokens: modelTokens,
+	}, nil
 }
 
-// Observe records one committed fact span and counter when OTel is enabled.
+// Observe records one committed fact span and counter.
 func (o *SDKObserver) Observe(ctx context.Context, fact plugin.FactObservation) error {
-	if o == nil {
-		return errors.New("telemetry: observe on a nil SDK observer")
-	}
-	if !o.enabled {
-		return nil
+	if o == nil || o.tracer == nil || o.counter == nil {
+		return errors.New("telemetry: observe on an unwired SDK observer")
 	}
 	_, span := o.tracer.Start(ctx, spanName)
 	span.SetAttributes(attrEventType.String(fact.Record.Type))
@@ -128,13 +92,10 @@ func (o *SDKObserver) FactObserver() plugin.FactObserver {
 	}
 }
 
-// ObserveModel records one model decision call span and token counters when OTel is enabled.
+// ObserveModel records one model decision call span and token counters.
 func (o *SDKObserver) ObserveModel(ctx context.Context, obs plugin.ModelObservation) error {
-	if o == nil {
-		return errors.New("telemetry: observe model on a nil SDK observer")
-	}
-	if !o.enabled {
-		return nil
+	if o == nil || o.tracer == nil || o.modelCalls == nil || o.modelTokens == nil {
+		return errors.New("telemetry: observe model on an unwired SDK observer")
 	}
 	attrs := []attribute.KeyValue{
 		attrModelName.String(obs.Model),

@@ -134,6 +134,53 @@ func (b *BudgetManager) AdmitAt(level RiskLevel, at time.Time) bool {
 	return true
 }
 
+// UpgradeAt moves one counted operation from a lower grade to a higher grade at at when at lies inside the active window.
+func (b *BudgetManager) UpgradeAt(from, to RiskLevel, at time.Time) bool {
+	if b == nil || (to != RiskHigh && to != RiskMedium) {
+		return false
+	}
+	if from != "" && from.Rank() >= to.Rank() {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.Now()
+	b.rollLocked(now)
+	idx, ok := b.bucketIndexLocked(now, at)
+	if !ok {
+		return false
+	}
+	targetIdx := idx
+	if from == RiskHigh || from == RiskMedium {
+		bs := b.buckets[from]
+		if bs[idx] > 0 {
+			bs[idx]--
+		} else {
+			found := -1
+			for j := idx - 1; j >= 0; j-- {
+				if bs[j] > 0 {
+					found = j
+					break
+				}
+			}
+			if found < 0 {
+				for j := idx + 1; j < len(bs); j++ {
+					if bs[j] > 0 {
+						found = j
+						break
+					}
+				}
+			}
+			if found >= 0 {
+				bs[found]--
+				targetIdx = found
+			}
+		}
+	}
+	b.buckets[to][targetIdx]++
+	return true
+}
+
 func (b *BudgetManager) rollLocked(now time.Time) {
 	nowUnix := now.Unix()
 	bucketSecs := b.bucketSeconds()

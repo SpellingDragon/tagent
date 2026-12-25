@@ -464,7 +464,7 @@ func parseApprovalReply(text string) (approval.ApprovalStatus, string, bool) {
 		}
 	}
 	switch verb {
-	case "approve", "批准", "同意":
+	case "approve", "批准":
 		return approval.ApprovalApproved, token, true
 	case "reject", "deny", "拒绝":
 		return approval.ApprovalDenied, token, true

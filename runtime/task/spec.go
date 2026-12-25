@@ -27,6 +27,8 @@ type Spec struct {
 	InvocationID event.InvocationID
 	// InstanceID is the runtime instance the task belongs to.
 	InstanceID event.InstanceID
+	// Tool is the canonical tool name associated with the admitted task.
+	Tool string `json:"tool,omitempty"`
 	// Description is the short summary carried into task notifications.
 	Description string
 	// Source is the originating session address that exclusively owns the task.

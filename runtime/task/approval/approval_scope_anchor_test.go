@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -511,4 +512,119 @@ func findApprovalRecord(t *testing.T, records []durable.FactRecord, id string, s
 		}
 	}
 	return durable.FactRecord{}, false
+}
+
+type spyApprovalCommitter struct {
+	mu    sync.Mutex
+	seq   int64
+	facts []plugin.PendingFact
+}
+
+func (s *spyApprovalCommitter) CommitFact(_ context.Context, fact plugin.PendingFact) (plugin.CommittedFact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	s.facts = append(s.facts, fact)
+	return plugin.CommittedFact{
+		ID:        fact.ID,
+		Seq:       s.seq,
+		Timestamp: fact.Timestamp,
+		Type:      fact.Type,
+		BodyLen:   int64(len(fact.Body)),
+		Summary:   fact.Summary,
+		Meta:      fact.Meta,
+		Body:      append([]byte(nil), fact.Body...),
+	}, nil
+}
+
+func (s *spyApprovalCommitter) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.facts)
+}
+
+func TestApprovalModuleFailClosedOnUnauthorizedScope(t *testing.T) {
+	ctx := context.Background()
+	store := durable.GuardFactStore(ledger.NewMemoryFactStore())
+	committerA := &spyApprovalCommitter{}
+	committerB := &spyApprovalCommitter{}
+	addrA := event.Address{AgentID: "agent-a", SessionID: "session-a"}
+	addrB := event.Address{AgentID: "agent-b", SessionID: "session-b"}
+	addrRogue := event.Address{AgentID: "agent-rogue", SessionID: "session-rogue"}
+
+	mod := approval.NewModule(store)
+	bA, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addrA.AgentID, Committer: committerA}, map[string]any{"ttl": "1m"})
+	if err != nil {
+		t.Fatalf("Build agent-a: %v", err)
+	}
+	bB, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: addrB.AgentID, Committer: committerB}, map[string]any{"ttl": "1m"})
+	if err != nil {
+		t.Fatalf("Build agent-b: %v", err)
+	}
+	if len(bA.Consumers) != 1 || len(bB.Consumers) != 1 || bA.Consumers[0] != bB.Consumers[0] {
+		t.Fatalf("shared approval manager did not converge")
+	}
+	mgr := bA.Consumers[0].(*approval.ApprovalManager)
+
+	if _, err := mgr.RequestIn(ctx, addrA, "apr-a", "tool_a", []byte(`{"a":1}`), "high", "rule-a", "review a"); err != nil {
+		t.Fatalf("RequestIn authorized agent-a: %v", err)
+	}
+	if _, err := mgr.RequestIn(ctx, addrB, "apr-b", "tool_b", []byte(`{"b":1}`), "high", "rule-b", "review b"); err != nil {
+		t.Fatalf("RequestIn authorized agent-b: %v", err)
+	}
+	if committerA.count() != 1 || committerB.count() != 1 {
+		t.Fatalf("bound commit counts = (%d, %d), want (1, 1)", committerA.count(), committerB.count())
+	}
+
+	rogueArgs := []byte(`{"rogue":1}`)
+	if _, err := mgr.RequestIn(ctx, addrRogue, "apr-rogue", "tool_rogue", rogueArgs, "high", "rule-rogue", "unauthorized"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("RequestIn unauthorized scope = %v, want ErrScopeUnauthorized", err)
+	}
+	if _, err := mgr.ResolveHold(ctx, addrRogue, "tool_rogue", []byte(`{"rogue":2}`), "high", "rule-rogue", "unauthorized hold", ""); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("ResolveHold unauthorized scope = %v, want ErrScopeUnauthorized", err)
+	}
+	if got := mgr.LookupIn(addrRogue, "tool_rogue", approval.ArgsDigest(rogueArgs)); got != nil {
+		t.Fatalf("unauthorized RequestIn polluted book: %+v", got)
+	}
+
+	now := time.Now().UTC()
+	restoredRogue, err := json.Marshal(struct {
+		Requests []approval.ApprovalRequest `json:"requests"`
+	}{
+		Requests: []approval.ApprovalRequest{{
+			ApprovalSubject:  approval.ApprovalSubject{ID: "apr-rogue-restored", ToolName: "tool_rogue", ArgsDigest: approval.ArgsDigest(rogueArgs)},
+			ApprovalEvidence: approval.ApprovalEvidence{Reason: "restored"},
+			ApprovalState:    approval.ApprovalState{CreatedMs: now.UnixMilli(), ExpiresMs: now.Add(time.Hour).UnixMilli(), Status: approval.ApprovalPending},
+			Address:          addrRogue,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal restored rogue request: %v", err)
+	}
+	if err := mgr.Restore(ctx, addrRogue, restoredRogue); err != nil {
+		t.Fatalf("Restore rogue scope: %v", err)
+	}
+	if _, err := mgr.Decide("apr-rogue-restored", approval.ApprovalApproved, "operator"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("Decide unauthorized scope = %v, want ErrScopeUnauthorized", err)
+	}
+	if got := mgr.LookupByID("apr-rogue-restored"); got == nil || got.Status != approval.ApprovalPending {
+		t.Fatalf("failed Decide mutated rogue request: %+v", got)
+	}
+
+	if committerA.count() != 1 || committerB.count() != 1 {
+		t.Fatalf("unauthorized attempts mutated bound committers: (%d, %d)", committerA.count(), committerB.count())
+	}
+	if records := scanApprovalRecords(t, ctx, store, durable.Session(addrRogue)); len(records) != 0 {
+		t.Fatalf("raw store persisted %d records for unauthorized scope, want 0", len(records))
+	}
+	if records := scanApprovalRecords(t, ctx, store, durable.Framework()); len(records) != 0 {
+		t.Fatalf("raw store persisted %d framework records, want 0", len(records))
+	}
+	scopes, err := store.ListScopes(ctx)
+	if err != nil {
+		t.Fatalf("ListScopes: %v", err)
+	}
+	if len(scopes) != 0 {
+		t.Fatalf("raw store received %d scopes %v, want 0", len(scopes), scopes)
+	}
 }

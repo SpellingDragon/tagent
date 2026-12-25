@@ -836,18 +836,47 @@ func TestSingleLedgerDelegationLifecycleAndInterruptedReflow(t *testing.T) {
 // TestInheritDeclaredBindingDistinguishesNilAndEmptyTools verifies that a non-nil empty tool slice blocks declared tool backfill while nil inherits.
 func TestInheritDeclaredBindingDistinguishesNilAndEmptyTools(t *testing.T) {
 	declaredTool := &w3Tool{name: "declared_tool", answer: "ok"}
+	declaredSet := state.NewToolResources("declared-mcp")
+	declaredSet.Register(state.ToolKindFunction, "mcp", &w3Tool{name: "declared_mcp_tool", answer: "mcp-ok"})
 	declared := state.AgentBinding{
 		Model: newInvariantLoopModel("worker-model", nil),
 		Tools: []trpctool.Tool{declaredTool},
+		Set:   declaredSet,
 	}
 
 	inherited := inheritDeclaredBinding(state.AgentBinding{Tools: nil}, declared)
 	if len(inherited.Tools) != 1 || inherited.Tools[0].Declaration().Name != "declared_tool" {
 		t.Fatalf("nil tools inherit = %#v, want declared_tool inherited", inherited.Tools)
 	}
+	if inherited.Set != declaredSet {
+		t.Fatalf("nil tools inherit set = %#v, want declaredSet inherited", inherited.Set)
+	}
 	narrowed := inheritDeclaredBinding(state.AgentBinding{Tools: []trpctool.Tool{}}, declared)
 	if narrowed.Tools == nil || len(narrowed.Tools) != 0 {
 		t.Fatalf("empty tools inherit = %#v, want non-nil empty slice", narrowed.Tools)
+	}
+	if narrowed.Set != nil {
+		t.Fatalf("empty tools inherit set = %#v, want nil (no declared Set backfill)", narrowed.Set)
+	}
+	if face, _ := state.ToolFace(narrowed); len(face) != 0 {
+		t.Fatalf("empty tools inherit ToolFace = %v, want zero tools", face)
+	}
+	customTool := &w3Tool{name: "custom_tool", answer: "ok"}
+	custom := inheritDeclaredBinding(state.AgentBinding{Tools: []trpctool.Tool{customTool}}, declared)
+	if len(custom.Tools) != 1 || custom.Tools[0].Declaration().Name != "custom_tool" {
+		t.Fatalf("non-empty tools inherit = %#v, want custom_tool", custom.Tools)
+	}
+	if custom.Set != declaredSet {
+		t.Fatalf("non-empty tools inherit set = %#v, want declaredSet inherited", custom.Set)
+	}
+	declaredEmptyToolsOnly := state.AgentBinding{
+		Model: declared.Model,
+		Tools: []trpctool.Tool{},
+		Set:   declaredSet,
+	}
+	inheritedFromEmptyToolsDeclared := inheritDeclaredBinding(state.AgentBinding{Tools: nil}, declaredEmptyToolsOnly)
+	if inheritedFromEmptyToolsDeclared.Set != declaredSet {
+		t.Fatalf("nil tools inheriting declared with empty Tools and non-nil Set = %#v, want declaredSet", inheritedFromEmptyToolsDeclared.Set)
 	}
 
 	bindings, err := state.NewBindings(map[event.AgentID]state.AgentBinding{"worker": declared})
@@ -864,6 +893,9 @@ func TestInheritDeclaredBindingDistinguishesNilAndEmptyTools(t *testing.T) {
 	if len(delegatedInherited.Binding.Tools) != 1 || delegatedInherited.Binding.Tools[0].Declaration().Name != "declared_tool" {
 		t.Fatalf("withBindingFlow nil tools = %#v, want declared_tool inherited", delegatedInherited.Binding.Tools)
 	}
+	if delegatedInherited.Binding.Set != declaredSet {
+		t.Fatalf("withBindingFlow nil tools set = %#v, want declaredSet inherited", delegatedInherited.Binding.Set)
+	}
 	delegatedNarrowed := delegator.withBindingFlow(context.Background(), DelegatedInput{
 		Site:    site,
 		Binding: state.AgentBinding{Tools: []trpctool.Tool{}},
@@ -871,4 +903,166 @@ func TestInheritDeclaredBindingDistinguishesNilAndEmptyTools(t *testing.T) {
 	if delegatedNarrowed.Binding.Tools == nil || len(delegatedNarrowed.Binding.Tools) != 0 {
 		t.Fatalf("withBindingFlow empty tools = %#v, want non-nil empty slice", delegatedNarrowed.Binding.Tools)
 	}
+	if delegatedNarrowed.Binding.Set != nil {
+		t.Fatalf("withBindingFlow empty tools set = %#v, want nil", delegatedNarrowed.Binding.Set)
+	}
+	if face, _ := state.ToolFace(delegatedNarrowed.Binding); len(face) != 0 {
+		t.Fatalf("withBindingFlow empty tools ToolFace = %v, want zero tools", face)
+	}
+}
+
+func TestInheritIssuerBindingBlocksSetBackfillOnEmptyTools(t *testing.T) {
+	issuerModel := newInvariantLoopModel("issuer-model", nil)
+	issuerFlow, err := plugin.NewFlow(plugin.Bundle{Name: "issuer-flow"})
+	if err != nil {
+		t.Fatalf("NewFlow: %v", err)
+	}
+	issuerSet := state.NewToolResources("issuer-mcp")
+	issuerSet.Register(state.ToolKindFunction, "mcp", &w3Tool{name: "issuer_mcp_tool", answer: "mcp-ok"})
+	issuer := state.AgentBinding{
+		Model: issuerModel,
+		Flow:  issuerFlow,
+		Tools: []trpctool.Tool{&w3Tool{name: "issuer_tool", answer: "ok"}},
+		Set:   issuerSet,
+	}
+
+	inherited := inheritIssuerBinding(state.AgentBinding{Tools: nil}, issuer)
+	if inherited.Model != issuerModel || inherited.Flow != issuerFlow {
+		t.Fatalf("nil tools issuer inherit model/flow = (%v, %v), want issuer model and flow", inherited.Model, inherited.Flow)
+	}
+	if inherited.Set != issuerSet {
+		t.Fatalf("nil tools issuer inherit set = %#v, want issuerSet", inherited.Set)
+	}
+
+	narrowed := inheritIssuerBinding(state.AgentBinding{Tools: []trpctool.Tool{}}, issuer)
+	if narrowed.Model != issuerModel || narrowed.Flow != issuerFlow {
+		t.Fatalf("empty tools issuer inherit model/flow = (%v, %v), want issuer model and flow", narrowed.Model, narrowed.Flow)
+	}
+	if narrowed.Set != nil {
+		t.Fatalf("empty tools issuer inherit set = %#v, want nil (no issuer Set backfill)", narrowed.Set)
+	}
+	if face, _ := state.ToolFace(narrowed); len(face) != 0 {
+		t.Fatalf("empty tools issuer inherit ToolFace = %v, want zero tools", face)
+	}
+
+	customTool := &w3Tool{name: "custom_tool", answer: "ok"}
+	custom := inheritIssuerBinding(state.AgentBinding{Tools: []trpctool.Tool{customTool}}, issuer)
+	if custom.Set != issuerSet {
+		t.Fatalf("non-empty tools issuer inherit set = %#v, want issuerSet", custom.Set)
+	}
+
+	bindings, err := state.NewBindings(map[event.AgentID]state.AgentBinding{"issuer": issuer})
+	if err != nil {
+		t.Fatalf("NewBindings: %v", err)
+	}
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-issuer")
+	adHocSite := event.Address{AgentID: "adhoc-worker", SessionID: "sess-issuer#sub:call-1"}
+
+	resolvedNil := loop.resolveDelegatedBinding(adHocSite, "issuer", state.AgentBinding{Tools: nil})
+	if resolvedNil.Set != issuerSet {
+		t.Fatalf("resolveDelegatedBinding nil tools set = %#v, want issuerSet", resolvedNil.Set)
+	}
+	resolvedEmpty := loop.resolveDelegatedBinding(adHocSite, "issuer", state.AgentBinding{Tools: []trpctool.Tool{}})
+	if resolvedEmpty.Set != nil {
+		t.Fatalf("resolveDelegatedBinding empty tools set = %#v, want nil", resolvedEmpty.Set)
+	}
+	if face, _ := state.ToolFace(resolvedEmpty); len(face) != 0 {
+		t.Fatalf("resolveDelegatedBinding empty tools ToolFace = %v, want zero tools", face)
+	}
+}
+
+type recordingDelegateTool struct {
+	name      string
+	delegator *Delegator
+	target    event.Address
+}
+
+func (r *recordingDelegateTool) Declaration() *trpctool.Declaration {
+	return &trpctool.Declaration{Name: r.name}
+}
+
+func (r *recordingDelegateTool) Call(ctx context.Context, _ []byte) (any, error) {
+	frame, ok := task.CallFrameFrom(ctx)
+	if !ok {
+		return nil, task.ErrCallFrameMissing
+	}
+	detachedCtx := context.WithoutCancel(ctx)
+	return r.delegator.Delegate(detachedCtx, Delegation{
+		InvocationID:  frame.Identity.InvocationID,
+		DecisionID:    frame.Identity.DecisionID,
+		CallID:        frame.Identity.CallID,
+		Sites:         DelegationSites{Target: r.target, Issuer: frame.Address},
+		TriggerSource: event.LineageDelegation,
+	})
+}
+
+func TestDelegatorPopulatesSpecTool(t *testing.T) {
+	ctx := context.Background()
+	issuer := event.Address{AgentID: "main", SessionID: "spec-tool-sess"}
+	target := event.Address{AgentID: "worker", SessionID: "spec-tool-sess#sub:call-1"}
+
+	t.Run("explicit Delegation.Tool populates task.Spec.Tool", func(t *testing.T) {
+		tasks := newDelegationTasksFace()
+		tasks.deliverFresh(task.AdmissionReceipt{CallID: "call-1", TaskID: "task-explicit", Accepted: true, Kind: task.AdmissionFresh})
+		delegator := NewDelegator(tasks, nil, "inst-spec-tool")
+		if _, err := delegator.Delegate(ctx, Delegation{
+			InvocationID: "inv-1",
+			DecisionID:   "dec-1",
+			CallID:       "call-1",
+			Tool:         "call_subagent",
+			Sites:        DelegationSites{Target: target, Issuer: issuer},
+		}); err != nil {
+			t.Fatalf("Delegate: %v", err)
+		}
+		if got := tasks.entries["task-explicit"].Spec.Tool; got != "call_subagent" {
+			t.Fatalf("admitted spec.Tool = %q, want call_subagent", got)
+		}
+		delegator.mu.Lock()
+		explicitEntry := delegator.entries["task-explicit"]
+		delegator.mu.Unlock()
+		if explicitEntry == nil || explicitEntry.record.Tool != "call_subagent" {
+			t.Fatalf("delegation record.Tool = %+v, want call_subagent", explicitEntry)
+		}
+	})
+
+	t.Run("context call tool name populates task.Spec.Tool through Loop tool execution", func(t *testing.T) {
+		tasks := newDelegationTasksFace()
+		tasks.deliverFresh(task.AdmissionReceipt{CallID: "call-ctx-1", TaskID: "task-ctx", Accepted: true, Kind: task.AdmissionFresh})
+		delegator := NewDelegator(tasks, nil, "inst-spec-tool-ctx")
+
+		tool := &recordingDelegateTool{
+			name:      "custom_delegate_tool",
+			delegator: delegator,
+			target:    target,
+		}
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{
+				Role:      model.RoleAssistant,
+				ToolCalls: []model.ToolCall{closingRoundCall("call-ctx-1", "custom_delegate_tool")},
+			})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"main": {Model: serving, Tools: []trpctool.Tool{tool}, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-spec-tool-ctx")
+		chain := newInvariantLoopHistory()
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(chain.commit))
+
+		inv := Invocation{InvocationID: "inv-ctx-1", Address: issuer, Instance: loop.instance}
+		_, outcome, _, err := loop.decideOn(ctx, inv, nil, []model.Message{{Role: model.RoleUser, Content: "delegate"}}, decisionRound{}, nil)
+		if err != nil || outcome.Kind != model.KindCompleted {
+			t.Fatalf("decideOn = (%v, %v), want completed", outcome.Kind, err)
+		}
+		if got := tasks.entries["task-ctx"].Spec.Tool; got != "custom_delegate_tool" {
+			t.Fatalf("admitted spec.Tool = %q, want custom_delegate_tool", got)
+		}
+		delegator.mu.Lock()
+		ctxEntry := delegator.entries["task-ctx"]
+		delegator.mu.Unlock()
+		if ctxEntry == nil || ctxEntry.record.Tool != "custom_delegate_tool" {
+			t.Fatalf("delegation record.Tool = %+v, want custom_delegate_tool", ctxEntry)
+		}
+	})
 }

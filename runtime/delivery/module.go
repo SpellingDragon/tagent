@@ -14,7 +14,6 @@ import (
 
 type routedCommitter struct {
 	mu      sync.Mutex
-	store   durable.FactStore
 	byAgent map[event.AgentID]plugin.ScopedFactCommitter
 }
 
@@ -36,30 +35,32 @@ func (r *routedCommitter) hasAny() bool {
 }
 
 func (r *routedCommitter) CommitFact(ctx context.Context, fact plugin.PendingFact) (plugin.CommittedFact, error) {
-	r.mu.Lock()
-	var target plugin.ScopedFactCommitter
 	switch {
 	case fact.Target.IsComplete():
-		target = r.byAgent[fact.Target.AgentID]
+		r.mu.Lock()
+		target := r.byAgent[fact.Target.AgentID]
+		r.mu.Unlock()
+		if target == nil {
+			return plugin.CommittedFact{}, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, fact.Target.AgentID)
+		}
+		return target.CommitFact(ctx, fact)
 	case fact.Target.IsZero():
+		r.mu.Lock()
+		var target plugin.ScopedFactCommitter
 		for _, candidate := range r.byAgent {
 			if candidate != nil {
 				target = candidate
 				break
 			}
 		}
-	default:
 		r.mu.Unlock()
-		return plugin.CommittedFact{}, durable.ErrScopeIncomplete
-	}
-	r.mu.Unlock()
-	if target == nil {
-		if fact.Target.IsZero() {
+		if target == nil {
 			return plugin.CommittedFact{}, ErrNoStore
 		}
-		return plugin.CommittedFact{}, fmt.Errorf("%w: agent %q", plugin.ErrScopeUnauthorized, fact.Target.AgentID)
+		return target.CommitFact(ctx, fact)
+	default:
+		return plugin.CommittedFact{}, durable.ErrScopeIncomplete
 	}
-	return target.CommitFact(ctx, fact)
 }
 
 // Module is the standard plugin module registered under the delivery name. It
@@ -83,7 +84,7 @@ func NewModule(store durable.FactStore, sender Sender, opts ...Option) *Module {
 		store:  store,
 		sender: sender,
 		opts:   append([]Option(nil), opts...),
-		router: &routedCommitter{store: store, byAgent: map[event.AgentID]plugin.ScopedFactCommitter{}},
+		router: &routedCommitter{byAgent: map[event.AgentID]plugin.ScopedFactCommitter{}},
 	}
 }
 
@@ -125,6 +126,8 @@ func (m *Module) Build(ctx context.Context, env plugin.ModuleEnv, params map[str
 	}
 	if m.router.hasAny() {
 		opts = append(opts, WithFactCommitter(m.router))
+	} else if m.store == nil {
+		return plugin.Bundle{}, ErrNoStore
 	}
 	if limit > 0 {
 		opts = append(opts, WithRetryLimit(limit))

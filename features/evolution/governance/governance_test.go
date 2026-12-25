@@ -875,3 +875,375 @@ func TestGovernancePendingAdmitTTLIdempotencyAndChargeBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func TestGovernanceRiskUpgradeSpecToolScopingAndSnapshot(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("task_admitted_medium_upgrades_to_high_on_action_command_without_double_count", func(t *testing.T) {
+		now := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{
+				{Tool: "exec_run", Level: RiskHigh},
+			},
+			Budget: &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 1, MaxMediumRisk: 2},
+			Clock:  func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		consumer := policy.Consumer()
+		addr := event.Address{AgentID: "worker", SessionID: "sess-upgrade"}
+
+		_, v1, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "exec_run", CallID: "call-hi-1"})
+		if err != nil || !v1.IsAllow() {
+			t.Fatalf("initial PreCall exec_run = (%+v, %v), want allow", v1, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-admit-hi-1",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-hi-1","spec":{"CallID":"call-hi-1","Description":"delegate call-hi-1 to action"}}`),
+		}); err != nil {
+			t.Fatalf("Apply task admitted = %v", err)
+		}
+
+		if med, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskMedium); err != nil || med != 1 {
+			t.Fatalf("medium usage after generic TaskAdmitted = (%d, %v), want 1", med, err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 0 {
+			t.Fatalf("high usage after generic TaskAdmitted = (%d, %v), want 0", hi, err)
+		}
+
+		_, vRace, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "exec_run", CallID: "call-hi-race"})
+		if err != nil || vRace.Kind != plugin.VerdictDeny || vRace.Reason != budgetGateReason {
+			t.Fatalf("concurrent PreCall while high pending awaits upgrade = (%+v, %v), want budget deny", vRace, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-hi-1",
+			Timestamp: now.Add(time.Second),
+			Type:      event.TypeActionCommand,
+			Meta: map[string]string{
+				"tool":             "exec_run",
+				"governance.level": string(RiskHigh),
+				"call_id":          "call-hi-1",
+			},
+		}); err != nil {
+			t.Fatalf("Apply action command = %v", err)
+		}
+
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 1 {
+			t.Fatalf("high usage after upgrade = (%d, %v), want 1", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("medium usage after upgrade = (%d, %v), want 0", med, err)
+		}
+
+		_, v2, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "exec_run", CallID: "call-hi-2"})
+		if err != nil || v2.Kind != plugin.VerdictDeny || v2.Reason != budgetGateReason {
+			t.Fatalf("second exec_run PreCall after upgrade = (%+v, %v), want budget deny", v2, err)
+		}
+
+		_, vMed, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "plain_op", CallID: "call-med-1"})
+		if err != nil || !vMed.IsAllow() {
+			t.Fatalf("medium PreCall after upgrade returned medium slot = (%+v, %v), want allow", vMed, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-admit-hi-1-dup",
+			Timestamp: now.Add(2 * time.Second),
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-hi-1","spec":{"CallID":"call-hi-1","Description":"delegate call-hi-1 to action"}}`),
+		}); err != nil {
+			t.Fatalf("Apply trailing lower-level TaskAdmitted = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 1 {
+			t.Fatalf("high usage after trailing duplicate = (%d, %v), want 1", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("medium usage after trailing duplicate = (%d, %v), want 0", med, err)
+		}
+	})
+
+	t.Run("task_admitted_spec_tool_grades_directly_over_description", func(t *testing.T) {
+		now := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{
+				{Tool: "exec_run", Level: RiskHigh},
+				{Tool: "read_file", Level: RiskLow},
+			},
+			Budget: &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 1, MaxMediumRisk: 5},
+			Clock:  func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		consumer := policy.Consumer()
+		addr := event.Address{AgentID: "worker", SessionID: "sess-spec-tool"}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-low-spec-tool",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-low","spec":{"CallID":"call-low-1","tool":"read_file","Description":"exec_run"}}`),
+		}); err != nil {
+			t.Fatalf("Apply low spec.tool = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 0 {
+			t.Fatalf("high usage after low spec.tool = (%d, %v), want 0", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("medium usage after low spec.tool = (%d, %v), want 0", med, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-hi-spec-tool",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-hi","spec":{"CallID":"call-spec-1","tool":"exec_run","Description":"delegate call-spec-1 to action"}}`),
+		}); err != nil {
+			t.Fatalf("Apply high spec.tool = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 1 {
+			t.Fatalf("high usage after spec.tool=exec_run = (%d, %v), want 1", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("medium usage after spec.tool=exec_run = (%d, %v), want 0", med, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-spec-1",
+			Timestamp: now.Add(time.Second),
+			Type:      event.TypeActionCommand,
+			Meta: map[string]string{
+				"tool":             "exec_run",
+				"governance.level": string(RiskHigh),
+				"call_id":          "call-spec-1",
+			},
+		}); err != nil {
+			t.Fatalf("Apply matching action command = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 1 {
+			t.Fatalf("high usage after spec.tool+command = (%d, %v), want 1", hi, err)
+		}
+
+		_, blocked, err := policy.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "exec_run", CallID: "call-spec-2"})
+		if err != nil || blocked.Kind != plugin.VerdictDeny || blocked.Reason != budgetGateReason {
+			t.Fatalf("second exec_run PreCall = (%+v, %v), want budget deny", blocked, err)
+		}
+	})
+
+	t.Run("snapshot_restore_preserves_charged_and_upgraded_levels", func(t *testing.T) {
+		now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+		cfg := PolicyConfig{
+			RiskRules: []ToolRiskRule{{Tool: "exec_run", Level: RiskHigh}},
+			Budget:    &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 1, MaxMediumRisk: 5},
+			Clock:     func() time.Time { return now },
+		}
+		p1, err := NewPolicy(cfg)
+		if err != nil {
+			t.Fatalf("NewPolicy p1 = %v", err)
+		}
+		addr := event.Address{AgentID: "worker", SessionID: "sess-snap-upgrade"}
+
+		if err := p1.Consumer().Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-snap-1",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-snap-1","spec":{"CallID":"call-snap-1","InvocationID":"inv-1","Description":"delegate call-snap-1 to action"}}`),
+		}); err != nil {
+			t.Fatalf("p1 Apply TaskAdmitted = %v", err)
+		}
+		midSnap, err := p1.Consumer().Snapshot(ctx, addr)
+		if err != nil {
+			t.Fatalf("p1 Snapshot = %v", err)
+		}
+
+		p2, err := NewPolicy(cfg)
+		if err != nil {
+			t.Fatalf("NewPolicy p2 = %v", err)
+		}
+		if err := p2.Consumer().Restore(ctx, addr, midSnap); err != nil {
+			t.Fatalf("p2 Restore = %v", err)
+		}
+		if err := p2.Consumer().Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-snap-1",
+			Timestamp: now.Add(time.Second),
+			Type:      event.TypeActionCommand,
+			Meta: map[string]string{
+				"tool":             "exec_run",
+				"governance.level": string(RiskHigh),
+				"call_id":          "call-snap-1",
+				"decision_id":      "dec-1",
+			},
+		}); err != nil {
+			t.Fatalf("p2 Apply TypeActionCommand = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, p2.Consumer(), addr, RiskHigh); err != nil || hi != 1 {
+			t.Fatalf("p2 high usage after restore+upgrade = (%d, %v), want 1", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, p2.Consumer(), addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("p2 medium usage after restore+upgrade = (%d, %v), want 0", med, err)
+		}
+
+		upgradedSnap, err := p2.Consumer().Snapshot(ctx, addr)
+		if err != nil {
+			t.Fatalf("p2 Snapshot = %v", err)
+		}
+		p3, err := NewPolicy(cfg)
+		if err != nil {
+			t.Fatalf("NewPolicy p3 = %v", err)
+		}
+		if err := p3.Consumer().Restore(ctx, addr, upgradedSnap); err != nil {
+			t.Fatalf("p3 Restore = %v", err)
+		}
+		if err := p3.Consumer().Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-snap-1-replay-alt-id",
+			Timestamp: now.Add(2 * time.Second),
+			Type:      event.TypeActionCommand,
+			Meta: map[string]string{
+				"tool":             "exec_run",
+				"governance.level": string(RiskHigh),
+				"call_id":          "call-snap-1",
+				"decision_id":      "dec-1",
+			},
+		}); err != nil {
+			t.Fatalf("p3 Apply duplicate after restore = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, p3.Consumer(), addr, RiskHigh); err != nil || hi != 1 {
+			t.Fatalf("p3 high usage after restore+duplicate = (%d, %v), want 1", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, p3.Consumer(), addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("p3 medium usage after restore+duplicate = (%d, %v), want 0", med, err)
+		}
+		_, blocked, err := p3.PreCall(ctx, plugin.CallPayload{Address: addr, ToolName: "exec_run", CallID: "call-snap-2"})
+		if err != nil || blocked.Kind != plugin.VerdictDeny || blocked.Reason != budgetGateReason {
+			t.Fatalf("p3 PreCall after restore = (%+v, %v), want budget deny", blocked, err)
+		}
+
+		corruptPayloads := []string{
+			`{"version":1,"budget":{"epoch":1,"buckets":{"high":[0,0,0,0],"medium":[0,0,0,0]}},"audits":[],"charged_calls":[{"call_id":"","level":"high","at":1}]}`,
+			`{"version":1,"budget":{"epoch":1,"buckets":{"high":[0,0,0,0],"medium":[0,0,0,0]}},"audits":[],"charged_calls":[{"call_id":"c1","level":"low","at":1}]}`,
+			`{"version":1,"budget":{"epoch":1,"buckets":{"high":[0,0,0,0],"medium":[0,0,0,0]}},"audits":[],"charged_calls":[{"call_id":"c1","level":"high","at":-1}]}`,
+		}
+		for i, payload := range corruptPayloads {
+			if err := p3.Consumer().Restore(ctx, addr, []byte(payload)); !errors.Is(err, ErrCorruptState) {
+				t.Fatalf("corrupt charged_calls[%d] = %v, want ErrCorruptState", i, err)
+			}
+		}
+		if err := p3.Consumer().Restore(ctx, event.Address{}, upgradedSnap); !errors.Is(err, ErrCorruptState) {
+			t.Fatalf("zero scope Restore with charged_calls = %v, want ErrCorruptState", err)
+		}
+		noBudget := newConsumer(nil, cfg.Clock)
+		if err := noBudget.Restore(ctx, addr, []byte(`{"version":1,"budget":{"epoch":0,"buckets":{"high":[],"medium":[]}},"audits":[],"charged_calls":[{"call_id":"c1","level":"high","at":1}]}`)); !errors.Is(err, ErrCorruptState) {
+			t.Fatalf("no-budget Restore with charged_calls = %v, want ErrCorruptState", err)
+		}
+	})
+
+	t.Run("scoped_call_ids_separate_turns_while_deduping_paired_facts", func(t *testing.T) {
+		now := time.Date(2026, 7, 1, 13, 0, 0, 0, time.UTC)
+		policy, err := NewPolicy(PolicyConfig{
+			RiskRules: []ToolRiskRule{{Tool: "exec_run", Level: RiskHigh}},
+			Budget:    &BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 5, MaxMediumRisk: 10},
+			Clock:     func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPolicy = %v", err)
+		}
+		consumer := policy.Consumer()
+		addr := event.Address{AgentID: "worker", SessionID: "sess-scoped-calls"}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-turn-1",
+			Timestamp: now,
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-1","spec":{"CallID":"call_1","InvocationID":"inv-1","DedupKey":"inst\u0000inv-1\u0000dec-1\u0000call_1:delegate","Description":"delegate call_1 to worker"}}`),
+		}); err != nil {
+			t.Fatalf("Apply turn 1 task = %v", err)
+		}
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-turn-1",
+			Timestamp: now.Add(time.Second),
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "exec_run", "governance.level": string(RiskHigh)},
+			Body:      []byte(`{"call_id":"call_1","invocation_id":"inv-1","decision_id":"dec-1"}`),
+		}); err != nil {
+			t.Fatalf("Apply turn 1 cmd = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 1 {
+			t.Fatalf("high usage after turn 1 = (%d, %v), want 1", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("medium usage after turn 1 = (%d, %v), want 0", med, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "task-turn-2",
+			Timestamp: now.Add(2 * time.Second),
+			Type:      taskRecordFactType,
+			Body:      []byte(`{"transition":"admitted","task_id":"t-2","spec":{"CallID":"call_1","InvocationID":"inv-1","DedupKey":"inst\u0000inv-1\u0000dec-2\u0000call_1:delegate","Description":"delegate call_1 to worker"}}`),
+		}); err != nil {
+			t.Fatalf("Apply turn 2 task = %v", err)
+		}
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-turn-2",
+			Timestamp: now.Add(3 * time.Second),
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "exec_run", "governance.level": string(RiskHigh)},
+			Body:      []byte(`{"call_id":"call_1","invocation_id":"inv-1","decision_id":"dec-2"}`),
+		}); err != nil {
+			t.Fatalf("Apply turn 2 cmd = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 2 {
+			t.Fatalf("high usage after second decision reusing call_1 = (%d, %v), want 2", hi, err)
+		}
+		if med, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskMedium); err != nil || med != 0 {
+			t.Fatalf("medium usage after second decision reusing call_1 = (%d, %v), want 0", med, err)
+		}
+
+		if err := consumer.Apply(ctx, addr, plugin.CommittedFact{
+			ID:        "cmd-turn-3",
+			Timestamp: now.Add(4 * time.Second),
+			Type:      event.TypeActionCommand,
+			Meta:      map[string]string{"tool": "exec_run", "governance.level": string(RiskHigh), "call_id": "call_1", "invocation_id": "inv-2"},
+		}); err != nil {
+			t.Fatalf("Apply turn 3 cmd = %v", err)
+		}
+		if hi, err := testConsumerBudgetUsage(ctx, consumer, addr, RiskHigh); err != nil || hi != 3 {
+			t.Fatalf("high usage after second invocation reusing call_1 = (%d, %v), want 3", hi, err)
+		}
+	})
+
+	t.Run("budget_upgrade_across_bucket_roll_preserves_single_total", func(t *testing.T) {
+		base := time.Date(2026, 7, 1, 14, 0, 0, 0, time.UTC)
+		now := base
+		budget := NewBudgetManager(
+			BudgetConfig{Window: time.Hour, BucketCount: 4, MaxHighRisk: 2, MaxMediumRisk: 5},
+			WithBudgetClock(func() time.Time { return now }),
+		)
+
+		t1 := base.Add(14*time.Minute + 59*time.Second)
+		now = t1
+		if !budget.AdmitAt(RiskMedium, t1) {
+			t.Fatal("AdmitAt(RiskMedium) = false, want true")
+		}
+
+		now = base.Add(15*time.Minute + time.Second)
+		if !budget.UpgradeAt(RiskMedium, RiskHigh, t1) {
+			t.Fatal("UpgradeAt(RiskMedium, RiskHigh, t1) = false, want true")
+		}
+		if got := testBudgetUsage(budget, RiskHigh); got != 1 {
+			t.Fatalf("high usage after roll upgrade = %d, want 1", got)
+		}
+		if got := testBudgetUsage(budget, RiskMedium); got != 0 {
+			t.Fatalf("medium usage after roll upgrade = %d, want 0", got)
+		}
+		if budget.UpgradeAt(RiskHigh, RiskMedium, t1) {
+			t.Fatal("UpgradeAt downgrade returned true, want false")
+		}
+		if budget.UpgradeAt(RiskHigh, RiskHigh, t1) {
+			t.Fatal("UpgradeAt same level returned true, want false")
+		}
+	})
+}

@@ -43,6 +43,21 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 			},
 		}
 	}
+	allowMetaBundle := func(calls *int) plugin.Bundle {
+		return plugin.Bundle{
+			Name: "allow-meta",
+			CallHooks: []plugin.CallHook{
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					*calls++
+					if in.Meta == nil {
+						in.Meta = map[string]string{}
+					}
+					in.Meta["transformed"] = "yes"
+					return in, plugin.Allow(), nil
+				},
+			},
+		}
+	}
 	holdBundle := func(calls *int) plugin.Bundle {
 		return plugin.Bundle{
 			Name: "hold-rule",
@@ -73,28 +88,39 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 		t.Errorf("allow->hold call counts = (allow=%d, hold=%d), want (1, 1)", allowCallsA, holdCallsA)
 	}
 	if outA.Meta["transformed"] != "yes" || outA.Meta["held_by"] != "hold-rule" || outA.TriggerSource != "seed" ||
-		!strings.Contains(string(outA.Arguments), ":allow") || !strings.Contains(string(outA.Arguments), ":hold") {
+		string(outA.Arguments) != "seed:allow:hold" {
 		t.Errorf("allow->hold payload = (trigger=%q, args=%q, meta=%+v), want both hook transforms applied with frozen trigger", outA.TriggerSource, string(outA.Arguments), outA.Meta)
 	}
 
 	var allowCallsB, holdCallsB int
-	flowHoldFirst, err := plugin.NewFlow(holdBundle(&holdCallsB), allowBundle(&allowCallsB))
+	flowHoldFirst, err := plugin.NewFlow(holdBundle(&holdCallsB), allowMetaBundle(&allowCallsB))
 	if err != nil {
-		t.Fatalf("NewFlow(hold, allow): %v", err)
+		t.Fatalf("NewFlow(hold, allow-meta): %v", err)
 	}
 	outB, verdictB, err := flowHoldFirst.Call(ctx, plugin.CallPayload{ToolName: "deploy", Arguments: []byte("seed"), TriggerSource: "seed"})
 	if err != nil || !reflect.DeepEqual(verdictB, wantHold) {
-		t.Errorf("hold->allow verdict = (%+v, %v), want %+v", verdictB, err, wantHold)
+		t.Errorf("hold->allow-meta verdict = (%+v, %v), want %+v", verdictB, err, wantHold)
 	}
 	if allowCallsB != 1 || holdCallsB != 1 {
-		t.Errorf("hold->allow call counts = (allow=%d, hold=%d), want (1, 1)", allowCallsB, holdCallsB)
+		t.Errorf("hold->allow-meta call counts = (allow=%d, hold=%d), want (1, 1)", allowCallsB, holdCallsB)
 	}
 	if outB.Meta["transformed"] != "yes" || outB.Meta["held_by"] != "hold-rule" || outB.TriggerSource != "seed" ||
-		!strings.Contains(string(outB.Arguments), ":allow") || !strings.Contains(string(outB.Arguments), ":hold") {
-		t.Errorf("hold->allow payload = (trigger=%q, args=%q, meta=%+v), want both hook transforms applied with frozen trigger", outB.TriggerSource, string(outB.Arguments), outB.Meta)
+		string(outB.Arguments) != "seed:hold" {
+		t.Errorf("hold->allow-meta payload = (trigger=%q, args=%q, meta=%+v), want frozen hold args with non-mutating meta transform", outB.TriggerSource, string(outB.Arguments), outB.Meta)
 	}
 	if !reflect.DeepEqual(verdictA, verdictB) {
 		t.Errorf("verdict order mismatch: allow->hold=%+v hold->allow=%+v", verdictA, verdictB)
+	}
+
+	var allowCallsMut, holdCallsMut int
+	flowHoldThenRewrite, err := plugin.NewFlow(holdBundle(&holdCallsMut), allowBundle(&allowCallsMut))
+	if err != nil {
+		t.Fatalf("NewFlow(hold, allow-rewrite): %v", err)
+	}
+	outMut, verdictMut, errMut := flowHoldThenRewrite.Call(ctx, plugin.CallPayload{ToolName: "deploy", Arguments: []byte("seed"), TriggerSource: "seed"})
+	if !errors.Is(errMut, plugin.ErrIdentityMutated) || verdictMut.Kind != plugin.VerdictDeny || verdictMut.Rule != "identity-mutated" ||
+		allowCallsMut != 1 || holdCallsMut != 1 || string(outMut.Arguments) != "seed:hold" {
+		t.Errorf("hold->allow-rewrite = (args=%q, verdict=%+v, err=%v, calls=%d/%d), want ErrIdentityMutated preserving held args", string(outMut.Arguments), verdictMut, errMut, holdCallsMut, allowCallsMut)
 	}
 
 	firstHold := plugin.Hold("first hold", "rule.hold.1", "ref-1")
@@ -165,11 +191,16 @@ func TestVerdictLatticeOrderIndependenceAndModelObserverFlow(t *testing.T) {
 		t.Fatalf("reqFlow.Request = (%+v, %v), want allow", reqVerdict, err)
 	}
 	if gotReq.DecisionID != "dec-101" || gotReq.Model != "model-alpha" ||
-		len(gotReq.ToolDeclarations) != 1 || gotReq.ToolDeclarations[0] != decl ||
-		gotReq.Sampling.Temperature == nil || *gotReq.Sampling.Temperature != temp ||
-		gotReq.Sampling.MaxTokens == nil || *gotReq.Sampling.MaxTokens != maxTokens ||
-		gotReq.Sampling.ReasoningEffort == nil || *gotReq.Sampling.ReasoningEffort != effort {
-		t.Errorf("request snapshot mutated or dropped: %+v", gotReq)
+		len(gotReq.ToolDeclarations) != 1 || !reflect.DeepEqual(gotReq.ToolDeclarations[0], decl) ||
+		gotReq.ToolDeclarations[0] == decl ||
+		gotReq.Sampling.Temperature == nil || *gotReq.Sampling.Temperature != temp || gotReq.Sampling.Temperature == snapshotReq.Sampling.Temperature ||
+		gotReq.Sampling.MaxTokens == nil || *gotReq.Sampling.MaxTokens != maxTokens || gotReq.Sampling.MaxTokens == snapshotReq.Sampling.MaxTokens ||
+		gotReq.Sampling.ReasoningEffort == nil || *gotReq.Sampling.ReasoningEffort != effort || gotReq.Sampling.ReasoningEffort == snapshotReq.Sampling.ReasoningEffort {
+		t.Errorf("request snapshot mutated, dropped, or aliased: %+v", gotReq)
+	}
+	gotReq.ToolDeclarations[0].Description = "mutated"
+	if decl.Description != "read file contents" {
+		t.Errorf("mutating returned ToolDeclaration leaked into caller declaration: got %q", decl.Description)
 	}
 
 	obsErrA := errors.New("observer alpha failed")

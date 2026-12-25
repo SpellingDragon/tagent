@@ -1,17 +1,13 @@
 // Package telemetry supplies the parameterized observation module over the
-// post-commit fact stream: sink observers, framework log lines and layered OTel
-// trace and metric records.
+// post-commit fact stream: framework log lines and OTel trace and metric records.
 package telemetry
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 
-	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/trace"
 	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
 
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -26,7 +22,6 @@ var ErrInvalidParams = errors.New("telemetry: invalid module parameters")
 // DiagnosticsSnapshot is the read-only diagnostics reading reported by the telemetry module.
 type DiagnosticsSnapshot struct {
 	Observer      bool
-	SinkWired     bool
 	OTELEnabled   bool
 	Observed      int64
 	ModelObserved int64
@@ -34,13 +29,7 @@ type DiagnosticsSnapshot struct {
 }
 
 // Module is the standard parameterized telemetry module.
-type Module struct {
-	sink    FactSink
-	logger  trpclog.Logger
-	tracer  trace.Tracer
-	meter   metric.Meter
-	closers []func(context.Context) error
-}
+type Module struct{}
 
 // NewModule answers one telemetry module.
 func NewModule() *Module {
@@ -87,11 +76,7 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 	var observed atomic.Int64
 	var modelObserved atomic.Int64
 	var errCount atomic.Int64
-	logger := trpclog.Default
-	if m != nil && m.logger != nil {
-		logger = m.logger
-	}
-	logObserver := NewLogObserver(logger)
+	logObserver := NewLogObserver(trpclog.Default)
 	logFact := logObserver.FactObserver()
 	observers := []plugin.FactObserver{
 		func(obsCtx context.Context, fact plugin.FactObservation) error {
@@ -115,26 +100,8 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 		},
 	}
 
-	sinkWired := m != nil && m.sink != nil
-	if sinkWired {
-		commitFact := NewCommitObserver(m.sink).FactObserver()
-		observers = append(observers, func(obsCtx context.Context, fact plugin.FactObservation) error {
-			if err := commitFact(obsCtx, fact); err != nil {
-				errCount.Add(1)
-				return err
-			}
-			return nil
-		})
-	}
 	if cfg.otelEnabled {
-		opts := make([]SDKOption, 0, 2)
-		if m != nil && m.tracer != nil {
-			opts = append(opts, WithSDKTracer(m.tracer))
-		}
-		if m != nil && m.meter != nil {
-			opts = append(opts, WithSDKMeter(m.meter))
-		}
-		sdk, err := NewSDKObserver(opts...)
+		sdk, err := NewSDKObserver()
 		if err != nil {
 			return plugin.Bundle{}, err
 		}
@@ -156,25 +123,6 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 		})
 	}
 
-	var closeOnce sync.Once
-	var closeErr error
-	closers := []func(context.Context) error(nil)
-	if m != nil {
-		closers = append(closers, m.closers...)
-	}
-	closeFn := func(closeCtx context.Context) error {
-		closeOnce.Do(func() {
-			var errs []error
-			for i := len(closers) - 1; i >= 0; i-- {
-				if err := closers[i](closeCtx); err != nil {
-					errs = append(errs, err)
-				}
-			}
-			closeErr = errors.Join(errs...)
-		})
-		return closeErr
-	}
-
 	return plugin.Bundle{
 		Name:           ModuleName,
 		FactObservers:  observers,
@@ -185,14 +133,13 @@ func (m *Module) Build(ctx context.Context, _ plugin.ModuleEnv, params map[strin
 			}
 			return DiagnosticsSnapshot{
 				Observer:      len(observers) > 0,
-				SinkWired:     sinkWired,
 				OTELEnabled:   cfg.otelEnabled,
 				Observed:      observed.Load(),
 				ModelObserved: modelObserved.Load(),
 				Errors:        errCount.Load(),
 			}, nil
 		},
-		Close: closeFn,
+		Close: func(context.Context) error { return nil },
 	}, nil
 }
 

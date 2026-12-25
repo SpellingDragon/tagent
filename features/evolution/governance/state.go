@@ -66,12 +66,27 @@ type pendingAdmit struct {
 	at     time.Time
 }
 
+type chargedCall struct {
+	CallID       string    `json:"call_id"`
+	InvocationID string    `json:"invocation_id,omitempty"`
+	DecisionID   string    `json:"decision_id,omitempty"`
+	Level        RiskLevel `json:"level"`
+	At           int64     `json:"at"`
+}
+
+type callRef struct {
+	callID       string
+	invocationID string
+	decisionID   string
+}
+
 type scopeState struct {
 	budget    *BudgetManager
 	audits    []DenialRecord
 	seen      map[string]bool
 	seenOrder []string
 	seenHead  int
+	charged   []chargedCall
 	pending   []pendingAdmit
 }
 
@@ -105,6 +120,9 @@ func (s *scopeState) consumePending(callID string, level RiskLevel) bool {
 	if callID != "" {
 		for i, entry := range s.pending {
 			if entry.callID == callID {
+				if entry.level.Rank() > level.Rank() {
+					return true
+				}
 				s.pending = append(s.pending[:i], s.pending[i+1:]...)
 				return true
 			}
@@ -138,6 +156,62 @@ func (s *scopeState) releasePendingByCallID(callID string) {
 		kept = append(kept, entry)
 	}
 	s.pending = kept
+}
+
+func (s *scopeState) releasePendingUpTo(callID string, maxLevel RiskLevel) {
+	if callID == "" || len(s.pending) == 0 {
+		return
+	}
+	kept := s.pending[:0]
+	for _, entry := range s.pending {
+		if entry.callID == callID && entry.level.Rank() <= maxLevel.Rank() {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	s.pending = kept
+}
+
+func (s *scopeState) pruneCharged(now time.Time, window time.Duration) {
+	if len(s.charged) == 0 || now.IsZero() || window <= 0 {
+		return
+	}
+	cutoff := now.Add(-window)
+	kept := s.charged[:0]
+	for _, entry := range s.charged {
+		if entry.At > 0 && time.Unix(0, entry.At).UTC().Before(cutoff) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	s.charged = kept
+}
+
+func (s *scopeState) findChargedCall(ref callRef) int {
+	if ref.callID == "" {
+		return -1
+	}
+	for i := len(s.charged) - 1; i >= 0; i-- {
+		entry := s.charged[i]
+		if entry.CallID != ref.callID {
+			continue
+		}
+		if entry.InvocationID != "" && ref.invocationID != "" && entry.InvocationID != ref.invocationID {
+			continue
+		}
+		if entry.DecisionID != "" && ref.decisionID != "" && entry.DecisionID != ref.decisionID {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+func (s *scopeState) recordChargedCall(entry chargedCall) {
+	s.charged = append(s.charged, entry)
+	if len(s.charged) > maxSeenRecords {
+		s.charged = s.charged[len(s.charged)-maxSeenRecords:]
+	}
 }
 
 func (s *scopeState) hasSeen(id string) bool {
@@ -183,11 +257,21 @@ type taskFactWire struct {
 }
 
 type callIDBodyWire struct {
-	CallID      string `json:"call_id"`
-	CallIDCamel string `json:"CallID"`
-	Spec        struct {
-		CallID      string `json:"CallID"`
-		CallIDSnake string `json:"call_id"`
+	CallID            string `json:"call_id"`
+	CallIDCamel       string `json:"CallID"`
+	InvocationID      string `json:"invocation_id"`
+	InvocationIDCamel string `json:"InvocationID"`
+	DecisionID        string `json:"decision_id"`
+	DecisionIDCamel   string `json:"DecisionID"`
+	Spec              struct {
+		CallID       string `json:"CallID"`
+		CallIDSnake  string `json:"call_id"`
+		InvocationID string `json:"InvocationID"`
+		InvIDSnake   string `json:"invocation_id"`
+		DecisionID   string `json:"DecisionID"`
+		DecIDSnake   string `json:"decision_id"`
+		DedupKey     string `json:"DedupKey"`
+		DedupSnake   string `json:"dedup_key"`
 	} `json:"spec"`
 	Message struct {
 		ToolID     string `json:"tool_id"`
@@ -195,39 +279,84 @@ type callIDBodyWire struct {
 	} `json:"message"`
 }
 
-func extractCallID(record plugin.CommittedFact) string {
-	for _, key := range []string{"governance.call_id", "call_id"} {
-		if v := strings.TrimSpace(record.Meta[key]); v != "" {
-			return v
-		}
-	}
-	trimmed := bytes.TrimSpace(record.Body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return ""
-	}
-	var wire callIDBodyWire
-	if err := json.Unmarshal(trimmed, &wire); err != nil {
-		return ""
-	}
-	for _, candidate := range []string{
-		wire.CallID,
-		wire.CallIDCamel,
-		wire.Spec.CallID,
-		wire.Spec.CallIDSnake,
-		wire.Message.ToolID,
-		wire.Message.ToolCallID,
-	} {
-		if v := strings.TrimSpace(candidate); v != "" {
-			return v
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""
 }
 
+func extractCallRef(record plugin.CommittedFact) callRef {
+	ref := callRef{
+		callID:       firstNonEmpty(record.Meta["governance.call_id"], record.Meta["call_id"]),
+		invocationID: firstNonEmpty(record.Meta["governance.invocation_id"], record.Meta["invocation_id"]),
+		decisionID:   firstNonEmpty(record.Meta["governance.decision_id"], record.Meta["decision_id"]),
+	}
+	if ref.callID != "" && ref.invocationID != "" && ref.decisionID != "" {
+		return ref
+	}
+	trimmed := bytes.TrimSpace(record.Body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ref
+	}
+	var wire callIDBodyWire
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return ref
+	}
+	if ref.callID == "" {
+		ref.callID = firstNonEmpty(
+			wire.CallID,
+			wire.CallIDCamel,
+			wire.Spec.CallID,
+			wire.Spec.CallIDSnake,
+			wire.Message.ToolID,
+			wire.Message.ToolCallID,
+		)
+	}
+	if ref.invocationID == "" {
+		ref.invocationID = firstNonEmpty(
+			wire.InvocationID,
+			wire.InvocationIDCamel,
+			wire.Spec.InvocationID,
+			wire.Spec.InvIDSnake,
+		)
+	}
+	if ref.decisionID == "" {
+		ref.decisionID = firstNonEmpty(
+			wire.DecisionID,
+			wire.DecisionIDCamel,
+			wire.Spec.DecisionID,
+			wire.Spec.DecIDSnake,
+		)
+	}
+	if ref.callID != "" && (ref.invocationID == "" || ref.decisionID == "") {
+		if dedup := firstNonEmpty(wire.Spec.DedupKey, wire.Spec.DedupSnake); dedup != "" {
+			if parts := strings.Split(dedup, "\x00"); len(parts) == 4 {
+				if parts[3] == ref.callID || strings.HasPrefix(parts[3], ref.callID+":") {
+					if ref.invocationID == "" {
+						ref.invocationID = strings.TrimSpace(parts[1])
+					}
+					if ref.decisionID == "" {
+						ref.decisionID = strings.TrimSpace(parts[2])
+					}
+				}
+			}
+		}
+	}
+	return ref
+}
+
+func extractCallID(record plugin.CommittedFact) string {
+	return extractCallRef(record).callID
+}
+
 type stateWire struct {
-	Version int            `json:"version"`
-	Budget  budgetSnapshot `json:"budget"`
-	Audits  []DenialRecord `json:"audits"`
+	Version      int            `json:"version"`
+	Budget       budgetSnapshot `json:"budget"`
+	Audits       []DenialRecord `json:"audits"`
+	ChargedCalls []chargedCall  `json:"charged_calls,omitempty"`
 }
 
 // Consumer is the standard stateful consumer of the governance module: per-scope
@@ -357,43 +486,89 @@ func (c *Consumer) releasePending(scope event.Address, callID string) {
 	state.releasePendingByCallID(callID)
 }
 
-func (c *Consumer) chargeBudgetAt(scope event.Address, factID, callID string, level RiskLevel, at time.Time) {
+func effectiveChargeTime(at, now time.Time, window time.Duration, hadPending bool) time.Time {
+	switch {
+	case at.IsZero():
+		return now
+	case at.Before(now.Add(-window)) && hadPending:
+		return now
+	default:
+		return at
+	}
+}
+
+func (c *Consumer) chargeBudgetAt(scope event.Address, factID string, ref callRef, level RiskLevel, at time.Time) {
 	if c == nil || c.budgetCfg == nil || (level != RiskHigh && level != RiskMedium) {
 		return
 	}
-	callID = strings.TrimSpace(callID)
-	callKey := ""
-	if callID != "" {
-		callKey = "call:" + callID
-	}
+	ref.callID = strings.TrimSpace(ref.callID)
+	ref.invocationID = strings.TrimSpace(ref.invocationID)
+	ref.decisionID = strings.TrimSpace(ref.decisionID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state := c.stateForLocked(scope)
-	if state.hasSeen(factID) || state.hasSeen(callKey) {
-		if callID != "" {
-			state.releasePendingByCallID(callID)
-		}
-		return
-	}
-	state.markSeen(factID)
-	if callKey != "" {
-		state.markSeen(callKey)
-	}
 	budget := state.budget
 	if budget == nil {
 		return
 	}
 	now := budget.Now()
 	state.prunePending(now, c.pendingTTL())
-	hadPending := state.consumePending(callID, level)
-	effectiveAt := at
-	switch {
-	case effectiveAt.IsZero():
-		effectiveAt = now
-	case effectiveAt.Before(now.Add(-budget.cfg.Window)) && hadPending:
-		effectiveAt = now
+	state.pruneCharged(now, budget.cfg.Window)
+	if factID != "" && state.hasSeen(factID) {
+		releaseLevel := level
+		if idx := state.findChargedCall(ref); idx >= 0 && state.charged[idx].Level.Rank() > releaseLevel.Rank() {
+			releaseLevel = state.charged[idx].Level
+		}
+		if ref.callID != "" {
+			state.releasePendingUpTo(ref.callID, releaseLevel)
+		}
+		return
 	}
-	_ = budget.AdmitAt(level, effectiveAt)
+	if idx := state.findChargedCall(ref); idx >= 0 {
+		state.markSeen(factID)
+		prev := &state.charged[idx]
+		if prev.InvocationID == "" && ref.invocationID != "" {
+			prev.InvocationID = ref.invocationID
+		}
+		if prev.DecisionID == "" && ref.decisionID != "" {
+			prev.DecisionID = ref.decisionID
+		}
+		if level.Rank() <= prev.Level.Rank() {
+			if ref.callID != "" {
+				state.releasePendingUpTo(ref.callID, prev.Level)
+			}
+			return
+		}
+		hadPending := state.consumePending(ref.callID, level)
+		effectiveAt := effectiveChargeTime(at, now, budget.cfg.Window, hadPending)
+		var prevAt time.Time
+		if prev.At > 0 {
+			prevAt = time.Unix(0, prev.At).UTC()
+		}
+		upgraded := budget.UpgradeAt(prev.Level, level, prevAt)
+		if !upgraded {
+			if budget.AdmitAt(level, effectiveAt) {
+				prev.At = effectiveAt.UnixNano()
+				upgraded = true
+			}
+		}
+		if upgraded {
+			prev.Level = level
+		}
+		return
+	}
+	state.markSeen(factID)
+	hadPending := state.consumePending(ref.callID, level)
+	effectiveAt := effectiveChargeTime(at, now, budget.cfg.Window, hadPending)
+	if budget.AdmitAt(level, effectiveAt) && ref.callID != "" {
+		state.recordChargedCall(chargedCall{
+			CallID:       ref.callID,
+			InvocationID: ref.invocationID,
+			DecisionID:   ref.decisionID,
+			Level:        level,
+			At:           effectiveAt.UnixNano(),
+		})
+	}
 }
 
 func (c *Consumer) appendAudit(scope event.Address, record DenialRecord) {
@@ -440,11 +615,11 @@ func (c *Consumer) Apply(ctx context.Context, scope event.Address, record plugin
 		c.observe(scope, record)
 	case event.TypeActionCommand:
 		if level, ok := c.levelForCommand(record); ok {
-			c.chargeBudgetAt(scope, string(record.ID), extractCallID(record), level, record.Timestamp)
+			c.chargeBudgetAt(scope, string(record.ID), extractCallRef(record), level, record.Timestamp)
 		}
 	case taskRecordFactType:
 		if level, ok := c.levelForTaskFact(record); ok {
-			c.chargeBudgetAt(scope, string(record.ID), extractCallID(record), level, record.Timestamp)
+			c.chargeBudgetAt(scope, string(record.ID), extractCallRef(record), level, record.Timestamp)
 		}
 	}
 	return nil
@@ -598,9 +773,15 @@ func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, e
 	state := c.scopes[scope]
 	var snap budgetSnapshot
 	var audits []DenialRecord
+	var charged []chargedCall
 	if state != nil {
 		if state.budget != nil {
+			now := state.budget.Now()
 			snap = state.budget.snapshot()
+			state.pruneCharged(now, state.budget.cfg.Window)
+			if len(state.charged) > 0 {
+				charged = append([]chargedCall(nil), state.charged...)
+			}
 		} else {
 			snap = emptyBudgetSnapshot()
 		}
@@ -612,7 +793,7 @@ func (c *Consumer) Snapshot(ctx context.Context, scope event.Address) ([]byte, e
 	if audits == nil {
 		audits = []DenialRecord{}
 	}
-	return json.Marshal(stateWire{Version: stateVersion, Budget: snap, Audits: audits})
+	return json.Marshal(stateWire{Version: stateVersion, Budget: snap, Audits: audits, ChargedCalls: charged})
 }
 
 func decodeStateWire(data []byte) (stateWire, error) {
@@ -638,6 +819,18 @@ func decodeStateWire(data []byte) (stateWire, error) {
 		}
 		if record.Timestamp < 0 {
 			return stateWire{}, fmt.Errorf("%w: audit %d carries negative timestamp", ErrCorruptState, i)
+		}
+	}
+	for i := range wire.ChargedCalls {
+		entry := &wire.ChargedCalls[i]
+		if strings.TrimSpace(entry.CallID) == "" {
+			return stateWire{}, fmt.Errorf("%w: charged call %d carries empty call_id", ErrCorruptState, i)
+		}
+		if entry.Level != RiskHigh && entry.Level != RiskMedium {
+			return stateWire{}, fmt.Errorf("%w: charged call %d carries unsupported level %q", ErrCorruptState, i, entry.Level)
+		}
+		if entry.At < 0 {
+			return stateWire{}, fmt.Errorf("%w: charged call %d carries negative timestamp", ErrCorruptState, i)
 		}
 	}
 	return wire, nil
@@ -681,6 +874,9 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 		if len(wire.Audits) > 0 {
 			return fmt.Errorf("%w: zero scope carries audit records", ErrCorruptState)
 		}
+		if len(wire.ChargedCalls) > 0 {
+			return fmt.Errorf("%w: zero scope carries charged calls", ErrCorruptState)
+		}
 		for _, counts := range wire.Budget.Buckets {
 			for _, count := range counts {
 				if count != 0 {
@@ -697,13 +893,32 @@ func (c *Consumer) Restore(ctx context.Context, scope event.Address, data []byte
 			return fmt.Errorf("%w: %v", ErrCorruptState, err)
 		}
 		audits := append([]DenialRecord(nil), wire.Audits...)
-		restored = &scopeState{budget: budget, audits: audits, seen: map[string]bool{}}
+		var charged []chargedCall
+		if len(wire.ChargedCalls) > 0 {
+			charged = make([]chargedCall, 0, len(wire.ChargedCalls))
+			for _, entry := range wire.ChargedCalls {
+				charged = append(charged, chargedCall{
+					CallID:       strings.TrimSpace(entry.CallID),
+					InvocationID: strings.TrimSpace(entry.InvocationID),
+					DecisionID:   strings.TrimSpace(entry.DecisionID),
+					Level:        entry.Level,
+					At:           entry.At,
+				})
+			}
+			if len(charged) > maxSeenRecords {
+				charged = charged[len(charged)-maxSeenRecords:]
+			}
+		}
+		restored = &scopeState{budget: budget, audits: audits, seen: map[string]bool{}, charged: charged}
 		for _, audit := range audits {
 			restored.markSeen(audit.FactID)
 		}
 	} else {
 		if err := validateBudgetSnapshot(wire.Budget, 0); err != nil {
 			return fmt.Errorf("%w: %v", ErrCorruptState, err)
+		}
+		if len(wire.ChargedCalls) > 0 {
+			return fmt.Errorf("%w: charged calls present beside no budget configuration", ErrCorruptState)
 		}
 		for _, counts := range wire.Budget.Buckets {
 			for _, count := range counts {

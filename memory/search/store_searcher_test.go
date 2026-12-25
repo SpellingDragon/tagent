@@ -792,46 +792,63 @@ func TestStoreIndexCapacityConfigAndFailureIsolation(t *testing.T) {
 }
 
 type slowCancelEmbedder struct {
-	delay    time.Duration
-	mu       sync.Mutex
-	calls    map[string]int
-	canceled int
-	started  chan string
+	mu        sync.Mutex
+	gate      <-chan struct{}
+	calls     map[string]int
+	completed int
+	canceled  int
+	started   chan string
 }
 
-func newSlowCancelEmbedder(delay time.Duration) *slowCancelEmbedder {
+func newSlowCancelEmbedder(gate <-chan struct{}) *slowCancelEmbedder {
 	return &slowCancelEmbedder{
-		delay:   delay,
+		gate:    gate,
 		calls:   map[string]int{},
 		started: make(chan string, 16),
 	}
 }
 
+func (e *slowCancelEmbedder) setGate(gate <-chan struct{}) {
+	e.mu.Lock()
+	e.gate = gate
+	e.mu.Unlock()
+}
+
 func (e *slowCancelEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
 	e.mu.Lock()
 	e.calls[text]++
+	gate := e.gate
 	e.mu.Unlock()
 	select {
 	case e.started <- text:
 	default:
 	}
-	timer := time.NewTimer(e.delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		e.mu.Lock()
-		e.canceled++
-		e.mu.Unlock()
-		return nil, ctx.Err()
-	case <-timer.C:
-		return []float32{1, float32(len([]rune(text))%11) * 0.05}, nil
+	if gate != nil {
+		select {
+		case <-ctx.Done():
+			e.mu.Lock()
+			e.canceled++
+			e.mu.Unlock()
+			return nil, ctx.Err()
+		case <-gate:
+		}
 	}
+	e.mu.Lock()
+	e.completed++
+	e.mu.Unlock()
+	return []float32{1, float32(len([]rune(text))%11) * 0.05}, nil
 }
 
 func (e *slowCancelEmbedder) count(text string) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.calls[text]
+}
+
+func (e *slowCancelEmbedder) completedCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.completed
 }
 
 func (e *slowCancelEmbedder) canceledCount() int {
@@ -850,21 +867,27 @@ func TestStoreIndexAsyncIndexNonBlockingQueueBoundAndClose(t *testing.T) {
 	warmRec := anchorEventRecord(t, scope, "async-1", event.TypeAgentOutput, base, "async warm", "async warm body")
 	mustAppend(t, store, scope, warmRec)
 
-	emb := newSlowCancelEmbedder(300 * time.Millisecond)
+	warmGate := make(chan struct{})
+	emb := newSlowCancelEmbedder(warmGate)
 	idx := newConfiguredStoreIndex(store, emb, nil, 0, 8)
 
-	start := time.Now()
 	if err := idx.Index(ctx, scope, warmRec); err != nil {
 		t.Fatalf("Index slow embedder: %v", err)
 	}
 	if err := idx.Index(ctx, scope, warmRec); err != nil {
 		t.Fatalf("duplicate Index slow embedder: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed >= 20*time.Millisecond {
-		t.Fatalf("Index blocked for %v, want < 20ms", elapsed)
+	if got := emb.completedCount(); got != 0 {
+		t.Fatalf("Index waited for embedder completion: completed = %d, want 0", got)
 	}
+	select {
+	case <-emb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("async warmup worker did not start embedding")
+	}
+	close(warmGate)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for cachedVectorCount(idx) < 1 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -890,20 +913,23 @@ drainStarted:
 		}
 	}
 
+	floodGate := make(chan struct{})
+	emb.setGate(floodGate)
+	beforeFloodCompleted := emb.completedCount()
+
 	floodRecs := make([]durable.FactRecord, 0, defaultIndexQueueCap*2)
 	for i := 0; i < defaultIndexQueueCap*2; i++ {
 		key := event.EventID(fmt.Sprintf("flood-%04d", i))
 		text := fmt.Sprintf("flood payload %04d", i)
 		floodRecs = append(floodRecs, anchorEventRecord(t, scope, key, event.TypeAgentOutput, base.Add(time.Duration(i+1)*time.Millisecond), text, text))
 	}
-	floodStart := time.Now()
 	for i, rec := range floodRecs {
 		if err := idx.Index(ctx, scope, rec); err != nil {
 			t.Fatalf("Index flood %d: %v", i, err)
 		}
 	}
-	if elapsed := time.Since(floodStart); elapsed >= 100*time.Millisecond {
-		t.Fatalf("flood enqueue blocked for %v, want non-blocking enqueue", elapsed)
+	if got := emb.completedCount(); got != beforeFloodCompleted {
+		t.Fatalf("flood enqueue waited for embedder completion: completed %d -> %d", beforeFloodCompleted, got)
 	}
 	idx.mu.Lock()
 	qLen := idx.queueLen
@@ -914,7 +940,8 @@ drainStarted:
 
 	select {
 	case <-emb.started:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
+		t.Fatal("flood warmup worker did not start embedding")
 	}
 	if err := idx.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
@@ -1019,5 +1046,208 @@ func TestStoreIndexMultiSessionAntiThrashVectorCache(t *testing.T) {
 	cache.remove(k3)
 	if _, exists := cache.buckets[scopeC]; exists {
 		t.Fatal("expected empty scope bucket removed")
+	}
+}
+
+type faultInjectingScanReader struct {
+	inner   FactScanReader
+	mu      sync.Mutex
+	scanErr error
+	getErrs map[event.EventID]error
+}
+
+func (f *faultInjectingScanReader) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	f.mu.Lock()
+	err := f.getErrs[id]
+	f.mu.Unlock()
+	if err != nil {
+		return durable.FactRecord{}, false, err
+	}
+	return f.inner.Get(ctx, scope, id)
+}
+
+func (f *faultInjectingScanReader) Scan(ctx context.Context, query durable.ScanQuery) ([]durable.FactRecord, error) {
+	f.mu.Lock()
+	err := f.scanErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return f.inner.Scan(ctx, query)
+}
+
+func (f *faultInjectingScanReader) ListScopes(ctx context.Context) ([]durable.Scope, error) {
+	return f.inner.ListScopes(ctx)
+}
+
+func TestStoreIndexSearchFailClosedOnArchiveCorrupt(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	scope := durable.Session(event.Address{AgentID: "agent-corrupt", SessionID: "s1"})
+	base := time.UnixMilli(4000)
+
+	mustAppend(t, store, scope,
+		anchorEventRecord(t, scope, "evt-ok", event.TypeAgentOutput, base, "ok", "topic alpha"),
+		anchorEventRecord(t, scope, "evt-corrupt", event.TypeAgentOutput, base.Add(time.Millisecond), "bad", "topic beta"),
+	)
+
+	reader := &faultInjectingScanReader{
+		inner:   store,
+		getErrs: map[event.EventID]error{},
+	}
+	emb := newTestEmbedder()
+	idx := NewStoreIndex(reader, emb, nil)
+	defer func() { _ = idx.Close() }()
+
+	query := Query{Text: "topic", Strategy: StrategyHybrid, Limit: 10}
+	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, query); err != nil {
+		t.Fatalf("warmup Search: %v", err)
+	}
+	if got := cachedVectorCount(idx); got != 2 {
+		t.Fatalf("warmup cache size = %d, want 2", got)
+	}
+
+	reader.mu.Lock()
+	reader.getErrs["evt-corrupt"] = durable.ErrArchiveCorrupt
+	reader.mu.Unlock()
+
+	if hits, _, err := idx.Search(ctx, []durable.Scope{scope}, query); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("Search on Get ErrArchiveCorrupt = (%v, %v), want durable.ErrArchiveCorrupt", hitKeysOf(hits), err)
+	}
+	for _, key := range cachedKeysOf(idx) {
+		if key == "evt-corrupt" {
+			t.Fatal("corrupt record vector remained cached after fail-closed Get error")
+		}
+	}
+
+	reader.mu.Lock()
+	reader.getErrs["evt-corrupt"] = fmt.Errorf("frame crc mismatch: %w", durable.ErrArchiveCorrupt)
+	reader.mu.Unlock()
+	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, query); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("Search on wrapped Get ErrArchiveCorrupt = %v, want durable.ErrArchiveCorrupt", err)
+	}
+
+	reader.mu.Lock()
+	delete(reader.getErrs, "evt-corrupt")
+	reader.scanErr = durable.ErrArchiveCorrupt
+	reader.mu.Unlock()
+	if _, _, err := idx.Search(ctx, []durable.Scope{scope}, query); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("Search on Scan ErrArchiveCorrupt = %v, want durable.ErrArchiveCorrupt", err)
+	}
+}
+
+func TestStoreIndexDefaultCacheNoThrashAcrossTwoFullSessions(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	scopeA := durable.Session(event.Address{AgentID: "agent-s1", SessionID: "full-a"})
+	scopeB := durable.Session(event.Address{AgentID: "agent-s2", SessionID: "full-b"})
+	base := time.UnixMilli(5000)
+
+	textsA := make([]string, 0, DefaultCandidateWindow)
+	textsB := make([]string, 0, DefaultCandidateWindow)
+	recsA := make([]durable.FactRecord, 0, DefaultCandidateWindow)
+	recsB := make([]durable.FactRecord, 0, DefaultCandidateWindow)
+	for i := 0; i < DefaultCandidateWindow; i++ {
+		textA := fmt.Sprintf("session-a candidate %03d", i)
+		textB := fmt.Sprintf("session-b candidate %03d", i)
+		textsA = append(textsA, textA)
+		textsB = append(textsB, textB)
+		recsA = append(recsA, anchorEventRecord(t, scopeA, event.EventID(fmt.Sprintf("a-%03d", i)), event.TypeAgentOutput, base.Add(time.Duration(i)*time.Millisecond), "session-a", textA))
+		recsB = append(recsB, anchorEventRecord(t, scopeB, event.EventID(fmt.Sprintf("b-%03d", i)), event.TypeAgentOutput, base.Add(time.Duration(i)*time.Millisecond), "session-b", textB))
+	}
+	mustAppend(t, store, scopeA, recsA...)
+	mustAppend(t, store, scopeB, recsB...)
+
+	emb := newTestEmbedder()
+	idx := NewStoreIndex(store, emb, nil)
+	defer func() { _ = idx.Close() }()
+
+	queryA := Query{Text: "session-a", Strategy: StrategyHybrid, Limit: 10}
+	queryB := Query{Text: "session-b", Strategy: StrategyHybrid, Limit: 10}
+
+	if hits, _, err := idx.Search(ctx, []durable.Scope{scopeA}, queryA); err != nil || len(hits) == 0 {
+		t.Fatalf("first Search scopeA = (%d hits, %v), want non-empty", len(hits), err)
+	}
+	if hits, _, err := idx.Search(ctx, []durable.Scope{scopeB}, queryB); err != nil || len(hits) == 0 {
+		t.Fatalf("first Search scopeB = (%d hits, %v), want non-empty", len(hits), err)
+	}
+	if got := cachedVectorCount(idx); got != 2*DefaultCandidateWindow {
+		t.Fatalf("cached vector count after warming two full sessions = %d, want %d", got, 2*DefaultCandidateWindow)
+	}
+
+	for pass := 0; pass < 2; pass++ {
+		if _, _, err := idx.Search(ctx, []durable.Scope{scopeA}, queryA); err != nil {
+			t.Fatalf("pass %d Search scopeA: %v", pass, err)
+		}
+		if _, _, err := idx.Search(ctx, []durable.Scope{scopeB}, queryB); err != nil {
+			t.Fatalf("pass %d Search scopeB: %v", pass, err)
+		}
+	}
+
+	for _, text := range textsA {
+		if got := emb.count(text); got != 1 {
+			t.Fatalf("scopeA candidate %q Embed calls = %d, want 1", text, got)
+		}
+	}
+	for _, text := range textsB {
+		if got := emb.count(text); got != 1 {
+			t.Fatalf("scopeB candidate %q Embed calls = %d, want 1", text, got)
+		}
+	}
+}
+
+func TestStoreIndexSkipsCustomNonEventBodyPluginFacts(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	scope := durable.Session(event.Address{AgentID: "agent-plugin", SessionID: "s1"})
+	base := time.UnixMilli(6000)
+
+	valid := anchorEventRecord(t, scope, "evt-valid", event.TypeAgentOutput, base, "dialogue", "needle dialogue event")
+	customFacts := []durable.FactRecord{
+		{
+			Header: durable.FactHeader{ID: "plugin-obj", Scope: scope, Timestamp: base.Add(time.Millisecond), Type: "custom.plugin.metric"},
+			Body:   []byte(`{"metric":"latency","value":42,"note":"needle"}`),
+		},
+		{
+			Header: durable.FactHeader{ID: "plugin-key-only", Scope: scope, Timestamp: base.Add(2 * time.Millisecond), Type: "custom.plugin.kv"},
+			Body:   []byte(`{"key":"plugin-key-only","value":"needle"}`),
+		},
+		{
+			Header: durable.FactHeader{ID: "plugin-scalar", Scope: scope, Timestamp: base.Add(3 * time.Millisecond), Type: "custom.plugin.raw"},
+			Body:   []byte(`"needle-non-object-payload"`),
+		},
+		{
+			Header: durable.FactHeader{ID: "plugin-null", Scope: scope, Timestamp: base.Add(4 * time.Millisecond), Type: "custom.plugin.empty"},
+			Body:   []byte(`null`),
+		},
+		{
+			Header: durable.FactHeader{ID: "plugin-bytes", Scope: scope, Timestamp: base.Add(5 * time.Millisecond), Type: "custom.plugin.bytes"},
+			Body:   []byte("not-json-needle-payload"),
+		},
+		{
+			Header: durable.FactHeader{ID: "checkpoint-1", Scope: scope, Timestamp: base.Add(6 * time.Millisecond), Type: "checkpoint.slice"},
+			Body:   []byte(`{"slice_id":"s1","seq":1}`),
+		},
+	}
+
+	all := append([]durable.FactRecord{valid}, customFacts...)
+	mustAppend(t, store, scope, all...)
+
+	emb := newTestEmbedder()
+	idx := NewStoreIndex(store, emb, nil)
+	defer func() { _ = idx.Close() }()
+
+	for _, rec := range customFacts {
+		if err := idx.Index(ctx, scope, rec); err != nil {
+			t.Fatalf("Index custom plugin fact %s: %v", rec.Header.ID, err)
+		}
+	}
+
+	hits, _, err := idx.Search(ctx, []durable.Scope{scope}, Query{Text: "needle", Strategy: StrategyHybrid, Limit: 10})
+	if err != nil {
+		t.Fatalf("Search with custom non-EventBody plugin facts: %v", err)
+	}
+	if len(hits) != 1 || hits[0].EventID != "evt-valid" {
+		t.Fatalf("Search hits = %v, want only [evt-valid]", hitKeysOf(hits))
 	}
 }

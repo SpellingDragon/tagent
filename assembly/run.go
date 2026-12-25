@@ -190,24 +190,27 @@ type Run struct {
 	subagentClosers []func(context.Context) error
 	fileClosers     []io.Closer
 
-	events        map[event.EventID]event.Event
-	eventOrder    []event.EventID
-	historyMu     sync.Mutex
-	historyCache  map[event.Address]*sessionHistoryCache
-	historyOrder  []event.Address
-	chainAnchors  map[event.Address]chainScanAnchor
-	chainOrder    []event.Address
-	sites         map[event.Address]struct{}
-	toolsMu       sync.Mutex
-	toolCache     map[event.AgentID][]trpctool.Tool
-	combinedFlows map[event.AgentID]*plugin.Flow
-	projection    *query.Projection
-	invSeq        atomic.Uint64
-	closing       bool
-	closed        bool
-	closeOnce     sync.Once
-	closeErr      error
-	closeReport   agent.DrainReport
+	events          map[scopedEventKey]event.Event
+	eventsByID      map[event.EventID][]scopedEventKey
+	eventOrder      []scopedEventKey
+	historyMu       sync.Mutex
+	historyCache    map[event.Address]*sessionHistoryCache
+	historyOrder    []event.Address
+	chainAnchors    map[event.Address]chainScanAnchor
+	chainOrder      []event.Address
+	sites           map[event.Address]struct{}
+	toolsMu         sync.Mutex
+	toolCache       map[event.AgentID][]trpctool.Tool
+	combinedFlows   map[event.AgentID]*plugin.Flow
+	projection      *query.Projection
+	invSeq          atomic.Uint64
+	closing         bool
+	internalClosed  bool
+	closed          bool
+	taskDrainNotify chan struct{}
+	closeOnce       sync.Once
+	closeErr        error
+	closeReport     agent.DrainReport
 }
 
 // Approvals returns the shared approval manager of this run, or nil when approval is not enabled.
@@ -218,7 +221,6 @@ func (r *Run) Approvals() *approval.ApprovalManager {
 	return r.approvals
 }
 
-// storageConfigOf derives the single-layer storage configuration from WithStorage or agent memory sections.
 func storageConfigOf(decl *config.Declaration, cfg *assemblyConfig) (ledger.StorageConfig, error) {
 	if cfg != nil && cfg.storage != nil {
 		out := *cfg.storage
@@ -244,9 +246,7 @@ func storageConfigOf(decl *config.Declaration, cfg *assemblyConfig) (ledger.Stor
 		candidate := ledger.StorageConfig{Type: ledger.StorageType(tierType), Root: root, WriteRights: true}
 		if !found {
 			chosen, found = candidate, true
-			continue
-		}
-		if chosen.Type != candidate.Type || chosen.Root != candidate.Root {
+		} else if chosen.Type != candidate.Type || chosen.Root != candidate.Root {
 			return ledger.StorageConfig{}, fmt.Errorf("tagent: conflicting memory storage declarations (%s:%s vs %s:%s)",
 				chosen.Type, chosen.Root, candidate.Type, candidate.Root)
 		}
@@ -358,7 +358,8 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 		slots: state.NewOccupancy(), approvalAgents: approvalAgents, deliveryAgents: deliveryAgents,
 		reflectionSessions: reflectionSessions, emb: emb, inlinePrompts: inlinePrompts,
 		combinedFlows: map[event.AgentID]*plugin.Flow{}, toolCache: map[event.AgentID][]trpctool.Tool{},
-		ready: make(chan struct{}), events: map[event.EventID]event.Event{},
+		ready: make(chan struct{}), taskDrainNotify: make(chan struct{}, 1),
+		events: map[scopedEventKey]event.Event{}, eventsByID: map[event.EventID][]scopedEventKey{},
 		historyCache: map[event.Address]*sessionHistoryCache{}, sites: map[event.Address]struct{}{},
 		mcpRegistry: mcpgw.NewServerRegistry(),
 	}
@@ -537,7 +538,6 @@ func Assemble(ctx context.Context, decl *config.Declaration, agents map[event.Ag
 	return r, nil
 }
 
-// uniformCallCapOf reports whether all declared agents share one MaxCallsPerResponse bound.
 func uniformCallCapOf(specs []config.AgentSpec) (int, bool) {
 	if len(specs) == 0 {
 		return 0, true
@@ -551,12 +551,9 @@ func uniformCallCapOf(specs []config.AgentSpec) (int, bool) {
 	return first, true
 }
 
-// buildBindings constructs the immutable binding table of one declaration.
 func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agents map[event.AgentID]NativeAgent, proxy *delegationProxy) (*state.Bindings, error) {
-	entries := make(map[event.AgentID]state.AgentBinding, len(decl.Agents))
-	repos := map[event.AgentID]skillRepository{}
-	modelTable := map[event.AgentID]model.Model{}
-	byModelName := map[string]model.Model{}
+	entries, repos := make(map[event.AgentID]state.AgentBinding, len(decl.Agents)), map[event.AgentID]skillRepository{}
+	modelTable, byModelName := map[event.AgentID]model.Model{}, map[string]model.Model{}
 	for _, spec := range decl.Agents {
 		id := event.AgentID(spec.ID)
 		sampled := subagent.WithSampling(agents[id].Model, subagent.Sampling{
@@ -596,21 +593,81 @@ func (r *Run) buildBindings(ctx context.Context, decl *config.Declaration, agent
 	return state.NewBindings(entries)
 }
 
-// isClosing reports whether the close of this run has begun.
 func (r *Run) isClosing() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.closing || r.closed
 }
 
-// establish records the session site for one explicit address.
+func (r *Run) allowsInternalWake() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.internalClosed && !r.closed
+}
+
+func (r *Run) notifyTaskDrain() {
+	if r == nil || r.taskDrainNotify == nil {
+		return
+	}
+	select {
+	case r.taskDrainNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Run) pendingReflowTasks() []task.TaskEntry {
+	if r == nil || r.taskRegistry == nil {
+		return nil
+	}
+	var out []task.TaskEntry
+	for _, entry := range r.taskRegistry.AllTasks() {
+		if entry.Status.IsTerminal() && !entry.Consumed {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func (r *Run) waitTaskDrain(deadline time.Time) {
+	hasOpen := func() bool {
+		return r != nil && r.taskRegistry != nil && (len(r.taskRegistry.UnsettledTasks()) > 0 || len(r.pendingReflowTasks()) > 0)
+	}
+	if !hasOpen() {
+		return
+	}
+	if r.loop != nil {
+		seen := map[event.Address]bool{}
+		for _, entry := range r.pendingReflowTasks() {
+			if entry.Spec.Source.IsComplete() && !seen[entry.Spec.Source] {
+				seen[entry.Spec.Source] = true
+				r.loop.WakeAddress(entry.Spec.Source)
+			}
+		}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	for hasOpen() {
+		if r.taskDrainNotify == nil {
+			<-timer.C
+			return
+		}
+		select {
+		case <-r.taskDrainNotify:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
 func (r *Run) establish(_ context.Context, addr event.Address) error {
 	if !addr.IsComplete() {
 		return ErrHostAddressMissing
 	}
-	r.mu.Lock()
-	r.sites[addr] = struct{}{}
-	r.mu.Unlock()
+	r.trackSite(addr)
 	return nil
 }
 
@@ -705,6 +762,7 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "delivery retry loop still open"})
 			}
 		}
+		r.waitTaskDrain(deadline)
 		r.toolsMu.Lock()
 		subClosers := append([]func(context.Context) error(nil), r.subagentClosers...)
 		r.toolsMu.Unlock()
@@ -724,10 +782,16 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 				unsettled = append(unsettled, agent.UnsettledObligation{Reason: "writer still open: " + name})
 			}
 		}
+		r.mu.Lock()
+		r.internalClosed = true
+		r.mu.Unlock()
 		if r.delegator != nil {
 			if pending := r.delegator.Pending(); pending > 0 {
 				unsettled = append(unsettled, agent.UnsettledObligation{Reason: fmt.Sprintf("delegations still pending: %d", pending)})
 			}
+		}
+		if pendingReflow := r.pendingReflowTasks(); len(pendingReflow) > 0 {
+			unsettled = append(unsettled, agent.UnsettledObligation{Reason: fmt.Sprintf("pending reflow still unconsumed: %d", len(pendingReflow))})
 		}
 
 		drained := len(unsettled) == 0
@@ -799,57 +863,53 @@ func (r *Run) Close(ctx context.Context, req agent.CloseRequest) (agent.DrainRep
 	return r.closeReport, r.closeErr
 }
 
-// checkpointScopesToFlush returns dirty Framework when modified plus tracked and dirty session scopes in stable order.
 func (r *Run) checkpointScopesToFlush() []durable.Scope {
-	seen := map[durable.Scope]bool{}
+	seen, frameworkDirty := map[durable.Scope]bool{}, false
 	var rest []durable.Scope
-	frameworkDirty := false
+	add := func(scope durable.Scope) {
+		if scope.IsFramework() {
+			frameworkDirty = true
+		} else if !scope.IsZero() && !seen[scope] {
+			seen[scope], rest = true, append(rest, scope)
+		}
+	}
 	r.mu.Lock()
 	for addr := range r.sites {
 		if addr.IsComplete() {
-			if scope := durable.Session(addr); !seen[scope] {
-				seen[scope], rest = true, append(rest, scope)
-			}
+			add(durable.Session(addr))
 		}
 	}
 	r.mu.Unlock()
 	if r.checkpoint != nil {
 		for _, scope := range r.checkpoint.DirtyScopes() {
-			if scope.IsFramework() {
-				frameworkDirty = true
-			} else if !scope.IsZero() && !seen[scope] {
-				seen[scope], rest = true, append(rest, scope)
-			}
+			add(scope)
 		}
 	}
 	sort.Slice(rest, func(i, j int) bool {
-		ai, okI := rest[i].Address()
-		aj, okJ := rest[j].Address()
-		if okI && okJ {
-			if ai.AgentID != aj.AgentID {
-				return ai.AgentID < aj.AgentID
+		if ai, okI := rest[i].Address(); okI {
+			if aj, okJ := rest[j].Address(); okJ {
+				if ai.AgentID != aj.AgentID {
+					return ai.AgentID < aj.AgentID
+				}
+				return ai.SessionID < aj.SessionID
 			}
-			return ai.SessionID < aj.SessionID
 		}
 		return rest[i].String() < rest[j].String()
 	})
-	if !frameworkDirty {
-		return rest
+	if frameworkDirty {
+		return append([]durable.Scope{durable.Framework()}, rest...)
 	}
-	return append([]durable.Scope{durable.Framework()}, rest...)
+	return rest
 }
 
-// closeFlows closes every composed flow once in reverse order.
 func (r *Run) closeFlows(ctx context.Context) error {
 	var errs []error
 	seen := map[*plugin.Flow]bool{}
 	for i := len(r.flows) - 1; i >= 0; i-- {
-		flow := r.flows[i]
-		if flow == nil || seen[flow] {
-			continue
+		if flow := r.flows[i]; flow != nil && !seen[flow] {
+			seen[flow] = true
+			errs = append(errs, flow.Close(ctx))
 		}
-		seen[flow] = true
-		errs = append(errs, flow.Close(ctx))
 	}
 	return errors.Join(errs...)
 }
@@ -899,7 +959,6 @@ func (r *Run) ActiveSessions(agentID event.AgentID) []event.Address {
 	return r.activeSessions(context.Background(), agentID)
 }
 
-// activeSessions returns tracked and persisted non-reflection session addresses under ctx.
 func (r *Run) activeSessions(ctx context.Context, agentID event.AgentID) []event.Address {
 	addrs := r.trackedAddresses(ctx)
 	out := make([]event.Address, 0, len(addrs))
@@ -911,13 +970,11 @@ func (r *Run) activeSessions(ctx context.Context, agentID event.AgentID) []event
 	return out
 }
 
-// isZeroEmbedding reports whether an embedding specification leaves all fields unset.
 func isZeroEmbedding(spec config.EmbeddingSpec) bool {
 	return strings.TrimSpace(spec.Provider) == "" && strings.TrimSpace(spec.Model) == "" &&
 		strings.TrimSpace(spec.APIKeyEnv) == "" && spec.Dimensions == 0 && strings.TrimSpace(spec.APIEndpoint) == ""
 }
 
-// embedderFor validates memory engine consistency across agents and returns the embedder binding.
 func embedderFor(decl *config.Declaration, cfg *assemblyConfig) (memory.Embedder, error) {
 	var chosen config.EngineSpec
 	found := false
@@ -956,7 +1013,6 @@ func embedderFor(decl *config.Declaration, cfg *assemblyConfig) (memory.Embedder
 	return embedder.New(chosen.Embedding, decl.Providers)
 }
 
-// attachExtraModules registers caller-supplied plugin modules into dst.
 func attachExtraModules(dst *plugin.Registry, extra []plugin.Module) error {
 	for _, mod := range extra {
 		if mod != nil {
@@ -968,22 +1024,20 @@ func attachExtraModules(dst *plugin.Registry, extra []plugin.Module) error {
 	return nil
 }
 
-// buildAgentFlow builds one agent's plugin flow with per-mount wake isolation and background-session discovery.
+// buildAgentFlow builds one agent's plugin flow with per-mount capability isolation and background-session discovery.
 func (r *Run) buildAgentFlow(ctx context.Context, registry *plugin.Registry, id event.AgentID, mounts []config.PluginMount, trackTopBg, topNames, explicitEnabled map[string]bool) (*plugin.Flow, error) {
-	enabledCount, deliverMountIdx := 0, -1
+	enabledCount, singleEnabledIdx := 0, -1
 	for i, mount := range mounts {
 		if mount.Disabled {
 			continue
 		}
 		enabledCount++
-		if len(stringListParam(mount.With["deliver_to"])) > 0 {
-			deliverMountIdx = i
-		}
+		singleEnabledIdx = i
 	}
-	if trackTopBg == nil && (deliverMountIdx < 0 || enabledCount <= 1) {
+	if trackTopBg == nil && enabledCount <= 1 {
 		var envMount config.PluginMount
-		if deliverMountIdx >= 0 {
-			envMount = mounts[deliverMountIdx]
+		if singleEnabledIdx >= 0 {
+			envMount = mounts[singleEnabledIdx]
 		}
 		return registry.BuildAll(ctx, r.moduleEnvForMount(id, envMount), mountSpecs(mounts))
 	}
@@ -993,7 +1047,9 @@ func (r *Run) buildAgentFlow(ctx context.Context, registry *plugin.Registry, id 
 		errs := []error{err}
 		for i := len(bundles) - 1; i >= 0; i-- {
 			if bundles[i].Close != nil {
-				errs = append(errs, bundles[i].Close(ctx))
+				if closeErr := bundles[i].Close(ctx); closeErr != nil {
+					errs = append(errs, fmt.Errorf("plugin: close bundle %q: %w", bundles[i].Name, closeErr))
+				}
 			}
 		}
 		return nil, errors.Join(errs...)
@@ -1041,7 +1097,6 @@ func (r *Run) buildAgentFlow(ctx context.Context, registry *plugin.Registry, id 
 	return flow, nil
 }
 
-// withoutMount returns mounts without any entry matching name.
 func withoutMount(mounts []config.PluginMount, name string) []config.PluginMount {
 	out := make([]config.PluginMount, 0, len(mounts))
 	for _, mount := range mounts {
@@ -1052,11 +1107,9 @@ func withoutMount(mounts []config.PluginMount, name string) []config.PluginMount
 	return out
 }
 
-// trackedAddresses answers the active addresses known to the run, including those restored from the store.
 func (r *Run) trackedAddresses(ctx context.Context) []event.Address {
 	r.mu.Lock()
-	seen := make(map[event.Address]bool, len(r.sites))
-	out := make([]event.Address, 0, len(r.sites))
+	seen, out := make(map[event.Address]bool, len(r.sites)), make([]event.Address, 0, len(r.sites))
 	for addr := range r.sites {
 		seen[addr], out = true, append(out, addr)
 	}
@@ -1079,7 +1132,6 @@ func (r *Run) trackedAddresses(ctx context.Context) []event.Address {
 	return out
 }
 
-// newInstanceID mints one runtime instance identity.
 func newInstanceID() event.InstanceID {
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -1088,7 +1140,6 @@ func newInstanceID() event.InstanceID {
 	return event.InstanceID("instance-" + hex.EncodeToString(raw[:]))
 }
 
-// summaryOf renders a short summary line of one input message.
 func summaryOf(msg model.Message) string {
 	text := strings.TrimSpace(msg.Content)
 	if runes := []rune(text); len(runes) > 80 {

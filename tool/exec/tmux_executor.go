@@ -678,11 +678,13 @@ func (e *TmuxExecutor) prepareTmuxCommand(ctx context.Context, target *osuser.Us
 		return cmd, false, nil
 	}
 	sudoArgs := append([]string{"-n", "-H", "-u", target.Username, "--", "tmux"}, fullArgs...)
-	return osexec.CommandContext(ctx, "sudo", sudoArgs...), true, nil
+	cmd := osexec.CommandContext(ctx, "sudo", sudoArgs...)
+	cmd.Env = execUserEnv(target)
+	return cmd, true, nil
 }
 
-// execUserEnv builds the clean environment handed to a credential-dropped tmux
-// process for u without inheriting host-private tmux variables.
+// execUserEnv builds the clean environment handed to a cross-account tmux
+// invocation for u without inheriting host secrets or host-private tmux variables.
 func execUserEnv(u *osuser.User) []string {
 	env := []string{
 		"HOME=" + u.HomeDir,

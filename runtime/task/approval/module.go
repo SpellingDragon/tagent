@@ -14,7 +14,6 @@ import (
 
 type routedApprovalCommitter struct {
 	mu      sync.Mutex
-	store   durable.FactStore
 	byAgent map[event.AgentID]plugin.ScopedFactCommitter
 }
 
@@ -51,46 +50,35 @@ func (r *routedApprovalCommitter) commit(ctx context.Context, record durable.Fac
 		r.mu.Unlock()
 		return durable.CommittedFact{}, durable.ErrScopeIncomplete
 	}
-	store := r.store
 	r.mu.Unlock()
 
-	if target != nil {
-		committed, err := target.CommitFact(ctx, plugin.PendingFact{
-			ID:        record.Header.ID,
-			Target:    targetAddr,
-			Timestamp: record.Header.Timestamp,
-			Type:      record.Header.Type,
-			Summary:   record.Header.Summary,
-			Meta:      record.Header.Meta,
-			Body:      record.Body,
-		})
-		if err != nil {
-			return durable.CommittedFact{}, err
-		}
-		return durable.CommittedFact{
-			Header: durable.FactHeader{
-				ID:        committed.ID,
-				Scope:     record.Header.Scope,
-				Seq:       committed.Seq,
-				Timestamp: committed.Timestamp,
-				Type:      committed.Type,
-				BodyLen:   committed.BodyLen,
-				Summary:   committed.Summary,
-				Meta:      committed.Meta,
-			},
-		}, nil
-	}
-	if store == nil {
+	if target == nil {
 		return durable.CommittedFact{}, fmt.Errorf("%w: scope %s", plugin.ErrScopeUnauthorized, record.Header.Scope)
 	}
-	res, err := store.AppendCommitted(ctx, record.Header.Scope, record)
+	committed, err := target.CommitFact(ctx, plugin.PendingFact{
+		ID:        record.Header.ID,
+		Target:    targetAddr,
+		Timestamp: record.Header.Timestamp,
+		Type:      record.Header.Type,
+		Summary:   record.Header.Summary,
+		Meta:      record.Header.Meta,
+		Body:      record.Body,
+	})
 	if err != nil {
 		return durable.CommittedFact{}, err
 	}
-	if len(res) == 0 {
-		return durable.CommittedFact{}, nil
-	}
-	return res[0], nil
+	return durable.CommittedFact{
+		Header: durable.FactHeader{
+			ID:        committed.ID,
+			Scope:     record.Header.Scope,
+			Seq:       committed.Seq,
+			Timestamp: committed.Timestamp,
+			Type:      committed.Type,
+			BodyLen:   committed.BodyLen,
+			Summary:   committed.Summary,
+			Meta:      committed.Meta,
+		},
+	}, nil
 }
 
 // Module is the standard plugin module registered under the approval name.
@@ -107,7 +95,7 @@ type Module struct {
 func NewModule(store durable.FactStore) *Module {
 	return &Module{
 		store:  store,
-		router: &routedApprovalCommitter{store: store, byAgent: map[event.AgentID]plugin.ScopedFactCommitter{}},
+		router: &routedApprovalCommitter{byAgent: map[event.AgentID]plugin.ScopedFactCommitter{}},
 	}
 }
 

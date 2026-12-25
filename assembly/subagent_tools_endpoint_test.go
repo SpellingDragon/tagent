@@ -979,3 +979,502 @@ func TestToolWiringSkillLoadExecUserEmbedderScopedFactsAndSubagentLifecycle(t *t
 		t.Fatalf("dynamic call_subagent flow calls = (orig=%d, stale=%d), want (>0, 0)", origFlowCalls.Load(), staleFlowCalls.Load())
 	}
 }
+
+func TestSubagentHandoffRefsAuthorizedByCallerAndScopeKeyedEvents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		workerMu       sync.Mutex
+		workerPayloads []string
+	)
+	workerModel := &w4Model{name: "model-worker", step: func(_ int, req model.Request) model.Message {
+		var parts []string
+		for _, msg := range req.Messages {
+			parts = append(parts, msg.Content)
+		}
+		workerMu.Lock()
+		workerPayloads = append(workerPayloads, strings.Join(parts, "\n"))
+		workerMu.Unlock()
+		return model.Message{Role: model.RoleAssistant, Content: "worker-hydrated-ok"}
+	}}
+	alphaModel := &w4Model{name: "model-alpha", step: func(_ int, req model.Request) model.Message {
+		if !w4TranscriptCalledID(req.Messages, "call-static-refs") && !w4TranscriptCalledID(req.Messages, "call-dyn-refs") {
+			if strings.Contains(req.Messages[len(req.Messages)-1].Content, "dynamic") {
+				return w4ToolCall("call-dyn-refs", "call_subagent",
+					`{"name":"worker","input":"inspect dynamic","handoff":{"intent":"check","constraints":["stay-scoped"],"refs":["ref-alpha","ref-shared","ref-secret"]}}`)
+			}
+			return w4ToolCall("call-static-refs", "worker",
+				`{"input":"inspect static","handoff":{"intent":"check","constraints":["stay-scoped"],"refs":["ref-alpha","ref-shared","ref-secret"]}}`)
+		}
+		return model.Message{Role: model.RoleAssistant, Content: "alpha-dispatched"}
+	}}
+
+	decl := &config.Declaration{
+		Entry: "alpha",
+		Agents: []config.AgentSpec{
+			{
+				ID:     "alpha",
+				Model:  "model-alpha",
+				Memory: config.MemorySpec{ReadNamespaces: []string{"shared"}},
+				Tools: []config.ToolRef{
+					{Name: "worker", Params: map[string]string{subagent.ParamAgent: "worker"}},
+					{Name: subagent.CallSubagentRef},
+				},
+			},
+			{ID: "worker", Model: "model-worker"},
+			{ID: "shared", Model: "model-worker"},
+			{ID: "secret", Model: "model-worker"},
+		},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"alpha":  {Model: alphaModel},
+		"worker": {Model: workerModel},
+		"shared": {Model: &w4Model{name: "model-worker"}},
+		"secret": {Model: &w4Model{name: "model-worker"}},
+	})
+	if err != nil {
+		t.Fatalf("Assemble handoff run: %v", err)
+	}
+	defer w4CloseRun(t, run)
+
+	commitSeed := func(addr event.Address, key event.EventID, content string) {
+		t.Helper()
+		evt := event.Event{
+			Key: key, Type: event.TypeExternalInput, Timestamp: time.Now().UTC(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: content},
+		}
+		if _, err := run.commitEvent(ctx, evt, durable.Session(addr)); err != nil {
+			t.Fatalf("commitEvent(%s, %s): %v", addr, key, err)
+		}
+	}
+
+	alphaAddr := event.Address{AgentID: "alpha", SessionID: "s-alpha"}
+	sharedAddr := event.Address{AgentID: "shared", SessionID: "s-shared"}
+	secretAddr := event.Address{AgentID: "secret", SessionID: "s-secret"}
+	commitSeed(alphaAddr, "ref-alpha", "ALPHA_CALLER_OWN_FACT")
+	commitSeed(sharedAddr, "ref-shared", "SHARED_READ_NS_FACT")
+	commitSeed(secretAddr, "ref-secret", "SECRET_FORBIDDEN_FACT")
+
+	if _, err := run.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-static-refs",
+		Address:      alphaAddr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "static handoff"}},
+	}); err != nil {
+		t.Fatalf("Invoke static handoff: %v", err)
+	}
+	w4Wait(t, func() bool {
+		workerMu.Lock()
+		defer workerMu.Unlock()
+		return len(workerPayloads) >= 1
+	}, "static target worker payload")
+
+	if _, err := run.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-dyn-refs",
+		Address:      event.Address{AgentID: "alpha", SessionID: "s-alpha-dyn"},
+		Input:        []model.Message{{Role: model.RoleUser, Content: "dynamic handoff"}},
+	}); err != nil {
+		t.Fatalf("Invoke dynamic handoff: %v", err)
+	}
+	w4Wait(t, func() bool {
+		workerMu.Lock()
+		defer workerMu.Unlock()
+		return len(workerPayloads) >= 2
+	}, "dynamic call_subagent worker payload")
+
+	workerMu.Lock()
+	payloads := append([]string(nil), workerPayloads...)
+	workerMu.Unlock()
+	for i, body := range payloads {
+		if !strings.Contains(body, "ALPHA_CALLER_OWN_FACT") {
+			t.Errorf("worker payload[%d] missing caller-owned ref ALPHA_CALLER_OWN_FACT", i)
+		}
+		if !strings.Contains(body, "SHARED_READ_NS_FACT") {
+			t.Errorf("worker payload[%d] missing caller read_namespaces ref SHARED_READ_NS_FACT", i)
+		}
+		if strings.Contains(body, "SECRET_FORBIDDEN_FACT") {
+			t.Errorf("worker payload[%d] leaked unauthorized ref SECRET_FORBIDDEN_FACT", i)
+		}
+	}
+
+	const sharedKey = event.EventID("same-event-id-across-scopes")
+	commitSeed(alphaAddr, sharedKey, "ALPHA_SCOPED_BODY")
+	commitSeed(secretAddr, sharedKey, "SECRET_SCOPED_BODY")
+
+	if got, ok := run.SessionFact(alphaAddr, sharedKey); !ok || got.Message.Content != "ALPHA_SCOPED_BODY" {
+		t.Fatalf("SessionFact(alpha, %s) = (%q, %v), want ALPHA_SCOPED_BODY", sharedKey, got.Message.Content, ok)
+	}
+	if got, ok := run.SessionFact(secretAddr, sharedKey); !ok || got.Message.Content != "SECRET_SCOPED_BODY" {
+		t.Fatalf("SessionFact(secret, %s) = (%q, %v), want SECRET_SCOPED_BODY", sharedKey, got.Message.Content, ok)
+	}
+	if got, err := run.scopedCommittedEvent(ctx, map[string]bool{"alpha": true}, sharedKey); err != nil || got.Message.Content != "ALPHA_SCOPED_BODY" {
+		t.Fatalf("scopedCommittedEvent(alpha, %s) = (%q, %v), want ALPHA_SCOPED_BODY", sharedKey, got.Message.Content, err)
+	}
+
+	run.mu.Lock()
+	alphaCacheKey := scopedEventKey{addr: alphaAddr, id: sharedKey}
+	delete(run.events, alphaCacheKey)
+	run.eventsByID[sharedKey] = []scopedEventKey{{addr: secretAddr, id: sharedKey}}
+	run.mu.Unlock()
+
+	if got, err := run.scopedCommittedEvent(ctx, map[string]bool{"alpha": true}, sharedKey); err != nil || got.Message.Content != "ALPHA_SCOPED_BODY" {
+		t.Fatalf("scopedCommittedEvent after alpha cache eviction = (%q, %v), want store fallback ALPHA_SCOPED_BODY without unauthorized shadowing", got.Message.Content, err)
+	}
+	if _, err := run.scopedCommittedEvent(ctx, map[string]bool{"worker": true}, sharedKey); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("scopedCommittedEvent(worker, %s) err = %v, want ErrScopeUnauthorized", sharedKey, err)
+	}
+	if _, err := run.scopedCommittedEvent(ctx, map[string]bool{"worker": true}, "nonexistent-event-id"); !errors.Is(err, ErrCommittedFactMissing) {
+		t.Fatalf("scopedCommittedEvent(missing) err = %v, want ErrCommittedFactMissing", err)
+	}
+}
+
+type ctxAwareFactStore struct {
+	durable.FactStore
+}
+
+func (s *ctxAwareFactStore) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return durable.FactRecord{}, false, err
+	}
+	return s.FactStore.Get(ctx, scope, id)
+}
+
+type unnamedTestTool struct{ decl *trpctool.Declaration }
+
+func (u *unnamedTestTool) Declaration() *trpctool.Declaration { return u.decl }
+
+func TestSubagentToolFlowBindingFallbackAndAppendUnique(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		callerFlowOnWorker atomic.Int32
+		workerFlowOnWorker atomic.Int32
+		workerRan          atomic.Int32
+	)
+	callerMod := plugin.ModuleFunc{
+		ModuleName: "caller-flow-probe",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			return plugin.Bundle{
+				Name: "caller-flow-probe",
+				RequestHooks: []plugin.RequestHook{
+					func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+						if in.AgentID == "worker" {
+							callerFlowOnWorker.Add(1)
+						}
+						return in, plugin.Allow(), nil
+					},
+				},
+			}, nil
+		},
+	}
+	workerMod := plugin.ModuleFunc{
+		ModuleName: "worker-flow-probe",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			return plugin.Bundle{
+				Name: "worker-flow-probe",
+				RequestHooks: []plugin.RequestHook{
+					func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+						if in.AgentID == "worker" {
+							workerFlowOnWorker.Add(1)
+						}
+						return in, plugin.Allow(), nil
+					},
+				},
+			}, nil
+		},
+	}
+
+	decl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{
+			{
+				ID:      "main",
+				Model:   "model-shared",
+				Plugins: []config.PluginMount{{Name: "caller-flow-probe"}},
+				Tools: []config.ToolRef{
+					{Name: "worker", Params: map[string]string{subagent.ParamAgent: "worker"}},
+					{Name: subagent.CallSubagentRef},
+				},
+			},
+			{
+				ID:      "worker",
+				Model:   "model-shared",
+				Plugins: []config.PluginMount{{Name: "worker-flow-probe"}},
+			},
+		},
+	}
+	workerModel := &w4Model{name: "model-shared", step: func(_ int, _ model.Request) model.Message {
+		workerRan.Add(1)
+		return model.Message{Role: model.RoleAssistant, Content: "worker-ok"}
+	}}
+	mainModel := &w4Model{name: "model-shared", step: func(_ int, _ model.Request) model.Message {
+		workerRan.Add(1)
+		return model.Message{Role: model.RoleAssistant, Content: "main-ok"}
+	}}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"main":   {Model: mainModel},
+		"worker": {Model: workerModel},
+	}, WithModules(callerMod, workerMod))
+	if err != nil {
+		t.Fatalf("Assemble flow binding run: %v", err)
+	}
+	defer w4CloseRun(t, run)
+
+	mainBinding, err := run.bindings.Get("main")
+	if err != nil {
+		t.Fatalf("bindings.Get(main): %v", err)
+	}
+	var wrapper *declaredSubagentTool
+	for _, tool := range mainBinding.Tools {
+		if dt, ok := tool.(*declaredSubagentTool); ok {
+			wrapper = dt
+			break
+		}
+	}
+	if wrapper == nil {
+		t.Fatal("main binding missing declaredSubagentTool")
+	}
+
+	frameCtx := task.WithCallFrame(ctx, task.CallFrame{
+		Address: event.Address{AgentID: "main", SessionID: "s-fb-check"},
+		Identity: task.CallIdentity{
+			InstanceID:   run.instance,
+			InvocationID: "inv-fb-1",
+			DecisionID:   "dec-fb-1",
+			CallID:       "call-fb-1",
+		},
+	})
+	fbRes, err := wrapper.fallback.Call(frameCtx, []byte(`{"name":"worker","input":"via-fallback"}`))
+	if err != nil {
+		t.Fatalf("fallback.Call(worker): %v", err)
+	}
+	if s, ok := fbRes.(string); ok && strings.Contains(s, "denied") {
+		t.Fatalf("fallback.Call(worker) denied: %s", s)
+	}
+	w4Wait(t, func() bool { return workerRan.Load() >= 1 }, "fallback worker turn")
+	if workerFlowOnWorker.Load() != 1 || callerFlowOnWorker.Load() != 0 {
+		t.Fatalf("fallback worker flows = (worker=%d, caller=%d), want (1, 0)", workerFlowOnWorker.Load(), callerFlowOnWorker.Load())
+	}
+
+	modelTable := map[event.AgentID]model.Model{"main": mainModel, "worker": workerModel}
+	byModelName := map[string]model.Model{"model-shared": workerModel}
+	repos := map[event.AgentID]skillRepository{}
+	unbound := run.builderFor("main", "worker", decl, nil, modelTable, byModelName, repos, map[event.AgentID]bool{}, false, nil, []string{"model-shared"})
+	if unbound.Flow != nil {
+		t.Fatalf("builderFor(bindTargetFlow=false).Flow = %p, want nil", unbound.Flow)
+	}
+	bound := run.builderFor("main", "worker", decl, nil, modelTable, byModelName, repos, map[event.AgentID]bool{}, true, nil, []string{"model-shared"})
+	if bound.Flow != run.combinedFlows["worker"] || bound.Flow == nil {
+		t.Fatalf("builderFor(bindTargetFlow=true).Flow = %p, want %p", bound.Flow, run.combinedFlows["worker"])
+	}
+
+	var (
+		sentinelHits atomic.Int32
+		bareRan      atomic.Int32
+	)
+	bareDecl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{
+			{ID: "main", Model: "model-main", Tools: []config.ToolRef{{Agent: "worker"}}},
+			{ID: "worker", Model: "model-worker"},
+		},
+	}
+	bareMainModel := &w4Model{name: "model-main", step: func(_ int, _ model.Request) model.Message {
+		return model.Message{Role: model.RoleAssistant, Content: "bare-main-ok"}
+	}}
+	bareWorkerModel := &w4Model{name: "model-worker", step: func(_ int, _ model.Request) model.Message {
+		bareRan.Add(1)
+		return model.Message{Role: model.RoleAssistant, Content: "bare-worker-ok"}
+	}}
+	bareAgents := map[event.AgentID]NativeAgent{
+		"main":   {Model: bareMainModel},
+		"worker": {Model: bareWorkerModel},
+	}
+	bareRun, err := Assemble(ctx, bareDecl, bareAgents)
+	if err != nil {
+		t.Fatalf("Assemble bare target flow run: %v", err)
+	}
+	defer w4CloseRun(t, bareRun)
+
+	sentinelFlow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "sentinel-target-flow",
+		RequestHooks: []plugin.RequestHook{
+			func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+				if in.AgentID == "worker" {
+					sentinelHits.Add(1)
+				}
+				return in, plugin.Allow(), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow(sentinel): %v", err)
+	}
+	bareRun.combinedFlows["worker"] = sentinelFlow
+
+	bareModels := map[event.AgentID]model.Model{"main": bareMainModel, "worker": bareWorkerModel}
+	bareByName := map[string]model.Model{"model-main": bareMainModel, "model-worker": bareWorkerModel}
+	targetTool, err := bareRun.buildTargetTool(
+		ctx, bareDecl, bareAgents, "main", config.ToolRef{Agent: "worker"}, "worker",
+		&delegationProxy{delegate: bareRun.delegator}, bareModels, bareByName, map[event.AgentID]skillRepository{}, map[event.AgentID]bool{},
+	)
+	if err != nil {
+		t.Fatalf("buildTargetTool(worker): %v", err)
+	}
+	targetCtx := task.WithCallFrame(ctx, task.CallFrame{
+		Address: event.Address{AgentID: "main", SessionID: "s-target-flow"},
+		Identity: task.CallIdentity{
+			InstanceID:   bareRun.instance,
+			InvocationID: "inv-tf-1",
+			DecisionID:   "dec-tf-1",
+			CallID:       "call-tf-1",
+		},
+	})
+	targetRes, err := targetTool.Call(targetCtx, []byte(`{"input":"run-target"}`))
+	if err != nil {
+		t.Fatalf("targetTool.Call(worker): %v", err)
+	}
+	if s, ok := targetRes.(string); ok && strings.Contains(s, "denied") {
+		t.Fatalf("targetTool.Call(worker) denied: %s", s)
+	}
+	w4Wait(t, func() bool { return bareRan.Load() >= 1 }, "target tool worker turn")
+	if sentinelHits.Load() != 1 {
+		t.Fatalf("buildTargetTool sentinelFlow hits = %d, want 1", sentinelHits.Load())
+	}
+
+	t1 := &unnamedTestTool{decl: &trpctool.Declaration{Name: "dup"}}
+	t2 := &unnamedTestTool{decl: &trpctool.Declaration{Name: "dup"}}
+	t3 := &unnamedTestTool{decl: &trpctool.Declaration{Name: "other"}}
+	tNilDecl := &unnamedTestTool{decl: nil}
+	tEmptyName := &unnamedTestTool{decl: &trpctool.Declaration{Name: ""}}
+	tools := []trpctool.Tool{nil, t1}
+	appendToolUnique(&tools, nil)
+	appendToolUnique(&tools, t2)
+	if len(tools) != 2 || tools[1] != t1 {
+		t.Fatalf("appendToolUnique duplicate produced len=%d tools[1]=%p, want len=2 first=%p", len(tools), tools[1], t1)
+	}
+	appendToolUnique(&tools, t3)
+	appendToolUnique(&tools, tNilDecl)
+	appendToolUnique(&tools, tEmptyName)
+	if len(tools) != 5 || tools[2] != t3 || tools[3] != tNilDecl || tools[4] != tEmptyName {
+		t.Fatalf("appendToolUnique unique/unnamed produced len=%d", len(tools))
+	}
+}
+
+func TestScopedCommittedEventCacheStoreUnauthorizedAndCanceledContext(t *testing.T) {
+	ctx := context.Background()
+	alphaAddr := event.Address{AgentID: "alpha", SessionID: "s-alpha"}
+	secretAddr := event.Address{AgentID: "secret", SessionID: "s-secret"}
+
+	cacheOnly := &Run{}
+	cacheOnly.rememberEvent(event.Event{
+		Key:     "evt-cache-secret",
+		Type:    event.TypeExternalInput,
+		Owner:   secretAddr,
+		Source:  secretAddr,
+		Target:  secretAddr,
+		Message: model.Message{Role: model.RoleUser, Content: "top-secret"},
+	})
+	if _, err := cacheOnly.scopedCommittedEvent(ctx, map[string]bool{"alpha": true}, "evt-cache-secret"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("cache-only unauthorized err = %v, want ErrScopeUnauthorized", err)
+	}
+	if _, err := cacheOnly.scopedCommittedEvent(ctx, map[string]bool{"alpha": true}, "evt-absent"); !errors.Is(err, ErrRetrievalUnwired) {
+		t.Fatalf("cache-only missing with nil store err = %v, want ErrRetrievalUnwired", err)
+	}
+
+	memStore := ledger.NewMemoryFactStore()
+	secretRec := encodedEventFactRecord(t, secretAddr, "evt-store-secret", event.TypeExternalInput, model.RoleUser, "store-secret", nil)
+	if _, err := memStore.AppendCommitted(ctx, durable.Session(secretAddr), secretRec); err != nil {
+		t.Fatalf("AppendCommitted(secret): %v", err)
+	}
+	storeRun := &Run{
+		store: &ctxAwareFactStore{FactStore: memStore},
+		sites: map[event.Address]struct{}{alphaAddr: {}, secretAddr: {}},
+	}
+	if _, err := storeRun.scopedCommittedEvent(ctx, map[string]bool{"alpha": true}, "evt-store-secret"); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Fatalf("store-only unauthorized err = %v, want ErrScopeUnauthorized", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := storeRun.scopedCommittedEvent(canceledCtx, map[string]bool{"alpha": true}, "evt-canceled"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("scopedCommittedEvent(canceledCtx) err = %v, want context.Canceled", err)
+	}
+}
+
+func TestAssemblyOfPromptSourceAndCheckPromptFilesWorkDir(t *testing.T) {
+	workDir := t.TempDir()
+	relPath := filepath.Join("prompts", "rel.md")
+	absPath := filepath.Join(workDir, relPath)
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(absPath, []byte("hello prompt"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	run := &Run{
+		workDir: workDir,
+		decl:    &config.Declaration{},
+	}
+	spec := config.AgentSpec{
+		ID:    "worker",
+		Model: "m1",
+		Files: []config.FileRef{{Path: relPath}},
+	}
+	asm, err := run.assemblyOf(spec, skillRepository{})
+	if err != nil {
+		t.Fatalf("assemblyOf(workDir rel file): %v", err)
+	}
+	if len(asm.PromptSource.Files) != 1 || asm.PromptSource.Files[0].Path != relPath {
+		t.Fatalf("assemblyOf Files = %+v, want [%s]", asm.PromptSource.Files, relPath)
+	}
+
+	run.inlinePrompts = map[event.AgentID]string{"worker": "inline body"}
+	asmInline, err := run.assemblyOf(spec, skillRepository{})
+	if err != nil {
+		t.Fatalf("assemblyOf(inline prompt): %v", err)
+	}
+	if len(asmInline.PromptSource.Files) != 0 {
+		t.Fatalf("assemblyOf with inlinePrompts kept Files = %+v, want empty", asmInline.PromptSource.Files)
+	}
+
+	run.inlinePrompts = nil
+	specWithSys := spec
+	specWithSys.SystemPrompt.Text = "explicit system prompt"
+	asmSys, err := run.assemblyOf(specWithSys, skillRepository{})
+	if err != nil {
+		t.Fatalf("assemblyOf(SystemPrompt.Text): %v", err)
+	}
+	if len(asmSys.PromptSource.Files) != 0 {
+		t.Fatalf("assemblyOf with SystemPrompt.Text kept Files = %+v, want empty", asmSys.PromptSource.Files)
+	}
+
+	nilRunSpec := config.AgentSpec{
+		ID:    "worker",
+		Model: "m1",
+		Files: []config.FileRef{{Path: absPath}},
+	}
+	asmNil, err := (*Run)(nil).assemblyOf(nilRunSpec, skillRepository{})
+	if err != nil {
+		t.Fatalf("(*Run)(nil).assemblyOf(abs file): %v", err)
+	}
+	if len(asmNil.PromptSource.Files) != 1 || asmNil.PromptSource.Files[0].Path != absPath {
+		t.Fatalf("(*Run)(nil).assemblyOf Files = %+v, want [%s]", asmNil.PromptSource.Files, absPath)
+	}
+
+	promptDir := t.TempDir()
+	otherRel := "override.md"
+	if err := os.WriteFile(filepath.Join(promptDir, otherRel), []byte("from prompt dir"), 0o600); err != nil {
+		t.Fatalf("WriteFile override: %v", err)
+	}
+	run.decl.PromptDir = promptDir
+	if err := run.checkPromptFiles(config.AgentSpec{ID: "worker", Files: []config.FileRef{{Path: otherRel}}}); err != nil {
+		t.Fatalf("checkPromptFiles(PromptDir override): %v", err)
+	}
+	if err := run.checkPromptFiles(config.AgentSpec{ID: "worker", Files: []config.FileRef{{Path: "missing.md"}}}); !errors.Is(err, ErrPromptFileUnreadable) {
+		t.Fatalf("checkPromptFiles(missing) err = %v, want ErrPromptFileUnreadable", err)
+	}
+}

@@ -110,8 +110,9 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 		Flow:         b.Flow,
 		PromptSource: promptSource,
 	}
+	zeroTools := a.Tools != nil && len(a.Tools) == 0
 	if a.Tools != nil {
-		if len(a.Tools) == 0 {
+		if zeroTools {
 			bound.Tools = []trpctool.Tool{}
 		} else {
 			tools, err := b.resolveTools(ctx, a.Tools)
@@ -124,12 +125,14 @@ func (b Builder) Bind(ctx context.Context, a *Assembly) (state.AgentBinding, err
 			bound.Tools = tools
 		}
 	}
-	face, err := b.bindFaces(ctx, a)
-	if err != nil {
-		return state.AgentBinding{}, err
-	}
-	if face != nil {
-		bound.Set = face
+	if !zeroTools {
+		face, err := b.bindFaces(ctx, a)
+		if err != nil {
+			return state.AgentBinding{}, err
+		}
+		if face != nil {
+			bound.Set = face
+		}
 	}
 	return bound, nil
 }

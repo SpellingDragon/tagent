@@ -42,9 +42,22 @@ type fileCandidate struct {
 	Refusal string
 }
 
-// classifyFilePaths 按六条识别规则读出回复文本命名的本地文件（本地路径形态、排除 URL、
-// 必须带扩展名、必须存在且为普通文件、拒绝可执行、去重保序），保持首次出现顺序。
 func classifyFilePaths(text, workspaceDir string) []fileCandidate {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return nil
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(workspaceDir))
+	if err != nil {
+		return nil
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil
+	}
+	rootInfo, err := os.Stat(realRoot)
+	if err != nil || !rootInfo.IsDir() {
+		return nil
+	}
 	seen := make(map[string]bool)
 	var result []fileCandidate
 	for _, cand := range pathCandidateRE.FindAllString(text, -1) {
@@ -54,22 +67,28 @@ func classifyFilePaths(text, workspaceDir string) []fileCandidate {
 		var abs string
 		switch {
 		case strings.HasPrefix(cand, "/"):
-			abs = cand
+			abs = filepath.Clean(cand)
 		case strings.HasPrefix(cand, "./"), strings.HasPrefix(cand, "../"), strings.Contains(cand, "/"):
-			if workspaceDir == "" {
-				continue
-			}
-			abs = filepath.Join(workspaceDir, cand)
+			abs = filepath.Join(realRoot, cand)
 		default:
 			continue
 		}
-		info, err := os.Stat(abs)
-		if err != nil || !info.Mode().IsRegular() || seen[abs] {
+		realPath, err := filepath.EvalSymlinks(abs)
+		if err != nil {
 			continue
 		}
-		seen[abs] = true
-		candidate := fileCandidate{Path: abs}
-		if isExecutable(info, abs) {
+		realPath = filepath.Clean(realPath)
+		rel, err := filepath.Rel(realRoot, realPath)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		info, err := os.Stat(realPath)
+		if err != nil || !info.Mode().IsRegular() || seen[realPath] {
+			continue
+		}
+		seen[realPath] = true
+		candidate := fileCandidate{Path: realPath}
+		if isExecutable(info, realPath) {
 			candidate.Refusal = executableRefusal
 		}
 		result = append(result, candidate)

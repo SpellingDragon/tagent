@@ -356,9 +356,16 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 		t.Fatalf("Index mismatched scope error = %v, want ErrScopeOwnerMismatch", err)
 	}
 
-	const burstCount = 256
-	recs := make([]durable.FactRecord, burstCount)
-	for i := 0; i < burstCount; i++ {
+	const windowSize = search.DefaultCandidateWindow
+	const numBurstScopes = search.DefaultMaxCachedVectors / search.DefaultCandidateWindow
+	burstScopes := make([]durable.Scope, numBurstScopes)
+	burstScopes[0] = scopeA
+	for s := 1; s < numBurstScopes; s++ {
+		burstScopes[s] = durable.Session(event.Address{AgentID: "lru-a", SessionID: event.SessionID(fmt.Sprintf("s-evict-%02d", s))})
+	}
+
+	recs := make([]durable.FactRecord, windowSize)
+	for i := 0; i < windowSize; i++ {
 		recs[i] = historyEventFactRecord(t, scopeA, event.EventID(fmt.Sprintf("ev-%03d", i+1)), base.Add(time.Duration(i)*time.Second), fmt.Sprintf("cache item %03d", i+1))
 	}
 	committed, err := store.AppendCommitted(ctx, scopeA, recs...)
@@ -368,6 +375,21 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 	for i, item := range committed {
 		if !item.Fresh || item.Header.Seq != int64(i+1) {
 			t.Fatalf("committed[%d] = %+v, want fresh monotonic seq %d", i, item, i+1)
+		}
+	}
+	for s := 1; s < numBurstScopes; s++ {
+		batch := make([]durable.FactRecord, windowSize)
+		for i := 0; i < windowSize; i++ {
+			batch[i] = historyEventFactRecord(
+				t,
+				burstScopes[s],
+				event.EventID(fmt.Sprintf("ev-%02d-%03d", s, i+1)),
+				base.Add(time.Duration(i)*time.Second),
+				fmt.Sprintf("burst-%02d item %03d", s, i+1),
+			)
+		}
+		if _, err := store.AppendCommitted(ctx, burstScopes[s], batch...); err != nil {
+			t.Fatalf("AppendCommitted burstScopes[%d]: %v", s, err)
 		}
 	}
 
@@ -394,12 +416,28 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 	close(gate)
 	waitEmbedCount(t, asyncEmb, "cache item 001", 1)
 
-	for i := 1; i < burstCount; i++ {
-		if err := asyncIdx.Index(ctx, scopeA, recs[i]); err != nil {
-			t.Fatalf("async Index recs[%d]: %v", i, err)
+	const indexBatchSize = 128
+	for batchStart := 1; batchStart < windowSize; batchStart += indexBatchSize {
+		batchEnd := batchStart + indexBatchSize
+		if batchEnd > windowSize {
+			batchEnd = windowSize
+		}
+		for i := batchStart; i < batchEnd; i++ {
+			if err := asyncIdx.Index(ctx, scopeA, recs[i]); err != nil {
+				t.Fatalf("async Index recs[%d]: %v", i, err)
+			}
+		}
+		waitEmbedCount(t, asyncEmb, fmt.Sprintf("cache item %03d", batchEnd), 1)
+	}
+	for s := 1; s < numBurstScopes; s++ {
+		if _, _, err := asyncIdx.Search(ctx, []durable.Scope{burstScopes[s]}, search.Query{
+			Text:     "burst",
+			Strategy: search.StrategyHybrid,
+			Limit:    10,
+		}); err != nil {
+			t.Fatalf("warm burstScopes[%d] on asyncIdx: %v", s, err)
 		}
 	}
-	waitEmbedCount(t, asyncEmb, fmt.Sprintf("cache item %03d", burstCount), 1)
 	for _, qRec := range quietRecs {
 		if err := asyncIdx.Index(ctx, scopeB, qRec); err != nil {
 			t.Fatalf("async Index quiet %s: %v", qRec.Header.ID, err)
@@ -415,9 +453,9 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 		t.Fatalf("Search after eviction: %v", err)
 	}
 	if got := asyncEmb.count("cache item 001"); got != 2 {
-		t.Fatalf("evicted oldest entry Embed count = %d, want 2 (proving real eviction above default cap)", got)
+		t.Fatalf("evicted oldest entry Embed count = %d, want 2 (proving real eviction above DefaultMaxCachedVectors=%d)", got, search.DefaultMaxCachedVectors)
 	}
-	if got := asyncEmb.count(fmt.Sprintf("cache item %03d", burstCount)); got != 1 {
+	if got := asyncEmb.count(fmt.Sprintf("cache item %03d", windowSize)); got != 1 {
 		t.Fatalf("newest retained entry Embed count = %d, want 1", got)
 	}
 
@@ -428,8 +466,14 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 	if _, _, err := fairIdx.Search(ctx, []durable.Scope{scopeB}, search.Query{Text: "quiet", Strategy: search.StrategyHybrid, Limit: 10}); err != nil {
 		t.Fatalf("warm scopeB: %v", err)
 	}
-	if _, _, err := fairIdx.Search(ctx, []durable.Scope{scopeA}, search.Query{Text: "cache", Strategy: search.StrategyHybrid, Limit: 10}); err != nil {
-		t.Fatalf("burst scopeA: %v", err)
+	for s, burstScope := range burstScopes {
+		queryText := "burst"
+		if s == 0 {
+			queryText = "cache"
+		}
+		if _, _, err := fairIdx.Search(ctx, []durable.Scope{burstScope}, search.Query{Text: queryText, Strategy: search.StrategyHybrid, Limit: 10}); err != nil {
+			t.Fatalf("burst burstScopes[%d]: %v", s, err)
+		}
 	}
 	if _, _, err := fairIdx.Search(ctx, []durable.Scope{scopeB}, search.Query{Text: "quiet", Strategy: search.StrategyHybrid, Limit: 10}); err != nil {
 		t.Fatalf("recheck scopeB: %v", err)
@@ -443,12 +487,12 @@ func TestStoreIndexBoundedLRURealEvictionAndAsyncIndex(t *testing.T) {
 		t.Fatalf("recheck scopeA: %v", err)
 	}
 	recomputed := 0
-	for i := 1; i <= burstCount; i++ {
+	for i := 1; i <= windowSize; i++ {
 		if fairEmb.count(fmt.Sprintf("cache item %03d", i)) >= 2 {
 			recomputed++
 		}
 	}
 	if recomputed == 0 {
-		t.Fatal("burst scopeA showed zero recomputed embeddings after exceeding default cache cap, want real eviction")
+		t.Fatalf("burst scopeA showed zero recomputed embeddings after exceeding DefaultMaxCachedVectors=%d, want real eviction", search.DefaultMaxCachedVectors)
 	}
 }

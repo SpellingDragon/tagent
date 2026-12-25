@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -35,6 +36,8 @@ type Delegation struct {
 	// CallID is the native provider call identifier of the delegated call, kept
 	// byte-identical and never regenerated.
 	CallID string
+	// Tool is the canonical tool name that originated the delegated call.
+	Tool string
 	// TaskID is the task the delegated call was admitted as, so its progress and
 	// terminal associate with the call that issued it.
 	TaskID event.TaskID
@@ -465,6 +468,11 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		return task.AdmissionReceipt{}, ErrDelegationIssuerIncomplete
 	}
 
+	toolName := strings.TrimSpace(req.Tool)
+	if toolName == "" {
+		toolName = strings.TrimSpace(callToolNameFrom(ctx))
+	}
+
 	receipt, err := d.tasks.Admit(ctx, task.Spec{
 		CallID: req.CallID,
 		DedupKey: task.CallIdentity{
@@ -475,6 +483,7 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		}.DedupKey() + ":delegate",
 		InvocationID:  req.InvocationID,
 		InstanceID:    d.instance,
+		Tool:          toolName,
 		Description:   fmt.Sprintf("delegate %s to %s", req.CallID, req.Sites.Target.AgentID),
 		Source:        issuer,
 		Target:        issuer,
@@ -494,6 +503,7 @@ func (d *Delegator) Delegate(ctx context.Context, req Delegation) (task.Admissio
 		return receipt, nil
 	}
 	record := req
+	record.Tool = toolName
 	record.Sites.Issuer = issuer
 	record.TaskID = receipt.TaskID
 	record.Status = task.StatusAccepted
@@ -590,42 +600,6 @@ func (d *Delegator) bindingLookup(site event.Address) (state.AgentBinding, event
 		}
 	}
 	return state.AgentBinding{}, "", false
-}
-
-// Observe records one notification of an admitted delegation into the local
-// progress log. A repeated delivery under the same identity records no second entry.
-func (d *Delegator) Observe(_ context.Context, notice task.Notice) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entry, ok := d.entries[notice.TaskID]
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrDelegationUnknown, notice.TaskID)
-	}
-	id := identityOf(notice)
-	if entry.seen[id] {
-		return nil
-	}
-	entry.seen[id] = true
-	entry.record.Progress = append(entry.record.Progress, notice)
-	switch notice.Kind {
-	case task.NoticeSettled:
-		entry.record.Status = task.StatusSettled
-	case task.NoticeFailed:
-		entry.record.Status = task.StatusFailed
-	case task.NoticeCancelled:
-		entry.record.Status = task.StatusCancelled
-	case task.NoticeInterrupted:
-		entry.record.Status = task.StatusInterrupted
-	case task.NoticeProgress:
-		if !entry.record.Status.IsTerminal() {
-			entry.record.Status = task.StatusRunning
-		}
-	case task.NoticeAccepted:
-		if !entry.record.Status.IsTerminal() {
-			entry.record.Status = task.StatusAccepted
-		}
-	}
-	return nil
 }
 
 // Complete settles one admitted delegation with the terminal status and the

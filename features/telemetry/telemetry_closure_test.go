@@ -13,7 +13,6 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
 
-// TestTelemetryLogObserverNestedMessageAndModelObserver verifies nested message unwrapping, multimodal length, and model observation hooks.
 func TestTelemetryLogObserverNestedMessageAndModelObserver(t *testing.T) {
 	ctx := context.Background()
 	logger := &recordingLogger{}
@@ -77,13 +76,15 @@ func TestTelemetryLogObserverNestedMessageAndModelObserver(t *testing.T) {
 	tracer := &invariantTracer{}
 	meter := &invariantMeter{}
 	modLogger := &recordingLogger{}
-	mod := &Module{logger: modLogger, tracer: tracer, meter: meter}
+	withTestOTelProviders(t, tracer, meter)
+	withTestDefaultLogger(t, modLogger)
+	mod := NewModule()
 	bundle, err := mod.Build(ctx, plugin.ModuleEnv{AgentID: "bot"}, map[string]any{"otel_enabled": true})
 	if err != nil {
 		t.Fatalf("telemetry Build failed: %v", err)
 	}
-	if len(bundle.ModelObservers) == 0 {
-		t.Fatalf("telemetry ModelObservers = %d, want >= 1", len(bundle.ModelObservers))
+	if len(bundle.ModelObservers) != 2 {
+		t.Fatalf("telemetry ModelObservers = %d, want 2", len(bundle.ModelObservers))
 	}
 	flow, err := plugin.NewFlow(bundle)
 	if err != nil {
@@ -99,8 +100,8 @@ func TestTelemetryLogObserverNestedMessageAndModelObserver(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ModelObserve failed: %v", err)
 	}
-	if tracer.count() == 0 || len(meter.additions()) == 0 {
-		t.Fatalf("OTel model observation missing span or metric: spans=%d adds=%d", tracer.count(), len(meter.additions()))
+	if tracer.count() != 1 || len(meter.additions()) != 2 {
+		t.Fatalf("OTel model observation missing span or metrics: spans=%d adds=%d", tracer.count(), len(meter.additions()))
 	}
 	foundModelLog := false
 	for _, line := range modLogger.taken() {
@@ -111,5 +112,13 @@ func TestTelemetryLogObserverNestedMessageAndModelObserver(t *testing.T) {
 	}
 	if !foundModelLog {
 		t.Fatalf("model observation log missing in %v", modLogger.taken())
+	}
+	diags, err := flow.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics failed: %v", err)
+	}
+	snap, ok := diags[ModuleName].(DiagnosticsSnapshot)
+	if !ok || !snap.Observer || !snap.OTELEnabled || snap.ModelObserved != 1 || snap.Errors != 0 {
+		t.Fatalf("DiagnosticsSnapshot = %+v, want Observer=true OTELEnabled=true ModelObserved=1 Errors=0", diags[ModuleName])
 	}
 }

@@ -39,6 +39,7 @@ type segment struct {
 	consumed    []event.EventID
 	reflowTasks []event.TaskID
 	reflowSeen  map[event.TaskID]bool
+	reflowKeys  map[event.EventID]bool
 	started     time.Time
 	rounds      int
 	dirty       bool
@@ -61,7 +62,35 @@ func (s *segment) attachReflow(taskID event.TaskID) bool {
 	}
 	s.reflowSeen[taskID] = true
 	s.reflowTasks = append(s.reflowTasks, taskID)
+	s.markReflowKey(event.EventID("task-reflow-" + string(taskID)))
 	return true
+}
+
+func (s *segment) markReflowKey(key event.EventID) {
+	if s == nil || key == "" {
+		return
+	}
+	if s.reflowKeys == nil {
+		s.reflowKeys = map[event.EventID]bool{}
+	}
+	s.reflowKeys[key] = true
+}
+
+func (s *segment) nonReflowConsumed() []event.EventID {
+	if s == nil || len(s.consumed) == 0 {
+		return nil
+	}
+	if len(s.reflowKeys) == 0 {
+		return append([]event.EventID(nil), s.consumed...)
+	}
+	out := make([]event.EventID, 0, len(s.consumed))
+	for _, key := range s.consumed {
+		if s.reflowKeys[key] {
+			continue
+		}
+		out = append(out, key)
+	}
+	return out
 }
 
 // Consumer is the resident consumption loop of one address. It is the only
@@ -253,7 +282,12 @@ func (c *Consumer) run(ctx context.Context) {
 // consume, and the fact a producer commits beside the mount is woken on after
 // its commit.
 func (c *Consumer) chainHeldAtMount() bool {
-	if len(c.syncChain()) > 0 {
+	facts, err := c.syncChain()
+	if err != nil {
+		consumerWarn("tagent: consumer mount chain sync failed agent=%s session=%s err=%v", c.addr.AgentID, c.addr.SessionID, err)
+		return false
+	}
+	if len(facts) > 0 {
 		return true
 	}
 	if ledger := c.loop.taskLedgerOf(); ledger != nil && len(ledger.PendingReflow(c.addr)) > 0 {
@@ -363,35 +397,54 @@ func (c *Consumer) consume(ctx context.Context) {
 			staged := c.loop.stageReflowEvents(ctx, Invocation{
 				Address:  c.addr,
 				Instance: c.loop.instance,
-			}, nil)
-			pull := c.pullDriving()
+			}, attemptedReflow)
+			pull, err := c.pullDriving()
+			if err != nil {
+				consumerWarn("tagent: consumer chain pull failed agent=%s session=%s err=%v", c.addr.AgentID, c.addr.SessionID, err)
+				return
+			}
+			var closedReflow []event.TaskID
+			var pendingReflow []stagedReflow
+			for _, item := range staged {
+				if pull.inClosedHistory(item.event) {
+					closedReflow = append(closedReflow, item.taskID)
+					continue
+				}
+				pendingReflow = append(pendingReflow, item)
+			}
+			if len(closedReflow) > 0 {
+				failedClosed, consumeErr := c.loop.consumeReflowTasks(ctx, c.addr, closedReflow)
+				if consumeErr != nil {
+					for _, taskID := range failedClosed {
+						attemptedReflow[taskID] = true
+					}
+				}
+			}
 			if !pull.drove() {
-				retry := unattemptedReflow(staged, attemptedReflow)
-				if len(retry) == 0 {
+				if len(pendingReflow) == 0 {
 					return
 				}
-				driving := make([]event.Event, 0, len(retry))
-				material := make([]event.Event, 0, len(retry))
-				for _, item := range retry {
+				driving := make([]event.Event, 0, len(pendingReflow))
+				material := make([]event.Event, 0, len(pendingReflow))
+				for _, item := range pendingReflow {
 					driving = append(driving, item.event)
-					if !pull.inClosedHistory(item.event) {
-						material = append(material, item.event)
-					}
+					material = append(material, item.event)
 				}
 				if confirm == nil {
 					confirm = c.loop.beginWriter(passWriterName(driving, c.addr))
 				}
 				seg := c.openSegment(ctx, driving, material)
-				for _, item := range retry {
+				for _, item := range pendingReflow {
 					seg.attachReflow(item.taskID)
+					seg.markReflowKey(item.key)
 					c.markRead(item.key)
 				}
 			} else {
 				driving := pull.driving
 				material := pull.material
 				pulledKeys := eventKeySet(driving)
-				for _, item := range staged {
-					if pulledKeys[item.key] || pull.inClosedHistory(item.event) {
+				for _, item := range pendingReflow {
+					if pulledKeys[item.key] {
 						continue
 					}
 					driving = append(driving, item.event)
@@ -404,8 +457,9 @@ func (c *Consumer) consume(ctx context.Context) {
 					confirm = c.loop.beginWriter(passWriterName(driving, c.addr))
 				}
 				seg := c.openSegment(ctx, driving, material)
-				for _, item := range staged {
+				for _, item := range pendingReflow {
 					seg.attachReflow(item.taskID)
+					seg.markReflowKey(item.key)
 					c.markRead(item.key)
 				}
 			}
@@ -415,7 +469,6 @@ func (c *Consumer) consume(ctx context.Context) {
 			for _, taskID := range failedReflow {
 				attemptedReflow[taskID] = true
 			}
-			return
 		}
 		if !advanced {
 			return
@@ -431,20 +484,6 @@ func (c *Consumer) markRead(key event.EventID) {
 	c.mu.Lock()
 	c.read[key] = true
 	c.mu.Unlock()
-}
-
-// unattemptedReflow returns staged reflows not yet attempted in the current pass.
-func unattemptedReflow(staged []stagedReflow, attempted map[event.TaskID]bool) []stagedReflow {
-	if len(staged) == 0 {
-		return nil
-	}
-	var out []stagedReflow
-	for _, item := range staged {
-		if !attempted[item.taskID] {
-			out = append(out, item)
-		}
-	}
-	return out
 }
 
 // eventKeySet returns the set of non-empty event keys in events.
@@ -559,13 +598,16 @@ func (p pulledEvents) inClosedHistory(evt event.Event) bool {
 	return true
 }
 
-func (c *Consumer) syncChain() []event.Event {
+func (c *Consumer) syncChain() ([]event.Event, error) {
 	for {
 		c.mu.Lock()
 		offset, anchor := len(c.chain), c.anchor
 		c.mu.Unlock()
 
-		delta, reset := c.loop.sessionFactsSince(c.addr, offset, anchor)
+		delta, reset, err := c.loop.sessionFactsSince(c.addr, offset, anchor)
+		if err != nil {
+			return nil, err
+		}
 
 		c.mu.Lock()
 		if !reset && (len(c.chain) != offset || c.anchor != anchor) {
@@ -575,7 +617,7 @@ func (c *Consumer) syncChain() []event.Event {
 		c.foldDeltaLocked(delta, reset)
 		out := slices.Clone(c.chain)
 		c.mu.Unlock()
-		return out
+		return out, nil
 	}
 }
 
@@ -625,13 +667,16 @@ func (c *Consumer) foldDeltaLocked(delta []event.Event, reset bool) {
 	c.anchor = c.chain[len(c.chain)-1].Key
 }
 
-func (c *Consumer) pullDriving() pulledEvents {
+func (c *Consumer) pullDriving() (pulledEvents, error) {
 	for {
 		c.mu.Lock()
 		offset, anchor := len(c.chain), c.anchor
 		c.mu.Unlock()
 
-		delta, reset := c.loop.sessionFactsSince(c.addr, offset, anchor)
+		delta, reset, err := c.loop.sessionFactsSince(c.addr, offset, anchor)
+		if err != nil {
+			return pulledEvents{}, err
+		}
 
 		c.mu.Lock()
 		if !reset && (len(c.chain) != offset || c.anchor != anchor) {
@@ -641,7 +686,7 @@ func (c *Consumer) pullDriving() pulledEvents {
 		c.foldDeltaLocked(delta, reset)
 		if len(c.chain) == 0 {
 			c.mu.Unlock()
-			return pulledEvents{}
+			return pulledEvents{}, nil
 		}
 		from := c.scanPos
 		if len(c.named) > 0 {
@@ -675,7 +720,7 @@ func (c *Consumer) pullDriving() pulledEvents {
 		}
 		c.scanPos = len(c.chain)
 		c.mu.Unlock()
-		return pull
+		return pull, nil
 	}
 }
 
@@ -878,15 +923,25 @@ func mergeUniqueStrings(lists ...[]string) []string {
 // them within the same consumption pass.
 func (c *Consumer) driveSegment(ctx context.Context, seg *segment) (bool, []event.TaskID) {
 	staged := c.loop.stageReflowEvents(ctx, seg.inv, seg.reflowSeen)
-	pull := c.pullDriving()
+	pull, err := c.pullDriving()
+	if err != nil {
+		failedReflow, _ := c.closeSegment(ctx, seg, Decision{}, model.Outcome{Kind: model.KindFailed}, decisionRound{}, fmt.Errorf("tagent: session chain pull failed: %w", err))
+		return true, failedReflow
+	}
 	c.applyPull(ctx, seg, pull)
 	pulledKeys := eventKeySet(pull.driving)
+	var closedReflow []event.TaskID
 	for _, item := range staged {
+		if pull.inClosedHistory(item.event) {
+			closedReflow = append(closedReflow, item.taskID)
+			continue
+		}
 		if !seg.attachReflow(item.taskID) {
 			continue
 		}
+		seg.markReflowKey(item.key)
 		c.markRead(item.key)
-		if !pulledKeys[item.key] && !pull.inClosedHistory(item.event) {
+		if !pulledKeys[item.key] {
 			seg.transcript = append(seg.transcript, item.event.Message)
 			if item.key != "" {
 				seg.consumed = append(seg.consumed, item.key)
@@ -894,8 +949,12 @@ func (c *Consumer) driveSegment(ctx context.Context, seg *segment) (bool, []even
 			seg.dirty = true
 		}
 	}
+	var failedClosed []event.TaskID
+	if len(closedReflow) > 0 {
+		failedClosed, _ = c.loop.consumeReflowTasks(ctx, c.addr, closedReflow)
+	}
 	if !seg.dirty {
-		return false, nil
+		return false, failedClosed
 	}
 	round := closingRound(seg.policy, seg.rounds, time.Since(seg.started))
 	transcript := append([]model.Message(nil), seg.transcript...)
@@ -907,8 +966,8 @@ func (c *Consumer) driveSegment(ctx context.Context, seg *segment) (bool, []even
 	}
 	decision, outcome, receipts, err := c.loop.decideOn(ctx, seg.inv, seg.consumed, transcript, round, c.binding())
 	if err != nil {
-		c.closeSegment(ctx, seg, decision, outcome, round, err)
-		return true, append([]event.TaskID(nil), seg.reflowTasks...)
+		failedReflow, _ := c.closeSegment(ctx, seg, decision, outcome, round, err)
+		return true, append(failedClosed, failedReflow...)
 	}
 	seg.dirty = false
 	seg.decisions = append(seg.decisions, decision)
@@ -917,18 +976,20 @@ func (c *Consumer) driveSegment(ctx context.Context, seg *segment) (bool, []even
 		seg.transcript = append(seg.transcript, receipts...)
 		seg.rounds++
 		if round.final {
-			if !c.closeSegment(ctx, seg, decision, outcome, round, nil) {
-				return true, append([]event.TaskID(nil), seg.reflowTasks...)
+			failedReflow, ok := c.closeSegment(ctx, seg, decision, outcome, round, nil)
+			if !ok {
+				return true, append(failedClosed, failedReflow...)
 			}
-			return true, nil
+			return true, failedClosed
 		}
 		seg.dirty = true
-		return true, nil
+		return true, failedClosed
 	}
-	if !c.closeSegment(ctx, seg, decision, outcome, round, nil) {
-		return true, append([]event.TaskID(nil), seg.reflowTasks...)
+	failedReflow, ok := c.closeSegment(ctx, seg, decision, outcome, round, nil)
+	if !ok {
+		return true, append(failedClosed, failedReflow...)
 	}
-	return true, nil
+	return true, failedClosed
 }
 
 // applyPull lands one pull on a segment: every driving fact is observed and
@@ -958,7 +1019,7 @@ func (c *Consumer) applyPull(ctx context.Context, seg *segment, pull pulledEvent
 // reflows only after a KindCompleted close whose commitOutput succeeded,
 // delivers the SegmentAnswer, and returns whether task reflows were eligible
 // for consumption.
-func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Decision, outcome model.Outcome, round decisionRound, cause error) bool {
+func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Decision, outcome model.Outcome, round decisionRound, cause error) ([]event.TaskID, bool) {
 	turn := Turn{
 		InvocationID:  seg.inv.InvocationID,
 		DecisionCount: len(seg.decisions),
@@ -972,32 +1033,52 @@ func (c *Consumer) closeSegment(ctx context.Context, seg *segment, decision Deci
 			turn.Failure = strings.TrimSpace(err.Error())
 		}
 	}
+	commitInputs := seg.consumed
+	shouldCommitOutput := cause == nil
+	if len(seg.reflowTasks) > 0 && outcome.Kind != model.KindCompleted {
+		commitInputs = seg.nonReflowConsumed()
+		if shouldCommitOutput {
+			shouldCommitOutput = len(commitInputs) > 0
+		}
+	}
 	var outputErr error
-	if cause == nil && (len(seg.reflowTasks) == 0 || outcome.Kind == model.KindCompleted) {
-		if err := c.loop.commitOutput(ctx, seg.inv, decision, outcome, seg.consumed); err != nil {
+	if shouldCommitOutput {
+		if err := c.loop.commitOutput(ctx, seg.inv, decision, outcome, commitInputs); err != nil {
 			outputErr = err
 			cause = fmt.Errorf("tagent: the output fact of the segment did not commit: %w", err)
 		}
 	}
+	var failedReflow []event.TaskID
 	consumedOK := cause == nil && outputErr == nil && outcome.Kind == model.KindCompleted
 	if consumedOK {
-		c.loop.consumeReflowTasks(ctx, c.addr, seg.reflowTasks)
+		var consumeErr error
+		failedReflow, consumeErr = c.loop.consumeReflowTasks(ctx, c.addr, seg.reflowTasks)
+		if consumeErr != nil {
+			consumedOK = false
+			cause = fmt.Errorf("tagent: task reflow consume failed: %w", consumeErr)
+		}
+	} else if len(seg.reflowTasks) > 0 {
+		failedReflow = append([]event.TaskID(nil), seg.reflowTasks...)
 	}
 	if cause != nil {
 		turn.Terminal = model.KindFailed
 		turn.Failure = strings.TrimSpace(cause.Error())
 	}
+	answerConsumed := seg.consumed
+	if len(seg.reflowTasks) > 0 && outcome.Kind != model.KindCompleted {
+		answerConsumed = commitInputs
+	}
 	answer := SegmentAnswer{
 		Turn:     turn,
 		Err:      cause,
 		Trigger:  seg.trigger,
-		Consumed: append([]event.EventID(nil), seg.consumed...),
+		Consumed: append([]event.EventID(nil), answerConsumed...),
 		Body:     assistantOf(outcome).Content,
 	}
 	c.settleSegment(ctx, seg, answer, true)
 	consumerDebug("tagent: consumer segment close invocation=%s decisions=%d terminal=%s consumed=%d",
-		seg.inv.InvocationID, turn.DecisionCount, turn.Terminal, len(seg.consumed))
-	return consumedOK
+		seg.inv.InvocationID, turn.DecisionCount, turn.Terminal, len(answerConsumed))
+	return failedReflow, consumedOK
 }
 
 // abandonIfFlying settles the segment an abnormal exit left flying — a panic
@@ -1039,7 +1120,9 @@ func (c *Consumer) abandonSegment() {
 // consumed input keys, clears flying, wakes waiters, and retires the intake.
 func (c *Consumer) settleSegment(ctx context.Context, seg *segment, answer SegmentAnswer, committed bool) {
 	if committed {
-		c.syncChain()
+		if _, err := c.syncChain(); err != nil {
+			consumerWarn("tagent: consumer chain sync after settle failed agent=%s session=%s err=%v", c.addr.AgentID, c.addr.SessionID, err)
+		}
 		if c.deliver != nil {
 			c.deliver(ctx, c.addr, answer)
 		}
@@ -1168,7 +1251,9 @@ func (c *Consumer) WaitAnswer(ctx context.Context, keys []event.EventID) (Segmen
 	}
 	for {
 		if c.hasExpiredCachedAnswer(keys) {
-			c.syncChain()
+			if _, err := c.syncChain(); err != nil {
+				return SegmentAnswer{}, err
+			}
 		}
 		c.mu.Lock()
 		cached, held := c.cachedAnswerLocked(keys)
@@ -1177,13 +1262,21 @@ func (c *Consumer) WaitAnswer(ctx context.Context, keys []event.EventID) (Segmen
 		if held {
 			return cached, cached.Err
 		}
-		if answer, ok := c.answerOfChain(keys); ok {
+		answer, ok, err := c.answerOfChain(keys)
+		if err != nil {
+			return SegmentAnswer{}, err
+		}
+		if ok {
 			return answer, answer.Err
 		}
 		select {
 		case <-notify:
 		case <-c.done:
-			if answer, ok := c.answerFor(keys); ok {
+			answer, ok, err := c.answerFor(keys)
+			if err != nil {
+				return SegmentAnswer{}, err
+			}
+			if ok {
 				return answer, answer.Err
 			}
 			return SegmentAnswer{}, ErrSegmentCancelled
@@ -1200,15 +1293,17 @@ func (c *Consumer) WaitAnswer(ctx context.Context, keys []event.EventID) (Segmen
 // stays readable. An answer the process does not index is read back from the
 // output fact that closed its segment, so the cache only accelerates a wait the chain
 // can satisfy and the only copy of an answer no fact records never leaves it.
-func (c *Consumer) answerFor(keys []event.EventID) (SegmentAnswer, bool) {
+func (c *Consumer) answerFor(keys []event.EventID) (SegmentAnswer, bool, error) {
 	if c.hasExpiredCachedAnswer(keys) {
-		c.syncChain()
+		if _, err := c.syncChain(); err != nil {
+			return SegmentAnswer{}, false, err
+		}
 	}
 	c.mu.Lock()
 	cached, held := c.cachedAnswerLocked(keys)
 	c.mu.Unlock()
 	if held {
-		return cached, true
+		return cached, true, nil
 	}
 	return c.answerOfChain(keys)
 }
@@ -1250,17 +1345,20 @@ func (c *Consumer) cachedAnswerLocked(keys []event.EventID) (SegmentAnswer, bool
 // terminal unknown and the count zero — rather than defaulting to a completed word or
 // inventing decisions the fact never recorded. The read adds no fact, starts no
 // segment and leaves the cache as it stands.
-func (c *Consumer) answerOfChain(keys []event.EventID) (SegmentAnswer, bool) {
-	matched, consumed, rebuildable := c.outputFactOf(keys)
+func (c *Consumer) answerOfChain(keys []event.EventID) (SegmentAnswer, bool, error) {
+	matched, consumed, rebuildable, err := c.outputFactOf(keys)
+	if err != nil {
+		return SegmentAnswer{}, false, err
+	}
 	if !rebuildable {
-		return SegmentAnswer{}, false
+		return SegmentAnswer{}, false, nil
 	}
 	return SegmentAnswer{
 		Turn:     turnOfOutput(matched),
 		Trigger:  matched.Meta[outputMetaTrigger],
 		Consumed: consumed,
 		Body:     matched.Message.Content,
-	}, true
+	}, true, nil
 }
 
 // turnOfOutput rebuilds the stable turn one agent_output fact records: the terminal
@@ -1297,8 +1395,13 @@ func turnOfOutput(evt event.Event) Turn {
 // guessed: an output whose metadata is missing, empty or unparseable names no input,
 // and an output beside no invocation names no turn, so neither is an answer a key
 // can rebuild.
-func (c *Consumer) outputFactOf(keys []event.EventID) (event.Event, []event.EventID, bool) {
-	return outputFactInChain(c.syncChain(), keys)
+func (c *Consumer) outputFactOf(keys []event.EventID) (event.Event, []event.EventID, bool, error) {
+	facts, err := c.syncChain()
+	if err != nil {
+		return event.Event{}, nil, false, err
+	}
+	matched, consumed, ok := outputFactInChain(facts, keys)
+	return matched, consumed, ok, nil
 }
 
 func outputFactInChain(facts []event.Event, keys []event.EventID) (event.Event, []event.EventID, bool) {
@@ -1612,12 +1715,11 @@ func (cs *Consumers) awaitStopped(deadline time.Time) []string {
 	return nil
 }
 
-// settleRemaining cancels every loop of the snapshot that has not confirmed its
-// exit at the deadline and reports their addresses as unsettled. A loop whose
-// done channel closed meanwhile is skipped, and no wait blocks on the exits of
-// the loops that stay open.
+const settleCancelGrace = 250 * time.Millisecond
+
 func (cs *Consumers) settleRemaining(loops []*Consumer) []string {
 	var flying []string
+	var canceled []*Consumer
 	for _, rest := range loops {
 		select {
 		case <-rest.done:
@@ -1630,7 +1732,20 @@ func (cs *Consumers) settleRemaining(loops []*Consumer) []string {
 		if cancel != nil {
 			cancel()
 		}
+		canceled = append(canceled, rest)
 		flying = append(flying, "consumer:"+string(rest.addr.AgentID)+"/"+string(rest.addr.SessionID))
+	}
+	if len(canceled) == 0 {
+		return flying
+	}
+	graceTimer := time.NewTimer(settleCancelGrace)
+	defer graceTimer.Stop()
+	for _, rest := range canceled {
+		select {
+		case <-rest.done:
+		case <-graceTimer.C:
+			return flying
+		}
 	}
 	return flying
 }

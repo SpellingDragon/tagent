@@ -51,6 +51,7 @@ func inherit(a *Assembly, base *Assembly) {
 	if base == nil {
 		return
 	}
+	zeroTools := a.Tools != nil && len(a.Tools) == 0
 	if a.Description == "" {
 		a.Description = base.Description
 	}
@@ -58,13 +59,23 @@ func inherit(a *Assembly, base *Assembly) {
 		a.Model = base.Model
 	}
 	if a.Skills == nil {
-		a.Skills = cloneStrings(base.Skills)
-	}
-	if a.Tools == nil {
-		a.Tools = cloneStrings(base.Tools)
+		if zeroTools {
+			a.Skills = []string{}
+		} else {
+			a.Skills = cloneStrings(base.Skills)
+		}
 	}
 	if a.MCP == nil {
-		a.MCP = cloneStrings(base.MCP)
+		if zeroTools {
+			a.MCP = []string{}
+		} else {
+			a.MCP = cloneStrings(base.MCP)
+		}
+	}
+	if a.Tools == nil {
+		if len(base.Tools) > 0 || (len(a.MCP) == 0 && len(a.Skills) == 0) {
+			a.Tools = cloneStrings(base.Tools)
+		}
 	}
 	if a.Temperature == nil {
 		a.Temperature = cloneFloat64(base.Temperature)

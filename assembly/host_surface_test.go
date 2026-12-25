@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,10 +23,13 @@ import (
 	"github.com/SpellingDragon/tagent/api/plugin"
 	"github.com/SpellingDragon/tagent/memory"
 	"github.com/SpellingDragon/tagent/memory/ledger"
+	"github.com/SpellingDragon/tagent/memory/replay"
 	"github.com/SpellingDragon/tagent/memory/search"
 	"github.com/SpellingDragon/tagent/runtime/agent"
+	"github.com/SpellingDragon/tagent/runtime/checkpoint"
 	"github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/task"
+	"github.com/SpellingDragon/tagent/runtime/task/approval"
 	tagentexec "github.com/SpellingDragon/tagent/tool/exec"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -501,8 +507,20 @@ type scanTrackingFactStore struct {
 	mu             sync.Mutex
 	scanOffsets    []int
 	getErr         error
+	scanErr        error
+	listErr        error
 	overrideOffset int
 	overrideRecs   []durable.FactRecord
+}
+
+func (s *scanTrackingFactStore) ListScopes(ctx context.Context) ([]durable.Scope, error) {
+	s.mu.Lock()
+	err := s.listErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.FactStore.ListScopes(ctx)
 }
 
 func (s *scanTrackingFactStore) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
@@ -518,6 +536,10 @@ func (s *scanTrackingFactStore) Get(ctx context.Context, scope durable.Scope, id
 func (s *scanTrackingFactStore) Scan(ctx context.Context, q durable.ScanQuery) ([]durable.FactRecord, error) {
 	s.mu.Lock()
 	s.scanOffsets = append(s.scanOffsets, q.Offset)
+	if err := s.scanErr; err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
 	if s.overrideOffset > 0 && q.Offset == s.overrideOffset && len(s.overrideRecs) > 0 {
 		out := append([]durable.FactRecord(nil), s.overrideRecs...)
 		s.overrideRecs = nil
@@ -585,11 +607,12 @@ func TestRunMemIndexOwnershipAndRollbackClosure(t *testing.T) {
 		},
 	}
 	seedAddr := event.Address{AgentID: "user", SessionID: "rollback-s1"}
-	seedRec := encodedEventFactRecord(t, seedAddr, "evt-rollback-seed", event.TypeExternalInput, model.RoleUser, "index warmup body", nil)
+	seedRec := encodedEventFactRecord(t, seedAddr, "evt-rollback-seed", "custom.seed.fact", model.RoleUser, "index warmup body", nil)
+	var seedCommitErr error
 	seedTool := &seedDeclarationTool{
 		onDecl: func() {
 			if capturedCommitter != nil {
-				_, _ = capturedCommitter.CommitFact(ctx, plugin.PendingFact{
+				_, seedCommitErr = capturedCommitter.CommitFact(ctx, plugin.PendingFact{
 					ID:        seedRec.Header.ID,
 					Target:    seedAddr,
 					Timestamp: seedRec.Header.Timestamp,
@@ -625,6 +648,9 @@ func TestRunMemIndexOwnershipAndRollbackClosure(t *testing.T) {
 		"peer": {Model: surfaceModel{}},
 	}, WithEmbedder(rollbackEmb), WithModules(seedMod)); !errors.Is(err, errAgentReferenceCycle) {
 		t.Fatalf("Assemble failing after warmup err = %v, want errAgentReferenceCycle", err)
+	}
+	if seedCommitErr != nil {
+		t.Fatalf("seed-committer custom fact commit err = %v, want nil", seedCommitErr)
 	}
 	select {
 	case <-rollbackEmb.started:
@@ -990,5 +1016,1255 @@ func TestRunWiringScopedCommitterIndexWarnRecoverySortAndFactLookups(t *testing.
 	offs := histStore.offsets()
 	if len(offs) < 2 || offs[len(offs)-2] != 2 || offs[len(offs)-1] != 0 {
 		t.Fatalf("reset scan offsets tail = %v, want [..., 2, 0]", offs)
+	}
+}
+
+func TestScopedFactCommitterPerMountIsolationAndReservedTypes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var probeCommitter plugin.ScopedFactCommitter
+	probeMod := plugin.ModuleFunc{
+		ModuleName: "third-party-probe",
+		BuildFunc: func(_ context.Context, env plugin.ModuleEnv, _ map[string]any) (plugin.Bundle, error) {
+			probeCommitter = env.Committer
+			return plugin.Bundle{Name: "third-party-probe"}, nil
+		},
+	}
+
+	store := ledger.NewMemoryFactStore()
+	sender := &surfaceSender{}
+	coMountedDecl := &config.Declaration{
+		Entry: "user",
+		Agents: []config.AgentSpec{{
+			ID:    "user",
+			Model: "surface-model",
+			Plugins: []config.PluginMount{
+				{Name: approval.ModuleName},
+				{Name: delivery.ModuleName},
+				{Name: "third-party-probe"},
+			},
+		}},
+	}
+	run, err := Assemble(ctx, coMountedDecl, map[event.AgentID]NativeAgent{
+		"user": {Model: surfaceModel{}},
+	}, WithFactStore(store), WithSender(sender), WithModules(probeMod))
+	if err != nil {
+		t.Fatalf("Assemble co-mounted run: %v", err)
+	}
+	defer func() { _, _ = run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}) }()
+
+	if probeCommitter == nil {
+		t.Fatal("third-party-probe did not receive Committer")
+	}
+	userAddr := event.Address{AgentID: "user", SessionID: "iso-s1"}
+
+	reservedTypes := []string{
+		approval.ApprovalRecordType,
+		task.TaskRecordFactType,
+		delivery.SettlementType,
+		event.TypeExternalInput,
+		event.TypeAgentOutput,
+		event.TypeActionCommand,
+		event.TypeThinkingPlan,
+		event.TypeContextCompress,
+		event.TypeTaskSettled,
+		event.TypeFeedback,
+		event.TypeGovernance,
+		event.TypeFileFact,
+		event.TypeAttentionQuestion,
+		event.TypeAttentionAnswer,
+		event.TypeAttentionClearance,
+		"recovery_hint",
+		replay.ProjectionTypeSegmentFold,
+		replay.ProjectionTypeHistorySummary,
+		"tagent.approval.fact",
+		"compress.request",
+		"checkpoint.slice",
+		"final_round.request",
+		" tagent.approval.request ",
+		"TAGENT.task.fact",
+		"",
+		"   ",
+	}
+	for i, typ := range reservedTypes {
+		if _, err := probeCommitter.CommitFact(ctx, plugin.PendingFact{
+			ID:     event.EventID("probe-reserved-" + string(rune('a'+(i%26))) + "-" + time.Now().UTC().Format("150405.000000000")),
+			Target: userAddr,
+			Type:   typ,
+			Body:   []byte(`{}`),
+		}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+			t.Errorf("third-party-probe CommitFact(type=%q) err = %v, want ErrScopeUnauthorized", typ, err)
+		}
+	}
+	if _, err := probeCommitter.CommitFact(ctx, plugin.PendingFact{
+		ID:   "probe-framework-custom",
+		Type: "custom.plugin.note",
+		Body: []byte(`{"note":"fw"}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("third-party-probe CommitFact(Framework) err = %v, want ErrScopeUnauthorized", err)
+	}
+	if _, err := probeCommitter.CommitFact(ctx, plugin.PendingFact{
+		ID:     "probe-custom-ok",
+		Target: userAddr,
+		Type:   "custom.plugin.note",
+		Body:   []byte(`{"note":"ok"}`),
+	}); err != nil {
+		t.Fatalf("third-party-probe CommitFact(custom.plugin.note) err = %v, want nil", err)
+	}
+
+	if _, err := run.Approvals().RequestIn(ctx, userAddr, "apr-session-ok", "exec_run", []byte(`{}`), "high", "r1", "need"); err != nil {
+		t.Fatalf("co-mounted approval RequestIn(session) err = %v, want nil", err)
+	}
+	if _, err := run.Approvals().RequestIn(ctx, event.Address{}, "apr-fw-ok", "exec_run", []byte(`{}`), "high", "r1", "need"); err != nil {
+		t.Fatalf("co-mounted approval RequestIn(framework) err = %v, want nil", err)
+	}
+	if outcome, cause := run.deliveryConsumer.Deliver(ctx, "obl-co-ok", plugin.DeliveryPayload{Target: userAddr, Content: "hello"}); outcome != delivery.OutcomeSent {
+		t.Fatalf("co-mounted delivery Deliver = (%d, %q), want sent", outcome, cause)
+	}
+
+	plainRun, _ := surfaceAssemble(t)
+	defer func() { _, _ = plainRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}) }()
+
+	aprEnv := plainRun.moduleEnvForMount("user", config.PluginMount{Name: approval.ModuleName})
+	if _, err := aprEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:     "apr-env-sess-ok",
+		Target: userAddr,
+		Type:   approval.ApprovalRecordType,
+		Body:   []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("approval Committer session ApprovalRecordType err = %v, want nil", err)
+	}
+	if _, err := aprEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:   "apr-env-fw-ok",
+		Type: approval.ApprovalRecordType,
+		Body: []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("approval Committer Framework ApprovalRecordType err = %v, want nil", err)
+	}
+	if _, err := aprEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:     "apr-env-task-denied",
+		Target: userAddr,
+		Type:   task.TaskRecordFactType,
+		Body:   []byte(`{}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("approval Committer TaskRecordFactType err = %v, want ErrScopeUnauthorized", err)
+	}
+	if _, err := aprEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:     "apr-env-delivery-denied",
+		Target: userAddr,
+		Type:   delivery.SettlementType,
+		Body:   []byte(`{}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("approval Committer SettlementType err = %v, want ErrScopeUnauthorized", err)
+	}
+
+	delivEnv := plainRun.moduleEnvForMount("user", config.PluginMount{Name: delivery.ModuleName})
+	if _, err := delivEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:     "deliv-env-sess-ok",
+		Target: userAddr,
+		Type:   delivery.SettlementType,
+		Body:   []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("delivery Committer session SettlementType err = %v, want nil", err)
+	}
+	if _, err := delivEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:   "deliv-env-fw-denied",
+		Type: delivery.SettlementType,
+		Body: []byte(`{}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("delivery Committer Framework err = %v, want ErrScopeUnauthorized", err)
+	}
+	if _, err := delivEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:     "deliv-env-apr-denied",
+		Target: userAddr,
+		Type:   approval.ApprovalRecordType,
+		Body:   []byte(`{}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("delivery Committer ApprovalRecordType err = %v, want ErrScopeUnauthorized", err)
+	}
+
+	disabledAprEnv := plainRun.moduleEnvForMount("user", config.PluginMount{Name: approval.ModuleName, Disabled: true})
+	if _, err := disabledAprEnv.Committer.CommitFact(ctx, plugin.PendingFact{
+		ID:   "disabled-apr-fw-denied",
+		Type: approval.ApprovalRecordType,
+		Body: []byte(`{}`),
+	}); !errors.Is(err, plugin.ErrScopeUnauthorized) {
+		t.Errorf("disabled approval Committer err = %v, want ErrScopeUnauthorized", err)
+	}
+
+	soloAprRun, err := Assemble(ctx, &config.Declaration{
+		Entry: "user",
+		Agents: []config.AgentSpec{{
+			ID:      "user",
+			Model:   "surface-model",
+			Plugins: []config.PluginMount{{Name: approval.ModuleName}},
+		}},
+	}, map[event.AgentID]NativeAgent{"user": {Model: surfaceModel{}}})
+	if err != nil {
+		t.Fatalf("Assemble single-mount approval run: %v", err)
+	}
+	defer func() { _, _ = soloAprRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}) }()
+	if _, err := soloAprRun.Approvals().RequestIn(ctx, event.Address{}, "solo-apr-fw", "exec_run", []byte(`{}`), "high", "r1", "need"); err != nil {
+		t.Fatalf("single-mount approval RequestIn(framework) err = %v, want nil", err)
+	}
+}
+
+type surfaceFuncModel struct {
+	name string
+	fn   func(context.Context, *model.Request) (model.Message, error)
+}
+
+func (m surfaceFuncModel) Info() model.Info { return model.Info{Name: m.name} }
+
+func (m surfaceFuncModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	msg, err := m.fn(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{Done: true, Choices: []model.Choice{{Message: msg}}}
+	close(ch)
+	return ch, nil
+}
+
+func TestRunCloseTwoPhaseDrainAndPendingReflowReport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	subStarted := make(chan struct{})
+	releaseSub := make(chan struct{})
+	var closeSubOnce sync.Once
+	defer closeSubOnce.Do(func() { close(releaseSub) })
+
+	var (
+		mainCalls    atomic.Int32
+		sawReflowTok atomic.Bool
+	)
+	mainModel := surfaceFuncModel{
+		name: "main-m",
+		fn: func(_ context.Context, req *model.Request) (model.Message, error) {
+			n := mainCalls.Add(1)
+			for _, m := range req.Messages {
+				if strings.Contains(m.Content, "DRAIN_REFLOW_OK_42") {
+					sawReflowTok.Store(true)
+				}
+			}
+			switch n {
+			case 1:
+				return model.Message{
+					Role: model.RoleAssistant,
+					ToolCalls: []model.ToolCall{{
+						ID:       "call-sub-1",
+						Type:     "function",
+						Function: model.FunctionDefinitionParam{Name: "worker", Arguments: []byte(`{"input":"work"}`)},
+					}},
+				}, nil
+			case 2:
+				return model.Message{Role: model.RoleAssistant, Content: "dispatched"}, nil
+			default:
+				return model.Message{Role: model.RoleAssistant, Content: "parent-consumed-reflow"}, nil
+			}
+		},
+	}
+	subModel := surfaceFuncModel{
+		name: "sub-m",
+		fn: func(_ context.Context, _ *model.Request) (model.Message, error) {
+			select {
+			case <-subStarted:
+			default:
+				close(subStarted)
+			}
+			<-releaseSub
+			return model.Message{Role: model.RoleAssistant, Content: "DRAIN_REFLOW_OK_42"}, nil
+		},
+	}
+
+	decl := &config.Declaration{
+		Entry: "main",
+		Agents: []config.AgentSpec{
+			{ID: "main", Model: "main-m", Tools: []config.ToolRef{{Agent: "worker"}}},
+			{ID: "worker", Model: "sub-m"},
+		},
+	}
+	run, err := Assemble(ctx, decl, map[event.AgentID]NativeAgent{
+		"main":   {Model: mainModel},
+		"worker": {Model: subModel},
+	})
+	if err != nil {
+		t.Fatalf("Assemble drain run: %v", err)
+	}
+
+	addr := event.Address{AgentID: "main", SessionID: "drain-parent-1"}
+	if _, err := run.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-drain-start",
+		Address:      addr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "dispatch worker"}},
+	}); err != nil {
+		t.Fatalf("Invoke parent: %v", err)
+	}
+	select {
+	case <-subStarted:
+	case <-ctx.Done():
+		t.Fatal("worker did not start before timeout")
+	}
+
+	type closeResult struct {
+		rep agent.DrainReport
+		err error
+	}
+	closeCh := make(chan closeResult, 1)
+	go func() {
+		rep, cerr := run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(3 * time.Second)})
+		closeCh <- closeResult{rep: rep, err: cerr}
+	}()
+
+	deadlineWait := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineWait) {
+		if run.isClosing() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := run.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-rejected-during-close",
+		Address:      addr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "late external input"}},
+	}); !errors.Is(err, ErrHostClosed) {
+		t.Fatalf("external Invoke during Close Phase 1 err = %v, want ErrHostClosed", err)
+	}
+
+	closeSubOnce.Do(func() { close(releaseSub) })
+	res := <-closeCh
+	if res.err != nil {
+		t.Fatalf("Run.Close err = %v, want nil", res.err)
+	}
+	if !sawReflowTok.Load() {
+		t.Fatalf("parent session did not consume subagent reflow during drain (mainCalls=%d, rep=%+v)", mainCalls.Load(), res.rep)
+	}
+	if !res.rep.Drained || res.rep.Outcome != agent.CloseQuiesced {
+		t.Fatalf("Run.Close report = %+v, want Drained=true Outcome=CloseQuiesced", res.rep)
+	}
+
+	failStore := ledger.NewMemoryFactStore()
+	failingParent := surfaceFuncModel{
+		name: "fail-m",
+		fn: func(_ context.Context, _ *model.Request) (model.Message, error) {
+			return model.Message{}, errors.New("parent-model-unavailable")
+		},
+	}
+	unconsumedRun, err := Assemble(ctx, &config.Declaration{
+		Entry:  "main",
+		Agents: []config.AgentSpec{{ID: "main", Model: "fail-m"}},
+	}, map[event.AgentID]NativeAgent{"main": {Model: failingParent}}, WithFactStore(failStore))
+	if err != nil {
+		t.Fatalf("Assemble unconsumed reflow run: %v", err)
+	}
+	src := event.Address{AgentID: "main", SessionID: "unconsumed-parent"}
+	admitRaw, err := task.EncodeAdmittedFact("task-pending-1", task.Spec{TaskID: "task-pending-1", CallID: "c1", Source: src, Target: src})
+	if err != nil {
+		t.Fatalf("EncodeAdmittedFact: %v", err)
+	}
+	if _, err := unconsumedRun.commitTaskFact(ctx, src, "admit-task-pending-1", task.TaskRecordFactType, admitRaw); err != nil {
+		t.Fatalf("commitTaskFact admitted: %v", err)
+	}
+	settleRaw, err := task.EncodeSettledFact("task-pending-1", task.StatusSettled, "still-waiting", "")
+	if err != nil {
+		t.Fatalf("EncodeSettledFact: %v", err)
+	}
+	if _, err := unconsumedRun.commitTaskFact(ctx, src, "settle-task-pending-1", task.TaskRecordFactType, settleRaw); err != nil {
+		t.Fatalf("commitTaskFact settled: %v", err)
+	}
+	rep, err := unconsumedRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(120 * time.Millisecond)})
+	if err != nil {
+		t.Fatalf("unconsumedRun.Close err = %v", err)
+	}
+	if rep.Drained || rep.Outcome != agent.CloseCut {
+		t.Fatalf("unconsumedRun.Close report = %+v, want Drained=false Outcome=CloseCut", rep)
+	}
+	foundPendingReason := false
+	for _, ob := range rep.Unsettled {
+		if strings.Contains(ob.Reason, "pending reflow") {
+			foundPendingReason = true
+		}
+	}
+	if !foundPendingReason {
+		t.Fatalf("unconsumedRun.Close Unsettled = %+v, want pending reflow obligation", rep.Unsettled)
+	}
+}
+
+func TestRequestBoundaryDelegatedInstructionWithoutDuplication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const customText = "DELEGATED_INSTRUCTION_UNIQUE_MARKER"
+	var (
+		mu       sync.Mutex
+		seenReqs []*model.Request
+	)
+	captureModel := surfaceFuncModel{
+		name: "capture-m",
+		fn: func(_ context.Context, req *model.Request) (model.Message, error) {
+			mu.Lock()
+			seenReqs = append(seenReqs, req)
+			mu.Unlock()
+			return model.Message{Role: model.RoleAssistant, Content: "sub-ack"}, nil
+		},
+	}
+
+	store := &scanTrackingFactStore{FactStore: ledger.NewMemoryFactStore()}
+	run, err := Assemble(ctx, &config.Declaration{
+		Entry:  "worker",
+		Agents: []config.AgentSpec{{ID: "worker", Model: "capture-m"}},
+	}, map[event.AgentID]NativeAgent{"worker": {Model: captureModel}}, WithFactStore(store))
+	if err != nil {
+		t.Fatalf("Assemble boundary run: %v", err)
+	}
+	defer func() { _, _ = run.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}) }()
+
+	subAddr := event.Address{AgentID: "worker", SessionID: "parent#sub:call-bd1"}
+	instrKey := event.EventID("delegated-" + string(subAddr.AgentID) + "@" + string(subAddr.SessionID) + "-instruction")
+	instrRec := encodedEventFactRecord(t, subAddr, instrKey, event.TypeExternalInput, model.RoleSystem, customText, map[string]string{"delegated_part": "instruction"})
+	if _, err := store.AppendCommitted(ctx, durable.Session(subAddr), instrRec); err != nil {
+		t.Fatalf("AppendCommitted instruction: %v", err)
+	}
+
+	view, err := run.requestBoundary(ctx, agent.RequestBoundary{
+		Agent: "worker",
+		Chain: agent.RequestChain{Address: subAddr},
+	})
+	if err != nil {
+		t.Fatalf("requestBoundary(subAddr): %v", err)
+	}
+	if !view.DelegatedInstructionResolved || view.DelegatedInstruction != customText {
+		t.Fatalf("BoundaryView delegated instruction = (%q, resolved=%v), want (%q, true)", view.DelegatedInstruction, view.DelegatedInstructionResolved, customText)
+	}
+	if strings.Contains(view.DynamicSystem, customText) {
+		t.Fatalf("BoundaryView.DynamicSystem duplicated delegated instruction: %q", view.DynamicSystem)
+	}
+
+	plainSub := event.Address{AgentID: "worker", SessionID: "parent#sub:call-bd2"}
+	plainView, err := run.requestBoundary(ctx, agent.RequestBoundary{
+		Agent: "worker",
+		Chain: agent.RequestChain{Address: plainSub},
+	})
+	if err != nil {
+		t.Fatalf("requestBoundary(plainSub): %v", err)
+	}
+	if !plainView.DelegatedInstructionResolved || plainView.DelegatedInstruction != "" {
+		t.Fatalf("plain BoundaryView delegated instruction = (%q, resolved=%v), want (\"\", true)", plainView.DelegatedInstruction, plainView.DelegatedInstructionResolved)
+	}
+
+	if _, err := run.Invoke(ctx, InvokeRequest{
+		InvocationID: "inv-sub-once",
+		Address:      subAddr,
+		Input:        []model.Message{{Role: model.RoleUser, Content: "execute task"}},
+	}); err != nil {
+		t.Fatalf("Invoke(subAddr): %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenReqs) != 1 {
+		t.Fatalf("captured %d model requests, want 1", len(seenReqs))
+	}
+	occurrences := 0
+	for _, msg := range seenReqs[0].Messages {
+		occurrences += strings.Count(msg.Content, customText)
+	}
+	if occurrences != 1 {
+		t.Fatalf("delegated instruction occurrences in model request = %d, want exactly 1 (messages=%+v)", occurrences, seenReqs[0].Messages)
+	}
+}
+
+func TestSessionFactsSinceTrailingNonEventRecordsAndCorruptFailClosed(t *testing.T) {
+	ctx := context.Background()
+	store := &scanTrackingFactStore{FactStore: ledger.NewMemoryFactStore()}
+	run := &Run{store: store}
+	addr := event.Address{AgentID: "user", SessionID: "inc-non-event-tail"}
+	scope := durable.Session(addr)
+
+	appendNonEvent := func(id event.EventID, typ string) {
+		t.Helper()
+		rec := durable.FactRecord{
+			Header: durable.FactHeader{ID: id, Scope: scope, Timestamp: time.Now().UTC(), Type: typ, BodyLen: 2},
+			Body:   []byte(`{}`),
+		}
+		if _, err := store.AppendCommitted(ctx, scope, rec); err != nil {
+			t.Fatalf("AppendCommitted(%s): %v", id, err)
+		}
+	}
+	appendEvent := func(id event.EventID, text string) {
+		t.Helper()
+		rec := encodedEventFactRecord(t, addr, id, event.TypeExternalInput, model.RoleUser, text, nil)
+		if _, err := store.AppendCommitted(ctx, scope, rec); err != nil {
+			t.Fatalf("AppendCommitted(%s): %v", id, err)
+		}
+	}
+
+	appendEvent("e1", "first")
+	appendNonEvent("nf-1", task.TaskRecordFactType)
+	appendEvent("e2", "second")
+	appendNonEvent("nf-2", delivery.SettlementType)
+	appendNonEvent("nf-3", approval.ApprovalRecordType)
+
+	evts, reset, err := run.SessionFactsSince(addr, 0, "")
+	if err != nil || !reset || len(evts) != 2 || evts[0].Key != "e1" || evts[1].Key != "e2" {
+		t.Fatalf("initial SessionFactsSince = (len=%d, reset=%v, err=%v), want ([e1 e2], true, nil)", len(evts), reset, err)
+	}
+
+	appendNonEvent("nf-4", task.TaskRecordFactType)
+	appendNonEvent("nf-5", delivery.SettlementType)
+	appendNonEvent("nf-6", approval.ApprovalRecordType)
+
+	delta, reset, err := run.SessionFactsSince(addr, 2, "e2")
+	if err != nil || reset || len(delta) != 0 {
+		t.Fatalf("SessionFactsSince after non-event tail = (len=%d, reset=%v, err=%v), want (0, false, nil)", len(delta), reset, err)
+	}
+	if offs := store.offsets(); len(offs) != 2 || offs[1] != 2 {
+		t.Fatalf("scan offsets after non-event tail = %v, want [0 2]", offs)
+	}
+
+	appendEvent("e3", "third")
+	appendNonEvent("nf-7", approval.ApprovalRecordType)
+
+	delta, reset, err = run.SessionFactsSince(addr, 2, "e2")
+	if err != nil || reset || len(delta) != 1 || delta[0].Key != "e3" {
+		t.Fatalf("SessionFactsSince with e3 + trailing approval = (len=%d, reset=%v, err=%v), want ([e3], false, nil)", len(delta), reset, err)
+	}
+	if offs := store.offsets(); len(offs) != 3 || offs[2] != 2 {
+		t.Fatalf("scan offsets after e3 = %v, want [0 2 2]", offs)
+	}
+
+	appendEvent("e4", "fourth")
+	delta, reset, err = run.SessionFactsSince(addr, 3, "e3")
+	if err != nil || reset || len(delta) != 1 || delta[0].Key != "e4" {
+		t.Fatalf("SessionFactsSince with e4 = (len=%d, reset=%v, err=%v), want ([e4], false, nil)", len(delta), reset, err)
+	}
+	if offs := store.offsets(); len(offs) != 4 || offs[3] != 8 {
+		t.Fatalf("scan offsets after e4 = %v, want [0 2 2 8]", offs)
+	}
+
+	store.mu.Lock()
+	store.scanErr = durable.ErrArchiveCorrupt
+	store.mu.Unlock()
+
+	if _, _, err := run.SessionFactsSince(addr, 4, "e4"); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("incremental SessionFactsSince corrupt err = %v, want ErrArchiveCorrupt", err)
+	}
+	if _, _, err := run.SessionFactsSince(addr, 0, ""); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("full SessionFactsSince corrupt err = %v, want ErrArchiveCorrupt", err)
+	}
+	if _, _, err := run.SessionFactsSince(event.Address{AgentID: "user"}, 0, ""); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("partial-address SessionFactsSince corrupt err = %v, want ErrArchiveCorrupt", err)
+	}
+	store.mu.Lock()
+	store.scanErr = nil
+	store.listErr = durable.ErrArchiveCorrupt
+	store.mu.Unlock()
+	if _, _, err := run.SessionFactsSince(event.Address{AgentID: "user"}, 0, ""); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("partial-address ListScopes corrupt err = %v, want ErrArchiveCorrupt", err)
+	}
+}
+
+func TestRebuildClosedHistoryFiltersOrphanThinkingPlanToolCalls(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryFactStore()
+	run := &Run{store: store}
+	addr := event.Address{AgentID: "user", SessionID: "orphan-plan-filter"}
+	scope := durable.Session(addr)
+
+	appendEvt := func(evt event.Event) {
+		t.Helper()
+		evt.Owner, evt.Source, evt.Target = addr, addr, addr
+		if evt.Timestamp.IsZero() {
+			evt.Timestamp = time.Now().UTC()
+		}
+		body, err := memory.BodyFromEvent(evt, eventFormat)
+		if err != nil {
+			t.Fatalf("BodyFromEvent: %v", err)
+		}
+		raw, err := body.Encode()
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		rec := durable.FactRecord{
+			Header: durable.FactHeader{ID: evt.Key, Scope: scope, Timestamp: evt.Timestamp, Type: evt.Type, BodyLen: int64(len(raw)), Meta: evt.Meta},
+			Body:   raw,
+		}
+		if _, err := store.AppendCommitted(ctx, scope, rec); err != nil {
+			t.Fatalf("AppendCommitted(%s): %v", evt.Key, err)
+		}
+	}
+
+	mkCall := func(id string) model.ToolCall {
+		return model.ToolCall{ID: id, Type: "function", Function: model.FunctionDefinitionParam{Name: "noop", Arguments: []byte(`{}`)}}
+	}
+
+	appendEvt(event.Event{Key: "u1", Type: event.TypeExternalInput, Message: model.Message{Role: model.RoleUser, Content: "q1"}})
+	appendEvt(event.Event{Key: "early-res", Type: event.TypeActionCommand, CallID: "early-call", Message: model.Message{Role: model.RoleTool, ToolID: "early-call", Content: "early"}})
+	appendEvt(event.Event{Key: "plan-empty-orphan", Type: event.TypeThinkingPlan, Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{mkCall("orphan-1"), mkCall("early-call")}}})
+	appendEvt(event.Event{Key: "plan-text-orphan", Type: event.TypeThinkingPlan, Message: model.Message{Role: model.RoleAssistant, Content: "thinking note", ToolCalls: []model.ToolCall{mkCall("orphan-2")}}})
+	appendEvt(event.Event{Key: "plan-partial", Type: event.TypeThinkingPlan, Message: model.Message{Role: model.RoleAssistant, Content: "mixed", ToolCalls: []model.ToolCall{mkCall("paired-1"), mkCall("orphan-3")}}})
+	appendEvt(event.Event{Key: "res-paired-1", Type: event.TypeActionCommand, CallID: "paired-1", Message: model.Message{Role: model.RoleTool, Content: "tool-out-1"}})
+	appendEvt(event.Event{Key: "out1", Type: event.TypeAgentOutput, Meta: map[string]string{event.MetaKeyInputEvents: `["u1"]`}, Message: model.Message{Role: model.RoleAssistant, Content: "done1"}})
+
+	msgs, err := run.replayClosedHistory(ctx, addr)
+	if err != nil {
+		t.Fatalf("replayClosedHistory: %v", err)
+	}
+
+	var gotCallIDs []string
+	sawThinkingNote := false
+	for _, m := range msgs {
+		if m.Content == "thinking note" {
+			sawThinkingNote = true
+			if len(m.ToolCalls) != 0 {
+				t.Errorf("orphan plan with text retained ToolCalls = %+v, want nil", m.ToolCalls)
+			}
+		}
+		for _, tc := range m.ToolCalls {
+			gotCallIDs = append(gotCallIDs, tc.ID)
+		}
+	}
+	if !sawThinkingNote {
+		t.Fatalf("orphan plan with non-empty text was dropped; messages = %+v", msgs)
+	}
+	if len(gotCallIDs) != 1 || gotCallIDs[0] != "paired-1" {
+		t.Fatalf("retained ToolCall IDs = %v, want [paired-1]", gotCallIDs)
+	}
+	if len(msgs) != 6 {
+		t.Fatalf("replayed closed message count = %d, want 6 (u1, early-res, thinking note, mixed, tool-out-1, done1); msgs = %+v", len(msgs), msgs)
+	}
+}
+
+type scopeGuardFactStore struct {
+	durable.FactStore
+	mu           sync.Mutex
+	getCalls     int
+	scanCalls    int
+	sawZeroScope bool
+}
+
+func (s *scopeGuardFactStore) Get(ctx context.Context, scope durable.Scope, id event.EventID) (durable.FactRecord, bool, error) {
+	s.mu.Lock()
+	s.getCalls++
+	if scope.IsZero() {
+		s.sawZeroScope = true
+	}
+	s.mu.Unlock()
+	return s.FactStore.Get(ctx, scope, id)
+}
+
+func (s *scopeGuardFactStore) Scan(ctx context.Context, q durable.ScanQuery) ([]durable.FactRecord, error) {
+	s.mu.Lock()
+	s.scanCalls++
+	if q.Scope.IsZero() {
+		s.sawZeroScope = true
+	}
+	s.mu.Unlock()
+	return s.FactStore.Scan(ctx, q)
+}
+
+func calledViaBuildAll() bool {
+	var pcs [24]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, "(*Registry).BuildAll") {
+			return true
+		}
+		if !more {
+			break
+		}
+	}
+	return false
+}
+
+func TestRunEstablishCloseInternalWakeAndBuildAgentFlow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	estRun := &Run{}
+	if err := estRun.establish(ctx, event.Address{AgentID: "user"}); !errors.Is(err, ErrHostAddressMissing) {
+		t.Fatalf("establish incomplete addr err = %v, want ErrHostAddressMissing", err)
+	}
+	if len(estRun.sites) != 0 {
+		t.Fatalf("establish incomplete addr mutated sites = %+v", estRun.sites)
+	}
+	estAddr := event.Address{AgentID: "user", SessionID: "est-s1"}
+	if err := estRun.establish(ctx, estAddr); err != nil {
+		t.Fatalf("establish complete addr: %v", err)
+	}
+	if _, ok := estRun.sites[estAddr]; !ok {
+		t.Fatalf("establish did not record %s in r.sites", estAddr)
+	}
+	estRun.sites[event.Address{AgentID: "incomplete"}] = struct{}{}
+	flushOnlySites := estRun.checkpointScopesToFlush()
+	if len(flushOnlySites) != 1 || flushOnlySites[0] != durable.Session(estAddr) {
+		t.Fatalf("checkpointScopesToFlush(sites-only) = %+v, want [%s]", flushOnlySites, durable.Session(estAddr))
+	}
+	tracked := estRun.trackedAddresses(ctx)
+	if len(tracked) == 0 {
+		t.Fatal("trackedAddresses after establish returned empty")
+	}
+
+	var (
+		assembledRun         atomic.Pointer[Run]
+		wakeAllowedInFlowEnd atomic.Bool
+		flowCloseCalled      atomic.Bool
+	)
+	wakeAllowedInFlowEnd.Store(true)
+	closeProbeMod := plugin.ModuleFunc{
+		ModuleName: "close-internal-probe",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			return plugin.Bundle{
+				Name: "close-internal-probe",
+				Close: func(context.Context) error {
+					flowCloseCalled.Store(true)
+					if r := assembledRun.Load(); r != nil {
+						wakeAllowedInFlowEnd.Store(r.allowsInternalWake())
+					}
+					return nil
+				},
+			}, nil
+		},
+	}
+	closeDecl := &config.Declaration{
+		Entry: "user",
+		Agents: []config.AgentSpec{{
+			ID:      "user",
+			Model:   "surface-model",
+			Plugins: []config.PluginMount{{Name: "close-internal-probe"}},
+		}},
+	}
+	closeRun, err := Assemble(ctx, closeDecl, map[event.AgentID]NativeAgent{
+		"user": {Model: surfaceModel{}},
+	}, WithModules(closeProbeMod))
+	if err != nil {
+		t.Fatalf("Assemble close probe run: %v", err)
+	}
+	assembledRun.Store(closeRun)
+	if !closeRun.allowsInternalWake() {
+		t.Fatal("allowsInternalWake before Close = false, want true")
+	}
+	if _, err := closeRun.Close(ctx, agent.CloseRequest{Timeout: time.Now().Add(5 * time.Second)}); err != nil {
+		t.Fatalf("Close probe run: %v", err)
+	}
+	if !flowCloseCalled.Load() {
+		t.Fatal("close probe bundle Close was not invoked")
+	}
+	if wakeAllowedInFlowEnd.Load() {
+		t.Fatal("allowsInternalWake during closeFlows = true, want false (r.internalClosed must be set before closeFlows)")
+	}
+	closeRun.mu.Lock()
+	internalClosed := closeRun.internalClosed
+	closeRun.mu.Unlock()
+	if !internalClosed {
+		t.Fatal("r.internalClosed after Close = false, want true")
+	}
+	if closeRun.allowsInternalWake() {
+		t.Fatal("allowsInternalWake after Close = true, want false")
+	}
+
+	var (
+		probeSawBuildAll bool
+		bgClosed         bool
+	)
+	reg := plugin.NewRegistry()
+	if err := reg.Register(plugin.ModuleFunc{
+		ModuleName: "m-one",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			probeSawBuildAll = calledViaBuildAll()
+			return plugin.Bundle{Name: "m-one"}, nil
+		},
+	}); err != nil {
+		t.Fatalf("Register m-one: %v", err)
+	}
+	if err := reg.Register(plugin.ModuleFunc{
+		ModuleName: "m-two",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			return plugin.Bundle{Name: "m-two"}, nil
+		},
+	}); err != nil {
+		t.Fatalf("Register m-two: %v", err)
+	}
+	if err := reg.Register(plugin.ModuleFunc{
+		ModuleName: "m-bg",
+		BuildFunc: func(context.Context, plugin.ModuleEnv, map[string]any) (plugin.Bundle, error) {
+			probeSawBuildAll = calledViaBuildAll()
+			return plugin.Bundle{
+				Name:               "m-bg",
+				BackgroundSessions: []event.SessionID{"bg-1"},
+				Close: func(context.Context) error {
+					bgClosed = true
+					return nil
+				},
+			}, nil
+		},
+	}); err != nil {
+		t.Fatalf("Register m-bg: %v", err)
+	}
+	flowRun := &Run{decl: &config.Declaration{Entry: "user", Agents: []config.AgentSpec{{ID: "user"}}}}
+
+	probeSawBuildAll = false
+	if _, err := flowRun.buildAgentFlow(ctx, reg, "user", []config.PluginMount{{Name: "m-one"}}, nil, nil, nil); err != nil {
+		t.Fatalf("buildAgentFlow single enabled: %v", err)
+	}
+	if !probeSawBuildAll {
+		t.Fatal("buildAgentFlow with 1 enabled mount and nil trackTopBg did not take BuildAll path")
+	}
+
+	probeSawBuildAll = false
+	if _, err := flowRun.buildAgentFlow(ctx, reg, "user", []config.PluginMount{{Name: "m-one"}, {Name: "m-two"}}, nil, nil, nil); err != nil {
+		t.Fatalf("buildAgentFlow two enabled: %v", err)
+	}
+	if probeSawBuildAll {
+		t.Fatal("buildAgentFlow with 2 enabled mounts took BuildAll path instead of per-mount loop")
+	}
+
+	if emptyFlow, err := flowRun.buildAgentFlow(ctx, reg, "user", nil, nil, nil, nil); err != nil || emptyFlow == nil {
+		t.Fatalf("buildAgentFlow zero mounts = (%v, %v), want non-nil flow", emptyFlow, err)
+	}
+
+	probeSawBuildAll = false
+	bgClosed = false
+	trackTopBg := map[string]bool{}
+	topNames := map[string]bool{"m-bg": true}
+	droppedFlow, err := flowRun.buildAgentFlow(ctx, reg, "user", []config.PluginMount{{Name: "m-bg"}}, trackTopBg, topNames, map[string]bool{})
+	if err != nil {
+		t.Fatalf("buildAgentFlow single top-bg implicit: %v", err)
+	}
+	if probeSawBuildAll {
+		t.Fatal("buildAgentFlow with non-nil trackTopBg unexpectedly took BuildAll fast path")
+	}
+	if !trackTopBg["m-bg"] {
+		t.Fatal("buildAgentFlow with non-nil trackTopBg did not discover background mount m-bg")
+	}
+	if !bgClosed || len(droppedFlow.BackgroundSessions) != 0 {
+		t.Fatalf("implicit non-entry top-bg mount = (closed=%v, bg=%v), want closed=true and empty bg", bgClosed, droppedFlow.BackgroundSessions)
+	}
+
+	keptFlow, err := flowRun.buildAgentFlow(ctx, reg, "user", []config.PluginMount{{Name: "m-bg"}}, map[string]bool{}, topNames, map[string]bool{"m-bg": true})
+	if err != nil {
+		t.Fatalf("buildAgentFlow single top-bg explicit: %v", err)
+	}
+	if len(keptFlow.BackgroundSessions) != 1 || keptFlow.BackgroundSessions[0] != "bg-1" {
+		t.Fatalf("explicit top-bg mount BackgroundSessions = %v, want [bg-1]", keptFlow.BackgroundSessions)
+	}
+}
+
+func TestWiringTaskFactsObserveCommitAndSettleInterrupted(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "user", SessionID: "task-wire-1"}
+
+	var observedTypes []string
+	obsFlow, err := plugin.NewFlow(plugin.Bundle{
+		Name: "obs-probe",
+		FactObservers: []plugin.FactObserver{
+			func(_ context.Context, obs plugin.FactObservation) error {
+				observedTypes = append(observedTypes, obs.Record.Type)
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFlow(obs-probe): %v", err)
+	}
+	drainCh := make(chan struct{}, 2)
+	drainPop := func() bool {
+		select {
+		case <-drainCh:
+			return true
+		default:
+			return false
+		}
+	}
+
+	obsRun := &Run{
+		store:           ledger.NewMemoryFactStore(),
+		combinedFlows:   map[event.AgentID]*plugin.Flow{"user": obsFlow},
+		taskDrainNotify: drainCh,
+	}
+	if err := obsRun.observeCommittedFact(ctx, plugin.FactObservation{
+		Scope:  addr,
+		Record: plugin.CommittedFact{ID: "f-non-task", Type: "custom.note"},
+	}); err != nil {
+		t.Fatalf("observeCommittedFact non-task: %v", err)
+	}
+	if drainPop() {
+		t.Fatal("observeCommittedFact notified taskDrainNotify for non-task fact")
+	}
+	if err := obsRun.observeCommittedFact(ctx, plugin.FactObservation{
+		Scope:  addr,
+		Record: plugin.CommittedFact{ID: "f-task", Type: task.TaskRecordFactType},
+	}); err != nil {
+		t.Fatalf("observeCommittedFact task: %v", err)
+	}
+	if !drainPop() {
+		t.Fatal("observeCommittedFact did not notify taskDrainNotify for task fact")
+	}
+	if len(observedTypes) != 2 {
+		t.Fatalf("observedTypes = %v, want 2 observations", observedTypes)
+	}
+
+	if _, err := obsRun.commitTaskFact(ctx, addr, "non-task-commit", "custom.other", []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("commitTaskFact non-task: %v", err)
+	}
+	if drainPop() {
+		t.Fatal("commitTaskFact notified taskDrainNotify for non-task fact")
+	}
+	if _, err := obsRun.commitTaskFact(ctx, addr, "bad-task-json", task.TaskRecordFactType, []byte(`not-json`)); err != nil {
+		t.Fatalf("commitTaskFact malformed task json: %v", err)
+	}
+	if drainPop() {
+		t.Fatal("commitTaskFact notified taskDrainNotify for undecodable task fact")
+	}
+
+	admitBody, err := task.EncodeAdmittedFact("t-admit-tool", task.Spec{
+		TaskID:      "t-admit-tool",
+		CallID:      "c-admit",
+		Description: "  fetch_report  ",
+		Source:      addr,
+		Target:      addr,
+	})
+	if err != nil {
+		t.Fatalf("EncodeAdmittedFact: %v", err)
+	}
+	admittedFact, err := obsRun.commitTaskFact(ctx, addr, "id-admit-tool", task.TaskRecordFactType, admitBody)
+	if err != nil {
+		t.Fatalf("commitTaskFact admitted: %v", err)
+	}
+	if !drainPop() {
+		t.Fatal("commitTaskFact did not notify taskDrainNotify for valid task fact")
+	}
+	if admittedFact.Meta["tool"] != "fetch_report" || admittedFact.Meta[event.MetaKeyTaskID] != "t-admit-tool" || admittedFact.Meta["transition"] != string(task.TransitionAdmitted) {
+		t.Fatalf("admittedFact.Meta = %+v, want tool=fetch_report task_id=t-admit-tool transition=admitted", admittedFact.Meta)
+	}
+
+	settledWithDesc, err := json.Marshal(task.TaskFact{
+		Transition: task.TransitionSettled,
+		TaskID:     "t-admit-tool",
+		Spec:       task.Spec{Description: "must-not-copy-on-settled"},
+		Status:     task.StatusSettled,
+		StatusName: "settled",
+	})
+	if err != nil {
+		t.Fatalf("marshal settled TaskFact: %v", err)
+	}
+	settledFact, err := obsRun.commitTaskFact(ctx, addr, "id-settled-tool", task.TaskRecordFactType, settledWithDesc)
+	if err != nil {
+		t.Fatalf("commitTaskFact settled: %v", err)
+	}
+	if !drainPop() {
+		t.Fatal("commitTaskFact did not notify taskDrainNotify for settled task fact")
+	}
+	if settledFact.Meta["tool"] != "" {
+		t.Fatalf("settledFact.Meta[tool] = %q, want empty", settledFact.Meta["tool"])
+	}
+
+	settleStore := ledger.NewMemoryFactStore()
+	cp, err := checkpoint.NewConsumer(settleStore, nil)
+	if err != nil {
+		t.Fatalf("NewConsumer: %v", err)
+	}
+	reg := task.NewMemoryRegistry()
+	srcUnsettled := event.Address{AgentID: "beta", SessionID: "s-unsettled"}
+	srcUnconsumed := event.Address{AgentID: "alpha", SessionID: "s-unconsumed"}
+	srcConsumed := event.Address{AgentID: "gamma", SessionID: "s-consumed"}
+
+	applyFact := func(scope event.Address, id event.EventID, body []byte) {
+		t.Helper()
+		if err := reg.Apply(ctx, scope, plugin.CommittedFact{ID: id, Type: task.TaskRecordFactType, Body: body}); err != nil {
+			t.Fatalf("reg.Apply(%s): %v", id, err)
+		}
+	}
+	rawAdmitUnsettled, _ := task.EncodeAdmittedFact("t-unsettled", task.Spec{TaskID: "t-unsettled", CallID: "c1", Source: srcUnsettled, Target: srcUnsettled})
+	applyFact(srcUnsettled, "f-a1", rawAdmitUnsettled)
+
+	rawAdmitUnconsumed, _ := task.EncodeAdmittedFact("t-unconsumed", task.Spec{TaskID: "t-unconsumed", CallID: "c2", Source: srcUnconsumed, Target: srcUnconsumed})
+	rawSettleUnconsumed, _ := task.EncodeSettledFact("t-unconsumed", task.StatusSettled, "done", "")
+	applyFact(srcUnconsumed, "f-a2", rawAdmitUnconsumed)
+	applyFact(srcUnconsumed, "f-s2", rawSettleUnconsumed)
+
+	rawAdmitConsumed, _ := task.EncodeAdmittedFact("t-consumed", task.Spec{TaskID: "t-consumed", CallID: "c3", Source: srcConsumed, Target: srcConsumed})
+	rawSettleConsumed, _ := task.EncodeSettledFact("t-consumed", task.StatusSettled, "done", "")
+	rawConsumeConsumed, _ := task.EncodeConsumedFact("t-consumed", "ev-c3")
+	applyFact(srcConsumed, "f-a3", rawAdmitConsumed)
+	applyFact(srcConsumed, "f-s3", rawSettleConsumed)
+	applyFact(srcConsumed, "f-c3", rawConsumeConsumed)
+
+	settleRun := &Run{
+		store:        settleStore,
+		checkpoint:   cp,
+		taskRegistry: reg,
+		sites:        map[event.Address]struct{}{},
+	}
+	pending := settleRun.pendingReflowTasks()
+	if len(pending) != 1 || pending[0].TaskID != "t-unconsumed" {
+		t.Fatalf("pendingReflowTasks = %+v, want only t-unconsumed", pending)
+	}
+
+	sources, err := settleRun.settleInterruptedTasks(ctx)
+	if err != nil {
+		t.Fatalf("settleInterruptedTasks: %v", err)
+	}
+	if len(sources) != 2 || sources[0] != srcUnconsumed || sources[1] != srcUnsettled {
+		t.Fatalf("settleInterruptedTasks sources = %+v, want [%s %s]", sources, srcUnconsumed, srcUnsettled)
+	}
+	if _, hasConsumed := settleRun.sites[srcConsumed]; hasConsumed {
+		t.Fatalf("settleInterruptedTasks tracked already-consumed source %s", srcConsumed)
+	}
+	if _, hasUnconsumed := settleRun.sites[srcUnconsumed]; !hasUnconsumed {
+		t.Fatalf("settleInterruptedTasks did not track unconsumed source %s", srcUnconsumed)
+	}
+}
+
+func TestWiringEventCacheEvictionAndScopedLookups(t *testing.T) {
+	ctx := context.Background()
+	addr1 := event.Address{AgentID: "a1", SessionID: "s1"}
+	addr2 := event.Address{AgentID: "a2", SessionID: "s2"}
+
+	zeroRun := &Run{}
+	zeroRun.rememberEvent(event.Event{Key: "k-init", Owner: addr1, Message: model.Message{Role: model.RoleUser, Content: "v1"}})
+	zeroRun.rememberEvent(event.Event{Key: "k-init", Owner: addr1, Message: model.Message{Role: model.RoleUser, Content: "v2"}})
+	if got, ok := zeroRun.lookupCachedEventAt(addr1, "k-init"); !ok || got.Message.Content != "v2" {
+		t.Fatalf("lookupCachedEventAt after overwrite = (%q, %v), want (v2, true)", got.Message.Content, ok)
+	}
+	if _, ok := zeroRun.lookupCachedEventAt(addr2, "k-init"); ok {
+		t.Fatal("lookupCachedEventAt matched wrong address")
+	}
+	if _, ok := (*Run)(nil).lookupCachedEventAt(addr1, "k-init"); ok {
+		t.Fatal("nil Run lookupCachedEventAt = true, want false")
+	}
+	if _, ok := zeroRun.lookupCachedEventAt(addr1, ""); ok {
+		t.Fatal("empty id lookupCachedEventAt = true, want false")
+	}
+	if got := zeroRun.lookupCachedEventsByID("k-init"); len(got) != 1 || got[0].Message.Content != "v2" {
+		t.Fatalf("lookupCachedEventsByID = %+v, want 1 item with v2", got)
+	}
+	if got := (*Run)(nil).lookupCachedEventsByID("k-init"); got != nil {
+		t.Fatalf("nil Run lookupCachedEventsByID = %+v, want nil", got)
+	}
+	zeroRun.mu.Lock()
+	blankKey := scopedEventKey{addr: addr1, id: ""}
+	zeroRun.events[blankKey] = event.Event{Key: "", Owner: addr1}
+	zeroRun.eventsByID[""] = []scopedEventKey{blankKey}
+	zeroRun.mu.Unlock()
+	if got := zeroRun.lookupCachedEventsByID(""); got != nil {
+		t.Fatalf("lookupCachedEventsByID empty id = %+v, want nil", got)
+	}
+
+	evictRun := &Run{}
+	evictRun.rememberEvent(event.Event{Key: "shared-id", Owner: addr1, Message: model.Message{Content: "old-shared"}})
+	evictRun.rememberEvent(event.Event{Key: "unique-oldest", Owner: addr1, Message: model.Message{Content: "evict-me"}})
+	for i := 0; i < runEventCacheLimit-1; i++ {
+		evictRun.rememberEvent(event.Event{
+			Key:     event.EventID(fmt.Sprintf("fill-%d", i)),
+			Owner:   addr1,
+			Message: model.Message{Content: "fill"},
+		})
+	}
+	evictRun.rememberEvent(event.Event{Key: "shared-id", Owner: addr2, Message: model.Message{Content: "new-shared"}})
+	evictRun.rememberEvent(event.Event{Key: "push-unique-out", Owner: addr1, Message: model.Message{Content: "push"}})
+
+	evictRun.mu.Lock()
+	_, uniqueStillPresent := evictRun.eventsByID["unique-oldest"]
+	sharedKeys := append([]scopedEventKey(nil), evictRun.eventsByID["shared-id"]...)
+	evictRun.mu.Unlock()
+	if uniqueStillPresent {
+		t.Fatal("eventsByID retained empty slice key after unique-oldest eviction")
+	}
+	if len(sharedKeys) != 1 || sharedKeys[0].addr != addr2 {
+		t.Fatalf("eventsByID[shared-id] = %+v, want only addr2 after addr1 eviction", sharedKeys)
+	}
+	if got, ok := evictRun.lookupCachedEventAt(addr2, "shared-id"); !ok || got.Message.Content != "new-shared" {
+		t.Fatalf("lookupCachedEventAt(addr2, shared-id) = (%q, %v), want (new-shared, true)", got.Message.Content, ok)
+	}
+
+	guardStore := &scopeGuardFactStore{FactStore: ledger.NewMemoryFactStore()}
+	cachedRun := &Run{store: guardStore}
+	cachedRun.rememberEvent(event.Event{Key: "cached-hit", Owner: addr1, Message: model.Message{Content: "from-cache"}})
+	if got, ok := cachedRun.SessionFact(addr1, "cached-hit"); !ok || got.Message.Content != "from-cache" {
+		t.Fatalf("SessionFact cache hit = (%q, %v), want (from-cache, true)", got.Message.Content, ok)
+	}
+	if guardStore.getCalls != 0 {
+		t.Fatalf("SessionFact cache hit queried store %d times, want 0", guardStore.getCalls)
+	}
+
+	fwRec := encodedEventFactRecord(t, event.Address{}, "evt-fw-only", event.TypeExternalInput, model.RoleUser, "fw-body", nil)
+	fwRec.Header.Scope = durable.Framework()
+	if _, err := guardStore.AppendCommitted(ctx, durable.Framework(), fwRec); err != nil {
+		t.Fatalf("AppendCommitted framework: %v", err)
+	}
+	s1Rec := encodedEventFactRecord(t, addr1, "evt-s1-only", event.TypeExternalInput, model.RoleUser, "s1-body", nil)
+	if _, err := guardStore.AppendCommitted(ctx, durable.Session(addr1), s1Rec); err != nil {
+		t.Fatalf("AppendCommitted session: %v", err)
+	}
+
+	emptySitesRun := &Run{store: guardStore}
+	if got, ok := emptySitesRun.lookupEvent("evt-fw-only"); !ok || got.Message.Content != "fw-body" {
+		t.Fatalf("lookupEvent(empty sites, fw) = (%q, %v), want (fw-body, true)", got.Message.Content, ok)
+	}
+	nonEmptySitesRun := &Run{store: guardStore, sites: map[event.Address]struct{}{addr1: {}}}
+	if got, ok := nonEmptySitesRun.lookupEvent("evt-s1-only"); !ok || got.Message.Content != "s1-body" {
+		t.Fatalf("lookupEvent(non-empty sites, s1) = (%q, %v), want (s1-body, true)", got.Message.Content, ok)
+	}
+	if guardStore.sawZeroScope {
+		t.Fatal("lookupEvent passed zero durable.Scope to store.Get")
+	}
+}
+
+func TestWiringSessionFactsSinceReadEventsAndHistoryHelpers(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "user", SessionID: "since-s1"}
+
+	if evts, reset, err := (*Run)(nil).SessionFactsSince(addr, 0, ""); evts != nil || reset || err != nil {
+		t.Fatalf("nil Run SessionFactsSince(0) = (%v, %v, %v), want (nil, false, nil)", evts, reset, err)
+	}
+	if evts, reset, err := (*Run)(nil).SessionFactsSince(addr, 1, "e1"); evts != nil || !reset || err != nil {
+		t.Fatalf("nil Run SessionFactsSince(1) = (%v, %v, %v), want (nil, true, nil)", evts, reset, err)
+	}
+	if evts, reset, err := (&Run{}).SessionFactsSince(addr, 0, ""); evts != nil || reset || err != nil {
+		t.Fatalf("nil store SessionFactsSince(0) = (%v, %v, %v), want (nil, false, nil)", evts, reset, err)
+	}
+	if evts, reset, err := (&Run{}).SessionFactsSince(addr, 2, "e2"); evts != nil || !reset || err != nil {
+		t.Fatalf("nil store SessionFactsSince(2) = (%v, %v, %v), want (nil, true, nil)", evts, reset, err)
+	}
+
+	store := ledger.NewMemoryFactStore()
+	nonEvt := durable.FactRecord{
+		Header: durable.FactHeader{ID: "meta-0", Scope: durable.Session(addr), Timestamp: time.Now().UTC(), Type: "custom.meta", BodyLen: 2},
+		Body:   []byte(`{}`),
+	}
+	if _, err := store.AppendCommitted(ctx, durable.Session(addr), nonEvt); err != nil {
+		t.Fatalf("AppendCommitted non-event: %v", err)
+	}
+	if _, err := store.AppendCommitted(ctx, durable.Session(addr), encodedEventFactRecord(t, addr, "e1", event.TypeExternalInput, model.RoleUser, "one", nil)); err != nil {
+		t.Fatalf("AppendCommitted e1: %v", err)
+	}
+	if _, err := store.AppendCommitted(ctx, durable.Session(addr), encodedEventFactRecord(t, addr, "e2", event.TypeExternalInput, model.RoleUser, "two", nil)); err != nil {
+		t.Fatalf("AppendCommitted e2: %v", err)
+	}
+
+	coldRun := &Run{store: store}
+	delta, reset, err := coldRun.SessionFactsSince(addr, 1, "e1")
+	if err != nil || reset || len(delta) != 1 || delta[0].Key != "e2" {
+		t.Fatalf("cold fallback SessionFactsSince(1, e1) = (len=%d reset=%v err=%v), want ([e2], false, nil)", len(delta), reset, err)
+	}
+	coldRun2 := &Run{store: store}
+	deltaEnd, resetEnd, err := coldRun2.SessionFactsSince(addr, 2, "e2")
+	if err != nil || resetEnd || len(deltaEnd) != 0 {
+		t.Fatalf("cold fallback SessionFactsSince(2, e2) = (len=%d reset=%v err=%v), want ([], false, nil)", len(deltaEnd), resetEnd, err)
+	}
+	coldRun3 := &Run{store: store}
+	full, resetMismatch, err := coldRun3.SessionFactsSince(addr, 1, "wrong-anchor")
+	if err != nil || !resetMismatch || len(full) != 2 {
+		t.Fatalf("cold fallback SessionFactsSince(1, wrong) = (len=%d reset=%v err=%v), want (2, true, nil)", len(full), resetMismatch, err)
+	}
+
+	if evts, err := (*Run)(nil).readSessionEvents(addr, true); evts != nil || err != nil {
+		t.Fatalf("nil Run readSessionEvents = (%v, %v), want (nil, nil)", evts, err)
+	}
+	if evts, err := (&Run{}).readSessionEvents(addr, true); evts != nil || err != nil {
+		t.Fatalf("nil store readSessionEvents = (%v, %v), want (nil, nil)", evts, err)
+	}
+
+	emptyGuard := &scopeGuardFactStore{FactStore: ledger.NewMemoryFactStore()}
+	if evts, err := (&Run{store: emptyGuard}).readSessionEvents(event.Address{}, true); err != nil || len(evts) != 0 {
+		t.Fatalf("empty store readSessionEvents = (%v, %v), want empty nil err", evts, err)
+	}
+	if emptyGuard.scanCalls != 0 || emptyGuard.sawZeroScope {
+		t.Fatalf("empty store readSessionEvents scanCalls=%d sawZeroScope=%v, want (0, false)", emptyGuard.scanCalls, emptyGuard.sawZeroScope)
+	}
+
+	partialGuard := &scopeGuardFactStore{FactStore: ledger.NewMemoryFactStore()}
+	a1 := event.Address{AgentID: "agent-a", SessionID: "s1"}
+	b1 := event.Address{AgentID: "agent-b", SessionID: "s2"}
+	_, _ = partialGuard.AppendCommitted(ctx, durable.Session(a1), encodedEventFactRecord(t, a1, "ea1", event.TypeExternalInput, model.RoleUser, "a-msg", nil))
+	_, _ = partialGuard.AppendCommitted(ctx, durable.Session(b1), encodedEventFactRecord(t, b1, "eb1", event.TypeExternalInput, model.RoleUser, "b-msg", nil))
+	gotA, err := (&Run{store: partialGuard}).readSessionEvents(event.Address{AgentID: "agent-a"}, true)
+	if err != nil || len(gotA) != 1 || gotA[0].Key != "ea1" || partialGuard.sawZeroScope {
+		t.Fatalf("partial readSessionEvents = (%+v, %v, zero=%v), want [ea1], nil, false", gotA, err, partialGuard.sawZeroScope)
+	}
+
+	if !isDrivingHistoryEvent(event.Event{Type: event.TypeExternalInput}) {
+		t.Fatal("plain TypeExternalInput should be driving")
+	}
+	if isDrivingHistoryEvent(event.Event{Type: event.TypeExternalInput, Meta: map[string]string{"delegated_part": "instruction"}}) {
+		t.Fatal("delegated_part=instruction must not be driving")
+	}
+	if isDrivingHistoryEvent(event.Event{Type: event.TypeExternalInput, Meta: map[string]string{"delegated_part": "material"}}) {
+		t.Fatal("delegated_part=material must not be driving")
+	}
+	if !isDrivingHistoryEvent(event.Event{Type: event.TypeExternalInput, Meta: map[string]string{"delegated_part": "other"}}) {
+		t.Fatal("delegated_part=other should be driving")
+	}
+	if !isDrivingHistoryEvent(event.Event{Type: event.TypeFeedback, Meta: map[string]string{event.MetaKeyTriggerSource: "task"}}) {
+		t.Fatal("task feedback should be driving")
+	}
+	if isDrivingHistoryEvent(event.Event{Type: event.TypeFeedback, Meta: map[string]string{event.MetaKeyTriggerSource: "user"}}) {
+		t.Fatal("non-task feedback must not be driving")
+	}
+	if isDrivingHistoryEvent(event.Event{Type: event.TypeAgentOutput}) {
+		t.Fatal("TypeAgentOutput must not be driving")
+	}
+
+	if ids, ok := parseConsumedInputIDs(nil); ids != nil || ok {
+		t.Fatalf("parseConsumedInputIDs(nil) = (%v, %v), want (nil, false)", ids, ok)
+	}
+	if ids, ok := parseConsumedInputIDs(map[string]string{event.MetaKeyInputEvents: "not-json"}); ids != nil || ok {
+		t.Fatalf("parseConsumedInputIDs(bad json) = (%v, %v), want (nil, false)", ids, ok)
+	}
+	if ids, ok := parseConsumedInputIDs(map[string]string{event.MetaKeyInputEvents: `[]`}); len(ids) != 0 || ok {
+		t.Fatalf("parseConsumedInputIDs([]) = (%v, %v), want ([], false)", ids, ok)
+	}
+	if ids, ok := parseConsumedInputIDs(map[string]string{event.MetaKeyInputEvents: `["",""]`}); len(ids) != 0 || ok {
+		t.Fatalf("parseConsumedInputIDs(blanks) = (%v, %v), want ([], false)", ids, ok)
+	}
+	ids, ok := parseConsumedInputIDs(map[string]string{event.MetaKeyInputEvents: `["","a","a","b",""]`})
+	if !ok || len(ids) != 2 || ids[0] != "a" || ids[1] != "b" {
+		t.Fatalf("parseConsumedInputIDs(mixed) = (%v, %v), want ([a b], true)", ids, ok)
+	}
+
+	histEntry := &sessionHistoryCache{
+		lastOutputIdx: -1,
+		consumedKeys:  map[event.EventID]bool{},
+	}
+	rebuildClosedHistory(histEntry)
+	if histEntry.closed != nil || histEntry.builtAtOutput != -1 {
+		t.Fatalf("rebuildClosedHistory(lastOutputIdx=-1) = (closed=%v, builtAtOutput=%d), want (nil, -1)", histEntry.closed, histEntry.builtAtOutput)
+	}
+	histEntry.items = []cachedHistoryItem{
+		{key: "out-0", eventType: event.TypeAgentOutput, msg: model.Message{Role: model.RoleAssistant, Content: "first-at-zero"}},
+	}
+	histEntry.lastOutputIdx = 0
+	rebuildClosedHistory(histEntry)
+	if len(histEntry.closed) != 1 || histEntry.closed[0].Content != "first-at-zero" {
+		t.Fatalf("rebuildClosedHistory after first output at index 0 = %+v, want [first-at-zero]", histEntry.closed)
+	}
+
+	filterEntry := &sessionHistoryCache{
+		lastOutputIdx: 5,
+		builtAtOutput: -1,
+		consumedKeys:  map[event.EventID]bool{"u-consumed": true},
+		items: []cachedHistoryItem{
+			{key: "u-consumed", eventType: event.TypeExternalInput, isDriving: true, msg: model.Message{Role: model.RoleUser, Content: "consumed"}},
+			{key: "u-unconsumed", eventType: event.TypeExternalInput, isDriving: true, msg: model.Message{Role: model.RoleUser, Content: "unconsumed"}},
+			{key: "", eventType: event.TypeExternalInput, isDriving: true, msg: model.Message{Role: model.RoleUser, Content: "keyless-driving"}},
+			{key: "mat-1", eventType: event.TypeExternalInput, isDriving: false, msg: model.Message{Role: model.RoleUser, Content: "material"}},
+			{key: "out-blank", eventType: event.TypeAgentOutput, isDriving: false, msg: model.Message{Role: model.RoleAssistant, Content: "   "}},
+			{key: "out-real", eventType: event.TypeAgentOutput, isDriving: false, msg: model.Message{Role: model.RoleAssistant, Content: "answer"}},
+		},
+	}
+	rebuildClosedHistory(filterEntry)
+	wantContents := []string{"consumed", "keyless-driving", "material", "answer"}
+	if len(filterEntry.closed) != len(wantContents) {
+		t.Fatalf("rebuildClosedHistory filtered count = %d (%+v), want %d (%v)", len(filterEntry.closed), filterEntry.closed, len(wantContents), wantContents)
+	}
+	for i, want := range wantContents {
+		if filterEntry.closed[i].Content != want {
+			t.Fatalf("rebuildClosedHistory[%d] = %q, want %q", i, filterEntry.closed[i].Content, want)
+		}
 	}
 }

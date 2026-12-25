@@ -139,14 +139,22 @@ sudo systemctl restart tagent-wechat
 
 ## 六、安全加固说明
 
-`tagent-wechat.service` 已启用(对标 docker-compose):
+`tagent-wechat.service` 默认配置面向**单账号加固**(对标 docker-compose):
 
-- `User=tagent`(非 root) + `NoNewPrivileges`(禁提权) + `ProtectHome`(真实 /home 不可见);
+- `User=tagent`(非 root) + `NoNewPrivileges=true`(禁提权) + `ProtectHome=true`(真实 /home 不可见);
 - `ProtectSystem=strict` + `ReadWritePaths` 白名单(只读根,仅数据目录可写);
-- `PrivateTmp`(私有 /tmp,服务间隔离) + `ProtectKernel*` / `RestrictSUIDSGID`;
+- `PrivateTmp=true`(私有 /tmp,服务间隔离) + `ProtectKernel*` / `RestrictSUIDSGID=true`;
 - 资源上限 `TasksMax=256` / `MemoryMax=1G` / `LimitNOFILE=65536`;
 - 密钥仅经 `EnvironmentFile=.env`(chmod 600,gitignore),**绝不硬编码或走 ~/.zshrc**;
 - 宿主进程不监听进程内 HTTP 端口，减少本地与网络攻击面。
+
+**跨账号 `agents[*].exec.user` 与 `NoNewPrivileges=true` 的 Linux 内核约束**:
+
+- 在非 root 宿主（`User=tagent`）下启用 `agents[*].exec.user` 时，`tool/exec` 通过 `sudo -n -H -u <user> -- tmux ...` 切换目标操作系统账号；
+- Linux 内核的 `NoNewPrivileges=true`（`PR_SET_NO_NEW_PRIVS`）会阻止 `sudo` 的 setuid 提权，导致跨账号执行被内核拒绝（fail-closed，不会回退到宿主账号）；
+- 若需启用跨账号 `agents[*].exec.user`，请二选一：
+  1. 保持非 root `User=tagent`：在 unit 中注释掉 `NoNewPrivileges=true`（以及 `RestrictSUIDSGID=true`），并配置最小化 `sudoers`（仅允许 `tagent` 免密以目标账号运行 `tmux`）；
+  2. 或改以 `root` 运行宿主进程，由 `tool/exec` 在拉起目标账号 `tmux` 时直接通过 `SysProcAttr.Credential` 降权（无需 `sudo`）。
 
 文末附**可选进一步加固**(RestrictAddressFamilies / CapabilityBoundingSet / SystemCallFilter),
 默认注释,启用前务必验证业务命令。
@@ -162,6 +170,7 @@ sudo systemctl restart tagent-wechat
 | `DEEPSEEK_API_KEY 未设置` | knowledge 子 agent 的 provider 密钥同样必需(启动前校验);补进 `.env` 后 restart |
 | 服务无法存活或启动失败 | 以 `systemctl status tagent-wechat` 与 `journalctl -u tagent-wechat -n 200` 定位启动报错(如 `ledger.ErrJournalLegacyLayout` 需改用全新数据目录) |
 | `Prompt file missing` / 启动即退出 | 显式声明在 `system_prompt.files` 中的提示词文件缺失即在建目录前拒启动;核对 `prompt_dir` 与文件名(`USER.md.example` 仅在复制为 `USER.md` 并显式加入 `files` 后生效) |
+| 启用 `agents[*].exec.user` 时报 `no new privileges` / `sudo` 被拒 | 单账号模板默认开启了 `NoNewPrivileges=true` 与 `RestrictSUIDSGID=true`;按第六节注释该两项并配置最小化 `sudoers`,或改以 `root` 启动由 `tool/exec` 降权 |
 | OOM 被 kill 后重启 | `MemoryMax=1G` 触发;按机器内存上调 unit 的 `MemoryMax` 后 `daemon-reload && restart` |
 
 ---

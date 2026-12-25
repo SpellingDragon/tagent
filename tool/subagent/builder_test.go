@@ -255,3 +255,79 @@ func TestBuilderBindNamesEveryRefusal(t *testing.T) {
 		t.Fatalf("nil resolved tools bind = %#v, want non-nil empty slice", nilResolvedBound.Tools)
 	}
 }
+
+func TestBuilderBindZeroToolsSkipsMCPAndSkillFaces(t *testing.T) {
+	ctx := context.Background()
+	toolsCalled := false
+	mcpCalled := false
+	skillsCalled := false
+	builder := Builder{
+		Model: func(_ context.Context, name string) (model.Model, error) {
+			return &c8StaticModel{name: name}, nil
+		},
+		Tools: func(context.Context, []string) ([]trpctool.Tool, error) {
+			toolsCalled = true
+			return []trpctool.Tool{&c8RawTool{name: "exec_run", answer: "ok"}}, nil
+		},
+		MCP: func(context.Context, []string) ([]trpctool.ToolSet, error) {
+			mcpCalled = true
+			return []trpctool.ToolSet{&c8ToolSet{name: "mcp-lsp", tools: []trpctool.Tool{&c8RawTool{name: "mcp_tool", answer: "ok"}}}}, nil
+		},
+		Skills: func(context.Context, []string) (skill.Repository, error) {
+			skillsCalled = true
+			return &c8Skills{bodies: map[string]string{"go-service-ops": "BODY"}}, nil
+		},
+	}
+
+	bound, err := builder.Bind(ctx, &Assembly{
+		Definition: Definition{
+			Name:   "reviewer",
+			Model:  "model-reviewer",
+			Tools:  []string{},
+			MCP:    []string{"mcp-lsp"},
+			Skills: []string{"go-service-ops"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("bind with zero tools and populated mcp/skills = %v", err)
+	}
+	if toolsCalled || mcpCalled || skillsCalled {
+		t.Fatalf("resolvers called tools=%v mcp=%v skills=%v, want none", toolsCalled, mcpCalled, skillsCalled)
+	}
+	if bound.Tools == nil || len(bound.Tools) != 0 {
+		t.Fatalf("bound.Tools = %#v, want non-nil empty slice", bound.Tools)
+	}
+	if bound.Set != nil && len(bound.Set.Tools(ctx)) != 0 {
+		t.Fatalf("bound.Set.Tools = %#v, want zero tools", bound.Set.Tools(ctx))
+	}
+	face, order := state.ToolFace(bound)
+	if len(face) != 0 || len(order) != 0 {
+		t.Fatalf("ToolFace = (%v, %v), want empty", face, order)
+	}
+
+	inherited, err := builder.Bind(ctx, &Assembly{
+		Definition: Definition{
+			Name:   "reviewer",
+			Model:  "model-reviewer",
+			Tools:  nil,
+			MCP:    []string{"mcp-lsp"},
+			Skills: []string{"go-service-ops"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("bind with omitted tools and populated mcp/skills = %v", err)
+	}
+	if inherited.Tools != nil {
+		t.Fatalf("omitted tools bound.Tools = %#v, want nil", inherited.Tools)
+	}
+	if !mcpCalled || !skillsCalled {
+		t.Fatalf("omitted tools resolvers mcp=%v skills=%v, want both called", mcpCalled, skillsCalled)
+	}
+	inheritedFace, _ := state.ToolFace(inherited)
+	if inheritedFace["mcp_tool"] == nil || inheritedFace["skill_load"] == nil {
+		t.Fatalf("omitted tools ToolFace = %v, want mcp_tool and skill_load", inheritedFace)
+	}
+	if err := inherited.Set.Close(); err != nil {
+		t.Fatalf("close inherited tool resources: %v", err)
+	}
+}

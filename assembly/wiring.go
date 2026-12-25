@@ -24,29 +24,33 @@ import (
 	"github.com/SpellingDragon/tagent/resources/prompts"
 	"github.com/SpellingDragon/tagent/runtime/agent"
 	"github.com/SpellingDragon/tagent/runtime/checkpoint"
+	"github.com/SpellingDragon/tagent/runtime/delivery"
 	"github.com/SpellingDragon/tagent/runtime/query"
 	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
+	"github.com/SpellingDragon/tagent/runtime/task/approval"
 	mcpgw "github.com/SpellingDragon/tagent/tool/mcp"
 )
 
-// eventFormat names the committed event body schema.
-const eventFormat = "tagent.event.v1"
+const (
+	eventFormat          = "tagent.event.v1"
+	runEventCacheLimit   = 4096
+	runHistoryCacheLimit = 256
+)
 
-// runEventCacheLimit bounds the in-process event cache so long runs stay memory bounded.
-const runEventCacheLimit = 4096
-
-// runHistoryCacheLimit bounds the per-session incremental replay cache.
-const runHistoryCacheLimit = 256
+type scopedEventKey struct {
+	addr event.Address
+	id   event.EventID
+}
 
 type cachedHistoryItem struct {
 	key       event.EventID
+	eventType string
+	toolID    string
 	isDriving bool
-	isOutput  bool
 	msg       model.Message
 }
 
-// sessionHistoryCache holds incrementally replayed closed conversational messages for one session.
 type sessionHistoryCache struct {
 	recordCount   int
 	lastSeq       int64
@@ -60,7 +64,6 @@ type sessionHistoryCache struct {
 	closed        []model.Message
 }
 
-// moduleEnv builds the default agent ModuleEnv without mount-specific wake grants.
 func (r *Run) moduleEnv(agentID event.AgentID) plugin.ModuleEnv {
 	return r.moduleEnvForMount(agentID, config.PluginMount{})
 }
@@ -92,11 +95,27 @@ func (r *Run) moduleEnvForMount(agentID event.AgentID, mount config.PluginMount)
 			}
 		}
 	}
+	allowFramework := false
+	var allowedReserved map[string]bool
+	if !mount.Disabled {
+		switch strings.TrimSpace(mount.Name) {
+		case approval.ModuleName:
+			allowFramework = true
+			allowedReserved = map[string]bool{approval.ApprovalRecordType: true}
+		case delivery.ModuleName:
+			allowedReserved = map[string]bool{delivery.SettlementType: true}
+		}
+	}
 	return plugin.ModuleEnv{
 		AgentID: agentID, WorkDir: r.workDir, PromptDir: promptDir, ContextWindow: contextWindow,
-		Facts:     &scopedFactReader{run: r, allowed: allowedRead, allowedList: allowedList},
-		Waker:     &scopedWaker{run: r, allowed: allowedWake},
-		Committer: &scopedFactCommitter{run: r, allowed: map[event.AgentID]bool{agentID: true}},
+		Facts: &scopedFactReader{run: r, allowed: allowedRead, allowedList: allowedList},
+		Waker: &scopedWaker{run: r, allowed: allowedWake},
+		Committer: &scopedFactCommitter{
+			run:                  r,
+			allowed:              map[event.AgentID]bool{agentID: true},
+			allowFramework:       allowFramework,
+			allowedReservedTypes: allowedReserved,
+		},
 	}
 }
 
@@ -105,7 +124,6 @@ func (r *Run) hasDeclaredAgent(id event.AgentID) bool {
 	return ok
 }
 
-// stringListParam extracts trimmed non-empty strings from a []string or []any mount parameter.
 func stringListParam(raw any) []string {
 	var out []string
 	switch values := raw.(type) {
@@ -127,7 +145,6 @@ func stringListParam(raw any) []string {
 	return out
 }
 
-// cloneMeta shallow-copies a string metadata map.
 func cloneMeta(src map[string]string) map[string]string {
 	if src == nil {
 		return nil
@@ -139,7 +156,6 @@ func cloneMeta(src map[string]string) map[string]string {
 	return dst
 }
 
-// scopedFactReader restricts read-only fact access to an agent's static namespace allowlist.
 type scopedFactReader struct {
 	run         *Run
 	allowed     map[event.AgentID]bool
@@ -203,7 +219,6 @@ func (s *scopedFactReader) Scan(ctx context.Context, session event.Address, filt
 	return out, nil
 }
 
-// scopedWaker waits for host readiness and routes wakes for authorized agents through Run.Invoke.
 type scopedWaker struct {
 	run     *Run
 	allowed map[event.AgentID]bool
@@ -255,15 +270,34 @@ func (w *scopedWaker) Wake(ctx context.Context, req plugin.WakeInput) error {
 	return err
 }
 
-// scopedFactCommitter restricts plugin fact commits through the coordinator fence to framework or authorized agents.
+// scopedFactCommitter restricts plugin fact commits through the coordinator fence by mount scope and reserved fact type policy.
 type scopedFactCommitter struct {
-	run     *Run
-	allowed map[event.AgentID]bool
+	run                  *Run
+	allowed              map[event.AgentID]bool
+	allowFramework       bool
+	allowedReservedTypes map[string]bool
 }
 
 var _ plugin.ScopedFactCommitter = (*scopedFactCommitter)(nil)
 
-// CommitFact validates target scope authorization and commits fact through Run.appendFact.
+func isReservedKernelFactType(typ string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(typ))
+	switch normalized {
+	case event.TypeExternalInput, event.TypeAgentOutput, event.TypeActionCommand, event.TypeThinkingPlan,
+		event.TypeContextCompress, event.TypeTaskSettled, event.TypeFeedback, event.TypeGovernance,
+		event.TypeFileFact, event.TypeAttentionQuestion, event.TypeAttentionAnswer, event.TypeAttentionClearance,
+		"recovery_hint", replay.ProjectionTypeSegmentFold, replay.ProjectionTypeHistorySummary:
+		return true
+	}
+	for _, prefix := range []string{"tagent.", "delivery.", "compress.", "checkpoint.", "attention.", "final_round."} {
+		if strings.HasPrefix(normalized, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// CommitFact validates scope and fact type authorization and commits fact through Run.appendFact.
 func (s *scopedFactCommitter) CommitFact(ctx context.Context, fact plugin.PendingFact) (plugin.CommittedFact, error) {
 	if err := ctx.Err(); err != nil {
 		return plugin.CommittedFact{}, err
@@ -274,9 +308,18 @@ func (s *scopedFactCommitter) CommitFact(ctx context.Context, fact plugin.Pendin
 	if fact.ID == "" {
 		return plugin.CommittedFact{}, durable.ErrEventKeyRequired
 	}
+	if strings.TrimSpace(fact.Type) == "" {
+		return plugin.CommittedFact{}, fmt.Errorf("%w: empty fact type", plugin.ErrScopeUnauthorized)
+	}
+	if isReservedKernelFactType(fact.Type) && !s.allowedReservedTypes[fact.Type] {
+		return plugin.CommittedFact{}, fmt.Errorf("%w: reserved fact type %q", plugin.ErrScopeUnauthorized, fact.Type)
+	}
 	var scope durable.Scope
 	switch {
 	case fact.Target.IsZero():
+		if !s.allowFramework {
+			return plugin.CommittedFact{}, fmt.Errorf("%w: framework scope", plugin.ErrScopeUnauthorized)
+		}
 		scope = durable.Framework()
 	case fact.Target.IsComplete():
 		if !s.allowed[fact.Target.AgentID] {
@@ -355,6 +398,9 @@ func (r *Run) observeCommittedFact(ctx context.Context, obs plugin.FactObservati
 			r.loop.NoteRecordingLoss("fact", string(obs.Record.ID), err)
 		}
 	}
+	if obs.Record.Type == task.TaskRecordFactType {
+		r.notifyTaskDrain()
+	}
 	return nil
 }
 
@@ -383,7 +429,6 @@ func (r *Run) trackSite(addr event.Address) {
 	r.mu.Unlock()
 }
 
-// commitTaskFact persists one encoded task lifecycle fact on Session(source) via checkpoint.CommitFact.
 func (r *Run) commitTaskFact(ctx context.Context, source event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
 	if r == nil || r.store == nil {
 		return plugin.CommittedFact{}, ErrHostStorageMissing
@@ -394,20 +439,15 @@ func (r *Run) commitTaskFact(ctx context.Context, source event.Address, id event
 	if !source.IsComplete() {
 		return plugin.CommittedFact{}, task.ErrSpecMissing
 	}
-	scope := durable.Session(source)
-	sum := sha256.Sum256(body)
-	meta := map[string]string{}
-	var (
-		decodedTask task.TaskFact
-		hasTaskFact bool
-	)
+	scope, sum, meta := durable.Session(source), sha256.Sum256(body), map[string]string{}
+	var decodedTask task.TaskFact
+	hasTaskFact := false
 	if factType == task.TaskRecordFactType {
 		if fact, decErr := task.DecodeTaskFact(body); decErr == nil {
 			decodedTask, hasTaskFact = fact, true
-			meta[event.MetaKeyTaskID] = string(fact.TaskID)
-			meta["transition"] = string(fact.Transition)
-			if fact.Transition == task.TransitionAdmitted {
-				if desc := strings.TrimSpace(fact.Spec.Description); desc != "" && meta["tool"] == "" {
+			meta[event.MetaKeyTaskID], meta["transition"] = string(fact.TaskID), string(fact.Transition)
+			if fact.Transition == task.TransitionAdmitted && meta["tool"] == "" {
+				if desc := strings.TrimSpace(fact.Spec.Description); desc != "" {
 					meta["tool"] = desc
 				}
 			}
@@ -427,20 +467,26 @@ func (r *Run) commitTaskFact(ctx context.Context, source event.Address, id event
 	}
 	record.Header = committed.Header
 	r.trackSite(source)
-	if committed.Fresh && hasTaskFact && decodedTask.Transition == task.TransitionSettled && r.loop != nil && !r.isClosing() {
+	if committed.Fresh && hasTaskFact && decodedTask.Transition == task.TransitionSettled && r.loop != nil && r.allowsInternalWake() {
 		r.loop.WakeAddress(source)
+	}
+	if hasTaskFact {
+		r.notifyTaskDrain()
 	}
 	return checkpoint.CommittedFactOf(record), nil
 }
 
-// settleInterruptedTasks appends TaskSettled(StatusInterrupted) for every non-terminal task restored on cold boot
-// and returns the deduplicated originating session addresses to wake once the loop stands.
 func (r *Run) settleInterruptedTasks(ctx context.Context) ([]event.Address, error) {
 	if r == nil || r.taskRegistry == nil || r.checkpoint == nil {
 		return nil, nil
 	}
 	var sources []event.Address
 	seen := map[event.Address]bool{}
+	addSource := func(src event.Address) {
+		if !seen[src] {
+			seen[src], sources = true, append(sources, src)
+		}
+	}
 	for _, entry := range r.taskRegistry.UnsettledTasks() {
 		if !entry.Spec.Source.IsComplete() {
 			return nil, fmt.Errorf("%w: unsettled task %s has incomplete source %v", task.ErrSpecMissing, entry.TaskID, entry.Spec.Source)
@@ -450,8 +496,7 @@ func (r *Run) settleInterruptedTasks(ctx context.Context) ([]event.Address, erro
 		if err != nil {
 			return nil, err
 		}
-		sum := sha256.Sum256(body)
-		scope := durable.Session(entry.Spec.Source)
+		sum, scope := sha256.Sum256(body), durable.Session(entry.Spec.Source)
 		record := durable.FactRecord{
 			Header: durable.FactHeader{
 				ID: event.EventID("task-settled-" + string(entry.TaskID)), Scope: scope, Timestamp: time.Now().UTC(),
@@ -470,19 +515,12 @@ func (r *Run) settleInterruptedTasks(ctx context.Context) ([]event.Address, erro
 			TaskID: entry.TaskID, Owner: entry.Spec.Source.AgentID, Status: task.StatusInterrupted, Recovered: true, Refusal: reason,
 		})
 		r.mu.Unlock()
-		if !seen[entry.Spec.Source] {
-			seen[entry.Spec.Source] = true
-			sources = append(sources, entry.Spec.Source)
-		}
+		addSource(entry.Spec.Source)
 	}
 	for _, entry := range r.taskRegistry.AllTasks() {
-		if !entry.Status.IsTerminal() || entry.Consumed || !entry.Spec.Source.IsComplete() {
-			continue
-		}
-		r.trackSite(entry.Spec.Source)
-		if !seen[entry.Spec.Source] {
-			seen[entry.Spec.Source] = true
-			sources = append(sources, entry.Spec.Source)
+		if entry.Status.IsTerminal() && !entry.Consumed && entry.Spec.Source.IsComplete() {
+			r.trackSite(entry.Spec.Source)
+			addSource(entry.Spec.Source)
 		}
 	}
 	sort.Slice(sources, func(i, j int) bool {
@@ -494,10 +532,7 @@ func (r *Run) settleInterruptedTasks(ctx context.Context) ([]event.Address, erro
 	return sources, nil
 }
 
-// delegationProxy forwards the subagent delegation face to the ledger built once the static binding table stands.
-type delegationProxy struct {
-	delegate *agent.Delegator
-}
+type delegationProxy struct{ delegate *agent.Delegator }
 
 func (p *delegationProxy) Delegate(ctx context.Context, req agent.Delegation) (task.AdmissionReceipt, error) {
 	if p == nil || p.delegate == nil {
@@ -624,57 +659,84 @@ func mintEventKey(evt event.Event) event.EventID {
 	return event.EventID("evt-" + hex.EncodeToString(sum[:8]))
 }
 
-// rememberEvent records one committed event in the bounded in-process read index.
 func (r *Run) rememberEvent(evt event.Event) {
 	if evt.Key == "" {
 		return
 	}
+	key := scopedEventKey{addr: evt.Owner, id: evt.Key}
 	r.mu.Lock()
 	if r.events == nil {
-		r.events = map[event.EventID]event.Event{}
+		r.events = map[scopedEventKey]event.Event{}
 	}
-	if _, exists := r.events[evt.Key]; !exists {
-		r.eventOrder = append(r.eventOrder, evt.Key)
+	if r.eventsByID == nil {
+		r.eventsByID = map[event.EventID][]scopedEventKey{}
 	}
-	r.events[evt.Key] = evt
+	if _, exists := r.events[key]; !exists {
+		r.eventOrder = append(r.eventOrder, key)
+		r.eventsByID[evt.Key] = append(r.eventsByID[evt.Key], key)
+	}
+	r.events[key] = evt
 	for len(r.events) > runEventCacheLimit && len(r.eventOrder) > 0 {
 		oldest := r.eventOrder[0]
 		r.eventOrder = r.eventOrder[1:]
 		delete(r.events, oldest)
+		kept := slices.DeleteFunc(r.eventsByID[oldest.id], func(k scopedEventKey) bool { return k == oldest })
+		if len(kept) == 0 {
+			delete(r.eventsByID, oldest.id)
+		} else {
+			r.eventsByID[oldest.id] = kept
+		}
 	}
 	r.mu.Unlock()
 }
 
-// lookupCachedEvent answers one committed event from the in-process cache only.
-func (r *Run) lookupCachedEvent(id event.EventID) (event.Event, bool) {
+func (r *Run) lookupCachedEventAt(addr event.Address, id event.EventID) (event.Event, bool) {
 	if r == nil || id == "" {
 		return event.Event{}, false
 	}
 	r.mu.Lock()
-	evt, ok := r.events[id]
+	evt, ok := r.events[scopedEventKey{addr: addr, id: id}]
 	r.mu.Unlock()
 	return evt, ok
 }
 
-// lookupEvent answers one committed event from the in-process index or the store.
+func (r *Run) lookupCachedEventsByID(id event.EventID) []event.Event {
+	if r == nil || id == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	keys := r.eventsByID[id]
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]event.Event, 0, len(keys))
+	for _, k := range keys {
+		if evt, ok := r.events[k]; ok {
+			out = append(out, evt)
+		}
+	}
+	return out
+}
+
 func (r *Run) lookupEvent(id event.EventID) (event.Event, bool) {
-	if evt, ok := r.lookupCachedEvent(id); ok {
-		return evt, true
+	if cached := r.lookupCachedEventsByID(id); len(cached) > 0 {
+		return cached[0], true
 	}
 	if r == nil || id == "" || r.store == nil {
 		return event.Event{}, false
 	}
 	ctx := context.Background()
+	scopes := make([]durable.Scope, 0, len(r.sites)+1)
 	for _, addr := range r.trackedAddresses(ctx) {
-		if rec, found, err := r.store.Get(ctx, durable.Session(addr), id); err == nil && found {
+		scopes = append(scopes, durable.Session(addr))
+	}
+	scopes = append(scopes, durable.Framework())
+	for _, scope := range scopes {
+		if rec, found, err := r.store.Get(ctx, scope, id); err == nil && found {
 			if decoded, ok := eventOfRecord(rec); ok {
 				return decoded, true
 			}
-		}
-	}
-	if rec, found, err := r.store.Get(ctx, durable.Framework(), id); err == nil && found {
-		if decoded, ok := eventOfRecord(rec); ok {
-			return decoded, true
 		}
 	}
 	return event.Event{}, false
@@ -685,16 +747,18 @@ func (r *Run) SessionFact(addr event.Address, id event.EventID) (event.Event, bo
 	if r == nil || id == "" {
 		return event.Event{}, false
 	}
-	if evt, ok := r.lookupCachedEvent(id); ok && (!addr.IsComplete() || evt.Owner == addr) {
+	if !addr.IsComplete() {
+		return r.lookupEvent(id)
+	}
+	if evt, ok := r.lookupCachedEventAt(addr, id); ok {
 		return evt, true
 	}
-	if r.store != nil && addr.IsComplete() {
+	if r.store != nil {
 		if rec, found, err := r.store.Get(context.Background(), durable.Session(addr), id); err == nil && found {
 			return eventOfRecord(rec)
 		}
-		return event.Event{}, false
 	}
-	return r.lookupEvent(id)
+	return event.Event{}, false
 }
 
 // SessionFactHeader reads the committed durable FactHeader of id within addr.
@@ -730,9 +794,9 @@ func eventOfRecord(rec durable.FactRecord) (event.Event, bool) {
 }
 
 type chainScanAnchor struct {
-	eventCount int
-	rawOffset  int
-	anchor     event.EventID
+	eventCount      int
+	lastEventRawIdx int
+	anchor          event.EventID
 }
 
 func (r *Run) rememberChainAnchorLocked(addr event.Address, next chainScanAnchor) {
@@ -758,91 +822,97 @@ func sortFactRecords(records []durable.FactRecord) {
 	})
 }
 
-// SessionFactsSince incrementally scans facts of addr past (offset, anchor)
-// when anchor matches the committed event at offset-1, falling back to a full
-// scan with reset=true only on initial load or chain rewrite.
-func (r *Run) SessionFactsSince(addr event.Address, offset int, anchor event.EventID) ([]event.Event, bool) {
+// SessionFactsSince incrementally scans facts of addr past (offset, anchor), tolerating trailing non-event records and failing closed on store errors.
+func (r *Run) SessionFactsSince(addr event.Address, offset int, anchor event.EventID) ([]event.Event, bool, error) {
 	if r == nil || r.store == nil {
-		return nil, offset > 0
+		return nil, offset > 0, nil
 	}
 	if !addr.IsComplete() {
-		return r.sessionEvents(addr), true
+		all, err := r.readSessionEvents(addr, true)
+		return all, err == nil, err
 	}
 	scope := durable.Session(addr)
 	if offset > 0 && anchor != "" {
 		rawStart := offset - 1
 		r.historyMu.Lock()
-		if saved, ok := r.chainAnchors[addr]; ok && saved.eventCount == offset && saved.anchor == anchor && saved.rawOffset > 0 {
-			rawStart = saved.rawOffset - 1
+		if saved, ok := r.chainAnchors[addr]; ok && saved.eventCount == offset && saved.anchor == anchor && saved.lastEventRawIdx >= 0 {
+			rawStart = saved.lastEventRawIdx
 		}
 		r.historyMu.Unlock()
-
-		if records, err := r.store.Scan(context.Background(), durable.ScanQuery{Scope: scope, Offset: rawStart}); err == nil && len(records) > 0 {
+		records, err := r.store.Scan(context.Background(), durable.ScanQuery{Scope: scope, Offset: rawStart})
+		if err != nil {
+			return nil, false, err
+		}
+		if len(records) > 0 {
 			sortFactRecords(records)
 			if firstEvt, ok := eventOfRecord(records[0]); ok && firstEvt.Key == anchor {
 				delta := make([]event.Event, 0, len(records)-1)
-				lastKey := anchor
-				for _, rec := range records[1:] {
+				lastKey, lastEventRawIdx := anchor, rawStart
+				for i, rec := range records[1:] {
 					if evt, ok := eventOfRecord(rec); ok {
 						delta = append(delta, evt)
-						if evt.Key != "" {
-							lastKey = evt.Key
-						} else {
-							lastKey = ""
-						}
+						lastEventRawIdx, lastKey = rawStart+1+i, evt.Key
 					}
 				}
 				r.historyMu.Lock()
-				r.rememberChainAnchorLocked(addr, chainScanAnchor{
-					eventCount: offset + len(delta),
-					rawOffset:  rawStart + len(records),
-					anchor:     lastKey,
-				})
+				r.rememberChainAnchorLocked(addr, chainScanAnchor{eventCount: offset + len(delta), lastEventRawIdx: lastEventRawIdx, anchor: lastKey})
 				r.historyMu.Unlock()
-				return delta, false
+				return delta, false, nil
 			}
 		}
 	}
-
 	records, err := r.store.Scan(context.Background(), durable.ScanQuery{Scope: scope})
 	if err != nil {
-		return nil, offset > 0
+		return nil, false, err
 	}
 	sortFactRecords(records)
-	all := make([]event.Event, 0, len(records))
-	for _, rec := range records {
+	all, lastEventRawIdx := make([]event.Event, 0, len(records)), -1
+	for i, rec := range records {
 		if evt, ok := eventOfRecord(rec); ok {
-			all = append(all, evt)
+			all, lastEventRawIdx = append(all, evt), i
 		}
 	}
+	r.historyMu.Lock()
 	if len(all) > 0 {
-		r.historyMu.Lock()
-		r.rememberChainAnchorLocked(addr, chainScanAnchor{
-			eventCount: len(all),
-			rawOffset:  len(records),
-			anchor:     all[len(all)-1].Key,
-		})
-		r.historyMu.Unlock()
+		r.rememberChainAnchorLocked(addr, chainScanAnchor{eventCount: len(all), lastEventRawIdx: lastEventRawIdx, anchor: all[len(all)-1].Key})
+	} else {
+		r.rememberChainAnchorLocked(addr, chainScanAnchor{lastEventRawIdx: -1})
 	}
+	r.historyMu.Unlock()
 	if offset > 0 && anchor != "" && len(all) >= offset && all[offset-1].Key == anchor {
-		return append([]event.Event(nil), all[offset:]...), false
+		return append([]event.Event(nil), all[offset:]...), false, nil
 	}
-	return all, true
+	return all, true, nil
 }
 
-// sessionEvents reads every committed event of one address scope in commit order.
-func (r *Run) sessionEvents(addr event.Address) []event.Event {
+func (r *Run) readSessionEvents(addr event.Address, failClosed bool) ([]event.Event, error) {
 	if r == nil || r.store == nil {
-		return nil
+		return nil, nil
 	}
-	scopes := r.matchingScopes(addr)
+	var scopes []durable.Scope
 	if addr.IsComplete() {
 		scopes = []durable.Scope{durable.Session(addr)}
+	} else {
+		listed, err := r.store.ListScopes(context.Background())
+		if err != nil {
+			if failClosed {
+				return nil, err
+			}
+			return nil, nil
+		}
+		for _, scope := range listed {
+			if sa, ok := scope.Address(); ok && (addr.AgentID == "" || sa.AgentID == addr.AgentID) && (addr.SessionID == "" || sa.SessionID == addr.SessionID) {
+				scopes = append(scopes, scope)
+			}
+		}
 	}
 	var out []event.Event
 	for _, scope := range scopes {
 		records, err := r.store.Scan(context.Background(), durable.ScanQuery{Scope: scope})
 		if err != nil {
+			if failClosed {
+				return nil, err
+			}
 			continue
 		}
 		sortFactRecords(records)
@@ -852,56 +922,30 @@ func (r *Run) sessionEvents(addr event.Address) []event.Event {
 			}
 		}
 	}
+	return out, nil
+}
+
+func (r *Run) sessionEvents(addr event.Address) []event.Event {
+	out, _ := r.readSessionEvents(addr, false)
 	return out
 }
 
-// matchingScopes answers the session scopes matching a partial address.
-func (r *Run) matchingScopes(addr event.Address) []durable.Scope {
-	if r == nil || r.store == nil {
-		return nil
-	}
-	scopes, err := r.store.ListScopes(context.Background())
-	if err != nil {
-		return nil
-	}
-	var out []durable.Scope
-	for _, scope := range scopes {
-		sessionAddr, isSession := scope.Address()
-		if !isSession || (addr.AgentID != "" && sessionAddr.AgentID != addr.AgentID) || (addr.SessionID != "" && sessionAddr.SessionID != addr.SessionID) {
-			continue
-		}
-		out = append(out, scope)
-	}
-	return out
-}
-
-// delegatedInstructionOf returns the explicit instruction committed for a delegated sub-session, if any.
 func (r *Run) delegatedInstructionOf(ctx context.Context, addr event.Address) (string, bool, error) {
-	if r == nil || r.store == nil || !addr.IsComplete() {
-		return "", false, nil
-	}
-	if !strings.Contains(string(addr.SessionID), "#sub:") {
+	if r == nil || r.store == nil || !addr.IsComplete() || !strings.Contains(string(addr.SessionID), "#sub:") {
 		return "", false, nil
 	}
 	key := event.EventID("delegated-" + string(addr.AgentID) + "@" + string(addr.SessionID) + "-instruction")
 	rec, found, err := r.store.Get(ctx, durable.Session(addr), key)
-	if err != nil {
+	if err != nil || !found {
 		return "", false, err
 	}
-	if !found {
-		return "", false, nil
-	}
 	evt, decoded := eventOfRecord(rec)
-	if !decoded || evt.Message.Role != model.RoleSystem || strings.TrimSpace(evt.Message.Content) == "" {
-		return "", false, nil
-	}
-	if evt.Meta["delegated_part"] != "instruction" {
+	if !decoded || evt.Message.Role != model.RoleSystem || strings.TrimSpace(evt.Message.Content) == "" || evt.Meta["delegated_part"] != "instruction" {
 		return "", false, nil
 	}
 	return evt.Message.Content, true, nil
 }
 
-// isInternalFactType reports internal mechanism facts excluded from conversational replay.
 func isInternalFactType(typ string) bool {
 	switch typ {
 	case "compress.request", "compress.product", "checkpoint.slice", task.TaskRecordFactType,
@@ -913,11 +957,7 @@ func isInternalFactType(typ string) bool {
 
 func isDrivingHistoryEvent(evt event.Event) bool {
 	if evt.Type == event.TypeExternalInput {
-		switch evt.Meta["delegated_part"] {
-		case "instruction", "material":
-			return false
-		}
-		return true
+		return evt.Meta["delegated_part"] != "instruction" && evt.Meta["delegated_part"] != "material"
 	}
 	return evt.Type == event.TypeFeedback && evt.Meta[event.MetaKeyTriggerSource] == "task"
 }
@@ -931,47 +971,61 @@ func parseConsumedInputIDs(meta map[string]string) ([]event.EventID, bool) {
 	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
 		return nil, false
 	}
-	out := make([]event.EventID, 0, len(ids))
-	seen := make(map[event.EventID]bool, len(ids))
+	out, seen := make([]event.EventID, 0, len(ids)), make(map[event.EventID]bool, len(ids))
 	for _, id := range ids {
-		if id == "" || seen[id] {
-			continue
+		if id != "" && !seen[id] {
+			seen[id], out = true, append(out, id)
 		}
-		seen[id] = true
-		out = append(out, id)
 	}
-	if len(out) == 0 {
-		return nil, false
-	}
-	return out, true
+	return out, len(out) > 0
 }
 
 func rebuildClosedHistory(entry *sessionHistoryCache) {
 	if entry.lastOutputIdx < 0 {
-		entry.closed = nil
-		entry.builtAtOutput = -1
-		entry.builtConsumed = len(entry.consumedKeys)
+		entry.closed, entry.builtAtOutput, entry.builtConsumed = nil, -1, len(entry.consumedKeys)
 		return
 	}
 	if entry.builtAtOutput == entry.lastOutputIdx && entry.builtConsumed == len(entry.consumedKeys) {
 		return
 	}
-	closed := make([]model.Message, 0, entry.lastOutputIdx+1)
+	kept := make([]cachedHistoryItem, 0, entry.lastOutputIdx+1)
 	for _, item := range entry.items[:entry.lastOutputIdx+1] {
-		if item.isDriving && item.key != "" && !entry.consumedKeys[item.key] {
+		if (item.isDriving && item.key != "" && !entry.consumedKeys[item.key]) ||
+			(item.eventType == event.TypeAgentOutput && strings.TrimSpace(item.msg.Content) == "" && len(item.msg.ToolCalls) == 0) {
 			continue
 		}
-		if item.isOutput && strings.TrimSpace(item.msg.Content) == "" && len(item.msg.ToolCalls) == 0 {
-			continue
-		}
-		closed = append(closed, item.msg)
+		kept = append(kept, item)
 	}
-	entry.closed = closed
-	entry.builtAtOutput = entry.lastOutputIdx
-	entry.builtConsumed = len(entry.consumedKeys)
+	lastToolPos := make(map[string]int)
+	for i, item := range kept {
+		if item.msg.Role == model.RoleTool && item.toolID != "" {
+			lastToolPos[item.toolID] = i
+		}
+	}
+	closed := make([]model.Message, 0, len(kept))
+	for i, item := range kept {
+		msg := item.msg
+		if item.eventType == event.TypeThinkingPlan && len(msg.ToolCalls) > 0 {
+			paired := make([]model.ToolCall, 0, len(msg.ToolCalls))
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" && lastToolPos[tc.ID] > i {
+					paired = append(paired, tc)
+				}
+			}
+			if len(paired) == 0 {
+				if strings.TrimSpace(msg.Content) == "" {
+					continue
+				}
+				msg.ToolCalls = nil
+			} else if len(paired) != len(msg.ToolCalls) {
+				msg.ToolCalls = paired
+			}
+		}
+		closed = append(closed, msg)
+	}
+	entry.closed, entry.builtAtOutput, entry.builtConsumed = closed, entry.lastOutputIdx, len(entry.consumedKeys)
 }
 
-// appendHistoryRecord folds one ordered fact record into the incremental session history cache.
 func appendHistoryRecord(entry *sessionHistoryCache, rec durable.FactRecord) {
 	isOutput := rec.Header.Type == event.TypeAgentOutput
 	var decodedEvt event.Event
@@ -997,13 +1051,15 @@ func appendHistoryRecord(entry *sessionHistoryCache, rec durable.FactRecord) {
 				msg.Role = model.RoleUser
 			}
 		}
+		toolID := msg.ToolID
+		if toolID == "" {
+			toolID = decodedEvt.CallID
+		}
 		projEntry := replay.ProjectionEntry{Key: decodedEvt.Key, Type: decodedEvt.Type, Summary: rec.Header.Summary, Content: msg.Content, Time: decodedEvt.Timestamp}
 		if entry.proj.Append(context.Background(), projEntry) && msg.Role != model.RoleSystem {
 			entry.items = append(entry.items, cachedHistoryItem{
-				key:       decodedEvt.Key,
-				isDriving: isDrivingHistoryEvent(decodedEvt),
-				isOutput:  decodedEvt.Type == event.TypeAgentOutput,
-				msg:       msg,
+				key: decodedEvt.Key, eventType: decodedEvt.Type, toolID: toolID,
+				isDriving: isDrivingHistoryEvent(decodedEvt), msg: msg,
 			})
 		}
 	}
@@ -1147,9 +1203,11 @@ func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundar
 		return agent.BoundaryView{}, err
 	}
 	view := agent.BoundaryView{
-		Messages:      history,
-		PromptVersion: version,
-		VisibleSkills: visibleSkills,
+		Messages:                     history,
+		PromptVersion:                version,
+		VisibleSkills:                visibleSkills,
+		DelegatedInstruction:         customPrompt,
+		DelegatedInstructionResolved: true,
 	}
 	if len(segments) > 0 {
 		view = view.WithDynamicPrompt(strings.Join(segments, "\n\n"))
@@ -1157,8 +1215,6 @@ func (r *Run) requestBoundary(ctx context.Context, boundary agent.RequestBoundar
 	return view, nil
 }
 
-// fixateFile reads one declared file at the request boundary and returns its
-// content and content version after the static file fact landed in the store.
 func (r *Run) fixateFile(ctx context.Context, agentID event.AgentID, ref config.FileRef) (string, string, error) {
 	kind := string(ref.Kind)
 	if kind == "" {
@@ -1177,8 +1233,7 @@ func (r *Run) fixateFile(ctx context.Context, agentID event.AgentID, ref config.
 		if r.decl != nil && r.decl.PromptDir != "" {
 			baseDir = r.decl.PromptDir
 		}
-		path := anchorPath(baseDir, rel)
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(anchorPath(baseDir, rel))
 		if err != nil {
 			return "", "", fmt.Errorf("tagent: read the declared prompt file %q: %w", rel, err)
 		}
@@ -1206,7 +1261,6 @@ func (r *Run) fixateFile(ctx context.Context, agentID event.AgentID, ref config.
 	return content, version, nil
 }
 
-// triggerDelivery hands one deliverable agent output to the delivery consumer.
 func (r *Run) triggerDelivery(ctx context.Context, evt event.Event) {
 	if r == nil || r.deliveryConsumer == nil || !evt.Owner.IsComplete() ||
 		(r.deliveryAgents != nil && evt.Owner.AgentID != "" && !r.deliveryAgents[evt.Owner.AgentID]) ||
@@ -1222,7 +1276,6 @@ func (r *Run) triggerDelivery(ctx context.Context, evt event.Event) {
 	})
 }
 
-// deliveryPending reports whether the delivery account still owes one address.
 func (r *Run) deliveryPending(addr event.Address) bool {
 	if r == nil || r.deliveryConsumer == nil || !addr.IsComplete() {
 		return false
@@ -1235,7 +1288,6 @@ func (r *Run) deliveryPending(addr event.Address) bool {
 	return false
 }
 
-// finalRoundPolicies maps every declared watchdog budget onto the loop policy table.
 func finalRoundPolicies(decl *config.Declaration) map[event.AgentID]agent.FinalRoundPolicy {
 	out := make(map[event.AgentID]agent.FinalRoundPolicy)
 	if decl == nil {
@@ -1257,7 +1309,6 @@ func finalRoundPolicies(decl *config.Declaration) map[event.AgentID]agent.FinalR
 	return out
 }
 
-// declaredServersOf maps the declared MCP servers in name order.
 func declaredServersOf(decl *config.Declaration) []mcpgw.DeclaredServer {
 	names := make([]string, 0, len(decl.Servers))
 	for name := range decl.Servers {
@@ -1272,7 +1323,6 @@ func declaredServersOf(decl *config.Declaration) []mcpgw.DeclaredServer {
 	return out
 }
 
-// runReading answers the runtime inventory from the owners that hold the facts.
 type runReading struct{ run *Run }
 
 var _ query.Reading = runReading{}

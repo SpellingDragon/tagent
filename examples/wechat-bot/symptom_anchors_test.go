@@ -308,7 +308,20 @@ func TestLocalSmokeSymptomApprovalDedupEventPushAndStrictParse(t *testing.T) {
 		t.Fatalf("natural phrase ruled pending approval: %+v", got)
 	}
 
-	approveMsg := textMessage("boss", "同意")
+	rig.then("chat-reply-for-bare-agree")
+	bareAgreeMsg := textMessage("boss", "同意")
+	bareAgreeMsg.ClientID = "cid-bare-agree-1"
+	if err := channel.emit(ctx, bareAgreeMsg); err != nil {
+		t.Fatalf("emit bare 同意: %v", err)
+	}
+	waitFor(t, "bare 同意 routed to chat turn", func() bool {
+		return channel.has("text", "boss", "chat-reply-for-bare-agree")
+	})
+	if got := manager.LookupByID(req1.ID); got == nil || got.Status != approval.ApprovalPending {
+		t.Fatalf("bare 同意 ruled pending approval: %+v", got)
+	}
+
+	approveMsg := textMessage("boss", "批准")
 	approveMsg.ClientID = "cid-approve-1"
 	if err := channel.emit(ctx, approveMsg); err != nil {
 		t.Fatalf("emit first approve: %v", err)

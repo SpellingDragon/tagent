@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"sort"
 	"sync"
 
@@ -123,12 +124,16 @@ type Consumer struct {
 	everyN        int
 	dirtyScopes   map[durable.Scope]struct{}
 	pendingN      map[durable.Scope]int
+	observedSeq   map[durable.Scope]int64
 	taintedScopes map[durable.Scope]error
 	observers     []plugin.FactObserver
 
-	obsMu     sync.Mutex
-	obsQueues map[durable.Scope][]*pendingObservation
-	obsDrain  map[durable.Scope]bool
+	obsMu             sync.Mutex
+	obsQueues         map[durable.Scope][]*pendingObservation
+	obsDrain          map[durable.Scope]bool
+	obsDrainOwner     map[durable.Scope]uint64
+	obsGoroutineFrame map[uint64]*drainFrame
+	obsWaitTarget     map[uint64]durable.Scope
 }
 
 // ConsumerOption configures a checkpoint coordinator during construction.
@@ -170,15 +175,19 @@ func NewConsumer(store durable.FactStore, consumers []plugin.StatefulConsumer, o
 		return nil, ErrNoStore
 	}
 	c := &Consumer{
-		store:         store,
-		byName:        map[string]plugin.StatefulConsumer{},
-		marks:         map[markKey]waterMark{},
-		fence:         newScopeFence(),
-		dirtyScopes:   map[durable.Scope]struct{}{},
-		pendingN:      map[durable.Scope]int{},
-		taintedScopes: map[durable.Scope]error{},
-		obsQueues:     map[durable.Scope][]*pendingObservation{},
-		obsDrain:      map[durable.Scope]bool{},
+		store:             store,
+		byName:            map[string]plugin.StatefulConsumer{},
+		marks:             map[markKey]waterMark{},
+		fence:             newScopeFence(),
+		dirtyScopes:       map[durable.Scope]struct{}{},
+		pendingN:          map[durable.Scope]int{},
+		observedSeq:       map[durable.Scope]int64{},
+		taintedScopes:     map[durable.Scope]error{},
+		obsQueues:         map[durable.Scope][]*pendingObservation{},
+		obsDrain:          map[durable.Scope]bool{},
+		obsDrainOwner:     map[durable.Scope]uint64{},
+		obsGoroutineFrame: map[uint64]*drainFrame{},
+		obsWaitTarget:     map[uint64]durable.Scope{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -471,19 +480,22 @@ func (c *Consumer) CommitFact(ctx context.Context, scope durable.Scope, record d
 			durable.ErrScopeOwnerMismatch, record.Header.ID, record.Header.Scope, scope)
 	}
 
-	item, obsItem, err := c.commitFactFenced(ctx, scope, addr, record, meta)
-	if err != nil {
-		return item, err
-	}
-	if obsItem != nil {
-		if err := c.drainObservations(ctx, scope, obsItem); err != nil {
-			return item, err
+	item, obsItems, commitErr := c.commitFactFenced(ctx, scope, addr, record, meta)
+	if len(obsItems) > 0 {
+		if drainErr := c.drainObservations(ctx, scope, obsItems); drainErr != nil {
+			if commitErr != nil {
+				return item, errors.Join(commitErr, drainErr)
+			}
+			return item, drainErr
 		}
+	}
+	if commitErr != nil {
+		return item, commitErr
 	}
 	return item, nil
 }
 
-func (c *Consumer) commitFactFenced(ctx context.Context, scope durable.Scope, addr event.Address, record durable.FactRecord, meta []CommitMeta) (durable.CommittedFact, *pendingObservation, error) {
+func (c *Consumer) commitFactFenced(ctx context.Context, scope durable.Scope, addr event.Address, record durable.FactRecord, meta []CommitMeta) (durable.CommittedFact, []*pendingObservation, error) {
 	unlock := c.lockScope(scope)
 	defer unlock()
 
@@ -503,70 +515,172 @@ func (c *Consumer) commitFactFenced(ctx context.Context, scope durable.Scope, ad
 	}
 	item := results[0]
 
+	c.mu.Lock()
+	hasConsumers := len(c.consumers) > 0
+	var minPriorSeq int64
+	if hasConsumers {
+		for i, consumer := range c.consumers {
+			mark, seen := c.marks[markKey{consumer: consumer.Name(), scope: scope}]
+			seq := int64(0)
+			if seen {
+				seq = mark.Seq
+			}
+			if i == 0 || seq < minPriorSeq {
+				minPriorSeq = seq
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	var obsItems []*pendingObservation
+	if hasConsumers && item.Header.Seq > 1 && minPriorSeq < item.Header.Seq-1 {
+		tail, err := c.loadPendingTailLocked(ctx, scope, minPriorSeq, item.Header)
+		if err != nil {
+			return item, nil, err
+		}
+		for _, tailRec := range tail {
+			applied, err := c.applyFactLocked(ctx, scope, addr, CommittedFactOf(tailRec))
+			if err != nil {
+				return item, obsItems, err
+			}
+			if obs := c.afterApplyLocked(ctx, scope, addr, tailRec, nil, applied, false, true); obs != nil {
+				obsItems = append(obsItems, obs)
+			}
+		}
+	}
+
 	fullRecord := record
 	fullRecord.Header = item.Header
-	if _, err := c.applyFactLocked(ctx, scope, addr, CommittedFactOf(fullRecord)); err != nil {
-		return item, nil, err
+	applied, err := c.applyFactLocked(ctx, scope, addr, CommittedFactOf(fullRecord))
+	if err != nil {
+		return item, obsItems, err
 	}
+	if obs := c.afterApplyLocked(ctx, scope, addr, fullRecord, meta, applied, item.Fresh, hasConsumers); obs != nil {
+		obsItems = append(obsItems, obs)
+	}
+	return item, obsItems, nil
+}
 
-	var obsItem *pendingObservation
-	if item.Fresh {
-		c.mu.Lock()
-		c.noteDirtyLocked(scope)
-		if c.pendingN == nil {
-			c.pendingN = map[durable.Scope]int{}
+func (c *Consumer) loadPendingTailLocked(ctx context.Context, scope durable.Scope, minPriorSeq int64, target durable.FactHeader) ([]durable.FactRecord, error) {
+	query := durable.ScanQuery{Scope: scope}
+	if minPriorSeq > 0 {
+		query.Offset = int(minPriorSeq)
+	}
+	records, err := c.store.Scan(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint: scan scope %s for catch-up: %w", scope, err)
+	}
+	sortRecordsBySeq(records)
+	if !hasFactAt(records, target.Seq, target.ID) {
+		return nil, fmt.Errorf("%w: scope %s missing committed fact (%d, %q) while catching up from seq %d",
+			durable.ErrArchiveCorrupt, scope, target.Seq, target.ID, minPriorSeq)
+	}
+	tail := make([]durable.FactRecord, 0, len(records))
+	wantSeq := minPriorSeq + 1
+	for _, rec := range records {
+		if rec.Header.Seq <= minPriorSeq {
+			continue
 		}
-		c.pendingN[scope]++
-		shouldSnapshot := c.everyN > 0 && c.pendingN[scope] >= c.everyN
-		hasObservers := len(c.observers) > 0
+		if rec.Header.Seq >= target.Seq {
+			break
+		}
+		if rec.Header.Seq != wantSeq {
+			return nil, fmt.Errorf("%w: scope %s catch-up breaks contiguous sequence: got seq %d, want %d",
+				durable.ErrArchiveCorrupt, scope, rec.Header.Seq, wantSeq)
+		}
+		if rec.Header.ID == target.ID {
+			return nil, fmt.Errorf("%w: scope %s fact %q appears at both seq %d and seq %d",
+				durable.ErrArchiveCorrupt, scope, target.ID, rec.Header.Seq, target.Seq)
+		}
+		tail = append(tail, rec)
+		wantSeq++
+	}
+	if wantSeq != target.Seq {
+		return nil, fmt.Errorf("%w: scope %s catch-up ended at seq %d, want %d",
+			durable.ErrArchiveCorrupt, scope, wantSeq-1, target.Seq-1)
+	}
+	return tail, nil
+}
+
+func (c *Consumer) afterApplyLocked(ctx context.Context, scope durable.Scope, addr event.Address, fullRecord durable.FactRecord, meta []CommitMeta, applied bool, fresh bool, hasConsumers bool) *pendingObservation {
+	seq := fullRecord.Header.Seq
+	c.mu.Lock()
+	shouldEmit := false
+	if hasConsumers {
+		if applied && seq > c.observedSeq[scope] {
+			if c.observedSeq == nil {
+				c.observedSeq = map[durable.Scope]int64{}
+			}
+			c.observedSeq[scope] = seq
+			shouldEmit = true
+		}
+	} else if fresh {
+		shouldEmit = true
+		if seq == c.observedSeq[scope]+1 {
+			if c.observedSeq == nil {
+				c.observedSeq = map[durable.Scope]int64{}
+			}
+			c.observedSeq[scope] = seq
+		}
+	}
+	if !shouldEmit {
 		c.mu.Unlock()
+		return nil
+	}
+	c.noteDirtyLocked(scope)
+	if c.pendingN == nil {
+		c.pendingN = map[durable.Scope]int{}
+	}
+	c.pendingN[scope]++
+	shouldSnapshot := c.everyN > 0 && c.pendingN[scope] >= c.everyN
+	hasObservers := len(c.observers) > 0
+	c.mu.Unlock()
 
-		if shouldSnapshot {
-			_, _ = c.checkpointScopeLocked(ctx, scope, addr)
+	if shouldSnapshot {
+		_, _ = c.checkpointScopeLocked(ctx, scope, addr)
+	}
+	if !hasObservers {
+		return nil
+	}
+	obsFact := CommittedFactOf(fullRecord)
+	obsFact.Meta = mergeCommitMeta(obsFact.Meta, meta)
+	var (
+		decisionID    event.DecisionID
+		promptVersion string
+		toolOrder     int
+	)
+	for _, extra := range meta {
+		if extra.DecisionID != "" {
+			decisionID = extra.DecisionID
 		}
-		if hasObservers {
-			obsFact := CommittedFactOf(fullRecord)
-			obsFact.Meta = mergeCommitMeta(obsFact.Meta, meta)
-			var (
-				decisionID    event.DecisionID
-				promptVersion string
-				toolOrder     int
-			)
-			for _, extra := range meta {
-				if extra.DecisionID != "" {
-					decisionID = extra.DecisionID
-				}
-				if extra.PromptVersion != "" {
-					promptVersion = extra.PromptVersion
-				}
-				if extra.ToolOrder != 0 {
-					toolOrder = extra.ToolOrder
-				}
-			}
-			if decisionID == "" {
-				if id := obsFact.Meta["decision_id"]; id != "" {
-					decisionID = event.DecisionID(id)
-				}
-			}
-			_, owner, _ := reentrantDrainInfo(ctx, scope)
-			obsItem = &pendingObservation{
-				seq: item.Header.Seq,
-				ctx: ctx,
-				obs: plugin.FactObservation{
-					Scope:         addr,
-					Record:        obsFact,
-					AgentID:       addr.AgentID,
-					SessionID:     addr.SessionID,
-					DecisionID:    decisionID,
-					PromptVersion: promptVersion,
-					ToolOrder:     toolOrder,
-				},
-				done: make(chan struct{}),
-			}
-			c.enqueueObservation(scope, obsItem, owner)
+		if extra.PromptVersion != "" {
+			promptVersion = extra.PromptVersion
+		}
+		if extra.ToolOrder != 0 {
+			toolOrder = extra.ToolOrder
 		}
 	}
-	return item, obsItem, nil
+	if decisionID == "" {
+		if id := obsFact.Meta["decision_id"]; id != "" {
+			decisionID = event.DecisionID(id)
+		}
+	}
+	obsItem := &pendingObservation{
+		seq: seq,
+		ctx: ctx,
+		obs: plugin.FactObservation{
+			Scope:         addr,
+			Record:        obsFact,
+			AgentID:       addr.AgentID,
+			SessionID:     addr.SessionID,
+			DecisionID:    decisionID,
+			PromptVersion: promptVersion,
+			ToolOrder:     toolOrder,
+		},
+		done: make(chan struct{}),
+	}
+	c.enqueueObservation(ctx, scope, obsItem)
+	return obsItem
 }
 
 // mergeCommitMeta clones base and overlays every non-empty CommitMeta map.
@@ -589,6 +703,34 @@ func mergeCommitMeta(base map[string]string, extras []CommitMeta) map[string]str
 	return out
 }
 
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	rest := buf[:n]
+	const prefix = "goroutine "
+	if len(rest) <= len(prefix) {
+		return 0
+	}
+	for i := 0; i < len(prefix); i++ {
+		if rest[i] != prefix[i] {
+			return 0
+		}
+	}
+	var id uint64
+	hasDigit := false
+	for _, b := range rest[len(prefix):] {
+		if b < '0' || b > '9' {
+			break
+		}
+		hasDigit = true
+		id = id*10 + uint64(b-'0')
+	}
+	if !hasDigit {
+		return 0
+	}
+	return id
+}
+
 // drainFrameOf extracts the calling goroutine's active observation drain stack from ctx.
 func drainFrameOf(ctx context.Context) *drainFrame {
 	if ctx == nil {
@@ -598,33 +740,121 @@ func drainFrameOf(ctx context.Context) *drainFrame {
 	return frame
 }
 
-// reentrantDrainInfo classifies whether ctx is executing inside an active
-// observer drain on scope or on any other scope of the calling goroutine.
-func reentrantDrainInfo(ctx context.Context, scope durable.Scope) (sameScope bool, owner *pendingObservation, anyActive bool) {
-	frame := drainFrameOf(ctx)
+func reentrantDrainInfoFromFrame(frame *drainFrame, scope durable.Scope) (sameScope bool, owner *pendingObservation) {
 	if frame == nil {
-		return false, nil, false
+		return false, nil
 	}
-	anyActive = true
 	ownChain := true
 	for f := frame; f != nil; f = f.prev {
 		if f.scope == scope {
 			if ownChain {
-				return true, f.root, true
+				return true, f.root
 			}
-			return true, nil, true
+			return true, nil
 		}
 		if !f.triggeredByParent {
 			ownChain = false
 		}
 	}
-	return false, nil, true
+	return false, nil
+}
+
+// reentrantDrainInfo reports whether ctx is executing inside an active observer
+// drain on scope and returns the owning root observation when attributable.
+func reentrantDrainInfo(ctx context.Context, scope durable.Scope) (sameScope bool, owner *pendingObservation) {
+	return reentrantDrainInfoFromFrame(drainFrameOf(ctx), scope)
+}
+
+func (c *Consumer) wouldWaitCycleLocked(waiter uint64, target durable.Scope) bool {
+	if waiter == 0 {
+		return false
+	}
+	visited := make(map[uint64]struct{})
+	curScope := target
+	for {
+		owner := c.obsDrainOwner[curScope]
+		if owner == 0 {
+			return false
+		}
+		if owner == waiter {
+			return true
+		}
+		if _, seen := visited[owner]; seen {
+			return false
+		}
+		visited[owner] = struct{}{}
+		nextScope, waiting := c.obsWaitTarget[owner]
+		if !waiting {
+			return false
+		}
+		curScope = nextScope
+	}
+}
+
+func isOwnedByBatch(head *pendingObservation, batch []*pendingObservation) bool {
+	for _, item := range batch {
+		if head == item || head.owner == item {
+			return true
+		}
+	}
+	return false
+}
+
+func allDoneLocked(items []*pendingObservation) bool {
+	for _, item := range items {
+		if !item.doneClosed {
+			return false
+		}
+	}
+	return true
+}
+
+func joinErrors(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	default:
+		return errors.Join(errs...)
+	}
+}
+
+func joinPendingErrorsLocked(items []*pendingObservation) error {
+	var errs []error
+	for _, item := range items {
+		if item.err != nil {
+			errs = append(errs, item.err)
+		}
+	}
+	return joinErrors(errs)
+}
+
+func waitPendingObservations(ctx context.Context, items []*pendingObservation) error {
+	var errs []error
+	for _, item := range items {
+		select {
+		case <-item.done:
+			if item.err != nil {
+				errs = append(errs, item.err)
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return joinErrors(errs)
 }
 
 // enqueueObservation inserts item into scope's pending queue in monotonic Seq
 // order and links it to owner when the commit re-entered scope.
-func (c *Consumer) enqueueObservation(scope durable.Scope, item *pendingObservation, owner *pendingObservation) {
+func (c *Consumer) enqueueObservation(ctx context.Context, scope durable.Scope, item *pendingObservation) {
+	sameScope, owner := reentrantDrainInfo(ctx, scope)
 	c.obsMu.Lock()
+	if !sameScope && c.obsDrain[scope] {
+		if gid := currentGoroutineID(); gid != 0 && c.obsDrainOwner[scope] == gid {
+			_, owner = reentrantDrainInfoFromFrame(c.obsGoroutineFrame[gid], scope)
+		}
+	}
 	if c.obsQueues == nil {
 		c.obsQueues = map[durable.Scope][]*pendingObservation{}
 	}
@@ -696,33 +926,67 @@ func completeObservationLocked(head *pendingObservation, errs []error) {
 }
 
 // drainObservations runs queued observations for scope synchronously on the
-// calling goroutine, returning immediately on same-scope re-entry or when a
-// goroutine already draining another scope encounters an occupied target queue.
-func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, self *pendingObservation) error {
-	sameScope, _, anyActive := reentrantDrainInfo(ctx, scope)
+// calling goroutine, returning immediately on same-scope re-entry or when
+// waiting on another scope's drainer would form a cross-scope cycle.
+func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, obsItems []*pendingObservation) error {
+	if len(obsItems) == 0 {
+		return nil
+	}
+	sameScope, _ := reentrantDrainInfo(ctx, scope)
 	if sameScope {
 		return nil
 	}
+	gid := currentGoroutineID()
 	c.obsMu.Lock()
 	if c.obsDrain == nil {
 		c.obsDrain = map[durable.Scope]bool{}
 	}
 	if c.obsDrain[scope] {
-		c.obsMu.Unlock()
-		if anyActive {
+		if gid != 0 && c.obsDrainOwner[scope] == gid {
+			c.obsMu.Unlock()
 			return nil
 		}
-		select {
-		case <-self.done:
-			return self.err
-		case <-ctx.Done():
-			return ctx.Err()
+		if allDoneLocked(obsItems) {
+			err := joinPendingErrorsLocked(obsItems)
+			c.obsMu.Unlock()
+			return err
 		}
+		if c.wouldWaitCycleLocked(gid, scope) {
+			c.obsMu.Unlock()
+			return nil
+		}
+		if gid != 0 {
+			if c.obsWaitTarget == nil {
+				c.obsWaitTarget = map[uint64]durable.Scope{}
+			}
+			c.obsWaitTarget[gid] = scope
+		}
+		c.obsMu.Unlock()
+		waitErr := waitPendingObservations(ctx, obsItems)
+		if gid != 0 {
+			c.obsMu.Lock()
+			delete(c.obsWaitTarget, gid)
+			c.obsMu.Unlock()
+		}
+		return waitErr
 	}
 	c.obsDrain[scope] = true
+	if gid != 0 {
+		if c.obsDrainOwner == nil {
+			c.obsDrainOwner = map[durable.Scope]uint64{}
+		}
+		c.obsDrainOwner[scope] = gid
+	}
+	drainerBaseFrame := drainFrameOf(ctx)
+	var savedGoroutineFrame *drainFrame
+	if gid != 0 {
+		savedGoroutineFrame = c.obsGoroutineFrame[gid]
+		if drainerBaseFrame == nil {
+			drainerBaseFrame = savedGoroutineFrame
+		}
+	}
 	c.obsMu.Unlock()
 
-	drainerBaseFrame := drainFrameOf(ctx)
 	finished := false
 	var current *pendingObservation
 	defer func() {
@@ -734,6 +998,14 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 		remaining := c.obsQueues[scope]
 		delete(c.obsQueues, scope)
 		delete(c.obsDrain, scope)
+		delete(c.obsDrainOwner, scope)
+		if gid != 0 {
+			if savedGoroutineFrame == nil {
+				delete(c.obsGoroutineFrame, gid)
+			} else {
+				c.obsGoroutineFrame[gid] = savedGoroutineFrame
+			}
+		}
 		if current != nil {
 			root := current
 			if current.owner != nil {
@@ -765,8 +1037,9 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 		if len(queue) == 0 {
 			delete(c.obsQueues, scope)
 			delete(c.obsDrain, scope)
+			delete(c.obsDrainOwner, scope)
 			finished = true
-			resultErr := self.err
+			resultErr := joinPendingErrorsLocked(obsItems)
 			c.obsMu.Unlock()
 			return resultErr
 		}
@@ -783,13 +1056,21 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 		if head.owner != nil {
 			root = head.owner
 		}
-		triggeredByParent := head == self || (self != nil && head.owner == self)
-		obsCtx := context.WithValue(head.ctx, drainFrameKey{}, &drainFrame{
+		frame := &drainFrame{
 			scope:             scope,
 			root:              root,
-			triggeredByParent: triggeredByParent,
+			triggeredByParent: isOwnedByBatch(head, obsItems),
 			prev:              drainerBaseFrame,
-		})
+		}
+		obsCtx := context.WithValue(head.ctx, drainFrameKey{}, frame)
+		if gid != 0 {
+			c.obsMu.Lock()
+			if c.obsGoroutineFrame == nil {
+				c.obsGoroutineFrame = map[uint64]*drainFrame{}
+			}
+			c.obsGoroutineFrame[gid] = frame
+			c.obsMu.Unlock()
+		}
 		var errs []error
 		for i, observer := range observers {
 			if observer == nil {
@@ -800,6 +1081,13 @@ func (c *Consumer) drainObservations(ctx context.Context, scope durable.Scope, s
 			}
 		}
 		c.obsMu.Lock()
+		if gid != 0 {
+			if savedGoroutineFrame == nil {
+				delete(c.obsGoroutineFrame, gid)
+			} else {
+				c.obsGoroutineFrame[gid] = savedGoroutineFrame
+			}
+		}
 		completeObservationLocked(head, errs)
 		c.obsMu.Unlock()
 		current = nil
@@ -1210,6 +1498,12 @@ func (c *Consumer) restoreScopeLocked(ctx context.Context, scope durable.Scope, 
 	}
 	for i, consumer := range consumers {
 		c.marks[markKey{consumer: consumer.Name(), scope: scope}] = nextMarks[i]
+	}
+	if c.observedSeq == nil {
+		c.observedSeq = map[durable.Scope]int64{}
+	}
+	if maxFactSeq > c.observedSeq[scope] {
+		c.observedSeq[scope] = maxFactSeq
 	}
 	delete(c.taintedScopes, scope)
 	if !usedSnapshot || tailCount > 0 {

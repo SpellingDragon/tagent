@@ -67,6 +67,12 @@ type BoundaryView struct {
 	// RoleSystem message of the request so dynamic updates preserve the cached
 	// leading history prefix.
 	DynamicSystem string
+	// DelegatedInstruction carries the explicit system instruction resolved for a
+	// delegated sub-session at the request boundary.
+	DelegatedInstruction string
+	// DelegatedInstructionResolved reports that the request boundary already
+	// resolved DelegatedInstruction (including when empty).
+	DelegatedInstructionResolved bool
 	// PromptVersion is the content version the request boundary fixed.
 	PromptVersion string
 	// VisibleSkills lists the skill names visible to the request in name order.

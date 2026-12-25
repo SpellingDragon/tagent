@@ -1645,3 +1645,603 @@ func TestLookupFactsByIDFallbackFiltersEmptyIDs(t *testing.T) {
 		t.Fatalf("lookupFactsByID = %+v, want single event f-2", got)
 	}
 }
+
+func TestStageReflowEventsPartialFailurePreservesCommittedTasks(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "stage-partial"}
+	const (
+		taskOne = event.TaskID("task-partial-1")
+		taskTwo = event.TaskID("task-partial-2")
+	)
+
+	chain := newInvariantLoopHistory()
+	ledger := NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		if id == event.EventID("task-consumed-"+string(taskTwo)) {
+			return plugin.CommittedFact{}, errors.New("consume failed for taskTwo")
+		}
+		key, err := chain.commit(event.Event{
+			Key:       id,
+			Type:      factType,
+			Timestamp: time.Now(),
+			Owner:     scope,
+			Source:    scope,
+			Target:    scope,
+		})
+		if err != nil {
+			return plugin.CommittedFact{}, err
+		}
+		return plugin.CommittedFact{ID: key, Type: factType, Body: body, Timestamp: time.Now()}, nil
+	})
+	if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskOne, CallID: "c1", Source: addr, Target: addr}); err != nil {
+		t.Fatalf("Admit taskOne: %v", err)
+	}
+	if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskTwo, CallID: "c2", Source: addr, Target: addr}); err != nil {
+		t.Fatalf("Admit taskTwo: %v", err)
+	}
+	if err := ledger.Settle(ctx, addr, taskOne, task.StatusSettled, "ok-1", "r1"); err != nil {
+		t.Fatalf("Settle taskOne: %v", err)
+	}
+	if err := ledger.Settle(ctx, addr, taskTwo, task.StatusSettled, "ok-2", "r2"); err != nil {
+		t.Fatalf("Settle taskTwo: %v", err)
+	}
+
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-partial")
+	loop.SetChain(chain)
+	loop.SetTaskLedger(ledger)
+	loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+		if evt.Key == event.EventID("task-reflow-"+string(taskTwo)) {
+			return "", errors.New("stage commit failed for taskTwo")
+		}
+		return chain.commit(evt)
+	}))
+
+	staged := loop.stageReflowEvents(ctx, Invocation{Address: addr, Instance: "inst-partial"}, nil)
+	if len(staged) != 1 || staged[0].taskID != taskOne {
+		t.Fatalf("staged = %+v, want only [%s] preserved on partial failure", staged, taskOne)
+	}
+
+	failed, err := loop.consumeReflowTasks(ctx, addr, []event.TaskID{taskOne, taskTwo})
+	if err == nil {
+		t.Fatal("consumeReflowTasks err = nil, want partial failure error")
+	}
+	if len(failed) != 1 || failed[0] != taskTwo {
+		t.Fatalf("failed = %v, want [%s]", failed, taskTwo)
+	}
+	pending := ledger.PendingReflow(addr)
+	if len(pending) != 1 || pending[0].TaskID != taskTwo {
+		t.Fatalf("PendingReflow = %+v, want only [%s]", pending, taskTwo)
+	}
+}
+
+func TestReplayClosedHistoryFiltersOrphanThinkingPlanToolCalls(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "replay-orphan-plan"}
+	chain := newInvariantLoopHistory()
+
+	chain.land(event.Event{
+		Key: "u-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "start"},
+	})
+	chain.land(event.Event{
+		Key: "plan-paired", Type: event.TypeThinkingPlan, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: []model.ToolCall{closingRoundCall("call-paired", "tool_ok")},
+		},
+	})
+	chain.land(event.Event{
+		Key: "act-paired", Type: event.TypeActionCommand, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		CallID:  "call-paired",
+		Message: model.Message{Role: model.RoleTool, ToolID: "call-paired", ToolName: "tool_ok", Content: "result-ok"},
+	})
+	chain.land(event.Event{
+		Key: "plan-orphan-empty", Type: event.TypeThinkingPlan, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: []model.ToolCall{closingRoundCall("call-orphan-1", "tool_lost")},
+		},
+	})
+	chain.land(event.Event{
+		Key: "plan-orphan-text", Type: event.TypeThinkingPlan, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{
+			Role:      model.RoleAssistant,
+			Content:   "checking tool",
+			ToolCalls: []model.ToolCall{closingRoundCall("call-orphan-2", "tool_lost")},
+		},
+	})
+	chain.land(event.Event{
+		Key: "plan-partial", Type: event.TypeThinkingPlan, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{
+			Role: model.RoleAssistant,
+			ToolCalls: []model.ToolCall{
+				closingRoundCall("call-keep", "tool_keep"),
+				closingRoundCall("call-drop", "tool_drop"),
+			},
+		},
+	})
+	chain.land(event.Event{
+		Key: "act-keep", Type: event.TypeActionCommand, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		CallID:  "call-keep",
+		Message: model.Message{Role: model.RoleTool, ToolID: "call-keep", ToolName: "tool_keep", Content: "kept"},
+	})
+	chain.land(event.Event{
+		Key: "out-1", Type: event.TypeAgentOutput, Timestamp: time.Now(),
+		InvocationID: "replay-orphan-plan#c1",
+		Owner:        addr, Source: addr, Target: addr,
+		Meta:    map[string]string{event.MetaKeyInputEvents: `["u-1"]`},
+		Message: model.Message{Role: model.RoleAssistant, Content: "done"},
+	})
+
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-replay-orphan")
+	loop.SetChain(chain)
+
+	got := loop.replayClosedHistory(addr)
+	if len(got) != 7 {
+		t.Fatalf("replayClosedHistory len = %d, want 7: %+v", len(got), got)
+	}
+	if len(got[1].ToolCalls) != 1 || got[1].ToolCalls[0].ID != "call-paired" {
+		t.Fatalf("msg[1] = %+v, want paired tool call call-paired", got[1])
+	}
+	if got[2].Role != model.RoleTool || got[2].ToolID != "call-paired" {
+		t.Fatalf("msg[2] = %+v, want tool result call-paired", got[2])
+	}
+	if got[3].Role != model.RoleAssistant || got[3].Content != "checking tool" || len(got[3].ToolCalls) != 0 {
+		t.Fatalf("msg[3] = %+v, want text-only assistant message without orphan tool call", got[3])
+	}
+	if len(got[4].ToolCalls) != 1 || got[4].ToolCalls[0].ID != "call-keep" {
+		t.Fatalf("msg[4] = %+v, want only paired call-keep in partial thinking plan", got[4])
+	}
+	if got[5].Role != model.RoleTool || got[5].ToolID != "call-keep" {
+		t.Fatalf("msg[5] = %+v, want tool result call-keep", got[5])
+	}
+	if got[6].Role != model.RoleAssistant || got[6].Content != "done" {
+		t.Fatalf("msg[6] = %+v, want closing assistant output", got[6])
+	}
+}
+
+type countingScanOnlyChain struct {
+	mu    sync.Mutex
+	scans int
+	facts []event.Event
+}
+
+func (c *countingScanOnlyChain) SessionFacts(event.Address) []event.Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.scans++
+	return append([]event.Event(nil), c.facts...)
+}
+
+func (c *countingScanOnlyChain) scanCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.scans
+}
+
+func TestBoundaryViewDelegatedInstructionAvoidsSessionFactsScan(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "parent#sub:call-1"}
+	serving := &scriptedReflowModel{}
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{Role: model.RoleAssistant, Content: "ok"})
+	})
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-no-scan")
+	chain := &countingScanOnlyChain{}
+	loop.SetChain(chain)
+	loop.SetRequestFace(func(_ context.Context, _ RequestBoundary) (BoundaryView, error) {
+		return BoundaryView{
+			DelegatedInstruction:         "BOUNDARY_DELEGATED_INSTRUCTION",
+			DelegatedInstructionResolved: true,
+		}, nil
+	})
+
+	inv := Invocation{InvocationID: "inv-no-scan", Address: addr, Instance: loop.instance}
+	_, outcome, _, err := loop.decideOn(ctx, inv, nil, []model.Message{{Role: model.RoleUser, Content: "hi"}}, decisionRound{}, nil)
+	if err != nil || outcome.Kind != model.KindCompleted {
+		t.Fatalf("decideOn = (%v, %v), want completed", outcome.Kind, err)
+	}
+	if got := chain.scanCount(); got != 0 {
+		t.Fatalf("SessionFacts scan count = %d, want 0", got)
+	}
+	if got := countMessageSubstring(serving.requestAt(0), "BOUNDARY_DELEGATED_INSTRUCTION"); got != 1 {
+		t.Fatalf("delegated instruction count in request = %d, want 1", got)
+	}
+}
+
+func TestStageReflowEventsContinuesPastFirstCommitFailure(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "stage-continue-first-fail"}
+	chain := newInvariantLoopHistory()
+	ledger := NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		key, err := chain.commit(event.Event{
+			Key:       id,
+			Type:      factType,
+			Timestamp: time.Now(),
+			Owner:     scope,
+			Source:    scope,
+			Target:    scope,
+		})
+		if err != nil {
+			return plugin.CommittedFact{}, err
+		}
+		return plugin.CommittedFact{ID: key, Type: factType, Body: body, Timestamp: time.Now()}, nil
+	})
+	for i, tid := range []event.TaskID{"task-cont-1", "task-cont-2", "task-cont-3"} {
+		if _, err := ledger.Admit(ctx, task.Spec{TaskID: tid, CallID: fmt.Sprintf("c-%d", i), Source: addr, Target: addr}); err != nil {
+			t.Fatalf("Admit %s: %v", tid, err)
+		}
+		if err := ledger.Settle(ctx, addr, tid, task.StatusSettled, fmt.Sprintf("res-%d", i), event.EventID(fmt.Sprintf("r-%d", i))); err != nil {
+			t.Fatalf("Settle %s: %v", tid, err)
+		}
+	}
+	pending := ledger.PendingReflow(addr)
+	if len(pending) != 3 {
+		t.Fatalf("PendingReflow len = %d, want 3", len(pending))
+	}
+	firstFail := pending[0].TaskID
+	wantSecond := pending[1].TaskID
+	wantThird := pending[2].TaskID
+
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-cont")
+	loop.SetChain(chain)
+	loop.SetTaskLedger(ledger)
+	loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+		if evt.Key == event.EventID("task-reflow-"+string(firstFail)) {
+			return "", errors.New("first commit failed")
+		}
+		return chain.commit(evt)
+	}))
+
+	staged := loop.stageReflowEvents(ctx, Invocation{Address: addr, Instance: "inst-cont"}, nil)
+	if len(staged) != 2 || staged[0].taskID != wantSecond || staged[1].taskID != wantThird {
+		t.Fatalf("staged = %+v, want [%s %s]", staged, wantSecond, wantThird)
+	}
+}
+
+type spyConsumeTasks struct {
+	DelegationTasks
+	mu    sync.Mutex
+	calls []event.TaskID
+}
+
+func (s *spyConsumeTasks) Consume(_ context.Context, _ event.Address, taskID event.TaskID, _ event.EventID) error {
+	s.mu.Lock()
+	s.calls = append(s.calls, taskID)
+	s.mu.Unlock()
+	return errors.New("unexpected Consume call")
+}
+
+func (s *spyConsumeTasks) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+func TestConsumeReflowTasksEarlyReturns(t *testing.T) {
+	ctx := context.Background()
+	validAddr := event.Address{AgentID: "agent-a", SessionID: "consume-early"}
+
+	t.Run("empty task slice skips ledger", func(t *testing.T) {
+		spy := &spyConsumeTasks{}
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-early-empty")
+		loop.SetTaskLedger(spy)
+		failed, err := loop.consumeReflowTasks(ctx, validAddr, nil)
+		if err != nil || len(failed) != 0 {
+			t.Fatalf("consumeReflowTasks = (%v, %v), want (nil, nil)", failed, err)
+		}
+		if got := spy.callCount(); got != 0 {
+			t.Fatalf("Consume calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("incomplete address skips ledger", func(t *testing.T) {
+		spy := &spyConsumeTasks{}
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-early-addr")
+		loop.SetTaskLedger(spy)
+		failed, err := loop.consumeReflowTasks(ctx, event.Address{AgentID: "agent-a"}, []event.TaskID{"t-1"})
+		if err != nil || len(failed) != 0 {
+			t.Fatalf("consumeReflowTasks = (%v, %v), want (nil, nil)", failed, err)
+		}
+		if got := spy.callCount(); got != 0 {
+			t.Fatalf("Consume calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("nil task ledger returns nil without panic", func(t *testing.T) {
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-early-nil-ledger")
+		failed, err := loop.consumeReflowTasks(ctx, validAddr, []event.TaskID{"t-1"})
+		if err != nil || len(failed) != 0 {
+			t.Fatalf("consumeReflowTasks = (%v, %v), want (nil, nil)", failed, err)
+		}
+	})
+}
+
+func TestDelegatedInstructionResolutionPaths(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "parent#sub:call-res"}
+	instrKey := event.EventID("delegated-" + delegatedSiteStamp(addr) + "-instruction")
+
+	t.Run("nil boundary uses scan fallback and injects only instruction system fact", func(t *testing.T) {
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{Role: model.RoleAssistant, Content: "ok"})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-scan-instr")
+		loop.SetChain(scanOnlyChain{
+			facts: []event.Event{
+				{
+					Key:     "sys-other",
+					Type:    event.TypeGovernance,
+					Owner:   addr,
+					Message: model.Message{Role: model.RoleSystem, Content: "NON_INSTR_SYSTEM"},
+				},
+				{
+					Key:     instrKey,
+					Type:    event.TypeGovernance,
+					Owner:   addr,
+					Meta:    map[string]string{delegatedPartMeta: "other"},
+					Message: model.Message{Role: model.RoleSystem, Content: "WRONG_META_SYSTEM"},
+				},
+				{
+					Key:     instrKey,
+					Type:    event.TypeGovernance,
+					Owner:   addr,
+					Meta:    map[string]string{delegatedPartMeta: delegatedPartInstruction},
+					Message: model.Message{Role: model.RoleUser, Content: "WRONG_ROLE_INSTR"},
+				},
+				{
+					Key:     instrKey,
+					Type:    event.TypeGovernance,
+					Owner:   addr,
+					Meta:    map[string]string{delegatedPartMeta: delegatedPartInstruction},
+					Message: model.Message{Role: model.RoleSystem, Content: "SCAN_FALLBACK_INSTR"},
+				},
+			},
+		})
+
+		inv := Invocation{InvocationID: "inv-scan-instr", Address: addr, Instance: loop.instance}
+		_, outcome, _, err := loop.decideOn(ctx, inv, nil, []model.Message{{Role: model.RoleUser, Content: "go"}}, decisionRound{}, nil)
+		if err != nil || outcome.Kind != model.KindCompleted {
+			t.Fatalf("decideOn = (%v, %v), want completed", outcome.Kind, err)
+		}
+		req := serving.requestAt(0)
+		if got := countMessageSubstring(req, "SCAN_FALLBACK_INSTR"); got != 1 {
+			t.Fatalf("SCAN_FALLBACK_INSTR count = %d, want 1", got)
+		}
+		for _, forbidden := range []string{"NON_INSTR_SYSTEM", "WRONG_META_SYSTEM", "WRONG_ROLE_INSTR"} {
+			if got := countMessageSubstring(req, forbidden); got != 0 {
+				t.Fatalf("%s count = %d, want 0", forbidden, got)
+			}
+		}
+	})
+
+	t.Run("point lookup requires instruction meta and system role", func(t *testing.T) {
+		cases := []struct {
+			name string
+			fact event.Event
+			want string
+		}{
+			{
+				name: "valid meta and system role",
+				fact: event.Event{
+					Key:     instrKey,
+					Meta:    map[string]string{delegatedPartMeta: delegatedPartInstruction},
+					Message: model.Message{Role: model.RoleSystem, Content: " POINT_INSTR "},
+				},
+				want: "POINT_INSTR",
+			},
+			{
+				name: "valid meta with user role rejected",
+				fact: event.Event{
+					Key:     instrKey,
+					Meta:    map[string]string{delegatedPartMeta: delegatedPartInstruction},
+					Message: model.Message{Role: model.RoleUser, Content: "WRONG_ROLE"},
+				},
+				want: "",
+			},
+			{
+				name: "wrong meta with system role rejected",
+				fact: event.Event{
+					Key:     instrKey,
+					Meta:    map[string]string{delegatedPartMeta: "other"},
+					Message: model.Message{Role: model.RoleSystem, Content: "WRONG_META"},
+				},
+				want: "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				loop := NewLoop(nil, state.NewOccupancy(), "inst-point-instr")
+				loop.SetChain(&stubPointLookupChain{byID: map[event.EventID]event.Event{instrKey: tc.fact}})
+				if got := loop.delegatedInstructionByKey(addr, false); got != tc.want {
+					t.Fatalf("delegatedInstructionByKey = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("unresolved empty BoundaryView falls back to point lookup", func(t *testing.T) {
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{Role: model.RoleAssistant, Content: "ok"})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-unresolved-empty")
+		loop.SetChain(&stubPointLookupChain{
+			byID: map[event.EventID]event.Event{
+				instrKey: {
+					Key:     instrKey,
+					Meta:    map[string]string{delegatedPartMeta: delegatedPartInstruction},
+					Message: model.Message{Role: model.RoleSystem, Content: "UNRESOLVED_POINT_INSTR"},
+				},
+			},
+		})
+		loop.SetRequestFace(func(_ context.Context, _ RequestBoundary) (BoundaryView, error) {
+			return BoundaryView{
+				DelegatedInstruction:         "",
+				DelegatedInstructionResolved: false,
+			}, nil
+		})
+
+		inv := Invocation{InvocationID: "inv-unresolved-empty", Address: addr, Instance: loop.instance}
+		_, outcome, _, err := loop.decideOn(ctx, inv, nil, []model.Message{{Role: model.RoleUser, Content: "hi"}}, decisionRound{}, nil)
+		if err != nil || outcome.Kind != model.KindCompleted {
+			t.Fatalf("decideOn = (%v, %v), want completed", outcome.Kind, err)
+		}
+		if got := countMessageSubstring(serving.requestAt(0), "UNRESOLVED_POINT_INSTR"); got != 1 {
+			t.Fatalf("UNRESOLVED_POINT_INSTR count = %d, want 1", got)
+		}
+	})
+
+	t.Run("unresolved non-empty BoundaryView keeps explicit instruction", func(t *testing.T) {
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{Role: model.RoleAssistant, Content: "ok"})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-unresolved-explicit")
+		loop.SetChain(&stubPointLookupChain{
+			byID: map[event.EventID]event.Event{
+				instrKey: {
+					Key:     instrKey,
+					Meta:    map[string]string{delegatedPartMeta: delegatedPartInstruction},
+					Message: model.Message{Role: model.RoleSystem, Content: "POINT_BACKUP_INSTR"},
+				},
+			},
+		})
+		loop.SetRequestFace(func(_ context.Context, _ RequestBoundary) (BoundaryView, error) {
+			return BoundaryView{
+				DelegatedInstruction:         "EXPLICIT_VIEW_INSTR",
+				DelegatedInstructionResolved: false,
+			}, nil
+		})
+
+		inv := Invocation{InvocationID: "inv-unresolved-explicit", Address: addr, Instance: loop.instance}
+		_, outcome, _, err := loop.decideOn(ctx, inv, nil, []model.Message{{Role: model.RoleUser, Content: "hi"}}, decisionRound{}, nil)
+		if err != nil || outcome.Kind != model.KindCompleted {
+			t.Fatalf("decideOn = (%v, %v), want completed", outcome.Kind, err)
+		}
+		req := serving.requestAt(0)
+		if got := countMessageSubstring(req, "EXPLICIT_VIEW_INSTR"); got != 1 {
+			t.Fatalf("EXPLICIT_VIEW_INSTR count = %d, want 1", got)
+		}
+		if got := countMessageSubstring(req, "POINT_BACKUP_INSTR"); got != 0 {
+			t.Fatalf("POINT_BACKUP_INSTR count = %d, want 0", got)
+		}
+	})
+}
+
+func TestSessionFactsSinceFallbackAndNilChain(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "sfs-fallback"}
+
+	t.Run("nil chain resets only when offset is positive", func(t *testing.T) {
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-sfs-nil")
+		if facts, reset, err := loop.sessionFactsSince(addr, 0, ""); err != nil || reset || len(facts) != 0 {
+			t.Fatalf("offset=0 got (%d, %v, %v), want (0, false, nil)", len(facts), reset, err)
+		}
+		if facts, reset, err := loop.sessionFactsSince(addr, 1, "k-1"); err != nil || !reset || len(facts) != 0 {
+			t.Fatalf("offset=1 got (%d, %v, %v), want (0, true, nil)", len(facts), reset, err)
+		}
+		if facts, reset, err := loop.sessionFactsSince(addr, -1, ""); err != nil || reset || len(facts) != 0 {
+			t.Fatalf("offset=-1 got (%d, %v, %v), want (0, false, nil)", len(facts), reset, err)
+		}
+	})
+
+	t.Run("non-incremental chain resets on anchor mismatch and appends on match", func(t *testing.T) {
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-sfs-scan")
+		loop.SetChain(scanOnlyChain{
+			facts: []event.Event{
+				{Key: "k-1", Message: model.Message{Content: "one"}},
+				{Key: "k-2", Message: model.Message{Content: "two"}},
+			},
+		})
+		facts, reset, err := loop.sessionFactsSince(addr, 1, "wrong-anchor")
+		if err != nil || !reset || len(facts) != 2 {
+			t.Fatalf("mismatch got (%d, %v, %v), want (2, true, nil)", len(facts), reset, err)
+		}
+		facts, reset, err = loop.sessionFactsSince(addr, 0, "")
+		if err != nil || !reset || len(facts) != 2 {
+			t.Fatalf("offset=0 got (%d, %v, %v), want (2, true, nil)", len(facts), reset, err)
+		}
+		facts, reset, err = loop.sessionFactsSince(addr, 1, "k-1")
+		if err != nil || reset || len(facts) != 1 || facts[0].Key != "k-2" {
+			t.Fatalf("match got (%+v, %v, %v), want ([k-2], false, nil)", facts, reset, err)
+		}
+	})
+}
+
+func TestReplayClosedHistoryToolIDFallbackToCallID(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "replay-toolid-fallback"}
+	chain := newInvariantLoopHistory()
+
+	chain.land(event.Event{
+		Key: "u-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "start"},
+	})
+	chain.land(event.Event{
+		Key: "plan-fallback", Type: event.TypeThinkingPlan, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: []model.ToolCall{closingRoundCall("call-via-event-id", "tool_fb")},
+		},
+	})
+	chain.land(event.Event{
+		Key: "act-fallback", Type: event.TypeActionCommand, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		CallID:  "call-via-event-id",
+		Message: model.Message{Role: model.RoleTool, ToolID: "", ToolName: "tool_fb", Content: "fb-res"},
+	})
+	chain.land(event.Event{
+		Key: "plan-explicit", Type: event.TypeThinkingPlan, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{
+			Role:      model.RoleAssistant,
+			ToolCalls: []model.ToolCall{closingRoundCall("call-via-msg-id", "tool_exp")},
+		},
+	})
+	chain.land(event.Event{
+		Key: "act-explicit", Type: event.TypeActionCommand, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		CallID:  "different-call-id",
+		Message: model.Message{Role: model.RoleTool, ToolID: "call-via-msg-id", ToolName: "tool_exp", Content: "exp-res"},
+	})
+	chain.land(event.Event{
+		Key: "out-1", Type: event.TypeAgentOutput, Timestamp: time.Now(),
+		InvocationID: "replay-toolid-fallback#c1",
+		Owner:        addr, Source: addr, Target: addr,
+		Meta:    map[string]string{event.MetaKeyInputEvents: `["u-1"]`},
+		Message: model.Message{Role: model.RoleAssistant, Content: "done"},
+	})
+
+	loop := NewLoop(nil, state.NewOccupancy(), "inst-replay-fb")
+	loop.SetChain(chain)
+
+	got := loop.replayClosedHistory(addr)
+	if len(got) != 6 {
+		t.Fatalf("replayClosedHistory len = %d, want 6: %+v", len(got), got)
+	}
+	if len(got[1].ToolCalls) != 1 || got[1].ToolCalls[0].ID != "call-via-event-id" {
+		t.Fatalf("msg[1] = %+v, want call-via-event-id preserved via CallID fallback", got[1])
+	}
+	if len(got[3].ToolCalls) != 1 || got[3].ToolCalls[0].ID != "call-via-msg-id" {
+		t.Fatalf("msg[3] = %+v, want call-via-msg-id preserved via Message.ToolID", got[3])
+	}
+}

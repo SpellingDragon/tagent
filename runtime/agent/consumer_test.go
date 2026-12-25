@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/SpellingDragon/tagent/api/durable"
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/api/plugin"
@@ -1564,7 +1566,11 @@ func TestPendingInputsReadsTheChainBack(t *testing.T) {
 		}
 		loop := NewLoop(nil, state.NewOccupancy(), "instance-pending")
 		loop.SetChain(history)
-		return newConsumer(addr, loop, nil).pullDriving().driving
+		pull, err := newConsumer(addr, loop, nil).pullDriving()
+		if err != nil {
+			t.Fatalf("pullDriving: %v", err)
+		}
+		return pull.driving
 	}
 
 	t.Run("a chain beside no answer drives every input round it holds", func(t *testing.T) {
@@ -1964,8 +1970,8 @@ func TestConsumerMarkReadAndFactBoundaryHelpers(t *testing.T) {
 		if !evRead {
 			t.Fatal("markRead did not record ev-1")
 		}
-		if pull := c.pullDriving(); len(pull.driving) != 0 {
-			t.Fatalf("pullDriving after markRead = %v, want empty", keysOf(pull.driving))
+		if pull, err := c.pullDriving(); err != nil || len(pull.driving) != 0 {
+			t.Fatalf("pullDriving after markRead = (%v, %v), want empty", keysOf(pull.driving), err)
 		}
 	})
 
@@ -2002,7 +2008,10 @@ func TestConsumerMarkReadAndFactBoundaryHelpers(t *testing.T) {
 		}
 
 		c := newConsumer(addr, loop, nil)
-		pull := c.pullDriving()
+		pull, err := c.pullDriving()
+		if err != nil {
+			t.Fatalf("pullDriving: %v", err)
+		}
 		if len(pull.driving) != 1 || pull.driving[0].Key != "in-2" {
 			t.Fatalf("pullDriving driving = %v, want [in-2]", keysOf(pull.driving))
 		}
@@ -2041,8 +2050,8 @@ func TestOpenSegmentMarksDrivingReadAndLogsReadyCount(t *testing.T) {
 	if seg == nil {
 		t.Fatal("openSegment returned nil")
 	}
-	if pull := c.pullDriving(); len(pull.driving) != 0 {
-		t.Fatalf("pullDriving after openSegment = %v, want empty", keysOf(pull.driving))
+	if pull, err := c.pullDriving(); err != nil || len(pull.driving) != 0 {
+		t.Fatalf("pullDriving after openSegment = (%v, %v), want empty", keysOf(pull.driving), err)
 	}
 	if !logger.mentions("debug", "consumer segment open", "agent=agent-a", "session=open-seg-read", "ready=1") {
 		t.Fatalf("debug lines = %v, want consumer segment open with ready=1", logger.at("debug"))
@@ -2200,7 +2209,9 @@ func TestDriveSegmentStagesUnpulledReflowAndRespectsDirty(t *testing.T) {
 			Target:  addr,
 			TaskID:  taskID,
 		})
-		_ = c.pullDriving()
+		if _, err := c.pullDriving(); err != nil {
+			t.Fatalf("pullDriving: %v", err)
+		}
 
 		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
 			return streamReply(model.Message{Role: model.RoleAssistant, Content: "mid-done"})
@@ -2388,4 +2399,888 @@ func TestAbandonSegmentLogsDecisionCount(t *testing.T) {
 	if !logger.mentions("debug", "consumer segment abandoned", "invocation=inv-ab-0", "decisions=0", "consumed=1") {
 		t.Fatalf("debug lines = %v, want consumer segment abandoned with decisions=0", logger.at("debug"))
 	}
+}
+
+type cancelDelayedModel struct {
+	entered chan struct{}
+	delay   time.Duration
+}
+
+func (m *cancelDelayedModel) GenerateContent(ctx context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	select {
+	case m.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	time.Sleep(m.delay)
+	return nil, ctx.Err()
+}
+
+func (m *cancelDelayedModel) Info() model.Info { return model.Info{Name: "cancel-delayed"} }
+
+func TestSettleRemainingBoundedWaitForCanceledConsumerExit(t *testing.T) {
+	addr := event.Address{AgentID: "agent-a", SessionID: "settle-bounded-wait"}
+	serving := &cancelDelayedModel{
+		entered: make(chan struct{}, 1),
+		delay:   35 * time.Millisecond,
+	}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-settle-wait")
+	chain := newInvariantLoopHistory()
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+
+	consumers := NewConsumers(loop, context.Background(), nil)
+	loop.SetConsumers(consumers)
+
+	chain.land(event.Event{
+		Key: "u-wait", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "block until cancel"},
+	})
+	c := consumers.Ensure(addr)
+	select {
+	case <-serving.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("model was not entered")
+	}
+
+	unsettled := loop.StopResidentsWithin(time.Now().Add(15 * time.Millisecond))
+	if len(unsettled) != 1 || unsettled[0] != "consumer:agent-a/settle-bounded-wait" {
+		t.Fatalf("unsettled = %v, want [consumer:agent-a/settle-bounded-wait]", unsettled)
+	}
+	select {
+	case <-c.done:
+	default:
+		t.Fatal("StopResidentsWithin returned before canceled consumer exited")
+	}
+}
+
+func TestConsumeReflowFailureNoEmptyTranscriptSpinAndIdempotentRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addr := event.Address{AgentID: "agent-a", SessionID: "consume-fail-no-spin"}
+	const taskID = event.TaskID("task-consume-fail")
+
+	serving := &scriptedReflowModel{}
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{Role: model.RoleAssistant, Content: "ack-reflow"})
+	})
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-consume-fail")
+	chain := newInvariantLoopHistory()
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+
+	var mu sync.Mutex
+	failConsume := true
+	consumeAttempts := 0
+	consumeErr := errors.New("consume store write failed")
+	ledger := NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+		if strings.HasPrefix(string(id), "task-consumed-") {
+			mu.Lock()
+			consumeAttempts++
+			shouldFail := failConsume
+			mu.Unlock()
+			if shouldFail {
+				return plugin.CommittedFact{}, consumeErr
+			}
+		}
+		key, err := chain.commit(event.Event{
+			Key:       id,
+			Type:      factType,
+			Timestamp: time.Now(),
+			Owner:     scope,
+			Source:    scope,
+			Target:    scope,
+		})
+		if err != nil {
+			return plugin.CommittedFact{}, err
+		}
+		return plugin.CommittedFact{ID: key, Type: factType, Body: body, Timestamp: time.Now()}, nil
+	})
+	loop.SetTaskLedger(ledger)
+
+	delivered := make(chan SegmentAnswer, 4)
+	consumers := NewConsumers(loop, ctx, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+		delivered <- ans
+	})
+	t.Cleanup(func() { stopConsumersAndJoin(consumers) })
+	loop.SetConsumers(consumers)
+
+	if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "call-cf-1", Source: addr, Target: addr}); err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "REF_BODY_1", "res-cf-1"); err != nil {
+		t.Fatalf("Settle: %v", err)
+	}
+
+	c := consumers.Ensure(addr)
+	select {
+	case ans := <-delivered:
+		if !errors.Is(ans.Err, consumeErr) {
+			t.Fatalf("delivered err = %v, want %v", ans.Err, consumeErr)
+		}
+		if ans.Turn.Terminal != model.KindFailed {
+			t.Fatalf("delivered terminal = %v, want KindFailed", ans.Turn.Terminal)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for consume failure answer")
+	}
+	awaitResting(t, c)
+
+	if got := serving.callCount(); got != 1 {
+		t.Fatalf("model calls after consume failure = %d, want 1", got)
+	}
+	if pending := ledger.PendingReflow(addr); len(pending) != 1 || pending[0].TaskID != taskID {
+		t.Fatalf("PendingReflow after consume failure = %+v, want [%s]", pending, taskID)
+	}
+
+	c.Wake()
+	awaitResting(t, c)
+	if got := serving.callCount(); got != 1 {
+		t.Fatalf("model calls on retry while consume still failing = %d, want 1", got)
+	}
+	mu.Lock()
+	attemptsWhileFailing := consumeAttempts
+	failConsume = false
+	mu.Unlock()
+	if attemptsWhileFailing < 2 {
+		t.Fatalf("consume attempts = %d, want >= 2", attemptsWhileFailing)
+	}
+
+	c.Wake()
+	awaitResting(t, c)
+	if got := serving.callCount(); got != 1 {
+		t.Fatalf("model calls after idempotent consume recovery = %d, want 1", got)
+	}
+	if pending := ledger.PendingReflow(addr); len(pending) != 0 {
+		t.Fatalf("PendingReflow after consume recovery = %+v, want empty", pending)
+	}
+	if _, found := chain.SessionFact(addr, event.EventID("task-consumed-"+string(taskID))); !found {
+		t.Fatal("expected task-consumed fact after recovery")
+	}
+}
+
+func TestConcurrentUserMessageAndPendingReflowFailureIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addr := event.Address{AgentID: "agent-a", SessionID: "concurrent-user-reflow"}
+	const taskID = event.TaskID("task-concurrent-1")
+	reflowKey := event.EventID("task-reflow-" + string(taskID))
+
+	serving := &scriptedReflowModel{}
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return nil, errors.New("upstream 500")
+	})
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-concurrent")
+	chain := newInvariantLoopHistory()
+	loop.SetChain(chain)
+	loop.SetFactCommitter(factCommitterOf(chain.commit))
+	ledger := newTestTaskLedger(chain)
+	loop.SetTaskLedger(ledger)
+
+	if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "call-conc-1", Source: addr, Target: addr}); err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "REFLOW_CONCURRENT_SECRET", "res-conc-1"); err != nil {
+		t.Fatalf("Settle: %v", err)
+	}
+	chain.land(event.Event{
+		Key: "u-conc-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+		Owner: addr, Source: addr, Target: addr,
+		Message: model.Message{Role: model.RoleUser, Content: "USER_CONCURRENT_PROMPT"},
+	})
+
+	c1 := newConsumer(addr, loop, nil)
+	c1.consume(ctx)
+
+	ans, err := c1.WaitAnswer(ctx, []event.EventID{"u-conc-1"})
+	if err != nil {
+		t.Fatalf("WaitAnswer(u-conc-1) err = %v", err)
+	}
+	if ans.Turn.Terminal != model.KindFailed {
+		t.Fatalf("WaitAnswer terminal = %v, want KindFailed", ans.Turn.Terminal)
+	}
+	if !consumedContains(ans.Consumed, "u-conc-1") || consumedContains(ans.Consumed, reflowKey) {
+		t.Fatalf("failed answer consumed = %v, want [u-conc-1] without %s", ans.Consumed, reflowKey)
+	}
+	if pending := ledger.PendingReflow(addr); len(pending) != 1 || pending[0].TaskID != taskID {
+		t.Fatalf("PendingReflow after concurrent failure = %+v, want [%s]", pending, taskID)
+	}
+
+	var failedOutput event.Event
+	var foundOutput bool
+	for _, evt := range chain.SessionFacts(addr) {
+		if evt.Type == event.TypeAgentOutput {
+			failedOutput = evt
+			foundOutput = true
+		}
+	}
+	if !foundOutput {
+		t.Fatal("expected failed agent_output closing concurrent user input")
+	}
+	inputs, ok := outputInputsOf(failedOutput)
+	if !ok || len(inputs) != 1 || inputs[0] != "u-conc-1" {
+		t.Fatalf("failed output input_events = (%v, %v), want [u-conc-1]", inputs, ok)
+	}
+
+	serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+		return streamReply(model.Message{Role: model.RoleAssistant, Content: "reflow-recovered"})
+	})
+	restarted := newConsumer(addr, loop, nil)
+	pull, err := restarted.pullDriving()
+	if err != nil {
+		t.Fatalf("restarted pullDriving: %v", err)
+	}
+	if len(pull.driving) != 1 || pull.driving[0].Key != reflowKey {
+		t.Fatalf("restarted pullDriving = %v, want only [%s] without replaying u-conc-1", keysOf(pull.driving), reflowKey)
+	}
+
+	restarted2 := newConsumer(addr, loop, nil)
+	restarted2.consume(ctx)
+	if pending := ledger.PendingReflow(addr); len(pending) != 0 {
+		t.Fatalf("PendingReflow after restart recovery = %+v, want empty", pending)
+	}
+	if got := serving.callCount(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
+	}
+	if got := countMessageSubstring(serving.requestAt(1), "REFLOW_CONCURRENT_SECRET"); got != 1 {
+		t.Fatalf("retry request reflow occurrences = %d, want 1", got)
+	}
+}
+
+type corruptIncrementalChain struct {
+	mu      sync.Mutex
+	facts   []event.Event
+	failErr error
+}
+
+func (c *corruptIncrementalChain) SessionFacts(event.Address) []event.Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]event.Event(nil), c.facts...)
+}
+
+func (c *corruptIncrementalChain) SessionFactsSince(_ event.Address, offset int, anchor event.EventID) ([]event.Event, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failErr != nil {
+		return nil, false, c.failErr
+	}
+	if offset > 0 && anchor != "" && len(c.facts) >= offset && c.facts[offset-1].Key == anchor {
+		return append([]event.Event(nil), c.facts[offset:]...), false, nil
+	}
+	return append([]event.Event(nil), c.facts...), true, nil
+}
+
+func TestIncrementalChainReaderErrorPropagatesFailClosed(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "corrupt-inc"}
+	chain := &corruptIncrementalChain{
+		facts: []event.Event{
+			{
+				Key: "in-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+				Owner: addr, Source: addr, Target: addr,
+				Message: model.Message{Role: model.RoleUser, Content: "hello"},
+			},
+		},
+	}
+	serving := &scriptedReflowModel{}
+	bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+		"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+	})
+	loop := NewLoop(bindings, state.NewOccupancy(), "inst-corrupt-inc")
+	loop.SetChain(chain)
+
+	var delivered []SegmentAnswer
+	c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+		delivered = append(delivered, ans)
+	})
+	initial, err := c.syncChain()
+	if err != nil || len(initial) != 1 {
+		t.Fatalf("initial syncChain = (%d, %v), want (1, nil)", len(initial), err)
+	}
+
+	chain.mu.Lock()
+	chain.failErr = durable.ErrArchiveCorrupt
+	chain.mu.Unlock()
+
+	if _, err := c.syncChain(); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("syncChain err = %v, want ErrArchiveCorrupt", err)
+	}
+	if _, err := c.pullDriving(); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("pullDriving err = %v, want ErrArchiveCorrupt", err)
+	}
+	if _, err := c.WaitAnswer(ctx, []event.EventID{"in-1"}); !errors.Is(err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("WaitAnswer err = %v, want ErrArchiveCorrupt", err)
+	}
+
+	seg := &segment{
+		inv:   Invocation{InvocationID: "inv-corrupt", Address: addr, Instance: loop.instance},
+		dirty: true,
+	}
+	c.mu.Lock()
+	c.flying = seg
+	c.mu.Unlock()
+	advanced, _ := c.driveSegment(ctx, seg)
+	if !advanced {
+		t.Fatal("driveSegment on corrupt chain returned advanced=false, want true")
+	}
+	if serving.callCount() != 0 {
+		t.Fatalf("model calls on corrupt chain = %d, want 0", serving.callCount())
+	}
+	if len(delivered) != 1 || !errors.Is(delivered[0].Err, durable.ErrArchiveCorrupt) {
+		t.Fatalf("delivered = %+v, want ErrArchiveCorrupt", delivered)
+	}
+}
+
+func TestReflowKeyExclusionAcrossAllSegmentPaths(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("attachReflow marks canonical reflow key for nonReflowConsumed", func(t *testing.T) {
+		seg := &segment{
+			consumed: []event.EventID{"u-1", "task-reflow-t1"},
+		}
+		if !seg.attachReflow("t1") {
+			t.Fatal("attachReflow returned false, want true")
+		}
+		got := seg.nonReflowConsumed()
+		if len(got) != 1 || got[0] != "u-1" {
+			t.Fatalf("nonReflowConsumed = %v, want [u-1]", got)
+		}
+	})
+
+	t.Run("reflow-only consume path excludes custom committed reflow key on failure", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "reflow-only-custom-key"}
+		const taskID = event.TaskID("task-only-custom")
+		const customKey = event.EventID("committed-only-custom-1")
+		canonicalKey := event.EventID("task-reflow-" + string(taskID))
+
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return nil, errors.New("model failed")
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-only-custom")
+		chain := newInvariantLoopHistory()
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+			if evt.Key == canonicalKey {
+				return customKey, nil
+			}
+			return chain.commit(evt)
+		}))
+		ledger := newTestTaskLedger(chain)
+		loop.SetTaskLedger(ledger)
+
+		if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "c-only", Source: addr, Target: addr}); err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "ONLY_BODY", "r-only"); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+
+		var delivered []SegmentAnswer
+		c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+			delivered = append(delivered, ans)
+		})
+		c.consume(ctx)
+
+		if len(delivered) != 1 || delivered[0].Turn.Terminal != model.KindFailed {
+			t.Fatalf("delivered = %+v, want 1 failed answer", delivered)
+		}
+		if len(delivered[0].Consumed) != 0 {
+			t.Fatalf("failed reflow-only consumed = %v, want empty", delivered[0].Consumed)
+		}
+		for _, evt := range chain.SessionFacts(addr) {
+			if evt.Type == event.TypeAgentOutput {
+				t.Fatalf("unexpected agent_output committed for failed reflow-only segment: %+v", evt)
+			}
+		}
+	})
+
+	t.Run("mixed consume path excludes custom committed reflow key on failure", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "reflow-mixed-custom-key"}
+		const taskID = event.TaskID("task-mixed-custom")
+		const customKey = event.EventID("committed-mixed-custom-1")
+		canonicalKey := event.EventID("task-reflow-" + string(taskID))
+
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return nil, errors.New("model failed")
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-mixed-custom")
+		chain := newInvariantLoopHistory()
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+			if evt.Key == canonicalKey {
+				evt.Key = customKey
+				return chain.commit(evt)
+			}
+			return chain.commit(evt)
+		}))
+		ledger := newTestTaskLedger(chain)
+		loop.SetTaskLedger(ledger)
+
+		if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "c-mix", Source: addr, Target: addr}); err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "MIX_BODY", "r-mix"); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+		chain.land(event.Event{
+			Key: "u-mix-1", Type: event.TypeExternalInput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "user-prompt"},
+		})
+
+		var delivered []SegmentAnswer
+		c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+			delivered = append(delivered, ans)
+		})
+		c.consume(ctx)
+
+		if len(delivered) != 1 || delivered[0].Turn.Terminal != model.KindFailed {
+			t.Fatalf("delivered = %+v, want 1 failed answer", delivered)
+		}
+		if len(delivered[0].Consumed) != 1 || delivered[0].Consumed[0] != "u-mix-1" {
+			t.Fatalf("failed mixed consumed = %v, want [u-mix-1]", delivered[0].Consumed)
+		}
+		var foundOutput bool
+		for _, evt := range chain.SessionFacts(addr) {
+			if evt.Type == event.TypeAgentOutput {
+				foundOutput = true
+				inputs, ok := outputInputsOf(evt)
+				if !ok || len(inputs) != 1 || inputs[0] != "u-mix-1" {
+					t.Fatalf("failed output input_events = (%v, %v), want [u-mix-1]", inputs, ok)
+				}
+			}
+		}
+		if !foundOutput {
+			t.Fatal("expected failed agent_output closing u-mix-1")
+		}
+	})
+
+	t.Run("driveSegment staging excludes custom committed reflow key on failure", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "drive-custom-key"}
+		const taskID = event.TaskID("task-fly-custom")
+		const customKey = event.EventID("committed-fly-custom-1")
+		canonicalKey := event.EventID("task-reflow-" + string(taskID))
+
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return nil, errors.New("model failed")
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-fly-custom")
+		chain := newInvariantLoopHistory()
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+			if evt.Key == canonicalKey {
+				return customKey, nil
+			}
+			return chain.commit(evt)
+		}))
+		ledger := newTestTaskLedger(chain)
+		loop.SetTaskLedger(ledger)
+
+		if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "c-fly", Source: addr, Target: addr}); err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "FLY_BODY", "r-fly"); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+
+		var delivered []SegmentAnswer
+		c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+			delivered = append(delivered, ans)
+		})
+		seg := &segment{
+			inv:      Invocation{InvocationID: "inv-fly-custom", Address: addr, Instance: loop.instance},
+			consumed: []event.EventID{"u-fly-1"},
+			dirty:    false,
+		}
+		c.mu.Lock()
+		c.flying = seg
+		c.mu.Unlock()
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if !advanced || len(failed) != 1 || failed[0] != taskID {
+			t.Fatalf("driveSegment = (%v, %v), want (true, [%s])", advanced, failed, taskID)
+		}
+		if len(delivered) != 1 || len(delivered[0].Consumed) != 1 || delivered[0].Consumed[0] != "u-fly-1" {
+			t.Fatalf("delivered consumed = %+v, want [u-fly-1]", delivered)
+		}
+	})
+}
+
+func TestDriveSegmentClosedReflowAndReturnStatus(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("zero closed reflow skips consume and failed non-reflow close returns empty failed slice", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "zero-closed-reflow"}
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{Role: model.RoleAssistant, Content: "plain-reply"})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-zero-closed")
+		chain := newInvariantLoopHistory()
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+			if evt.Type == event.TypeAgentOutput {
+				return "", errors.New("reject output")
+			}
+			return chain.commit(evt)
+		}))
+		var consumedIDs []event.EventID
+		ledger := NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, _ event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+			consumedIDs = append(consumedIDs, id)
+			return plugin.CommittedFact{ID: id, Type: factType, Body: body, Timestamp: time.Now()}, nil
+		})
+		loop.SetTaskLedger(ledger)
+
+		c := newConsumer(addr, loop, nil)
+		seg := &segment{
+			inv:   Invocation{InvocationID: "inv-zero-closed", Address: addr, Instance: loop.instance},
+			dirty: true,
+		}
+		c.mu.Lock()
+		c.flying = seg
+		c.mu.Unlock()
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if !advanced {
+			t.Fatal("driveSegment on non-tool close failure returned advanced=false, want true")
+		}
+		if len(failed) != 0 {
+			t.Fatalf("failed = %v, want empty", failed)
+		}
+		if len(consumedIDs) != 0 {
+			t.Fatalf("unexpected ledger consume calls = %v, want none", consumedIDs)
+		}
+	})
+
+	t.Run("already closed reflow consumes on success and reports failed task on error", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "drive-closed-reflow"}
+		const taskID = event.TaskID("task-already-closed")
+		reflowKey := event.EventID("task-reflow-" + string(taskID))
+
+		chain := newInvariantLoopHistory()
+		var mu sync.Mutex
+		failConsume := true
+		ledger := NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+			mu.Lock()
+			shouldFail := failConsume && id == event.EventID("task-consumed-"+string(taskID))
+			mu.Unlock()
+			if shouldFail {
+				return plugin.CommittedFact{}, errors.New("consume failed")
+			}
+			key, err := chain.commit(event.Event{
+				Key: id, Type: factType, Timestamp: time.Now(),
+				Owner: scope, Source: scope, Target: scope,
+			})
+			if err != nil {
+				return plugin.CommittedFact{}, err
+			}
+			return plugin.CommittedFact{ID: key, Type: factType, Body: body, Timestamp: time.Now()}, nil
+		})
+		if _, err := ledger.Admit(ctx, task.Spec{TaskID: taskID, CallID: "c-ac", Source: addr, Target: addr}); err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if err := ledger.Settle(ctx, addr, taskID, task.StatusSettled, "CLOSED_BODY", "r-ac"); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+		chain.land(event.Event{
+			Key: reflowKey, Type: event.TypeFeedback, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "closed-reflow"},
+		})
+		chain.land(event.Event{
+			Key: "out-closed", Type: event.TypeAgentOutput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Meta:    map[string]string{event.MetaKeyInputEvents: fmt.Sprintf("[%q]", reflowKey)},
+			Message: model.Message{Role: model.RoleAssistant, Content: "already-answered"},
+		})
+
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-closed-reflow")
+		loop.SetChain(chain)
+		loop.SetTaskLedger(ledger)
+		c := newConsumer(addr, loop, nil)
+		seg := &segment{
+			inv:   Invocation{InvocationID: "inv-closed-reflow", Address: addr, Instance: loop.instance},
+			dirty: false,
+		}
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if advanced || len(failed) != 1 || failed[0] != taskID {
+			t.Fatalf("driveSegment(failConsume) = (%v, %v), want (false, [%s])", advanced, failed, taskID)
+		}
+		if len(ledger.PendingReflow(addr)) != 1 {
+			t.Fatalf("PendingReflow after failed consume = %+v, want 1", ledger.PendingReflow(addr))
+		}
+
+		mu.Lock()
+		failConsume = false
+		mu.Unlock()
+		advanced, failed = c.driveSegment(ctx, seg)
+		if advanced || len(failed) != 0 {
+			t.Fatalf("driveSegment(okConsume) = (%v, %v), want (false, nil)", advanced, failed)
+		}
+		if len(ledger.PendingReflow(addr)) != 0 {
+			t.Fatalf("PendingReflow after successful consume = %+v, want empty", ledger.PendingReflow(addr))
+		}
+	})
+
+	t.Run("final round tool call close success returns advanced true and propagates failedClosed", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "final-ok-adv"}
+		const closedTaskID = event.TaskID("task-closed-fin")
+		closedReflowKey := event.EventID("task-reflow-" + string(closedTaskID))
+
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{
+				Role:      model.RoleAssistant,
+				ToolCalls: []model.ToolCall{closingRoundCall("call-fin-ok", "noop")},
+			})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		chain := newInvariantLoopHistory()
+		ledger := NewLedgerTasks(task.NewMemoryRegistry(), task.NewMemoryAdmission(), func(_ context.Context, scope event.Address, id event.EventID, factType string, body []byte) (plugin.CommittedFact, error) {
+			if id == event.EventID("task-consumed-"+string(closedTaskID)) {
+				return plugin.CommittedFact{}, errors.New("closed consume failed")
+			}
+			key, err := chain.commit(event.Event{
+				Key: id, Type: factType, Timestamp: time.Now(),
+				Owner: scope, Source: scope, Target: scope,
+			})
+			if err != nil {
+				return plugin.CommittedFact{}, err
+			}
+			return plugin.CommittedFact{ID: key, Type: factType, Body: body, Timestamp: time.Now()}, nil
+		})
+		if _, err := ledger.Admit(ctx, task.Spec{TaskID: closedTaskID, CallID: "c-cf", Source: addr, Target: addr}); err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if err := ledger.Settle(ctx, addr, closedTaskID, task.StatusSettled, "CF_BODY", "r-cf"); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+		chain.land(event.Event{
+			Key: closedReflowKey, Type: event.TypeFeedback, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Message: model.Message{Role: model.RoleUser, Content: "cf-reflow"},
+		})
+		chain.land(event.Event{
+			Key: "out-cf", Type: event.TypeAgentOutput, Timestamp: time.Now(),
+			Owner: addr, Source: addr, Target: addr,
+			Meta:    map[string]string{event.MetaKeyInputEvents: fmt.Sprintf("[%q]", closedReflowKey)},
+			Message: model.Message{Role: model.RoleAssistant, Content: "cf-done"},
+		})
+
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-final-ok")
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(chain.commit))
+		loop.SetTaskLedger(ledger)
+
+		var delivered []SegmentAnswer
+		c := newConsumer(addr, loop, func(_ context.Context, _ event.Address, ans SegmentAnswer) {
+			delivered = append(delivered, ans)
+		})
+		seg := &segment{
+			inv:    Invocation{InvocationID: "inv-final-ok", Address: addr, Instance: loop.instance},
+			policy: FinalRoundPolicy{MaxRounds: 1},
+			rounds: 1,
+			dirty:  true,
+		}
+		c.mu.Lock()
+		c.flying = seg
+		c.mu.Unlock()
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if !advanced {
+			t.Fatal("driveSegment on final-round close success returned advanced=false, want true")
+		}
+		if len(failed) != 1 || failed[0] != closedTaskID {
+			t.Fatalf("failed = %v, want [%s]", failed, closedTaskID)
+		}
+		if len(delivered) != 1 || delivered[0].Err != nil || delivered[0].Turn.Terminal != model.KindCompleted {
+			t.Fatalf("delivered = %+v, want 1 completed answer", delivered)
+		}
+	})
+
+	t.Run("non-tool close failure with attached reflow returns advanced true and failed IDs", func(t *testing.T) {
+		addr := event.Address{AgentID: "agent-a", SessionID: "nontool-close-fail"}
+		serving := &scriptedReflowModel{}
+		serving.enqueue(func(*model.Request) (<-chan *model.Response, error) {
+			return streamReply(model.Message{Role: model.RoleAssistant, Content: "answer"})
+		})
+		bindings := testBindings(t, map[event.AgentID]state.AgentBinding{
+			"agent-a": {Model: serving, PromptSource: state.PromptSource{Version: "v1"}},
+		})
+		loop := NewLoop(bindings, state.NewOccupancy(), "inst-nontool-fail")
+		chain := newInvariantLoopHistory()
+		loop.SetChain(chain)
+		loop.SetFactCommitter(factCommitterOf(func(evt event.Event) (event.EventID, error) {
+			if evt.Type == event.TypeAgentOutput {
+				return "", errors.New("output commit failed")
+			}
+			return chain.commit(evt)
+		}))
+
+		c := newConsumer(addr, loop, nil)
+		seg := &segment{
+			inv:   Invocation{InvocationID: "inv-nontool-fail", Address: addr, Instance: loop.instance},
+			dirty: true,
+		}
+		seg.attachReflow("task-nt-1")
+		c.mu.Lock()
+		c.flying = seg
+		c.mu.Unlock()
+
+		advanced, failed := c.driveSegment(ctx, seg)
+		if !advanced {
+			t.Fatal("driveSegment on non-tool close failure returned advanced=false, want true")
+		}
+		if len(failed) != 1 || failed[0] != "task-nt-1" {
+			t.Fatalf("failed = %v, want [task-nt-1]", failed)
+		}
+	})
+}
+
+type warnCaptureLog struct {
+	*consumerLog
+}
+
+func (l *warnCaptureLog) Warnf(format string, args ...any) {
+	l.take("warn", fmt.Sprintf(format, args...))
+}
+
+func TestSettleSegmentSyncChainWarning(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "settle-sync-warn"}
+
+	t.Run("syncChain success logs no settle warning", func(t *testing.T) {
+		logger := &warnCaptureLog{consumerLog: &consumerLog{}}
+		watchConsumerLog(t, logger)
+		chain := &corruptIncrementalChain{
+			facts: []event.Event{
+				{Key: "in-1", Type: event.TypeExternalInput, Owner: addr, Source: addr, Target: addr},
+			},
+		}
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-settle-ok")
+		loop.SetChain(chain)
+		c := newConsumer(addr, loop, nil)
+		seg := &segment{inv: Invocation{InvocationID: "inv-settle-ok", Address: addr, Instance: loop.instance}}
+		c.settleSegment(ctx, seg, SegmentAnswer{Consumed: []event.EventID{"in-1"}}, true)
+
+		if logger.mentions("warn", "consumer chain sync after settle failed") {
+			t.Fatalf("unexpected settle sync warning: %v", logger.at("warn"))
+		}
+		c.mu.Lock()
+		chainLen := len(c.chain)
+		c.mu.Unlock()
+		if chainLen != 1 {
+			t.Fatalf("synced chain len = %d, want 1", chainLen)
+		}
+	})
+
+	t.Run("syncChain error logs settle warning", func(t *testing.T) {
+		logger := &warnCaptureLog{consumerLog: &consumerLog{}}
+		watchConsumerLog(t, logger)
+		chain := &corruptIncrementalChain{
+			failErr: durable.ErrArchiveCorrupt,
+		}
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-settle-err")
+		loop.SetChain(chain)
+		c := newConsumer(addr, loop, nil)
+		seg := &segment{inv: Invocation{InvocationID: "inv-settle-err", Address: addr, Instance: loop.instance}}
+		c.settleSegment(ctx, seg, SegmentAnswer{Consumed: []event.EventID{"in-1"}}, true)
+
+		if !logger.mentions("warn", "consumer chain sync after settle failed") {
+			t.Fatalf("warn lines = %v, want settle sync warning", logger.at("warn"))
+		}
+	})
+}
+
+func TestAnswerForExpiredSyncErrorAndCachedHit(t *testing.T) {
+	ctx := context.Background()
+	addr := event.Address{AgentID: "agent-a", SessionID: "answer-for-paths"}
+
+	t.Run("unexpired cached answer hit returns true and survives closed consumer", func(t *testing.T) {
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-ans-hit")
+		c := newConsumer(addr, loop, nil)
+		c.mu.Lock()
+		c.answers["k-hit"] = &closedAnswer{
+			answer: SegmentAnswer{Body: "cached-body", Consumed: []event.EventID{"k-hit"}},
+			at:     time.Now(),
+		}
+		c.mu.Unlock()
+
+		got, ok, err := c.answerFor([]event.EventID{"k-hit"})
+		if err != nil || !ok || got.Body != "cached-body" {
+			t.Fatalf("answerFor = (%+v, %v, %v), want (cached-body, true, nil)", got, ok, err)
+		}
+
+		close(c.done)
+		ans, err := c.WaitAnswer(ctx, []event.EventID{"k-hit"})
+		if err != nil || ans.Body != "cached-body" {
+			t.Fatalf("WaitAnswer(closed) = (%+v, %v), want (cached-body, nil)", ans, err)
+		}
+	})
+
+	t.Run("expired cached answer propagates syncChain error and rebuilds on recovery", func(t *testing.T) {
+		chain := &corruptIncrementalChain{
+			failErr: durable.ErrArchiveCorrupt,
+		}
+		loop := NewLoop(nil, state.NewOccupancy(), "inst-ans-exp")
+		loop.SetChain(chain)
+		c := newConsumer(addr, loop, nil)
+		c.mu.Lock()
+		c.answers["k-exp"] = &closedAnswer{
+			answer: SegmentAnswer{Body: "stale-body", Consumed: []event.EventID{"k-exp"}},
+			at:     time.Now().Add(-answerTTL - time.Minute),
+		}
+		c.mu.Unlock()
+
+		if _, ok, err := c.answerFor([]event.EventID{"k-exp"}); !errors.Is(err, durable.ErrArchiveCorrupt) || ok {
+			t.Fatalf("answerFor(corrupt) = (%v, %v), want (false, ErrArchiveCorrupt)", ok, err)
+		}
+
+		chain.mu.Lock()
+		chain.failErr = nil
+		chain.facts = []event.Event{
+			{
+				Key: "out-exp", Type: event.TypeAgentOutput, Timestamp: time.Now(),
+				InvocationID: "inv-exp-1",
+				Owner:        addr, Source: addr, Target: addr,
+				Meta:    map[string]string{event.MetaKeyInputEvents: `["k-exp"]`},
+				Message: model.Message{Role: model.RoleAssistant, Content: "rebuilt-body"},
+			},
+		}
+		chain.mu.Unlock()
+
+		got, ok, err := c.answerFor([]event.EventID{"k-exp"})
+		if err != nil || !ok || got.Body != "rebuilt-body" {
+			t.Fatalf("answerFor(recovered) = (%+v, %v, %v), want (rebuilt-body, true, nil)", got, ok, err)
+		}
+	})
 }

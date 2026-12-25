@@ -67,19 +67,58 @@ func TestExplicitParamsAssembly(t *testing.T) {
 		requireNames(t, "mcp", got.MCP, []string{"c-mcp"})
 	})
 
-	t.Run("an empty list clears the parent list", func(t *testing.T) {
-		src := Source{Explicit: &Definition{Name: "child", Skills: []string{}, Tools: []string{}}}
+	t.Run("empty tools clears inherited tools skills and mcp", func(t *testing.T) {
+		src := Source{Explicit: &Definition{Name: "child", Tools: []string{}}}
 		got, err := assembleWithBase(ctx, parentAssembly(), "", src)
 		if err != nil {
-			t.Fatalf("assemble = %v, want the cleared lists", err)
-		}
-		if got.Skills == nil || len(got.Skills) != 0 {
-			t.Fatalf("skills = %v, want an empty list rather than the parent's", got.Skills)
+			t.Fatalf("assemble = %v, want cleared lists", err)
 		}
 		if got.Tools == nil || len(got.Tools) != 0 {
 			t.Fatalf("tools = %v, want an empty list rather than the parent's", got.Tools)
 		}
+		if got.Skills == nil || len(got.Skills) != 0 {
+			t.Fatalf("skills = %v, want an empty list rather than the parent's", got.Skills)
+		}
+		if got.MCP == nil || len(got.MCP) != 0 {
+			t.Fatalf("mcp = %v, want an empty list rather than the parent's", got.MCP)
+		}
+	})
+
+	t.Run("empty skills with omitted tools clears only skills", func(t *testing.T) {
+		src := Source{Explicit: &Definition{Name: "child", Skills: []string{}}}
+		got, err := assembleWithBase(ctx, parentAssembly(), "", src)
+		if err != nil {
+			t.Fatalf("assemble = %v, want cleared skills and inherited tools/mcp", err)
+		}
+		if got.Skills == nil || len(got.Skills) != 0 {
+			t.Fatalf("skills = %v, want an empty list rather than the parent's", got.Skills)
+		}
+		requireNames(t, "tools", got.Tools, []string{"p-tool", "c-tool"})
 		requireNames(t, "mcp", got.MCP, []string{"p-mcp"})
+	})
+
+	t.Run("non-empty tools preserves inherited skills and mcp", func(t *testing.T) {
+		src := Source{Explicit: &Definition{Name: "child", Tools: []string{"c-tool"}}}
+		got, err := assembleWithBase(ctx, parentAssembly(), "", src)
+		if err != nil {
+			t.Fatalf("assemble = %v, want overridden tools with inherited skills/mcp", err)
+		}
+		requireNames(t, "tools", got.Tools, []string{"c-tool"})
+		requireNames(t, "skills", got.Skills, []string{"p-skill"})
+		requireNames(t, "mcp", got.MCP, []string{"p-mcp"})
+	})
+
+	t.Run("omitted tools with empty base tools preserves explicit mcp", func(t *testing.T) {
+		base := &Assembly{Definition: Definition{Name: "parent", Model: "parent-model", Tools: []string{}}}
+		src := Source{Explicit: &Definition{Name: "child", MCP: []string{"c-mcp"}}}
+		got, err := assembleWithBase(ctx, base, "", src)
+		if err != nil {
+			t.Fatalf("assemble = %v", err)
+		}
+		if got.Tools != nil {
+			t.Fatalf("tools = %#v, want nil when omitted beside explicit mcp", got.Tools)
+		}
+		requireNames(t, "mcp", got.MCP, []string{"c-mcp"})
 	})
 
 	t.Run("path-shaped prompts stay literal text without reading disk", func(t *testing.T) {

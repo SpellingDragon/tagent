@@ -11,8 +11,10 @@ import (
 
 	"github.com/SpellingDragon/tagent/api/model"
 	"github.com/SpellingDragon/tagent/runtime/agent"
+	"github.com/SpellingDragon/tagent/runtime/state"
 	"github.com/SpellingDragon/tagent/runtime/task"
 
+	"trpc.group/trpc-go/trpc-agent-go/skill"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
@@ -273,6 +275,111 @@ func TestSubagentToolSandboxGuards(t *testing.T) {
 	c8Wait(t, func() bool { return delegation.terminalCount() >= 4 }, "default tools round settlement")
 	if len(resolvedTools) != 3 || len(resolvedTools[2]) != 2 || resolvedTools[2][0] != "read_file" || resolvedTools[2][1] != "search_docs" {
 		t.Fatalf("resolvedTools = %v, want default target tools on third call", resolvedTools)
+	}
+}
+
+func TestSubagentToolEmptyToolsGrantsZeroAcrossMCPAndSkills(t *testing.T) {
+	ctx := context.Background()
+	var toolsCalls, mcpCalls, skillsCalls int
+	builder := Builder{
+		Model: func(_ context.Context, name string) (model.Model, error) {
+			return &c8StaticModel{name: name, answer: "ok"}, nil
+		},
+		Tools: func(_ context.Context, names []string) ([]trpctool.Tool, error) {
+			toolsCalls++
+			out := make([]trpctool.Tool, 0, len(names))
+			for _, name := range names {
+				out = append(out, &c8RawTool{name: name, answer: "ok"})
+			}
+			return out, nil
+		},
+		MCP: func(_ context.Context, names []string) ([]trpctool.ToolSet, error) {
+			mcpCalls++
+			out := make([]trpctool.ToolSet, 0, len(names))
+			for _, name := range names {
+				out = append(out, &c8ToolSet{name: name, tools: []trpctool.Tool{&c8RawTool{name: "mcp_tool", answer: "ok"}}})
+			}
+			return out, nil
+		},
+		Skills: func(_ context.Context, names []string) (skill.Repository, error) {
+			skillsCalls++
+			return &c8Skills{bodies: map[string]string{"go-service-ops": "BODY"}}, nil
+		},
+	}
+	delegation := &c8Delegation{}
+	tool, err := NewTool(ToolOptions{
+		Parent: &Assembly{Definition: Definition{
+			Name:   "agent-caller",
+			Model:  "model-caller",
+			Tools:  []string{"worker"},
+			MCP:    []string{"parent-mcp"},
+			Skills: []string{"parent-skill"},
+		}},
+		Targets: map[string]*Assembly{
+			"worker": {
+				Definition: Definition{
+					Name:   "worker",
+					Model:  "model-worker",
+					Tools:  []string{"read_file", "search_docs"},
+					MCP:    []string{"mcp-lsp"},
+					Skills: []string{"go-service-ops"},
+				},
+				Instruction: "worker base",
+			},
+		},
+		Builder:    builder,
+		Delegation: delegation,
+	})
+	if err != nil {
+		t.Fatalf("construct tool: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = tool.Close(closeCtx)
+	})
+
+	for idx, payload := range []string{
+		`{"name":"worker","tools":[]}`,
+		`{"name":"worker","tools":[],"mcp":["mcp-lsp"],"skills":["go-service-ops"]}`,
+	} {
+		out, err := tool.Call(c8FrameContext("call-zero-"+string(rune('0'+idx))), []byte(payload))
+		if err != nil {
+			t.Fatalf("zero tools call %d failed: %v", idx, err)
+		}
+		if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+			t.Fatalf("zero tools call %d answered %#v, want accepted receipt", idx, out)
+		}
+		c8Wait(t, func() bool { return delegation.terminalCount() >= idx+1 }, "zero tools round settlement")
+		round := delegation.roundsCopy()[idx]
+		if round.Binding.Tools == nil || len(round.Binding.Tools) != 0 {
+			t.Fatalf("call %d Binding.Tools = %#v, want non-nil empty slice", idx, round.Binding.Tools)
+		}
+		if round.Binding.Set != nil && len(round.Binding.Set.Tools(ctx)) != 0 {
+			t.Fatalf("call %d Binding.Set.Tools = %#v, want zero tools", idx, round.Binding.Set.Tools(ctx))
+		}
+		if face, order := state.ToolFace(round.Binding); len(face) != 0 || len(order) != 0 {
+			t.Fatalf("call %d ToolFace = (%v, %v), want empty", idx, face, order)
+		}
+	}
+	if toolsCalls != 0 || mcpCalls != 0 || skillsCalls != 0 {
+		t.Fatalf("zero tools calls invoked resolvers tools=%d mcp=%d skills=%d, want 0", toolsCalls, mcpCalls, skillsCalls)
+	}
+
+	out, err := tool.Call(c8FrameContext("call-inherit-all"), []byte(`{"name":"worker"}`))
+	if err != nil {
+		t.Fatalf("omitted tools call failed: %v", err)
+	}
+	if receipt, ok := out.(task.AdmissionReceipt); !ok || !receipt.Accepted {
+		t.Fatalf("omitted tools call answered %#v, want accepted receipt", out)
+	}
+	c8Wait(t, func() bool { return delegation.terminalCount() >= 3 }, "inherited tools round settlement")
+	round := delegation.roundsCopy()[2]
+	face, _ := state.ToolFace(round.Binding)
+	for _, wantName := range []string{"read_file", "search_docs", "mcp_tool", "skill_load"} {
+		if face[wantName] == nil {
+			t.Fatalf("omitted tools ToolFace missing %q: %v", wantName, face)
+		}
 	}
 }
 

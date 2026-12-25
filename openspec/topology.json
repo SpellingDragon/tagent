@@ -40,9 +40,9 @@
       "path_prefix": "runtime/agent",
       "ports": [
         {
-          "breaking": true,
+          "breaking": false,
           "leaves": [
-            "02-async-task-single-ledger#02.4"
+            "02-checkpoint-close-reflow#02.2"
           ],
           "name": "SingleLedgerLoopAndConsumer",
           "op": "modify",
@@ -54,95 +54,33 @@
             "NewLedgerTasks",
             "DelegationTasks"
           ]
-        },
-        {
-          "breaking": true,
-          "leaves": [
-            "02-async-task-single-ledger#02.4"
-          ],
-          "name": "RetiredBackflowAndHistoryFace",
-          "op": "remove",
-          "signature": "retired Loop.Backflow / HistoryFace / PresentedHistoryFace / Agent / DataPart",
-          "symbols": [
-            "Backflow",
-            "HistoryFace",
-            "PresentedHistoryFace",
-            "Agent",
-            "FromDataPart"
-          ]
         }
       ],
-      "role": "主子同构决策循环、非阻塞异步委派收束、回流事实落盘与回答后置消费核销核心。",
-      "symbol_count": 371
+      "role": "主子同构决策循环、非阻塞异步委派收束、两阶段回流异常面闭环与无冗余扫描请求装配。",
+      "symbol_count": 370
     },
     {
       "id": "api_contracts",
       "path_prefix": "api",
       "ports": [
         {
-          "breaking": true,
-          "leaves": [
-            "03-osuser-exec-file-subagent#03.1"
-          ],
-          "name": "DeclAndExecUserConfig",
-          "op": "modify",
-          "signature": "type ExecSpec struct { User string; Monitor MonitorSpec }",
-          "symbols": [
-            "Declaration",
-            "AgentSpec",
-            "ExecSpec",
-            "FileSpec",
-            "LoadDeclaration"
-          ]
-        },
-        {
           "breaking": false,
           "leaves": [
-            "01-durable-ledger-checkpoint#01.1"
+            "01-open-plane-and-purity#01.1"
           ],
-          "name": "DurableScopeAndGuard",
+          "name": "PluginComposePreGuard",
           "op": "modify",
-          "signature": "func (s Scope) Matches(owner event.Address) error",
+          "signature": "func ComposePre[T any](hooks ...PreHook[T]) PreHook[T]",
           "symbols": [
-            "FactStore",
-            "Scope",
-            "GuardFactStore",
-            "VerifyFactStore"
-          ]
-        },
-        {
-          "breaking": false,
-          "leaves": [
-            "04-open-plugin-parity-hotpath#04.1"
-          ],
-          "name": "PluginOpenEnvAndFreeze",
-          "op": "modify",
-          "signature": "type ModuleEnv struct { AgentID event.AgentID; Facts ScopedFactReader; Waker ScopedWaker; Committer ScopedFactCommitter; ContextWindow int }",
-          "symbols": [
-            "Module",
-            "Bundle",
-            "ModuleEnv",
-            "ComposePre"
-          ]
-        },
-        {
-          "breaking": true,
-          "leaves": [
-            "02-async-task-single-ledger#02.1"
-          ],
-          "name": "RetiredEventFactAndFinalRound",
-          "op": "remove",
-          "signature": "retired event.Fact / FinalRoundRequestFor / ParseEventMeta / ReduceSeq",
-          "symbols": [
-            "Fact",
-            "FinalRoundRequestFor",
-            "ParseEventMeta",
-            "ReduceSeq"
+            "ComposePre",
+            "RequestPayload",
+            "CallPayload",
+            "ResponsePayload"
           ]
         }
       ],
       "role": "纯声明词汇、持久事实存储护栏、事件定义与三挂点插件公开契约层，零反向运行时依赖。",
-      "symbol_count": 469
+      "symbol_count": 403
     },
     {
       "id": "checkpoint_fence",
@@ -151,11 +89,11 @@
         {
           "breaking": false,
           "leaves": [
-            "01-durable-ledger-checkpoint#01.4"
+            "02-checkpoint-close-reflow#02.1"
           ],
           "name": "FencedCommitAndTrampoline",
           "op": "modify",
-          "signature": "func NewConsumer(store durable.FactStore, consumers []plugin.StatefulConsumer, opts ...ConsumerOption) (*Consumer, error)",
+          "signature": "func (c *Consumer) CommitFact(ctx context.Context, scope durable.Scope, record durable.FactRecord, meta ...CommitMeta) (durable.CommittedFact, error)",
           "symbols": [
             "Consumer",
             "NewConsumer",
@@ -164,8 +102,8 @@
           ]
         }
       ],
-      "role": "单范围互斥折叠协调器、一致水位周期快照与锁外防恐慌重入观察排空器。",
-      "symbol_count": 64
+      "role": "单范围互斥折叠协调器、一致水位周期快照与锁外防恐慌防死锁重入观察排空器。",
+      "symbol_count": 71
     },
     {
       "id": "durable_ledger",
@@ -173,12 +111,9 @@
       "ports": [
         {
           "breaking": false,
-          "leaves": [
-            "01-durable-ledger-checkpoint#01.2",
-            "01-durable-ledger-checkpoint#01.3"
-          ],
+          "leaves": [],
           "name": "ShardedSeqFactStore",
-          "op": "modify",
+          "op": "keep",
           "signature": "func OpenFactStore(ctx context.Context, cfg StorageConfig) (durable.FactStore, error)",
           "symbols": [
             "OpenFactStore",
@@ -188,7 +123,7 @@
         }
       ],
       "role": "单层追加帧日志与内存事实存储实现，提供大小写安全编码、单调序号扫描与按范围分片并发锁。",
-      "symbol_count": 131
+      "symbol_count": 126
     },
     {
       "id": "open_plugins",
@@ -197,7 +132,9 @@
         {
           "breaking": false,
           "leaves": [
-            "04-open-plugin-parity-hotpath#04.4"
+            "01-open-plane-and-purity#01.2",
+            "04-features-host-docs#04.1",
+            "04-features-host-docs#04.2"
           ],
           "name": "UniformFeatureModules",
           "op": "modify",
@@ -205,10 +142,24 @@
           "symbols": [
             "NewModule"
           ]
+        },
+        {
+          "breaking": true,
+          "leaves": [
+            "01-open-plane-and-purity#01.2"
+          ],
+          "name": "RetiredTelemetryCommitObserver",
+          "op": "remove",
+          "signature": "retired telemetry.FactSink / NewCommitObserver / CommitObserver",
+          "symbols": [
+            "FactSink",
+            "NewCommitObserver",
+            "CommitObserver"
+          ]
         }
       ],
-      "role": "完全通过公开插件环境装配运行的治理、冥想、强化学习流式发射与遥测标准模块集。",
-      "symbol_count": 468
+      "role": "完全通过公开插件环境装配运行的治理、冥想、强化学习与去伪存真全局 OTel 遥测模块集。",
+      "symbol_count": 425
     },
     {
       "id": "os_exec_and_tools",
@@ -217,7 +168,7 @@
         {
           "breaking": false,
           "leaves": [
-            "03-osuser-exec-file-subagent#03.3"
+            "03-subagent-osuser-hotpath#03.3"
           ],
           "name": "OSAccountIsolatedExec",
           "op": "modify",
@@ -233,32 +184,30 @@
         {
           "breaking": true,
           "leaves": [
-            "03-osuser-exec-file-subagent#03.2",
-            "03-osuser-exec-file-subagent#03.4"
+            "03-subagent-osuser-hotpath#03.1"
           ],
           "name": "ThinFileAndSubagentTools",
           "op": "modify",
-          "signature": "file.New(opts) & subagent.NewTool / subagent.NewTarget",
+          "signature": "subagent.Builder.Bind / subagent.NewTool / subagent.NewTarget",
           "symbols": [
-            "New",
-            "Tools",
+            "Builder",
             "NewTool",
-            "NewTarget",
-            "ValidateDelegationGraph"
+            "NewTarget"
           ]
         }
       ],
-      "role": "支持操作系统账号切换隔离的外部终端执行器、极薄文件挂载面、受权容错召回与无伪提权审查的委派工具。",
-      "symbol_count": 578
+      "role": "支持 OS 账号隔离且清洗 sudo 环境的外部执行器与零工具清零的子代理装配工具。",
+      "symbol_count": 543
     },
     {
       "id": "thin_assembly_hosts",
       "path_prefix": "assembly",
       "ports": [
         {
-          "breaking": true,
+          "breaking": false,
           "leaves": [
-            "05-assembly-and-hosts#05.1"
+            "01-open-plane-and-purity#01.4",
+            "03-subagent-osuser-hotpath#03.2"
           ],
           "name": "StaticBootAndAssemble",
           "op": "modify",
@@ -272,55 +221,43 @@
             "WithMemoryIndex",
             "WithModules"
           ]
-        },
-        {
-          "breaking": true,
-          "leaves": [
-            "05-assembly-and-hosts#05.1"
-          ],
-          "name": "RetiredWithApprover",
-          "op": "remove",
-          "signature": "retired WithApprover private hook",
-          "symbols": [
-            "WithApprover"
-          ]
         }
       ],
-      "role": "零私灶静态组合根、按序号增量历史缓存、分阶段停机协调与去第二收件箱的轻量示例宿主。",
-      "symbol_count": 236
+      "role": "强制事实命名空间护栏、两阶段优雅停机排空、真增量热路径与发起方受权交接的静态组合根。",
+      "symbol_count": 226
     }
   ],
   "schema_version": 3,
   "state_ownership": [
     {
       "carrier": "FactStore single-file frame log (active.log)",
-      "derived_from": "authoritative user inputs, model outputs, task transitions, approvals, and deliveries",
+      "derived_from": "authoritative user inputs, model outputs, task transitions, approvals, deliveries, and guarded custom plugin facts",
       "id": "STATE-CAUSAL-FACT-LOG",
       "invalidated_by": "never invalidated; append-only monotonic Seq authority",
       "kind": "authority",
-      "op": "modify",
+      "op": "keep",
       "owner_module": "durable_ledger",
       "rebuilt_by": "primary durable source of truth verified by CRC32C and PayloadSHA256"
     },
     {
-      "carrier": "FactStore checkpoint.json per scope",
+      "carrier": "checkpoint.Consumer per-scope marks, pendingN, and checkpoint.json",
       "derived_from": "STATE-CAUSAL-FACT-LOG folded across all StatefulConsumers at consistent watermark",
       "id": "STATE-DERIVED-CHECKPOINT",
-      "invalidated_by": "partial consumer Apply failure, corrupt snapshot payload, or CutSeq > maxFactSeq",
+      "invalidated_by": "consumer Apply failure (auto catch-up on retry/next write before advancing), corrupt snapshot payload, or CutSeq > maxFactSeq",
       "kind": "projection",
       "op": "modify",
       "owner_module": "checkpoint_fence",
-      "rebuilt_by": "deterministic full or incremental replay from STATE-CAUSAL-FACT-LOG starting at Seq=1"
+      "rebuilt_by": "fenced tail catch-up from FactStore or deterministic RestoreScope replay"
     },
     {
-      "carrier": "in-memory per-scope Seq-aligned history & async vector cache",
+      "carrier": "assembly.Run per-scope chainAnchors, scope-keyed event cache, and memory/search vector cache",
       "derived_from": "STATE-CAUSAL-FACT-LOG monotonic Seq records and asynchronous embedding worker",
       "id": "STATE-INCREMENTAL-HISTORY-CACHE",
-      "invalidated_by": "new committed Seq gap, scope restore/reset, or archive corruption error",
+      "invalidated_by": "archive corruption error (fail-closed propagated), scope restore/reset, or bounded LRU eviction",
       "kind": "projection",
-      "op": "add",
+      "op": "modify",
       "owner_module": "thin_assembly_hosts",
-      "rebuilt_by": "incremental Scan from last cached Seq or on-demand authorized hydration"
+      "rebuilt_by": "dual-offset incremental Scan tolerant of trailing non-event records or scoped on-demand Get"
     }
   ]
 }

@@ -19,6 +19,7 @@ type instanceBinding struct {
 // the static binding of the declared target agent; a field the binding already
 // carries stays its own.
 func inheritDeclaredBinding(binding, declared state.AgentBinding) state.AgentBinding {
+	zeroTools := binding.Tools != nil && len(binding.Tools) == 0
 	if binding.Model == nil {
 		binding.Model = declared.Model
 	}
@@ -29,7 +30,7 @@ func inheritDeclaredBinding(binding, declared state.AgentBinding) state.AgentBin
 		binding.Tools = declared.Tools
 	}
 	binding.PromptSource = inheritPromptSource(binding.PromptSource, declared.PromptSource)
-	if binding.Set == nil {
+	if binding.Set == nil && !zeroTools {
 		binding.Set = declared.Set
 	}
 	return binding
@@ -55,6 +56,7 @@ func inheritPromptSource(current, declared state.PromptSource) state.PromptSourc
 // root when the binding names its own prompt files. The issuer's tool list and
 // prompt files stay with the issuer.
 func inheritIssuerBinding(binding, issuer state.AgentBinding) state.AgentBinding {
+	zeroTools := binding.Tools != nil && len(binding.Tools) == 0
 	if binding.Model == nil {
 		binding.Model = issuer.Model
 	}
@@ -64,7 +66,7 @@ func inheritIssuerBinding(binding, issuer state.AgentBinding) state.AgentBinding
 	if len(binding.PromptSource.Files) > 0 && binding.PromptSource.Root == "" {
 		binding.PromptSource.Root = issuer.PromptSource.Root
 	}
-	if binding.Set == nil {
+	if binding.Set == nil && !zeroTools {
 		binding.Set = issuer.Set
 	}
 	return binding

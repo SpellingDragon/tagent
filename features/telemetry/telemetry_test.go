@@ -5,13 +5,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
+	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 
 	"github.com/SpellingDragon/tagent/api/event"
 	"github.com/SpellingDragon/tagent/api/plugin"
 )
+
+func withTestDefaultLogger(t *testing.T, logger trpclog.Logger) {
+	t.Helper()
+	prev := trpclog.Default
+	trpclog.Default = logger
+	t.Cleanup(func() {
+		trpclog.Default = prev
+	})
+}
 
 type logLine struct {
 	level string
@@ -164,22 +178,18 @@ func TestLogObserverRendersBoundedLines(t *testing.T) {
 	}
 }
 
-type testFactSink func(ctx context.Context, fact plugin.FactObservation) error
-
-func (f testFactSink) Observe(ctx context.Context, fact plugin.FactObservation) error {
-	return f(ctx, fact)
-}
-
 func TestTelemetryModuleBuildsObserversAndCloses(t *testing.T) {
 	ctx := context.Background()
-	var seen []plugin.FactObservation
-	sink := testFactSink(func(_ context.Context, fact plugin.FactObservation) error {
-		seen = append(seen, fact)
-		return nil
-	})
+	if n := reflect.TypeOf(Module{}).NumField(); n != 0 {
+		t.Fatalf("Module has %d fields, want 0", n)
+	}
 	logger := &recordingLogger{}
-	closed := 0
-	module := &Module{sink: sink, logger: logger, closers: []func(context.Context) error{func(context.Context) error { closed++; return nil }}}
+	withTestDefaultLogger(t, logger)
+	tracer := &invariantTracer{}
+	meter := &invariantMeter{}
+	withTestOTelProviders(t, tracer, meter)
+
+	module := NewModule()
 	if module.Name() != ModuleName {
 		t.Fatalf("module name = %q, want %q", module.Name(), ModuleName)
 	}
@@ -187,8 +197,8 @@ func TestTelemetryModuleBuildsObserversAndCloses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build = %v", err)
 	}
-	if bundle.Name != ModuleName || len(bundle.FactObservers) != 2 || bundle.Close == nil {
-		t.Fatalf("bundle = %+v, want two observers and close hook", bundle)
+	if bundle.Name != ModuleName || len(bundle.FactObservers) != 1 || len(bundle.ModelObservers) != 1 || bundle.Close == nil {
+		t.Fatalf("bundle = %+v, want one fact observer, one model observer, and close hook", bundle)
 	}
 	fact := turnObservations()[3]
 	for _, observer := range bundle.FactObservers {
@@ -196,8 +206,11 @@ func TestTelemetryModuleBuildsObserversAndCloses(t *testing.T) {
 			t.Fatalf("observer = %v", err)
 		}
 	}
-	if len(seen) != 1 || seen[0].Record.ID != "fact-out" {
-		t.Fatalf("sink observations = %+v, want one fact-out", seen)
+	if infos := logger.at("info"); len(infos) != 1 || !strings.Contains(infos[0], "turn end fact=fact-out") {
+		t.Fatalf("log lines = %v, want one turn end for fact-out", infos)
+	}
+	if tracer.count() != 0 || len(meter.additions()) != 0 {
+		t.Fatalf("disabled OTel recorded spans=%d metrics=%d, want 0", tracer.count(), len(meter.additions()))
 	}
 	if err := bundle.Close(ctx); err != nil {
 		t.Fatalf("Close = %v", err)
@@ -205,8 +218,19 @@ func TestTelemetryModuleBuildsObserversAndCloses(t *testing.T) {
 	if err := bundle.Close(ctx); err != nil {
 		t.Fatalf("second Close = %v", err)
 	}
-	if closed != 1 {
-		t.Fatalf("closer calls = %d, want 1", closed)
+
+	nilParamsBundle, err := module.Build(ctx, plugin.ModuleEnv{}, nil)
+	if err != nil {
+		t.Fatalf("Build(nil params) = %v", err)
+	}
+	if len(nilParamsBundle.FactObservers) != 1 || len(nilParamsBundle.ModelObservers) != 1 {
+		t.Fatalf("nil params observers = (%d, %d), want (1, 1)", len(nilParamsBundle.FactObservers), len(nilParamsBundle.ModelObservers))
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := module.Build(canceled, plugin.ModuleEnv{}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Build(canceled) = %v, want context.Canceled", err)
 	}
 
 	invalid := []map[string]any{
@@ -222,38 +246,15 @@ func TestTelemetryModuleBuildsObserversAndCloses(t *testing.T) {
 	}
 }
 
-func TestCommitObserverForwardsFact(t *testing.T) {
-	ctx := context.Background()
-	var got plugin.FactObservation
-	observer := NewCommitObserver(testFactSink(func(_ context.Context, fact plugin.FactObservation) error {
-		got = fact
-		return nil
-	}))
-	fact := turnObservations()[0]
-	if err := observer.Observe(ctx, fact); err != nil {
-		t.Fatalf("Observe = %v", err)
-	}
-	if got.Record.ID != "fact-turn" {
-		t.Fatalf("observed = %+v, want fact-turn", got)
-	}
-	if err := NewCommitObserver(nil).Observe(ctx, fact); !errors.Is(err, ErrCommitObserverUnwired) {
-		t.Fatalf("nil sink = %v, want ErrCommitObserverUnwired", err)
-	}
-}
-
 func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
 	ctx := context.Background()
-	sinkErr := errors.New("sink failed")
-	calls := 0
-	sink := testFactSink(func(_ context.Context, _ plugin.FactObservation) error {
-		calls++
-		if calls == 2 {
-			return sinkErr
-		}
-		return nil
-	})
-	module := &Module{sink: sink, logger: &recordingLogger{}}
-	bundle, err := module.Build(ctx, plugin.ModuleEnv{}, map[string]any{
+	logger := &recordingLogger{}
+	withTestDefaultLogger(t, logger)
+	tracer := &invariantTracer{}
+	meter := &invariantMeter{}
+	withTestOTelProviders(t, tracer, meter)
+
+	bundle, err := NewModule().Build(ctx, plugin.ModuleEnv{}, map[string]any{
 		"otel_enabled": true,
 	})
 	if err != nil {
@@ -269,8 +270,18 @@ func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
 	if err := flow.Observe(ctx, turnObservations()[0]); err != nil {
 		t.Fatalf("first Observe = %v", err)
 	}
-	if err := flow.Observe(ctx, turnObservations()[1]); !errors.Is(err, sinkErr) {
-		t.Fatalf("second Observe = %v, want sinkErr", err)
+	if err := flow.Observe(ctx, turnObservations()[1]); err != nil {
+		t.Fatalf("second Observe = %v", err)
+	}
+	if err := flow.ModelObserve(ctx, plugin.ModelObservation{
+		AgentID:    "agent-a",
+		DecisionID: "dec-diag-1",
+		Model:      "model-diag",
+		Terminal:   "completed",
+		Usage:      trpcmodel.Usage{PromptTokens: 12, CompletionTokens: 8, TotalTokens: 20},
+		Latency:    15 * time.Millisecond,
+	}); err != nil {
+		t.Fatalf("ModelObserve = %v", err)
 	}
 	diagMap, err := flow.Diagnostics(ctx)
 	if err != nil {
@@ -280,9 +291,40 @@ func TestTelemetryModuleDiagnosticsSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatalf("Diagnostics[%q] type = %T, want DiagnosticsSnapshot", ModuleName, diagMap[ModuleName])
 	}
-	if !snap.Observer || !snap.SinkWired || !snap.OTELEnabled || snap.Observed != 2 || snap.Errors != 1 {
-		t.Fatalf("DiagnosticsSnapshot = %+v, want observed=2 errors=1 otel=true", snap)
+	if !snap.Observer || !snap.OTELEnabled || snap.Observed != 2 || snap.ModelObserved != 1 || snap.Errors != 0 {
+		t.Fatalf("DiagnosticsSnapshot = %+v, want Observer=true OTELEnabled=true Observed=2 ModelObserved=1 Errors=0", snap)
 	}
+	if tracer.count() != 3 {
+		t.Fatalf("tracer spans = %d, want 3 (2 facts + 1 model)", tracer.count())
+	}
+	if adds := meter.additions(); len(adds) != 4 {
+		t.Fatalf("meter additions = %d, want 4 (2 facts + 1 model call + 1 model tokens)", len(adds))
+	}
+
+	withTestDefaultLogger(t, nil)
+	errBundle, err := NewModule().Build(ctx, plugin.ModuleEnv{}, map[string]any{"otel_enabled": false})
+	if err != nil {
+		t.Fatalf("Build unwired logger = %v", err)
+	}
+	errFlow, err := plugin.NewFlow(errBundle)
+	if err != nil {
+		t.Fatalf("NewFlow unwired logger = %v", err)
+	}
+	if err := errFlow.Observe(ctx, turnObservations()[0]); !errors.Is(err, ErrLogObserverUnwired) {
+		t.Fatalf("Observe unwired logger = %v, want ErrLogObserverUnwired", err)
+	}
+	if err := errFlow.ModelObserve(ctx, plugin.ModelObservation{DecisionID: "dec-err-1"}); !errors.Is(err, ErrLogObserverUnwired) {
+		t.Fatalf("ModelObserve unwired logger = %v, want ErrLogObserverUnwired", err)
+	}
+	errDiag, err := errFlow.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics unwired logger = %v", err)
+	}
+	errSnap, ok := errDiag[ModuleName].(DiagnosticsSnapshot)
+	if !ok || !errSnap.Observer || errSnap.OTELEnabled || errSnap.Observed != 1 || errSnap.ModelObserved != 1 || errSnap.Errors != 2 {
+		t.Fatalf("error DiagnosticsSnapshot = %+v, want Observer=true OTELEnabled=false Observed=1 ModelObserved=1 Errors=2", errDiag[ModuleName])
+	}
+
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := bundle.Diagnostics(canceled); !errors.Is(err, context.Canceled) {

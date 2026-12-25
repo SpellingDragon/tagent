@@ -139,13 +139,13 @@
       "pattern": "features/telemetry",
       "role": "observation-implementation",
       "required": true,
-      "reason": "观测模块实现域：SDKObserver/CommitObserver/LogObserver 把已提交事实与模型响应送往 OTel 与日志面，只读 event 与 plugin 词汇，不拥有运行时状态。"
+      "reason": "观测模块实现域：SDKObserver/LogObserver 把已提交事实与模型响应送往 OTel 与日志面，只读 event 与 plugin 词汇，不拥有运行时状态。"
     },
     {
       "pattern": "runtime/task/approval",
       "role": "task-approval",
       "required": true,
-      "reason": "审批是任务生命周期的一环：ApprovalManager 的台账/扫描/单次核销/裁决归 task 域的子包，引 plugin 的裁决词汇、event 的注意力事实词汇与 durable 提交面。"
+      "reason": "审批是任务生命周期的一环：ApprovalManager 的台账/扫描/单次核销/裁决归 task 域的子包，引 plugin 的裁决词汇、event 身份与事实词汇及 durable 提交面。"
     },
     {
       "pattern": "api/model",
@@ -163,7 +163,7 @@
       "pattern": "runtime/query",
       "role": "read-projection",
       "required": false,
-      "reason": "授权过滤的只读运行总图投影（inventory/snapshot/cursor/subscribe/explain）；有真实消费者（模型/SDK/CLI/诊断/看板/训练）；可选包，G1 未冻结不强制目录存在，也不塞回组合根做业务大 Store。只读消费事实，不拥有状态。"
+      "reason": "授权过滤的只读运行总图投影（inventory/snapshot/reading）；作为可选只读投影包服务 CLI、诊断与外部宿主，不塞回组合根做业务大 Store，只读消费事实，不拥有状态。"
     },
     {
       "pattern": "tool/exec",
@@ -175,7 +175,7 @@
       "pattern": "tool/file",
       "role": "adapter",
       "required": true,
-      "reason": "file 工具面适配：把锁定的七件原生文件工具封装成按声明授权的工具面（根目录/只读根/授权清单），不重写文件语义，也不依赖任何一方包。"
+      "reason": "file 工具面适配：把锁定的七件原生文件工具封装成按显式工作目录与声明工具子集装配的工具面，不重写文件语义，也不依赖任何一方包。"
     },
     {
       "pattern": "tool/mcp",
@@ -186,8 +186,8 @@
     {
       "pattern": "memory/search",
       "role": "impl-subpackage",
-      "required": false,
-      "reason": "memory 实现子包（检索端口/混合融合）：索引非真源，读 memory 原文引用与 event 身份。随 04.P0.4 骨架登记（主编排者，2026-10-13）。"
+      "required": true,
+      "reason": "memory 实现子包（检索端口/混合融合）：索引非真源，读 api/durable、memory 与 memory/ledger 原文引用及 api/event 身份。"
     },
     {
       "pattern": "memory/ledger",
@@ -592,7 +592,7 @@
         "features/telemetry",
         "runtime/task/approval"
       ],
-      "reason": "插件按三挂点管线执行，由组合根构造、state 持有；只以事件表达观测；After 趟读出呈现词汇并以 view 类型返回；根内保留统一 PreHook/PostHook/Flow/Module/StatefulConsumer 契约，具体实现分派到 telemetry/governance/task/approval 各领域。"
+      "reason": "插件按三挂点管线执行，由组合根构造、state 持有；只依赖 api/event 表达身份与观测事实；根内保留统一 PreHook/PostHook/Flow/Module/StatefulConsumer 契约，具体实现分派到 telemetry/governance/task/approval 各领域。"
     },
     {
       "from": "features/telemetry",
@@ -610,7 +610,7 @@
         "features/evolution/governance",
         "assembly"
       ],
-      "reason": "观测实现域：SDKObserver/CommitObserver/LogObserver 只读已提交事件、模型响应与 plugin.FactObserver/ModelObserver 词汇，不拥有状态、不依赖任何领域实现。"
+      "reason": "观测实现域：SDKObserver/LogObserver 只读已提交事件、模型响应与 plugin.FactObserver/ModelObserver 词汇，不拥有状态、不依赖任何领域实现。"
     },
     {
       "from": "features/evolution/governance",
@@ -647,7 +647,7 @@
         "features/telemetry",
         "assembly"
       ],
-      "reason": "审批是任务生命周期的子包：引 api/plugin 的裁决词汇与 api/event 的注意力事实词汇，并以 runtime/task 的 Attention 面承载在场与裁决，不反向依赖治理或执行器。"
+      "reason": "审批是任务生命周期的子包：只引 api/durable 提交面、api/event 身份与事实词汇及 api/plugin 裁决与模块契约，不反向依赖 runtime/task、治理或执行器。"
     },
     {
       "from": "features/rl",
@@ -684,12 +684,12 @@
         "runtime/agent",
         "memory"
       ],
-      "reason": "执行适配持有资源租约并记事件，不拥有会话状态；代际作用域注册表（runtime/state.GenRegistration）自 ADR 0007 起是消费者自注册的挂点，故只借该注册契约，不读会话状态。"
+      "reason": "执行适配持有资源租约并经 api/event 记录事件，不拥有会话状态，也不依赖 runtime/state、执行器或记忆层。"
     },
     {
       "from": "tool/file",
       "allow": [],
-      "reason": "文件工具面只做锁定 tRPC 文件工具集的声明化封装，经 api/config 注册自己的声明段，不反向依赖核心包。"
+      "reason": "文件工具面只做锁定 tRPC 文件工具集按显式工作目录与声明工具子集的封装，不依赖任何一方包，也不反向依赖核心包。"
     },
     {
       "from": "tool/mcp",
@@ -714,7 +714,7 @@
         "runtime/task",
         "features/rl"
       ],
-      "reason": "memory 实现子包（检索端口/混合融合）：读原文引用（直接引 memory/ledger 声明）、根 memory 的查询与嵌入端口、event 身份；索引非真源。由主编排者随 04.P0.4 骨架登记（层E收口，2026-10-13；memory/ledger 边随 package-restructure D3 别名面删除显式登记）。"
+      "reason": "memory 实现子包（检索端口/混合融合）：读 api/durable 与 memory/ledger 原文引用、根 memory 的查询与嵌入端口、api/event 身份；索引非真源，不反向依赖运行时或特性层。"
     },
     {
       "from": "internal/bench",
@@ -733,7 +733,7 @@
       "forbidden": [
         "features/rl"
       ],
-      "reason": "装配器只读声明/状态/事件词汇并把调用交回既有委派面，不向核心包或可选特性反向依赖；handoff refs 与请求侧共用 memory/replay 的 AssembleBudgetPrefix 预算装配，事实文本按 api/model 的消息面读出（material-flow P3/P6）。"
+      "reason": "装配器只读 api/event、api/plugin 与 runtime/state、runtime/task、runtime/agent 契约，校验显式参数与 handoff 信封并将委派交回 runtime/agent，不依赖记忆层、api/model 或可选特性。"
     },
     {
       "from": "tool/recall",
@@ -777,7 +777,7 @@
       "github.com/stretchr/testify",
       "gopkg.in/yaml.v3"
     ],
-    "reason": "直接复用锁定 tRPC-Agent-Go（core fork v1.11.2-tagent.1 / provider v1.10.0）与原生 OTel。known_prefixes 仅用于分类记录，未知外部依赖只告警不阻断；不得按第三方包名子串猜“镜像/影子类型”（已移除 forbidden_substrings 启发式）——“出现一个依赖”不等于“未授权的 go.mod 写入”。禁止项只认 edges 上显式登记的一方差包路径。"
+    "reason": "直接复用锁定 tRPC-Agent-Go（v1.11.2，详见 go.mod 锁定版本）与原生 OTel。known_prefixes 仅用于分类记录，未知外部依赖只告警不阻断；不得按第三方包名子串猜“镜像/影子类型”（已移除 forbidden_substrings 启发式）——“出现一个依赖”不等于“未授权的 go.mod 写入”。禁止项只认 edges 上显式登记的一方差包路径。"
   },
   "event_ownership": {
     "schema_version": 1,

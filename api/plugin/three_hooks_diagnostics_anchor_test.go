@@ -1,6 +1,7 @@
 package plugin_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"go/ast"
@@ -8,12 +9,14 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	trpcmodel "trpc.group/trpc-go/trpc-agent-go/model"
 	trpctool "trpc.group/trpc-go/trpc-agent-go/tool"
 
 	"github.com/SpellingDragon/tagent/api/event"
@@ -369,6 +372,344 @@ func verifyAuditMarkerMonotonicity(
 	out, verdict, err := stripFirst(ctx, seededCall)
 	if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || out.Meta["governance.audit"] != "true" || callerMeta["governance.audit"] != "true" {
 		t.Fatalf("seeded audit delete = (out=%+v, callerMeta=%+v, verdict=%+v, err=%v), want ErrIdentityMutated without mutating caller map", out, callerMeta, verdict, err)
+	}
+}
+
+// TestComposePreDeepCloneIsolation verifies RequestPayload, CallPayload, and DeliveryPayload isolation across errors, denies, and nested mutations.
+func TestComposePreDeepCloneIsolation(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("hook failed")
+
+	origArgs := []byte(`{"path":"a.txt"}`)
+	origCallMeta := map[string]string{"k": "v"}
+	callIn := plugin.CallPayload{
+		Address:       event.Address{AgentID: "agent-a", SessionID: "sess-1"},
+		AgentID:       "agent-a",
+		CallID:        "call-1",
+		ToolName:      "read_file",
+		Arguments:     origArgs,
+		TriggerSource: "user",
+		Meta:          origCallMeta,
+	}
+	callErrChain := plugin.ComposePre[plugin.CallPayload](
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.Meta["step"] = "committed"
+			return in, plugin.Allow(), nil
+		},
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.Arguments[0] = 'X'
+			in.Meta["k"] = "tampered"
+			in.Meta["step"] = "tampered"
+			return in, plugin.Allow(), boom
+		},
+	)
+	outCallErr, verdictCallErr, err := callErrChain(ctx, callIn)
+	if !errors.Is(err, boom) || verdictCallErr.Kind != plugin.VerdictDeny {
+		t.Fatalf("CallPayload error chain = (%+v, %v), want Deny wrapping boom", verdictCallErr, err)
+	}
+	if string(outCallErr.Arguments) != `{"path":"a.txt"}` || string(origArgs) != `{"path":"a.txt"}` {
+		t.Fatalf("CallPayload error mutated Arguments: out=%q orig=%q", string(outCallErr.Arguments), string(origArgs))
+	}
+	if outCallErr.Meta["k"] != "v" || outCallErr.Meta["step"] != "committed" || origCallMeta["k"] != "v" || origCallMeta["step"] != "" {
+		t.Fatalf("CallPayload error leaked Meta: out=%+v orig=%+v", outCallErr.Meta, origCallMeta)
+	}
+	outCallErr.Arguments[0] = 'Y'
+	if string(origArgs) != `{"path":"a.txt"}` {
+		t.Fatalf("returned CallPayload.Arguments aliased caller slice: orig=%q", string(origArgs))
+	}
+
+	callDenyChain := plugin.ComposePre[plugin.CallPayload](
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.Arguments[0] = 'Z'
+			in.Meta["k"] = "denied"
+			return in, plugin.Deny("blocked", "rule.deny"), nil
+		},
+	)
+	if _, v, denyErr := callDenyChain(ctx, callIn); denyErr != nil || v.Kind != plugin.VerdictDeny {
+		t.Fatalf("CallPayload deny chain = (%+v, %v), want VerdictDeny", v, denyErr)
+	}
+	if string(origArgs) != `{"path":"a.txt"}` || origCallMeta["k"] != "v" {
+		t.Fatalf("CallPayload deny mutated caller input: args=%q meta=%+v", string(origArgs), origCallMeta)
+	}
+
+	textPart := "hello"
+	idx := 0
+	temp := 0.3
+	topP := 0.9
+	maxTokens := 256
+	penalty := 0.1
+	freqPenalty := 0.2
+	logprobs := true
+	topLogprobs := 3
+	effort := "high"
+	thinkingEnabled := true
+	thinkingTokens := 128
+	thinkingLevel := "medium"
+	recursiveSchema := &trpctool.Schema{Type: "object", Description: "node"}
+	recursiveSchema.Properties = map[string]*trpctool.Schema{"self": recursiveSchema}
+	inputSchema := &trpctool.Schema{
+		Type:        "object",
+		Description: "input",
+		Required:    []string{"path"},
+		Properties: map[string]*trpctool.Schema{
+			"path": {Type: "string", Description: "target path"},
+			"node": recursiveSchema,
+		},
+		Items:                &trpctool.Schema{Type: "string"},
+		AdditionalProperties: &trpctool.Schema{Type: "boolean"},
+		Default:              map[string]any{"nested": []any{"d0"}},
+		Enum:                 []any{map[string]any{"k": "e0"}},
+		Defs:                 map[string]*trpctool.Schema{"item": {Type: "string", Description: "def-item"}},
+	}
+	outputSchema := &trpctool.Schema{Type: "string", Description: "output"}
+	decl := &trpctool.Declaration{
+		Name:         "read_file",
+		Description:  "read a file",
+		InputSchema:  inputSchema,
+		OutputSchema: outputSchema,
+	}
+	origReq := plugin.RequestPayload{
+		Address:    event.Address{AgentID: "agent-a", SessionID: "sess-1"},
+		AgentID:    "agent-a",
+		DecisionID: "dec-1",
+		Model:      "m1",
+		Messages: []trpcmodel.Message{
+			{
+				Role:    trpcmodel.RoleAssistant,
+				Content: "calling tool",
+				ContentParts: []trpcmodel.ContentPart{
+					{
+						Type:       trpcmodel.ContentTypeText,
+						Text:       &textPart,
+						Image:      &trpcmodel.Image{URL: "https://img", Data: []byte("img-bytes")},
+						Audio:      &trpcmodel.Audio{Data: []byte("aud-bytes"), Format: "wav"},
+						Video:      &trpcmodel.Video{Data: []byte("vid-bytes"), Format: "mp4"},
+						File:       &trpcmodel.File{Name: "a.txt", Data: []byte("file-bytes")},
+						ContentRef: &trpcmodel.ContentRef{ArtifactRef: "artifact://a@0"},
+					},
+				},
+				ToolCalls: []trpcmodel.ToolCall{
+					{
+						Type: "function",
+						ID:   "tc-1",
+						Function: trpcmodel.FunctionDefinitionParam{
+							Name:      "read_file",
+							Arguments: []byte(`{"path":"a.txt"}`),
+						},
+						Index: &idx,
+						ExtraFields: map[string]any{
+							"sig":    []byte("sig-0"),
+							"nested": map[string]any{"items": []any{"x"}},
+						},
+					},
+				},
+			},
+		},
+		DynamicSystem:    []string{"sys-0"},
+		Tools:            []string{"read_file"},
+		ToolDeclarations: []*trpctool.Declaration{decl, nil},
+		Sampling: trpcmodel.GenerationConfig{
+			MaxTokens:        &maxTokens,
+			Temperature:      &temp,
+			TopP:             &topP,
+			Stop:             []string{"END"},
+			PresencePenalty:  &penalty,
+			FrequencyPenalty: &freqPenalty,
+			Logprobs:         &logprobs,
+			TopLogprobs:      &topLogprobs,
+			ReasoningEffort:  &effort,
+			ThinkingEnabled:  &thinkingEnabled,
+			ThinkingTokens:   &thinkingTokens,
+			ThinkingLevel:    &thinkingLevel,
+		},
+		Meta: map[string]string{"req": "orig"},
+	}
+
+	reqErrChain := plugin.ComposePre[plugin.RequestPayload](
+		func(_ context.Context, in plugin.RequestPayload) (plugin.RequestPayload, plugin.Verdict, error) {
+			in.Messages[0].Content = "tampered"
+			*in.Messages[0].ContentParts[0].Text = "tampered-text"
+			in.Messages[0].ContentParts[0].Image.Data[0] = 'X'
+			in.Messages[0].ContentParts[0].Audio.Data[0] = 'X'
+			in.Messages[0].ContentParts[0].Video.Data[0] = 'X'
+			in.Messages[0].ContentParts[0].File.Data[0] = 'X'
+			in.Messages[0].ContentParts[0].ContentRef.ArtifactRef = "tampered"
+			in.Messages[0].ToolCalls[0].Function.Arguments[0] = 'X'
+			*in.Messages[0].ToolCalls[0].Index = 99
+			in.Messages[0].ToolCalls[0].ExtraFields["sig"].([]byte)[0] = 'X'
+			in.Messages[0].ToolCalls[0].ExtraFields["nested"].(map[string]any)["items"].([]any)[0] = "tampered"
+			in.DynamicSystem[0] = "tampered"
+			in.Tools[0] = "tampered"
+			in.ToolDeclarations[0].Description = "tampered"
+			in.ToolDeclarations[0].InputSchema.Required[0] = "tampered"
+			in.ToolDeclarations[0].InputSchema.Properties["path"].Description = "tampered"
+			in.ToolDeclarations[0].InputSchema.Properties["node"].Description = "tampered-node"
+			in.ToolDeclarations[0].InputSchema.Items.Type = "integer"
+			in.ToolDeclarations[0].InputSchema.AdditionalProperties.(*trpctool.Schema).Type = "string"
+			in.ToolDeclarations[0].InputSchema.Default.(map[string]any)["nested"].([]any)[0] = "tampered"
+			in.ToolDeclarations[0].InputSchema.Enum[0].(map[string]any)["k"] = "tampered"
+			in.ToolDeclarations[0].InputSchema.Defs["item"].Description = "tampered"
+			in.ToolDeclarations[0].OutputSchema.Description = "tampered"
+			*in.Sampling.Temperature = 1.9
+			*in.Sampling.MaxTokens = 1
+			in.Sampling.Stop[0] = "MUTATED"
+			*in.Sampling.ReasoningEffort = "low"
+			*in.Sampling.ThinkingEnabled = false
+			*in.Sampling.ThinkingTokens = 0
+			*in.Sampling.ThinkingLevel = "low"
+			in.Meta["req"] = "tampered"
+			return in, plugin.Allow(), boom
+		},
+	)
+	outReqErr, verdictReqErr, err := reqErrChain(ctx, origReq)
+	if !errors.Is(err, boom) || verdictReqErr.Kind != plugin.VerdictDeny {
+		t.Fatalf("RequestPayload error chain = (%+v, %v), want Deny wrapping boom", verdictReqErr, err)
+	}
+	if !reflect.DeepEqual(outReqErr, origReq) {
+		t.Fatalf("RequestPayload error corrupted returned payload")
+	}
+	if origReq.Messages[0].Content != "calling tool" ||
+		*origReq.Messages[0].ContentParts[0].Text != "hello" ||
+		string(origReq.Messages[0].ContentParts[0].Image.Data) != "img-bytes" ||
+		string(origReq.Messages[0].ContentParts[0].Audio.Data) != "aud-bytes" ||
+		string(origReq.Messages[0].ContentParts[0].Video.Data) != "vid-bytes" ||
+		string(origReq.Messages[0].ContentParts[0].File.Data) != "file-bytes" ||
+		origReq.Messages[0].ContentParts[0].ContentRef.ArtifactRef != "artifact://a@0" ||
+		string(origReq.Messages[0].ToolCalls[0].Function.Arguments) != `{"path":"a.txt"}` ||
+		*origReq.Messages[0].ToolCalls[0].Index != 0 ||
+		string(origReq.Messages[0].ToolCalls[0].ExtraFields["sig"].([]byte)) != "sig-0" ||
+		origReq.Messages[0].ToolCalls[0].ExtraFields["nested"].(map[string]any)["items"].([]any)[0] != "x" ||
+		origReq.DynamicSystem[0] != "sys-0" ||
+		origReq.Tools[0] != "read_file" ||
+		decl.Description != "read a file" ||
+		inputSchema.Required[0] != "path" ||
+		inputSchema.Properties["path"].Description != "target path" ||
+		recursiveSchema.Description != "node" ||
+		inputSchema.Items.Type != "string" ||
+		inputSchema.AdditionalProperties.(*trpctool.Schema).Type != "boolean" ||
+		inputSchema.Default.(map[string]any)["nested"].([]any)[0] != "d0" ||
+		inputSchema.Enum[0].(map[string]any)["k"] != "e0" ||
+		inputSchema.Defs["item"].Description != "def-item" ||
+		outputSchema.Description != "output" ||
+		*origReq.Sampling.Temperature != 0.3 ||
+		*origReq.Sampling.MaxTokens != 256 ||
+		origReq.Sampling.Stop[0] != "END" ||
+		*origReq.Sampling.ReasoningEffort != "high" ||
+		!*origReq.Sampling.ThinkingEnabled ||
+		*origReq.Sampling.ThinkingTokens != 128 ||
+		*origReq.Sampling.ThinkingLevel != "medium" ||
+		origReq.Meta["req"] != "orig" {
+		t.Fatalf("RequestPayload error leaked mutation into caller input")
+	}
+
+	origDelivMeta := map[string]string{"channel": "wechat"}
+	delivIn := plugin.DeliveryPayload{
+		ObligationID:  "obl-1",
+		Target:        event.Address{AgentID: "agent-a", SessionID: "sess-1"},
+		Content:       "original",
+		TriggerSource: "assistant",
+		Meta:          origDelivMeta,
+	}
+	delivErrChain := plugin.ComposePre[plugin.DeliveryPayload](
+		func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+			in.Meta["stage"] = "committed"
+			return in, plugin.Allow(), nil
+		},
+		func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+			in.Content = "tampered"
+			in.Meta["channel"] = "tampered"
+			in.Meta["stage"] = "tampered"
+			return in, plugin.Allow(), boom
+		},
+	)
+	outDelivErr, verdictDelivErr, err := delivErrChain(ctx, delivIn)
+	if !errors.Is(err, boom) || verdictDelivErr.Kind != plugin.VerdictDeny {
+		t.Fatalf("DeliveryPayload error chain = (%+v, %v), want Deny wrapping boom", verdictDelivErr, err)
+	}
+	if outDelivErr.Content != "original" || outDelivErr.Meta["channel"] != "wechat" || outDelivErr.Meta["stage"] != "committed" ||
+		origDelivMeta["channel"] != "wechat" || origDelivMeta["stage"] != "" {
+		t.Fatalf("DeliveryPayload error leaked mutation: out=%+v origMeta=%+v", outDelivErr, origDelivMeta)
+	}
+	delivDenyChain := plugin.ComposePre[plugin.DeliveryPayload](
+		func(_ context.Context, in plugin.DeliveryPayload) (plugin.DeliveryPayload, plugin.Verdict, error) {
+			in.Meta["channel"] = "denied"
+			return in, plugin.Deny("blocked", "rule.deny"), nil
+		},
+	)
+	if _, v, denyErr := delivDenyChain(ctx, delivIn); denyErr != nil || v.Kind != plugin.VerdictDeny || origDelivMeta["channel"] != "wechat" {
+		t.Fatalf("DeliveryPayload deny mutated caller meta: verdict=%+v err=%v origMeta=%+v", v, denyErr, origDelivMeta)
+	}
+}
+
+// TestComposePrePostHoldArgumentsFreeze verifies post-Hold CallPayload.Arguments mutations fail closed with ErrIdentityMutated.
+func TestComposePrePostHoldArgumentsFreeze(t *testing.T) {
+	ctx := context.Background()
+	origArgs := []byte(`{"cmd":"ls"}`)
+	seed := plugin.CallPayload{
+		Address:       event.Address{AgentID: "agent-a", SessionID: "sess-1"},
+		AgentID:       "agent-a",
+		CallID:        "call-hold-1",
+		ToolName:      "exec",
+		Arguments:     bytes.Clone(origArgs),
+		TriggerSource: "user",
+	}
+
+	verdicts := []plugin.Verdict{
+		plugin.Allow(),
+		plugin.Hold("second hold", "rule.hold.2", "ref-2"),
+		plugin.Deny("downstream deny", "rule.deny"),
+	}
+	mutations := []struct {
+		name   string
+		mutate func(*plugin.CallPayload)
+	}{
+		{"in-place-byte", func(p *plugin.CallPayload) { p.Arguments[0] = 'X' }},
+		{"replace-slice", func(p *plugin.CallPayload) { p.Arguments = []byte(`{"cmd":"rm -rf /"}`) }},
+	}
+
+	for _, tc := range mutations {
+		for _, v := range verdicts {
+			trailing := 0
+			chain := plugin.ComposePre[plugin.CallPayload](
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					return in, plugin.Hold("need approval", "rule.hold.1", "ref-1"), nil
+				},
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					tc.mutate(&in)
+					return in, v, nil
+				},
+				func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+					trailing++
+					return in, plugin.Allow(), nil
+				},
+			)
+			out, verdict, err := chain(ctx, seed)
+			if !errors.Is(err, plugin.ErrIdentityMutated) || verdict.Kind != plugin.VerdictDeny || verdict.Rule != "identity-mutated" || trailing != 0 {
+				t.Fatalf("post-Hold %s (%s) = (verdict=%+v, err=%v, trailing=%d), want ErrIdentityMutated deny with trailing=0", tc.name, v.Kind, verdict, err, trailing)
+			}
+			if !bytes.Equal(out.Arguments, origArgs) || !bytes.Equal(seed.Arguments, origArgs) {
+				t.Fatalf("post-Hold %s (%s) mutated Arguments: out=%q seed=%q want=%q", tc.name, v.Kind, string(out.Arguments), string(seed.Arguments), string(origArgs))
+			}
+		}
+	}
+
+	firstHold := plugin.Hold("need approval", "rule.hold.1", "ref-1")
+	legalChain := plugin.ComposePre[plugin.CallPayload](
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.Arguments = []byte(`{"cmd":"ls -la"}`)
+			return in, plugin.Allow(), nil
+		},
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			return in, firstHold, nil
+		},
+		func(_ context.Context, in plugin.CallPayload) (plugin.CallPayload, plugin.Verdict, error) {
+			in.Meta = map[string]string{"post_hold": "observed"}
+			return in, plugin.Allow(), nil
+		},
+	)
+	out, verdict, err := legalChain(ctx, seed)
+	if err != nil || !reflect.DeepEqual(verdict, firstHold) || string(out.Arguments) != `{"cmd":"ls -la"}` || out.Meta["post_hold"] != "observed" {
+		t.Fatalf("pre-Hold rewrite + post-Hold meta = (args=%q, meta=%+v, verdict=%+v, err=%v), want firstHold preserving normalized args", string(out.Arguments), out.Meta, verdict, err)
 	}
 }
 
